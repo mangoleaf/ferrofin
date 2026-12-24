@@ -625,6 +625,10 @@ pub trait LiveTvManager: Send + Sync {
     }
 
     // ---- DVR: recording timers -------------------------------------------
+    //
+    // The implementation raises the timer events itself (`TimerCreated`,
+    // `TimerCancelled` and their series-timer siblings), for a caller of any
+    // method here: a caller pushes none of its own.
 
     /// Lists the scheduled recording timers.
     async fn get_timers(&self) -> Result<Vec<TimerInfoDto>, ServiceError>;
@@ -656,10 +660,10 @@ pub trait LiveTvManager: Send + Sync {
     ) -> Result<Vec<SeriesTimerInfoDto>, ServiceError>;
 
     /// Gets a single series timer by id, or `None` when unknown: the stored row
-    /// as it is, which the manager's own paths read. `GET
-    /// /LiveTv/SeriesTimers/{timerId}` lists through
-    /// [`get_series_timers`](Self::get_series_timers) instead, as upstream's
-    /// `GetSeriesTimer` does.
+    /// as it is, which the manager's own paths read. `GET` and `DELETE
+    /// /LiveTv/SeriesTimers/{timerId}` find it through
+    /// [`get_series_timers`](Self::get_series_timers) instead, ignoring the
+    /// id's case, as upstream's `GetSeriesTimer` does.
     async fn get_series_timer(&self, id: &str) -> Result<Option<SeriesTimerInfoDto>, ServiceError>;
 
     /// Creates a series timer, returning the id the server minted for it.
@@ -673,7 +677,8 @@ pub trait LiveTvManager: Send + Sync {
         timer: SeriesTimerInfoDto,
     ) -> Result<(), ServiceError>;
 
-    /// Cancels (deletes) the series timer and its pending timers.
+    /// Cancels (deletes) the series timer and its pending timers. `id` is the
+    /// stored one, exactly.
     ///
     /// Returns [`ServiceError::NotFound`] when no such series timer exists
     /// (C# `LiveTvManager.CancelSeriesTimer`).
@@ -903,6 +908,56 @@ pub trait LiveTvManager: Send + Sync {
 }
 
 fn _assert_object_safe_live_tv_manager(_: &dyn LiveTvManager) {}
+
+/// What a caller does with an image after a failed download: upstream's
+/// `MediaBrowser.Controller.LiveTv.ImageDownloadFailureAction`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageDownloadFailureAction {
+    /// Keep the image: a later attempt may succeed.
+    None,
+    /// Drop the image: asking for its URL again is what gets an account
+    /// blocked.
+    RemoveImage,
+}
+
+/// The image half of `MediaBrowser.Controller.LiveTv.ISchedulesDirectService`,
+/// as jellyfin/jellyfin#18048 (merged after v12.4) made it.
+///
+/// Schedules Direct counts every image request, and locks an account that goes
+/// on asking past the daily limit or for images it said do not exist. Whatever
+/// downloads one asks [`can_download_image`](Self::can_download_image) first
+/// and reports what came of it. A URL that is not Schedules Direct's
+/// ([`is_schedules_direct_url`]) is always allowed and never recorded.
+pub trait SchedulesDirectImages: Send + Sync {
+    /// `CanDownloadImage`: `false` for a Schedules Direct URL while the daily
+    /// image limit holds, or once Schedules Direct said the image does not
+    /// exist.
+    fn can_download_image(&self, image_url: &str) -> bool;
+
+    /// `ReportImageDownloadSuccess`: ends a streak of unexplained failures.
+    fn report_image_download_success(&self, image_url: &str);
+
+    /// `ReportImageDownloadFailure`: the code in `body` (the start of the
+    /// refused response, empty when there was none) decides whether image
+    /// downloads stop, whatever the `status`: Schedules Direct sends an
+    /// exhausted quota as a `200`.
+    fn report_image_download_failure(
+        &self,
+        image_url: &str,
+        status: Option<u16>,
+        body: &[u8],
+    ) -> ImageDownloadFailureAction;
+}
+
+fn _assert_object_safe_schedules_direct_images(_: &dyn SchedulesDirectImages) {}
+
+/// `SchedulesDirect.IsSchedulesDirectUrl`: whether `url` names Schedules
+/// Direct anywhere, ignoring case. That takes in the bucket its station logos
+/// are served from.
+#[must_use]
+pub fn is_schedules_direct_url(url: &str) -> bool {
+    url.to_ascii_lowercase().contains("schedulesdirect")
+}
 
 #[cfg(test)]
 mod new_timer_defaults_tests {

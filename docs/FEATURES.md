@@ -1,7 +1,7 @@
 # Feature status
 
-**Parity: 225 / 412 operations deep-verified against Jellyfin v12.4** (`83d0d0e7f7`), plus
-2 compared against an earlier release and owed a re-check, 32 subsystem rows (as of 2026-12-21;
+**Parity: 231 / 412 operations deep-verified against Jellyfin v12.4** (`83d0d0e7f7`), plus
+2 compared against an earlier release and owed a re-check, 34 subsystem rows (as of 2026-12-23;
 the `contract_superset` test prints the current line).
 **Live parity:** the latest release's overview, how many of the requests jellyfin-web makes
 Ferrofin answers the way Jellyfin does (identical, in another order, a known difference, filed, new), is in
@@ -136,7 +136,11 @@ Checked against a real Jellyfin server by the retired v2 runtime diff:
   what the probe found for up to 30 days; the result is kept in memory, where Jellyfin keeps it
   on disk, so a restart probes each stream again. The Schedules Direct provider is a
   port of Jellyfin 12.2's `SchedulesDirect` (login, lineups, the station map, schedules,
-  program details and artwork, SD's error codes and daily limits); it is verified against
+  program details and artwork, SD's error codes and daily limits), with what Jellyfin added after
+  12.4: the pauses when SD is offline or refuses a login, the image rules (image downloads
+  stop when SD says the day's limit is reached, and an image SD says does not exist is not asked
+  for again), and guide refreshes that download only the days and the lineup SD says have changed.
+  It is verified against
   Jellyfin's own JSON fixtures and a fake SD API, and **has not been run against a real
   Schedules Direct account**. The HDHomeRun backend is a port of Jellyfin's `HdHomerunHost`:
   `discover.json`/`lineup.json`, UDP device discovery, the per-channel HTTP stream with
@@ -351,10 +355,11 @@ Wired and working, with a documented limitation or lighter verification:
   `.m3u`/`.m3u8`/`.pls`/`.wpl`/`.zpl` file in a music or untyped library and of each folder
   named `… [playlist]` or holding a `playlist.xml` (members from the file, or from the
   folder's `playlist.xml`), as Jellyfin's `PlaylistResolver` does. A playlist file belongs to
-  nobody and is open to everyone, so, as on Jellyfin, nobody may edit it and the file is never
-  rewritten. Where Jellyfin 12.2 saves XML metadata into the library (a library whose metadata
-  savers are unset), the `<name>.xml` sidecar it writes beside a playlist file hides the
-  file's entries and the playlist stays empty; Ferrofin always reads the entries and neither
+  nobody and is open to everyone, so, as on Jellyfin, no user may edit it. An API key can
+  remove its entries: Jellyfin then rewrites the file, Ferrofin never does. Where Jellyfin 12.2
+  saves XML metadata into the library (a library whose metadata savers are unset), the
+  `<name>.xml` sidecar it writes beside a playlist file hides the file's entries and the
+  playlist stays empty; Ferrofin always reads the entries and neither
   reads nor writes that sidecar.
 - **A playlist folder's `playlist.xml`** is read as Jellyfin reads it, when it changes or on a
   full refresh: its title, overview, lock, locked fields, genres, studios, tags, dates and

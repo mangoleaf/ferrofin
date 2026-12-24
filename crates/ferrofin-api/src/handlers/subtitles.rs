@@ -470,6 +470,12 @@ async fn encode_subtitle_response(
 /// payload or an extracted `.mks`, or `None` when it has to be encoded: a
 /// VobSub `.idx`/`.sub` pair (which the encoder converts), a remotely hosted
 /// file, or a track that is not graphical.
+///
+/// Divergence: upstream reads the static sources, whose path of a symlinked
+/// file is the link, where the text subtitles and the transcodes read the
+/// playback sources, whose path is the link's target. The subtitle cache is
+/// valid for one path (PR 18577), so there each switch between a graphical
+/// and a text track extracts the whole file again; here all read the same.
 async fn graphical_subtitle_path(
     state: &AppState,
     item_id: Uuid,
@@ -478,7 +484,7 @@ async fn graphical_subtitle_path(
 ) -> Result<Option<String>, ApiError> {
     let sources = state
         .media_sources
-        .get_static_media_sources(item_id, false, None)
+        .get_playback_media_sources(item_id, Uuid::nil(), false, false)
         .await?;
     let Some(source) = sources.into_iter().find(|source| {
         source

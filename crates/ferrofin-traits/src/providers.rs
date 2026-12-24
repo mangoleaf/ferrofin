@@ -352,13 +352,20 @@ pub trait ProviderManager: Send + Sync {
     /// its artwork changed: a rewritten row never matches again, so every
     /// refresh would re-download every logo and guide image.
     ///
+    /// A Schedules Direct URL not cached yet is asked for only while Schedules
+    /// Direct allows it
+    /// ([`SchedulesDirectImages`](crate::stubs::SchedulesDirectImages)).
+    ///
     /// The default has no cache.
     ///
     /// # Errors
     ///
-    /// [`ServiceError::Backend`] when no URL could be downloaded as an image,
-    /// or no cache is wired. The error never names the URL: tuner and guide
-    /// image URLs can carry credentials, and the image routes repeat it.
+    /// [`ServiceError::NotFound`] when Schedules Direct must not be asked for
+    /// the image (again): nothing may go on offering the row, which the guide
+    /// refresh drops. [`ServiceError::Backend`] when no URL could be
+    /// downloaded as an image, or no cache is wired. The error never names the
+    /// URL: tuner and guide image URLs can carry credentials, and the image
+    /// routes repeat it.
     async fn cached_remote_image(&self, path: &str) -> Result<String, ServiceError> {
         let _ = path;
         Err(ServiceError::backend("no remote image cache is wired"))
@@ -647,6 +654,14 @@ pub trait DynamicMetadataProvider: Send + Sync {
     /// provider the order leaves out. Default: ungated.
     fn library_gated(&self) -> bool {
         false
+    }
+
+    /// Whether the plugin behind this source is enabled. The library-options
+    /// fetcher lists leave a disabled plugin's source out, as upstream's
+    /// `PluginManager.LoadAssemblies` never loads a disabled plugin. Default:
+    /// `true`.
+    async fn is_enabled(&self) -> bool {
+        true
     }
 
     /// Offers metadata for one item, or `Ok(None)` when this source has

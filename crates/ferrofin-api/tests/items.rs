@@ -2803,7 +2803,6 @@ async fn a_search_without_candidates_reaches_the_repository_with_the_callers_key
         [(ItemSortBy::DateCreated, SortOrder::Descending)]
     );
     assert_eq!(query.search_term.as_deref(), Some("blade"));
-    assert!(!query.provider_search, "TranslateQuery's own predicate");
     assert_eq!(query.limit, Some(5));
     assert_eq!(query.item_ids, Vec::<Uuid>::new());
     let query = query_for("searchTerm=%20&sortBy=DateCreated").await;

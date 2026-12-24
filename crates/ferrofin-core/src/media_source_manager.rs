@@ -629,14 +629,6 @@ impl FerrofinMediaSourceManager {
         Ok(None)
     }
 
-    /// The stream-selection half of [`Self::get_static_media_sources`]'s
-    /// per-user tail, over this manager's localization.
-    pub(crate) fn stream_defaults(&self) -> StreamDefaults<'_> {
-        StreamDefaults {
-            localization: self.localization.as_deref(),
-        }
-    }
-
     /// Port of `MediaSourceManager.SetDefaultAudioAndSubtitleStreamIndices`,
     /// over each of the item's `sources`.
     ///
@@ -678,7 +670,7 @@ impl FerrofinMediaSourceManager {
 
             let original_language = self.inherited_original_language(item).await?;
             for source in sources {
-                self.stream_defaults().apply(
+                StreamDefaults::apply(
                     Some(media_type),
                     source,
                     user,
@@ -1209,8 +1201,9 @@ fn parse_live_tv_open_token(token: &str) -> Option<(Uuid, Option<String>)> {
 ///
 /// Upstream's dictionary is `StringComparer.OrdinalIgnoreCase`; the ids are
 /// generated hex, so lower-casing is the whole of that comparison and a client
-/// that echoes the id back in another case still resolves its stream.
-fn stream_key(id: &str) -> String {
+/// that echoes the id back in another case still resolves its stream. The
+/// session manager keys the streams' holders by it too.
+pub(crate) fn stream_key(id: &str) -> String {
     id.to_ascii_lowercase()
 }
 
@@ -1753,22 +1746,16 @@ fn attachment_to_dto(row: &AttachmentStreamInfoEntity) -> MediaAttachment {
 /// indices of the item's user data and the item's inherited original
 /// language, so a caller that read those for a whole page at once (the item
 /// DTO's `MediaSources`, `DtoService.cs:410`) selects exactly as
-/// `PlaybackInfo` does without a per-item read. `localization` is the
-/// manager's (`NormalizeLanguage`); `None` leaves every language as given.
-#[derive(Clone, Copy)]
-pub(crate) struct StreamDefaults<'a> {
-    /// The localization `NormalizeLanguage` resolves a language through.
-    pub(crate) localization: Option<&'a dyn ferrofin_traits::localization::LocalizationManager>,
-}
+/// `PlaybackInfo` does without a per-item read.
+pub(crate) struct StreamDefaults;
 
-impl StreamDefaults<'_> {
+impl StreamDefaults {
     /// Port of `SetDefaultAudioAndSubtitleStreamIndices`' body for an item of
     /// `media_type` (`item?.MediaType ?? MediaType.Video`).
     ///
     /// `remembered` is the item's `UserData.AudioStreamIndex` and
     /// `SubtitleStreamIndex`, `(None, None)` when the user has no row.
     pub(crate) fn apply(
-        &self,
         media_type: Option<&str>,
         source: &mut MediaSourceInfo,
         user: &ferrofin_db::entities::users::UserEntity,
@@ -1777,8 +1764,8 @@ impl StreamDefaults<'_> {
     ) {
         match media_type.unwrap_or("Video") {
             "Video" => {
-                self.set_default_audio_stream_index(source, remembered.0, user, original_language);
-                self.set_default_subtitle_stream_index(source, remembered.1, user);
+                Self::set_default_audio_stream_index(source, remembered.0, user, original_language);
+                Self::set_default_subtitle_stream_index(source, remembered.1, user);
             }
             "Audio" => Self::set_first_audio_default(source),
             _ => {}
@@ -1796,29 +1783,17 @@ impl StreamDefaults<'_> {
         }
     }
 
-    /// Port of `MediaSourceManager.NormalizeLanguage`.
-    ///
-    /// Returns a list of name/three-letter-code forms the localization manager
-    /// resolves for `language`, or a singleton `[language]` when unknown.
-    fn normalize_language(&self, language: &str) -> Vec<String> {
+    /// Port of `MediaSourceManager.NormalizeLanguage`: the codes a stream in
+    /// `language` can be tagged with; none for no preference.
+    fn normalize_language(language: &str) -> Vec<String> {
         if language.is_empty() {
             return Vec::new();
         }
-        if let Some(loc) = self.localization
-            && let Some(culture) = loc.find_language_info(language)
-        {
-            return if culture.name.contains('-') {
-                vec![culture.name]
-            } else {
-                culture.three_letter_iso_language_names
-            };
-        }
-        vec![language.to_owned()]
+        crate::localization_manager::media_stream_language_codes(language)
     }
 
     /// Port of `MediaSourceManager.SetDefaultAudioStreamIndex`.
     fn set_default_audio_stream_index(
-        &self,
         source: &mut MediaSourceInfo,
         saved_audio: Option<i32>,
         user: &ferrofin_db::entities::users::UserEntity,
@@ -1847,7 +1822,7 @@ impl StreamDefaults<'_> {
                 source.default_audio_stream_index =
                     crate::media_stream_selector::get_default_audio_stream_index(
                         &source.media_streams,
-                        &self.normalize_language(lang),
+                        &Self::normalize_language(lang),
                         user.play_default_audio_track,
                     );
                 return;
@@ -1862,8 +1837,8 @@ impl StreamDefaults<'_> {
                 let orig_stream = &source.media_streams[orig_idx];
                 if let Some(orig_lang) = original_language.filter(|l| !l.is_empty()) {
                     let media_language = orig_stream.language.as_deref().unwrap_or("");
-                    let normalized_media = self.normalize_language(media_language);
-                    let normalized_orig = self.normalize_language(orig_lang);
+                    let normalized_media = Self::normalize_language(media_language);
+                    let normalized_orig = Self::normalize_language(orig_lang);
                     if normalized_orig.first().is_some_and(|first| {
                         normalized_media
                             .iter()
@@ -1881,9 +1856,9 @@ impl StreamDefaults<'_> {
 
         let preferred_audio =
             if is_original_language && original_language.is_some_and(|l| !l.is_empty()) {
-                self.normalize_language(original_language.unwrap_or(""))
+                Self::normalize_language(original_language.unwrap_or(""))
             } else {
-                self.normalize_language(audio_pref)
+                Self::normalize_language(audio_pref)
             };
 
         source.default_audio_stream_index =
@@ -1904,7 +1879,6 @@ impl StreamDefaults<'_> {
     ///
     /// Includes the v12.2 forced-only override fix (`e17ff69`).
     fn set_default_subtitle_stream_index(
-        &self,
         source: &mut MediaSourceInfo,
         saved_subtitle: Option<i32>,
         user: &ferrofin_db::entities::users::UserEntity,
@@ -1935,7 +1909,7 @@ impl StreamDefaults<'_> {
         }
 
         let preferred_subs =
-            self.normalize_language(user.subtitle_language_preference.as_deref().unwrap_or(""));
+            Self::normalize_language(user.subtitle_language_preference.as_deref().unwrap_or(""));
 
         let audio_language = source
             .default_audio_stream_index
@@ -2229,7 +2203,7 @@ impl MediaSourceManager for FerrofinMediaSourceManager {
         // (which may differ in case) is first resolved back to the one the
         // stream was opened under. Closing under the caller's spelling would
         // miss the tuner entry and leak the handle while still forgetting the
-        // source.
+        // source. An id with no open stream closes nothing.
         let key = stream_key(id);
         let canonical = {
             let open = self
@@ -2239,7 +2213,9 @@ impl MediaSourceManager for FerrofinMediaSourceManager {
             open.get(&key)
                 .and_then(|source| source.live_stream_id.clone())
         };
-        let canonical = canonical.unwrap_or_else(|| id.to_owned());
+        let Some(canonical) = canonical else {
+            return Ok(());
+        };
         let gone = match self.live_tv.as_ref() {
             // The Live TV manager keys its streams by the id IT minted, before
             // `SetKeyProperties` prefixed it with the provider key.
@@ -4005,6 +3981,39 @@ mod tests {
         assert!(mgr.get_live_stream(&live_id).await.is_err());
     }
 
+    /// Upstream's `CloseLiveStream` finds the stream in `_openStreams` or does
+    /// nothing. The id the tuner side minted, without the provider key, is not
+    /// one of those: a close under it must not take a consumer from a viewer.
+    #[tokio::test]
+    async fn a_close_naming_no_open_stream_reaches_no_tuner() {
+        let db = test_db().await;
+        let live_tv = Arc::new(FakeLiveTv::default());
+        let mgr = manager(&db).with_live_tv(Arc::clone(&live_tv) as Arc<_>);
+        let channel = Uuid::from_u128(0x77B);
+        let opened = mgr
+            .open_live_stream(&LiveStreamRequest {
+                open_token: Some(format!(
+                    "{}_LiveTvChannel_{}_source-1",
+                    live_tv_provider_key(),
+                    channel.simple()
+                )),
+                item_id: channel,
+                ..Default::default()
+            })
+            .await
+            .expect("open");
+        let live_id = opened.live_stream_id.clone().expect("live stream id");
+
+        for id in [strip_provider_key(&live_id), "made-up"] {
+            mgr.close_live_stream(id).await.expect("close");
+        }
+        assert_eq!(
+            *live_tv.closed.lock().expect("closed"),
+            Vec::<String>::new()
+        );
+        assert!(mgr.get_live_stream(&live_id).await.is_ok());
+    }
+
     #[test]
     fn the_provider_prefix_comes_back_off_a_live_stream_id() {
         let prefixed = format!("{}_servicekey_source-1", live_tv_provider_key());
@@ -4652,26 +4661,8 @@ mod tests {
 #[cfg(test)]
 mod audio_stream_index_tests {
     use super::*;
-    use crate::item_repository::FerrofinItemRepository;
-    use crate::item_type_lookup::ItemTypeLookup;
-    use crate::media_attachment_repository::FerrofinMediaAttachmentRepository;
-    use crate::media_stream_repository::FerrofinMediaStreamRepository;
-    use crate::test_support::test_db;
     use ferrofin_model::entities::MediaStreamType;
     use rstest::rstest;
-
-    use super::tests::StubEncoder;
-
-    fn test_manager(db: &ferrofin_db::Database) -> FerrofinMediaSourceManager {
-        let lookup: Arc<dyn ferrofin_traits::persistence::ItemTypeLookup> =
-            Arc::new(ItemTypeLookup::new());
-        FerrofinMediaSourceManager::new(
-            Arc::new(FerrofinItemRepository::new(db.clone(), lookup)),
-            Arc::new(FerrofinMediaStreamRepository::new(db.clone())),
-            Arc::new(FerrofinMediaAttachmentRepository::new(db.clone())),
-            Arc::new(StubEncoder),
-        )
-    }
 
     fn test_user(pref: &str, play_default: bool) -> ferrofin_db::entities::users::UserEntity {
         ferrofin_db::entities::users::UserEntity {
@@ -4788,35 +4779,66 @@ mod audio_stream_index_tests {
     #[case(1, "OriginalLanguage", Some("fre"), false, false)]
     #[case(2, "OriginalLanguage", Some("fre"), true, true)]
     #[case(2, "OriginalLanguage", Some("fre"), true, false)]
-    #[tokio::test]
-    async fn audio_index_correct(
+    fn audio_index_correct(
         #[case] expected: i32,
         #[case] preferred: &str,
         #[case] original_language: Option<&str>,
         #[case] play_default: bool,
         #[case] original_exist: bool,
     ) {
-        let db = test_db().await;
-        let mgr = test_manager(&db);
-
         let mut source = MediaSourceInfo {
             media_streams: fixture_streams(original_exist),
             ..Default::default()
         };
         let user = test_user(preferred, play_default);
 
-        mgr.stream_defaults().set_default_audio_stream_index(
-            &mut source,
-            None,
-            &user,
-            original_language,
-        );
+        StreamDefaults::set_default_audio_stream_index(&mut source, None, &user, original_language);
 
         assert_eq!(
             source.default_audio_stream_index,
             Some(expected),
             "pref={preferred:?}, orig_lang={original_language:?}, play_default={play_default}, orig_exist={original_exist}"
         );
+    }
+
+    /// `SetDefaultAudioStreamIndex_VariantPreference_MatchesBaseCodeTrack`
+    /// (`MediaSourceManagerTests.cs:154-177` at `060233101d`), then the other
+    /// preferences that name a track by another code, a track of each stream
+    /// type tagged `track` beside an English default one.
+    #[rstest]
+    #[case("pt-br", "por")]
+    #[case("pob", "por")]
+    #[case("frc", "fra")]
+    #[case("es-419", "spa")]
+    #[case("zh-tw", "chi")]
+    #[case("ell", "ell")]
+    #[case("gre", "ell")]
+    // A sidecar scanned before the parser stored Greek's code.
+    #[case("ell", "Greek, Modern (1453-)")]
+    fn a_preference_matches_the_tracks_it_means(#[case] preferred: &str, #[case] track: &str) {
+        let stream = |index, stream_type, language: &str| MediaStream {
+            index,
+            stream_type,
+            language: Some(language.to_owned()),
+            is_default: language == "eng",
+            ..Default::default()
+        };
+        let mut source = MediaSourceInfo {
+            media_streams: vec![
+                stream(1, MediaStreamType::Audio, "eng"),
+                stream(2, MediaStreamType::Audio, track),
+                stream(3, MediaStreamType::Subtitle, "eng"),
+                stream(4, MediaStreamType::Subtitle, track),
+            ],
+            ..Default::default()
+        };
+        let mut user = test_user(preferred, false);
+        user.subtitle_language_preference = Some(preferred.to_owned());
+        user.subtitle_mode =
+            ferrofin_model::configuration::SubtitlePlaybackMode::Always.json_value();
+        StreamDefaults::apply(None, &mut source, &user, (None, None), None);
+        assert_eq!(source.default_audio_stream_index, Some(2));
+        assert_eq!(source.default_subtitle_stream_index, Some(4));
     }
 }
 

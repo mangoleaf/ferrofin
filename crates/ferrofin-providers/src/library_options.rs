@@ -614,7 +614,7 @@ fn local_providers() -> Vec<Provider> {
             "Season",
             "Episode",
             "MusicVideo",
-            "BoxSet",
+            "Video",
             "MusicAlbum",
             "MusicArtist",
         ],
@@ -623,8 +623,9 @@ fn local_providers() -> Vec<Provider> {
         images: NO_IMAGES,
     }];
     // `BoxSetXmlProvider` and `BoxSetXmlSaver` (`XmlProviderUtils.Name`):
-    // `GetPluginSummary<BoxSet>` lists both, so a Collections library's
-    // options offer the saver its `MetadataSavers` list must name.
+    // `GetPluginSummary<BoxSet>` lists both and no NFO reader or saver, so a
+    // Collections library's options offer the saver its `MetadataSavers` list
+    // must name.
     providers.push(Provider {
         name: crate::container_xml::SAVER_NAME,
         caps: &[Cap::LocalMetadata, Cap::MetadataSaver],
@@ -632,6 +633,16 @@ fn local_providers() -> Vec<Provider> {
         default_enabled: true,
         compiled: true,
         images: NO_IMAGES,
+    });
+    // Before the EPUB row: `ComicImageProvider` and `EpubImageProvider` declare no
+    // `IHasOrder`, so they are listed as Jellyfin registers them.
+    providers.push(Provider {
+        name: fetcher_names::COMIC_COVERS,
+        caps: &[Cap::ImageFetcher],
+        types: &["Book"],
+        default_enabled: true,
+        compiled: true,
+        images: Some(book_cover_images),
     });
     providers.extend(
         [
@@ -659,14 +670,6 @@ fn local_providers() -> Vec<Provider> {
             },
         }),
     );
-    providers.push(Provider {
-        name: fetcher_names::COMIC_COVERS,
-        caps: &[Cap::ImageFetcher],
-        types: &["Book"],
-        default_enabled: true,
-        compiled: true,
-        images: Some(book_cover_images),
-    });
     providers
 }
 
@@ -856,9 +859,19 @@ fn similarity_providers() -> Vec<Provider> {
             images: NO_IMAGES,
         },
         Provider {
+            // The kinds `GetSupportedProviders` takes (`Video` or `Audio`). For
+            // `AvailableOptions` the handler applies the same rule to the providers
+            // actually registered, in place of this row.
             name: "Intro Skipper",
             caps: &[Cap::MediaSegment],
-            types: &["Episode", "Movie"],
+            types: &[
+                "Movie",
+                "Episode",
+                "MusicVideo",
+                "Video",
+                "Audio",
+                "AudioBook",
+            ],
             default_enabled: true,
             compiled: true,
             images: NO_IMAGES,
@@ -1006,11 +1019,11 @@ pub fn image_types_for_fetcher(kind: &str, name: &str) -> &'static [ImageType] {
 }
 
 /// The image types a library of `type_name` can carry: the union of every
-/// compiled image provider's `GetSupportedImages`, in provider-registration
-/// order, deduplicated.
+/// compiled image provider's `GetSupportedImages`, in the order of `provs`,
+/// deduplicated.
 ///
-/// Port of `ProviderManager.AddMetadataPlugins` (v10.11.8
-/// `MediaBrowser.Providers/Manager/ProviderManager.cs:706-714`):
+/// Port of `ProviderManager.GetPluginSummary` (v12.4
+/// `MediaBrowser.Providers/Manager/ProviderManager.cs:727-734`):
 /// `imageProviders.OfType<IRemoteImageProvider>().SelectMany(GetSupportedImages)`
 /// plus the `IDynamicImageProvider`s, `.Distinct()`. Local image providers
 /// (`ILocalImageProvider`) are deliberately NOT part of that union.
@@ -1018,10 +1031,13 @@ pub fn image_types_for_fetcher(kind: &str, name: &str) -> &'static [ImageType] {
 /// This replaced a hardcoded per-type-name table that advertised `Menu`,
 /// `BoxRear`, `Screenshot` and `Box` for every video type — image types no
 /// provider Ferrofin ships can supply.
-fn supported_image_types(provs: &[Provider], type_name: &str) -> Vec<ImageType> {
+fn supported_image_types<'a>(
+    provs: impl IntoIterator<Item = &'a Provider>,
+    type_name: &str,
+) -> Vec<ImageType> {
     let mut types: Vec<ImageType> = Vec::new();
     for provider in provs
-        .iter()
+        .into_iter()
         .filter(|p| p.compiled && p.caps.contains(&Cap::ImageFetcher) && p.applies_to(type_name))
     {
         for image_type in provider.images_for(type_name) {
@@ -1031,6 +1047,37 @@ fn supported_image_types(provs: &[Provider], type_name: &str) -> Vec<ImageType> 
         }
     }
     types
+}
+
+/// The extractors, upstream's `IDynamicImageProvider`s.
+const DYNAMIC_IMAGE_PROVIDERS: &[&str] = &[
+    fetcher_names::EMBEDDED_IMAGES,
+    fetcher_names::SCREEN_GRABBER,
+    fetcher_names::AUDIO_IMAGES,
+    fetcher_names::COMIC_COVERS,
+    fetcher_names::EPUB,
+];
+
+/// [`supported_image_types`] of a type's ordered `fetchers`: the remote ones
+/// first, then the extractors, as `GetPluginSummary` reads them.
+fn fetched_image_types(
+    provs: &[Provider],
+    fetchers: &[LibraryOptionInfoDto],
+    type_name: &str,
+) -> Vec<ImageType> {
+    let mut rows: Vec<&Provider> = fetchers
+        .iter()
+        .filter_map(|fetcher| {
+            // OMDb has two rows: take the one that supplies this type's images.
+            provs.iter().find(|p| {
+                Some(p.name) == fetcher.name.as_deref()
+                    && p.caps.contains(&Cap::ImageFetcher)
+                    && p.applies_to(type_name)
+            })
+        })
+        .collect();
+    rows.sort_by_key(|p| DYNAMIC_IMAGE_PROVIDERS.contains(&p.name));
+    supported_image_types(rows, type_name)
 }
 
 /// Assembles the [`LibraryOptionsResultDto`] for a library whose representative
@@ -1079,14 +1126,8 @@ pub fn library_options_info(
             .iter()
             .filter(|p| p.compiled && p.caps.contains(&cap))
             // Upstream takes every list from the representative types' plugin
-            // summaries only (`LibraryController.cs:876-879`). shortcut: the
-            // saver list stays unfiltered until the `Nfo` row's types match
-            // upstream's savers, and the handler replaces the media-segment
-            // list unfiltered (gl-1830).
-            .filter(|p| {
-                !matches!(cap, Cap::LocalMetadata | Cap::Subtitle | Cap::Lyric)
-                    || item_types.iter().any(|kind| p.applies_to(kind))
-            })
+            // summaries only (`LibraryController.cs:876-879`).
+            .filter(|p| item_types.iter().any(|kind| p.applies_to(kind)))
             // The saver/reader lists are not per-type, so the saver rule sees
             // the whole request (C# `IsSaverEnabledByDefault(name, itemTypes,
             // isNewLibrary)`: no saver in a new library, else the server's
@@ -1094,6 +1135,15 @@ pub fn library_options_info(
             .map(|p| p.info_for(cap, "", defaults))
             .collect()
     };
+    // Only a book has more than one reader. Its server-wide
+    // `LocalMetadataReaderOrder` orders them (`GetPluginSummary` →
+    // `GetMetadataProvidersInternal`): jellyfin-web saves the order it is shown
+    // as a new library's own.
+    let mut metadata_readers = flat(Cap::LocalMetadata);
+    let book = global_metadata_options(global, "Book");
+    metadata_readers.sort_by_key(|reader| {
+        local_metadata_reader_rank(None, book, reader.name.as_deref().unwrap_or_default())
+    });
     let type_options = item_types
         .iter()
         .map(|type_name| {
@@ -1154,9 +1204,9 @@ pub fn library_options_info(
             LibraryTypeOptionsDto {
                 type_: Some(type_name.clone()),
                 metadata_fetchers,
+                supported_image_types: fetched_image_types(&provs, &image_fetchers, type_name),
                 image_fetchers,
                 similar_item_providers,
-                supported_image_types: supported_image_types(&provs, type_name),
                 default_image_options: ferrofin_model::configuration::default_image_options(
                     type_name,
                 )
@@ -1167,7 +1217,7 @@ pub fn library_options_info(
 
     LibraryOptionsResultDto {
         metadata_savers: flat(Cap::MetadataSaver),
-        metadata_readers: flat(Cap::LocalMetadata),
+        metadata_readers,
         subtitle_fetchers: flat(Cap::Subtitle),
         lyric_fetchers: flat(Cap::Lyric),
         media_segment_providers: flat(Cap::MediaSegment),
@@ -1320,6 +1370,9 @@ mod tests {
 
     use super::{all_metadata_plugins, library_options_info};
     use ferrofin_model::configuration::MetadataPluginType;
+    use ferrofin_model::entities::ImageType::{
+        self, Art, Backdrop, Banner, Disc, Logo, Primary, Thumb,
+    };
 
     use super::{channel_fetcher_override, image_fetcher_enabled, metadata_fetcher_enabled};
     use ferrofin_model::configuration::{LibraryOptions, TypeOptions};
@@ -1691,29 +1744,112 @@ mod tests {
         }
     }
 
+    /// `GetLibraryOptionsInfo` takes the savers and the readers from the plugin
+    /// summaries of the library's representative types only
+    /// (`LibraryController.cs:876-899`). The lists are what Jellyfin 12.4
+    /// answers for each content type: NFO for every video, music and show type
+    /// (`MovieNfoSaver` and `VideoNfoProvider` take any `Video`), the XML pair
+    /// for a box set, no saver for a book, and nothing for a playlist, which
+    /// `GetAllMetadataPlugins` has no summary of.
+    #[rstest::rstest]
+    #[case::movies(&["Movie"], &["Nfo"], &["Nfo"])]
+    #[case::tvshows(&["Series", "Season", "Episode"], &["Nfo"], &["Nfo"])]
+    #[case::music(&["MusicArtist", "MusicAlbum", "Audio", "MusicVideo"], &["Nfo"], &["Nfo"])]
+    #[case::musicvideos(&["MusicVideo"], &["Nfo"], &["Nfo"])]
+    #[case::homevideos(&["Video", "Photo"], &["Nfo"], &["Nfo"])]
+    #[case::books(
+        &["Book", "AudioBook"],
+        &[],
+        &["Comic Provider", "EPUB Metadata", "Open Packaging Format"]
+    )]
+    #[case::boxsets(&["BoxSet"], &["Emby Xml"], &["Emby Xml"])]
+    #[case::playlists(&["Playlist"], &[], &[])]
+    #[case::no_content_type(&["Series", "Season", "Episode", "Movie"], &["Nfo"], &["Nfo"])]
+    fn savers_and_readers_follow_the_library_types(
+        #[case] types: &[&str],
+        #[case] savers: &[&str],
+        #[case] readers: &[&str],
+    ) {
+        let types: Vec<String> = types.iter().map(|t| (*t).to_owned()).collect();
+        let listed = |list: &[ferrofin_model::configuration::LibraryOptionInfoDto]| {
+            list.iter()
+                .map(|o| (o.name.clone().unwrap_or_default(), o.default_enabled))
+                .collect::<Vec<_>>()
+        };
+        let named = |names: &[&str], ticked: bool| {
+            names
+                .iter()
+                .map(|n| ((*n).to_owned(), ticked))
+                .collect::<Vec<_>>()
+        };
+        for is_new_library in [true, false] {
+            let info = library_options_info(&types, is_new_library, &[], &[]);
+            // A new library starts with no saver ticked.
+            assert_eq!(
+                listed(&info.metadata_savers),
+                named(savers, !is_new_library)
+            );
+            assert_eq!(listed(&info.metadata_readers), named(readers, true));
+        }
+    }
+
+    /// A books library's readers come in the server-wide
+    /// `LocalMetadataReaderOrder`, the ones it does not name last, and its cover
+    /// extractors in Jellyfin's registration order.
     #[test]
-    fn books_advertise_the_three_configurable_local_readers() {
-        let options = library_options_info(&["Book".to_owned()], true, &[], &[]);
-        let names: Vec<_> = options
-            .metadata_readers
-            .iter()
-            .map(|reader| reader.name.as_deref().unwrap())
-            .collect();
-        assert_eq!(
-            names,
-            ["Comic Provider", "EPUB Metadata", "Open Packaging Format"]
-        );
-        let movies = library_options_info(&["Movie".to_owned()], true, &[], &[]);
-        assert_eq!(movies.metadata_readers.len(), 1);
-        assert_eq!(movies.metadata_readers[0].name.as_deref(), Some("Nfo"));
-        let music = library_options_info(
-            &["MusicAlbum".to_owned(), "MusicArtist".to_owned()],
+    fn book_readers_and_cover_extractors_are_listed_in_jellyfins_order() {
+        let global = [ferrofin_model::configuration::MetadataOptions {
+            item_type: Some("Book".to_owned()),
+            local_metadata_reader_order: vec![
+                "Open Packaging Format".to_owned(),
+                "EPUB Metadata".to_owned(),
+            ],
+            ..Default::default()
+        }];
+        let options = library_options_info(
+            &["Book".to_owned(), "AudioBook".to_owned()],
             true,
             &[],
-            &[],
+            &global,
         );
-        assert_eq!(music.metadata_readers.len(), 1);
-        assert_eq!(music.metadata_readers[0].name.as_deref(), Some("Nfo"));
+        let names = |list: &[ferrofin_model::configuration::LibraryOptionInfoDto]| {
+            list.iter()
+                .filter_map(|o| o.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(&options.metadata_readers),
+            ["Open Packaging Format", "EPUB Metadata", "Comic Provider"]
+        );
+        assert_eq!(
+            names(&options.type_options[0].image_fetchers),
+            ["Comic Book Archive Cover Extractor", "EPUB Metadata"]
+        );
+    }
+
+    /// `SupportedImageTypes` lists the image types in the order of the fetchers
+    /// that supply them, the extractors last (`GetPluginSummary`). Jellyfin 12.4
+    /// with the Fanart and TheTVDB plugins answers the first case.
+    #[rstest::rstest]
+    #[case("Series", &[], &[Primary, Thumb, Art, Logo, Backdrop, Banner])]
+    #[case("Series", &["TheMovieDb"], &[Primary, Backdrop, Logo, Thumb, Art, Banner])]
+    #[case(
+        "Movie",
+        &["Embedded Image Extractor", "FanArt"],
+        &[Primary, Thumb, Art, Logo, Disc, Banner, Backdrop]
+    )]
+    fn supported_image_types_follow_the_image_fetchers_order(
+        #[case] type_name: &str,
+        #[case] server_order: &[&str],
+        #[case] expected: &[ImageType],
+    ) {
+        let global = [ferrofin_model::configuration::MetadataOptions {
+            item_type: Some(type_name.to_owned()),
+            image_fetcher_order: server_order.iter().map(|&n| n.to_owned()).collect(),
+            ..Default::default()
+        }];
+        let info = library_options_info(&[type_name.to_owned()], true, &[], &global);
+        assert_eq!(info.type_options[0].supported_image_types, expected);
     }
 
     #[test]
@@ -1877,7 +2013,7 @@ mod tests {
                 "no compiled provider supplies {absent:?}"
             );
         }
-        // TMDb leads the registration order, so its list leads the union.
+        // TMDb leads the fetchers' order, so its list leads the union.
         assert_eq!(
             &block("Movie").supported_image_types[..4],
             &[
@@ -1887,16 +2023,16 @@ mod tests {
                 ImageType::Thumb
             ]
         );
-        // TmdbSeasonImageProvider yields Primary; TheTVDB's season provider
-        // adds Banner and Backdrop (`TvdbSeasonImageProvider.cs:59-64`), and
-        // fanart.tv's `SeasonProvider` adds Thumb.
+        // TmdbSeasonImageProvider yields Primary; fanart.tv's `SeasonProvider`
+        // adds Backdrop, Thumb and Banner, and TheTVDB's nothing new
+        // (`TvdbSeasonImageProvider.cs:59-64`).
         assert_eq!(
             block("Season").supported_image_types,
             vec![
                 ImageType::Primary,
-                ImageType::Banner,
                 ImageType::Backdrop,
-                ImageType::Thumb
+                ImageType::Thumb,
+                ImageType::Banner
             ]
         );
         // Episode also has the embedded extractor, which yields Primary there.

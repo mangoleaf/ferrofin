@@ -3,6 +3,8 @@
 //! Pure functions for choosing default audio/subtitle streams based on user
 //! preferences, matching the upstream C# logic exactly.
 
+use std::cmp::Reverse;
+
 use ferrofin_model::configuration::SubtitlePlaybackMode;
 use ferrofin_model::entities::MediaStreamType;
 use ferrofin_model::entities_media::MediaStream;
@@ -50,12 +52,18 @@ pub(crate) fn get_default_subtitle_stream_index(
         .collect();
 
     sorted.sort_by(|a, b| {
-        fn key(s: &MediaStream, prefs: &[String]) -> (bool, bool, bool, bool, bool, bool) {
+        fn key(
+            s: &MediaStream,
+            prefs: &[String],
+        ) -> (bool, bool, bool, bool, Reverse<usize>, bool, bool) {
             (
                 s.is_external,
                 s.is_default,
                 !s.is_forced && matches_preferred_language(s.language.as_deref(), prefs),
                 s.is_forced && matches_preferred_language(s.language.as_deref(), prefs),
+                // `GetLanguageRank`: earlier preferences win among matches. A pt-br
+                // preference lists [pt-br, por] and must pick the pt-br track.
+                Reverse(language_rank(s.language.as_deref(), prefs).unwrap_or(usize::MAX)),
                 s.is_forced && is_language_undefined(s.language.as_deref()),
                 s.is_forced,
             )
@@ -184,9 +192,16 @@ pub(crate) fn set_subtitle_stream_scores(
     }
 }
 
+/// The place of `language` in the preference list, the most wanted first.
+fn language_rank(language: Option<&str>, preferred: &[String]) -> Option<usize> {
+    let language = language?;
+    preferred
+        .iter()
+        .position(|p| p.eq_ignore_ascii_case(language))
+}
+
 fn matches_preferred_language(language: Option<&str>, preferred: &[String]) -> bool {
-    preferred.is_empty()
-        || language.is_some_and(|lang| preferred.iter().any(|p| p.eq_ignore_ascii_case(lang)))
+    preferred.is_empty() || language_rank(language, preferred).is_some()
 }
 
 fn is_language_undefined(language: Option<&str>) -> bool {
@@ -229,12 +244,7 @@ fn behavior_only_forced<'a>(
 ///
 /// Port of `MediaStreamSelector.GetStreamScore`.
 pub(crate) fn get_stream_score(stream: &MediaStream, language_preferences: &[String]) -> i32 {
-    let index = stream.language.as_deref().and_then(|lang| {
-        language_preferences
-            .iter()
-            .position(|p| p.eq_ignore_ascii_case(lang))
-    });
-    let mut score = match index {
+    let mut score = match language_rank(stream.language.as_deref(), language_preferences) {
         Some(i) => {
             #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
             let s = 101 - i as i32;
@@ -377,6 +387,27 @@ mod tests {
     }
 
     // -- Subtitle selection tests --
+
+    /// `GetDefaultSubtitleStreamIndex_VariantPreference_PrefersVariantTrackOverBaseCodeTrack`
+    /// (`MediaStreamSelectorTests.cs:120-132` at `060233101d`).
+    #[test]
+    fn a_variant_preference_prefers_its_own_track_over_a_base_code_track() {
+        let streams = [
+            video(),
+            audio(1, "eng", true, false),
+            subtitle(2, "por", false, false, true),
+            subtitle(3, "pt-br", false, false, true),
+        ];
+        assert_eq!(
+            get_default_subtitle_stream_index(
+                &streams,
+                &["pt-br".to_owned(), "por".to_owned()],
+                SubtitlePlaybackMode::Always,
+                Some("eng"),
+            ),
+            Some(3)
+        );
+    }
 
     #[test]
     fn subtitle_mode_none_returns_none() {

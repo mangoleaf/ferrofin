@@ -2138,11 +2138,18 @@ impl LyricManager for FakeLyrics {
     }
 }
 
-/// A fake [`MediaSegmentManager`]; every method is unused by INFRA-level tests.
+/// A fake [`MediaSegmentManager`] with one enabled provider; the methods that
+/// panic are unused by INFRA-level tests.
 pub struct FakeMediaSegments;
 
 #[async_trait]
 impl MediaSegmentManager for FakeMediaSegments {
+    async fn enabled_segment_providers(&self) -> Vec<MediaSegmentProviderInfo> {
+        vec![MediaSegmentProviderInfo {
+            name: "Fake Segments".to_owned(),
+            id: "fake-segments".to_owned(),
+        }]
+    }
     async fn is_type_supported(&self, _item_id: Uuid) -> Result<bool, ServiceError> {
         unimplemented!("fake")
     }
