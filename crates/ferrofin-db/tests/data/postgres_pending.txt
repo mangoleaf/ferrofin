@@ -15,25 +15,15 @@
   INSERT OR REPLACE INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, '1')
 - PostgreSQL: column "FileVersion" is of type bigint but expression is of type text
   UPDATE "FerrofinIntroSkipperAnalyzedItems" SET "FileVersion" = json_extract(?1, '$."' || "ItemId" || '"') WHERE "FileVersion" IS NULL AND "ItemId" IN (SELECT key FROM json_each(?1))
-- UPDATE OR IGNORE
-  UPDATE OR IGNORE "FerrofinIntroSkipperAnalyzedItems" SET "ItemId" = ?1 WHERE "ItemId" = ?2
-- UPDATE OR IGNORE
+- an UPDATE OR IGNORE of several ids, whose rows can meet on one key: move one id at a time
   UPDATE OR IGNORE "FerrofinIntroSkipperAnalyzedItems" SET "ItemId" = ?3 WHERE "ItemId" IN (?1, ?2)
-- UPDATE OR IGNORE
-  UPDATE OR IGNORE "FerrofinIntroSkipperDisabledEpisodes" SET "EpisodeId" = ?1 WHERE "EpisodeId" = ?2
-- UPDATE OR IGNORE
+- an UPDATE OR IGNORE of several ids, whose rows can meet on one key: move one id at a time
   UPDATE OR IGNORE "FerrofinIntroSkipperDisabledEpisodes" SET "EpisodeId" = ?3 WHERE "EpisodeId" IN (?1, ?2)
-- UPDATE OR IGNORE
-  UPDATE OR IGNORE "FerrofinIntroSkipperDisabledEpisodes" SET "SeasonId" = ?1 WHERE "SeasonId" = ?2
-- UPDATE OR IGNORE
+- an UPDATE OR IGNORE of several ids, whose rows can meet on one key: move one id at a time
   UPDATE OR IGNORE "FerrofinIntroSkipperDisabledEpisodes" SET "SeasonId" = ?3 WHERE "SeasonId" IN (?1, ?2)
-- UPDATE OR IGNORE
-  UPDATE OR IGNORE "FerrofinIntroSkipperSeasonOverrides" SET "SeasonId" = ?1 WHERE "SeasonId" = ?2
-- UPDATE OR IGNORE
+- an UPDATE OR IGNORE of several ids, whose rows can meet on one key: move one id at a time
   UPDATE OR IGNORE "FerrofinIntroSkipperSeasonOverrides" SET "SeasonId" = ?3 WHERE "SeasonId" IN (?1, ?2)
-- UPDATE OR IGNORE
-  UPDATE OR IGNORE "FerrofinIntroSkipperSeasonStates" SET "SeasonId" = ?1 WHERE "SeasonId" = ?2
-- UPDATE OR IGNORE
+- an UPDATE OR IGNORE of several ids, whose rows can meet on one key: move one id at a time
   UPDATE OR IGNORE "FerrofinIntroSkipperSeasonStates" SET "SeasonId" = ?3 WHERE "SeasonId" IN (?1, ?2)
 
 # crates/ferrofin-core/src/item_persistence_service.rs
@@ -43,10 +33,6 @@
   SELECT "seq" FROM "sqlite_sequence" WHERE "name" = 'FerrofinUserDataRetentionSnapshots'
 - SQLite's own table sqlite_master
   SELECT m."name", p."from", upper(p."on_delete") = 'CASCADE' FROM "sqlite_master" m JOIN pragma_foreign_key_list(m."name") p WHERE m."type" = 'table' AND p."table" = 'BaseItems' COLLATE NOCASE AND (p."to" IS NULL OR p."to" = 'Id' COLLATE NOCASE)
-- UPDATE OR IGNORE
-  UPDATE OR IGNORE "AncestorIds" SET "ItemId" = ?2 WHERE "ItemId" = ?1
-- UPDATE OR IGNORE
-  UPDATE OR IGNORE "AncestorIds" SET "ParentItemId" = ?2 WHERE "ParentItemId" = ?1
 
 # crates/ferrofin-core/src/item_repository.rs
 - PostgreSQL: recursive query "chain" column 1 has collation "default" in non-recursive term but collation "C" overall
@@ -59,16 +45,6 @@
 # crates/ferrofin-core/src/media_stream_repository.rs
 - PostgreSQL: operator does not exist: text = boolean
   UPDATE "BaseItems" SET "Data" = json_set(coalesce(nullif("Data", ''), '{}'), '$.HasSubtitles', json(CASE WHEN EXISTS (SELECT 1 FROM "MediaStreamInfos" WHERE "ItemId" = ?1 AND "StreamType" = ?2) THEN 'true' ELSE 'false' END)) WHERE "Id" = ?1 AND CASE WHEN json_valid(coalesce(nullif("Data", ''), '{}')) THEN json_type(coalesce(nullif("Data", ''), '{}')) = 'object' AND json_extract(coalesce(nullif("Data", ''), '{}'), '$.HasSubtitles') IS NOT EXISTS (SELECT 1 FROM "MediaStreamInfos" WHERE "ItemId" = ?1 AND "StreamType" = ?2) ELSE 0 END
-
-# crates/ferrofin-core/src/people_repository.rs
-- UPDATE OR IGNORE
-  UPDATE OR IGNORE "BaseItemImageInfos" SET "ItemId" = ?2 WHERE "ItemId" = ?1
-- UPDATE OR IGNORE
-  UPDATE OR IGNORE "UserData" SET "ItemId" = ?2 WHERE "ItemId" = ?1
-
-# crates/ferrofin-core/src/scheduled_tasks/library.rs
-- UPDATE OR IGNORE
-  UPDATE OR IGNORE "PeopleBaseItemMap" SET "PeopleId" = ?1 WHERE "PeopleId" = ?2
 
 # crates/ferrofin-core/src/scheduled_tasks/maintenance.rs
 - a VACUUM statement
