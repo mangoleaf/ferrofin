@@ -5,8 +5,8 @@
 //! planner pins, null-safe `IS`, booleans, `LIKE`, `COLLATE NOCASE`, `OR IGNORE`,
 //! `rowid`, `LIMIT -1`, functions, the order of NULLs, recursive queries, a column
 //! beside a `MIN` and the order of a joined page. The rules are in
-//! `render/rules.rs`, `render/recursive.rs` and `render/pages.rs`, each with the
-//! difference it bridges.
+//! `render/rules.rs`, `render/update_or_ignore.rs`, `render/recursive.rs` and
+//! `render/pages.rs`, each with the difference it bridges.
 //!
 //! **It fails closed.** A function, a keyword or an operator that no rule knows,
 //! or a form whose meaning a rule cannot keep, is a [`RenderError`]. A form that
@@ -28,6 +28,7 @@ mod statement;
 #[cfg(test)]
 mod tests;
 mod token;
+mod update_or_ignore;
 
 use statement::Statement;
 
