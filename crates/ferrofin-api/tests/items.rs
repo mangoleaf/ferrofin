@@ -30,8 +30,8 @@ use ferrofin_model::querying::{AllThemeMediaResult, QueryResult, ThemeMediaResul
 use ferrofin_traits::dto::DtoService;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::library::{
-    LibraryManager, SearchManager, SearchProviderQuery, SearchResult, UserManager, UserViewManager,
-    VirtualFolderManager,
+    LibraryManager, SearchManager, SearchProviderQuery, SearchResult, SearchResults, UserManager,
+    UserViewManager, VirtualFolderManager,
 };
 use ferrofin_traits::net::{AuthService, AuthorizationContext};
 use ferrofin_traits::options::{
@@ -2815,7 +2815,7 @@ async fn a_search_without_candidates_reaches_the_repository_with_the_callers_key
 /// A [`SearchManager`] whose providers answer with fixed candidates, and that
 /// records the query they were asked.
 struct ScriptedSearch {
-    results: Vec<SearchResult>,
+    results: SearchResults,
     asked: Arc<std::sync::Mutex<Vec<SearchProviderQuery>>>,
 }
 
@@ -2830,7 +2830,7 @@ impl SearchManager for ScriptedSearch {
     async fn get_search_results(
         &self,
         query: &SearchProviderQuery,
-    ) -> Result<Vec<SearchResult>, ServiceError> {
+    ) -> Result<SearchResults, ServiceError> {
         self.asked.lock().unwrap().push(query.clone());
         Ok(self.results.clone())
     }
@@ -2882,14 +2882,17 @@ async fn search_with_candidates(
     let state = ok_state_with_search(
         library,
         Arc::new(ScriptedSearch {
-            results: [
-                (earth, 100.0),
-                (earthbound, 80.0),
-                (middle, 50.0),
-                (earthsea, 50.0),
-            ]
-            .map(|(item_id, score)| SearchResult { item_id, score })
-            .to_vec(),
+            results: SearchResults {
+                results: [
+                    (earth, 100.0),
+                    (earthbound, 80.0),
+                    (middle, 50.0),
+                    (earthsea, 50.0),
+                ]
+                .map(|(item_id, score)| SearchResult { item_id, score })
+                .to_vec(),
+                none_match: false,
+            },
             asked: Arc::clone(&asked),
         }),
     );
@@ -2989,6 +2992,59 @@ async fn a_search_with_candidates_is_ranked_by_score_then_sort_name_and_paged() 
     assert!(names.is_empty(), "Take(-1) takes nothing: {body}");
     assert_eq!(body["TotalRecordCount"], 5);
     assert_eq!(asked.limit, Some(-3));
+}
+
+/// The search the repository runs when the providers find nothing reads the
+/// virtual items alone, once they say nothing else matches (gl-2240). It keeps
+/// its full reach after any other empty answer, and for a request that can find
+/// rows the providers never look for: under a parent, by id, among versions and
+/// owned items (`hasSubtitles`), or among versions in progress.
+#[rstest::rstest]
+#[case::plain("", true, true)]
+#[case::filtered(
+    "&includeItemTypes=Movie&mediaTypes=Video&isMissing=false&years=1999",
+    true,
+    true
+)]
+#[case::no_answer("", false, false)]
+#[case::parent("&parentId=0000000000000000000000000000005b", true, false)]
+#[case::ids("&ids=0000000000000000000000000000005b", true, false)]
+#[case::owned_items("&hasSubtitles=true", true, false)]
+#[case::in_progress("&filters=IsResumable", true, false)]
+#[tokio::test]
+async fn a_search_nothing_matches_is_left_with_the_virtual_items(
+    #[case] params: &str,
+    #[case] none_match: bool,
+    #[case] only_virtual: bool,
+) {
+    let library = OkLibrary {
+        item_id: Uuid::from_u128(0x5B),
+        ..Default::default()
+    };
+    let seen = Arc::clone(&library.last_query);
+    let search = ScriptedSearch {
+        results: SearchResults {
+            results: Vec::new(),
+            none_match,
+        },
+        asked: Arc::default(),
+    };
+    let response = create_router(ok_state_with_search(library, Arc::new(search)))
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/Items?recursive=true&userId={USER_ID}&searchTerm=earth{params}"
+                ))
+                .header("X-Emby-Token", "valid")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let query = seen.lock().unwrap().take().expect("query_items ran");
+    assert_eq!(query.search_term.as_deref(), Some("earth"));
+    assert_eq!(query.search_only_virtual, only_virtual);
 }
 
 /// Wholphin's genre grid asks each genre for one random item that has a

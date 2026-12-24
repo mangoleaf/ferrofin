@@ -184,6 +184,18 @@ pub struct SearchResult {
     pub score: f32,
 }
 
+/// What the search providers found.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SearchResults {
+    /// The candidates, best score first.
+    pub results: Vec<SearchResult>,
+    /// Whether nothing but virtual items, which the providers leave out,
+    /// matches the query. `false` whenever `results` is empty for another
+    /// reason: a provider failed, the term or the limit asks for nothing, or a
+    /// match was left out.
+    pub none_match: bool,
+}
+
 /// What the search providers are asked for.
 ///
 /// Port of `MediaBrowser.Controller.Library.SearchProviderQuery` (v12.4): the
@@ -3156,7 +3168,7 @@ pub trait SearchManager: Send + Sync {
     async fn get_search_results(
         &self,
         query: &SearchProviderQuery,
-    ) -> Result<Vec<SearchResult>, ServiceError>;
+    ) -> Result<SearchResults, ServiceError>;
 }
 
 fn _assert_object_safe_search_manager(_: &dyn SearchManager) {}

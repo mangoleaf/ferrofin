@@ -4966,7 +4966,9 @@ pub const VERIFIED: &[Verified] = &[
                    items_query_options, search_provider_candidates and ProviderSearch \
                    (the search providers' candidates, the rows the user may not see left out \
                    by filter_visible_items_standalone, ranked by score then SortName and \
-                   paged in memory; with none, TranslateQuery's own searchTerm predicate; \
+                   paged in memory; with none, TranslateQuery's own searchTerm predicate, \
+                   held by search_only_virtual to the virtual rows, all it can still find, \
+                   when the providers matched no other; \
                    ferrofin-core search_manager.rs get_search_results → \
                    item_repository.rs search_provider_candidates, translate_query.rs \
                    build_search_provider_query: SqlSearchProvider.SearchAsync), \

@@ -28,7 +28,7 @@ use ferrofin_util::directory_path::DirectoryPath;
 use uuid::Uuid;
 
 use ferrofin_traits::error::ServiceError;
-use ferrofin_traits::library::{SearchManager, SearchProviderQuery, SearchResult, UserManager};
+use ferrofin_traits::library::{SearchManager, SearchProviderQuery, SearchResults, UserManager};
 use ferrofin_traits::options::InternalItemsQuery;
 use ferrofin_traits::persistence::ItemRepository;
 
@@ -220,12 +220,12 @@ impl FerrofinSearchManager {
         &self,
         query: &SearchProviderQuery,
         user: Option<&UserEntity>,
-    ) -> Vec<SearchResult> {
+    ) -> SearchResults {
         match self.items.search_provider_candidates(query, user).await {
             Ok(results) => results,
             Err(error) => {
                 tracing::warn!(error = %error, "the database search provider failed");
-                Vec::new()
+                SearchResults::default()
             }
         }
     }
@@ -669,7 +669,8 @@ impl SearchManager for FerrofinSearchManager {
                 &Self::provider_query(query, &include, &exclude),
                 user.as_ref(),
             )
-            .await;
+            .await
+            .results;
         // `if (candidates.Count == 0) return new QueryResult<SearchHintInfo>();`
         if candidates.is_empty() {
             return Ok(QueryResult::new(None, Some(0), Vec::new()));
@@ -724,7 +725,7 @@ impl SearchManager for FerrofinSearchManager {
     async fn get_search_results(
         &self,
         query: &SearchProviderQuery,
-    ) -> Result<Vec<SearchResult>, ServiceError> {
+    ) -> Result<SearchResults, ServiceError> {
         // `SqlSearchProvider.ApplyUserAccessFilter`: a user id no user has
         // filters nothing.
         let user = self.user(query.user_id.unwrap_or_default()).await?;
@@ -1614,7 +1615,7 @@ mod tests {
         }
     }
 
-    fn ranked(results: &[SearchResult]) -> Vec<(Uuid, f32)> {
+    fn ranked(results: &[ferrofin_traits::library::SearchResult]) -> Vec<(Uuid, f32)> {
         results.iter().map(|r| (r.item_id, r.score)).collect()
     }
 
@@ -1643,7 +1644,8 @@ mod tests {
         let results = manager(&db)
             .get_search_results(&provider_query(" Earth "))
             .await
-            .expect("results");
+            .expect("results")
+            .results;
         assert_eq!(
             ranked(&results),
             vec![
@@ -1679,7 +1681,12 @@ mod tests {
                 ..provider_query("earth")
             };
             let mgr = &mgr;
-            async move { mgr.get_search_results(&query).await.expect("results") }
+            async move {
+                mgr.get_search_results(&query)
+                    .await
+                    .expect("results")
+                    .results
+            }
         };
         let unlimited = count(None).await;
         assert_eq!(unlimited.len(), 100);
@@ -1718,6 +1725,7 @@ mod tests {
             .get_search_results(&provider_query("earth"))
             .await
             .expect("results")
+            .results
             .iter()
             .map(|r| r.item_id)
             .collect();
@@ -1758,6 +1766,7 @@ mod tests {
                     .get_search_results(&query)
                     .await
                     .expect("results")
+                    .results
                     .iter()
                     .map(|r| r.item_id)
                     .collect();
@@ -1841,6 +1850,7 @@ mod tests {
                     })
                     .await
                     .expect("results")
+                    .results
                     .iter()
                     .map(|r| r.item_id)
                     .collect();
@@ -1874,6 +1884,7 @@ mod tests {
                 mgr.get_search_results(&provider_query(term))
                     .await
                     .expect("results")
+                    .results
                     .is_empty(),
                 "{term:?}"
             );
@@ -1894,7 +1905,8 @@ mod tests {
         let results = manager(&db)
             .get_search_results(&provider_query("¡ ¿"))
             .await
-            .expect("results");
+            .expect("results")
+            .results;
         assert_eq!(ranked(&results), vec![(multi, 50.0)]);
     }
 
@@ -1940,6 +1952,7 @@ mod tests {
             })
             .await
             .expect("results")
+            .results
             .iter()
             .map(|r| r.item_id)
             .collect();

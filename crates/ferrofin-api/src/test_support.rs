@@ -68,7 +68,7 @@ use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::events::ClientEventLogger;
 use ferrofin_traits::filesystem::{FileMetadata, FileSystem};
 use ferrofin_traits::library::{
-    LibraryManager, LibraryMonitor, MediaSourceManager, MusicManager, SearchManager, SearchResult,
+    LibraryManager, LibraryMonitor, MediaSourceManager, MusicManager, SearchManager, SearchResults,
     SimilarItemsManager, SimilarItemsRecommendation, UserDataManager, UserManager, UserViewManager,
     VirtualFolderManager,
 };
@@ -1855,8 +1855,8 @@ impl SearchManager for FakeSearch {
     async fn get_search_results(
         &self,
         _query: &ferrofin_traits::library::SearchProviderQuery,
-    ) -> Result<Vec<SearchResult>, ServiceError> {
-        Ok(Vec::new())
+    ) -> Result<SearchResults, ServiceError> {
+        Ok(SearchResults::default())
     }
 }
 
