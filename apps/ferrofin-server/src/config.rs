@@ -732,13 +732,12 @@ pub struct Config {
     /// never scan correctness.
     pub scan_progress_every: Option<u32>,
 
-    /// How many ffprobe processes a library scan keeps in flight. The probe is
-    /// ~95% of scan wall time and is a pure per-file read, so probing one file
-    /// at a time leaves every core but one idle. `None`/zero =
-    /// [`ferrofin_core::library_scan::DEFAULT_SCAN_PROBE_CONCURRENCY`]. Raise
-    /// it on a local SSD (it scales close to linearly with cores); leave it low
-    /// on a spinning disk or a network mount, where a wide window turns
-    /// sequential reads into seek thrash. Resolved
+    /// The most ffprobe processes a library scan keeps in flight. `None`/zero =
+    /// the usable cores. The dashboard's "Parallel library scan tasks limit"
+    /// (the usable cores minus 3 when unset) bounds the probes too, and the
+    /// smaller of the two wins, so this only narrows a scan's probes below that
+    /// limit. Lower it for a spinning disk or a network mount, where many probes
+    /// at once can turn sequential reads into seeks. Resolved
     /// `FERROFIN_SCAN_PROBE_CONCURRENCY` env > `scan_probe_concurrency` in
     /// `config.toml` > default, clamped to [`SCAN_PROBE_CONCURRENCY_RANGE`]
     /// with a warning.
@@ -1934,8 +1933,9 @@ fn keep_running<T: Clone + PartialEq>(
 /// (`quick_connect_pending_per_ip`).
 pub const QUICK_CONNECT_PENDING_PER_IP_RANGE: RangeInclusive<u32> = 1..=1_000;
 
-/// The ffprobe processes a library scan keeps in flight
-/// (`scan_probe_concurrency`).
+/// The most ffprobe processes a library scan keeps in flight
+/// (`scan_probe_concurrency`). It bounds what an operator sets: unset, the
+/// limit is the usable cores, however many there are.
 pub const SCAN_PROBE_CONCURRENCY_RANGE: RangeInclusive<u32> = 1..=64;
 
 /// The items between scan-progress log lines (`scan_progress_every`); `0`
@@ -5004,8 +5004,8 @@ row_cache_ttl_secs = 10
         }
     }
 
-    /// Every default lies inside its setting's range, wherever the default
-    /// is defined.
+    /// Every fixed default lies inside its setting's range, wherever the
+    /// default is defined. `scan_probe_concurrency`'s is the host's cores.
     #[test]
     // One row per ranged setting: the table is the test.
     #[allow(clippy::too_many_lines)]
@@ -5019,11 +5019,6 @@ row_cache_ttl_secs = 10
                 "quick_connect_pending_per_ip",
                 count(ferrofin_core::quick_connect_manager::DEFAULT_PENDING_PER_IP),
                 QUICK_CONNECT_PENDING_PER_IP_RANGE,
-            ),
-            (
-                "scan_probe_concurrency",
-                count(ferrofin_core::library_scan::DEFAULT_SCAN_PROBE_CONCURRENCY),
-                SCAN_PROBE_CONCURRENCY_RANGE,
             ),
             (
                 "scan_directory_cache_records",

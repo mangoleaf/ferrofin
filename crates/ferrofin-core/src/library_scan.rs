@@ -1438,44 +1438,20 @@ fn parse_art_file_stem(path: &Path) -> Option<ImageType> {
     })
 }
 
-/// Cap on how many ffprobe processes the scan keeps in flight by default.
+/// The ffprobe processes a scan keeps in flight when nothing sets
+/// `scan_probe_concurrency`: one for each usable core.
 ///
-/// The probe dominates scan wall time — ffprobe child processes burn 82.2 s of
-/// CPU against the server's own 13.3 s, ~86% of everything a scan costs — and
-/// it is a pure per-file read, so a narrow window leaves cores idle waiting on
-/// I/O. Measured on a local SSD over a 1,100-item library:
+/// This is one of two limits, and the smaller one wins. The other is the
+/// dashboard's "Parallel library scan tasks limit" ([`fanout`]), the usable
+/// cores minus 3 when unset, as in Jellyfin, which has no limit for probes
+/// alone. So by default the dashboard's limit decides.
 ///
-/// | window | items/s | ffprobe wait as share of the scan loop |
-/// |---|---|---|
-/// | 4 | 133 | 64.1% |
-/// | 8 | 239 | — |
-/// | 16 | 365 | — |
-/// | 32 | 405 | 1.4% |
-///
-/// 4 -> 8 is the largest marginal step (+80%); the curve flattens after 16.
-///
-/// Still deliberately modest rather than core-count-wide. The win is close to
-/// linear on a local SSD, but a library on a spinning disk or a network mount
-/// turns a wide window into seek thrash, and a scan must never starve playback.
-/// Note what bounds the risk: `default_probe_concurrency` clamps this to the
-/// visible cores, so raising it from 4 to 8 changes NOTHING on a 1-, 2- or
-/// 4-core NAS — the machines the conservative value was protecting. It only
-/// widens the window where there are already 8+ cores to fill.
-///
-/// Honest limit on the evidence: the seek-thrash concern is reasoned, not
-/// measured, and it was equally unmeasured when this was 4. Operators who know
-/// their storage tune it with `FERROFIN_SCAN_PROBE_CONCURRENCY` /
-/// `scan_probe_concurrency`; a spinning-disk or NFS library is the case to
-/// lower it for.
-pub const DEFAULT_SCAN_PROBE_CONCURRENCY: usize = 8;
-
-/// The effective default probe window: [`DEFAULT_SCAN_PROBE_CONCURRENCY`],
-/// never more than the visible cores (a single-core NAS gains nothing from
-/// four concurrent probes but pays for all four).
+/// What a wider window gains, measured before the dashboard's limit bounded
+/// probes too (local SSD, 32 cores): 133 items/s at 4, 239 at 8,
+/// 365 at 16 and 405 at 32. A spinning disk or a network mount was not
+/// measured; there, either limit can be lowered.
 fn default_probe_concurrency() -> usize {
-    std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(DEFAULT_SCAN_PROBE_CONCURRENCY)
+    usize::try_from(ferrofin_db::database::usable_cores()).unwrap_or(1)
 }
 
 /// The ffprobe request for a leaf media item, or `None` when the row must not
@@ -4773,7 +4749,7 @@ pub struct LibraryScanner {
     /// Where probed streams are stored (paired with `media_encoder`).
     media_streams: Option<Arc<dyn MediaStreamRepository>>,
     /// How many ffprobe processes the scan keeps in flight
-    /// ([`DEFAULT_SCAN_PROBE_CONCURRENCY`]). The probe dominates scan wall
+    /// ([`default_probe_concurrency`]). The probe dominates scan wall
     /// time and is a pure per-file read, so the scan runs this many files
     /// ahead of the (still strictly ordered) persistence loop.
     probe_concurrency: usize,
@@ -5365,12 +5341,11 @@ impl LibraryScanner {
     /// Overrides how many ffprobe processes the scan keeps in flight
     /// (`0` is clamped to 1 — the old strictly-serial behaviour).
     ///
-    /// Wired from the `FERROFIN_SCAN_PROBE_CONCURRENCY` bootstrap knob; unit
-    /// tests keep [`DEFAULT_SCAN_PROBE_CONCURRENCY`]. Raising it trades
-    /// concurrent ffmpeg processes (and their I/O) for scan throughput: on a
-    /// local disk it scales close to linearly with cores, but on a spinning
-    /// disk or a network mount a wide window turns sequential reads into seek
-    /// thrash, which is why the default is deliberately modest.
+    /// Wired from the `FERROFIN_SCAN_PROBE_CONCURRENCY` bootstrap knob; unset,
+    /// it is the usable cores. The limit [`with_scan_fanout`](Self::with_scan_fanout)
+    /// reads bounds the probes too, so this only narrows them below it: for a
+    /// library on a spinning disk or a network mount, where many probes at once
+    /// can turn sequential reads into seeks.
     #[must_use]
     pub fn with_probe_concurrency(mut self, concurrency: usize) -> Self {
         self.probe_concurrency = concurrency.max(1);
@@ -42951,10 +42926,12 @@ mod tests {
         }
     }
 
-    // `0` is not a legal window — it would deadlock the scan on an empty
+    // Unset, the window is every usable core, so the dashboard's scan limit is
+    // the tighter one. (On 8 cores or fewer this passes with the old cap of 8
+    // too.) `0` is not a legal window — it would deadlock the scan on an empty
     // pipeline — so the builder clamps it to the serial case.
     #[tokio::test]
-    async fn probe_concurrency_zero_clamps_to_serial() {
+    async fn probe_concurrency_defaults_to_the_cores_and_zero_clamps_to_serial() {
         let tmp = tempfile::tempdir().unwrap();
         let db = Database::connect_in_memory().await.unwrap();
         db.run_migrations().await.unwrap();
@@ -42963,9 +42940,11 @@ mod tests {
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
                 .with_item_store(persistence.clone()),
         );
-        let scanner = LibraryScanner::new(vf, Arc::new(FerrofinFileSystem::new()), persistence)
-            .with_probe_concurrency(0);
-        assert_eq!(scanner.probe_concurrency, 1);
+        let scanner = LibraryScanner::new(vf, Arc::new(FerrofinFileSystem::new()), persistence);
+        let cores = usize::try_from(ferrofin_db::database::usable_cores()).unwrap();
+        assert_eq!(scanner.probe_concurrency, cores);
+        assert_eq!(scanner.probe_slots.available_permits(), cores);
+        assert_eq!(scanner.with_probe_concurrency(0).probe_concurrency, 1);
     }
 
     /// Reads back the scanned movies' `(Name, SortName, ProductionYear)` rows,
