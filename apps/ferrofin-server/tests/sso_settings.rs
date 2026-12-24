@@ -8,7 +8,7 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use axum::response::Response;
-use ferrofin_db::Database;
+use ferrofin_db::test_support::file_db;
 use ferrofin_extensions::sso::fake_idp::{FakeIdentityProvider, FakeResponse};
 use ferrofin_extensions::sso::{EXTENSION_ID, SETTINGS_PAGE_NAME};
 use ferrofin_server::config::Config;
@@ -47,10 +47,7 @@ async fn an_admin_saves_providers_with_a_secret_no_route_returns() {
     for dir in [&config.config_dir, &config.data_dir, &config.cache_dir] {
         std::fs::create_dir_all(dir).expect("dir");
     }
-    let db = Database::connect(&config.database_url())
-        .await
-        .expect("open db");
-    db.run_migrations().await.expect("migrations");
+    let db = file_db(&config.database_path()).await;
     let ffmpeg = ferrofin_server::bootstrap::FfmpegPaths {
         encoder_app_path_display: None,
         ffmpeg: std::path::PathBuf::from("ffmpeg"),

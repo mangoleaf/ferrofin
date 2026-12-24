@@ -26,8 +26,8 @@ use std::path::{Path, PathBuf};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use ferrofin_db::Database;
 use ferrofin_db::sql;
+use ferrofin_db::test_support::file_db;
 use ferrofin_server::config::Config;
 use ferrofin_server::state::{WiredApp, build_app_state};
 use ferrofin_traits::library::ScanTrigger;
@@ -98,10 +98,7 @@ async fn boot(plant: impl FnOnce(&Path)) -> Harness {
     )
     .expect("nfo");
     plant(temp.path());
-    let db = Database::connect(&config.database_url())
-        .await
-        .expect("open db");
-    db.run_migrations().await.expect("migrations");
+    let db = file_db(&config.database_path()).await;
     let (shutdown_tx, _shutdown_rx) = tokio::sync::oneshot::channel();
     let wired = build_app_state(&db, &config, &no_ffmpeg(), None, shutdown_tx)
         .await
@@ -439,10 +436,7 @@ async fn boot_repairs_delete_the_folders_of_the_rows_they_delete() {
         (dup, movie, "media/dup/Dup.mkv", None, older),
     ];
     {
-        let db = Database::connect(&config.database_url())
-            .await
-            .expect("open db");
-        db.run_migrations().await.expect("migrations");
+        let db = file_db(&config.database_path()).await;
         for (id, kind, media, owner, created) in rows {
             touch(&root.join(media));
             sql::query(

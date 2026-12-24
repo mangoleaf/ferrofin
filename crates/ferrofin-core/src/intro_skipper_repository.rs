@@ -4221,12 +4221,10 @@ mod tests {
     async fn the_journal_outlives_a_restart() {
         use ferrofin_traits::intro_skipper::{EditOutcome, SegmentEdit, plan_edit};
         let dir = tempfile::tempdir().unwrap();
-        let url = format!("sqlite://{}?mode=rwc", dir.path().join("j.db").display());
+        let file = dir.path().join("j.db");
         let item = Uuid::from_u128(0x70);
         let open = async || {
-            let db = Database::connect(&url).await.unwrap();
-            db.run_migrations().await.unwrap();
-            FerrofinIntroSkipperStore::new(db)
+            FerrofinIntroSkipperStore::new(ferrofin_db::test_support::file_db(&file).await)
         };
         let store = open().await;
         let (first, other) = (
@@ -4312,10 +4310,9 @@ mod tests {
         use AnalysisMode::Introduction;
         let tmp = tempfile::tempdir().expect("tempdir");
         // A file database opened twice: two processes' connections.
-        let url = format!("sqlite://{}", tmp.path().join("erase.db").display());
-        let db = ferrofin_db::Database::connect(&url).await.expect("connect");
-        db.run_migrations().await.expect("migrations apply");
-        let other = ferrofin_db::Database::connect(&url).await.expect("connect");
+        let file = tmp.path().join("erase.db");
+        let db = ferrofin_db::test_support::file_db(&file).await;
+        let other = ferrofin_db::test_support::file_db(&file).await;
         let store = std::sync::Arc::new(FerrofinIntroSkipperStore::new(db));
         let item = Uuid::from_u128(0x51);
         store

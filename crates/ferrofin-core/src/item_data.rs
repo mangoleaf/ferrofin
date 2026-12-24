@@ -1874,9 +1874,7 @@ mod tests {
         // File-backed: an in-memory database shares one connection between the
         // reader and writer pools, which hides the window.
         let dir = tempfile::tempdir().expect("tempdir");
-        let url = format!("sqlite://{}", dir.path().join("sync.db").display());
-        let db = Database::connect(&url).await.expect("connect");
-        db.run_migrations().await.expect("migrations");
+        let db = ferrofin_db::test_support::file_db(&dir.path().join("sync.db")).await;
         let playlist = Uuid::new_v4();
         let bob = Uuid::new_v4();
         seed_named_item(&db, playlist, BaseItemKind::Playlist, "Mix").await;

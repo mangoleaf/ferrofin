@@ -10,7 +10,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use chrono::{Duration, Utc};
-use ferrofin_db::Database;
 use ferrofin_model::dto::NameValuePair;
 use ferrofin_model::live_tv::{ListingsProviderInfo, TunerHostInfo};
 use ferrofin_traits::error::ServiceError;
@@ -145,8 +144,7 @@ impl SourceFetcher for Upstream {
 async fn setup() -> (FerrofinLiveTvManager, Arc<Upstream>, tempfile::TempDir) {
     let upstream = Arc::new(Upstream::default());
     let dir = tempfile::tempdir().expect("tempdir");
-    let db = Database::connect_in_memory().await.expect("db");
-    db.run_migrations().await.expect("migrate");
+    let db = ferrofin_db::test_support::test_db().await;
     let fetcher: Arc<dyn SourceFetcher> = upstream.clone();
     let mgr = FerrofinLiveTvManager::new(db, fetcher, "srv".to_owned(), dir.path())
         .with_dto(Arc::new(FakeDto));

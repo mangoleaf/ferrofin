@@ -25,6 +25,28 @@ pub async fn test_db() -> Database {
     db
 }
 
+/// Opens the database whose SQLite file is `path`, with the head schema
+/// applied: for a test that needs a file on disk, opens the database twice, or
+/// opens it again. The first call creates it.
+///
+/// # Panics
+/// When the database cannot be opened or migrated, and while
+/// [`postgres::TEST_DATABASE_URL`] is set: it knows SQLite alone so far, and a
+/// test that ran there would pass without having tested PostgreSQL.
+pub async fn file_db(path: &Path) -> Database {
+    assert!(
+        std::env::var_os(postgres::TEST_DATABASE_URL).is_none_or(|url| url.is_empty()),
+        "{} is set, and file_db cannot open a PostgreSQL database yet (gl-2291): \
+         unset it to run this test, on SQLite",
+        postgres::TEST_DATABASE_URL
+    );
+    let db = Database::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .expect("open the database file");
+    db.run_migrations().await.expect("migrations apply");
+    db
+}
+
 /// Creates the SQLite file `path` and runs `sql`, any number of statements, in
 /// it: a database this server did not make.
 ///

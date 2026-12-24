@@ -39,10 +39,7 @@ const ROUNDS: usize = 24;
 /// A migrated database on disk: a real reader pool plus the single writer, the
 /// only shape in which the reader/writer split can be observed.
 async fn file_db(dir: &tempfile::TempDir) -> Database {
-    let url = format!("sqlite://{}", dir.path().join("concurrency.db").display());
-    let db = Database::connect(&url).await.expect("file connect");
-    db.run_migrations().await.expect("migrations apply");
-    db
+    ferrofin_db::test_support::file_db(&dir.path().join("concurrency.db")).await
 }
 
 /// Grants the administrator permission to `user_id`.
