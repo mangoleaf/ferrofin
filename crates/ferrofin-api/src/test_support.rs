@@ -111,18 +111,28 @@ pub const TEST_TIME_ZONE: &str = "Asia/Kolkata";
 /// When the child cannot start, fails, or does not run exactly that test.
 #[must_use]
 pub fn rerun_in_time_zone(test: &str) -> bool {
-    if std::env::var("TZ").as_deref() == Ok(TEST_TIME_ZONE) {
+    rerun_in_zone(test, TEST_TIME_ZONE)
+}
+
+/// [`rerun_in_time_zone`] in a named zone, for a test of its daylight-saving
+/// changes.
+///
+/// # Panics
+/// When the child cannot start, fails, or does not run exactly that test.
+#[must_use]
+pub fn rerun_in_zone(test: &str, zone: &str) -> bool {
+    if std::env::var("TZ").as_deref() == Ok(zone) {
         return false;
     }
     let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
         .args(["--exact", test, "--nocapture", "--test-threads=1"])
-        .env("TZ", TEST_TIME_ZONE)
+        .env("TZ", zone)
         .output()
         .expect("child test process");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success() && stdout.contains("1 passed"),
-        "{test} in {TEST_TIME_ZONE}:\n{stdout}\n{}",
+        "{test} in {zone}:\n{stdout}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
     true

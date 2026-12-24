@@ -15,6 +15,11 @@ workspace = true
 tokio = { workspace = true, optional = true }
 uuid.workspace = true
 thiserror.workspace = true
+# `local_date_time`: the server's time zone, and libc for its standard offset
+# (`process_priority` also takes libc, for the OS priority of background
+# ffmpeg/ffprobe processes).
+chrono.workspace = true
+libc.workspace = true
 # `escape_charset`: decoding ISO-2022-KR and HZ-GB-2312 through EUC-KR and GBK.
 encoding_rs.workspace = true
 rand.workspace = true
@@ -42,10 +47,7 @@ tokio = ["dep:tokio"]
 # `http_client::builder`.
 reqwest = ["dep:reqwest"]
 
-# `process_priority`: the OS priority of background ffmpeg/ffprobe processes.
-[target.'cfg(unix)'.dependencies]
-libc.workspace = true
-
+# `process_priority`, on Windows.
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
 

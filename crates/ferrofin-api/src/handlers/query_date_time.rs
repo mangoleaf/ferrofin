@@ -5,12 +5,10 @@
 //! an offsetless value remains Unspecified until ItemsController's
 //! ToUniversalTime, or EF's DateTimeKindValueConverter (ToUniversalTime on
 //! every parameter) for LiveTv, ActivityLog, NextUp and datePlayed, converts it
-//! using the server's local time zone.
+//! using the server's local time zone (`ferrofin_util::local_date_time`).
 
-use chrono::{
-    DateTime, Datelike, Duration, Local, LocalResult, NaiveDate, NaiveDateTime, TimeZone, Timelike,
-    Utc,
-};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, Timelike, Utc};
+use ferrofin_util::local_date_time::{date_limits, to_universal_time};
 use serde::{Deserialize, Deserializer};
 
 /// Binds an optional `DateTime` query parameter (a malformed value is a 400).
@@ -60,12 +58,6 @@ fn parse_legacy_date_time(raw: &str) -> Option<DateTime<Utc>> {
         .map(|value| value.and_utc())
 }
 
-fn date_limits() -> Option<(NaiveDateTime, NaiveDateTime)> {
-    let min = NaiveDate::from_ymd_opt(1, 1, 1)?.and_hms_opt(0, 0, 0)?;
-    let max = NaiveDate::from_ymd_opt(9999, 12, 31)?.and_hms_nano_opt(23, 59, 59, 999_999_900)?;
-    Some((min, max))
-}
-
 fn parse_date_time(raw: &str) -> Option<DateTime<Utc>> {
     let (whole, ticks) = split_fraction(raw)?;
     let (min, max) = date_limits()?;
@@ -107,20 +99,7 @@ fn parse_date_time(raw: &str) -> Option<DateTime<Utc>> {
     if !(min..=max).contains(&local) {
         return None;
     }
-    let raw_offset = match Local.from_local_datetime(&local) {
-        LocalResult::Single(value) => i64::from(value.offset().local_minus_utc()),
-        // TimeZoneInfoOptions.NoThrowOnInvalidTime uses the standard offset
-        // for both folds and gaps, including negative and half-hour DST.
-        LocalResult::Ambiguous(_, _) | LocalResult::None => standard_local_offset(local)?,
-    };
-    // TimeZoneInfo's TZif adjustment deltas have minute granularity. Round
-    // relative to its current standard base, not the historical raw offset.
-    let base = standard_local_offset(Utc::now().naive_utc())? / 60 * 60;
-    let offset = base + (raw_offset - base) / 60 * 60;
-    let utc = local
-        .checked_sub_signed(Duration::seconds(offset))?
-        .clamp(min, max);
-    Some(utc.and_utc())
+    to_universal_time(local)
 }
 
 /// DateTimeParse.ParseFraction accumulates each decimal digit as a double and
@@ -149,69 +128,6 @@ fn split_fraction(raw: &str) -> Option<(String, i64)> {
         format!("{}{}", &raw[..index], &raw[index + 1 + digits..]),
         ticks,
     ))
-}
-
-#[cfg(unix)]
-fn standard_local_offset(local: NaiveDateTime) -> Option<i64> {
-    // SAFETY: zero is valid for every libc::tm field (including its optional
-    // zone pointer); all input fields are initialized before mktime.
-    let mut submitted: libc::tm = unsafe { std::mem::zeroed() };
-    submitted.tm_year = local.year() - 1900;
-    submitted.tm_mon = i32::try_from(local.month0()).ok()?;
-    submitted.tm_mday = i32::try_from(local.day()).ok()?;
-    submitted.tm_hour = i32::try_from(local.hour()).ok()?;
-    submitted.tm_min = i32::try_from(local.minute()).ok()?;
-    submitted.tm_sec = i32::try_from(local.second()).ok()?;
-    submitted.tm_isdst = 0;
-    // SAFETY: mktime owns neither pointer and accepts an initialized writable
-    // tm. Its normalization during a gap must not replace the submitted wall
-    // time when computing the offset.
-    let timestamp = unsafe { libc::mktime(&raw mut submitted) };
-    // -1 is also a valid timestamp. Verify the normalized tm against a
-    // reentrant reverse conversion instead of treating -1 as an error.
-    // SAFETY: both objects are fully initialized and the pointers remain valid
-    // for localtime_r; it returns null when time_t cannot represent the time.
-    let mut normalized: libc::tm = unsafe { std::mem::zeroed() };
-    let valid = unsafe { libc::localtime_r(&raw const timestamp, &raw mut normalized) };
-    if valid.is_null()
-        || (
-            normalized.tm_year,
-            normalized.tm_mon,
-            normalized.tm_mday,
-            normalized.tm_hour,
-            normalized.tm_min,
-            normalized.tm_sec,
-        ) != (
-            submitted.tm_year,
-            submitted.tm_mon,
-            submitted.tm_mday,
-            submitted.tm_hour,
-            submitted.tm_min,
-            submitted.tm_sec,
-        )
-    {
-        return None;
-    }
-    // time_t is i32 on some Unix targets and i64 on the supported Linux targets.
-    #[allow(clippy::unnecessary_cast, clippy::cast_lossless)]
-    let timestamp = timestamp as i64;
-    Some(local.and_utc().timestamp() - timestamp)
-}
-
-#[cfg(windows)]
-fn standard_local_offset(_local: NaiveDateTime) -> Option<i64> {
-    let mut seconds = 0;
-    // SAFETY: the CRT writes one initialized c_long. tzset initializes the
-    // process-local CRT timezone; no environment variable is modified.
-    unsafe {
-        libc::tzset();
-        (libc::get_timezone(&raw mut seconds) == 0).then_some(-i64::from(seconds))
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn standard_local_offset(_local: NaiveDateTime) -> Option<i64> {
-    Some(i64::from(Local::now().offset().local_minus_utc()))
 }
 
 #[cfg(test)]
