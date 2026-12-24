@@ -938,12 +938,7 @@ impl CollectionManager for FerrofinCollectionManager {
         // whole list, which rewrites the box set's rows from 0 (gl-1637). It
         // reads before it writes, so it takes the lock first (CONTRIBUTING.md).
         let parent = guid_to_db(collection_id);
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let mut entries = read_entries(&mut *tx, &parent).await?;
         let mut listed: std::collections::HashSet<Uuid> = entries
             .iter()
@@ -990,12 +985,7 @@ impl CollectionManager for FerrofinCollectionManager {
         // `collection.LinkedChildren = ….Except(list)` and the save, which
         // rewrites the box set's rows from 0 whatever it removed (gl-1637).
         let parent = guid_to_db(collection_id);
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let mut entries = read_entries(&mut *tx, &parent).await?;
         entries.retain(|(child, _)| !Uuid::parse_str(child).is_ok_and(|c| item_ids.contains(&c)));
         write_entries_in(&mut tx, &parent, &entries).await?;
@@ -1970,12 +1960,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
         // playlist no boot has imported yet is imported first, so its
         // open-access and share changes land on its own rows.
         // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         item_data::import_playlist_meta_if_missing_in(&mut tx, request.id).await?;
         if let Some(name) = &request.name {
             crate::item_persistence_service::rename_named_item_in(
@@ -2108,12 +2093,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
         // The share row, committed with its `Data` sync, so `Data` stays an
         // exact copy of the tables.
         // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         item_data::import_playlist_meta_if_missing_in(&mut tx, request.id).await?;
         item_data::share_playlist_in(
             &mut tx,
@@ -2135,12 +2115,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
         _share: &PlaylistUserPermissions,
     ) -> Result<(), ServiceError> {
         // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         item_data::import_playlist_meta_if_missing_in(&mut tx, playlist_id).await?;
         sql::query(
             r#"DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?1 AND "UserId" = ?2"#,
@@ -2343,12 +2318,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
                 // writes, so it takes the lock first: the boot repair of
                 // orphaned playlists runs it while the previous version can
                 // still be writing.
-                let mut tx = self
-                    .db
-                    .writer()
-                    .begin_with("BEGIN IMMEDIATE")
-                    .await
-                    .map_err(db_err)?;
+                let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
                 item_data::import_playlist_meta_if_missing_in(&mut tx, playlist).await?;
                 let Some(permissions) =
                     item_data::playlist_permissions_in(&mut tx, playlist).await?
@@ -2436,7 +2406,7 @@ async fn read_entries<'e>(
 /// playlist's create, add and update's replace, and a box set's add and
 /// remove, run [`write_entries_in`] inside their own writer transaction.
 async fn write_entries(
-    pool: &sqlx::SqlitePool,
+    pool: &sql::Pool,
     playlist_id: &str,
     entries: &[Entry],
 ) -> Result<(), ServiceError> {
@@ -2450,7 +2420,7 @@ async fn write_entries(
 /// changes write their rows through it too. An entry whose item row is gone
 /// is skipped ([`INSERT_ENTRIES_SQL`]).
 async fn write_entries_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     playlist_id: &str,
     entries: &[Entry],
 ) -> Result<(), ServiceError> {

@@ -12,7 +12,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use ferrofin_db::sql;
-use sqlx::sqlite::{SqlitePool, SqlitePoolOptions};
+use sqlx::sqlite::SqlitePoolOptions;
 
 thread_local! {
     /// This thread's allocations (and reallocations) while it is counting,
@@ -105,7 +105,7 @@ macro_rules! run_shapes {
     ($library:ident, $pool:expr) => {{
         const BY_ID: &str = r#"SELECT "Name", "Id" FROM "Things" WHERE "Id" = ?1"#;
         const RENAME: &str = r#"UPDATE "Things" SET "Name" = ?2 WHERE "Id" = ?1 AND ?3 AND ?4"#;
-        let pool: &SqlitePool = $pool;
+        let pool = $pool;
         [
             allocations(async {
                 let name: Option<String> = $library::query_scalar(BY_ID)
@@ -165,11 +165,12 @@ const SHAPES: [&str; 6] = [
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_statement_allocates_no_more_than_through_sqlx() {
-    let pool = SqlitePoolOptions::new()
+    let raw = SqlitePoolOptions::new()
         .max_connections(1)
         .connect("sqlite::memory:")
         .await
         .expect("connect");
+    let pool = sql::Pool::Sqlite(raw.clone());
     for setup in [
         r#"CREATE TABLE "Things" ("Id" TEXT PRIMARY KEY, "Name" TEXT)"#,
         r#"INSERT INTO "Things" VALUES ('id', 'name')"#,
@@ -181,7 +182,7 @@ async fn a_statement_allocates_no_more_than_through_sqlx() {
     let mut through_sqlx = Vec::with_capacity(RUNS);
     let mut through_sql = Vec::with_capacity(RUNS);
     for _ in 0..RUNS {
-        through_sqlx.push(run_shapes!(sqlx, &pool));
+        through_sqlx.push(run_shapes!(sqlx, &raw));
         through_sql.push(run_shapes!(sql, &pool));
     }
 

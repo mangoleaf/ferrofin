@@ -20,10 +20,10 @@ async fn the_configured_statement_cache_reaches_both_pools() {
         let mut conn = pool.acquire().await.expect("connection");
         for i in 0..300 {
             sql::query(sql::AssertSqlSafe(format!("SELECT {i}")))
-                .execute(&mut *conn)
+                .execute(&mut conn)
                 .await
                 .expect("select");
         }
-        assert_eq!(sqlx::Connection::cached_statements_size(&*conn), 120);
+        assert_eq!(conn.cached_statements_size(), 120);
     }
 }

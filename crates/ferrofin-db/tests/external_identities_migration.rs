@@ -115,7 +115,7 @@ async fn assert_shape(pool: &SqlitePool, label: &str) {
 async fn a_fresh_database_has_the_table() {
     let db = Database::connect_in_memory().await.expect("database");
     db.run_migrations().await.expect("migrations");
-    assert_shape(db.pool(), "fresh").await;
+    assert_shape(db.sqlite_pool().expect("SQLite"), "fresh").await;
 }
 
 /// The schema dump a real database of `generation` carries.
@@ -169,7 +169,7 @@ async fn every_adopted_generation_gains_the_table() {
         db.run_migrations()
             .await
             .unwrap_or_else(|e| panic!("{}: migrate failed: {e}", generation.name));
-        assert_shape(db.pool(), generation.name).await;
+        assert_shape(db.sqlite_pool().expect("SQLite"), generation.name).await;
         db.pool().close().await;
         db.writer().close().await;
     }
@@ -215,7 +215,7 @@ async fn insert(pool: &SqlitePool, table: &str, given: &[(&str, &str)]) -> Resul
 async fn an_identity_is_unique_and_its_links_go_with_their_user() {
     let db = Database::connect_in_memory().await.expect("database");
     db.run_migrations().await.expect("migrations");
-    let pool = db.pool();
+    let pool = db.sqlite_pool().expect("SQLite");
     insert(pool, "Users", &[("Id", USER), ("Username", "alice")])
         .await
         .expect("user");
@@ -253,7 +253,7 @@ async fn an_identity_is_unique_and_its_links_go_with_their_user() {
 
     sqlx::query(r#"DELETE FROM "Users" WHERE "Id" = ?1"#)
         .bind(USER)
-        .execute(db.writer())
+        .execute(db.sqlite_writer().expect("SQLite"))
         .await
         .expect("delete user");
     let left: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM "FerrofinExternalIdentities""#)

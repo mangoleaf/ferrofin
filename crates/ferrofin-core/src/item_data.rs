@@ -687,7 +687,7 @@ pub async fn sync_container_data(db: &Database, container: Uuid) -> Result<(), S
 /// own sync, where it would leave `Data` disagreeing with the tables (see the
 /// module doc for why the copy must stay exact).
 pub(crate) async fn sync_container_data_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     container: Uuid,
 ) -> Result<(), ServiceError> {
     let [playlist_type, _] = container_type_names();
@@ -736,7 +736,7 @@ pub(crate) async fn sync_container_data_in(
 /// its permissions (visibility reads them there), so it keeps what the save
 /// wrote.
 pub(crate) async fn sync_saved_playlist_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     playlist: Uuid,
 ) -> Result<(), ServiceError> {
     let has_row: Option<i64> =
@@ -759,7 +759,7 @@ pub(crate) async fn sync_saved_playlist_in(
 /// ([`sync_saved_playlist_in`]). A playlist with that row, or no playlist, is
 /// a no-op.
 pub(crate) async fn import_playlist_meta_if_missing_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     playlist: Uuid,
 ) -> Result<(), ServiceError> {
     let [playlist_type, _] = container_type_names();
@@ -837,7 +837,7 @@ pub(crate) async fn playlists_owned_by(
 /// # Errors
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub(crate) async fn playlist_permissions_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     playlist: Uuid,
 ) -> Result<Option<PlaylistPermissions>, ServiceError> {
     let playlist_db = guid_to_db(playlist);
@@ -887,7 +887,7 @@ pub(crate) async fn playlist_permissions_in(
 /// # Errors
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub(crate) async fn hand_playlist_to_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     playlist: Uuid,
     heir: Uuid,
 ) -> Result<(), ServiceError> {
@@ -949,7 +949,7 @@ pub(crate) async fn hand_playlist_to_in(
 /// # Errors
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub(crate) async fn share_playlist_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     playlist: Uuid,
     user: Uuid,
     can_edit: bool,
@@ -987,7 +987,7 @@ pub(crate) async fn share_playlist_in(
 /// # Errors
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub(crate) async fn add_listed_shares_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     playlist_db: &str,
     shares: &[(Uuid, bool)],
 ) -> Result<(), ServiceError> {
@@ -1065,7 +1065,7 @@ pub(crate) async fn playlist_ownership(
 /// # Errors
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub(crate) async fn merge_playlist_shares_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     playlist: Uuid,
     file: &[ferrofin_model::entities_media::PlaylistUserPermissions],
     replace: bool,
@@ -1101,7 +1101,7 @@ pub(crate) async fn merge_playlist_shares_in(
 /// Folds a playlist's owner / open-access / shares permission rows into its
 /// parsed `Data` object (the `OwnerUserId` / `OpenAccess` / `Shares` keys).
 async fn sync_playlist_meta(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     container_db: &str,
     map: &mut Map<String, Value>,
 ) -> Result<(), ServiceError> {
@@ -1189,11 +1189,7 @@ pub async fn reconcile_playlist_permissions(db: &Database) -> Result<usize, Serv
         }
         // The import re-checks for the row and reads before it writes: take the
         // write lock first, as the previous version may still be writing.
-        let mut tx = db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = db.writer().begin_write().await.map_err(db_err)?;
         import_playlist_meta_if_missing_in(&mut tx, playlist).await?;
         tx.commit().await.map_err(db_err)?;
         imported += 1;
@@ -1212,7 +1208,7 @@ pub async fn reconcile_playlist_permissions(db: &Database) -> Result<usize, Serv
 /// # Errors
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub(crate) async fn set_data_key_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     item: Uuid,
     key: &str,
     value: Value,
@@ -1253,7 +1249,7 @@ pub(crate) struct ImportedMembership {
 /// keeps one row per child, a `LocalAlternateVersion` before a
 /// `LinkedAlternateVersion` before the rest, each at its own ordinal.
 pub(crate) async fn import_membership(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     container_db: &str,
     containing_folder: Option<&str>,
     keep_repeats: bool,
@@ -1322,7 +1318,7 @@ pub(crate) async fn import_membership(
 /// (10.x resolved entries relative to their container), then `LibraryItemId`
 /// while its row exists. `None` when nothing resolves.
 pub(crate) async fn resolve_linked_child(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     child: &LinkedChildJson,
     containing_folder: Option<&str>,
     virtual_paths: &crate::virtual_paths::VirtualPathExpander,
@@ -1355,7 +1351,7 @@ pub(crate) async fn resolve_linked_child(
 
 /// `raw` as a stored id when it parses as a GUID whose row exists.
 async fn live_item(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     raw: Option<&str>,
 ) -> Result<Option<String>, ServiceError> {
     let Some(id) = raw.and_then(|r| Uuid::parse_str(r).ok()) else {
@@ -1373,7 +1369,7 @@ async fn live_item(
 /// Jellyfin stores a row under its data or metadata directory, and the
 /// resolved one too (gl-1581).
 pub(crate) async fn item_by_path(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     path: &str,
     virtual_paths: &crate::virtual_paths::VirtualPathExpander,
 ) -> Result<Option<String>, ServiceError> {
@@ -1391,7 +1387,7 @@ pub(crate) async fn item_by_path(
 /// the `OwnerUserId` / `OpenAccess` / `Shares` keys of its `Data` JSON — the
 /// fields 12.0 still serialises there, so the JSON is current on every path.
 pub(crate) async fn import_playlist_meta(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     container_db: &str,
     map: &Map<String, Value>,
 ) -> Result<(), ServiceError> {
@@ -1906,7 +1902,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         sql::query(r#"DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?1"#)
             .bind(guid_to_db(playlist))
-            .execute(&mut *revoke)
+            .execute(&mut revoke)
             .await
             .expect("revoke");
         sql::query(
@@ -1914,7 +1910,7 @@ mod tests {
                WHERE "Id" = ?1"#,
         )
         .bind(guid_to_db(playlist))
-        .execute(&mut *revoke)
+        .execute(&mut revoke)
         .await
         .expect("revoke sync");
         drop(revoke);

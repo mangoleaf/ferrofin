@@ -4,7 +4,6 @@ use ferrofin_db::entities::users::ImageInfoEntity;
 use ferrofin_db::enums::PermissionKind;
 use ferrofin_db::sql;
 use ferrofin_db::store::datetime_to_db;
-use sqlx::SqlitePool;
 
 /// The count of users who are not disabled, from any executor (C#
 /// `GetUsers().Count(i => !i.HasPermission(PermissionKind.IsDisabled))`, the
@@ -28,7 +27,7 @@ where
 
 /// Changes only the selected provider, preserving concurrent preference edits.
 pub(super) async fn set_authentication_provider(
-    pool: &SqlitePool,
+    pool: &sql::Pool,
     user_id: &str,
     provider_id: &str,
 ) -> Result<(), sqlx::Error> {
@@ -70,7 +69,7 @@ where
 /// one of its `Permissions` and `Preferences` rows. Upstream's user is the
 /// untracked graph `UserQuery` loaded, so `dbContext.Update(user)` marks all of
 /// it `Modified` before the one `SaveChangesAsync`.
-pub(super) async fn lock_out(pool: &SqlitePool, user_id: &str) -> Result<(), sqlx::Error> {
+pub(super) async fn lock_out(pool: &sql::Pool, user_id: &str) -> Result<(), sqlx::Error> {
     let disabled = i32::from(PermissionKind::IsDisabled);
     let mut tx = pool.begin().await?;
     sql::query(
@@ -128,7 +127,7 @@ where
 /// Makes every later write of a password fail, for the test of what such a
 /// failure leaves behind.
 #[cfg(test)]
-pub(super) async fn refuse_password_writes(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+pub(super) async fn refuse_password_writes(pool: &sql::Pool) -> Result<(), sqlx::Error> {
     sql::query(
         r#"CREATE TRIGGER "refuse_passwords" BEFORE UPDATE OF "Password" ON "Users"
            BEGIN SELECT RAISE(ABORT, 'no password today'); END"#,
@@ -155,7 +154,7 @@ where
 /// Replaces a user's `ImageInfos` row with one for `path` (one image per user:
 /// `UserId` is unique).
 pub(super) async fn replace_profile_image(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     user_id: &str,
     path: &str,
 ) -> Result<(), sqlx::Error> {
@@ -206,7 +205,7 @@ where
 /// its `Permissions` and `Preferences` rows, in `Kind` order.
 #[cfg(test)]
 pub(super) async fn row_versions(
-    pool: &SqlitePool,
+    pool: &sql::Pool,
     user_id: &str,
 ) -> Result<(i64, Vec<(i32, i64)>, Vec<(i32, i64)>), sqlx::Error> {
     let user = sql::query_scalar(r#"SELECT "RowVersion" FROM "Users" WHERE "Id" = ?1"#)
