@@ -6497,6 +6497,14 @@ mod tests {
         ) -> Result<usize, ServiceError> {
             Err(ServiceError::Backend("disk I/O error".to_owned()))
         }
+        async fn save_item_images_if_unchanged(
+            &self,
+            _: Uuid,
+            _: &[ferrofin_traits::options::ItemImageInfo],
+            _: &[ferrofin_traits::options::ItemImageInfo],
+        ) -> Result<bool, ServiceError> {
+            unused()
+        }
         async fn set_parent_id(&self, _: Uuid, _: Uuid) -> Result<(), ServiceError> {
             unused()
         }

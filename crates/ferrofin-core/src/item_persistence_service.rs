@@ -3955,6 +3955,30 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         Ok(())
     }
 
+    async fn save_item_images_if_unchanged(
+        &self,
+        item_id: Uuid,
+        expected: &[ItemImageInfo],
+        images: &[ItemImageInfo],
+    ) -> Result<bool, ServiceError> {
+        // The writer is reserved before the read, so nothing can be stored
+        // between the comparison and the write.
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
+        let stored = image_rows(&mut tx, &[item_id])
+            .await?
+            .remove(&item_id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|row| crate::item_repository::image_info_from_row(row, &self.virtual_paths));
+        if !stored.eq(expected.iter().cloned()) {
+            tx.rollback().await.map_err(db_err)?;
+            return Ok(false);
+        }
+        write_item_images(&mut tx, item_id, images, &self.virtual_paths).await?;
+        tx.commit().await.map_err(db_err)?;
+        Ok(true)
+    }
+
     async fn add_item_image_if_absent(
         &self,
         item_id: Uuid,
@@ -12449,6 +12473,162 @@ mod tests {
         svc.save_item_images(item, &[]).await.unwrap();
         let found = image_writes(&db).await;
         assert!(found.is_empty(), "{found:?}");
+    }
+
+    type Images = Vec<ferrofin_traits::options::ItemImageInfo>;
+
+    /// A Primary and two backdrops, dated to the database's precision and
+    /// beyond.
+    fn three_images() -> Images {
+        use ferrofin_model::entities::ImageType::{Backdrop, Primary};
+        [
+            ("/poster.jpg", Primary),
+            ("/b.jpg", Backdrop),
+            ("/a.jpg", Backdrop),
+        ]
+        .map(
+            |(path, image_type)| ferrofin_traits::options::ItemImageInfo {
+                path: path.to_owned(),
+                image_type,
+                date_modified: chrono::DateTime::from_timestamp(1_700_000_000, 123_456_789)
+                    .unwrap(),
+                width: 48,
+                height: 64,
+                blur_hash: Some("hash".to_owned()),
+            },
+        )
+        .to_vec()
+    }
+
+    /// The images of `item` as the providers read them.
+    async fn listed_images(svc: &FerrofinItemPersistenceService, item: Uuid) -> Images {
+        let mut links = svc.scan_stored_links(&[item]).await.unwrap().unwrap();
+        links.remove(&item).map_or_default(|links| links.images)
+    }
+
+    /// gl-2262: a list made from the images a caller read is saved while they
+    /// are still the stored ones, so an image whose file is gone is dropped.
+    /// One difference in any of them, and nothing is written: the caller's
+    /// list was made from other images.
+    #[rstest::rstest]
+    #[case::unchanged(|_: &mut Images| (), true)]
+    #[case::path(|read: &mut Images| read[1].path.push('x'), false)]
+    #[case::image_type(|read: &mut Images| read[0].image_type = ferrofin_model::entities::ImageType::Thumb, false)]
+    #[case::order(|read: &mut Images| read.swap(1, 2), false)]
+    #[case::date(|read: &mut Images| read[1].date_modified += chrono::Duration::milliseconds(1), false)]
+    #[case::width(|read: &mut Images| read[1].width += 1, false)]
+    #[case::height(|read: &mut Images| read[1].height += 1, false)]
+    #[case::hash(|read: &mut Images| read[1].blur_hash = None, false)]
+    #[case::one_was_added(|read: &mut Images| drop(read.pop()), false)]
+    #[case::one_was_deleted(|read: &mut Images| read.push(read[2].clone()), false)]
+    #[case::all_were_added(Vec::clear, false)]
+    #[tokio::test]
+    async fn images_are_saved_only_over_the_ones_they_were_made_from(
+        #[case] differ: fn(&mut Images),
+        #[case] saved: bool,
+    ) {
+        let db = test_db().await;
+        let svc = FerrofinItemPersistenceService::new(db.clone());
+        let item = Uuid::new_v4();
+        seed_item(&db, item, BaseItemKind::Movie).await;
+        svc.save_item_images(item, &three_images()).await.unwrap();
+        let stored = listed_images(&svc, item).await;
+        assert_eq!(stored.len(), 3);
+
+        let mut read = stored.clone();
+        differ(&mut read);
+        let without_a_backdrop = &stored[..2];
+        assert_eq!(
+            svc.save_item_images_if_unchanged(item, &read, without_a_backdrop)
+                .await
+                .unwrap(),
+            saved
+        );
+        let left = if saved {
+            without_a_backdrop
+        } else {
+            &stored[..]
+        };
+        assert_eq!(listed_images(&svc, item).await, left);
+    }
+
+    /// Rows as an adopted database can hold them, a `%MetadataPath%` path, no
+    /// date, no blurhash and the same image twice, are the ones that were read
+    /// too, so an adopted item's gone images are dropped.
+    #[tokio::test]
+    async fn an_adopted_items_images_match_the_ones_read() {
+        let db = test_db().await;
+        let root = tempfile::tempdir().expect("tempdir");
+        let svc = FerrofinItemPersistenceService::new(db.clone()).with_virtual_paths(
+            crate::virtual_paths::VirtualPathExpander::from_paths(crate::app_paths::test_paths(
+                root.path(),
+            )),
+        );
+        let item = Uuid::new_v4();
+        seed_item(&db, item, BaseItemKind::Movie).await;
+        for _ in 0..2 {
+            let token = "%MetadataPath%/library/ab/poster.jpg";
+            super::seed_primary_image(&db, Uuid::new_v4(), item, token).await;
+        }
+        sql::query(r#"UPDATE "BaseItemImageInfos" SET "DateModified" = NULL"#)
+            .execute(db.writer())
+            .await
+            .unwrap();
+        let read = listed_images(&svc, item).await;
+        assert_eq!(read.len(), 2);
+        assert!(
+            svc.save_item_images_if_unchanged(item, &read, &[])
+                .await
+                .unwrap()
+        );
+        assert_eq!(listed_images(&svc, item).await, []);
+    }
+
+    /// The images are compared once the write lock is held, so one another
+    /// process stores while the save waits for it counts. A deferred
+    /// transaction compared before the commit.
+    #[tokio::test]
+    async fn an_image_another_process_stores_first_is_not_deleted() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        // A file database opened twice: two processes' connections.
+        let url = format!("sqlite://{}", tmp.path().join("images.db").display());
+        let db = ferrofin_db::Database::connect(&url).await.expect("connect");
+        db.run_migrations().await.expect("migrations apply");
+        let other = ferrofin_db::Database::connect(&url).await.expect("connect");
+        let svc = std::sync::Arc::new(FerrofinItemPersistenceService::new(db.clone()));
+        let item = Uuid::new_v4();
+        seed_item(&db, item, BaseItemKind::Movie).await;
+        svc.save_item_images(item, &three_images()[..1])
+            .await
+            .unwrap();
+        let read = listed_images(&svc, item).await;
+
+        let mut held = other
+            .writer()
+            .begin_write()
+            .await
+            .expect("the other process writes");
+        super::write_item_images(&mut held, item, &three_images(), &svc.virtual_paths)
+            .await
+            .expect("the new images");
+        let drop_all = tokio::spawn({
+            let svc = std::sync::Arc::clone(&svc);
+            async move { svc.save_item_images_if_unchanged(item, &read, &[]).await }
+        });
+        // Long enough for a deferred save to read before the commit.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            !drop_all.is_finished(),
+            "the save went on while another process held the write lock"
+        );
+        held.commit().await.expect("commit");
+        let saved = tokio::time::timeout(std::time::Duration::from_secs(20), drop_all)
+            .await
+            .expect("the save finishes")
+            .expect("join")
+            .expect("the save waits for the other write");
+        assert!(!saved);
+        assert_eq!(listed_images(&svc, item).await.len(), 3);
     }
 
     /// The images a save adds list in the order it was given them, after
