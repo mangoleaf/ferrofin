@@ -386,7 +386,7 @@ struct GetProgramsDto {
     #[serde(with = "ferrofin_model::json::guid::option")]
     user_id: Option<Uuid>,
     /// The minimum programme start date.
-    #[serde(with = "ferrofin_model::json::datetime::option")]
+    #[serde(with = "ferrofin_model::json::datetime::server_local_option")]
     min_start_date: Option<DateTime<Utc>>,
     /// Filter by programmes that have finished airing.
     #[serde(default, deserialize_with = "ferrofin_model::json::value::nullable")]
@@ -395,13 +395,13 @@ struct GetProgramsDto {
     #[serde(default, deserialize_with = "ferrofin_model::json::value::nullable")]
     is_airing: Option<bool>,
     /// The maximum programme start date.
-    #[serde(with = "ferrofin_model::json::datetime::option")]
+    #[serde(with = "ferrofin_model::json::datetime::server_local_option")]
     max_start_date: Option<DateTime<Utc>>,
     /// The minimum programme end date.
-    #[serde(with = "ferrofin_model::json::datetime::option")]
+    #[serde(with = "ferrofin_model::json::datetime::server_local_option")]
     min_end_date: Option<DateTime<Utc>>,
     /// The maximum programme end date.
-    #[serde(with = "ferrofin_model::json::datetime::option")]
+    #[serde(with = "ferrofin_model::json::datetime::server_local_option")]
     max_end_date: Option<DateTime<Utc>>,
     /// Filter for movies.
     #[serde(default, deserialize_with = "ferrofin_model::json::value::nullable")]
@@ -3551,6 +3551,70 @@ mod tests {
         let state = fake_state().with_live_tv(std::sync::Arc::new(FakeLiveTv::default()));
         let err = get_programs(State(state), auth(), query).await.unwrap_err();
         assert_eq!(err.status(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    /// Both forms of the route reach the guide with the same window. A date with
+    /// no offset is server-local in both: EF's `ToUniversalTime` reads it when
+    /// `TranslateQuery` compares it.
+    #[tokio::test]
+    async fn get_and_post_programs_read_the_same_window() {
+        if crate::test_support::rerun_in_time_zone(
+            "handlers::live_tv::tests::get_and_post_programs_read_the_same_window",
+        ) {
+            return;
+        }
+        let window = |query: &InternalItemsQuery| {
+            [
+                query.min_start_date,
+                query.max_start_date,
+                query.min_end_date,
+                query.max_end_date,
+            ]
+        };
+        // The offset-less forms are Asia/Kolkata (+05:30) wall time.
+        for (sent, instant) in [
+            ("2026-08-19", "2026-08-18T18:30:00Z"),
+            ("2026-08-19T13:00:00.5", "2026-08-19T07:30:00.5Z"),
+            ("2026-08-19T13:00:00Z", "2026-08-19T13:00:00Z"),
+            ("2026-08-19T13:00:00-02:00", "2026-08-19T15:00:00Z"),
+        ] {
+            let expected = [Some(instant.parse::<DateTime<Utc>>().unwrap()); 4];
+            let query = recorded_programs_query(&format!(
+                "/LiveTv/Programs?minStartDate={sent}&maxStartDate={sent}\
+                 &minEndDate={sent}&maxEndDate={sent}"
+            ))
+            .await;
+            assert_eq!(window(&query), expected, "GET {sent}");
+
+            let fake = std::sync::Arc::new(FakeLiveTv::default());
+            let state = fake_state().with_live_tv(fake.clone());
+            let body = programs_body(&format!(
+                r#"{{"MinStartDate":"{sent}","MaxStartDate":"{sent}",
+                    "MinEndDate":"{sent}","MaxEndDate":"{sent}"}}"#
+            ));
+            let _ = post_programs(State(state), auth(), JsonBody(body))
+                .await
+                .expect("ok");
+            let query = fake.programs_query.lock().unwrap().clone().expect("called");
+            assert_eq!(window(&query), expected, "POST {sent}");
+        }
+    }
+
+    /// A timer's dates stay in memory and in its JSON file upstream: with no
+    /// offset they keep their ticks, 13:00 is 13:00Z in any zone.
+    #[test]
+    fn a_timers_offsetless_date_keeps_its_ticks() {
+        if crate::test_support::rerun_in_time_zone(
+            "handlers::live_tv::tests::a_timers_offsetless_date_keeps_its_ticks",
+        ) {
+            return;
+        }
+        let timer: TimerInfoDto =
+            serde_json::from_str(r#"{"StartDate":"2026-08-19T13:00:00"}"#).unwrap();
+        assert_eq!(
+            timer.base.start_date,
+            "2026-08-19T13:00:00Z".parse::<DateTime<Utc>>().unwrap()
+        );
     }
 
     /// `GetProgramsDto.EnableTotalRecordCount` is C#'s non-nullable

@@ -967,12 +967,7 @@ impl LibraryScanner {
         id: Uuid,
         run: ScanRun<'_>,
     ) -> Result<ScanOutcome, ServiceError> {
-        if let Some(touched) = run.touched {
-            touched
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push((id, RefreshReach::of(run.options)));
-        }
+        run.note_touched([(id, RefreshReach::of(run.options))]);
         let Some(items) = &self.item_repository else {
             return Ok(ScanOutcome::default());
         };
