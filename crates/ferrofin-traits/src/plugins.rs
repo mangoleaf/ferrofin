@@ -403,8 +403,11 @@ pub trait PluginManager: Send + Sync {
     /// [`ServiceError::NotFound`] for an unknown package/version, or a plugin
     /// bundled with the server (`CanUninstall: false`), before any fetch;
     /// [`ServiceError::InvalidInput`] for checksum/ABI/validation failures;
-    /// backend errors for download or filesystem problems. The default
-    /// implementation rejects (a manager without an installer).
+    /// backend errors for download or filesystem problems;
+    /// [`ServiceError::Cancelled`] when
+    /// [`cancel_installation`](Self::cancel_installation) stopped it, with
+    /// nothing staged. The default implementation rejects (a manager without
+    /// an installer).
     async fn install_package(
         &self,
         _name: &str,
@@ -416,6 +419,14 @@ pub trait PluginManager: Send + Sync {
             "runtime plugin installation is not available on this server",
         ))
     }
+
+    /// Cancels the running [`install_package`](Self::install_package) of the
+    /// package `package_id`. With none running, or once its artifact is being
+    /// staged, it does nothing.
+    ///
+    /// Port of `IInstallationManager.CancelInstallation`, without the `bool`
+    /// its only caller ignores.
+    fn cancel_installation(&self, _package_id: Uuid) {}
 
     /// Every package [`install_package`](Self::install_package) installed or
     /// updated since the server started, in install order.

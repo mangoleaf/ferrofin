@@ -229,7 +229,7 @@ pub(super) async fn read_folder_xml(entity: &mut BaseItemEntity) -> Option<Local
         found: true,
         is_locked: local.item.is_locked,
         locked_fields: local.locked_fields,
-        remote_images: Vec::new(),
+        artwork: super::artwork::NfoArtwork::default(),
         playlist: Some(PlaylistXmlRead {
             members: xml
                 .children
