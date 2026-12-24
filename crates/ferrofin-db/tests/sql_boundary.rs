@@ -710,6 +710,11 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         "the copy of the SQLite file made before the work",
     ),
     (
+        "crates/ferrofin-core/src/item_persistence_service.rs",
+        1,
+        COMPARES,
+    ),
+    (
         "crates/ferrofin-core/src/scheduled_tasks/maintenance.rs",
         1,
         "makes SQLite's VACUUM fail",
@@ -768,6 +773,11 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         "crates/ferrofin-core/tests/next_up_query_plan.rs",
         5,
         "reads EXPLAIN QUERY PLAN",
+    ),
+    (
+        "crates/ferrofin-core/tests/postgres_item_writes.rs",
+        1,
+        COMPARES,
     ),
     (
         "crates/ferrofin-core/tests/virtual_seasons.rs",

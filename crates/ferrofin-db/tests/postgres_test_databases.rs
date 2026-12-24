@@ -13,25 +13,21 @@ use futures_util::FutureExt as _;
 /// what to open.
 const PATH: &str = "FERROFIN_TEST_SECOND_PROCESS_PATH";
 
-async fn run(db: &Database, statement: &'static str) {
-    sql::query(statement)
+/// Leaves a row in `db` that a new database does not have.
+async fn mark(db: &Database) {
+    sql::query(r#"INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES ('TestMark', '1')"#)
         .execute(db.writer())
         .await
-        .expect(statement);
+        .expect("mark");
 }
 
-/// A database at `path` with a table of this file's own.
-async fn with_table(path: &Path) -> Database {
-    let db = file_db(path).await;
-    run(&db, r#"CREATE TABLE "Probe" ("Id" TEXT)"#).await;
-    db
-}
-
-async fn rows(db: &Database) -> i64 {
-    sql::query_scalar(r#"SELECT COUNT(*) FROM "Probe""#)
-        .fetch_one(db.pool())
-        .await
-        .expect("count")
+async fn is_marked(db: &Database) -> bool {
+    let marks: i64 =
+        sql::query_scalar(r#"SELECT COUNT(*) FROM "FerrofinMeta" WHERE "Key" = 'TestMark'"#)
+            .fetch_one(db.pool())
+            .await
+            .expect("look for the mark");
+    marks == 1
 }
 
 /// A helper that opened SQLite all the same would make every test that uses it
@@ -50,15 +46,16 @@ async fn both_helpers_open_the_server_the_variable_names() {
 async fn a_path_is_one_database_for_as_long_as_its_file_is_there() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("a.db");
-    let first = with_table(&path).await;
-    run(&first, r#"INSERT INTO "Probe" VALUES ('a')"#).await;
+    let first = file_db(&path).await;
+    mark(&first).await;
     let second = file_db(&path).await;
-    assert_eq!(rows(&second).await, 1, "open twice");
-    assert_eq!(rows(&with_table(&dir.path().join("b.db")).await).await, 0);
+    assert!(is_marked(&second).await, "open twice");
+    let other = file_db(&dir.path().join("b.db")).await;
+    assert!(!is_marked(&other).await, "another path");
 
     first.close().await;
     second.close().await;
-    assert_eq!(rows(&file_db(&path).await).await, 1, "opened again");
+    assert!(is_marked(&file_db(&path).await).await, "opened again");
 }
 
 /// A later run may be given the path of an earlier one, whose database can still
@@ -70,9 +67,11 @@ async fn a_path_without_its_file_gets_a_new_database() {
     }
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("a.db");
-    with_table(&path).await.close().await;
+    let first = file_db(&path).await;
+    mark(&first).await;
+    first.close().await;
     std::fs::remove_file(dir.path().join("a.db.postgres")).expect("remove");
-    with_table(&path).await;
+    assert!(!is_marked(&file_db(&path).await).await);
 }
 
 /// A file that is there holds what the test put in it, which no PostgreSQL
@@ -114,21 +113,17 @@ async fn the_database_of_a_path_stays_claimed_with_nobody_connected() {
 #[tokio::test]
 async fn every_process_finds_the_database_of_a_path() {
     if let Some(path) = std::env::var_os(PATH) {
-        run(
-            &file_db(Path::new(&path)).await,
-            r#"INSERT INTO "Probe" VALUES ('second')"#,
-        )
-        .await;
+        mark(&file_db(Path::new(&path)).await).await;
         return;
     }
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("a.db");
-    let db = with_table(&path).await;
+    let db = file_db(&path).await;
     let second = std::process::Command::new(std::env::current_exe().expect("this test"))
         .args(["--exact", "every_process_finds_the_database_of_a_path"])
         .env(PATH, &path)
         .status()
         .expect("run");
     assert!(second.success(), "{second}");
-    assert_eq!(rows(&db).await, 1);
+    assert!(is_marked(&db).await);
 }

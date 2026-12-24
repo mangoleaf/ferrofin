@@ -5,6 +5,18 @@ use std::ops::Range;
 use super::names;
 use super::token::{Kind, Token, tokenize};
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread looked at a token: what a statement costs, without a
+    /// clock.
+    pub(super) static LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn count_look() {
+    #[cfg(test)]
+    LOOKS.set(LOOKS.get() + 1);
+}
+
 /// A statement's tokens, how its brackets nest, what it reads from, and the
 /// edits the rules make. The rules look only at the tokens, which stay
 /// SQLite's, so none sees what another wrote.
@@ -15,6 +27,8 @@ pub(super) struct Statement<'a> {
     /// The innermost `(` or `CASE` each token is in.
     parent: Vec<Option<usize>>,
     sources: Vec<Source<'a>>,
+    /// Where each `UNION` is.
+    unions: Vec<usize>,
     edits: Vec<Edit>,
 }
 
@@ -93,8 +107,12 @@ impl<'a> Statement<'a> {
             partner: vec![None; count],
             parent: vec![None; count],
             sources: Vec::new(),
+            unions: Vec::new(),
             edits: vec![Edit::default(); count],
         };
+        statement.unions = (0..count)
+            .filter(|&at| statement.word(at, "UNION"))
+            .collect();
         statement.pair_brackets()?;
         statement.find_sources();
         Ok(statement)
@@ -193,11 +211,13 @@ impl<'a> Statement<'a> {
     }
 
     pub(super) fn token(&self, at: usize) -> Option<&Token<'a>> {
+        count_look();
         self.tokens.get(at)
     }
 
     /// The token's text, or nothing past the end.
     pub(super) fn text(&self, at: usize) -> &'a str {
+        count_look();
         self.tokens.get(at).map_or("", |token| token.text)
     }
 
@@ -218,6 +238,7 @@ impl<'a> Statement<'a> {
     }
 
     pub(super) fn is(&self, at: usize, kind: Kind) -> bool {
+        count_look();
         self.tokens.get(at).is_some_and(|token| token.kind == kind)
     }
 
@@ -238,6 +259,7 @@ impl<'a> Statement<'a> {
 
     /// The name the token is, without its quotes.
     pub(super) fn name(&self, at: usize) -> Option<&'a str> {
+        count_look();
         let token = self.tokens.get(at)?;
         match token.kind {
             Kind::Quoted => Some(&token.text[1..token.text.len() - 1]),
@@ -248,11 +270,13 @@ impl<'a> Statement<'a> {
 
     /// The `)` or `END` of the bracket that starts at `at`, or the reverse.
     pub(super) fn partner(&self, at: usize) -> Option<usize> {
+        count_look();
         self.partner.get(at).copied().flatten()
     }
 
     /// The innermost bracket the token is in.
     pub(super) fn parent(&self, at: usize) -> Option<usize> {
+        count_look();
         self.parent.get(at).copied().flatten()
     }
 
@@ -461,9 +485,12 @@ impl<'a> Statement<'a> {
     /// The sources of the `SELECT` in `scope` that the token `at` is in, not
     /// those of another a `UNION` joins to it.
     fn sources_of(&self, scope: Option<usize>, at: usize) -> impl Iterator<Item = Source<'a>> {
-        let union = move |&at: &usize| self.parent(at) == scope && self.word(at, "UNION");
-        let start = (0..at).rfind(union).unwrap_or(0);
-        let end = (at..self.len()).find(union).unwrap_or(self.len());
+        let unions = || {
+            let unions = self.unions.iter().copied();
+            unions.filter(move |&union| self.parent(union) == scope)
+        };
+        let start = unions().rfind(|&union| union < at).unwrap_or(0);
+        let end = unions().find(|&union| union >= at).unwrap_or(self.len());
         self.sources
             .iter()
             .filter(move |source| source.parent == scope && (start..end).contains(&source.at))
