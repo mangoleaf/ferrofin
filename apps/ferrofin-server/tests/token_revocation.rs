@@ -404,6 +404,9 @@ async fn a_user_removes_their_password_with_the_current_one() {
 #[tokio::test]
 async fn an_administrator_resetting_the_password_signs_out_every_device_of_the_user() {
     let s = signed_in_twice().await;
+    let addr = serve(&s.router).await;
+    let mut on_a = open_socket(addr, &s.token_a).await;
+    let mut admin = open_socket(addr, &s.admin).await;
 
     let (status, body) = call_as(
         &s.router,
@@ -433,6 +436,8 @@ async fn an_administrator_resetting_the_password_signs_out_every_device_of_the_u
         StatusCode::OK,
         "the administrator's own token is untouched"
     );
+    assert_closed(&mut on_a, "the user's socket").await;
+    assert_open(&mut admin, "the administrator's socket").await;
     login(&s.router, USER_NAME, "", DEVICE_A).await;
 }
 
