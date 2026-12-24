@@ -2,7 +2,7 @@
 
 use thiserror::Error;
 
-/// Errors returned by the `ferrofin-db` SQLite layer.
+/// Errors returned by the `ferrofin-db` layer.
 ///
 /// Wraps the underlying [`sqlx::Error`] (connection, query, and pool
 /// failures) and [`sqlx::migrate::MigrateError`] (schema-migration
@@ -32,6 +32,11 @@ pub enum DbError {
         /// What is wrong and which setting to change, without any value.
         reason: String,
     },
+
+    /// The call is for SQLite alone (a file snapshot, a `PRAGMA`), and the
+    /// server runs on another database.
+    #[error("not available on PostgreSQL: this works on the SQLite database file")]
+    SqliteOnly,
 
     /// A migration failed to apply.
     #[error("migration error: {0}")]

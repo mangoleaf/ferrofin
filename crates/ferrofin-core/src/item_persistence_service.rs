@@ -18,6 +18,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::entities::date_time_text::DateTimeText;
 use ferrofin_db::sql;
 use ferrofin_db::store::{datetime_to_db, guid_to_db, opt_datetime_to_db};
 use uuid::Uuid;
@@ -4710,16 +4711,15 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         let mut out = HashMap::with_capacity(folder_ids.len());
         for chunk in folder_ids.chunks(ferrofin_db::BATCH_BIND_CHUNK) {
             let sql = folder_last_media_added_sql(chunk.len());
-            let mut query = sql::query_as::<(
-                String,
-                Option<chrono::DateTime<chrono::Utc>>,
-                Option<chrono::DateTime<chrono::Utc>>,
-            )>(sql::AssertSqlSafe(sql.as_str()));
+            let mut query = sql::query_as::<(String, DateTimeText, DateTimeText)>(
+                sql::AssertSqlSafe(sql.as_str()),
+            );
             for id in chunk {
                 query = query.bind(guid_to_db(*id));
             }
             for (id, stored, aggregate) in query.fetch_all(self.db.pool()).await.map_err(db_err)? {
                 if let Ok(id) = Uuid::parse_str(&id) {
+                    let (stored, aggregate) = (stored.into(), aggregate.into());
                     out.insert(id, FolderAggregate { stored, aggregate });
                 }
             }
@@ -5366,12 +5366,9 @@ pub(crate) async fn rekey_rows_at(
     for (i, m) in moves.iter().enumerate() {
         // One savepoint per move: a move that fails is undone alone and
         // reported unmade, and the rest go ahead.
-        sql::query("SAVEPOINT rekey_move")
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+        let mut savepoint = tx.begin().await.map_err(db_err)?;
         match rekey_one_at(
-            &mut tx,
+            &mut savepoint,
             m,
             paths.get(i).map(String::as_str),
             &references,
@@ -5380,10 +5377,7 @@ pub(crate) async fn rekey_rows_at(
         .await
         {
             Ok(made) => {
-                sql::query("RELEASE rekey_move")
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(db_err)?;
+                savepoint.commit().await.map_err(db_err)?;
                 if made {
                     done.push(m.clone());
                 }
@@ -5395,14 +5389,7 @@ pub(crate) async fn rekey_rows_at(
                     to = %m.to,
                     "could not move an item to its new kind's id; it keeps the old one"
                 );
-                sql::query("ROLLBACK TO rekey_move")
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(db_err)?;
-                sql::query("RELEASE rekey_move")
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(db_err)?;
+                savepoint.rollback().await.map_err(db_err)?;
             }
         }
     }
@@ -16431,6 +16418,46 @@ mod tests {
                 .is_empty(),
             "the source is gone"
         );
+    }
+
+    /// A move that fails half-way is undone alone, and the rest are made.
+    #[tokio::test]
+    async fn a_rekey_that_fails_is_undone_alone() {
+        use ferrofin_traits::persistence::ItemRekey;
+        let db = test_db().await;
+        let (_, _, episode, extra, _, _, _) = season_with_links(&db).await;
+        // The episode has two links, the extra none: only the episode may have
+        // two, so its new id is refused at the second.
+        let refuse = format!(
+            r#"CREATE UNIQUE INDEX "refuse" ON "LinkedChildren" ("ChildId")
+               WHERE "ChildId" <> '{}'"#,
+            guid_to_db(episode)
+        );
+        sql::query(sql::AssertSqlSafe(refuse))
+            .execute(db.writer())
+            .await
+            .expect("index");
+        let video = crate::item_type_lookup::stored_type_name(BaseItemKind::Video).expect("type");
+        let moves = [episode, extra].map(|from| ItemRekey {
+            from,
+            to: Uuid::new_v4(),
+            type_name: video.to_owned(),
+            dirs: Vec::new(),
+            merged: Vec::new(),
+            extra: false,
+        });
+        let svc = FerrofinItemPersistenceService::new(db.clone());
+        let done = svc.rekey_items(&moves).await.expect("rekey");
+        assert_eq!(done, vec![moves[1].clone()]);
+        for (id, stored) in [
+            (moves[0].from, true),
+            (moves[0].to, false),
+            (moves[1].from, false),
+            (moves[1].to, true),
+        ] {
+            let row = crate::test_support::fetch_item_opt(&db, id).await;
+            assert_eq!(row.is_some(), stored, "{id}");
+        }
     }
 
     /// `rekey_items` folds a row standing for the same item into a stored

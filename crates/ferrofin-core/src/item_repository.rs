@@ -79,6 +79,7 @@ struct EpisodeOrderRow {
     path: Option<String>,
     index_number: Option<i64>,
     parent_index_number: Option<i64>,
+    #[sqlx(try_from = "ferrofin_db::entities::date_time_text::DateTimeText")]
     premiere_date: Option<DateTime<Utc>>,
     presentation_unique_key: Option<String>,
     sort_name: Option<String>,

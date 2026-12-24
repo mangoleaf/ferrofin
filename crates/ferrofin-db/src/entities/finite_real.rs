@@ -11,8 +11,9 @@ use ferrofin_util::finite::finite_or_none;
 use sqlx::error::BoxDynError;
 use sqlx::{Database, Decode, Type};
 
-/// A nullable `REAL` column (PostgreSQL's `DOUBLE PRECISION`) decoded through [`finite_or_none`]: NULL, NaN and
-/// the infinities read as `None`. Converts into the field's `Option<f64>`.
+/// A nullable `REAL` column (PostgreSQL's `DOUBLE PRECISION`) decoded through
+/// [`finite_or_none`]: NULL, NaN and the infinities read as `None`. Converts
+/// into the field's `Option<f64>`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FiniteReal(Option<f64>);
 

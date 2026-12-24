@@ -126,8 +126,9 @@ notify = "8.2"
 
 # ── persistence: sqlx + SQLite, or PostgreSQL ──────────────────────
 # TLS (to PostgreSQL only) is aws-lc as everywhere else, with roots from the system store. `macros`
-# stays only because it carries `migrate!`.
-sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "postgres", "tls-rustls-aws-lc-rs-native-roots", "runtime-tokio", "macros", "migrate", "chrono", "uuid"] }
+# stays only because it carries `migrate!`. No `chrono`: a date column is text, read through
+# ferrofin-db's `DateTimeText`.
+sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "postgres", "tls-rustls-aws-lc-rs-native-roots", "runtime-tokio", "macros", "migrate", "uuid"] }
 # Direct handle on the SQLite C API, pinned to the exact version sqlx resolves so
 # cargo unifies them to ONE linked copy — a second copy would mean a second,
 # unconfigured SQLite. For what sqlx has no API for: sqlite3_config() before any

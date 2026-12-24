@@ -56,17 +56,31 @@ case $shard in
     ;;
 esac
 
+# FERROFIN_TEST_DATABASE_URL, when set, names a PostgreSQL server, and ferrofin-db is then measured over
+# two runs: its whole suite on SQLite, as without the variable, and its PostgreSQL tests. No other run sees
+# the variable: it moves every test that opens `test_db()` to PostgreSQL.
+postgres_url=${FERROFIN_TEST_DATABASE_URL:-}
+unset FERROFIN_TEST_DATABASE_URL
+
 fail=0
 for crate in "${crates[@]}"; do
   echo "── coverage ($shard): $crate ──"
   # `-p X` still instruments X's workspace deps, so their (uncovered) source lands in
   # the TOTAL the gate compares against. Exclude every sibling.
   others=$(printf '%s\n' "${all[@]}" | grep -vx "$crate" | paste -sd'|')
-  if ! cargo llvm-cov nextest -p "$crate" --locked --fail-under-lines 80 --summary-only \
-    --ignore-filename-regex "(crates/($others)|apps)/|$SCAFFOLDING"; then
+  gate=(--fail-under-lines 80 --summary-only --ignore-filename-regex "(crates/($others)|apps)/|$SCAFFOLDING")
+  if [ "$crate" = ferrofin-db ] && [ -n "$postgres_url" ]; then
+    cargo llvm-cov clean --profraw-only &&
+      cargo llvm-cov nextest -p "$crate" --locked --no-report &&
+      FERROFIN_TEST_DATABASE_URL=$postgres_url cargo llvm-cov nextest -p "$crate" --locked --no-report \
+        -E 'binary(/^postgres/) | test(/(^|::)postgres::/)' && # as postgres-tests.sh
+      cargo llvm-cov report -p "$crate" "${gate[@]}"
+  else
+    cargo llvm-cov nextest -p "$crate" --locked "${gate[@]}"
+  fi || {
     # GitHub turns this prefix into an annotation; elsewhere it is a plain line.
     echo "::error::Tests or coverage failed for $crate"
     fail=1
-  fi
+  }
 done
 exit $fail

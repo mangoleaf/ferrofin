@@ -2000,8 +2000,8 @@ pub async fn build_app_state(
     if let Some(every) = config.scan_progress_every {
         scanner = scanner.with_progress_every(every as usize);
     }
-    // How many ffprobe processes the scan keeps in flight (bootstrap knob);
-    // `None`/zero keeps the crate default.
+    // The most ffprobe processes the scan keeps in flight (bootstrap knob),
+    // beside the dashboard's limit above; `None`/zero is the usable cores.
     if let Some(concurrency) = config.scan_probe_concurrency.filter(|c| *c > 0) {
         scanner = scanner.with_probe_concurrency(concurrency as usize);
     }
