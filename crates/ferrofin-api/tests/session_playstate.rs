@@ -2710,6 +2710,46 @@ async fn post_full_capabilities_binds_comma_delimited_lists() {
     }
 }
 
+/// A posted capability object is kept per session and, for good, per device, so
+/// its route reads 256 KiB where the others read 2 MiB (gl-1491). A stop report
+/// past 256 KiB, whose play queue can be that long, still binds.
+#[tokio::test]
+async fn post_full_capabilities_reads_at_most_256_kib() {
+    let sized = |bytes: usize| {
+        let (head, tail) = (r#"{"DeviceProfile":{"Name":""#, r#""}}"#);
+        format!(
+            "{head}{}{tail}",
+            "a".repeat(bytes - head.len() - tail.len())
+        )
+    };
+    let uri = "/Sessions/Capabilities/Full";
+    for (bytes, expected) in [
+        (256 * 1024, StatusCode::NO_CONTENT),
+        (256 * 1024 + 1, StatusCode::PAYLOAD_TOO_LARGE),
+    ] {
+        let (sessions, user_data) = recording();
+        let app = state(sessions.clone(), user_data);
+        let (status, _) = send(app, "POST", uri, Body::from(sized(bytes))).await;
+        assert_eq!(status, expected, "{bytes} bytes");
+        assert_eq!(
+            sessions.calls.lock().unwrap().capabilities.is_some(),
+            expected == StatusCode::NO_CONTENT,
+            "{bytes} bytes"
+        );
+    }
+
+    let entry = format!(r#"{{"Id":"{ITEM_ID}"}}"#);
+    let queue = format!(
+        r#"{{"NowPlayingQueue":[{}]}}"#,
+        vec![entry; 10_000].join(",")
+    );
+    assert!(queue.len() > 256 * 1024);
+    let (sessions, user_data) = recording();
+    let app = state(sessions, user_data);
+    let (status, _) = send(app, "POST", "/Sessions/Playing/Stopped", Body::from(queue)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
 #[tokio::test]
 async fn report_viewing_uses_current_session_when_absent() {
     let (sessions, user_data) = recording();
