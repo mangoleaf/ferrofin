@@ -96,6 +96,7 @@ impl<'q> QueryBuilder<'q> {
     pub fn build(self) -> Query<'q> {
         Query {
             sql: AssertSqlSafe(self.sql).into_sql_str(),
+            on_postgres: None,
             binds: self.binds,
         }
     }

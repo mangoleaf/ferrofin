@@ -62,7 +62,10 @@ pub(super) fn apply(statement: &mut Statement<'_>) -> Result<(), Refusal> {
 fn words(statement: &mut Statement<'_>) -> Result<(), Refusal> {
     for at in 0..statement.len() {
         let name = statement.name(at).unwrap_or_default();
-        if name.to_ascii_lowercase().starts_with("sqlite_") {
+        // SQLite names the index of a primary key so: `planner_pins` drops the hint.
+        let is_hint = statement.word(at.wrapping_sub(2), "INDEXED")
+            && statement.word(at.wrapping_sub(1), "BY");
+        if name.to_ascii_lowercase().starts_with("sqlite_") && !is_hint {
             return Err(format!("SQLite's own table {name}"));
         }
         if !statement.is(at, Kind::Word) || statement.is_keyword(at) {
@@ -168,11 +171,12 @@ fn symbols(statement: &mut Statement<'_>) -> Result<(), Refusal> {
             // The schema has the operator for a text. On JSON it would be
             // PostgreSQL's own, which looks for a key named `$.a`.
             "->" => {
-                if statement
-                    .operand_to(at)
-                    .any(|at| statement.is_call(at, "json"))
-                {
-                    return Err("-> on json(…)".to_owned());
+                let is_json = |at| {
+                    let calls = ["json", "json_object", "json_array"];
+                    calls.iter().any(|call| statement.is_call(at, call))
+                };
+                if statement.operand_to(at).any(is_json) {
+                    return Err("-> on what json(…) makes".to_owned());
                 }
             }
             "/" | "%" | "&" | "|" | "~" | "<<" | ">>" | "->>" => {
