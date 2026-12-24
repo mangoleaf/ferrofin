@@ -1,5 +1,5 @@
-//! Statements on PostgreSQL: the write lock, what a failed one does to its
-//! transaction, and the binds.
+//! Statements on PostgreSQL: their text, the write lock, what a failed one does to
+//! its transaction, and the binds.
 
 use futures_util::stream::{self, BoxStream, StreamExt as _, TryStreamExt as _};
 use sqlx::error::BoxDynError;
@@ -8,6 +8,7 @@ use sqlx::{
     Arguments as _, Connection as _, Either, Error, Execute, Executor as _, SqlStr, Transaction,
 };
 
+use super::rendered::rendered;
 use super::{BindKind, BindValue, Binds, Query, Row};
 
 /// Begins a transaction that holds Ferrofin's write lock until it ends, in one
@@ -41,12 +42,13 @@ pub enum On<'c> {
 }
 
 impl Query<'_> {
-    /// The statement with the text PostgreSQL runs.
-    fn in_postgres(mut self) -> Self {
-        if let Some(text) = self.on_postgres.take() {
-            self.sql = SqlStr::from_static(text);
-        }
-        self
+    /// The statement with PostgreSQL's text: the one it says, or SQLite's rendered.
+    fn in_postgres(mut self) -> Result<Self, Error> {
+        self.sql = match self.on_postgres {
+            Some(text) => SqlStr::from_static(text),
+            None => rendered(self.sql)?,
+        };
+        Ok(self)
     }
 }
 
@@ -122,7 +124,7 @@ pub(super) async fn commit(tx: Transaction<'_, Postgres>, failed: bool) -> Resul
 
 /// Runs the statement; how many rows it changed.
 pub(super) async fn execute(on: On<'_>, statement: Query<'_>) -> Result<u64, Error> {
-    let statement = statement.in_postgres();
+    let statement = statement.in_postgres()?;
     match on.of(&statement) {
         On::Pool(pool) => pool.execute(statement).await,
         On::Conn(conn) => conn.execute(statement).await,
@@ -144,7 +146,7 @@ pub(super) async fn fetch_optional(
     on: On<'_>,
     statement: Query<'_>,
 ) -> Result<Option<PgRow>, Error> {
-    let statement = statement.in_postgres();
+    let statement = statement.in_postgres()?;
     let rows = match on.of(&statement) {
         On::Pool(pool) => return pool.fetch_optional(statement).await,
         On::Conn(conn) => return conn.fetch_optional(statement).await,
@@ -162,7 +164,10 @@ pub(super) fn stream<'e, 'c: 'e, 'q: 'e, T: Send + 'e>(
     statement: Query<'q>,
     read: impl Fn(Row) -> Result<T, Error> + Send + 'e,
 ) -> BoxStream<'e, Result<T, Error>> {
-    let statement = statement.in_postgres();
+    let statement = match statement.in_postgres() {
+        Ok(statement) => statement,
+        Err(error) => return stream::once(async { Err(error) }).boxed(),
+    };
     let read = move |row: Result<PgRow, Error>| read(Row::Postgres(row?));
     match on.of(&statement) {
         On::Pool(pool) => pool.fetch(statement).map(read).boxed(),
@@ -190,11 +195,10 @@ fn after_commit<'e>(
         .boxed()
 }
 
-/// How sqlx's PostgreSQL driver takes the statement: its text as written, which
-/// so far has to be PostgreSQL's, and the binds encoded for PostgreSQL.
+/// How sqlx's PostgreSQL driver takes the statement, once it has PostgreSQL's text
+/// (`Query::in_postgres`): with the binds encoded for PostgreSQL.
 impl<'q> Execute<'q, Postgres> for Query<'q> {
     fn sql(self) -> SqlStr {
-        // gl-1533: SQLite's text is rendered as PostgreSQL's here.
         self.sql
     }
 
