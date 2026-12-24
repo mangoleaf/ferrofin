@@ -13,7 +13,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ferrofin_db::Database;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::entities::CollectionTypeOptions;
 use ferrofin_traits::library::VirtualFolderManager;
@@ -124,8 +123,7 @@ async fn first_scan(local_still: bool) -> (Vec<String>, bool) {
     }
     let (base, log, overlapped) = spawn_tmdb(!local_still);
 
-    let db = Database::connect_in_memory().await.expect("db");
-    db.run_migrations().await.expect("migrations");
+    let db = crate::test_support::test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -247,8 +245,7 @@ async fn an_early_requests_failure_names_the_next_episode() {
         }
     });
     let tmp = tempfile::tempdir().expect("tempdir");
-    let db = Database::connect_in_memory().await.expect("db");
-    db.run_migrations().await.expect("migrations");
+    let db = crate::test_support::test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(tmp.path().join("default"))

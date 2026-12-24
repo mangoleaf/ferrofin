@@ -1067,8 +1067,7 @@ async fn write_family_caps_ownership_and_plumbing() {
 async fn loaded_producer_uses_display_name_library_gate_and_registered_namespace() {
     use ferrofin_traits::library::VirtualFolderManager;
     use ferrofin_traits::media_segments::media_segment_provider_id;
-    let db = ferrofin_db::Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = ferrofin_db::test_support::test_db().await;
     let item = Uuid::parse_str("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeff01").unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let media = tmp.path().join("media");

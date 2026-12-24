@@ -1035,13 +1035,7 @@ async fn a_split_unlinks_every_version_before_it_saves() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn merges_and_splits_at_once_leave_no_half_made_group() {
     let dir = tempfile::tempdir().expect("tmp");
-    let db = Database::connect(&format!(
-        "sqlite://{}",
-        dir.path().join("race.db").display()
-    ))
-    .await
-    .expect("connect");
-    db.run_migrations().await.expect("migrations");
+    let db = ferrofin_db::test_support::file_db(&dir.path().join("race.db")).await;
     let library = Arc::new(Announcing::new(&db).library);
     let ids @ [a, b, c] = [0xf1, 0xf2, 0xf3].map(Uuid::from_u128);
     for id in ids {

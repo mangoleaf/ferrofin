@@ -10,7 +10,7 @@ use axum::{
     body::Body,
     http::{Request, StatusCode, header},
 };
-use ferrofin_db::Database;
+use ferrofin_db::test_support::file_db;
 use ferrofin_server::{config::Config, state::build_app_state};
 use ferrofin_traits::providers::MetadataRefreshOptions;
 use serde_json::{Value, json};
@@ -124,8 +124,7 @@ async fn a_box_sets_collection_xml_follows_its_members_and_edits_and_is_read_bac
     };
     std::fs::create_dir_all(&config.data_dir).unwrap();
     std::fs::create_dir_all(temp.path().join("config")).unwrap();
-    let db = Database::connect(&config.database_url()).await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = file_db(&config.database_path()).await;
     let ffmpeg = ferrofin_server::bootstrap::FfmpegPaths {
         encoder_app_path_display: None,
         ffmpeg: "ffmpeg".into(),

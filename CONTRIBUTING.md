@@ -185,8 +185,8 @@ FERROFIN_TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:15432/postgres \
 
 A test that needs a server lives in a test binary named `postgres*` or in a module named
 `postgres`, where the script finds it. In an ordinary run, without the variable, it passes
-without testing anything. Set the variable for these alone: `test_db()` opens PostgreSQL
-then, in every crate.
+without testing anything. Set the variable for these alone: `test_db()`, `file_db()` and
+the tests' servers open PostgreSQL then, in every crate.
 
 Gate each crate on its own; don't pass multiple `-p` flags to one run (that
 checks the merged total and lets a weak crate hide behind a strong one).
