@@ -10,9 +10,10 @@
 //! Each case signs the same user in on two devices and asserts which of the two
 //! tokens still works afterwards. One case is the policy save's device check
 //! (Jellyfin 12.1's `DeviceAccessHost`), which signs out a device the saved
-//! policy no longer allows. The last two cover the cache's other writers: a
-//! same-device sign-in replacing its predecessor, and an API key deleted while
-//! its resolution is cached.
+//! policy no longer allows. Two cover the cache's other writers: a same-device
+//! sign-in replacing its predecessor, and an API key deleted while its
+//! resolution is cached. The last ones cover the WebSocket a signed-out device
+//! still has open.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
@@ -324,6 +325,122 @@ async fn an_administrator_setting_the_password_signs_out_every_device_of_the_use
     assert!(found.is_empty(), "{found:?}");
 }
 
+/// Only an administrator may reset a password; a user changes or removes their
+/// own with the current one.
+#[tokio::test]
+async fn a_user_cannot_reset_their_own_password() {
+    let s = signed_in_twice().await;
+
+    for uri in [
+        "/Users/Password".to_owned(),
+        format!("/Users/{}/Password", s.user_id),
+    ] {
+        let (status, _) = call_as(
+            &s.router,
+            "POST",
+            &uri,
+            Some(&s.token_a),
+            DEVICE_A,
+            Some(serde_json::json!({ "ResetPassword": true })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+    }
+
+    let (status, _) = call_as(
+        &s.router,
+        "POST",
+        "/Users/AuthenticateByName",
+        None,
+        "stranger",
+        Some(serde_json::json!({ "Username": USER_NAME, "Pw": "" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "no sign-in without a password"
+    );
+    login(&s.router, USER_NAME, USER_PASSWORD, DEVICE_A).await;
+}
+
+/// With the current password, a user may still remove their own: that is a
+/// change to an empty one, which signs out their other devices.
+#[tokio::test]
+async fn a_user_removes_their_password_with_the_current_one() {
+    let s = signed_in_twice().await;
+
+    let (status, body) = call_as(
+        &s.router,
+        "POST",
+        "/Users/Password",
+        Some(&s.token_a),
+        DEVICE_A,
+        Some(serde_json::json!({ "CurrentPw": USER_PASSWORD, "NewPw": "" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+
+    assert_eq!(
+        me_status(&s.router, &s.token_a, DEVICE_A).await,
+        StatusCode::OK,
+        "the device that removed the password stays signed in"
+    );
+    assert_eq!(
+        me_status(&s.router, &s.token_b, DEVICE_B).await,
+        StatusCode::UNAUTHORIZED,
+        "the other device's token is revoked"
+    );
+    login(&s.router, USER_NAME, "", DEVICE_B).await;
+}
+
+/// An administrator's reset signs the user out everywhere, as setting a
+/// password does. Upstream's reset leaves the old tokens working.
+#[tokio::test]
+async fn an_administrator_resetting_the_password_signs_out_every_device_of_the_user() {
+    let s = signed_in_twice().await;
+    let addr = serve(&s.router).await;
+    let mut on_a = open_socket(addr, &s.token_a).await;
+    let mut admin = open_socket(addr, &s.admin).await;
+
+    let (status, body) = call_as(
+        &s.router,
+        "POST",
+        &format!("/Users/Password?userId={}", s.user_id),
+        Some(&s.admin),
+        ADMIN_DEVICE,
+        Some(serde_json::json!({ "ResetPassword": true })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+
+    for (token, device) in [(&s.token_a, DEVICE_A), (&s.token_b, DEVICE_B)] {
+        assert_eq!(
+            me_status(&s.router, token, device).await,
+            StatusCode::UNAUTHORIZED,
+            "{device} is signed out"
+        );
+    }
+    assert_eq!(
+        me_status(&s.router, &s.admin, ADMIN_DEVICE).await,
+        StatusCode::OK,
+        "the administrator's own token is untouched"
+    );
+    assert_closed(&mut on_a, "the user's socket").await;
+    assert_open(&mut admin, "the administrator's socket").await;
+    login(&s.router, USER_NAME, "", DEVICE_A).await;
+}
+
 /// `UserController.DeleteUser` → `RevokeUserTokens(user.Id, null)`: every device
 /// row of the user goes, not only the user row.
 #[tokio::test]
@@ -483,4 +600,125 @@ async fn deleting_an_api_key_revokes_its_cached_resolution_at_once() {
         StatusCode::UNAUTHORIZED,
         "a deleted key is refused at once"
     );
+}
+
+/// A client side of the session WebSocket.
+type ClientSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Serves `router` on an ephemeral loopback port, for real sockets.
+async fn serve(router: &axum::Router) -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let served = router.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, served).await;
+    });
+    addr
+}
+
+/// Opens `token`'s session socket and reads its greeting, which is sent once
+/// the socket is registered for its session.
+async fn open_socket(addr: std::net::SocketAddr, token: &str) -> ClientSocket {
+    use futures_util::StreamExt as _;
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/socket?ApiKey={token}"))
+            .await
+            .expect("upgrade");
+    let greeting = socket.next().await.expect("open").expect("greeting");
+    assert!(greeting.to_string().contains("ForceKeepAlive"));
+    socket
+}
+
+/// Asserts that the server closes `socket` with the frame Jellyfin 12.4 sends
+/// (`WebSocketConnection.DisposeAsyncCore`).
+async fn assert_closed(socket: &mut ClientSocket, label: &str) {
+    use futures_util::StreamExt as _;
+    use tokio_tungstenite::tungstenite::{Message, protocol::frame::coding::CloseCode};
+    let close = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            match socket.next().await {
+                Some(Ok(Message::Close(frame))) => return frame.expect("a close code"),
+                Some(Ok(_)) => {}
+                other => panic!("{label}: expected a close frame, got {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{label}: the socket stayed open"));
+    assert_eq!(close.code, CloseCode::Normal, "{label}");
+    assert_eq!(close.reason.as_str(), "System Shutdown", "{label}");
+}
+
+/// Asserts that `socket` is still served: its `KeepAlive` is acknowledged.
+async fn assert_open(socket: &mut ClientSocket, label: &str) {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::Message;
+    socket
+        .send(Message::text(r#"{"MessageType":"KeepAlive"}"#))
+        .await
+        .unwrap_or_else(|e| panic!("{label}: {e}"));
+    let ack = tokio::time::timeout(std::time::Duration::from_secs(10), socket.next())
+        .await
+        .unwrap_or_else(|_| panic!("{label}: no answer"));
+    match ack {
+        Some(Ok(Message::Text(text))) => assert!(text.contains("KeepAlive"), "{label}: {text}"),
+        other => panic!("{label}: expected the acknowledgement, got {other:?}"),
+    }
+}
+
+/// `SessionManager.Logout(Device)` → `OnSessionEnded` → `SessionInfo.DisposeAsync`:
+/// a device's sign-out closes every socket its session has open, whichever way
+/// it is signed out, and no other device's.
+#[tokio::test]
+async fn signing_a_device_out_closes_its_open_sockets() {
+    let s = signed_in_twice().await;
+    let addr = serve(&s.router).await;
+    let mut admin = open_socket(addr, &s.admin).await;
+    let mut first_a = open_socket(addr, &s.token_a).await;
+    let mut second_a = open_socket(addr, &s.token_a).await;
+    let mut on_b = open_socket(addr, &s.token_b).await;
+
+    let (status, _) = call_as(
+        &s.router,
+        "POST",
+        "/Sessions/Logout",
+        Some(&s.token_a),
+        DEVICE_A,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_closed(&mut first_a, "first socket of the device that logged out").await;
+    assert_closed(&mut second_a, "its second socket").await;
+    assert_open(&mut on_b, "the user's other device").await;
+
+    let (status, _) = call_as(
+        &s.router,
+        "DELETE",
+        &format!("/Devices?id={DEVICE_B}"),
+        Some(&s.admin),
+        ADMIN_DEVICE,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_closed(&mut on_b, "the deleted device").await;
+    assert_open(&mut admin, "the administrator's device").await;
+}
+
+/// Signing in again on a device replaces its token, so the socket the old token
+/// opened closes, and the new token's stays open.
+#[tokio::test]
+async fn a_same_device_sign_in_closes_its_predecessors_socket() {
+    let s = signed_in_twice().await;
+    let addr = serve(&s.router).await;
+    let mut old = open_socket(addr, &s.token_a).await;
+
+    let renewed = login(&s.router, USER_NAME, USER_PASSWORD, DEVICE_A).await;
+    let mut new = open_socket(addr, &renewed).await;
+    assert_closed(&mut old, "the predecessor's socket").await;
+    assert_open(&mut new, "the new sign-in's socket").await;
 }

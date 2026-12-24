@@ -5144,6 +5144,40 @@ pub const VERIFIED: &[Verified] = &[
     },
     Verified {
         method: "post",
+        path: "/Sessions/Logout",
+        upstream_file: "Jellyfin.Api/Controllers/SessionController.cs",
+        upstream_method: "ReportSessionEnded",
+        ferrofin: "handlers/session.rs report_session_ended (RequireAuth: [Authorize]; the \
+               caller's own token, User.GetToken) → ferrofin-core session_manager.rs logout \
+               (SessionManager.Logout(string): the device holding the token, none for an API \
+               key, whose logout ends nothing) → logout_device (Logout(Device): delete_device, \
+               then report_session_ended for every session whose DeviceId matches ignoring \
+               case, an error logged) → end_session (ReportSessionEnded, OnSessionEnded: the \
+               session leaves the pool, SessionEnded is raised and SessionInfo.DisposeAsync \
+               closes every socket of the session: session_bus.rs disconnect → \
+               handlers/websocket.rs handle_socket, close_ended, WebSocketController.\
+               DisposeAsync and WebSocketConnection.DisposeAsyncCore's NormalClosure, \"System \
+               Shutdown\"; a socket closed so never runs close_if_needed, as Closed is \
+               detached first). The close frame, two sockets on one session and a sign-in \
+               again on the same device compared live with 12.4",
+        date: "2026-12-23",
+        divergences: &[
+            "The session's sockets are closed before the SessionEnded consumers run, where \
+             upstream publishes the event first, so a slow consumer does not keep a revoked \
+             token's socket open. What a consumer sends the ended session (SyncPlay's GroupLeft \
+             to the member that left) is not delivered; upstream's queued SessionEnded handler \
+             races the dispose.",
+            "A socket whose token is signed out while its upgrade is under way is closed; \
+             upstream adds it to a session of the revoked token and serves it. Jellyfin bug \
+             not ported.",
+            MALFORMED_ACTIVITY_TEMPLATE,
+            "The 401 (no or bad token) body is Ferrofin's error shape, not upstream's. Fix \
+             path: gl-666.",
+        ],
+        refs: &[],
+    },
+    Verified {
+        method: "post",
         path: "/Sessions/Playing",
         upstream_file: "Jellyfin.Api/Controllers/PlaystateController.cs",
         upstream_method: "ReportPlaybackStart",
@@ -7372,6 +7406,41 @@ pub const VERIFIED: &[Verified] = &[
         divergences: &[
             "The 400 (nil user id), 403 (update not allowed) and 404 (unknown user) bodies are \
          Ferrofin's error shape, not upstream's. Fix path: gl-666.",
+        ],
+        refs: &[],
+    },
+    Verified {
+        method: "post",
+        path: "/Users/Password",
+        upstream_file: "Jellyfin.Api/Controllers/UserController.cs",
+        upstream_method: "UpdateUserPassword",
+        ferrofin: "handlers/users.rs update_user_password (also behind the hidden \
+               POST /Users/{userId}/Password; JsonBody for the [Required] body; load_user: \
+               GetUserById's 400 for a nil id, an API key's userId ?? User.GetUserId() \
+               included; assert_can_update_user: RequestHelpers.AssertCanUpdateUser with \
+               restrictUserPreferences; CurrentPw asked of a non-administrator and of an \
+               administrator naming their own userId) → ferrofin-core user_manager.rs \
+               authenticate_user (AuthenticateUser, compared in the \
+               /Users/AuthenticateByName row), reset_password and change_password \
+               (UserManager.ResetPassword and ChangePassword: the user lock, the 400 for an \
+               administrator's blank password, the account's provider, an empty password \
+               stored as null, the UserPasswordChanged activity entry) → session_manager.rs \
+               revoke_user_tokens (RevokeUserTokens: every device but the caller's token)",
+        date: "2026-12-23",
+        divergences: &[
+            "ResetPassword from a caller who is not an administrator answers 403; upstream \
+         accepts it. The user can still remove the password with CurrentPw \
+         and an empty NewPw. jellyfin-web offers its Reset Password button to these users \
+         too; refused, it shows no message and never hides its loading spinner. Jellyfin bug \
+         not ported (gl-2255).",
+            "An administrator's ResetPassword revokes the user's tokens, as a change does. \
+         Upstream's reset leaves them working. Jellyfin bug not ported (gl-2255).",
+            "The CurrentPw check is paced by Ferrofin's login backoff (the \
+         /Users/AuthenticateByName row): an address that would wait longer than the limit is \
+         answered as a wrong password.",
+            "The 400 (nil user id, an administrator's blank password), 403 (update or reset not \
+         allowed, wrong current password) and 404 (unknown user) bodies are Ferrofin's error \
+         shape, not upstream's. Fix path: gl-666.",
         ],
         refs: &[],
     },
@@ -11759,10 +11828,10 @@ const OPENSUBTITLES_CHECK_CLEARS_MARK: &str = "OpenSubtitles: a login check \
 /// An activity entry whose template is malformed in the server UI culture
 /// (gl-429), on the rows of the routes whose entries use one: the sign-in
 /// (its AuthenticationFailed, SessionStarted and AuthenticationSucceeded
-/// entries), the playback stop and the subtitle download. The other writers
-/// it reaches (`POST /Users/New`, the account an LDAP-Auth or Single Sign-On
-/// sign-in creates, `DELETE /Users/{userId}`, the SessionEnded of
-/// `POST /Sessions/Logout`, the Single Sign-On extension's refusal) have
+/// entries), the logout (its SessionEnded entry), the playback stop and the
+/// subtitle download. The other writers it reaches (`POST /Users/New`, the
+/// account an LDAP-Auth or Single Sign-On sign-in creates,
+/// `DELETE /Users/{userId}`, the Single Sign-On extension's refusal) have
 /// no `VERIFIED` row yet; it applies to them too.
 const MALFORMED_ACTIVITY_TEMPLATE: &str = "An activity entry whose template is malformed in \
      the server's UICulture (Cornish LabelIpAddressValue and \
