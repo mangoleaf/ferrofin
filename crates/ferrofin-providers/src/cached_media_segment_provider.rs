@@ -100,6 +100,12 @@ impl MediaSegmentProvider for CachedMediaSegmentProvider {
     fn legacy_ids(&self) -> Vec<String> {
         self.legacy_ids.clone()
     }
+    async fn is_enabled(&self) -> bool {
+        matches!(
+            self.plugins.get_plugin(self.plugin_id).await,
+            Ok(Some(plugin)) if plugin.enabled
+        )
+    }
     async fn supports(&self, item: &BaseItemEntity) -> Result<bool, ServiceError> {
         if !BaseItemKind::from_stored_type_name(&item.type_)
             .is_some_and(|kind| self.kinds.contains(&kind))
@@ -319,7 +325,8 @@ mod tests {
     }
 
     /// A producer serves only the kinds it handles, and only while the plugin
-    /// manager reports its plugin enabled: an unknown plugin serves nothing.
+    /// manager reports its plugin enabled: an unknown plugin serves nothing. The
+    /// library options offer it by the same flag.
     #[tokio::test]
     async fn supports_needs_a_handled_kind_and_an_enabled_plugin() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -343,6 +350,7 @@ mod tests {
         ));
         assert_eq!(enabled.name(), "Producer");
         assert_eq!(enabled.legacy_ids(), ["wasm:legacy"]);
+        assert!(enabled.is_enabled().await);
         assert!(
             enabled
                 .supports(&row(BaseItemKind::Episode))
@@ -356,7 +364,14 @@ mod tests {
                 .expect("movie")
         );
 
+        let disabled = cache(crate::plugin_config::tests_support::disabled_plugin(
+            plugin_id,
+            Vec::new(),
+        ));
+        assert!(!disabled.is_enabled().await);
+
         let unknown = cache(Arc::new(DisabledPluginManager));
+        assert!(!unknown.is_enabled().await);
         assert!(
             !unknown
                 .supports(&row(BaseItemKind::Episode))

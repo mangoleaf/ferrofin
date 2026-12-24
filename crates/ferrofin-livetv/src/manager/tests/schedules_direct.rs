@@ -389,6 +389,41 @@ async fn channel_mapping_lists_the_lineups_stations() {
     assert_eq!(five.provider_channel_id.as_deref(), Some("20454"));
 }
 
+/// While SD must not be asked the dialog says why, not that the lineup is
+/// empty, and a mapping that cannot be answered is not stored: trying again
+/// would remove it.
+#[tokio::test]
+async fn channel_mapping_says_why_there_are_no_stations() {
+    let (mgr, upstream, _dir) = setup().await;
+    let id = tuner_and_sd_provider(&mgr, &upstream).await;
+    upstream.answer(RequestMethod::Get, "/status", 403, r#"{"code":4010}"#);
+    let err = mgr
+        .get_channel_mapping_options(&id)
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(&err, ServiceError::Unauthorized(m) if m.contains("save the listings provider")),
+        "{err:?}"
+    );
+    mgr.set_channel_mapping(&id, "tuner", "20454")
+        .await
+        .expect_err("refused");
+    let stored = mgr.listing_provider_by_id(&id).await.expect("provider");
+    assert_eq!(stored.channel_mappings.len(), 0);
+}
+
+/// A restart on a day whose limit was reached reads the marker file, and the
+/// refresh does not log in to learn it again.
+#[tokio::test]
+async fn a_refresh_on_a_limited_day_does_not_log_in() {
+    let (mgr, upstream, dir) = setup().await;
+    tuner_and_sd_provider(&mgr, &upstream).await;
+    let now = Utc::now().format("%Y-%m-%dT%H:%M:%S%.6f0Z").to_string();
+    std::fs::write(dir.path().join("sd-metadata-limit.txt"), now).expect("marker");
+    mgr.refresh_guide().await.expect("refresh");
+    assert_eq!(upstream.sent("/token").len(), 0);
+}
+
 fn airing_at(offset_minutes: i64) -> String {
     use chrono::Timelike as _;
     (Utc::now() + Duration::minutes(offset_minutes))
@@ -543,7 +578,7 @@ async fn an_unavailable_schedules_direct_keeps_the_stored_guide() {
     mgr.refresh_guide().await.expect("first refresh");
     assert_eq!(count(&mgr).await, 1);
 
-    upstream.answer(RequestMethod::Post, "/schedules", 400, r#"{"code":4100}"#);
+    upstream.answer(RequestMethod::Post, "/schedules", 403, r#"{"code":4009}"#);
     mgr.refresh_guide().await.expect("limited refresh");
     assert_eq!(count(&mgr).await, 1, "the stored guide is kept");
     mgr.refresh_guide().await.expect("refresh within the limit");
@@ -853,6 +888,34 @@ async fn a_refusal_in_a_200_keeps_the_stored_airings_and_their_timers(
         mgr.get_timer(&timer).await.expect("timer").is_some(),
         "the scheduled recording is kept"
     );
+}
+
+/// While SD says it is offline nothing it would answer is read: here a station
+/// without programmes, which would clear the guide.
+#[tokio::test]
+async fn an_offline_service_keeps_the_stored_airings() {
+    let (mgr, upstream, _dir, _timer) = a_stored_airing_with_a_timer().await;
+    let stored = airings(&mgr).await;
+    upstream.answer(
+        RequestMethod::Get,
+        "/status",
+        200,
+        r#"{"systemStatus":[{"status":"Offline"}]}"#,
+    );
+    upstream.answer(
+        RequestMethod::Post,
+        "/schedules",
+        200,
+        r#"[{"stationID":"20454","programs":[]}]"#,
+    );
+    // A save forgets the last status check, which else counts for ten minutes.
+    let save = mgr
+        .schedules_direct
+        .validate(&sd_account(), false, false)
+        .await;
+    save.expect("saved");
+    mgr.refresh_guide().await.expect("offline refresh");
+    assert_eq!(airings(&mgr).await, stored);
 }
 
 /// The other side of the rule above: a station that answers without a code

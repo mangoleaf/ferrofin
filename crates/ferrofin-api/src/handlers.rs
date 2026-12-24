@@ -1512,6 +1512,22 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              code is read as no airings on that day, as v12.4 does; #18048 fails the station \
              or serves the cached copy. Re-check against the release that ships it. Fix path \
              for the cache: gl-2137.",
+            "Schedules Direct is left alone as jellyfin/jellyfin#18048 leaves it, merged after \
+             v12.4 and in no release yet: /status is asked before any guide data, at most \
+             every 10 minutes, and an offline service (there, or code 3000) for an hour; too \
+             many logins (4009) for 24 hours; and too many addresses (4010) until the provider \
+             is saved again. As there, these pauses leave an image alone, which has its own rule \
+             (the images row); 4009 and 4010 also set the day's image limit, which stops it; and \
+             the code of a refused image goes through the same table. v12.4 has no status \
+             check, waits 30 minutes for 3000, sets only the daily limits for 4009 and 4010 (it \
+             logs in again 30 minutes after a login \
+             refused with a 4xx, and at once after one refused inside a 200), takes a 403 with an \
+             unknown code for an expired token, and reads 4100 (a limit on lineup changes) as one \
+             on guide data. Ferrofin alone also waits 30 minutes after a login refused inside a \
+             200 with a code that has no rule of its own, sends one login for callers that \
+             wait for it together, and drops only the token that was rejected, by a request or \
+             in an image's URL, where #18048 drops every token. Re-check against the release \
+             that ships it.",
         ],
     },
     VerifiedSubsystem {
@@ -3547,6 +3563,10 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              episode_run_time is empty as no runtime; upstream stores 0 for both, which \
              keeps a later provider (OMDb, TheTVDB) from filling them. Jellyfin bug not \
              ported.",
+            "Under es-419 with no metadata country set, the scan asks for the image languages \
+             es,null,en (GetImageLanguagesParam of jellyfin/jellyfin#18072, merged after \
+             v12.4 and in no release yet); v12.4 asks for es-419,null,en, where es-419 matches \
+             no image.",
         ],
     },
     VerifiedSubsystem {
@@ -4147,16 +4167,17 @@ const PLUGINS_CONFIGURATION_STORAGE: &str = "The configuration is stored as JSON
 
 /// What the two toggle rows answer that upstream reports as Restart.
 const PLUGINS_TOGGLE_AT_ONCE: &str = "A toggle takes effect at once: a WASM plugin's or \
-     compiled-in extension's tasks, events, lookups and pages, and OpenSubtitles' subtitle \
-     provider (its searches, downloads and place in the subtitle fetchers and an item's \
-     provider list), follow it at once. GET /Plugins answers Restart after an enable that turned \
-     the plugin on, until the next start, since jellyfin-web's plugin page shows its switch on \
-     after an enable only for Restart (gl-2069); LDAP-Auth's adoption import, which enables the \
-     plugin at the boot, counts as one. A disable reports Disabled, and an enable that changes \
-     nothing leaves the status as it was. Upstream's ProcessAlternative sets RestartRequired \
-     after every toggle, an unchanged one included, so the plugin keeps running as it was until \
-     the restart and GET /Plugins reports Restart, and enabling one installed version \
-     supersedes another. Fix path: gl-729.";
+     compiled-in extension's tasks, events, lookups and pages and its place in the library \
+     options, and OpenSubtitles' subtitle provider (its searches, downloads and place in the \
+     subtitle fetchers and an item's provider list), follow it at once. GET /Plugins answers \
+     Restart after an enable that turned the plugin on, until the next start, since \
+     jellyfin-web's plugin page shows its switch on after an enable only for Restart (gl-2069); \
+     LDAP-Auth's adoption import, which enables the plugin at the boot, counts as one. A disable \
+     reports Disabled, and an enable that changes nothing leaves the status as it was. \
+     Upstream's ProcessAlternative sets RestartRequired after every toggle, an unchanged one \
+     included, so the plugin keeps running as it was until the restart and GET /Plugins \
+     reports Restart, and enabling one installed version supersedes another. Fix path: \
+     gl-729.";
 
 /// The toggle rows on an in-tree provider.
 const PLUGINS_TOGGLE_IN_TREE: &str = "A toggle that changes an in-tree provider's status \
@@ -4556,6 +4577,12 @@ const REMOTE_IMAGES_DIVERGENCES: &[&str] = remote_image_provider_divergences!(
      parts (fil, zh-Hans-CN, set through the API) an image whose code is the tag's first two \
      letters is labelled with the tag and ranked first; v12.4 has no such step. Fix path: \
      gl-1716.",
+    "Under es-419 a Spanish TheMovieDb image of any country but Spain, and under de-CH, \
+     fr-CH or it-CH one in that language of any other country, is labelled with the preferred \
+     language, so it is listed first, and a refresh or a scan takes it (IsRequestedRegion of \
+     jellyfin/jellyfin#18072, merged after v12.4 and in no release yet); v12.4 labels each \
+     with its own country (es-MX, es-AR, de-DE), leaves it out unless includeAllLanguages is \
+     set, and takes the English one.",
     "TheAudioDB's artist artwork needs the artist's MusicBrainz id, where \
      AudioDbArtistImageProvider falls back to its TheAudioDB id (artist.php). Fix path: \
      gl-497.",
@@ -4683,7 +4710,9 @@ macro_rules! item_delete_tail {
          DeleteItem: under the item's refresh and metadata locks; the kinds::can_delete \
          backstop, which a by-name item passes only with allow_item_by_name, as upstream asks \
          an API key nothing; promote_alternate_version for a primary video's versions and \
-         detach_alternate_version for a version; delete_row: the metadata folders \
+         detach_alternate_version for a version, the promoted version and those under it, or \
+         the deleted version's primary, stamped (DateLastSaved) and announced (ItemUpdated); \
+         delete_row: the metadata folders \
          (GetMetadataPaths, failures logged), then delete_item_files over item_deletion.rs \
          delete_paths (GetDeletePaths with Video's and Episode's overrides) and \
          delete_item_paths (DeleteItemPath: a missing path skipped, the first path's failure a \
@@ -4693,6 +4722,13 @@ macro_rules! item_delete_tail {
          recording being the item upstream"
     };
 }
+
+/// What the saves of the videos a delete regroups leave out.
+const ITEM_DELETE_VERSION_SAVE_DIVERGENCE: &str = "Deleting a version only stamps and announces \
+     its primary, and deleting a primary only the promoted version and those under it; upstream \
+     saves them with UpdateToRepositoryAsync(MetadataEdit), which also runs the metadata savers \
+     and measures every local image again. As POST /Videos/MergeVersions saves its videos (owner \
+     decision 2026-12-23 for the merge and split).";
 
 /// The divergences both item delete rows share.
 const ITEM_DELETE_PROTECTED_DIVERGENCE: &str = "An item whose path is a library location, a \
@@ -6442,6 +6478,13 @@ pub const VERIFIED: &[Verified] = &[
          ChannelMappings element once a listed tuner channel's lookup reaches it, and its \
          channel-mapping save always does (a NullReferenceException). Jellyfin bug not \
          ported.",
+            "Ahead of the pin (gl-2136), from jellyfin/jellyfin#18048, in no release yet: a \
+         save that validates the login or the lineup fails while Schedules Direct says it is \
+         offline, and fails when Schedules Direct refuses to add the lineup, which v12.4 only \
+         logs. When the status check learns that the account is refused, a save that \
+         validates only the lineup is a 401 that says why; upstream's is a 400 for the \
+         missing token. A save that validates neither asks nothing, as in v12.4; #18048 logs in for \
+         the status check there too.",
             "The 400 (an XMLTV provider with no Path, a Schedules Direct save missing its \
              Username, Password or ListingsId), 401 (Schedules Direct refuses the login) and 404 \
              (an unknown or missing Type, or an XMLTV file that is not there) bodies are \
@@ -6502,6 +6545,9 @@ pub const VERIFIED: &[Verified] = &[
             "The country and postal code are percent-encoded into Schedules Direct's \
          headends query; upstream concatenates them raw, so a value holding `&` or `#` \
          changes the query. Jellyfin bug not ported.",
+            "Ahead of the pin (gl-2136), from jellyfin/jellyfin#18048, in no release yet: while \
+         Schedules Direct says it is offline the answer is a 500 that says so, and the \
+         headends are not asked for. #18048 answers a 401 for the rest of that hour.",
             "An XMLTV provider with no Path (only an adopted livetv.xml stores one) is read \
          from a stale cached copy; upstream's GetXml dereferences the null Path before it \
          falls back to one (a NullReferenceException 500). With no copy cached both answer \
@@ -6832,6 +6878,11 @@ pub const VERIFIED: &[Verified] = &[
             "An M3U entry with neither tvg-id nor channel-id is matched to the guide by its \
          display name (or a CUID attribute) as its TunerChannelId; upstream's is null, so its \
          match goes on to the number. Fix path: gl-751.",
+            "Ahead of the pin (gl-2136), from jellyfin/jellyfin#18048, in no release yet: while \
+         Schedules Direct must not be asked (no credentials, a refused login or account, an \
+         offline service) the answer is an error, a 500 when it is offline and a 401 that \
+         says why otherwise. #18048 answers a 401 for the rest of the offline hour, and v12.4 \
+         lists no provider channels.",
             "An XMLTV guide declaring an encoding name the WHATWG labels know but .NET's \
          encoding table does not is decoded, where upstream's XmlReader refuses it and the \
          options answer 500. Fix path: gl-939.",
@@ -6870,18 +6921,17 @@ pub const VERIFIED: &[Verified] = &[
         ferrofin: "handlers/live_tv.rs set_channel_mapping (RequireAdmin for \
                RequiresElevation; SetChannelMappingDto::validation, each [Required] member \
                left out, null or blank a 400) → ferrofin-livetv manager.rs set_channel_mapping \
-               (listing_provider_by_id, the channelMappingExists toggle, \
+               (listing_provider_by_id, provider_channels, the channelMappingExists toggle, \
                store_listing_provider as SaveConfiguration, without the XMLTV cache \
                invalidation SaveListingProvider adds, channels_for_listings_provider, \
-               provider_channels, mapping.rs tuner_channel_mapping), then, before the 404 for \
+               mapping.rs tuner_channel_mapping), then, before the 404 for \
                a tuner channel no lineup has, queue_guide_refresh, the DELETE \
                /LiveTv/TunerHosts row's (ListingsManager.SetChannelMapping, \
                CancelIfRunningAndQueue<RefreshGuideScheduledTask>). The tuner list and the \
                match ladder are the ChannelMappingOptions row's, so a mapping keyed \
                hdhr_{GuideNumber} applies since gl-1751, and so is the guide read: a local \
-               XMLTV file or directory that is not there, with no copy cached, is a 404 after \
-               the pair is stored and before the refresh is queued, as upstream's \
-               FileNotFoundException is",
+               XMLTV file or directory that is not there, with no copy cached, is a 404, as \
+               upstream's FileNotFoundException is, and queues no refresh",
         date: "2026-11-26",
         divergences: &[
             "A ProviderId that names no listings provider is a 404 before anything is stored, \
@@ -6892,7 +6942,13 @@ pub const VERIFIED: &[Verified] = &[
             "An M3U entry with neither tvg-id nor channel-id is matched to the guide by its \
          display name (or a CUID attribute) as its TunerChannelId; upstream's is null, so its \
          match goes on to the number. Fix path: gl-751.",
-            "The guide's channels are read, after the pair is stored, with the \
+            "Ahead of the pin (gl-2136), from jellyfin/jellyfin#18048, in no release yet: while \
+         Schedules Direct must not be asked, the answer is the ChannelMappingOptions row's error. v12.4 \
+         answers the row without a provider channel.",
+            "The guide's channels are read before the pair is stored, so a save that cannot \
+         read them stores nothing. Upstream stores the pair, then fails, and its toggle \
+         removes the pair when the save is tried again. Jellyfin bug not ported.",
+            "The guide's channels are read with the \
          ChannelMappingOptions row's XMLTV differences: encoding names .NET does not know \
          (gl-939) and undeclared namespace prefixes (gl-942) are read where upstream answers \
          500, a <tv> with programmes but no channel followed by something not well-formed is \
@@ -9995,6 +10051,59 @@ pub const VERIFIED: &[Verified] = &[
     },
     Verified {
         method: "get",
+        path: "/Libraries/AvailableOptions",
+        upstream_file: "Jellyfin.Api/Controllers/LibraryController.cs",
+        upstream_method: "GetLibraryOptionsInfo",
+        ferrofin: "handlers/library.rs get_available_options (FirstTimeSetupOrAuth, \
+               Policies.FirstTimeSetupOrDefault; representative_item_types, \
+               GetRepresentativeItemTypes; the media segment providers for a Video or an \
+               Audio type only, MediaSegmentManager.GetSupportedProviders, as ferrofin-core \
+               media_segment_manager.rs enabled_segment_providers lists them) → \
+               ferrofin-providers provider_manager.rs get_library_options_info (a disabled \
+               plugin's named metadata source left out) → \
+               library_options.rs library_options_info (GetAllMetadataPlugins' summaries as \
+               the providers() registry: each list from the representative types' own \
+               providers, once by name; default_enabled_for: IsSaverEnabledByDefault, \
+               IsMetadataFetcherEnabledByDefault and IsImageFetcherEnabledByDefault; the \
+               fetchers and the readers in GetMetadataProvidersInternal's and \
+               GetImageProvidersInternal's order over new LibraryOptions(): the server-wide \
+               MetadataOptions order, IHasOrder, registration; fetched_image_types in the image \
+               fetchers' order, the extractors last; the similarity providers \
+               remote first, only the local ones ticked) → ferrofin-model configuration.rs \
+               default_image_options (TypeOptions.DefaultImageOptions)",
+        date: "2026-12-23",
+        divergences: &[
+            "TheTVDB (series, seasons and episodes), fanart.tv (movies, series and seasons), \
+             Open Subtitles, LrcLib Lyrics and Intro Skipper are listed, and the image types \
+             the first two supply are supported, without a plugin installed: Ferrofin \
+             compiles them in (CLAUDE.md, Current scope), where stock v12.4 lists them only \
+             with their plugins.",
+            "TheTVDB plugin's movie providers and its Missing Episode Fetcher (series) are not \
+             ported, so neither is listed where Jellyfin with the plugin lists them. Fix \
+             paths: gl-1405 (movies), gl-2254 (missing episodes).",
+            "fanart.tv is named FanArt, where the Fanart plugin's providers are named Fanart. \
+             Fix path: gl-1990.",
+            "fanart.tv is not listed for box sets, music videos, artists and albums, nor the \
+             image types only it supplies, where the plugin supports them. Fix path: gl-1991.",
+            "A season's fanart.tv and TheMovieDb providers, which tie on IHasOrder (1), are \
+             listed TheMovieDb first, and the season's SupportedImageTypes in that order; \
+             Jellyfin registers plugin assemblies first, so with the Fanart plugin it lists \
+             Fanart first (seen on 12.4 with Fanart 15). Fix path: gl-2001.",
+            "A WASM plugin's metadata source is listed as an image fetcher of its types too, \
+             and adds nothing to SupportedImageTypes: its interface names no image types. Fix \
+             path: gl-1992.",
+            "A disabled plugin's subtitle, media segment and metadata providers are dropped at \
+             once, upstream's at the restart. Fix path: gl-729.",
+            "The 401 (no or bad token, a disabled user) and 403 (a user without remote access, \
+             from outside the LAN) bodies are Ferrofin's error shape, not upstream's. Fix \
+             path: gl-666.",
+            "HEAD is answered as GET is, where the [HttpGet]-only action answers 405. Fix \
+             path: gl-1840.",
+        ],
+        refs: &["query-binding"],
+    },
+    Verified {
+        method: "get",
         path: "/Library/MediaFolders",
         upstream_file: "Jellyfin.Api/Controllers/LibraryController.cs",
         upstream_method: "GetMediaFolders",
@@ -11569,13 +11678,14 @@ pub const VERIFIED: &[Verified] = &[
             item_delete_tail!(),
             " → 204"
         ),
-        date: "2026-12-21",
+        date: "2026-12-23",
         divergences: &[
             ITEM_DELETE_PROTECTED_DIVERGENCE,
             ITEM_DELETE_PROTECTED_TARGET_DIVERGENCE,
             ITEM_DELETE_UNSCANNED_DIVERGENCE,
             ITEM_DELETE_API_KEY_ROOTS_DIVERGENCE,
             ITEM_DELETE_BY_NAME_FOLDER_DIVERGENCE,
+            ITEM_DELETE_VERSION_SAVE_DIVERGENCE,
             "The 400 (a nil id), 401 and 404 bodies are Ferrofin's error shape, not upstream's. \
              Fix path: gl-666.",
         ],
@@ -11595,7 +11705,7 @@ pub const VERIFIED: &[Verified] = &[
             item_delete_tail!(),
             " → 204"
         ),
-        date: "2026-12-21",
+        date: "2026-12-23",
         divergences: &[
             "A malformed id in ids is a 400 before anything is deleted; upstream's \
              CommaDelimitedCollectionModelBinder drops it and deletes the rest. Fix path: gl-884.",
@@ -11609,6 +11719,7 @@ pub const VERIFIED: &[Verified] = &[
             ITEM_DELETE_UNSCANNED_DIVERGENCE,
             ITEM_DELETE_API_KEY_ROOTS_DIVERGENCE,
             ITEM_DELETE_BY_NAME_FOLDER_DIVERGENCE,
+            ITEM_DELETE_VERSION_SAVE_DIVERGENCE,
             "The 400 (a nil or malformed id), 401 and 404 bodies are Ferrofin's error shape, not \
              upstream's. Fix path: gl-666.",
         ],
@@ -11939,13 +12050,13 @@ pub const VERIFIED: &[Verified] = &[
                other video naming it as PrimaryVersionId that is not one of its local versions; \
                each, then the primary, through item_persistence_service.rs \
                set_primary_version_id(None): SetPrimaryVersionId(null)'s PresentationUniqueKey \
-               and the version's link rows removed; local versions stay grouped; each, then the \
-               primary, saved with UpdateToRepositoryAsync(MetadataEdit) as \
-               ProviderManager::update_to_repository: the metadata savers, DateLastSaved, \
-               UpdateImagesAsync and ItemUpdated, which LibraryChangedNotifier sends as \
-               ItemsUpdated) → 204",
-        date: "2026-12-20",
-        divergences: &[ITEM_ID_ERROR_BODIES],
+               and the version's link rows removed; local versions stay grouped; then each, and \
+               last the primary, also with nothing to split, through \
+               item_persistence_service.rs touch_item_updated for \
+               UpdateToRepositoryAsync(MetadataEdit): DateLastSaved and ItemUpdated, which \
+               LibraryChangedNotifier sends as ItemsUpdated) → 204",
+        date: "2026-12-23",
+        divergences: &[VERSION_LINK_SAVE_DIVERGENCE, ITEM_ID_ERROR_BODIES],
         refs: &["access-filtering"],
     },
     Verified {
@@ -11970,15 +12081,20 @@ pub const VERIFIED: &[Verified] = &[
                the widest by the Width column, which the probe writes from the first video \
                stream as FFProbeVideoInfo does, the first of equals; each other video through \
                item_persistence_service.rs set_primary_version_id(primary): SetPrimaryVersionId's \
-               PresentationUniqueKey and its LinkedAlternateVersion row under the primary; each \
-               saved with UpdateToRepositoryAsync(MetadataEdit) as \
-               ProviderManager::update_to_repository whether its pointer moved or not; \
+               PresentationUniqueKey and its LinkedAlternateVersion row under the primary; \
                reroute_linked_children for RerouteLinkedChildReferencesAsync; its own versions' \
-               rows moved under the primary, and the video saved again when it had any; the \
-               primary saved last: the metadata savers, DateLastSaved, UpdateImagesAsync and \
-               ItemUpdated, which LibraryChangedNotifier sends as ItemsUpdated) → 204",
-        date: "2026-12-22",
+               rows moved under the primary; then each video that changed, and last the primary, \
+               through item_persistence_service.rs touch_item_updated for \
+               UpdateToRepositoryAsync(MetadataEdit): DateLastSaved and ItemUpdated, which \
+               LibraryChangedNotifier sends as ItemsUpdated) → 204",
+        date: "2026-12-23",
         divergences: &[
+            VERSION_LINK_SAVE_DIVERGENCE,
+            "Each video is saved once: one that had versions of its own is not saved a second \
+         time, one linked to the primary already is saved only when versions move off it or \
+         when no link was left to write (then with every merged version of the primary), and the \
+         versions that move to the primary are saved too. Upstream saves every video named, one with versions of its own twice, and \
+         announces no version that moves (owner decision 2026-12-23).",
             "A malformed id is a 400; upstream's CommaDelimitedCollectionModelBinder drops it. \
          Fix path: gl-884.",
             "A primary that is itself a version of another video leaves that group: its \
@@ -11997,6 +12113,14 @@ pub const VERIFIED: &[Verified] = &[
         refs: &["access-filtering", "query-binding"],
     },
 ];
+
+/// What the saves of a version merge and split leave out.
+const VERSION_LINK_SAVE_DIVERGENCE: &str = "The saves come after every link is written and only \
+     stamp DateLastSaved and announce the video. Upstream's UpdateToRepositoryAsync(MetadataEdit) \
+     also runs the metadata savers, opens every local image to measure and hash it again \
+     (UpdateImagesAsync), and saves the video's local versions with its details; a version link \
+     changes none of what these write, so an NFO is left as it is. Parity at the cost of speed is \
+     not the goal (owner decision 2026-12-23).";
 
 /// How a box set's collection.xml dates differ, for the rows whose save writes it.
 const BOX_SET_XML_DATES_DIVERGENCE: &str = "collection.xml writes <Added> and <PremiereDate> in \

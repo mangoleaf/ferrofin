@@ -85,24 +85,36 @@ fn the_invalid_uri_limit_blocks_and_drops_the_url() {
 }
 
 /// `ReportImageDownloadFailure_TokenCode_DoesNotBlockTheDay`, and the next
-/// request logs in again.
+/// request logs in again when the token in use is the one the image was refused
+/// with. An image URL stored with an older token says nothing about it, and
+/// every login counts against the account (upstream drops both).
 #[rstest]
-#[case(1004, "TOKEN_MISSING")]
-#[case(1010, "INVALID_TOKEN")]
-#[case(4006, "TOKEN_EXPIRED")]
+#[case::missing(1004, "TOKEN_MISSING", true)]
+#[case::invalid(1010, "INVALID_TOKEN", true)]
+#[case::expired(4006, "TOKEN_EXPIRED", true)]
+#[case::an_older_token(4006, "TOKEN_EXPIRED", false)]
 #[tokio::test]
-async fn a_token_code_does_not_block_the_day(#[case] code: i32, #[case] response: &str) {
+async fn a_token_code_does_not_block_the_day(
+    #[case] code: i32,
+    #[case] response: &str,
+    #[case] in_use: bool,
+) {
     let (fake, _dir, sd) = setup();
     fake.login_ok();
-    sd.validate(&info(), true, false).await.expect("login");
+    let token = sd.get_token(&info()).await.expect("login").expect("token");
+    let url = if in_use {
+        IMAGE_URL.replace("abc", &token)
+    } else {
+        IMAGE_URL.to_owned()
+    };
 
-    let action =
-        sd.report_image_download_failure(IMAGE_URL, Some(403), &error_body(code, response));
+    let action = sd.report_image_download_failure(&url, Some(403), &error_body(code, response));
 
     assert_eq!(action, Action::RemoveImage);
-    assert!(sd.can_download_image(IMAGE_URL));
+    assert!(sd.can_download_image(&url));
     let _ = sd.get_channels(&with_lineup()).await;
-    assert_eq!(fake.sent("/token").len(), 2, "the stale token is dropped");
+    let logins = if in_use { 2 } else { 1 };
+    assert_eq!(fake.sent("/token").len(), logins);
 }
 
 /// `ReportImageDownloadFailure_UnreadableBody_FallsBackToFailureStreak`; a

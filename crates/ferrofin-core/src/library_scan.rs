@@ -262,7 +262,8 @@ type GroupKey = (String, String, Option<String>);
 type SeasonKey = (String, i32, Option<String>);
 
 /// One TMDB `/tv/{id}/season/{n}/episode/{m}/images` request: the series'
-/// TMDB id, the season and episode numbers and the TMDB language.
+/// TMDB id, the season and episode numbers and the preferred metadata language
+/// its images are labelled by.
 type EpisodeImagesKey = (i64, i32, i32, Option<String>);
 
 /// An episode `/images` request started early: its answer and the failed
@@ -16036,8 +16037,9 @@ impl LibraryScanner {
             effective_locale: Some(&locale),
             ..policy
         };
-        let language =
-            ferrofin_providers::tmdb::normalize_language(Some(&locale.0), Some(&locale.1));
+        // `GetPreferredMetadataLanguage()`, not TMDB's form of it: the image
+        // providers label and rank by the raw code.
+        let language = &locale.0;
         let item_dir = own_art_dir_of(&meta_root.resolve(), entity);
         let short = entity.type_.rsplit('.').next().unwrap_or(&entity.type_);
 
@@ -16059,14 +16061,7 @@ impl LibraryScanner {
                         None
                     };
                     match id {
-                        Some(id) => {
-                            tmdb.image_candidates(
-                                TmdbKind::Movie,
-                                id,
-                                language.as_deref().unwrap_or("en"),
-                            )
-                            .await
-                        }
+                        Some(id) => tmdb.image_candidates(TmdbKind::Movie, id, language).await,
                         None => Vec::new(),
                     }
                 } else {
@@ -16142,7 +16137,7 @@ impl LibraryScanner {
                     tvdb_art.map_or_default(ferrofin_providers::TvdbSeriesDetails::download_images),
                 )];
                 let images = if policy.image_enabled(short, fetcher_names::TMDB) {
-                    Self::series_tmdb_images(tmdb, entity, cache, language.as_deref()).await
+                    Self::series_tmdb_images(tmdb, entity, cache, language).await
                 } else {
                     Vec::new()
                 };
@@ -16194,7 +16189,7 @@ impl LibraryScanner {
         tmdb: &TmdbClient,
         entity: &BaseItemEntity,
         cache: &mut ArtworkCache,
-        language: Option<&str>,
+        language: &str,
     ) -> Vec<RemoteImage> {
         let known = cache.series_tmdb.get(&entity.id).copied().or_else(|| {
             cache
@@ -16206,8 +16201,7 @@ impl LibraryScanner {
             return Vec::new();
         };
         cache.series_tmdb.insert(entity.id.clone(), id);
-        tmdb.image_candidates(TmdbKind::Series, id, language.unwrap_or("en"))
-            .await
+        tmdb.image_candidates(TmdbKind::Series, id, language).await
     }
 
     /// The `/tv/{id}/season/{n}` response for one season, fetched once while
@@ -16474,11 +16468,7 @@ impl LibraryScanner {
         fetch: ImageFetch,
         current: &[ItemImageInfo],
     ) -> Vec<ItemImageInfo> {
-        let language = ferrofin_providers::tmdb::normalize_language(
-            Some(&preferred_language(entity, policy)),
-            Some(&policy.country_code()),
-        );
-
+        let language = preferred_language(entity, policy);
         let preferences =
             ferrofin_providers::image_policy::ImageAcquisitionPolicy::new(policy.options, short);
         if short == "Season" {
@@ -16516,13 +16506,10 @@ impl LibraryScanner {
                         .await
                     {
                         Some((season, episode)) => {
-                            let key = (series, season, episode, language.clone());
+                            let key = (series, season, episode, Some(language.clone()));
                             let images = episode_images(tmdb, cache, &key).await;
                             self.prefetch_next_episode_images(entity, &key, cache);
-                            ferrofin_providers::tmdb::ordered_download_images(
-                                images,
-                                language.as_deref().unwrap_or("en"),
-                            )
+                            ferrofin_providers::tmdb::ordered_download_images(images, &language)
                         }
                         None => Vec::new(),
                     }
@@ -16571,10 +16558,7 @@ impl LibraryScanner {
         current: &[ItemImageInfo],
         preferences: ferrofin_providers::image_policy::ImageAcquisitionPolicy<'_>,
     ) -> Vec<ItemImageInfo> {
-        let request_language = ferrofin_providers::tmdb::normalize_language(
-            Some(&preferred_language(entity, policy)),
-            Some(&policy.country_code()),
-        );
+        let language = preferred_language(entity, policy);
         let images = if policy.image_enabled(short, fetcher_names::TMDB) {
             match (
                 entity.series_id.as_deref(),
@@ -16586,9 +16570,8 @@ impl LibraryScanner {
                 // here: TMDB's response order is not a ranking.
                 (Some(series_id), Some(number)) => match series_tmdb_id_of(cache, series_id) {
                     Some(id) => ferrofin_providers::tmdb::ordered_download_images(
-                        tmdb.season_images(id, number, request_language.as_deref())
-                            .await,
-                        request_language.as_deref().unwrap_or("en"),
+                        tmdb.season_images(id, number, Some(&language)).await,
+                        &language,
                     ),
                     None => Vec::new(),
                 },
@@ -26669,6 +26652,8 @@ mod person_image_tests;
 #[cfg(test)]
 mod plan_paths_tests;
 #[cfg(test)]
+mod tmdb_image_language_tests;
+#[cfg(test)]
 mod tvdb_own_id_tests;
 #[cfg(test)]
 mod unread_series_tests;
@@ -34307,7 +34292,7 @@ mod tests {
         };
         let mut cache = super::ArtworkCache::default();
 
-        let images = LibraryScanner::series_tmdb_images(&tmdb, &series, &mut cache, None).await;
+        let images = LibraryScanner::series_tmdb_images(&tmdb, &series, &mut cache, "en").await;
 
         assert!(images.is_empty(), "{images:?}");
         assert_eq!(

@@ -2574,7 +2574,8 @@ impl FerrofinLiveTvManager {
     ///   `<channel>` elements, numbered from their display-names and falling
     ///   back to the id when none is numeric ([`crate::xmltv::XmltvChannel::listings_number`]).
     /// - Schedules Direct: the lineup's stations ([`SchedulesDirect::get_channels`]);
-    ///   an unavailable SD has none, as upstream's `[]`.
+    ///   an SD that must not be asked is an error that says why, as in
+    ///   jellyfin/jellyfin#18048 (v12.4 answers `[]`).
     ///
     /// The number feeds the by-number arm of the match ladder.
     async fn provider_channels(
@@ -2586,7 +2587,7 @@ impl FerrofinLiveTvManager {
                 .schedules_direct
                 .get_channels(info)
                 .await?
-                .unwrap_or_default()
+                .ok_or_else(|| self.schedules_direct.no_token_error())?
                 .into_iter()
                 .map(sd_epg_channel)
                 .collect());
@@ -3090,6 +3091,7 @@ impl FerrofinLiveTvManager {
                     Ok(Some((source, complete))) => (Some(source), complete),
                     Ok(None) => {
                         tracing::warn!(
+                            reason = self.schedules_direct.unavailable_reason(),
                             "live tv: Schedules Direct is unavailable; keeping the stored guide"
                         );
                         (None, false)
@@ -3154,8 +3156,8 @@ impl FerrofinLiveTvManager {
     /// so SD is asked only for the stations the guide will show (upstream
     /// asks per tuner channel).
     ///
-    /// `Ok(None)` is "SD is unavailable" (an account error, the login
-    /// back-off, the metadata daily limit): the caller keeps the stored guide.
+    /// `Ok(None)` is "SD is unavailable" (an account error, a back-off, the
+    /// metadata daily limit): the caller keeps the stored guide.
     /// v12.4 reads that as stations without airings and drains them, a
     /// Jellyfin bug not ported. The `bool` is whether every bound station
     /// was read.
@@ -3166,6 +3168,11 @@ impl FerrofinLiveTvManager {
         window: (DateTime<Utc>, DateTime<Utc>),
         generation: u64,
     ) -> Result<Option<(GuideSource, bool)>, ServiceError> {
+        // `get_programs` would refuse every station: a restart on such a day
+        // must not cost a login.
+        if self.schedules_direct.is_metadata_limit_active() {
+            return Ok(None);
+        }
         let Some(stations) = self.schedules_direct.get_channels(provider).await? else {
             return Ok(None);
         };
@@ -3791,6 +3798,12 @@ impl LiveTvManager for FerrofinLiveTvManager {
         // A null mapping matches neither test and is kept as stored; upstream's
         // `.Any(...)`, or its `.Where(...)` when `.Any` stops at an earlier
         // match, dereferences it and fails the save, a Jellyfin bug not ported.
+        let info = self.listing_provider_by_id(provider_id).await?;
+        // Read before the pair is stored: upstream stores it first, so when the
+        // guide cannot be read the save fails with the pair kept, and trying
+        // again removes it (a Jellyfin bug not ported).
+        let provider_channels = self.provider_channels(&info).await?;
+        // That read can take a while: a pair saved meanwhile must stay.
         let mut info = self.listing_provider_by_id(provider_id).await?;
         let already = info.channel_mappings.iter().flatten().any(|pair| {
             pair.name
@@ -3820,7 +3833,6 @@ impl LiveTvManager for FerrofinLiveTvManager {
         self.spawn_recording_folders();
 
         let tuner_channels = self.channels_for_listings_provider(&info).await?;
-        let provider_channels = self.provider_channels(&info).await?;
         let epg = EpgChannelData::new(&provider_channels);
 
         // Upstream ends here with `CancelIfRunningAndQueue<RefreshGuideScheduledTask>()`
@@ -9860,7 +9872,7 @@ mod tests {
     /// `ArgumentException`, a `400`. A directory (`UnauthorizedAccessException`)
     /// and a missing `Path` (`NullReferenceException`) stay `500`s. The
     /// lineups, the mapping options and a mapping save all read the guide's
-    /// channels through it; the save stores the pair first. The answer leaves
+    /// channels through it, the save before it stores anything. The answer leaves
     /// the path out, and a stale cached copy is still read. Stored directly: a
     /// save refuses these paths (`Validate`), an adopted `livetv.xml` does not.
     #[tokio::test]
@@ -9917,8 +9929,8 @@ mod tests {
             let stored = mgr.listing_provider_by_id(&id).await.expect("provider");
             assert_eq!(
                 stored.channel_mappings.len(),
-                1,
-                "{path:?}: the pair is stored first"
+                0,
+                "{path:?}: a save that fails stores nothing"
             );
         }
 
@@ -17868,8 +17880,8 @@ mod tests {
 
         *fetcher.body.lock().unwrap() = None;
         // No tuner lists the channel, so no row answers (the handler's 404),
-        // which comes only after the pair is stored and the guide's channels
-        // are read.
+        // which comes only after the guide's channels are read and the pair is
+        // stored.
         assert!(matches!(
             mgr.set_channel_mapping(&id, "m3u_x", "one.tv").await,
             Ok(None)
