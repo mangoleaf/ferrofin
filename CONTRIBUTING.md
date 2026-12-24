@@ -188,6 +188,12 @@ A test that needs a server lives in a test binary named `postgres*` or in a modu
 without testing anything. Set the variable for these alone: `test_db()`, `file_db()` and
 the tests' servers open PostgreSQL then, in every crate.
 
+SQL that is put together at run time is checked when a test runs it on SQLite. A debug build
+panics when one of the server's has no PostgreSQL text ("no PostgreSQL text for …"). With
+`FERROFIN_STATEMENT_LOG` naming a directory it also logs each statement there, and CI has
+PostgreSQL prepare all of them with the types they bound and read.
+`crates/ferrofin-db/tests/postgres_texts/run_time.rs` says how to do that here.
+
 Gate each crate on its own; don't pass multiple `-p` flags to one run (that
 checks the merged total and lets a weak crate hide behind a strong one).
 
