@@ -656,6 +656,14 @@ pub trait DynamicMetadataProvider: Send + Sync {
         false
     }
 
+    /// Whether the plugin behind this source is enabled. The library-options
+    /// fetcher lists leave a disabled plugin's source out, as upstream's
+    /// `PluginManager.LoadAssemblies` never loads a disabled plugin. Default:
+    /// `true`.
+    async fn is_enabled(&self) -> bool {
+        true
+    }
+
     /// Offers metadata for one item, or `Ok(None)` when this source has
     /// nothing to contribute.
     ///

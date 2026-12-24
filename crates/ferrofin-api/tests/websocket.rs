@@ -8,8 +8,8 @@
 //! `Sessions`, `ActivityLogEntry` and `ScheduledTasksInfo` streams.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use ferrofin_api::state::AppState;
 use ferrofin_db::entities::security::DeviceEntity;
@@ -31,6 +31,7 @@ use ferrofin_traits::options::AuthorizationInfo;
 use ferrofin_traits::session::{
     AuthenticationRequest, AuthenticationResultData, SessionEvent, SessionManager,
 };
+use ferrofin_traits::session_bus::{MessageSink, SessionMessageBus, SinkToken};
 use ferrofin_traits::tasks::{TaskManager, TaskSubscription};
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpListener;
@@ -224,10 +225,14 @@ impl AuthService for TokenAuth {
 /// A session manager for the `Sessions` stream: every socket resolves to one
 /// session of [`CALLER`], the events a test sends on `events` reach the
 /// subscribers, and each `get_sessions` snapshot the stream builds is counted.
+/// Once `signed_out`, the socket's token resolves to nothing. `closes` counts
+/// the times a socket ended the session.
 struct StreamingSessions {
     events: broadcast::Sender<SessionEvent>,
     sessions: Vec<SessionInfoDto>,
     builds: AtomicUsize,
+    signed_out: AtomicBool,
+    closes: AtomicUsize,
 }
 
 impl StreamingSessions {
@@ -236,6 +241,8 @@ impl StreamingSessions {
             events: broadcast::channel(64).0,
             sessions,
             builds: AtomicUsize::new(0),
+            signed_out: AtomicBool::new(false),
+            closes: AtomicUsize::new(0),
         })
     }
 
@@ -259,6 +266,9 @@ impl SessionManager for StreamingSessions {
         _device_id: &str,
         _remote_endpoint: &str,
     ) -> Result<SessionInfoDto, ServiceError> {
+        if self.signed_out.load(Ordering::SeqCst) {
+            return Err(ServiceError::unauthorized("signed out"));
+        }
         Ok(SessionInfoDto {
             id: Some("socket-session".to_owned()),
             user_id: CALLER,
@@ -277,6 +287,7 @@ impl SessionManager for StreamingSessions {
         Ok(self.sessions.clone())
     }
     async fn close_if_needed(&self, _session_id: &str) -> Result<(), ServiceError> {
+        self.closes.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
     async fn log_session_activity(
@@ -1021,4 +1032,110 @@ async fn the_task_stream_answers_in_the_upgrade_requests_culture() {
         .expect("a subscribed socket");
     let transition = next_json(&mut socket).await;
     assert_eq!(transition["Data"][0]["Name"], "de", "{transition}");
+}
+
+// ---------------------------------------------------------------------------
+// The end of the session closes its socket (`SessionInfo.DisposeAsync` →
+// `WebSocketController.DisposeAsync`). The whole path, from the sign-out on, is
+// `apps/ferrofin-server/tests/token_revocation.rs`.
+// ---------------------------------------------------------------------------
+
+/// A bus holding the one socket of a test, which says when it is unregistered.
+struct OneSocketBus {
+    sink: Mutex<Option<MessageSink>>,
+    unregistered: tokio::sync::Notify,
+    /// Signs the token out just before the socket registers, as a sign-out
+    /// during the upgrade does: its `disconnect` finds no socket.
+    signs_out: Option<Arc<StreamingSessions>>,
+}
+
+impl OneSocketBus {
+    fn new(signs_out: Option<Arc<StreamingSessions>>) -> Arc<Self> {
+        Arc::new(Self {
+            sink: Mutex::new(None),
+            unregistered: tokio::sync::Notify::new(),
+            signs_out,
+        })
+    }
+}
+
+impl SessionMessageBus for OneSocketBus {
+    fn register(&self, _session_id: String, sink: MessageSink) -> SinkToken {
+        if let Some(sessions) = &self.signs_out {
+            sessions.signed_out.store(true, Ordering::SeqCst);
+        }
+        *self.sink.lock().expect("sink") = Some(sink);
+        0
+    }
+    fn unregister(&self, _session_id: &str, _token: SinkToken) -> bool {
+        self.unregistered.notify_one();
+        self.sink.lock().expect("sink").take().is_none()
+    }
+    fn disconnect(&self, _session_id: &str) {
+        self.sink.lock().expect("sink").take();
+    }
+    fn send(&self, _session_id: &str, message: String) -> bool {
+        let sink = self.sink.lock().expect("sink");
+        sink.as_ref().map(|sink| sink(message)).is_some()
+    }
+    fn is_connected(&self, _session_id: &str) -> bool {
+        self.sink.lock().expect("sink").is_some()
+    }
+}
+
+/// A token signed out between the upgrade's authentication and the socket's
+/// registration is noticed, and the socket closed before it is served. It ends
+/// no session: the one under its id may be a new sign-in's by then.
+#[tokio::test]
+async fn a_sign_out_during_the_upgrade_closes_the_socket() {
+    let sessions = StreamingSessions::new(Vec::new());
+    let bus = OneSocketBus::new(Some(Arc::clone(&sessions)));
+    let addr = serve(state_over(&sessions, true).with_session_bus(bus)).await;
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/socket"))
+        .await
+        .expect("upgrade");
+    let first = tokio::time::timeout(std::time::Duration::from_secs(10), socket.next())
+        .await
+        .expect("a frame in time");
+    assert!(
+        matches!(first, Some(Ok(Message::Close(Some(_))))),
+        "expected a close frame, got {first:?}"
+    );
+    assert_eq!(sessions.closes.load(Ordering::SeqCst), 0);
+}
+
+/// A client that stopped reading leaves its socket's task blocked in a write.
+/// The end of its session must still reach the task, or the socket outlives it
+/// for as long as the client likes.
+#[tokio::test]
+async fn the_end_of_the_session_reaches_a_socket_blocked_in_a_write() {
+    let sessions = StreamingSessions::new(Vec::new());
+    let bus = OneSocketBus::new(None);
+    let state = state_over(&sessions, true).with_session_bus(Arc::clone(&bus) as _);
+    let _socket = connect(state).await;
+
+    // Far more than the kernel buffers of a loopback connection, never read.
+    for _ in 0..200 {
+        assert!(bus.send("socket-session", "x".repeat(256 * 1024)));
+    }
+    let blocked = std::time::Duration::from_millis(500);
+    assert!(
+        tokio::time::timeout(blocked, bus.unregistered.notified())
+            .await
+            .is_err(),
+        "the socket is still served"
+    );
+
+    bus.disconnect("socket-session");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        bus.unregistered.notified(),
+    )
+    .await
+    .expect("the socket's task ended");
+    assert_eq!(
+        sessions.closes.load(Ordering::SeqCst),
+        0,
+        "the session had already ended"
+    );
 }
