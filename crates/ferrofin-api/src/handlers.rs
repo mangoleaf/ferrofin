@@ -4009,16 +4009,17 @@ const PLUGINS_CONFIGURATION_STORAGE: &str = "The configuration is stored as JSON
 
 /// What the two toggle rows answer that upstream reports as Restart.
 const PLUGINS_TOGGLE_AT_ONCE: &str = "A toggle takes effect at once: a WASM plugin's or \
-     compiled-in extension's tasks, events, lookups and pages, and OpenSubtitles' subtitle \
-     provider (its searches, downloads and place in the subtitle fetchers and an item's \
-     provider list), follow it at once. GET /Plugins answers Restart after an enable that turned \
-     the plugin on, until the next start, since jellyfin-web's plugin page shows its switch on \
-     after an enable only for Restart (gl-2069); LDAP-Auth's adoption import, which enables the \
-     plugin at the boot, counts as one. A disable reports Disabled, and an enable that changes \
-     nothing leaves the status as it was. Upstream's ProcessAlternative sets RestartRequired \
-     after every toggle, an unchanged one included, so the plugin keeps running as it was until \
-     the restart and GET /Plugins reports Restart, and enabling one installed version \
-     supersedes another. Fix path: gl-729.";
+     compiled-in extension's tasks, events, lookups and pages and its place in the library \
+     options, and OpenSubtitles' subtitle provider (its searches, downloads and place in the \
+     subtitle fetchers and an item's provider list), follow it at once. GET /Plugins answers \
+     Restart after an enable that turned the plugin on, until the next start, since \
+     jellyfin-web's plugin page shows its switch on after an enable only for Restart (gl-2069); \
+     LDAP-Auth's adoption import, which enables the plugin at the boot, counts as one. A disable \
+     reports Disabled, and an enable that changes nothing leaves the status as it was. \
+     Upstream's ProcessAlternative sets RestartRequired after every toggle, an unchanged one \
+     included, so the plugin keeps running as it was until the restart and GET /Plugins \
+     reports Restart, and enabling one installed version supersedes another. Fix path: \
+     gl-729.";
 
 /// The toggle rows on an in-tree provider.
 const PLUGINS_TOGGLE_IN_TREE: &str = "A toggle that changes an in-tree provider's status \

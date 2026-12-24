@@ -6429,10 +6429,17 @@ impl ProviderManager for LocalProviderManager {
             .metadata_options
             .as_ref()
             .map_or_default(|options| options());
+        // A disabled plugin's fetcher is none a library can pick.
+        let mut dynamic_fetchers = self.dynamic_fetchers.clone();
+        for provider in &self.dynamic_image_providers {
+            if provider.library_gated() && !provider.is_enabled().await {
+                dynamic_fetchers.retain(|(name, _)| name != provider.name());
+            }
+        }
         Ok(crate::library_options::library_options_info(
             item_types,
             is_new_library,
-            &self.dynamic_fetchers,
+            &dynamic_fetchers,
             &global,
         ))
     }
@@ -8878,6 +8885,36 @@ mod tests {
         // parse_ymd reads a valid date and rejects garbage.
         assert!(parse_ymd("1972-03-20").is_some());
         assert!(parse_ymd("not-a-date").is_none());
+    }
+
+    /// A named plugin's fetcher is listed for the kinds it declares while the
+    /// plugin is enabled, and not once it is disabled.
+    #[rstest::rstest]
+    #[case::enabled(true, &["ArtworkPlugin"])]
+    #[case::disabled(false, &[])]
+    #[tokio::test]
+    async fn a_disabled_plugins_fetcher_is_not_offered(
+        #[case] enabled: bool,
+        #[case] expected: &[&str],
+    ) {
+        let mgr = LocalProviderManager::default()
+            .with_dynamic_fetchers(vec![("ArtworkPlugin".to_owned(), vec!["Movie".to_owned()])])
+            .with_dynamic_image_providers(vec![Arc::new(OrderingArtwork { enabled })]);
+        let options = mgr
+            .get_library_options_info(&["Movie".to_owned()], false)
+            .await
+            .expect("options");
+        for fetchers in [
+            &options.type_options[0].metadata_fetchers,
+            &options.type_options[0].image_fetchers,
+        ] {
+            let listed: Vec<&str> = fetchers
+                .iter()
+                .filter_map(|f| f.name.as_deref())
+                .filter(|name| *name == "ArtworkPlugin")
+                .collect();
+            assert_eq!(listed, expected);
+        }
     }
 
     /// The read-only descriptor queries return empty/default results when the
@@ -12029,7 +12066,7 @@ mod tests {
     #[tokio::test]
     async fn an_extra_refuses_plugin_artwork() {
         let mgr = LocalProviderManager::new(Vec::new())
-            .with_dynamic_image_providers(vec![Arc::new(OrderingArtwork)]);
+            .with_dynamic_image_providers(vec![Arc::new(OrderingArtwork { enabled: true })]);
         let movie = BaseItemEntity {
             type_: "MediaBrowser.Controller.Entities.Movies.Movie".to_owned(),
             ..Default::default()
@@ -17111,7 +17148,9 @@ mod tests {
         assert_eq!(languages, [Some("fr"), Some("en")]);
     }
 
-    struct OrderingArtwork;
+    struct OrderingArtwork {
+        enabled: bool,
+    }
     #[async_trait::async_trait]
     impl ferrofin_traits::providers::DynamicMetadataProvider for OrderingArtwork {
         fn name(&self) -> &'static str {
@@ -17119,6 +17158,9 @@ mod tests {
         }
         fn library_gated(&self) -> bool {
             true
+        }
+        async fn is_enabled(&self) -> bool {
+            self.enabled
         }
         async fn lookup(
             &self,
@@ -17200,7 +17242,7 @@ mod tests {
             .unwrap()
             .insert(item_id, vec![("Tmdb".to_owned(), "603".to_owned())]);
         let mgr = LocalProviderManager::default()
-            .with_dynamic_image_providers(vec![Arc::new(OrderingArtwork)])
+            .with_dynamic_image_providers(vec![Arc::new(OrderingArtwork { enabled: true })])
             .with_remote_images(
                 Arc::new(
                     crate::tmdb::TmdbClient::new()

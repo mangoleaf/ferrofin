@@ -1634,6 +1634,18 @@ impl ferrofin_traits::providers::DynamicMetadataProvider for WasmMetadataProvide
         self.plugin.provider_info.is_some()
     }
 
+    /// Read without the scan's gate cache, so the lists follow a toggle at
+    /// once.
+    async fn is_enabled(&self) -> bool {
+        let Some(cx) = self.collaborators.get() else {
+            return false;
+        };
+        matches!(
+            cx.plugins.get_plugin(self.plugin.descriptor.id).await,
+            Ok(Some(plugin)) if plugin.enabled
+        )
+    }
+
     async fn lookup(
         &self,
         item: &ferrofin_traits::providers::DynamicMetadataLookup,

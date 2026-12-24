@@ -594,7 +594,8 @@ async fn get_available_options(
     }
     options.media_segment_providers = state
         .media_segments
-        .registered_segment_providers()
+        .enabled_segment_providers()
+        .await
         .into_iter()
         .map(
             |provider| ferrofin_model::configuration::LibraryOptionInfoDto {
