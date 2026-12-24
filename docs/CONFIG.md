@@ -8,11 +8,12 @@ are set where the server is started.
 
 Ferrofin is configured three ways, **highest precedence first**:
 
-1. **CLI flags** — `--data-dir`, `--bind`, `--port`, `--published-url`, `--ffmpeg`, `--config`.
+1. **CLI flags** — `--data-dir`, `--bind`, `--port`, `--published-url`, `--ffmpeg`, `--config`, and
+   the [database](#database) flags, `--database-backend` to `--database-ssl-root-cert`.
 2. **`FERROFIN_*` environment variables** — the full surface, below.
 3. **`config.toml`** — an optional file at `{data_dir}/config.toml` (or `--config`/
    `FERROFIN_CONFIG_FILE`). Each key is its variable's stem, lower-cased and prefix-stripped
-   (`FERROFIN_BIND_ADDR` → `bind_addr`), except the six in the table below. The whole file is
+   (`FERROFIN_BIND_ADDR` → `bind_addr`), except those in the table below. The whole file is
    optional; a missing one is not an error. It is TOML and must be named `*.toml`: any other
    name (`config.json`, `config.yaml`, …) is refused.
 
@@ -24,15 +25,26 @@ Ferrofin is configured three ways, **highest precedence first**:
 | `FERROFIN_TVDB_PIN` | `tvdb_subscriber_pin` |
 | `FERROFIN_FANART_KEY` | `fanart_personal_api_key` |
 | `FERROFIN_MUSICBRAINZ_URL` | `musicbrainz_base_url` |
+| `FERROFIN_DATABASE_BACKEND` | `database.backend` |
+| `FERROFIN_DATABASE_HOST` | `database.host` |
+| `FERROFIN_DATABASE_PORT` | `database.port` |
+| `FERROFIN_DATABASE_USER` | `database.user` |
+| `FERROFIN_DATABASE_NAME` | `database.name` |
+| `FERROFIN_DATABASE_PASSWORD` | `database.password` |
+| `FERROFIN_DATABASE_PASSWORD_FILE` | `database.password_file` |
+| `FERROFIN_DATABASE_SSL_MODE` | `database.ssl_mode` |
+| `FERROFIN_DATABASE_SSL_ROOT_CERT` | `database.ssl_root_cert` |
 
-Each setting has exactly one key; the variable's stem is not accepted for these six.
+Each setting has exactly one key; the variable's stem is not accepted for these. The `database.*`
+keys go in a `[database]` section, which comes after every other key ([Database](#database)).
 `FERROFIN_CONFIG_FILE` has no key: it names the file. A key the file cannot hold is ignored with
 a warning at startup that names it, and a key spelled as its variable's stem (`tvdb_pin`) is
 told the key to use (`tvdb_subscriber_pin`). A number or on/off variable whose value does not
 parse (`FERROFIN_PORT=80g`) is ignored with a warning naming it, so what it would outrank
 applies, and a blank one counts as unset; the rows that say so (`FERROFIN_DB_POOL`,
 `FERROFIN_DB_STATEMENT_CACHE`, the cache lifetimes, `FERROFIN_TRICKPLAY_CONCURRENCY`, the login
-backoff's numbers) stop the server on a bad value instead.
+backoff's numbers, the [database](#database) settings but the port) stop the server on a bad value
+instead.
 
 The file is `--config`, else `FERROFIN_CONFIG_FILE` (blank counts as unset), else `config.toml` in the data directory
 that `--data-dir`, `FERROFIN_DATA_DIR` or the default location names, in that order. A
@@ -61,16 +73,17 @@ whether the Ferrofin settings page may change it, and when it may not, why: a fl
 sets it (change those where the server is started), or it is one the web never changes (the
 directories, the ffmpeg and ffprobe executables, the first-boot seed settings,
 `disable_extensions`, `wasm_private_http_allow`, `image_private_http_allow`,
-`subtitle_private_http_allow`), or one
+`subtitle_private_http_allow`, the [database](#database) settings), or one
 jellyfin-web's own Networking and General pages cover. Secrets (the provider keys, the TheTVDB
 PIN, the seed admin password) are reported in plain text, as Jellyfin's plugin settings are, and
-never logged. The route belongs
+never logged. The database password is the exception: it and `database.password_file` are only
+ever reported as `set, not shown`. The route belongs
 to the **Ferrofin Settings** plugin under Dashboard → Plugins and answers `404` while that plugin is
 disabled.
 
 That plugin's settings page shows the report: open it from the plugin's Settings link or the
-dashboard menu's **Ferrofin Settings** entry. It lists the settings in nine tabs (Network, Library,
-Trickplay, Images, Providers, Performance, Logging, Plugins, System), the first open, in a pane
+dashboard menu's **Ferrofin Settings** entry. It lists the settings in ten tabs (Network, Library,
+Trickplay, Images, Providers, Performance, Logging, Plugins, System, Database), the first open, in a pane
 on the left (a row above the settings on a narrow screen). Each setting
 is headed by a readable name, with its `config.toml` key, variable, flag and default on a small
 line below, then its description. A badge beside the name says what sets it, when anything does
@@ -143,6 +156,8 @@ changed. These have no field whatever sets them, each with its reason on the pag
   is set the same way, for the same reason;
 - `subtitle_private_http_allow`: it lets OpenSubtitles download links reach the private addresses
   it lists, so it is set the same way, for the same reason;
+- the [database](#database) settings: changing one from the web could move the server to another
+  database;
 - the settings jellyfin-web's own pages cover: `bind_addr`, `published_url`, `port`, `https_port`
   and `base_url` under Dashboard → Networking, `server_name` and `enable_metrics` under
   Dashboard → General;
@@ -305,6 +320,38 @@ proxy's `X-Forwarded-Proto` and `X-Forwarded-Host`.
 | `FERROFIN_FFMPEG_PROBE_SIZE` | `1G` | Jellyfin's `FFmpeg:probesize`: how many bytes of an input ffmpeg and ffprobe read to find its streams, on the same inputs as `FERROFIN_FFMPEG_ANALYZE_DURATION`, in the same syntax, with the same trade-off. `1M` to `4G` (a value outside logs a warning and is clamped; one that does not parse logs a warning and is ignored). Blank is the default (for a blank value Jellyfin drops the flag; Ferrofin does not); `5M` is ffmpeg's own default. The `config.toml` key is `ffmpeg_probe_size`. |
 | `FERROFIN_MAX_TRANSCODES` | `0` | The most streaming jobs that re-encode the whole server runs at once, `0` to `1024` (a value outside logs a warning and is clamped). `0` means no cap. A job counts when it re-encodes any stream, video or audio, so a copied video with re-encoded audio counts and so does a music transcode; only a job copying every stream, a direct stream or remux, is free. It counts until its ffmpeg exits. Trickplay, chapter images, recordings and library analysis are other work and are not counted. Past the cap, a new job of a signed-in user first ends an idle job of that user on the same device (see `FERROFIN_MAX_TRANSCODES_PER_USER`). If that makes no room the request is refused with `503` and `Retry-After: 10`, before anything is started, and the stream can play once a job ends. Refusals log at `debug`. A job started with an API key counts here, and has no user whose jobs could be ended. Jellyfin has no such cap. The `config.toml` key is `max_transcodes`. |
 | `FERROFIN_MAX_TRANSCODES_PER_USER` | `0` | The most streaming jobs that re-encode one signed-in user runs at once, `0` to `1024`, counted as for `FERROFIN_MAX_TRANSCODES`. `0` means no cap. The user comes from the sign-in, never the request's `userId`, so accounts shared between devices share this cap. An API key has no user and is outside it. Past the cap, the user's idle jobs on the same device are ended first, longest idle first and no more than needed, so "next episode" works while the last episode's job waits to be reaped; if none is idle the request is refused with `503` and `Retry-After: 10`. Idle means no request is reading from the job at that moment. The device is the request's `DeviceId`, which the stream URL from playback info carries from the client's sign-in; a request without one ends nothing. Another device's job is never ended, since a player between two segment requests is idle too: with a cap below the number of devices playing on one account, the next device is refused until a stream ends (a stopped one at once, an abandoned one when it is reaped, about a minute for HLS). Players that share one `DeviceId`, such as two tabs of one browser, count as one device and can still end each other's idle job. Jellyfin has no such cap. The `config.toml` key is `max_transcodes_per_user`. |
+
+## Database
+
+Ferrofin runs on a SQLite file in the data directory, and that needs no setting here. The settings
+below are for running it on a PostgreSQL server, **which is not available in this build yet**:
+`postgres` is accepted and its settings are checked, then the server stops and says so.
+
+```toml
+[database]
+backend = "sqlite"
+```
+
+In `config.toml` the section comes after every other key: TOML puts a key below a `[section]`
+line in that section. The settings are read-only on the settings page, and a change applies after
+a restart.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `FERROFIN_DATABASE_BACKEND` | `sqlite` | The database to run on: `sqlite` or `postgres`. Also `--database-backend`. |
+| `FERROFIN_DATABASE_HOST` | none | Host name or address of the PostgreSQL server; `postgres` needs it. Also `--database-host`. |
+| `FERROFIN_DATABASE_PORT` | `5432` | Port of the PostgreSQL server. A value that is no port is ignored with a warning: Kubernetes sets this variable to a URL when a Service is named `ferrofin-database`. Also `--database-port`. |
+| `FERROFIN_DATABASE_USER` | none | The PostgreSQL user to connect as; `postgres` needs it. Also `--database-user`. |
+| `FERROFIN_DATABASE_NAME` | none | Name of the database on the PostgreSQL server; `postgres` needs it. Also `--database-name`. |
+| `FERROFIN_DATABASE_PASSWORD` | none | The PostgreSQL user's password, taken exactly as written. It has no flag, since every user of the host can read a command line, and it is never logged or reported. |
+| `FERROFIN_DATABASE_PASSWORD_FILE` | none | A file that holds the password instead, such as a mounted secret. It has no flag; its path is never reported. |
+| `FERROFIN_DATABASE_SSL_MODE` | `prefer` | TLS to the PostgreSQL server, by libpq's names: `disable`, `prefer` (when the server offers it), `require`, `verify-ca` (and the certificate is signed by a trusted authority) or `verify-full` (and it names the host). Also `--database-ssl-mode`. |
+| `FERROFIN_DATABASE_SSL_ROOT_CERT` | none | The root certificate the PostgreSQL server's is checked against. Also `--database-ssl-root-cert`. |
+
+A blank value counts as unset. The server stops, naming the setting, on an unknown backend or TLS
+mode, on any other of these settings while the backend is `sqlite`, on a missing host, user or
+name while it is `postgres`, and on a password and a password file both set.
+`FERROFIN_DB_POOL`, [below](#library--database), sizes the connection pool.
 
 ## Library & database
 

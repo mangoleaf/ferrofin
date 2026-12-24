@@ -27,9 +27,14 @@ use ferrofin_mediaencoding::encoder::media_encoder::{
     PROBE_SIZE_RANGE,
 };
 use ferrofin_mediaencoding::transcoding::TranscodeLimits;
+use ferrofin_model::secret::Secret;
 use ferrofin_providers::rate_limit::RequestLimits;
 use ferrofin_providers::{DEFAULT_IMAGE_NEGATIVE_CACHE_TTL_SECS, IMAGE_NEGATIVE_CACHE_TTL_SECS};
 use serde::Deserialize;
+
+pub use database::{DatabaseBackend, DatabaseFlags, DatabaseSettings, SSL_MODES};
+
+mod database;
 
 /// Default TCP port for the HTTP endpoint.
 ///
@@ -116,6 +121,10 @@ pub struct Cli {
     /// `FERROFIN_DATA_DIR`, else the default location) is read if present.
     #[arg(long = "config", value_name = "FILE", global = true)]
     pub config_file: Option<PathBuf>,
+
+    /// The `[database]` settings a flag may set.
+    #[command(flatten)]
+    pub database: DatabaseFlags,
 }
 
 /// The commands `ferrofin-server` runs instead of the server. Each resolves
@@ -142,6 +151,15 @@ const KEYS_NOT_NAMED_BY_STEM: &[(&str, &str)] = &[
     ("FERROFIN_TVDB_PIN", "tvdb_subscriber_pin"),
     ("FERROFIN_FANART_KEY", "fanart_personal_api_key"),
     ("FERROFIN_MUSICBRAINZ_URL", "musicbrainz_base_url"),
+    ("FERROFIN_DATABASE_BACKEND", "database.backend"),
+    ("FERROFIN_DATABASE_HOST", "database.host"),
+    ("FERROFIN_DATABASE_PORT", "database.port"),
+    ("FERROFIN_DATABASE_USER", "database.user"),
+    ("FERROFIN_DATABASE_NAME", "database.name"),
+    ("FERROFIN_DATABASE_PASSWORD", "database.password"),
+    ("FERROFIN_DATABASE_PASSWORD_FILE", "database.password_file"),
+    ("FERROFIN_DATABASE_SSL_MODE", "database.ssl_mode"),
+    ("FERROFIN_DATABASE_SSL_ROOT_CERT", "database.ssl_root_cert"),
 ];
 
 /// The subset of [`Config`] fields that may appear in `config.toml`.
@@ -150,6 +168,7 @@ const KEYS_NOT_NAMED_BY_STEM: &[(&str, &str)] = &[
 /// whole file is optional. Field names are the keys: the `FERROFIN_*` env var
 /// stems (lower-cased, prefix stripped), except those
 /// [`KEYS_NOT_NAMED_BY_STEM`] lists, so the two layers describe the same knobs.
+/// A key in the `[database]` table is `database.<field>` ([`file_keys`]).
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct FileConfig {
@@ -235,6 +254,24 @@ struct FileConfig {
     login_backoff_max_delay_secs: Option<u32>,
     login_backoff_window_mins: Option<u32>,
     login_backoff_max_tracked: Option<u32>,
+    #[serde(rename = "database.backend")]
+    database_backend: Option<String>,
+    #[serde(rename = "database.host")]
+    database_host: Option<String>,
+    #[serde(rename = "database.port")]
+    database_port: Option<u16>,
+    #[serde(rename = "database.user")]
+    database_user: Option<String>,
+    #[serde(rename = "database.name")]
+    database_name: Option<String>,
+    #[serde(rename = "database.password")]
+    database_password: Option<Secret>,
+    #[serde(rename = "database.password_file")]
+    database_password_file: Option<String>,
+    #[serde(rename = "database.ssl_mode")]
+    database_ssl_mode: Option<String>,
+    #[serde(rename = "database.ssl_root_cert")]
+    database_ssl_root_cert: Option<String>,
 }
 
 /// The `db_pool` value in `config.toml`: an explicit SQLite connection count,
@@ -631,6 +668,10 @@ pub struct Config {
     /// password change on first login.
     pub admin_password: String,
 
+    /// The database to run on, as the `[database]` section, its
+    /// `FERROFIN_DATABASE_*` variables and its `--database-*` flags set it.
+    pub database: DatabaseSettings,
+
     /// SQLite connection-pool size override. `None` = `auto` (the sizing
     /// formula in `ferrofin_db`). Resolved `FERROFIN_DB_POOL` env > `db_pool` in
     /// `config.toml` (integer or `"auto"`) > auto, matching the layering of
@@ -973,10 +1014,11 @@ impl Config {
     /// # Errors
     ///
     /// Returns an error if `config.toml` exists but cannot be parsed, if a
-    /// directory cannot be made absolute (a blank one), or if the resolved
-    /// bind address is not a valid IP.
+    /// directory cannot be made absolute (a blank one), if the resolved
+    /// bind address is not a valid IP, or if no server can start on the
+    /// `[database]` settings ([`startable`](Self::startable)).
     pub fn load(cli: Cli) -> anyhow::Result<Self> {
-        Self::load_from(cli, &EnvProvider)
+        Self::load_from(cli, &EnvProvider)?.startable()
     }
 
     /// [`Config::load`] with `vars` in place of the process environment, so a
@@ -994,10 +1036,20 @@ impl Config {
                 (self.0)(key)
             }
         }
-        Self::load_from(cli, &Vars(vars))
+        Self::load_from(cli, &Vars(vars))?.startable()
     }
 
-    /// [`Config::load`] against an injectable environment provider (for tests).
+    /// `self`, when a server can start on its `[database]` settings together
+    /// (`DatabaseSettings::check`). [`load_from`](Self::load_from) leaves this
+    /// out: the settings page loads `config.toml` alone, where a host without
+    /// the backend a variable sets is no mistake.
+    pub(crate) fn startable(self) -> anyhow::Result<Self> {
+        self.database.check()?;
+        Ok(self)
+    }
+
+    /// [`Config::load`] against an injectable environment provider, without
+    /// [`startable`](Self::startable)'s check.
     // One linear layering of CLI > env > file > default per knob; it grows by a
     // line per config field, so the length is inherent (cf. `build_app_state`).
     #[allow(clippy::too_many_lines)]
@@ -1043,6 +1095,8 @@ impl Config {
             }
             (data_dir, config_file, file, found)
         };
+
+        let database = DatabaseSettings::resolve(cli.database, env, &file)?;
 
         let config_dir = env
             .var("FERROFIN_CONFIG_DIR")
@@ -1362,6 +1416,7 @@ impl Config {
             log_format,
             admin_user,
             admin_password,
+            database,
             db_pool,
             db_statement_cache,
             item_values_write_chunk,
@@ -1853,6 +1908,7 @@ impl Config {
             log_format: LogFormat::Json,
             admin_user: "admin".to_owned(),
             admin_password: String::new(),
+            database: DatabaseSettings::default(),
             db_pool: None,
             db_statement_cache: None,
             item_values_write_chunk:
@@ -2472,14 +2528,15 @@ fn load_file_config(path: &Path) -> anyhow::Result<(FileConfig, bool, Vec<String
     let Some(settings) = read_config_file(path)? else {
         return Ok((FileConfig::default(), false, Vec::new()));
     };
-    let warnings = unknown_key_warnings(top_level_keys(&settings, path)?.keys());
-    let file = settings
+    let keys = file_keys(settings, path)?;
+    let warnings = unknown_key_warnings(keys.keys());
+    let file = config::Value::from(keys)
         .try_deserialize()
         .map_err(|e| anyhow::anyhow!("failed to parse config file `{}`: {e}", path.display()))?;
     Ok((file, true, warnings))
 }
 
-/// The keys `config.toml` at `path` holds at its top level, read as
+/// The keys `config.toml` at `path` holds ([`file_keys`]), read as
 /// [`Config::load`] reads the file; none when it does not exist.
 ///
 /// # Errors
@@ -2489,10 +2546,10 @@ pub(crate) fn config_file_keys(path: &Path) -> anyhow::Result<Vec<String>> {
     let Some(settings) = read_config_file(path)? else {
         return Ok(Vec::new());
     };
-    Ok(top_level_keys(&settings, path)?.into_keys().collect())
+    Ok(file_keys(settings, path)?.into_keys().collect())
 }
 
-/// The value `config.toml` at `path` holds for its top-level `key`, as text
+/// The value `config.toml` at `path` holds for `key` ([`file_keys`]), as text
 /// (a number or an on/off as written), as the loader reads it before it
 /// judges it; `None` when the file or the key is missing, or the value is a
 /// list or a table.
@@ -2500,7 +2557,7 @@ pub(crate) fn config_file_text(path: &Path, key: &str) -> anyhow::Result<Option<
     let Some(settings) = read_config_file(path)? else {
         return Ok(None);
     };
-    Ok(top_level_keys(&settings, path)?
+    Ok(file_keys(settings, path)?
         .remove(key)
         .and_then(|value| value.into_string().ok()))
 }
@@ -2525,15 +2582,37 @@ fn read_config_file(path: &Path) -> anyhow::Result<Option<config::Config>> {
         })
 }
 
-/// `settings`' top-level table, keyed by the keys as written.
-fn top_level_keys(
-    settings: &config::Config,
+/// `settings`' values, keyed by the keys as written; a `[database]` table's
+/// are `database.<field>`, so every key is one flat name everywhere else.
+fn file_keys(
+    settings: config::Config,
     path: &Path,
 ) -> anyhow::Result<std::collections::HashMap<String, config::Value>> {
-    settings
-        .clone()
+    let written = settings
         .try_deserialize::<std::collections::HashMap<String, config::Value>>()
-        .map_err(|e| anyhow::anyhow!("failed to parse config file `{}`: {e}", path.display()))
+        .map_err(|e| anyhow::anyhow!("failed to parse config file `{}`: {e}", path.display()))?;
+    let mut keys = std::collections::HashMap::new();
+    for (key, value) in written {
+        // In any case, so a key of `[Database]` is told the one to use.
+        if key.eq_ignore_ascii_case("database") {
+            // The error quotes the value: a connection URL holds a password.
+            let table = value.into_table().map_err(|_| {
+                anyhow::anyhow!(
+                    "failed to parse config file `{}`: `{key}` must be a table, `[database]`, \
+                     with its settings below it",
+                    path.display()
+                )
+            })?;
+            keys.extend(
+                table
+                    .into_iter()
+                    .map(|(field, value)| (format!("{key}.{field}"), value)),
+            );
+        } else {
+            keys.insert(key, value);
+        }
+    }
+    Ok(keys)
 }
 
 /// A TOML parse error without the lines of the file it quotes: the line at
@@ -3343,7 +3422,7 @@ mod tests {
         );
     }
 
-    /// Every `FERROFIN_*` variable this module reads has a `config.toml`
+    /// Every `FERROFIN_*` variable the loader reads has a `config.toml`
     /// key, its stem or the one [`KEYS_NOT_NAMED_BY_STEM`] gives it, and
     /// every key has a variable; `docs/CONFIG.md` has a row for every
     /// variable and lists every key that is not a stem. A new setting that
@@ -3351,7 +3430,11 @@ mod tests {
     #[test]
     fn every_variable_has_a_key_and_a_row_in_the_docs() {
         let source = include_str!("config.rs");
-        let code = &source[..source.find("\nmod tests {").expect("the test module")];
+        let code = [
+            &source[..source.find("\nmod tests {").expect("the test module")],
+            include_str!("config/database.rs"),
+        ]
+        .concat();
         let docs = include_str!("../../../docs/CONFIG.md");
         let vars: std::collections::BTreeSet<String> = code
             .match_indices("\"FERROFIN_")
