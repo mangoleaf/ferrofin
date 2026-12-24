@@ -23,8 +23,10 @@
 //! [`dotnet_path`] is `Path.GetDirectoryName` under the Unix or the Windows
 //! rules. With the `tokio` feature, `keyed_locks` is the async keyed lock the C# takes from
 //! `AsyncKeyedLock`, and `change_watch` tells a run whether its key changed
-//! while it ran.
+//! while it ran. [`address_key`](mod@address_key) is what a limit per client
+//! address counts by.
 
+pub mod address_key;
 #[cfg(feature = "tokio")]
 pub mod change_watch;
 pub mod code_page;

@@ -2344,6 +2344,10 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    edit save), with image_metadata.rs fill_image_metadata (the scan's too: \
                    0x0 when the size cannot be read, an empty blurhash when it cannot be \
                    computed), dating it by its file and dropping one whose file is gone, \
+                   the rows written only while they are the ones it read, else read and \
+                   changed again (edit_stored_images over \
+                   ItemPersistenceService::save_item_images_if_unchanged), since \
+                   SaveImagesAsync writes the item's one list as it is at the save, \
                    and what a symbolic link counts as where the local image providers list a \
                    folder (ferrofin-providers local_images/directory_service.rs \
                    FsDirectoryService, for a library's own folder and media locations and a \
@@ -2371,6 +2375,8 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    MediaBrowser.XbmcMetadata/Parsers/BaseNfoParser.cs (FetchThumbNode), \
                    MediaBrowser.Providers/Manager/MetadataService.cs (RefreshWithProviders' \
                    local-provider loop, MergePeople) and \
+                   Jellyfin.Server.Implementations/Item/ItemPersistenceService.cs \
+                   (SaveImagesAsync), \
                    Emby.Server.Implementations/Library/LibraryManager.cs \
                    (SavePeopleMetadataAsync, UpdateImagesAsync, ImageNeedsRefresh, \
                    RunMetadataSavers, UpdateItemsAsync, ConvertImageToLocal), \
@@ -2379,7 +2385,7 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    (UpdateToRepositoryAsync), Jellyfin.Api/Controllers/ItemUpdateController.cs \
                    (UpdateItem and its cascades' UpdateToRepositoryAsync(MetadataEdit)) and \
                    src/Jellyfin.Drawing/ImageProcessor.cs (GetImageBlurHash)",
-        date: "2026-12-23",
+        date: "2026-12-24",
         divergences: &[
             "A remote image row is not downloaded into a local file when its item is saved \
              (UpdateImagesAsync's ConvertImageToLocal): it stays a URL, downloaded when it is \
@@ -6763,17 +6769,19 @@ pub const VERIFIED: &[Verified] = &[
         upstream_method: "InitiateQuickConnect",
         ferrofin: "handlers/quick_connect.rs initiate → ferrofin-core quick_connect_manager.rs \
                try_connect (make_room, draw_free_code, generate_code, generate_secret)",
-        date: "2026-11-11",
+        date: "2026-12-24",
         divergences: &[
             "A drawn code that a pending request already holds is drawn again; upstream \
          TryConnect's `_currentRequests[code] = result` overwrites the other device's \
          request, so authorizing that code would pair the wrong device. Jellyfin bug not \
-         ported. Once all 900,000 codes are pending, Initiate fails with 500 instead.",
+         ported. With all 900,000 codes pending, which the limits below prevent, Initiate \
+         would fail with 500.",
             "Each remote IP holds at most FERROFIN_QUICK_CONNECT_PENDING_PER_IP (default 10) \
-         unauthorized requests, and the next Initiate from that IP drops its oldest, whose \
-         poll then gets 404 as an expired one does; authorized requests are exempt. \
-         Upstream has no cap, so the anonymous endpoint can grow the map toward the whole \
-         code space.",
+         unauthorized requests, an IPv6 address counting by its /64, and the server at most \
+         FERROFIN_QUICK_CONNECT_PENDING_TOTAL (default 128). The next Initiate drops that \
+         IP's oldest, or the server's, whose poll then gets 404 as an expired one does; \
+         authorized requests are exempt. Upstream has no cap (owner decisions 2026-10-20, \
+         2026-12-23 and 2026-12-24).",
             CLIENT_STRINGS_CUT,
             "The 400 (a missing DeviceId, Device, Client or Version) and 401 (Quick Connect \
          disabled) bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",

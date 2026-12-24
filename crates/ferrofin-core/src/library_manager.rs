@@ -6878,6 +6878,14 @@ mod tests {
             self.batches.lock().expect("batches").push(items.to_vec());
             Ok(())
         }
+        async fn save_item_images_if_unchanged(
+            &self,
+            _: Uuid,
+            _: &[ferrofin_traits::options::ItemImageInfo],
+            _: &[ferrofin_traits::options::ItemImageInfo],
+        ) -> Result<bool, ServiceError> {
+            Ok(true)
+        }
         async fn item_exists(&self, _: Uuid) -> Result<bool, ServiceError> {
             Ok(true)
         }
