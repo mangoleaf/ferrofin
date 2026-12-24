@@ -223,13 +223,8 @@ impl PlaybackMetrics for FerrofinPlaybackMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::test_db;
     use uuid::Uuid;
-
-    async fn test_db() -> Database {
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrate");
-        db
-    }
 
     /// `PlayMethod`, `TranscodeReasons`, `StartedAt`, `StoppedAt`,
     /// `PositionTicks` — the columns the lifecycle assertions read.

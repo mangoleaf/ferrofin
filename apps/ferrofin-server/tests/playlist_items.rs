@@ -10,6 +10,7 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use ferrofin_db::sql;
+use ferrofin_db::test_support::file_db;
 use ferrofin_db::{Database, entities::base_items::BaseItemEntity, store::guid_to_db};
 use ferrofin_server::{config::Config, state::build_app_state};
 use ferrofin_traits::persistence::ItemPersistenceService as _;
@@ -105,8 +106,7 @@ async fn fixture() -> Fixture {
     let config = config(temp.path());
     std::fs::create_dir_all(&config.data_dir).unwrap();
     std::fs::create_dir_all(temp.path().join("config")).unwrap();
-    let db = Database::connect(&config.database_url()).await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = file_db(&config.database_path()).await;
     let (shutdown_tx, _shutdown_rx) = tokio::sync::oneshot::channel();
     let wired = build_app_state(&db, &config, &ffmpeg(), None, shutdown_tx)
         .await

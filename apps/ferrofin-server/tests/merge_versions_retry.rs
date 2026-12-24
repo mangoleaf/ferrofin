@@ -11,6 +11,7 @@ use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::file_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_server::config::Config;
 use ferrofin_server::state::build_app_state;
@@ -61,10 +62,7 @@ async fn a_failed_merge_is_finished(kind: BaseItemKind, refused_link: bool) {
         std::fs::create_dir_all(temp.path().join(dir)).expect("dir");
     }
     let config = Config::test_stub(temp.path());
-    let db = Database::connect(&config.database_url())
-        .await
-        .expect("open db");
-    db.run_migrations().await.expect("migrations");
+    let db = file_db(&config.database_path()).await;
     let ffmpeg = ferrofin_server::bootstrap::FfmpegPaths {
         encoder_app_path_display: None,
         ffmpeg: "ffmpeg".into(),

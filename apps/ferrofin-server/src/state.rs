@@ -4726,10 +4726,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("config")).unwrap();
         let config = test_config(tmp.path());
-        let db = Database::connect_in_memory()
-            .await
-            .expect("in-memory db opens");
-        db.run_migrations().await.expect("migrations apply");
+        let db = ferrofin_db::test_support::test_db().await;
         let ffmpeg = FfmpegPaths {
             encoder_app_path_display: None,
             ffmpeg: PathBuf::from("ffmpeg"),
@@ -4777,10 +4774,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("config")).unwrap();
         let config = test_config(tmp.path());
-        let db = Database::connect_in_memory()
-            .await
-            .expect("in-memory db opens");
-        db.run_migrations().await.expect("migrations apply");
+        let db = ferrofin_db::test_support::test_db().await;
 
         let ffmpeg = FfmpegPaths {
             encoder_app_path_display: None,

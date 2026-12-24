@@ -17,7 +17,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ferrofin_db::Database;
+use ferrofin_db::test_support::test_db;
 use ferrofin_livetv::fetch::{ReqwestFetcher, SourceFetcher};
 use ferrofin_livetv::projection::ProgramImages;
 use ferrofin_livetv::{FerrofinLiveTvManager, guide_repository};
@@ -154,8 +154,7 @@ async fn a_guide_refresh_never_holds_two_maps_of_its_written_airings() {
     let xmltv = dir.path().join("guide.xml");
     std::fs::write(&xmltv, guide()).expect("write guide");
 
-    let db = Database::connect_in_memory().await.expect("db");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let manager = FerrofinLiveTvManager::new(
         db.clone(),
         Arc::new(ReqwestFetcher::new()) as Arc<dyn SourceFetcher>,

@@ -23,10 +23,7 @@ pub(super) async fn service(
     if enabled {
         plugins.enable_plugin(EXTENSION_ID).await.expect("enable");
     }
-    let db = ferrofin_db::Database::connect_in_memory()
-        .await
-        .expect("connect");
-    db.run_migrations().await.expect("migrations");
+    let db = ferrofin_db::test_support::test_db().await;
     let users = Arc::new(ferrofin_core::FerrofinUserManager::new(db.clone()));
     let sessions = sign_in::tests::sessions(
         &db,
