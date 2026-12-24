@@ -14,7 +14,7 @@
 //! [`ferrofin_traits::intro_skipper::plan_automatic`], shared with the
 //! in-memory store.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use async_trait::async_trait;
 use ferrofin_db::Database;
@@ -479,11 +479,14 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-        sql::query(r#"INSERT OR REPLACE INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, '1')"#)
-            .bind(PREVIEW_SETTING_MIGRATED)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+        sql::query(
+            r#"INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, '1')
+               ON CONFLICT ("Key") DO UPDATE SET "Value" = excluded."Value""#,
+        )
+        .bind(PREVIEW_SETTING_MIGRATED)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
         tx.commit().await.map_err(db_err)
     }
 
@@ -605,7 +608,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
                 .map_err(|e| ServiceError::backend(e.to_string()))?;
             sql::query(
                 r#"DELETE FROM "FerrofinIntroSkipperProjectionOperations"
-                   WHERE "ItemId" = ?1 AND "Id" IN (SELECT value FROM json_each(?2))"#,
+                   WHERE "ItemId" = ?1 AND "Id" IN (SELECT CAST(value AS BIGINT) FROM json_each(?2))"#,
             )
             .bind(item_id.to_string())
             .bind(ids)
@@ -1061,7 +1064,9 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         if items.is_empty() {
             return Ok(());
         }
-        let items: Vec<(String, Option<i64>)> = items
+        // An item named twice gets its last version. PostgreSQL takes no key twice
+        // in one upsert.
+        let latest: BTreeMap<String, Option<i64>> = items
             .iter()
             .map(|(id, version)| (id.to_string(), *version))
             .collect();
@@ -1069,13 +1074,16 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         sql::query(
             r#"INSERT INTO "FerrofinIntroSkipperAnalyzedItems"
                    ("ItemId", "Type", "ConfigHash", "FileVersion", "KeepHash")
-               SELECT json_extract(value, '$[0]'), ?2, ?3, json_extract(value, '$[1]'), ?4
+               SELECT json_extract(value, '$[0]'), ?2, ?3, CAST(json_extract(value, '$[1]') AS BIGINT), ?4
                FROM json_each(?1) WHERE true
                ON CONFLICT ("ItemId", "Type") DO UPDATE SET
                    "ConfigHash" = excluded."ConfigHash", "FileVersion" = excluded."FileVersion",
                    "KeepHash" = excluded."KeepHash""#,
         )
-        .bind(serde_json::to_string(&items).map_err(|e| ServiceError::backend(e.to_string()))?)
+        .bind(
+            serde_json::to_string(&Vec::from_iter(&latest))
+                .map_err(|e| ServiceError::backend(e.to_string()))?,
+        )
         .bind(mode.value())
         .bind(config_hash)
         .bind(keep_hash)
@@ -1098,7 +1106,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
             .collect();
         sql::query(
             r#"UPDATE "FerrofinIntroSkipperAnalyzedItems"
-               SET "FileVersion" = json_extract(?1, '$."' || "ItemId" || '"')
+               SET "FileVersion" = CAST(json_extract(?1, '$."' || "ItemId" || '"') AS BIGINT)
                WHERE "FileVersion" IS NULL AND "ItemId" IN (SELECT key FROM json_each(?1))"#,
         )
         .bind(serde_json::to_string(&versions).map_err(|e| ServiceError::backend(e.to_string()))?)
@@ -1351,9 +1359,11 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         let reset: Vec<(String,)> = sql::query_as(
             r#"DELETE FROM "FerrofinIntroSkipperSegments" AS s
                WHERE "ItemId" IN (SELECT value FROM json_each(?1))
-                 AND "Type" IN (SELECT value FROM json_each(?2)) AND "IsUserProvided" = 0
-                 AND NOT ("Source" = ?4 AND "Type" IN (SELECT value FROM json_each(?3)))
-                 AND "Type" NOT IN (SELECT value FROM json_each(?5))
+                 AND "Type" IN (SELECT CAST(value AS BIGINT) FROM json_each(?2))
+                 AND "IsUserProvided" = 0
+                 AND NOT ("Source" = ?4
+                          AND "Type" IN (SELECT CAST(value AS BIGINT) FROM json_each(?3)))
+                 AND "Type" NOT IN (SELECT CAST(value AS BIGINT) FROM json_each(?5))
                  AND NOT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSegments" AS u
                                  WHERE u."ItemId" = s."ItemId" AND u."Type" = s."Type"
                                    AND u."IsUserProvided" = 1)
@@ -1378,7 +1388,7 @@ impl IntroSkipperStore for FerrofinIntroSkipperStore {
         sql::query(
             r#"DELETE FROM "FerrofinIntroSkipperAnalyzedItems"
                WHERE "ItemId" IN (SELECT value FROM json_each(?1))
-                 AND "Type" IN (SELECT value FROM json_each(?2))"#,
+                 AND "Type" IN (SELECT CAST(value AS BIGINT) FROM json_each(?2))"#,
         )
         .bind(&ids)
         .bind(&modes)
@@ -1549,11 +1559,12 @@ pub(crate) async fn fold_item_rows(
            WHERE l."ItemId" IN (?1, ?2)
              AND EXISTS (SELECT 1 FROM "FerrofinIntroSkipperAnalyzedItems" AS k
                          WHERE k."ItemId" IN (?3, ?4) AND k."Type" = l."Type")"#,
-        // A season's chosen analyzer action fills the kept season's default.
+        // A season's chosen analyzer action fills the kept season's default, the
+        // lowercase row's where both spellings hold one.
         r#"UPDATE "FerrofinIntroSkipperSeasonStates" AS k
            SET "Action" = (SELECT l."Action" FROM "FerrofinIntroSkipperSeasonStates" AS l
                            WHERE l."SeasonId" IN (?1, ?2) AND l."Type" = k."Type"
-                             AND l."Action" <> 0 LIMIT 1)
+                             AND l."Action" <> 0 ORDER BY l."SeasonId" DESC LIMIT 1)
            WHERE k."SeasonId" IN (?3, ?4) AND k."Action" = 0
              AND EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSeasonStates" AS l
                          WHERE l."SeasonId" IN (?1, ?2) AND l."Type" = k."Type"
@@ -1582,11 +1593,15 @@ pub(crate) async fn fold_item_rows(
 
 /// Renames `from` to `to` (lowercase) in every Intro Skipper id column and,
 /// when `from` can be listed ([`listable_type`]), in every settled list.
-/// `to`'s own rows are first put in the lowercase form too, the lowercase row
-/// winning where both spellings hold one (a mode's segments or record, an
-/// exclusion, a mode's state). A rename that would meet a primary key (a
-/// record, an exclusion or a mode's state the target already holds) leaves
-/// the target's row, and the source's is dropped.
+///
+/// `to`'s own upper-case rows take the lowercase form first, then `from`'s
+/// lowercase rows move, then its upper-case ones. A rename that would meet a
+/// primary key (a record, an exclusion, a mode's state or a season's overrides)
+/// leaves the row that is there already, and the renamed one is dropped. So a row
+/// of `to` wins over `from`'s, and a lowercase row, the form this store writes,
+/// over the same id's upper-case one. Segments and tombstones have no such key:
+/// `from`'s all move, and of `to`'s only an upper-case segment of a mode that its
+/// lowercase rows hold goes.
 async fn carry_rows(
     conn: &mut sql::Conn<'_>,
     from: Uuid,
@@ -1594,56 +1609,51 @@ async fn carry_rows(
     listed: bool,
 ) -> Result<(), sqlx::Error> {
     let (to_lower, to_upper) = spellings(to);
-    for sql in [
-        // `to`'s segments of a mode its lowercase rows hold go in the
-        // upper-case spelling; the rest take the lowercase one.
-        r#"DELETE FROM "FerrofinIntroSkipperSegments" AS u
-           WHERE u."ItemId" = ?2
-             AND EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSegments" AS l
-                         WHERE l."ItemId" = ?1 AND l."Type" = u."Type")"#,
-        r#"UPDATE "FerrofinIntroSkipperSegments" SET "ItemId" = ?1 WHERE "ItemId" = ?2"#,
-        r#"UPDATE "FerrofinIntroSkipperTombstones" SET "ItemId" = ?1 WHERE "ItemId" = ?2"#,
-        r#"UPDATE OR IGNORE "FerrofinIntroSkipperAnalyzedItems" SET "ItemId" = ?1
-           WHERE "ItemId" = ?2"#,
-        r#"DELETE FROM "FerrofinIntroSkipperAnalyzedItems" WHERE "ItemId" = ?2"#,
-        r#"UPDATE OR IGNORE "FerrofinIntroSkipperDisabledEpisodes" SET "EpisodeId" = ?1
-           WHERE "EpisodeId" = ?2"#,
-        r#"DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "EpisodeId" = ?2"#,
-        r#"UPDATE OR IGNORE "FerrofinIntroSkipperDisabledEpisodes" SET "SeasonId" = ?1
-           WHERE "SeasonId" = ?2"#,
-        r#"DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "SeasonId" = ?2"#,
-        r#"UPDATE OR IGNORE "FerrofinIntroSkipperSeasonStates" SET "SeasonId" = ?1
-           WHERE "SeasonId" = ?2"#,
-        r#"DELETE FROM "FerrofinIntroSkipperSeasonStates" WHERE "SeasonId" = ?2"#,
-        r#"UPDATE OR IGNORE "FerrofinIntroSkipperSeasonOverrides" SET "SeasonId" = ?1
-           WHERE "SeasonId" = ?2"#,
-        r#"DELETE FROM "FerrofinIntroSkipperSeasonOverrides" WHERE "SeasonId" = ?2"#,
-    ] {
-        sql::query(sql)
-            .bind(&to_lower)
-            .bind(&to_upper)
-            .execute(&mut *conn)
-            .await?;
-    }
     let (from_lower, from_upper) = spellings(from);
+    // An id with no letter has one spelling, and its rows stay as they are.
+    if to_upper != to_lower {
+        // The upper-case segments of a mode the lowercase rows hold.
+        sql::query(
+            r#"DELETE FROM "FerrofinIntroSkipperSegments" AS u
+               WHERE u."ItemId" = ?2
+                 AND EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSegments" AS l
+                             WHERE l."ItemId" = ?1 AND l."Type" = u."Type")"#,
+        )
+        .bind(&to_lower)
+        .bind(&to_upper)
+        .execute(&mut *conn)
+        .await?;
+    }
+    // The first to take a key keeps it.
+    let sources = [&to_upper, &from_lower, &from_upper];
+    for source in sources.into_iter().filter(|&source| *source != to_lower) {
+        for sql in [
+            r#"UPDATE "FerrofinIntroSkipperSegments" SET "ItemId" = ?1 WHERE "ItemId" = ?2"#,
+            r#"UPDATE "FerrofinIntroSkipperTombstones" SET "ItemId" = ?1 WHERE "ItemId" = ?2"#,
+            r#"UPDATE OR IGNORE "FerrofinIntroSkipperAnalyzedItems" SET "ItemId" = ?1
+               WHERE "ItemId" = ?2"#,
+            r#"DELETE FROM "FerrofinIntroSkipperAnalyzedItems" WHERE "ItemId" = ?2"#,
+            r#"UPDATE OR IGNORE "FerrofinIntroSkipperDisabledEpisodes" SET "EpisodeId" = ?1
+               WHERE "EpisodeId" = ?2"#,
+            r#"DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "EpisodeId" = ?2"#,
+            r#"UPDATE OR IGNORE "FerrofinIntroSkipperDisabledEpisodes" SET "SeasonId" = ?1
+               WHERE "SeasonId" = ?2"#,
+            r#"DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "SeasonId" = ?2"#,
+            r#"UPDATE OR IGNORE "FerrofinIntroSkipperSeasonStates" SET "SeasonId" = ?1
+               WHERE "SeasonId" = ?2"#,
+            r#"DELETE FROM "FerrofinIntroSkipperSeasonStates" WHERE "SeasonId" = ?2"#,
+            r#"UPDATE OR IGNORE "FerrofinIntroSkipperSeasonOverrides" SET "SeasonId" = ?1
+               WHERE "SeasonId" = ?2"#,
+            r#"DELETE FROM "FerrofinIntroSkipperSeasonOverrides" WHERE "SeasonId" = ?2"#,
+        ] {
+            sql::query(sql)
+                .bind(&to_lower)
+                .bind(source)
+                .execute(&mut *conn)
+                .await?;
+        }
+    }
     for sql in [
-        r#"UPDATE "FerrofinIntroSkipperSegments" SET "ItemId" = ?3 WHERE "ItemId" IN (?1, ?2)"#,
-        r#"UPDATE "FerrofinIntroSkipperTombstones" SET "ItemId" = ?3 WHERE "ItemId" IN (?1, ?2)"#,
-        r#"UPDATE OR IGNORE "FerrofinIntroSkipperAnalyzedItems" SET "ItemId" = ?3
-           WHERE "ItemId" IN (?1, ?2)"#,
-        r#"DELETE FROM "FerrofinIntroSkipperAnalyzedItems" WHERE "ItemId" IN (?1, ?2)"#,
-        r#"UPDATE OR IGNORE "FerrofinIntroSkipperDisabledEpisodes" SET "EpisodeId" = ?3
-           WHERE "EpisodeId" IN (?1, ?2)"#,
-        r#"DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "EpisodeId" IN (?1, ?2)"#,
-        r#"UPDATE OR IGNORE "FerrofinIntroSkipperDisabledEpisodes" SET "SeasonId" = ?3
-           WHERE "SeasonId" IN (?1, ?2)"#,
-        r#"DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "SeasonId" IN (?1, ?2)"#,
-        r#"UPDATE OR IGNORE "FerrofinIntroSkipperSeasonStates" SET "SeasonId" = ?3
-           WHERE "SeasonId" IN (?1, ?2)"#,
-        r#"DELETE FROM "FerrofinIntroSkipperSeasonStates" WHERE "SeasonId" IN (?1, ?2)"#,
-        r#"UPDATE OR IGNORE "FerrofinIntroSkipperSeasonOverrides" SET "SeasonId" = ?3
-           WHERE "SeasonId" IN (?1, ?2)"#,
-        r#"DELETE FROM "FerrofinIntroSkipperSeasonOverrides" WHERE "SeasonId" IN (?1, ?2)"#,
         // Publishing still owed moves with the rows: a marker becomes the
         // target's (raised, due now), and so do the journaled deletes.
         r#"INSERT INTO "FerrofinIntroSkipperProjectionQueue" ("ItemId", "Version")
@@ -1968,6 +1978,19 @@ mod tests {
             ("H2".to_owned(), None, Some("K".to_owned()))
         );
         assert_eq!(version(&records, b, Recap), Some(8));
+        // An item named twice has its last version.
+        store
+            .mark_analyzed(
+                Recap,
+                &[(a, Some(1)), (b, Some(3)), (b, None), (a, Some(2))],
+                "H",
+                "K",
+            )
+            .await
+            .unwrap();
+        let records = records_of(&store, &[a, b]).await;
+        assert_eq!(version(&records, a, Recap), Some(2));
+        assert_eq!(version(&records, b, Recap), None);
     }
 
     #[tokio::test]
@@ -3730,6 +3753,56 @@ mod tests {
         );
     }
 
+    /// Merges a season with an action under both spellings of its id into one with
+    /// the default action, which it returns.
+    async fn fold_two_actions(db: &Database, upper_first: bool, actions: [i32; 2]) -> Uuid {
+        let (merged, kept) = (Uuid::from_u128(0x5E1), Uuid::from_u128(0x5E9));
+        let (lower, upper) = spellings(merged);
+        let mut rows = [
+            (lower, actions[0]),
+            (upper, actions[1]),
+            (kept.to_string(), 0),
+        ];
+        if upper_first {
+            rows.swap(0, 1);
+        }
+        for (id, action) in rows {
+            sql::query(
+                r#"INSERT INTO "FerrofinIntroSkipperSeasonStates" ("SeasonId", "Type", "Action")
+                   VALUES (?1, 0, ?2)"#,
+            )
+            .bind(id)
+            .bind(action)
+            .execute(db.writer())
+            .await
+            .expect("state");
+        }
+        let mut tx = db.writer().begin_write().await.expect("begin");
+        fold_item_rows(&mut tx, merged, kept, false)
+            .await
+            .expect("fold");
+        tx.commit().await.expect("commit");
+        kept
+    }
+
+    /// The action a fold takes for the kept season's default is the lowercase
+    /// row's too.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn a_fold_takes_the_action_of_the_lowercase_row(
+        #[values(false, true)] upper_first: bool,
+        #[values([1, 2], [2, 1])] actions: [i32; 2],
+    ) {
+        let db = test_db().await;
+        let kept = fold_two_actions(&db, upper_first, actions).await;
+        let rows: Vec<(String, i32)> =
+            sql::query_as(r#"SELECT "SeasonId", "Action" FROM "FerrofinIntroSkipperSeasonStates""#)
+                .fetch_all(db.pool())
+                .await
+                .expect("rows");
+        assert_eq!(rows, [(kept.to_string(), actions[0])]);
+    }
+
     /// Inserts a segment row as written, `item_id` in the spelling given.
     async fn raw_segment(db: &Database, item_id: &str, mode: AnalysisMode, start: f64) {
         sql::query(
@@ -3802,6 +3875,161 @@ mod tests {
         );
         let spellings = stored_spellings(&db).await;
         assert!(!spellings.contains(&upper), "{spellings:?}");
+    }
+
+    /// An id with no letter has one spelling: its rows are not the upper-case
+    /// ones of another.
+    #[tokio::test]
+    async fn a_fold_keeps_the_rows_of_an_id_with_no_letter() {
+        use AnalysisMode::{Credits, Introduction};
+        let db = test_db().await;
+        let store = FerrofinIntroSkipperStore::new(db.clone());
+        let (kept, loser) = (Uuid::from_u128(0x11), Uuid::from_u128(0x22));
+        for id in [kept, loser] {
+            seed_item(&db, id, BaseItemKind::Movie).await;
+        }
+        raw_segment(&db, &kept.to_string(), Introduction, 10.0).await;
+        raw_segment(&db, &loser.to_string(), Credits, 1200.0).await;
+        store
+            .mark_analyzed(Introduction, &[(kept, Some(7))], "c", "k")
+            .await
+            .unwrap();
+        // A movie is its own season.
+        store.set_excluded(kept, kept, true).await.unwrap();
+        store
+            .set_analyzer_actions(kept, &[(Introduction, AnalyzerAction::Chapter)])
+            .await
+            .unwrap();
+        store.set_preview_recommendation(kept, true).await.unwrap();
+
+        let done = rekey_rows(
+            &db,
+            &[rekey(kept, kept, BaseItemKind::Movie, &[loser])],
+            RekeyKind::Changed,
+        )
+        .await
+        .expect("fold");
+        assert_eq!(done.len(), 1);
+        let mut segments = store.segments(kept).await.unwrap();
+        segments.sort_by_key(|s| s.mode.value());
+        assert_eq!(
+            segments.iter().map(|s| s.mode).collect::<Vec<_>>(),
+            [Introduction, Credits]
+        );
+        assert_eq!(records_of(&store, &[kept]).await.len(), 1);
+        assert_eq!(
+            store.excluded_episodes(kept).await.unwrap(),
+            HashSet::from([kept])
+        );
+        assert_eq!(
+            store.analyzer_actions(kept).await.unwrap()[&Introduction],
+            AnalyzerAction::Chapter
+        );
+        let overrides = store.analysis_overrides(kept).await.unwrap();
+        assert!(overrides.preview_from_credits_end_recommended);
+    }
+
+    /// One row of `id`, as written, in each table with a primary key on the id:
+    /// a record, a mode's state, a season's overrides, and an exclusion as the
+    /// episode and as the season. `mark` tells it from another's.
+    async fn raw_rows(db: &Database, id: &str, mark: i32) {
+        for sql in [
+            r#"INSERT INTO "FerrofinIntroSkipperAnalyzedItems" ("ItemId", "Type", "ConfigHash")
+               VALUES (?1, 0, 'c' || ?2)"#,
+            r#"INSERT INTO "FerrofinIntroSkipperSeasonStates" ("SeasonId", "Type", "Action")
+               VALUES (?1, 0, ?2)"#,
+            r#"INSERT INTO "FerrofinIntroSkipperSeasonOverrides" ("SeasonId", "AnalysisPercent")
+               VALUES (?1, ?2)"#,
+        ] {
+            sql::query(sql)
+                .bind(id)
+                .bind(mark)
+                .execute(db.writer())
+                .await
+                .expect(sql);
+        }
+        for sql in [
+            r#"INSERT INTO "FerrofinIntroSkipperDisabledEpisodes" ("SeasonId", "EpisodeId")
+               VALUES ('a season', ?1)"#,
+            r#"INSERT INTO "FerrofinIntroSkipperDisabledEpisodes" ("SeasonId", "EpisodeId")
+               VALUES (?1, 'an episode')"#,
+        ] {
+            sql::query(sql)
+                .bind(id)
+                .execute(db.writer())
+                .await
+                .expect(sql);
+        }
+    }
+
+    /// The rows of those tables: the table's initial, the id and the mark, or an
+    /// exclusion's season and episode.
+    async fn read_raw_rows(db: &Database) -> Vec<(String, String, String)> {
+        sql::query_as(
+            r#"SELECT 'a' AS "T", "ItemId" AS "Id", "ConfigHash" AS "Mark"
+                   FROM "FerrofinIntroSkipperAnalyzedItems"
+               UNION ALL SELECT 's', "SeasonId", 'c' || "Action"
+                   FROM "FerrofinIntroSkipperSeasonStates"
+               UNION ALL SELECT 'o', "SeasonId", 'c' || "AnalysisPercent"
+                   FROM "FerrofinIntroSkipperSeasonOverrides"
+               UNION ALL SELECT 'd', "SeasonId", "EpisodeId"
+                   FROM "FerrofinIntroSkipperDisabledEpisodes"
+               ORDER BY 1, 2, 3"#,
+        )
+        .fetch_all(db.pool())
+        .await
+        .expect("rows")
+    }
+
+    /// Stores rows of an item in both spellings, and of the target in those that
+    /// `target` says (lowercase, upper case), moves the item to the target and
+    /// returns the target.
+    async fn carry_both_spellings(db: &Database, upper_first: bool, target: [bool; 2]) -> Uuid {
+        let (from, to) = (Uuid::from_u128(0xE1), Uuid::from_u128(0xE9));
+        let (from_rows, to_rows) = (spellings(from), spellings(to));
+        let mut rows = vec![(from_rows.0, 1), (from_rows.1, 2)];
+        if upper_first {
+            rows.reverse();
+        }
+        rows.extend(target[0].then_some((to_rows.0, 3)));
+        rows.extend(target[1].then_some((to_rows.1, 4)));
+        for (id, mark) in rows {
+            raw_rows(db, &id, mark).await;
+        }
+        let mut tx = db.writer().begin_write().await.expect("begin");
+        carry_rows(&mut tx, from, to, false).await.expect("carry");
+        tx.commit().await.expect("commit");
+        to
+    }
+
+    /// Of an item's rows in both spellings that meet on one key, the lowercase one
+    /// is kept, whichever was stored first. A row of the target is kept before
+    /// both, in either spelling.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn the_lowercase_row_of_two_spellings_is_kept(
+        #[values(false, true)] upper_first: bool,
+        #[values([false, false], [true, false], [false, true], [true, true])] target: [bool; 2],
+    ) {
+        let db = test_db().await;
+        let to = carry_both_spellings(&db, upper_first, target).await;
+        let to = to.to_string();
+        let mark = match target {
+            [true, _] => "c3",
+            [false, true] => "c4",
+            [false, false] => "c1",
+        };
+        let row = |table: &str, id: &str, mark: &str| (table.into(), id.into(), mark.into());
+        assert_eq!(
+            read_raw_rows(&db).await,
+            [
+                row("a", &to, mark),
+                row("d", &to, "an episode"),
+                row("d", "a season", &to),
+                row("o", &to, mark),
+                row("s", &to, mark),
+            ]
+        );
     }
 
     /// Commercial segments are several per item (no key on `(ItemId,

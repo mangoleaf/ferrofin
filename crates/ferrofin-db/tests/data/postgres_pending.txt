@@ -2,30 +2,6 @@
 - PostgreSQL: column "ChildType" is of type integer but expression is of type text
   INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType") SELECT ?1, ROW_NUMBER() OVER (ORDER BY "key") - 1, json_extract("value", '$[0]'), json_extract("value", '$[1]') FROM json_each(?2) WHERE EXISTS (SELECT 1 FROM "BaseItems" WHERE "Id" = json_extract("value", '$[0]'))
 
-# crates/ferrofin-core/src/intro_skipper_repository.rs
-- PostgreSQL: operator does not exist: integer = text
-  DELETE FROM "FerrofinIntroSkipperAnalyzedItems" WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND "Type" IN (SELECT value FROM json_each(?2))
-- PostgreSQL: operator does not exist: bigint = text
-  DELETE FROM "FerrofinIntroSkipperProjectionOperations" WHERE "ItemId" = ?1 AND "Id" IN (SELECT value FROM json_each(?2))
-- PostgreSQL: operator does not exist: integer = text
-  DELETE FROM "FerrofinIntroSkipperSegments" AS s WHERE "ItemId" IN (SELECT value FROM json_each(?1)) AND "Type" IN (SELECT value FROM json_each(?2)) AND "IsUserProvided" = 0 AND NOT ("Source" = ?4 AND "Type" IN (SELECT value FROM json_each(?3))) AND "Type" NOT IN (SELECT value FROM json_each(?5)) AND NOT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSegments" AS u WHERE u."ItemId" = s."ItemId" AND u."Type" = s."Type" AND u."IsUserProvided" = 1) RETURNING "ItemId"
-- PostgreSQL: column "FileVersion" is of type bigint but expression is of type text
-  INSERT INTO "FerrofinIntroSkipperAnalyzedItems" ("ItemId", "Type", "ConfigHash", "FileVersion", "KeepHash") SELECT json_extract(value, '$[0]'), ?2, ?3, json_extract(value, '$[1]'), ?4 FROM json_each(?1) WHERE true ON CONFLICT ("ItemId", "Type") DO UPDATE SET "ConfigHash" = excluded."ConfigHash", "FileVersion" = excluded."FileVersion", "KeepHash" = excluded."KeepHash"
-- INSERT OR REPLACE
-  INSERT OR REPLACE INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, '1')
-- PostgreSQL: column "FileVersion" is of type bigint but expression is of type text
-  UPDATE "FerrofinIntroSkipperAnalyzedItems" SET "FileVersion" = json_extract(?1, '$."' || "ItemId" || '"') WHERE "FileVersion" IS NULL AND "ItemId" IN (SELECT key FROM json_each(?1))
-- an UPDATE OR IGNORE of several ids, whose rows can meet on one key: move one id at a time
-  UPDATE OR IGNORE "FerrofinIntroSkipperAnalyzedItems" SET "ItemId" = ?3 WHERE "ItemId" IN (?1, ?2)
-- an UPDATE OR IGNORE of several ids, whose rows can meet on one key: move one id at a time
-  UPDATE OR IGNORE "FerrofinIntroSkipperDisabledEpisodes" SET "EpisodeId" = ?3 WHERE "EpisodeId" IN (?1, ?2)
-- an UPDATE OR IGNORE of several ids, whose rows can meet on one key: move one id at a time
-  UPDATE OR IGNORE "FerrofinIntroSkipperDisabledEpisodes" SET "SeasonId" = ?3 WHERE "SeasonId" IN (?1, ?2)
-- an UPDATE OR IGNORE of several ids, whose rows can meet on one key: move one id at a time
-  UPDATE OR IGNORE "FerrofinIntroSkipperSeasonOverrides" SET "SeasonId" = ?3 WHERE "SeasonId" IN (?1, ?2)
-- an UPDATE OR IGNORE of several ids, whose rows can meet on one key: move one id at a time
-  UPDATE OR IGNORE "FerrofinIntroSkipperSeasonStates" SET "SeasonId" = ?3 WHERE "SeasonId" IN (?1, ?2)
-
 # crates/ferrofin-core/src/item_persistence_service.rs
 - SQLite's own table sqlite_sequence
   SELECT "seq" FROM "sqlite_sequence" WHERE "name" = 'FerrofinUserDataRetentionSnapshots'
