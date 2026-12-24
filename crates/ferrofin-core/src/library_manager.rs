@@ -3453,12 +3453,20 @@ impl LibraryManager for FerrofinLibraryManager {
             }
         }
         items.sort_by(|a, b| a.id.cmp(&b.id));
-        items.dedup_by(|a, b| a.id == b.id);
-
+        // C# counts the entries `.OfType<Video>()` keeps, a repeated id once
+        // for each time it is named, so `[A, A]` passes (`:192-196`).
         if items.len() < 2 {
             return Err(ServiceError::invalid_input(
                 "please supply at least two videos to merge",
             ));
+        }
+        items.dedup_by(|a, b| a.id == b.id);
+        // One video named twice is its own primary and no other is merged:
+        // upstream links nothing and saves it alone (`:253-254`).
+        if let [only] = items.as_slice() {
+            let id = Uuid::parse_str(&only.id)
+                .map_err(|_| ServiceError::invalid_input("malformed item id"))?;
+            return self.save_metadata_edit(id).await;
         }
 
         // Pick the primary (`VideosController.MergeVersions`): the first item,
@@ -3503,6 +3511,11 @@ impl LibraryManager for FerrofinLibraryManager {
                     .set_primary_version_id(id, Some(primary_uuid))
                     .await?;
             }
+            // `item.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit)`
+            // (`:224`), whether its pointer moved or not: the metadata savers,
+            // `DateLastSaved`, the images and `ItemUpdated`, which tells open
+            // clients the video joined the group.
+            self.save_metadata_edit(id).await?;
             // Its playlist and collection entries now name the primary
             // (`RerouteLinkedChildReferencesAsync`, `LinkedChildrenService.
             // RerouteLinkedChildren`: a parent already listing the primary
@@ -3511,17 +3524,25 @@ impl LibraryManager for FerrofinLibraryManager {
                 linked.reroute_linked_children(id, primary_uuid).await?;
             }
             // Its own merged versions move to the primary
-            // (`alternateVersionsOfPrimary.Add(linkedItem)`, `:238-250`), so
+            // (`alternateVersionsOfPrimary.Add(linkedItem)`, `:238-244`), so
             // no version is left behind a version.
-            for version in self.items.get_merged_version_ids(id).await? {
+            let versions = self.items.get_merged_version_ids(id).await?;
+            for &version in &versions {
                 if version != primary_uuid && !merging.contains(&version) {
                     self.persistence
                         .set_primary_version_id(version, Some(primary_uuid))
                         .await?;
                 }
             }
+            // A video that had versions of its own is saved again once its
+            // list is emptied (`:246-250`).
+            if !versions.is_empty() {
+                self.save_metadata_edit(id).await?;
+            }
         }
-        Ok(())
+        // `primaryVersion.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit)`
+        // (`:253-254`), with its versions.
+        self.save_metadata_edit(primary_uuid).await
     }
 
     async fn get_additional_parts(

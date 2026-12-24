@@ -534,6 +534,91 @@ async fn split_keeps_the_local_versions() {
     );
 }
 
+/// A library manager whose saves go through the provider manager, as
+/// `UpdateToRepositoryAsync` does, with each save announced to a
+/// `LibraryChangedNotifier` that the test flushes.
+struct Announcing {
+    library: FerrofinLibraryManager,
+    persistence: Arc<FerrofinItemPersistenceService>,
+    notifier: Arc<LibraryChangedNotifier>,
+    changes: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    _metadata: tempfile::TempDir,
+}
+
+impl Announcing {
+    fn new(db: &Database) -> Self {
+        let metadata = tempfile::tempdir().expect("tmp");
+        let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
+        let events = FerrofinEventManager::new();
+        let changes = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let sink = Arc::clone(&changes);
+        events.subscribe(
+            "LibraryChanged",
+            Arc::new(move |payload: &str| {
+                sink.lock()
+                    .expect("sink")
+                    .push(serde_json::from_str(payload).expect("json"));
+                consumer_done()
+            }),
+        );
+        // Its window never closes on its own: the test flushes it.
+        let notifier = Arc::new(LibraryChangedNotifier::new(
+            Arc::new(events) as Arc<dyn EventManager>,
+            std::time::Duration::from_secs(3600),
+        ));
+        persistence.set_change_notifier(Arc::clone(&notifier));
+        let library = FerrofinLibraryManager::new(
+            Arc::new(FerrofinItemRepository::new(
+                db.clone(),
+                Arc::new(ItemTypeLookup::new()),
+            )),
+            Arc::new(FerrofinItemCountService::new(db.clone())),
+            persistence.clone(),
+            Arc::new(FerrofinPeopleRepository::new(db.clone())),
+        )
+        .with_providers(Arc::new(
+            ferrofin_providers::LocalProviderManager::default()
+                .with_image_store(persistence.clone(), metadata.path().join("metadata")),
+        ));
+        Self {
+            library,
+            persistence,
+            notifier,
+            changes,
+            _metadata: metadata,
+        }
+    }
+
+    /// The ids announced as updated since the last call.
+    async fn updated(&self) -> Vec<String> {
+        self.notifier.flush().await;
+        std::mem::take(&mut *self.changes.lock().expect("changes"))
+            .iter()
+            .flat_map(|c| c["ItemsUpdated"].as_array().cloned().unwrap_or_default())
+            .map(|v| v.as_str().unwrap_or_default().to_owned())
+            .collect()
+    }
+}
+
+/// Sets every row's `DateLastSaved` back, so a save shows.
+async fn age_saves(db: &Database) {
+    sqlx::query(r#"UPDATE "BaseItems" SET "DateLastSaved" = '2000-01-01 00:00:00'"#)
+        .execute(db.writer())
+        .await
+        .expect("age");
+}
+
+/// Whether `id` was saved since [`age_saves`].
+async fn saved(db: &Database, id: Uuid) -> bool {
+    let saved: String =
+        sqlx::query_scalar(r#"SELECT "DateLastSaved" FROM "BaseItems" WHERE "Id" = ?1"#)
+            .bind(guid_to_db(id))
+            .fetch_one(db.pool())
+            .await
+            .expect("row");
+    saved != "2000-01-01 00:00:00"
+}
+
 /// `DeleteAlternateSources` saves each version, then the primary, with
 /// `UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit)`
 /// (`VideosController.cs:160-171`): each save stamps `DateLastSaved` and is
@@ -541,82 +626,111 @@ async fn split_keeps_the_local_versions() {
 #[tokio::test]
 async fn split_saves_and_announces_each_version_and_the_primary() {
     let db = test_db().await;
-    let tmp = tempfile::tempdir().expect("tmp");
-    let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
-    let events = FerrofinEventManager::new();
-    let changes = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
-    let sink = Arc::clone(&changes);
-    events.subscribe(
-        "LibraryChanged",
-        Arc::new(move |payload: &str| {
-            sink.lock()
-                .expect("sink")
-                .push(serde_json::from_str(payload).expect("json"));
-            consumer_done()
-        }),
-    );
-    // Its window never closes on its own: the test flushes it.
-    let notifier = Arc::new(LibraryChangedNotifier::new(
-        Arc::new(events) as Arc<dyn EventManager>,
-        std::time::Duration::from_secs(3600),
-    ));
-    persistence.set_change_notifier(Arc::clone(&notifier));
-    let library = FerrofinLibraryManager::new(
-        Arc::new(FerrofinItemRepository::new(
-            db.clone(),
-            Arc::new(ItemTypeLookup::new()),
-        )),
-        Arc::new(FerrofinItemCountService::new(db.clone())),
-        persistence.clone(),
-        Arc::new(FerrofinPeopleRepository::new(db.clone())),
-    )
-    .with_providers(Arc::new(
-        ferrofin_providers::LocalProviderManager::default()
-            .with_image_store(persistence.clone(), tmp.path().join("metadata")),
-    ));
+    let announcing = Announcing::new(&db);
     let (primary, merged) = (Uuid::new_v4(), Uuid::new_v4());
     movie(&db, primary, PRIMARY_PATH, None, None).await;
     movie(&db, merged, "/movies/Elsewhere/Movie.mkv", None, None).await;
 
     // Asked of the version, which stands for its primary, or of the primary.
     for asked in [merged, primary] {
-        persistence
+        announcing
+            .persistence
             .set_primary_version_id(merged, Some(primary))
             .await
             .expect("merge");
-        sqlx::query(r#"UPDATE "BaseItems" SET "DateLastSaved" = '2000-01-01 00:00:00'"#)
-            .execute(db.writer())
-            .await
-            .expect("age");
+        age_saves(&db).await;
 
-        library
+        announcing
+            .library
             .remove_alternate_sources(asked)
             .await
             .expect("split");
 
         assert_eq!(version_of(&db, merged).await, (None, Some(key(merged))));
+        let updated = announcing.updated().await;
         for id in [merged, primary] {
-            let saved: String =
-                sqlx::query_scalar(r#"SELECT "DateLastSaved" FROM "BaseItems" WHERE "Id" = ?1"#)
-                    .bind(guid_to_db(id))
-                    .fetch_one(db.pool())
-                    .await
-                    .expect("row");
-            assert_ne!(saved, "2000-01-01 00:00:00", "{asked}: {id} was not saved");
-        }
-        notifier.flush().await;
-        let updated: Vec<String> = std::mem::take(&mut *changes.lock().expect("changes"))
-            .iter()
-            .flat_map(|c| c["ItemsUpdated"].as_array().cloned().unwrap_or_default())
-            .map(|v| v.as_str().unwrap_or_default().to_owned())
-            .collect();
-        for id in [merged, primary] {
+            assert!(saved(&db, id).await, "{asked}: {id} was not saved");
             assert!(
                 updated.contains(&key(id)),
                 "{asked}: {id} not in {updated:?}"
             );
         }
     }
+}
+
+/// `MergeVersions` saves each video it links, then the primary, with
+/// `UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit)`
+/// (`VideosController.cs:224, 249, 254`): each save stamps `DateLastSaved`
+/// and is announced, so open clients are told the videos merged
+/// (`ItemsUpdated`). A video already linked to the primary is saved too.
+#[tokio::test]
+async fn merge_saves_and_announces_each_video_and_the_primary() {
+    let db = test_db().await;
+    let announcing = Announcing::new(&db);
+    let (primary, merged) = (Uuid::new_v4(), Uuid::new_v4());
+    movie(&db, primary, PRIMARY_PATH, None, None).await;
+    movie(&db, merged, "/movies/Elsewhere/Movie.mkv", None, None).await;
+    set_width(&db, primary, 3840).await;
+    set_width(&db, merged, 1920).await;
+
+    // Unlinked, then already linked.
+    for round in ["unlinked", "linked"] {
+        age_saves(&db).await;
+
+        announcing
+            .library
+            .merge_versions(&[merged, primary])
+            .await
+            .expect("merge");
+
+        assert_eq!(
+            version_of(&db, merged).await,
+            (Some(primary), Some(key(primary)))
+        );
+        let updated = announcing.updated().await;
+        for id in [merged, primary] {
+            assert!(saved(&db, id).await, "{round}: {id} was not saved");
+            assert!(
+                updated.contains(&key(id)),
+                "{round}: {id} not in {updated:?}"
+            );
+        }
+    }
+}
+
+/// A video named twice passes the two-video check (`.OfType<Video>()` keeps
+/// both entries), is its own primary and links nothing: upstream saves it
+/// alone (`VideosController.cs:253-254`). A version stays in its group.
+#[tokio::test]
+async fn merging_one_video_named_twice_only_saves_it() {
+    let db = test_db().await;
+    let announcing = Announcing::new(&db);
+    let (primary, version) = (Uuid::new_v4(), Uuid::new_v4());
+    movie(&db, primary, PRIMARY_PATH, None, None).await;
+    movie(&db, version, "/movies/Elsewhere/Movie.mkv", None, None).await;
+    announcing
+        .persistence
+        .set_primary_version_id(version, Some(primary))
+        .await
+        .expect("link");
+    let before = links_under(&db, primary).await;
+    announcing.updated().await;
+    age_saves(&db).await;
+
+    announcing
+        .library
+        .merge_versions(&[version, version])
+        .await
+        .expect("merge");
+
+    assert_eq!(
+        version_of(&db, version).await,
+        (Some(primary), Some(key(primary)))
+    );
+    assert_eq!(links_under(&db, primary).await, before);
+    assert!(saved(&db, version).await);
+    assert!(!saved(&db, primary).await);
+    assert!(announcing.updated().await.contains(&key(version)));
 }
 
 /// `GetItemById<Video>(item.PrimaryVersionId.Value)` is null for a version

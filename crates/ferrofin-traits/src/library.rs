@@ -856,13 +856,13 @@ pub trait LibraryManager: Send + Sync {
     /// Port of `VideosController.MergeVersions`: picks a primary version among
     /// `ids` (preferring one that already owns multiple sources, else the best by
     /// video type / resolution) and links every other supplied id to it by
-    /// setting its `PrimaryVersionId`. Returns [`ServiceError::InvalidInput`] when
-    /// fewer than two distinct, resolvable videos are supplied.
-    ///
-    /// The C# `LinkedAlternateVersions` array + linked-child reroute are not
-    /// modeled at this seam (Ferrofin tracks the version group solely by each row's
-    /// `PrimaryVersionId` pointer); setting that pointer is the portable core of
-    /// the merge.
+    /// setting its `PrimaryVersionId`, which also writes its link row. Their
+    /// playlist and collection entries move to the primary, and so do their own
+    /// versions. Each linked video, then the primary, is saved with
+    /// `UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit)`, so open clients
+    /// are told. Returns [`ServiceError::InvalidInput`] when fewer than two
+    /// resolvable videos are supplied, a repeated id counted each time it is
+    /// named; one video named twice is only saved.
     ///
     /// The default implementation reports the operation as unsupported, so a
     /// manager that does not persist version groups need not override it; the
