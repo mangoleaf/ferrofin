@@ -4,7 +4,7 @@
 //! [`query`], [`query_as`] and [`query_scalar`] have sqlx's names and call
 //! shape, so a call site moves from `sqlx::query(…)` to `sql::query(…)` and
 //! keeps its SQL text, which is SQLite's and which SQLite executes unchanged. On
-//! PostgreSQL [`render()`]'s text of it runs, or an error says what it has none for.
+//! PostgreSQL [`render()`]'s text of it runs, or an error names what no rule knows.
 //! Four things differ from sqlx:
 //!
 //! - [`query_as`] and [`query_scalar`] take one type argument, the result

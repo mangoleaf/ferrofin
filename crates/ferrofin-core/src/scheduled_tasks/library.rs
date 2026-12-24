@@ -989,7 +989,9 @@ impl PeopleValidationTask {
             if progress.stop_requested() {
                 return Ok(());
             }
-            let ids: Vec<&str> = group.split(',').collect();
+            // The lowest id is kept: the group is in no fixed order.
+            let mut ids: Vec<&str> = group.split(',').collect();
+            ids.sort_unstable();
             let Some((keep, dups)) = ids.split_first() else {
                 continue;
             };
@@ -2003,10 +2005,12 @@ impl ScheduledTask for MediaSegmentExtractionTask {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::sync::Mutex;
 
     use ferrofin_db::entities::base_items::{KeyframeDataEntity, MediaStreamInfoEntity};
     use ferrofin_db::store::guid_to_db;
+    use ferrofin_db::test_support::rows::sorted_rows;
     use ferrofin_model::configuration::MediaPathInfo;
     use ferrofin_model::entities::CollectionTypeOptions;
     use ferrofin_model::entities::MediaStreamType as StreamTypeEnum;
@@ -4489,7 +4493,7 @@ mod tests {
             .await
             .expect("people");
         assert_eq!(people.len(), 1, "dup merged, orphan removed");
-        assert_eq!(people[0].0, guid_to_db(keep), "first id survives");
+        assert_eq!(people[0].0, guid_to_db(keep), "lowest id survives");
 
         let mapped: Vec<String> =
             sql::query_scalar(r#"SELECT "PeopleId" FROM "PeopleBaseItemMap""#)
@@ -4531,6 +4535,37 @@ mod tests {
                 (person_item, FullRefresh, FullRefresh),
             ],
         );
+    }
+
+    /// Three rows of one person become the one with the lowest id, whichever was
+    /// stored first, and it has the credits of all three.
+    #[tokio::test]
+    async fn duplicate_people_merge_into_the_lowest_id() {
+        let db = test_db().await;
+        let (film, show) = (Uuid::from_u128(0x81), Uuid::from_u128(0x82));
+        seed_item(&db, film, BaseItemKind::Movie).await;
+        seed_item(&db, show, BaseItemKind::Series).await;
+        let [first, second, third] = [0x91, 0x92, 0x93].map(Uuid::from_u128);
+        for (item, person) in [(film, third), (film, first), (show, second)] {
+            crate::people_repository::seed_credit(&db, item, person, "John Roe").await;
+        }
+        unwired_people_task(&db, Arc::new(RecordingProviders::default()))
+            .dedupe_and_orphans(&TaskProgress::default())
+            .await
+            .expect("merge");
+        let credits = sorted_rows(
+            &db,
+            r#"SELECT "ItemId", "PeopleId" FROM "PeopleBaseItemMap""#,
+        )
+        .await;
+        let credit = |item| {
+            let ids = [("ItemId", item), ("PeopleId", first)];
+            BTreeMap::from(
+                ids.map(|(column, id)| (column.to_owned(), format!("{:?}", guid_to_db(id)))),
+            )
+        };
+        assert_eq!(credits, [credit(film), credit(show)]);
+        assert_eq!(crate::people_repository::people_row_count(&db).await, 1);
     }
 
     /// gl-1709: `ExecuteAsync` opens with `ThrowIfCancellationRequested()`, so

@@ -1413,6 +1413,24 @@ pub trait ItemPersistenceService: Send + Sync {
         Ok(())
     }
 
+    /// [`Self::save_item_images`], but only while the item's images are still
+    /// exactly `expected`, as [`Self::scan_stored_links`] lists them: the same
+    /// number, in the same order, each with the same path, type, date, width,
+    /// height and blurhash. The comparison and the write are one step, so an
+    /// image stored since that read is never deleted. Returns whether the
+    /// images were saved; `false` changes nothing. Callers read again and retry
+    /// on `false`, so rows nobody changed must compare equal to that read.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Backend`] on a storage failure.
+    async fn save_item_images_if_unchanged(
+        &self,
+        item_id: Uuid,
+        expected: &[ItemImageInfo],
+        images: &[ItemImageInfo],
+    ) -> Result<bool, ServiceError>;
+
     /// Adds `image` to the item only while it has no image of that type,
     /// leaving every other row alone: upstream's `if (!item.HasImage(type))
     /// item.SetImage(image, 0)`, decided by the write itself so an image
@@ -2332,6 +2350,7 @@ pub trait ItemPersistenceService: Send + Sync {
     /// between them, so compare readings for equality only (a database
     /// restored from an older backup reads lower). It counts per database,
     /// whichever service instance did the detaching, and survives a restart.
+    /// It waits for a write in progress, so never read it inside one.
     ///
     /// `None` means the store cannot tell, so a caller must assume history was
     /// detached; the default, for stub/fake services.
