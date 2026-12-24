@@ -247,7 +247,7 @@ mod tests {
         }
         impl<T> NotReadable<()> for T {}
         impl<T: Type<Sqlite>> NotReadable<u8> for T {}
-        <DateTime<Utc> as NotReadable<_>>::CHECK
+        <DateTime<Utc> as NotReadable<_>>::CHECK;
     };
 
     /// A nullable and a `NOT NULL` date field, read as the entity structs read them.
@@ -273,6 +273,7 @@ mod tests {
     /// fraction length, the other layouts it knows (with `T`, offsets, `Z`, no
     /// seconds), numbers, and values it refuses (`None`).
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // One row per value, as recorded.
     async fn decodes_as_sqlx_did() {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:")
             .await
