@@ -25,7 +25,8 @@
 //! - **Images:** [`SchedulesDirectImages`], which every image download asks
 //!   and reports to, so that neither the daily limit nor an image SD said does
 //!   not exist is run into again: SD locks an account that goes on asking.
-//!   As upstream, only those two stop an image, not an offline service.
+//!   As upstream, an offline service or a login back-off does not stop an
+//!   image, but the code of a refused one goes through the table above.
 //! - **Countries:** [`SchedulesDirect::get_available_countries`] backs
 //!   `GET /LiveTv/ListingProviders/SchedulesDirect/Countries`, which the
 //!   dashboard's SD page calls before any credentials exist. The document is
@@ -1305,8 +1306,12 @@ impl SchedulesDirectImages for SchedulesDirect {
             // This image is not necessarily one of the invalid ones, so it is
             // not remembered as one.
             SdErrorCode::MaxInvalidImages => {}
-            // The next refresh logs in and puts the new token in the URL.
-            code if code.is_token_error() => self.account().tokens.clear(),
+            // The next refresh puts a working token in the URL. Only the token
+            // in this URL was rejected: one issued since costs no second login.
+            code if code.is_token_error() => self
+                .account()
+                .tokens
+                .retain(|_, (token, _)| !image_url.contains(token.as_str())),
             _ => return ImageDownloadFailureAction::None,
         }
         ImageDownloadFailureAction::RemoveImage

@@ -1477,15 +1477,18 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              v12.4 and in no release yet: /status is asked before any guide data, at most \
              every 10 minutes, and an offline service (there, or code 3000) for an hour; too \
              many logins (4009) for 24 hours; and too many addresses (4010) until the provider \
-             is saved again. As there, none of the three stops an image, which has its own rule \
-             (the images row), but 4009 and 4010 also set the day's image limit. v12.4 has no \
-             status check, waits 30 minutes for 3000, sets \
-             only the daily limits for 4009 and 4010 (it logs in again 30 minutes after a login \
+             is saved again. As there, these pauses leave an image alone, which has its own rule \
+             (the images row); 4009 and 4010 also set the day's image limit, which stops it; and \
+             the code of a refused image goes through the same table. v12.4 has no status \
+             check, waits 30 minutes for 3000, sets only the daily limits for 4009 and 4010 (it \
+             logs in again 30 minutes after a login \
              refused with a 4xx, and at once after one refused inside a 200), takes a 403 with an \
              unknown code for an expired token, and reads 4100 (a limit on lineup changes) as one \
              on guide data. Ferrofin alone also waits 30 minutes after a login refused inside a \
-             200 with a code that has no rule of its own, and sends one login for callers that \
-             wait for it together. Re-check against the release that ships it.",
+             200 with a code that has no rule of its own, sends one login for callers that \
+             wait for it together, and drops only the token that was rejected, by a request or \
+             in an image's URL, where #18048 drops every token. Re-check against the release \
+             that ships it.",
         ],
     },
     VerifiedSubsystem {
