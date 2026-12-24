@@ -5007,7 +5007,7 @@ mod tests {
         .bind(guid_to_db(item))
         .bind(guid_to_db(user))
         .bind(format!("{item}-version-{suffix}"))
-        .bind(i64::from(played))
+        .bind(played)
         .execute(db.writer())
         .await
         .expect("extra user data key");

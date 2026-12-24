@@ -326,11 +326,11 @@ impl EpisodePos {
 
 /// A row of the episode projection: `(series key, id, season, episode,
 /// premiere date, is virtual, primary version id, played, resume position,
-/// last played, accessible, played through a linked version (`0` on a row
+/// last played, accessible, played through a linked version (`FALSE` on a row
 /// that is played itself, where nothing reads it), a version has a Played
 /// row, the latest date of those rows)`. The three user-data columns
 /// come off a `LEFT JOIN`, so they are `NULL` for an episode the user has no
-/// data on; the last two are `0, NULL` unless rewatching asked for them.
+/// data on; the last two are `FALSE, NULL` unless rewatching asked for them.
 type ProjectionRow = (
     String,
     String,
@@ -825,7 +825,8 @@ fn chain_root(id: Uuid, primary_of: &HashMap<Uuid, Uuid>) -> Uuid {
 /// (see `episode_projection`). The played-version flag and its latest date
 /// are probed only for `rewatching`, their one reader
 /// (`last_played_per_series`), as C# builds `playedByGroupPrimary` only then;
-/// otherwise they are `0, NULL`.
+/// otherwise they are `FALSE, NULL`. The flags are `TRUE` and `FALSE`, not
+/// `1` and `0`: PostgreSQL reads a `bool` only from a boolean.
 fn projection_query(
     episode_type: &'static str,
     user_id: &str,
@@ -841,13 +842,13 @@ fn projection_query(
                   CASE WHEN 1 = 1"#,
     );
     push_access(&mut qb, access);
-    qb.push(" THEN 1 ELSE 0 END,");
+    qb.push(" THEN TRUE ELSE FALSE END,");
     // The linked-version probe runs only for a row that is not played itself:
     // `episode_projection` reads the flag off an episode's first row, and
     // only when that row is not played.
     qb.push(
         r#"
-            CASE WHEN ud."Played" = 1 THEN 0 ELSE
+            CASE WHEN ud."Played" = 1 THEN FALSE ELSE
             EXISTS (SELECT 1 FROM "LinkedChildren" lc
                     JOIN "UserData" cu ON cu."ItemId" = lc."ChildId"
                     WHERE lc."ParentId" = bi."Id" AND lc."ChildType" IN ("#,
@@ -878,7 +879,7 @@ fn projection_query(
         .push_bind(user_id.to_owned())
         .push(r#" AND r."Played" = 1)"#);
     } else {
-        qb.push(" 0, NULL");
+        qb.push(" FALSE, NULL");
     }
     qb.push(
         r#"

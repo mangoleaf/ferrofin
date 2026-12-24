@@ -220,9 +220,9 @@ pub struct PlaylistAccessColumns {
     /// build's user-less API-key create, or a `Data` naming no owner).
     pub owner_user_id: Option<String>,
     /// `FerrofinPlaylists.OpenAccess` (`None` only when the meta row is absent).
-    pub open_access: Option<i64>,
+    pub open_access: Option<bool>,
     /// The caller's `FerrofinPlaylistShares.CanEdit` (`None` when not shared).
-    pub share_can_edit: Option<i64>,
+    pub share_can_edit: Option<bool>,
 }
 
 /// A playlist's entries, each distinct member row held once.

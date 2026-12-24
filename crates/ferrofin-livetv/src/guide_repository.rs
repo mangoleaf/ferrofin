@@ -813,12 +813,10 @@ pub async fn channel_external_id(
 ///
 /// Fails when the database read fails.
 pub async fn tuner_hosts_exist(db: &Database) -> Result<bool, ServiceError> {
-    let exists: i64 =
-        sql::query_scalar(r#"SELECT EXISTS(SELECT 1 FROM "FerrofinLiveTvTunerHosts")"#)
-            .fetch_one(db.pool())
-            .await
-            .map_err(db_err)?;
-    Ok(exists != 0)
+    sql::query_scalar(r#"SELECT EXISTS(SELECT 1 FROM "FerrofinLiveTvTunerHosts")"#)
+        .fetch_one(db.pool())
+        .await
+        .map_err(db_err)
 }
 
 /// The tuner stream URL and owning tuner-host id of one channel, or `None`
