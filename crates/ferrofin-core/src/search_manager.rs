@@ -33,7 +33,6 @@ use ferrofin_traits::options::InternalItemsQuery;
 use ferrofin_traits::persistence::ItemRepository;
 
 use crate::item_type_lookup::kind_from_type_name;
-use crate::item_visibility::ItemVisibility;
 
 /// The concrete search manager.
 #[derive(Clone)]
@@ -44,9 +43,6 @@ pub struct FerrofinSearchManager {
     /// The internal metadata directory, the only place a Live TV hint's image
     /// file is opened from.
     metadata_root: Option<DirectoryPath>,
-    /// The playlist rule a listing applies, for the rows a hint search reads
-    /// by id.
-    visibility: Option<Arc<ItemVisibility>>,
 }
 
 impl std::fmt::Debug for FerrofinSearchManager {
@@ -72,17 +68,7 @@ impl FerrofinSearchManager {
             users,
             images: None,
             metadata_root: None,
-            visibility: None,
         }
-    }
-
-    /// Attaches the visibility rules a hint search leaves another user's
-    /// private playlist out by. Without them, a user's search that finds a
-    /// playlist fails rather than list one the user may not see.
-    #[must_use]
-    pub fn with_visibility(mut self, visibility: Arc<ItemVisibility>) -> Self {
-        self.visibility = Some(visibility);
-        self
     }
 
     /// Attaches the internal metadata directory, the only place a Live TV
@@ -242,35 +228,6 @@ impl FerrofinSearchManager {
                 Vec::new()
             }
         }
-    }
-
-    /// `rows` less the playlists `user` may not see, by the rule a listing
-    /// applies ([`ItemVisibility::hidden_playlists_among`], gl-831). The rows
-    /// come by id, so the repository's own exclusion did not run.
-    async fn without_hidden_playlists(
-        &self,
-        rows: Vec<BaseItemEntity>,
-        user: &UserEntity,
-    ) -> Result<Vec<BaseItemEntity>, ServiceError> {
-        let Some(visibility) = self.visibility.as_deref() else {
-            // Fail closed: an unconfigured server cannot tell a private
-            // playlist from a shared one.
-            if rows
-                .iter()
-                .any(|row| kind_from_type_name(&row.type_) == Some(BaseItemKind::Playlist))
-            {
-                return Err(ServiceError::backend("item visibility is not configured"));
-            }
-            return Ok(rows);
-        };
-        let hidden = visibility.hidden_playlists_among(user, &rows).await?;
-        if hidden.is_empty() {
-            return Ok(rows);
-        }
-        Ok(rows
-            .into_iter()
-            .filter(|row| Uuid::parse_str(&row.id).is_ok_and(|id| !hidden.contains(&id)))
-            .collect())
     }
 
     /// `ChannelName`: the name of the item a hint's `ChannelId` names (C#
@@ -725,20 +682,16 @@ impl SearchManager for FerrofinSearchManager {
             .iter()
             .map(|candidate| candidate.item_id)
             .collect();
-        let user = user.map(Arc::new);
         let mut items = self
             .items
             .get_item_list(&Self::item_query(
                 query,
-                user.clone(),
+                user.map(Arc::new),
                 include,
                 exclude,
                 ids,
             ))
             .await?;
-        if let Some(user) = user.as_deref() {
-            items = self.without_hidden_playlists(items, user).await?;
-        }
         // `OrderByDescending(hint => candidateScores.GetValueOrDefault(id, 0f))`:
         // a stable sort, so rows of one score keep the repository's order.
         let score = |row: &BaseItemEntity| {
@@ -1449,10 +1402,10 @@ mod tests {
         assert_eq!(result.total_record_count, 100);
     }
 
-    /// A user's hints are read by id, so the listing's playlist rule runs on
-    /// them here; a manager built without the visibility rules cannot apply it
-    /// and fails a search that finds a playlist rather than list one the user
-    /// may not see. A search that finds none needs no rules.
+    /// Without the visibility rules, nothing can tell a private playlist from a
+    /// shared one, so the provider of a user's search that finds a playlist
+    /// fails (and contributes nothing, as upstream's does when it throws). A
+    /// search that finds none needs no rules, nor does one with no user.
     #[tokio::test]
     async fn a_users_search_that_finds_a_playlist_needs_the_visibility_rules() {
         let db = test_db().await;
@@ -1470,11 +1423,19 @@ mod tests {
             ..Default::default()
         };
 
-        let error = mgr
+        let found = mgr
             .get_search_hints(&search("earth"))
             .await
-            .expect_err("a playlist with no rules to judge it");
-        assert!(error.to_string().contains("visibility"), "{error}");
+            .expect("a provider that fails is no error");
+        assert!(found.items.is_empty(), "{:?}", found.items);
+        let userless = mgr
+            .get_search_hints(&SearchQuery {
+                user_id: Uuid::nil(),
+                ..search("earth")
+            })
+            .await
+            .expect("no user to judge for");
+        assert_eq!(userless.items.len(), 2, "{:?}", userless.items);
         let movies = mgr
             .get_search_hints(&search("earth movie"))
             .await

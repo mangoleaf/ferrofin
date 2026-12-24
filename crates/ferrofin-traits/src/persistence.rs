@@ -416,8 +416,9 @@ pub trait ItemRepository: Send + Sync {
     /// Port of `SqlSearchProvider.SearchAsync` (v12.4): items that are not
     /// virtual whose `CleanName`, `OriginalTitle` or `SortName` holds the
     /// term, within the query's types, media types and parent and, for a
-    /// `user`, what `SearchQueryAccessFilter.Build` lets them see; a version
-    /// whose primary also matched is left out. Scores are 100 for the whole
+    /// `user`, what `SearchQueryAccessFilter.Build` lets them see, less the
+    /// playlists a listing hides from them; a version whose primary also matched
+    /// is left out. Scores are 100 for the whole
     /// `CleanName`, 80 for a prefix of it, 75 for the term followed by a space
     /// anywhere in it and 50 otherwise. Repositories must supply the query;
     /// the default fails closed.

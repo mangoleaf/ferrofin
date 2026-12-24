@@ -1042,10 +1042,12 @@ mod tests {
     /// an `SdErrorCode` (`Enum.IsDefined`). These are jellyfin/jellyfin#16920's
     /// corrected values: 4001 is `AccountExpired`, not `InvalidUser`.
     #[test]
-    fn the_error_code_table_is_v12_2s() {
+    fn every_error_code_round_trips() {
         for (code, expected) in [
             (1004, SdErrorCode::TokenMissing),
             (1010, SdErrorCode::TokenInvalid),
+            (2200, SdErrorCode::StationIdNotFound),
+            (2201, SdErrorCode::StationIdDeleted),
             (3000, SdErrorCode::ServiceOffline),
             (3001, SdErrorCode::ServiceBusy),
             (4001, SdErrorCode::AccountExpired),
@@ -1063,6 +1065,8 @@ mod tests {
             (5002, SdErrorCode::MaxImageDownloads),
             (5003, SdErrorCode::MaxImageDownloadsTrial),
             (5004, SdErrorCode::MaxInvalidImages),
+            (7020, SdErrorCode::ScheduleRangeExceeded),
+            (7030, SdErrorCode::ScheduleNotInLineup),
         ] {
             assert_eq!(SdErrorCode::from_code(code), Some(expected));
             assert_eq!(expected.code(), code);

@@ -1024,6 +1024,9 @@ pub const VERIFIED_SUBSYSTEMS_AGAINST_EARLIER_PIN: &[(&str, &str)] = &[];
 /// with the same decoder, a book's `ComicInfo.xml` or OPF and an XMLTV guide;
 /// and which line ends the text of an XML metadata file is read and saved
 /// with (a book's, an NFO, a `collection.xml` or a `playlist.xml`).
+/// `subtitle-cache` is when the extracted or converted copy of a subtitle
+/// track is served and when it is made again, which the subtitle stream
+/// operations, whose rows do not exist yet, and a burned-in track share.
 /// `websocket-streams` is
 /// the `/socket` dashboard streams, which no contract operation describes;
 /// `trickplay-extraction` is the ffmpeg run that writes a video's trickplay
@@ -1097,6 +1100,7 @@ pub const SUBSYSTEM_KEYS: &[&str] = &[
     "images",
     "static-file-ranges",
     "escape-charsets",
+    "subtitle-cache",
     "paging-sort",
     "websocket-streams",
     "scan-failure-isolation",
@@ -1371,6 +1375,13 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              every listings provider and writes its airings (insert_programs) before the \
              15, and pre-caches after the 100; the fetches and the pre-cache run outside \
              the guide's write lock. Open: owner decision pending, tracked in gl-2027.",
+            "Ahead of the pin (gl-2135): the pre-cache (pre_cache_images) takes an image \
+             Schedules Direct must not be asked for off its programmes (drop_images: the row \
+             deleted, then update_to_repository with ImageUpdate), as PreCacheImages does in \
+             jellyfin/jellyfin#18048 (85fa90cb75, merged after v12.4). v12.4 leaves it on the \
+             programme. Also from #18048: an image refused with 5000 is not offered again, the \
+             next best one is (chosen_artwork); 1004 and 1010 renew the token as 4006 does; and \
+             5004 stops images for the day as 5002 does.",
         ],
     },
     VerifiedSubsystem {
@@ -1466,7 +1477,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              v12.4 and in no release yet: /status is asked before any guide data, at most \
              every 10 minutes, and an offline service (there, or code 3000) for an hour; too \
              many logins (4009) for 24 hours; and too many addresses (4010) until the provider \
-             is saved again. v12.4 has no status check, waits 30 minutes for 3000, sets \
+             is saved again. As there, none of the three stops an image, which has its own rule \
+             (the images row), but 4009 and 4010 also set the day's image limit. v12.4 has no \
+             status check, waits 30 minutes for 3000, sets \
              only the daily limits for 4009 and 4010 (it logs in again 30 minutes after a login \
              refused with a 4xx, and at once after one refused inside a 200), takes a 403 with an \
              unknown code for an expired token, and reads 4100 (a limit on lineup changes) as one \
@@ -1640,6 +1653,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              downloaded file (the cache's reason is on ProviderManager::cached_remote_image); \
              a row none of whose URLs gave an image stays, where removeOnFailure removes it, \
              as the images row records (owner decision 2026-10-31, gl-1095).",
+            "Ahead of the pin (gl-2135): an image Schedules Direct must not be asked for is \
+             skipped, logged at debug, as in jellyfin/jellyfin#18048 (85fa90cb75, merged after \
+             v12.4); the images row has the rule. v12.4 asks for it.",
             "A programme's local image row is copied only when its file is in the internal \
              metadata directory (live_tv_image_is_internal), the rule every other read of a \
              Live TV image row follows, since a guide supplied it; upstream copies any local \
@@ -2239,6 +2255,21 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              served (cached_remote_image). Upstream's rows of that kind are a Live TV \
              channel's logo, which gl-1560 proposes as an accepted divergence (its P8), \
              pending the owner's decision.",
+            "Ahead of the pin (gl-2135): a Schedules Direct image is asked for only while \
+             Schedules Direct allows it, as jellyfin/jellyfin#18048 does (85fa90cb75, merged \
+             after v12.4 and in no release yet). cached_remote_image asks ferrofin-livetv \
+             schedules_direct.rs (SchedulesDirectImages: CanDownloadImage, \
+             ReportImageDownloadSuccess, ReportImageDownloadFailure) before each download and \
+             hands it a refused response's body, whatever the status: 5002, 5003 and 5004, or \
+             ten failures in a row with no code, stop image downloads until 00:00 UTC, and an \
+             image refused with 5000 is not asked for again for at least 30 days (the list \
+             stops growing at 10,000). Where #18048's ImageController answers 404, so does the \
+             image route. v12.4 reads no image response and checks only the limit its metadata \
+             requests met, only in PreCacheImages. Unlike #18048, any image refused on a view \
+             is left alone for the negative cache's time (#18048 takes the row off on a 403 or \
+             404, and on another status asks again on every view), one image is asked for at a \
+             time, so that those waiting learn of the limit, and a cooldown that sent nothing \
+             does not count as a failure.",
             "Art an earlier build saved in the item's {metadata}/library/{ID} folder (and an \
              older scan's lower-cased {id} one), under Ferrofin's own names, stays there: the \
              scan finds it and its rows keep naming it, until a new image of its type replaces it \
@@ -2486,10 +2517,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    GetPostedPlaybackInfo); item_repository.rs \
                    resolve_views_with_parent and item_visibility.rs hidden_playlists on \
                    listings that can hold a playlist (Folder.QueryRecursive, \
-                   Folder.QueryWithPostFiltering, Playlist.IsVisible), and \
-                   hidden_playlists_among, through search_manager.rs \
-                   without_hidden_playlists, on the rows a GET /Search/Hints search reads \
-                   back by id (compared 2026-12-22); dto_service.rs \
+                   Folder.QueryWithPostFiltering, Playlist.IsVisible), and through \
+                   without_hidden_playlists on the providers' candidates of a GET \
+                   /Search/Hints or GET /Items search (compared 2026-12-23); dto_service.rs \
                    get_base_item_dtos' IsVisible pass (DtoService.GetBaseItemDtos), which of \
                    the handlers GET /Items/Suggestions and the six /{kind}/{itemId}/Similar \
                    routes ask for, as their controllers do, and GET /Movies/Recommendations \
@@ -2498,7 +2528,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    filter_visible_items_standalone over a GET /Items search's rows before ranking \
                    them (ItemsController.GetItems' GetBaseItemDtos(orderedItems, dtoOptions, \
                    user)); translate_query.rs build_search_provider_query over \
-                   item_repository.rs search_provider_candidates' scope_to_user_libraries \
+                   item_repository.rs search_access' scope_to_user_libraries (a parent that is \
+                   one of the user's libraries narrows it to that library's top parents, which \
+                   the parent filter's rows carry) \
                    (SqlSearchProvider.ApplyUserAccessFilter: SearchQueryAccessFilter.Build, \
                    ConfigureUserAccess, ApplyAccessFiltering), append_ancestor_predicates for \
                    the library scope, the by-name exemption and the by-name access \
@@ -2510,11 +2542,11 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
         date: "2026-11-01",
         divergences: &[
             "A listing with a user leaves out the playlists that fail \
-             Playlist.IsVisibleStandalone, by id in its SQL (GET /Search/Hints: from the \
-             candidates it reads back, before it counts them), so its paging and \
-             TotalRecordCount stay right: GET /Items, GET /Search/Hints and the facet routes \
-             over the same query. Upstream checks only a recursive query limited to BoxSet \
-             and Playlist, so a mixed one lists every user's private playlists. GET \
+             Playlist.IsVisibleStandalone, so its paging and TotalRecordCount stay right: GET \
+             /Items and the facet routes over the same query by id in its SQL, GET \
+             /Search/Hints and a GET /Items search from the providers' candidates before they \
+             are cut to the window (gl-2251). Upstream checks only a recursive query limited \
+             to BoxSet and Playlist, so a mixed one lists every user's private playlists. GET \
              /Items/Suggestions hides them upstream too, through IsVisible on the page; here \
              they leave the SQL as well, so these rows no longer shorten a non-administrator's \
              page or count in its total. An administrator keeps upstream's answer on every \
@@ -3546,6 +3578,54 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              a full metadata refresh keeps a downloaded Primary where upstream keeps the \
              copy, and Replace all images keeps the copy where upstream keeps the \
              download. Fix path: gl-1909.",
+        ],
+    },
+    VerifiedSubsystem {
+        key: "subtitle-cache",
+        upstream_file: "MediaBrowser.MediaEncoding/Subtitles/SubtitleEncoder.cs",
+        upstream_method: "IsCachedSubtitleFresh",
+        ferrofin: "When the extracted or converted copy of a subtitle track is served and when \
+                   it is made again: ferrofin-mediaencoding subtitles/encoder.rs \
+                   get_readable_file, extract_all_extractable_subtitles, \
+                   extract_all_extractable_subtitles_mks, convert_text_subtitle_to_srt, \
+                   is_cached_subtitle_fresh, format_cache_meta, extract, write_cache_meta and \
+                   validate_extraction, compared with GetReadableFile, \
+                   ExtractAllExtractableSubtitles, ExtractAllExtractableSubtitlesInternal, \
+                   ExtractAllExtractableSubtitlesMKS, ConvertTextSubtitleToSrt, FormatCacheMeta, \
+                   WriteCacheMeta and ExtractSubtitlesForFile, and api handlers/subtitles.rs \
+                   graphical_subtitle_path with SubtitleController.GetGraphicalSubtitlePath. \
+                   ExtractTextSubtitle, which GetSubtitleFileCharacterSet calls for an .mks \
+                   sidecar, has no counterpart: the planner reads no charset for one. \
+                   Checked live on an embedded English and French track: a sidecar added, then \
+                   removed, with a scan after each, for a file, a symlink and a .strm.",
+        date: "2026-12-23",
+        divergences: &[
+            "A cache file's .meta records the track and the source's size, time and hashed \
+             path, a missing or remote source is no longer always fresh, a cache still stale \
+             after the extraction is a 404, and any failed ffmpeg run deletes its outputs: \
+             upstream PR 18577 (805600b46a), ported ahead of its release. v12.4 records the \
+             size and time alone, and once a sidecar is added or removed serves the track \
+             that had the index before (gl-2143); it deletes the outputs only of a run it \
+             killed. Re-check against the release that ships it.",
+            "When ffmpeg writes nothing for one track of a run (one without a cue), the \
+             others are recorded and served; upstream throws and records none, so v12.4 \
+             extracts them again on every request and PR 18577 answers them 404. A Jellyfin \
+             bug, deliberately not ported.",
+            "A request for a track whose cache is current checks that track alone. Upstream \
+             first goes through every track of the file, and extracts the ones that are not \
+             current before it answers.",
+            "The old .meta files go before a run starts, so one cut short leaves no new file \
+             beside another track's record; upstream overwrites them after it.",
+            "A track in an .mks sidecar is read from its own file; of two .mks files whose \
+             names differ only in case, upstream extracts both files' tracks from the last \
+             one. A Jellyfin bug, deliberately not ported.",
+            "A failed run over the video does not keep the .mks sidecars from being \
+             extracted, as upstream's throw does, except when a disc rip's playlist cannot \
+             be read.",
+            "A PGS or VobSub track's file is resolved from the playback sources, as every \
+             other reader of the cache does; upstream reads the static ones, whose path of a \
+             symlinked file is the link and not its target, so with PR 18577 each switch \
+             between a graphical and a text track there extracts the file again.",
         ],
     },
     VerifiedSubsystem {
@@ -4637,12 +4717,21 @@ macro_rules! instant_mix_tail {
          GetRecursiveChildren's AddChildren adds GetLinkedChildren(user) at every level; for a \
          user the songs kept to the user's libraries and rating and tag rules, BoxSet's and \
          Playlist's FilterLinkedChildrenPerUser and IsVisible, and the walk itself first kept to \
-         the linked folders and link owners the user can see, item_visibility.rs \
-         descendant_roots: each level's newly found folders through visible_ids, \
-         IsVisible(user) with Playlist's owner, shares or open access and a box set's rating, \
-         tag and library rules, one batch of reads per level, so a hidden one adds neither its \
-         members nor what it links, AddChildrenFromCollection's visibleChildren); anything else \
-         an empty list. music_genre_ids: DistinctNames, each name's MusicGenre by CleanName, \
+         the folders the user can see, AddChildrenFromCollection's visibleChildren: \
+         item_visibility.rs descendant_roots takes each level's newly found folders through \
+         reached_ids, a linked folder by IsVisible(user) with Playlist's owner, shares or open \
+         access and a box set's rating, tag and library rules, a link owner found in a root's \
+         physical tree by that and Context::reached, every folder above it up to the nearest \
+         root passing IsVisible(user) too (a library's physical folder, which a \
+         CollectionFolder's children skip, ends the walk), one batch of reads per level, so a \
+         hidden one adds neither its members nor what it links, and a dropped one is found \
+         again through a root a later level adds. Then walked keeps the songs whose parent \
+         passes Context::reached or that a root links, read only for a user whose rating, \
+         unrated or tag rules can hide a folder (parental_can_reject; IsVisible's library, \
+         channel, playlist and box set rules apply to no row that holds a song physically), \
+         one hierarchy read for the songs' parents and one LinkedChildren read when a song is \
+         dropped); anything else an empty list. music_genre_ids: DistinctNames, each name's \
+         MusicGenre by CleanName, \
          else by_name_store.rs ensure making the metadata directory and then the row, as \
          GetMusicGenre's CreateItemByName does; a create that fails stores no row and leaves the \
          name out with a warning, GetInstantMixFromGenres' catch. mix_from_genre_ids: Audio, \
@@ -4673,14 +4762,16 @@ const INSTANT_MIX_FOLDER_WITHOUT_USER: &str = "A folder seed other than a playli
      its songs' genres; upstream's Folder.GetRecursiveChildren throws ArgumentNullException for \
      the null user, a 400 (measured on 12.4 for a series, a season and a library). Jellyfin bug \
      not ported.";
-/// InstantMix reads below a plain folder the user cannot see.
-const INSTANT_MIX_FOLDER_HIDDEN_PHYSICAL_FOLDERS: &str = "A folder seed's walk leaves out the \
-     linked folders and link owners the user cannot see, not the plain folders of its physical \
-     tree: a song rated within the user's limit inside an album or folder rated above it, or \
-     carrying the user's allowed tag inside a folder without it, still feeds its genre into the \
-     mix, and so do the members of a visible playlist or box set inside such a folder; \
-     upstream's AddChildrenFromCollection descends only into children that pass \
-     IsVisible(user). Fix path: gl-2236.";
+/// InstantMix walks a linked folder from a library the user cannot open.
+const INSTANT_MIX_FOLDER_LINKED_LIBRARIES: &str = "A folder seed's walk tests a folder that a \
+     box set or playlist links with IsVisible(user) only, which checks no library for an album \
+     or plain folder: an album from a library the user cannot open, linked from a box set the \
+     user can see, is still walked, so a playlist file or box set inside it that links songs \
+     from a library the user can open feeds their genres into the mix (the album's own songs \
+     are still left out by the song query's library scope); upstream's GetLinkedChildren(user) \
+     for a box set or playlist (FilterLinkedChildrenPerUser) drops a linked child outside the \
+     user's collection folders, or whose owner fails IsVisibleStandalone, before recursing. \
+     Fix path: gl-2247.";
 /// The error bodies of the InstantMix rows.
 const INSTANT_MIX_ERROR_BODIES: &str = "The 400 for a nil seed id (upstream's \
      ExceptionMiddleware text/plain \"Error processing request.\") or, on the {itemId} routes, a \
@@ -4692,7 +4783,7 @@ const INSTANT_MIX_ERROR_BODIES: &str = "The 400 for a nil seed id (upstream's \
 /// The divergences of the six InstantMix rows whose seed may be any item.
 const INSTANT_MIX_DIVERGENCES: &[&str] = &[
     INSTANT_MIX_FOLDER_WITHOUT_USER,
-    INSTANT_MIX_FOLDER_HIDDEN_PHYSICAL_FOLDERS,
+    INSTANT_MIX_FOLDER_LINKED_LIBRARIES,
     INSTANT_MIX_ERROR_BODIES,
 ];
 
@@ -4938,11 +5029,11 @@ pub const VERIFIED: &[Verified] = &[
                    virtual items, so no LiveTvProgram (virtual from its constructor) is a hint; \
                    no candidate answering an empty result; item_query, the InternalItemsQuery(user) the \
                    candidates are read back by, through ItemRepository::get_item_list; \
-                   without_hidden_playlists; the stable sort by score; the count, then \
+                   the stable sort by score; the count, then \
                    StartIndex and Limit) → to_hint, attach_channel_names and attach_artwork \
                    (SearchController.GetSearchHintResult, SetThumbImageInfo, \
                    SetBackdropImageInfo, GetParentWithImage) → SearchHintResult",
-        date: "2026-12-22",
+        date: "2026-12-23",
         divergences: &[
             "A search for MusicArtist alone (includeItemTypes=MusicArtist, or media and every \
              other category turned off) lists the artists the providers found. Upstream reads \
@@ -4951,7 +5042,7 @@ pub const VERIFIED: &[Verified] = &[
              bug not ported.",
             SEARCH_PROVIDER_ORIGINAL_TITLE_DIVERGENCE,
         ],
-        refs: &["access-filtering", "images", "query-binding"],
+        refs: &["access-filtering", "images", "paging-sort", "query-binding"],
     },
     Verified {
         method: "get",
@@ -6868,6 +6959,7 @@ pub const VERIFIED: &[Verified] = &[
          one, not even over a file already there; upstream's IsSaverEnabledForItem rewrites an \
          existing .nfo on a MetadataEdit, and Playlist.IsSaveLocalMetadataEnabled always \
          writes playlist.xml (owner decisions 2026-10-17 and 2026-11-19).",
+            LEGACY_LANGUAGE_CODES_DIVERGENCE,
             BOX_SET_SAVE_LOCAL_DIVERGENCE,
             "The display-order refresh is queued as POST /Items/{itemId}/Refresh queues a \
          series' refresh, so that row's two differences apply to it: a series whose path no \
@@ -7898,6 +7990,7 @@ pub const VERIFIED: &[Verified] = &[
                queries set, which no query-translation row covers yet (gl-1769)",
         date: "2026-11-14",
         divergences: &[
+            LEGACY_LANGUAGE_CODES_DIVERGENCE,
             "The 400 (a nil parentId) and 403 (another user's id without the administrator role) \
              bodies are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],
@@ -8986,6 +9079,7 @@ pub const VERIFIED: &[Verified] = &[
             "With an OpenSubtitles API key and no account, a manual search still searches; \
          the plugin's Login throws without an account, so it finds nothing. Fix path: gl-808 \
          (owner decision).",
+            LEGACY_LANGUAGE_CODES_DIVERGENCE,
             OPENSUBTITLES_MARKED_ACCOUNT,
             OPENSUBTITLES_CHECK_CLEARS_MARK,
             "The 401 (no or bad token), 403 (no subtitle management) and 404 bodies are \
@@ -11483,7 +11577,7 @@ pub const VERIFIED: &[Verified] = &[
              every member the action declares) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-21",
+        date: "2026-12-23",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
@@ -11498,7 +11592,7 @@ pub const VERIFIED: &[Verified] = &[
              every member the action declares) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-21",
+        date: "2026-12-23",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
@@ -11530,7 +11624,7 @@ pub const VERIFIED: &[Verified] = &[
              it) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-21",
+        date: "2026-12-23",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
@@ -11545,7 +11639,7 @@ pub const VERIFIED: &[Verified] = &[
              every member the action declares) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-21",
+        date: "2026-12-23",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
@@ -11560,7 +11654,7 @@ pub const VERIFIED: &[Verified] = &[
             "; GetInstantMixFromArtists2 hands id to GetInstantMixFromArtists) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-21",
+        date: "2026-12-23",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
@@ -11575,7 +11669,7 @@ pub const VERIFIED: &[Verified] = &[
             "; a MusicGenre seed filters on its own id, as the tail says) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-21",
+        date: "2026-12-23",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
@@ -11608,13 +11702,13 @@ pub const VERIFIED: &[Verified] = &[
         date: "2026-12-21",
         divergences: &[
             "Width and Height are read from the file whenever update_images measures an image \
-             (fill_image_metadata), so a file replaced in place answers its new size and its \
-             blurhash is computed at it. UpdateImagesAsync measures through \
-             GetImageDimensions(item, info), which keeps a positive stored size: upstream answers \
-             the old Width and Height (measured on 12.4: 200x300 kept for a 400x600 file) and \
-             computes the blurhash at them, until a scan or an upload resets the size. Every save \
-             update_images measures differs the same way. Fix path: gl-2233, an owner decision \
-             (keep the file's size as an accepted divergence, or port the stored one).",
+             (fill_image_metadata), so a file replaced in place answers its new size at once and \
+             its blurhash is computed at it. UpdateImagesAsync measures through \
+             GetImageDimensions(item, info), which keeps a positive stored size until the item's \
+             next metadata refresh (ItemImageProvider.MergeImages resets it when the file's write \
+             time moves), so upstream answers the old Width and Height meanwhile (measured on \
+             12.4: 200x300 kept for a 400x600 file). Kept: the size shown and the card shape \
+             follow the file served (owner decision 2026-12-23, gl-2233).",
             "A remote row is not downloaded into a local file first (UpdateImagesAsync's \
              ConvertImageToLocal), so it stays listed as its URL, where upstream lists it so this \
              once and as the downloaded file after; as the images row's first divergence says.",
@@ -11806,6 +11900,54 @@ pub const VERIFIED: &[Verified] = &[
         divergences: &[ITEM_ID_ERROR_BODIES],
         refs: &["access-filtering"],
     },
+    Verified {
+        method: "post",
+        path: "/Videos/MergeVersions",
+        upstream_file: "Jellyfin.Api/Controllers/VideosController.cs",
+        upstream_method: "MergeVersions",
+        ferrofin: "handlers/videos.rs merge_versions (RequireAdmin, as RequiresElevation; ids \
+               through parse_csv_uuids, split, trimmed and without empty entries as \
+               CommaDelimitedCollectionModelBinder takes them; reject_nil_item_id on each, \
+               GetItemById(Guid.Empty)'s 400 wherever the nil id stands, before anything \
+               changes; get_item_by_id_for_user and is_video for GetItemById<BaseItem>(id, \
+               userId) and OfType<Video>: a missing item, one the caller cannot see and one that \
+               is no video are left out, and a repeated id is kept each time it is named; fewer \
+               than two is the 400) → run_detached, as CancellationToken.None → ferrofin-core \
+               library_manager.rs merge_versions (OrderBy(i => i.Id), counted before repeats are \
+               dropped, so one video named twice is only saved, as the primary with nothing to \
+               link; the primary is the first that has versions and is no version itself, \
+               MediaSourceCount > 1 && !PrimaryVersionId.HasValue, as \
+               get_items_by_primary_version_batch finds the rows naming it, else \
+               item_data::preferred_primary_version: plain files before 3D and disc videos, then \
+               the widest by the Width column, which the probe writes from the first video \
+               stream as FFProbeVideoInfo does, the first of equals; each other video through \
+               item_persistence_service.rs set_primary_version_id(primary): SetPrimaryVersionId's \
+               PresentationUniqueKey and its LinkedAlternateVersion row under the primary; each \
+               saved with UpdateToRepositoryAsync(MetadataEdit) as \
+               ProviderManager::update_to_repository whether its pointer moved or not; \
+               reroute_linked_children for RerouteLinkedChildReferencesAsync; its own versions' \
+               rows moved under the primary, and the video saved again when it had any; the \
+               primary saved last: the metadata savers, DateLastSaved, UpdateImagesAsync and \
+               ItemUpdated, which LibraryChangedNotifier sends as ItemsUpdated) → 204",
+        date: "2026-12-22",
+        divergences: &[
+            "A malformed id is a 400; upstream's CommaDelimitedCollectionModelBinder drops it. \
+         Fix path: gl-884.",
+            "A primary that is itself a version of another video leaves that group: its \
+         PrimaryVersionId is cleared. Upstream leaves it, so the videos merged into it hang off \
+         a version whose own primary does not list them. Jellyfin bug not ported.",
+            "The versions a merged video had take the new primary as their PrimaryVersionId and \
+         PresentationUniqueKey. Upstream moves their link rows under the primary but leaves both \
+         naming the video they were merged into, so they count as a title of their own in Next \
+         Up and the resume rows. Jellyfin bug not ported.",
+            "A merged video's version that is the new primary itself stays out of the primary's \
+         versions; upstream adds it (alternateVersionsOfPrimary.Add(linkedItem)), a link from \
+         the primary to itself. Jellyfin bug not ported.",
+            "The 400 bodies (a nil id, fewer than two videos) are Ferrofin's error shape, not \
+         upstream's. Fix path: gl-666.",
+        ],
+        refs: &["access-filtering", "query-binding"],
+    },
 ];
 
 /// How a box set's collection.xml dates differ, for the rows whose save writes it.
@@ -11821,6 +11963,11 @@ const BOX_SET_DISPLAY_ORDER_DIVERGENCE: &str = "A box set's refresh takes the <D
      provider result from a new BoxSet, whose DisplayOrder defaults to PremiereDate, so the \
      file's value never applies and every refresh a provider answered resets the box set's \
      display order to PremiereDate. Jellyfin bug not ported (owner decision 2026-11-14).";
+
+/// The legacy language codes `FindLanguageInfo` knows, for the rows whose language goes through it.
+const LEGACY_LANGUAGE_CODES_DIVERGENCE: &str = "The legacy codes pob and pb, pop and es-mx are \
+     read as pt-br, pt-pt and es-419 (_legacyLanguageAliases of jellyfin/jellyfin#18072, merged \
+     after v12.4 and in no release yet); v12.4's FindLanguageInfo knows none of them.";
 
 /// Where a box set's collection.xml is written, for the rows whose save writes it.
 const BOX_SET_SAVE_LOCAL_DIVERGENCE: &str = "The always-true BoxSet.IsSaveLocalMetadataEnabled \
