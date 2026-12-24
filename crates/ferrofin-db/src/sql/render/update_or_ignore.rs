@@ -402,7 +402,7 @@ mod tests {
         update: &str,
         (to, from): (Option<&str>, &str),
     ) -> (u64, Vec<Vec<u8>>) {
-        let mut tx = pool.begin().await.expect("begin");
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.expect("begin");
         sqlx::query("PRAGMA defer_foreign_keys = ON")
             .execute(&mut *tx)
             .await
