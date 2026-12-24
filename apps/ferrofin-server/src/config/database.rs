@@ -197,6 +197,12 @@ impl DatabaseSettings {
         })
     }
 
+    /// [`resolve`](Self::resolve) without a `config.toml`: the target of
+    /// `ferrofin-server database copy`, which the file does not name.
+    pub(crate) fn without_file(flags: DatabaseFlags, env: &dyn Env) -> anyhow::Result<Self> {
+        Self::resolve(flags, env, &FileConfig::default())
+    }
+
     /// Whether a server may start on these settings.
     ///
     /// # Errors

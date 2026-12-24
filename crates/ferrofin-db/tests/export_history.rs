@@ -644,11 +644,12 @@ async fn a_source_without_the_proof_of_a_recorded_routine_s_work_is_refused() {
     .await;
     assert_eq!(
         refusal(&dir, &scratch.path().join("out")).await,
-        "the export marks as done the Jellyfin code migrations whose work Ferrofin already did, but this \
-         database lacks the proof of that work for: MigrateLinkedChildren (rederive_adopted_versions_v160), \
+        "Ferrofin does the work of these Jellyfin code migrations itself, and this database lacks the proof \
+         that it did: MigrateLinkedChildren (rederive_adopted_versions_v160), \
          MigrateRatingLevels (rating_levels_v122). A Ferrofin \
          release older than the repair doing it last started on it: start this release on the data directory \
-         once, stop it and export again"
+         once, stop it and run the command again (its start runs the migrations and conversions the command \
+         needs)"
     );
 
     // Adopted from 10.11 with the adoption's record: its membership import and
@@ -659,7 +660,7 @@ async fn a_source_without_the_proof_of_a_recorded_routine_s_work_is_refused() {
     let reason = refusal(&dir, &scratch.path().join("out")).await;
     assert!(
         reason.contains(
-            "for: MigrateLinkedChildren (the adoption's membership import), MigrateLinkedChildren \
+            "did: MigrateLinkedChildren (the adoption's membership import), MigrateLinkedChildren \
              (missing_item_sweeps_v12). "
         ),
         "{reason}"

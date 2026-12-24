@@ -377,7 +377,7 @@ lint:
     # an MR pipeline still runs on the pre-wasm image.
     - rustup target add wasm32-wasip2
     # The libjpeg-turbo the workspace links: the official release the script pins and checks,
-    # built with the image's cmake and nasm. `coverage` runs it too.
+    # built with the image's cmake and nasm. `postgres` and `coverage` run it too.
     - scripts/libjpeg-turbo.sh
   script:
     - cargo fmt --all --check
@@ -390,8 +390,8 @@ lint:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
     - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+(-rc\.\d+)?$/'
 
-# ferrofin-db's PostgreSQL tests, which return early in `lint` for want of a server, on the oldest
-# supported major and the newest released one.
+# The PostgreSQL tests, which return early in `lint` for want of a server, on the oldest supported
+# major and the newest released one.
 postgres:
   stage: test
   image: $CI_REGISTRY_IMAGE/ci:rust-1.100.1   # toolchain + nextest/llvm-cov baked in
@@ -414,6 +414,7 @@ postgres:
   before_script:
     - !reference [.sccache-setup, script]
   script:
+    - scripts/libjpeg-turbo.sh   # the libjpeg-turbo ferrofin-server links (see lint)
     - scripts/postgres-tests.sh
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'

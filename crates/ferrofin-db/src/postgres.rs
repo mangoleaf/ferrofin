@@ -29,7 +29,7 @@ const DEFAULT_PORT: u16 = 5432;
 
 /// What the server calls itself on its connections (`application_name`), and how
 /// anything else tells that one is running on the database.
-const SERVER_NAME: &str = "Ferrofin";
+pub(crate) const SERVER_NAME: &str = "Ferrofin";
 
 /// How long a statement on the writer waits for a lock before it fails: as
 /// long as SQLite's writer waits for one (its busy timeout). Without a limit, a
