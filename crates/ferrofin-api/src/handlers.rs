@@ -3614,10 +3614,10 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              size and time alone, and once a sidecar is added or removed serves the track \
              that had the index before (gl-2143); it deletes the outputs only of a run it \
              killed. Re-check against the release that ships it.",
-            "When ffmpeg writes nothing for one track of a run (one without a cue), the \
-             others are recorded and served; upstream throws and records none, so v12.4 \
-             extracts them again on every request and PR 18577 answers them 404. A Jellyfin \
-             bug, deliberately not ported.",
+            "When ffmpeg writes nothing for one track of a run (one without a cue), or \
+             leaves its file out, the others are recorded and served; upstream throws and \
+             records none, so v12.4 extracts them again on every request and PR 18577 answers \
+             them 404. A Jellyfin bug, deliberately not ported.",
             "A request for a track whose cache is current checks that track alone. Upstream \
              first goes through every track of the file, and extracts the ones that are not \
              current before it answers.",
