@@ -1,0 +1,176 @@
+//! A statement of the statement type ([`ferrofin_db::sql`]) allocates no more
+//! than the same one through sqlx.
+//!
+//! The statement type keeps typed binds and encodes them when it runs, where
+//! sqlx encodes each as it is bound. A second list of binds, a second copy of
+//! their text or a copy of the SQL would cost every point lookup of a request.
+//! This binary counts the heap allocations a lookup makes on its own thread,
+//! with its own global allocator, both ways, on one connection whose statement
+//! is already prepared.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+use ferrofin_db::sql;
+use sqlx::sqlite::{SqlitePool, SqlitePoolOptions};
+
+thread_local! {
+    /// This thread's allocations (and reallocations) while it is counting,
+    /// `None` while it is not. Per thread, so tests running side by side in
+    /// one process (`cargo test`) never count each other's.
+    static ALLOCATIONS: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// The system allocator, counting what the current thread allocates while
+/// it is counting. The database's worker thread is never counted.
+struct Counting;
+
+impl Counting {
+    fn count() {
+        // `try_with`: the slot is gone while the thread is being torn down.
+        let _ = ALLOCATIONS.try_with(|count| {
+            if let Some(n) = count.get() {
+                count.set(Some(n + 1));
+            }
+        });
+    }
+}
+
+// SAFETY: every call is forwarded unchanged to `System`; the counter is a
+// const-initialised thread-local `Cell`, which never allocates.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        Self::count();
+        // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        Self::count();
+        // SAFETY: the caller upholds `GlobalAlloc::alloc_zeroed`'s contract.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: the caller upholds `GlobalAlloc::dealloc`'s contract.
+        unsafe { System.dealloc(ptr, layout) };
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        Self::count();
+        // SAFETY: the caller upholds `GlobalAlloc::realloc`'s contract.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// How often each statement is run each way. The count varies a little with
+/// when the database's thread answers, so medians are compared; an odd number
+/// of runs has one.
+const RUNS: usize = 101;
+
+/// The allocations `statement` makes on this thread.
+async fn allocations(statement: impl Future<Output = ()>) -> usize {
+    ALLOCATIONS.with(|count| count.set(Some(0)));
+    statement.await;
+    ALLOCATIONS.with(|count| count.replace(None)).unwrap_or(0)
+}
+
+/// Runs each statement shape once and gives its allocations, its constructors
+/// taken from `$library` (`sqlx`, or the statement type's `sql`).
+macro_rules! run_shapes {
+    ($library:ident, $pool:expr) => {{
+        const BY_ID: &str = r#"SELECT "Name", "Id" FROM "Things" WHERE "Id" = ?1"#;
+        const RENAME: &str = r#"UPDATE "Things" SET "Name" = ?2 WHERE "Id" = ?1 AND ?3 AND ?4"#;
+        let pool: &SqlitePool = $pool;
+        [
+            allocations(async {
+                let name: Option<String> = $library::query_scalar(BY_ID)
+                    .bind("id".to_owned())
+                    .fetch_optional(pool)
+                    .await
+                    .expect("lookup");
+                assert_eq!(name.as_deref(), Some("name"));
+            })
+            .await,
+            allocations(async {
+                let name: String = $library::query_scalar(BY_ID)
+                    .bind("id")
+                    .fetch_one(pool)
+                    .await
+                    .expect("lookup");
+                assert_eq!(name, "name");
+            })
+            .await,
+            allocations(async {
+                let rows: Vec<(String, String)> = $library::query_as(BY_ID)
+                    .bind("id".to_owned())
+                    .fetch_all(pool)
+                    .await
+                    .expect("rows");
+                assert_eq!(rows.len(), 1);
+            })
+            .await,
+            allocations(async {
+                let done = $library::query(RENAME)
+                    .bind("id".to_owned())
+                    .bind(Some("name".to_owned()))
+                    .bind(1_i64)
+                    .bind(true)
+                    .execute(pool)
+                    .await
+                    .expect("write");
+                assert_eq!(done.rows_affected(), 1);
+            })
+            .await,
+        ]
+    }};
+}
+
+/// The shapes [`run_shapes`] runs, in its order.
+const SHAPES: [&str; 4] = [
+    "a value by an owned id, as `guid_to_db` gives",
+    "a value by a borrowed id",
+    "a list of rows",
+    "a write of four binds",
+];
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_statement_allocates_no_more_than_through_sqlx() {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .expect("connect");
+    for setup in [
+        r#"CREATE TABLE "Things" ("Id" TEXT PRIMARY KEY, "Name" TEXT)"#,
+        r#"INSERT INTO "Things" VALUES ('id', 'name')"#,
+    ] {
+        sql::query(setup).execute(&pool).await.expect("setup");
+    }
+
+    // In turns, so that a busy host slows both alike.
+    let mut through_sqlx = Vec::with_capacity(RUNS);
+    let mut through_sql = Vec::with_capacity(RUNS);
+    for _ in 0..RUNS {
+        through_sqlx.push(run_shapes!(sqlx, &pool));
+        through_sql.push(run_shapes!(sql, &pool));
+    }
+
+    let median = |runs: &[[usize; SHAPES.len()]], shape: usize| {
+        let mut counts: Vec<usize> = runs.iter().map(|run| run[shape]).collect();
+        counts.sort_unstable();
+        counts[RUNS / 2]
+    };
+    for (index, shape) in SHAPES.into_iter().enumerate() {
+        let theirs = median(&through_sqlx, index);
+        let ours = median(&through_sql, index);
+        assert!(theirs > 0, "{shape}: nothing was counted");
+        assert!(
+            ours <= theirs,
+            "{shape}: {ours} allocations, {theirs} through sqlx"
+        );
+    }
+}

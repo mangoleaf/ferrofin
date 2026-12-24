@@ -1551,6 +1551,7 @@ dependencies = [
  "chrono",
  "ferrofin-model",
  "ferrofin-util",
+ "futures-util",
  "libc",
  "libsqlite3-sys",
  "rstest",

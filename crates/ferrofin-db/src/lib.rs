@@ -21,6 +21,7 @@ mod placeholders;
 pub mod presentation_key;
 pub mod repair_markers;
 pub mod row_cache;
+pub mod sql;
 mod sqlite_casing;
 #[cfg(target_os = "linux")]
 mod sqlite_mapping;
