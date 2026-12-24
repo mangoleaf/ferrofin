@@ -3529,6 +3529,12 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              (isSavingMetadata) for an existing NFO, and always for a box set or a \
              playlist, so it skips the file and rewrites it, where Ferrofin reads it and \
              never rewrites it (owner decision 2026-11-19).",
+            "An NFO's ratings (<criticrating>, <rating>, <communityrating> and the values \
+             of <ratings>) are trimmed before they are parsed, as BaseNfoParser's other texts \
+             are (ReadNormalizedString), so one with a space or a line break around the \
+             number is read. Upstream reads them with ReadElementContentAsString: Jellyfin \
+             12.4 stores no rating for a space or a line break in the last three, nor for a \
+             Unicode space in any. Jellyfin bug not ported (owner decision 2026-12-24).",
             "A playlist folder's playlist.xml already there at the playlist's first \
              refresh is read; upstream's first refresh saves the new item before its local \
              providers run (SaveItemAsync(MetadataImport) on isFirstRefresh), and \

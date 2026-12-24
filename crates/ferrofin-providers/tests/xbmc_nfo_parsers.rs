@@ -531,7 +531,10 @@ fn movie_ratings(elements: &str) -> (Option<f32>, Option<f32>) {
 /// What a stock Jellyfin 12.4 stored for each value in `<criticrating>` (the
 /// default `NumberStyles`), `<rating>`, `<communityrating>` and
 /// `<ratings><rating><value>` (`NumberStyles.AllowDecimalPoint`; the first two
-/// after `,` became `.`), scanned from one movie each.
+/// after `,` became `.`), scanned from one movie each. Except white space around
+/// the number, which the parser trims as it does for its other texts: Jellyfin
+/// stored `" 7.5 "` and `"\n7.5\n"` for `<criticrating>` alone, and nothing in any
+/// of the four for a Unicode space.
 #[rstest::rstest]
 #[case("7.5", Some(7.5), Some(7.5), Some(7.5), Some(7.5))]
 #[case("007.50", Some(7.5), Some(7.5), Some(7.5), Some(7.5))]
@@ -546,10 +549,10 @@ fn movie_ratings(elements: &str) -> (Option<f32>, Option<f32>) {
 #[case("-2", Some(-2.0), None, None, None)]
 #[case("+5", Some(5.0), None, None, None)]
 #[case("1e1", Some(10.0), None, None, None)]
-#[case(" 7.5 ", Some(7.5), None, None, None)]
-#[case("\n7.5\n", Some(7.5), None, None, None)]
-#[case("\u{a0}7.5", None, None, None, None)]
-#[case("7.5\u{3000}", None, None, None, None)]
+#[case(" 7.5 ", Some(7.5), Some(7.5), Some(7.5), Some(7.5))]
+#[case("\n7.5\n", Some(7.5), Some(7.5), Some(7.5), Some(7.5))]
+#[case("\u{a0}7.5", Some(7.5), Some(7.5), Some(7.5), Some(7.5))]
+#[case("7.5\u{3000}", Some(7.5), Some(7.5), Some(7.5), Some(7.5))]
 #[case("1.2.3", None, None, None, None)]
 #[case("inf", None, None, None, None)]
 #[case("", None, None, None, None)]
