@@ -9,6 +9,7 @@ use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::enums::{PermissionKind, PreferenceKind};
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use uuid::Uuid;
 
@@ -73,7 +74,7 @@ impl SimilarItemsRepository {
         let seed = guid_to_db(seed_id);
         let exclude_ids = ferrofin_db::padded_in_list(exclude_ids);
         let sql = weighted_similar_sql(candidate_types.len(), exclude_ids.len());
-        let mut query = sqlx::query_as::<_, ScoredRow>(sqlx::AssertSqlSafe(sql)).bind(&seed);
+        let mut query = sql::query_as::<ScoredRow>(sql::AssertSqlSafe(sql)).bind(&seed);
         for type_name in candidate_types {
             query = query.bind((*type_name).to_owned());
         }
@@ -106,7 +107,7 @@ impl SimilarItemsRepository {
         }
         let seeds = ferrofin_db::padded_in_list(seed_ids);
         let sql = weighted_scores_sql(seeds.len(), candidate_types.len());
-        let mut query = sqlx::query_as::<_, (String, String, i64)>(sqlx::AssertSqlSafe(sql));
+        let mut query = sql::query_as::<(String, String, i64)>(sql::AssertSqlSafe(sql));
         for seed in seeds {
             query = query.bind(guid_to_db(*seed));
         }
@@ -134,7 +135,7 @@ impl SimilarItemsRepository {
         &self,
         item_id: Uuid,
     ) -> Result<std::collections::HashMap<String, String>, ServiceError> {
-        let rows = sqlx::query_as::<_, (String, String)>(
+        let rows = sql::query_as::<(String, String)>(
             r#"SELECT "ProviderId", "ProviderValue" FROM "BaseItemProviders"
                WHERE "ItemId" = ?1"#,
         )
@@ -173,7 +174,7 @@ impl SimilarItemsRepository {
                      AND "ProviderValue" COLLATE NOCASE IN ({placeholders})"#,
             );
             let mut query =
-                sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(sql)).bind(provider_key);
+                sql::query_as::<(String, String)>(sql::AssertSqlSafe(sql)).bind(provider_key);
             for value in chunk {
                 query = query.bind(value);
             }
@@ -192,7 +193,7 @@ impl SimilarItemsRepository {
         &self,
         user_id: Uuid,
     ) -> Result<Option<UserEntity>, ServiceError> {
-        sqlx::query_as::<_, UserEntity>(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
+        sql::query_as::<UserEntity>(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
             .bind(guid_to_db(user_id))
             .fetch_optional(self.db.pool())
             .await
@@ -273,7 +274,7 @@ impl SimilarItemsRepository {
         sql.push(')');
 
         let mut query =
-            sqlx::query_as::<_, (String, Option<String>, Option<i64>)>(sqlx::AssertSqlSafe(sql));
+            sql::query_as::<(String, Option<String>, Option<i64>)>(sql::AssertSqlSafe(sql));
         for id in binds {
             query = query.bind(id);
         }
@@ -327,7 +328,7 @@ impl SimilarItemsRepository {
                 r#"SELECT "ItemId", "ProviderValue" FROM "BaseItemProviders"
                    WHERE "ProviderId" = 'Imdb' AND "ItemId" IN ({placeholders})"#
             );
-            let mut query = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(sql));
+            let mut query = sql::query_as::<(String, String)>(sql::AssertSqlSafe(sql));
             for id in chunk {
                 query = query.bind(guid_to_db(*id));
             }
@@ -466,12 +467,13 @@ fn weighted_scores_sql(seed_count: usize, type_count: usize) -> String {
 #[cfg(test)]
 pub(crate) mod test_hooks {
     use ferrofin_db::Database;
+    use ferrofin_db::sql;
 
     /// Drops `PeopleBaseItemMap`, so the score pass fails while the item and
     /// provider-id reads still work: a database error confined to the local
     /// scorer.
     pub(crate) async fn break_the_score_pass(db: &Database) {
-        sqlx::query(r#"DROP TABLE "PeopleBaseItemMap""#)
+        sql::query(r#"DROP TABLE "PeopleBaseItemMap""#)
             .execute(db.writer())
             .await
             .expect("drop PeopleBaseItemMap");
@@ -481,7 +483,7 @@ pub(crate) mod test_hooks {
     /// for a guide programme and an adopted row can carry. The writer always
     /// fills the key in, so a test needs the raw update.
     pub(crate) async fn clear_presentation_key(db: &Database, id: uuid::Uuid) {
-        sqlx::query(r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = NULL WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = NULL WHERE "Id" = ?1"#)
             .bind(ferrofin_db::store::guid_to_db(id))
             .execute(db.writer())
             .await
@@ -492,6 +494,7 @@ pub(crate) mod test_hooks {
 #[cfg(test)]
 mod tests {
     use ferrofin_db::Database;
+    use ferrofin_db::sql;
 
     /// The people arm reads the seed's distinct people straight off the
     /// `PeopleBaseItemMap` primary key (`ItemId`, `PeopleId`, `Role`), whose
@@ -505,7 +508,7 @@ mod tests {
         db.run_migrations().await.expect("migrations");
         let explain = format!("EXPLAIN QUERY PLAN {}", super::weighted_similar_sql(1, 0));
         let plan: Vec<String> =
-            sqlx::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(explain))
+            sql::query_as::<(i64, i64, i64, String)>(sql::AssertSqlSafe(explain))
                 .bind("seed")
                 .bind("type")
                 .bind(1_i64)
@@ -543,7 +546,7 @@ mod tests {
         // Eight seeds: the padded list a default request (5 + 5 baselines)
         // binds, and the size from which an unpinned join order flips.
         let explain = format!("EXPLAIN QUERY PLAN {}", super::weighted_scores_sql(8, 3));
-        let mut query = sqlx::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(explain));
+        let mut query = sql::query_as::<(i64, i64, i64, String)>(sql::AssertSqlSafe(explain));
         for seed in 0..8 {
             query = query.bind(format!("seed-{seed}"));
         }

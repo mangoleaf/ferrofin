@@ -425,8 +425,8 @@ pub(crate) async fn explain(db: &Database, mut qb: QueryBuilder<Sqlite>) -> Stri
 /// [`explain`] of a statement kept as a string, with `binds` in order.
 #[cfg(test)]
 pub(crate) async fn explain_sql(db: &Database, sql: &str, binds: &[&str]) -> String {
-    use sqlx::Row as _;
-    let mut query = sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")));
+    use ferrofin_db::sql;
+    let mut query = sql::query(sql::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")));
     for bind in binds {
         query = query.bind(*bind);
     }

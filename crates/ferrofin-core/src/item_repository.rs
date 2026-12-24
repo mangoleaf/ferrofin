@@ -23,6 +23,7 @@ use ferrofin_db::entities::base_items::{BaseItemEntity, BaseItemImageInfoEntity}
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::enums::{ItemValueType, PermissionKind, PreferenceKind};
 use ferrofin_db::row_cache::LibrarySet;
+use ferrofin_db::sql;
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
 use ferrofin_model::data::{BaseItemKind, CollectionType};
 use ferrofin_model::dto::ItemCounts;
@@ -402,7 +403,7 @@ pub(crate) async fn descendant_roots(
 /// the test `SetTopParentIdsOrAncestors` makes before it scopes a box set or
 /// playlist by its descendant set.
 pub(crate) async fn has_linked_children(db: &Database, parent: Uuid) -> Result<bool, ServiceError> {
-    sqlx::query_scalar(r#"SELECT EXISTS (SELECT 1 FROM "LinkedChildren" WHERE "ParentId" = ?1)"#)
+    sql::query_scalar(r#"SELECT EXISTS (SELECT 1 FROM "LinkedChildren" WHERE "ParentId" = ?1)"#)
         .bind(guid_to_db(parent))
         .fetch_one(db.pool())
         .await
@@ -415,7 +416,7 @@ async fn discover_linked_roots(
     db: &Database,
     frontier: &[Uuid],
 ) -> Result<Vec<(String, bool)>, ServiceError> {
-    sqlx::query_as(
+    sql::query_as(
         r#"WITH frontier("Id") AS (SELECT value FROM json_each(?1)),
         closure_direct("Id") AS (
             SELECT a."ItemId" FROM "AncestorIds" a
@@ -544,7 +545,7 @@ impl FerrofinItemRepository {
         }
         let ids =
             serde_json::to_string(&ids).map_err(|e| ServiceError::BackendSource(Box::new(e)))?;
-        sqlx::query_as::<_, BaseItemEntity>(
+        sql::query_as::<BaseItemEntity>(
             r#"SELECT * FROM "BaseItems" WHERE "Id" IN (SELECT value FROM json_each(?1))
                ORDER BY "DateCreated" DESC, "Id" DESC"#,
         )
@@ -983,7 +984,7 @@ impl FerrofinItemRepository {
             || filter.has_tvdb_id.is_some()
         {
             let ids = folder_row_ids_json(&rows)?;
-            let providers: Vec<(String, String, String)> = sqlx::query_as(
+            let providers: Vec<(String, String, String)> = sql::query_as(
                 r#"SELECT "ItemId", "ProviderId", "ProviderValue" FROM "BaseItemProviders"
                    WHERE "ItemId" IN (SELECT value FROM json_each(?1))"#,
             )
@@ -1019,7 +1020,7 @@ impl FerrofinItemRepository {
         }
         if !filter.image_types.is_empty() {
             let ids = folder_row_ids_json(&rows)?;
-            let image_types: Vec<(String, i32)> = sqlx::query_as(
+            let image_types: Vec<(String, i32)> = sql::query_as(
                 r#"SELECT "ItemId", "ImageType" FROM "BaseItemImageInfos"
                    WHERE "ImageType" <> 10 AND "ItemId" IN (SELECT value FROM json_each(?1))
                    UNION ALL SELECT "ItemId", 10 FROM "Chapters"
@@ -1128,7 +1129,7 @@ impl FerrofinItemRepository {
                 .await?
                 .into_iter()
                 .collect();
-        let candidates: Vec<UserDataEntity> = sqlx::query_as(
+        let candidates: Vec<UserDataEntity> = sql::query_as(
             r#"SELECT * FROM "UserData" WHERE "UserId" = ?1
                AND "ItemId" IN (SELECT value FROM json_each(?2)) ORDER BY "CustomDataKey""#,
         )
@@ -1212,7 +1213,7 @@ impl FerrofinItemRepository {
     }
 
     async fn query_view_row(db: &Database, id: Uuid) -> Result<Option<ViewRow>, ServiceError> {
-        sqlx::query_as(
+        sql::query_as(
             r#"SELECT "Type", "ParentId", "Path", "Data", "TopParentId",
             EXISTS (SELECT 1 FROM "LinkedChildren" WHERE "ParentId" = ?1) AS "_HasLinkedChildren"
             FROM "BaseItems" WHERE "Id" = ?1"#,
@@ -1889,7 +1890,7 @@ impl FerrofinItemRepository {
     async fn collection_type_of(db: &Database, id: Uuid) -> Result<Option<String>, ServiceError> {
         let data: Option<Option<String>> = match cached_view_row(db, id) {
             Some(row) => Some(row.data),
-            None => sqlx::query_scalar(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#)
+            None => sql::query_scalar(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#)
                 .bind(guid_to_db(id))
                 .fetch_optional(db.pool())
                 .await
@@ -1996,7 +1997,7 @@ impl FerrofinItemRepository {
                 r#"SELECT * FROM "BaseItems" WHERE "Id" IN ({})"#,
                 placeholders(chunk.len())
             );
-            let mut query = sqlx::query_as::<_, BaseItemEntity>(sqlx::AssertSqlSafe(sql.as_str()));
+            let mut query = sql::query_as::<BaseItemEntity>(sql::AssertSqlSafe(sql.as_str()));
             for id in chunk {
                 query = query.bind(guid_to_db(*id));
             }
@@ -3126,7 +3127,7 @@ pub(crate) async fn library_ids(db: &Database) -> Result<Vec<String>, ServiceErr
     let Some(collection_folder) = stored_type_name(BaseItemKind::CollectionFolder) else {
         return Ok(Vec::new());
     };
-    sqlx::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "Type" = ?1"#)
+    sql::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "Type" = ?1"#)
         .bind(collection_folder)
         .fetch_all(db.pool())
         .await
@@ -3484,7 +3485,7 @@ pub(crate) async fn query_user(
     db: &Database,
     id: Uuid,
 ) -> Result<Option<UserEntity>, ServiceError> {
-    sqlx::query_as(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
+    sql::query_as(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
         .bind(guid_to_db(id))
         .fetch_optional(db.pool())
         .await
@@ -4341,7 +4342,7 @@ impl ItemRepository for FerrofinItemRepository {
         if id.is_nil() {
             return Err(ServiceError::invalid_input("item id can't be empty"));
         }
-        let row = sqlx::query_as::<_, BaseItemEntity>(
+        let row = sql::query_as::<BaseItemEntity>(
             r#"SELECT * FROM "BaseItems" WHERE "Id" = ?1 AND "Id" <> ?2"#,
         )
         .bind(guid_to_db(id))
@@ -4358,7 +4359,7 @@ impl ItemRepository for FerrofinItemRepository {
 
     async fn locked_item_ids(&self) -> Result<Vec<Uuid>, ServiceError> {
         let rows: Vec<String> =
-            sqlx::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "IsLocked" = 1"#)
+            sql::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "IsLocked" = 1"#)
                 .fetch_all(self.db.pool())
                 .await
                 .map_err(db_err)?;
@@ -4373,7 +4374,7 @@ impl ItemRepository for FerrofinItemRepository {
         item_id: Uuid,
     ) -> Result<Option<Vec<BaseItemEntity>>, ServiceError> {
         let db_id = guid_to_db(item_id);
-        let rows: Vec<BaseItemEntity> = sqlx::query_as(
+        let rows: Vec<BaseItemEntity> = sql::query_as(
             r#"WITH RECURSIVE chain(id, depth) AS (
                  SELECT ?1, 0
                  UNION ALL
@@ -4651,12 +4652,11 @@ impl ItemRepository for FerrofinItemRepository {
     }
 
     async fn item_exists(&self, id: Uuid) -> Result<bool, ServiceError> {
-        let exists: Option<i64> =
-            sqlx::query_scalar(r#"SELECT 1 FROM "BaseItems" WHERE "Id" = ?1"#)
-                .bind(guid_to_db(id))
-                .fetch_optional(self.db.pool())
-                .await
-                .map_err(db_err)?;
+        let exists: Option<i64> = sql::query_scalar(r#"SELECT 1 FROM "BaseItems" WHERE "Id" = ?1"#)
+            .bind(guid_to_db(id))
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(db_err)?;
         Ok(exists.is_some())
     }
 
@@ -4676,7 +4676,7 @@ impl ItemRepository for FerrofinItemRepository {
         if primary_id.is_nil() {
             return Ok(Vec::new());
         }
-        let rows = sqlx::query_as::<_, BaseItemEntity>(
+        let rows = sql::query_as::<BaseItemEntity>(
             r#"SELECT * FROM "BaseItems" WHERE "PrimaryVersionId" = ?1 AND "Id" <> ?2"#,
         )
         .bind(guid_to_db(primary_id))
@@ -4691,7 +4691,7 @@ impl ItemRepository for FerrofinItemRepository {
         // `IX_LinkedChildren_ParentId_ChildType` for the rows, a
         // `PrimaryVersionId` scan for the pointers (as
         // `get_items_by_primary_version`).
-        let ids: Vec<String> = sqlx::query_scalar(
+        let ids: Vec<String> = sql::query_scalar(
             r#"SELECT "ChildId" FROM "LinkedChildren" WHERE "ParentId" = ?1 AND "ChildType" = 3
                UNION
                SELECT b."Id" FROM "BaseItems" b
@@ -4724,7 +4724,7 @@ impl ItemRepository for FerrofinItemRepository {
                 placeholders(chunk.len()),
                 chunk.len() + 1
             );
-            let mut query = sqlx::query_as::<_, BaseItemEntity>(sqlx::AssertSqlSafe(sql));
+            let mut query = sql::query_as::<BaseItemEntity>(sql::AssertSqlSafe(sql));
             for id in chunk {
                 query = query.bind(guid_to_db(*id));
             }
@@ -4761,7 +4761,7 @@ impl ItemRepository for FerrofinItemRepository {
         &self,
         provider_key: &str,
     ) -> Result<Vec<(Uuid, String)>, ServiceError> {
-        let rows: Vec<(String, String)> = sqlx::query_as(
+        let rows: Vec<(String, String)> = sql::query_as(
             r#"SELECT "ItemId", "ProviderValue" FROM "BaseItemProviders"
                WHERE "ProviderId" = ?1 COLLATE NOCASE"#,
         )
@@ -4778,7 +4778,7 @@ impl ItemRepository for FerrofinItemRepository {
     async fn get_image_infos(&self, item_id: Uuid) -> Result<Vec<ItemImageInfo>, ServiceError> {
         // Within each type use insertion order, as BaseItem.ImageInfos does.
         // Random GUID order changes a newly appended backdrop's public index.
-        let rows = sqlx::query_as::<_, BaseItemImageInfoEntity>(
+        let rows = sql::query_as::<BaseItemImageInfoEntity>(
             r#"SELECT * FROM "BaseItemImageInfos" WHERE "ItemId" = ?1
                 ORDER BY "ImageType", rowid"#,
         )
@@ -4800,7 +4800,7 @@ impl ItemRepository for FerrofinItemRepository {
             std::collections::HashMap::with_capacity(item_ids.len());
         for chunk in ferrofin_db::padded_in_chunks(item_ids) {
             let placeholders = ferrofin_db::numbered_placeholders(1..=chunk.len());
-            let mut query = sqlx::query_as::<_, BaseItemImageInfoEntity>(sqlx::AssertSqlSafe(
+            let mut query = sql::query_as::<BaseItemImageInfoEntity>(sql::AssertSqlSafe(
                 images_of_items_sql(&placeholders),
             ));
             for id in chunk {
@@ -4834,7 +4834,7 @@ impl ItemRepository for FerrofinItemRepository {
             is_live_tv: bool,
         }
         // The image read of `get_image_infos`, plus the owner by primary key.
-        let rows = sqlx::query_as::<_, Row>(
+        let rows = sql::query_as::<Row>(
             r#"SELECT ii.*, bi."Type" = ?2 AS "IsPhoto",
                     CASE WHEN bi."Type" = ?2 THEN bi."Data" END AS "PhotoData",
                     bi."Type" IN (?3, ?4) AS "IsLiveTv"
@@ -4892,7 +4892,7 @@ impl ItemRepository for FerrofinItemRepository {
         // get_image_infos exposes, so the caller's 0-based indices address the
         // same images the read side does.
         let disc = image_type_to_disc(image_type);
-        let rows = sqlx::query_as::<_, Row>(
+        let rows = sql::query_as::<Row>(
             r#"SELECT ii.*, bi."Type" IN (?3, ?4) AS "IsLiveTv"
                 FROM "BaseItemImageInfos" ii
                 JOIN "BaseItems" bi ON bi."Id" = ii."ItemId"
@@ -4960,7 +4960,7 @@ impl ItemRepository for FerrofinItemRepository {
         let mut tx = self.db.writer().begin().await.map_err(db_err)?;
         for (row, modified) in [(first, modified.0), (second, modified.1)] {
             // The blur hash described the old content, so it goes too.
-            sqlx::query(
+            sql::query(
                 r#"UPDATE "BaseItemImageInfos"
                     SET "Width" = 0, "Height" = 0, "Blurhash" = NULL, "DateModified" = ?2
                     WHERE "Id" = ?1"#,
@@ -5205,7 +5205,7 @@ impl ItemRepository for FerrofinItemRepository {
         child_type: i32,
     ) -> Result<PlaylistItemsWithAccess, ServiceError> {
         use futures_util::TryStreamExt;
-        let mut rows = sqlx::query(PLAYLIST_ITEMS_SQL)
+        let mut rows = sql::query(PLAYLIST_ITEMS_SQL)
             .bind(guid_to_db(playlist_id))
             .bind(guid_to_db(user_id))
             .bind(i64::from(child_type))
@@ -5231,7 +5231,7 @@ impl ItemRepository for FerrofinItemRepository {
             } else {
                 // An unknown member has no entry, as `ResolveLinkedChildren`
                 // drops an item `GetItemById` cannot read.
-                let Some(item) = self.mapped(BaseItemEntity::from_row(&row).map_err(db_err)?)
+                let Some(item) = self.mapped(row.decode::<BaseItemEntity>().map_err(db_err)?)
                 else {
                     continue;
                 };
@@ -5604,7 +5604,7 @@ pub(crate) async fn select_item_rows_on(
     for chunk in ferrofin_db::padded_in_chunks(ids) {
         let marks = ferrofin_db::numbered_placeholders(1..=chunk.len());
         let sql = format!(r#"SELECT * FROM "BaseItems" WHERE {column} IN ({marks})"#);
-        let mut query = sqlx::query_as::<_, BaseItemEntity>(sqlx::AssertSqlSafe(sql));
+        let mut query = sql::query_as::<BaseItemEntity>(sql::AssertSqlSafe(sql));
         for id in chunk {
             query = query.bind(guid_to_db(*id));
         }
@@ -5648,7 +5648,7 @@ pub(crate) async fn rows_by_primary_flagged(
     let mut map: HashMap<Uuid, Vec<(BaseItemEntity, bool)>> = HashMap::new();
     for chunk in ferrofin_db::padded_in_chunks(primary_ids) {
         let sql = rows_by_primary_flagged_sql(chunk.len());
-        let mut query = sqlx::query_as::<_, FlaggedRow>(sqlx::AssertSqlSafe(sql));
+        let mut query = sql::query_as::<FlaggedRow>(sql::AssertSqlSafe(sql));
         for id in chunk {
             query = query.bind(guid_to_db(*id));
         }
@@ -5795,7 +5795,7 @@ mod tests {
         let db = test_db().await;
         for n in (1..=ferrofin_db::PADDED_LIST_MAX.ilog2()).map(|k| 1_usize << k) {
             let sql = format!("EXPLAIN QUERY PLAN {}", item_ids_by_clean_name_sql(n));
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+            let mut query = sql::query(sql::AssertSqlSafe(sql))
                 .bind("MediaBrowser.Controller.Entities.Audio.MusicAlbum");
             for _ in 0..n {
                 query = query.bind("a");
@@ -5805,7 +5805,7 @@ mod tests {
                 .await
                 .expect("plan")
                 .iter()
-                .map(|row| sqlx::Row::get::<String, _>(row, "detail"))
+                .map(|row| row.get::<String, _>("detail"))
                 .collect();
             assert!(
                 plan.iter()
@@ -5830,7 +5830,7 @@ mod tests {
     async fn page_image_read_needs_no_sort() {
         let db = test_db().await;
         for n in (1..=ferrofin_db::PADDED_LIST_MAX.ilog2()).map(|k| 1_usize << k) {
-            let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            let plan: Vec<(i64, i64, i64, String)> = sql::query_as(sql::AssertSqlSafe(format!(
                 "EXPLAIN QUERY PLAN {}",
                 images_of_items_sql(&ferrofin_db::numbered_placeholders(1..=n))
             )))
@@ -6068,7 +6068,7 @@ mod tests {
             (orphan, BaseItemKind::BoxSet, "Orphan set"),
         ] {
             seed_top_parented_item(&db, id, kind, name, library).await;
-            sqlx::query(r#"UPDATE "BaseItems" SET "SortName" = ? WHERE "Id" = ?"#)
+            sql::query(r#"UPDATE "BaseItems" SET "SortName" = ? WHERE "Id" = ?"#)
                 .bind(name.to_lowercase())
                 .bind(guid_to_db(id))
                 .execute(db.writer())
@@ -6078,7 +6078,7 @@ mod tests {
         }
         // Collections can live outside the candidate library and still replace members.
         for collection in [set, second_set, shortcut_set] {
-            sqlx::query(r#"UPDATE "BaseItems" SET "TopParentId" = NULL WHERE "Id" = ?"#)
+            sql::query(r#"UPDATE "BaseItems" SET "TopParentId" = NULL WHERE "Id" = ?"#)
                 .bind(guid_to_db(collection))
                 .execute(db.writer())
                 .await
@@ -6090,7 +6090,7 @@ mod tests {
             (set, series, 0, 1),
             (shortcut_set, other, 1, 0),
         ] {
-            sqlx::query(r#"INSERT INTO "LinkedChildren" ("ParentId", "ChildId", "ChildType", "SortOrder") VALUES (?, ?, ?, ?)"#)
+            sql::query(r#"INSERT INTO "LinkedChildren" ("ParentId", "ChildId", "ChildType", "SortOrder") VALUES (?, ?, ?, ?)"#)
                 .bind(guid_to_db(parent)).bind(guid_to_db(child)).bind(kind).bind(order).execute(db.writer()).await.unwrap();
         }
         let query = InternalItemsQuery {
@@ -6243,7 +6243,7 @@ mod tests {
             _ => seed_named_item(&db, tagged, BaseItemKind::Movie, "Tagged").await,
         }
         if source == "ancestor" {
-            sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?, ?)"#)
+            sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?, ?)"#)
                 .bind(guid_to_db(tagged))
                 .bind(guid_to_db(parent))
                 .execute(db.writer())
@@ -6466,7 +6466,7 @@ mod tests {
         let rated = Uuid::new_v4();
         for (id, score) in [(unrated, None), (rated, Some(0_i64))] {
             seed_named_item(&db, id, kind, "Rating category").await;
-            sqlx::query(r#"UPDATE "BaseItems" SET "InheritedParentalRatingValue" = ?, "UnratedType" = NULL, "ChannelId" = ? WHERE "Id" = ?"#)
+            sql::query(r#"UPDATE "BaseItems" SET "InheritedParentalRatingValue" = ?, "UnratedType" = NULL, "ChannelId" = ? WHERE "Id" = ?"#)
                 .bind(score).bind(channel.then(|| guid_to_db(Uuid::new_v4()))).bind(guid_to_db(id)).execute(db.writer()).await.unwrap();
         }
         let query = InternalItemsQuery {
@@ -6568,7 +6568,7 @@ mod tests {
         for (name, rating) in [("Child", 10), ("Adult", 18)] {
             let id = Uuid::new_v4();
             seed_named_item(&db, id, BaseItemKind::Movie, name).await;
-            sqlx::query(
+            sql::query(
                 r#"UPDATE "BaseItems" SET "InheritedParentalRatingValue" = ? WHERE "Id" = ?"#,
             )
             .bind(rating)
@@ -6607,19 +6607,19 @@ mod tests {
         seed_folder_item(&db, series, BaseItemKind::Series, "Series", None).await;
         seed_child_item(&db, episode, BaseItemKind::Episode, "Episode", series).await;
         seed_library_over(&db, &[series, episode]).await;
-        sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?, ?)"#)
+        sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?, ?)"#)
             .bind(guid_to_db(episode))
             .bind(guid_to_db(series))
             .execute(db.writer())
             .await
             .unwrap();
-        sqlx::query(r#"UPDATE "BaseItems" SET "InheritedParentalRatingValue" = 18 WHERE "Id" = ?"#)
+        sql::query(r#"UPDATE "BaseItems" SET "InheritedParentalRatingValue" = 18 WHERE "Id" = ?"#)
             .bind(guid_to_db(episode))
             .execute(db.writer())
             .await
             .unwrap();
         seed_user_data(&db, uid, episode, false, None).await;
-        sqlx::query(r#"UPDATE "UserData" SET "PlaybackPositionTicks" = 100 WHERE "ItemId" = ?"#)
+        sql::query(r#"UPDATE "UserData" SET "PlaybackPositionTicks" = 100 WHERE "ItemId" = ?"#)
             .bind(guid_to_db(episode))
             .execute(db.writer())
             .await
@@ -6726,7 +6726,7 @@ mod tests {
             (ids[4], None, None),
         ] {
             seed_named_item(&db, id, BaseItemKind::Movie, "Synthetic rating case").await;
-            sqlx::query(
+            sql::query(
                 r#"UPDATE "BaseItems" SET "InheritedParentalRatingValue"=?,
                 "InheritedParentalRatingSubValue"=? WHERE "Id"=?"#,
             )
@@ -6756,7 +6756,7 @@ mod tests {
             "Synthetic restricted collection",
         )
         .await;
-        sqlx::query(
+        sql::query(
             r#"UPDATE "BaseItems" SET "TopParentId" =
             (SELECT "TopParentId" FROM "BaseItems" WHERE "Id"=?) WHERE "Id"=?"#,
         )
@@ -6822,7 +6822,7 @@ mod tests {
                 .await
                 .unwrap();
             ids.push(member);
-            sqlx::query(
+            sql::query(
                 r#"UPDATE "BaseItems" SET "InheritedParentalRatingValue" = ? WHERE "Id" = ?"#,
             )
             .bind(score)
@@ -6831,7 +6831,7 @@ mod tests {
             .await
             .unwrap();
         }
-        sqlx::query(r#"UPDATE "BaseItems" SET "InheritedParentalRatingValue" = ? WHERE "Id" = ?"#)
+        sql::query(r#"UPDATE "BaseItems" SET "InheritedParentalRatingValue" = ? WHERE "Id" = ?"#)
             .bind(own)
             .bind(guid_to_db(container))
             .execute(db.writer())
@@ -6919,7 +6919,7 @@ mod tests {
         let db = test_db().await;
         let id = Uuid::new_v4();
         seed_named_item(&db, id, BaseItemKind::Person, stored).await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "SortName" = ?1 WHERE "Id" = ?2"#)
+        sql::query(r#"UPDATE "BaseItems" SET "SortName" = ?1 WHERE "Id" = ?2"#)
             .bind(stored)
             .bind(guid_to_db(id))
             .execute(db.writer())
@@ -6960,7 +6960,7 @@ mod tests {
                 (collection, BaseItemKind::BoxSet, "Collection"),
             ] {
                 seed_named_item(&db, id, kind, name).await;
-                sqlx::query(r#"UPDATE "BaseItems" SET "SortName" = ? WHERE "Id" = ?"#)
+                sql::query(r#"UPDATE "BaseItems" SET "SortName" = ? WHERE "Id" = ?"#)
                     .bind(if id == child {
                         Some("child-name-must-not-control-collection-filter")
                     } else {
@@ -7024,7 +7024,7 @@ mod tests {
         let db = test_db().await;
         let id = Uuid::new_v4();
         seed_named_item(&db, id, BaseItemKind::Movie, "Unrelated title").await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "OriginalTitle" = ?1 WHERE "Id" = ?2"#)
+        sql::query(r#"UPDATE "BaseItems" SET "OriginalTitle" = ?1 WHERE "Id" = ?2"#)
             .bind(stored)
             .bind(guid_to_db(id))
             .execute(db.writer())
@@ -7204,7 +7204,7 @@ mod tests {
 
         // The trim runs after grouping: two versions sharing a presentation
         // key are one row, so the hidden version has no window at all.
-        sqlx::query(
+        sql::query(
             r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = 'shared' WHERE "Id" IN (?, ?)"#,
         )
         .bind(guid_to_db(alpha))
@@ -8302,7 +8302,7 @@ mod tests {
             (Uuid::from_u128(0x9113), "Carol Ferrofin"),
         ];
         for (id, name) in people {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "BaseItems"
                    ("Id","Type","Name","IsFolder","IsInMixedFolder","IsLocked",
                     "IsMovie","IsRepeat","IsSeries","IsVirtualItem")
@@ -8530,7 +8530,7 @@ mod tests {
     #[tokio::test]
     async fn locked_item_ids_seeks_the_partial_index() {
         let db = test_db().await;
-        let plan: Vec<String> = sqlx::query_as::<_, (i64, i64, i64, String)>(
+        let plan: Vec<String> = sql::query_as::<(i64, i64, i64, String)>(
             r#"EXPLAIN QUERY PLAN SELECT "Id" FROM "BaseItems" WHERE "IsLocked" = 1"#,
         )
         .fetch_all(db.pool())
@@ -8563,9 +8563,10 @@ mod tests {
         let db = test_db().await;
         // At every length a padded list takes (gl-1243).
         for n in (1..=ferrofin_db::PADDED_LIST_MAX.ilog2()).map(|k| 1_usize << k) {
-            let mut query = sqlx::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(
-                format!("EXPLAIN QUERY PLAN {}", rows_by_primary_flagged_sql(n)),
-            ));
+            let mut query = sql::query_as::<(i64, i64, i64, String)>(sql::AssertSqlSafe(format!(
+                "EXPLAIN QUERY PLAN {}",
+                rows_by_primary_flagged_sql(n)
+            )));
             for _ in 0..=n {
                 query = query.bind("00000000-0000-0000-0000-000000000001");
             }
@@ -8601,7 +8602,7 @@ mod tests {
             seed_item(&db, id, BaseItemKind::Movie).await;
         }
         for (id, to) in [(merged, primary), (local, merged)] {
-            sqlx::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?2 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?2 WHERE "Id" = ?1"#)
                 .bind(guid_to_db(id))
                 .bind(guid_to_db(to))
                 .execute(db.writer())
@@ -8638,7 +8639,7 @@ mod tests {
         for n in [0x9201u128, 0x9202, 0x9203] {
             seed_named_item(&db, Uuid::from_u128(n), BaseItemKind::Person, "Jane Doe").await;
             set_clean_name(&db, Uuid::from_u128(n), "Jane Doe").await;
-            sqlx::query(r#"UPDATE "BaseItems" SET "SortName" = NULL WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "SortName" = NULL WHERE "Id" = ?1"#)
                 .bind(guid_to_db(Uuid::from_u128(n)))
                 .execute(db.writer())
                 .await
@@ -8691,7 +8692,7 @@ mod tests {
             set_clean_name(&db, Uuid::from_u128(n), name).await;
             // A real SortName, so the shared ORDER BY actually orders and the
             // two forms are compared on a non-trivial row order.
-            sqlx::query(r#"UPDATE "BaseItems" SET "SortName" = ?2 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "SortName" = ?2 WHERE "Id" = ?1"#)
                 .bind(guid_to_db(Uuid::from_u128(n)))
                 .bind(lower_invariant(name))
                 .execute(db.writer())
@@ -8785,26 +8786,22 @@ mod tests {
         seed_named_item(&db, library, BaseItemKind::CollectionFolder, "TV").await;
         seed_named_item(&db, series, BaseItemKind::Series, "Show").await;
         seed_named_item(&db, episode, BaseItemKind::Episode, "Pilot").await;
-        sqlx::query(
-            r#"UPDATE "BaseItems" SET "ParentId" = ?2, "TopParentId" = ?3 WHERE "Id" = ?1"#,
-        )
-        .bind(guid_to_db(series))
-        .bind(guid_to_db(library))
-        .bind(guid_to_db(library))
-        .execute(db.writer())
-        .await
-        .expect("series parent");
-        sqlx::query(
-            r#"UPDATE "BaseItems" SET "ParentId" = ?2, "TopParentId" = ?3 WHERE "Id" = ?1"#,
-        )
-        .bind(guid_to_db(episode))
-        .bind(guid_to_db(series))
-        .bind(guid_to_db(library))
-        .execute(db.writer())
-        .await
-        .expect("episode parent");
+        sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2, "TopParentId" = ?3 WHERE "Id" = ?1"#)
+            .bind(guid_to_db(series))
+            .bind(guid_to_db(library))
+            .bind(guid_to_db(library))
+            .execute(db.writer())
+            .await
+            .expect("series parent");
+        sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2, "TopParentId" = ?3 WHERE "Id" = ?1"#)
+            .bind(guid_to_db(episode))
+            .bind(guid_to_db(series))
+            .bind(guid_to_db(library))
+            .execute(db.writer())
+            .await
+            .expect("episode parent");
         for ancestor in [series, library] {
-            sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+            sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
                 .bind(guid_to_db(episode))
                 .bind(guid_to_db(ancestor))
                 .execute(db.writer())
@@ -8869,7 +8866,7 @@ mod tests {
         assert_eq!(rows[0].id, guid_to_db(movie));
 
         // Removing the membership makes the browse empty again.
-        sqlx::query(r#"DELETE FROM "LinkedChildren" WHERE "ParentId" = ?1 AND "ChildId" = ?2"#)
+        sql::query(r#"DELETE FROM "LinkedChildren" WHERE "ParentId" = ?1 AND "ChildId" = ?2"#)
             .bind(guid_to_db(boxset))
             .bind(guid_to_db(movie))
             .execute(db.writer())
@@ -8892,14 +8889,14 @@ mod tests {
         let person = Uuid::from_u128(0xC0FF);
         seed_named_item(&db, movie_a, BaseItemKind::Movie, "Heat").await;
         seed_named_item(&db, movie_b, BaseItemKind::Movie, "Solaris").await;
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "Peoples" ("Id","Name","PersonType") VALUES (?1,'Al Pacino','Actor')"#,
         )
         .bind(guid_to_db(person))
         .execute(db.writer())
         .await
         .expect("person");
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "PeopleBaseItemMap" ("ItemId","PeopleId","Role","ListOrder","SortOrder")
                VALUES (?1,?2,'',0,0)"#,
         )
@@ -8938,7 +8935,7 @@ mod tests {
         // resolve via the name bridge, not just when the two ids coincide.
         let person_item = Uuid::from_u128(0xB0FF);
         assert_ne!(person_item, person);
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "BaseItems"
                ("Id","Type","Name","IsFolder","IsInMixedFolder","IsLocked",
                 "IsMovie","IsRepeat","IsSeries","IsVirtualItem")
@@ -8980,7 +8977,7 @@ mod tests {
             (heat, "Tmdb", "949"),
             (solaris, "Tmdb", "296"),
         ] {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "BaseItemProviders" ("ItemId", "ProviderId", "ProviderValue")
                    VALUES (?1, ?2, ?3)"#,
             )
@@ -9032,7 +9029,7 @@ mod tests {
         let item = Uuid::from_u128(0x9003);
         seed_named_item(&db, item, BaseItemKind::Series, "Adopted").await;
         // What an adopted Jellyfin row holds: the metadata dir as a token.
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "BaseItemImageInfos"
                 ("Id", "Blurhash", "DateModified", "Height", "ImageType", "ItemId", "Path", "Width")
                 VALUES (?1, NULL, NULL, 0, 4, ?2, '%MetadataPath%/library/9c/9c3f/thumb.jpg', 0)"#,
@@ -9083,7 +9080,7 @@ mod tests {
             (folder, "%AppDataPath%/playlists"),
             (movie, "/media/movies/Film.mkv"),
         ] {
-            sqlx::query(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#)
                 .bind(guid_to_db(id))
                 .bind(path)
                 .execute(db.writer())
@@ -9152,7 +9149,7 @@ mod tests {
 
         // A Backdrop (type 2) and a Primary (type 0); the query orders by type so
         // Primary comes back first regardless of insertion order.
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "BaseItemImageInfos"
                 ("Id", "Blurhash", "DateModified", "Height", "ImageType", "ItemId", "Path", "Width")
                 VALUES (?1, ?2, NULL, 1080, 2, ?3, '/backdrop.jpg', 1920)"#,
@@ -9164,7 +9161,7 @@ mod tests {
         .await
         .expect("insert backdrop");
 
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "BaseItemImageInfos"
                 ("Id", "Blurhash", "DateModified", "Height", "ImageType", "ItemId", "Path", "Width")
                 VALUES (?1, NULL, NULL, 0, 0, ?2, '/poster.jpg', 0)"#,
@@ -9211,7 +9208,7 @@ mod tests {
             })
             .collect();
         for (n, path) in paths.iter().enumerate() {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "BaseItemImageInfos"
                     ("Id", "Blurhash", "DateModified", "Height", "ImageType", "ItemId", "Path", "Width")
                     VALUES (?1, X'6162', NULL, 1080, 2, ?2, ?3, 1920)"#,
@@ -9266,7 +9263,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let only = dir.path().join("only.jpg");
         std::fs::write(&only, "ONLY").unwrap();
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "BaseItemImageInfos"
                 ("Id", "Blurhash", "DateModified", "Height", "ImageType", "ItemId", "Path", "Width")
                 VALUES (?1, NULL, NULL, 1080, 2, ?2, ?3, 1920)"#,
@@ -9309,7 +9306,7 @@ mod tests {
         let present = dir.path().join("present.jpg");
         std::fs::write(&present, "PRESENT").unwrap();
         for (n, path) in [(0_u128, &present), (1, &dir.path().join("gone.jpg"))] {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "BaseItemImageInfos"
                     ("Id", "Blurhash", "DateModified", "Height", "ImageType", "ItemId", "Path", "Width")
                     VALUES (?1, NULL, NULL, 1080, 2, ?2, ?3, 1920)"#,
@@ -9348,7 +9345,7 @@ mod tests {
         std::fs::write(&locked, "LOCKED").unwrap();
         std::fs::write(&other, "OTHER").unwrap();
         for (n, path) in [(0_u128, &locked), (1, &other)] {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "BaseItemImageInfos"
                     ("Id", "Blurhash", "DateModified", "Height", "ImageType", "ItemId", "Path", "Width")
                     VALUES (?1, NULL, NULL, 1080, 2, ?2, ?3, 1920)"#,
@@ -9402,7 +9399,7 @@ mod tests {
         let item = Uuid::from_u128(0x9400);
         seed_named_item(&db, item, BaseItemKind::Movie, "Remote Backdrop").await;
         for (n, path) in [(0u128, "/local.jpg"), (1, "HTTPS://example.test/b.jpg")] {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "BaseItemImageInfos"
                     ("Id", "Blurhash", "DateModified", "Height", "ImageType", "ItemId", "Path", "Width")
                     VALUES (?1, NULL, NULL, 1080, 2, ?2, ?3, 1920)"#,
@@ -9590,7 +9587,7 @@ mod tests {
         )
         .await;
         for (version, genre) in [(same_library, "Hidden"), (other_library, "Shown")] {
-            sqlx::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?1 WHERE "Id" = ?2"#)
+            sql::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?1 WHERE "Id" = ?2"#)
                 .bind(guid_to_db(primary))
                 .bind(guid_to_db(version))
                 .execute(db.writer())
@@ -10041,7 +10038,7 @@ mod tests {
         for genre in ["Rock and Roll", "Acb", "Rock Roll", "A B", "Sci-Fi"] {
             seed_item_genre(&db, movie, genre).await;
         }
-        sqlx::query(r#"UPDATE "BaseItems" SET "OriginalTitle" = 'Quixotic' WHERE "Name" = 'Acb'"#)
+        sql::query(r#"UPDATE "BaseItems" SET "OriginalTitle" = 'Quixotic' WHERE "Name" = 'Acb'"#)
             .execute(db.writer())
             .await
             .unwrap();
@@ -10108,7 +10105,7 @@ mod tests {
             ),
         ] {
             seed_named_item(&db, Uuid::from_u128(id), BaseItemKind::Movie, name).await;
-            sqlx::query(
+            sql::query(
                 r#"UPDATE "BaseItems" SET "SortName" = ?1, "CleanName" = ?2 WHERE "Name" = ?3"#,
             )
             .bind(sort_name)
@@ -10119,7 +10116,7 @@ mod tests {
             .expect("seed the stored names");
         }
 
-        sqlx::query(r#"UPDATE "BaseItems" SET "OriginalTitle" = 'Lawless' WHERE "Name" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "OriginalTitle" = 'Lawless' WHERE "Name" = ?1"#)
             .bind("Des hommes sans loi")
             .execute(db.writer())
             .await
@@ -10242,7 +10239,7 @@ mod tests {
         ] {
             assert_eq!(names(prefix).await, expected, "nameStartsWith={prefix:?}");
         }
-        sqlx::query(r#"UPDATE "BaseItems" SET "SortName" = NULL WHERE "Name" = 'Rock'"#)
+        sql::query(r#"UPDATE "BaseItems" SET "SortName" = NULL WHERE "Name" = 'Rock'"#)
             .execute(db.writer())
             .await
             .expect("clear sort name");
@@ -10294,7 +10291,7 @@ mod tests {
     /// `DateCreated` and a sort by name disagree.
     async fn date_rows_by_name(db: &Database, oldest_first: &[&str]) {
         for (day, name) in (1..).zip(oldest_first) {
-            sqlx::query(
+            sql::query(
                 r#"UPDATE "BaseItems" SET "SortName" = lower("Name"), "CleanName" = lower("Name"),
                    "DateCreated" = ?1 WHERE "Name" = ?2"#,
             )
@@ -10347,7 +10344,7 @@ mod tests {
     /// renumbering them leaves every link intact.
     async fn renumber_by_name_rows(db: &Database, kind: BaseItemKind, names: &[&str], first: u128) {
         for (id, name) in (first..).zip(names) {
-            sqlx::query(r#"UPDATE "BaseItems" SET "Id" = ?1 WHERE "Type" = ?2 AND "Name" = ?3"#)
+            sql::query(r#"UPDATE "BaseItems" SET "Id" = ?1 WHERE "Type" = ?2 AND "Name" = ?3"#)
                 .bind(guid_to_db(Uuid::from_u128(id)))
                 .bind(stored_type_name(kind).expect("stored type"))
                 .bind(*name)
@@ -10477,7 +10474,7 @@ mod tests {
             async move {
                 let item = Uuid::from_u128(id);
                 seed_named_item(&db, item, BaseItemKind::Movie, name).await;
-                sqlx::query(
+                sql::query(
                     r#"INSERT INTO "UserData"
                        ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
                         "PlaybackPositionTicks", "Played", "Rating")
@@ -10560,7 +10557,7 @@ mod tests {
         // Favorite the "Action" genre: the state lives in the by-name row's OWN
         // UserData (C# joins UserData on the by-name item id), so the row is
         // keyed to the materialized Genre item, not to either movie.
-        let genre_id: String = sqlx::query_scalar(
+        let genre_id: String = sql::query_scalar(
             r#"SELECT "Id" FROM "BaseItems"
                WHERE "Name" = 'Action'
                  AND "Type" = 'MediaBrowser.Controller.Entities.Genre'"#,
@@ -10568,7 +10565,7 @@ mod tests {
         .fetch_one(db.pool())
         .await
         .expect("materialized genre row");
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "UserData"
                ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
                 "PlaybackPositionTicks", "Played")
@@ -10655,7 +10652,7 @@ mod tests {
         let audio = Uuid::from_u128(0x9012);
         seed_named_item(&db, audio, BaseItemKind::Audio, "Audio").await;
         seed_item_genre(&db, audio, "Music Genre").await;
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "ItemValues" ("ItemValueId", "CleanValue", "Type", "Value")
                VALUES (?1, 'orphaned genre', ?2, 'Orphaned Genre')"#,
         )
@@ -10712,7 +10709,7 @@ mod tests {
         let movie = Uuid::from_u128(0xA001);
         seed_named_item(&db, movie, BaseItemKind::Movie, "Rated").await;
         seed_item_genre(&db, movie, "Comedy").await;
-        sqlx::query(
+        sql::query(
             r#"UPDATE "BaseItems" SET "ProductionYear" = 1999, "OfficialRating" = 'PG-13'
                WHERE "Id" = ?1"#,
         )
@@ -10754,7 +10751,7 @@ mod tests {
         for (n, year) in [(0xA201_u128, 1999), (0xA202, 1977), (0xA203, 1999)] {
             let id = Uuid::from_u128(n);
             seed_named_item(&db, id, BaseItemKind::Movie, &format!("Film {n}")).await;
-            sqlx::query(r#"UPDATE "BaseItems" SET "ProductionYear" = ?2 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "ProductionYear" = ?2 WHERE "Id" = ?1"#)
                 .bind(guid_to_db(id))
                 .bind(i64::from(year))
                 .execute(db.writer())
@@ -10808,7 +10805,7 @@ mod tests {
         seed_item(&db, item, BaseItemKind::Movie).await;
         // Two audio streams: one English, one with no language → 'und'.
         for (idx, lang) in [(0_i64, Some("eng")), (1, None)] {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "MediaStreamInfos"
                    ("ItemId", "StreamIndex", "IsDefault", "IsExternal", "IsForced",
                     "StreamType", "Language")
@@ -10852,7 +10849,7 @@ mod tests {
         stream_type: MediaStreamType,
         language: Option<&str>,
     ) {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "MediaStreamInfos"
                ("ItemId", "StreamIndex", "IsDefault", "IsExternal", "IsForced",
                 "StreamType", "Language")
@@ -10902,14 +10899,14 @@ mod tests {
         seed_named_item(&db, playlists, BaseItemKind::PlaylistsFolder, "Playlists").await;
         seed_top_parented_item(&db, in_playlists, BaseItemKind::Movie, "Listed", playlists).await;
         seed_named_item(&db, adopted, BaseItemKind::CollectionFolder, "Adopted").await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(adopted))
             .bind(collection_folder_data(location))
             .execute(db.writer())
             .await
             .expect("library data");
         seed_top_parented_item(&db, in_location, BaseItemKind::Movie, "Adopted", location).await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(view))
             .bind(format!(
                 r#"{{"ViewType":"movies","DisplayParentId":"{}"}}"#,
@@ -11044,7 +11041,7 @@ mod tests {
             seed_top_parented_item(db, id, BaseItemKind::Movie, name, library).await;
         }
         for id in [LANG_PRIMARY, LANG_ALTERNATE] {
-            sqlx::query(
+            sql::query(
                 r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = 'merged' WHERE "Id" = ?1"#,
             )
             .bind(guid_to_db(id))
@@ -11052,7 +11049,7 @@ mod tests {
             .await
             .expect("presentation key");
         }
-        sqlx::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?1 WHERE "Id" = ?2"#)
+        sql::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?1 WHERE "Id" = ?2"#)
             .bind(guid_to_db(LANG_PRIMARY))
             .bind(guid_to_db(LANG_ALTERNATE))
             .execute(db.writer())
@@ -11161,7 +11158,7 @@ mod tests {
         for (item, language) in [(child, "eng"), (grandchild, "fra"), (elsewhere, "jpn")] {
             insert_stream(&db, item, 0, MediaStreamType::Audio, Some(language)).await;
         }
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "LinkedChildren" ("ParentId", "ChildId", "ChildType", "SortOrder")
                VALUES (?, ?, 0, 0)"#,
         )
@@ -11300,7 +11297,7 @@ mod tests {
             (grandchild, sub),
             (grandchild, folder),
         ] {
-            sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?, ?)"#)
+            sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?, ?)"#)
                 .bind(guid_to_db(item))
                 .bind(guid_to_db(ancestor))
                 .execute(db.writer())
@@ -11764,7 +11761,7 @@ mod tests {
         seed_item(&db, parent, BaseItemKind::Series).await;
         let child = Uuid::from_u128(0xC002);
         seed_item(&db, child, BaseItemKind::Episode).await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(child))
             .bind(guid_to_db(parent))
             .execute(db.writer())
@@ -11776,7 +11773,7 @@ mod tests {
 
         // The recursive form reads the descendants resolve_descendant_query
         // finds: with an ancestor row present, the played child is all of them.
-        sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+        sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
             .bind(guid_to_db(child))
             .bind(guid_to_db(parent))
             .execute(db.writer())
@@ -11802,7 +11799,7 @@ mod tests {
         // And an UNplayed direct child makes it not-all-played.
         let unplayed = Uuid::from_u128(0xBEEF);
         seed_item(&db, unplayed, BaseItemKind::Episode).await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(unplayed))
             .bind(guid_to_db(parent))
             .execute(db.writer())
@@ -11964,14 +11961,14 @@ mod tests {
         ];
         for (id, name, key, created) in rows {
             seed_latest_row(&db, id, BaseItemKind::Movie, name, "", day(created)).await;
-            sqlx::query(r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = ?1 WHERE "Id" = ?2"#)
+            sql::query(r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = ?1 WHERE "Id" = ?2"#)
                 .bind(key)
                 .bind(guid_to_db(id))
                 .execute(db.writer())
                 .await
                 .expect("set key");
         }
-        sqlx::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?1 WHERE "Id" = ?2"#)
+        sql::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?1 WHERE "Id" = ?2"#)
             .bind(guid_to_db(ids(1)))
             .bind(guid_to_db(ids(2)))
             .execute(db.writer())
@@ -12021,7 +12018,7 @@ mod tests {
             (ids(5), ids(0x12), 9),
         ] {
             seed_latest_row(&db, id, BaseItemKind::Movie, "Movie", "", day(created)).await;
-            sqlx::query(r#"UPDATE "BaseItems" SET "TopParentId" = ?1 WHERE "Id" = ?2"#)
+            sql::query(r#"UPDATE "BaseItems" SET "TopParentId" = ?1 WHERE "Id" = ?2"#)
                 .bind(guid_to_db(library))
                 .bind(guid_to_db(id))
                 .execute(db.writer())
@@ -12056,7 +12053,7 @@ mod tests {
         let (a, b) = (ids(0x10), ids(0x11));
         for (id, library, created) in [(ids(1), a, 3), (ids(2), b, 5), (ids(3), a, 5)] {
             seed_latest_row(&db, id, BaseItemKind::Movie, "Movie", "", day(created)).await;
-            sqlx::query(r#"UPDATE "BaseItems" SET "TopParentId" = ?1 WHERE "Id" = ?2"#)
+            sql::query(r#"UPDATE "BaseItems" SET "TopParentId" = ?1 WHERE "Id" = ?2"#)
                 .bind(guid_to_db(library))
                 .bind(guid_to_db(id))
                 .execute(db.writer())
@@ -12177,7 +12174,7 @@ mod tests {
         let other = seed_named_user(&db, id(0x21), "other").await;
         set_playback_position(&db, twice, &user.id, 42).await;
         // The same item again, under another custom data key.
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "UserData"
                ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
                 "PlaybackPositionTicks", "Played")
@@ -12203,7 +12200,7 @@ mod tests {
             row.media_type = Some(media_type.to_owned());
             save_item(&db, &row).await;
         }
-        sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+        sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
             .bind(guid_to_db(episode))
             .bind(guid_to_db(series))
             .execute(db.writer())
@@ -12370,7 +12367,7 @@ mod tests {
                 .into_iter()
                 .flatten()
             {
-                sqlx::query(
+                sql::query(
                     r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#,
                 )
                 .bind(guid_to_db(*item))
@@ -12397,7 +12394,7 @@ mod tests {
         ];
         for (item, who, position, played, last_played) in user_data {
             let last_played = format!("2026-01-{last_played:02} 00:00:00.0000000");
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "UserData"
                    ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
                     "PlaybackPositionTicks", "Played", "LastPlayedDate")
@@ -12413,7 +12410,7 @@ mod tests {
             .expect("user data");
         }
         // `0x41` again, under another custom data key.
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "UserData"
                ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
                 "PlaybackPositionTicks", "Played")
@@ -12732,13 +12729,11 @@ mod tests {
         )
         .await;
         // The season is rated above the limit; its episodes carry no rating.
-        sqlx::query(
-            r#"UPDATE "BaseItems" SET "InheritedParentalRatingValue" = 18 WHERE "Id" = ?1"#,
-        )
-        .bind(guid_to_db(id(0x13)))
-        .execute(db.writer())
-        .await
-        .expect("rate the season");
+        sql::query(r#"UPDATE "BaseItems" SET "InheritedParentalRatingValue" = 18 WHERE "Id" = ?1"#)
+            .bind(guid_to_db(id(0x13)))
+            .execute(db.writer())
+            .await
+            .expect("rate the season");
         let card = |rows: Vec<BaseItemEntity>| -> Vec<(Uuid, String)> {
             rows.iter()
                 .map(|r| {
@@ -12942,7 +12937,7 @@ mod tests {
         // Same date, but virtual: excluded by `!album.IsVirtualItem`.
         let virt = Uuid::from_u128(0xD213);
         seed_latest_album(&db, virt, "Album virtual", Some(library), day(9)).await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "IsVirtualItem" = 1 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "IsVirtualItem" = 1 WHERE "Id" = ?1"#)
             .bind(guid_to_db(virt))
             .execute(db.writer())
             .await
@@ -13043,7 +13038,7 @@ mod tests {
         // so must not come back despite its newer date.
         let track = Uuid::from_u128(0xD233);
         seed_latest_row(&db, track, BaseItemKind::Audio, "X t1", "Album X", day(1)).await;
-        sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+        sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
             .bind(guid_to_db(track))
             .bind(guid_to_db(album))
             .execute(db.writer())
@@ -13084,7 +13079,7 @@ mod tests {
             (trailer, ExtraType::Trailer),
             (behind, ExtraType::BehindTheScenes),
         ] {
-            sqlx::query(
+            sql::query(
                 r#"UPDATE "BaseItems" SET "OwnerId" = ?2, "ExtraType" = ?3 WHERE "Id" = ?1"#,
             )
             .bind(guid_to_db(id))
@@ -13144,7 +13139,7 @@ mod tests {
 
         // A user-data row with a non-zero position marks the first item resumable.
         seed_user_data(&db, Uuid::from_u128(0xF00D), resumable, false, None).await;
-        sqlx::query(r#"UPDATE "UserData" SET "PlaybackPositionTicks" = 5000 WHERE "ItemId" = ?1"#)
+        sql::query(r#"UPDATE "UserData" SET "PlaybackPositionTicks" = 5000 WHERE "ItemId" = ?1"#)
             .bind(guid_to_db(resumable))
             .execute(db.writer())
             .await
@@ -13171,7 +13166,7 @@ mod tests {
         seed_item(&db, alt, BaseItemKind::Movie).await;
         seed_item(&db, unrelated, BaseItemKind::Movie).await;
         // Only `alt` points at `primary`.
-        sqlx::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?1 WHERE "Id" = ?2"#)
+        sql::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?1 WHERE "Id" = ?2"#)
             .bind(guid_to_db(primary))
             .bind(guid_to_db(alt))
             .execute(db.writer())
@@ -13380,7 +13375,7 @@ mod tests {
         let program = Uuid::from_u128(0xA602);
         seed_named_item(&db, movie, BaseItemKind::Movie, "Film").await;
         seed_named_item(&db, program, BaseItemKind::LiveTvProgram, "Airing").await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "IsMovie" = 1 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "IsMovie" = 1 WHERE "Id" = ?1"#)
             .bind(guid_to_db(program))
             .execute(db.writer())
             .await
@@ -13463,7 +13458,7 @@ mod tests {
         for g in ["Action", "Drama"] {
             seed_item_genre(&db, movie, g).await;
         }
-        let drama: String = sqlx::query_scalar(
+        let drama: String = sql::query_scalar(
             r#"SELECT "Id" FROM "BaseItems" WHERE "Name" = 'Drama' AND "Type" = 'MediaBrowser.Controller.Entities.Genre'"#,
         )
         .fetch_one(db.pool())
@@ -13501,7 +13496,7 @@ mod tests {
         let repository = repo(&db);
         let movie = Uuid::from_u128(0xA501);
         seed_named_item(&db, movie, BaseItemKind::Movie, "Film").await;
-        sqlx::query(
+        sql::query(
             r#"UPDATE "BaseItems" SET "ProductionYear" = 1999, "OfficialRating" = 'R' WHERE "Id" = ?1"#,
         )
         .bind(guid_to_db(movie))
@@ -13512,13 +13507,13 @@ mod tests {
             seed_item_genre(&db, movie, g).await;
         }
         // Only the "Drama" genre ROW carries the year, the rating and a tag.
-        let drama: String = sqlx::query_scalar(
+        let drama: String = sql::query_scalar(
             r#"SELECT "Id" FROM "BaseItems" WHERE "Name" = 'Drama' AND "Type" = 'MediaBrowser.Controller.Entities.Genre'"#,
         )
         .fetch_one(db.pool())
         .await
         .expect("genre row");
-        sqlx::query(
+        sql::query(
             r#"UPDATE "BaseItems" SET "ProductionYear" = 2001, "OfficialRating" = 'PG' WHERE "Id" = ?1"#,
         )
         .bind(&drama)
@@ -13586,7 +13581,7 @@ mod tests {
         seed_item_genre(&db, series, "Drama").await;
         // A movie is `Video`; a series row carries `Unknown`, as Jellyfin writes it.
         for (id, media) in [(movie, "Video"), (series, "Unknown")] {
-            sqlx::query(r#"UPDATE "BaseItems" SET "MediaType" = ?1 WHERE "Id" = ?2"#)
+            sql::query(r#"UPDATE "BaseItems" SET "MediaType" = ?1 WHERE "Id" = ?2"#)
                 .bind(media)
                 .bind(guid_to_db(id))
                 .execute(db.writer())
@@ -13597,7 +13592,7 @@ mod tests {
         // nothing (`TranslateQuery.cs:796-807`).
         let alternate = Uuid::from_u128(0xA403);
         seed_named_item(&db, alternate, BaseItemKind::Movie, "Film 4K").await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?1 WHERE "Id" = ?2"#)
+        sql::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?1 WHERE "Id" = ?2"#)
             .bind(guid_to_db(movie))
             .bind(guid_to_db(alternate))
             .execute(db.writer())
@@ -13662,7 +13657,7 @@ mod tests {
     /// Gives `user` a playback position on `item`, which is what makes a row
     /// resumable.
     async fn set_playback_position(db: &Database, item: Uuid, user_id: &str, ticks: i64) {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "UserData"
                ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
                 "PlaybackPositionTicks", "Played")
@@ -13679,7 +13674,7 @@ mod tests {
     /// Stamps a library's `CollectionType` into its `Data` blob, where both
     /// Jellyfin and the grouping arm read it from.
     async fn set_collection_type(db: &Database, id: Uuid, collection_type: &str) {
-        sqlx::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(id))
             .bind(format!(r#"{{"CollectionType":"{collection_type}"}}"#))
             .execute(db.writer())
@@ -13983,7 +13978,7 @@ mod tests {
         );
 
         // Drop `EnableAllFolders` and name only the first library.
-        sqlx::query(r#"UPDATE "Permissions" SET "Value" = 0 WHERE "UserId" = ?1 AND "Kind" = ?2"#)
+        sql::query(r#"UPDATE "Permissions" SET "Value" = 0 WHERE "UserId" = ?1 AND "Kind" = ?2"#)
             .bind(guid_to_db(user_id))
             .bind(i32::from(PermissionKind::EnableAllFolders))
             .execute(db.writer())
@@ -14034,7 +14029,7 @@ mod tests {
         )
         .await
         .expect("clear tag");
-        sqlx::query(r#"UPDATE "Permissions" SET "Value" = 0 WHERE "UserId" = ?1 AND "Kind" = ?2"#)
+        sql::query(r#"UPDATE "Permissions" SET "Value" = 0 WHERE "UserId" = ?1 AND "Kind" = ?2"#)
             .bind(&user_key)
             .bind(i32::from(PermissionKind::EnableAllFolders))
             .execute(db.writer())
@@ -14163,7 +14158,7 @@ mod tests {
         ] {
             let id = Uuid::from_u128(id);
             seed_named_item(&db, id, kind, "Live TV").await;
-            sqlx::query(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#)
                 .bind(guid_to_db(id))
                 .bind(path)
                 .execute(db.writer())
@@ -14171,7 +14166,7 @@ mod tests {
                 .expect("path");
         }
         let suffix = crate::user_view_manager::LIVE_TV_VIEW_PATH_SUFFIX;
-        let oracle: Option<String> = sqlx::query_scalar(
+        let oracle: Option<String> = sql::query_scalar(
             r#"SELECT "Id" FROM "BaseItems"
                WHERE "Type" = ?1 AND ("Path" LIKE ?2 OR "Path" LIKE ?3)
                ORDER BY "Id" LIMIT 1"#,
@@ -14184,7 +14179,7 @@ mod tests {
         .expect("oracle");
         assert_eq!(oracle.is_some(), found, "the oracle on {path}");
         let rows: Vec<(String, String, Option<String>)> =
-            sqlx::query_as(r#"SELECT "Id", "Type", "Path" FROM "BaseItems""#)
+            sql::query_as(r#"SELECT "Id", "Type", "Path" FROM "BaseItems""#)
                 .fetch_all(db.pool())
                 .await
                 .expect("rows");
@@ -14237,7 +14232,7 @@ mod tests {
         seed_named_item(&db, scanned, BaseItemKind::CollectionFolder, "Scanned").await;
         seed_named_item(&db, folder, BaseItemKind::Folder, "Not a library").await;
         let set_data = async |id: Uuid, physical: Uuid| {
-            sqlx::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
                 .bind(guid_to_db(id))
                 .bind(collection_folder_data(physical))
                 .execute(db.writer())
@@ -14298,7 +14293,7 @@ mod tests {
         assert_eq!(unscoped_names(&repository, &user).await, all);
         cache_library_set(&db, HashMap::new()).await;
 
-        sqlx::query(r#"UPDATE "BaseItems" SET "Type" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Type" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(view))
             .bind(stored_type_name(BaseItemKind::Folder).expect("folder type"))
             .execute(db.writer())
@@ -14342,7 +14337,7 @@ mod tests {
             seed_named_item(&db, id, kind, "Row").await;
         }
         for (id, collection_type) in [(movies, "movies"), (boxsets, "boxsets")] {
-            sqlx::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
                 .bind(guid_to_db(id))
                 .bind(format!(r#"{{"CollectionType":"{collection_type}"}}"#))
                 .execute(db.writer())
@@ -14389,7 +14384,7 @@ mod tests {
         let (first, second, _user_id, _user) = two_libraries(&db).await;
         let view = Uuid::from_u128(0x9806);
         seed_child_item(&db, view, BaseItemKind::UserView, "View", second).await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(view))
             .bind(format!(
                 r#"{{"ViewType":"movies","DisplayParentId":"{}"}}"#,
@@ -14399,7 +14394,7 @@ mod tests {
             .await
             .expect("view data");
         let set_type = async |collection_type: &str| {
-            sqlx::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
                 .bind(guid_to_db(first))
                 .bind(format!(r#"{{"CollectionType":"{collection_type}"}}"#))
                 .execute(db.writer())
@@ -14473,7 +14468,7 @@ mod tests {
         let view = Uuid::from_u128(0x9806);
         seed_child_item(&db, view, BaseItemKind::UserView, "View", second).await;
         let set_data = async |id: Uuid, data: String| {
-            sqlx::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
                 .bind(guid_to_db(id))
                 .bind(data)
                 .execute(db.writer())
@@ -14515,7 +14510,7 @@ mod tests {
         );
 
         set_data(first, tvshows.to_owned()).await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "Type" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Type" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(view))
             .bind(stored_type_name(BaseItemKind::Folder).expect("folder type"))
             .execute(db.writer())
@@ -14546,7 +14541,7 @@ mod tests {
         db.enable_row_cache(ferrofin_db::row_cache::ROW_CACHE_TTL);
         let repository = repo(&db);
         let (first, second, _user_id, user) = two_libraries(&db).await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(second))
             .bind("%AppDataPath%/collections")
             .execute(db.writer())
@@ -14642,7 +14637,7 @@ mod tests {
         }
 
         // Restrict the user to the first library.
-        sqlx::query(r#"UPDATE "Permissions" SET "Value" = 0 WHERE "UserId" = ?1 AND "Kind" = ?2"#)
+        sql::query(r#"UPDATE "Permissions" SET "Value" = 0 WHERE "UserId" = ?1 AND "Kind" = ?2"#)
             .bind(guid_to_db(user_id))
             .bind(i32::from(PermissionKind::EnableAllFolders))
             .execute(db.writer())
@@ -14697,7 +14692,7 @@ mod tests {
             [1999, 2018]
         );
 
-        sqlx::query(r#"UPDATE "Permissions" SET "Value" = 0 WHERE "UserId" = ?1 AND "Kind" = ?2"#)
+        sql::query(r#"UPDATE "Permissions" SET "Value" = 0 WHERE "UserId" = ?1 AND "Kind" = ?2"#)
             .bind(guid_to_db(user_id))
             .bind(i32::from(PermissionKind::EnableAllFolders))
             .execute(db.writer())
@@ -15162,7 +15157,7 @@ mod tests {
         ] {
             seed_top_parented_item(&db, id, BaseItemKind::Playlist, name, folder).await;
         }
-        sqlx::query(r#"UPDATE "BaseItems" SET "SortName" = lower("Name")"#)
+        sql::query(r#"UPDATE "BaseItems" SET "SortName" = lower("Name")"#)
             .execute(db.writer())
             .await
             .unwrap();
@@ -15825,7 +15820,7 @@ mod tests {
         ] {
             let name = key.unwrap_or("keyless");
             seed_top_parented_item(&db, id, BaseItemKind::Movie, name, top_parent).await;
-            sqlx::query(
+            sql::query(
                 r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = ?2, "PrimaryVersionId" = ?3 WHERE "Id" = ?1"#,
             )
             .bind(guid_to_db(id))
@@ -15917,7 +15912,7 @@ mod tests {
         let date_progress = |id: Uuid, date: &'static str| {
             let db = db.clone();
             async move {
-                sqlx::query(r#"UPDATE "UserData" SET "LastPlayedDate" = ?2 WHERE "ItemId" = ?1"#)
+                sql::query(r#"UPDATE "UserData" SET "LastPlayedDate" = ?2 WHERE "ItemId" = ?1"#)
                     .bind(guid_to_db(id))
                     .bind(date)
                     .execute(db.writer())
@@ -15950,7 +15945,7 @@ mod tests {
         );
 
         // A tie on the date (both NULL here) falls to the lower id.
-        sqlx::query(r#"UPDATE "UserData" SET "LastPlayedDate" = NULL"#)
+        sql::query(r#"UPDATE "UserData" SET "LastPlayedDate" = NULL"#)
             .execute(db.writer())
             .await
             .expect("clear dates");
@@ -16000,7 +15995,7 @@ mod tests {
         seed_top_parented_item(&db, a, BaseItemKind::Movie, "Alpha", library).await;
         seed_top_parented_item(&db, b, BaseItemKind::Movie, "Beta", library).await;
         seed_top_parented_item(&db, b_alt, BaseItemKind::Movie, "Beta 4K", library).await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?1 WHERE "Id" = ?2"#)
+        sql::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?1 WHERE "Id" = ?2"#)
             .bind(guid_to_db(b))
             .bind(guid_to_db(b_alt))
             .execute(db.writer())
@@ -16017,7 +16012,7 @@ mod tests {
             (b, 1, "2026-01-01 00:00:00.0000000"),
             (b_alt, 9, "2026-06-01 00:00:00.0000000"),
         ] {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "UserData"
                    ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "LastPlayedDate",
                     "PlayCount", "PlaybackPositionTicks", "Played")
@@ -16091,7 +16086,7 @@ mod tests {
         seed_top_parented_item(&db, b, BaseItemKind::Movie, "Beta", library).await;
         seed_top_parented_item(&db, b_alt, BaseItemKind::Movie, "Beta 4K", library).await;
         seed_top_parented_item(&db, c, BaseItemKind::Movie, "Gamma", library).await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?1 WHERE "Id" = ?2"#)
+        sql::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?1 WHERE "Id" = ?2"#)
             .bind(guid_to_db(b))
             .bind(guid_to_db(b_alt))
             .execute(db.writer())
@@ -16108,7 +16103,7 @@ mod tests {
             (b, &second, "2026-01-01 00:00:00.0000000"),
             (b_alt, &first, "2026-03-01 00:00:00.0000000"),
         ] {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "UserData"
                    ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "LastPlayedDate",
                     "PlayCount", "PlaybackPositionTicks", "Played")
@@ -16232,7 +16227,7 @@ mod tests {
             (unplayed_movie, vec![box_set]),
         ] {
             for parent in parents {
-                sqlx::query(
+                sql::query(
                     r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#,
                 )
                 .bind(guid_to_db(item))
@@ -16248,7 +16243,7 @@ mod tests {
             (c_s1e1, true, 0),
             (played_movie, true, 0),
         ] {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "UserData"
                    ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
                     "PlaybackPositionTicks", "Played")
@@ -16567,7 +16562,7 @@ mod tests {
         seed_item_genre(&db, movie, "Drama").await;
         // Replace the scanner's by-name row with one keyed the Jellyfin way:
         // an unrelated id, found only through `CleanName`.
-        sqlx::query(r#"DELETE FROM "BaseItems" WHERE "Type" LIKE '%Genre'"#)
+        sql::query(r#"DELETE FROM "BaseItems" WHERE "Type" LIKE '%Genre'"#)
             .execute(db.writer())
             .await
             .expect("drop the ferrofin-keyed genre row");
@@ -16602,14 +16597,14 @@ mod tests {
 
         seed_named_item(&db, movie, BaseItemKind::Movie, "A Drama Film").await;
         seed_item_genre(&db, movie, "Drama").await;
-        sqlx::query(r#"DELETE FROM "BaseItems" WHERE "Type" LIKE '%Genre'"#)
+        sql::query(r#"DELETE FROM "BaseItems" WHERE "Type" LIKE '%Genre'"#)
             .execute(db.writer())
             .await
             .expect("drop the scanner row");
         for id in [lo, hi] {
             seed_named_item(&db, id, BaseItemKind::Genre, "Drama").await;
             set_clean_name(&db, id, "Drama").await;
-            sqlx::query(
+            sql::query(
                 r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = 'Genre-Drama'
                        WHERE "Id" = ?1"#,
             )
@@ -16650,7 +16645,7 @@ mod tests {
         seed_named_item(&db, movie, BaseItemKind::Movie, "Film").await;
         seed_item_genre(&db, movie, "Drama").await;
         crate::test_support::seed_item_value(&db, movie, ItemValueType::Studios, "Acme").await;
-        sqlx::query(r#"DELETE FROM "BaseItems" WHERE "Id" <> ?1"#)
+        sql::query(r#"DELETE FROM "BaseItems" WHERE "Id" <> ?1"#)
             .bind(guid_to_db(movie))
             .execute(db.writer())
             .await
@@ -16660,7 +16655,7 @@ mod tests {
             set_clean_name(&db, id, "Drama").await;
         }
         let acme_value: String =
-            sqlx::query_scalar(r#"SELECT "ItemValueId" FROM "ItemValues" WHERE "Value" = 'Acme'"#)
+            sql::query_scalar(r#"SELECT "ItemValueId" FROM "ItemValues" WHERE "Value" = 'Acme'"#)
                 .fetch_one(db.pool())
                 .await
                 .expect("value id");
@@ -16702,9 +16697,10 @@ mod tests {
 
         // At every length the padding produces (gl-1403).
         for n in (0..=ferrofin_db::PADDED_LIST_MAX.ilog2()).map(|k| 1_usize << k) {
-            let mut query = sqlx::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(
-                format!("EXPLAIN QUERY PLAN {}", by_name_ids_sql(n, true)),
-            ));
+            let mut query = sql::query_as::<(i64, i64, i64, String)>(sql::AssertSqlSafe(format!(
+                "EXPLAIN QUERY PLAN {}",
+                by_name_ids_sql(n, true)
+            )));
             for _ in 0..n {
                 query = query.bind("t").bind(2).bind("c");
             }
@@ -16764,14 +16760,14 @@ mod tests {
         seed_item_genre(&db, movie, "Drama").await;
         seed_named_item(&db, other, BaseItemKind::Movie, "A Comedy Film").await;
         seed_item_genre(&db, other, "Comedy").await;
-        sqlx::query(r#"DELETE FROM "BaseItems" WHERE "Type" LIKE '%Genre'"#)
+        sql::query(r#"DELETE FROM "BaseItems" WHERE "Type" LIKE '%Genre'"#)
             .execute(db.writer())
             .await
             .expect("drop the scanner rows");
         for (id, name) in [(drama, "Drama"), (comedy, "Comedy")] {
             seed_named_item(&db, id, BaseItemKind::Genre, name).await;
             set_clean_name(&db, id, name).await;
-            sqlx::query(r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = NULL WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = NULL WHERE "Id" = ?1"#)
                 .bind(guid_to_db(id))
                 .execute(db.writer())
                 .await
@@ -17025,7 +17021,7 @@ mod tests {
         }
         seed_library_over(&db, &everything).await;
         for (version, of) in [(alternate, primary), (alternate_2, primary_2)] {
-            sqlx::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?2 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?2 WHERE "Id" = ?1"#)
                 .bind(ferrofin_db::store::guid_to_db(version))
                 .bind(ferrofin_db::store::guid_to_db(of))
                 .execute(db.writer())
@@ -17259,7 +17255,7 @@ mod tests {
         )
         .await;
         for id in [first, second] {
-            sqlx::query(r#"UPDATE "BaseItems" SET "ParentId" = ? WHERE "Id" = ?"#)
+            sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ? WHERE "Id" = ?"#)
                 .bind(guid_to_db(roots.user_root))
                 .bind(guid_to_db(id))
                 .execute(db.writer())
@@ -17344,14 +17340,12 @@ mod tests {
         )
         .await;
         for id in [first, second] {
-            sqlx::query(
-                r#"UPDATE "BaseItems" SET "ParentId" = ?2, "IsFolder" = 1 WHERE "Id" = ?1"#,
-            )
-            .bind(guid_to_db(id))
-            .bind(guid_to_db(roots.user_root))
-            .execute(db.writer())
-            .await
-            .unwrap();
+            sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2, "IsFolder" = 1 WHERE "Id" = ?1"#)
+                .bind(guid_to_db(id))
+                .bind(guid_to_db(roots.user_root))
+                .execute(db.writer())
+                .await
+                .unwrap();
         }
         let playlists = Uuid::new_v4();
         seed_folder_item(
@@ -17364,7 +17358,7 @@ mod tests {
         .await;
         let view = Uuid::new_v4();
         seed_folder_item(&db, view, BaseItemKind::UserView, "Folders", None).await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "Data" = '{"ViewType":"folders"}' WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Data" = '{"ViewType":"folders"}' WHERE "Id" = ?1"#)
             .bind(guid_to_db(view))
             .execute(db.writer())
             .await
@@ -17467,7 +17461,7 @@ mod tests {
             3
         );
         crate::test_support::seed_user_data(&db, user_id, first, false, None).await;
-        sqlx::query(r#"UPDATE "UserData" SET "PlaybackPositionTicks" = 10 WHERE "UserId" = ?1 AND "ItemId" = ?2"#).bind(guid_to_db(user_id)).bind(guid_to_db(first)).execute(db.writer()).await.unwrap();
+        sql::query(r#"UPDATE "UserData" SET "PlaybackPositionTicks" = 10 WHERE "UserId" = ?1 AND "ItemId" = ?2"#).bind(guid_to_db(user_id)).bind(guid_to_db(first)).execute(db.writer()).await.unwrap();
         assert_eq!(
             repository
                 .get_items(&InternalItemsQuery {
@@ -17496,7 +17490,7 @@ mod tests {
             (Uuid::from_u128(0x9803), first),
             (Uuid::from_u128(0x9804), second),
         ] {
-            sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+            sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
                 .bind(guid_to_db(leaf))
                 .bind(guid_to_db(parent))
                 .execute(db.writer())
@@ -17622,7 +17616,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(repository.get_items(&query).await.unwrap().items.len(), 3);
-        sqlx::query(r#"UPDATE "Permissions" SET "Value" = 0 WHERE "UserId" = ?1 AND "Kind" = ?2"#)
+        sql::query(r#"UPDATE "Permissions" SET "Value" = 0 WHERE "UserId" = ?1 AND "Kind" = ?2"#)
             .bind(guid_to_db(user_id))
             .bind(i32::from(PermissionKind::EnableAllFolders))
             .execute(db.writer())
@@ -17846,7 +17840,7 @@ mod folder_get_result_tests {
         seed_folder_item(&db, candidate, BaseItemKind::Folder, "candidate", None).await;
         seed_named_item(&db, accented, BaseItemKind::Movie, "CAFÉ").await;
         seed_named_item(&db, cleaned, BaseItemKind::Genre, "cafe").await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "Genres" = 'Café', "Tags" = 'ÉCLAIR', "Studios" = 'Café' WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Genres" = 'Café', "Tags" = 'ÉCLAIR', "Studios" = 'Café' WHERE "Id" = ?1"#)
             .bind(guid_to_db(candidate)).execute(db.writer()).await.unwrap();
         let rows = ordered_rows(&repo, &[candidate]).await;
         for query in [
@@ -17904,17 +17898,17 @@ mod folder_get_result_tests {
             seed_folder_item(&db, id, BaseItemKind::Folder, "folder", None).await;
             seed_user_data(&db, user_id, id, false, None).await;
         }
-        sqlx::query(r#"UPDATE "UserData" SET "Rating" = 6.5, "Likes" = 0 WHERE "ItemId" = ?1"#)
+        sql::query(r#"UPDATE "UserData" SET "Rating" = 6.5, "Likes" = 0 WHERE "ItemId" = ?1"#)
             .bind(guid_to_db(liked))
             .execute(db.writer())
             .await
             .unwrap();
-        sqlx::query(r#"UPDATE "UserData" SET "Rating" = 6.4, "Likes" = 1 WHERE "ItemId" = ?1"#)
+        sql::query(r#"UPDATE "UserData" SET "Rating" = 6.4, "Likes" = 1 WHERE "ItemId" = ?1"#)
             .bind(guid_to_db(disliked))
             .execute(db.writer())
             .await
             .unwrap();
-        sqlx::query(r#"UPDATE "UserData" SET "IsFavorite" = 1 WHERE "ItemId" = ?1"#)
+        sql::query(r#"UPDATE "UserData" SET "IsFavorite" = 1 WHERE "ItemId" = ?1"#)
             .bind(guid_to_db(favorite))
             .execute(db.writer())
             .await
@@ -17984,8 +17978,8 @@ mod folder_get_result_tests {
         seed_user_data(&db, user_id, movie, false, None).await;
         // Stale own-ID row says favorite/resume/played; source current TMDB row
         // says disliked/unplayed. ANY-row SQL would select the movie incorrectly.
-        sqlx::query(r#"UPDATE "UserData" SET "IsFavorite" = 1, "Rating" = 10, "PlaybackPositionTicks" = 55, "Played" = 1 WHERE "ItemId" = ?1"#).bind(guid_to_db(movie)).execute(db.writer()).await.unwrap();
-        sqlx::query(r#"INSERT INTO "UserData" ("ItemId","UserId","CustomDataKey","IsFavorite","PlayCount","PlaybackPositionTicks","Played","Rating") VALUES (?1,?2,'123',0,0,0,0,1)"#).bind(guid_to_db(movie)).bind(guid_to_db(user_id)).execute(db.writer()).await.unwrap();
+        sql::query(r#"UPDATE "UserData" SET "IsFavorite" = 1, "Rating" = 10, "PlaybackPositionTicks" = 55, "Played" = 1 WHERE "ItemId" = ?1"#).bind(guid_to_db(movie)).execute(db.writer()).await.unwrap();
+        sql::query(r#"INSERT INTO "UserData" ("ItemId","UserId","CustomDataKey","IsFavorite","PlayCount","PlaybackPositionTicks","Played","Rating") VALUES (?1,?2,'123',0,0,0,0,1)"#).bind(guid_to_db(movie)).bind(guid_to_db(user_id)).execute(db.writer()).await.unwrap();
         let rows = ordered_rows(&repo, &[movie]).await;
         for query in [
             InternalItemsQuery {
@@ -18058,7 +18052,7 @@ mod folder_get_result_tests {
             // The canonical own-id row and the channel-keyed row disagree on
             // favorite: only the key the item really has decides.
             seed_user_data(&db, user_id, id, false, None).await;
-            sqlx::query(r#"INSERT INTO "UserData" ("ItemId","UserId","CustomDataKey","IsFavorite","PlayCount","PlaybackPositionTicks","Played") VALUES (?1,?2,'channel-key',1,0,0,0)"#)
+            sql::query(r#"INSERT INTO "UserData" ("ItemId","UserId","CustomDataKey","IsFavorite","PlayCount","PlaybackPositionTicks","Played") VALUES (?1,?2,'channel-key',1,0,0,0)"#)
                 .bind(guid_to_db(id)).bind(guid_to_db(user_id)).execute(db.writer()).await.unwrap();
             cases.push((id, wants_external));
         }
@@ -18111,7 +18105,7 @@ mod folder_get_result_tests {
         entity.external_id = Some("channel-key".to_owned());
         crate::test_support::save_item(&db, &entity).await;
         seed_user_data(&db, user_id, id, false, None).await;
-        sqlx::query(r#"INSERT INTO "UserData" ("ItemId","UserId","CustomDataKey","IsFavorite","PlayCount","PlaybackPositionTicks","Played") VALUES (?1,?2,'channel-key',1,0,0,0)"#)
+        sql::query(r#"INSERT INTO "UserData" ("ItemId","UserId","CustomDataKey","IsFavorite","PlayCount","PlaybackPositionTicks","Played") VALUES (?1,?2,'channel-key',1,0,0,0)"#)
             .bind(guid_to_db(id)).bind(guid_to_db(user_id)).execute(db.writer()).await.unwrap();
         let pool = db.pool().clone();
         slot.set(Arc::new(move || {
@@ -18156,8 +18150,8 @@ mod folder_get_result_tests {
         entity.channel_id = Some(guid_to_db(Uuid::new_v4()));
         entity.data = Some(r#"{"SourceType":0}"#.to_owned());
         crate::test_support::save_item(&db, &entity).await;
-        sqlx::query(r#"UPDATE "UserData" SET "CustomDataKey" = 'retired-only', "IsFavorite" = 1 WHERE "ItemId" = ?1"#).bind(guid_to_db(fallback)).execute(db.writer()).await.unwrap();
-        sqlx::query(r#"INSERT INTO "UserData" ("ItemId","UserId","CustomDataKey","IsFavorite","PlayCount","PlaybackPositionTicks","Played") VALUES (?1,?2,'channel-key',1,0,0,0)"#).bind(guid_to_db(channel)).bind(guid_to_db(user_id)).execute(db.writer()).await.unwrap();
+        sql::query(r#"UPDATE "UserData" SET "CustomDataKey" = 'retired-only', "IsFavorite" = 1 WHERE "ItemId" = ?1"#).bind(guid_to_db(fallback)).execute(db.writer()).await.unwrap();
+        sql::query(r#"INSERT INTO "UserData" ("ItemId","UserId","CustomDataKey","IsFavorite","PlayCount","PlaybackPositionTicks","Played") VALUES (?1,?2,'channel-key',1,0,0,0)"#).bind(guid_to_db(channel)).bind(guid_to_db(user_id)).execute(db.writer()).await.unwrap();
         let rows = ordered_rows(&repo, &[fallback, channel]).await;
         assert_eq!(
             ids(&repo
@@ -18230,10 +18224,10 @@ mod folder_get_result_tests {
             // this item's favorite value.
             for selected_user in [user_id, other_id] {
                 seed_user_data(&db, selected_user, id, false, None).await;
-                sqlx::query(r#"UPDATE "UserData" SET "CustomDataKey" = ?3, "IsFavorite" = 0 WHERE "ItemId" = ?1 AND "UserId" = ?2"#)
+                sql::query(r#"UPDATE "UserData" SET "CustomDataKey" = ?3, "IsFavorite" = 0 WHERE "ItemId" = ?1 AND "UserId" = ?2"#)
                     .bind(guid_to_db(id)).bind(guid_to_db(selected_user)).bind(id.to_string())
                     .execute(db.writer()).await.unwrap();
-                sqlx::query(r#"INSERT INTO "UserData" ("ItemId","UserId","CustomDataKey","IsFavorite","PlayCount","PlaybackPositionTicks","Played") VALUES (?1,?2,'shared-channel-key',?3,0,0,0)"#)
+                sql::query(r#"INSERT INTO "UserData" ("ItemId","UserId","CustomDataKey","IsFavorite","PlayCount","PlaybackPositionTicks","Played") VALUES (?1,?2,'shared-channel-key',?3,0,0,0)"#)
                     .bind(guid_to_db(id)).bind(guid_to_db(selected_user)).bind(selected_user == user_id)
                     .execute(db.writer()).await.unwrap();
             }
@@ -18315,7 +18309,7 @@ mod folder_get_result_tests {
                 .unwrap()),
             [leaf]
         );
-        sqlx::query(r#"UPDATE "UserData" SET "Played" = 1, "PlaybackPositionTicks" = 1 WHERE "ItemId" = ?1"#).bind(guid_to_db(leaf)).execute(db.writer()).await.unwrap();
+        sql::query(r#"UPDATE "UserData" SET "Played" = 1, "PlaybackPositionTicks" = 1 WHERE "ItemId" = ?1"#).bind(guid_to_db(leaf)).execute(db.writer()).await.unwrap();
         assert_eq!(
             ids(&repo
                 .filter_folder_children(
@@ -18348,7 +18342,7 @@ mod folder_get_result_tests {
             (empty, 1, "later.jpg"),
             (present, 0, "first.jpg"),
         ] {
-            sqlx::query(r#"INSERT INTO "Chapters" ("ItemId","ChapterIndex","ImagePath","StartPositionTicks") VALUES (?1,?2,?3,0)"#).bind(guid_to_db(id)).bind(index).bind(path).execute(db.writer()).await.unwrap();
+            sql::query(r#"INSERT INTO "Chapters" ("ItemId","ChapterIndex","ImagePath","StartPositionTicks") VALUES (?1,?2,?3,0)"#).bind(guid_to_db(id)).bind(index).bind(path).execute(db.writer()).await.unwrap();
         }
         let rows = ordered_rows(&repo, &[empty, present]).await;
         assert_eq!(
@@ -18954,8 +18948,7 @@ pub(crate) async fn item_ids_by_clean_name(
     let mut ids: HashMap<String, Uuid> = HashMap::new();
     for chunk in ferrofin_db::padded_in_chunks(cleans) {
         let sql = item_ids_by_clean_name_sql(chunk.len());
-        let mut query =
-            sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(sql)).bind(type_name);
+        let mut query = sql::query_as::<(String, String)>(sql::AssertSqlSafe(sql)).bind(type_name);
         for clean in chunk {
             query = query.bind(clean.as_str());
         }
@@ -19031,7 +19024,7 @@ pub(crate) async fn by_name_ids_by_clean_name(
     // Three binds a key: a full chunk binds 768, above `BATCH_BIND_CHUNK` on
     // purpose (padded shapes, gl-1403) and far under SQLite's 32,766 limit.
     for chunk in ferrofin_db::padded_in_chunks(keys) {
-        let mut query = sqlx::query_as::<_, (String, String, Option<String>)>(sqlx::AssertSqlSafe(
+        let mut query = sql::query_as::<(String, String, Option<String>)>(sql::AssertSqlSafe(
             by_name_ids_sql(chunk.len(), value_fallback),
         ));
         for (kind, clean) in chunk {

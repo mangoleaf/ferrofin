@@ -33,6 +33,7 @@ use std::path::{Path, PathBuf};
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::enums::PreferenceKind;
+use ferrofin_db::sql;
 use ferrofin_db::store::{guid_to_db, opt_datetime_to_db};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::error::ServiceError;
@@ -151,7 +152,7 @@ pub async fn consolidate_localized_user_views(
         )
         .await?;
     }
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, '1')
            ON CONFLICT("Key") DO UPDATE SET "Value" = '1'"#,
     )
@@ -174,7 +175,7 @@ async fn typed_views(
         return Ok(BTreeMap::new());
     };
     let rows: Vec<BaseItemEntity> =
-        sqlx::query_as(r#"SELECT * FROM "BaseItems" WHERE "Type" = ?1 ORDER BY "Id""#)
+        sql::query_as(r#"SELECT * FROM "BaseItems" WHERE "Type" = ?1 ORDER BY "Id""#)
             .bind(user_view)
             .fetch_all(&mut **tx)
             .await
@@ -260,7 +261,7 @@ async fn consolidate(
     let marks = placeholders(stale_ids.len());
     let reparent_sql =
         format!(r#"UPDATE "BaseItems" SET "ParentId" = ? WHERE "ParentId" IN ({marks})"#);
-    let mut reparent = sqlx::query(sqlx::AssertSqlSafe(reparent_sql)).bind(&canonical_db);
+    let mut reparent = sql::query(sql::AssertSqlSafe(reparent_sql)).bind(&canonical_db);
     for id in &stale_ids {
         reparent = reparent.bind(id);
     }
@@ -272,7 +273,7 @@ async fn consolidate(
 
     let retop_sql =
         format!(r#"UPDATE "BaseItems" SET "TopParentId" = ? WHERE "TopParentId" IN ({marks})"#);
-    let mut retop = sqlx::query(sqlx::AssertSqlSafe(retop_sql)).bind(&canonical_db);
+    let mut retop = sql::query(sql::AssertSqlSafe(retop_sql)).bind(&canonical_db);
     for id in &stale_ids {
         retop = retop.bind(id);
     }
@@ -288,7 +289,7 @@ async fn consolidate(
     // Nothing points at them any more, and BaseItems cascades on ParentId, so
     // this has to come last.
     let delete_sql = format!(r#"DELETE FROM "BaseItems" WHERE "Id" IN ({marks})"#);
-    let mut delete = sqlx::query(sqlx::AssertSqlSafe(delete_sql));
+    let mut delete = sql::query(sql::AssertSqlSafe(delete_sql));
     for id in &stale_ids {
         delete = delete.bind(id);
     }
@@ -316,7 +317,7 @@ async fn move_remaining_references(
 ) -> Result<(), ServiceError> {
     let marks = placeholders(stale_ids.len());
     let reown_sql = format!(r#"UPDATE "BaseItems" SET "OwnerId" = ? WHERE "OwnerId" IN ({marks})"#);
-    let mut reown = sqlx::query(sqlx::AssertSqlSafe(reown_sql)).bind(canonical_db);
+    let mut reown = sql::query(sql::AssertSqlSafe(reown_sql)).bind(canonical_db);
     for id in stale_ids {
         reown = reown.bind(id);
     }
@@ -324,7 +325,7 @@ async fn move_remaining_references(
     let unlink_sql = format!(
         r#"DELETE FROM "LinkedChildren" WHERE "ParentId" IN ({marks}) OR "ChildId" IN ({marks})"#
     );
-    let mut unlink = sqlx::query(sqlx::AssertSqlSafe(unlink_sql));
+    let mut unlink = sql::query(sql::AssertSqlSafe(unlink_sql));
     for id in stale_ids.iter().chain(stale_ids) {
         unlink = unlink.bind(id);
     }
@@ -345,7 +346,7 @@ async fn pick_source<'a>(
            WHERE "ParentId" IN ({}) GROUP BY "ParentId""#,
         placeholders(stale_ids.len())
     );
-    let mut count = sqlx::query_as::<_, (String, i64)>(sqlx::AssertSqlSafe(count_sql));
+    let mut count = sql::query_as::<(String, i64)>(sql::AssertSqlSafe(count_sql));
     for id in stale_ids {
         count = count.bind(id);
     }
@@ -398,7 +399,7 @@ async fn create_canonical_copy(
     let presentation_key = Uuid::parse_str(canonical_db)
         .map(|id| id.as_simple().to_string())
         .map_err(|e| ServiceError::backend(format!("canonical view id: {e}")))?;
-    sqlx::query(concat!(
+    sql::query(concat!(
         r#"INSERT INTO "BaseItems"
            ("Id", "Type", "Name", "SortName", "ForcedSortName", "Path",
             "DateCreated", "DateModified", "Data", "TopParentId",
@@ -441,14 +442,14 @@ async fn move_ancestors(
     let marks = placeholders(stale_ids.len());
     let select_sql =
         format!(r#"SELECT DISTINCT "ItemId" FROM "AncestorIds" WHERE "ParentItemId" IN ({marks})"#);
-    let mut select = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(select_sql));
+    let mut select = sql::query_scalar::<String>(sql::AssertSqlSafe(select_sql));
     for id in stale_ids {
         select = select.bind(id);
     }
     let items = select.fetch_all(&mut **tx).await.map_err(db_err)?;
 
     let delete_sql = format!(r#"DELETE FROM "AncestorIds" WHERE "ParentItemId" IN ({marks})"#);
-    let mut delete = sqlx::query(sqlx::AssertSqlSafe(delete_sql));
+    let mut delete = sql::query(sql::AssertSqlSafe(delete_sql));
     for id in stale_ids {
         delete = delete.bind(id);
     }
@@ -457,7 +458,7 @@ async fn move_ancestors(
     if items.is_empty() {
         return Ok(());
     }
-    let existing: HashSet<Uuid> = sqlx::query_scalar::<_, String>(
+    let existing: HashSet<Uuid> = sql::query_scalar::<String>(
         r#"SELECT "ItemId" FROM "AncestorIds" WHERE "ParentItemId" = ?1"#,
     )
     .bind(canonical_db)
@@ -471,7 +472,7 @@ async fn move_ancestors(
         if Uuid::parse_str(&item).is_ok_and(|id| existing.contains(&id)) {
             continue;
         }
-        sqlx::query(
+        sql::query(
             r#"INSERT OR IGNORE INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#,
         )
         .bind(&item)
@@ -510,7 +511,7 @@ async fn move_user_settings(
 
     if let Some(moved) = source_id {
         for table in DISPLAY_SETTING_TABLES {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
+            sql::query(sql::AssertSqlSafe(format!(
                 r#"UPDATE "{table}" SET "ItemId" = ?1 WHERE "ItemId" = ?2"#
             )))
             .bind(&canonical_db)
@@ -525,7 +526,7 @@ async fn move_user_settings(
         let marks = placeholders(dropped.len());
         for table in DISPLAY_SETTING_TABLES {
             let delete_sql = format!(r#"DELETE FROM "{table}" WHERE "ItemId" IN ({marks})"#);
-            let mut delete = sqlx::query(sqlx::AssertSqlSafe(delete_sql));
+            let mut delete = sql::query(sql::AssertSqlSafe(delete_sql));
             for id in &dropped {
                 delete = delete.bind(id.as_str());
             }
@@ -538,7 +539,7 @@ async fn move_user_settings(
         .filter_map(|id| Uuid::parse_str(id).ok())
         .collect();
     let preferences: Vec<(i64, String)> =
-        sqlx::query_as(r#"SELECT "Id", "Value" FROM "Preferences" WHERE "Kind" IN (?1, ?2)"#)
+        sql::query_as(r#"SELECT "Id", "Value" FROM "Preferences" WHERE "Kind" IN (?1, ?2)"#)
             .bind(i32::from(PreferenceKind::OrderedViews))
             .bind(i32::from(PreferenceKind::MyMediaExcludes))
             .fetch_all(&mut **tx)
@@ -550,7 +551,7 @@ async fn move_user_settings(
         };
         // `RowVersion` is the entity's concurrency token, bumped on every
         // save the way `OnSavingChanges` does it.
-        sqlx::query(
+        sql::query(
             r#"UPDATE "Preferences" SET "Value" = ?2, "RowVersion" = "RowVersion" + 1
                WHERE "Id" = ?1"#,
         )
@@ -612,7 +613,7 @@ pub fn rewrite_view_preference(value: &str, stale: &[Uuid], canonical: Uuid) -> 
 /// warm-view test: Jellyfin refreshes the view once it creates it.
 #[cfg(test)]
 pub(crate) async fn seed_adopted_folder_view(db: &Database, id: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query(r#"UPDATE "BaseItems" SET "Path" = '%MetadataPath%\views\folders', "IsFolder" = 1, "DateLastRefreshed" = '2024-01-01 00:00:00', "DateLastSaved" = '2024-01-01 00:00:00' WHERE "Id" = ?1"#)
+    sql::query(r#"UPDATE "BaseItems" SET "Path" = '%MetadataPath%\views\folders', "IsFolder" = 1, "DateLastRefreshed" = '2024-01-01 00:00:00', "DateLastSaved" = '2024-01-01 00:00:00' WHERE "Id" = ?1"#)
         .bind(guid_to_db(id))
         .execute(db.writer())
         .await?;
@@ -626,7 +627,7 @@ pub(crate) async fn seed_view_sort_name(
     id: Uuid,
     name: &str,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(r#"UPDATE "BaseItems" SET "SortName" = ?2 WHERE "Id" = ?1"#)
+    sql::query(r#"UPDATE "BaseItems" SET "SortName" = ?2 WHERE "Id" = ?1"#)
         .bind(guid_to_db(id))
         .bind(name)
         .execute(db.writer())
@@ -679,7 +680,7 @@ mod tests {
     }
 
     async fn seed_view(db: &Database, row: &ViewRow<'_>) {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "BaseItems"
                ("Id", "Type", "Name", "SortName", "ForcedSortName", "Path", "DateCreated",
                 "DateModified", "Data", "TopParentId", "IsFolder", "IsInMixedFolder",
@@ -698,7 +699,7 @@ mod tests {
     }
 
     async fn seed_child(db: &Database, id: Uuid, kind: BaseItemKind, parent: Uuid) {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "BaseItems"
                ("Id", "Type", "Name", "ParentId", "TopParentId", "IsFolder", "IsInMixedFolder",
                 "IsLocked", "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem")
@@ -711,7 +712,7 @@ mod tests {
         .execute(db.writer())
         .await
         .expect("insert child");
-        sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+        sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
             .bind(guid_to_db(id))
             .bind(guid_to_db(parent))
             .execute(db.writer())
@@ -720,7 +721,7 @@ mod tests {
     }
 
     async fn seed_display_settings(db: &Database, user: Uuid, view: Uuid, client: &str) {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "DisplayPreferences" ("ChromecastVersion", "Client",
                 "EnableNextVideoInfoOverlay", "ItemId", "ScrollDirection", "ShowBackdrop",
                 "ShowSidebar", "SkipBackwardLength", "SkipForwardLength", "UserId")
@@ -732,7 +733,7 @@ mod tests {
         .execute(db.writer())
         .await
         .expect("insert display preferences");
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "ItemDisplayPreferences" ("Client", "ItemId", "RememberIndexing",
                 "RememberSorting", "SortBy", "SortOrder", "UserId", "ViewType")
                 VALUES (?1, ?2, 0, 1, 'SortName', 0, ?3, 4)"#,
@@ -743,7 +744,7 @@ mod tests {
         .execute(db.writer())
         .await
         .expect("insert item display preferences");
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "CustomItemDisplayPreferences" ("Client", "ItemId", "Key",
                 "UserId", "Value") VALUES (?1, ?2, 'landing', ?3, 'guide')"#,
         )
@@ -756,7 +757,7 @@ mod tests {
     }
 
     async fn seed_preference(db: &Database, user: Uuid, kind: PreferenceKind, value: &str) {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "Preferences" ("Kind", "RowVersion", "UserId", "Value")
                VALUES (?1, 1, ?2, ?3)"#,
         )
@@ -769,7 +770,7 @@ mod tests {
     }
 
     async fn preference(db: &Database, user: Uuid, kind: PreferenceKind) -> String {
-        sqlx::query_scalar(
+        sql::query_scalar(
             r#"SELECT "Value" FROM "Preferences" WHERE "UserId" = ?1 AND "Kind" = ?2"#,
         )
         .bind(guid_to_db(user))
@@ -780,7 +781,7 @@ mod tests {
     }
 
     async fn display_setting_item_ids(db: &Database, table: &str) -> Vec<String> {
-        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        sql::query_scalar(sql::AssertSqlSafe(format!(
             r#"SELECT "ItemId" FROM "{table}" ORDER BY "ItemId""#
         )))
         .fetch_all(db.pool())
@@ -789,7 +790,7 @@ mod tests {
     }
 
     async fn ancestor_pairs(db: &Database) -> Vec<(String, String)> {
-        sqlx::query_as(
+        sql::query_as(
             r#"SELECT "ItemId", "ParentItemId" FROM "AncestorIds" ORDER BY "ItemId", "ParentItemId""#,
         )
         .fetch_all(db.pool())
@@ -856,7 +857,7 @@ mod tests {
             .expect("consolidate");
         assert_eq!(dropped, 1);
 
-        let (history_item, history_key): (String, String) = sqlx::query_as(
+        let (history_item, history_key): (String, String) = sql::query_as(
             r#"SELECT "ItemId", "CustomDataKey" FROM "UserData" WHERE "UserId" = ?1"#,
         )
         .bind(guid_to_db(user))
@@ -1088,7 +1089,7 @@ mod tests {
     async fn views_outside_the_remit_are_left_alone() {
         let db = test_db().await;
         let untyped = Uuid::from_u128(0xD1);
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "BaseItems" ("Id", "Type", "Name", "Path", "IsFolder",
                "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem")
                VALUES (?1, ?2, 'Folders', '/config/metadata/views/folders', 1, 0, 0, 0, 0, 0, 0)"#,

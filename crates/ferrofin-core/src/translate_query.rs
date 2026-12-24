@@ -4453,6 +4453,7 @@ mod tests {
         QueryShape, build_latest_music_albums_query, build_latest_tv_episodes_query,
         build_latest_tv_series_query, build_query,
     };
+    use ferrofin_db::sql;
     use ferrofin_model::data::BaseItemKind;
     use ferrofin_model::dto::SortOrder;
     use ferrofin_model::live_tv::ItemSortBy;
@@ -4821,7 +4822,7 @@ mod tests {
         // 17,248 shapes less the grouped ones.
         assert_eq!(pages, 11_088);
         let columns: i64 =
-            sqlx::query_scalar(r"SELECT COUNT(*) FROM pragma_table_info('BaseItems')")
+            sql::query_scalar(r"SELECT COUNT(*) FROM pragma_table_info('BaseItems')")
                 .fetch_one(db.pool())
                 .await
                 .expect("columns");
