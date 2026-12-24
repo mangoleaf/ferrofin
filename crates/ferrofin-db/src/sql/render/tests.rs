@@ -4,6 +4,7 @@
 use rstest::rstest;
 
 use super::render;
+use super::statement::LOOKS;
 
 /// The cause a statement is refused for.
 fn refused(sql: &str) -> String {
@@ -578,4 +579,39 @@ fn a_permission_read_as_text_stays_0_or_1() {
             r#"SELECT 0 AS "Src", "Kind", CAST(CAST("Value" AS INTEGER) AS TEXT) AS "Value" FROM "Permissions" WHERE "UserId" = $1 UNION ALL SELECT 1, "Kind", "Value" FROM "Preferences" WHERE "UserId" = $1"#
         )
     );
+}
+
+/// A list can hold 31,000 values. A rule that reads the whole statement for each
+/// of them takes a second.
+#[rstest]
+#[case(r#"SELECT 1 FROM "BaseItems" bi WHERE bi."Id" IN ("#, "?", ", ", ")")]
+#[case(r#"SELECT 1 FROM "BaseItems" WHERE "Id" NOT IN ("#, "?", ", ", ")")]
+#[case(r#"SELECT 1 FROM "BaseItems" bi WHERE "#, r#"bi."Id" = ?"#, " OR ", "")]
+#[case(
+    r#"SELECT 1 FROM "BaseItems" bi WHERE "#,
+    r#"bi."IsFolder" = 1"#,
+    " AND ",
+    ""
+)]
+#[case(
+    r#"INSERT INTO "ItemValuesMap" ("ItemId", "ItemValueId") VALUES "#,
+    "(?, ?)",
+    ", ",
+    ""
+)]
+fn a_longer_list_costs_no_more_per_value(
+    #[case] start: &str,
+    #[case] value: &str,
+    #[case] between: &str,
+    #[case] end: &str,
+) {
+    let looks = |values: usize| {
+        let list = vec![value; values].join(between);
+        let before = LOOKS.get();
+        render(&format!("{start}{list}{end}")).expect("rendered");
+        LOOKS.get() - before
+    };
+    // Ten times the values take ten times the looks, and one more is slack.
+    let (short, long) = (looks(1_000), looks(10_000));
+    assert!(long < 11 * short, "{short} looks, then {long}");
 }
