@@ -275,12 +275,7 @@ fn add_provider_metadata(
     guides: &[(ListingsProviderInfo, GuideSource)],
 ) {
     for (provider, source) in guides {
-        let epg = match source {
-            GuideSource::XmlTv { channels, .. } => {
-                EpgChannelData::new(&channels.iter().map(epg_channel).collect::<Vec<_>>())
-            }
-            GuideSource::SchedulesDirect { channels, .. } => EpgChannelData::new(channels),
-        };
+        let epg = source.epg();
         for (host_id, lineup) in lineups.iter_mut() {
             if !is_listing_provider_enabled_for_tuner(provider, host_id) {
                 continue;
@@ -326,6 +321,39 @@ fn new_channels(
             .map(|ch| ordinal_ignore_case_key(&ch.external_id)),
     );
     new
+}
+
+/// The guide channel each tuner channel of `lineups` takes its listings from,
+/// keyed by the id the tuner channel is stored under: what
+/// [`FerrofinLiveTvManager::bind_guide_channels`] will answer for these channels
+/// once they are stored. A channel a playlist lists twice is therefore bound as
+/// its last entry, the one the store keeps.
+fn bind_lineups(
+    provider: &ListingsProviderInfo,
+    lineups: &[(String, Vec<crate::tuner_host::TunerChannel>)],
+    epg: &EpgChannelData,
+) -> HashMap<Uuid, String> {
+    let mut bound = HashMap::new();
+    for (host_id, lineup) in lineups {
+        if !is_listing_provider_enabled_for_tuner(provider, host_id) {
+            continue;
+        }
+        for channel in lineup {
+            let stored_id = internal_channel_id(&channel.external_id);
+            let tuner_channel = matcher_channel(
+                channel.external_id.clone(),
+                host_id,
+                channel.guide_key.clone(),
+                channel.number.clone().unwrap_or_default(),
+                channel.name.clone(),
+            );
+            match epg_channel_for_tuner_channel(&provider.channel_mappings, &tuner_channel, epg) {
+                Some(matched) => bound.insert(stored_id, matched.id.clone()),
+                None => bound.remove(&stored_id),
+            };
+        }
+    }
+    bound
 }
 
 /// Says once per guide refresh how many of a playlist's or guide's artwork
@@ -708,13 +736,38 @@ enum GuideSource {
     XmlTv {
         document: XmlTvDocument,
         channels: Vec<XmltvChannel>,
+        /// The guide channels with an airing the write half will keep.
+        on_air: HashSet<String>,
     },
     /// Schedules Direct: the lineup's stations and the airings of each station
-    /// a tuner channel binds to.
+    /// it was asked for.
     SchedulesDirect {
         channels: Vec<EpgChannel>,
         programs: HashMap<String, Vec<SdProgram>>,
     },
+}
+
+impl GuideSource {
+    /// The provider's channel list, as the match ladder looks it up.
+    fn epg(&self) -> EpgChannelData {
+        match self {
+            Self::XmlTv { channels, .. } => {
+                EpgChannelData::new(&channels.iter().map(epg_channel).collect::<Vec<_>>())
+            }
+            Self::SchedulesDirect { channels, .. } => EpgChannelData::new(channels),
+        }
+    }
+
+    /// Whether the write half will put an airing of `guide_channel` on a tuner
+    /// channel bound to it (`programs.Count > 0`).
+    fn has_airings(&self, guide_channel: &str) -> bool {
+        match self {
+            Self::XmlTv { on_air, .. } => on_air.contains(guide_channel),
+            Self::SchedulesDirect { programs, .. } => programs
+                .get(guide_channel)
+                .is_some_and(|airings| !airings.is_empty()),
+        }
+    }
 }
 
 /// The programme columns a listings provider supplies as they are, borrowed
@@ -1147,7 +1200,8 @@ impl Drop for FiringClaim {
 
 /// Reads an XMLTV document's channels, and whether it is readable, from its
 /// file on the blocking pool, and hands the document back with the result.
-/// Every programme's children are read past, unbuilt.
+/// Every programme's children are read past, unbuilt; of the airings only the
+/// guide channels with one that `airs` accepts are kept.
 ///
 /// A large IPTV guide is hundreds of megabytes and takes seconds to parse, and
 /// a guide refresh reads each document twice (channels here, then the bound
@@ -1158,10 +1212,18 @@ impl Drop for FiringClaim {
 async fn parse_guide(
     document: XmlTvDocument,
     language: Option<String>,
-) -> Result<(XmlTvDocument, Xmltv), ServiceError> {
+    airs: impl Fn(&XmltvProgramme) -> bool + Send + 'static,
+) -> Result<(XmlTvDocument, Xmltv, HashSet<String>), ServiceError> {
     tokio::task::spawn_blocking(move || {
-        let guide = read_document(&document, language.as_deref(), |_| false, |_| {});
-        (document, guide)
+        let mut on_air = HashSet::new();
+        let note = |prog: &XmltvProgramme| {
+            if !on_air.contains(&prog.channel_id) && airs(prog) {
+                on_air.insert(prog.channel_id.clone());
+            }
+            false
+        };
+        let guide = read_document(&document, language.as_deref(), note, |_| {});
+        (document, guide, on_air)
     })
     .await
     .map_err(|e| ServiceError::Backend(format!("XMLTV parse task failed: {e}")))
@@ -2621,7 +2683,7 @@ impl FerrofinLiveTvManager {
             }
         })?;
         // The channels only: every airing's children are read past, unbuilt.
-        let (_, guide) = parse_guide(document, self.guide_language(info)).await?;
+        let (_, guide, _) = parse_guide(document, self.guide_language(info), |_| false).await?;
         // Upstream's `GetChannels` throws on a bad document, so the mapping
         // dialog shows an error instead of "no channels".
         if let Some(e) = guide.error {
@@ -3070,12 +3132,15 @@ impl FerrofinLiveTvManager {
     /// Jellyfin 12.1's `hasErrors` (`cleanDatabase &= !hasErrors`): a provider
     /// that could not be read, in full or in part, keeps the refresh from
     /// dropping the stored guide it did not re-emit.
+    ///
+    /// `earlier` is what the providers added before this one supplied.
     async fn fetch_guide_source(
         &self,
         provider: &ListingsProviderInfo,
         tuner_lineups: &[(String, Vec<crate::tuner_host::TunerChannel>)],
         window: (DateTime<Utc>, DateTime<Utc>),
         generation: u64,
+        earlier: &[(ListingsProviderInfo, GuideSource)],
     ) -> Result<(Option<GuideSource>, bool), ServiceError> {
         // `ListingsManager.GetListingProviders` leaves out a provider whose type
         // has no registered backend: it supplies nothing and is no error.
@@ -3085,7 +3150,13 @@ impl FerrofinLiveTvManager {
         if backend == ListingsBackend::SchedulesDirect {
             return Ok(
                 match self
-                    .fetch_schedules_direct_guide(provider, tuner_lineups, window, generation)
+                    .fetch_schedules_direct_guide(
+                        provider,
+                        tuner_lineups,
+                        window,
+                        generation,
+                        earlier,
+                    )
                     .await
                 {
                     Ok(Some((source, complete))) => (Some(source), complete),
@@ -3114,10 +3185,13 @@ impl FerrofinLiveTvManager {
             // download and answers with the cached copy, if there is one, or the
             // `Err` below.
             Ok(document) => {
-                // The channels and whether the document is readable; every
-                // airing's children are read past, unbuilt.
-                let (document, probe) =
-                    parse_guide(document, self.guide_language(provider)).await?;
+                // The channels, whether the document is readable, and which
+                // channels have an airing, by the write half's own test.
+                let (document, probe, on_air) =
+                    parse_guide(document, self.guide_language(provider), move |prog| {
+                        Self::in_guide_window(prog, window.0, window.1)
+                    })
+                    .await?;
                 if let Some(e) = &probe.error {
                     tracing::warn!(
                         listings_provider = provider.id.as_deref().unwrap_or_default(),
@@ -3131,6 +3205,7 @@ impl FerrofinLiveTvManager {
                         Some(GuideSource::XmlTv {
                             document,
                             channels: probe.channels,
+                            on_air,
                         }),
                         true,
                     ))
@@ -3154,19 +3229,25 @@ impl FerrofinLiveTvManager {
     /// The binding is computed here from the tuner lineups this refresh just
     /// read, by the same ladder the write half applies to the stored lineup,
     /// so SD is asked only for the stations the guide will show (upstream
-    /// asks per tuner channel).
+    /// asks per tuner channel). A station whose every channel an `earlier`
+    /// provider fills is not one: `ListingsManager.GetProgramsAsync` returns
+    /// the first provider's airings and asks no other. This only saves the
+    /// requests. Which provider fills a channel is the write half's to say, from
+    /// the same documents, window, mappings and lineups.
     ///
     /// `Ok(None)` is "SD is unavailable" (an account error, a back-off, the
     /// metadata daily limit): the caller keeps the stored guide.
     /// v12.4 reads that as stations without airings and drains them, a
-    /// Jellyfin bug not ported. The `bool` is whether every bound station
-    /// was read.
+    /// Jellyfin bug not ported. The `bool` is whether every station asked for
+    /// was read. When none was, a lineup with a channel already filled is still
+    /// answered, for its logos.
     async fn fetch_schedules_direct_guide(
         &self,
         provider: &ListingsProviderInfo,
         tuner_lineups: &[(String, Vec<crate::tuner_host::TunerChannel>)],
         window: (DateTime<Utc>, DateTime<Utc>),
         generation: u64,
+        earlier: &[(ListingsProviderInfo, GuideSource)],
     ) -> Result<Option<(GuideSource, bool)>, ServiceError> {
         // `get_programs` would refuse every station: a restart on such a day
         // must not cost a login.
@@ -3179,35 +3260,28 @@ impl FerrofinLiveTvManager {
         let channels: Vec<EpgChannel> = stations.into_iter().map(sd_epg_channel).collect();
         let epg = EpgChannelData::new(&channels);
 
-        let mut bound = std::collections::BTreeSet::new();
-        for (host_id, lineup) in tuner_lineups {
-            if !is_listing_provider_enabled_for_tuner(provider, host_id) {
-                continue;
-            }
-            for channel in lineup {
-                let tuner_channel = matcher_channel(
-                    channel.external_id.clone(),
-                    host_id,
-                    channel.guide_key.clone(),
-                    channel.number.clone().unwrap_or_default(),
-                    channel.name.clone(),
-                );
-                // A station without an id has no schedule to ask for
-                // (upstream's lookup throws on its null key).
-                if let Some(matched) =
-                    epg_channel_for_tuner_channel(&provider.channel_mappings, &tuner_channel, &epg)
-                    && !matched.id.is_empty()
-                {
-                    bound.insert(matched.id.clone());
-                }
-            }
+        let mut filled = HashSet::new();
+        for (other, source) in earlier {
+            let bound = bind_lineups(other, tuner_lineups, &source.epg());
+            let with_airings = bound.into_iter().filter(|(_, id)| source.has_airings(id));
+            filled.extend(with_airings.map(|(channel, _)| channel));
         }
+        let mut bound = bind_lineups(provider, tuner_lineups, &epg);
+        let channels_bound = bound.len();
+        bound.retain(|channel, _| !filled.contains(channel));
+        let some_filled = bound.len() < channels_bound;
+        // A station without an id has no schedule to ask for (upstream's
+        // lookup throws on its null key).
+        let stations: std::collections::BTreeSet<String> = bound
+            .into_values()
+            .filter(|station| !station.is_empty())
+            .collect();
 
         let mut programs = HashMap::new();
         let mut complete = true;
         let mut failed = 0_usize;
         let mut first_error = None;
-        for station in bound {
+        for station in stations {
             if self.superseded(generation) {
                 complete = false;
                 break;
@@ -3243,7 +3317,9 @@ impl FerrofinLiveTvManager {
                 "live tv: some Schedules Direct stations could not be read; they keep their stored guide"
             );
         }
-        if programs.is_empty() && !complete {
+        // With a filled channel this is not all SD had to give: the lineup still
+        // lends that channel its logo (`add_provider_metadata`).
+        if programs.is_empty() && !complete && !some_filled {
             return Ok(None);
         }
         Ok(Some((
@@ -4249,10 +4325,17 @@ impl LiveTvManager for FerrofinLiveTvManager {
         // are read in the write half, once the lineup they bind to is stored
         // (`insert_programs`).
         let mut guides: Vec<(ListingsProviderInfo, GuideSource)> = Vec::new();
+        // The channels of a tuner that could not be read stay stored but are
+        // not in `tuner_lineups`, and one of them may share a station whose
+        // other channels are filled. So while one is missing, Schedules Direct
+        // is asked for every station it binds.
+        let every_tuner_read = clean_database;
         for provider in self.get_listing_providers().await? {
+            let earlier = if every_tuner_read { &guides[..] } else { &[] };
             // As for a tuner: the listings fetches take the token upstream
             // (`AddProviderMetadata`, `GetProgramsAsync`).
-            let fetch = self.fetch_guide_source(&provider, &tuner_lineups, window, generation);
+            let fetch =
+                self.fetch_guide_source(&provider, &tuner_lineups, window, generation, earlier);
             let Some(fetched) = stop.unless_cancelled(fetch).await else {
                 return Ok(false);
             };
@@ -4307,7 +4390,9 @@ impl LiveTvManager for FerrofinLiveTvManager {
                 return Ok(false);
             }
             let written = match source {
-                GuideSource::XmlTv { document, channels } => {
+                GuideSource::XmlTv {
+                    document, channels, ..
+                } => {
                     self.insert_programs(document, &channels, &provider, window, &mut filled)
                         .await?
                 }
@@ -12514,6 +12599,7 @@ mod tests {
         let xmltv = |channel: XmltvChannel| GuideSource::XmlTv {
             document: crate::xmltv_cache::XmlTvDocument::empty_for_test(),
             channels: vec![channel],
+            on_air: std::collections::HashSet::new(),
         };
         // A provider for another tuner, and one whose channel has no logo.
         super::add_provider_metadata(

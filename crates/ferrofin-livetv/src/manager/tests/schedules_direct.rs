@@ -17,7 +17,7 @@ use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::options::{DtoOptions, InternalItemsQuery};
 use ferrofin_traits::stubs::LiveTvManager;
 
-use super::{FakeDto, as_xmltv, hdhr_device, hdhr_tuner};
+use super::{FakeDto, as_xmltv, guide_of, hdhr_device, hdhr_tuner};
 use crate::fetch::{RequestMethod, SourceFetcher, SourceRequest, SourceResponse};
 use crate::manager::FerrofinLiveTvManager;
 use crate::schedules_direct::API_URL;
@@ -998,7 +998,7 @@ async fn a_provider_that_cannot_list_channels_falls_back_to_the_next() {
         "http://tuner/playlist.m3u",
         "#EXTM3U\n#EXTINF:-1 tvg-id=\"one.tv\",Channel One\nhttp://tuner/one\n",
     );
-    let guide = super::guide_of(&[("one.tv", 60, 120, "Second", "News")]);
+    let guide = guide_of(&[("one.tv", 60, 120, "Second", "News")]);
     upstream.serve("http://guide/xmltv.xml", &guide);
     let xmltv = as_xmltv(ListingsProviderInfo {
         path: Some("http://guide/xmltv.xml".to_owned()),
@@ -1011,6 +1011,387 @@ async fn a_provider_that_cannot_list_channels_falls_back_to_the_next() {
     mgr.refresh_guide().await.expect("refresh");
     let names: Vec<_> = airings(&mgr).await.into_iter().map(|(_, n)| n).collect();
     assert_eq!(names, ["Second"]);
+}
+
+/// Channel One (`one.tv`) and Channel Two (`two.tv`) on one tuner, `guide` from
+/// an XMLTV provider, and an SD provider that has the airing "Sd" on every
+/// station and `mappings` from tuner channel to station. SD is added last.
+/// Answers the XMLTV provider's id.
+async fn xmltv_then_sd(
+    mgr: &FerrofinLiveTvManager,
+    upstream: &Upstream,
+    guide: &str,
+    mappings: &[(&str, &str)],
+) -> String {
+    save_tuner(mgr, upstream, "http://tuner/playlist.m3u", super::M3U).await;
+    let id = save_xmltv(mgr, upstream, guide).await;
+    save_sd(mgr, upstream, "USA-OTA-90210", mappings).await;
+    id
+}
+
+async fn save_tuner(mgr: &FerrofinLiveTvManager, upstream: &Upstream, url: &str, playlist: &str) {
+    upstream.serve(url, playlist);
+    mgr.save_tuner_host(TunerHostInfo {
+        type_: Some("m3u".to_owned()),
+        url: Some(url.to_owned()),
+        ..TunerHostInfo::default()
+    })
+    .await
+    .expect("tuner");
+}
+
+async fn save_xmltv(mgr: &FerrofinLiveTvManager, upstream: &Upstream, guide: &str) -> String {
+    upstream.serve("http://guide/xmltv.xml", guide);
+    let info = as_xmltv(ListingsProviderInfo {
+        path: Some("http://guide/xmltv.xml".to_owned()),
+        enable_all_tuners: true,
+        ..ListingsProviderInfo::default()
+    });
+    let saved = mgr.save_listing_provider(info, false, false).await;
+    saved.expect("xmltv provider").id.expect("id")
+}
+
+async fn save_sd(
+    mgr: &FerrofinLiveTvManager,
+    upstream: &Upstream,
+    lineup: &str,
+    mappings: &[(&str, &str)],
+) {
+    upstream.answer(RequestMethod::Post, "/token", 200, TOKEN_OK);
+    upstream.answer(RequestMethod::Get, "/lineups/USA-OTA-90210", 200, LINEUP);
+    upstream.answer(RequestMethod::Post, "/schedules", 200, &one_airing());
+    upstream.answer(RequestMethod::Post, "/programs", 200, &titled("Sd"));
+    let mappings = mappings.iter();
+    let info = ListingsProviderInfo {
+        listings_id: Some(lineup.to_owned()),
+        channel_mappings: mappings
+            .map(|(name, value)| Some(NameValuePair::new(*name, *value)))
+            .collect(),
+        ..sd_account()
+    };
+    let saved = mgr.save_listing_provider(info, false, false).await;
+    saved.expect("sd provider");
+}
+
+/// Refreshes the guide and answers the stations SD was asked for, in order,
+/// the same ones by every request that names one.
+async fn stations_asked(mgr: &FerrofinLiveTvManager, upstream: &Upstream) -> Vec<String> {
+    upstream.sent.lock().unwrap().clear();
+    mgr.refresh_guide().await.expect("refresh");
+    let asked = |path| -> Vec<String> {
+        let sent = upstream.sent(path);
+        let station = |r: &SourceRequest| {
+            let body: serde_json::Value =
+                serde_json::from_slice(r.json.as_deref().expect("body")).expect("json");
+            body[0]["stationID"].as_str().expect("station").to_owned()
+        };
+        sent.iter().map(station).collect()
+    };
+    let stations = asked("/schedules");
+    assert_eq!(asked("/schedules/md5"), stations);
+    stations
+}
+
+/// Each channel's name and its airings' titles.
+async fn titles(mgr: &FerrofinLiveTvManager) -> Vec<(String, String)> {
+    let guide = super::guide_by_channel(mgr).await.into_iter();
+    guide.map(|(name, (_, t))| (name, t.join(","))).collect()
+}
+
+/// [`titles`] as a test writes them.
+fn on(channels: &[(&str, &str)]) -> Vec<(String, String)> {
+    let channels = channels.iter();
+    channels
+        .map(|(name, titles)| ((*name).to_owned(), (*titles).to_owned()))
+        .collect()
+}
+
+const ONE_AND_TWO: &[(&str, &str)] = &[("one.tv", "20454"), ("two.tv", "10021")];
+
+/// gl-1999: `ListingsManager.GetProgramsAsync` stops at the first provider with
+/// airings for the channel, so SD is not asked for a station whose channel an
+/// XMLTV provider added earlier fills. Added first, SD is asked for both. Either
+/// way a second refresh keeps the guide and the recordings scheduled on it.
+#[rstest::rstest]
+#[case::xmltv_first(true, &["10021"], "Xmltv")]
+#[case::schedules_direct_first(false, &["10021", "20454"], "Sd")]
+#[tokio::test]
+async fn a_station_whose_channel_an_earlier_provider_fills_is_not_asked_for(
+    #[case] xmltv_first: bool,
+    #[case] stations: &[&str],
+    #[case] on_one: &str,
+) {
+    let (mgr, upstream, _dir) = setup().await;
+    let guide = guide_of(&[("one.tv", 60, 120, "Xmltv", "News")]);
+    if xmltv_first {
+        xmltv_then_sd(&mgr, &upstream, &guide, ONE_AND_TWO).await;
+    } else {
+        save_tuner(&mgr, &upstream, "http://tuner/playlist.m3u", super::M3U).await;
+        save_sd(&mgr, &upstream, "USA-OTA-90210", ONE_AND_TWO).await;
+        save_xmltv(&mgr, &upstream, &guide).await;
+    }
+    let expected = on(&[("Channel One", on_one), ("Channel Two", "Sd")]);
+    assert_eq!(stations_asked(&mgr, &upstream).await, stations);
+    assert_eq!(titles(&mgr).await, expected);
+
+    let timers = record_all(&mgr).await;
+    assert_eq!(stations_asked(&mgr, &upstream).await, stations);
+    assert_eq!(titles(&mgr).await, expected);
+    assert_eq!(timers_left(&mgr, &timers).await, 2);
+}
+
+/// Schedules a recording of every airing, two of them, and answers the timers.
+async fn record_all(mgr: &FerrofinLiveTvManager) -> Vec<String> {
+    let mut timers = Vec::new();
+    let query = InternalItemsQuery::default();
+    let programs = mgr.get_programs(&query, &DtoOptions::default()).await;
+    for program in programs.expect("programs").items {
+        let defaults = mgr.get_new_timer_defaults(Some(program.id)).await;
+        let timer = super::timer_from_defaults(&defaults.expect("defaults"));
+        timers.push(mgr.create_timer(timer).await.expect("timer"));
+    }
+    assert_eq!(timers.len(), 2);
+    timers
+}
+
+/// How many of `timers` are still there.
+async fn timers_left(mgr: &FerrofinLiveTvManager, timers: &[String]) -> usize {
+    let mut left = 0;
+    for timer in timers {
+        left += usize::from(mgr.get_timer(timer).await.expect("timer").is_some());
+    }
+    left
+}
+
+/// A station two channels take their listings from is left alone only when an
+/// earlier provider fills both.
+#[rstest::rstest]
+#[case::both_filled(&["one.tv", "two.tv"], &[], "Xmltv")]
+#[case::one_filled(&["one.tv"], &["20454"], "Sd")]
+#[tokio::test]
+async fn a_station_is_asked_for_while_one_of_its_channels_is_not_filled(
+    #[case] on_air: &[&str],
+    #[case] stations: &[&str],
+    #[case] on_two: &str,
+) {
+    let (mgr, upstream, _dir) = setup().await;
+    let airings = on_air.iter().map(|id| (*id, 60, 120, "Xmltv", "News"));
+    let guide = guide_of(&airings.collect::<Vec<_>>());
+    let both = [("one.tv", "20454"), ("two.tv", "20454")];
+    xmltv_then_sd(&mgr, &upstream, &guide, &both).await;
+    assert_eq!(stations_asked(&mgr, &upstream).await, stations);
+    let expected = on(&[("Channel One", "Xmltv"), ("Channel Two", on_two)]);
+    assert_eq!(titles(&mgr).await, expected);
+}
+
+/// Of two SD providers the second is asked only for the channel the first has no
+/// airings for, or could not read.
+#[rstest::rstest]
+#[case::no_airings(200, r#"[{"stationID":"10021","programs":[]}]"#)]
+#[case::unreadable(500, "")]
+#[tokio::test]
+async fn a_second_schedules_direct_is_asked_for_what_the_first_leaves(
+    #[case] status: u16,
+    #[case] reply: &str,
+) {
+    let (mgr, upstream, _dir) = setup().await;
+    save_tuner(&mgr, &upstream, "http://tuner/playlist.m3u", super::M3U).await;
+    save_sd(&mgr, &upstream, "USA-OTA-90210", ONE_AND_TWO).await;
+    let second = [("one.tv", "30001"), ("two.tv", "30002")];
+    save_sd(&mgr, &upstream, "USA-SECOND", &second).await;
+    let lineup = LINEUP.replace("20454", "30001").replace("10021", "30002");
+    upstream.answer(RequestMethod::Get, "/lineups/USA-SECOND", 200, &lineup);
+    let two = Some("10021");
+    upstream.answer_when(RequestMethod::Post, "/schedules", two, status, reply);
+
+    let stations = stations_asked(&mgr, &upstream).await;
+    assert_eq!(stations, ["10021", "20454", "30002"]);
+    let expected = on(&[("Channel One", "Sd"), ("Channel Two", "Sd")]);
+    assert_eq!(titles(&mgr).await, expected);
+}
+
+/// An earlier provider that binds the channel but will put nothing on it, or
+/// cannot be read, leaves the channel to SD.
+#[rstest::rstest]
+#[case::no_airing(guide_of(&[]))]
+#[case::airing_over(guide_of(&[("one.tv", -300, -180, "Xmltv", "News")]))]
+#[case::airing_past_the_window(guide_of(&[("one.tv", 43_200, 43_260, "Xmltv", "News")]))]
+#[case::another_channels_airing(guide_of(&[("ONE.TV", 60, 120, "Xmltv", "News")]))]
+#[case::cut_short(guide_of(&[("one.tv", 60, 120, "Xmltv", "News")]).replace("</tv>", "<"))]
+#[case::empty_download(String::new())]
+#[tokio::test]
+async fn schedules_direct_is_asked_when_the_earlier_provider_will_not_fill(#[case] guide: String) {
+    let (mgr, upstream, _dir) = setup().await;
+    xmltv_then_sd(&mgr, &upstream, &guide, ONE_AND_TWO).await;
+    let stations = stations_asked(&mgr, &upstream).await;
+    assert_eq!(stations, ["10021", "20454"]);
+    let expected = on(&[("Channel One", "Sd"), ("Channel Two", "Sd")]);
+    assert_eq!(titles(&mgr).await, expected);
+}
+
+/// An earlier provider that is not enabled for the channel's tuner fills nothing
+/// on it, whatever its guide holds.
+#[tokio::test]
+async fn an_earlier_provider_of_another_tuner_does_not_count() {
+    let (mgr, upstream, _dir) = setup().await;
+    let guide = guide_of(&[("one.tv", 60, 120, "Xmltv", "News")]);
+    let id = xmltv_then_sd(&mgr, &upstream, &guide, ONE_AND_TWO).await;
+    let mut info = mgr.listing_provider_by_id(&id).await.expect("provider");
+    info.enable_all_tuners = false;
+    info.enabled_tuners = vec![Some("another".to_owned())];
+    let saved = mgr.save_listing_provider(info, false, false).await;
+    saved.expect("xmltv provider");
+
+    let stations = stations_asked(&mgr, &upstream).await;
+    assert_eq!(stations, ["10021", "20454"]);
+    let expected = on(&[("Channel One", "Sd"), ("Channel Two", "Sd")]);
+    assert_eq!(titles(&mgr).await, expected);
+}
+
+/// The lineup still lends its logos (`AddProviderMetadata`) when the only
+/// stations SD was asked for cannot be read.
+#[tokio::test]
+async fn a_failed_station_does_not_cost_the_filled_channels_their_logos() {
+    let (mgr, upstream, _dir) = setup().await;
+    let guide = guide_of(&[("one.tv", 60, 120, "Xmltv", "News")]);
+    xmltv_then_sd(&mgr, &upstream, &guide, ONE_AND_TWO).await;
+    let lineup = LINEUP
+        .replace(
+            "\"KFIVE\"",
+            "\"KFIVE\",\"logo\":{\"URL\":\"https://sd/5.png\"}",
+        )
+        .replace(
+            "\"KSEVEN\"",
+            "\"KSEVEN\",\"logo\":{\"URL\":\"https://sd/7.png\"}",
+        );
+    upstream.answer(RequestMethod::Get, "/lineups/USA-OTA-90210", 200, &lineup);
+    upstream.answer_when(RequestMethod::Post, "/schedules", Some("10021"), 500, "");
+    assert_eq!(stations_asked(&mgr, &upstream).await, ["10021"]);
+    let guide = super::guide_by_channel(&mgr).await;
+    let logo = |channel: &str| guide[channel].0.clone();
+    assert_eq!(logo("Channel One").as_deref(), Some("https://sd/5.png"));
+    assert_eq!(logo("Channel Two").as_deref(), Some("https://sd/7.png"));
+}
+
+/// A playlist that lists one stream twice makes one stored channel, its last
+/// entry. The XMLTV guide matches only the first entry, so it will not fill the
+/// channel, and SD must be asked.
+#[tokio::test]
+async fn a_channel_listed_twice_is_judged_by_the_entry_that_is_stored() {
+    let (mgr, upstream, _dir) = setup().await;
+    let guide = guide_of(&[("one.tv", 60, 120, "Xmltv", "News")]);
+    xmltv_then_sd(&mgr, &upstream, &guide, &[("last.tv", "20454")]).await;
+    upstream.serve(
+        "http://tuner/playlist.m3u",
+        "#EXTM3U\n\
+         #EXTINF:-1 tvg-id=\"one.tv\",First entry\nhttp://tuner/one\n\
+         #EXTINF:-1 tvg-id=\"last.tv\",Last entry\nhttp://tuner/one\n",
+    );
+    assert_eq!(stations_asked(&mgr, &upstream).await, ["20454"]);
+    assert_eq!(titles(&mgr).await, on(&[("Last entry", "Sd")]));
+}
+
+/// The channels of a tuner that cannot be read stay stored, and the refresh does
+/// not see what they need: a station one of them shares with a filled channel is
+/// asked for, as it was before.
+#[tokio::test]
+async fn a_station_a_missing_tuner_shares_is_still_asked_for() {
+    let (mgr, upstream, _dir) = setup().await;
+    let guide = guide_of(&[("one.tv", 60, 120, "Xmltv", "News")]);
+    let two = "#EXTM3U\n#EXTINF:-1 tvg-id=\"two.tv\",Channel Two\nhttp://tuner/b\n";
+    save_tuner(&mgr, &upstream, "http://tuner/b.m3u", two).await;
+    let both = [("one.tv", "20454"), ("two.tv", "20454")];
+    xmltv_then_sd(&mgr, &upstream, &guide, &both).await;
+    let one = "#EXTM3U\n#EXTINF:-1 tvg-id=\"one.tv\",Channel One\nhttp://tuner/a\n";
+    upstream.serve("http://tuner/playlist.m3u", one);
+    mgr.refresh_guide().await.expect("first refresh");
+
+    upstream.forget("http://tuner/b.m3u");
+    upstream.answer(RequestMethod::Post, "/programs", 200, &titled("New"));
+    assert_eq!(stations_asked(&mgr, &upstream).await, ["20454"]);
+    let expected = on(&[("Channel One", "Xmltv"), ("Channel Two", "New")]);
+    assert_eq!(titles(&mgr).await, expected);
+}
+
+/// Refreshes the guide, with `change` made while SD is being asked, after the
+/// XMLTV guide was looked through and before anything is written.
+async fn refresh_during(
+    mgr: &FerrofinLiveTvManager,
+    upstream: &Upstream,
+    change: impl AsyncFnOnce(),
+) -> Result<(), ServiceError> {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *upstream.schedules_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    upstream.sent.lock().unwrap().clear();
+    let refresh = tokio::spawn({
+        let mgr = mgr.clone();
+        async move { mgr.refresh_guide().await }
+    });
+    until_schedules_sent(upstream, 1).await;
+    change().await;
+    gate.add_permits(100);
+    refresh.await.expect("join")
+}
+
+/// The XMLTV guide's file is damaged after the refresh saw an airing for the
+/// channel in it, and before it wrote them. SD was not asked, so the refresh
+/// fails and the channel keeps its stored airings and the recording on them;
+/// the next one finds the guide unreadable and asks SD.
+#[tokio::test]
+async fn a_guide_damaged_during_the_refresh_costs_the_channel_nothing() {
+    let (mgr, upstream, _dir) = setup().await;
+    let guide = guide_of(&[("one.tv", 60, 120, "Xmltv", "News")]);
+    let id = xmltv_then_sd(&mgr, &upstream, &guide, ONE_AND_TWO).await;
+    mgr.refresh_guide().await.expect("first refresh");
+    let stored = on(&[("Channel One", "Xmltv"), ("Channel Two", "Sd")]);
+    assert_eq!(titles(&mgr).await, stored);
+    let timers = record_all(&mgr).await;
+
+    let file = mgr.xmltv.cache_file_for_test(&id);
+    let error = refresh_during(&mgr, &upstream, async || {
+        let file = std::fs::File::options().write(true).open(&file);
+        let half = guide.len() as u64 / 2;
+        file.expect("cached guide").set_len(half).expect("cut");
+    })
+    .await
+    .expect_err("the second read fails");
+    assert!(error.to_string().contains("second read"), "{error}");
+    assert_eq!(titles(&mgr).await, stored);
+    assert_eq!(timers_left(&mgr, &timers).await, 2);
+
+    let stations = stations_asked(&mgr, &upstream).await;
+    assert_eq!(stations, ["10021", "20454"]);
+    let expected = on(&[("Channel One", "Sd"), ("Channel Two", "Sd")]);
+    assert_eq!(titles(&mgr).await, expected);
+}
+
+/// A mapping saved, and with it the cached guide dropped, while SD is being
+/// asked: this refresh ends as it began, and the one the save queues asks SD for
+/// the channel the mapping took from the XMLTV guide.
+#[tokio::test]
+async fn a_mapping_changed_during_the_refresh_counts_from_the_next() {
+    let (mgr, upstream, _dir) = setup().await;
+    let guide = guide_of(&[("one.tv", 60, 120, "Xmltv", "News")]);
+    let id = xmltv_then_sd(&mgr, &upstream, &guide, ONE_AND_TWO).await;
+    // By its `tvg-id` alone, so that the mapping decides.
+    let playlist = super::M3U.replace("Channel One", "Uno");
+    upstream.serve("http://tuner/playlist.m3u", &playlist);
+
+    refresh_during(&mgr, &upstream, async || {
+        let mut info = mgr.listing_provider_by_id(&id).await.expect("provider");
+        info.channel_mappings = vec![Some(NameValuePair::new("one.tv", "nowhere"))];
+        let saved = mgr.save_listing_provider(info, false, false).await;
+        saved.expect("mapping");
+    })
+    .await
+    .expect("refresh");
+    let expected = on(&[("Channel Two", "Sd"), ("Uno", "Xmltv")]);
+    assert_eq!(titles(&mgr).await, expected);
+
+    let stations = stations_asked(&mgr, &upstream).await;
+    assert_eq!(stations, ["10021", "20454"]);
+    let expected = on(&[("Channel Two", "Sd"), ("Uno", "Sd")]);
+    assert_eq!(titles(&mgr).await, expected);
 }
 
 /// What `/status` says of the account and its lineup reaches the log, and stops
