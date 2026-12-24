@@ -2350,7 +2350,6 @@ pub trait ItemPersistenceService: Send + Sync {
     /// between them, so compare readings for equality only (a database
     /// restored from an older backup reads lower). It counts per database,
     /// whichever service instance did the detaching, and survives a restart.
-    /// It waits for a write in progress, so never read it inside one.
     ///
     /// `None` means the store cannot tell, so a caller must assume history was
     /// detached; the default, for stub/fake services.

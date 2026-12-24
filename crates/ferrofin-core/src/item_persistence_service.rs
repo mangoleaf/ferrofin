@@ -5229,10 +5229,9 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         // `AUTOINCREMENT` sequence never goes back, not even when expired
         // snapshots are purged.
         //
-        // Read under the write lock: PostgreSQL's sequence moves before the
-        // detach that took the number commits, and a reader that kept that
-        // number would never look at the rows.
-        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
+        // A scan that kept a number whose rows it could not see yet would never
+        // look for them, which `begin_sequence_read` rules out.
+        let mut tx = self.db.begin_sequence_read().await.map_err(db_err)?;
         let seq: Option<Option<i64>> = sql::query_scalar(
             r#"SELECT "seq" FROM "sqlite_sequence"
                WHERE "name" = 'FerrofinUserDataRetentionSnapshots'"#,
