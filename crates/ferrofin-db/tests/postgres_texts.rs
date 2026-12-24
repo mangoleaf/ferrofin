@@ -43,6 +43,10 @@ mod prepare;
 /// The files whose statements only SQLite ever runs. Beside them, the calls made
 /// with sqlx itself (`sqlx::query…`) belong to the one backend whose types they
 /// name, and only `ferrofin-db` makes them.
+///
+/// One part of `adoption_repairs.rs` runs on PostgreSQL too, the rewrite of paths
+/// after a moved data directory. Its tests (`program_data_tests`,
+/// `program_data_move.rs`) run those statements there instead.
 const SQLITE_ONLY: &[&str] = &["crates/ferrofin-core/src/adoption_repairs.rs"];
 
 /// PostgreSQL's text of every statement, by file.

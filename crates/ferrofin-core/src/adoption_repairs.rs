@@ -207,6 +207,10 @@ async fn once(db: &Database, key: &str) -> Result<bool, ServiceError> {
 /// that nothing has to run. A new repair takes [`once`] and works on both, unless
 /// its data cannot exist on PostgreSQL ("Migrations and one-shot repairs" in
 /// `CONTRIBUTING.md`).
+///
+/// A repair that fails or stops short, and so leaves no marker, has to end the
+/// start or say so to it. The start is then not recorded, and `database copy`
+/// refuses the database, which would never be repaired on PostgreSQL.
 async fn once_on_sqlite(db: &Database, key: &str) -> Result<bool, ServiceError> {
     let owed = once(db, key).await?;
     if owed && db.backend() == Backend::Postgres {
@@ -9436,8 +9440,8 @@ pub struct Rebased {
 /// `{config}/users/<name>/<file>`, but only when that file exists: a file that
 /// did not move keeps its row. A path that already works under one of `dirs`
 /// is left alone, which settles a move into or out of a subdirectory of the
-/// old directory. The rewrite takes a database snapshot first and commits
-/// whole.
+/// old directory. The rewrite takes a database snapshot first (not on
+/// PostgreSQL, which has no file to copy) and commits whole.
 ///
 /// Returns `None` when nothing was rewritten. A server that did not move only
 /// reads its root and library rows. A library row whose own folder was not
@@ -9466,7 +9470,8 @@ pub async fn rebase_program_data_paths(
 struct RebasePlan {
     /// The previous program-data directories.
     from: Vec<String>,
-    /// `(index into PATH_COLUMNS, rowid, stored path, new path)`.
+    /// `(index into PATH_COLUMNS, rowid, stored path, new path)`; on PostgreSQL a
+    /// running number takes the place of the rowid ([`rows_to_check`]).
     rewrites: Vec<(usize, i64, String, String)>,
 }
 
@@ -9515,18 +9520,24 @@ async fn plan_rebase(
     }))
 }
 
-/// Writes `plan` after a database snapshot, in one transaction; a row saved
-/// since the plan was read keeps its value. `None` when no row was rewritten.
+/// Writes `plan` in one transaction, on SQLite after a snapshot of the file; a
+/// row saved since the plan was read keeps its value. `None` when no row was rewritten.
 async fn apply_rebase(db: &Database, plan: &RebasePlan) -> Result<Option<Rebased>, ServiceError> {
-    // It rewrites paths users' artwork hangs on: the file as it was goes aside
-    // first, as before the other row-rewriting repairs.
-    if let Some(backup) = db.snapshot_once(PROGRAM_DATA_SNAPSHOT_EXTENSION).await? {
-        tracing::info!(
-            backup = %backup.display(),
-            "database snapshot taken before rewriting paths under a previous program-data directory"
-        );
-    }
-    let rows = rewrite_paths(db, &PATH_COLUMNS, &plan.rewrites).await?;
+    let rows = match db.backend() {
+        Backend::Sqlite => {
+            // It rewrites paths users' artwork hangs on: the file as it was goes
+            // aside first, as before the other row-rewriting repairs.
+            if let Some(backup) = db.snapshot_once(PROGRAM_DATA_SNAPSHOT_EXTENSION).await? {
+                tracing::info!(
+                    backup = %backup.display(),
+                    "database snapshot taken before rewriting paths under a previous program-data \
+                     directory"
+                );
+            }
+            rewrite_paths(db, &PATH_COLUMNS, &plan.rewrites).await?
+        }
+        Backend::Postgres => rewrite_paths_by_value(db, &plan.rewrites).await?,
+    };
     Ok((rows > 0).then(|| Rebased {
         from: plan.from.clone(),
         rows,
@@ -9593,6 +9604,40 @@ async fn rewrite_paths(
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+    tx.commit().await.map_err(db_err)?;
+    Ok(rows)
+}
+
+/// [`rewrite_paths`] of [`PATH_COLUMNS`] on PostgreSQL, which has no rowid: each
+/// row that holds a stored path gets its new one.
+async fn rewrite_paths_by_value(
+    db: &Database,
+    rewrites: &[(usize, i64, String, String)],
+) -> Result<u64, ServiceError> {
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
+    let mut rows = 0;
+    for (column, (table, name)) in PATH_COLUMNS.into_iter().enumerate() {
+        let moves: Vec<(&str, &str)> = rewrites
+            .iter()
+            .filter(|(of, ..)| *of == column)
+            .map(|(_, _, from, to)| (from.as_str(), to.as_str()))
+            .collect();
+        if moves.is_empty() {
+            continue;
+        }
+        let moves =
+            serde_json::to_string(&moves).map_err(|e| ServiceError::Backend(e.to_string()))?;
+        // Table and column names come from `PATH_COLUMNS`.
+        rows += sql::query(sql::AssertSqlSafe(format!(
+            r#"UPDATE "{table}" SET "{name}" = json_extract(r.value, '$[1]')
+               FROM json_each(?1) r WHERE "{table}"."{name}" = json_extract(r.value, '$[0]')"#
+        )))
+        .bind(moves)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?
+        .rows_affected();
+    }
     tx.commit().await.map_err(db_err)?;
     Ok(rows)
 }
@@ -9677,29 +9722,37 @@ async fn previous_program_data_dirs(
 /// The `(rowid, path)` rows of `table.column` that may move: those under a
 /// `previous` directory, and every profile image (its old configuration
 /// directory need not have been under program data, as Debian's
-/// `/etc/jellyfin` is not).
+/// `/etc/jellyfin` is not). On PostgreSQL, which has no rowid, each path once,
+/// with a number of its own.
 async fn rows_to_check(
     db: &Database,
     table: &str,
     column: &str,
     previous: &[String],
 ) -> Result<Vec<(i64, String)>, ServiceError> {
+    let rowid = match db.backend() {
+        Backend::Sqlite => "rowid",
+        Backend::Postgres => "CAST(0 AS BIGINT)",
+    };
     // Table and column names come from `PATH_COLUMNS`; the directory is bound.
-    if table == PROFILE_IMAGE_TABLE {
-        return sql::query_as(sql::AssertSqlSafe(format!(
-            r#"SELECT rowid, "{column}" FROM "{table}" WHERE "{column}" IS NOT NULL"#
+    let mut found: Vec<(i64, String)> = Vec::new();
+    let previous = if table == PROFILE_IMAGE_TABLE {
+        found = sql::query_as(sql::AssertSqlSafe(format!(
+            r#"SELECT {rowid}, "{column}" FROM "{table}" WHERE "{column}" IS NOT NULL"#
         )))
         .fetch_all(db.pool())
         .await
-        .map_err(db_err);
-    }
-    let mut found = Vec::new();
+        .map_err(db_err)?;
+        &[]
+    } else {
+        previous
+    };
     for old in previous {
         // Paths below the directory (never the directory itself, which names
         // none of its subdirectories): `/var/lib/jellyfin/`, or `/` for the root.
         let below = format!("{}/", old.trim_end_matches('/'));
         let rows: Vec<(i64, String)> = sql::query_as(sql::AssertSqlSafe(format!(
-            r#"SELECT rowid, "{column}" FROM "{table}"
+            r#"SELECT {rowid}, "{column}" FROM "{table}"
                WHERE substr("{column}", 1, length(?1)) = ?1"#
         )))
         .bind(below)
@@ -9707,6 +9760,10 @@ async fn rows_to_check(
         .await
         .map_err(db_err)?;
         found.extend(rows);
+    }
+    if db.backend() == Backend::Postgres {
+        let paths: BTreeSet<String> = found.into_iter().map(|(_, path)| path).collect();
+        return Ok((0..).zip(paths).collect());
     }
     Ok(found)
 }

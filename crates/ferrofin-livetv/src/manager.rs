@@ -9393,7 +9393,13 @@ mod tests {
     async fn manager_with_fetcher(
         fetcher: std::sync::Arc<dyn SourceFetcher>,
     ) -> FerrofinLiveTvManager {
-        let db = ferrofin_db::test_support::test_db().await;
+        manager_on(ferrofin_db::test_support::test_db().await, fetcher)
+    }
+
+    fn manager_on(
+        db: ferrofin_db::Database,
+        fetcher: std::sync::Arc<dyn SourceFetcher>,
+    ) -> FerrofinLiveTvManager {
         FerrofinLiveTvManager::new(
             db,
             fetcher,
@@ -11135,10 +11141,18 @@ mod tests {
 
     /// A manager whose guide is `guide` over the two [`M3U`] channels.
     async fn manager_with_guide(guide: String) -> FerrofinLiveTvManager {
+        manager_with_guide_on(ferrofin_db::test_support::test_db().await, guide).await
+    }
+
+    /// [`manager_with_guide`], over `db`.
+    async fn manager_with_guide_on(
+        db: ferrofin_db::Database,
+        guide: String,
+    ) -> FerrofinLiveTvManager {
         let mut sources = HashMap::new();
         sources.insert("http://tuner/playlist.m3u".to_owned(), M3U.to_owned());
         sources.insert("http://guide/xmltv.xml".to_owned(), guide);
-        let mgr = manager_with(FakeFetcher(sources)).await;
+        let mgr = manager_on(db, Arc::new(FakeFetcher(sources)));
         mgr.save_tuner_host(TunerHostInfo {
             type_: Some("m3u".to_owned()),
             url: Some("http://tuner/playlist.m3u".to_owned()),

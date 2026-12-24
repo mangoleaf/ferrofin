@@ -1,5 +1,6 @@
 //! A server on a PostgreSQL database of its own, over real HTTP: the first boot
-//! on an empty one, the wizard, and the boot after it.
+//! on an empty one, the wizard, and the boot after it; and a boot with a wrong
+//! password.
 //!
 //! Every test creates its database itself, so none of them starts on the
 //! migrated one the other server tests get.
@@ -12,6 +13,7 @@ use ferrofin_db::postgres::PostgresSettings;
 use ferrofin_db::sql;
 use ferrofin_db::test_support::open_sqlite_file;
 use ferrofin_db::test_support::postgres::TestServer;
+use ferrofin_model::secret::Secret;
 use ferrofin_server::config::{Config, DatabaseBackend, DatabaseSettings};
 use serde_json::{Value, json};
 
@@ -194,4 +196,39 @@ async fn an_empty_database_is_set_up_and_serves_again() {
         on_postgres.keys().collect::<Vec<_>>(),
         on_sqlite.keys().collect::<Vec<_>>()
     );
+}
+
+/// A wrong password stops the start. Neither the error nor the log, at its most
+/// verbose, holds the password or a connection URL, which would hold it too.
+#[tokio::test]
+async fn a_wrong_password_is_in_no_error_and_no_log_line() {
+    const WRONG: &str = "not-the-password";
+    let Some(server) = TestServer::from_env() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut config = Config {
+        port: boot::free_port(),
+        log_level: "trace".to_owned(),
+        database: settings_of(&server.settings),
+        ..Config::test_stub(tmp.path())
+    };
+    config.database.password = Some(Secret::new(WRONG));
+    let log = config.data_dir.join("log");
+    let error = tokio::time::timeout(REQUEST_TIMEOUT, Box::pin(ferrofin_server::run(config)))
+        .await
+        .expect("a start without its database stops")
+        .expect_err("the server refuses the password");
+    let error = format!("{error:#}\n{error:?}");
+    assert!(error.contains("refused the password"), "{error}");
+    let logged: String = std::fs::read_dir(log)
+        .expect("the log folder")
+        .map(|file| std::fs::read_to_string(file.expect("a file").path()).expect("a log"))
+        .collect();
+    assert!(logged.contains("refused the password"), "{logged}");
+    for text in [&error, &logged] {
+        assert!(!text.contains(WRONG), "{text}");
+        assert!(!text.contains("postgres://"), "{text}");
+        assert!(!text.contains("postgresql://"), "{text}");
+    }
 }

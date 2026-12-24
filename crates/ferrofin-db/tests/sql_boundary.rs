@@ -660,8 +660,8 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
     ),
     (
         "apps/ferrofin-server/tests/postgres_boot.rs",
-        1,
-        "starts a server on PostgreSQL, and one on SQLite beside it",
+        2,
+        "starts servers on PostgreSQL, and one on SQLite beside them",
     ),
     (
         "apps/ferrofin-server/tests/request_statements.rs",
@@ -716,8 +716,8 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
     ),
     (
         "crates/ferrofin-core/src/item_persistence_service.rs",
-        1,
-        COMPARES,
+        5,
+        "one compares the two databases, the others repair ratings, which only SQLite needs",
     ),
     (
         "crates/ferrofin-core/src/scheduled_tasks/maintenance.rs",
@@ -805,6 +805,11 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         "crates/ferrofin-livetv/src/manager/tests/guide_mirror.rs",
         1,
         "reads EXPLAIN QUERY PLAN",
+    ),
+    (
+        "crates/ferrofin-livetv/src/manager/tests/jellyfin_timers.rs",
+        2,
+        "the import of an adopted Jellyfin's timers, which only SQLite needs",
     ),
 ];
 
