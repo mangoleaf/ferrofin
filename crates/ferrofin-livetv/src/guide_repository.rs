@@ -1064,6 +1064,15 @@ pub mod test_support {
             .map_err(db_err)
     }
 
+    /// The names of the stored items of the type `kind`, ordered.
+    pub async fn item_names(db: &Database, kind: &str) -> Result<Vec<String>, ServiceError> {
+        sql::query_scalar(r#"SELECT "Name" FROM "BaseItems" WHERE "Type" = ?1 ORDER BY "Name""#)
+            .bind(kind)
+            .fetch_all(db.pool())
+            .await
+            .map_err(db_err)
+    }
+
     /// Every programme item's genre links as `(Id, genre)`, ordered — the
     /// `ItemValues` the guide refresh's mirror wrote for its airings.
     pub async fn program_genre_links(db: &Database) -> Result<Vec<(String, String)>, ServiceError> {

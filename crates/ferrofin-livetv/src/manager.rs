@@ -834,6 +834,89 @@ type ProgramWrites = (
     Vec<(Uuid, Vec<(String, String)>)>,
 );
 
+/// What a guide refresh could not store: PostgreSQL has no index entry for a text so
+/// long, which only a damaged playlist or guide has. A channel or programme with such a
+/// name has no item, or keeps the one stored earlier; the guide still lists it, because
+/// its own tables have no index on names. A channel with such a guide id keeps what is
+/// stored of it, and a programme with such a genre lacks only its link to that genre.
+#[derive(Debug, Default)]
+struct LeftOut {
+    count: usize,
+    /// The name of the first channel or programme, cut short.
+    first: String,
+    /// The first genre, with its programme's title. Both cut short.
+    genre: Option<(String, String)>,
+}
+
+/// How many characters of a text of one [`LeftOut`] are logged: enough to find it in
+/// the file, and few, because the text may be what is too long.
+const LEFT_OUT_TEXT_CHARS: usize = 80;
+
+impl LeftOut {
+    fn note(&mut self, name: &str, genre: Option<&str>) {
+        let cut = |text: &str| text.chars().take(LEFT_OUT_TEXT_CHARS).collect::<String>();
+        let (name, genre) = (cut(name), genre.map(cut));
+        tracing::debug!(
+            ?name,
+            genre,
+            "live tv: left out, a text is too long for a PostgreSQL index"
+        );
+        if self.count == 0 {
+            self.first.clone_from(&name);
+        }
+        self.count += 1;
+        if self.genre.is_none() {
+            self.genre = genre.map(|genre| (genre, name));
+        }
+    }
+
+    /// One line for the whole refresh: every refresh reads the same file again. It
+    /// names a genre whatever came first: a genre is reported only by the refresh that
+    /// stores its programme, because the next one finds the programme unchanged.
+    fn warn(&self) {
+        if self.count > 0 {
+            let (genre, genre_of) = self.genre.as_ref().map(|(a, b)| (&**a, &**b)).unzip();
+            tracing::warn!(
+                count = self.count,
+                first = ?self.first,
+                genre,
+                genre_of,
+                "live tv: left out channels, programmes or genres with a text too long for a PostgreSQL index"
+            );
+        }
+    }
+}
+
+/// Saves `rows`, `chunk` at a time, and returns those that are left out ([`LeftOut`]).
+///
+/// A chunk that is refused is saved again in halves, down to the row it was refused
+/// for, so `save` has to take a row that it stored already.
+async fn save_in_chunks<'a, T, F>(
+    rows: &'a [T],
+    chunk: usize,
+    save: impl Fn(&'a [T]) -> F,
+) -> Result<Vec<&'a T>, ServiceError>
+where
+    F: Future<Output = Result<(), ServiceError>>,
+{
+    let mut refused = Vec::new();
+    // A caller may pass the length of an empty list, and `chunks(0)` panics.
+    let mut unsaved: Vec<&[T]> = rows.chunks(chunk.max(1)).rev().collect();
+    while let Some(rows) = unsaved.pop() {
+        match (save(rows).await, rows) {
+            (Err(ServiceError::Db(err)), [row]) if err.is_too_long_for_an_index() => {
+                refused.push(row);
+            }
+            (Err(ServiceError::Db(err)), _) if err.is_too_long_for_an_index() => {
+                let (first, second) = rows.split_at(rows.len() / 2);
+                unsaved.extend([second, first]);
+            }
+            (saved, _) => saved?,
+        }
+    }
+    Ok(refused)
+}
+
 /// A guide write's rows, built as the write draws them.
 ///
 /// Boxed so the iterator's closure types never reach the futures holding it
@@ -1842,12 +1925,18 @@ impl FerrofinLiveTvManager {
     /// The two tables are written from THIS one path, so they cannot drift
     /// apart: `FerrofinLiveTvChannels` stays the tuner-facing record (stream
     /// URL, tuner host, codecs) and `BaseItems` its item-universe mirror.
-    async fn sync_channel_items(&self) -> Result<(), ServiceError> {
+    ///
+    /// Returned are the channels of the lineup that have no item, because it was left
+    /// out ([`LeftOut`]).
+    async fn sync_channel_items(
+        &self,
+        left_out: &mut LeftOut,
+    ) -> Result<HashSet<String>, ServiceError> {
         let Some(store) = self.item_store.get() else {
-            return Ok(());
+            return Ok(HashSet::new());
         };
         let view_id = self.live_tv_view_id().await;
-        let rows = crate::guide_repository::channel_rows(
+        let mut rows = crate::guide_repository::channel_rows(
             &self.db,
             &LiveTvChannelQuery::default(),
             None,
@@ -1884,11 +1973,20 @@ impl FerrofinLiveTvManager {
                 Some(prev) => updated.extend(channel_item_update(prev, &fresh)),
             }
         }
+        let mut without_item = HashSet::new();
         for batch in [&created, &updated] {
-            if !batch.is_empty() {
-                store.persistence.save_items(batch).await?;
+            let save = |rows| store.persistence.save_items(rows);
+            for item in save_in_chunks(batch, batch.len(), save).await? {
+                left_out.note(item.name.as_deref().unwrap_or_default(), None);
+                // One stored earlier stays as it was.
+                if !by_id.contains_key(&item.id.to_uppercase()) {
+                    without_item.insert(item.id.clone());
+                }
             }
         }
+        // The parent ids, images and user data written below need the item to exist.
+        created.retain(|item| !without_item.contains(&item.id));
+        rows.retain(|row| !without_item.contains(&row.id));
         let channels: Vec<(Uuid, &ChannelRow)> = rows
             .iter()
             .filter_map(|row| Uuid::parse_str(&row.id).ok().map(|id| (id, row)))
@@ -1946,7 +2044,7 @@ impl FerrofinLiveTvManager {
             );
             store.persistence.delete_items(&stale).await?;
         }
-        Ok(())
+        Ok(without_item)
     }
 
     /// Gives each channel item this guide refresh `created` back the user
@@ -2030,9 +2128,14 @@ impl FerrofinLiveTvManager {
     /// mirrored whole, and nothing is cleaned, which needs every channel's
     /// airings. Each channel done moves `run` on by its share of the 85
     /// points after 15, as that loop's `progress.Report` does (:337).
+    ///
+    /// The airings of a channel in `without_item` get none either: their items
+    /// refer to its.
     async fn sync_program_items(
         &self,
         mut listings: HashMap<Uuid, ProgramImages>,
+        without_item: &HashSet<String>,
+        left_out: &mut LeftOut,
         run: &TaskProgress,
     ) -> Result<Option<Vec<RefreshedAirings>>, ServiceError> {
         let Some(store) = self.item_store.get() else {
@@ -2059,14 +2162,15 @@ impl FerrofinLiveTvManager {
             if let Ok(id) = Uuid::parse_str(&channel_id) {
                 aggregates.push((id, ChannelAggregate::of(&rows)));
             }
-            if !rows.is_empty() {
-                kept.extend(rows.iter().filter_map(|row| Uuid::parse_str(&row.id).ok()));
+            kept.extend(rows.iter().filter_map(|row| Uuid::parse_str(&row.id).ok()));
+            if !(rows.is_empty() || without_item.contains(&channel_id)) {
                 let written = Self::sync_channel_program_items(
                     &self.db,
                     store,
                     &rows,
                     view_id,
                     &mut listings,
+                    left_out,
                 )
                 .await?;
                 if !written.is_empty() {
@@ -2208,6 +2312,7 @@ impl FerrofinLiveTvManager {
         rows: &[GuideProgramRow],
         view_id: Option<Uuid>,
         listings: &mut HashMap<Uuid, ProgramImages>,
+        left_out: &mut LeftOut,
     ) -> Result<RefreshedAirings, ServiceError> {
         let ids: Vec<Uuid> = rows
             .iter()
@@ -2325,7 +2430,13 @@ impl FerrofinLiveTvManager {
             .filter(|(id, _)| !unchanged_ids.contains(id))
             .collect();
         let writes = (save, values_to_write, listed, ids_to_write);
-        Self::write_program_items(store, writes, &mut written).await?;
+        for (id, genre) in Self::write_program_items(store, writes, &mut written).await? {
+            let title = rows
+                .iter()
+                .find(|row| Uuid::parse_str(&row.id).is_ok_and(|row| row == id))
+                .map_or("", |row| row.title.as_str());
+            left_out.note(title, genre.as_deref());
+        }
         Ok(written
             .into_iter()
             .map(|id| (id, ends.get(&id).copied().flatten()))
@@ -2354,26 +2465,56 @@ impl FerrofinLiveTvManager {
     /// "updated" upstream, so it joins `written`), and last their external ids.
     /// A stored etag that matches sends the next refresh down `GetProgram`'s
     /// fast path, which skips the images, so it lands after them.
+    ///
+    /// Returned is what was left out ([`LeftOut`]): a programme's id, with the genre
+    /// if it lacks only that. Of a programme whose item is refused nothing more is
+    /// written, its etag neither, so the next refresh tries it again.
     async fn write_program_items(
         store: &LiveTvItemStore,
-        (save, values, images, ids): ProgramWrites,
+        (save, mut values, mut images, mut ids): ProgramWrites,
         written: &mut HashSet<Uuid>,
-    ) -> Result<(), ServiceError> {
-        for chunk in save.chunks(PROGRAM_ITEM_WRITE_CHUNK) {
-            store.persistence.save_items(chunk).await?;
-        }
+    ) -> Result<Vec<(Uuid, Option<String>)>, ServiceError> {
+        let persistence = &store.persistence;
+        let refused = save_in_chunks(&save, PROGRAM_ITEM_WRITE_CHUNK, |rows| {
+            persistence.save_items(rows)
+        });
+        let refused: HashSet<Uuid> = refused
+            .await?
+            .into_iter()
+            .filter_map(|item| Uuid::parse_str(&item.id).ok())
+            .collect();
         drop(save);
-        for chunk in values.chunks(PROGRAM_ITEM_WRITE_CHUNK) {
-            store.persistence.save_item_values_for_items(chunk).await?;
+        let mut skipped: Vec<_> = refused.iter().map(|id| (*id, None)).collect();
+        written.retain(|id| !refused.contains(id));
+        values.retain(|(id, _)| !refused.contains(id));
+        images.retain(|(id, _)| !refused.contains(id));
+        ids.retain(|(id, _)| !refused.contains(id));
+
+        let refused = save_in_chunks(&values, PROGRAM_ITEM_WRITE_CHUNK, |rows| {
+            persistence.save_item_values_for_items(rows)
+        });
+        for (id, links) in refused.await? {
+            // Its links are written together, so again without the longest, which is
+            // taken to be the one that was refused, until PostgreSQL takes the rest.
+            let mut links = links.clone();
+            while let Some(at) = (0..links.len()).max_by_key(|&at| links[at].1.len()) {
+                skipped.push((*id, Some(links.remove(at).1)));
+                let rest = [(*id, links)];
+                let refused = save_in_chunks(&rest, 1, |rows| {
+                    persistence.save_item_values_for_items(rows)
+                });
+                if refused.await?.is_empty() {
+                    break;
+                }
+                [(_, links)] = rest;
+            }
         }
         Self::sync_program_images(store, &images, written).await?;
-        for chunk in ids.chunks(PROGRAM_ITEM_WRITE_CHUNK) {
-            store
-                .persistence
-                .replace_provider_ids_for_items(chunk)
-                .await?;
-        }
-        Ok(())
+        let refused = save_in_chunks(&ids, PROGRAM_ITEM_WRITE_CHUNK, |rows| {
+            persistence.replace_provider_ids_for_items(rows)
+        });
+        skipped.extend(refused.await?.into_iter().map(|(id, _)| (*id, None)));
+        Ok(skipped)
     }
 
     /// `GuideManager.UpdateImages` over the airings in `listed`, writing the
@@ -2580,11 +2721,33 @@ impl FerrofinLiveTvManager {
     /// the tuner away (`FK_LiveTvPrograms_Channels_ChannelId ON DELETE
     /// CASCADE`), so a client reading the guide mid-refresh would see it empty
     /// and briefly wrong.
+    ///
+    /// A channel that is left out ([`LeftOut`]) is among the ids too: a row stored
+    /// for it earlier stays.
     async fn replace_channels(
         &self,
         tuner_id: &str,
         channels: &[crate::tuner_host::TunerChannel],
-    ) -> Result<Vec<String>, ServiceError> {
+        left_out: &mut LeftOut,
+    ) -> Result<HashSet<String>, ServiceError> {
+        let rows: Vec<(usize, &crate::tuner_host::TunerChannel)> =
+            channels.iter().enumerate().collect();
+        let save = |rows| self.write_channels(tuner_id, rows);
+        for (_, channel) in save_in_chunks(&rows, rows.len(), save).await? {
+            left_out.note(&channel.name, None);
+        }
+        let ids = channels
+            .iter()
+            .map(|ch| internal_channel_id(&ch.external_id));
+        Ok(ids.map(guid_to_db).collect())
+    }
+
+    /// Upserts `channels`, each with its place in the lineup, in one transaction.
+    async fn write_channels(
+        &self,
+        tuner_id: &str,
+        channels: &[(usize, &crate::tuner_host::TunerChannel)],
+    ) -> Result<(), ServiceError> {
         let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
 
         // `DateCreated` is bound for every row, but only a NEW channel keeps
@@ -2592,17 +2755,15 @@ impl FerrofinLiveTvManager {
         // instant, the way `GuideManager.GetChannel` only stamps
         // `DateCreated = DateTime.UtcNow` on a NEW item.
         let now = datetime_to_db(Utc::now());
-        let mut written = Vec::with_capacity(channels.len());
 
         // 14 columns per row; chunked multi-row insert instead of one round-trip
         // per channel.
         let rows_per_statement = ferrofin_db::BATCH_BIND_CHUNK / 14;
-        for (chunk_index, chunk) in channels.chunks(rows_per_statement).enumerate() {
+        for chunk in channels.chunks(rows_per_statement) {
             let mut qb = QueryBuilder::new(
                 r#"INSERT INTO "FerrofinLiveTvChannels"
                    ("Id","TunerHostId","TvgId","Name","Number","ImageUrl","ChannelType","StreamUrl","SortIndex","DateCreated","ExternalId","IsHd","VideoCodec","AudioCodec") "#,
             );
-            let base = chunk_index * rows_per_statement;
             // `GuideManager.GetChannel` stores the item under
             // `GetInternalChannelId(serviceName, channelInfo.Id)`, where
             // `channelInfo.Id` is the tuner's external id — a pure function
@@ -2610,14 +2771,14 @@ impl FerrofinLiveTvManager {
             // two servers reading the same lineup agree, and re-adding the
             // same tuner keeps every channel's user data, timers and
             // favourites attached.
-            let listed = last_of_each(chunk.iter().map(|ch| internal_channel_id(&ch.external_id)));
-            qb.push_values(listed, |mut b, (offset, id)| {
-                let ch = &chunk[offset];
-                let id = guid_to_db(id);
+            let ids = chunk
+                .iter()
+                .map(|(_, ch)| internal_channel_id(&ch.external_id));
+            qb.push_values(last_of_each(ids), |mut b, (offset, id)| {
+                let (place, ch) = chunk[offset];
                 let channel_type = if ch.is_radio { "Radio" } else { "Tv" };
                 let date_created = now.clone();
-                written.push(id.clone());
-                b.push_bind(id)
+                b.push_bind(guid_to_db(id))
                     .push_bind(tuner_id)
                     .push_bind(&ch.guide_key)
                     .push_bind(&ch.name)
@@ -2625,7 +2786,7 @@ impl FerrofinLiveTvManager {
                     .push_bind(&ch.image_url)
                     .push_bind(channel_type)
                     .push_bind(&ch.url)
-                    .push_bind(i64::try_from(base + offset).unwrap_or(i64::MAX))
+                    .push_bind(i64::try_from(place).unwrap_or(i64::MAX))
                     .push_bind(date_created)
                     .push_bind(&ch.external_id)
                     .push_bind(ch.is_hd.map(i64::from))
@@ -2636,8 +2797,7 @@ impl FerrofinLiveTvManager {
             qb.build().execute(&mut *tx).await.map_err(db_err)?;
         }
 
-        tx.commit().await.map_err(db_err)?;
-        Ok(written)
+        tx.commit().await.map_err(db_err)
     }
 
     /// The configured listings provider with this id.
@@ -4398,6 +4558,7 @@ impl LiveTvManager for FerrofinLiveTvManager {
             return Ok(true);
         }
         let guard = self.guide_lock.lock().await;
+        let mut left_out = LeftOut::default();
         let mut kept_channels: HashSet<String> = HashSet::new();
         for (id, channels) in &tuner_lineups {
             // Before each channel item upstream (:196); a tuner's channels
@@ -4405,7 +4566,7 @@ impl LiveTvManager for FerrofinLiveTvManager {
             if stop.is_cancelled() {
                 return Ok(false);
             }
-            kept_channels.extend(self.replace_channels(id, channels).await?);
+            kept_channels.extend(self.replace_channels(id, channels, &mut left_out).await?);
         }
         // The airings this pass wrote, with the artwork their listing gave
         // them: upstream's `newProgramIdList`, plus what `UpdateImages` needs.
@@ -4462,7 +4623,7 @@ impl LiveTvManager for FerrofinLiveTvManager {
         // programmes, exactly as `RefreshChannelsInternal` stores each channel
         // item (and cleans the departed ones) before it fetches programmes —
         // a programme item is parented to its channel's item.
-        self.sync_channel_items().await?;
+        let without_item = self.sync_channel_items(&mut left_out).await?;
         // `progress.Report(15)` (:221): every channel item is stored. They
         // are one write here, so none of upstream's values between 10 and 15,
         // one after each channel item (:218), is reported (gl-2027).
@@ -4470,7 +4631,11 @@ impl LiveTvManager for FerrofinLiveTvManager {
         // Every provider has spoken, so the programme table now holds exactly
         // upstream's `newProgramIdList` across all services — the set its
         // `CleanDatabase(newProgramIdList, [LiveTvProgram])` is taken over.
-        let Some(refreshed) = self.sync_program_items(kept_programs, run).await? else {
+        let refreshed = self
+            .sync_program_items(kept_programs, &without_item, &mut left_out, run)
+            .await?;
+        left_out.warn();
+        let Some(refreshed) = refreshed else {
             return Ok(false);
         };
         // `RefreshChannelsInternal` ends on `progress.Report(100)` (:340) and
@@ -16585,7 +16750,10 @@ mod tests {
         for earlier in [channel("m3u_three", "unrelated"), first] {
             let mgr = manager_with(FakeFetcher(HashMap::new())).await;
             let lineup = [earlier, another.clone(), later.clone()];
-            let written = mgr.replace_channels("tuner", &lineup).await.expect("save");
+            let written = mgr
+                .replace_channels("tuner", &lineup, &mut super::LeftOut::default())
+                .await
+                .expect("save");
             let mut rows = sorted_rows(&mgr.db, r#"SELECT * FROM "FerrofinLiveTvChannels""#).await;
             assert_eq!(
                 rows.len(),
