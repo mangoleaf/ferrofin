@@ -595,6 +595,29 @@ async fn a_named_configuration_body_binds_member_names_exactly() {
     );
 }
 
+/// gl-1488: a named configuration with more values than the body binder takes,
+/// or nested deeper, is the caller's `400`, as on every other JSON route (MVC
+/// refuses the deep one before the controller runs). A value the configuration
+/// cannot take stays the controller's `500`.
+#[rstest::rstest]
+#[case::too_many_values(serde_json::json!(vec![0; 300_000]), StatusCode::BAD_REQUEST)]
+#[case::too_deep((0..64).fold(serde_json::json!(0), |v, _| serde_json::json!([v])), StatusCode::BAD_REQUEST)]
+#[case::wrong_type(serde_json::json!([]), StatusCode::INTERNAL_SERVER_ERROR)]
+#[tokio::test]
+async fn a_named_configuration_past_the_body_limits_is_a_bad_request(
+    #[case] value: serde_json::Value,
+    #[case] expected: StatusCode,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let status = post(
+        admin_state_with_paths(paths_at(dir.path())),
+        "/System/Configuration/metadata",
+        &serde_json::json!({ "UseFileCreationTimeForDateAdded": value }),
+    )
+    .await;
+    assert_eq!(status, expected);
+}
+
 #[tokio::test]
 async fn configuration_read_returns_server_config() {
     let (status, body) = get(full_state(), "/System/Configuration").await;

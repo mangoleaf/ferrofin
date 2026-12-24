@@ -22,6 +22,7 @@
 //!   toggle persists `EnableRemoteAccess` there.
 
 use axum::extract::State;
+use axum::handler::Handler;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -30,7 +31,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::FirstTimeSetupOrElevated;
 use crate::error::{ApiError, ProblemStatus};
-use crate::extract::JsonBody;
+use crate::extract::{JsonBody, anonymous_body_limit};
 use crate::handlers::items::user_uuid;
 use crate::state::AppState;
 
@@ -323,12 +324,16 @@ pub fn register(router: Router<AppState>) -> Router<AppState> {
         .route("/Startup/Complete", post(complete_wizard))
         .route(
             "/Startup/Configuration",
-            get(get_startup_configuration).post(update_initial_configuration),
+            get(get_startup_configuration)
+                .post(update_initial_configuration.layer(anonymous_body_limit())),
         )
-        .route("/Startup/RemoteAccess", post(set_remote_access))
+        .route(
+            "/Startup/RemoteAccess",
+            post(set_remote_access.layer(anonymous_body_limit())),
+        )
         .route(
             "/Startup/User",
-            get(get_first_user).post(update_startup_user),
+            get(get_first_user).post(update_startup_user.layer(anonymous_body_limit())),
         )
         .route("/Startup/FirstUser", get(get_first_user))
 }

@@ -1091,7 +1091,9 @@ pub const VERIFIED_SUBSYSTEMS_AGAINST_EARLIER_PIN: &[(&str, &str)] = &[];
 /// starts, which the operations that queue a library scan, a guide refresh or
 /// a task run share. `query-binding` is how a query string binds and the 400
 /// one that does not bind answers, which every operation with a query
-/// parameter shares.
+/// parameter shares. `body-limits` is how large, how deep and of how many
+/// values a request body may be, and what one past a limit answers, which
+/// every operation with a body shares.
 pub const SUBSYSTEM_KEYS: &[&str] = &[
     "query-translation",
     "dto-fields",
@@ -1128,6 +1130,7 @@ pub const SUBSYSTEM_KEYS: &[&str] = &[
     "sync-play-groups",
     "task-queue",
     "query-binding",
+    "body-limits",
 ];
 
 /// One shared subsystem whose Ferrofin implementation was compared against the
@@ -1155,6 +1158,44 @@ pub struct VerifiedSubsystem {
 /// [`VERIFIED_SUBSYSTEMS_AGAINST_EARLIER_PIN`] names), under the rules of
 /// [`VERIFIED`]. Subsystem rows never count towards the operation parity line.
 pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
+    VerifiedSubsystem {
+        key: "body-limits",
+        upstream_file: "Jellyfin.Server/Extensions/WebHostBuilderExtensions.cs",
+        upstream_method: "ConfigureWebHostBuilder",
+        ferrofin: "How large a request body may be, how deep and of how many values a JSON one \
+                   may be, and what one past a limit answers. extract.rs upload_body_limit, \
+                   anonymous_body_limit and axum's 2 MiB default elsewhere, read_required, \
+                   read_optional and unreadable_body (ConfigureWebHostBuilder and \
+                   SetupJellyfinWebServer set no Limits, so Kestrel's MaxRequestBodySize of \
+                   30,000,000 bytes holds; the only [RequestSizeLimit] is \
+                   ClientLogController's); extract/doc.rs MAX_BODY_DEPTH and MAX_BODY_NODES, \
+                   with extract.rs bind_document for UpdateNamedConfiguration's [FromBody] \
+                   JsonDocument (AddJellyfinApi's AddJsonOptions sets no MaxDepth, so MVC's 32 \
+                   holds, and the binder answers a deeper body, that JsonDocument too, with its \
+                   400). Compared at the pinned v12.4 tag, and live against Jellyfin 12.4 with \
+                   bodies of 64 KiB and 3 MiB, of 300,000 values and of 31 to 65 levels on \
+                   POST /Startup/Configuration, /Users/AuthenticateByName, \
+                   /Library/Media/Updated and /System/Configuration/metadata.",
+        date: "2026-12-23",
+        divergences: &[
+            "A JSON body of more than 262,144 values is a 400 (MAX_BODY_NODES). Upstream binds \
+             from the stream, builds no tree and has no such limit. Owner decision (gl-1488, \
+             2026-12-23).",
+            "Seven JSON routes that serve a caller who has not signed in (AuthenticateByName, \
+             AuthenticateWithQuickConnect, ForgotPassword and ForgotPassword/Pin under /Users; \
+             Configuration, RemoteAccess and User under /Startup) read at most 64 KiB \
+             (MAX_ANONYMOUS_BODY_BYTES), where upstream reads 30,000,000 bytes. Owner decision \
+             (gl-1488, 2026-12-23).",
+            "Every other route but the uploads, the plugin configuration save and \
+             /ClientLog/Document (1,000,000 bytes on both sides) reads at most 2 MiB, axum's \
+             default, where upstream reads 30,000,000 bytes (gl-24).",
+            "A body past its route's size limit is a 413; upstream's ExceptionMiddleware maps no \
+             BadHttpRequestException, so Kestrel's \"request body too large\" reaches the client \
+             as a plain-text 500. Jellyfin bug not ported.",
+            "A JSON body nested 33 to 63 containers deep (64 when the innermost is empty) \
+             binds, where MVC's MaxDepth of 32 refuses it.",
+        ],
+    },
     VerifiedSubsystem {
         key: "query-binding",
         upstream_file: "Jellyfin.Server/Extensions/ApiServiceCollectionExtensions.cs",
@@ -6243,7 +6284,7 @@ pub const VERIFIED: &[Verified] = &[
          refusal skips it, so those attempts never reach the Alerts feed. Jellyfin bug not \
          ported; whether to keep it is an owner decision, gl-1981.",
         ],
-        refs: &[],
+        refs: &["body-limits"],
     },
     Verified {
         method: "post",
@@ -6266,7 +6307,7 @@ pub const VERIFIED: &[Verified] = &[
             "The 404 (unknown or expired secret) body is Ferrofin's error shape, not \
          upstream's. Fix path: gl-666.",
         ],
-        refs: &[],
+        refs: &["body-limits"],
     },
     Verified {
         method: "post",
@@ -6297,7 +6338,7 @@ pub const VERIFIED: &[Verified] = &[
             "The 500 body (a PIN file that cannot be written) is Ferrofin's error shape, not \
          upstream's. Fix path: gl-666.",
         ],
-        refs: &[],
+        refs: &["body-limits"],
     },
     Verified {
         method: "post",
@@ -6334,7 +6375,7 @@ pub const VERIFIED: &[Verified] = &[
             "The 404 (no provider redeemed the PIN) and 500 bodies are Ferrofin's error shape, \
          not upstream's. Fix path: gl-666.",
         ],
-        refs: &[],
+        refs: &["body-limits"],
     },
     Verified {
         method: "post",
@@ -7191,7 +7232,7 @@ pub const VERIFIED: &[Verified] = &[
             "The 400 and 500 bodies are Ferrofin's error shape, not upstream's. Fix path: \
          gl-666.",
         ],
-        refs: &["task-queue"],
+        refs: &["task-queue", "body-limits"],
     },
     Verified {
         method: "post",
@@ -10412,7 +10453,7 @@ pub const VERIFIED: &[Verified] = &[
          and アキ) compare equal, so the stored name is kept, where .NET's ICU tailoring \
          tells them apart and upstream renames. Fix path: gl-1793.",
         ],
-        refs: &[],
+        refs: &["body-limits"],
     },
     Verified {
         method: "post",

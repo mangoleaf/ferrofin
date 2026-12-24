@@ -91,6 +91,7 @@ impl<'de, const FOLD: bool> Deserialize<'de> for Doc<FOLD> {
         Reader {
             text: raw.get(),
             pos: 0,
+            nodes: 0,
         }
         .value(0)
         .map_err(de::Error::custom)
@@ -122,8 +123,31 @@ impl<'de> Visitor<'de> for RawMembers {
 /// `System.Text.Json`'s default `MaxDepth` of 64. Every value counts as a level
 /// (a scalar leaf included), so this is marginally stricter than STJ's
 /// container-only count — immaterial, since real clients never nest this deep. A
-/// body past the bound is rejected before its deepest level is built.
+/// body past the bound is rejected before its deepest level is built. MVC's
+/// own options stop at 32 containers, so a body nested deeper than that and
+/// within this binds here only.
 const MAX_BODY_DEPTH: usize = 64;
+
+/// The most JSON values a request body may hold, containers included. An array
+/// of one value is two bytes of text around it and 128 of tree, an object of one
+/// five and 224, so without a bound a 2 MiB body took as much as 126 MiB; this
+/// one keeps the tree to about 32 MiB of nested arrays, or 56 of nested objects.
+/// It has to stay above every body a client sends: 2 MiB hold about 54,000 ids,
+/// or 175,000 values of the densest one, a batch of `/Library/Media/Updated`
+/// paths one character long. Ferrofin's own number (owner, 2026-12-23), not a
+/// setting: upstream binds from the stream and builds no tree.
+const MAX_BODY_NODES: usize = 262_144;
+
+/// What a body past [`MAX_BODY_DEPTH`] is refused with.
+const TOO_DEEP: &str = "recursion limit exceeded";
+/// What a body past [`MAX_BODY_NODES`] is refused with.
+const TOO_MANY_VALUES: &str = "the body holds too many values";
+
+/// Whether `error` is [`Reader`]'s refusal of a body past [`MAX_BODY_DEPTH`] or
+/// [`MAX_BODY_NODES`]. serde_json's error keeps only the message.
+pub(crate) fn is_over_limit(error: &Error) -> bool {
+    [TOO_DEEP, TOO_MANY_VALUES].contains(&error.to_string().as_str())
+}
 
 /// Builds a [`Doc`] in one pass over a body serde_json has already validated:
 /// each byte is read once, so a deeply nested body costs no more than a flat
@@ -136,6 +160,8 @@ struct Reader<'a> {
     text: &'a str,
     /// The byte offset read up to.
     pos: usize,
+    /// The values read so far, held to [`MAX_BODY_NODES`].
+    nodes: usize,
 }
 
 impl Reader<'_> {
@@ -179,7 +205,11 @@ impl Reader<'_> {
 
     fn value<const FOLD: bool>(&mut self, depth: usize) -> Result<Doc<FOLD>, Error> {
         if depth >= MAX_BODY_DEPTH {
-            return Err(de::Error::custom("recursion limit exceeded"));
+            return Err(de::Error::custom(TOO_DEEP));
+        }
+        self.nodes += 1;
+        if self.nodes > MAX_BODY_NODES {
+            return Err(de::Error::custom(TOO_MANY_VALUES));
         }
         self.skip_whitespace();
         let start = self.pos;
@@ -981,11 +1011,29 @@ mod tests {
         assert!(serde_json::from_str::<Doc>("[1,]").is_err());
     }
 
+    /// Every value counts, whatever holds it: a list's elements, an object's
+    /// members and the arrays themselves.
+    #[test]
+    fn a_body_holds_at_most_the_budget_of_values() {
+        // `[unit,unit,…,0,0]`, `total` values in all; one `unit` holds `each`.
+        let body = |unit: &str, each: usize, total: usize| {
+            let mut items = vec![unit; (total - 1) / each];
+            items.extend(vec!["0"; (total - 1) % each]);
+            format!("[{}]", items.join(","))
+        };
+        for (unit, each) in [("0", 1), (r#"{"a":0}"#, 2), ("[[[0]]]", 4)] {
+            let parse = |total| serde_json::from_str::<Doc>(&body(unit, each, total));
+            assert!(parse(MAX_BODY_NODES).is_ok(), "{unit}");
+            let error = parse(MAX_BODY_NODES + 1).expect_err(unit);
+            assert!(is_over_limit(&error), "{unit}: {error}");
+        }
+    }
+
     /// The recursive parser [`Reader`] replaced, which re-read each
     /// container's text at every level: the oracle the single pass is held to.
     fn legacy<const FOLD: bool>(raw: &str, depth: usize) -> Result<Doc<FOLD>, Error> {
         if depth >= MAX_BODY_DEPTH {
-            return Err(de::Error::custom("recursion limit exceeded"));
+            return Err(de::Error::custom(TOO_DEEP));
         }
         match raw.as_bytes()[0] {
             b'n' => Ok(Doc::Null),
@@ -1084,7 +1132,7 @@ mod tests {
         // order), where the old parser decoded every name first.
         let body = format!(r#"{{"a":{},"\ud800":1}}"#, nested("[", "]", MAX_BODY_DEPTH));
         let error = serde_json::from_str::<Doc>(&body).expect_err("too deep");
-        assert_eq!(error.to_string(), "recursion limit exceeded");
+        assert_eq!(error.to_string(), TOO_DEEP);
         let raw = serde_json::from_str::<&RawValue>(&body).expect("valid JSON");
         let old = legacy::<true>(raw.get(), 0).expect_err("an undecodable name");
         assert_ne!(old.to_string(), error.to_string());
