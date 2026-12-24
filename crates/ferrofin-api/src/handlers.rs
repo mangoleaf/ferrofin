@@ -1375,6 +1375,13 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              every listings provider and writes its airings (insert_programs) before the \
              15, and pre-caches after the 100; the fetches and the pre-cache run outside \
              the guide's write lock. Open: owner decision pending, tracked in gl-2027.",
+            "Ahead of the pin (gl-2135): the pre-cache (pre_cache_images) takes an image \
+             Schedules Direct must not be asked for off its programmes (drop_images: the row \
+             deleted, then update_to_repository with ImageUpdate), as PreCacheImages does in \
+             jellyfin/jellyfin#18048 (85fa90cb75, merged after v12.4). v12.4 leaves it on the \
+             programme. Also from #18048: an image refused with 5000 is not offered again, the \
+             next best one is (chosen_artwork); 1004 and 1010 renew the token as 4006 does; and \
+             5004 stops images for the day as 5002 does.",
         ],
     },
     VerifiedSubsystem {
@@ -1633,6 +1640,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              downloaded file (the cache's reason is on ProviderManager::cached_remote_image); \
              a row none of whose URLs gave an image stays, where removeOnFailure removes it, \
              as the images row records (owner decision 2026-10-31, gl-1095).",
+            "Ahead of the pin (gl-2135): an image Schedules Direct must not be asked for is \
+             skipped, logged at debug, as in jellyfin/jellyfin#18048 (85fa90cb75, merged after \
+             v12.4); the images row has the rule. v12.4 asks for it.",
             "A programme's local image row is copied only when its file is in the internal \
              metadata directory (live_tv_image_is_internal), the rule every other read of a \
              Live TV image row follows, since a guide supplied it; upstream copies any local \
@@ -2232,6 +2242,21 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              served (cached_remote_image). Upstream's rows of that kind are a Live TV \
              channel's logo, which gl-1560 proposes as an accepted divergence (its P8), \
              pending the owner's decision.",
+            "Ahead of the pin (gl-2135): a Schedules Direct image is asked for only while \
+             Schedules Direct allows it, as jellyfin/jellyfin#18048 does (85fa90cb75, merged \
+             after v12.4 and in no release yet). cached_remote_image asks ferrofin-livetv \
+             schedules_direct.rs (SchedulesDirectImages: CanDownloadImage, \
+             ReportImageDownloadSuccess, ReportImageDownloadFailure) before each download and \
+             hands it a refused response's body, whatever the status: 5002, 5003 and 5004, or \
+             ten failures in a row with no code, stop image downloads until 00:00 UTC, and an \
+             image refused with 5000 is not asked for again for at least 30 days (the list \
+             stops growing at 10,000). Where #18048's ImageController answers 404, so does the \
+             image route. v12.4 reads no image response and checks only the limit its metadata \
+             requests met, only in PreCacheImages. Unlike #18048, any image refused on a view \
+             is left alone for the negative cache's time (#18048 takes the row off on a 403 or \
+             404, and on another status asks again on every view), one image is asked for at a \
+             time, so that those waiting learn of the limit, and a cooldown that sent nothing \
+             does not count as a failure.",
             "Art an earlier build saved in the item's {metadata}/library/{ID} folder (and an \
              older scan's lower-cased {id} one), under Ferrofin's own names, stays there: the \
              scan finds it and its rows keep naming it, until a new image of its type replaces it \
@@ -11876,6 +11901,54 @@ pub const VERIFIED: &[Verified] = &[
         date: "2026-12-20",
         divergences: &[ITEM_ID_ERROR_BODIES],
         refs: &["access-filtering"],
+    },
+    Verified {
+        method: "post",
+        path: "/Videos/MergeVersions",
+        upstream_file: "Jellyfin.Api/Controllers/VideosController.cs",
+        upstream_method: "MergeVersions",
+        ferrofin: "handlers/videos.rs merge_versions (RequireAdmin, as RequiresElevation; ids \
+               through parse_csv_uuids, split, trimmed and without empty entries as \
+               CommaDelimitedCollectionModelBinder takes them; reject_nil_item_id on each, \
+               GetItemById(Guid.Empty)'s 400 wherever the nil id stands, before anything \
+               changes; get_item_by_id_for_user and is_video for GetItemById<BaseItem>(id, \
+               userId) and OfType<Video>: a missing item, one the caller cannot see and one that \
+               is no video are left out, and a repeated id is kept each time it is named; fewer \
+               than two is the 400) → run_detached, as CancellationToken.None → ferrofin-core \
+               library_manager.rs merge_versions (OrderBy(i => i.Id), counted before repeats are \
+               dropped, so one video named twice is only saved, as the primary with nothing to \
+               link; the primary is the first that has versions and is no version itself, \
+               MediaSourceCount > 1 && !PrimaryVersionId.HasValue, as \
+               get_items_by_primary_version_batch finds the rows naming it, else \
+               item_data::preferred_primary_version: plain files before 3D and disc videos, then \
+               the widest by the Width column, which the probe writes from the first video \
+               stream as FFProbeVideoInfo does, the first of equals; each other video through \
+               item_persistence_service.rs set_primary_version_id(primary): SetPrimaryVersionId's \
+               PresentationUniqueKey and its LinkedAlternateVersion row under the primary; each \
+               saved with UpdateToRepositoryAsync(MetadataEdit) as \
+               ProviderManager::update_to_repository whether its pointer moved or not; \
+               reroute_linked_children for RerouteLinkedChildReferencesAsync; its own versions' \
+               rows moved under the primary, and the video saved again when it had any; the \
+               primary saved last: the metadata savers, DateLastSaved, UpdateImagesAsync and \
+               ItemUpdated, which LibraryChangedNotifier sends as ItemsUpdated) → 204",
+        date: "2026-12-22",
+        divergences: &[
+            "A malformed id is a 400; upstream's CommaDelimitedCollectionModelBinder drops it. \
+         Fix path: gl-884.",
+            "A primary that is itself a version of another video leaves that group: its \
+         PrimaryVersionId is cleared. Upstream leaves it, so the videos merged into it hang off \
+         a version whose own primary does not list them. Jellyfin bug not ported.",
+            "The versions a merged video had take the new primary as their PrimaryVersionId and \
+         PresentationUniqueKey. Upstream moves their link rows under the primary but leaves both \
+         naming the video they were merged into, so they count as a title of their own in Next \
+         Up and the resume rows. Jellyfin bug not ported.",
+            "A merged video's version that is the new primary itself stays out of the primary's \
+         versions; upstream adds it (alternateVersionsOfPrimary.Add(linkedItem)), a link from \
+         the primary to itself. Jellyfin bug not ported.",
+            "The 400 bodies (a nil id, fewer than two videos) are Ferrofin's error shape, not \
+         upstream's. Fix path: gl-666.",
+        ],
+        refs: &["access-filtering", "query-binding"],
     },
 ];
 

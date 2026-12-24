@@ -14,10 +14,14 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// The Schedules Direct error codes (`SdErrorCode.cs`, v12.4), as published in
-/// the SD JSON API's error table. 2200, 2201, 7020 and 7030 are not in v12.4:
-/// jellyfin/jellyfin#18048 added them, in no release yet.
+/// the SD JSON API's error table. 1004, 1010, 2200, 2201, 7020 and 7030 are
+/// not in v12.4: jellyfin/jellyfin#18048 added them, in no release yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SdErrorCode {
+    /// 1004.
+    TokenMissing,
+    /// 1010.
+    TokenInvalid,
     /// 2200.
     StationIdNotFound,
     /// 2201.
@@ -68,6 +72,8 @@ impl SdErrorCode {
     #[must_use]
     pub fn from_code(value: i64) -> Option<Self> {
         Some(match value {
+            1004 => Self::TokenMissing,
+            1010 => Self::TokenInvalid,
             2200 => Self::StationIdNotFound,
             2201 => Self::StationIdDeleted,
             3000 => Self::ServiceOffline,
@@ -97,6 +103,8 @@ impl SdErrorCode {
     #[must_use]
     pub fn code(self) -> i64 {
         match self {
+            Self::TokenMissing => 1004,
+            Self::TokenInvalid => 1010,
             Self::StationIdNotFound => 2200,
             Self::StationIdDeleted => 2201,
             Self::ServiceOffline => 3000,
@@ -119,6 +127,15 @@ impl SdErrorCode {
             Self::ScheduleRangeExceeded => 7020,
             Self::ScheduleNotInLineup => 7030,
         }
+    }
+
+    /// Whether SD rejected the token itself, which a new login replaces.
+    #[must_use]
+    pub fn is_token_error(self) -> bool {
+        matches!(
+            self,
+            Self::TokenMissing | Self::TokenInvalid | Self::TokenExpired
+        )
     }
 
     /// `IsDefinitiveScheduleError` (jellyfin/jellyfin#18048): SD will never
@@ -1001,8 +1018,12 @@ mod tests {
     /// an `SdErrorCode` (`Enum.IsDefined`). These are jellyfin/jellyfin#16920's
     /// corrected values: 4001 is `AccountExpired`, not `InvalidUser`.
     #[test]
-    fn the_error_code_table_is_v12_2s() {
+    fn every_error_code_round_trips() {
         for (code, expected) in [
+            (1004, SdErrorCode::TokenMissing),
+            (1010, SdErrorCode::TokenInvalid),
+            (2200, SdErrorCode::StationIdNotFound),
+            (2201, SdErrorCode::StationIdDeleted),
             (3000, SdErrorCode::ServiceOffline),
             (3001, SdErrorCode::ServiceBusy),
             (4001, SdErrorCode::AccountExpired),
@@ -1020,6 +1041,8 @@ mod tests {
             (5002, SdErrorCode::MaxImageDownloads),
             (5003, SdErrorCode::MaxImageDownloadsTrial),
             (5004, SdErrorCode::MaxInvalidImages),
+            (7020, SdErrorCode::ScheduleRangeExceeded),
+            (7030, SdErrorCode::ScheduleNotInLineup),
         ] {
             assert_eq!(SdErrorCode::from_code(code), Some(expected));
             assert_eq!(expected.code(), code);

@@ -255,7 +255,7 @@ impl RateLimiter {
         if request.method() != reqwest::Method::GET {
             return None;
         }
-        self.execute_observed(http, request, interval)
+        self.execute_observed(http, request, interval, GET_ATTEMPTS)
             .await
             .ok()
             .filter(|response| response.status().is_success())
@@ -275,7 +275,21 @@ impl RateLimiter {
     ) -> Result<reqwest::Response, RequestError> {
         let (http, request) = request.build_split();
         let request = request.map_err(|error| RequestError::Http(error.without_url()))?;
-        self.execute_observed(http, request, interval).await
+        self.execute_observed(http, request, interval, GET_ATTEMPTS)
+            .await
+    }
+
+    /// [`send_request`](Self::send_request) that is never sent again, even a
+    /// GET, so the caller gets the first answer, whatever its status. For a
+    /// server that counts what it refused against its user.
+    pub(crate) async fn send_once(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, RequestError> {
+        let (http, request) = request.build_split();
+        let request = request.map_err(|error| RequestError::Http(error.without_url()))?;
+        self.execute_observed(http, request, Duration::ZERO, 1)
+            .await
     }
 
     /// [`execute`](Self::execute), counting a failed outcome into the
@@ -286,9 +300,12 @@ impl RateLimiter {
         http: reqwest::Client,
         request: reqwest::Request,
         interval: Duration,
+        get_attempts: u32,
     ) -> Result<reqwest::Response, RequestError> {
         let mut sent = 0;
-        let result = self.execute(http, request, interval, &mut sent).await;
+        let result = self
+            .execute(http, request, interval, get_attempts, &mut sent)
+            .await;
         crate::metrics::request_finished(self.metric_label, request_result(&result, sent));
         let failed = match &result {
             Err(_) => true,
@@ -302,17 +319,18 @@ impl RateLimiter {
         result
     }
 
-    /// Sends `request` with its retries; `sent` counts the attempts that
-    /// actually went out.
+    /// Sends `request` with its retries (a GET up to `get_attempts` times);
+    /// `sent` counts the attempts that actually went out.
     async fn execute(
         &self,
         http: reqwest::Client,
         request: reqwest::Request,
         interval: Duration,
+        get_attempts: u32,
         sent: &mut u32,
     ) -> Result<reqwest::Response, RequestError> {
         let attempts = if request.method() == reqwest::Method::GET {
-            GET_ATTEMPTS
+            get_attempts
         } else {
             1
         };
@@ -1756,6 +1774,7 @@ mod tests {
                 http.clone(),
                 http.get(&url).build().unwrap(),
                 Duration::ZERO,
+                GET_ATTEMPTS,
                 &mut sent,
             )
             .await;
@@ -1768,6 +1787,7 @@ mod tests {
                 http.clone(),
                 http.get(&url).build().unwrap(),
                 Duration::ZERO,
+                GET_ATTEMPTS,
                 &mut sent,
             )
             .await;
@@ -1792,6 +1812,7 @@ mod tests {
                     http.clone(),
                     http.get(&url).build().unwrap(),
                     Duration::ZERO,
+                    GET_ATTEMPTS,
                     &mut sent,
                 )
                 .await;
@@ -1816,6 +1837,7 @@ mod tests {
                 http.clone(),
                 http.get(&url).build().unwrap(),
                 Duration::ZERO,
+                GET_ATTEMPTS,
                 &mut sent,
             )
             .await;
@@ -1826,6 +1848,7 @@ mod tests {
                 http.clone(),
                 http.get(&url).build().unwrap(),
                 Duration::ZERO,
+                GET_ATTEMPTS,
                 &mut sent,
             )
             .await;
