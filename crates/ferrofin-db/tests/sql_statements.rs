@@ -534,3 +534,44 @@ async fn a_swapped_connection_does_not_commit() {
         assert_eq!(count(&pool).await, 0, "the transaction was undone");
     }
 }
+
+/// Why the renderer refuses a bare `?` after a numbered one: SQLite numbers the
+/// last one here 6, and sqlx binds the fourth value to it, because it counts the
+/// parameters that have no number of their own, `?1`, `?3` and `?4` among them.
+#[tokio::test]
+async fn a_bare_placeholder_after_a_numbered_one_gets_another_value() {
+    let mixed = "SELECT ?5, ?2, ?";
+    let mut query = sql::query_as::<(i64, i64, i64)>(mixed);
+    for value in 1..=6_i64 {
+        query = query.bind(value);
+    }
+    let row = query.fetch_one(&pool().await).await.expect("select");
+    assert_eq!(row, (5, 2, 4));
+    assert!(sql::render(mixed).is_err());
+
+    // Below the numbered ones, a bare one gets the value of its own number.
+    let below = "SELECT ?, ?, ?2, ?3";
+    let row: (i64, i64, i64, i64) = sql::query_as(below)
+        .bind(1_i64)
+        .bind(2_i64)
+        .bind(3_i64)
+        .fetch_one(&pool().await)
+        .await
+        .expect("select");
+    assert_eq!(row, (1, 2, 2, 3));
+    assert_eq!(sql::render(below).as_deref(), Ok("SELECT $1, $2, $2, $3"));
+}
+
+/// A text written for PostgreSQL is nothing to SQLite.
+#[tokio::test]
+async fn a_text_written_for_postgres_does_not_run() {
+    const OTHER: &str = "no SQL at all";
+    let pool = pool().await;
+    let added = sql::query(r#"INSERT INTO "Things" ("Id") VALUES (?1)"#).on_postgres(OTHER);
+    added.bind(3_i64).execute(&pool).await.expect("insert");
+    let read = sql::query_as::<Thing>(r#"SELECT "Id", "Name" FROM "Things""#).on_postgres(OTHER);
+    let expected = Thing { id: 3, name: None };
+    assert_eq!(read.fetch_one(&pool).await.expect("a row"), expected);
+    let read = sql::query_scalar::<i64>(r#"SELECT "Id" FROM "Things""#).on_postgres(OTHER);
+    assert_eq!(read.fetch_all(&pool).await.expect("rows"), [3]);
+}
