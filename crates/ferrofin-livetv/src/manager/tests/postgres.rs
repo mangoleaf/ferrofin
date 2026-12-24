@@ -1,16 +1,21 @@
 //! The guide refresh on PostgreSQL beside SQLite: the same lineup and listings
-//! leave the same rows, which the same filters find.
+//! leave the same rows, which the same filters find. Timers are listed in the same
+//! order.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use ferrofin_db::live_tv_clean::{COLUMNS, clean_program};
 use ferrofin_db::test_support::postgres::TestServer;
 use ferrofin_db::test_support::sqlite_test_db;
 use ferrofin_db::{Database, sql};
+use ferrofin_model::live_tv::{
+    BaseTimerInfoDto, SeriesTimerInfoDto, SeriesTimerQuery, TimerInfoDto,
+};
 use ferrofin_traits::options::InternalItemsQuery;
 use ferrofin_traits::stubs::LiveTvManager as _;
 
-use super::{ChannelItemLab, guide_of, item_lab_on, titles};
+use super::{ChannelItemLab, FakeFetcher, guide_of, item_lab_on, manager_on, titles};
 use crate::guide_repository::test_support::{clean_columns, spoil_clean_columns, stored_rows};
 
 const GUIDE: &str = "http://guide/xmltv.xml";
@@ -141,4 +146,63 @@ async fn a_guide_is_stored_and_filtered_as_on_sqlite() {
     assert_eq!(on_sqlite[1][0].len(), 2, "channels");
     assert_eq!(on_sqlite[1][1].len(), 4, "airings");
     assert_eq!(on_postgres, on_sqlite);
+}
+
+/// Timers that tie are listed in the order they were added, also after one of
+/// them was written again, which moves its row in PostgreSQL's table.
+#[tokio::test]
+async fn timers_that_tie_keep_the_order_they_were_added_in() {
+    let Some(databases) = databases().await else {
+        return;
+    };
+    for db in databases {
+        let mgr = manager_on(db, Arc::new(FakeFetcher(HashMap::new())));
+        let base = |id: &str| BaseTimerInfoDto {
+            id: Some(id.to_owned()),
+            name: Some("Same".to_owned()),
+            start_date: "2030-01-01T00:00:00Z".parse().expect("a date"),
+            ..BaseTimerInfoDto::default()
+        };
+        for id in ["c", "a", "b", "c"] {
+            let timer = TimerInfoDto {
+                base: base(id),
+                ..TimerInfoDto::default()
+            };
+            crate::dvr_repository::upsert_timer(&mgr.db, &timer, false)
+                .await
+                .expect("timer");
+            let series = SeriesTimerInfoDto {
+                base: base(id),
+                ..SeriesTimerInfoDto::default()
+            };
+            crate::dvr_repository::upsert_series_timer(&mgr.db, &series, id, None)
+                .await
+                .expect("series timer");
+        }
+        let query = SeriesTimerQuery::default();
+        let series_ids = |timers: Vec<SeriesTimerInfoDto>| -> Vec<String> {
+            let ids = timers.into_iter().filter_map(|timer| timer.base.id);
+            ids.collect()
+        };
+        let timer_ids = |timers: Vec<TimerInfoDto>| -> Vec<String> {
+            let ids = timers.into_iter().filter_map(|timer| timer.base.id);
+            ids.collect()
+        };
+        let published = mgr.get_series_timers(&query).await.expect("rows");
+        let stored = mgr.stored_series_timers(&query).await.expect("rows");
+        for (read, listed) in [
+            ("get_series_timers", series_ids(published)),
+            ("stored_series_timers", series_ids(stored)),
+            (
+                "get_timers",
+                timer_ids(mgr.get_timers().await.expect("rows")),
+            ),
+            (
+                "all_timers",
+                timer_ids(mgr.all_timers().await.expect("rows")),
+            ),
+        ] {
+            assert_eq!(listed, ["c", "a", "b"], "{read}");
+        }
+    }
 }

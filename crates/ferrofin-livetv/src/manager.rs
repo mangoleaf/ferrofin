@@ -6289,7 +6289,7 @@ impl FerrofinLiveTvManager {
     async fn all_timers(&self) -> Result<Vec<TimerInfoDto>, ServiceError> {
         self.json_list(
             "FerrofinLiveTvTimers",
-            r#"SELECT "Id", "Data" FROM "FerrofinLiveTvTimers" ORDER BY "StartDate""#,
+            r#"SELECT "Id", "Data" FROM "FerrofinLiveTvTimers" ORDER BY "StartDate", rowid"#,
         )
         .await
     }
@@ -6395,7 +6395,7 @@ impl FerrofinLiveTvManager {
         let mut timers: Vec<SeriesTimerInfoDto> = self
             .json_list(
                 "FerrofinLiveTvSeriesTimers",
-                r#"SELECT "Id", "Data" FROM "FerrofinLiveTvSeriesTimers""#,
+                r#"SELECT "Id", "Data" FROM "FerrofinLiveTvSeriesTimers" ORDER BY rowid"#,
             )
             .await?;
         sort_series_timers(&mut timers, query);
