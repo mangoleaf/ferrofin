@@ -1057,14 +1057,28 @@ fn every_text_that_starts_like_a_statement_belongs_to_a_call() {
     );
 }
 
+/// Whether the text by hand is a `SELECT`, which takes no write lock, and SQLite's
+/// is none. `On::of` in `sql/postgres.rs` tells one the same way.
+fn is_select_for_another(call: &Call) -> bool {
+    let is_select = |text: &Option<String>| {
+        let word = text.as_deref().and_then(|text| text.trim_start().get(..6));
+        word.is_some_and(|word| word.eq_ignore_ascii_case("SELECT"))
+    };
+    is_select(&call.by_hand) && !is_select(&call.text)
+}
+
 #[test]
 fn every_text_written_by_hand_is_listed() {
     let mut problems = Vec::new();
+    let mut unlocked = Vec::new();
     let mut unused: Vec<_> = BY_HAND.iter().collect();
     for call in Sources::read().calls() {
         let Some(text) = call.text.as_deref().filter(|_| call.by_hand.is_some()) else {
             continue;
         };
+        if is_select_for_another(&call) {
+            unlocked.push(format!("{}:{}: {}", call.file, call.line, one_line(text)));
+        }
         match entry(BY_HAND, &call.file, text) {
             Some(entry) => unused.retain(|other| *other != entry),
             None => problems.push(format!("{}:{}: {}", call.file, call.line, one_line(text))),
@@ -1078,6 +1092,11 @@ fn every_text_written_by_hand_is_listed() {
         "These statements say PostgreSQL's text themselves (`on_postgres`), and nothing keeps it the \
          same as SQLite's. Write one text that both run if you can, or list it in BY_HAND with the \
          reason.",
+    );
+    report(
+        &unlocked,
+        "PostgreSQL's text of these statements starts with SELECT and SQLite's does not. A SELECT runs \
+         without the write lock, so if it writes, start it with a `WITH`.",
     );
 }
 
@@ -1282,6 +1301,21 @@ fn a_text_written_by_hand_goes_with_its_call() {
         .collect();
     let bound = [Some("boolean"), None];
     assert_eq!(found, [(Some("SELECT $1"), &bound[..]), (None, &[None])]);
+}
+
+#[test]
+fn a_select_by_hand_for_a_statement_that_writes_is_found() {
+    let calls = calls_in(
+        r#"
+        sql::query("UPDATE t SET a = 1").on_postgres("select setval('s', 1)");
+        sql::query("WITH x AS (SELECT 1) DELETE FROM t").on_postgres("SELECT(1)");
+        sql::query("UPDATE t SET a = 1").on_postgres("WITH x AS (SELECT 1) SELECT 1");
+        sql::query("SELECT a FROM t").on_postgres("SELECT b FROM t");
+        sql::query("UPDATE t SET a = 1");
+        "#,
+    );
+    let found: Vec<bool> = calls.iter().map(is_select_for_another).collect();
+    assert_eq!(found, [true, true, false, false, false]);
 }
 
 /// One that the reader would miss stops the test instead.
