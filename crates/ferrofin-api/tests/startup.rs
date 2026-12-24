@@ -589,6 +589,23 @@ async fn the_wizards_configuration_save_keeps_one_that_raced_it() {
     assert_eq!(stored.preferred_metadata_language, "");
 }
 
+/// `UpdateInitialConfiguration` is a synchronous action: a client that hangs
+/// up once its request is in does not stop the save.
+#[tokio::test]
+async fn the_wizards_configuration_save_finishes_for_a_client_that_hangs_up() {
+    let config = Arc::new(RacedConfig::default());
+    let request = create_router(state(Arc::new(MemUsers::default()), Arc::clone(&config))).oneshot(
+        Request::builder()
+            .method("POST")
+            .uri("/Startup/Configuration")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"ServerName":"New"}"#))
+            .unwrap(),
+    );
+    config.hang_up_at_the_save(request).await;
+    assert_eq!(config.stored().server_name, "New");
+}
+
 /// C# gates the whole `StartupController` with
 /// `[Authorize(Policy = Policies.FirstTimeSetupOrElevated)]`
 /// (StartupController.cs:18): anonymous while the wizard is incomplete,

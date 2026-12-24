@@ -7083,11 +7083,25 @@ pub const VERIFIED: &[Verified] = &[
         upstream_file: "Jellyfin.Api/Controllers/ItemUpdateController.cs",
         upstream_method: "UpdateItemContentType",
         ferrofin: "handlers/item_update.rs update_item_content_type (GetItemById's 400 for a \
-               nil id) → ferrofin-core library_manager.rs containing_folder_path \
-               (BaseItem/Video/Playlist and the by-name ContainingFolderPath overrides) → \
-               ferrofin-model content_type_overrides.rs with_content_type_override",
-        date: "2026-11-11",
+               nil id) → on handlers.rs run_detached's task, so the synchronous action finishes \
+               for a client that hangs up → ferrofin-core library_manager.rs \
+               containing_folder_path (BaseItem/Video/Playlist and the by-name \
+               ContainingFolderPath overrides) → \
+               configuration_manager.rs edit_configuration (Configuration.ContentTypes = types, \
+               on the document read under the save lock, through ferrofin-model \
+               content_type_overrides.rs with_content_type_override) → commit \
+               (SaveConfiguration, as POST /Startup/Complete's row traces it) → that row's \
+               listeners → 204",
+        date: "2026-12-23",
         divergences: &[
+            "The list is changed on the document read under the save lock, so another item's \
+         override, or any server configuration save, that lands while this one waits is kept; \
+         upstream builds the new list from the live one and then assigns it, so of two requests \
+         at once it can drop one's override. Jellyfin bug not ported.",
+            SERVER_CONFIGURATION_FOLDERS,
+            SERVER_CONFIGURATION_PORT_AUTHORIZED,
+            SERVER_CONFIGURATION_LISTENERS_FIRST,
+            SERVER_CONFIGURATION_RESTART_PENDING,
             "The 400 (nil item id) and 404 (no such item, or one the caller may not see) bodies \
          are Ferrofin's error shape, not upstream's. Fix path: gl-666.",
         ],

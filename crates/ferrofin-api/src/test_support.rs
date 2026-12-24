@@ -1718,6 +1718,9 @@ pub struct RacedConfig {
     stored: std::sync::Mutex<ServerConfiguration>,
     /// How many saves raced so far.
     raced: std::sync::atomic::AtomicI32,
+    save_lock: tokio::sync::Mutex<()>,
+    /// Told when an edit is about to queue on `save_lock`.
+    queued: tokio::sync::Notify,
 }
 
 impl RacedConfig {
@@ -1736,6 +1739,26 @@ impl RacedConfig {
             "a save that landed after the caller's read was undone"
         );
         stored
+    }
+
+    /// Drops `request` while its edit waits on the save lock, as a client that
+    /// hangs up does, then lets an edit that outlived it finish.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the request is answered without waiting on the lock.
+    pub async fn hang_up_at_the_save<T>(&self, request: impl Future<Output = T>) {
+        let held = self.save_lock.lock().await;
+        {
+            let mut request = std::pin::pin!(request);
+            tokio::select! {
+                _ = &mut request => panic!("answered without waiting on the save lock"),
+                () = self.queued.notified() => {}
+            }
+        }
+        drop(held);
+        // The lock is fair: an edit still waiting on it goes first.
+        drop(self.save_lock.lock().await);
     }
 }
 
@@ -1759,6 +1782,8 @@ impl ServerConfigurationManager for RacedConfig {
         Ok(())
     }
     async fn edit_configuration(&self, edit: ConfigurationEdit<'_>) -> Result<(), ServiceError> {
+        self.queued.notify_one();
+        let _save = self.save_lock.lock().await;
         edit(&mut self.stored.lock().expect("configuration"));
         Ok(())
     }

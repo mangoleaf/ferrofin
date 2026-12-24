@@ -2209,18 +2209,16 @@ impl SaveRequest {
                 .map_err(|err| ServiceError::backend(format!("settings save failed: {err}")))??
         };
 
-        // Read just before it is written, so a Dashboard save made while the
-        // file was staged is not written over.
+        // Edited as it is stored once the file is staged, so a Dashboard save
+        // made meanwhile is not written over.
         let mut applied_now = Vec::new();
         if !stored.is_empty() {
-            let current = self.configuration.configuration().await?;
-            let (configuration, keys) = save::configure(&current, &stored);
-            if !keys.is_empty() {
-                self.configuration
-                    .update_configuration(&configuration)
-                    .await?;
-                applied_now = keys;
-            }
+            self.configuration
+                .edit_configuration(Box::new(|configuration| {
+                    applied_now = save::configure(configuration, &stored);
+                    !applied_now.is_empty()
+                }))
+                .await?;
         }
         let saved = match staged {
             Some(staged) => tokio::task::spawn_blocking(move || staged.commit())

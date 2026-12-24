@@ -1264,20 +1264,21 @@ impl FerrofinPluginManager {
                 if legacy.is_empty() {
                     return Ok(());
                 }
-                let current = config.configuration().await?;
-                let mut merged = current.plugin_repositories.clone();
-                for repo in legacy {
-                    if !merged.iter().any(|existing| existing.url == repo.url) {
-                        merged.push(repo);
-                    }
-                }
-                tracing::info!(
-                    count = merged.len(),
-                    "migrated plugin repositories from state.json into the server configuration"
-                );
-                let mut updated = (*current).clone();
-                updated.plugin_repositories = merged;
-                config.update_configuration(&updated).await?;
+                config
+                    .edit_configuration(Box::new(|configuration| {
+                        let merged = &mut configuration.plugin_repositories;
+                        for repo in legacy {
+                            if !merged.iter().any(|existing| existing.url == repo.url) {
+                                merged.push(repo);
+                            }
+                        }
+                        tracing::info!(
+                            count = merged.len(),
+                            "migrated plugin repositories from state.json into the server configuration"
+                        );
+                        true
+                    }))
+                    .await?;
                 let state = self.state.lock().expect("plugin state lock poisoned");
                 self.persist(&state)
             })
@@ -1919,9 +1920,12 @@ impl PluginManager for FerrofinPluginManager {
             return self.persist(&state);
         };
         self.migrate_legacy_repositories(config.as_ref()).await?;
-        let mut updated = (*config.configuration().await?).clone();
-        updated.plugin_repositories = repositories;
-        config.update_configuration(&updated).await
+        config
+            .edit_configuration(Box::new(|configuration| {
+                configuration.plugin_repositories = repositories;
+                true
+            }))
+            .await
     }
 
     async fn list_packages(&self) -> Result<Vec<PackageInfo>, ServiceError> {
@@ -3555,6 +3559,50 @@ mod tests {
         let persisted: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("state.json")).unwrap()).unwrap();
         assert_eq!(persisted["repositories"], serde_json::json!([]));
+    }
+
+    /// The repositories are one member of the server configuration: a save of
+    /// another that lands while theirs waits for the save lock is kept, by
+    /// `POST /Repositories` and by the one-shot move out of `state.json`.
+    #[rstest::rstest]
+    #[case::set(false)]
+    #[case::migrated(true)]
+    #[tokio::test]
+    async fn saving_the_repositories_keeps_a_save_committed_first(#[case] legacy: bool) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let added = repo("Added", "https://added.test/m.json");
+        if legacy {
+            std::fs::write(
+                dir.path().join("state.json"),
+                serde_json::json!({"enabled": {}, "repositories": [&added]}).to_string(),
+            )
+            .unwrap();
+        }
+        let config = std::sync::Arc::new(
+            crate::configuration_manager::FerrofinServerConfigurationManager::load(
+                crate::app_paths::test_paths(dir.path()),
+            )
+            .await
+            .expect("load"),
+        );
+        let mgr = FerrofinPluginManager::new(Vec::new(), dir.path().to_path_buf())
+            .with_configuration(config.clone());
+        let save = async {
+            if legacy {
+                mgr.get_repositories().await.map(drop)
+            } else {
+                mgr.set_repositories(vec![added.clone()]).await
+            }
+        };
+        config
+            .commit_ahead_of(save, |configuration| {
+                configuration.server_name = "saved first".to_owned();
+            })
+            .await
+            .expect("saved");
+        let saved = config.snapshot();
+        assert_eq!(saved.plugin_repositories.last(), Some(&added));
+        assert_eq!(saved.server_name, "saved first");
     }
 
     #[tokio::test]
