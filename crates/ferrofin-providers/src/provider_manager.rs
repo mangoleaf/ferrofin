@@ -2850,6 +2850,36 @@ impl LocalProviderManager {
         }
     }
 
+    /// Makes `edit`'s change to the item's stored images. An image list saved
+    /// between the read and the write is not overwritten: `edit` runs again on
+    /// the rows as they are then. Returns whether the rows were saved.
+    async fn edit_stored_images(
+        &self,
+        item_id: Uuid,
+        mut edit: impl FnMut(&mut Vec<ItemImageInfo>) + Send,
+    ) -> Result<bool, ServiceError> {
+        let Some(store) = &self.image_store else {
+            return Ok(false);
+        };
+        loop {
+            let Some(stored) = self.stored_images(item_id).await else {
+                return Ok(false);
+            };
+            let mut images = stored.clone();
+            edit(&mut images);
+            if images == stored {
+                return Ok(false);
+            }
+            if store
+                .save_item_images_if_unchanged(item_id, &stored, &images)
+                .await?
+            {
+                return Ok(true);
+            }
+            tracing::debug!(%item_id, "the item's images changed before the save; starting over");
+        }
+    }
+
     /// The refresh behind [`refresh_full_item`](ProviderManager::refresh_full_item)
     /// / [`refresh_single_item`](ProviderManager::refresh_single_item), for the
     /// items the library scan does not refresh: the ones with no file of their
@@ -3634,15 +3664,15 @@ impl LocalProviderManager {
     ///
     /// The measuring reads files, so the rows are read again before they are
     /// written, and only the measured and dropped ones still as they were read
-    /// change: an image saved before that second read stays. Returns whether
-    /// the rows were saved.
+    /// change: an image saved meanwhile stays. Returns whether the rows were
+    /// saved.
     async fn update_images(
         &self,
         item_id: Uuid,
         update_type: ItemUpdateType,
     ) -> Result<bool, ServiceError> {
         use crate::image_metadata::{fill_image_metadata, image_needs_refresh};
-        let (Some(processor), Some(store)) = (&self.image_processor, &self.image_store) else {
+        let Some(processor) = &self.image_processor else {
             return Ok(false);
         };
         let force = matches!(
@@ -3701,23 +3731,19 @@ impl LocalProviderManager {
         }
         // A row saved meanwhile, or changed since it was read, is not one
         // measured here: it stays as it is now.
-        let Some(stored) = self.stored_images(item_id).await else {
-            return Ok(false);
-        };
-        let images: Vec<ItemImageInfo> = stored
-            .iter()
-            .filter_map(|row| {
-                changes
-                    .iter()
-                    .find(|(original, _)| original == row)
-                    .map_or_else(|| Some(row.clone()), |(_, new)| new.clone())
-            })
-            .collect();
-        if images == stored {
-            return Ok(false);
-        }
-        store.save_item_images(item_id, &images).await?;
-        Ok(true)
+        self.edit_stored_images(item_id, |images| {
+            images.retain_mut(
+                |row| match changes.iter().find(|(original, _)| original == row) {
+                    Some((_, Some(measured))) => {
+                        row.clone_from(measured);
+                        true
+                    }
+                    Some((_, None)) => false,
+                    None => true,
+                },
+            );
+        })
+        .await
     }
 
     /// [`remove_images`](crate::local_images::remove_images) over the item's
@@ -3729,27 +3755,34 @@ impl LocalProviderManager {
         item_id: Uuid,
         row: &BaseItemEntity,
     ) -> Result<bool, ServiceError> {
-        let (Some(store), Some(root)) = (&self.image_store, &self.metadata_dir) else {
+        let Some(root) = &self.metadata_dir else {
             return Ok(false);
         };
-        let Some(mut images) = self.stored_images(item_id).await.filter(|i| !i.is_empty()) else {
+        if self
+            .stored_images(item_id)
+            .await
+            .is_none_or(|images| images.is_empty())
+        {
             return Ok(false);
-        };
+        }
         let folders = crate::local_images::internal_metadata_dirs(&root.resolve(), item_id);
         let beside = match &self.image_saver {
             Some(saver) => saver.beside_art(row).await?,
             None => None,
         };
-        if !crate::local_images::remove_images(
-            &mut images,
-            &folders,
-            &item_id.to_string(),
-            beside.as_ref(),
-        ) {
-            return Ok(false);
-        }
-        store.save_item_images(item_id, &images).await?;
-        Ok(true)
+        // Kept across a second run: the image list may have dropped the rows
+        // of the files the first one deleted.
+        let mut removed = false;
+        self.edit_stored_images(item_id, |images| {
+            removed |= crate::local_images::remove_images(
+                images,
+                &folders,
+                &item_id.to_string(),
+                beside.as_ref(),
+            );
+        })
+        .await?;
+        Ok(removed)
     }
 
     /// `ImageProvider.ValidateImages` for a season with no folder of its own:
@@ -3774,7 +3807,7 @@ impl LocalProviderManager {
         {
             return Ok(false);
         }
-        let (Some(items), Some(store)) = (&self.items, &self.image_store) else {
+        let Some(items) = &self.items else {
             return Ok(false);
         };
         let Some(series_id) = row
@@ -3804,14 +3837,10 @@ impl LocalProviderManager {
         if found.is_empty() {
             return Ok(false);
         }
-        let Some(mut images) = self.stored_images(item_id).await else {
-            return Ok(false);
-        };
-        if !merge_local_images(&mut images, &found) {
-            return Ok(false);
-        }
-        store.save_item_images(item_id, &images).await?;
-        Ok(true)
+        self.edit_stored_images(item_id, |images| {
+            merge_local_images(images, &found);
+        })
+        .await
     }
 
     /// Remote and dynamic image providers share one ordered acquisition pass,
@@ -9255,8 +9284,19 @@ mod tests {
         copied: std::sync::Mutex<Vec<(Vec<Uuid>, bool, bool)>>,
         /// Each refresh `copy_owner_metadata_to_extras` was asked for.
         extras_copied: std::sync::Mutex<Vec<OwnerExtrasRefresh>>,
-        /// Refuses every `save_item_images`, as a store that cannot write.
+        /// Refuses every image list save, as a store that cannot write.
         fail_image_saves: bool,
+        /// The rows another save stores just before the next image list save
+        /// that compares.
+        saved_meanwhile: std::sync::Mutex<Option<Vec<(Uuid, ItemImageInfo)>>>,
+    }
+
+    impl RecordingStore {
+        /// The images stored now.
+        fn stored(&self) -> Vec<ItemImageInfo> {
+            let images = self.images.lock().unwrap();
+            images.iter().map(|(_, image)| image.clone()).collect()
+        }
     }
 
     #[async_trait]
@@ -9273,6 +9313,22 @@ mod tests {
             stored.retain(|(id, _)| *id != item_id);
             stored.extend(images.iter().cloned().map(|image| (item_id, image)));
             Ok(())
+        }
+        async fn save_item_images_if_unchanged(
+            &self,
+            item_id: Uuid,
+            expected: &[ItemImageInfo],
+            images: &[ItemImageInfo],
+        ) -> Result<bool, ServiceError> {
+            if let Some(rows) = self.saved_meanwhile.lock().unwrap().take() {
+                *self.images.lock().unwrap() = rows;
+            }
+            let stored = self.scan_stored_links(&[item_id]).await?;
+            if stored.is_none_or(|stored| stored[&item_id].images != expected) {
+                return Ok(false);
+            }
+            self.save_item_images(item_id, images).await?;
+            Ok(true)
         }
         async fn scan_stored_links(
             &self,
@@ -13984,6 +14040,59 @@ mod tests {
         assert_eq!(saved[2], thumb, "the image saved meanwhile stays");
     }
 
+    /// gl-2262: a refresh that replaces the images deletes their files first
+    /// and saves the new rows later, often under an old path. An image list
+    /// that found the files gone drops only the rows it read, even when the
+    /// refresh saves between its last read and its write, and what it measured
+    /// still lands.
+    #[tokio::test]
+    async fn images_saved_just_before_the_measured_ones_are_written_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(RecordingStore::default());
+        let item = Uuid::from_u128(0x2262);
+        let old = stored_image(
+            dir.path(),
+            "backdrop.png",
+            ImageType::Backdrop,
+            (7, 7),
+            Some("B"),
+        );
+        std::fs::remove_file(&old.path).unwrap();
+        let logo = stored_image(dir.path(), "logo.png", ImageType::Logo, (0, 0), None);
+        let new = ItemImageInfo {
+            date_modified: old.date_modified + chrono::TimeDelta::seconds(5),
+            ..old.clone()
+        };
+        let thumb = stored_image(
+            dir.path(),
+            "landscape.png",
+            ImageType::Thumb,
+            (7, 7),
+            Some("T"),
+        );
+        store
+            .images
+            .lock()
+            .unwrap()
+            .extend([(item, old), (item, logo.clone())]);
+        *store.saved_meanwhile.lock().unwrap() = Some(vec![
+            (item, new.clone()),
+            (item, logo.clone()),
+            (item, thumb.clone()),
+        ]);
+        measuring(&store, dir.path(), Some((120, 180)), Some("NEW"))
+            .update_outdated_images(item)
+            .await
+            .expect("update");
+        let logo = ItemImageInfo {
+            width: 120,
+            height: 180,
+            blur_hash: Some("NEW".to_owned()),
+            ..logo
+        };
+        assert_eq!(store.stored(), [new, logo, thumb]);
+    }
+
     /// As upstream, a size that cannot be read is stored 0x0, and a blurhash
     /// that cannot be computed is empty (as a 0x0 image's is).
     #[rstest::rstest]
@@ -16089,6 +16198,46 @@ mod tests {
         }
     }
 
+    /// An image saved while "Replace all metadata" removes the item's own ones
+    /// stays: only the removed rows go.
+    #[tokio::test]
+    async fn an_image_saved_while_the_own_ones_are_removed_stays() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let item_id = Uuid::new_v4();
+        let ours = crate::local_images::own_art_dir(tmp.path(), item_id);
+        std::fs::create_dir_all(&ours).expect("dir");
+        let poster = stored_image(&ours, "poster.jpg", ImageType::Primary, (1, 1), Some("P"));
+        let logo = stored_image(tmp.path(), "logo.png", ImageType::Logo, (1, 1), Some("L"));
+        let mut stored = row("Genre", "Crime");
+        stored.id = item_id.to_string();
+        stored.date_last_refreshed = Some(chrono::Utc::now());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let store = Arc::new(RecordingStore::default());
+        store.images.lock().unwrap().push((item_id, poster.clone()));
+        *store.saved_meanwhile.lock().unwrap() =
+            Some(vec![(item_id, poster), (item_id, logo.clone())]);
+        LocalProviderManager::default()
+            .with_remote_images(
+                Arc::new(crate::tmdb::TmdbClient::new()),
+                Arc::new(FakeItems {
+                    rows: HashMap::from([(item_id, stored)]),
+                    seen: tx,
+                }),
+            )
+            .with_image_store(Arc::clone(&store) as _, tmp.path().to_path_buf())
+            .refresh_single_item(
+                item_id,
+                &Opts {
+                    remove_old_metadata: true,
+                    replace_all_images: true,
+                    ..Opts::default()
+                },
+            )
+            .await
+            .expect("refresh");
+        assert_eq!(store.stored(), [logo]);
+    }
+
     /// A season with no folder of its own (a virtual season) refreshes here,
     /// through its series' TMDB season, by the refresh decision and mode: a
     /// Default refresh of a season already refreshed asks nothing, "Search
@@ -16588,6 +16737,34 @@ mod tests {
             .expect("second refresh");
         assert_eq!(update, ItemUpdateType::None);
         assert_eq!(season.store.saved.lock().expect("lock").len(), 1);
+    }
+
+    /// An image saved just before the series folder's artwork is written stays:
+    /// the artwork merges onto the rows as they are then.
+    #[tokio::test]
+    async fn an_image_saved_while_a_seasons_artwork_is_merged_stays() {
+        let season = SeriesArtSeason::new(ferrofin_model::configuration::LibraryOptions::default());
+        let banner = ItemImageInfo {
+            path: "https://img.example/banner.jpg".to_owned(),
+            image_type: ImageType::Banner,
+            ..ItemImageInfo::default()
+        };
+        let mut rows = season.store.images.lock().expect("lock").clone();
+        rows.push((season.season_id, banner.clone()));
+        *season.store.saved_meanwhile.lock().expect("lock") = Some(rows);
+        season
+            .mgr
+            .refresh_single_item(season.season_id, &Opts::default())
+            .await
+            .expect("refresh");
+        assert_eq!(
+            season.images(),
+            [
+                (season.art("season01-poster.jpg"), ImageType::Primary),
+                (banner.path, ImageType::Banner),
+                (season.art("season01-fanart.jpg"), ImageType::Backdrop),
+            ]
+        );
     }
 
     /// A local image validation that fails (here the image store refuses the
