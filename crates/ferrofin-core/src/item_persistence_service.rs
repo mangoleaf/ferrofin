@@ -5342,22 +5342,7 @@ pub(crate) async fn rekey_rows_at(
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-    // Read off the schema, so a table added later moves too.
-    let mut references: Vec<RekeyReference> = sql::query_as(
-        r#"SELECT m."name", p."from", upper(p."on_delete") = 'CASCADE'
-           FROM "sqlite_master" m
-           JOIN pragma_foreign_key_list(m."name") p
-           WHERE m."type" = 'table' AND p."table" = 'BaseItems' COLLATE NOCASE
-             AND (p."to" IS NULL OR p."to" = 'Id' COLLATE NOCASE)"#,
-    )
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(db_err)?;
-    references.extend(
-        REKEY_LOOSE_REFERENCES
-            .iter()
-            .map(|(table, column)| ((*table).to_owned(), (*column).to_owned(), false)),
-    );
+    let references = rekey_references(&mut tx).await.map_err(db_err)?;
     let mut done = Vec::new();
     for (i, m) in moves.iter().enumerate() {
         // One savepoint per move: a move that fails is undone alone and
@@ -5475,6 +5460,35 @@ const REKEY_PATH_COLUMNS: [(&str, &str); 3] = [
     ("Chapters", "ImagePath"),
 ];
 
+/// What a re-key carries: every foreign key on `BaseItems`, read off the schema
+/// so that a table added later moves too, and [`REKEY_LOOSE_REFERENCES`].
+async fn rekey_references(conn: &mut sql::Conn<'_>) -> Result<Vec<RekeyReference>, sqlx::Error> {
+    let mut references: Vec<RekeyReference> = sql::query_as(
+        r#"SELECT m."name", p."from", upper(p."on_delete") = 'CASCADE'
+           FROM "sqlite_master" m
+           JOIN pragma_foreign_key_list(m."name") p
+           WHERE m."type" = 'table' AND p."table" = 'BaseItems' COLLATE NOCASE
+             AND (p."to" IS NULL OR p."to" = 'Id' COLLATE NOCASE)"#,
+    )
+    // By hand: each database keeps its foreign keys in a catalog of its own, so no
+    // text reads both, and a rule would serve this one statement.
+    .on_postgres(
+        r#"SELECT c.relname::text, a.attname::text, f.confdeltype = 'c'
+           FROM pg_constraint f
+           JOIN pg_class c ON c.oid = f.conrelid
+           JOIN pg_attribute a ON a.attrelid = f.conrelid AND a.attnum = f.conkey[1]
+           WHERE f.contype = 'f' AND f.confrelid = '"BaseItems"'::regclass"#,
+    )
+    .fetch_all(conn)
+    .await?;
+    references.extend(
+        REKEY_LOOSE_REFERENCES
+            .iter()
+            .map(|(table, column)| ((*table).to_owned(), (*column).to_owned(), false)),
+    );
+    Ok(references)
+}
+
 /// One [`ItemPersistenceService::rekey_items`] move and the merges into its
 /// target, inside the caller's transaction: `false` when the old id is not
 /// stored or the new one is (for a merge alone, `from` = `to`: when it is
@@ -5576,46 +5590,20 @@ async fn merge_one(
         crate::intro_skipper_repository::listable_type(&loser_type),
     )
     .await?;
-    for (table, column, cascades) in references
+    for reference in references
         .iter()
         .filter(|(table, ..)| !table.eq_ignore_ascii_case("UserData"))
     {
-        let mut statements = Vec::new();
-        if column.eq_ignore_ascii_case("ItemId") {
-            // The loser's own data: a cascading key deletes it with the row;
-            // what has none moves where the target has none, else goes.
-            if *cascades {
-                continue;
-            }
-            let held = format!(r#"SELECT EXISTS (SELECT 1 FROM "{table}" WHERE "ItemId" = ?1)"#);
-            let held: bool = sql::query_scalar(sql::AssertSqlSafe(held))
+        let (table, column, cascades) = reference;
+        let mut held = false;
+        if !cascades && column.eq_ignore_ascii_case("ItemId") {
+            let sql = format!(r#"SELECT EXISTS (SELECT 1 FROM "{table}" WHERE "ItemId" = ?1)"#);
+            held = sql::query_scalar(sql::AssertSqlSafe(sql))
                 .bind(&into)
                 .fetch_one(&mut *conn)
                 .await?;
-            if !held {
-                statements.push(format!(
-                    r#"UPDATE OR IGNORE "{table}" SET "ItemId" = ?1 WHERE "ItemId" = ?2"#
-                ));
-            }
-            statements.push(format!(r#"DELETE FROM "{table}" WHERE "ItemId" = ?2"#));
-        } else if table.eq_ignore_ascii_case("BaseItems") {
-            statements.push(format!(
-                r#"UPDATE "BaseItems" SET "{column}" = ?1 WHERE "{column}" = ?2"#
-            ));
-        } else {
-            if column.eq_ignore_ascii_case("ChildId") {
-                // A container that already holds the target drops the loser.
-                statements.push(format!(
-                    r#"DELETE FROM "{table}" WHERE "ChildId" = ?2 AND "ParentId" IN
-                         (SELECT "ParentId" FROM "{table}" WHERE "ChildId" = ?1)"#
-                ));
-            }
-            statements.push(format!(
-                r#"UPDATE OR IGNORE "{table}" SET "{column}" = ?1 WHERE "{column}" = ?2"#
-            ));
-            statements.push(format!(r#"DELETE FROM "{table}" WHERE "{column}" = ?2"#));
         }
-        for sql in statements {
+        for sql in merge_statements(reference, held) {
             sql::query(sql::AssertSqlSafe(sql))
                 .bind(&into)
                 .bind(&from)
@@ -5659,6 +5647,43 @@ async fn merge_one(
             .await?;
     }
     Ok(())
+}
+
+/// How [`merge_one`] carries the rows of one reference from item `?2` to item
+/// `?1`. `held`, read only for an `ItemId` that does not cascade, is whether the
+/// table has rows of `?1` already.
+fn merge_statements((table, column, cascades): &RekeyReference, held: bool) -> Vec<String> {
+    let mut statements = Vec::new();
+    if column.eq_ignore_ascii_case("ItemId") {
+        // The loser's own data: a cascading key deletes it with the row;
+        // what has none moves where the target has none, else goes.
+        if *cascades {
+            return statements;
+        }
+        if !held {
+            statements.push(format!(
+                r#"UPDATE OR IGNORE "{table}" SET "ItemId" = ?1 WHERE "ItemId" = ?2"#
+            ));
+        }
+        statements.push(format!(r#"DELETE FROM "{table}" WHERE "ItemId" = ?2"#));
+    } else if table.eq_ignore_ascii_case("BaseItems") {
+        statements.push(format!(
+            r#"UPDATE "BaseItems" SET "{column}" = ?1 WHERE "{column}" = ?2"#
+        ));
+    } else {
+        if column.eq_ignore_ascii_case("ChildId") {
+            // A container that already holds the target drops the loser.
+            statements.push(format!(
+                r#"DELETE FROM "{table}" WHERE "ChildId" = ?2 AND "ParentId" IN
+                     (SELECT "ParentId" FROM "{table}" WHERE "ChildId" = ?1)"#
+            ));
+        }
+        statements.push(format!(
+            r#"UPDATE OR IGNORE "{table}" SET "{column}" = ?1 WHERE "{column}" = ?2"#
+        ));
+        statements.push(format!(r#"DELETE FROM "{table}" WHERE "{column}" = ?2"#));
+    }
+    statements
 }
 
 /// [`merge_one`]'s user data: `loser`'s rows move to `to`, its guid-keyed
@@ -8554,6 +8579,44 @@ mod tests {
             store.pending_child_metadata_ids().await.unwrap(),
             Vec::<Uuid>::new()
         );
+    }
+
+    /// The renderer lists the tables whose rows an `UPDATE OR IGNORE` may move, and
+    /// refuses another only when the statement runs, on PostgreSQL alone.
+    #[tokio::test]
+    async fn every_reference_of_a_merge_is_rendered_for_postgres() {
+        let db = test_db().await;
+        let mut tx = db.writer().begin_write().await.unwrap();
+        let references = super::rekey_references(&mut tx).await.unwrap();
+        assert!(references.len() > super::REKEY_LOOSE_REFERENCES.len());
+        let refused: Vec<_> = references
+            .iter()
+            .flat_map(|reference| super::merge_statements(reference, false))
+            .filter_map(|sql| sql::render(&sql).err())
+            .collect();
+        assert!(refused.is_empty(), "{refused:#?}");
+    }
+
+    mod postgres {
+        use ferrofin_db::test_support::postgres::TestServer;
+        use ferrofin_db::test_support::sqlite_test_db;
+
+        /// PostgreSQL's catalog names the references SQLite's schema does.
+        #[tokio::test]
+        async fn a_merge_finds_the_references_it_finds_on_sqlite() {
+            let Some(server) = TestServer::from_env() else {
+                return;
+            };
+            let postgres = server.migrated().await.open().await;
+            let mut found = Vec::new();
+            for db in [sqlite_test_db().await, postgres] {
+                let mut tx = db.writer().begin_write().await.unwrap();
+                let mut references = super::super::rekey_references(&mut tx).await.unwrap();
+                references.sort_unstable();
+                found.push(references);
+            }
+            assert_eq!(found[0], found[1], "SQLite, PostgreSQL");
+        }
     }
 
     /// One stored column of row `id`, as text.

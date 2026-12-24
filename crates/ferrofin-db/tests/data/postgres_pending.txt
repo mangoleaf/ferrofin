@@ -5,8 +5,6 @@
 # crates/ferrofin-core/src/item_persistence_service.rs
 - SQLite's own table sqlite_sequence
   SELECT "seq" FROM "sqlite_sequence" WHERE "name" = 'FerrofinUserDataRetentionSnapshots'
-- SQLite's own table sqlite_master
-  SELECT m."name", p."from", upper(p."on_delete") = 'CASCADE' FROM "sqlite_master" m JOIN pragma_foreign_key_list(m."name") p WHERE m."type" = 'table' AND p."table" = 'BaseItems' COLLATE NOCASE AND (p."to" IS NULL OR p."to" = 'Id' COLLATE NOCASE)
 
 # crates/ferrofin-core/src/item_repository.rs
 - PostgreSQL: recursive query "chain" column 1 has collation "default" in non-recursive term but collation "C" overall
