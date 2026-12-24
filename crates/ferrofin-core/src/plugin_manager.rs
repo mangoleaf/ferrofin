@@ -33,9 +33,10 @@ use uuid::Uuid;
 
 use ferrofin_traits::configuration::ServerConfigurationManager;
 use ferrofin_traits::error::ServiceError;
+use ferrofin_traits::events::PLUGIN_INSTALLATION_CANCELLED;
 use ferrofin_traits::plugins::{
     PluginArtifactValidator, PluginDescriptor, PluginImage, PluginImageSource, PluginManager,
-    PluginUpdateInfo,
+    PluginUpdateInfo, ValidatedArtifact,
 };
 use ferrofin_util::string_extensions::equals_ordinal_ignore_case;
 
@@ -357,6 +358,24 @@ fn copy_missing(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The `InstallationInfo` `GetCompatibleVersions` builds for `version` of
+/// `package`, downloaded from `source_url`.
+fn installation_info(
+    package: &PackageInfo,
+    version: &VersionInfo,
+    source_url: &str,
+) -> InstallationInfo {
+    InstallationInfo {
+        id: package.id,
+        name: Some(package.name.clone()),
+        version: Some(version.version_number.clone()),
+        changelog: version.changelog.clone(),
+        source_url: Some(source_url.to_owned()),
+        checksum: version.checksum.clone(),
+        package_info: Some(package.clone()),
+    }
+}
+
 /// The image [`stored_image`] finds in `dir`, served from its file and typed
 /// by its extension, as `GetPluginImage` serves a manifest's `ImagePath`
 /// (`PhysicalFile(imagePath, MimeTypes.GetMimeType(imagePath))`).
@@ -482,6 +501,10 @@ pub struct FerrofinPluginManager {
     /// The packages installed since the boot (`_completedInstallationsInternal`),
     /// reported by [`PluginManager::completed_installations`].
     completed: Mutex<Vec<InstallationInfo>>,
+    /// The running installs a cancel can stop, by package id, in the order
+    /// they started (`_currentInstallations`). One whose receiver is closed or
+    /// gone can no longer be cancelled; the next install or cancel drops it.
+    current: Mutex<Vec<(Uuid, tokio::sync::oneshot::Sender<()>)>>,
     /// The `(plugin, setting)` pairs whose stored fraction a read has rounded
     /// and warned about since the boot ([`round_stored_fractions`]): a read
     /// runs per request (the skip button's), so each warns once.
@@ -555,6 +578,7 @@ impl FerrofinPluginManager {
             restart_required: Mutex::default(),
             offered_items: None,
             completed: Mutex::default(),
+            current: Mutex::default(),
             rounded_warned: Mutex::default(),
         }
     }
@@ -1008,27 +1032,95 @@ impl FerrofinPluginManager {
         }
     }
 
-    /// Records a finished install (`_completedInstallationsInternal.Add`): the
-    /// `InstallationInfo` `GetCompatibleVersions` built for `version` of
-    /// `package`, downloaded from `source_url`.
-    fn record_completed_installation(
+    /// The running installs, without those that ended.
+    fn current_installations(
         &self,
-        package: &PackageInfo,
-        version: &VersionInfo,
-        source_url: &str,
-    ) {
-        self.completed
+    ) -> std::sync::MutexGuard<'_, Vec<(Uuid, tokio::sync::oneshot::Sender<()>)>> {
+        let mut current = self
+            .current
             .lock()
-            .expect("completed installations lock poisoned")
-            .push(InstallationInfo {
-                id: package.id,
-                name: Some(package.name.clone()),
-                version: Some(version.version_number.clone()),
-                changelog: version.changelog.clone(),
-                source_url: Some(source_url.to_owned()),
-                checksum: version.checksum.clone(),
-                package_info: Some(package.clone()),
-            });
+            .expect("current installations lock poisoned");
+        current.retain(|(_, cancel)| !cancel.is_closed());
+        current
+    }
+
+    /// Lets [`cancel_installation`](PluginManager::cancel_installation) stop
+    /// the install of `package_id` that is starting: the receiver resolves
+    /// when it does, and dropping or closing it ends the tracking.
+    fn track_installation(&self, package_id: Uuid) -> tokio::sync::oneshot::Receiver<()> {
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        self.current_installations().push((package_id, cancel));
+        cancelled
+    }
+
+    /// Steps 3 to 5 of an install, all that a cancel can stop: downloads
+    /// `chosen`'s artifact and proves it is the plugin the catalog lists.
+    /// Returns it with its sha256 and what it says about itself.
+    async fn fetch_artifact(
+        &self,
+        validator: &dyn PluginArtifactValidator,
+        package: &PackageInfo,
+        name: &str,
+        chosen: &VersionInfo,
+        source_url: &str,
+    ) -> Result<(Vec<u8>, String, ValidatedArtifact), ServiceError> {
+        // 3–4. Download (HTTPS required, size-capped) and verify integrity.
+        // The http-loopback exemption is granted only when *this version's
+        // own repository* is loopback (a dev rig) — `repository_url` is
+        // stamped by `list_packages` from the repo actually fetched, so a
+        // remote manifest can neither claim it nor ride a loopback repo
+        // configured alongside it. See `require_https`.
+        let loopback_ok = is_loopback_url(&chosen.repository_url);
+        let bytes = download_and_verify(
+            source_url,
+            name,
+            chosen,
+            loopback_ok,
+            self.max_download_bytes,
+            PACKAGE_DOWNLOAD_TIMEOUT,
+        )
+        .await?;
+
+        // 4b. A published version is immutable: if this guid+version was
+        //     installed before, the artifact must be byte-identical, so a
+        //     compromised repository cannot silently swap the code under a
+        //     version the admin already vetted.
+        let digest = sha256_hex(&bytes);
+        self.refuse_mutated_version(package.id, name, &chosen.version, &digest)?;
+
+        // 5. Validate the artifact is a real plugin component and that its
+        //    self-reported id matches the catalog guid (otherwise enable/
+        //    disable/uninstall would target a different identity than the
+        //    loader registers on boot).
+        let artifact = validator.validate(&bytes).await?;
+        if artifact.id != package.id {
+            return Err(ServiceError::invalid_input(format!(
+                "artifact reports plugin id {}, catalog says {} — refusing",
+                artifact.id, package.id
+            )));
+        }
+        Ok((bytes, digest, artifact))
+    }
+
+    /// Logs and publishes a cancelled install
+    /// (`PluginInstallationCancelledEventArgs`).
+    async fn announce_cancelled(&self, installation: &InstallationInfo) {
+        tracing::info!(
+            package = installation.name,
+            version = installation.version,
+            plugin = %installation.id,
+            "package installation cancelled"
+        );
+        let Some(events) = &self.events else { return };
+        let Ok(payload) = serde_json::to_string(installation) else {
+            return;
+        };
+        if let Err(error) = events
+            .publish(PLUGIN_INSTALLATION_CANCELLED, &payload)
+            .await
+        {
+            tracing::debug!(%error, plugin = %installation.id, "cancelled installation not announced");
+        }
     }
 
     /// Records an installed plugin's declared egress (best-effort persist).
@@ -1715,41 +1807,27 @@ impl PluginManager for FerrofinPluginManager {
             }
         }
 
-        // 3–4. Download (HTTPS required, size-capped) and verify integrity.
-        // The http-loopback exemption is granted only when *this version's
-        // own repository* is loopback (a dev rig) — `repository_url` is
-        // stamped by `list_packages` from the repo actually fetched, so a
-        // remote manifest can neither claim it nor ride a loopback repo
-        // configured alongside it. See `require_https`.
-        let loopback_ok = is_loopback_url(&chosen.repository_url);
-        let bytes = download_and_verify(
-            source_url,
-            name,
-            chosen,
-            loopback_ok,
-            self.max_download_bytes,
-            PACKAGE_DOWNLOAD_TIMEOUT,
-        )
-        .await?;
+        // From here until the artifact proves valid, a cancel stops the install.
+        let installation = installation_info(package, chosen, source_url);
+        let mut cancelled = self.track_installation(package.id);
 
-        // 4b. A published version is immutable: if this guid+version was
-        //     installed before, the artifact must be byte-identical, so a
-        //     compromised repository cannot silently swap the code under a
-        //     version the admin already vetted.
-        let digest = sha256_hex(&bytes);
-        self.refuse_mutated_version(package.id, name, &chosen.version, &digest)?;
-
-        // 5. Validate the artifact is a real plugin component and that its
-        //    self-reported id matches the catalog guid (otherwise enable/
-        //    disable/uninstall would target a different identity than the
-        //    loader registers on boot).
-        let artifact = validator.validate(&bytes).await?;
-        if artifact.id != package.id {
-            return Err(ServiceError::invalid_input(format!(
-                "artifact reports plugin id {}, catalog says {} — refusing",
-                artifact.id, package.id
+        let prepare = self.fetch_artifact(validator.as_ref(), package, name, chosen, source_url);
+        let prepared = tokio::select! {
+            biased;
+            Ok(()) = &mut cancelled => None,
+            prepared = prepare => Some(prepared?),
+        };
+        // `close` turns every later cancel into a no-op; `try_recv` then finds
+        // the one that came as the artifact proved valid.
+        cancelled.close();
+        let Some((bytes, digest, artifact)) = prepared.filter(|_| cancelled.try_recv().is_err())
+        else {
+            self.announce_cancelled(&installation).await;
+            return Err(ServiceError::Cancelled(format!(
+                "installation of package {name} v{}",
+                chosen.version
             )));
-        }
+        };
         // Surface egress growth on upgrade: any newly-declared destination
         // is a change in what this plugin can reach.
         self.warn_on_egress_growth(package.id, &chosen.version, &artifact.declared_egress);
@@ -1767,9 +1845,10 @@ impl PluginManager for FerrofinPluginManager {
         // Record the installed digest (see step 4b) + declared egress.
         self.record_installed_digest(package.id, &chosen.version, digest);
         self.record_installed_egress(package.id, artifact.declared_egress);
-        self.record_completed_installation(package, chosen, source_url);
-
-        self.replace_image(package).await;
+        self.completed
+            .lock()
+            .expect("completed installations lock poisoned")
+            .push(installation);
 
         // 7. Activate on next restart (Jellyfin's model).
         if let Some(lifecycle) = &self.lifecycle {
@@ -1781,7 +1860,19 @@ impl PluginManager for FerrofinPluginManager {
             plugin = %package.id,
             "wasm plugin installed; restart required to activate"
         );
+
+        // After the restart is flagged: stopping the Update Plugins task can
+        // drop the install at this download, with the plugin already staged.
+        self.replace_image(package).await;
         Ok(())
+    }
+
+    fn cancel_installation(&self, package_id: Uuid) {
+        let mut current = self.current_installations();
+        if let Some(index) = current.iter().position(|(id, _)| *id == package_id) {
+            // Refused when the install ended just now: nothing is left to cancel.
+            let _ = current.remove(index).1.send(());
+        }
     }
 
     fn completed_installations(&self) -> Vec<InstallationInfo> {
@@ -2564,6 +2655,7 @@ fn same_json_kind(slot: &serde_json::Value, value: &serde_json::Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    mod cancel_installation;
     mod delete_on_startup;
     mod plugin_id_move;
     mod repository_images;
