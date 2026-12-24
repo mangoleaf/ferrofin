@@ -1323,11 +1323,6 @@ pub struct FerrofinDtoService {
     /// the static media sources go through (`DtoService.GetMappedPath`).
     /// Without it, paths are served as stored.
     configuration: Option<Arc<dyn ferrofin_traits::configuration::ServerConfigurationManager>>,
-    /// The localization the per-user default-stream selection normalizes
-    /// languages through (`MediaSourceManager.NormalizeLanguage`) — the same
-    /// one the media-source manager holds, so the item DTO and `PlaybackInfo`
-    /// select alike. `None` (unit tests) compares languages as given.
-    localization: Option<Arc<dyn ferrofin_traits::localization::LocalizationManager>>,
 }
 
 impl std::fmt::Debug for FerrofinDtoService {
@@ -1371,7 +1366,6 @@ impl FerrofinDtoService {
             by_name_identity: None,
             musicbrainz_server: ferrofin_providers::musicbrainz::DEFAULT_BASE_URL.to_owned(),
             live_tv: Arc::new(OnceLock::new()),
-            localization: None,
             configuration: None,
         }
     }
@@ -1394,18 +1388,6 @@ impl FerrofinDtoService {
         configuration: Arc<dyn ferrofin_traits::configuration::ServerConfigurationManager>,
     ) -> Self {
         self.configuration = Some(configuration);
-        self
-    }
-
-    /// Installs the localization the `MediaSources`' default-stream selection
-    /// normalizes languages through. Called once by the composition root,
-    /// with the media-source manager's.
-    #[must_use]
-    pub fn with_localization(
-        mut self,
-        localization: Arc<dyn ferrofin_traits::localization::LocalizationManager>,
-    ) -> Self {
-        self.localization = Some(localization);
         self
     }
 
@@ -2556,10 +2538,7 @@ impl FerrofinDtoService {
             // channel, as `PlaybackInfo` reads it.
             if let Some(user) = user {
                 let media_type = item.media_type.as_deref();
-                crate::media_source_manager::StreamDefaults {
-                    localization: self.localization.as_deref(),
-                }
-                .apply(
+                crate::media_source_manager::StreamDefaults::apply(
                     media_type,
                     &mut source,
                     user,
@@ -2622,9 +2601,6 @@ impl FerrofinDtoService {
             // each source gets the user's default audio and subtitle streams
             // and subtitle scores, then the policy's `Supports*` flags.
             if let Some(user) = user {
-                let defaults = crate::media_source_manager::StreamDefaults {
-                    localization: self.localization.as_deref(),
-                };
                 let remembered = prefetched
                     .remembered_streams
                     .get(&item_id)
@@ -2643,7 +2619,13 @@ impl FerrofinDtoService {
                 });
                 let media_type = item.media_type.as_deref();
                 for source in &mut sources {
-                    defaults.apply(media_type, source, user, remembered, original_language);
+                    crate::media_source_manager::StreamDefaults::apply(
+                        media_type,
+                        source,
+                        user,
+                        remembered,
+                        original_language,
+                    );
                     if let Some(permissions) = prefetched.playback_permissions {
                         permissions.apply(media_type, source);
                     }

@@ -27,12 +27,14 @@
 # Moving the pin: take SHA256 from the release's own asset list
 # (`gh api repos/libjpeg-turbo/libjpeg-turbo/releases/tags/<version>`, the digest of
 # libjpeg-turbo-<version>.tar.gz), check the tarball's signature (the .sig beside it) against the
-# project's signing key, and change the directory name in .cargo/config.toml with VERSION.
-# docs/SUPPLY_CHAIN.md records what was checked for the current pin.
+# project's signing key, and change the directory name in .cargo/config.toml with VERSION. Compare
+# the release's README.ijg with the copy in turbojpeg-sys, which about.toml takes the IJG license
+# from: no check covers it, unlike LICENSE.md below. If its "LEGAL ISSUES" differ, about.hbs has to
+# carry the release's. docs/SUPPLY_CHAIN.md records what was checked for the current pin.
 set -euo pipefail
 
-VERSION=3.2.1
-SHA256=c27ad72a68da151177929aa969ae773a2da5ac2af9ce946079314fdac8cece7f
+VERSION=3.2.2
+SHA256=6d47c2b56790451c118a7a5d6a905c7a0f0ca51ba7adeaf5321f576d95ed385a
 # The release's LICENSE.md. about.hbs reproduces its Modified BSD License notice in the notices
 # every artifact ships: when this changes, read the file again and update the notice there.
 LICENSE_SHA256=ba6bceebcba0fdd35488477c2cca8c4632ce82c74dbfbc87d886ce6fc4433579

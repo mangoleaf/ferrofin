@@ -34,14 +34,14 @@ fn fixture(name: &str) -> String {
 type Route = (RequestMethod, String, Vec<(u16, String)>);
 
 #[derive(Default)]
-struct FakeSd {
+pub(super) struct FakeSd {
     routes: Mutex<Vec<Route>>,
     requests: Mutex<Vec<SourceRequest>>,
 }
 
 impl FakeSd {
     /// Replaces what `method path` answers.
-    fn answer(&self, method: RequestMethod, path: &str, responses: &[(u16, &str)]) {
+    pub(super) fn answer(&self, method: RequestMethod, path: &str, responses: &[(u16, &str)]) {
         let mut routes = self.routes.lock().unwrap();
         routes.retain(|(m, p, _)| !(*m == method && p == path));
         routes.push((
@@ -54,7 +54,7 @@ impl FakeSd {
         ));
     }
 
-    fn login_ok(&self) {
+    pub(super) fn login_ok(&self) {
         self.answer(
             RequestMethod::Post,
             "/token",
@@ -63,7 +63,7 @@ impl FakeSd {
     }
 
     /// The requests sent to `path`.
-    fn sent(&self, path: &str) -> Vec<SourceRequest> {
+    pub(super) fn sent(&self, path: &str) -> Vec<SourceRequest> {
         self.requests
             .lock()
             .unwrap()
@@ -111,7 +111,7 @@ impl SourceFetcher for FakeSd {
     }
 }
 
-fn info() -> ListingsProviderInfo {
+pub(super) fn info() -> ListingsProviderInfo {
     ListingsProviderInfo {
         type_: Some("SchedulesDirect".to_owned()),
         username: Some("user".to_owned()),
@@ -120,12 +120,12 @@ fn info() -> ListingsProviderInfo {
     }
 }
 
-fn provider(fake: &Arc<FakeSd>, dir: &tempfile::TempDir) -> SchedulesDirect {
+pub(super) fn provider(fake: &Arc<FakeSd>, dir: &tempfile::TempDir) -> SchedulesDirect {
     let fetcher: Arc<dyn SourceFetcher> = fake.clone();
     SchedulesDirect::new(fetcher, dir.path())
 }
 
-fn setup() -> (Arc<FakeSd>, tempfile::TempDir, SchedulesDirect) {
+pub(super) fn setup() -> (Arc<FakeSd>, tempfile::TempDir, SchedulesDirect) {
     let fake = Arc::new(FakeSd::default());
     let dir = tempfile::tempdir().expect("tempdir");
     let sd = provider(&fake, &dir);
@@ -310,6 +310,23 @@ async fn a_login_that_is_not_ok_is_unauthorized() {
     assert!(matches!(err, ServiceError::Unauthorized(_)), "{err:?}");
 }
 
+/// `GetLineups_TokenRejectedWithHttp200_DisablesService`
+/// (jellyfin/jellyfin#18048): a login refused inside a `200` is the refusal its
+/// code names, so the account error stops the next login.
+#[tokio::test]
+async fn a_login_refused_inside_a_200_disables_the_account() {
+    let (fake, _dir, sd) = setup();
+    fake.answer(
+        RequestMethod::Post,
+        "/token",
+        &[(200, INVALID_USER_RESPONSE)],
+    );
+    let err = sd.get_lineups(&info(), None, None).await.expect_err("4003");
+    assert!(err.to_string().contains("code 4003"), "{err}");
+    assert!(sd.get_lineups(&info(), None, None).await.is_err());
+    assert_eq!(fake.sent("/token").len(), 1);
+}
+
 /// Codes 3000/3001/4004 back off for the login window; a later save resets it.
 #[tokio::test]
 async fn a_transient_login_error_backs_off_until_the_provider_is_saved() {
@@ -347,6 +364,7 @@ async fn an_unexplained_4xx_login_backs_off() {
 /// the request sent once more, with the new token.
 #[rstest::rstest]
 #[case(400, r#"{"code":4006}"#)]
+#[case(200, r#"{"code":4006}"#)]
 #[case(403, "")]
 #[tokio::test]
 async fn an_expired_token_is_refreshed_once(#[case] status: u16, #[case] body: &str) {
@@ -557,7 +575,7 @@ async fn validate_listings_adds_a_missing_lineup_to_the_account() {
 }
 
 /// A minimal `/programs` entry.
-fn details(program_id: &str, extra: &str) -> String {
+pub(super) fn details(program_id: &str, extra: &str) -> String {
     format!(
         r#"{{"programID":"{program_id}","titles":[{{"title120":"Show {program_id}"}}]{extra}}}"#
     )
@@ -803,6 +821,104 @@ async fn the_metadata_limit_stops_guide_requests_and_persists() {
         Some(Vec::new())
     );
     assert!(!dir.path().join(METADATA_LIMIT_FILE).exists());
+}
+
+/// One day of the station refused inside a `200` (`IsDefinitiveScheduleError`):
+/// a day Schedules Direct will never have is skipped and the others are read,
+/// or a guide window longer than its schedules would fail the station at every
+/// refresh. Any other code fails the station, which keeps its stored airings.
+#[rstest::rstest]
+#[case::range_exceeded(7020, true)]
+#[case::not_in_lineup(7030, true)]
+#[case::station_not_found(2200, true)]
+#[case::station_deleted(2201, true)]
+#[case::queued(7100, false)]
+#[case::schedule_not_found(7000, false)]
+#[case::unknown(9999, false)]
+#[tokio::test]
+async fn a_refused_day_fails_the_station_unless_it_will_never_exist(
+    #[case] code: i64,
+    #[case] read: bool,
+) {
+    let (fake, _dir, sd) = setup();
+    let start = guide_fixture(&fake);
+    let at = start.format("%Y-%m-%dT%H:%M:%SZ");
+    fake.answer(
+        RequestMethod::Post,
+        "/schedules",
+        &[(
+            200,
+            &format!(
+                r#"[{{"stationID":"20454","code":0,"programs":[
+                    {{"programID":"SH005371070000","airDateTime":"{at}","duration":3600}},
+                    {{"programID":"","airDateTime":"{at}","duration":3600}}]}},
+                   {{"stationID":"20454","code":{code},"response":"REFUSED"}}]"#
+            ),
+        )],
+    );
+    let programs = sd
+        .get_programs(&info(), "20454", start, start + Duration::days(1))
+        .await;
+    if read {
+        assert_eq!(programs.expect("read").expect("available").len(), 1);
+    } else {
+        let err = programs.expect_err("the station fails");
+        assert!(err.to_string().contains(&format!("code {code}")), "{err}");
+        assert!(fake.sent("/programs").is_empty(), "nothing more is asked");
+    }
+}
+
+/// The error table applies to a code wherever it is reported: an offline
+/// service named by the last day of a `200` starts the back-off.
+#[tokio::test]
+async fn an_entrys_code_drives_the_error_table() {
+    let (fake, _dir, sd) = setup();
+    let start = guide_fixture(&fake);
+    fake.answer(
+        RequestMethod::Post,
+        "/schedules",
+        &[(
+            200,
+            r#"[{"stationID":"20454","code":7100},{"stationID":"20454","code":3000}]"#,
+        )],
+    );
+    let window = (start, start + Duration::days(1));
+    assert!(
+        sd.get_programs(&info(), "20454", window.0, window.1)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        sd.get_programs(&info(), "20454", window.0, window.1)
+            .await
+            .expect("backing off"),
+        None
+    );
+    assert_eq!(fake.sent("/schedules").len(), 1);
+}
+
+/// `GetProgramsAsync_ProgramQueued` (jellyfin/jellyfin#18048): a programme
+/// still being generated (6001) fails the station before any artwork is asked
+/// for, whether or not the refusal names it.
+#[rstest::rstest]
+#[case::named(r#"{"programID":"SH005371070000","code":6001}"#)]
+#[case::unnamed(r#"{"code":6001}"#)]
+#[tokio::test]
+async fn a_queued_programme_fails_the_station(#[case] refusal: &str) {
+    let (fake, _dir, sd) = setup();
+    let start = guide_fixture(&fake);
+    let good = details("EP000014577244", r#","hasImageArtwork":true"#);
+    fake.answer(
+        RequestMethod::Post,
+        "/programs",
+        &[(200, &format!("[{good},{refusal}]"))],
+    );
+    let err = sd
+        .get_programs(&info(), "20454", start, start + Duration::days(1))
+        .await
+        .expect_err("queued");
+    assert!(err.to_string().contains("SH005371070000"), "{err}");
+    assert_eq!(fake.sent("/metadata/programs/").len(), 0);
 }
 
 /// The login-attempt bans (4009/4010) set both daily limits.

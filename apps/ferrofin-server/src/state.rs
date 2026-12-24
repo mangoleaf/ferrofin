@@ -1381,8 +1381,7 @@ pub async fn build_app_state(
     let search: Arc<dyn ferrofin_traits::library::SearchManager> = Arc::new(
         FerrofinSearchManager::new(Arc::clone(&item_repository), Arc::clone(&users))
             .with_image_processor(Arc::clone(&image_processor))
-            .with_metadata_root(metadata_root.clone())
-            .with_visibility(Arc::clone(&item_visibility)),
+            .with_metadata_root(metadata_root.clone()),
     );
     // One VAAPI device probe for trickplay and playback, as upstream keeps one
     // set of device flags: each prober caches its own answers per render node.
@@ -1643,6 +1642,7 @@ pub async fn build_app_state(
                 cache_root.child("remote-images"),
                 std::time::Duration::from_secs(config.image_negative_cache_ttl_secs),
             )
+            .with_schedules_direct(live_tv_impl.schedules_direct_images())
             .with_remote_images(Arc::clone(&tmdb_client), Arc::clone(&item_repository))
             // A Chapter image's delete removes the file its chapter names.
             .with_chapters(Arc::clone(&chapter_repository))
@@ -2932,9 +2932,6 @@ pub async fn build_app_state(
         // A genre or studio link to a name with no row yet carries the id its
         // row is created with (gl-1597).
         .with_by_name_identity(by_name_identity.clone())
-        // The `MediaSources`' default-stream selection normalizes languages
-        // through the same localization the media-source manager does.
-        .with_localization(Arc::clone(&localization))
         // `GetMappedPath` maps `Path` and the sources through `PathSubstitutions`.
         .with_configuration(Arc::clone(&config_trait)),
     );

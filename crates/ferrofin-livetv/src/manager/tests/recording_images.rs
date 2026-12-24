@@ -186,6 +186,31 @@ async fn a_failed_image_leaves_the_others_saved() {
     assert_eq!(names(&folder), ["Film.nfo", "fanart.jpg", "landscape.jpg"]);
 }
 
+/// `RecordingsMetadataManagerTests.SaveRecordingMetadata_RemoteImage_GoesThroughSchedulesDirect`
+/// (jellyfin/jellyfin#18048, merged after v12.4): an image Schedules Direct
+/// must not be asked for is skipped, and the next one still saved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_image_schedules_direct_withdrew_is_skipped() {
+    let dir = tempfile::tempdir().expect("directory");
+    let mut lab = lab(dir.path(), &[]).await;
+    // Withdrawn after the refresh, which would have dropped it.
+    lab.mgr.images = std::sync::OnceLock::new();
+    let art = Arc::new(ArtServices {
+        downloads: Some(dir.path().join("downloads")),
+        withdrawn: vec!["http://img/film.png".to_owned()],
+        ..ArtServices::default()
+    });
+    lab.mgr.set_images(art.clone(), art);
+    let folder = dir.path().join("Movies").join("Film");
+
+    let target = folder.join("Film.ts");
+    start(&lab, "Film", &target, None, &LiveTvOptions::default()).await;
+
+    saved(&folder.join("fanart.jpg"), Some("http://img/back.jpg")).await;
+    saved(&folder.join("landscape.jpg"), Some("http://img/still.jpg")).await;
+    assert_eq!(names(&folder), ["Film.nfo", "fanart.jpg", "landscape.jpg"]);
+}
+
 /// A local image row is copied only from the metadata directory, as every
 /// other read of a Live TV image row: a guide supplied it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

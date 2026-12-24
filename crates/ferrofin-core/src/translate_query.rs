@@ -791,10 +791,19 @@ pub(crate) const NEWEST_FIRST_MAX_TOP_PARENTS: usize = 64;
 
 /// The most values SQLite binds in one statement
 /// (`SQLITE_MAX_VARIABLE_NUMBER`, left at its default in the bundled build).
-const MAX_BINDS: usize = 32_766;
+pub(crate) const MAX_BINDS: usize = 32_766;
 
-/// Whether `qb` binds more values than SQLite takes, or would have without a
-/// list [`push_in_list`] bound as JSON for want of room. A walk per top parent
+/// The most binds a statement holds once [`push_in_list`] has pushed a list a
+/// value at a time. The rest of [`MAX_BINDS`] is for what the statement binds
+/// after the list, which [`push_in_list`] cannot see: a user-data sort key, or
+/// the restrictions an `IsPlayed` one and a by-name scope repeat (gl-2142). The test
+/// `what_follows_an_id_list_fits_beside_it` counts an item query's.
+/// shortcut: a request that repeats an `IsPlayed` key can bind more than the
+/// room; dedupe the sort keys if a client ever sends one.
+pub(crate) const MAX_LIST_BINDS: usize = MAX_BINDS - 1_024;
+
+/// Whether `qb` binds more values than SQLite takes, or holds a list
+/// [`push_in_list`] bound as JSON for want of room. A walk per top parent
 /// repeats the caller's predicates, so a long list in them (a user's blocked
 /// tags) is bound once per walk; the caller then sends its one-walk form.
 fn exceeds_bind_limit(qb: &QueryBuilder<Sqlite>) -> bool {
@@ -2248,9 +2257,11 @@ pub(crate) fn push_search_term(qb: &mut QueryBuilder<Sqlite>, term: &str, provid
 /// with no limit returns.
 pub(crate) const DEFAULT_SEARCH_LIMIT: i32 = 100;
 
-/// v12.4 `SqlSearchProvider.SearchAsync`'s statement: the ids it scores and
-/// their scores, best first, ties in `Id` order, at most `limit` (a negative
-/// one returns nothing, as `Take` does).
+/// v12.4 `SqlSearchProvider.SearchAsync`'s statement: the ids it scores, their
+/// scores and whether each is a playlist, best first, ties in `Id` order, at
+/// most `limit`. With `access` it returns as many more as it matched playlists:
+/// the caller leaves out those the user may not see, and then cuts to `limit`
+/// (gl-2251).
 ///
 /// `clean` is the trimmed term stripped of its diacritics and put through
 /// `GetCleanValue`. The rows are the placeholder-free, non-virtual ones the
@@ -2285,12 +2296,15 @@ pub(crate) fn build_search_provider_query(
         .push_bind(clean.to_owned())
         .push(r#" THEN 80 WHEN instr(bi."CleanName", "#)
         .push_bind(format!("{clean} "))
-        .push(r#") > 0 THEN 75 ELSE 50 END AS "Score" FROM "BaseItems" bi WHERE bi."Id" <> "#)
+        .push(r#") > 0 THEN 75 ELSE 50 END AS "Score", bi."Type" = "#)
+        .push_bind(stored_type_name(BaseItemKind::Playlist).unwrap_or_default())
+        .push(r#" AS "IsPlaylist" FROM "BaseItems" bi WHERE bi."Id" <> "#)
         .push_bind(PLACEHOLDER_ID)
         // No `+`, unlike the item query's: with a type filter (jellyfin-web always
         // sends one) the planner seeks it in a `Type`-led index, not the slower
         // `TopParentId`-led one (gl-976).
-        // Pinned by `a_typed_search_provider_statement_seeks_type_and_library`.
+        // Pinned by `a_typed_search_provider_statement_seeks_type_and_library` and
+        // `an_untyped_search_provider_statement_seeks_the_libraries`.
         .push(r#" AND bi."IsVirtualItem" = 0"#);
     push_search_term(&mut qb, &query.search_term, true);
 
@@ -2339,9 +2353,12 @@ pub(crate) fn build_search_provider_query(
         push_access_filter(&mut qb, access, &[], TopParentTerm::Seek);
     }
     qb.push(
-        r#") SELECT m."Id", m."Score" FROM matched m WHERE m."PrimaryVersionId" IS NULL OR NOT EXISTS (SELECT 1 FROM matched p WHERE p."Id" = m."PrimaryVersionId") ORDER BY m."Score" DESC, m."Id" LIMIT "#,
+        r#") SELECT m."Id", m."Score", m."IsPlaylist" FROM matched m WHERE m."PrimaryVersionId" IS NULL OR NOT EXISTS (SELECT 1 FROM matched p WHERE p."Id" = m."PrimaryVersionId") ORDER BY m."Score" DESC, m."Id" LIMIT "#,
     )
     .push(limit.max(0));
+    if access.is_some() {
+        qb.push(r#" + (SELECT COUNT(*) FROM matched WHERE "IsPlaylist")"#);
+    }
     qb
 }
 
@@ -2678,13 +2695,14 @@ const UNDETERMINED_LANGUAGE: &str = "und";
 /// below it (see [`push_item_version_or_folder_matching`]). Then the four
 /// single-language `HasNo*TrackWithLanguage` filters (`:826-895`), each the
 /// complement of the same roll-up for its stream type and, for the internal
-/// and external subtitle forms, its side of `IsExternal`.
+/// and external subtitle forms, its side of `IsExternal`. Their language is
+/// matched under every code a stream in it can carry
+/// (`GetStreamLanguageCodes`), any casing of `und` as `und`.
 ///
-/// The lists are matched exactly as stored — no `NormalizeLanguage` (unlike
-/// the single-language filters) and no case folding, so the
-/// `StreamType`/`Language` index serves the `IN`. Empty lists and blank
-/// languages push nothing: the statement is byte-identical to one without
-/// the filters.
+/// The lists are matched exactly as stored — no such codes and no case
+/// folding, so the `StreamType`/`Language` index serves the `IN`. Empty lists
+/// and blank languages push nothing: the statement is byte-identical to one
+/// without the filters.
 fn append_stream_language_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
     for (languages, stream_type) in [
         (&filter.subtitle_languages, MediaStreamTypeEntity::Subtitle),
@@ -2727,7 +2745,7 @@ fn append_stream_language_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Int
         let Some(language) = non_blank(language.as_ref()) else {
             continue;
         };
-        let languages = [normalize_language(language)];
+        let languages = crate::localization_manager::media_stream_language_codes(language);
         qb.push(" AND NOT ");
         push_item_version_or_folder_matching(qb, MediaTable::Streams, &|qb, alias| {
             push_stream_match(qb, alias, stream_type, &languages);
@@ -2738,17 +2756,6 @@ fn append_stream_language_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Int
                 ));
             }
         });
-    }
-}
-
-/// v12.2 `NormalizeLanguage` (`TranslateQuery.cs:69-71`): any casing of
-/// `und` is the code that also matches a stream with no language; every
-/// other code is kept as given.
-fn normalize_language(language: &str) -> String {
-    if language.eq_ignore_ascii_case(UNDETERMINED_LANGUAGE) {
-        UNDETERMINED_LANGUAGE.to_owned()
-    } else {
-        language.to_owned()
     }
 }
 
@@ -4378,10 +4385,8 @@ fn append_paging(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
 /// list (an empty `IN ()` is a SQL syntax error and, like C# `Contains` over an
 /// empty set, matches nothing). The binds are padded to a power of two
 /// ([`ferrofin_db::padded_in_list`]), so a list's text is one of a few lengths.
-/// A list that would take the statement past [`MAX_BINDS`] binds one JSON
+/// A list that would take the statement past [`MAX_LIST_BINDS`] binds one JSON
 /// array instead (`IN (SELECT value FROM json_each(?))`), still read by key.
-/// Only the binds pushed before the list count: a statement that binds more
-/// after a list that just fits still fails.
 ///
 /// Values are cloned into the builder, so the source slice need not outlive it;
 /// the cloned owned values (`String`/`i64`/`bool`) satisfy the `'a` encode bound.
@@ -4394,9 +4399,9 @@ where
         return;
     }
     let padded = ferrofin_db::padded_in_list(values);
-    // A list SQLite cannot take a bind at a time goes as one JSON array
+    // A list with no room for a bind per value goes as one JSON array
     // (gl-2226).
-    if bind_count(qb) + padded.len() > MAX_BINDS
+    if bind_count(qb) + padded.len() > MAX_LIST_BINDS
         && let Ok(json) = serde_json::to_string(values)
     {
         qb.push(column)
@@ -4949,6 +4954,31 @@ mod tests {
         );
     }
 
+    /// The search provider's statement for `query` in `access`' scope, explained.
+    async fn provider_plan(
+        query: &ferrofin_traits::library::SearchProviderQuery,
+        access: &InternalItemsQuery,
+    ) -> Vec<String> {
+        use sqlx::{Execute, Row};
+        let db = crate::test_support::test_db().await;
+        let mut builder = super::build_search_provider_query(
+            query,
+            "crimson",
+            Some(access),
+            super::DEFAULT_SEARCH_LIMIT,
+        );
+        let mut built = builder.build();
+        let args = built.take_arguments().expect("arguments").expect("binds");
+        let sql = format!("EXPLAIN QUERY PLAN {}", built.sql().as_str());
+        sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+            .fetch_all(db.pool())
+            .await
+            .expect("explain query plan")
+            .iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect()
+    }
+
     /// The search provider's statement (`GET /Items`' candidates) for
     /// jellyfin-web's typed search in a user's libraries seeks each type and
     /// library through a `Type`-led index, never the `TopParentId`-led
@@ -4965,8 +4995,6 @@ mod tests {
     async fn a_typed_search_provider_statement_seeks_type_and_library(
         #[case] kinds: Vec<BaseItemKind>,
     ) {
-        use sqlx::{Execute, Row};
-        let db = crate::test_support::test_db().await;
         let access = InternalItemsQuery {
             include_item_types: kinds.clone(),
             top_parent_ids: vec![uuid::Uuid::from_u128(0x8691), uuid::Uuid::from_u128(0x8692)],
@@ -4977,22 +5005,7 @@ mod tests {
             include_item_types: kinds,
             ..Default::default()
         };
-        let mut builder = super::build_search_provider_query(
-            &query,
-            "crimson",
-            Some(&access),
-            super::DEFAULT_SEARCH_LIMIT,
-        );
-        let mut built = builder.build();
-        let args = built.take_arguments().expect("arguments").expect("binds");
-        let sql = format!("EXPLAIN QUERY PLAN {}", built.sql().as_str());
-        let plan: Vec<String> = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
-            .fetch_all(db.pool())
-            .await
-            .expect("explain query plan")
-            .iter()
-            .map(|row| row.get::<String, _>("detail"))
-            .collect();
+        let plan = provider_plan(&query, &access).await;
         assert!(
             plan.iter().any(|d| d
                 .starts_with("SEARCH bi USING INDEX IX_BaseItems_Type_TopParentId_")
@@ -5019,6 +5032,93 @@ mod tests {
             !plan
                 .iter()
                 .any(|d| d.starts_with("SCAN bi") || d.starts_with("SCAN p")),
+            "{plan:#?}"
+        );
+    }
+
+    /// The search provider's statement for a search that names no kind
+    /// (`/Search/Hints`, which only excludes some) seeks the user's libraries,
+    /// and beside them the by-name kinds, which belong to none; inside a library
+    /// it seeks that library alone (gl-2250).
+    #[rstest::rstest]
+    #[case::everywhere(None, &["(TopParentId=?)", "(Type=?)"])]
+    #[case::inside_a_library(Some(0x8691), &["(TopParentId=?)"])]
+    #[tokio::test]
+    async fn an_untyped_search_provider_statement_seeks_the_libraries(
+        #[case] parent: Option<u128>,
+        #[case] seeks: &[&str],
+    ) {
+        let id = uuid::Uuid::from_u128;
+        let exclude_item_types = vec![
+            BaseItemKind::Year,
+            BaseItemKind::Folder,
+            BaseItemKind::CollectionFolder,
+        ];
+        let access = InternalItemsQuery {
+            exclude_item_types: exclude_item_types.clone(),
+            include_items_by_name: Some(parent.is_none()),
+            top_parent_ids: vec![id(0x8691), id(0x8692)],
+            ..InternalItemsQuery::default()
+        };
+        let query = ferrofin_traits::library::SearchProviderQuery {
+            search_term: "crimson".to_owned(),
+            exclude_item_types,
+            parent_id: parent.map(id),
+            ..Default::default()
+        };
+        let plan = provider_plan(&query, &access).await;
+        let mut found: Vec<&str> = plan
+            .iter()
+            .filter(|d| d.starts_with("SEARCH bi USING INDEX"))
+            .filter_map(|d| d.find('(').map(|at| &d[at..]))
+            .collect();
+        found.sort_unstable();
+        assert_eq!(found, seeks, "{plan:#?}");
+        assert!(!plan.iter().any(|d| d.starts_with("SCAN bi")), "{plan:#?}");
+    }
+
+    /// The candidates of a hint search are read back by id, whatever scope the
+    /// search has: its library's top parents must not drive the read, which
+    /// would walk the library for a page of rows (gl-2252).
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn a_searchs_candidates_are_read_back_by_id(
+        #[values(1, 24, 100)] candidates: u128,
+        #[values(false, true)] inside_a_library: bool,
+    ) {
+        use sqlx::{Execute, Row};
+        let id = uuid::Uuid::from_u128;
+        let db = crate::test_support::test_db().await;
+        let user = crate::test_support::seed_user_with_defaults(&db, id(0x71D1)).await;
+        let filter = InternalItemsQuery {
+            user: Some(std::sync::Arc::new(user)),
+            item_ids: (0..candidates).map(|n| id(0x9000 + n)).collect(),
+            exclude_item_types: vec![BaseItemKind::Year, BaseItemKind::Folder],
+            include_items_by_name: Some(!inside_a_library),
+            top_parent_ids: if inside_a_library {
+                vec![id(0x8691), id(0x8692)]
+            } else {
+                Vec::new()
+            },
+            recursive: true,
+            ..InternalItemsQuery::default()
+        };
+        let mut builder = build_query(&filter, QueryShape::FullRows);
+        let mut query = builder.build();
+        let args = query.take_arguments().expect("arguments").expect("binds");
+        let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
+        let plan: Vec<String> = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+            .fetch_all(db.pool())
+            .await
+            .expect("explain query plan")
+            .iter()
+            .map(|row| row.get("detail"))
+            .collect();
+        let mut reads = plan.iter().filter(|d| d.contains(" bi")).peekable();
+        assert!(reads.peek().is_some(), "{plan:#?}");
+        // By `(Id=?)` or `(TopParentId=? AND Id=?)`, never `(TopParentId=?)`.
+        assert!(
+            reads.all(|d| d.ends_with("(Id=?)") || d.ends_with(" AND Id=?)")),
             "{plan:#?}"
         );
     }
@@ -6012,7 +6112,7 @@ mod tests {
             "Excluded",
         )
         .await;
-        let mut excluded = filter(32_000);
+        let mut excluded = filter(31_000);
         excluded.exclude_item_ids = (1..=1_000)
             .map(|n| uuid::Uuid::from_u128(n << 64))
             .collect();
@@ -6031,10 +6131,10 @@ mod tests {
         assert_eq!(found, [super::guid_to_db(wanted)]);
     }
 
-    /// A list that exactly fits what is left of [`super::MAX_BINDS`] keeps its
-    /// binds; one value more and it goes as JSON (gl-2226).
+    /// A list that exactly fits what is left of [`super::MAX_LIST_BINDS`] keeps
+    /// its binds; one value more and it goes as JSON (gl-2226).
     #[test]
-    fn a_list_goes_as_json_only_past_the_bind_limit() {
+    fn a_list_goes_as_json_only_past_the_list_limit() {
         // Past `PADDED_LIST_MAX`, so the list is bound as it is.
         let values: Vec<i64> = (0..300).collect();
         let pushed = |before: usize| {
@@ -6042,14 +6142,67 @@ mod tests {
             super::push_in_list(&mut qb, "x", &values);
             qb.sql().as_str().contains(super::JSON_IN_LIST)
         };
-        assert!(!pushed(super::MAX_BINDS - values.len()));
-        assert!(pushed(super::MAX_BINDS - values.len() + 1));
+        assert!(!pushed(super::MAX_LIST_BINDS - values.len()));
+        assert!(pushed(super::MAX_LIST_BINDS - values.len() + 1));
 
         // A shorter list counts as padded: 129 values bind 256.
         let short: Vec<i64> = (0..129).collect();
-        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new("?".repeat(super::MAX_BINDS - 200));
+        let mut qb =
+            sqlx::QueryBuilder::<sqlx::Sqlite>::new("?".repeat(super::MAX_LIST_BINDS - 200));
         super::push_in_list(&mut qb, "x", &short);
         assert!(qb.sql().as_str().contains(super::JSON_IN_LIST));
+    }
+
+    /// The room [`super::MAX_LIST_BINDS`] leaves holds what an item query binds
+    /// after its `Ids`: the scope and series filters, the search rank and the
+    /// user-data sort keys, once each, for a user under every parental
+    /// restriction, which the by-name scope and the played keys repeat. A longer
+    /// list among them counts itself (gl-2142).
+    #[tokio::test]
+    async fn what_follows_an_id_list_fits_beside_it() {
+        use ferrofin_model::data::UnratedItem;
+        let db = crate::test_support::test_db().await;
+        let mut user = crate::test_support::seed_user(&db, uuid::Uuid::from_u128(1)).await;
+        user.max_parental_rating_score = Some(10);
+        let filter = InternalItemsQuery {
+            user: Some(std::sync::Arc::new(user)),
+            item_ids: vec![uuid::Uuid::from_u128(2)],
+            exclude_item_ids: vec![uuid::Uuid::from_u128(3)],
+            ancestor_ids: vec![uuid::Uuid::from_u128(4)],
+            top_parent_ids: vec![uuid::Uuid::from_u128(5)],
+            include_items_by_name: Some(true),
+            user_has_content_restrictions: true,
+            series_presentation_unique_key: Some("series".to_owned()),
+            aired_during_season: Some(1),
+            search_term: Some("term".to_owned()),
+            exclude_inherited_tags: vec!["blocked".to_owned()],
+            include_inherited_tags: vec!["allowed".to_owned()],
+            block_unrated_items: vec![
+                UnratedItem::Movie,
+                UnratedItem::Trailer,
+                UnratedItem::Series,
+                UnratedItem::Music,
+                UnratedItem::Book,
+                UnratedItem::LiveTvChannel,
+                UnratedItem::LiveTvProgram,
+                UnratedItem::ChannelContent,
+                UnratedItem::Other,
+            ],
+            order_by: [
+                ItemSortBy::IsPlayed,
+                ItemSortBy::IsUnplayed,
+                ItemSortBy::DatePlayed,
+                ItemSortBy::PlayCount,
+                ItemSortBy::IsFavoriteOrLiked,
+            ]
+            .map(|by| (by, SortOrder::Ascending))
+            .to_vec(),
+            ..InternalItemsQuery::default()
+        };
+        let sql = build_query(&filter, QueryShape::FullRows).into_sql();
+        let (_, after) = sql.as_str().split_once(r#"bi."Id" IN (?)"#).expect("ids");
+        let after = after.matches('?').count();
+        assert!(after <= super::MAX_BINDS - super::MAX_LIST_BINDS, "{after}");
     }
 
     /// An `Ids` list makes the type predicate `+bi."Type"` (planner pin: the
