@@ -54,6 +54,22 @@ use crate::db_error::db_err;
 /// last-activity timestamp is rewritten to now.
 const DEVICE_ACTIVITY_REFRESH_MINUTES: i64 = 3;
 
+/// The most bytes kept of the authorization header's `DeviceId`; a longer one
+/// is cut, never refused.
+///
+/// Each session, sign-in's `Devices` row and Quick Connect request keeps copies
+/// of the header's client strings for hours or for good, and upstream bounds
+/// them only by the header's 32 KB. The longest id found in a client is 396
+/// bytes (jellyfin-web on a TitanOS TV) and ends in the timestamp that tells
+/// two such TVs apart, so the limit stays well above it. A fixed constant, not
+/// a setting (owner decision, gl-1491, 2026-12-23).
+const MAX_DEVICE_ID_BYTES: usize = 1024;
+
+/// The most bytes kept of the header's `Client`, `Device` and `Version`, as
+/// [`MAX_DEVICE_ID_BYTES`] is for its `DeviceId`: tens of characters in every
+/// client checked.
+const MAX_CLIENT_FIELD_BYTES: usize = 256;
+
 /// The concrete authorization context.
 #[derive(Clone)]
 pub struct FerrofinAuthorizationContext {
@@ -541,18 +557,20 @@ struct AuthorizationParts {
 }
 
 impl AuthorizationParts {
-    /// Records one `key`/raw-`value` pair, URL-decoding the value and stripping
-    /// its surrounding quotes. Unrecognised keys are dropped.
+    /// Records one `key`/raw-`value` pair, URL-decoding the value, stripping
+    /// its surrounding quotes and cutting a client string at its limit.
+    /// Unrecognised keys are dropped.
     fn set(&mut self, key: &str, raw: &str) {
-        let slot = match key {
-            "DeviceId" => &mut self.device_id,
-            "Device" => &mut self.device,
-            "Client" => &mut self.client,
-            "Version" => &mut self.version,
-            "Token" => &mut self.token,
+        let (slot, max) = match key {
+            "DeviceId" => (&mut self.device_id, MAX_DEVICE_ID_BYTES),
+            "Device" => (&mut self.device, MAX_CLIENT_FIELD_BYTES),
+            "Client" => (&mut self.client, MAX_CLIENT_FIELD_BYTES),
+            "Version" => (&mut self.version, MAX_CLIENT_FIELD_BYTES),
+            "Token" => (&mut self.token, usize::MAX),
             _ => return,
         };
-        *slot = Some(url_decode(raw.trim_matches('"')).into_owned());
+        let value = url_decode(raw.trim_matches('"'));
+        *slot = Some(value[..value.floor_char_boundary(max)].to_owned());
     }
 }
 
@@ -897,6 +915,36 @@ mod tests {
             .expect("parsed");
         assert_eq!(p.client.as_deref(), Some("Web"));
         assert_eq!(p.token, None);
+    }
+
+    /// The client strings are cut where the header is parsed, the token never.
+    #[rstest::rstest]
+    #[case::device_id("DeviceId", 1024)]
+    #[case::client("Client", 256)]
+    #[case::device("Device", 256)]
+    #[case::version("Version", 256)]
+    fn an_over_long_client_string_is_cut_on_a_character_boundary(
+        #[case] key: &str,
+        #[case] max: usize,
+    ) {
+        let token = "t".repeat(4096);
+        let parsed = |value: &str| {
+            let header = format!(r#"MediaBrowser {key}="{value}", Token="{token}""#);
+            let parts = parse_authorization_header(&header, false).expect("parsed");
+            assert_eq!(parts.token.as_deref(), Some(token.as_str()));
+            [parts.device_id, parts.client, parts.device, parts.version]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+        };
+        let whole = "x".repeat(max);
+        assert_eq!(parsed(&whole), [whole.as_str()]);
+        assert_eq!(parsed(&format!("{whole}yz")), [whole.as_str()]);
+        // A two-byte character across the limit is dropped, not split.
+        let short = "x".repeat(max - 1);
+        assert_eq!(parsed(&format!("{short}é")), [short.as_str()]);
+        // The limit is on the decoded value, so an escape is never split.
+        assert_eq!(parsed(&"%C3%A9".repeat(max)), ["é".repeat(max / 2)]);
     }
 
     /// Verbatim copy of the pre-optimisation `Vec<char>` parser, kept as the
@@ -1311,6 +1359,47 @@ mod tests {
         assert_eq!(info.client.as_deref(), Some("Web"));
         assert_eq!(info.device.as_deref(), Some("Firefox"));
         assert_eq!(info.user_id(), uid);
+    }
+
+    /// The cut signs no one out: a device is found by its token, so one stored
+    /// with a longer id before the cut still authenticates, and keeps its id.
+    #[tokio::test]
+    async fn a_token_stored_with_a_longer_device_id_still_authenticates() {
+        use ferrofin_traits::devices::{DeviceManager as _, DeviceQuery};
+
+        let db = crate::test_support::test_db().await;
+        let uid = Uuid::from_u128(0x1491);
+        crate::test_support::seed_user(&db, uid).await;
+        let long = "d".repeat(3000);
+        let now = Utc::now();
+        let devices = crate::device_manager::FerrofinDeviceManager::new(db.clone());
+        devices
+            .create_device(&DeviceEntity {
+                id: 0,
+                access_token: "long-tok".to_owned(),
+                app_name: "Web".to_owned(),
+                app_version: "1.0".to_owned(),
+                date_created: now,
+                date_last_activity: now,
+                date_modified: now,
+                device_id: long.clone(),
+                device_name: "Firefox".to_owned(),
+                is_active: false,
+                user_id: ferrofin_db::store::guid_to_db(uid),
+            })
+            .await
+            .expect("device");
+
+        let header = format!(r#"MediaBrowser DeviceId="{long}", Token="long-tok""#);
+        let info = context(db)
+            .get_authorization_info(&header_request("Authorization", &header))
+            .await
+            .expect("info");
+        assert!(info.is_authenticated);
+        assert_eq!(info.user_id(), uid);
+        assert_eq!(info.device_id.as_deref(), Some(&long[..1024]));
+        let stored = devices.get_devices(&DeviceQuery::default()).await;
+        assert_eq!(stored.expect("devices").items[0].device_id, long);
     }
 
     /// Seeds an api-key row with the given token and key name (the name becomes

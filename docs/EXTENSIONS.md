@@ -373,7 +373,9 @@ installed artifact is recorded, and re-installing a known version whose bytes ch
 refused — a compromised repository cannot silently swap the artifact under a version this
 server already installed. (It can still publish a *new* malicious version; there is no
 code signing, and the repository remains the trust root — install from repositories you
-trust.) Install,
+trust.) An install can be cancelled while it downloads and validates
+(`DELETE /Packages/Installing/{packageId}`, as on Jellyfin): nothing is staged and no restart
+is asked for. Install,
 uninstall, enable/disable, configuration
 writes, and repository changes require an **administrator** (Jellyfin's
 `RequiresElevation`) — a plugin's config JSON is handed to the guest, so a
