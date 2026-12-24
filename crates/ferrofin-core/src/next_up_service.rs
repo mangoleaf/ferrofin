@@ -67,6 +67,7 @@ use chrono::{DateTime, Utc};
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::entities::users::UserEntity;
+use ferrofin_db::sql;
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities_media::airs_numbers;
@@ -166,7 +167,7 @@ impl FerrofinNextUpService {
         let mut sql = String::from(r#"SELECT * FROM "BaseItems" WHERE "Id" IN ("#);
         push_key_placeholders(&mut sql, ids.len());
         sql.push(')');
-        let mut query = sqlx::query_as::<_, BaseItemEntity>(sqlx::AssertSqlSafe(sql));
+        let mut query = sql::query_as::<BaseItemEntity>(sql::AssertSqlSafe(sql));
         for id in ids {
             query = query.bind(guid_to_db(*id));
         }
@@ -423,7 +424,7 @@ impl NextUpService for FerrofinNextUpService {
             descendants.is_some(),
             filter.limit.is_some(),
         );
-        let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
+        let mut query = sql::query_scalar::<String>(sql::AssertSqlSafe(sql))
             .bind(&user.id)
             .bind(episode_type)
             .bind(PLACEHOLDER_ID);
@@ -1266,6 +1267,7 @@ mod tests {
     use ferrofin_db::Database;
     use ferrofin_db::entities::users::UserEntity;
     use ferrofin_db::enums::PreferenceKind;
+    use ferrofin_db::sql;
     use ferrofin_db::store::{datetime_to_db, guid_to_db};
     use ferrofin_model::data::BaseItemKind;
     use ferrofin_traits::options::InternalItemsQuery;
@@ -1291,7 +1293,7 @@ mod tests {
     /// Runs one fixture statement with string binds (SQLite's column affinity
     /// turns a numeric string into the integer the column holds).
     async fn exec(db: &Database, sql: &'static str, binds: &[&str]) {
-        let mut query = sqlx::query(sql);
+        let mut query = sql::query(sql);
         for bind in binds {
             query = query.bind((*bind).to_owned());
         }

@@ -74,6 +74,7 @@ use ferrofin_db::entities::security::DeviceEntity;
 use ferrofin_db::entities::series_episodes::series_episode_rows;
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::enums::PermissionKind;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::{BaseItemDto, MediaSourceInfo, SessionInfoDto, SortOrder};
@@ -3314,7 +3315,7 @@ impl FerrofinSessionManager {
         &self,
         token: &str,
     ) -> Result<Option<DeviceEntity>, ServiceError> {
-        sqlx::query_as::<_, DeviceEntity>(
+        sql::query_as::<DeviceEntity>(
             r#"SELECT * FROM "Devices" WHERE "AccessToken" = ?1 ORDER BY "Id" LIMIT 1"#,
         )
         .bind(token)

@@ -43,6 +43,7 @@ use tokio::sync::mpsc;
 use tracing::warn;
 
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::metrics::{PlaybackDecision, PlaybackMetrics};
@@ -140,7 +141,7 @@ async fn apply(db: &Database, batch: &[Event]) -> Result<(), sqlx::Error> {
     for event in batch {
         match event {
             Event::Decided(decision, at) => {
-                sqlx::query(
+                sql::query(
                     r#"INSERT INTO "FerrofinPlaybackSessions"
                        ("PlaySessionId", "ItemId", "UserId", "Client", "DeviceId",
                         "PlayMethod", "TranscodeReasons", "Container", "VideoCodec",
@@ -167,7 +168,7 @@ async fn apply(db: &Database, batch: &[Event]) -> Result<(), sqlx::Error> {
                 .await?;
             }
             Event::Started(play_session_id, at) => {
-                sqlx::query(
+                sql::query(
                     r#"UPDATE "FerrofinPlaybackSessions" SET "StartedAt" = COALESCE("StartedAt", ?2)
                        WHERE "PlaySessionId" = ?1"#,
                 )
@@ -177,7 +178,7 @@ async fn apply(db: &Database, batch: &[Event]) -> Result<(), sqlx::Error> {
                 .await?;
             }
             Event::Stopped(play_session_id, at, position_ticks) => {
-                sqlx::query(
+                sql::query(
                     r#"UPDATE "FerrofinPlaybackSessions"
                        SET "StoppedAt" = ?2, "PositionTicks" = ?3
                        WHERE "PlaySessionId" = ?1"#,
@@ -239,7 +240,7 @@ mod tests {
     /// asserted would be racing the background task.
     async fn await_row(db: &Database, psid: &str) -> SessionRow {
         for _ in 0..200 {
-            let row: Option<SessionRow> = sqlx::query_as(
+            let row: Option<SessionRow> = sql::query_as(
                 r#"SELECT "PlayMethod", "TranscodeReasons", "StartedAt", "StoppedAt",
                               "PositionTicks"
                        FROM "FerrofinPlaybackSessions" WHERE "PlaySessionId" = ?1"#,

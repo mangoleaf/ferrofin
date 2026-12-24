@@ -2,8 +2,9 @@
 
 use ferrofin_db::entities::users::ImageInfoEntity;
 use ferrofin_db::enums::PermissionKind;
+use ferrofin_db::sql;
 use ferrofin_db::store::datetime_to_db;
-use sqlx::{SqliteExecutor, SqlitePool};
+use sqlx::SqlitePool;
 
 /// The count of users who are not disabled, from any executor (C#
 /// `GetUsers().Count(i => !i.HasPermission(PermissionKind.IsDisabled))`, the
@@ -11,9 +12,9 @@ use sqlx::{SqliteExecutor, SqlitePool};
 /// `has_permission` reads a missing row as `false`.
 pub(super) async fn enabled_count<'e, E>(executor: E) -> Result<i64, sqlx::Error>
 where
-    E: SqliteExecutor<'e>,
+    E: sql::Executor<'e>,
 {
-    sqlx::query_scalar::<_, i64>(
+    sql::query_scalar::<i64>(
         r#"SELECT COUNT(*) FROM "Users" u
            WHERE NOT EXISTS (
                SELECT 1 FROM "Permissions" p
@@ -31,7 +32,7 @@ pub(super) async fn set_authentication_provider(
     user_id: &str,
     provider_id: &str,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(r#"UPDATE "Users" SET "AuthenticationProviderId" = ?2 WHERE "Id" = ?1"#)
+    sql::query(r#"UPDATE "Users" SET "AuthenticationProviderId" = ?2 WHERE "Id" = ?1"#)
         .bind(user_id)
         .bind(provider_id)
         .execute(pool)
@@ -49,9 +50,9 @@ pub(super) async fn set_providers<'e, E>(
     password_reset_provider_id: &str,
 ) -> Result<(), sqlx::Error>
 where
-    E: SqliteExecutor<'e>,
+    E: sql::Executor<'e>,
 {
-    sqlx::query(
+    sql::query(
         r#"UPDATE "Users" SET "AuthenticationProviderId" = ?2, "PasswordResetProviderId" = ?3
            WHERE "Id" = ?1"#,
     )
@@ -72,7 +73,7 @@ where
 pub(super) async fn lock_out(pool: &SqlitePool, user_id: &str) -> Result<(), sqlx::Error> {
     let disabled = i32::from(PermissionKind::IsDisabled);
     let mut tx = pool.begin().await?;
-    sqlx::query(
+    sql::query(
         r#"UPDATE "Permissions" SET "RowVersion" = "RowVersion" + 1,
                "Value" = CASE WHEN "Kind" = ?2 THEN 1 ELSE "Value" END
            WHERE "UserId" = ?1"#,
@@ -81,7 +82,7 @@ pub(super) async fn lock_out(pool: &SqlitePool, user_id: &str) -> Result<(), sql
     .bind(disabled)
     .execute(&mut *tx)
     .await?;
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Permissions" ("Kind", "RowVersion", "UserId", "Value")
            SELECT ?2, 0, ?1, 1
            WHERE NOT EXISTS (
@@ -92,11 +93,11 @@ pub(super) async fn lock_out(pool: &SqlitePool, user_id: &str) -> Result<(), sql
     .bind(disabled)
     .execute(&mut *tx)
     .await?;
-    sqlx::query(r#"UPDATE "Preferences" SET "RowVersion" = "RowVersion" + 1 WHERE "UserId" = ?1"#)
+    sql::query(r#"UPDATE "Preferences" SET "RowVersion" = "RowVersion" + 1 WHERE "UserId" = ?1"#)
         .bind(user_id)
         .execute(&mut *tx)
         .await?;
-    sqlx::query(r#"UPDATE "Users" SET "RowVersion" = "RowVersion" + 1 WHERE "Id" = ?1"#)
+    sql::query(r#"UPDATE "Users" SET "RowVersion" = "RowVersion" + 1 WHERE "Id" = ?1"#)
         .bind(user_id)
         .execute(&mut *tx)
         .await?;
@@ -111,9 +112,9 @@ pub(super) async fn set_password<'e, E>(
     hash: Option<&str>,
 ) -> Result<(), sqlx::Error>
 where
-    E: SqliteExecutor<'e>,
+    E: sql::Executor<'e>,
 {
-    sqlx::query(
+    sql::query(
         r#"UPDATE "Users" SET "Password" = ?2, "RowVersion" = "RowVersion" + 1
            WHERE "Id" = ?1"#,
     )
@@ -128,7 +129,7 @@ where
 /// failure leaves behind.
 #[cfg(test)]
 pub(super) async fn refuse_password_writes(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    sqlx::query(
+    sql::query(
         r#"CREATE TRIGGER "refuse_passwords" BEFORE UPDATE OF "Password" ON "Users"
            BEGIN SELECT RAISE(ABORT, 'no password today'); END"#,
     )
@@ -143,9 +144,9 @@ pub(super) async fn profile_image<'e, E>(
     user_id: &str,
 ) -> Result<Option<ImageInfoEntity>, sqlx::Error>
 where
-    E: SqliteExecutor<'e>,
+    E: sql::Executor<'e>,
 {
-    sqlx::query_as(r#"SELECT * FROM "ImageInfos" WHERE "UserId" = ?1 LIMIT 1"#)
+    sql::query_as(r#"SELECT * FROM "ImageInfos" WHERE "UserId" = ?1 LIMIT 1"#)
         .bind(user_id)
         .fetch_optional(executor)
         .await
@@ -159,7 +160,7 @@ pub(super) async fn replace_profile_image(
     path: &str,
 ) -> Result<(), sqlx::Error> {
     delete_profile_image(&mut *conn, user_id).await?;
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "ImageInfos" ("LastModified", "Path", "UserId") VALUES (?1, ?2, ?3)"#,
     )
     .bind(datetime_to_db(chrono::Utc::now()))
@@ -176,9 +177,9 @@ pub(super) async fn delete_profile_image<'e, E>(
     user_id: &str,
 ) -> Result<Option<String>, sqlx::Error>
 where
-    E: SqliteExecutor<'e>,
+    E: sql::Executor<'e>,
 {
-    sqlx::query_scalar(r#"DELETE FROM "ImageInfos" WHERE "UserId" = ?1 RETURNING "Path""#)
+    sql::query_scalar(r#"DELETE FROM "ImageInfos" WHERE "UserId" = ?1 RETURNING "Path""#)
         .bind(user_id)
         .fetch_optional(executor)
         .await
@@ -191,9 +192,9 @@ pub(super) async fn set_profile_image_path<'e, E>(
     path: &str,
 ) -> Result<(), sqlx::Error>
 where
-    E: SqliteExecutor<'e>,
+    E: sql::Executor<'e>,
 {
-    sqlx::query(r#"UPDATE "ImageInfos" SET "Path" = ?2 WHERE "UserId" = ?1"#)
+    sql::query(r#"UPDATE "ImageInfos" SET "Path" = ?2 WHERE "UserId" = ?1"#)
         .bind(user_id)
         .bind(path)
         .execute(executor)
@@ -208,17 +209,17 @@ pub(super) async fn row_versions(
     pool: &SqlitePool,
     user_id: &str,
 ) -> Result<(i64, Vec<(i32, i64)>, Vec<(i32, i64)>), sqlx::Error> {
-    let user = sqlx::query_scalar(r#"SELECT "RowVersion" FROM "Users" WHERE "Id" = ?1"#)
+    let user = sql::query_scalar(r#"SELECT "RowVersion" FROM "Users" WHERE "Id" = ?1"#)
         .bind(user_id)
         .fetch_one(pool)
         .await?;
-    let permissions = sqlx::query_as(
+    let permissions = sql::query_as(
         r#"SELECT "Kind", "RowVersion" FROM "Permissions" WHERE "UserId" = ?1 ORDER BY "Kind""#,
     )
     .bind(user_id)
     .fetch_all(pool)
     .await?;
-    let preferences = sqlx::query_as(
+    let preferences = sql::query_as(
         r#"SELECT "Kind", "RowVersion" FROM "Preferences" WHERE "UserId" = ?1 ORDER BY "Kind""#,
     )
     .bind(user_id)

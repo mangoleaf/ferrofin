@@ -4323,6 +4323,7 @@ mod tests {
         seed_item, seed_item_genre, seed_named_item, set_clean_name, test_db,
     };
     use ferrofin_db::Database;
+    use ferrofin_db::sql;
     use ferrofin_model::data::BaseItemKind;
     use ferrofin_model::entities::ImageType;
 
@@ -7189,7 +7190,7 @@ mod tests {
         std::fs::write(&one, "ONE").unwrap();
         std::fs::write(&two, "TWO").unwrap();
         for (n, path) in [(0u128, &one), (1, &two)] {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "BaseItemImageInfos"
                     ("Id", "Blurhash", "DateModified", "Height", "ImageType", "ItemId", "Path", "Width")
                     VALUES (?1, NULL, NULL, 0, 2, ?2, ?3, 0)"#,
@@ -7719,7 +7720,7 @@ mod tests {
         seed_named_item(&db, parent, BaseItemKind::Series, "Show").await;
         seed_named_item(&db, child, BaseItemKind::Episode, "Pilot").await;
         for (id, parent_id) in [(child, parent), (parent, grandparent)] {
-            sqlx::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
                 .bind(ferrofin_db::store::guid_to_db(id))
                 .bind(ferrofin_db::store::guid_to_db(parent_id))
                 .execute(db.writer())
@@ -7769,7 +7770,7 @@ mod tests {
         seed_named_item(&db, child, BaseItemKind::Episode, "C").await;
         // child -> A -> B -> A (cycle)
         for (id, parent_id) in [(child, a), (a, b), (b, a)] {
-            sqlx::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
                 .bind(ferrofin_db::store::guid_to_db(id))
                 .bind(ferrofin_db::store::guid_to_db(parent_id))
                 .execute(db.writer())
@@ -7840,7 +7841,7 @@ mod tests {
         seed_item(&db, item, BaseItemKind::Movie).await;
         // One English audio stream plus one with no language (→ 'und').
         for (idx, lang) in [(0_i64, Some("eng")), (1, None)] {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "MediaStreamInfos"
                    ("ItemId", "StreamIndex", "IsDefault", "IsExternal", "IsForced",
                     "StreamType", "Language")
@@ -7872,7 +7873,7 @@ mod tests {
         let value_id = ferrofin_db::store::guid_to_db(Uuid::from_u128(0x401));
         let song = Uuid::from_u128(0x402);
         seed_named_item(&db, song, BaseItemKind::Audio, "So What").await;
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "ItemValues" ("ItemValueId","Type","Value","CleanValue")
                VALUES (?1, 1, 'Miles Davis', 'miles davis')"#,
         )
@@ -7880,13 +7881,13 @@ mod tests {
         .execute(db.writer())
         .await
         .expect("value");
-        sqlx::query(r#"INSERT INTO "ItemValuesMap" ("ItemId","ItemValueId") VALUES (?1,?2)"#)
+        sql::query(r#"INSERT INTO "ItemValuesMap" ("ItemId","ItemValueId") VALUES (?1,?2)"#)
             .bind(ferrofin_db::store::guid_to_db(song))
             .bind(&value_id)
             .execute(db.writer())
             .await
             .expect("map");
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "BaseItems"
                ("Id","Type","Name","CleanName","IsFolder","IsInMixedFolder",
                 "IsLocked","IsMovie","IsRepeat","IsSeries","IsVirtualItem")
@@ -8002,7 +8003,7 @@ mod tests {
     /// Sets a row's `Width` column so the merge primary-selection heuristic has a
     /// deterministic winner.
     async fn set_width(db: &Database, id: Uuid, width: i64) {
-        sqlx::query(r#"UPDATE "BaseItems" SET "Width" = ?1 WHERE "Id" = ?2"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Width" = ?1 WHERE "Id" = ?2"#)
             .bind(width)
             .bind(ferrofin_db::store::guid_to_db(id))
             .execute(db.writer())

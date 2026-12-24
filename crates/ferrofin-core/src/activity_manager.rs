@@ -25,6 +25,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use ferrofin_db::Database;
 use ferrofin_db::entities::activity::ActivityLogEntity;
+use ferrofin_db::sql;
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
 use ferrofin_model::activity::{ActivityLogEntry, LogLevel};
 use ferrofin_model::querying::QueryResult;
@@ -181,7 +182,7 @@ impl ActivityManager for FerrofinActivityManager {
         let count_sql = format!(
             r#"SELECT COUNT(*) FROM "ActivityLogs" a LEFT JOIN "Users" u ON a."UserId" = u."Id"{where_sql}"#
         );
-        let mut count_q = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(count_sql));
+        let mut count_q = sql::query_scalar::<i64>(sql::AssertSqlSafe(count_sql));
         for b in &binds {
             count_q = count_q.bind(b);
         }
@@ -195,7 +196,7 @@ impl ActivityManager for FerrofinActivityManager {
                LIMIT {limit} OFFSET ?"#,
             order = order_by_clause(&query.order_by)
         );
-        let mut select_q = sqlx::query_as::<_, ActivityLogEntity>(sqlx::AssertSqlSafe(select_sql));
+        let mut select_q = sql::query_as::<ActivityLogEntity>(sql::AssertSqlSafe(select_sql));
         for b in &binds {
             select_q = select_q.bind(b);
         }
@@ -220,7 +221,7 @@ impl ActivityManager for FerrofinActivityManager {
             .user_id
             .map_or_else(|| EMPTY_GUID.to_owned(), guid_to_db);
         let item_id = entry.item_id.map(|i| i.simple().to_string());
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "ActivityLogs"
                ("Name", "Type", "UserId", "Overview", "ShortOverview",
                 "ItemId", "LogSeverity", "DateCreated", "RowVersion")
@@ -255,7 +256,7 @@ impl ActivityManager for FerrofinActivityManager {
         // exact for rows in that form. A row an older build wrote padded
         // (`….0000000`) sorts after the same instant's trimmed cutoff and
         // waits for the next run.
-        let result = sqlx::query(r#"DELETE FROM "ActivityLogs" WHERE "DateCreated" <= ?1"#)
+        let result = sql::query(r#"DELETE FROM "ActivityLogs" WHERE "DateCreated" <= ?1"#)
             .bind(datetime_to_db(before))
             .execute(self.db.writer())
             .await
@@ -280,7 +281,7 @@ mod tests {
         date: &str,
         item_id: Option<&str>,
     ) {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "ActivityLogs"
                ("DateCreated", "ItemId", "LogSeverity", "Name", "Overview",
                 "RowVersion", "ShortOverview", "Type", "UserId")

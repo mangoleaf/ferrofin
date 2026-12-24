@@ -36,6 +36,7 @@ use ferrofin_db::Database;
 use ferrofin_db::entities::display_preferences::{
     DisplayPreferencesEntity, HomeSectionEntity, ItemDisplayPreferencesEntity,
 };
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_traits::configuration::DisplayPreferencesManager;
 use ferrofin_traits::error::ServiceError;
@@ -72,7 +73,7 @@ impl DisplayPreferencesManager for FerrofinDisplayPreferencesManager {
         item_id: Uuid,
         client: &str,
     ) -> Result<DisplayPreferencesEntity, ServiceError> {
-        let existing = sqlx::query_as::<_, DisplayPreferencesEntity>(
+        let existing = sql::query_as::<DisplayPreferencesEntity>(
             r#"SELECT * FROM "DisplayPreferences"
                WHERE "UserId" = ?1 AND "ItemId" = ?2 AND "Client" = ?3"#,
         )
@@ -97,7 +98,7 @@ impl DisplayPreferencesManager for FerrofinDisplayPreferencesManager {
         // the loser used to fail `IX_DisplayPreferences_UserId_ItemId_Client`
         // and 500. Yielding to the winner's row is exactly what the loser would
         // have done had it read a moment later; the re-read below returns it.
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "DisplayPreferences"
                ("ChromecastVersion", "Client", "DashboardTheme",
                 "EnableNextVideoInfoOverlay", "IndexBy", "ItemId",
@@ -120,7 +121,7 @@ impl DisplayPreferencesManager for FerrofinDisplayPreferencesManager {
         .await
         .map_err(db_err)?;
 
-        sqlx::query_as::<_, DisplayPreferencesEntity>(
+        sql::query_as::<DisplayPreferencesEntity>(
             r#"SELECT * FROM "DisplayPreferences"
                WHERE "UserId" = ?1 AND "ItemId" = ?2 AND "Client" = ?3"#,
         )
@@ -145,7 +146,7 @@ impl DisplayPreferencesManager for FerrofinDisplayPreferencesManager {
         let select = r#"SELECT * FROM "ItemDisplayPreferences"
                WHERE "UserId" = ?1 AND "ItemId" = ?2 AND "Client" = ?3
                ORDER BY "Id" LIMIT 1"#;
-        let existing = sqlx::query_as::<_, ItemDisplayPreferencesEntity>(select)
+        let existing = sql::query_as::<ItemDisplayPreferencesEntity>(select)
             .bind(guid_to_db(user_id))
             .bind(guid_to_db(item_id))
             .bind(client)
@@ -161,7 +162,7 @@ impl DisplayPreferencesManager for FerrofinDisplayPreferencesManager {
         // `IX_ItemDisplayPreferences_UserId`), so the insert checks for the
         // row itself: two concurrent first GETs for the same item, serialised
         // by the single writer, store one row, and both re-read it.
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "ItemDisplayPreferences"
                ("Client", "IndexBy", "ItemId", "RememberIndexing",
                 "RememberSorting", "SortBy", "SortOrder", "UserId", "ViewType")
@@ -181,7 +182,7 @@ impl DisplayPreferencesManager for FerrofinDisplayPreferencesManager {
         .await
         .map_err(db_err)?;
 
-        sqlx::query_as::<_, ItemDisplayPreferencesEntity>(select)
+        sql::query_as::<ItemDisplayPreferencesEntity>(select)
             .bind(guid_to_db(user_id))
             .bind(guid_to_db(item_id))
             .bind(client)
@@ -196,7 +197,7 @@ impl DisplayPreferencesManager for FerrofinDisplayPreferencesManager {
         item_id: Uuid,
         client: &str,
     ) -> Result<HashMap<String, Option<String>>, ServiceError> {
-        let rows = sqlx::query_as::<_, (String, Option<String>)>(
+        let rows = sql::query_as::<(String, Option<String>)>(
             r#"SELECT "Key", "Value" FROM "CustomItemDisplayPreferences"
                WHERE "UserId" = ?1 AND "ItemId" = ?2 AND "Client" = ?3"#,
         )
@@ -220,7 +221,7 @@ impl DisplayPreferencesManager for FerrofinDisplayPreferencesManager {
         // C#: delete-all-then-insert inside one SaveChanges. Reproduced in a
         // transaction so the replacement is atomic.
         let mut tx = self.db.writer().begin().await.map_err(db_err)?;
-        sqlx::query(
+        sql::query(
             r#"DELETE FROM "CustomItemDisplayPreferences"
                WHERE "UserId" = ?1 AND "ItemId" = ?2 AND "Client" = ?3"#,
         )
@@ -232,7 +233,7 @@ impl DisplayPreferencesManager for FerrofinDisplayPreferencesManager {
         .map_err(db_err)?;
 
         for (key, value) in custom_preferences {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "CustomItemDisplayPreferences"
                    ("Client", "ItemId", "Key", "UserId", "Value")
                    VALUES (?1, ?2, ?3, ?4, ?5)"#,
@@ -254,7 +255,7 @@ impl DisplayPreferencesManager for FerrofinDisplayPreferencesManager {
         &self,
         display_preferences: &DisplayPreferencesEntity,
     ) -> Result<(), ServiceError> {
-        sqlx::query(
+        sql::query(
             r#"UPDATE "DisplayPreferences" SET
                  "ChromecastVersion" = ?1, "DashboardTheme" = ?2,
                  "EnableNextVideoInfoOverlay" = ?3, "IndexBy" = ?4,
@@ -287,7 +288,7 @@ impl DisplayPreferencesManager for FerrofinDisplayPreferencesManager {
         &self,
         item_display_preferences: &ItemDisplayPreferencesEntity,
     ) -> Result<(), ServiceError> {
-        sqlx::query(
+        sql::query(
             r#"UPDATE "ItemDisplayPreferences" SET
                  "IndexBy" = ?1, "RememberIndexing" = ?2, "RememberSorting" = ?3,
                  "SortBy" = ?4, "SortOrder" = ?5, "ViewType" = ?6

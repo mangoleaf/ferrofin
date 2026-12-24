@@ -11,6 +11,7 @@ use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::enums::PermissionKind;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::configuration::ServerConfiguration;
 use ferrofin_model::data::BaseItemKind;
@@ -130,7 +131,7 @@ fn manager(db: &Database) -> Arc<FerrofinSessionManager> {
 
 /// Inserts a minimal `Users` row with the given username, returning the row.
 async fn seed_named_user(db: &Database, id: Uuid, username: &str) -> UserEntity {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Users"
            ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
             "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -148,7 +149,7 @@ async fn seed_named_user(db: &Database, id: Uuid, username: &str) -> UserEntity 
     .execute(db.writer())
     .await
     .expect("insert user");
-    sqlx::query_as::<_, UserEntity>(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
+    sql::query_as::<UserEntity>(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
         .bind(guid_to_db(id))
         .fetch_one(db.pool())
         .await
@@ -680,7 +681,7 @@ async fn authenticate_direct_opens_a_session_and_mints_a_token() {
     // A device row (with an access token) now exists for the user, and it is the
     // *same* token the result returned.
     let persisted: String =
-        sqlx::query_scalar(r#"SELECT "AccessToken" FROM "Devices" WHERE "DeviceId" = ?1"#)
+        sql::query_scalar(r#"SELECT "AccessToken" FROM "Devices" WHERE "DeviceId" = ?1"#)
             .bind("dev-1")
             .fetch_one(db.pool())
             .await
@@ -905,7 +906,7 @@ async fn authenticate_new_session_enforces_password_and_returns_the_token() {
     assert!(result.user.last_login_date.is_some());
 
     let persisted: String =
-        sqlx::query_scalar(r#"SELECT "AccessToken" FROM "Devices" WHERE "DeviceId" = ?1"#)
+        sql::query_scalar(r#"SELECT "AccessToken" FROM "Devices" WHERE "DeviceId" = ?1"#)
             .bind("dev-9")
             .fetch_one(db.pool())
             .await
@@ -973,7 +974,7 @@ async fn logout_by_token_ends_the_session() {
     mgr.logout(token.expose()).await.unwrap();
 
     // The device row is gone and the token no longer resolves.
-    let count: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM "Devices""#)
+    let count: i64 = sql::query_scalar(r#"SELECT COUNT(*) FROM "Devices""#)
         .fetch_one(db.pool())
         .await
         .unwrap();

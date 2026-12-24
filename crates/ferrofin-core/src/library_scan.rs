@@ -26757,6 +26757,7 @@ mod unread_series_tests;
 
 #[cfg(test)]
 mod tests {
+    use ferrofin_db::sql;
     use ferrofin_traits::providers::{MetadataRefreshMode, MetadataRefreshOptions};
 
     /// gl-594, `MetadataService.GetProviders`' `runAllProviders` for a row
@@ -42293,7 +42294,7 @@ mod tests {
         // stat'ed length (the empty fixture's 0), not the probe's 51753:
         // `SaveInternal` stamps `Size = file.Length` after every provider ran.
         let (ticks, size, movie_id, data): (Option<i64>, Option<i64>, String, Option<String>) =
-            sqlx::query_as(
+            sql::query_as(
                 r#"SELECT "RunTimeTicks","Size","Id","Data" FROM "BaseItems" WHERE "Type" LIKE '%Movies.Movie'"#,
             )
         .fetch_one(db.pool())
@@ -42308,13 +42309,13 @@ mod tests {
         );
 
         // Both probed streams are persisted (a video + an audio row).
-        let streams: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM "MediaStreamInfos""#)
+        let streams: i64 = sql::query_scalar(r#"SELECT COUNT(*) FROM "MediaStreamInfos""#)
             .fetch_one(db.pool())
             .await
             .unwrap();
         assert_eq!(streams, 2);
         let video_codec: Option<String> =
-            sqlx::query_scalar(r#"SELECT "Codec" FROM "MediaStreamInfos" WHERE "StreamType" = 1"#)
+            sql::query_scalar(r#"SELECT "Codec" FROM "MediaStreamInfos" WHERE "StreamType" = 1"#)
                 .fetch_one(db.pool())
                 .await
                 .unwrap();
@@ -42985,7 +42986,7 @@ mod tests {
         Option<String>, // Studios
         Option<String>, // provider ids as "Key=Value,Key=Value"
     ) {
-        sqlx::query_as(
+        sql::query_as(
             r#"SELECT b."Overview", b."ProductionYear", b."CommunityRating",
                       b."Genres", b."Studios",
                       (SELECT group_concat(p."ProviderId" || '=' || p."ProviderValue")
@@ -43000,7 +43001,7 @@ mod tests {
     }
 
     async fn movie_rows(db: &Database) -> Vec<(String, Option<String>, Option<i64>)> {
-        sqlx::query_as(
+        sql::query_as(
             r#"SELECT "Name","SortName","ProductionYear" FROM "BaseItems" WHERE "Type" LIKE '%Movies.Movie' ORDER BY "Name""#,
         )
         .fetch_all(db.pool())
@@ -44148,7 +44149,7 @@ mod tests {
         scanner.scan_all().await.unwrap();
 
         // A Primary image row (ImageType = 0) pointing at the poster was persisted.
-        let (count, path): (i64, Option<String>) = sqlx::query_as(
+        let (count, path): (i64, Option<String>) = sql::query_as(
             r#"SELECT COUNT(*), MAX("Path") FROM "BaseItemImageInfos" WHERE "ImageType" = 0"#,
         )
         .fetch_one(db.pool())
@@ -44293,7 +44294,7 @@ mod tests {
         scanner.scan_all().await.unwrap();
 
         // Dimensions come from the poster; the blurhash (a BLOB) is non-empty.
-        let (w, h, blur_len): (i64, i64, Option<i64>) = sqlx::query_as(
+        let (w, h, blur_len): (i64, i64, Option<i64>) = sql::query_as(
             r#"SELECT "Width","Height",LENGTH("Blurhash") FROM "BaseItemImageInfos" WHERE "ImageType" = 0"#,
         )
         .fetch_one(db.pool())
@@ -44692,7 +44693,7 @@ mod tests {
             .unwrap(),
         );
         // Both movies parent to the collection folder and carry an ancestor row.
-        let movie_rows: i64 = sqlx::query_scalar(
+        let movie_rows: i64 = sql::query_scalar(
             r#"SELECT COUNT(*) FROM "BaseItems"
                WHERE "Type" = 'MediaBrowser.Controller.Entities.Movies.Movie'
                  AND "ParentId" = ?1"#,
@@ -44703,7 +44704,7 @@ mod tests {
         .unwrap();
         assert_eq!(movie_rows, 2);
         let ancestor_rows: i64 =
-            sqlx::query_scalar(r#"SELECT COUNT(*) FROM "AncestorIds" WHERE "ParentItemId" = ?1"#)
+            sql::query_scalar(r#"SELECT COUNT(*) FROM "AncestorIds" WHERE "ParentItemId" = ?1"#)
                 .bind(&cf)
                 .fetch_one(db.pool())
                 .await
@@ -45758,7 +45759,7 @@ mod tests {
     /// the repeated row-count assertions through one query so the SQL-boundary
     /// ratchet (`ferrofin-db` `sql_boundary`) stays honest as tests are added.
     async fn count_type_like(db: &Database, like: &str) -> i64 {
-        sqlx::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Type" LIKE ?1"#)
+        sql::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Type" LIKE ?1"#)
             .bind(like)
             .fetch_one(db.pool())
             .await
@@ -46123,7 +46124,7 @@ mod tests {
         assert_eq!(overview.as_deref(), Some("Neo wakes up."));
 
         // Genres mirrored into ItemValues (type 2) so genre browse/filter matches.
-        let genre_vals: i64 = sqlx::query_scalar(
+        let genre_vals: i64 = sql::query_scalar(
             r#"SELECT COUNT(*) FROM "ItemValues" iv
                JOIN "ItemValuesMap" m ON m."ItemValueId" = iv."ItemValueId"
                WHERE iv."Type" = 2"#,
@@ -46135,7 +46136,7 @@ mod tests {
 
         // Cast + director persisted from the NFO.
         let people: Vec<(String, Option<String>)> =
-            sqlx::query_as(r#"SELECT "Name", "PersonType" FROM "Peoples" ORDER BY "Name""#)
+            sql::query_as(r#"SELECT "Name", "PersonType" FROM "Peoples" ORDER BY "Name""#)
                 .fetch_all(db.pool())
                 .await
                 .unwrap();
@@ -46234,7 +46235,7 @@ mod tests {
         let (db, cf) = scan_one(CollectionTypeOptions::tvshows, "Shows", &media).await;
 
         // Series → parented to the collection folder.
-        let series: (String, String) = sqlx::query_as(
+        let series: (String, String) = sql::query_as(
             r#"SELECT "Id","ParentId" FROM "BaseItems"
                WHERE "Type"='MediaBrowser.Controller.Entities.TV.Series'"#,
         )
@@ -46244,7 +46245,7 @@ mod tests {
         assert_eq!(series.1, cf, "series parents to the collection folder");
 
         // Season → parented to the series, IndexNumber = 1.
-        let season_row: (String, String, Option<i64>) = sqlx::query_as(
+        let season_row: (String, String, Option<i64>) = sql::query_as(
             r#"SELECT "Id","ParentId","IndexNumber" FROM "BaseItems"
                WHERE "Type"='MediaBrowser.Controller.Entities.TV.Season'"#,
         )
@@ -46256,7 +46257,7 @@ mod tests {
 
         // Season carries its SeriesName; episodes carry both SeriesName + SeasonName
         // (Jellyfin surfaces these on /Shows/{id}/Seasons and /Episodes).
-        let season_series_name: Option<String> = sqlx::query_scalar(
+        let season_series_name: Option<String> = sql::query_scalar(
             r#"SELECT "SeriesName" FROM "BaseItems"
                WHERE "Type"='MediaBrowser.Controller.Entities.TV.Season'"#,
         )
@@ -46264,7 +46265,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(season_series_name.as_deref(), Some("Breaking Bad"));
-        let ep_names: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
+        let ep_names: Vec<(Option<String>, Option<String>)> = sql::query_as(
             r#"SELECT "SeriesName","SeasonName" FROM "BaseItems"
                WHERE "Type"='MediaBrowser.Controller.Entities.TV.Episode'"#,
         )
@@ -46280,7 +46281,7 @@ mod tests {
         );
 
         // Two episodes → parented to the season, with Index/ParentIndex numbers.
-        let eps: Vec<(String, Option<i64>, Option<i64>)> = sqlx::query_as(
+        let eps: Vec<(String, Option<i64>, Option<i64>)> = sql::query_as(
             r#"SELECT "ParentId","IndexNumber","ParentIndexNumber" FROM "BaseItems"
                WHERE "Type"='MediaBrowser.Controller.Entities.TV.Episode' ORDER BY "IndexNumber""#,
         )
@@ -46300,7 +46301,7 @@ mod tests {
         );
 
         // Each episode's ancestor closure is depth 3 (cf, series, season).
-        let anc: i64 = sqlx::query_scalar(
+        let anc: i64 = sql::query_scalar(
             r#"SELECT COUNT(*) FROM "AncestorIds" a JOIN "BaseItems" b ON b."Id"=a."ItemId"
                WHERE b."Type"='MediaBrowser.Controller.Entities.TV.Episode'"#,
         )
@@ -46321,7 +46322,7 @@ mod tests {
 
         let (db, cf) = scan_one(CollectionTypeOptions::tvshows, "Shows", &media).await;
 
-        let series_id: String = sqlx::query_scalar(
+        let series_id: String = sql::query_scalar(
             r#"SELECT "Id" FROM "BaseItems"
                WHERE "Type"='MediaBrowser.Controller.Entities.TV.Series'"#,
         )
@@ -46330,7 +46331,7 @@ mod tests {
         .unwrap();
         // A flat series folder still gets a Season: a *virtual* one derived from
         // the episode's filename season number, so the show renders its episodes.
-        let season: (String, Option<i64>, Option<String>, Option<String>) = sqlx::query_as(
+        let season: (String, Option<i64>, Option<String>, Option<String>) = sql::query_as(
             r#"SELECT "Id","IndexNumber","Path","SeriesPresentationUniqueKey" FROM "BaseItems"
                WHERE "Type"='MediaBrowser.Controller.Entities.TV.Season'"#,
         )
@@ -46369,7 +46370,7 @@ mod tests {
             Option<String>,
             Option<String>,
             Option<String>,
-        ) = sqlx::query_as(
+        ) = sql::query_as(
             r#"SELECT "ParentId","ParentIndexNumber","SeasonId","SeriesId",
                           "SeriesPresentationUniqueKey"
                    FROM "BaseItems"
@@ -46388,7 +46389,7 @@ mod tests {
         );
         // Ancestor closure is depth 3 (cf, series, season).
         let anc: i64 =
-            sqlx::query_scalar(r#"SELECT COUNT(*) FROM "AncestorIds" WHERE "ParentItemId" = ?1"#)
+            sql::query_scalar(r#"SELECT COUNT(*) FROM "AncestorIds" WHERE "ParentItemId" = ?1"#)
                 .bind(&cf)
                 .fetch_one(db.pool())
                 .await
@@ -47582,7 +47583,7 @@ mod tests {
 
         // Exactly one album — CD2 folds in rather than becoming its own — and it
         // hangs off the ARTIST now, the way Jellyfin parents it.
-        let album_row: (String, String, Option<String>) = sqlx::query_as(
+        let album_row: (String, String, Option<String>) = sql::query_as(
             r#"SELECT "Id","ParentId","Name" FROM "BaseItems"
                WHERE "Type"='MediaBrowser.Controller.Entities.Audio.MusicAlbum'"#,
         )
@@ -47614,7 +47615,7 @@ mod tests {
             "the artist's recursive children are its album and its 3 tracks"
         );
 
-        let tracks: Vec<(String, Option<String>)> = sqlx::query_as(
+        let tracks: Vec<(String, Option<String>)> = sql::query_as(
             r#"SELECT "ParentId","Album" FROM "BaseItems"
                WHERE "Type"='MediaBrowser.Controller.Entities.Audio.Audio'"#,
         )

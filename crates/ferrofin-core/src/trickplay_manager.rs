@@ -53,6 +53,7 @@ use async_trait::async_trait;
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::entities::playback::TrickplayInfoEntity;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::configuration::{LibraryOptions, TrickplayOptions};
 use ferrofin_model::entities::{MediaStreamType, VideoType};
@@ -455,7 +456,7 @@ impl FerrofinTrickplayManager {
         &self,
         item_id: Uuid,
     ) -> Result<HashMap<i32, TrickplayInfoEntity>, ServiceError> {
-        let rows = sqlx::query_as::<_, TrickplayInfoEntity>(
+        let rows = sql::query_as::<TrickplayInfoEntity>(
             r#"SELECT * FROM "TrickplayInfos" WHERE "ItemId" = ?1 ORDER BY "Width""#,
         )
         .bind(guid_to_db(item_id))
@@ -467,7 +468,7 @@ impl FerrofinTrickplayManager {
 
     /// Deletes the stored trickplay row for one (item, width) pair.
     async fn delete_trickplay_row(&self, item_id: Uuid, width: i32) -> Result<(), ServiceError> {
-        sqlx::query(r#"DELETE FROM "TrickplayInfos" WHERE "ItemId" = ?1 AND "Width" = ?2"#)
+        sql::query(r#"DELETE FROM "TrickplayInfos" WHERE "ItemId" = ?1 AND "Width" = ?2"#)
             .bind(guid_to_db(item_id))
             .bind(width)
             .execute(self.db.writer())
@@ -1791,7 +1792,7 @@ impl TrickplayManager for FerrofinTrickplayManager {
         limit: i32,
         offset: i32,
     ) -> Result<Vec<TrickplayInfoEntity>, ServiceError> {
-        let rows = sqlx::query_as::<_, TrickplayInfoEntity>(
+        let rows = sql::query_as::<TrickplayInfoEntity>(
             r#"SELECT * FROM "TrickplayInfos"
                ORDER BY "ItemId", "Width" LIMIT ?1 OFFSET ?2"#,
         )
@@ -1805,7 +1806,7 @@ impl TrickplayManager for FerrofinTrickplayManager {
 
     async fn save_trickplay_info(&self, info: &TrickplayInfoEntity) -> Result<(), ServiceError> {
         // Upsert on the (ItemId, Width) natural key so a re-scan replaces the row.
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "TrickplayInfos"
                ("ItemId", "Width", "Bandwidth", "Height", "Interval",
                 "ThumbnailCount", "TileHeight", "TileWidth")
@@ -1833,7 +1834,7 @@ impl TrickplayManager for FerrofinTrickplayManager {
     }
 
     async fn delete_trickplay_data(&self, item_id: Uuid) -> Result<(), ServiceError> {
-        sqlx::query(r#"DELETE FROM "TrickplayInfos" WHERE "ItemId" = ?1"#)
+        sql::query(r#"DELETE FROM "TrickplayInfos" WHERE "ItemId" = ?1"#)
             .bind(guid_to_db(item_id))
             .execute(self.db.writer())
             .await
@@ -1873,7 +1874,7 @@ impl TrickplayManager for FerrofinTrickplayManager {
                 r#"SELECT * FROM "TrickplayInfos" WHERE "ItemId" IN ({ph})
                    ORDER BY "ItemId", "Width""#,
             );
-            let mut query = sqlx::query_as::<_, TrickplayInfoEntity>(sqlx::AssertSqlSafe(sql));
+            let mut query = sql::query_as::<TrickplayInfoEntity>(sql::AssertSqlSafe(sql));
             for id in chunk {
                 query = query.bind(guid_to_db(*id));
             }
@@ -2481,6 +2482,7 @@ mod tests {
     use ferrofin_traits::media_encoding::{TrickplayExtraction, TrickplayOutput};
 
     use ferrofin_db::entities::playback::TrickplayInfoEntity;
+    use ferrofin_db::sql;
     use ferrofin_db::store::guid_to_db;
     use ferrofin_model::configuration::{LibraryOptions, ServerConfiguration, TrickplayOptions};
     use ferrofin_model::data::BaseItemKind;
@@ -2902,7 +2904,7 @@ mod tests {
         let media_path = rig.media_dir.join(format!("{id}.mkv"));
         std::fs::write(&media_path, b"not really a video").expect("media file");
         let path_str = media_path.to_string_lossy().into_owned();
-        sqlx::query(
+        sql::query(
             r#"UPDATE "BaseItems" SET "Path" = ?2, "RunTimeTicks" = ?3, "Width" = ?4
                WHERE "Id" = ?1"#,
         )
