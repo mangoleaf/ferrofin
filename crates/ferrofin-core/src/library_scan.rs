@@ -16132,10 +16132,12 @@ impl LibraryScanner {
                     .image_enabled(short, fetcher_names::TVDB)
                     .then(|| cache.series_tvdb.get_at(&entity.id, now))
                     .flatten();
-                let mut sources = vec![(
-                    fetcher_names::TVDB,
-                    tvdb_art.map_or_default(ferrofin_providers::TvdbSeriesDetails::download_images),
-                )];
+                let images = match (&self.tvdb, tvdb_art) {
+                    (Some(client), Some(details)) => client.series_images(details).await,
+                    _ => Vec::new(),
+                };
+                let images = images.into_iter().map(RemoteImage::from).collect();
+                let mut sources = vec![(fetcher_names::TVDB, images)];
                 let images = if policy.image_enabled(short, fetcher_names::TMDB) {
                     Self::series_tmdb_images(tmdb, entity, cache, language).await
                 } else {
@@ -26655,6 +26657,8 @@ mod plan_paths_tests;
 mod tmdb_image_language_tests;
 #[cfg(test)]
 mod tvdb_own_id_tests;
+#[cfg(test)]
+mod tvdb_series_artwork_tests;
 #[cfg(test)]
 mod unread_series_tests;
 
@@ -39957,6 +39961,17 @@ mod tests {
                 log.lock().unwrap().push(line.clone());
                 let (status, payload) = if line.contains("/missing/") {
                     ("404 Not Found", "{}".to_owned())
+                } else if line.contains("/login") {
+                    ("200 OK", r#"{"data":{"token":"tok"}}"#.to_owned())
+                } else if line.contains("/artwork/types") {
+                    (
+                        "200 OK",
+                        r#"{"data":[{"id":1,"name":"Banner","recordType":"series"},
+                            {"id":2,"name":"Poster","recordType":"series"},
+                            {"id":3,"name":"Background","recordType":"series"},
+                            {"id":23,"name":"ClearLogo","recordType":"series"}]}"#
+                            .to_owned(),
+                    )
                 } else if line.contains("/img/") {
                     ("200 OK", "GIF89aimage".to_owned())
                 } else if line.contains("/tv/1399/season/1/episode/1/images") {
@@ -40046,27 +40061,35 @@ mod tests {
         let tmdb = ferrofin_providers::TmdbClient::new()
             .with_base_url(base)
             .with_image_root(&format!("{base}/img"));
-        let scanner = LibraryScanner::new(vf, Arc::new(FerrofinFileSystem::new()), persistence)
+        let mut scanner = LibraryScanner::new(vf, Arc::new(FerrofinFileSystem::new()), persistence)
             .with_metadata(Arc::new(tmdb), tmp.join("metadata"));
+        if !tvdb_art.is_empty() {
+            scanner = scanner.with_tvdb(Arc::new(
+                ferrofin_providers::TvdbClient::new().with_base_url(base),
+            ));
+        }
+        // The stand-in's `/artwork/types` ids.
+        let artwork = |image_type: &ferrofin_model::entities::ImageType| {
+            use ferrofin_model::entities::ImageType;
+            let id = match image_type {
+                ImageType::Banner => 1,
+                ImageType::Primary => 2,
+                ImageType::Backdrop => 3,
+                ImageType::Logo => 23,
+                other => panic!("no TheTVDB series artwork is a {other:?}"),
+            };
+            serde_json::from_value(serde_json::json!({
+                "type": id, "image": format!("{base}/img/tvdb-{image_type:?}.png")
+            }))
+            .unwrap()
+        };
         let mut cache = super::ArtworkCache::default();
         cache.series_tmdb.insert(SERIES.to_owned(), 1399);
         cache.series_tvdb.insert(
             SERIES.to_owned(),
             ferrofin_providers::TvdbSeriesDetails {
                 tvdb_id: 121_361,
-                images: tvdb_art
-                    .iter()
-                    .map(|image_type| ferrofin_providers::TmdbImage {
-                        thumbnail_url: None,
-                        image_type: *image_type,
-                        url: format!("{base}/img/tvdb-{image_type:?}.png"),
-                        width: None,
-                        height: None,
-                        community_rating: None,
-                        vote_count: None,
-                        language: None,
-                    })
-                    .collect(),
+                artworks: tvdb_art.iter().map(artwork).collect(),
                 ..Default::default()
             },
         );
@@ -40657,7 +40680,6 @@ mod tests {
             ferrofin_model::entities::ImageType::Primary,
             ferrofin_model::entities::ImageType::Backdrop,
             ferrofin_model::entities::ImageType::Logo,
-            ferrofin_model::entities::ImageType::Thumb,
         ];
         let (scanner, mut cache) = artwork_fixture(&base, tmp.path(), &all, false).await;
         scanner

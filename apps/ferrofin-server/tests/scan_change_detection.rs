@@ -287,6 +287,7 @@ fn parity_answer(target: &str, addr: std::net::SocketAddr) -> Option<String> {
         "/tmdb/movie/901/images" => json!({"posters":[{"file_path":"/mapped-tmdb.png","width":640,"height":960}],"backdrops":[],"logos":[]}),
         "/fanart/movies/901" => json!({"movieposter":[{"url":art("mapped-fanart"),"lang":"en"}]}),
         "/tvdb/login" => json!({"data":{"token":"test"}}),
+        "/tvdb/artwork/types" => json!({"data":[{"id":2,"name":"Poster","recordType":"series"}]}),
         "/tvdb/search/remoteid/tt123456" | "/tvdb/search/remoteid/777" => json!({"data":[{"series":{"id":42}}]}),
         "/tvdb/series/42/extended" => json!({"data":{"id":42,"name":"Mapped series","overview":"TVDB series overview",
             "translations":{"nameTranslations":[{"language":"eng","name":"Mapped series"}],"overviewTranslations":[{"language":"eng","overview":"TVDB series overview"}]},
