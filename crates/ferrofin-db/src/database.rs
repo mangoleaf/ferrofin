@@ -544,6 +544,15 @@ impl Database {
         Ok(())
     }
 
+    /// Which database is open.
+    #[must_use]
+    pub fn backend(&self) -> sql::Backend {
+        match self.backend {
+            BackendParts::Sqlite(_) => sql::Backend::Sqlite,
+            BackendParts::Postgres => sql::Backend::Postgres,
+        }
+    }
+
     /// The **reader** pool, for `SELECT`-shaped queries (`fetch_*`).
     ///
     /// Writes routed here still work (WAL + busy timeout), but belong on

@@ -860,7 +860,9 @@ pub async fn channel_stream_source(
 pub mod test_support {
     use super::{ChannelUserDataRow, Database, PROGRAM_SELECT, ProgramRow, db_err};
     use ferrofin_db::sql;
+    use ferrofin_db::test_support::rows::sorted_rows;
     use ferrofin_traits::error::ServiceError;
+    use std::collections::BTreeMap;
 
     /// From now on, counts each programme row written to `BaseItems` (an
     /// insert, or an upsert that updates the stored row) and each
@@ -1181,6 +1183,37 @@ pub mod test_support {
         .fetch_all(db.pool())
         .await
         .map_err(db_err)
+    }
+
+    /// Every column of every channel and of every airing.
+    pub async fn stored_rows(db: &Database) -> [Vec<BTreeMap<String, String>>; 2] {
+        [
+            sorted_rows(db, r#"SELECT * FROM "FerrofinLiveTvChannels""#).await,
+            sorted_rows(db, r#"SELECT * FROM "FerrofinLiveTvPrograms""#).await,
+        ]
+    }
+
+    /// Every airing's `(Title, Genres, CleanTitle, CleanGenres)`, on PostgreSQL.
+    pub async fn clean_columns(
+        db: &Database,
+    ) -> Result<Vec<(String, Option<String>, String, Option<String>)>, ServiceError> {
+        sql::query_as(
+            r#"SELECT "Title","Genres","CleanTitle","CleanGenres" FROM "FerrofinLiveTvPrograms""#,
+        )
+        .fetch_all(db.pool())
+        .await
+        .map_err(db_err)
+    }
+
+    /// Stores wrong values in every airing's clean columns, on PostgreSQL.
+    pub async fn spoil_clean_columns(db: &Database) -> Result<(), ServiceError> {
+        sql::query(
+            r#"UPDATE "FerrofinLiveTvPrograms" SET "CleanTitle" = 'x', "CleanGenres" = '["x"]'"#,
+        )
+        .execute(db.writer())
+        .await
+        .map_err(db_err)?;
+        Ok(())
     }
 
     /// The rows `conn` has inserted, updated or deleted since it opened

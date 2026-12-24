@@ -801,6 +801,11 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         1,
         "reads EXPLAIN QUERY PLAN",
     ),
+    (
+        "crates/ferrofin-livetv/src/manager/tests/postgres.rs",
+        1,
+        COMPARES,
+    ),
 ];
 
 /// The line of each of `calls` in `source`. A comment line is not read.

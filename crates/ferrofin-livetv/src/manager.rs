@@ -13,9 +13,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use ferrofin_db::Database;
 use ferrofin_db::sql::{self, QueryBuilder};
 use ferrofin_db::store::{datetime_to_db, guid_to_db, opt_datetime_to_db};
+use ferrofin_db::{Database, live_tv_clean};
 use ferrofin_util::numeric_collation::invariant_numeric_cmp;
 use ferrofin_util::string_extensions::lower_invariant;
 use uuid::Uuid;
@@ -386,19 +386,12 @@ const CHANNEL_UPSERT_CONFLICT: &str = r#" ON CONFLICT("Id") DO UPDATE SET
                     "ExternalId"=excluded."ExternalId","IsHd"=excluded."IsHd",
                     "VideoCodec"=excluded."VideoCodec","AudioCodec"=excluded."AudioCodec""#;
 
-/// The `ON CONFLICT` tail of the programme upsert: a refreshed airing keeps
-/// its first-seen `DateCreated` (upstream stamps it only on a NEW
-/// `LiveTvProgram`; a pre-migration NULL heals to the refresh instant via the
-/// COALESCE), while everything else is the listing's current word.
-///
-/// An airing listed again unchanged is left as it is. `GuideManager.GetProgram`
-/// saves an existing programme only when its listing moved (v12.4
-/// GuideManager.cs:490-675). Without the guard, a refresh would rewrite every
-/// row of a guide that barely changed, index entries included, inside the
-/// write that holds the database's one writer. The guard compares every
-/// column the `SET` takes from the listing (unqualified names are the stored
-/// row), and a NULL `DateCreated` still heals.
-const PROGRAM_UPSERT_CONFLICT: &str = r#" ON CONFLICT("Id") DO UPDATE SET
+/// The `ON CONFLICT` tail of the programme upsert, up to its
+/// [`PROGRAM_UPSERT_GUARD`]: a refreshed airing keeps its first-seen
+/// `DateCreated` (upstream stamps it only on a NEW `LiveTvProgram`; a
+/// pre-migration NULL heals to the refresh instant via the COALESCE), while
+/// everything else is the listing's current word.
+const PROGRAM_UPSERT_SET: &str = r#" ON CONFLICT("Id") DO UPDATE SET
                     "DateCreated"=COALESCE("FerrofinLiveTvPrograms"."DateCreated", excluded."DateCreated"),
                     "ChannelId"=excluded."ChannelId","StartDate"=excluded."StartDate",
                     "EndDate"=excluded."EndDate","Title"=excluded."Title",
@@ -415,7 +408,16 @@ const PROGRAM_UPSERT_CONFLICT: &str = r#" ON CONFLICT("Id") DO UPDATE SET
                     "ShowId"=excluded."ShowId","Etag"=excluded."Etag",
                     "Audio"=excluded."Audio","IsHD"=excluded."IsHD",
                     "OriginalAirDate"=excluded."OriginalAirDate",
-                    "SeriesZap2It"=excluded."SeriesZap2It"
+                    "SeriesZap2It"=excluded."SeriesZap2It""#;
+
+/// An airing listed again unchanged is left as it is. `GuideManager.GetProgram`
+/// saves an existing programme only when its listing moved (v12.4
+/// GuideManager.cs:490-675). Without the guard, a refresh would rewrite every
+/// row of a guide that barely changed, index entries included, inside the
+/// write that holds the database's one writer. The guard compares every
+/// column the `SET` takes from the listing (unqualified names are the stored
+/// row), and a NULL `DateCreated` still heals.
+const PROGRAM_UPSERT_GUARD: &str = r#"
                 WHERE "DateCreated" IS NULL
                    OR ("ChannelId","StartDate","EndDate","Title","EpisodeTitle","Overview",
                        "Genres","ImageUrl","ProductionYear","EpisodeNum","IsNew","IsPremiere",
@@ -3373,11 +3375,11 @@ impl FerrofinLiveTvManager {
     }
 }
 
-/// The columns of one programme row in [`GuideWrite::upsert`]'s insert.
+/// The columns of one programme row in [`GuideWrite::upsert`]'s insert on SQLite.
 const PROGRAM_COLUMNS: usize = 32;
 
 /// The programme rows one insert statement carries: as many as fit in
-/// [`ferrofin_db::BATCH_BIND_CHUNK`] binds.
+/// [`ferrofin_db::BATCH_BIND_CHUNK`] binds on SQLite.
 const PROGRAM_ROWS_PER_STATEMENT: usize = ferrofin_db::BATCH_BIND_CHUNK / PROGRAM_COLUMNS;
 
 /// One listings provider's write of its airings, in one transaction: an
@@ -3387,7 +3389,7 @@ const PROGRAM_ROWS_PER_STATEMENT: usize = ferrofin_db::BATCH_BIND_CHUNK / PROGRA
 /// This is `GuideManager.CleanDatabase` (v10.11.8 GuideManager.cs:147-148)
 /// scoped to the provider: a refresh is authoritative for the channels it
 /// covers, so anything it does not re-emit must go. Upserting first lets
-/// [`PROGRAM_UPSERT_CONFLICT`] keep a surviving airing's first-seen
+/// [`PROGRAM_UPSERT_SET`] keep a surviving airing's first-seen
 /// `DateCreated`, the way upstream *updates* a programme item rather than
 /// recreating it, without reading every old instant beforehand. No foreign key
 /// refers to `FerrofinLiveTvPrograms`, so removing the leftovers afterwards
@@ -3397,6 +3399,9 @@ const PROGRAM_ROWS_PER_STATEMENT: usize = ferrofin_db::BATCH_BIND_CHUNK / PROGRA
 /// provider whose airings could not all be read writes nothing.
 struct GuideWrite {
     tx: sql::Tx<'static>,
+    /// Whether the table has the clean columns ([`live_tv_clean`]): only
+    /// PostgreSQL's does.
+    stores_clean: bool,
     /// The instant a NEW airing is stamped with.
     now: String,
     /// Every airing written so far, with its listing's artwork. An id written
@@ -3410,6 +3415,7 @@ impl GuideWrite {
         Ok(Self {
             // Reads before it writes: lock first (see `Database::writer`).
             tx: db.writer().begin_write().await.map_err(db_err)?,
+            stores_clean: db.backend() == sql::Backend::Postgres,
             now: datetime_to_db(Utc::now()),
             written: HashMap::new(),
         })
@@ -3417,6 +3423,10 @@ impl GuideWrite {
 
     /// Upserts `rows`, draining it, in multi-row statements of at most
     /// [`PROGRAM_ROWS_PER_STATEMENT`] rows.
+    ///
+    /// On PostgreSQL a row also has its title and genres clean
+    /// ([`live_tv_clean`]). There is room for the two binds more: PostgreSQL
+    /// takes 65,535.
     async fn upsert(&mut self, rows: &mut Vec<ProgramRow<'_>>) -> Result<(), ServiceError> {
         while !rows.is_empty() {
             let take = rows.len().min(PROGRAM_ROWS_PER_STATEMENT);
@@ -3427,8 +3437,12 @@ impl GuideWrite {
                     "IsRepeat","OfficialRating","IsMovie","IsSeries","IsNews","IsKids",
                     "IsSports","IsLive","ExternalId","ExternalSeriesId","SeasonNumber",
                     "EpisodeNumber","DateCreated","ShowId","Etag","Audio","IsHD",
-                    "OriginalAirDate","SeriesZap2It") "#,
+                    "OriginalAirDate","SeriesZap2It""#,
             );
+            if self.stores_clean {
+                qb.push(r#","CleanTitle","CleanGenres""#);
+            }
+            qb.push(") ");
             // Every row is stamped now; on a conflict the stored instant wins.
             let now = &self.now;
             let listed = last_of_each(rows[..take].iter().map(|row| row.id));
@@ -3468,8 +3482,27 @@ impl GuideWrite {
                     .push_bind(row.listing.is_hd)
                     .push_bind(&row.listing.original_air_date)
                     .push_bind(&row.listing.series_zap2it);
+                if self.stores_clean {
+                    let (title, genres) =
+                        live_tv_clean::clean_program(prog.title, row.genres.as_deref());
+                    b.push_bind(title).push_bind(genres);
+                }
             });
-            qb.push(PROGRAM_UPSERT_CONFLICT);
+            qb.push(PROGRAM_UPSERT_SET);
+            if self.stores_clean {
+                qb.push(
+                    r#","CleanTitle"=excluded."CleanTitle","CleanGenres"=excluded."CleanGenres""#,
+                );
+            }
+            qb.push(PROGRAM_UPSERT_GUARD);
+            if self.stores_clean {
+                // Also a row whose listing is unchanged, when the build that
+                // stored it cleaned a text in another way.
+                qb.push(
+                    r#" OR ("CleanTitle","CleanGenres")
+                        IS NOT (excluded."CleanTitle",excluded."CleanGenres")"#,
+                );
+            }
             qb.build().execute(&mut *self.tx).await.map_err(db_err)?;
             self.written
                 .extend(rows.drain(..take).map(|row| (row.id, row.images)));
@@ -8358,8 +8391,9 @@ fn push_program_filters(
         .filter(|name| !name.is_empty())
     {
         // Upstream compares the item's CleanName with `GetCleanValue(name)`
-        // (`TranslateQuery.cs:476-477`); the guide cache has no cleaned
-        // column, so the title is cleaned here.
+        // (`TranslateQuery.cs:476-477`). SQLite's guide cache has no cleaned
+        // column, so the title is cleaned here, as the genres are below. On
+        // PostgreSQL both are read from their clean columns (`live_tv_clean`).
         push_separator(qb, &mut first);
         qb.push(r#"ferrofin_clean_value(p."Title") = "#)
             .push_bind(ferrofin_util::string_extensions::get_clean_value(name));
@@ -9211,6 +9245,7 @@ mod tests {
     mod image_precache;
     mod jellyfin_timers;
     mod keep_up_to;
+    mod postgres;
     mod program_list;
     mod programme_listing;
     mod recording_folders;
@@ -9253,6 +9288,7 @@ mod tests {
 
     use super::{DELETE_TIMER_SQL, FerrofinLiveTvManager, SourceFetcher, derive_show_id, parse_dt};
 
+    use ferrofin_db::Database;
     use ferrofin_db::entities::base_items::BaseItemEntity;
     use ferrofin_db::entities::users::UserEntity;
     use ferrofin_model::dto::BaseItemDto;
@@ -9393,7 +9429,13 @@ mod tests {
     async fn manager_with_fetcher(
         fetcher: std::sync::Arc<dyn SourceFetcher>,
     ) -> FerrofinLiveTvManager {
-        let db = ferrofin_db::test_support::test_db().await;
+        manager_on(ferrofin_db::test_support::test_db().await, fetcher)
+    }
+
+    fn manager_on(
+        db: Database,
+        fetcher: std::sync::Arc<dyn SourceFetcher>,
+    ) -> FerrofinLiveTvManager {
         FerrofinLiveTvManager::new(
             db,
             fetcher,
@@ -11235,6 +11277,18 @@ mod tests {
             Arc<dyn ferrofin_traits::persistence::ItemRepository>,
         ) -> Arc<dyn ferrofin_traits::persistence::ItemRepository>,
     ) -> ChannelItemLab {
+        item_lab_on(ferrofin_db::test_support::test_db().await, m3u, xmltv, wrap).await
+    }
+
+    /// [`item_lab_reading_through`], on `db`.
+    async fn item_lab_on(
+        db: Database,
+        m3u: &str,
+        xmltv: Option<String>,
+        wrap: impl FnOnce(
+            Arc<dyn ferrofin_traits::persistence::ItemRepository>,
+        ) -> Arc<dyn ferrofin_traits::persistence::ItemRepository>,
+    ) -> ChannelItemLab {
         let view = Uuid::from_u128(0x2b2b_ca16_aacc_8a14_d53a_11bb_829e_afa5);
         let mut sources = HashMap::new();
         sources.insert("http://tuner/playlist.m3u".to_owned(), m3u.to_owned());
@@ -11242,7 +11296,7 @@ mod tests {
             sources.insert("http://guide/xmltv.xml".to_owned(), xmltv.clone());
         }
         let sources = Arc::new(SwappableFetcher(std::sync::Mutex::new(sources)));
-        let mgr = manager_with_fetcher(Arc::clone(&sources) as Arc<dyn SourceFetcher>).await;
+        let mgr = manager_on(db, Arc::clone(&sources) as Arc<dyn SourceFetcher>);
         let item_type_lookup: Arc<dyn ferrofin_traits::persistence::ItemTypeLookup> =
             Arc::new(ferrofin_core::ItemTypeLookup::new());
         let persistence: Arc<dyn ferrofin_traits::persistence::ItemPersistenceService> = Arc::new(
@@ -16563,9 +16617,7 @@ mod tests {
     /// cannot be missed by the other.
     #[test]
     fn the_programme_upsert_guard_compares_every_column_it_sets() {
-        let (set, guard) = super::PROGRAM_UPSERT_CONFLICT
-            .split_once(" WHERE ")
-            .expect("a guard");
+        let (set, guard) = (super::PROGRAM_UPSERT_SET, super::PROGRAM_UPSERT_GUARD);
         let assigned: Vec<&str> = set
             .split("=excluded.")
             .skip(1)
