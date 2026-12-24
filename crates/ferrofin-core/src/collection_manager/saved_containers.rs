@@ -160,12 +160,7 @@ impl FerrofinPlaylistManager {
     ) -> Result<bool, ServiceError> {
         let pid = guid_to_db(plan.playlist);
         let edit = self.entry_edits.lock().await;
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         if read_entries(&mut *tx, &pid).await? != plan.entries {
             return Ok(false);
         }

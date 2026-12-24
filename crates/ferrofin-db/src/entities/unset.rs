@@ -85,6 +85,7 @@ mod tests {
         let pool = SqlitePoolOptions::new()
             .connect("sqlite::memory:")
             .await
+            .map(sql::Pool::Sqlite)
             .expect("pool");
         sql::query_as::<Row>(sql)
             .fetch_one(&pool)

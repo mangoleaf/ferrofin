@@ -5,7 +5,6 @@
 
 use ferrofin_db::sql;
 use ferrofin_traits::error::ServiceError;
-use sqlx::SqliteConnection;
 
 use crate::db_error::db_err;
 use crate::translate_query::PLACEHOLDER_ID;
@@ -15,7 +14,7 @@ fn json<T: serde::Serialize + ?Sized>(value: &T) -> Result<String, ServiceError>
 }
 
 pub(crate) async fn capture(
-    tx: &mut SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     ids: &[String],
     retained_at: &str,
 ) -> Result<(), ServiceError> {
@@ -81,7 +80,7 @@ pub(crate) async fn capture(
 }
 
 pub(crate) async fn recover(
-    tx: &mut SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     item: &str,
     keys: &[String],
     retention_keys: &[String],
@@ -129,7 +128,7 @@ pub(crate) async fn recover(
     consume(tx, &candidates).await
 }
 
-async fn consume(tx: &mut SqliteConnection, snapshots: &[i64]) -> Result<(), ServiceError> {
+async fn consume(tx: &mut sql::Conn<'_>, snapshots: &[i64]) -> Result<(), ServiceError> {
     let snapshots = json(snapshots)?;
     // A colliding snapshot may still own the same compatible mirror key.
     // Leave that row shadowed until its last owning snapshot is consumed.
@@ -165,11 +164,7 @@ pub(crate) async fn purge_expired(
     cutoff: &str,
 ) -> Result<u64, ServiceError> {
     // Reads before it writes: lock first (see `Database::writer`).
-    let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     let snapshots: Vec<i64> = sql::query_scalar(
         r#"SELECT "SnapshotId" FROM "FerrofinUserDataRetentionSnapshots" WHERE "RetentionDate" < ?1"#,
     )

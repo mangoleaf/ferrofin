@@ -274,7 +274,7 @@ impl MediaStreamRepository for FerrofinMediaStreamRepository {
         streams: &[MediaStreamInfoEntity],
     ) -> Result<(), ServiceError> {
         let item_id_db = guid_to_db(item_id);
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         sql::query(r#"DELETE FROM "MediaStreamInfos" WHERE "ItemId" = ?1"#)
             .bind(&item_id_db)
             .execute(&mut *tx)

@@ -15,6 +15,13 @@
 //! A second test lists the statements that may bind their `LIMIT`
 //! ([`BOUND_LIMITS`]): every other statement writes its page size into its
 //! text.
+//!
+//! A third keeps SQLite's handles in `ferrofin-db`: the other crates run
+//! statements through `ferrofin_db::sql`, and only the tests of
+//! [`SQLITE_ONLY`] reach sqlx's.
+//!
+//! A fourth keeps `begin()` for reads on the reader pool: a write transaction
+//! begins with `begin_write()`.
 
 use std::path::{Path, PathBuf};
 
@@ -118,9 +125,9 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Every `.rs` file under a `src/` of `crates/` and `apps/`, with the
-/// workspace root they are relative to.
-fn source_files() -> (PathBuf, Vec<PathBuf>) {
+/// Every `.rs` file under `dir` (`src`, or everything for `""`) of each crate of
+/// `crates/` and `apps/`, with the workspace root they are relative to.
+fn rust_files_of_crates(dir: &str) -> (PathBuf, Vec<PathBuf>) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut files = Vec::new();
     for group in ["crates", "apps"] {
@@ -128,7 +135,7 @@ fn source_files() -> (PathBuf, Vec<PathBuf>) {
             continue;
         };
         for entry in entries.flatten() {
-            rust_files(&entry.path().join("src"), &mut files);
+            rust_files(&entry.path().join(dir), &mut files);
         }
     }
     assert!(!files.is_empty(), "workspace walk found no source files");
@@ -137,7 +144,7 @@ fn source_files() -> (PathBuf, Vec<PathBuf>) {
 
 #[test]
 fn sql_stays_behind_the_repository_boundary() {
-    let (root, files) = source_files();
+    let (root, files) = rust_files_of_crates("src");
 
     let mut violations = Vec::new();
     for path in files {
@@ -303,7 +310,7 @@ fn a_limit_is_bound_only_where_listed() {
         assert_eq!(bound_limits(source), bound, "{source}");
     }
 
-    let (root, files) = source_files();
+    let (root, files) = rust_files_of_crates("src");
     let mut counts: Vec<(String, usize)> = files
         .iter()
         .map(|path| {
@@ -339,6 +346,225 @@ fn a_limit_is_bound_only_where_listed() {
          crates/ferrofin-db/tests/sql_boundary.rs (a `LIMIT ?` in a string of \
          a test module under src/ counts too). Fewer bound than listed: lower \
          or remove the entry in this same commit.",
+        violations.join("\n  ")
+    );
+}
+
+/// What another crate may name of sqlx: the error a statement gives, and the
+/// derive that reads a row. (`#[sqlx(…)]`, its attribute, is no path.)
+const SQLX_ANYWHERE: &[&str] = &["Error", "FromRow"];
+
+/// The ways `ferrofin-db` hands out one of sqlx's SQLite handles.
+const HANDED_OUT: &[&str] = &[
+    "sqlite_pool()",
+    "sqlite_writer()",
+    "Pool::Sqlite",
+    "Conn::Sqlite",
+    "Handle::Sqlite",
+    "Row::Sqlite",
+];
+
+/// The files outside `ferrofin-db` that may reach sqlx's SQLite handles, and why
+/// SQLite is what each one tests.
+const SQLITE_ONLY: &[(&str, &str)] = &[
+    (
+        "apps/ferrofin-server/tests/export_jellyfin.rs",
+        "makes the SQLite files the export reads and opens the ones it writes",
+    ),
+    (
+        "apps/ferrofin-server/tests/scan_change_detection.rs",
+        "lists the tables and columns to audit in sqlite_master",
+    ),
+    (
+        "crates/ferrofin-core/tests/by_name_count_statements.rs",
+        "reads EXPLAIN QUERY PLAN",
+    ),
+    (
+        "crates/ferrofin-core/tests/item_metadata_filters.rs",
+        "turns PRAGMA foreign_keys off to seed a dangling parent",
+    ),
+    (
+        "crates/ferrofin-core/tests/item_repository.rs",
+        "reads EXPLAIN QUERY PLAN",
+    ),
+    (
+        "crates/ferrofin-core/tests/library_scan_change_detection.rs",
+        "lists the tables to audit in sqlite_master",
+    ),
+    (
+        "crates/ferrofin-core/tests/next_up_query_plan.rs",
+        "reads EXPLAIN QUERY PLAN",
+    ),
+    (
+        "crates/ferrofin-core/tests/virtual_seasons.rs",
+        "reads PRAGMA foreign_key_check",
+    ),
+];
+
+/// The lines of `source` that reach sqlx's SQLite handles: they name anything of
+/// sqlx but [`SQLX_ANYWHERE`], rename it, or take a handle `ferrofin-db` hands
+/// out. A comment line is not read, nor a path that starts a string, as the
+/// `"sqlx::query"` target of sqlx's log events does.
+fn reaches_sqlite(source: &str) -> Vec<(usize, &str)> {
+    let names_sqlx = |line: &str| {
+        line.match_indices("sqlx").any(|(at, word)| {
+            let part_of_a_word = |c: char| c.is_alphanumeric() || c == '_';
+            if line[..at].ends_with(|c| part_of_a_word(c) || c == '"') {
+                return false;
+            }
+            let rest = &line[at + word.len()..];
+            rest.strip_prefix("::").map_or_else(
+                || rest.trim_start().starts_with("as "),
+                |path| {
+                    let name = path.split(|c| !part_of_a_word(c)).next();
+                    !name.is_some_and(|name| SQLX_ANYWHERE.contains(&name))
+                },
+            )
+        })
+    };
+    source
+        .lines()
+        .enumerate()
+        .map(|(index, line)| (index + 1, line.trim()))
+        .filter(|(_, line)| !line.starts_with("//"))
+        .filter(|(_, line)| names_sqlx(line) || HANDED_OUT.iter().any(|way| line.contains(way)))
+        .collect()
+}
+
+/// The lines of `source` that begin a transaction with `begin()` on anything but
+/// the reader pool (`db.pool()`), a call chain split over lines included.
+fn begins_deferred(source: &str) -> Vec<usize> {
+    source
+        .match_indices(".begin()")
+        .map(|(at, _)| &source[..at])
+        .filter(|before| !before.trim_end().ends_with("pool()"))
+        .filter(|before| {
+            let line = before.rsplit('\n').next().unwrap_or_default();
+            !line.trim_start().starts_with("//")
+        })
+        .map(|before| before.matches('\n').count() + 1)
+        .collect()
+}
+
+/// A write transaction holds the write lock from its start, whichever writer
+/// opens it: one that takes it later fails when another process wrote after its
+/// first read ([`ferrofin_db::Database::writer`]).
+#[test]
+fn write_transactions_take_the_lock_first() {
+    for (source, deferred) in [
+        ("let mut tx = db.writer().begin().await?;", true),
+        (
+            "let mut tx = self\n    .db\n    .writer()\n    .begin()\n    .await?;",
+            true,
+        ),
+        ("let mut tx = pool.begin().await?;", true),
+        ("let mut tx = db.writer().begin_write().await?;", false),
+        ("let mut tx = db.pool().begin().await?;", false),
+        ("// `.begin()` would be deferred", false),
+    ] {
+        assert_eq!(!begins_deferred(source).is_empty(), deferred, "{source}");
+    }
+
+    let (root, files) = rust_files_of_crates("");
+    let violations: Vec<String> = files
+        .iter()
+        .map(|path| {
+            (
+                path,
+                path.trim_prefix(&root).to_string_lossy().replace('\\', "/"),
+            )
+        })
+        // Where both are defined, and the tests of them.
+        .filter(|(_, rel)| {
+            rel != "crates/ferrofin-db/src/sql.rs" && !rel.starts_with("crates/ferrofin-db/tests/")
+        })
+        .flat_map(|(path, rel)| {
+            let source = std::fs::read_to_string(path).unwrap_or_default();
+            begins_deferred(&source)
+                .into_iter()
+                .map(move |line| format!("{rel}:{line}"))
+        })
+        .collect();
+    assert!(
+        violations.is_empty(),
+        "transactions begun with `begin()`:\n  {}\n\n\
+         Rule: a transaction that writes begins with `db.writer().begin_write()`, \
+         which holds the write lock from its start. `begin()` is for reads that \
+         must see the same rows, on the reader pool: `db.pool().begin()`. A \
+         transaction nested in an open one is `begin()` too; nothing nests one \
+         yet, so teach `begins_deferred` its receiver.",
+        violations.join("\n  ")
+    );
+}
+
+/// PostgreSQL support rests on this: a statement on sqlx's own handle runs on
+/// SQLite alone, and no compiler says so.
+#[test]
+fn sqlite_handles_stay_in_ferrofin_db() {
+    for (source, reaches) in [
+        (r#"sqlx::query("SELECT 1")"#, true),
+        ("let n: i64 = sqlx::query_scalar(SQL)", true),
+        ("sqlx::raw_sql(SCRIPT)", true),
+        ("let mut qb = sqlx::QueryBuilder::new(SQL);", true),
+        ("use sqlx::SqlitePool;", true),
+        ("fn read(pool: &sqlx::SqlitePool) {}", true),
+        ("fn read(conn: &mut sqlx::SqliteConnection) {}", true),
+        ("fn read(tx: &mut sqlx::Transaction<'_, Db>) {}", true),
+        ("use sqlx::{Error, Sqlite};", true),
+        ("use sqlx as db;", true),
+        ("use ::sqlx::*;", true),
+        ("let raw = db.sqlite_pool()?;", true),
+        ("let sql::Pool::Sqlite(raw) = db.pool();", true),
+        (
+            "let sql::Handle::SqlitePool(raw) = db.pool().handle();",
+            true,
+        ),
+        ("Err(sqlx::Error::RowNotFound)", false),
+        ("#[derive(Debug, sqlx::FromRow)]", false),
+        ("#[sqlx(rename_all = \"PascalCase\")]", false),
+        ("// the old `sqlx::query` form", false),
+        (r#"event.metadata().target() == "sqlx::query""#, false),
+        (r#"EnvFilter::new("warn,sqlx=off")"#, false),
+        (r#"sql::query("DELETE FROM _sqlx_migrations")"#, false),
+        ("fn read(pool: &sql::Pool) {}", false),
+    ] {
+        assert_eq!(!reaches_sqlite(source).is_empty(), reaches, "{source}");
+    }
+
+    let (root, files) = rust_files_of_crates("");
+    let mut listed: Vec<&str> = SQLITE_ONLY.iter().map(|&(file, _)| file).collect();
+    let mut violations = Vec::new();
+    for path in files {
+        let rel = path.trim_prefix(&root).to_string_lossy().replace('\\', "/");
+        if rel.starts_with("crates/ferrofin-db/") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).unwrap_or_default();
+        let found = reaches_sqlite(&source);
+        if SQLITE_ONLY.iter().any(|&(file, _)| file == rel) {
+            listed.retain(|file| *file != rel || found.is_empty());
+        } else {
+            violations.extend(
+                found
+                    .iter()
+                    .map(|(line, code)| format!("{rel}:{line}: {code}")),
+            );
+        }
+    }
+    violations.extend(
+        listed
+            .iter()
+            .map(|file| format!("{file}: in SQLITE_ONLY, but reaches no SQLite handle; remove it")),
+    );
+    assert!(
+        violations.is_empty(),
+        "SQLite handles outside ferrofin-db:\n  {}\n\n\
+         Rule: outside ferrofin-db, statements go through `ferrofin_db::sql` \
+         (`sql::query`, `sql::Pool`, `sql::Conn`, `sql::Tx`), which runs on every \
+         backend. Of sqlx, only `sqlx::Error` and `sqlx::FromRow` may be named, by \
+         path. A test of SQLite itself (PRAGMA, EXPLAIN QUERY PLAN, sqlite_master) \
+         reaches sqlx through `Database::sqlite_pool` and is listed with its reason \
+         in SQLITE_ONLY in crates/ferrofin-db/tests/sql_boundary.rs.",
         violations.join("\n  ")
     );
 }

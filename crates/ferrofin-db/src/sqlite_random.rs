@@ -153,6 +153,7 @@ pub(crate) fn register_random_function() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sql;
 
     /// Every draw must be independent: a generator that returned a constant (or
     /// a function registered as `SQLITE_DETERMINISTIC`) would still "work" for
@@ -193,7 +194,7 @@ mod tests {
     /// SQLite hoist the call out of the loop and hand every row the same value
     /// — a "random" sort that never shuffles.
     async fn assert_random_per_row(db: &crate::Database) {
-        let values: Vec<i64> = sqlx::query_scalar(
+        let values: Vec<i64> = sql::query_scalar(
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
              SELECT ferrofin_random() FROM n",
         )

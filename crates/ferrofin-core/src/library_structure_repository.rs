@@ -42,11 +42,7 @@ pub(crate) async fn preserve_children(
 ) -> Result<(), ServiceError> {
     let cf = guid_to_db(collection);
     // Reads before it writes: lock first (see `Database::writer`).
-    let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     let children: Vec<Child> =
         sql::query_as(r#"SELECT "Id" AS id, "Path" AS path FROM "BaseItems" WHERE "ParentId" = ?"#)
             .bind(&cf)
@@ -152,7 +148,7 @@ pub(crate) async fn preserve_children(
 /// parent, with no parent when the aggregate root is not there yet. An existing
 /// row stays as it is. `dates` are its `DateCreated` and `DateModified`.
 async fn ensure_location(
-    connection: &mut sqlx::SqliteConnection,
+    connection: &mut sql::Conn<'_>,
     id: Uuid,
     aggregate: Option<&str>,
     location: &str,
@@ -210,7 +206,7 @@ pub(crate) async fn insert_location_folder(
     dates: (DateTime<Utc>, DateTime<Utc>),
 ) -> Result<(), ServiceError> {
     let aggregate = aggregate.map(guid_to_db);
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     ensure_location(&mut tx, id, aggregate.as_deref(), location, dates).await?;
     tx.commit().await.map_err(db_err)
 }
@@ -289,7 +285,7 @@ pub(crate) async fn folder_of_kind(
 /// collection folders, such as a playlist under the Playlists folder. A link
 /// to a row that does not exist is skipped, as a key to it could not be stored.
 pub(crate) async fn add_parent_chain_in(
-    connection: &mut sqlx::SqliteConnection,
+    connection: &mut sql::Conn<'_>,
     item: Uuid,
     parent: Uuid,
 ) -> Result<(), ServiceError> {
@@ -316,7 +312,7 @@ pub(crate) async fn add_parent_chain_in(
 /// and the libraries it belongs to. An ancestor with no row yet is skipped, as
 /// a key to it could not be stored.
 pub(crate) async fn add_ancestors_in(
-    connection: &mut sqlx::SqliteConnection,
+    connection: &mut sql::Conn<'_>,
     item: Uuid,
     ancestors: &[Uuid],
 ) -> Result<(), ServiceError> {
@@ -365,11 +361,7 @@ pub(crate) async fn merge_into_location(
     let old_db = guid_to_db(old);
     let (folder, library) = (guid_to_db(target.folder), guid_to_db(target.library));
     // A boot repair: the previous version may be writing (CONTRIBUTING.md).
-    let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     for ancestor in [target.folder, target.aggregate, target.library] {
         sql::query(
             r#"INSERT OR IGNORE INTO "AncestorIds" ("ItemId", "ParentItemId")

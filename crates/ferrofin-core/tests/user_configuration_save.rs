@@ -5,6 +5,7 @@
 
 use ferrofin_core::FerrofinUserManager;
 use ferrofin_db::enums::PreferenceKind;
+use ferrofin_db::sql;
 use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::UserConfiguration;
 use ferrofin_traits::library::UserManager;
@@ -24,7 +25,7 @@ async fn a_configuration_save_that_fails_part_way_saves_nothing() {
 
     // A preference write after the `Users` UPDATE and the first two
     // preferences fails.
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+    sql::query(sql::AssertSqlSafe(format!(
         r#"CREATE TRIGGER "FailMyMediaExcludes" BEFORE UPDATE ON "Preferences"
            WHEN NEW."Kind" = {kind} BEGIN SELECT RAISE(ABORT, 'forced'); END;
            CREATE TRIGGER "FailMyMediaExcludesInsert" BEFORE INSERT ON "Preferences"

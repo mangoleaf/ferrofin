@@ -20,7 +20,6 @@ use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::sql;
 use ferrofin_db::store::{datetime_to_db, guid_to_db, opt_datetime_to_db};
-use sqlx::Sqlite;
 use uuid::Uuid;
 
 use ferrofin_traits::error::ServiceError;
@@ -314,7 +313,7 @@ const BY_NAME_INSERT_BINDS: usize = 8;
 /// by type and value), keyed by type and value, creating the rows not stored
 /// yet: an insert in power-of-two runs, then one read per 128 values (gl-1282).
 async fn item_value_ids(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sql::Tx<'_>,
     values: &[(i32, &str, String)],
 ) -> Result<HashMap<(i32, String), String>, ServiceError> {
     // Get-or-create the (Type, Value) rows (unique index on Type+Value).
@@ -356,7 +355,7 @@ async fn item_value_ids(
 /// Replaces `item_id`'s external-id rows (`BaseItemProviders`) with `ids`, in
 /// `tx`. Blank keys and values are not ids (the C# `SetProviderId` drops them).
 async fn write_provider_ids(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sql::Tx<'_>,
     item_id: Uuid,
     ids: &[(String, String)],
 ) -> Result<(), ServiceError> {
@@ -393,7 +392,7 @@ async fn write_provider_ids(
 /// the links and the by-name rows, each step for every value at once, as
 /// upstream's `SaveItems` resolves a save's values with one read.
 async fn write_item_values(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sql::Tx<'_>,
     item_id: Uuid,
     values: &[(i32, String)],
     identity: Option<&crate::item_type_lookup::ByNameIdentity>,
@@ -593,7 +592,7 @@ pub(crate) async fn insert_named_item(
 /// sets `IsLocked = options.IsLocked`; callers that create an always-unlocked
 /// row (playlists, the auto-provisioned folders) pass `false`.
 pub(crate) async fn insert_named_item_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     id: Uuid,
     kind: BaseItemKind,
     name: &str,
@@ -680,7 +679,7 @@ pub(crate) async fn insert_named_item_in(
 /// (`BaseItem.cs:200-209`), from the stored sort title when one is set, else
 /// from the new name ([`crate::kinds::saved_sort_name`]).
 pub(crate) async fn rename_named_item_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     id: Uuid,
     kind: BaseItemKind,
     name: &str,
@@ -710,7 +709,7 @@ pub(crate) async fn rename_named_item_in(
 /// the create's `SetMediaType`) and `DateLastMediaAdded`
 /// (`AddToPlaylistInternal`). `None` leaves a column as it is.
 pub(crate) async fn stamp_playlist_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     playlist: Uuid,
     media_type: Option<&str>,
     media_added: Option<chrono::DateTime<chrono::Utc>>,
@@ -731,7 +730,7 @@ pub(crate) async fn stamp_playlist_in(
 
 /// Stores `path` as item `id`'s `Path`, on a connection the caller holds.
 pub(crate) async fn set_item_path_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     id: Uuid,
     path: &str,
 ) -> Result<(), sqlx::Error> {
@@ -746,7 +745,7 @@ pub(crate) async fn set_item_path_in(
 /// Stores `ids` as item `id`'s provider ids (`TrySetProviderId` for each),
 /// on a connection the caller holds.
 pub(crate) async fn set_provider_ids_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     id: Uuid,
     ids: &[(String, String)],
 ) -> Result<(), ServiceError> {
@@ -997,7 +996,7 @@ pub(crate) async fn rekey_container(
     let type_name = stored_type_name(kind)
         .ok_or_else(|| ServiceError::backend(format!("no stored type name for {kind:?}")))?;
     let (legacy_db, correct_db) = (guid_to_db(legacy), guid_to_db(correct));
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     sql::query(concat!(
         r#"INSERT INTO "BaseItems"
              ("Id", "Type", "Name", "SortName", "CleanName", "Path",
@@ -1580,7 +1579,7 @@ impl FerrofinItemPersistenceService {
             last_id.clone_from(tail);
             let full_partition = rows.len() == usize::try_from(REPAIR_PARTITION).unwrap_or(0);
 
-            let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+            let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
             for (id, name, stored) in &rows {
                 let want = if name.trim().is_empty() {
                     String::new()
@@ -1634,7 +1633,7 @@ impl FerrofinItemPersistenceService {
             last_id.clone_from(tail);
             let full_partition = rows.len() == usize::try_from(REPAIR_PARTITION).unwrap_or(0);
 
-            let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+            let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
             for (id, value, stored) in &rows {
                 let want = if value.trim().is_empty() {
                     String::new()
@@ -1712,7 +1711,7 @@ impl FerrofinItemPersistenceService {
             last_id.clone_from(tail);
             let full_partition = rows.len() == usize::try_from(REPAIR_PARTITION).unwrap_or(0);
 
-            let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+            let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
             for (id, type_name, forced, stored) in &rows {
                 // Upstream: `enableAlphaNumericSorting = Type != typeof(Person)`
                 // — every other type, known to Ferrofin or not, takes the
@@ -1803,7 +1802,7 @@ impl FerrofinItemPersistenceService {
             last_id.clone_from(tail);
             let full_partition = rows.len() == usize::try_from(REPAIR_PARTITION).unwrap_or(0);
 
-            let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+            let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
             for (id, type_, name, forced_sort_name, sort_name, parent_index_number, index_number) in
                 rows
             {
@@ -1922,7 +1921,7 @@ impl FerrofinItemPersistenceService {
             last_id.clone_from(tail);
             let full_partition = rows.len() == usize::try_from(REPAIR_PARTITION).unwrap_or(0);
 
-            let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+            let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
             for (
                 id,
                 type_,
@@ -2001,7 +2000,7 @@ impl FerrofinItemPersistenceService {
             last_id.clone_from(tail);
             let full_partition = rows.len() == usize::try_from(REPAIR_PARTITION).unwrap_or(0);
 
-            let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+            let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
             for (id, value, stored) in rows {
                 let Some((previous, want)) = refolded_clean_value(Some(&value), Some(&stored))
                 else {
@@ -2082,7 +2081,7 @@ impl FerrofinItemPersistenceService {
             rows.extend(found.into_iter().map(|row| (kind, row)));
         }
         let now = datetime_to_db(chrono::Utc::now());
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let mut repaired: u64 = 0;
         for (kind, (id, name, forced)) in &rows {
             let name = name.as_deref().unwrap_or_default();
@@ -2190,7 +2189,7 @@ impl FerrofinItemPersistenceService {
             let is_dir = dir.as_ref().is_some_and(std::fs::Metadata::is_dir);
             dated.push((id, created, modified, is_dir));
         }
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let mut repaired: u64 = 0;
         for (id, created, modified, is_dir) in &dated {
             let written = sql::query(
@@ -2269,7 +2268,7 @@ impl FerrofinItemPersistenceService {
                 .fetch_all(self.db.pool())
                 .await
                 .map_err(db_err)?;
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let mut updated: u64 = 0;
         for rating in ratings {
             let result = match rating.as_deref().filter(|r| !r.is_empty()) {
@@ -2360,12 +2359,7 @@ impl FerrofinItemPersistenceService {
         let provider_ids = self.provider_ids_for_items(&ids).await?;
 
         // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let mut updated: u64 = 0;
         // Every processed series, changed or not — a season whose own key went
         // stale under an unchanged series key is repaired too (upstream fills
@@ -2428,7 +2422,7 @@ impl FerrofinItemPersistenceService {
     /// scan-time re-point, once per refreshed series); the boot repair passes
     /// `None` and reads every season once.
     async fn recompute_season_keys(
-        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        tx: &mut sql::Tx<'_>,
         series_keys: &std::collections::HashMap<String, String>,
         only_series: Option<&str>,
     ) -> Result<u64, ServiceError> {
@@ -2469,10 +2463,7 @@ impl FerrofinItemPersistenceService {
 
     /// Records the one-shot repair `key` as done, inside the repair's own
     /// transaction so a failed pass retries on the next boot.
-    async fn mark_repair_done_in(
-        tx: &mut sqlx::Transaction<'_, Sqlite>,
-        key: &str,
-    ) -> Result<(), ServiceError> {
+    async fn mark_repair_done_in(tx: &mut sql::Tx<'_>, key: &str) -> Result<(), ServiceError> {
         sql::query(
             r#"INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, '1')
                ON CONFLICT("Key") DO UPDATE SET "Value" = '1'"#,
@@ -2540,7 +2531,7 @@ impl FerrofinItemPersistenceService {
                 == Some(BaseItemKind::Playlist)
         });
         if let Some(playlist) = playlist {
-            let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+            let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
             query.execute(&mut *tx).await.map_err(db_err)?;
             if scan {
                 // `PlaylistResolver`'s playlist is saved with its owner and
@@ -2897,7 +2888,7 @@ pub(crate) fn scan_save_changes_row(
 /// An identity repair knows the survivor. Move history directly, translating
 /// its GUID key, and preserve any state already recorded for that user there.
 pub(crate) async fn move_user_data(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     old: &str,
     new: &str,
 ) -> Result<(), ServiceError> {
@@ -2949,7 +2940,7 @@ pub(crate) async fn remove_person_items(
 /// Preserve history before any member of a deletion set can cascade away.
 /// The caller owns the transaction covering both detachment and deletion.
 pub(crate) async fn detach_user_data(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     ids: &[String],
 ) -> Result<(), ServiceError> {
     if ids.is_empty() {
@@ -3012,7 +3003,7 @@ pub(crate) async fn detach_user_data(
 /// Existing destination state for a user wins as a whole (including explicit
 /// unplayed/unfavorite changes); retained rows must never overwrite it.
 async fn reattach_user_data_keys(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     item_id: &str,
     keys: &[String],
     retention_keys: &[String],
@@ -3105,12 +3096,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         // busy timeout, with SQLITE_BUSY while another connection (the previous
         // version during a rolling update) holds the lock, or
         // SQLITE_BUSY_SNAPSHOT when one committed since the read.
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         // Two BaseItems references have no `ON DELETE CASCADE`: an extra's
         // `OwnerId`, and `LinkedChildren` (the item as a playlist or
         // collection and as a member). The closure holds every row either
@@ -3205,7 +3191,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
             for id in chunk {
                 query = query.bind(id);
             }
-            for row in query.fetch_all(&mut *conn).await.map_err(db_err)? {
+            for row in query.fetch_all(&mut conn).await.map_err(db_err)? {
                 rows.insert(row.id.clone(), row);
             }
         }
@@ -3275,7 +3261,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
             .unwrap_or(item_id)
             .as_simple()
             .to_string();
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         sql::query(
             r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?1, "PresentationUniqueKey" = ?2
                WHERE "Id" = ?3"#,
@@ -3366,12 +3352,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
             return Ok(());
         }
         // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         // Decided again under the writer: a merge or a refresh may have
         // written between the read and here.
         let decided = local_version_writes(&mut tx, &pending)
@@ -3434,7 +3415,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
                 None => None,
             };
             let _edits = self.playlist_entry_edits.lock().await;
-            let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+            let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
             // `PlaylistResolver` creates `new Playlist { OpenAccess = true }`:
             // `OwnerUserId` is `Guid.Empty` — a user no caller is, so nobody
             // owns it, everybody reads it — and `Shares` is empty. The scan's
@@ -3517,12 +3498,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
             return Ok(false);
         }
         // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let written = write_scanned_members(&mut tx, &guid_to_db(box_set), ids, false)
             .await
             .map_err(db_err)?;
@@ -3559,7 +3535,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         key: &str,
     ) -> Result<u64, ServiceError> {
         let stored = guid_to_db(series_id);
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let mut updated = sql::query(
             r#"UPDATE "BaseItems" SET "SeriesPresentationUniqueKey" = ?2
                WHERE "SeriesId" = ?1 AND "SeriesPresentationUniqueKey" IS NOT ?2"#,
@@ -3604,7 +3580,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
     ) -> Result<(), ServiceError> {
         // One transaction so the clear+rewrite is atomic on the single writer
         // connection (same shape as `set_ancestors`).
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         write_provider_ids(&mut tx, item_id, ids).await?;
         tx.commit().await.map_err(db_err)
     }
@@ -3613,7 +3589,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         &self,
         items: &[(Uuid, Vec<(String, String)>)],
     ) -> Result<(), ServiceError> {
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         for (item_id, ids) in items {
             write_provider_ids(&mut tx, *item_id, ids).await?;
         }
@@ -3688,12 +3664,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         // Read again under the write lock, so a save landing between the two
         // reads is merged into, not overwritten (CONTRIBUTING.md, "Migrations
         // and one-shot repairs").
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let current: Option<Option<String>> = sql::query_scalar(READ)
             .bind(&id)
             .fetch_optional(&mut *tx)
@@ -3719,12 +3690,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         values: &[(i32, String)],
     ) -> Result<(), ServiceError> {
         // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         write_item_values(&mut tx, item_id, values, self.by_name_identity.as_ref()).await?;
         tx.commit().await.map_err(db_err)
     }
@@ -3734,12 +3700,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         items: &[(Uuid, Vec<(i32, String)>)],
     ) -> Result<(), ServiceError> {
         // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         for (item_id, values) in items {
             write_item_values(&mut tx, *item_id, values, self.by_name_identity.as_ref()).await?;
         }
@@ -3761,12 +3722,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         };
         let clean = get_clean_value(name);
         // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         if let Some(id) = existing_by_name_id(&mut *tx, type_name, &clean).await? {
             tx.rollback().await.map_err(db_err)?;
             return Ok(Uuid::parse_str(&id).ok());
@@ -3942,7 +3898,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         // otherwise the DELETE and INSERTs land on different pool connections and
         // can interleave with a concurrent rebuild, and `INSERT OR IGNORE` makes
         // a duplicate ancestor (or a lost race) a no-op instead of a UNIQUE 500.
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         sql::query(r#"DELETE FROM "AncestorIds" WHERE "ItemId" = ?1"#)
             .bind(&id)
             .execute(&mut *tx)
@@ -3978,7 +3934,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         let ids: Vec<String> = item_ids.iter().map(|id| guid_to_db(*id)).collect();
         let ids = serde_json::to_string(&ids).map_err(|e| ServiceError::Backend(e.to_string()))?;
         // One transaction: no reader sees an item between the two halves.
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         for sql in [REMOVE_STALE_PARENT_ANCESTORS_SQL, ADD_PARENT_ANCESTORS_SQL] {
             sql::query(sql)
                 .bind(&ids)
@@ -3996,12 +3952,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
     ) -> Result<(), ServiceError> {
         // Reserve the writer before reading: a concurrent image edit must not
         // invalidate a deferred transaction's snapshot before its first write.
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         write_item_images(&mut tx, item_id, images, &self.virtual_paths).await?;
         tx.commit().await.map_err(db_err)?;
         Ok(())
@@ -4044,12 +3995,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         // thousands of commits on a guide's first refresh, and one for all of
         // them would hold the single writer for the whole write.
         for chunk in items.chunks(ferrofin_db::BATCH_BIND_CHUNK) {
-            let mut tx = self
-                .db
-                .writer()
-                .begin_with("BEGIN IMMEDIATE")
-                .await
-                .map_err(db_err)?;
+            let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
             for (item_id, images) in chunk {
                 write_item_images(&mut tx, *item_id, images, &self.virtual_paths).await?;
             }
@@ -4338,7 +4284,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         if ids.is_empty() {
             return Ok(true);
         }
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         for &id in ids {
             sql::query(
                 r#"UPDATE "BaseItems" SET "OwnerId" = NULL, "PrimaryVersionId" = NULL,
@@ -4463,12 +4409,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         let new_key = promotion.new_primary.as_simple().to_string();
         let saved = datetime_to_db(chrono::Utc::now());
         // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let data: Option<Option<String>> =
             sql::query_scalar(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#)
                 .bind(&new)
@@ -4580,7 +4521,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         version_path: Option<&str>,
     ) -> Result<(), ServiceError> {
         let primary_db = guid_to_db(primary);
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         sql::query(
             r#"DELETE FROM "LinkedChildren"
                WHERE "ParentId" = ?1 AND "ChildId" = ?2 AND "ChildType" = ?3"#,
@@ -5058,7 +4999,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         // Upstream rewrites an updated item's `BaseItemMetadataFields` rows
         // wholesale (`ItemPersistenceService.SaveItems`: delete, then add the
         // current set) — one transaction here, like `replace_provider_ids`.
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         sql::query(r#"DELETE FROM "BaseItemMetadataFields" WHERE "ItemId" = ?1"#)
             .bind(&id)
             .execute(&mut *tx)
@@ -5085,7 +5026,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         field_ids: &[i32],
     ) -> Result<(), ServiceError> {
         let id = guid_to_db(item_id);
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         for field in field_ids {
             sql::query(
                 r#"INSERT OR IGNORE INTO "BaseItemMetadataFields" ("Id", "ItemId") VALUES (?1, ?2)"#,
@@ -5106,7 +5047,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
     ) -> Result<(), ServiceError> {
         let item = guid_to_db(item_id);
         let disc = image_type_to_disc(image.image_type);
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         // Replace any existing rows of this type (an uploaded image supersedes the
         // prior one of the same type).
         sql::query(r#"DELETE FROM "BaseItemImageInfos" WHERE "ItemId" = ?1 AND "ImageType" = ?2"#)
@@ -5146,12 +5087,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         }
         let item = guid_to_db(item_id);
         let kind = image_type_to_disc(image.image_type);
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let rows = sql::query_scalar::<String>(
             r#"SELECT "Id" FROM "BaseItemImageInfos" WHERE "ItemId" = ?1 AND "ImageType" = ?2 ORDER BY rowid"#,
         ).bind(&item).bind(kind).fetch_all(&mut *tx).await.map_err(db_err)?;
@@ -5251,12 +5187,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         }
         // The reattach reads what is still detached under the writer.
         // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         for identity in
             crate::user_data_key_repository::load_identities(&mut tx, &[guid_to_db(id)]).await?
         {
@@ -5310,12 +5241,7 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
             // Release the single writer between pages. No metadata read here
             // can become stale before its recovery write in this transaction.
             // Reads before it writes: lock first (see `Database::writer`).
-            let mut tx = self
-                .db
-                .writer()
-                .begin_with("BEGIN IMMEDIATE")
-                .await
-                .map_err(db_err)?;
+            let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
             // Every row, paged by id; the videos another one owns (local
             // versions, stacked parts: owned, no extra) are no destination —
             // their primary is ([`is_owned_video`]).
@@ -5413,11 +5339,7 @@ pub(crate) async fn rekey_rows_at(
     // fails at its first write when another process commits in between, and a
     // boot repair runs this beside the previous version (CONTRIBUTING.md,
     // "Migrations and one-shot repairs").
-    let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     // Every reference moves inside the one transaction; the foreign
     // keys are checked once, at its end, against the moved rows.
     sql::query("PRAGMA defer_foreign_keys = ON")
@@ -5576,7 +5498,7 @@ const REKEY_PATH_COLUMNS: [(&str, &str); 3] = [
 /// not stored). A stored target among the merged rows folds into `from`
 /// first, which then moves to its id.
 async fn rekey_one(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     m: &ItemRekey,
     references: &[RekeyReference],
     kind: RekeyKind,
@@ -5603,7 +5525,7 @@ async fn rekey_one(
 /// when the move lists rows to fold into it — its users' rows brought into
 /// agreement ([`agree_user_data`]).
 async fn rekey_one_at(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     m: &ItemRekey,
     path: Option<&str>,
     references: &[RekeyReference],
@@ -5620,7 +5542,7 @@ async fn rekey_one_at(
 }
 
 /// Whether a `BaseItems` row has the id `id`.
-async fn is_stored(conn: &mut sqlx::SqliteConnection, id: Uuid) -> Result<bool, sqlx::Error> {
+async fn is_stored(conn: &mut sql::Conn<'_>, id: Uuid) -> Result<bool, sqlx::Error> {
     let stored: Option<String> =
         sql::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(guid_to_db(id))
@@ -5648,7 +5570,7 @@ async fn is_stored(conn: &mut sqlx::SqliteConnection, id: Uuid) -> Result<bool, 
 /// it. A `loser` not stored is skipped. [`rekey_one_at`] brings the kept
 /// item's user-data rows into agreement once the move's folds are done.
 async fn merge_one(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     (loser, to): (Uuid, Uuid),
     extra: bool,
     references: &[RekeyReference],
@@ -5762,7 +5684,7 @@ async fn merge_one(
 /// free to disagree; [`agree_user_data`] settles them once the move's
 /// folds are done.
 async fn merge_user_data(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     loser: Uuid,
     to: Uuid,
 ) -> Result<(), sqlx::Error> {
@@ -5843,7 +5765,7 @@ const USER_DATA_BEATS: &str = r#"(coalesce(julianday(l."LastPlayedDate"), -1)
 ///
 /// # Errors
 /// Returns [`ServiceError`] if the item's keys or the update fail.
-async fn agree_user_data(conn: &mut sqlx::SqliteConnection, to: Uuid) -> Result<(), ServiceError> {
+async fn agree_user_data(conn: &mut sql::Conn<'_>, to: Uuid) -> Result<(), ServiceError> {
     let keys = crate::user_data_key_repository::load_keys(conn, to)
         .await?
         .unwrap_or_else(|| vec![to.to_string()]);
@@ -5889,7 +5811,7 @@ const AGREE_USER_DATA: &str = r#"WITH source AS MATERIALIZED (
 /// where a user has a row under each, the one played later (then more
 /// often) stays, so the rename meets no primary key.
 async fn keep_one_of_renamed_keys(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     item: &str,
     (old, new): (&str, &str),
 ) -> Result<(), sqlx::Error> {
@@ -5936,7 +5858,7 @@ type VersionLink = (Option<String>, Option<String>, Option<String>, Option<i32>)
 /// (`ChildType` 2 and 3: local and linked alternate versions). A link
 /// between the two rows themselves is no link.
 async fn carry_version_link(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     (loser, to): (Uuid, Uuid),
     extra: bool,
     references: &[RekeyReference],
@@ -5999,7 +5921,7 @@ async fn carry_version_link(
 /// caller's transaction: `false` when the old id is not stored or the new
 /// one is.
 async fn move_one(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     m: &ItemRekey,
     references: &[RekeyReference],
     kind: RekeyKind,
@@ -6211,7 +6133,7 @@ impl LocalVersionWrites {
 /// Every `LinkedChildren` row under each of `parents`, by parent:
 /// `(ChildId, ChildType, SortOrder)` in `SortOrder` order.
 pub(crate) async fn links_under(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     parents: &[Uuid],
 ) -> Result<HashMap<Uuid, Vec<(Uuid, i64, i64)>>, sqlx::Error> {
     let mut links: HashMap<Uuid, Vec<(Uuid, i64, i64)>> = HashMap::new();
@@ -6239,7 +6161,7 @@ pub(crate) async fn links_under(
 
 /// The version state of each stored row of `ids`.
 async fn version_states(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     ids: &[Uuid],
 ) -> Result<HashMap<Uuid, VersionState>, sqlx::Error> {
     let parse = |id: Option<String>| id.and_then(|id| Uuid::parse_str(&id).ok());
@@ -6275,7 +6197,7 @@ async fn version_states(
 /// of them: the rows under the primaries, and the version state of every
 /// row they name.
 async fn local_version_writes(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     groups: &[LocalVersionGroup],
 ) -> Result<Vec<LocalVersionWrites>, sqlx::Error> {
     let primaries: Vec<Uuid> = groups.iter().map(|g| g.primary).collect();
@@ -6442,7 +6364,7 @@ fn renumbered_version_rows(
 /// presentation key `Video.CreatePresentationUniqueKey` gives it: the
 /// primary's "N" id, else its own.
 async fn point_version_at(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     id: Uuid,
     to: Option<Uuid>,
 ) -> Result<(), sqlx::Error> {
@@ -6467,7 +6389,7 @@ async fn point_version_at(
 /// Returns the member count when it wrote, `None` when the stored members
 /// already were the result.
 async fn write_scanned_members(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     playlist: &str,
     members: Vec<Uuid>,
     replace: bool,
@@ -6524,7 +6446,7 @@ async fn write_scanned_members(
 /// when that is stored (`ItemPersistenceService` resolves a `LinkedChild` by
 /// `Path` before its `LibraryItemId`).
 async fn resolve_playlist_member(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     member: &PlaylistMember,
     virtual_paths: &crate::virtual_paths::VirtualPathExpander,
 ) -> Result<Option<Uuid>, sqlx::Error> {
@@ -6558,7 +6480,7 @@ async fn resolve_playlist_member(
 /// caller's transaction: single columns and the primary's version rows
 /// only, so a merge or a refresh's other columns stay as they are.
 async fn apply_local_version_writes(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     primary: Uuid,
     writes: &LocalVersionWrites,
 ) -> Result<(), sqlx::Error> {
@@ -6607,7 +6529,7 @@ async fn apply_local_version_writes(
 /// (3), what a merge writes wherever the files are
 /// (`VideosController.MergeVersions` → `LinkedAlternateVersions`).
 pub(crate) async fn alternate_version_child_type(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     item_id: Uuid,
     primary_id: Uuid,
 ) -> Result<i64, ServiceError> {
@@ -7050,7 +6972,7 @@ pub async fn backfill_missing_sort_names(db: &Database) -> Result<usize, Service
         return Ok(0);
     }
 
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     for (id, name, forced, type_name, index_number, parent_index_number) in &rows {
         // `Type` and the numbers are selected so the per-kind rules apply
         // to both the derived and the forced key: a `Person` keeps its name
@@ -7501,7 +7423,7 @@ pub(crate) fn child_links_sql(n: usize) -> String {
 /// delete_items`] runs it inside its transaction, and
 /// [`ItemPersistenceService::deletion_closure`] on a pooled reader.
 async fn deletion_closure_rows(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     given: &[String],
 ) -> Result<Vec<String>, ServiceError> {
     let mut closure: Vec<String> = Vec::new();
@@ -7888,7 +7810,7 @@ impl OwnedCopy {
 
 /// The provider ids of `ids`, each item's set sorted.
 async fn provider_id_sets(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     ids: &[Uuid],
 ) -> Result<HashMap<Uuid, Vec<(String, String)>>, ServiceError> {
     let mut sets: HashMap<Uuid, Vec<(String, String)>> = HashMap::new();
@@ -7918,7 +7840,7 @@ async fn provider_id_sets(
 /// identical rows and matching each by its path expanded ([`same_image_path`];
 /// see [`ItemPersistenceService::save_item_images`]).
 async fn write_item_images(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     item_id: Uuid,
     images: &[ItemImageInfo],
     virtual_paths: &crate::virtual_paths::VirtualPathExpander,
@@ -8001,7 +7923,7 @@ async fn write_item_images(
 /// `BaseItemRepository.QueryBuilding.cs:272-275`), but its ids are random
 /// per save, so that order is a shuffle.
 async fn image_rows(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     ids: &[Uuid],
 ) -> Result<
     HashMap<Uuid, Vec<ferrofin_db::entities::base_items::BaseItemImageInfoEntity>>,
@@ -8155,12 +8077,7 @@ async fn copy_owned_video_metadata(
     if !copies_change(&planned, scores.as_deref()) {
         return Ok(0);
     }
-    let mut tx = service
-        .db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(db_err)?;
+    let mut tx = service.db.writer().begin_write().await.map_err(db_err)?;
     let mut copies = plan_owned_copies(&mut tx, owner_ids, which).await?;
     settle_scores(&mut copies, &planned, scores.as_deref());
     write_owned_copies(&mut tx, &copies).await?;
@@ -8212,12 +8129,7 @@ async fn copy_extras_metadata(
     if !copies_change(&planned, scores.as_deref()) {
         return Ok(0);
     }
-    let mut tx = service
-        .db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(db_err)?;
+    let mut tx = service.db.writer().begin_write().await.map_err(db_err)?;
     let mut copies = plan_extra_copies(&mut tx, refreshes).await?;
     settle_scores(&mut copies, &planned, scores.as_deref());
     write_owned_copies(&mut tx, &copies).await?;
@@ -8266,7 +8178,7 @@ fn extras_groups(
 /// those its local versions own (one query on `OwnerId` for the primaries,
 /// and one for their versions only when there are any).
 async fn maintained_extras(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     primaries: &[Uuid],
 ) -> Result<Vec<(Uuid, BaseItemEntity)>, ServiceError> {
     use crate::item_repository::select_item_rows_on;
@@ -8317,7 +8229,7 @@ struct ExtrasGroup {
 /// `copyTitleMetadata` columns, or only the dates. An extra that already
 /// matches is planned too: its score may still change ([`settle_scores`]).
 async fn plan_extra_copies(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     refreshes: &[ferrofin_traits::persistence::OwnerExtrasRefresh],
 ) -> Result<Vec<OwnedCopy>, ServiceError> {
     use crate::item_repository::select_item_rows_on;
@@ -8407,7 +8319,7 @@ async fn plan_extra_copies(
 /// A row that already matches is planned too: its score may still change
 /// ([`settle_scores`]).
 async fn plan_owned_copies(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     owner_ids: &[Uuid],
     (versions, parts): (bool, bool),
 ) -> Result<Vec<OwnedCopy>, ServiceError> {
@@ -8505,7 +8417,7 @@ async fn plan_owned_copies(
 /// columns and the dates (`BaseItem.cs:2805-2858`) — each with the parental
 /// score its ratings now give.
 async fn write_owned_copies(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     copies: &[OwnedCopy],
 ) -> Result<(), ServiceError> {
     let saved_at = datetime_to_db(chrono::Utc::now());
@@ -8572,7 +8484,7 @@ async fn write_owned_copies(
 /// A copied local version's provider ids and images, replaced whole when
 /// they differ from its primary's ([`write_owned_copies`]).
 async fn write_owned_relations(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     copy: &OwnedCopy,
 ) -> Result<(), ServiceError> {
     let row = &copy.row;
@@ -9315,7 +9227,7 @@ mod tests {
         }
         let mut held = other
             .writer()
-            .begin_with("BEGIN IMMEDIATE")
+            .begin_write()
             .await
             .expect("the other process writes");
         sql::query(r#"UPDATE "BaseItems" SET "Name" = 'renamed' WHERE "Id" = ?1"#)
@@ -9366,7 +9278,7 @@ mod tests {
         seed_item(&db, movie, BaseItemKind::Movie).await;
         let mut held = other
             .writer()
-            .begin_with("BEGIN IMMEDIATE")
+            .begin_write()
             .await
             .expect("the other process writes");
         sql::query(r#"UPDATE "BaseItems" SET "Name" = 'renamed' WHERE "Id" = ?1"#)
@@ -9425,11 +9337,7 @@ mod tests {
         }
         let new_row = crate::test_support::fetch_item(&db, new).await;
 
-        let held = db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .expect("hold the writer");
+        let held = db.writer().begin_write().await.expect("hold the writer");
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
             svc.reattach_user_data(&new_row),
@@ -9467,11 +9375,7 @@ mod tests {
         let item = Uuid::new_v4();
         seed_item(&db, item, BaseItemKind::Folder).await;
 
-        let mut held = db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .expect("hold the writer");
+        let mut held = db.writer().begin_write().await.expect("hold the writer");
         sql::query(r#"UPDATE "BaseItems" SET "Data" = '{"Before":1}' WHERE "Id" = ?1"#)
             .bind(guid_to_db(item))
             .execute(&mut *held)

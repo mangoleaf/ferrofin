@@ -128,9 +128,12 @@ Behavior that was a `virtual` method on `BaseItem` becomes a **free function ove
 `BaseItemKind`** in `ferrofin-core` (see `ferrofin-core/src/kinds.rs`).
 
 ### Persistence: sqlx + SQLite, runtime queries only
-`ferrofin-db` uses **runtime** sqlx — `#[derive(sqlx::FromRow)]` + `sqlx::query_as`, and
-`sqlx::migrate!()` for the schema. **Do not use the compile-time `query!`/`query_as!`
-macros** — they require a live `DATABASE_URL` at build/CI time, which we deliberately avoid.
+Every crate runs its statements through `ferrofin_db::sql`, our statement type over **runtime**
+sqlx — `#[derive(sqlx::FromRow)]` + `sql::query_as`, on a `sql::Pool`, `sql::Conn` or `sql::Tx` —
+and the schema is `sqlx::migrate!()`. sqlx's own statements and SQLite handles stay in `ferrofin-db`:
+its `sql_boundary` test refuses any sqlx name but `sqlx::Error` and `sqlx::FromRow` in another crate,
+its tests included, except the SQLite-only ones it lists. **Do not use the compile-time
+`query!`/`query_as!` macros** — they require a live `DATABASE_URL` at build/CI time, which we deliberately avoid.
 The schema is an ordered migration chain (`crates/ferrofin-db/migrations/`) whose
 Jellyfin-owned shape is **pinned byte-equal to a real Jellyfin 12.0 database** (`0032` converges the
 10.11.8 shape the chain carried through `0029`; the gate adopts the exact

@@ -17,7 +17,6 @@
 use ferrofin_db::Database;
 use ferrofin_db::enums::{PermissionKind, PreferenceKind};
 use ferrofin_db::sql;
-use sqlx::Sqlite;
 
 use crate::db_error::db_err;
 use ferrofin_traits::error::ServiceError;
@@ -268,7 +267,7 @@ pub async fn set_preference(
     kind: PreferenceKind,
     values: &[String],
 ) -> Result<(), ServiceError> {
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     set_preference_tx(&mut tx, user_id, kind, values).await?;
     tx.commit().await.map_err(db_err)?;
     db.invalidate_user_policy(user_id);
@@ -359,7 +358,7 @@ fn day_matches(day: i32, weekday: chrono::Weekday) -> bool {
 /// # Errors
 /// Returns [`ServiceError::Db`] if any insert fails.
 pub async fn seed_defaults(
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut sql::Tx<'_>,
     user_id: &str,
     granted: &[PermissionKind],
 ) -> Result<(), ServiceError> {
@@ -400,7 +399,7 @@ pub async fn seed_defaults(
 ///
 /// Returns a backend error when either statement fails.
 pub async fn set_preference_tx(
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut sql::Tx<'_>,
     user_id: &str,
     kind: PreferenceKind,
     values: &[String],
@@ -440,7 +439,7 @@ pub async fn set_preference_tx(
 /// # Errors
 /// Returns [`ServiceError::Db`] if either statement fails.
 pub async fn set_permission_tx(
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut sql::Tx<'_>,
     user_id: &str,
     kind: PermissionKind,
     value: bool,
@@ -484,7 +483,7 @@ mod tests {
         let db = test_db().await;
         let id = Uuid::from_u128(1);
         seed_user(&db, id).await;
-        let mut tx = db.writer().begin().await.expect("begin");
+        let mut tx = db.writer().begin_write().await.expect("begin");
         seed_defaults(&mut tx, &guid_to_db(id), &[])
             .await
             .expect("seed");
@@ -601,7 +600,7 @@ mod tests {
         let id = Uuid::from_u128(77);
         seed_user(&db, id).await;
         let user = guid_to_db(id);
-        let mut tx = db.writer().begin().await.expect("begin");
+        let mut tx = db.writer().begin_write().await.expect("begin");
         seed_defaults(&mut tx, &user, &[]).await.expect("seed");
         tx.commit().await.expect("commit");
 

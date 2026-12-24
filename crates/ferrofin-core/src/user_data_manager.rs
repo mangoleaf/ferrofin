@@ -479,7 +479,7 @@ impl FerrofinUserDataManager {
     /// [`Self::mutate_row`] exists to prevent. A failed save the caller can
     /// retry beats a save that half-succeeded silently.
     async fn rows_and_keys_on(
-        conn: &mut sqlx::SqliteConnection,
+        conn: &mut sql::Conn<'_>,
         item_id: Uuid,
         user_id: Uuid,
     ) -> Result<(Vec<UserDataEntity>, Vec<String>), ServiceError> {
@@ -601,12 +601,7 @@ impl FerrofinUserDataManager {
         user_id: Uuid,
         mutate: impl FnOnce(&mut UserDataEntity) -> T + Send,
     ) -> Result<(UserDataEntity, T), ServiceError> {
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let (rows, keys) = Self::rows_and_keys_on(&mut tx, item_id, user_id).await?;
         let mut row = Self::row_or_unwritten(rows, &keys, item_id, user_id);
         let answer = mutate(&mut row);
@@ -628,12 +623,7 @@ impl FerrofinUserDataManager {
         user_id: Uuid,
         mutate: impl Fn(&mut UserDataEntity) + Send,
     ) -> Result<(), ServiceError> {
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let ids: Vec<String> = item_ids.iter().copied().map(guid_to_db).collect();
         let mut keys: HashMap<String, Vec<String>> =
             crate::user_data_key_repository::load_keys_for_items(&mut tx, &ids)
@@ -657,7 +647,7 @@ impl FerrofinUserDataManager {
     /// `SaveUserData`'s writes: `row` under each of `keys`, then the rows
     /// under keys the item no longer reports brought to it.
     async fn write_row(
-        tx: &mut sqlx::SqliteConnection,
+        tx: &mut sql::Conn<'_>,
         row: &UserDataEntity,
         keys: &[String],
     ) -> Result<(), ServiceError> {
@@ -676,7 +666,7 @@ impl FerrofinUserDataManager {
     /// reads. `RetentionDate` stays untouched: upstream's `ExecuteUpdate` sets
     /// these nine columns alone.
     async fn update_retired(
-        tx: &mut sqlx::SqliteConnection,
+        tx: &mut sql::Conn<'_>,
         row: &UserDataEntity,
         keys: &[String],
     ) -> Result<(), ServiceError> {
@@ -719,7 +709,7 @@ impl FerrofinUserDataManager {
     /// maps the data to a fresh `UserData`, which has none, and attaches it as
     /// `Modified` (`UserDataManager.SaveUserData`, `Map`).
     async fn upsert_one(
-        tx: &mut sqlx::SqliteConnection,
+        tx: &mut sql::Conn<'_>,
         row: &UserDataEntity,
         custom_data_key: &str,
     ) -> Result<(), ServiceError> {
@@ -2335,7 +2325,7 @@ impl FerrofinUserDataManager {
     /// transaction of [`Self::mutate_rows`], which reads a chunk of
     /// [`PADDED_LIST_MAX`](ferrofin_db::PADDED_LIST_MAX) in one statement.
     async fn user_data_rows_on(
-        conn: &mut sqlx::SqliteConnection,
+        conn: &mut sql::Conn<'_>,
         item_ids: &[Uuid],
         user_id: Uuid,
     ) -> Result<HashMap<Uuid, Vec<UserDataEntity>>, ServiceError> {

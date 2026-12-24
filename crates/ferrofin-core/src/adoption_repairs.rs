@@ -166,7 +166,7 @@ pub async fn sync_child_parent_names(db: &Database) -> Result<u64, ServiceError>
         return Ok(0);
     }
     let now = ferrofin_db::store::datetime_to_db(chrono::Utc::now());
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     let mut changed = 0;
     for (name, parent) in [("SeriesName", "SeriesId"), ("SeasonName", "SeasonId")] {
         let sql = format!(
@@ -256,11 +256,7 @@ pub async fn import_membership_once(
     .map_err(db_err)?;
 
     // Reads before it writes: lock first (see `Database::writer`).
-    let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     let mut written = 0usize;
     let mut dropped = 0usize;
     for (id, type_, path, is_folder, data) in rows {
@@ -497,11 +493,7 @@ async fn restore_playlist_children_once(
         return Ok(done);
     }
     let listed = listed_playlist_entries(db, paths, &mut done).await?;
-    let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     for (id, file, entries) in listed {
         // `None`: the other version deleted the playlist since it was read.
         let children: Option<i64> = sql::query_scalar(
@@ -578,7 +570,7 @@ async fn restore_playlist_children_once(
 /// left alone (local beats linked), a linked version pointing at an item the
 /// parent owns is skipped.
 async fn import_video_alternate_versions(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     parent_db: &str,
     map: &Map<String, Value>,
     virtual_paths: &VirtualPathExpander,
@@ -647,7 +639,7 @@ async fn import_video_alternate_versions(
 }
 
 async fn append_link(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     parent_db: &str,
     child_db: &str,
     child_type: i64,
@@ -694,11 +686,7 @@ pub async fn cleanup_orphaned_extras(db: &Database) -> Result<usize, ServiceErro
     // Every row the delete takes (descendants and owned extras too) is noted
     // before it goes, for [`cleanup_deleted_item_data`].
     let closure = persistence.deletion_closure(&parsed).await?;
-    let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     note_deleted_rows(&mut tx, closure.into_iter().map(DeletedRow::from).collect()).await?;
     tx.commit().await.map_err(db_err)?;
     persistence.delete_items(&parsed).await?;
@@ -732,11 +720,7 @@ pub async fn fix_owner_id_relationships(db: &Database) -> Result<usize, ServiceE
     let movie = stored_type_name(BaseItemKind::Movie).unwrap_or_default();
     let folder = stored_type_name(BaseItemKind::Folder).unwrap_or_default();
     // Reads before it writes: lock first (see `Database::writer`).
-    let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     let deleted = dedupe_paths(&mut tx, folder).await?;
     // Step 2: videos/movies (not extras) owned by a video/movie or by nothing
     // — except the owner's own local versions and stacked parts (its
@@ -800,7 +784,7 @@ pub async fn fix_owner_id_relationships(db: &Database) -> Result<usize, ServiceE
 /// `FixIncorrectOwnerIdRelationships` step 3: extras whose owner is gone are
 /// re-attached by directory, else left unowned. Returns how many were updated.
 async fn reattach_orphaned_extras(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     video: &str,
     movie: &str,
 ) -> Result<usize, ServiceError> {
@@ -867,10 +851,7 @@ async fn reattach_orphaned_extras(
 }
 
 /// `FixIncorrectOwnerIdRelationships` step 1: items sharing a `Path`.
-async fn dedupe_paths(
-    tx: &mut sqlx::SqliteConnection,
-    folder: &str,
-) -> Result<usize, ServiceError> {
+async fn dedupe_paths(tx: &mut sql::Conn<'_>, folder: &str) -> Result<usize, ServiceError> {
     // Step 1: duplicate paths. `(has_children, has_extras, not_folder, created)`
     // sorts the keeper first; the query returns rows newest-first so the
     // last tiebreak is already in order.
@@ -933,7 +914,7 @@ async fn dedupe_paths(
 /// left unowned. Returns the rows deleted (`id` and its descendants), for
 /// the caller to note ([`note_deleted_rows`]).
 async fn fold_into(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     id: &str,
     keeper: &str,
 ) -> Result<Vec<DeletedRow>, ServiceError> {
@@ -1019,7 +1000,7 @@ impl From<BaseItemEntity> for DeletedRow {
 /// Adds `rows` to [`DELETED_ROWS_KEY`] on `conn`, inside the caller's
 /// transaction.
 async fn note_deleted_rows(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     rows: Vec<DeletedRow>,
 ) -> Result<(), ServiceError> {
     if rows.is_empty() {
@@ -1183,11 +1164,7 @@ pub async fn reunite_split_versions(db: &Database) -> Result<usize, ServiceError
     }
     let video = stored_type_name(BaseItemKind::Video).unwrap_or_default();
     // Reads before it writes: lock first (see `Database::writer`).
-    let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     // (stale video, standalone row, primary, path, primary's path, primary's Data)
     let splits: Vec<(String, String, String, String, String, Option<String>)> = sql::query_as(
         r#"SELECT v."Id", m."Id", p."Id", v."Path", p."Path", p."Data"
@@ -1286,11 +1263,7 @@ pub async fn backfill_alternate_version_links(db: &Database) -> Result<usize, Se
     .await
     .map_err(db_err)?;
     // Reads before it writes: lock first (see `Database::writer`).
-    let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     let mut written = 0usize;
     for (child, primary) in &pairs {
         let (Ok(child_id), Ok(primary_id)) = (Uuid::parse_str(child), Uuid::parse_str(primary))
@@ -1363,11 +1336,7 @@ pub async fn repair_alternate_version_links(db: &Database) -> Result<(usize, usi
     item_ids.sort_unstable();
     item_ids.dedup();
     // Reads before it writes: lock first (see `Database::writer`).
-    let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     let (mut repaired, mut promoted) = (0usize, 0usize);
     for id in item_ids {
         let Some((primary_version_id, key, owner_id)) =
@@ -1423,7 +1392,7 @@ pub async fn repair_alternate_version_links(db: &Database) -> Result<(usize, usi
 }
 
 async fn set_primary(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     id: Uuid,
     primary: Option<Uuid>,
     key: &str,
@@ -1801,7 +1770,7 @@ fn encode_copies(owners: &BTreeSet<Uuid>) -> String {
 /// Writes `owners` as [`COPY_KEY`] on `conn`, inside its caller's
 /// transaction.
 async fn store_copies(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     owners: &BTreeSet<Uuid>,
 ) -> Result<(), ServiceError> {
     sql::query(
@@ -4434,7 +4403,7 @@ async fn rekey_to_owner_kind(
 /// version (`versions`) also the owner as `PrimaryVersionId`, its N-format
 /// id as the key, and a `ChildType` 2 link.
 async fn place_differs(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     pair: &OwnedPair,
     versions: bool,
 ) -> Result<bool, ServiceError> {
@@ -4489,11 +4458,7 @@ async fn place_owned(
 ) -> Result<usize, ServiceError> {
     let versions = copies.is_some();
     // Reads before it writes: lock first (see `Database::writer`).
-    let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     let mut changed = 0usize;
     let mut owed = false;
     for pair in pairs {
@@ -4562,7 +4527,7 @@ async fn place_owned(
 
 /// Whether `child`'s ancestors are not `owner`'s.
 async fn ancestors_differ(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     owner: &str,
     child: &str,
 ) -> Result<bool, ServiceError> {
@@ -4582,7 +4547,7 @@ async fn ancestors_differ(
 
 /// The `ChildType` of the link of `child` under `owner`, if any.
 async fn link_type(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     owner: &str,
     child: &str,
 ) -> Result<Option<i64>, ServiceError> {
@@ -4599,7 +4564,7 @@ async fn link_type(
 /// Links `child` under `owner` as a local version (`ChildType` 2): a linked
 /// one (3) is re-typed, a missing one appended. Returns whether it wrote.
 async fn link_local_version(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     owner: &str,
     child: &str,
 ) -> Result<bool, ServiceError> {
@@ -4686,11 +4651,7 @@ struct Candidate {
     user_data: i64,
 }
 
-async fn count(
-    tx: &mut sqlx::SqliteConnection,
-    sql: &'static str,
-    id: &str,
-) -> Result<i64, ServiceError> {
+async fn count(tx: &mut sql::Conn<'_>, sql: &'static str, id: &str) -> Result<i64, ServiceError> {
     sql::query_scalar(sql)
         .bind(id)
         .fetch_one(&mut *tx)
@@ -4722,11 +4683,7 @@ async fn merge_case_duplicates(
             .push((id, created));
     }
     // Reads before it writes: lock first (see `Database::writer`).
-    let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     let mut deleted = 0usize;
     for members in groups.into_values().filter(|g| g.len() > 1) {
         let mut candidates = Vec::with_capacity(members.len());
@@ -4786,7 +4743,7 @@ async fn merge_case_duplicates(
 /// Re-points every reference from `dup` to `keeper`, the keeper's own rows
 /// winning any collision (the exact rewrite set of both 12.0 routines).
 async fn repoint_references(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     dup: &str,
     keeper: &str,
 ) -> Result<(), ServiceError> {
@@ -4843,7 +4800,7 @@ async fn merge_peoples_rows(db: &Database) -> Result<usize, ServiceError> {
             .or_default()
             .push((id, maps));
     }
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     let mut deleted = 0usize;
     for mut members in groups.into_values().filter(|g| g.len() > 1) {
         // Most map rows keeps them; tie → lowest Id (the input is Id-ordered).
@@ -5040,11 +4997,7 @@ async fn harmonize_groups(
     groups: &[(String, String)],
 ) -> Result<usize, ServiceError> {
     // Reads before it writes: lock first (see `Database::writer`).
-    let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     let mut updated = 0u64;
     for (item, user) in groups {
         let rows: Vec<UserDataEntity> =
@@ -8450,7 +8403,6 @@ mod tests {
     /// and not at all when there is none.
     #[tokio::test]
     async fn harmonize_snapshots_only_when_rows_conflict() {
-        use sqlx::Connection;
         let tmp = tempfile::tempdir().unwrap();
         let quiet = open_file_db(tmp.path(), "quiet.db").await;
         let ids = seed_harmonize(&quiet, &[Uuid::from_u128(0xaaaa)]).await;
@@ -8474,19 +8426,13 @@ mod tests {
         assert_eq!(harmonize_conflicting_user_data(&db).await.unwrap(), 1);
         let backup = tmp.path().join("jellyfin.db.pre-harmonize");
         assert!(backup.is_file());
-        let mut snapshot = sqlx::SqliteConnection::connect_with(
-            &sqlx::sqlite::SqliteConnectOptions::new()
-                .filename(&backup)
-                .read_only(true),
-        )
-        .await
-        .unwrap();
+        let snapshot = ferrofin_db::test_support::open_sqlite_file(&backup).await;
         let fossil: i64 = sql::query_scalar(
             r#"SELECT "PlayCount" FROM "UserData" WHERE "ItemId" = ?1 AND "CustomDataKey" = ?2"#,
         )
         .bind(&ids[0])
         .bind(FOSSIL.key)
-        .fetch_one(&mut snapshot)
+        .fetch_one(&snapshot)
         .await
         .unwrap();
         assert_eq!(fossil, 7, "the snapshot predates the writes");
@@ -8992,10 +8938,7 @@ mod tests {
                 );
             } else {
                 // The copy is the database before the removal: the item is in it.
-                let copy =
-                    sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=ro", snapshot.display()))
-                        .await
-                        .expect("open the copy");
+                let copy = ferrofin_db::test_support::open_sqlite_file(&snapshot).await;
                 let rows: i64 =
                     sql::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Id" = ?1"#)
                         .bind(guid_to_db(gone))
@@ -9563,11 +9506,7 @@ async fn rewrite_paths(
     // One statement per column, not per row, keeps the write lock short (the
     // other version waits 30 s for it): each column's rewrites go into a
     // temporary table keyed by rowid, and the column is updated from it.
-    let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     sql::query(
         r#"CREATE TEMP TABLE "FerrofinPathRebase"
            ("Row" INTEGER PRIMARY KEY, "Old" TEXT NOT NULL, "New" TEXT NOT NULL)"#,

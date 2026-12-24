@@ -176,11 +176,7 @@ async fn a_person_with_a_primary_takes_no_writer_and_is_left_as_it_is() {
 
     // The next item crediting the same person: it must finish while another
     // writer holds the database.
-    let held =
-        f.db.writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .expect("hold the writer");
+    let held = f.db.writer().begin_write().await.expect("hold the writer");
     tokio::time::timeout(NO_WAIT, f.enrich())
         .await
         .expect("a person with a Primary waited for the writer");

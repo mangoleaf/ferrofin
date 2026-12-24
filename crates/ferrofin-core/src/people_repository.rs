@@ -44,7 +44,6 @@ use ferrofin_model::querying::QueryResult;
 fn person_sort_name(name: &str) -> String {
     crate::kinds::sort_name_for(BaseItemKind::Person, name)
 }
-use sqlx::{Sqlite, SqliteConnection};
 use uuid::Uuid;
 
 use ferrofin_traits::error::ServiceError;
@@ -297,7 +296,7 @@ impl FerrofinPeopleRepository {
     /// is rewritten merely because the Unicode mapping has been corrected.
     async fn resolved_person_item_id(
         &self,
-        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        tx: &mut sql::Tx<'_>,
         name: &str,
     ) -> Result<Option<String>, ServiceError> {
         let Some(current) = self.person_item_id(name) else {
@@ -331,7 +330,7 @@ impl FerrofinPeopleRepository {
     /// it derives, else (identity seam unwired) `fallback`.
     async fn person_item_id_for_write(
         &self,
-        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        tx: &mut sql::Tx<'_>,
         name: &str,
         fallback: &str,
     ) -> Result<String, ServiceError> {
@@ -362,7 +361,7 @@ impl FerrofinPeopleRepository {
     /// them matched (every name deriving one id shares its clean name).
     async fn stored_person_item_ids(
         &self,
-        conn: &mut SqliteConnection,
+        conn: &mut sql::Conn<'_>,
         names: &[&str],
     ) -> Result<Vec<Option<String>>, ServiceError> {
         // Each name's derived ids, in the order they win.
@@ -554,12 +553,7 @@ impl FerrofinPeopleRepository {
         let mut created = 0;
         for name in names {
             // Reads before it writes: lock first (see `Database::writer`).
-            let mut tx = self
-                .db
-                .writer()
-                .begin_with("BEGIN IMMEDIATE")
-                .await
-                .map_err(db_err)?;
+            let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
             let item_id = self.person_item_id_for_write(&mut tx, name, "").await?;
             let inserted = self
                 .insert_person_item(&mut tx, PERSON_TYPE_NAME, name, &item_id)
@@ -578,7 +572,7 @@ impl FerrofinPeopleRepository {
     /// repoints user data + images (clashes keep the target's rows), and
     /// drops the duplicate.
     async fn collapse_person_row(
-        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        tx: &mut sql::Tx<'_>,
         person_type: &str,
         name: &str,
         path: Option<&str>,
@@ -704,12 +698,7 @@ impl FerrofinPeopleRepository {
         .map_err(db_err)?;
 
         // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let mut collapsed: u64 = 0;
         let mut seen_targets: std::collections::HashSet<String> = std::collections::HashSet::new();
         for (old_id, name) in rows {
@@ -765,7 +754,7 @@ impl FerrofinPeopleRepository {
     /// Returns whether a row was written: `false` when `item_id` has one.
     async fn insert_person_item(
         &self,
-        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        tx: &mut sql::Tx<'_>,
         type_name: &str,
         name: &str,
         item_id: &str,
@@ -810,7 +799,7 @@ impl FerrofinPeopleRepository {
     /// [`insert_person_item`]: Self::insert_person_item
     async fn person_items_for_write(
         &self,
-        tx: &mut sqlx::Transaction<'_, Sqlite>,
+        tx: &mut sql::Tx<'_>,
         persons: &[&PeopleEntity],
         people_ids: &[String],
     ) -> Result<Vec<(String, Option<String>)>, ServiceError> {
@@ -953,7 +942,7 @@ impl FerrofinPeopleRepository {
             return Ok(0);
         }
 
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         for (id, sort_name, path) in &pending {
             sql::query(
                 r#"UPDATE "BaseItems"
@@ -1096,7 +1085,7 @@ fn written_person(
 /// Inserts `item_id`'s credit rows in credit order, each `credits[i]` mapped
 /// to the `Peoples` row `people_ids[i]`, many rows per statement (gl-1181).
 async fn insert_credit_rows(
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut sql::Tx<'_>,
     item_id: Uuid,
     people_ids: &[String],
     credits: &[&PeopleEntity],
@@ -1141,7 +1130,7 @@ async fn insert_credit_rows(
 /// (v12.4 `PeopleRepository.cs:263-275`). Their `Person` items stay for the
 /// "Refresh People" task, as upstream leaves them.
 pub(crate) async fn delete_credits_without_mapping(
-    conn: &mut SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     candidates: &[String],
 ) -> Result<(), ServiceError> {
     if candidates.is_empty() {
@@ -1205,7 +1194,7 @@ fn overviews_by_ids_sql(count: usize) -> String {
 /// it has no biography, no entry when it is not stored), in one statement up
 /// to 256 ids (gl-1181).
 async fn overviews_by_ids(
-    conn: &mut SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     ids: &[String],
 ) -> Result<HashMap<String, Option<String>>, ServiceError> {
     let mut stored = HashMap::with_capacity(ids.len());
@@ -1237,7 +1226,7 @@ async fn overviews_by_ids(
 /// matches another person of the list: names equal under `NOCASE` lower-case
 /// alike, so they share a person.
 async fn peoples_rows_for_write(
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut sql::Tx<'_>,
     persons: &[&PeopleEntity],
 ) -> Result<Vec<String>, ServiceError> {
     // The lowest stored `Id` per name, folded as `NOCASE` folds it, and type.
@@ -2087,7 +2076,7 @@ impl PeopleRepository for FerrofinPeopleRepository {
         people: &[PeopleEntity],
     ) -> Result<Vec<WrittenPerson>, ServiceError> {
         let deduped = dedupe_people(people);
-        // Read before the write transaction: its first statement must be the write.
+        // Read before the write transaction, so unchanged credits open none.
         let stored = self.stored_credits(item_id).await?;
         // v12.2 `UpdatePeople`: "Most library scans refresh unchanged local
         // metadata. Avoid opening a write transaction when the item's people
@@ -2104,14 +2093,11 @@ impl PeopleRepository for FerrofinPeopleRepository {
             .into_iter()
             .map(|credit| (credit.key, credit.role))
             .collect();
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
 
-        // Clear this item's credit rows first. Doing a write as the transaction's
-        // first statement takes SQLite's write lock upfront, so a concurrent writer
-        // (e.g. a page load's playstate update during a scan) can't invalidate a
-        // read snapshot and trip `SQLITE_BUSY_SNAPSHOT` (which busy_timeout won't
-        // retry). The map is rebuilt below, then the persons it credited that
-        // no item credits any more are deleted (upstream's `droppedCredits`).
+        // Clear this item's credit rows first. The map is rebuilt below, then the
+        // persons it credited that no item credits any more are deleted (upstream's
+        // `droppedCredits`).
         let unmapped: Vec<String> = sql::query_scalar(
             r#"DELETE FROM "PeopleBaseItemMap" WHERE "ItemId" = ?1 RETURNING "PeopleId""#,
         )
