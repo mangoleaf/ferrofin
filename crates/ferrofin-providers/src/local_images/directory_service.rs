@@ -52,6 +52,46 @@ pub fn is_supported_image_extension(extension: &str) -> bool {
         .any(|e| e.eq_ignore_ascii_case(extension))
 }
 
+/// The file at `path`, when an NFO may name it as artwork: the one check
+/// between a path in an NFO's `<thumb>` and an image row, whose file
+/// `GET /Items/{id}/Images/{type}` serves without a sign-in.
+///
+/// Upstream takes any file that exists (`BaseNfoParser.FetchThumbNode` →
+/// `IDirectoryService.GetFile`), and that route then serves it.
+/// Accepted divergence (owner decision 2026-12-23): only an existing regular
+/// file whose extension is in [`SUPPORTED_IMAGE_EXTENSIONS`], and for a
+/// symbolic link the file it ends at must have one too. The path must be
+/// absolute; a `file:` URI is not one, as upstream looks the URI up as a path
+/// and never finds it. Its `.` and `..` are resolved, as `FileInfo.FullName`
+/// has them: callers decide by a path's first folders which files the server
+/// may move or delete.
+///
+/// A path that is no image name costs no filesystem call, any other one stat
+/// (a link, its resolution and a second one).
+#[must_use]
+pub fn nfo_image_file(path: &str) -> Option<FileSystemMetadata> {
+    let named_as_image = |path: &Path| {
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| is_supported_image_extension(&format!(".{extension}")))
+    };
+    let path = ferrofin_util::path_helper::get_full_path(path);
+    if !path.is_absolute() || !named_as_image(&path) {
+        return None;
+    }
+    let mut metadata = std::fs::symlink_metadata(&path).ok()?;
+    if metadata.is_symlink() {
+        let target = std::fs::canonicalize(&path).ok()?;
+        if !named_as_image(&target) {
+            return None;
+        }
+        metadata = std::fs::metadata(target).ok()?;
+    }
+    metadata
+        .is_file()
+        .then(|| fs_metadata_from(&path, &metadata))
+}
+
 /// The directory seam the local-image providers scan through and the NFO
 /// parser resolves local artwork paths with.
 ///

@@ -71,8 +71,7 @@ impl BesideArt {
         !self.photos
             && path.is_absolute()
             && policy::eligible(&self.item, self.series.as_ref(), image.image_type)
-            && policy::art_folder(&self.item, self.series.as_ref())
-                .is_some_and(|folder| path.starts_with(folder))
+            && policy::in_art_folder(&self.item, self.series.as_ref(), path)
             && Some(path) != self.item.path.as_deref().map(Path::new)
             && !shared(path)
     }
@@ -207,7 +206,7 @@ impl ImageFileSaver {
             })
         };
         let acquired =
-            |image: &ItemImageInfo| !stored(image) && self.managed(Path::new(&image.path));
+            |image: &ItemImageInfo| !stored(image) && self.staged(item, Path::new(&image.path));
         // A scan saves every item through here, most of them with no image
         // acquired this pass: their destinations are never asked for.
         if !images.iter().any(&acquired) {
@@ -408,8 +407,31 @@ impl ImageFileSaver {
         }))
     }
 
-    fn managed(&self, path: &Path) -> bool {
-        path.starts_with(self.metadata.resolve())
+    /// Whether `path` is in one of `item`'s own art folders, where an image
+    /// just acquired for it is staged. Another item's, which an NFO can name,
+    /// is not this item's to move.
+    fn staged(&self, item: &BaseItemEntity, path: &Path) -> bool {
+        let root = self.metadata.resolve();
+        path.starts_with(&root)
+            && Uuid::parse_str(&item.id).is_ok_and(|id| {
+                crate::local_images::internal_metadata_dirs(&root, id)
+                    .iter()
+                    .any(|folder| path.starts_with(folder))
+            })
+    }
+
+    /// Whether `old`, a replaced image of `item`, is a file the server may
+    /// delete: where the item's art is saved or found beside it, or in its own
+    /// art folders. Any other is a file an NFO named, wherever it lies. Upstream
+    /// deletes that too (`ImageSaver`'s "Delete the current path"); it stays
+    /// here, as [`BesideArt::removes`] leaves it.
+    fn deletable(
+        &self,
+        item: &BaseItemEntity,
+        series: Option<&BaseItemEntity>,
+        old: &Path,
+    ) -> bool {
+        self.staged(item, old) || policy::in_art_folder(item, series, old)
     }
 
     async fn publish(
@@ -419,7 +441,7 @@ impl ImageFileSaver {
         selection: Selection<'_>,
         settings: &Settings,
     ) -> Result<SavedImage, ServiceError> {
-        if !self.managed(Path::new(&image.path))
+        if !self.staged(item, Path::new(&image.path))
             || !policy::eligible(item, settings.series.as_ref(), image.image_type)
         {
             return Ok(SavedImage::clean(image));
@@ -449,6 +471,7 @@ impl ImageFileSaver {
                 old.is_absolute()
                     && Some(old.as_path()) != item.path.as_deref().map(Path::new)
                     && !shared(old)
+                    && self.deletable(item, settings.series.as_ref(), old)
             });
         let source = PathBuf::from(&image.path);
         let destination = paths[0].clone();
@@ -805,6 +828,30 @@ mod tests {
         "/media/Ronin/poster.jpg",
         false
     )]
+    #[case::the_folder_of_a_movie_below_it(
+        "Movie",
+        "/media/Heat.mkv",
+        false,
+        Primary,
+        "/media/Ronin/poster.jpg",
+        false
+    )]
+    #[case::the_extrafanart_of_a_movie_below_it(
+        "Movie",
+        "/media/Heat.mkv",
+        false,
+        Backdrop,
+        "/media/Ronin/extrafanart/fanart1.jpg",
+        false
+    )]
+    #[case::in_an_episodes_metadata_folder(
+        "Episode",
+        "/tv/Show/Season 1/e1.mkv",
+        false,
+        Primary,
+        "/tv/Show/Season 1/metadata/e1.jpg",
+        true
+    )]
     #[case::a_folder_named_alike(
         "Movie",
         "/media/Heat/Heat.mkv",
@@ -884,6 +931,8 @@ mod tests {
             photos: false,
         };
         assert!(beside.removes(&image(Primary, "/tv/Show/season01-poster.jpg")));
+        assert!(beside.removes(&image(Primary, "/tv/Show/Season 1/poster.jpg")));
+        assert!(!beside.removes(&image(Primary, "/tv/Show/Season 2/poster.jpg")));
         assert!(!beside.removes(&image(Primary, "/tv/Other/season01-poster.jpg")));
     }
 
