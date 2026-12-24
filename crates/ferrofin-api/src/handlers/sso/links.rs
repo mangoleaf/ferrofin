@@ -16,6 +16,7 @@
 
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, State};
+use axum::handler::Handler;
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
@@ -32,7 +33,9 @@ use uuid::Uuid;
 use super::{browser_reply, configured_service, enabled_service, private_reply, sign_in_provider};
 use crate::auth::{RequireAdmin, RequireAuth};
 use crate::error::ApiError;
-use crate::extract::{JsonBody, ProblemDetails, Query, QueryParameters, QueryRejection};
+use crate::extract::{
+    JsonBody, ProblemDetails, Query, QueryParameters, QueryRejection, anonymous_body_limit,
+};
 use crate::state::AppState;
 
 /// The account a user's route acts for, the one the credentials name, and
@@ -107,6 +110,7 @@ async fn my_links(
     responses(
         (status = 200, description = "Where to send the browser, with the flow cookie set", body = OidcLinkStart),
         (status = 400, description = "No password, or the body does not bind"),
+        (status = 413, description = "Body larger than 64 KiB"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "A wrong password (counted and paced as at sign-in), an account that signs in through Single Sign-On only (an administrator links it), an API key, or an account the access policy refuses"),
         (status = 404, description = "No such enabled provider, or the Single Sign-On plugin is disabled or not available"),
@@ -209,6 +213,7 @@ async fn all_links(
     responses(
         (status = 200, description = "The link", body = OidcAdminLink),
         (status = 400, description = "The subject is refused, or the body does not bind"),
+        (status = 413, description = "Body larger than 64 KiB"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Administrator access required"),
         (status = 404, description = "No such account or provider, or the Single Sign-On plugin is disabled or not available"),
@@ -304,7 +309,8 @@ async fn remove_link(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// Registers the link routes onto `router`.
+/// Registers the link routes onto `router`. The two that read a body take the
+/// anonymous limit, as in [`super::register`].
 pub(super) fn register(router: Router<AppState>) -> Router<AppState> {
     router
         .route("/sso/link", get(link_page))
@@ -313,9 +319,14 @@ pub(super) fn register(router: Router<AppState>) -> Router<AppState> {
             "/sso/links/{provider}",
             axum::routing::delete(remove_my_link),
         )
-        .route("/sso/oidc/{provider}/link", post(start_link))
+        .route(
+            "/sso/oidc/{provider}/link",
+            post(start_link.layer(anonymous_body_limit())),
+        )
         .route(
             "/sso/admin/links",
-            get(all_links).post(add_link).delete(remove_link),
+            get(all_links)
+                .post(add_link.layer(anonymous_body_limit()))
+                .delete(remove_link),
         )
 }
