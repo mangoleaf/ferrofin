@@ -160,23 +160,25 @@ pub(super) fn update_or_ignore(statement: &mut Statement<'_>) -> Result<(), Stri
 
 /// What a row of `table` has to meet to move: the new value of its column `id`,
 /// placeholder number `to`, is not NULL, and no other row has that value with the
-/// same rest of one of `keys`.
-/// PostgreSQL does not find the placeholder's type for a bare `IS NOT NULL`.
+/// same rest of one of `keys`. A key without `id` cannot be in the way.
+///
+/// The `CAST` is there because PostgreSQL finds no type for a bare
+/// `$1 IS NOT NULL`.
 fn asks(table: &str, id: &str, to: &str, keys: &[&[&str]]) -> String {
-    let mut asks = vec![format!("CAST(${to} AS TEXT) IS NOT NULL")];
+    let mut conditions = vec![format!("CAST(${to} AS TEXT) IS NOT NULL")];
     for key in keys.iter().filter(|key| key.contains(&id)) {
         let mut in_the_way = vec![
-            format!("other.\"{id}\" = ${to}"),
-            format!("other.\"{id}\" <> \"{table}\".\"{id}\""),
+            format!(r#"other."{id}" = ${to}"#),
+            format!(r#"other."{id}" <> "{table}"."{id}""#),
         ];
         let rest = key.iter().filter(|&&column| column != id);
-        in_the_way.extend(rest.map(|rest| format!("other.\"{rest}\" = \"{table}\".\"{rest}\"")));
-        asks.push(format!(
-            "NOT EXISTS (SELECT 1 FROM \"{table}\" AS other WHERE {})",
+        in_the_way.extend(rest.map(|column| format!(r#"other."{column}" = "{table}"."{column}""#)));
+        conditions.push(format!(
+            r#"NOT EXISTS (SELECT 1 FROM "{table}" AS other WHERE {})"#,
             in_the_way.join(" AND ")
         ));
     }
-    asks.join(" AND ")
+    conditions.join(" AND ")
 }
 
 #[cfg(test)]
@@ -311,9 +313,8 @@ mod tests {
 
     /// A merge of two items (`item_persistence_service.rs`, `merge_one`) finds the
     /// columns that refer to `BaseItems` in the schema and moves each but an
-    /// `"ItemId"` whose rows go with the item, so a new one needs an entry. What
-    /// `REKEY_LOOSE_REFERENCES` adds there needs one too, and only a merge on
-    /// PostgreSQL shows that it is missing.
+    /// `"ItemId"` whose rows go with the item, so a new one needs an entry. So does
+    /// one of `REKEY_LOOSE_REFERENCES`, which this test does not see.
     #[tokio::test]
     async fn every_reference_a_merge_moves_is_listed() {
         let references: Vec<(String, String)> = sqlx::query_as(
@@ -401,7 +402,7 @@ mod tests {
         update: &str,
         (to, from): (Option<&str>, &str),
     ) -> (u64, Vec<Vec<u8>>) {
-        let mut tx = pool.begin().await.expect("begin");
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.expect("begin");
         sqlx::query("PRAGMA defer_foreign_keys = ON")
             .execute(&mut *tx)
             .await
@@ -525,8 +526,8 @@ mod tests {
         let update = "UPDATE OR IGNORE t SET id = ?1 WHERE id = ?2";
         let sqlite = after(&pool, "t", &seeds, update, ids).await;
         assert_eq!(sqlite.0, 3);
-        let asks = asks("t", "id", "1", &[&["id", "a"], &["b", "id"]]);
-        let update = format!("UPDATE t SET id = $1 WHERE id = $2 AND {asks}");
+        let conditions = asks("t", "id", "1", &[&["id", "a"], &["b", "id"]]);
+        let update = format!("UPDATE t SET id = $1 WHERE id = $2 AND {conditions}");
         assert_eq!(after(&pool, "t", &seeds, &update, ids).await, sqlite);
     }
 }
