@@ -650,43 +650,50 @@ reason = "Jellyfin answers this error with its message as a bare JSON string; Fe
 request = "GetLibraryOptionsInfo"
 path = "SubtitleFetchers"
 kind = "length"
-issue = 862
+verified = "GET /Libraries/AvailableOptions"
 reason = "Ferrofin compiles in TheTVDB, FanArt and OpenSubtitles (documented scope), which stock Jellyfin lacks."
 
 [[entry]]
 request = "GetLibraryOptionsInfo"
 path = "TypeOptions[].ImageFetchers"
 kind = "length"
-issue = 862
+verified = "GET /Libraries/AvailableOptions"
 reason = "Ferrofin compiles in TheTVDB, FanArt and OpenSubtitles (documented scope), which stock Jellyfin lacks."
 
 [[entry]]
 request = "GetLibraryOptionsInfo"
 path = "TypeOptions[].ImageFetchers[].Name"
 kind = "value"
-issue = 862
+verified = "GET /Libraries/AvailableOptions"
 reason = "Ferrofin compiles in TheTVDB, FanArt and OpenSubtitles (documented scope), which stock Jellyfin lacks."
 
 [[entry]]
 request = "GetLibraryOptionsInfo"
 path = "TypeOptions[].MetadataFetchers"
 kind = "length"
-issue = 862
+verified = "GET /Libraries/AvailableOptions"
 reason = "Ferrofin compiles in TheTVDB, FanArt and OpenSubtitles (documented scope), which stock Jellyfin lacks."
 
 [[entry]]
 request = "GetLibraryOptionsInfo"
 path = "TypeOptions[].MetadataFetchers[].Name"
 kind = "value"
-issue = 862
+verified = "GET /Libraries/AvailableOptions"
 reason = "Ferrofin compiles in TheTVDB, FanArt and OpenSubtitles (documented scope), which stock Jellyfin lacks."
 
 [[entry]]
 request = "GetLibraryOptionsInfo"
 path = "TypeOptions[].SupportedImageTypes"
 kind = "length"
-issue = 862
+verified = "GET /Libraries/AvailableOptions"
 reason = "Ferrofin compiles in TheTVDB, FanArt and OpenSubtitles (documented scope), which stock Jellyfin lacks."
+
+[[entry]]
+request = "GetLibraryOptionsInfo"
+path = "TypeOptions[].SupportedImageTypes[]"
+kind = "value"
+verified = "GET /Libraries/AvailableOptions"
+reason = "FanArt, compiled in (documented scope), ranks first for a series, so its image types lead the list."
 
 [[entry]]
 request = "GetRemoteImageProviders"
