@@ -7,6 +7,8 @@
 
 use std::path::PathBuf;
 
+use anyhow::Context as _;
+use ferrofin_db::postgres::{PostgresSettings, setting as named};
 use ferrofin_model::secret::Secret;
 
 use super::{Env, FileConfig, non_blank, parse_var};
@@ -55,8 +57,8 @@ pub struct DatabaseFlags {
     )]
     pub ssl_mode: Option<String>,
 
-    /// Root certificate the PostgreSQL server's is checked against
-    /// (overrides `FERROFIN_DATABASE_SSL_ROOT_CERT`).
+    /// Certificate authority to trust for the PostgreSQL server's certificate,
+    /// besides the system's (overrides `FERROFIN_DATABASE_SSL_ROOT_CERT`).
     #[arg(
         id = "database.ssl_root_cert",
         long = "database-ssl-root-cert",
@@ -72,7 +74,7 @@ pub enum DatabaseBackend {
     /// ([`Config::database_path`](super::Config::database_path)).
     #[default]
     Sqlite,
-    /// A PostgreSQL server, which this build cannot connect to yet.
+    /// A PostgreSQL server.
     Postgres,
 }
 
@@ -93,12 +95,14 @@ pub struct DatabaseSettings {
     pub name: Option<String>,
     /// The PostgreSQL password, exactly as written.
     pub password: Option<Secret>,
-    /// The file that holds the PostgreSQL password, not read here.
+    /// The file that holds the PostgreSQL password, read when the server connects
+    /// ([`postgres`](Self::postgres)).
     pub password_file: Option<PathBuf>,
     /// How the connection uses TLS, one of [`SSL_MODES`]; unset means libpq's
     /// default, `prefer`.
     pub ssl_mode: Option<&'static str>,
-    /// The root certificate the server's certificate is checked against.
+    /// A certificate authority to trust for the server's certificate, besides
+    /// the operating system's.
     pub ssl_root_cert: Option<PathBuf>,
 }
 
@@ -199,8 +203,7 @@ impl DatabaseSettings {
     ///
     /// Names each PostgreSQL setting that is set while the backend is SQLite,
     /// each one PostgreSQL needs that is missing, and the password given
-    /// twice. PostgreSQL itself is an error too: this build has no connection
-    /// for it.
+    /// twice.
     pub(crate) fn check(&self) -> anyhow::Result<()> {
         let required = [
             ("host", self.host.is_some()),
@@ -239,22 +242,46 @@ impl DatabaseSettings {
                     named("password"),
                     named("password_file")
                 );
-                anyhow::bail!(
-                    "{} is `postgres`, which is not available in this build yet: set it to \
-                     `sqlite`, or remove it",
-                    named("backend")
-                )
+                Ok(())
             }
         }
     }
-}
 
-/// The `[database]` setting `field` by its key and its variable.
-fn named(field: &str) -> String {
-    format!(
-        "database.{field} (FERROFIN_DATABASE_{})",
-        field.to_ascii_uppercase()
-    )
+    /// The settings to connect to PostgreSQL with, once [`check`](Self::check)
+    /// has passed. The password file is read here, on every start.
+    ///
+    /// # Errors
+    ///
+    /// When the password file cannot be read or holds nothing, naming the
+    /// setting but not the path.
+    pub(crate) fn postgres(&self) -> anyhow::Result<PostgresSettings> {
+        let password = match &self.password_file {
+            None => self.password.clone(),
+            Some(path) => {
+                let mut text = std::fs::read_to_string(path)
+                    .with_context(|| format!("cannot read {}", named("password_file")))?;
+                // The line end an editor or `echo` leaves, and no other blank: a
+                // password may end in one.
+                if text.ends_with('\n') {
+                    text.pop();
+                    if text.ends_with('\r') {
+                        text.pop();
+                    }
+                }
+                anyhow::ensure!(!text.is_empty(), "{} is empty", named("password_file"));
+                Some(Secret::from(text))
+            }
+        };
+        Ok(PostgresSettings {
+            host: self.host.clone().unwrap_or_default(),
+            port: self.port,
+            user: self.user.clone().unwrap_or_default(),
+            name: self.name.clone().unwrap_or_default(),
+            password,
+            ssl_mode: self.ssl_mode,
+            ssl_root_cert: self.ssl_root_cert.clone(),
+        })
+    }
 }
 
 /// The `fields` that are set, or those that are not, each [`named`].
