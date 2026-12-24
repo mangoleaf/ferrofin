@@ -903,10 +903,12 @@ async fn update_user_configuration(
 
 /// `POST /Users/Password` — set or reset a user's password.
 ///
-/// Port of `UserController.UpdateUserPassword`: resets the password when
-/// `ResetPassword` is set; otherwise (for a non-admin caller, or a caller
-/// updating their own account) verifies the current password before changing it,
-/// then revokes the user's other tokens.
+/// Port of `UserController.UpdateUserPassword`: an administrator (or an API key)
+/// resets the password with `ResetPassword`; otherwise (for a non-admin caller, or a caller
+/// updating their own account) verifies the current password before changing it.
+/// Both revoke the user's other tokens. Upstream also lets a user reset their
+/// own password, and no reset there revokes a token, an administrator's
+/// included (the `handlers::VERIFIED` row).
 #[utoipa::path(
     post,
     path = "/Users/Password",
@@ -914,7 +916,7 @@ async fn update_user_configuration(
     responses(
         (status = 204, description = "Password updated"),
         (status = 400, description = "A nil user id"),
-        (status = 403, description = "Update not allowed or invalid credentials"),
+        (status = 403, description = "Update not allowed, invalid credentials, or a reset by a non-administrator"),
         (status = 404, description = "User not found")
     ),
     tag = "ferrofin"
@@ -929,42 +931,48 @@ async fn update_user_password(
     let user = load_user(&state, user_id).await?;
     assert_can_update_user(&state, &auth, &user).await?;
 
-    // The password change writes its own activity entry, as C#'s
-    // `ChangePassword` publishes `UserPasswordChangedEventArgs`.
-    if body.reset_password {
-        state.users.reset_password(user_id).await?;
-        return Ok(StatusCode::NO_CONTENT);
-    }
-
-    // A non-admin caller (or one changing their own explicit-userId account)
-    // must prove the current password.
     let caller_is_admin = auth.is_api_key
         || match &auth.user {
             Some(caller) => is_administrator(&state, caller).await?,
             None => false,
         };
-    let updating_self = query.user_id.is_some_and(|id| id == auth.user_id());
-    if !caller_is_admin || updating_self {
-        let ok = state
-            .users
-            .authenticate_user(
-                &user.username,
-                body.current_pw.as_ref().map_or("", Secret::expose),
-                auth.remote_endpoint.as_deref().unwrap_or("127.0.0.1"),
-                false,
-            )
-            .await?;
-        if ok.is_none() {
+    // The password change writes its own activity entry, as C#'s
+    // `ChangePassword` publishes `UserPasswordChangedEventArgs`.
+    if body.reset_password {
+        // A reset carries no current password, so a non-admin's session token
+        // alone would be enough to open the account to an empty one.
+        if !caller_is_admin {
             return Err(ApiError::Forbidden(
-                "invalid user or password entered".to_owned(),
+                "only an administrator may reset a password".to_owned(),
             ));
         }
-    }
+        state.users.reset_password(user_id).await?;
+    } else {
+        // A non-admin caller (or one changing their own explicit-userId account)
+        // must prove the current password.
+        let updating_self = query.user_id.is_some_and(|id| id == auth.user_id());
+        if !caller_is_admin || updating_self {
+            let ok = state
+                .users
+                .authenticate_user(
+                    &user.username,
+                    body.current_pw.as_ref().map_or("", Secret::expose),
+                    auth.remote_endpoint.as_deref().unwrap_or("127.0.0.1"),
+                    false,
+                )
+                .await?;
+            if ok.is_none() {
+                return Err(ApiError::Forbidden(
+                    "invalid user or password entered".to_owned(),
+                ));
+            }
+        }
 
-    state
-        .users
-        .change_password(user_id, body.new_pw.as_ref().map_or("", Secret::expose))
-        .await?;
+        state
+            .users
+            .change_password(user_id, body.new_pw.as_ref().map_or("", Secret::expose))
+            .await?;
+    }
     state
         .sessions
         .revoke_user_tokens(user_id, auth.token.as_ref().map_or("", Secret::expose))

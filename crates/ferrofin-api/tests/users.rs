@@ -2817,6 +2817,7 @@ async fn account_updates_respect_preferences_and_api_key_elevation() {
     for (path, body) in [
         ("/Users", r#"{"Name":"new-name","Policy":null}"#),
         ("/Users/Password", r#"{"NewPw":"replacement"}"#),
+        ("/Users/Password", r#"{"ResetPassword":true}"#),
         (
             "/Users/Configuration",
             r#"{"AudioLanguagePreference":"fr"}"#,
