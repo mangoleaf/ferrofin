@@ -720,11 +720,6 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         "reads EXPLAIN QUERY PLAN",
     ),
     (
-        "crates/ferrofin-core/tests/by_name_count_statements.rs",
-        2,
-        "reads EXPLAIN QUERY PLAN, and matches the text of the statements SQLite runs",
-    ),
-    (
         "crates/ferrofin-core/tests/episode_order_rows.rs",
         2,
         "reads EXPLAIN QUERY PLAN",

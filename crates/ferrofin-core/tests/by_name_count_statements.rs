@@ -19,6 +19,7 @@ use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::enums::ItemValueType;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::{is_sqlite, test_db};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::querying::ItemFields;
 use ferrofin_traits::options::{DtoOptions, InternalItemsQuery};
@@ -97,9 +98,7 @@ fn tagged_series_statements(statements: &[String]) -> Vec<&str> {
 #[tokio::test]
 async fn tagged_series_are_read_from_their_own_map_rows() {
     record_statements();
-    // SQLite only: reads `EXPLAIN QUERY PLAN`.
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrations");
+    let db = test_db().await;
     // A series carrying the genre with two episodes, and a movie carrying it.
     seed_item(
         &db,
@@ -133,33 +132,32 @@ async fn tagged_series_are_read_from_their_own_map_rows() {
 
     let statements = genre_count_statements(&db, (1, 2, 1, 4)).await;
 
-    let tagged = tagged_series_statements(&statements);
-    assert_eq!(tagged.len(), 1, "{statements:#?}");
-    // The statement's binds are left unset: the plan does not depend on them.
-    let plan: Vec<String> = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "EXPLAIN QUERY PLAN {}",
-        tagged[0]
-    )))
-    .fetch_all(db.sqlite_pool().expect("SQLite"))
-    .await
-    .expect("plan")
-    .iter()
-    .map(|row| sqlx::Row::get::<String, _>(row, "detail"))
-    .collect();
-    assert!(
-        plan.iter()
-            .any(|d| d == "SEARCH ivm USING INDEX IX_ItemValuesMap_ItemId (ItemId=?)"),
-        "{plan:#?}"
-    );
+    if is_sqlite(&db) {
+        let tagged = tagged_series_statements(&statements);
+        assert_eq!(tagged.len(), 1, "{statements:#?}");
+        // The statement's binds are left unset: the plan does not depend on them.
+        let plan: Vec<String> = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {}",
+            tagged[0]
+        )))
+        .fetch_all(db.sqlite_pool().expect("SQLite"))
+        .await
+        .expect("plan")
+        .iter()
+        .map(|row| sqlx::Row::get::<String, _>(row, "detail"))
+        .collect();
+        assert!(
+            plan.iter()
+                .any(|d| d == "SEARCH ivm USING INDEX IX_ItemValuesMap_ItemId (ItemId=?)"),
+            "{plan:#?}"
+        );
+    }
 }
 
 #[tokio::test]
 async fn counts_without_a_series_read_no_tagged_series() {
     record_statements();
-    // SQLite only: checks that no statement starts with SQLite's text, which any
-    // other text would pass.
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrations");
+    let db = test_db().await;
     seed_item(
         &db,
         0x2157_0030,
@@ -172,9 +170,11 @@ async fn counts_without_a_series_read_no_tagged_series() {
 
     let statements = genre_count_statements(&db, (0, 0, 1, 1)).await;
 
-    assert_eq!(
-        tagged_series_statements(&statements),
-        Vec::<&str>::new(),
-        "{statements:#?}"
-    );
+    if is_sqlite(&db) {
+        assert_eq!(
+            tagged_series_statements(&statements),
+            Vec::<&str>::new(),
+            "{statements:#?}"
+        );
+    }
 }

@@ -149,7 +149,7 @@ ferrofin-core people_repository::tests::the_uncredited_person_delete_seeks_by_ke
 ferrofin-core people_repository::tests::unnarrowed_by_name_page_has_no_second_aggregate_pass  # query plan
 ferrofin-core playback_sessions_repository::tests::prune_seeks_the_decided_at_index  # query plan
 ferrofin-core plugin_offered_item_repository::tests::not_offered_items_probe_the_offered_key  # query plan
-ferrofin-core scheduled_tasks::maintenance::tests::optimize_database_fails_when_the_vacuum_fails  # makes SQLite's VACUUM fail
+ferrofin-core scheduled_tasks::maintenance::tests::optimize_database_fails_when_the_vacuum_fails  # makes SQLite's VACUUM fail, until gl-641
 ferrofin-core similar_items_manager::tests::the_score_filter_query_seeks_its_candidates_by_id_ungrouped  # query plan
 ferrofin-core similar_items_repository::tests::the_batched_scores_start_from_each_seed_and_read_the_types_once  # query plan
 ferrofin-core similar_items_repository::tests::the_seed_people_are_read_distinct_off_the_map_key  # query plan
@@ -175,13 +175,10 @@ ferrofin-core translate_query::tests::the_resumable_filter_keeps_the_type_seek_o
 ferrofin-core translate_query::tests::visible_item_candidates_seek_the_type_top_parent_index  # query plan
 ferrofin-core user_data_key_repository::tests::the_key_read_joins_the_providers_by_their_key  # query plan
 ferrofin-core user_data_manager::tests::the_version_check_reads_by_key_and_the_version_index  # query plan
-ferrofin-core::by_name_count_statements *  # matches the text of SQLite's statements
 ferrofin-core::item_metadata_filters descendant_roll_up_plan_builds_its_set_once  # query plan
 ferrofin-core::item_metadata_filters extras_roll_up_plan_reads_the_extras_once  # query plan
 ferrofin-core::item_metadata_filters provider_match_plan_seeks_the_items_rows  # query plan
 ferrofin-core::item_repository a_counted_grouped_page_keeps_the_page_plan_and_groups_once  # query plan
-ferrofin-core::item_repository a_grouped_page_and_its_total_are_one_statement  # matches the text of SQLite's statements
-ferrofin-core::item_repository a_movie_page_and_its_total_are_one_statement  # matches the text of SQLite's statements
 ferrofin-core::item_repository grouped_browse_plan_computes_representatives_once  # query plan
 ferrofin-core::item_repository id_list_queries_are_driven_by_the_primary_key_not_the_type_index  # query plan
 ferrofin-core::item_repository movie_page_hydration_plan_materializes_keys_before_primary_key_fetches  # query plan
@@ -192,18 +189,11 @@ ferrofin-core::item_repository series_date_played_plan_groups_the_users_plays_on
 ferrofin-core::item_repository sort_name_browse_uses_the_index_and_the_pinned_shapes_do_not  # query plan
 ferrofin-core::item_stream_filters absence_and_chapter_filter_plans_keep_the_browse_steps  # query plan
 ferrofin-core::item_stream_filters filtered_browse_plan_is_index_driven  # query plan
-ferrofin-core::library_scan_album_artwork_statements *  # matches the text of SQLite's statements
-ferrofin-core::movie_recommendations_statements *  # matches the text of SQLite's statements
 ferrofin-core::next_up_query_plan series_keys_are_driven_from_the_users_rows_by_primary_key  # query plan
 ferrofin-core::next_up_query_plan series_keys_under_a_box_set_stay_index_driven  # query plan
 ferrofin-core::next_up_query_plan the_projection_is_index_driven  # query plan
 ferrofin-core::next_up_query_plan the_projection_skips_the_primary_version_probes_without_rewatching  # query plan
 ferrofin-core::next_up_query_plan the_specials_statement_keeps_the_full_row_plan  # query plan
-ferrofin-core::playlist_entry_statements *  # matches the text of SQLite's statements
-ferrofin-core::query_filters_statements *  # matches the text of SQLite's statements
-ferrofin-core::trickplay_statements *  # matches the text of SQLite's statements
-ferrofin-core::user_data_key_statements *  # matches the text of SQLite's statements
-ferrofin-core::user_data_mark_statements *  # matches the text of SQLite's statements
 ferrofin-db database::tests::a_copy_another_process_wrote_through_is_taken_again  # adoption, snapshots and pragmas of an SQLite file
 ferrofin-db database::tests::a_copy_nothing_wrote_through_is_the_file_itself  # adoption, snapshots and pragmas of an SQLite file
 ferrofin-db database::tests::a_copy_taken_while_another_process_reads_has_every_commit  # adoption, snapshots and pragmas of an SQLite file
