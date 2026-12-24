@@ -1465,14 +1465,25 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              refused lineup or day, and a null, as no airings and deletes the stored ones. A \
              day Schedules Direct will never have (7020, 7030, 2200, 2201) has no airings and \
              fails nothing. Follows jellyfin/jellyfin#18048, merged after v12.4 and in no \
-             release yet, without its md5 request (which is where it learns of such a day) \
-             and schedule cache: one queued day or programme fails the \
-             station for that refresh, where upstream serves the cached copy and refreshes \
-             the other days. A null lineup fails the provider here only: #18048 still reads \
-             it as no channels. A schedules reply that leaves a requested day out without a \
-             code is read as no airings on that day, as v12.4 does; #18048 fails the station \
-             or serves the cached copy. Re-check against the release that ships it. Fix path \
-             for the cache: gl-2137.",
+             release yet. A null lineup fails the provider here only: #18048 still reads \
+             it as no channels. #18048 learns of a day it will never have only from the md5 \
+             reply; one that only the schedules reply names has no airings here, where #18048 \
+             serves the cached copy or, without one, fails the station. Re-check against the \
+             release that ships it.",
+            "Schedules Direct is asked what changed before anything is downloaded, as \
+             jellyfin/jellyfin#18048 does, merged after v12.4 and in no release yet: a day \
+             whose /schedules/md5 hash is the cached one is read from the cache, a day it will \
+             never have is not asked for, a day it is still building (7100) is not asked for \
+             before its retryTime, the cached copy stands in for a day or programme it did not \
+             send (without one the station keeps its stored airings), programmes are asked for \
+             5,000 at a time, artwork only for airings that end within two days, and a lineup \
+             only when /status gives it another modified date (or the last one was empty, which \
+             #18048 caches). v12.4 downloads the lineup, every day and every programme at every \
+             refresh. Ferrofin caches a station in one \
+             gzipped file, without the cast and crew the guide does not read, where #18048 \
+             writes one JSON file per day; and takes the token of an image URL after the \
+             artwork request, where #18048 keeps one that request may have replaced. Re-check \
+             against the release that ships it.",
             "Schedules Direct is left alone as jellyfin/jellyfin#18048 leaves it, merged after \
              v12.4 and in no release yet: /status is asked before any guide data, at most \
              every 10 minutes, and an offline service (there, or code 3000) for an hour; too \
@@ -6783,6 +6794,10 @@ pub const VERIFIED: &[Verified] = &[
          offline service) the answer is an error, a 500 when it is offline and a 401 that \
          says why otherwise. #18048 answers a 401 for the rest of the offline hour, and v12.4 \
          lists no provider channels.",
+            "Ahead of the pin (gl-2137), from jellyfin/jellyfin#18048, in no release yet: the \
+         stations of a Schedules Direct lineup come from the cache until /status, read at most \
+         every 10 minutes, gives the lineup another modified date. v12.4 downloads it for every \
+         request.",
             "An XMLTV guide declaring an encoding name the WHATWG labels know but .NET's \
          encoding table does not is decoded, where upstream's XmlReader refuses it and the \
          options answer 500. Fix path: gl-939.",

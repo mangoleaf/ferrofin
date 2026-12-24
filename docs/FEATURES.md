@@ -137,9 +137,10 @@ Checked against a real Jellyfin server by the retired v2 runtime diff:
   on disk, so a restart probes each stream again. The Schedules Direct provider is a
   port of Jellyfin 12.2's `SchedulesDirect` (login, lineups, the station map, schedules,
   program details and artwork, SD's error codes and daily limits), with what Jellyfin added after
-  12.4: the pauses when SD is offline or refuses a login, and the image rules (image downloads
+  12.4: the pauses when SD is offline or refuses a login, the image rules (image downloads
   stop when SD says the day's limit is reached, and an image SD says does not exist is not asked
-  for again). It is verified against
+  for again), and guide refreshes that download only the days and the lineup SD says have changed.
+  It is verified against
   Jellyfin's own JSON fixtures and a fake SD API, and **has not been run against a real
   Schedules Direct account**. The HDHomeRun backend is a port of Jellyfin's `HdHomerunHost`:
   `discover.json`/`lineup.json`, UDP device discovery, the per-channel HTTP stream with
