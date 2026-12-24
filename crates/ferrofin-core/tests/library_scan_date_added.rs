@@ -37,6 +37,7 @@ use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::sql;
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo, MetadataConfiguration};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -58,8 +59,7 @@ impl Fixture {
     async fn new(root: &Path, file_creation: bool) -> Self {
         let media = root.join("tv");
         std::fs::create_dir_all(media.join("Show").join("Season 01")).expect("mkdir");
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrate");
+        let db = test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(root.join("views"))
@@ -506,8 +506,7 @@ async fn a_photos_exif_date_is_reapplied_when_its_reader_runs() {
     std::fs::create_dir_all(&media).expect("mkdir");
     let photo = media.join("shot.jpg");
     std::fs::write(&photo, jpeg_taken_2015()).expect("photo");
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(tmp.path().join("views"))

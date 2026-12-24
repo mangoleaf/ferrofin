@@ -26,6 +26,7 @@ use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -54,8 +55,7 @@ impl Fixture {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, b"").unwrap();
         }
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = test_db().await;
         let store = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("views"))

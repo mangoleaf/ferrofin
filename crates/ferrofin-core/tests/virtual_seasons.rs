@@ -22,6 +22,7 @@ use ferrofin_core::{
 use ferrofin_db::Database;
 use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -45,6 +46,8 @@ struct Setup<'a> {
     culture: Option<&'a str>,
     /// The database's id derivation.
     mode: IdDerivation,
+    /// The database to scan into, when not a [`test_db`].
+    db: Option<Database>,
 }
 
 impl Default for Setup<'_> {
@@ -56,6 +59,7 @@ impl Default for Setup<'_> {
             mode: IdDerivation::Jellyfin {
                 program_data_path: None,
             },
+            db: None,
         }
     }
 }
@@ -83,8 +87,10 @@ impl Fixture {
             std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
             std::fs::write(path, b"0123").expect("write");
         }
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrate");
+        let db = match setup.db {
+            Some(db) => db,
+            None => test_db().await,
+        };
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(root.join("views"))
@@ -350,10 +356,14 @@ async fn a_virtual_season_real_episodes_joined_is_no_longer_virtual() {
 #[tokio::test]
 async fn an_older_scans_season_with_no_folder_moves_to_jellyfins_id(#[case] mode: IdDerivation) {
     let tmp = tempfile::tempdir().expect("tmp");
+    // SQLite only: runs `PRAGMA foreign_key_check`.
+    let db = Database::connect_in_memory().await.expect("connect");
+    db.run_migrations().await.expect("migrate");
     let fx = Fixture::scanned_with(
         tmp.path(),
         Setup {
             mode,
+            db: Some(db),
             ..Setup::default()
         },
     )

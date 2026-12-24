@@ -31,6 +31,7 @@ use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::MediaStreamInfoEntity;
 use ferrofin_db::entities::playback::TrickplayInfoEntity;
 use ferrofin_db::sql;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo, TrickplayScanBehavior};
 use ferrofin_model::dto::MediaSourceInfo;
 use ferrofin_model::entities::{CollectionTypeOptions, ImageType, MediaStreamType, Video3DFormat};
@@ -425,8 +426,7 @@ async fn movie_library(
         std::fs::create_dir_all(file.parent().expect("dir")).expect("mkdir");
         std::fs::write(&file, b"0123456789").expect("write");
     }
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(root.join("views")).with_item_store(persistence.clone()),

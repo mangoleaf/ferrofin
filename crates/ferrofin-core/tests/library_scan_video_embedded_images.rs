@@ -17,6 +17,7 @@ use ferrofin_core::{
 };
 use ferrofin_db::Database;
 use ferrofin_db::sql;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo, TypeOptions};
 use ferrofin_model::drawing::ImageFormat;
 use ferrofin_model::dto::MediaSourceInfo;
@@ -150,8 +151,7 @@ async fn harness(options: LibraryOptions) -> Harness {
     let scratch = tmp.path().join("scratch");
     std::fs::create_dir_all(&scratch).unwrap();
 
-    let db = Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(tmp.path().join("views"))

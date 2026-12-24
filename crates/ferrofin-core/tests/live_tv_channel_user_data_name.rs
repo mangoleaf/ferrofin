@@ -10,6 +10,7 @@ use ferrofin_core::{
 use ferrofin_db::Database;
 use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::UpdateUserItemDataDto;
 use ferrofin_traits::configuration::ServerConfigurationManager;
@@ -133,8 +134,7 @@ async fn the_saved_setting_decides_whether_a_channel_is_keyed_by_its_name() {
             .await
             .unwrap(),
     );
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrations");
+    let db = test_db().await;
     let user = Uuid::new_v4();
     seed_user(&db, user).await;
     let [stock, named, stock_again, restarted, renamed] = [(); 5].map(|()| Uuid::new_v4());

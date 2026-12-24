@@ -34,6 +34,7 @@ use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -100,8 +101,7 @@ impl Fixture {
         )
         .expect("m3u8");
 
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrate");
+        let db = test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("views"))
@@ -425,8 +425,7 @@ async fn chain(db: &Database, id: Uuid) -> Vec<String> {
 
 /// A library of `collection_type` over `media`, scanned once.
 async fn scanned(collection_type: CollectionTypeOptions, media: &std::path::Path) -> Database {
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(media.with_file_name("views"))
@@ -721,8 +720,7 @@ async fn a_playlist_files_sidecar_leaves_its_album_an_album() {
 /// legacy playlist every caller owns. A row a user or an adoption set is kept.
 #[tokio::test]
 async fn a_scanned_playlist_is_saved_with_its_ownership_row() {
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = FerrofinItemPersistenceService::new(db.clone());
     let id = guid_to_db(Uuid::new_v4());
     let playlist = BaseItemEntity {

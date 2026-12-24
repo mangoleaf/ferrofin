@@ -9,15 +9,9 @@ use ferrofin_core::FerrofinDisplayPreferencesManager;
 use ferrofin_db::Database;
 use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::test_db;
 use ferrofin_traits::configuration::DisplayPreferencesManager;
 use uuid::Uuid;
-
-/// An in-memory database with the schema applied.
-async fn test_db() -> Database {
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrations");
-    db
-}
 
 /// Inserts the minimal `Users` row the preferences foreign key needs.
 async fn seed_user(db: &Database, id: Uuid) {

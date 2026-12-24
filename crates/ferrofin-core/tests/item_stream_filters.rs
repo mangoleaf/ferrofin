@@ -30,6 +30,7 @@ use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::enums::{LinkedChildType, MediaStreamTypeEntity};
 use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::SortOrder;
 use ferrofin_model::live_tv::ItemSortBy;
@@ -83,7 +84,8 @@ const LINKED_VERSION_OWNER: Uuid = Uuid::from_u128(0x2006);
 const EXTERNAL_SUBTITLE_MOVIE: Uuid = Uuid::from_u128(0x2007);
 const EXTERNAL_SUBTITLE_FOLDER: Uuid = Uuid::from_u128(0x2008);
 
-async fn fresh_db() -> Database {
+/// SQLite only: for the tests that read `EXPLAIN QUERY PLAN`.
+async fn sqlite_db() -> Database {
     let db = Database::connect_in_memory().await.expect("connect");
     db.run_migrations().await.expect("migrate");
     db
@@ -200,7 +202,7 @@ async fn seeded() -> Database {
     use BaseItemKind::{BoxSet, Folder, Movie};
     use MediaStreamTypeEntity::{Audio, Subtitle, Video};
 
-    let db = fresh_db().await;
+    let db = test_db().await;
     let rows: Vec<BaseItemEntity> = [
         (LIBRARY, Folder, None, None),
         (WITH_SUBTITLES, Movie, None, None),
@@ -624,7 +626,7 @@ async fn has_chapter_images_false_is_the_complement() {
 /// `DescendantQueryHelperTests.AddFolder` / `AddItem`, each fact on its own
 /// store.
 async fn bare_items(items: &[(Uuid, BaseItemKind)]) -> Database {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let rows: Vec<BaseItemEntity> = items
         .iter()
         .map(|&(id, kind)| row(id, kind, None, None))
@@ -1189,7 +1191,7 @@ async fn a_version_group_matching_only_on_its_alternate_lists_the_primary() {
     const ALTERNATE: Uuid = Uuid::from_u128(0x3002);
     const CONTROL: Uuid = Uuid::from_u128(0x3003);
     const MOVIES: Uuid = Uuid::from_u128(0x3000);
-    let db = fresh_db().await;
+    let db = test_db().await;
     let user = seed_user(&db, Uuid::from_u128(0xB02)).await;
     let keyed = |entity: BaseItemEntity, key: &str| BaseItemEntity {
         presentation_unique_key: Some(key.to_owned()),
@@ -1263,7 +1265,7 @@ const PREDICATE_TAIL: &str = r#"(SELECT "Id" FROM link_ancestors))))"#;
 /// both the page and the grouped-count shapes `GET /Items` runs.
 #[tokio::test]
 async fn empty_language_lists_leave_the_browse_statement_unchanged() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let user = seed_user(&db, Uuid::from_u128(0xB00)).await;
     for shape in [QueryShape::IdsOnly, QueryShape::GroupedCount] {
         let plain = movie_browse(user.clone());
@@ -1304,7 +1306,7 @@ async fn plan_of(db: &Database, filter: &InternalItemsQuery) -> Vec<String> {
 /// and the outer `BaseItems` access path is the unfiltered browse's.
 #[tokio::test]
 async fn filtered_browse_plan_is_index_driven() {
-    let db = fresh_db().await;
+    let db = sqlite_db().await;
     let user = seed_user(&db, Uuid::from_u128(0xB01)).await;
     let plain = movie_browse(user);
     let filtered = InternalItemsQuery {
@@ -1381,7 +1383,7 @@ async fn filtered_browse_plan_is_index_driven() {
 /// uncorrelated, so it runs once, and only when a folder row reaches it.
 #[tokio::test]
 async fn absence_and_chapter_filter_plans_keep_the_browse_steps() {
-    let db = fresh_db().await;
+    let db = sqlite_db().await;
     let user = seed_user(&db, Uuid::from_u128(0xB02)).await;
     let plain = InternalItemsQuery {
         include_owned_items: true,

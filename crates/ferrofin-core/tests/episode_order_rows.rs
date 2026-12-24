@@ -60,6 +60,7 @@ async fn plan_of(db: &Database, filter: &InternalItemsQuery, shape: QueryShape) 
 
 #[tokio::test]
 async fn the_narrow_read_keeps_the_rows_order_and_order_columns() {
+    // SQLite only: reads `EXPLAIN QUERY PLAN`.
     let db = Database::connect_in_memory().await.expect("connect");
     db.run_migrations().await.expect("migrate");
     let (series, season) = (Uuid::from_u128(0x5E), Uuid::from_u128(0x5EA));
@@ -172,6 +173,7 @@ fn seasons_query(is_special_season: Option<bool>) -> InternalItemsQuery {
 /// changes no access path.
 #[tokio::test]
 async fn is_special_season_false_keeps_a_season_with_no_number() {
+    // SQLite only: reads `EXPLAIN QUERY PLAN`.
     let db = Database::connect_in_memory().await.expect("connect");
     db.run_migrations().await.expect("migrate");
     let season = |id: u128, name: &str, number: Option<i64>| BaseItemEntity {

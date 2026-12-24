@@ -30,6 +30,7 @@ use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::enums::LinkedChildType;
 use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::{SeriesStatus, TrailerType};
 use ferrofin_model::entities_media::ParentalRatingScore;
@@ -68,7 +69,8 @@ const ALL: [Uuid; 9] = [
     EXTENDED_CUT,
 ];
 
-async fn fresh_db() -> Database {
+/// SQLite only: for the tests that read `EXPLAIN QUERY PLAN` or run a `PRAGMA`.
+async fn sqlite_db() -> Database {
     let db = Database::connect_in_memory().await.expect("connect");
     db.run_migrations().await.expect("migrate");
     db
@@ -92,9 +94,14 @@ fn row(
     }
 }
 
+/// The items above, stored in a [`test_db`].
 async fn seeded() -> Database {
+    seed(test_db().await).await
+}
+
+/// Stores the items above in `db`.
+async fn seed(db: Database) -> Database {
     use BaseItemKind::{BoxSet, Episode, Movie, Series};
-    let db = fresh_db().await;
     let rows = [
         row(CONTINUING, Series, None, Some(r#"{"Status":"Continuing"}"#)),
         row(RATED_EPISODE, Episode, Some(("TV-14", 14)), None),
@@ -289,9 +296,8 @@ const DISC: Uuid = Uuid::from_u128(0x310B);
 /// The items a browse lists: no extra, no alternate version.
 const LISTED: [Uuid; 6] = [FILM, FILM_SET, SHOW, SHOW_EPISODE, PLAIN, DISC];
 
-async fn seeded_extras() -> Database {
+async fn seeded_extras(db: Database) -> Database {
     use BaseItemKind::{Audio, BoxSet, Episode, Movie, Series, Trailer, Video};
-    let db = fresh_db().await;
     let extra = |id, kind, extra_type, owner| BaseItemEntity {
         extra_type: Some(extra_type),
         owner_id: Some(guid_to_db(owner)),
@@ -363,7 +369,7 @@ fn listed_but<const N: usize>(ids: [Uuid; N]) -> BTreeSet<Uuid> {
 #[tokio::test]
 async fn extras_filters_count_a_versions_extras_and_roll_up_to_folders() {
     type Field = fn(&mut InternalItemsQuery) -> &mut Option<bool>;
-    let db = seeded_extras().await;
+    let db = seeded_extras(test_db().await).await;
     let cases: [(&str, Field, BTreeSet<Uuid>); 4] = [
         ("trailer", |q| &mut q.has_trailer, set([FILM, FILM_SET])),
         (
@@ -401,7 +407,7 @@ async fn extras_filters_count_a_versions_extras_and_roll_up_to_folders() {
 #[tokio::test]
 async fn video_types_and_3d_roll_up_and_match_ordinally() {
     use ferrofin_model::entities::VideoType;
-    let db = seeded_extras().await;
+    let db = seeded_extras(test_db().await).await;
     let types = |types: &[VideoType]| InternalItemsQuery {
         video_types: types.to_vec(),
         ..InternalItemsQuery::default()
@@ -688,7 +694,7 @@ async fn plan(db: &Database, filter: &InternalItemsQuery) -> String {
 /// once and then probed by id, so a typed browse keeps its own index seek.
 #[tokio::test]
 async fn descendant_roll_up_plan_builds_its_set_once() {
-    let db = seeded().await;
+    let db = seed(sqlite_db().await).await;
     for filter in [
         InternalItemsQuery {
             has_official_rating: Some(true),
@@ -770,7 +776,7 @@ async fn trailer_types_match_the_items_trailer_type_rows() {
 /// placeholder has. `false` is no filter, as upstream tests only `true`.
 #[tokio::test]
 async fn dead_parent_ids_name_a_parent_no_real_row_has() {
-    let db = seeded().await;
+    let db = seed(sqlite_db().await).await;
     let (live, placeholder, missing) = (
         Uuid::from_u128(0x3101),
         Uuid::from_u128(0x3102),
@@ -932,7 +938,7 @@ async fn box_set_library_folders_match_the_folder_id_in_the_data_blob() {
 /// The provider match is a seek on the item's own provider rows.
 #[tokio::test]
 async fn provider_match_plan_seeks_the_items_rows() {
-    let db = seeded().await;
+    let db = seed(sqlite_db().await).await;
     let filter = InternalItemsQuery {
         include_item_types: vec![BaseItemKind::Movie],
         has_any_provider_id: Some(HashMap::from([("Tmdb".to_owned(), "603".to_owned())])),
@@ -951,7 +957,7 @@ async fn provider_match_plan_seeks_the_items_rows() {
 /// index seek.
 #[tokio::test]
 async fn extras_roll_up_plan_reads_the_extras_once() {
-    let db = seeded_extras().await;
+    let db = seeded_extras(sqlite_db().await).await;
     for filter in [
         InternalItemsQuery {
             has_trailer: Some(true),

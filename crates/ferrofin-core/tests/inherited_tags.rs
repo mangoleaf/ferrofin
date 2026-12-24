@@ -18,6 +18,7 @@ use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::enums::ItemValueType;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::options::InternalItemsQuery;
 use ferrofin_traits::persistence::{ItemPersistenceService as _, ItemRepository as _};
@@ -56,8 +57,7 @@ fn item(id: Uuid, kind: BaseItemKind, name: &str, series: Option<Uuid>) -> BaseI
 }
 
 async fn fixture() -> Fixture {
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let f = Fixture {
         db,
         library: Uuid::new_v4(),

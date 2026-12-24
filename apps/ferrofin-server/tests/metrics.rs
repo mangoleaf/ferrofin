@@ -12,6 +12,7 @@ use std::sync::Arc;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use ferrofin_db::Database;
+use ferrofin_db::test_support::test_db;
 use ferrofin_metrics::RouteLabels;
 use ferrofin_server::config::Config;
 use ferrofin_server::metrics_wiring;
@@ -40,8 +41,7 @@ async fn boot_with_network(network: Option<&str>) -> (WiredApp, Database, tempfi
         std::fs::write(tmp.path().join("config/network.json"), network).unwrap();
     }
     let config = test_config(tmp.path());
-    let db = Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = test_db().await;
     let ffmpeg = ferrofin_server::bootstrap::FfmpegPaths {
         encoder_app_path_display: None,
         ffmpeg: "ffmpeg".into(),

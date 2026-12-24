@@ -16,6 +16,7 @@ use ferrofin_core::{
 };
 use ferrofin_db::Database;
 use ferrofin_db::sql;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::dto::MediaSourceInfo;
 use ferrofin_model::entities::{CollectionTypeOptions, MediaStreamType, Video3DFormat};
@@ -127,8 +128,7 @@ async fn harness(tracks: &[(&str, Option<&str>)]) -> Harness {
             .unwrap()
             .insert((*name).to_owned(), tags);
     }
-    let db = Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(tmp.path().join("views"))

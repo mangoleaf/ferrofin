@@ -23,7 +23,7 @@ use ferrofin_core::{
     FerrofinItemPersistenceService, FerrofinItemRepository, FerrofinVirtualFolderManager,
     LibraryScanner,
 };
-use ferrofin_db::Database;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -47,8 +47,7 @@ async fn music_library(root: &Path, albums: usize) -> (LibraryScanner, Arc<dyn I
             std::fs::write(dir.join(format!("0{track} Track.flac")), b"").unwrap();
         }
     }
-    let db = Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = test_db().await;
     let store = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(root.join("views")).with_item_store(store.clone()),

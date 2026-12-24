@@ -17,6 +17,7 @@ use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::entities::{CollectionTypeOptions, ImageType};
 use ferrofin_traits::error::ServiceError;
@@ -153,8 +154,7 @@ async fn lab() -> Lab {
     std::fs::create_dir_all(collections.join("Heist [boxset]")).expect("box set folder");
     std::fs::create_dir_all(movies.join("Heat (1995)")).expect("movie folder");
     std::fs::write(movies.join("Heat (1995)/Heat (1995).mkv"), b"").expect("movie");
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(tmp.path().join("root/default"))
@@ -561,8 +561,7 @@ impl RealLab {
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let program = tmp.path().to_string_lossy().into_owned();
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrate");
+        let db = test_db().await;
         db.meta_set("item_id_derivation", "jellyfin-10.11.8")
             .await
             .expect("mode");

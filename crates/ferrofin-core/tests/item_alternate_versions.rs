@@ -24,6 +24,7 @@ use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::test_db;
 use ferrofin_drawing::{ImageCrateEncoder, ImageProcessor};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
@@ -42,12 +43,6 @@ use counting_images::CountingImages;
 
 const PRIMARY_PATH: &str = "/movies/Movie/Movie - 4K.mkv";
 const VERSION_PATH: &str = "/movies/Movie/Movie - 1080p.mkv";
-
-async fn test_db() -> Database {
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrations");
-    db
-}
 
 /// A stored movie at `path` (upstream's `CreateMovie`), owned by `owner`
 /// when given — a local alternate is stored owned by its primary.

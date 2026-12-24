@@ -46,6 +46,7 @@ use ferrofin_core::{
 use ferrofin_db::Database;
 use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::MediaSourceInfo;
@@ -333,8 +334,7 @@ impl Fixture {
             std::fs::create_dir_all(file.parent().expect("dir")).expect("mkdir");
             std::fs::write(file, b"0123456789").expect("write");
         }
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrate");
+        let db = test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(root.join("views"))
@@ -816,8 +816,7 @@ async fn an_unchanged_album_with_a_cover_is_not_rewritten() {
     std::fs::create_dir_all(&album).expect("mkdir");
     std::fs::write(album.join("01 - Opening.mp3"), b"0123").expect("track");
     std::fs::write(album.join("cover.jpg"), b"\xFF\xD8\xFFcover").expect("cover");
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(tmp.path().join("views"))
@@ -872,8 +871,7 @@ async fn library(
     kind: CollectionTypeOptions,
     tmdb: Option<&str>,
 ) -> (Database, LibraryScanner) {
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(root.join("views")).with_item_store(persistence.clone()),
@@ -2669,8 +2667,7 @@ async fn two_shows_library(
         std::fs::create_dir_all(file.parent().expect("dir")).expect("mkdir");
         std::fs::write(&file, b"0123456789").expect("write");
     }
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(tmp.join("views")).with_item_store(persistence.clone()),

@@ -16,7 +16,7 @@ use ferrofin_core::{
     FerrofinItemPersistenceService, FerrofinItemRepository, FerrofinVirtualFolderManager,
     LibraryScanner, ScanCancel, ScanPasses, ScanRun,
 };
-use ferrofin_db::Database;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::entities::CollectionTypeOptions;
 use ferrofin_model::providers::RemoteSearchResult;
@@ -104,8 +104,7 @@ async fn a_series_identify_resolves_its_children_by_the_chosen_ids(
     std::fs::create_dir_all(&season).expect("mkdir");
     std::fs::write(season.join("GoT S01E01.mkv"), b"").expect("write");
 
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(tmp.path().join("default"))

@@ -5,8 +5,8 @@
 //! statement count of every file under `crates/*/src`.
 
 use ferrofin_core::FerrofinApiKeyManager;
-use ferrofin_db::Database;
 use ferrofin_db::sql;
+use ferrofin_db::test_support::test_db;
 use ferrofin_traits::security::ApiKeyManager;
 
 /// `ApiKey(name)` sets only `Name`, `AccessToken` and `DateCreated`, so EF
@@ -14,8 +14,7 @@ use ferrofin_traits::security::ApiKeyManager;
 /// a live Jellyfin 12.4 does, never the creation time.
 #[tokio::test]
 async fn a_new_key_is_stored_never_used() {
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrations");
+    let db = test_db().await;
     FerrofinApiKeyManager::new(db.clone())
         .create_api_key(" padded ")
         .await

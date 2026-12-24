@@ -38,6 +38,7 @@ use ferrofin_core::{
 };
 use ferrofin_db::Database;
 use ferrofin_db::sql;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::entities::{CollectionTypeOptions, ImageType};
 use ferrofin_providers::TmdbClient;
@@ -59,8 +60,7 @@ async fn one_movie_library(root: &Path) -> (LibraryScanner, Database) {
     std::fs::write(folder.join("Movie 0001 (2020).mkv"), b"").expect("media file");
     std::fs::write(folder.join("poster.jpg"), b"jpeg").expect("poster");
 
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
 
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(

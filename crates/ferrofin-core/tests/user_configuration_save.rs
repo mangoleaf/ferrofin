@@ -4,16 +4,15 @@
 //! outside `crates/*/src` (`crates/ferrofin-db/tests/sql_boundary.rs`).
 
 use ferrofin_core::FerrofinUserManager;
-use ferrofin_db::Database;
 use ferrofin_db::enums::PreferenceKind;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::UserConfiguration;
 use ferrofin_traits::library::UserManager;
 use uuid::Uuid;
 
 #[tokio::test]
 async fn a_configuration_save_that_fails_part_way_saves_nothing() {
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrations");
+    let db = test_db().await;
     let mgr = FerrofinUserManager::new(db.clone());
     let user = mgr.create_user("alice").await.expect("create");
     let id = Uuid::parse_str(&user.id).expect("id");

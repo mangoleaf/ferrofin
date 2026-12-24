@@ -28,6 +28,8 @@ mod sqlite_mapping;
 mod sqlite_plans;
 pub mod sqlite_random;
 pub mod store;
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_support;
 mod wal_checkpoints;
 mod writer_holds;
 

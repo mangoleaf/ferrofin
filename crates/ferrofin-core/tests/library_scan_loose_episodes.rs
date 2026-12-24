@@ -19,6 +19,7 @@ use ferrofin_core::{
 };
 use ferrofin_db::Database;
 use ferrofin_db::sql;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::dto::NameValuePair;
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -54,8 +55,7 @@ impl Library {
             touch(&media, file);
         }
         let overrides: Overrides = Arc::new(Mutex::new(entries(&media, overrides)));
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrate");
+        let db = test_db().await;
         let roots = AggregateFolderStore::new(
             db.clone(),
             IdDerivation::LegacyLowercase,

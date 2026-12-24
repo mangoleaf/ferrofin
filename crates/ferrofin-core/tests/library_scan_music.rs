@@ -32,6 +32,7 @@ use ferrofin_core::{
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::sql;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo, TypeOptions};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -230,8 +231,7 @@ impl Fixture {
         for track in ["01 - So What.mp3", "02 - Blue in Green.mp3"] {
             std::fs::write(album_dir.join(track), b"").expect("track");
         }
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrate");
+        let db = test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(root.join("views"))
@@ -1002,8 +1002,7 @@ async fn tv_library(root: &Path) -> (Database, Arc<dyn ItemRepository>, LibraryS
         }
     }
     std::fs::create_dir_all(media.join("Charlie").join("Season 01")).expect("empty series");
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(root.join("views")).with_item_store(persistence.clone()),
@@ -1131,8 +1130,7 @@ async fn a_quiet_rescan_still_runs_the_closing_passes() {
     let heat = media.join("Heat (1995)").join("Heat (1995).mkv");
     std::fs::create_dir_all(heat.parent().expect("dir")).expect("mkdir");
     std::fs::write(&heat, b"x").expect("movie");
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(tmp.path().join("views"))
@@ -1926,8 +1924,7 @@ async fn a_quiet_rescan_does_the_work_an_edit_and_a_new_playlist_left() {
         *px = image::Rgb([180, 30, 30]);
     }
     poster.save(dir.join("poster.png")).expect("poster");
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(tmp.path().join("views"))

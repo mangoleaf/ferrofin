@@ -16,6 +16,7 @@ use ferrofin_core::{
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::sql;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::SortOrder;
 use ferrofin_model::live_tv::ItemSortBy;
@@ -112,7 +113,8 @@ fn item(id: Uuid, kind: BaseItemKind, name: &str) -> BaseItemEntity {
     }
 }
 
-async fn fresh_db() -> Database {
+/// SQLite only: for the tests that read `EXPLAIN QUERY PLAN`.
+async fn sqlite_db() -> Database {
     let db = Database::connect_in_memory().await.expect("connect");
     db.run_migrations().await.expect("migrate");
     db
@@ -157,7 +159,7 @@ async fn full_row_page(db: &Database, filter: &InternalItemsQuery) -> Vec<BaseIt
 }
 
 async fn movie_page_fixture() -> (Database, InternalItemsQuery) {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let user = seed_user_who_sees_everything(&db, Uuid::from_u128(0xB00)).await;
     let library = Uuid::from_u128(0xB01);
@@ -325,7 +327,7 @@ async fn movie_page_hydration_plan_materializes_keys_before_primary_key_fetches(
     use ferrofin_core::translate_query::{QueryShape, build_query};
     use sqlx::{Execute as _, Row as _};
 
-    let db = fresh_db().await;
+    let db = sqlite_db().await;
     let user = seed_user_who_sees_everything(&db, Uuid::from_u128(0xB00)).await;
     let filter = InternalItemsQuery {
         user: Some(Arc::new(user)),
@@ -383,7 +385,7 @@ async fn movie_page_hydration_plan_materializes_keys_before_primary_key_fetches(
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // the fixture, then the matrix of pages
 async fn a_keys_page_keeps_rows_ties_and_totals() {
-    let db = fresh_db().await;
+    let db = sqlite_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let user = seed_user_who_sees_everything(&db, Uuid::from_u128(0x2150)).await;
     let (library, other_library) = (Uuid::from_u128(0x2151), Uuid::from_u128(0x2152));
@@ -516,7 +518,7 @@ async fn grouped_browse_plan_computes_representatives_once() {
     use ferrofin_core::translate_query::{QueryShape, build_query};
     use sqlx::{Execute as _, Row as _};
 
-    let db = fresh_db().await;
+    let db = sqlite_db().await;
     let user = seed_user_who_sees_everything(&db, Uuid::from_u128(0xB00)).await;
     let filter = InternalItemsQuery {
         user: Some(Arc::new(user)),
@@ -567,8 +569,7 @@ async fn grouped_browse_plan_computes_representatives_once() {
 /// a change of driving order shows), a primary and its alternate sharing a
 /// key in each kind, two rows with no key, which group as one, and a box set
 /// outside the library that collapses two of the movies.
-async fn grouped_page_fixture() -> (Database, InternalItemsQuery) {
-    let db = fresh_db().await;
+async fn grouped_page_fixture(db: Database) -> (Database, InternalItemsQuery) {
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let user = seed_user_who_sees_everything(&db, Uuid::from_u128(0xE00)).await;
     let library = Uuid::from_u128(0xE01);
@@ -761,7 +762,7 @@ fn collapsed_pages(base: &InternalItemsQuery) -> Vec<InternalItemsQuery> {
 #[tokio::test]
 async fn a_grouped_page_and_its_total_are_one_statement() {
     sql_statements::record_statements();
-    let (db, base) = grouped_page_fixture().await;
+    let (db, base) = grouped_page_fixture(test_db().await).await;
     let repository = repo(&db);
     for filter in grouped_pages(&base)
         .into_iter()
@@ -801,7 +802,7 @@ async fn a_grouped_page_and_its_total_are_one_statement() {
 async fn a_grouped_page_carries_the_total_its_count_reported() {
     use ferrofin_core::translate_query::{QueryShape, build_query};
 
-    let (db, base) = grouped_page_fixture().await;
+    let (db, base) = grouped_page_fixture(test_db().await).await;
     let repository = repo(&db);
     for grouped in grouped_pages(&base)
         .into_iter()
@@ -887,7 +888,7 @@ async fn plan_rows(
 async fn a_counted_grouped_page_keeps_the_page_plan_and_groups_once() {
     use ferrofin_core::translate_query::QueryShape;
 
-    let (db, base) = grouped_page_fixture().await;
+    let (db, base) = grouped_page_fixture(sqlite_db().await).await;
     let mut filters = grouped_pages(&base);
     for filter in grouped_pages(&base) {
         // A season's episodes, a search, a person and a played-state sort.
@@ -979,7 +980,7 @@ async fn person_filters_plan_starts_from_the_persons_credits() {
     use ferrofin_core::translate_query::{QueryShape, build_query};
     use sqlx::{Execute as _, Row as _};
 
-    let db = fresh_db().await;
+    let db = sqlite_db().await;
     let user = seed_user_who_sees_everything(&db, Uuid::from_u128(0xB10)).await;
     let by_name = InternalItemsQuery {
         user: Some(Arc::new(user.clone())),
@@ -1102,7 +1103,7 @@ async fn person_types_restrict_the_matching_credit() {
     use ferrofin_db::entities::base_items::PeopleEntity;
     use ferrofin_traits::persistence::PeopleRepository as _;
 
-    let db = fresh_db().await;
+    let db = test_db().await;
     let acted = Uuid::from_u128(0xB21);
     let directed = Uuid::from_u128(0xB22);
     for (id, name) in [(acted, "Acted"), (directed, "Directed")] {
@@ -1192,7 +1193,7 @@ async fn person_filters_match_each_credited_item_once() {
     use ferrofin_db::store::guid_to_db;
     use ferrofin_traits::persistence::PeopleRepository as _;
 
-    let db = fresh_db().await;
+    let db = test_db().await;
     let library = Uuid::from_u128(0xB30);
     let user = seed_user_who_sees_everything(&db, Uuid::from_u128(0xB31)).await;
     let credit = |name: &str, person_type: &str, role: &str| PeopleEntity {
@@ -1371,7 +1372,7 @@ async fn person_filters_match_each_credited_item_once() {
 async fn movie_page_hydration_leaves_other_query_plans_unchanged() {
     use ferrofin_core::translate_query::{QueryShape, build_query};
 
-    let db = fresh_db().await;
+    let db = test_db().await;
     let user = seed_user_who_sees_everything(&db, Uuid::from_u128(0xB00)).await;
     let filter = InternalItemsQuery {
         user: Some(Arc::new(user)),
@@ -1451,7 +1452,7 @@ async fn movie_page_hydration_leaves_other_query_plans_unchanged() {
 
 #[tokio::test]
 async fn save_then_retrieve_roundtrips() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
 
@@ -1475,7 +1476,7 @@ async fn save_then_retrieve_roundtrips() {
 /// trample a locked item's user-owned metadata.
 #[tokio::test]
 async fn locked_item_ids_returns_only_locked_rows() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
 
@@ -1504,7 +1505,7 @@ async fn locked_item_ids_returns_only_locked_rows() {
 /// common case, and the one the scan pays for on every run.
 #[tokio::test]
 async fn locked_item_ids_is_empty_when_nothing_is_locked() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
 
@@ -1519,7 +1520,7 @@ async fn locked_item_ids_is_empty_when_nothing_is_locked() {
 
 #[tokio::test]
 async fn retrieve_rejects_nil_and_misses_absent() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let repository = repo(&db);
     assert!(repository.retrieve_item(Uuid::nil()).await.is_err());
     assert!(
@@ -1537,7 +1538,7 @@ async fn retrieve_rejects_nil_and_misses_absent() {
 /// that have no row (that absence is how the scan tells a new item).
 #[tokio::test]
 async fn retrieve_items_reads_across_chunks_and_skips_missing_ids() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
 
@@ -1599,7 +1600,7 @@ async fn retrieve_items_reads_across_chunks_and_skips_missing_ids() {
 
 #[tokio::test]
 async fn include_item_types_filters_by_kind() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
     persist
@@ -1632,7 +1633,7 @@ async fn include_item_types_filters_by_kind() {
 
 #[tokio::test]
 async fn name_and_ordering_translate() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
     persist
@@ -1667,7 +1668,7 @@ async fn name_and_ordering_translate() {
 /// track is `{disc} - {track} - {name}` and so would give track order.
 #[tokio::test]
 async fn name_sort_orders_by_clean_name_not_sort_name() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
     let track = |id: u128, number: &str, name: &str| {
@@ -1717,7 +1718,7 @@ async fn artist_lookups_match_on_the_clean_name(#[case] stored: &str, #[case] re
     use ferrofin_traits::persistence::LinkedChildrenService as _;
     use sqlx::Execute as _;
 
-    let db = fresh_db().await;
+    let db = sqlite_db().await;
     let (artist, person) = (Uuid::new_v4(), Uuid::new_v4());
     FerrofinItemPersistenceService::new(db.clone())
         .save_items(&[
@@ -1779,7 +1780,7 @@ async fn named_item_id_lookup_seeks_the_type_clean_name_index() {
     use ferrofin_core::translate_query::{QueryShape, build_query};
     use sqlx::{Execute as _, Row as _};
 
-    let db = fresh_db().await;
+    let db = sqlite_db().await;
     for n in (0..=ferrofin_db::PADDED_LIST_MAX.ilog2()).map(|k| 1_usize << k) {
         let filter = InternalItemsQuery {
             include_item_types: vec![BaseItemKind::Studio],
@@ -1815,7 +1816,7 @@ async fn name_sort_plan_sorts_rather_than_walking_the_clean_name_index() {
     use ferrofin_core::translate_query::{QueryShape, build_query};
     use sqlx::{Execute as _, Row as _};
 
-    let db = fresh_db().await;
+    let db = sqlite_db().await;
     for order in [SortOrder::Ascending, SortOrder::Descending] {
         let filter = InternalItemsQuery {
             include_item_types: vec![BaseItemKind::Audio],
@@ -1858,7 +1859,7 @@ async fn random_order_draws_a_fresh_page_each_call() {
     const PAGE: usize = 5;
     const CALLS: usize = 20;
 
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
     for i in 0..LIBRARY {
@@ -1909,7 +1910,7 @@ async fn random_order_draws_a_fresh_page_each_call() {
 
 #[tokio::test]
 async fn paging_limits_and_reports_total() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
     for i in 0..5u128 {
@@ -1936,7 +1937,7 @@ async fn paging_limits_and_reports_total() {
 
 #[tokio::test]
 async fn counts_group_by_kind() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let counts = FerrofinItemCountService::new(db.clone());
     persist
@@ -1962,7 +1963,7 @@ async fn counts_group_by_kind() {
 
 #[tokio::test]
 async fn delete_removes_rows_but_not_placeholder() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
     let id = Uuid::from_u128(0x2002);
@@ -1984,7 +1985,7 @@ async fn delete_removes_rows_but_not_placeholder() {
 
 #[tokio::test]
 async fn item_ids_query_returns_only_ids() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
     let a = Uuid::from_u128(0xA);
@@ -2011,7 +2012,7 @@ async fn has_subtitles_filters_on_stream_rows() {
     use ferrofin_db::entities::base_items::MediaStreamInfoEntity;
     use ferrofin_traits::persistence::MediaStreamRepository;
 
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
     let subbed = Uuid::from_u128(0x601);
@@ -2067,7 +2068,7 @@ async fn has_subtitles_filters_on_stream_rows() {
 
 #[tokio::test]
 async fn video_type_and_3d_filters_match_data_blob() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
     let bluray = Uuid::from_u128(0x701);
@@ -2114,7 +2115,7 @@ async fn video_type_and_3d_filters_match_data_blob() {
 
 #[tokio::test]
 async fn linked_child_ancestor_filter_finds_collections_of_a_library() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
     let library = Uuid::from_u128(0x11B);
@@ -2177,7 +2178,7 @@ async fn user_data_sorts_order_by_play_state() {
     use ferrofin_model::dto::SortOrder;
     use ferrofin_model::live_tv::ItemSortBy;
 
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
     let user_id = Uuid::from_u128(0x9);
@@ -2325,7 +2326,7 @@ async fn premiere_date_sort_falls_back_to_production_year() {
     use ferrofin_model::dto::SortOrder;
     use ferrofin_model::live_tv::ItemSortBy;
 
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
     // No PremiereDate anywhere — only filename-derived years.
@@ -2354,7 +2355,7 @@ async fn premiere_date_sort_falls_back_to_production_year() {
 #[tokio::test]
 async fn aired_episode_order_query_sorts_by_sort_name() {
     tokio::time::timeout(std::time::Duration::from_mins(1), async {
-        let db = fresh_db().await;
+        let db = test_db().await;
         let persist = FerrofinItemPersistenceService::new(db.clone());
         let repository = repo(&db);
         let row = |id: u128, kind: BaseItemKind, name: &str, sort_name: &str| {
@@ -2407,7 +2408,7 @@ async fn paged_user_data_sort_with_total_count_works() {
     // The EXACT shape the Movies grid sends for a "Play Count" sort: paged,
     // total-count enabled, multi-key SortBy=PlayCount,SortName,ProductionYear,
     // recursive under a parent, user attached.
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
     let user_id = Uuid::from_u128(0x9);
@@ -2481,7 +2482,7 @@ async fn paged_user_data_sort_with_total_count_works() {
 
 #[tokio::test]
 async fn child_counts_exclude_merged_alternate_versions() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let counts = FerrofinItemCountService::new(db.clone());
     let season = Uuid::from_u128(0xD01);
@@ -2539,7 +2540,7 @@ async fn child_counts_exclude_merged_alternate_versions() {
 /// `SortName`, so the whole by-name half of a mixed browse ties.
 #[tokio::test]
 async fn explicit_sort_name_breaks_ties_on_name() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
 
@@ -2607,7 +2608,7 @@ async fn explicit_sort_name_breaks_ties_on_name() {
 async fn sort_name_browse_uses_the_index_and_the_pinned_shapes_do_not() {
     const INDEX: &str = "FerrofinIX_BaseItems_SortName_Name";
 
-    let db = fresh_db().await;
+    let db = sqlite_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     persist
         .save_items(&[item(Uuid::from_u128(0x70), BaseItemKind::Movie, "Solaris")])
@@ -2649,7 +2650,7 @@ async fn sort_name_browse_uses_the_index_and_the_pinned_shapes_do_not() {
 async fn id_list_queries_are_driven_by_the_primary_key_not_the_type_index() {
     const PK: &str = "sqlite_autoindex_BaseItems_1 (Id=?)";
 
-    let db = fresh_db().await;
+    let db = sqlite_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     persist
         .save_items(&[item(Uuid::from_u128(0x71), BaseItemKind::Movie, "Stalker")])
@@ -2692,7 +2693,7 @@ async fn id_list_queries_are_driven_by_the_primary_key_not_the_type_index() {
 /// episodes that Jellyfin 12.1 lists and 12.0 did not).
 #[tokio::test]
 async fn a_version_is_hidden_only_behind_a_primary_in_the_same_library() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let (lib_a, lib_b) = (Uuid::from_u128(0xA), Uuid::from_u128(0xB));
     let mut primary = item(Uuid::from_u128(0x81), BaseItemKind::Movie, "Primary");
@@ -2739,7 +2740,7 @@ async fn a_version_is_hidden_only_behind_a_primary_in_the_same_library() {
 async fn a_created_collection_survives_an_unscoped_user_query() {
     use ferrofin_traits::collections::{CollectionCreationOptions, CollectionManager};
 
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
 
@@ -2908,7 +2909,7 @@ async fn collection_manager_over(
 async fn maximum_rating_gates_every_container_on_its_members() {
     use ferrofin_model::entities_media::ParentalRatingScore;
     use ferrofin_traits::persistence::LinkedChildrenService as _;
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let links = ferrofin_core::FerrofinLinkedChildrenService::new(db.clone());
     let mut child = item(Uuid::from_u128(0x990), BaseItemKind::Movie, "adult");
@@ -2958,7 +2959,7 @@ async fn item_value_sorts_order_by_the_first_value_of_the_type() {
     use ferrofin_model::dto::SortOrder;
     use ferrofin_model::live_tv::ItemSortBy;
 
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
     let mut rows = Vec::new();
@@ -3134,7 +3135,7 @@ async fn series_play_fixture(db: &Database) -> ferrofin_db::entities::users::Use
 /// caller's, after the relevance rank (`OrderMapper.cs:78-83`).
 #[tokio::test]
 async fn series_date_played_orders_series_by_their_newest_finished_episode() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let user = series_play_fixture(&db).await;
     let order = |user: Option<ferrofin_db::entities::users::UserEntity>,
                  search_term: Option<&str>,
@@ -3228,7 +3229,7 @@ async fn series_date_played_plan_groups_the_users_plays_once() {
     use ferrofin_core::translate_query::{QueryShape, build_query};
     use sqlx::{Execute as _, Row as _};
 
-    let db = fresh_db().await;
+    let db = sqlite_db().await;
     let user = series_play_fixture(&db).await;
     let filter = InternalItemsQuery {
         user: Some(Arc::new(user)),
@@ -3268,7 +3269,7 @@ async fn image_infos_carry_what_their_owner_decides_about_serving_them() {
     use ferrofin_model::entities::ImageType;
     use ferrofin_traits::options::{ItemImageInfo, ItemImagesToServe};
 
-    let db = fresh_db().await;
+    let db = sqlite_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let rotated = Uuid::new_v4();
     let upright = Uuid::new_v4();
@@ -3370,7 +3371,7 @@ async fn image_infos_carry_what_their_owner_decides_about_serving_them() {
 async fn album_and_artist_filters_and_the_unresolved_name_id() {
     use ferrofin_db::enums::ItemValueType;
     use ferrofin_db::store::guid_to_db;
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
     // The album that sorts first has the larger id, so neither id nor

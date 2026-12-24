@@ -25,6 +25,7 @@ use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::UserItemDataDto;
 use ferrofin_traits::configuration::ServerConfigurationManager;
@@ -214,8 +215,7 @@ async fn page() -> Page {
             .await
             .expect("configuration"),
     );
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrations");
+    let db = test_db().await;
     let user = Uuid::new_v4();
     seed_user(&db, user).await;
     let rows = seed_movies(&db, ITEMS).await;

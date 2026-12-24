@@ -27,6 +27,7 @@ use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::enums::{ItemValueType, PermissionKind};
 use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::RecommendationType;
 use ferrofin_traits::library::SimilarItemsManager;
@@ -130,8 +131,7 @@ async fn seed_favourite(db: &Database, user: Uuid, item: Uuid) {
 #[tokio::test]
 async fn recommendations_read_the_user_and_score_each_stream_once_per_request() {
     record_statements();
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrations");
+    let db = test_db().await;
     db.enable_row_cache(ferrofin_db::row_cache::ROW_CACHE_TTL);
     let user = Uuid::new_v4();
     seed_user(&db, user).await;

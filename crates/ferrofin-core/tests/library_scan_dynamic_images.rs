@@ -19,10 +19,10 @@ use ferrofin_core::{
     FerrofinItemPersistenceService, FerrofinItemRepository, FerrofinVirtualFolderManager,
     LibraryScanner, ScanCancel, ScanPasses, ScanRun,
 };
-use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::test_db;
 use ferrofin_drawing::{ImageCrateEncoder, ImageProcessor};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
@@ -57,8 +57,7 @@ async fn scan_generates_the_genre_collage_from_the_library_posters() {
     write_movie_library(&media);
     let meta_root = tmp.path().join("metadata").join("library");
 
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(tmp.path().join("views"))
@@ -216,8 +215,7 @@ async fn an_uploaded_genre_primary_survives_rescans(#[case] adopted: bool) {
         ),
     ));
 
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(
         FerrofinItemPersistenceService::new(db.clone()).with_virtual_paths(virtual_paths.clone()),
     );
@@ -365,8 +363,7 @@ impl PhotoLibrary {
         let album_dir = media.join("Trip");
         std::fs::create_dir_all(&album_dir).expect("album dir");
         write_photo(&album_dir, colour);
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrate");
+        let db = test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let items: Arc<dyn ItemRepository> = Arc::new(FerrofinItemRepository::new(
             db.clone(),
@@ -1454,8 +1451,7 @@ impl GenreLibrary {
         let tmp = tempfile::tempdir().expect("tempdir");
         let media = tmp.path().join("movies");
         write_movie_library(&media);
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrate");
+        let db = test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("views"))

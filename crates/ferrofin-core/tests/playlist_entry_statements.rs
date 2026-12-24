@@ -21,6 +21,7 @@ use ferrofin_core::{
 use ferrofin_db::Database;
 use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::collections::PlaylistManager;
 use sql_statements::{record_statements, statements_of};
@@ -121,8 +122,7 @@ async fn entry_inserts<T>(call: impl std::future::Future<Output = T>) -> (T, usi
 async fn a_playlist_edit_inserts_its_entries_in_one_statement() {
     record_statements();
     let root = tempfile::tempdir().expect("tempdir");
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrations");
+    let db = test_db().await;
     let items = Arc::new(FerrofinItemRepository::new(
         db.clone(),
         Arc::new(ItemTypeLookup::new()),
