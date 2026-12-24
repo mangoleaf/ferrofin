@@ -4,12 +4,15 @@
 //! it for callers sharing that quota. Clones share state; unrelated instances
 //! are independent. Callers supply their own request headers, credentials and
 //! minimum interval. Only replayable GET requests are retried; other methods
-//! are sent once while sharing quota/cooldown tracking.
+//! are sent once while sharing quota/cooldown tracking. An answer can also be
+//! kept on disk and reused for a while instead of a request
+//! (`RateLimiter::get_json_cached`).
 
 use std::ops::RangeInclusive;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
@@ -460,10 +463,36 @@ impl RateLimiter {
         request: reqwest::RequestBuilder,
         interval: Duration,
     ) -> Option<T> {
+        self.get_json_cached(request, interval, None).await
+    }
+
+    /// [`Self::get_json`] with the answer kept on disk, as Jellyfin's OMDb and
+    /// TheAudioDB providers keep theirs: `cache` names the answer's file and
+    /// how long after it was written the file is used instead of a request.
+    /// Every answer that parses is kept, a "not found" one included. A file
+    /// that does not parse is asked for again.
+    pub(crate) async fn get_json_cached<T: serde::de::DeserializeOwned>(
+        &self,
+        request: reqwest::RequestBuilder,
+        interval: Duration,
+        cache: Option<(&Path, Duration)>,
+    ) -> Option<T> {
+        if let Some((path, max_age)) = cache
+            && let Some(body) = fresh_cache_file(path, max_age).await
+            && let Ok(answer) = serde_json::from_slice(&body)
+        {
+            return Some(answer);
+        }
         let response = self.send_get(request, interval).await?;
         let context = request_context(&self.provider, response.url());
-        match response.counted_json().await {
-            Ok(body) => Some(body),
+        let body = response.counted_bytes().await;
+        match body.and_then(|body| Ok((counted_decode(&body)?, body))) {
+            Ok((answer, body)) => {
+                if let Some((path, _)) = cache {
+                    self.write_cache_file(path, &body).await;
+                }
+                Some(answer)
+            }
             // As an image past the limit is: at debug, since a library may
             // hold any number of them.
             Err(BodyError::TooLarge) => {
@@ -476,6 +505,30 @@ impl RateLimiter {
             }
         }
     }
+
+    /// Writes an answer to its cache file. Best-effort: a failed write only
+    /// means the next lookup asks the provider again.
+    async fn write_cache_file(&self, path: &Path, body: &[u8]) {
+        if let Some(dir) = path.parent() {
+            let _ = tokio::fs::create_dir_all(dir).await;
+        }
+        if let Err(error) = tokio::fs::write(path, body).await {
+            tracing::debug!(provider = %self.provider, item_id = request_item(), %error, path = %path.display(), "Metadata provider response not cached");
+        }
+    }
+}
+
+/// The cache file at `path` while it was written within `max_age` (a write
+/// time in the future counts as fresh, as C#'s negative age does).
+async fn fresh_cache_file(path: &Path, max_age: Duration) -> Option<Vec<u8>> {
+    let written = tokio::fs::metadata(path).await.ok()?.modified().ok()?;
+    let age = SystemTime::now()
+        .duration_since(written)
+        .unwrap_or_default();
+    if age > max_age {
+        return None;
+    }
+    tokio::fs::read(path).await.ok()
 }
 
 /// The `result` label of one logical request ([`crate::metrics`]): `skipped`
@@ -629,12 +682,17 @@ fn counted<T>(result: Result<T, reqwest::Error>) -> Result<T, reqwest::Error> {
     result
 }
 
+/// `body` as JSON, counting a decode error.
+fn counted_decode<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, BodyError> {
+    serde_json::from_slice(body).map_err(|error| {
+        note_request_failure();
+        BodyError::Decode(error)
+    })
+}
+
 impl CountedBody for reqwest::Response {
     async fn counted_json<T: serde::de::DeserializeOwned>(self) -> Result<T, BodyError> {
-        serde_json::from_slice(&self.counted_bytes().await?).map_err(|error| {
-            note_request_failure();
-            BodyError::Decode(error)
-        })
+        counted_decode(&self.counted_bytes().await?)
     }
     async fn counted_bytes(self) -> Result<Vec<u8>, BodyError> {
         CappedBody::new(self, request_limits().download_max_bytes)?
