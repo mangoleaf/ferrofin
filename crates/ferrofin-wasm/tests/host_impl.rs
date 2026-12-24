@@ -457,3 +457,69 @@ async fn host_reserved_state_keys_are_invisible_to_guests() {
     .await
     .unwrap();
 }
+
+/// gl-1653: a guest still running after its plugin was uninstalled cannot put
+/// the state file or its lock file back, and creates no collection the ledger
+/// could not record. Loading, before any manager is armed, still writes.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_uninstalled_plugin_writes_no_state() {
+    use ferrofin_traits::plugins::{PluginDescriptor, PluginManager as _, RegisteredPlugin};
+    let dir = tempfile::tempdir().unwrap();
+    let id: uuid::Uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeff99".parse().unwrap();
+    let artifact = dir.path().join("hello.wasm");
+    std::fs::write(&artifact, b"artifact").unwrap();
+    let descriptor = PluginDescriptor {
+        id,
+        name: "host-impl-test".to_owned(),
+        enabled: true,
+        ..PluginDescriptor::default()
+    };
+    let plugins = Arc::new(common::installed_plugins(
+        dir.path(),
+        vec![RegisteredPlugin::new(descriptor, None).with_artifact(artifact)],
+    ));
+    let collections = Arc::new(common::StubCollections::default());
+    let state_file = dir.path().join(format!("{id}.state.json"));
+    // One guest call that stores a value and creates a collection, on a
+    // blocking thread as the plugin's own thread is.
+    let guest = |armed_with_manager: bool| {
+        let cell = Arc::new(std::sync::OnceLock::new());
+        if armed_with_manager {
+            let mut cx = armed(tokio::runtime::Handle::current());
+            cx.plugins = plugins.clone();
+            cx.collections = collections.clone();
+            cell.set(cx).ok().expect("fresh cell");
+        }
+        let state_path = state_file.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut s = state(cell);
+            s.state_path = Some(state_path);
+            (
+                s.set_state("k".into(), Some(b"v".to_vec())),
+                s.create_collection("Best".to_owned(), Vec::new()),
+            )
+        })
+    };
+    let (loading, _) = guest(false).await.unwrap();
+    loading.expect("state works while the plugin loads");
+    let (wrote, created) = guest(true).await.unwrap();
+    wrote.expect("installed");
+    created.expect("installed");
+    assert!(state_file.exists());
+    assert_eq!(collections.writes.lock().unwrap().len(), 1);
+
+    plugins.remove_plugin(id).await.expect("uninstall");
+    let (wrote, created) = guest(true).await.unwrap();
+    let left: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["manager"], "nothing of the plugin is back");
+    assert!(wrote.unwrap_err().contains("uninstalled"));
+    assert!(created.unwrap_err().contains("uninstalled"));
+    assert_eq!(
+        collections.writes.lock().unwrap().len(),
+        1,
+        "no collection the ledger cannot record"
+    );
+}

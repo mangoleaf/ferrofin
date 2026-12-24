@@ -19,6 +19,7 @@ use ferrofin_providers::destination::{
 use ferrofin_traits::library::LibraryManager;
 use ferrofin_traits::media_segments::MediaSegmentManager;
 use ferrofin_traits::options::InternalItemsQuery;
+use ferrofin_traits::plugins::{PluginFilesHold, PluginManager};
 use ferrofin_util::file_helper::FileStamp;
 use ferrofin_util::ticks::TICKS_PER_SECOND_F64;
 
@@ -72,7 +73,7 @@ pub struct Collaborators {
     pub media_segments: Arc<dyn MediaSegmentManager>,
     /// Enabled-flag reads for the dynamic-metadata adapter (and any future
     /// host path that must self-gate outside a task run).
-    pub plugins: Arc<dyn ferrofin_traits::plugins::PluginManager>,
+    pub plugins: Arc<dyn PluginManager>,
     /// User lookups, so a user-scoped query applies parental limits.
     pub users: Arc<dyn ferrofin_traits::library::UserManager>,
     /// Per-user item data (played/favorite/resume) for enriched summaries.
@@ -1194,8 +1195,24 @@ fn state_slot(path: &Path) -> StateSlot {
     slot
 }
 
+/// The hold a write to the state file of the plugin `plugin_id` needs
+/// ([`PluginManager::hold_plugin_files`]).
+///
+/// # Errors
+/// The plugin was uninstalled, as the guest-visible string: a write would put
+/// back the file the uninstall removes.
+pub(crate) fn hold_files<'a>(
+    plugins: &'a dyn PluginManager,
+    plugin_id: &str,
+) -> Result<PluginFilesHold<'a>, String> {
+    plugins
+        .hold_plugin_files(parse_uuid("plugin id", plugin_id)?)
+        .ok_or_else(|| "the plugin was uninstalled".to_owned())
+}
+
 /// [`set_state`] with an explicit total cap (the host passes the
-/// operator-configured limit; the default wrapper serves tests/tools).
+/// operator-configured limit; the default wrapper serves tests/tools). A
+/// caller that can run once the plugins are loaded takes `hold_files` first.
 ///
 /// # Errors
 /// Cap violations or I/O failures, as the guest-visible string.
@@ -1442,9 +1459,10 @@ fn owned_collections(state_path: Option<&std::path::Path>) -> Vec<String> {
 /// Executes `create-collection` (plugin-owned; recorded in the ledger).
 ///
 /// # Errors
-/// Cap violations, missing state, or a manager failure.
+/// Cap violations, missing state, an uninstalled plugin, or a manager failure.
 pub fn create_collection(
     cx: &Collaborators,
+    plugin_id: &str,
     state_path: Option<&std::path::Path>,
     total_cap: usize,
     name: &str,
@@ -1464,8 +1482,10 @@ pub fn create_collection(
         .collect::<Result<_, _>>()?;
     // Pre-flight the ledger append with a same-size placeholder (every
     // canonical UUID renders to 36 chars), so a refusal — no state in this
-    // context, or the state cap — happens BEFORE the collection exists.
+    // context, an uninstalled plugin, or the state cap — happens BEFORE the
+    // collection exists.
     let p = state_path.ok_or("state is not available in this context")?;
+    drop(hold_files(cx.plugins.as_ref(), plugin_id)?);
     let mut prospective = owned_collections(state_path);
     prospective.push(Uuid::nil().to_string());
     let bytes = serde_json::to_vec(&prospective).map_err(|e| format!("ledger: {e}"))?;
@@ -1487,6 +1507,10 @@ pub fn create_collection(
     let mut owned = owned_collections(state_path);
     owned.push(id.clone());
     let bytes = serde_json::to_vec(&owned).map_err(|e| format!("ledger: {e}"))?;
+    // Not held while the collection is made, which waits on the database: an
+    // uninstall in between leaves the collection to the library, as one made
+    // before the uninstall is.
+    let _hold = hold_files(cx.plugins.as_ref(), plugin_id)?;
     set_state_capped(state_path, OWNED_COLLECTIONS_KEY, Some(bytes), total_cap)?;
     Ok(id)
 }

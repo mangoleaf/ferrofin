@@ -1374,6 +1374,12 @@ pub trait LibraryManager: Send + Sync {
     /// refreshes a folder's ancestors. The other scan entry points refresh
     /// with the `MetadataRefreshOptions` constructor defaults.
     ///
+    /// An item's, an artist's or a folder's refresh goes into the scan
+    /// queue's priority lane: ahead of every queued scan, one after another,
+    /// and — while a scan runs — inside that scan, a folder's only where the
+    /// scan can leave the folder to it. A whole library's or every library's
+    /// queues like a scan.
+    ///
     /// The default refuses: a manager without a scanner cannot honour the
     /// options, and widening the request into a default full scan would
     /// silently do something else.
@@ -1398,7 +1404,8 @@ pub trait LibraryManager: Send + Sync {
     /// awaits (`ProviderManager.RefreshFullItem`). It goes into the scan
     /// queue's priority lane: ahead of every queued scan, and — while a scan
     /// runs — served inside that scan between two of its items, so it waits
-    /// about one item, never a whole library scan. Returns `Ok(false)` when
+    /// about one item (or a folder's refresh being served), never a whole
+    /// library scan. Returns `Ok(false)` when
     /// it was stopped before it finished (the server is shutting down).
     ///
     /// With `options.search_result` set, the items the scan covers are looked

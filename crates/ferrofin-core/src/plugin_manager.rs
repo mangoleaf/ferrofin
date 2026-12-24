@@ -22,7 +22,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use async_trait::async_trait;
 use ferrofin_model::net::mime_types;
@@ -35,8 +35,8 @@ use ferrofin_traits::configuration::ServerConfigurationManager;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::events::PLUGIN_INSTALLATION_CANCELLED;
 use ferrofin_traits::plugins::{
-    PluginArtifactValidator, PluginDescriptor, PluginImage, PluginImageSource, PluginManager,
-    PluginUpdateInfo, ValidatedArtifact,
+    PluginArtifactValidator, PluginDescriptor, PluginFilesHold, PluginImage, PluginImageSource,
+    PluginManager, PluginUpdateInfo, ValidatedArtifact,
 };
 use ferrofin_util::string_extensions::equals_ordinal_ignore_case;
 
@@ -491,6 +491,10 @@ pub struct FerrofinPluginManager {
     /// construction, so these ids are skipped by every lookup instead, which
     /// also stops the host running them until the restart.
     removed: Mutex<HashSet<Uuid>>,
+    /// Read-locked over each write to a plugin's files
+    /// ([`PluginManager::hold_plugin_files`]); an uninstall write-locks it to
+    /// add to `removed`, so afterwards every write is done or refused.
+    file_writes: RwLock<()>,
     /// The plugins an enable turned on since the boot, which `GET /Plugins`
     /// reports as `Restart`: upstream's memory-only `LocalPlugin.RestartRequired`.
     restart_required: Mutex<HashSet<Uuid>>,
@@ -575,6 +579,7 @@ impl FerrofinPluginManager {
             legacy_repositories_migrated: tokio::sync::OnceCell::new(),
             events: None,
             removed: Mutex::default(),
+            file_writes: RwLock::default(),
             restart_required: Mutex::default(),
             offered_items: None,
             completed: Mutex::default(),
@@ -906,6 +911,15 @@ impl FerrofinPluginManager {
     fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<(), ServiceError> {
         ferrofin_util::file_helper::atomic_write(path, bytes)
             .map_err(|e| ServiceError::backend(format!("write {}: {e}", path.display())))
+    }
+
+    /// [`Self::atomic_write`] to a file of the plugin `id`, which is not
+    /// found once uninstalled.
+    fn write_plugin_file(&self, id: Uuid, path: &Path, bytes: &[u8]) -> Result<(), ServiceError> {
+        let _hold = self
+            .hold_plugin_files(id)
+            .ok_or_else(|| ServiceError::not_found(format!("plugin {id}")))?;
+        Self::atomic_write(path, bytes)
     }
 
     /// Persists the in-memory state to `state.json`. Called with the state
@@ -1553,26 +1567,48 @@ impl PluginManager for FerrofinPluginManager {
                 // `RemovePlugin`: what `DeletePlugin` cannot delete is marked
                 // `Deleted`, and the uninstall goes on.
                 self.mark_deleted_on_startup(id, wasm_dir, &undeletable)?;
+                // `DeletePlugin`'s `_plugins.Remove`: gone from every lookup,
+                // so it no longer runs, until the restart that drops it. Its
+                // guest can still be running: the lock waits for the file
+                // writes in progress, and the later ones are refused.
+                {
+                    let _no_write = self
+                        .file_writes
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    self.removed
+                        .lock()
+                        .expect("plugin removal lock poisoned")
+                        .insert(id);
+                }
                 // Best-effort cleanup of the plugin's KV state, segment cache,
                 // its directory (configuration, private data and image) and
                 // enabled override; the artifact removal above is the
                 // load-bearing part.
-                let _ = std::fs::remove_file(wasm_dir.join(format!("{id}.state.json")));
-                let _ = std::fs::remove_file(wasm_dir.join(format!("{id}.state.lock")));
+                let report = |path: &Path, removed: std::io::Result<()>| {
+                    if let Err(error) = removed
+                        && error.kind() != std::io::ErrorKind::NotFound
+                    {
+                        tracing::warn!(
+                            plugin = %id,
+                            path = %path.display(),
+                            %error,
+                            "could not remove what the uninstalled plugin stored; installed again, it starts with it"
+                        );
+                    }
+                };
+                for file in ["state.json", "state.lock"] {
+                    let path = wasm_dir.join(format!("{id}.{file}"));
+                    report(&path, std::fs::remove_file(&path));
+                }
                 // The segment cache is the directory `CachedMediaSegmentProvider`
                 // writes (`{item}.json` + `producer.json`), not a file.
-                let segments = wasm_dir.join(format!("{id}.segments"));
-                if let Err(error) = std::fs::remove_dir_all(&segments)
-                    && error.kind() != std::io::ErrorKind::NotFound
-                {
-                    tracing::warn!(
-                        plugin = %id,
-                        path = %segments.display(),
-                        %error,
-                        "could not remove the uninstalled plugin's segment cache; installed again, it can serve the segments it wrote before"
-                    );
+                for path in [
+                    wasm_dir.join(format!("{id}.segments")),
+                    self.plugins_dir.join(id.to_string()),
+                ] {
+                    report(&path, std::fs::remove_dir_all(&path));
                 }
-                let _ = std::fs::remove_dir_all(self.plugins_dir.join(id.to_string()));
                 // The items the analysis pass offered it go with its state,
                 // so the plugin installed again is offered the whole library.
                 if let Some(offered_items) = &self.offered_items
@@ -1584,12 +1620,6 @@ impl PluginManager for FerrofinPluginManager {
                         "could not forget the items offered to the uninstalled plugin; installed again, it is offered only the items added since"
                     );
                 }
-                // `DeletePlugin`'s `_plugins.Remove`: gone from every lookup,
-                // so it no longer runs, until the restart that drops it.
-                self.removed
-                    .lock()
-                    .expect("plugin removal lock poisoned")
-                    .insert(id);
                 {
                     let mut state = self.state.lock().expect("plugin state lock poisoned");
                     state.enabled.remove(&id.to_string());
@@ -1881,6 +1911,14 @@ impl PluginManager for FerrofinPluginManager {
             .clone()
     }
 
+    fn hold_plugin_files(&self, id: Uuid) -> Option<PluginFilesHold<'_>> {
+        let hold = self
+            .file_writes
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        (!self.is_removed(id)).then_some(PluginFilesHold(Some(hold)))
+    }
+
     async fn get_plugin_configuration(&self, id: Uuid) -> Result<Vec<u8>, ServiceError> {
         let Some(plugin) = self.find(id) else {
             return Err(ServiceError::not_found(format!("plugin {id}")));
@@ -1940,7 +1978,7 @@ impl PluginManager for FerrofinPluginManager {
                     Some(save) => with_hook(projected, save),
                     None => projected,
                 };
-                Self::atomic_write(&self.config_path(id), &projected)?;
+                self.write_plugin_file(id, &self.config_path(id), &projected)?;
                 // `UpdateConfiguration` raises `ConfigurationChanged` after the
                 // save; a consumer's failure is its own.
                 if let Some(events) = &self.events {
@@ -1980,7 +2018,7 @@ impl PluginManager for FerrofinPluginManager {
             return Err(ServiceError::not_found(format!("plugin {id}")));
         }
         // `atomic_write` writes a private temporary file and renames it over.
-        Self::atomic_write(&self.private_data_path(id), &data)
+        self.write_plugin_file(id, &self.private_data_path(id), &data)
     }
 
     async fn plugin_image(&self, id: Uuid) -> Result<Option<PluginImage>, ServiceError> {
@@ -4363,6 +4401,79 @@ mod tests {
             rig.mgr.remove_plugin(PKG_ID).await,
             Err(ServiceError::NotFound(_))
         ));
+    }
+
+    /// gl-1653: an uninstall waits for a write to the plugin's files that has
+    /// already started, then deletes what it wrote; every later write is
+    /// refused, also once the same plugin is installed again, since the
+    /// instance loaded at the start runs until the restart.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_uninstall_waits_for_a_started_file_write_and_refuses_later_ones() {
+        let rig = Arc::new(update_rig("0.9.0", true, true).await);
+        // An update uninstalls nothing: the running version still writes.
+        rig.mgr
+            .install_package("HelloPkg", None, None, None)
+            .await
+            .expect("updated");
+        assert!(rig.mgr.hold_plugin_files(PKG_ID).is_some());
+        let artifact = rig.wasm_dir.join(format!("{PKG_ID}.wasm"));
+        let state = rig.wasm_dir.join(format!("{PKG_ID}.state.json"));
+        let (written, write_done) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn({
+            let (rig, artifact, state) = (Arc::clone(&rig), artifact.clone(), state.clone());
+            move || {
+                let hold = rig.mgr.hold_plugin_files(PKG_ID).expect("installed");
+                written.send(()).unwrap();
+                // The uninstall is under way once the artifact is gone.
+                while artifact.exists() {
+                    std::thread::yield_now();
+                }
+                std::fs::write(&state, b"{}").unwrap();
+                drop(hold);
+            }
+        });
+        write_done.recv().unwrap();
+        rig.mgr.remove_plugin(PKG_ID).await.expect("uninstall");
+        writer.join().unwrap();
+        assert!(!state.exists(), "the write in progress is deleted");
+        assert!(rig.mgr.hold_plugin_files(PKG_ID).is_none());
+        assert!(rig.mgr.hold_plugin_files(Uuid::nil()).is_some());
+        assert!(matches!(
+            rig.mgr
+                .write_plugin_file(PKG_ID, &rig.mgr.config_path(PKG_ID), b"{}"),
+            Err(ServiceError::NotFound(_))
+        ));
+
+        rig.mgr
+            .install_package("HelloPkg", None, None, None)
+            .await
+            .expect("installed again");
+        assert!(rig.mgr.hold_plugin_files(PKG_ID).is_none());
+    }
+
+    /// What an uninstall cannot remove is logged with its path, and the
+    /// uninstall goes on; a file that is not there is no failure.
+    #[tokio::test]
+    async fn an_uninstall_logs_the_stored_file_it_cannot_remove() {
+        let rig = update_rig("0.9.0", true, true).await;
+        // `remove_file` refuses a directory.
+        let state = rig.wasm_dir.join(format!("{PKG_ID}.state.json"));
+        std::fs::create_dir(&state).unwrap();
+        let logs = crate::test_support::CapturedLogs::default();
+        {
+            let _guard = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(logs.clone())
+                    .with_ansi(false)
+                    .finish(),
+            );
+            rig.mgr.remove_plugin(PKG_ID).await.expect("uninstall");
+        }
+        let logs = logs.text();
+        assert!(logs.contains("could not remove"), "{logs}");
+        assert!(logs.contains(&state.display().to_string()), "{logs}");
+        assert!(!logs.contains("state.lock"), "{logs}");
+        assert!(rig.mgr.get_plugin(PKG_ID).await.unwrap().is_none());
     }
 
     /// Uninstalling a WASM plugin forgets the items the analysis pass offered

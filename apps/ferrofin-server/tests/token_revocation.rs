@@ -325,6 +325,122 @@ async fn an_administrator_setting_the_password_signs_out_every_device_of_the_use
     assert!(found.is_empty(), "{found:?}");
 }
 
+/// Only an administrator may reset a password; a user changes or removes their
+/// own with the current one.
+#[tokio::test]
+async fn a_user_cannot_reset_their_own_password() {
+    let s = signed_in_twice().await;
+
+    for uri in [
+        "/Users/Password".to_owned(),
+        format!("/Users/{}/Password", s.user_id),
+    ] {
+        let (status, _) = call_as(
+            &s.router,
+            "POST",
+            &uri,
+            Some(&s.token_a),
+            DEVICE_A,
+            Some(serde_json::json!({ "ResetPassword": true })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+    }
+
+    let (status, _) = call_as(
+        &s.router,
+        "POST",
+        "/Users/AuthenticateByName",
+        None,
+        "stranger",
+        Some(serde_json::json!({ "Username": USER_NAME, "Pw": "" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "no sign-in without a password"
+    );
+    login(&s.router, USER_NAME, USER_PASSWORD, DEVICE_A).await;
+}
+
+/// With the current password, a user may still remove their own: that is a
+/// change to an empty one, which signs out their other devices.
+#[tokio::test]
+async fn a_user_removes_their_password_with_the_current_one() {
+    let s = signed_in_twice().await;
+
+    let (status, body) = call_as(
+        &s.router,
+        "POST",
+        "/Users/Password",
+        Some(&s.token_a),
+        DEVICE_A,
+        Some(serde_json::json!({ "CurrentPw": USER_PASSWORD, "NewPw": "" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+
+    assert_eq!(
+        me_status(&s.router, &s.token_a, DEVICE_A).await,
+        StatusCode::OK,
+        "the device that removed the password stays signed in"
+    );
+    assert_eq!(
+        me_status(&s.router, &s.token_b, DEVICE_B).await,
+        StatusCode::UNAUTHORIZED,
+        "the other device's token is revoked"
+    );
+    login(&s.router, USER_NAME, "", DEVICE_B).await;
+}
+
+/// An administrator's reset signs the user out everywhere, as setting a
+/// password does. Upstream's reset leaves the old tokens working.
+#[tokio::test]
+async fn an_administrator_resetting_the_password_signs_out_every_device_of_the_user() {
+    let s = signed_in_twice().await;
+    let addr = serve(&s.router).await;
+    let mut on_a = open_socket(addr, &s.token_a).await;
+    let mut admin = open_socket(addr, &s.admin).await;
+
+    let (status, body) = call_as(
+        &s.router,
+        "POST",
+        &format!("/Users/Password?userId={}", s.user_id),
+        Some(&s.admin),
+        ADMIN_DEVICE,
+        Some(serde_json::json!({ "ResetPassword": true })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+
+    for (token, device) in [(&s.token_a, DEVICE_A), (&s.token_b, DEVICE_B)] {
+        assert_eq!(
+            me_status(&s.router, token, device).await,
+            StatusCode::UNAUTHORIZED,
+            "{device} is signed out"
+        );
+    }
+    assert_eq!(
+        me_status(&s.router, &s.admin, ADMIN_DEVICE).await,
+        StatusCode::OK,
+        "the administrator's own token is untouched"
+    );
+    assert_closed(&mut on_a, "the user's socket").await;
+    assert_open(&mut admin, "the administrator's socket").await;
+    login(&s.router, USER_NAME, "", DEVICE_A).await;
+}
+
 /// `UserController.DeleteUser` → `RevokeUserTokens(user.Id, null)`: every device
 /// row of the user goes, not only the user row.
 #[tokio::test]

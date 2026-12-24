@@ -29,7 +29,6 @@
 //! ([`refresh_by_name_artist`](LibraryScanner::refresh_by_name_artist)).
 
 use ferrofin_traits::providers::ItemUpdateType;
-use ferrofin_util::string_extensions::equals_ordinal_ignore_case;
 use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
@@ -39,8 +38,11 @@ use ferrofin_model::entities::{ImageType, MetadataField};
 use ferrofin_model::providers::RemoteSearchResult;
 use ferrofin_providers::library_options::fetcher_names;
 use ferrofin_providers::metadata_merge::{
-    ALL_LOCKABLE_FIELDS, MetadataResult, RefreshAnswers, RefreshMerge, is_valid_provider_id,
-    merge_provider_ids, merge_refresh, settle_sort_name,
+    ALL_LOCKABLE_FIELDS, MetadataResult, RefreshAnswers, RefreshMerge, merge_provider_ids,
+    merge_refresh, settle_sort_name,
+};
+use ferrofin_providers::remote_fold::{
+    RemoteAnswer, RemoteFold, ask_dynamic, fill_ids, provider_order, valid_id,
 };
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::options::{InternalItemsQuery, ItemImageInfo};
@@ -48,10 +50,9 @@ use ferrofin_traits::providers::{MetadataRefreshMode, MetadataRefreshOptions};
 use uuid::Uuid;
 
 use super::{
-    FetcherPolicy, LibraryScanner, RefreshReach, RemoteAnswer, RemoteFold, RemoteImage, ScanCancel,
-    ScanOutcome, ScanRun, Served, album_walk_order, append_fanart, apply_album_child_metadata,
-    first_album_tag, images_changed, item_values_of, preferred_language, provider_order,
-    search_result_ids, split_pipe,
+    FetcherPolicy, LibraryScanner, RefreshReach, RemoteImage, ScanCancel, ScanOutcome, ScanRun,
+    Served, album_walk_order, append_fanart, apply_album_child_metadata, first_album_tag,
+    images_changed, item_values_of, preferred_language, search_result_ids, split_pipe,
 };
 use crate::item_type_lookup;
 use crate::refresh_plan::{
@@ -210,16 +211,6 @@ struct MusicAnswer {
     artist_id: Option<String>,
 }
 
-/// A provider id of `name` in `ids`, when valid for its provider
-/// (`MusicBrainzId` in `AlbumInfoExtensions.cs:87-88`).
-fn valid_id(ids: &[(String, String)], name: &str) -> Option<String> {
-    ids.iter()
-        .find(|(key, value)| {
-            equals_ordinal_ignore_case(key, name) && is_valid_provider_id(key, value)
-        })
-        .map(|(_, value)| value.trim().to_owned())
-}
-
 /// The first valid `name` id among `songs`
 /// (`info.SongInfos.Select(...).FirstOrDefault(i => !IsNullOrEmpty(i))`,
 /// `AlbumInfoExtensions.cs:11-83`).
@@ -232,27 +223,6 @@ fn first_song_id(
         .iter()
         .filter_map(|song| Uuid::parse_str(&song.id).ok())
         .find_map(|id| valid_id(song_ids.get(&id)?, name))
-}
-
-/// Sets each valid id of `ids` on `target` that holds no valid id of its
-/// name yet: `MergeData`'s provider-id rule with `replaceData = false`
-/// (`MetadataService.cs:1307-1328`) — how `ExecuteRemoteProviders` gathers
-/// its providers' answers in `temp` — and `MergeNewData`'s (`:1079-1100`),
-/// how it hands them to the next provider's lookup info.
-pub(super) fn fill_ids(target: &mut Vec<(String, String)>, ids: &[(String, String)]) {
-    for (key, value) in ids {
-        if is_valid_provider_id(key, value) && valid_id(target, key).is_none() {
-            // The `OrdinalIgnoreCase` dictionary: an unusable id already there
-            // keeps its spelling and takes the value.
-            match target
-                .iter_mut()
-                .find(|(k, _)| equals_ordinal_ignore_case(k, key))
-            {
-                Some(existing) => existing.1.clone_from(value),
-                None => target.push((key.clone(), value.clone())),
-            }
-        }
-    }
 }
 
 /// The lookup info a plugin's (Tier-1b WASM) metadata source is asked by
@@ -377,10 +347,9 @@ fn music_sources(
         ))
     }));
     provider_order(
-        policy,
-        kind.type_name(),
         &candidates,
         chosen.and_then(|r| r.search_provider_name.as_deref()),
+        |name| policy.metadata_rank(kind.type_name(), name),
     )
 }
 
@@ -967,12 +936,7 @@ impl LibraryScanner {
         id: Uuid,
         run: ScanRun<'_>,
     ) -> Result<ScanOutcome, ServiceError> {
-        if let Some(touched) = run.touched {
-            touched
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push((id, RefreshReach::of(run.options)));
-        }
+        run.note_touched([(id, RefreshReach::of(run.options))]);
         let Some(items) = &self.item_repository else {
             return Ok(ScanOutcome::default());
         };
@@ -1722,13 +1686,12 @@ impl LibraryScanner {
                     audiodb_images = Some(album.map_or_default(|a| a.images));
                 }
                 MusicSource::Dynamic(index) => {
-                    let Some(result) = self
-                        .ask_dynamic(
-                            index,
-                            &dynamic_lookup(work, &current.item, &name, &fold.lookup),
-                            &current.item,
-                        )
-                        .await
+                    let Some(result) = ask_dynamic(
+                        self.dynamic_providers[index].as_ref(),
+                        &dynamic_lookup(work, &current.item, &name, &fold.lookup),
+                        &current.item,
+                    )
+                    .await
                     else {
                         continue;
                     };
@@ -1888,13 +1851,12 @@ impl LibraryScanner {
                     audiodb_images = Some(artist.map_or_default(|a| a.images));
                 }
                 MusicSource::Dynamic(index) => {
-                    let Some(result) = self
-                        .ask_dynamic(
-                            index,
-                            &dynamic_lookup(work, &current.item, &name, &fold.lookup),
-                            &current.item,
-                        )
-                        .await
+                    let Some(result) = ask_dynamic(
+                        self.dynamic_providers[index].as_ref(),
+                        &dynamic_lookup(work, &current.item, &name, &fold.lookup),
+                        &current.item,
+                    )
+                    .await
                     else {
                         continue;
                     };
