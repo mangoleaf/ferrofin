@@ -13,7 +13,8 @@ use ferrofin_api::create_router;
 use ferrofin_api::state::AppState;
 use ferrofin_api::test_support::{
     FakeAuthContext, FakeDto, FakeLibrary, FakeMediaSources, FakeMusic, FakeProviders, FakeSearch,
-    FakeSimilarItems, FakeSystem, FakeUserData, FakeUserViews, FixedAuth, fake_user_entity,
+    FakeSimilarItems, FakeSystem, FakeUserData, FakeUserViews, FixedAuth, RacedConfig,
+    fake_user_entity,
 };
 use ferrofin_db::entities::security::DeviceEntity;
 use ferrofin_db::entities::users::UserEntity;
@@ -455,7 +456,7 @@ impl SessionManager for NoopSessions {
 }
 
 /// Assembles an [`AppState`] from the batch-6 fakes plus panic fakes elsewhere.
-fn state(users: Arc<MemUsers>, config: Arc<MemConfig>) -> AppState {
+fn state(users: Arc<MemUsers>, config: Arc<impl ServerConfigurationManager + 'static>) -> AppState {
     state_with_auth(users, config, Arc::new(admin_auth()))
 }
 
@@ -463,7 +464,7 @@ fn state(users: Arc<MemUsers>, config: Arc<MemConfig>) -> AppState {
 /// needs one that REJECTS, since `admin_auth` authenticates every request.
 fn state_with_auth(
     users: Arc<MemUsers>,
-    config: Arc<MemConfig>,
+    config: Arc<impl ServerConfigurationManager + 'static>,
     auth: Arc<dyn ferrofin_traits::net::AuthService>,
 ) -> AppState {
     AppState::new(
@@ -558,6 +559,34 @@ async fn startup_configuration_round_trip_and_complete() {
         .unwrap();
     assert_eq!(complete.status(), StatusCode::NO_CONTENT);
     assert!(config.config.lock().unwrap().is_startup_wizard_completed);
+}
+
+/// `UpdateInitialConfiguration` assigns its four members on the live
+/// configuration, so the wizard's save keeps one that lands after the handler
+/// read the document; a member the body leaves out or sends as `null` is saved
+/// empty (`?? string.Empty`).
+#[tokio::test]
+async fn the_wizards_configuration_save_keeps_one_that_raced_it() {
+    let config = Arc::new(RacedConfig::default());
+    let saved = create_router(state(Arc::new(MemUsers::default()), Arc::clone(&config)))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/Startup/Configuration")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"ServerName":"New","UICulture":"en-GB","MetadataCountryCode":null}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), StatusCode::NO_CONTENT);
+    let stored = config.stored();
+    assert_eq!(stored.server_name, "New");
+    assert_eq!(stored.ui_culture, "en-GB");
+    assert_eq!(stored.metadata_country_code, "");
+    assert_eq!(stored.preferred_metadata_language, "");
 }
 
 /// C# gates the whole `StartupController` with

@@ -10566,6 +10566,43 @@ pub const VERIFIED: &[Verified] = &[
     },
     Verified {
         method: "post",
+        path: "/Startup/Configuration",
+        upstream_file: "Jellyfin.Api/Controllers/StartupController.cs",
+        upstream_method: "UpdateInitialConfiguration",
+        ferrofin: "handlers/startup.rs update_initial_configuration (FirstTimeSetupOrElevated, \
+               the controller's [Authorize]: anyone while the wizard is not complete; once it \
+               is, an administrator or an API key; JsonBody<StartupConfigurationDto>, \
+               [FromBody, Required], member names matched ignoring case, a number or bool \
+               value its raw text (JsonStringConverter), an empty or null body a 400) → on \
+               handlers.rs run_detached's task, so the synchronous action's save finishes for \
+               a client that hangs up → ferrofin-core configuration_manager.rs \
+               edit_configuration (the four assignments, a member that is null or left out \
+               saved empty, on the document read under the save lock) → commit \
+               (SaveConfiguration, as POST /Startup/Complete's row traces it) → that row's \
+               listeners → 204. Compared live with Jellyfin 12.4 (sixteen bodies: member \
+               casing, null, omitted, number, bool, object and list members, empty, null, \
+               list, string and truncated bodies, and the content type)",
+        date: "2026-12-23",
+        divergences: &[
+            "The four members are set on the document read under the save lock, so a server \
+         configuration save that lands while this one waits is kept with them; upstream sets \
+         them one by one on the live document and then saves whatever document is live, so a \
+         ReplaceConfiguration between its statements loses those set before it. Jellyfin bug \
+         not ported.",
+            SERVER_CONFIGURATION_FOLDERS,
+            SERVER_CONFIGURATION_PORT_AUTHORIZED,
+            SERVER_CONFIGURATION_LISTENERS_FIRST,
+            SERVER_CONFIGURATION_RESTART_PENDING,
+            "The 400 for a body or a member that does not bind has the binder's shape and keys \
+         with Ferrofin's wording. Once the wizard is complete, the 401 (no or bad token) and \
+         403 (not an administrator) bodies, and the 500 of a save that fails, are Ferrofin's \
+         error shape, where upstream sends an empty 401 and 403 and its exception middleware's \
+         text/plain \"Error processing request.\". Fix path: gl-666.",
+        ],
+        refs: &["body-limits"],
+    },
+    Verified {
+        method: "post",
         path: "/Startup/Complete",
         upstream_file: "Jellyfin.Api/Controllers/StartupController.cs",
         upstream_method: "CompleteWizard",
@@ -10573,7 +10610,7 @@ pub const VERIFIED: &[Verified] = &[
                controller's [Authorize]: anyone while the wizard is not complete; once it is, \
                an administrator or an API key) → on handlers.rs run_detached's task, so the \
                synchronous action's save finishes for a client that hangs up → ferrofin-core \
-               configuration_manager.rs complete_startup_wizard \
+               configuration_manager.rs edit_configuration \
                (Configuration.IsStartupWizardCompleted = true, on the document read under the \
                save lock) → commit (SaveConfiguration: the folders and the write as POST \
                /System/Configuration's row traces them, MetadataPath and CachePath validated \

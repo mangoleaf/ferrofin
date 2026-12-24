@@ -59,7 +59,7 @@ use async_trait::async_trait;
 use ferrofin_model::branding::BrandingOptions;
 use ferrofin_model::configuration::{EncodingOptions, MetadataConfiguration, ServerConfiguration};
 use ferrofin_traits::configuration::{
-    ConfigurationListener, ConfigurationUpdate, ServerConfigurationManager,
+    ConfigurationEdit, ConfigurationListener, ConfigurationUpdate, ServerConfigurationManager,
 };
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::system::ServerApplicationPaths;
@@ -794,10 +794,10 @@ impl FerrofinServerConfigurationManager {
     /// A snapshot clone of the current configuration.
     ///
     /// This deep-copies the whole document, so it is for callers that need an
-    /// owned, *mutable* configuration to edit and hand back to
-    /// [`ServerConfigurationManager::update_configuration`]. The copy is made
-    /// after the read lock has been dropped rather than while holding it.
-    /// Callers that only need to read a field should use
+    /// owned, *mutable* one. The copy is made after the read lock has been
+    /// dropped rather than while holding it. Callers that change part of the
+    /// saved document use [`ServerConfigurationManager::edit_configuration`],
+    /// and callers that only need to read a field
     /// [`snapshot_shared`](Self::snapshot_shared), which is also what the trait
     /// seam hands out.
     ///
@@ -816,6 +816,31 @@ impl FerrofinServerConfigurationManager {
     #[must_use]
     pub fn concrete_paths(&self) -> Arc<FerrofinServerApplicationPaths> {
         Arc::clone(&self.paths)
+    }
+
+    /// Runs `queued`, a save, as far as the save lock, commits `change` ahead
+    /// of it, then lets it finish: the race every edit of the configuration has
+    /// to survive, made deterministic for tests.
+    #[cfg(test)]
+    pub(crate) async fn commit_ahead_of<T>(
+        &self,
+        queued: impl Future<Output = T>,
+        change: impl FnOnce(&mut ServerConfiguration),
+    ) -> T {
+        let held = Arc::clone(&self.write_lock).lock_owned().await;
+        let mut queued = std::pin::pin!(queued);
+        std::future::poll_fn(|cx| {
+            assert!(
+                queued.as_mut().poll(cx).is_pending(),
+                "the save must be waiting on the lock"
+            );
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let mut configuration = self.snapshot();
+        change(&mut configuration);
+        self.commit(held, configuration).await.expect("commit");
+        queued.await
     }
 }
 
@@ -864,12 +889,14 @@ impl ServerConfigurationManager for FerrofinServerConfigurationManager {
         self.commit(save, configuration.clone()).await
     }
 
-    async fn complete_startup_wizard(&self) -> Result<(), ServiceError> {
+    async fn edit_configuration(&self, edit: ConfigurationEdit<'_>) -> Result<(), ServiceError> {
         // Edit the document read under the save lock, so a save that landed
         // after the caller's last read is kept.
         let save = Arc::clone(&self.write_lock).lock_owned().await;
-        let mut configuration = (*self.snapshot_shared()).clone();
-        configuration.is_startup_wizard_completed = true;
+        let mut configuration = self.snapshot();
+        if !edit(&mut configuration) {
+            return Ok(());
+        }
         self.commit(save, configuration).await
     }
 
@@ -2568,37 +2595,42 @@ mod tests {
         assert!(on_disk.is_startup_wizard_completed, "kept on disk");
     }
 
-    /// A completion queued on the save lock behind a save keeps that save:
-    /// it sets the flag on the document read under the lock, not on a copy
-    /// taken before it.
+    /// An edit queued on the save lock behind a save keeps that save: it
+    /// changes the document read under the lock, not a copy taken before it.
+    /// Here `POST /Startup/Complete`'s edit.
     #[tokio::test]
-    async fn a_completion_queued_on_the_lock_keeps_the_save_committed_first() {
+    async fn an_edit_queued_on_the_lock_keeps_the_save_committed_first() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let mgr = Arc::new(
-            FerrofinServerConfigurationManager::load(test_paths(tmp.path()))
-                .await
-                .expect("load"),
-        );
-        let held = Arc::clone(&mgr.write_lock).lock_owned().await;
-        let queued = {
-            let mgr = Arc::clone(&mgr);
-            tokio::spawn(async move { mgr.complete_startup_wizard().await })
-        };
-        for _ in 0..16 {
-            tokio::task::yield_now().await;
-        }
-        assert!(
-            !queued.is_finished(),
-            "the completion must be waiting on the lock"
-        );
-        let mut saved = mgr.snapshot();
-        saved.server_name = "saved first".to_owned();
-        mgr.commit(held, saved).await.expect("save");
-        queued.await.expect("join").expect("complete");
+        let mgr = FerrofinServerConfigurationManager::load(test_paths(tmp.path()))
+            .await
+            .expect("load");
+        mgr.commit_ahead_of(
+            mgr.edit_configuration(Box::new(|configuration| {
+                configuration.is_startup_wizard_completed = true;
+                true
+            })),
+            |configuration| configuration.server_name = "saved first".to_owned(),
+        )
+        .await
+        .expect("complete");
 
         let cfg = mgr.snapshot();
         assert!(cfg.is_startup_wizard_completed, "completed");
         assert_eq!(cfg.server_name, "saved first", "the earlier save is kept");
+    }
+
+    /// An edit that answers `false` saves nothing.
+    #[tokio::test]
+    async fn an_edit_that_changes_nothing_is_not_saved() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mgr = FerrofinServerConfigurationManager::load(test_paths(tmp.path()))
+            .await
+            .expect("load");
+        let before = mgr.snapshot_shared();
+        mgr.edit_configuration(Box::new(|_| false))
+            .await
+            .expect("no save");
+        assert!(Arc::ptr_eq(&before, &mgr.snapshot_shared()));
     }
 
     #[tokio::test]

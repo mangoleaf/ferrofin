@@ -61,7 +61,9 @@ use ferrofin_model::tasks::{TaskInfo, TaskTriggerInfo};
 use ferrofin_model::users::UserPolicy;
 use ferrofin_traits::activity::{ActivityLogQuery, ActivityManager};
 use ferrofin_traits::collections::{CollectionCreationOptions, CollectionManager, PlaylistManager};
-use ferrofin_traits::configuration::{DisplayPreferencesManager, ServerConfigurationManager};
+use ferrofin_traits::configuration::{
+    ConfigurationEdit, DisplayPreferencesManager, ServerConfigurationManager,
+};
 use ferrofin_traits::devices::{DeviceManager, DeviceQuery};
 use ferrofin_traits::dto::DtoService;
 use ferrofin_traits::error::ServiceError;
@@ -1697,6 +1699,68 @@ impl ServerConfigurationManager for FakeConfig {
         _configuration: &ServerConfiguration,
     ) -> Result<(), ServiceError> {
         unimplemented!("fake")
+    }
+    async fn get_branding(&self) -> Result<BrandingOptions, ServiceError> {
+        unimplemented!("fake")
+    }
+    async fn update_branding(&self, _branding: &BrandingOptions) -> Result<(), ServiceError> {
+        unimplemented!("fake")
+    }
+}
+
+/// A [`ServerConfigurationManager`] whose reads another save races: each one
+/// is followed by a save that keeps the log files a day longer, so a caller
+/// that writes back the document it read undoes that save.
+/// `edit_configuration` edits the stored document, as the production manager
+/// does under its save lock.
+#[derive(Default)]
+pub struct RacedConfig {
+    stored: std::sync::Mutex<ServerConfiguration>,
+    /// How many saves raced so far.
+    raced: std::sync::atomic::AtomicI32,
+}
+
+impl RacedConfig {
+    /// The configuration as stored now.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a caller undid one of the racing saves.
+    #[must_use]
+    pub fn stored(&self) -> ServerConfiguration {
+        let stored = self.stored.lock().expect("configuration").clone();
+        assert_eq!(
+            stored.log_file_retention_days,
+            ServerConfiguration::default().log_file_retention_days
+                + self.raced.load(std::sync::atomic::Ordering::SeqCst),
+            "a save that landed after the caller's read was undone"
+        );
+        stored
+    }
+}
+
+#[async_trait]
+impl ServerConfigurationManager for RacedConfig {
+    fn application_paths(&self) -> Arc<dyn ServerApplicationPaths> {
+        Arc::new(FakePaths)
+    }
+    async fn configuration(&self) -> Result<Arc<ServerConfiguration>, ServiceError> {
+        let mut stored = self.stored.lock().expect("configuration");
+        let read = Arc::new(stored.clone());
+        stored.log_file_retention_days += 1;
+        self.raced.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(read)
+    }
+    async fn update_configuration(
+        &self,
+        configuration: &ServerConfiguration,
+    ) -> Result<(), ServiceError> {
+        configuration.clone_into(&mut self.stored.lock().expect("configuration"));
+        Ok(())
+    }
+    async fn edit_configuration(&self, edit: ConfigurationEdit<'_>) -> Result<(), ServiceError> {
+        edit(&mut self.stored.lock().expect("configuration"));
+        Ok(())
     }
     async fn get_branding(&self) -> Result<BrandingOptions, ServiceError> {
         unimplemented!("fake")
