@@ -33,7 +33,7 @@ fn remote_error(error: &ImageFetchError) -> RemoteImageError {
         ImageFetchError::Refused => RemoteImageError::Refused,
         ImageFetchError::TooLarge => RemoteImageError::TooLarge,
         ImageFetchError::NotAnImage(_) => RemoteImageError::NotAnImage,
-        ImageFetchError::Missing => RemoteImageError::Missing,
+        ImageFetchError::Missing | ImageFetchError::Withdrawn => RemoteImageError::Missing,
         ImageFetchError::Unavailable | ImageFetchError::Storage(_) => RemoteImageError::Unavailable,
     }
 }

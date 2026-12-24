@@ -17,6 +17,9 @@
 //!   - the image and metadata daily limits are persisted under the cache dir
 //!     and end at 00:00 UTC;
 //!   - an expired token (or a bare `403`) is refreshed once.
+//! - **Images:** [`SchedulesDirectImages`], which every image download asks
+//!   and reports to, so that neither the daily limit nor an image SD said does
+//!   not exist is run into again: SD locks an account that goes on asking.
 //! - **Countries:** [`SchedulesDirect::get_available_countries`] backs
 //!   `GET /LiveTv/ListingProviders/SchedulesDirect/Countries`, which the
 //!   dashboard's SD page calls before any credentials exist. The document is
@@ -32,14 +35,16 @@ mod guide;
 
 #[cfg(test)]
 mod client_tests;
+#[cfg(test)]
+mod image_tests;
 
 pub use dto::SdErrorCode;
 pub use guide::SdProgram;
 
 use ferrofin_util::directory_path::DirectoryPath;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, NaiveDate, Utc};
@@ -48,6 +53,9 @@ use serde::de::DeserializeOwned;
 use ferrofin_model::dto::NameIdPair;
 use ferrofin_model::live_tv::ListingsProviderInfo;
 use ferrofin_traits::error::ServiceError;
+use ferrofin_traits::stubs::{
+    ImageDownloadFailureAction, SchedulesDirectImages, is_schedules_direct_url,
+};
 
 use crate::error::LiveTvError;
 use crate::fetch::{RequestMethod, SourceFetcher, SourceRequest};
@@ -80,6 +88,28 @@ pub const TOKEN_REUSE_HOURS: i64 = 20;
 
 /// The image daily-limit marker under the cache dir (`sd-image-limit.txt`).
 const IMAGE_LIMIT_FILE: &str = "sd-image-limit.txt";
+
+/// The images Schedules Direct said do not exist, under the cache dir
+/// (`sd-rejected-images.txt`): one `yyyy-MM-dd<TAB>uri` a line.
+const REJECTED_IMAGES_FILE: &str = "sd-rejected-images.txt";
+
+/// How much of [`REJECTED_IMAGES_FILE`] is read: far more than
+/// [`MAX_REJECTED_IMAGE_URIS`] lines take, so only a damaged file is cut.
+const REJECTED_IMAGES_FILE_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+/// How many image downloads in a row may fail with nothing saying why before
+/// they stop until SD resets (`MaxConsecutiveImageFailures`). Upstream's
+/// hardcoded value, a candidate setting awaiting the owner's decision, like
+/// the two below (gl-2135).
+const MAX_CONSECUTIVE_IMAGE_FAILURES: u32 = 10;
+
+/// How many images SD said do not exist are remembered
+/// (`MaxRejectedImageUris`).
+const MAX_REJECTED_IMAGE_URIS: usize = 10_000;
+
+/// How long such an image is remembered (`RejectedImageUriMaxAgeDays`): an
+/// older one is dropped when the list is loaded.
+const REJECTED_IMAGE_URI_MAX_AGE_DAYS: i64 = 30;
 
 /// The metadata daily-limit marker under the cache dir (`sd-metadata-limit.txt`).
 const METADATA_LIMIT_FILE: &str = "sd-metadata-limit.txt";
@@ -118,6 +148,9 @@ struct SdState {
     /// `_imageLimitHitDate`/`_metadataLimitHitDate`, read from their files the
     /// first time they are needed (upstream reads them in its constructor).
     limits: Mutex<DailyLimits>,
+    /// `_rejectedImageUris`: the [`image_key`] of every image SD said does not
+    /// exist, read from its file the first time it is needed.
+    rejected_images: OnceLock<Mutex<HashSet<String>>>,
 }
 
 /// The account half of [`SdState`].
@@ -139,6 +172,9 @@ struct DailyLimits {
     loaded: bool,
     image: Option<NaiveDate>,
     metadata: Option<NaiveDate>,
+    /// `_consecutiveImageFailures`: the image downloads in a row that failed
+    /// with nothing saying why.
+    image_failures: u32,
 }
 
 /// One station of a lineup: the `ChannelInfo` fields `GetChannels` fills.
@@ -214,6 +250,18 @@ fn sd_error(body: &[u8]) -> dto::ErrorDto {
         return dto::ErrorDto::default();
     }
     serde_json::from_slice(body).unwrap_or_default()
+}
+
+/// `GetImageKey`: what names an SD image whatever token its URL carries, so
+/// that a `uri` from the guide and the URL made from it are the same image.
+fn image_key(uri_or_url: &str) -> &str {
+    const SEGMENT: &str = "/image/";
+    let start = uri_or_url
+        .to_ascii_lowercase()
+        .find(SEGMENT)
+        .map_or(0, |at| at + SEGMENT.len());
+    let key = &uri_or_url[start..];
+    key.split_once('?').map_or(key, |(key, _)| key)
 }
 
 /// A `null` where SD owes guide data. It is not "no airings": the guide
@@ -588,12 +636,16 @@ impl SchedulesDirect {
     /// Whether the image daily limit is in force (`IsImageDailyLimitActive`).
     ///
     /// A limit hit on an earlier UTC day has expired: it is cleared and its
-    /// marker file deleted. Guide image pre-caching consults this to skip SD
-    /// artwork until SD resets (`GuideManager.PreCacheImages`).
+    /// marker file deleted, and the count of unexplained failures starts again.
     #[must_use]
     pub fn is_image_daily_limit_active(&self) -> bool {
         let mut limits = self.limits();
-        Self::limit_active(&mut limits.image, &self.cache_dir.join(IMAGE_LIMIT_FILE))
+        let was_hit = limits.image.is_some();
+        let active = Self::limit_active(&mut limits.image, &self.cache_dir.join(IMAGE_LIMIT_FILE));
+        if was_hit && !active {
+            limits.image_failures = 0;
+        }
+        active
     }
 
     /// Whether the metadata daily limit is in force (`IsMetadataLimitActive`).
@@ -645,6 +697,7 @@ impl SchedulesDirect {
                 loaded: true,
                 image: load_daily_limit_date(&self.cache_dir.join(IMAGE_LIMIT_FILE)),
                 metadata: load_daily_limit_date(&self.cache_dir.join(METADATA_LIMIT_FILE)),
+                image_failures: 0,
             };
         }
         limits
@@ -659,6 +712,55 @@ impl SchedulesDirect {
             .and_then(|()| std::fs::write(&path, round_trip(Utc::now())));
         if let Err(error) = written {
             tracing::warn!(path = %path.display(), %error, "could not persist the Schedules Direct daily limit");
+        }
+    }
+
+    /// `_rejectedImageUris`, read from its file on first use
+    /// (`LoadRejectedImageUris`, which upstream runs in its constructor).
+    fn rejected_images(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.state
+            .rejected_images
+            .get_or_init(|| {
+                Mutex::new(load_rejected_images(
+                    &self.cache_dir.join(REJECTED_IMAGES_FILE),
+                ))
+            })
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether SD said the image at `uri_or_url` does not exist.
+    fn is_rejected_image(&self, uri_or_url: &str) -> bool {
+        self.rejected_images().contains(image_key(uri_or_url))
+    }
+
+    /// `RejectImageUri`: remembers that SD has no image at `url`, across a
+    /// restart too.
+    fn reject_image(&self, url: &str) {
+        let key = image_key(url);
+        if key.is_empty() {
+            return;
+        }
+        let mut rejected = self.rejected_images();
+        // At the cap it stops learning. Forgetting would offer every bad image
+        // again at once, the burst that gets an account blocked.
+        if rejected.len() >= MAX_REJECTED_IMAGE_URIS || !rejected.insert(key.to_owned()) {
+            return;
+        }
+        let path = self.cache_dir.join(REJECTED_IMAGES_FILE);
+        let line = format!("{}\t{key}\n", Utc::now().format("%Y-%m-%d"));
+        let written = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+            })
+            .and_then(|mut file| std::io::Write::write_all(&mut file, line.as_bytes()));
+        if let Err(error) = written {
+            tracing::warn!(path = %path.display(), %error, "could not persist an image Schedules Direct rejected");
         }
     }
 
@@ -805,7 +907,7 @@ impl SchedulesDirect {
     /// ([`Self::apply_error_code`]): permanent account errors disable SD,
     /// transient login errors start the back-off, the login-attempt bans set
     /// both daily limits, the image and schedule limits set theirs. Otherwise,
-    /// with `enable_retry`, an expired token (or a `403` with no SD code) is
+    /// with `enable_retry`, a rejected token (or a `403` with no SD code) is
     /// refreshed and the request sent once more.
     async fn request<T: DeserializeOwned>(
         &self,
@@ -842,7 +944,8 @@ impl SchedulesDirect {
             if !known.is_some_and(|code| self.apply_error_code(code))
                 && enable_retry
                 && status < 500
-                && (known == Some(SdErrorCode::TokenExpired) || (status == 403 && known.is_none()))
+                && (known.is_some_and(SdErrorCode::is_token_error)
+                    || (status == 403 && known.is_none()))
             {
                 self.account().tokens.clear();
                 request.token = match info {
@@ -862,7 +965,8 @@ impl SchedulesDirect {
     }
 
     /// What each SD code stops, wherever it was reported: the error table of
-    /// v12.4's `Request<T>`. `false` when it has no rule for `code`.
+    /// v12.4's `Request<T>`, with 5004 as jellyfin/jellyfin#18048 added it.
+    /// `false` when it has no rule for `code`.
     fn apply_error_code(&self, code: SdErrorCode) -> bool {
         use SdErrorCode as C;
         let sd_code = code.code();
@@ -899,7 +1003,7 @@ impl SchedulesDirect {
                 self.set_image_limit_hit();
                 self.set_metadata_limit_hit();
             }
-            C::MaxImageDownloads | C::MaxImageDownloadsTrial => {
+            C::MaxImageDownloads | C::MaxImageDownloadsTrial | C::MaxInvalidImages => {
                 tracing::warn!(
                     sd_code,
                     "Schedules Direct image download limit: no images until SD resets at 00:00 UTC"
@@ -988,6 +1092,62 @@ impl SchedulesDirect {
     }
 }
 
+impl SchedulesDirectImages for SchedulesDirect {
+    fn can_download_image(&self, image_url: &str) -> bool {
+        !is_schedules_direct_url(image_url)
+            || !(self.is_image_daily_limit_active() || self.is_rejected_image(image_url))
+    }
+
+    fn report_image_download_success(&self, image_url: &str) {
+        if is_schedules_direct_url(image_url) {
+            self.limits().image_failures = 0;
+        }
+    }
+
+    fn report_image_download_failure(
+        &self,
+        image_url: &str,
+        status: Option<u16>,
+        body: &[u8],
+    ) -> ImageDownloadFailureAction {
+        if !is_schedules_direct_url(image_url) {
+            return ImageDownloadFailureAction::None;
+        }
+        let Some(code) = sd_error(body).code else {
+            let failures = {
+                let mut limits = self.limits();
+                limits.image_failures += 1;
+                limits.image_failures
+            };
+            // The account may already be refused, so a short streak ends it.
+            if failures == MAX_CONSECUTIVE_IMAGE_FAILURES {
+                tracing::warn!(
+                    failures,
+                    status,
+                    "Schedules Direct images keep failing with no reason given: no images until SD resets at 00:00 UTC"
+                );
+                self.set_image_limit_hit();
+            }
+            return ImageDownloadFailureAction::None;
+        };
+        self.limits().image_failures = 0;
+        let Some(code) = SdErrorCode::from_code(code) else {
+            return ImageDownloadFailureAction::None;
+        };
+        self.apply_error_code(code);
+        match code {
+            SdErrorCode::ImageNotFound => self.reject_image(image_url),
+            // This image is not necessarily one of the invalid ones, so it is
+            // not remembered as one.
+            SdErrorCode::MaxInvalidImages => {}
+            // The next refresh logs in and puts the new token in the URL.
+            code if code.is_token_error() => self.account().tokens.clear(),
+            _ => return ImageDownloadFailureAction::None,
+        }
+        ImageDownloadFailureAction::RemoveImage
+    }
+}
+
 /// `GetChannelNumber`: the logical channel number, else the channel, else
 /// `atscMajor.atscMinor`, with leading zeros trimmed.
 fn channel_number(map: &dto::MapDto) -> String {
@@ -1044,6 +1204,49 @@ fn load_daily_limit_date(path: &Path) -> Option<NaiveDate> {
         return None;
     }
     Some(day)
+}
+
+/// `LoadRejectedImageUris`: the images rejected in the last
+/// [`REJECTED_IMAGE_URI_MAX_AGE_DAYS`], at most [`MAX_REJECTED_IMAGE_URIS`]. A
+/// file holding anything else (an older line, a repeated or damaged one) is
+/// rewritten without it.
+fn load_rejected_images(path: &Path) -> HashSet<String> {
+    let mut rejected = HashSet::new();
+    let mut bytes = Vec::new();
+    let read = std::fs::File::open(path).and_then(|file| {
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(file, REJECTED_IMAGES_FILE_MAX_BYTES),
+            &mut bytes,
+        )
+    });
+    match read {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return rejected,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "could not read the images Schedules Direct rejected");
+            return rejected;
+        }
+    }
+    let oldest = Utc::now().date_naive() - chrono::Duration::days(REJECTED_IMAGE_URI_MAX_AGE_DAYS);
+    let mut kept = String::new();
+    for line in String::from_utf8_lossy(&bytes).lines() {
+        let Some((day, key)) = line.split_once('\t') else {
+            continue;
+        };
+        if NaiveDate::parse_from_str(day, "%Y-%m-%d").is_ok_and(|day| day >= oldest)
+            && rejected.len() < MAX_REJECTED_IMAGE_URIS
+            && rejected.insert(key.to_owned())
+        {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    if kept.as_bytes() != bytes
+        && let Err(error) = ferrofin_util::file_helper::atomic_write(path, kept.as_bytes())
+    {
+        tracing::warn!(path = %path.display(), %error, "could not rewrite the images Schedules Direct rejected");
+    }
+    rejected
 }
 
 /// Whether the on-disk cache file at `path` exists and was written less than
