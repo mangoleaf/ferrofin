@@ -9,9 +9,10 @@
 //!     cargo nextest run -p ferrofin-db -E 'binary(/^postgres/)'
 //! ```
 //!
-//! The user has to be a superuser, as the image's `postgres` is. Each running
-//! test holds up to four connections, so a run of many tests at once needs the
-//! higher `max_connections`.
+//! Of the URL only the host, the port, the login (written plainly, not
+//! percent-encoded) and the database count. The user has to be a superuser, as
+//! the image's `postgres` is. Each running test holds up to seven connections,
+//! so a run of many tests at once needs the higher `max_connections`.
 //!
 //! A test asks for [`TestServer::from_env`], returns early on `None`, and
 //! creates what it needs:
@@ -46,7 +47,7 @@ const TEST_READERS: u32 = 2;
 const TEMPLATE_VERSION: &str = "0";
 
 /// The PostgreSQL server the tests run on.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TestServer {
     /// Its settings; `name` is the database the URL names, where the others are
     /// created from.
@@ -54,7 +55,6 @@ pub struct TestServer {
 }
 
 /// A database of one test. A later test drops it.
-#[derive(Debug)]
 pub struct TestDatabase {
     /// How to reach it.
     pub settings: PostgresSettings,

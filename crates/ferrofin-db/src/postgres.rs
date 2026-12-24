@@ -1,10 +1,13 @@
 //! Connecting to a PostgreSQL database: the options, the checks that say what
 //! to change when it cannot be used, and the two connection pools.
 //!
-//! No error or log line here quotes a setting's value, a server's message
-//! included: a connection URL pasted into the wrong setting holds the password.
+//! No error or log line here quotes a setting's value, and none a server's
+//! message about the login, which quotes the user and the database: a connection
+//! URL pasted into the wrong setting holds the password. (A TLS error can name
+//! the host or the certificate file, once the one has resolved and the other
+//! been read.)
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::str::FromStr as _;
 
 use ferrofin_model::secret::Secret;
@@ -20,6 +23,10 @@ const MIN_VERSION_NUM: i32 = 170_000;
 
 /// PostgreSQL's port when `database.port` is unset.
 const DEFAULT_PORT: u16 = 5432;
+
+/// What the server calls itself on its connections (`application_name`), and how
+/// anything else tells that one is running on the database.
+const SERVER_NAME: &str = "Ferrofin";
 
 /// How long a statement on the writer waits for a lock before it fails: as
 /// long as SQLite's writer waits for one (its busy timeout). Without a limit, a
@@ -45,8 +52,9 @@ const SQLX_VARIABLES: [&str; 12] = [
     "PGOPTIONS",
 ];
 
-/// How to reach a PostgreSQL database: the `[database]` settings.
-#[derive(Debug, Clone)]
+/// How to reach a PostgreSQL database: the `[database]` settings. Not `Debug`,
+/// for the reason above.
+#[derive(Clone)]
 pub struct PostgresSettings {
     /// `database.host`: a name, an address, or the directory of a Unix socket.
     pub host: String,
@@ -94,38 +102,29 @@ impl PostgresPools {
     /// Returns [`DbError::Postgres`], naming the setting to change, when the
     /// server cannot be reached, refuses the login or the TLS connection, or is
     /// older than 17, or when the database is not UTF-8 or grants no right to
-    /// create tables.
+    /// create tables, and [`DbError::Sqlx`] when the connection fails over
+    /// something no setting is about.
     pub async fn connect(
         settings: &PostgresSettings,
         pool_size: u32,
         statement_cache: usize,
     ) -> Result<Self> {
-        let options = connect_options(settings, statement_cache).await?;
         // The pools' own connections would wait out a refused one and then
-        // report only a timeout, so the first is made here.
-        let limit = PgPoolOptions::new().get_acquire_timeout();
-        let mut conn = tokio::time::timeout(limit, options.connect())
-            .await
-            .map_err(|_| unreachable("it did not answer in time"))?
-            .map_err(connect_error)?;
-        let server = check(&mut conn).await?;
-        conn.close().await?;
+        // report only a timeout.
+        connect_one(settings, SERVER_NAME).await?.close().await?;
 
+        let options =
+            connect_options(settings, SERVER_NAME)?.statement_cache_capacity(statement_cache);
         let read = PgPoolOptions::new()
             .max_connections(pool_size)
             .connect_with(options.clone())
-            .await?;
+            .await
+            .map_err(connect_error)?;
         let write = PgPoolOptions::new()
             .max_connections(1)
             .connect_with(options.options([("lock_timeout", WRITER_LOCK_TIMEOUT)]))
-            .await?;
-        tracing::info!(
-            server_version = %server.version,
-            tls = server.tls.as_deref().unwrap_or("off"),
-            reader_connections = pool_size,
-            writer_connections = 1,
-            "connected to PostgreSQL"
-        );
+            .await
+            .map_err(connect_error)?;
         Ok(Self { read, write })
     }
 
@@ -136,21 +135,50 @@ impl PostgresPools {
     }
 }
 
+/// One connection to the database `settings` names, as `application_name`, once
+/// it is checked that Ferrofin can run on it. A server that does not answer is
+/// given up after as long as a pool would wait.
+///
+/// # Errors
+/// As [`PostgresPools::connect`].
+pub(crate) async fn connect_one(
+    settings: &PostgresSettings,
+    application_name: &str,
+) -> Result<PgConnection> {
+    refuse_ambient_variables(|name| std::env::var_os(name).is_some())?;
+    check_root_cert(settings).await?;
+    let mut conn = open(&connect_options(settings, application_name)?).await?;
+    let server = check(&mut conn).await?;
+    tracing::info!(
+        server_version = %server.version,
+        tls = server.tls.as_deref().unwrap_or("off"),
+        "connected to PostgreSQL"
+    );
+    Ok(conn)
+}
+
+/// Connects with `options`, for no longer than a pool would wait.
+async fn open(options: &PgConnectOptions) -> Result<PgConnection> {
+    let limit = PgPoolOptions::new().get_acquire_timeout();
+    tokio::time::timeout(limit, options.connect())
+        .await
+        .map_err(|_| unreachable("it did not answer in time"))?
+        .map_err(connect_error)
+}
+
 /// sqlx's options for `settings`, field by field: a connection URL would have
 /// sqlx read `~/.pgpass` too.
-async fn connect_options(
+fn connect_options(
     settings: &PostgresSettings,
-    statement_cache: usize,
+    application_name: &str,
 ) -> Result<PgConnectOptions> {
-    refuse_ambient_variables(|name| std::env::var_os(name).is_some())?;
     let mut options = PgConnectOptions::new_without_pgpass()
         .host(&settings.host)
         .port(settings.port.unwrap_or(DEFAULT_PORT))
         .username(&settings.user)
         .database(&settings.name)
         .ssl_mode(ssl_mode(settings)?)
-        .application_name("Ferrofin")
-        .statement_cache_capacity(statement_cache)
+        .application_name(application_name)
         // `jit`: compiling a browse query can take seconds, running it
         // milliseconds. `synchronous_commit`: as SQLite's `synchronous =
         // NORMAL`, a crash of the database server can lose the last commits but
@@ -160,7 +188,6 @@ async fn connect_options(
         options = options.password(password.expose());
     }
     if let Some(path) = &settings.ssl_root_cert {
-        check_root_cert(path).await?;
         options = options.ssl_root_cert(path);
     }
     Ok(options)
@@ -197,9 +224,24 @@ fn ssl_mode(settings: &PostgresSettings) -> Result<PgSslMode> {
     })
 }
 
-/// Checks that `database.ssl_root_cert` can be read and holds a certificate:
-/// sqlx takes a file without one for no certificate at all.
-async fn check_root_cert(path: &Path) -> Result<()> {
+/// Whether a connection in `mode` checks who signed the server's certificate.
+fn checks_certificate(mode: PgSslMode) -> bool {
+    matches!(mode, PgSslMode::VerifyCa | PgSslMode::VerifyFull)
+}
+
+/// Checks that `database.ssl_root_cert`, when it is set, can be read and holds a
+/// certificate: sqlx takes a file without one for no certificate at all.
+async fn check_root_cert(settings: &PostgresSettings) -> Result<()> {
+    let Some(path) = &settings.ssl_root_cert else {
+        return Ok(());
+    };
+    if !checks_certificate(ssl_mode(settings)?) {
+        tracing::warn!(
+            "{} is set, but the TLS mode in {} does not check the server's certificate",
+            setting("ssl_root_cert"),
+            setting("ssl_mode")
+        );
+    }
     let pem = tokio::fs::read(path)
         .await
         .map_err(|error| unusable(format!("cannot read {}: {error}", setting("ssl_root_cert"))))?;
@@ -292,7 +334,7 @@ fn unreachable(cause: impl std::fmt::Display) -> DbError {
     ))
 }
 
-/// Says which setting an `error` of the first connection comes down to. A
+/// Says which setting an `error` of a new connection comes down to. A
 /// server's own message is left out: it quotes the user and the database.
 fn connect_error(error: sqlx::Error) -> DbError {
     let code = match error {
@@ -305,7 +347,13 @@ fn connect_error(error: sqlx::Error) -> DbError {
         sqlx::Error::Database(ref cause) => cause.code().unwrap_or_default().into_owned(),
         other => return other.into(),
     };
-    unusable(match code.as_str() {
+    unusable(refusal(&code))
+}
+
+/// What a server that refused the connection with the SQLSTATE `code` says is
+/// wrong.
+fn refusal(code: &str) -> String {
+    match code {
         "28P01" => format!(
             "the server refused the password: check {}, {} or {}",
             setting("user"),
@@ -333,7 +381,7 @@ fn connect_error(error: sqlx::Error) -> DbError {
             setting("host")
         ),
         code => format!("the server refused the connection with SQLSTATE {code}; its log says why"),
-    })
+    }
 }
 
 /// The error for a TLS connection that failed.
@@ -347,7 +395,100 @@ fn tls_error(cause: &dyn std::fmt::Display) -> DbError {
 
 #[cfg(test)]
 mod tests {
+    use rstest::rstest;
+
     use super::*;
+
+    /// Settings for a server that is not there.
+    fn nowhere() -> PostgresSettings {
+        PostgresSettings {
+            host: "127.0.0.1".to_owned(),
+            port: Some(1),
+            user: "ferrofin".to_owned(),
+            name: "ferrofin".to_owned(),
+            password: Some(Secret::from("hunter2")),
+            ssl_mode: None,
+            ssl_root_cert: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_does_not_answer_names_the_host_and_the_port() {
+        // Nothing listens on port 1, and `.invalid` never resolves.
+        for host in ["127.0.0.1", "ferrofin.invalid"] {
+            let settings = PostgresSettings {
+                host: host.to_owned(),
+                ..nowhere()
+            };
+            let options = connect_options(&settings, SERVER_NAME).expect("options");
+            let refused = open(&options).await.expect_err("nobody listens");
+            let message = refused.to_string();
+            assert!(
+                message.contains("database.host (FERROFIN_DATABASE_HOST)")
+                    && message.contains("database.port (FERROFIN_DATABASE_PORT)"),
+                "{message}"
+            );
+            assert!(
+                !message.contains("hunter2") && !message.contains(host),
+                "{message}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_root_certificate_file_without_one_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ca.crt");
+        let mut settings = nowhere();
+        settings.ssl_root_cert = Some(path.clone());
+        let missing = check_root_cert(&settings).await.expect_err("no file");
+        std::fs::write(&path, "-----BEGIN PRIVATE KEY-----").expect("write");
+        let empty = check_root_cert(&settings).await.expect_err("no PEM");
+        for message in [missing.to_string(), empty.to_string()] {
+            assert!(
+                message.contains("database.ssl_root_cert (FERROFIN_DATABASE_SSL_ROOT_CERT)"),
+                "{message}"
+            );
+            assert!(!message.contains("ca.crt"), "{message}");
+        }
+    }
+
+    #[rstest]
+    #[case::disable(Some("disable"), false, PgSslMode::Disable, false)]
+    #[case::unset(None, false, PgSslMode::Prefer, false)]
+    #[case::prefer(Some("prefer"), true, PgSslMode::Prefer, false)]
+    #[case::require(Some("require"), false, PgSslMode::Require, false)]
+    #[case::require_with_a_certificate(Some("require"), true, PgSslMode::VerifyCa, true)]
+    #[case::verify_ca(Some("verify-ca"), false, PgSslMode::VerifyCa, true)]
+    #[case::verify_full(Some("verify-full"), true, PgSslMode::VerifyFull, true)]
+    fn each_tls_mode_is_libpqs(
+        #[case] mode: Option<&'static str>,
+        #[case] root_cert: bool,
+        #[case] expected: PgSslMode,
+        #[case] checks: bool,
+    ) {
+        let settings = PostgresSettings {
+            ssl_mode: mode,
+            ssl_root_cert: root_cert.then(|| PathBuf::from("ca.crt")),
+            ..nowhere()
+        };
+        let read = ssl_mode(&settings).expect("a mode");
+        assert_eq!(format!("{read:?}"), format!("{expected:?}"));
+        assert_eq!(checks_certificate(read), checks);
+    }
+
+    #[rstest]
+    #[case::password("28P01", "database.password (FERROFIN_DATABASE_PASSWORD)")]
+    #[case::login("28000", "database.user (FERROFIN_DATABASE_USER)")]
+    #[case::database("3D000", "database.name (FERROFIN_DATABASE_NAME)")]
+    #[case::connect_right("42501", "database.name (FERROFIN_DATABASE_NAME)")]
+    #[case::no_connection_left("53300", "FERROFIN_DB_POOL")]
+    #[case::starting("57P03", "database.host (FERROFIN_DATABASE_HOST)")]
+    #[case::another("XX000", "SQLSTATE XX000")]
+    fn a_refused_connection_names_the_setting(#[case] code: &str, #[case] says: &str) {
+        let message = refusal(code);
+        assert!(message.contains(says), "{message}");
+    }
 
     #[test]
     fn a_server_older_than_17_is_refused() {
