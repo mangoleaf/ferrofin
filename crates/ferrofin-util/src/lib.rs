@@ -18,6 +18,7 @@
 //! requested transcode level, the Live TV channel numbers and the image
 //! foreground layer use. [`composite_format`] is `string.Format` in the
 //! invariant culture, which fills Jellyfin's localized templates.
+//! [`local_date_time`] is .NET's `ToUniversalTime` for a date that names no zone.
 //! [`dotnet_json`] writes a JSON string as `System.Text.Json` escapes it, and
 //! [`dotnet_path`] is `Path.GetDirectoryName` under the Unix or the Windows
 //! rules. With the `tokio` feature, `keyed_locks` is the async keyed lock the C# takes from
@@ -41,6 +42,7 @@ pub mod http_client;
 pub mod invariant_float;
 #[cfg(feature = "tokio")]
 pub mod keyed_locks;
+pub mod local_date_time;
 pub mod numeric_collation;
 pub mod panic;
 pub mod path_extensions;

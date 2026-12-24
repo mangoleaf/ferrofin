@@ -65,30 +65,35 @@ impl CachedMediaSegmentProvider {
         let path = self.cache_dir.join(format!("{item}.json"));
         let bytes = serde_json::to_vec(segments)
             .map_err(|error| ServiceError::backend(error.to_string()))?;
-        tokio::task::spawn_blocking(move || {
-            ferrofin_util::file_helper::atomic_write(&path, &bytes)
-        })
-        .await
-        .map_err(|error| ServiceError::backend(error.to_string()))?
-        .map_err(|error| ServiceError::backend(format!("media-segment cache: {error}")))?;
+        self.write_file(path, bytes).await?;
         let identity = self.cache_dir.join("producer.json");
         let plugin_id = self.plugin_id;
         if !identity.is_file() {
             // Output is already committed; legacy snapshot proof also works if this marker fails.
-            if let Err(error) = tokio::task::spawn_blocking(move || {
-                ferrofin_util::file_helper::atomic_write(
-                    &identity,
-                    format!("\"{plugin_id}\"").as_bytes(),
-                )
-            })
-            .await
-            .map_err(|error| error.to_string())
-            .and_then(|result| result.map_err(|error| error.to_string()))
-            {
+            let marker = format!("\"{plugin_id}\"").into_bytes();
+            if let Err(error) = self.write_file(identity, marker).await {
                 tracing::debug!(%plugin_id, %error, "could not persist media-segment producer identity");
             }
         }
         Ok(())
+    }
+    /// Writes one file of the cache. Once the plugin is uninstalled there is no
+    /// cache to keep, so nothing is written; the served rows change without it.
+    async fn write_file(
+        &self,
+        path: std::path::PathBuf,
+        bytes: Vec<u8>,
+    ) -> Result<(), ServiceError> {
+        let (plugins, plugin_id) = (Arc::clone(&self.plugins), self.plugin_id);
+        tokio::task::spawn_blocking(move || {
+            let Some(_hold) = plugins.hold_plugin_files(plugin_id) else {
+                return Ok(());
+            };
+            ferrofin_util::file_helper::atomic_write(&path, &bytes)
+        })
+        .await
+        .map_err(|error| ServiceError::backend(error.to_string()))?
+        .map_err(|error| ServiceError::backend(format!("media-segment cache: {error}")))
     }
 }
 
