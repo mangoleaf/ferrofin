@@ -1053,6 +1053,11 @@ impl StreamStatePlanner for FerrofinStreamStatePlanner {
             max_framerate: request.max_framerate,
             allow_video_stream_copy: request.allow_video_stream_copy,
             allow_audio_stream_copy: request.allow_audio_stream_copy,
+            enable_auto_stream_copy: request.enable_auto_stream_copy,
+            require_avc: request.require_avc,
+            require_non_anamorphic: request.require_non_anamorphic,
+            copy_timestamps: request.copy_timestamps,
+            enable_mpegts_m2ts_mode: request.enable_mpegts_m2ts_mode,
             enable_audio_vbr_encoding: request.enable_audio_vbr_encoding,
             // The profile/level/framerate/size requests feed the master
             // playlist's CODECS/RESOLUTION/FRAME-RATE fields (and the level
@@ -1766,6 +1771,9 @@ impl FerrofinStreamStatePlanner {
         } else {
             0
         };
+        // Seek to the segment start (`GetFastSeekCommandLineParameter`): the
+        // playlist time its URL carries.
+        let input_seek_ticks = fast_seek_ticks(state, remux_seek_offset);
         // Everything the ported hardware matrix reads about the job.
         let caps = probed_caps;
         let requested = hw::decoder::RequestedSize {
@@ -1861,7 +1869,8 @@ impl FerrofinStreamStatePlanner {
             color_transfer: video_stream.and_then(|v| v.color_transfer.as_deref()),
             reference_frame_rate: video_stream.and_then(MediaStream::reference_frame_rate),
             real_frame_rate: video_stream.and_then(|v| v.real_frame_rate),
-            // Zero, NOT the seek position — see `text_subtitle_filter`.
+            // Zero, NOT the seek position — see `text_subtitle_filter` —
+            // unless the job copies timestamps.
             // Upstream can start `alphasrc` at the seek because its HLS
             // copies timestamps, so its decoded frames keep absolute PTS.
             // Ferrofin seeks per segment without `-copyts`, so decoded
@@ -1869,7 +1878,9 @@ impl FerrofinStreamStatePlanner {
             // and 3 only with `-copyts`). Starting the generated source at
             // the seek would put it in a time range the video never
             // reaches, and nothing would be drawn at all.
-            start_time_ticks: 0,
+            start_time_ticks: input_seek_ticks
+                .filter(|_| state.copies_timestamps())
+                .unwrap_or(0),
             deinterlace: state.is_deinterlace_available(),
             // Computed, not assumed: the vendor chain falls back to the
             // software chain on a build without the vendor's tonemap
@@ -1947,9 +1958,6 @@ impl FerrofinStreamStatePlanner {
         };
 
         // ---- input ------------------------------------------------------------
-        // Seek to the segment start (`GetFastSeekCommandLineParameter`): the
-        // playlist time its URL carries.
-        let input_seek_ticks = fast_seek_ticks(state, remux_seek_offset);
         // A seek-restarted HLS segment's timestamps start at the input seek
         // (see `-output_ts_offset` below and `text_subtitle_filter`). A seek
         // clamped to the very start shifts nothing.
@@ -2209,6 +2217,10 @@ impl FerrofinStreamStatePlanner {
         // ---- video -----------------------------------------------------------
         push_split(&mut args, "-c:v");
         args.push(video_encoder.clone());
+        if progressive && state.video_stream.is_some() && state.base_request.enable_mpegts_m2ts_mode
+        {
+            push_split(&mut args, "-mpegts_m2ts_mode 1");
+        }
         // Port of `DynamicHlsController.GetVideoArguments` tag selection:
         // fMP4 HEVC/AV1 needs a codec tag so players can decode it.
         let output_codec = if copying_video {
@@ -2361,10 +2373,13 @@ impl FerrofinStreamStatePlanner {
                 push_split(&mut args, "-fflags +genpts");
             }
             if state.copies_timestamps() {
-                push_split(
-                    &mut args,
-                    "-copyts -avoid_negative_ts disabled -start_at_zero",
-                );
+                push_split(&mut args, "-copyts -avoid_negative_ts disabled");
+                if ferrofin_mediaencoding::encoding_helper::helper::starts_at_zero(
+                    state,
+                    caps.ffmpeg_version(),
+                ) {
+                    push_split(&mut args, "-start_at_zero");
+                }
             }
         }
         // ---- threads ---------------------------------------------------------
@@ -2584,11 +2599,11 @@ impl FerrofinStreamStatePlanner {
                 if let Some(trim) =
                     ferrofin_mediaencoding::encoding_helper::bitstream::embedded_sidecar_trim_arguments(
                         state,
-                        input_seek_ticks.is_some_and(|ticks| ticks > 0),
+                        input_seek_ticks.unwrap_or(0),
                         caps.ffmpeg_version(),
                     )
                 {
-                    push_split(&mut args, trim);
+                    push_split(&mut args, &trim);
                 }
                 // Upstream fragments only an `.mp4`, so its `.mov` (what a
                 // stream of an MP4 file is when the request names no container
@@ -2901,6 +2916,11 @@ fn output_id(request: &HlsStreamRequest, segment_container: &str, is_audio: bool
     // encoding request must not reuse a copied stream with the same session.
     request.allow_video_stream_copy.hash(&mut hasher);
     request.allow_audio_stream_copy.hash(&mut hasher);
+    request.enable_auto_stream_copy.hash(&mut hasher);
+    request.require_avc.hash(&mut hasher);
+    request.require_non_anamorphic.hash(&mut hasher);
+    request.copy_timestamps.hash(&mut hasher);
+    request.enable_mpegts_m2ts_mode.hash(&mut hasher);
     // A newly negotiated internet bitrate limit changes the encoded output,
     // even when a client retains its playback session and codec selection.
     request.video_bitrate.hash(&mut hasher);
@@ -10969,6 +10989,270 @@ mod tests {
         assert_eq!(
             hls.state.base_request.start_time_ticks,
             Some(3 * TICKS_PER_SECOND)
+        );
+    }
+
+    /// Every `-copyts`, `-avoid_negative_ts`, `-start_at_zero`, `setpts` and
+    /// `-mpegts_m2ts_mode` on `args`, in order: what decides a job's clock.
+    fn clock_arguments(args: &[String]) -> Vec<&str> {
+        const FLAGS: [&str; 2] = ["-copyts", "-start_at_zero"];
+        const VALUED: [&str; 2] = ["-avoid_negative_ts", "-mpegts_m2ts_mode"];
+        args.iter()
+            .enumerate()
+            .filter(|(at, arg)| {
+                FLAGS.contains(&arg.as_str())
+                    || VALUED.contains(&arg.as_str())
+                    || (*at > 0 && VALUED.contains(&args[at - 1].as_str()))
+                    || without_temp_dir(arg).contains("setpts=")
+            })
+            .map(|(_, arg)| arg.as_str())
+            .collect()
+    }
+
+    /// The clock of a stream that copies timestamps from the source's own zero.
+    const FROM_ZERO: &[&str] = &[
+        "-copyts",
+        "-avoid_negative_ts",
+        "disabled",
+        "-start_at_zero",
+    ];
+    /// The clock of one that keeps the source's absolute timestamps.
+    const ABSOLUTE: &[&str] = &["-copyts", "-avoid_negative_ts", "disabled"];
+
+    /// `GetProgressiveVideoArguments` with `CopyTimestamps`: a copied and a
+    /// re-encoded video keep the source's timestamps from its own zero, and the
+    /// text subtitle filter needs no `setpts`; a re-encoded one beside an
+    /// external bitmap subtitle keeps them absolute, whatever its delivery. A
+    /// copied video embedding one does so only before ffmpeg 5.1, where nothing
+    /// else lines the two files up. A source of unknown length copies none, nor
+    /// does a segment, whose clock upstream's HLS command decides itself.
+    #[rstest]
+    #[case::copied(true, None, (8, 1), FROM_ZERO)]
+    #[case::encoded(false, None, (8, 1), FROM_ZERO)]
+    #[case::burned_text(false, Some(("srt", true, "Encode")), (8, 1), FROM_ZERO)]
+    #[case::internal_bitmap(false, Some(("PGSSUB", false, "Encode")), (8, 1), FROM_ZERO)]
+    #[case::burned_bitmap_file(false, Some(("PGSSUB", true, "Encode")), (8, 1), ABSOLUTE)]
+    #[case::embedded_bitmap_file(false, Some(("PGSSUB", true, "Embed")), (8, 1), ABSOLUTE)]
+    #[case::fetched_bitmap_file(false, Some(("PGSSUB", true, "External")), (8, 1), ABSOLUTE)]
+    #[case::embedded_text_file(false, Some(("srt", true, "Embed")), (8, 1), FROM_ZERO)]
+    #[case::copied_beside_a_bitmap_file(true, Some(("PGSSUB", true, "Embed")), (5, 1), FROM_ZERO)]
+    #[case::copied_beside_a_bitmap_file_5_0(true, Some(("PGSSUB", true, "Embed")), (5, 0), ABSOLUTE)]
+    #[case::copied_with_a_fetched_file_5_0(true, Some(("PGSSUB", true, "External")), (5, 0), FROM_ZERO)]
+    #[tokio::test]
+    async fn a_progressive_video_copies_timestamps_when_asked(
+        #[case] copied: bool,
+        #[case] subtitle: Option<(&str, bool, &str)>,
+        #[case] version: (i32, i32),
+        #[case] clock: &[&str],
+    ) {
+        let mut streams = vec![video_stream("h264"), audio_stream("aac")];
+        streams.extend(
+            subtitle.map(|(codec, external, _)| match (external, codec) {
+                (false, _) => subtitle_stream(codec, 2),
+                (true, "srt") => sidecar(codec, 2, "/media/movie.en.srt"),
+                (true, _) => sidecar(codec, 2, "/media/movie.en.sup"),
+            }),
+        );
+        let mut movie = source("abc", streams);
+        let plan = async |movie: &MediaSourceInfo, copy_timestamps: bool, segment: Option<i32>| {
+            let p = planner_over_caps(
+                Arc::new(FakeMediaSources {
+                    sources: vec![movie.clone()],
+                    live_streams: HashMap::new(),
+                }),
+                FfmpegCapabilities::builder()
+                    .ffmpeg_version(FfmpegVersion::new(version.0, version.1))
+                    .build(),
+                EncodingOptions::default(),
+            );
+            let mut req = request("abc");
+            req.output_container = Some("mkv".to_owned());
+            req.video_codec = Some("h264".to_owned());
+            req.allow_video_stream_copy = copied;
+            req.start_time_ticks = Some(9 * TICKS_PER_SECOND);
+            req.current_runtime_ticks = 9 * TICKS_PER_SECOND;
+            req.subtitle_stream_index = subtitle.map(|_| 2);
+            req.subtitle_method = subtitle.map(|(_, _, method)| method.to_owned());
+            req.copy_timestamps = copy_timestamps;
+            let kind = if segment.is_some() {
+                PlaylistKind::Vod
+            } else {
+                PlaylistKind::Progressive
+            };
+            p.plan(&req, false, segment, kind).await.unwrap().arguments
+        };
+
+        let args = plan(&movie, true, None).await;
+        assert_eq!(clock_arguments(&args), clock, "{args:?}");
+        assert!(args.windows(2).any(|w| w[0] == "-ss"), "{args:?}");
+        // ffmpeg refuses to start with `-isync` on absolute timestamps.
+        assert!(
+            clock.contains(&"-start_at_zero") || !args.iter().any(|arg| arg == "-isync"),
+            "{args:?}"
+        );
+        assert_eq!(clock_arguments(&plan(&movie, false, None).await), [""; 0]);
+        let (segment, without) = (
+            plan(&movie, true, Some(3)).await,
+            plan(&movie, false, Some(3)).await,
+        );
+        assert_eq!(clock_arguments(&segment), clock_arguments(&without));
+        assert_eq!(
+            inputs_after_the_media(&segment),
+            inputs_after_the_media(&without)
+        );
+
+        movie.run_time_ticks = None;
+        assert_eq!(clock_arguments(&plan(&movie, true, None).await), [""; 0]);
+    }
+
+    /// The same on every hardware path, burning a text subtitle in from 9 s:
+    /// the generated plane the text is drawn on starts where the copied
+    /// timestamps do, the filter picks cues by them with no `setpts`, and the
+    /// M2TS switch follows the encoder. Without the switches the plane starts
+    /// at 0, as the decoded frames then do.
+    #[rstest]
+    #[case::nvenc(HardwareAccelerationType::nvenc, "", "h264_nvenc", "overlay_cuda")]
+    #[case::vaapi_intel(
+        HardwareAccelerationType::vaapi,
+        "Intel iHD driver",
+        "h264_vaapi",
+        "overlay_vaapi"
+    )]
+    #[case::vaapi_amd(
+        HardwareAccelerationType::vaapi,
+        "Mesa Gallium driver 24.0.0 for AMD Radeon VK_EXT_image_drm_format_modifier \
+         VK_KHR_external_memory_fd VK_EXT_external_memory_dma_buf VK_KHR_external_semaphore_fd \
+         VK_EXT_external_memory_host",
+        "h264_vaapi",
+        "overlay_vulkan"
+    )]
+    #[case::qsv(HardwareAccelerationType::qsv, "", "h264_qsv", "overlay_qsv")]
+    #[case::videotoolbox(
+        HardwareAccelerationType::videotoolbox,
+        "",
+        "h264_videotoolbox",
+        "overlay_videotoolbox"
+    )]
+    #[tokio::test]
+    async fn a_hardware_job_copies_timestamps_when_asked(
+        #[case] accelerator: HardwareAccelerationType,
+        #[case] vaapi_driver: &str,
+        #[case] encoder: &str,
+        #[case] overlay: &str,
+    ) {
+        use ferrofin_mediaencoding::encoding_helper::hw::Platform;
+        let dir = tempfile::tempdir().unwrap();
+        stub_vaapi_ffmpeg(dir.path(), vaapi_driver);
+        let (caps, options) = match accelerator {
+            HardwareAccelerationType::nvenc => (nvenc_caps_full(), EncodingOptions::default()),
+            HardwareAccelerationType::vaapi => (vaapi_caps(), vaapi_options()),
+            HardwareAccelerationType::qsv => (
+                qsv_caps(Platform::Linux),
+                EncodingOptions {
+                    qsv_device: Some("/dev/null".to_owned()),
+                    ..EncodingOptions::default()
+                },
+            ),
+            _ => (videotoolbox_caps(&[], (15, 0)), videotoolbox_options()),
+        };
+        let p = planner_over_caps(
+            Arc::new(FakeMediaSources {
+                sources: vec![source(
+                    "abc",
+                    vec![
+                        nvdec_decodable_video_stream(),
+                        audio_stream("aac"),
+                        subtitle_stream("ass", 2),
+                    ],
+                )],
+                live_streams: HashMap::new(),
+            }),
+            caps,
+            EncodingOptions {
+                enable_hardware_encoding: true,
+                hardware_acceleration_type: accelerator,
+                ..options
+            },
+        );
+        let mut req = request("abc");
+        req.output_container = Some("ts".to_owned());
+        req.video_codec = Some("h264".to_owned());
+        req.allow_video_stream_copy = false;
+        req.subtitle_stream_index = Some(2);
+        req.subtitle_method = Some("Encode".to_owned());
+        req.start_time_ticks = Some(9 * TICKS_PER_SECOND);
+        let plain = p
+            .plan(&req, false, None, PlaylistKind::Progressive)
+            .await
+            .unwrap()
+            .arguments;
+        req.copy_timestamps = true;
+        req.enable_mpegts_m2ts_mode = true;
+        let copied = p
+            .plan(&req, false, None, PlaylistKind::Progressive)
+            .await
+            .unwrap()
+            .arguments;
+
+        assert_eq!(clock_arguments(&plain), [""; 0], "{plain:?}");
+        let mut clock = vec!["-mpegts_m2ts_mode", "1"];
+        clock.extend(FROM_ZERO);
+        assert_eq!(clock_arguments(&copied), clock, "{copied:?}");
+        let at = copied.iter().position(|arg| arg == "-c:v").unwrap();
+        assert_eq!(
+            copied[at + 1..at + 4],
+            [encoder, "-mpegts_m2ts_mode", "1"],
+            "{copied:?}"
+        );
+        let graph = |args: &[String]| without_temp_dir(argument_after(args, "-filter_complex"));
+        assert!(graph(&copied).contains(overlay), "{copied:?}");
+        assert!(graph(&plain).contains(":start='0'"), "{plain:?}");
+        assert_eq!(
+            graph(&copied),
+            graph(&plain).replace(":start='0'", r":start='00\:00\:09\.000'"),
+        );
+    }
+
+    /// `CanStreamCopyVideo` and `CanStreamCopyAudio`: `RequireAvc` re-encodes
+    /// an H.264 video that is not in AVC form, `RequireNonAnamorphic` an
+    /// anamorphic one, and `EnableAutoStreamCopy=false` the audio alone, on the
+    /// progressive route and in HLS.
+    #[rstest]
+    #[case::none(|_: &mut HlsStreamRequest| (), "copy", "copy")]
+    #[case::avc(|req: &mut HlsStreamRequest| req.require_avc = true, "libx264", "copy")]
+    #[case::square(
+        |req: &mut HlsStreamRequest| req.require_non_anamorphic = true,
+        "libx264",
+        "copy"
+    )]
+    #[case::audio(|req: &mut HlsStreamRequest| req.enable_auto_stream_copy = false, "copy", "aac")]
+    #[tokio::test]
+    async fn a_copy_veto_re_encodes_the_stream_it_names(
+        #[case] veto: fn(&mut HlsStreamRequest),
+        #[case] video: &str,
+        #[case] audio: &str,
+        #[values(PlaylistKind::Progressive, PlaylistKind::Vod)] kind: PlaylistKind,
+    ) {
+        let mut stream = video_stream("h264");
+        stream.is_avc = Some(false);
+        stream.is_anamorphic = Some(true);
+        let p = planner(vec![source("abc", vec![stream, audio_stream("aac")])]);
+        let mut req = request("abc");
+        req.video_codec = Some("h264".to_owned());
+        req.audio_codec = Some("aac".to_owned());
+        let before = output_id(&req, "ts", false);
+        veto(&mut req);
+        let args = p.plan(&req, false, None, kind).await.unwrap().arguments;
+        assert_eq!(argument_after(&args, "-c:v"), video, "{args:?}");
+        assert_eq!(
+            argument_after(&args, "-c:a").replace("libfdk_aac", "aac"),
+            audio,
+            "{args:?}"
+        );
+        // Another shape is another output file.
+        assert_eq!(
+            output_id(&req, "ts", false) == before,
+            (video, audio) == ("copy", "copy")
         );
     }
 
