@@ -27,6 +27,7 @@ use std::sync::Arc;
 use ferrofin_core::FerrofinUserManager;
 use ferrofin_db::Database;
 use ferrofin_db::enums::PermissionKind;
+use ferrofin_db::sql;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::library::UserManager;
 use uuid::Uuid;
@@ -46,7 +47,7 @@ async fn file_db(dir: &tempfile::TempDir) -> Database {
 
 /// Grants the administrator permission to `user_id`.
 async fn make_admin(db: &Database, user_id: &str) {
-    sqlx::query(r#"UPDATE "Permissions" SET "Value" = 1 WHERE "UserId" = ?1 AND "Kind" = ?2"#)
+    sql::query(r#"UPDATE "Permissions" SET "Value" = 1 WHERE "UserId" = ?1 AND "Kind" = ?2"#)
         .bind(user_id)
         .bind(i32::from(PermissionKind::IsAdministrator))
         .execute(db.writer())
@@ -56,7 +57,7 @@ async fn make_admin(db: &Database, user_id: &str) {
 
 /// The number of administrators, read straight from the table.
 async fn admin_rows(db: &Database) -> i64 {
-    sqlx::query_scalar::<_, i64>(
+    sql::query_scalar::<i64>(
         r#"SELECT COUNT(*) FROM "Permissions" WHERE "Kind" = ?1 AND "Value" = 1"#,
     )
     .bind(i32::from(PermissionKind::IsAdministrator))
@@ -67,7 +68,7 @@ async fn admin_rows(db: &Database) -> i64 {
 
 /// The number of user rows.
 async fn user_rows(db: &Database) -> i64 {
-    sqlx::query_scalar::<_, i64>(r#"SELECT COUNT(*) FROM "Users""#)
+    sql::query_scalar::<i64>(r#"SELECT COUNT(*) FROM "Users""#)
         .fetch_one(db.pool())
         .await
         .expect("count users")

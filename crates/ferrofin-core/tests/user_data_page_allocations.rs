@@ -23,7 +23,9 @@ use ferrofin_core::{
 };
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::UserItemDataDto;
 use ferrofin_traits::configuration::ServerConfigurationManager;
@@ -128,7 +130,7 @@ const SEVERAL_ROWS_BUDGET: usize = READS + ROW_LIST + 3 * ROW + KEYS + SLACK;
 
 /// Inserts the minimal `Users` row the user-data foreign key needs.
 async fn seed_user(db: &Database, id: Uuid) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Users"
            ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
             "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -174,7 +176,7 @@ async fn seed_movies(db: &Database, count: usize) -> Vec<BaseItemEntity> {
 
 /// Stores one of `user`'s `UserData` rows on `item`, under `key`.
 async fn seed_row(db: &Database, user: Uuid, item: &str, key: &str, play_count: i32) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "UserData"
            ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
             "PlaybackPositionTicks", "Played")
@@ -213,8 +215,7 @@ async fn page() -> Page {
             .await
             .expect("configuration"),
     );
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrations");
+    let db = test_db().await;
     let user = Uuid::new_v4();
     seed_user(&db, user).await;
     let rows = seed_movies(&db, ITEMS).await;

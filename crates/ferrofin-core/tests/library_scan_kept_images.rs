@@ -23,7 +23,7 @@ use ferrofin_core::{
     FerrofinItemPersistenceService, FerrofinItemRepository, FerrofinVirtualFolderManager,
     LibraryScanner,
 };
-use ferrofin_db::Database;
+use ferrofin_db::test_support::test_db;
 use ferrofin_drawing::{ImageCrateEncoder, ImageProcessor};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
@@ -85,8 +85,7 @@ impl Library {
             "web",
         ));
         paths.set_internal_metadata_path(Some(metadata.to_str().expect("a UTF-8 path")));
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrate");
+        let db = test_db().await;
         let persistence = Arc::new(
             FerrofinItemPersistenceService::new(db.clone())
                 .with_virtual_paths(VirtualPathExpander::from_paths(Arc::clone(&paths))),

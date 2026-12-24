@@ -22,6 +22,8 @@ use ferrofin_core::{
     FerrofinVirtualFolderManager, LibraryScanner, LocalizationManager, ScanOutcome,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -58,8 +60,7 @@ impl Fixture {
         let movies = tmp.path().join("movies");
         std::fs::create_dir_all(&shows).expect("shows");
         std::fs::create_dir_all(&movies).expect("movies");
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrate");
+        let db = test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -164,7 +165,7 @@ impl Fixture {
     }
 
     async fn run(&self, sql: &str) {
-        sqlx::query(sqlx::AssertSqlSafe(sql))
+        sql::query(sql::AssertSqlSafe(sql))
             .execute(self.db.pool())
             .await
             .unwrap_or_else(|err| panic!("{sql}: {err}"));
@@ -187,7 +188,7 @@ impl Fixture {
     }
 
     async fn refreshed(&self, path: &Path) -> Option<String> {
-        sqlx::query_scalar(r#"SELECT "DateLastRefreshed" FROM "BaseItems" WHERE "Path" = ?1"#)
+        sql::query_scalar(r#"SELECT "DateLastRefreshed" FROM "BaseItems" WHERE "Path" = ?1"#)
             .bind(path.to_string_lossy().into_owned())
             .fetch_one(self.db.pool())
             .await
@@ -195,7 +196,7 @@ impl Fixture {
     }
 
     async fn rating_score(&self, path: &Path) -> Option<i64> {
-        sqlx::query_scalar(
+        sql::query_scalar(
             r#"SELECT "InheritedParentalRatingValue" FROM "BaseItems" WHERE "Path" = ?1"#,
         )
         .bind(path.to_string_lossy().into_owned())
@@ -207,7 +208,7 @@ impl Fixture {
     /// `(Name, SeriesName, SeasonName)` of the row at `path`, without decoding
     /// the rest of it.
     async fn names(&self, path: &Path) -> Option<(String, Option<String>, Option<String>)> {
-        sqlx::query_as(
+        sql::query_as(
             r#"SELECT "Name", "SeriesName", "SeasonName" FROM "BaseItems" WHERE "Path" = ?1"#,
         )
         .bind(path.to_string_lossy().into_owned())
@@ -298,7 +299,7 @@ async fn children_of_an_undecodable_series_keep_its_stored_key() {
     fx.scanner.scan_all().await.expect("rescan");
 
     for path in [&episode, &new_episode] {
-        let key: Option<String> = sqlx::query_scalar(
+        let key: Option<String> = sql::query_scalar(
             r#"SELECT "SeriesPresentationUniqueKey" FROM "BaseItems" WHERE "Path" = ?1"#,
         )
         .bind(path.to_string_lossy().into_owned())
@@ -340,7 +341,7 @@ async fn a_child_of_an_undecodable_series_is_still_rated() {
 
     fx.scanner.scan_all().await.expect("rescan");
 
-    let (rating, score): (Option<String>, Option<i64>) = sqlx::query_as(
+    let (rating, score): (Option<String>, Option<i64>) = sql::query_as(
         r#"SELECT "OfficialRating", "InheritedParentalRatingValue" FROM "BaseItems"
            WHERE "Path" = ?1"#,
     )
@@ -577,7 +578,7 @@ async fn children_of_an_undecodable_parent_get_remote_metadata(#[case] kind: &st
     );
     for path in &new_episodes {
         let overview: Option<String> =
-            sqlx::query_scalar(r#"SELECT "Overview" FROM "BaseItems" WHERE "Path" = ?1"#)
+            sql::query_scalar(r#"SELECT "Overview" FROM "BaseItems" WHERE "Path" = ?1"#)
                 .bind(path.to_string_lossy().into_owned())
                 .fetch_one(fx.db.pool())
                 .await
@@ -618,7 +619,7 @@ async fn a_season_of_an_undecodable_series_is_refreshed() {
         fx.refreshed(&season).await.is_some(),
         "the season is stamped"
     );
-    let dates: (Option<String>, Option<i64>) = sqlx::query_as(
+    let dates: (Option<String>, Option<i64>) = sql::query_as(
         r#"SELECT substr("PremiereDate", 1, 10), "ProductionYear" FROM "BaseItems"
            WHERE "Path" = ?1"#,
     )
@@ -743,7 +744,7 @@ async fn a_failure_after_the_row_is_saved_leaves_the_item_to_retry(#[case] new: 
     assert_eq!(retry.skipped, 0);
     assert_eq!(retry.updated, 1, "the next scan finishes it");
     assert!(fx.refreshed(&failing).await.is_some(), "stamped now");
-    let closure: i64 = sqlx::query_scalar(
+    let closure: i64 = sql::query_scalar(
         r#"SELECT COUNT(*) FROM "AncestorIds" WHERE "ItemId" =
            (SELECT "Id" FROM "BaseItems" WHERE "Path" = ?1)"#,
     )
@@ -783,7 +784,7 @@ async fn children_of_a_series_that_failed_to_save_keep_its_stored_key() {
     let rescan = fx.scanner.scan_all().await.expect("rescan");
 
     assert_eq!(rescan.skipped, 1);
-    let key: Option<String> = sqlx::query_scalar(
+    let key: Option<String> = sql::query_scalar(
         r#"SELECT "SeriesPresentationUniqueKey" FROM "BaseItems" WHERE "Path" = ?1"#,
     )
     .bind(new_episode.to_string_lossy().into_owned())
@@ -837,7 +838,7 @@ async fn a_scan_that_skipped_an_item_does_not_record_the_library() {
     .await;
     fx.movie("Broken");
     let recorded = || async {
-        sqlx::query_scalar::<_, i64>(
+        sql::query_scalar::<i64>(
             r#"SELECT COUNT(*) FROM "FerrofinMeta" WHERE "Key" LIKE 'library_scanned_by:%'"#,
         )
         .fetch_one(fx.db.pool())

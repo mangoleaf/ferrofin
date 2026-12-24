@@ -9,6 +9,7 @@ use axum::{
     body::Body,
     http::{Request, StatusCode, header},
 };
+use ferrofin_db::sql;
 use ferrofin_db::{Database, entities::base_items::BaseItemEntity, store::guid_to_db};
 use ferrofin_server::{config::Config, state::build_app_state};
 use ferrofin_traits::persistence::ItemPersistenceService as _;
@@ -193,7 +194,7 @@ impl Fixture {
     /// The names of the entries stored for `playlist`, in playlist order,
     /// whoever may read them.
     async fn stored(&self, playlist: &str) -> Vec<String> {
-        sqlx::query_scalar(
+        sql::query_scalar(
             r#"SELECT bi."Name" FROM "LinkedChildren" lc
                JOIN "BaseItems" bi ON bi."Id" = lc."ChildId"
                WHERE lc."ParentId" = ?1 ORDER BY lc."SortOrder""#,
@@ -206,7 +207,7 @@ impl Fixture {
 
     /// The playlist's stored `DateLastMediaAdded`.
     async fn media_added(&self, playlist: &str) -> Option<String> {
-        sqlx::query_scalar(r#"SELECT "DateLastMediaAdded" FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_scalar(r#"SELECT "DateLastMediaAdded" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(guid_to_db(playlist.parse().unwrap()))
             .fetch_one(self.db.pool())
             .await
@@ -228,7 +229,7 @@ impl Fixture {
     }
 
     async fn playlist_count(&self) -> i64 {
-        sqlx::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Type" = ?1"#)
+        sql::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Type" = ?1"#)
             .bind(PLAYLIST_TYPE)
             .fetch_one(self.db.pool())
             .await
@@ -236,7 +237,7 @@ impl Fixture {
     }
 
     async fn count(&self, sql: &'static str) -> i64 {
-        sqlx::query_scalar(sql)
+        sql::query_scalar(sql)
             .fetch_one(self.db.pool())
             .await
             .unwrap()
@@ -320,7 +321,7 @@ async fn seed_music(fx: &Fixture) -> Music {
             .unwrap();
     }
     // A music item's genre is materialised as a `MusicGenre` row.
-    let genre: String = sqlx::query_scalar(
+    let genre: String = sql::query_scalar(
         r#"SELECT "Id" FROM "BaseItems" WHERE "Type" LIKE '%.MusicGenre' AND "Name" = 'Rock'"#,
     )
     .fetch_one(fx.db.pool())
@@ -393,7 +394,7 @@ async fn creating_a_playlist_from_an_album_stores_its_tracks() {
     assert_eq!(fx.entries(&id).await, ["Zulu", "Alpha"]);
 
     let (media_type, data, added): (Option<String>, Option<String>, Option<String>) =
-        sqlx::query_as(
+        sql::query_as(
             r#"SELECT "MediaType", "Data", "DateLastMediaAdded" FROM "BaseItems" WHERE "Id" = ?1"#,
         )
         .bind(guid_to_db(Uuid::parse_str(&id).unwrap()))
@@ -414,14 +415,14 @@ async fn creating_a_playlist_from_an_album_stores_its_tracks() {
 #[tokio::test]
 async fn a_create_after_the_data_directory_moved_goes_into_the_repathed_folder() {
     let fx = fixture().await;
-    let (folder, current): (String, String) = sqlx::query_as(
+    let (folder, current): (String, String) = sql::query_as(
         r#"SELECT "Id", "Path" FROM "BaseItems"
            WHERE "Type" = 'Emby.Server.Implementations.Playlists.PlaylistsFolder'"#,
     )
     .fetch_one(fx.db.pool())
     .await
     .unwrap();
-    sqlx::query(r#"UPDATE "BaseItems" SET "Path" = '/moved-from/data/playlists' WHERE "Id" = ?1"#)
+    sql::query(r#"UPDATE "BaseItems" SET "Path" = '/moved-from/data/playlists' WHERE "Id" = ?1"#)
         .bind(&folder)
         .execute(fx.db.writer())
         .await
@@ -439,14 +440,14 @@ async fn a_create_after_the_data_directory_moved_goes_into_the_repathed_folder()
 
     assert_eq!(status, StatusCode::OK, "{created}");
     let path: Option<String> =
-        sqlx::query_scalar(r#"SELECT "Path" FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_scalar(r#"SELECT "Path" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(&folder)
             .fetch_one(fx.db.pool())
             .await
             .unwrap();
     assert_eq!(path, Some(current), "the start re-paths the folder");
     let parent: Option<String> =
-        sqlx::query_scalar(r#"SELECT "ParentId" FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_scalar(r#"SELECT "ParentId" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(guid_to_db(created["Id"].as_str().unwrap().parse().unwrap()))
             .fetch_one(fx.db.pool())
             .await
@@ -539,7 +540,7 @@ async fn adding_containers_expands_them_and_drops_what_cannot_be_added() {
 
     // An update's `Ids` replace the entries through the same expansion, and
     // stamp the add.
-    sqlx::query(r#"UPDATE "BaseItems" SET "DateLastMediaAdded" = NULL WHERE "Id" = ?1"#)
+    sql::query(r#"UPDATE "BaseItems" SET "DateLastMediaAdded" = NULL WHERE "Id" = ?1"#)
         .bind(guid_to_db(id.parse().unwrap()))
         .execute(fx.db.writer())
         .await
@@ -982,7 +983,7 @@ async fn a_create_keeps_its_media_type_and_shares_in_data() {
         .await;
     assert_eq!(status, StatusCode::OK, "{created}");
     let id: Uuid = created["Id"].as_str().unwrap().parse().unwrap();
-    let data: String = sqlx::query_scalar(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#)
+    let data: String = sql::query_scalar(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#)
         .bind(ferrofin_db::store::guid_to_db(id))
         .fetch_one(fx.db.pool())
         .await
@@ -1003,7 +1004,7 @@ async fn a_create_keeps_its_media_type_and_shares_in_data() {
 #[tokio::test]
 async fn a_create_that_fails_part_way_leaves_no_playlist() {
     let fx = fixture().await;
-    sqlx::query(
+    sql::query(
         r#"CREATE TRIGGER "fail_playlist_owner" BEFORE INSERT ON "FerrofinPlaylists"
            BEGIN SELECT RAISE(ABORT, 'injected failure'); END"#,
     )
@@ -1028,7 +1029,7 @@ async fn a_create_that_fails_part_way_leaves_no_playlist() {
 async fn a_create_whose_last_write_fails_leaves_nothing() {
     let fx = fixture().await;
     let music = seed_music(&fx).await;
-    sqlx::query(
+    sql::query(
         r#"CREATE TRIGGER "fail_playlist_data" BEFORE UPDATE OF "Data" ON "BaseItems"
            WHEN old."Type" = 'MediaBrowser.Controller.Playlists.Playlist'
              AND new."Data" LIKE '%PlaylistMediaType%'
@@ -1110,7 +1111,7 @@ async fn an_api_key_without_a_user_cannot_create_or_look_up_a_playlist() {
     .await;
     assert_eq!(status, StatusCode::OK, "{created}");
     let id = created["Id"].as_str().unwrap().to_owned();
-    let owner: Option<String> = sqlx::query_scalar(
+    let owner: Option<String> = sql::query_scalar(
         r#"SELECT "OwnerUserId" FROM "FerrofinPlaylists" WHERE "PlaylistId" = ?1"#,
     )
     .bind(guid_to_db(id.parse().unwrap()))
@@ -1140,7 +1141,7 @@ async fn an_api_key_without_a_user_cannot_create_or_look_up_a_playlist() {
     }
     // Upstream's one API-key exception: a remove skips the user lookup.
     assert_eq!(fx.stored(&id).await, ["Zulu", "Alpha"]);
-    let first: String = sqlx::query_scalar(
+    let first: String = sql::query_scalar(
         r#"SELECT "ChildId" FROM "LinkedChildren" WHERE "ParentId" = ?1 ORDER BY "SortOrder" LIMIT 1"#,
     )
     .bind(guid_to_db(id.parse().unwrap()))
@@ -1162,7 +1163,7 @@ async fn an_api_key_without_a_user_cannot_create_or_look_up_a_playlist() {
 
 /// The id of the one row named `name`.
 async fn id_of(fx: &Fixture, name: &str) -> Uuid {
-    let id: String = sqlx::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "Name" = ?1"#)
+    let id: String = sql::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "Name" = ?1"#)
         .bind(name)
         .fetch_one(fx.db.pool())
         .await
@@ -1174,14 +1175,14 @@ async fn id_of(fx: &Fixture, name: &str) -> Uuid {
 /// `keep` of the stored ones.
 async fn store_entries(fx: &Fixture, playlist: &str, keep: i64, ids: &[Uuid]) {
     let playlist = guid_to_db(playlist.parse().unwrap());
-    sqlx::query(r#"DELETE FROM "LinkedChildren" WHERE "ParentId" = ?1 AND "SortOrder" >= ?2"#)
+    sql::query(r#"DELETE FROM "LinkedChildren" WHERE "ParentId" = ?1 AND "SortOrder" >= ?2"#)
         .bind(&playlist)
         .bind(keep)
         .execute(fx.db.writer())
         .await
         .unwrap();
     for (at, id) in (keep..).zip(ids) {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
                VALUES (?1, ?2, ?3, 0)"#,
         )
@@ -1196,7 +1197,7 @@ async fn store_entries(fx: &Fixture, playlist: &str, keep: i64, ids: &[Uuid]) {
 
 /// `playlist`'s stored `MediaType` and `Data.PlaylistMediaType`.
 async fn media_types(fx: &Fixture, playlist: &str) -> (Option<String>, Option<String>) {
-    sqlx::query_as(
+    sql::query_as(
         r#"SELECT "MediaType", json_extract("Data", '$.PlaylistMediaType')
            FROM "BaseItems" WHERE "Id" = ?1"#,
     )
@@ -1211,7 +1212,7 @@ async fn media_types(fx: &Fixture, playlist: &str) -> (Option<String>, Option<St
 /// that never ran the repair.
 async fn make_legacy(fx: &Fixture, playlist: &str, ids: &[Uuid]) {
     store_entries(fx, playlist, 0, ids).await;
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItems" SET "MediaType" = NULL,
                "Data" = json_remove("Data", '$.PlaylistMediaType')
            WHERE "Id" = ?1"#,
@@ -1220,7 +1221,7 @@ async fn make_legacy(fx: &Fixture, playlist: &str, ids: &[Uuid]) {
     .execute(fx.db.writer())
     .await
     .unwrap();
-    sqlx::query(r#"DELETE FROM "FerrofinMeta" WHERE "Key" = 'playlist_containers_expanded_v1'"#)
+    sql::query(r#"DELETE FROM "FerrofinMeta" WHERE "Key" = 'playlist_containers_expanded_v1'"#)
         .execute(fx.db.writer())
         .await
         .unwrap();
@@ -1332,7 +1333,7 @@ async fn a_playlists_years_are_those_of_its_playable_entries() {
         ("Zed", 1999),
         ("Beta", 1999),
     ] {
-        sqlx::query(r#"UPDATE "BaseItems" SET "ProductionYear" = ?2 WHERE "Name" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "ProductionYear" = ?2 WHERE "Name" = ?1"#)
             .bind(name)
             .bind(year)
             .execute(fx.db.writer())
@@ -1375,7 +1376,7 @@ async fn a_playlists_years_are_those_of_its_playable_entries() {
 async fn a_box_sets_years_without_a_user_are_those_of_its_own_children() {
     let fx = fixture().await;
     seed_music(&fx).await;
-    sqlx::query(r#"UPDATE "BaseItems" SET "ProductionYear" = 2001 WHERE "Name" = 'Zulu'"#)
+    sql::query(r#"UPDATE "BaseItems" SET "ProductionYear" = 2001 WHERE "Name" = 'Zulu'"#)
         .execute(fx.db.writer())
         .await
         .unwrap();

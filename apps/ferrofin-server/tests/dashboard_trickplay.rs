@@ -5,6 +5,7 @@ mod boot;
 #[path = "support/trickplay.rs"]
 mod fixture;
 
+use ferrofin_db::sql;
 use fixture::Fixture;
 use serde_json::json;
 
@@ -89,7 +90,7 @@ async fn blocking_custom_provider_service_error_still_updates_the_refresh_stamp(
     .unwrap();
     // A real repository failure stops discovery before disabled cleanup. An
     // undecodable JPEG returns zero dimensions in the source and is not an error.
-    sqlx::query(
+    sql::query(
         r#"CREATE TRIGGER FerrofinTestRejectTrickplay BEFORE INSERT ON "TrickplayInfos"
            BEGIN SELECT RAISE(ABORT, 'fixture rejects trickplay discovery'); END"#,
     )
@@ -133,7 +134,7 @@ async fn blocking_custom_provider_service_error_still_updates_the_refresh_stamp(
         original_tile,
         "repository error precedes disabled cleanup"
     );
-    sqlx::query("DROP TRIGGER FerrofinTestRejectTrickplay")
+    sql::query("DROP TRIGGER FerrofinTestRejectTrickplay")
         .execute(db.writer())
         .await
         .unwrap();

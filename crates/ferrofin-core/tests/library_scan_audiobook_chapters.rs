@@ -11,7 +11,8 @@ use ferrofin_core::{
     FerrofinChapterRepository, FerrofinItemPersistenceService, FerrofinItemRepository,
     FerrofinMediaStreamRepository, FerrofinVirtualFolderManager, LibraryScanner,
 };
-use ferrofin_db::Database;
+use ferrofin_db::sql;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::dto::MediaSourceInfo;
 use ferrofin_model::entities::{CollectionTypeOptions, MediaStreamType, Video3DFormat};
@@ -107,8 +108,7 @@ async fn a_scanned_audiobook_keeps_its_probed_chapters() {
     let book = books.join("Some Author").join("Some Book");
     std::fs::create_dir_all(&book).unwrap();
     std::fs::write(book.join("Some Book.m4b"), b"").unwrap();
-    let db = Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(tmp.path().join("views"))
@@ -146,7 +146,7 @@ async fn a_scanned_audiobook_keeps_its_probed_chapters() {
     scanner.scan_all().await.expect("scan");
 
     let id: String =
-        sqlx::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "Type" LIKE '%.AudioBook'"#)
+        sql::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "Type" LIKE '%.AudioBook'"#)
             .fetch_one(db.pool())
             .await
             .expect("the .m4b is an audiobook");

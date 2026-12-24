@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_server::config::Config;
 use ferrofin_server::state::{WiredApp, build_app_state};
 use tower::ServiceExt as _;
@@ -356,7 +357,7 @@ fn urlencoding(value: &str) -> String {
 
 /// The Playlists `UserView` rows stored, by name.
 async fn stored_playlists_views(db: &Database) -> i64 {
-    sqlx::query_scalar(
+    sql::query_scalar(
         r#"SELECT COUNT(*) FROM "BaseItems"
            WHERE "Type" = 'MediaBrowser.Controller.Entities.UserView' AND "Name" = 'Playlists'"#,
     )

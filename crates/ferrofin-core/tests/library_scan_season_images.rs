@@ -21,6 +21,8 @@ use ferrofin_core::{
     LibraryScanner,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::entities::{CollectionTypeOptions, ImageType};
 use ferrofin_traits::library::VirtualFolderManager;
@@ -43,8 +45,7 @@ impl Library {
         let tv = root.join("tv");
         let show = tv.join("Show");
         std::fs::create_dir_all(&show).expect("series folder");
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrate");
+        let db = test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(root.join("views"))
@@ -91,7 +92,7 @@ impl Library {
 
     /// The id of the season numbered `index`.
     async fn season(&self, index: i64) -> Uuid {
-        let id: String = sqlx::query_scalar(
+        let id: String = sql::query_scalar(
             r#"SELECT "Id" FROM "BaseItems" WHERE "Type" LIKE '%.Season' AND "IndexNumber" = ?1"#,
         )
         .bind(index)

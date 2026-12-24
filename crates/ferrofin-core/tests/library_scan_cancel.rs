@@ -30,6 +30,8 @@ use ferrofin_core::{
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::MediaStreamInfoEntity;
 use ferrofin_db::entities::playback::TrickplayInfoEntity;
+use ferrofin_db::sql;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo, TrickplayScanBehavior};
 use ferrofin_model::dto::MediaSourceInfo;
 use ferrofin_model::entities::{CollectionTypeOptions, ImageType, MediaStreamType, Video3DFormat};
@@ -165,7 +167,7 @@ impl MediaEncoder for HeldProbe {
 
 /// `(movie name, stamped as refreshed, media streams stored)` per movie row.
 async fn movies(db: &Database) -> Vec<(String, bool, i64)> {
-    sqlx::query_as(
+    sql::query_as(
         r#"SELECT b."Name", b."DateLastRefreshed" IS NOT NULL,
                   (SELECT COUNT(*) FROM "MediaStreamInfos" s WHERE s."ItemId" = b."Id")
            FROM "BaseItems" b WHERE b."Type" LIKE '%Movies.Movie' ORDER BY b."Name""#,
@@ -177,7 +179,7 @@ async fn movies(db: &Database) -> Vec<(String, bool, i64)> {
 
 /// The chapter rows of the movie `name`.
 async fn chapters(db: &Database, name: &str) -> i64 {
-    sqlx::query_scalar(
+    sql::query_scalar(
         r#"SELECT COUNT(*) FROM "Chapters" c JOIN "BaseItems" b ON b."Id" = c."ItemId"
            WHERE b."Name" = ?1"#,
     )
@@ -189,7 +191,7 @@ async fn chapters(db: &Database, name: &str) -> i64 {
 
 /// The `DateLastRefreshed` of the movie `name`, `None` without a row.
 async fn stamp(db: &Database, name: &str) -> Option<String> {
-    sqlx::query_scalar(r#"SELECT "DateLastRefreshed" FROM "BaseItems" WHERE "Name" = ?1"#)
+    sql::query_scalar(r#"SELECT "DateLastRefreshed" FROM "BaseItems" WHERE "Name" = ?1"#)
         .bind(name)
         .fetch_optional(db.pool())
         .await
@@ -424,8 +426,7 @@ async fn movie_library(
         std::fs::create_dir_all(file.parent().expect("dir")).expect("mkdir");
         std::fs::write(&file, b"0123456789").expect("write");
     }
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(root.join("views")).with_item_store(persistence.clone()),
@@ -512,7 +513,7 @@ async fn scan(
 /// Adds a genre no item names, which the library-wide dead by-name sweep
 /// deletes: the sign that the closing passes ran.
 async fn seed_dead_genre(db: &Database) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "BaseItems"
            ("Id", "Type", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie",
             "IsRepeat", "IsSeries", "IsVirtualItem", "Name", "CleanName")
@@ -527,7 +528,7 @@ async fn seed_dead_genre(db: &Database) {
 
 /// Whether the genre [`seed_dead_genre`] added is still there.
 async fn dead_genre_left(db: &Database) -> bool {
-    sqlx::query_scalar::<_, i64>(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Name" = 'Orphan'"#)
+    sql::query_scalar::<i64>(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Name" = 'Orphan'"#)
         .fetch_one(db.pool())
         .await
         .expect("dead genre")
@@ -768,7 +769,7 @@ async fn no_row_is_stamped_while_its_streams_are_written(
                  SELECT "DateLastRefreshed" FROM "BaseItems" WHERE "Id" = NEW."ItemId";
            END"#,
     ] {
-        sqlx::query(sql).execute(db.writer()).await.expect(sql);
+        sql::query(sql).execute(db.writer()).await.expect(sql);
     }
     let options = MetadataRefreshOptions {
         metadata_refresh_mode: mode,
@@ -784,7 +785,7 @@ async fn no_row_is_stamped_while_its_streams_are_written(
         .await
         .expect("scan");
 
-    let seen: Vec<Option<String>> = sqlx::query_scalar(r#"SELECT "Stamp" FROM "StampsSeen""#)
+    let seen: Vec<Option<String>> = sql::query_scalar(r#"SELECT "Stamp" FROM "StampsSeen""#)
         .fetch_all(db.pool())
         .await
         .expect("seen");
@@ -1047,7 +1048,7 @@ impl DynamicMetadataProvider for PluginArt {
 
 /// `(image type, path)` of every stored image row.
 async fn image_rows(db: &Database) -> Vec<(i64, String)> {
-    sqlx::query_as(r#"SELECT "ImageType", "Path" FROM "BaseItemImageInfos" ORDER BY "Path""#)
+    sql::query_as(r#"SELECT "ImageType", "Path" FROM "BaseItemImageInfos" ORDER BY "Path""#)
         .fetch_all(db.pool())
         .await
         .expect("images")

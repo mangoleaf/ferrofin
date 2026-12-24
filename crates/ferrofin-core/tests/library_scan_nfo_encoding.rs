@@ -12,6 +12,8 @@ use ferrofin_core::{
     LibraryScanner,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::entities::CollectionTypeOptions;
 use ferrofin_traits::library::VirtualFolderManager;
@@ -25,8 +27,7 @@ async fn movie_with_nfo(root: &Path, nfo: &[u8]) -> (LibraryScanner, Database) {
     std::fs::write(folder.join("Movie (2020).mkv"), b"").expect("media file");
     std::fs::write(folder.join("Movie (2020).nfo"), nfo).expect("nfo");
 
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(root.join("views")).with_item_store(persistence.clone()),
@@ -91,7 +92,7 @@ async fn an_nfo_that_is_not_plain_utf8_is_still_read(#[case] nfo: Vec<u8>, #[cas
     let (scanner, db) = movie_with_nfo(tmp.path(), &nfo).await;
     scanner.scan_all().await.expect("scan");
 
-    let (name, tmdb): (String, String) = sqlx::query_as(
+    let (name, tmdb): (String, String) = sql::query_as(
         r#"SELECT b."Name", p."ProviderValue" FROM "BaseItems" b
            JOIN "BaseItemProviders" p ON p."ItemId" = b."Id" AND p."ProviderId" = 'Tmdb'
            WHERE b."Type" LIKE '%.Movie'"#,

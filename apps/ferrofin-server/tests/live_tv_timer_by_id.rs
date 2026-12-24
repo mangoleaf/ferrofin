@@ -18,6 +18,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::entities::ImageType;
 use ferrofin_server::config::Config;
@@ -252,7 +253,7 @@ async fn an_unknown_timer_is_200_null_to_get_and_404_to_delete_with_no_push() {
 
     // A recording that finished: only the capture marks a timer Completed.
     let done = f.create(json!({ "Name": "done" })).await;
-    sqlx::query(
+    sql::query(
         r#"UPDATE "FerrofinLiveTvTimers" SET "Status" = 'Completed',
            "Data" = json_set("Data", '$.Status', 'Completed') WHERE "Id" = ?1"#,
     )
@@ -469,7 +470,7 @@ async fn a_timer_carries_its_programme_and_channel_as_they_are_now() {
     }
 
     // The channel's name is read with the timer, not copied into it.
-    sqlx::query(r#"UPDATE "FerrofinLiveTvChannels" SET "Name" = 'renamed'"#)
+    sql::query(r#"UPDATE "FerrofinLiveTvChannels" SET "Name" = 'renamed'"#)
         .execute(f.db.pool())
         .await
         .expect("rename the channel");

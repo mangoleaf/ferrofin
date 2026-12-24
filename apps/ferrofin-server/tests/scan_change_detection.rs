@@ -92,6 +92,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use ferrofin_db::sql;
 use ferrofin_server::config::{Config, ProviderEndpoints};
 use serde_json::{Value, json};
 
@@ -825,11 +826,11 @@ impl Writes {
         let db = ferrofin_db::Database::connect(url)
             .await
             .expect("second connection");
-        sqlx::query(r#"CREATE TABLE "TestWrites" ("Tbl" TEXT PRIMARY KEY, "N" INTEGER NOT NULL)"#)
+        sql::query(r#"CREATE TABLE "TestWrites" ("Tbl" TEXT PRIMARY KEY, "N" INTEGER NOT NULL)"#)
             .execute(db.writer())
             .await
             .expect("counter table");
-        sqlx::query(
+        sql::query(
             r#"CREATE TABLE "TestItemWrites" ("Seq" INTEGER PRIMARY KEY, "Tbl" TEXT, "Op" TEXT,
                  "Id" TEXT, "Path" TEXT, "Name" TEXT, "Type" TEXT)"#,
         )
@@ -844,7 +845,7 @@ impl Writes {
         .await
         .expect("tables");
         for table in tables {
-            sqlx::query(r#"INSERT INTO "TestWrites" VALUES (?1, 0)"#)
+            sql::query(r#"INSERT INTO "TestWrites" VALUES (?1, 0)"#)
                 .bind(&table)
                 .execute(db.writer())
                 .await
@@ -870,7 +871,7 @@ impl Writes {
                 } else {
                     String::new()
                 };
-                sqlx::query(sqlx::AssertSqlSafe(format!(
+                sql::query(sql::AssertSqlSafe(format!(
                     r#"CREATE TRIGGER "TestWrites_{table}_{event}" AFTER {event} ON "{table}"
                        BEGIN UPDATE "TestWrites" SET "N" = "N" + 1 WHERE "Tbl" = '{table}'; {item_log} END"#
                 )))
@@ -902,11 +903,11 @@ impl Writes {
     }
 
     async fn reset(&self) {
-        sqlx::query(r#"UPDATE "TestWrites" SET "N" = 0"#)
+        sql::query(r#"UPDATE "TestWrites" SET "N" = 0"#)
             .execute(self.db.writer())
             .await
             .expect("reset counts");
-        sqlx::query(r#"DELETE FROM "TestItemWrites""#)
+        sql::query(r#"DELETE FROM "TestItemWrites""#)
             .execute(self.db.writer())
             .await
             .expect("reset item log");
@@ -932,7 +933,7 @@ impl Writes {
     /// `datetime_to_db` writes one (no fraction).
     async fn backdate_last_saved(&self, name: &str) {
         self.assert_quiet("before the backdate").await;
-        let done = sqlx::query(
+        let done = sql::query(
             r#"UPDATE "BaseItems"
                SET "DateLastSaved" = strftime('%Y-%m-%d %H:%M:%S', 'now', '-10 minutes')
                WHERE "Name" = ?1"#,
@@ -957,7 +958,7 @@ impl Writes {
             .map(|c| format!(r#"quote("{c}")"#))
             .collect::<Vec<_>>()
             .join(", ");
-        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        let row = sql::query(sql::AssertSqlSafe(format!(
             r#"SELECT {select} FROM "BaseItems" WHERE "Name" = ?1"#
         )))
         .bind(name)
@@ -968,7 +969,7 @@ impl Writes {
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                let value: String = sqlx::Row::try_get(&row, i).expect("quoted column");
+                let value: String = row.try_get(i).expect("quoted column");
                 (c.clone(), value)
             })
             .collect()
@@ -987,18 +988,18 @@ impl Writes {
         );
         type Stored = (String, Option<String>, Option<String>, Option<String>);
         let tables: Vec<(String, i64)> =
-            sqlx::query_as(r#"SELECT "Tbl", "N" FROM "TestWrites" WHERE "N" > 0"#)
+            sql::query_as(r#"SELECT "Tbl", "N" FROM "TestWrites" WHERE "N" > 0"#)
                 .fetch_all(self.db.pool())
                 .await
                 .expect("writes");
-        let logged: Vec<Logged> = sqlx::query_as(
+        let logged: Vec<Logged> = sql::query_as(
             r#"SELECT "Tbl", "Op", "Id", "Path", "Name", "Type" FROM "TestItemWrites" ORDER BY "Seq""#,
         )
         .fetch_all(self.db.pool())
         .await
         .expect("item writes");
         let stored: Vec<Stored> =
-            sqlx::query_as(r#"SELECT "Id", "Path", "Name", "Type" FROM "BaseItems""#)
+            sql::query_as(r#"SELECT "Id", "Path", "Name", "Type" FROM "BaseItems""#)
                 .fetch_all(self.db.pool())
                 .await
                 .expect("items");
