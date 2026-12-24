@@ -796,6 +796,7 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
     ),
     ("crates/ferrofin-db/tests/postgres_entities.rs", 1, COMPARES),
     ("crates/ferrofin-db/tests/postgres_schema.rs", 2, COMPARES),
+    ("crates/ferrofin-db/tests/postgres_shapes.rs", 1, COMPARES),
     (
         "crates/ferrofin-livetv/src/manager/tests/channel_list.rs",
         2,

@@ -60,6 +60,14 @@ pub async fn file_db(path: &Path) -> Database {
     db
 }
 
+/// Whether `db` is SQLite, for the part of a test that reads SQLite's query
+/// plan or matches its statement text. Only that part goes in the `if`, never
+/// behind an early return: a check of rows runs on both databases.
+#[must_use]
+pub fn is_sqlite(db: &Database) -> bool {
+    db.sqlite_pool().is_ok()
+}
+
 /// Creates the SQLite file `path` and runs `sql`, any number of statements, in
 /// it: a database this server did not make.
 ///

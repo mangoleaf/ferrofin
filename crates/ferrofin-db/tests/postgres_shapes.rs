@@ -247,14 +247,8 @@ fn keys_page(limit: usize, offset: usize) -> String {
     )
 }
 
-/// A page of more than 20,000 items comes in the order of its keys, and so does
-/// one behind them. Whatever plan PostgreSQL picks, it numbers the rows as they
-/// leave the `LIMIT`.
-#[tokio::test]
-async fn a_large_joined_page_keeps_its_order() {
-    let Some(both) = Both::open().await else {
-        return;
-    };
+/// Adds [`LIBRARY`] items and gives their ids in the order of the page.
+async fn add_library(both: &Both) -> Vec<String> {
     // No two neighbours by sort name are neighbours by id. Three share a name.
     let mut expected: Vec<(String, String)> = (0..LIBRARY)
         .map(|n| {
@@ -279,7 +273,26 @@ async fn a_large_joined_page_keeps_its_order() {
         .collect();
     both.add_items("library", &items).await;
     expected.sort_by(|(name, id), (other_name, other)| name.cmp(other_name).then(other.cmp(id)));
-    let expected: Vec<String> = expected.into_iter().map(|(_, id)| id).collect();
+    expected.into_iter().map(|(_, id)| id).collect()
+}
+
+/// A page of more than 20,000 items comes in the order of its keys, and so does
+/// one behind them. Whatever plan PostgreSQL picks, with statistics of the table or
+/// without, it numbers the rows as they leave the `LIMIT`.
+#[tokio::test]
+async fn a_large_joined_page_keeps_its_order() {
+    let Some(both) = Both::open().await else {
+        return;
+    };
+    let run = async |sql: &'static str| {
+        sqlx::raw_sql(sql)
+            .execute(&both.postgres.write)
+            .await
+            .expect(sql);
+    };
+    // Autovacuum would gather statistics whenever it comes to the table.
+    run(r#"ALTER TABLE "BaseItems" SET (autovacuum_enabled = false)"#).await;
+    let expected = add_library(&both).await;
 
     assert_eq!(both.ids(&keys_page(LIBRARY, 0), &[]).await, expected);
     assert_eq!(
@@ -290,9 +303,9 @@ async fn a_large_joined_page_keeps_its_order() {
     let page = render(&keys_page(LIBRARY, 0)).expect("renders");
     let parallel = "SET LOCAL parallel_setup_cost = 0; SET LOCAL parallel_tuple_cost = 0;
         SET LOCAL min_parallel_table_scan_size = 0; SET LOCAL max_parallel_workers_per_gather = 4;";
-    for (settings, holds) in [
+    let plans = [
         (String::new(), "Limit"),
-        (parallel.to_owned(), "Gather"),
+        (parallel.to_owned(), "Gather Merge"),
         (
             format!(
                 "{parallel} SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off;"
@@ -303,27 +316,54 @@ async fn a_large_joined_page_keeps_its_order() {
             format!("{parallel} SET LOCAL enable_hashjoin = off; SET LOCAL enable_nestloop = off;"),
             "Merge Join",
         ),
-    ] {
-        let mut tx = both.postgres.read.begin().await.expect("begin");
-        sqlx::raw_sql(AssertSqlSafe(settings))
-            .execute(&mut *tx)
+    ];
+    for has_statistics in [false, true] {
+        if has_statistics {
+            run(r#"ANALYZE "BaseItems""#).await;
+        }
+        for (settings, holds) in &plans {
+            let mut tx = both.postgres.read.begin().await.expect("begin");
+            let gathered: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stats WHERE tablename = 'BaseItems')",
+            )
+            .fetch_one(&mut *tx)
             .await
-            .expect("settings");
-        let plan: Vec<String> =
-            sqlx::query_scalar(AssertSqlSafe(format!("EXPLAIN (COSTS OFF) {page}")))
+            .expect("statistics");
+            assert_eq!(gathered, has_statistics);
+            sqlx::raw_sql(AssertSqlSafe(settings.as_str()))
+                .execute(&mut *tx)
+                .await
+                .expect("settings");
+            let plan: Vec<String> =
+                sqlx::query_scalar(AssertSqlSafe(format!("EXPLAIN (COSTS OFF) {page}")))
+                    .fetch_all(&mut *tx)
+                    .await
+                    .expect("plan");
+            let mut below = plan
+                .iter()
+                .map(|line| line.trim_start().trim_start_matches("->  "))
+                .skip_while(|line| !line.starts_with("WindowAgg"))
+                .skip(1);
+            let limit = below.find(|line| {
+                // PostgreSQL 19 says which rows the window has, on a line of its own.
+                !line.starts_with("Window: ") && !line.starts_with("Subquery Scan on page")
+            });
+            assert_eq!(limit, Some("Limit"), "{plan:#?}");
+            // Without statistics the planner takes the table for a small one, and may
+            // choose no parallel plan. With them it has to, or this shows nothing.
+            let is_parallel = below.next() == Some("Gather Merge");
+            assert!(
+                !has_statistics
+                    || plan.iter().any(|line| line.contains(holds))
+                        && (settings.is_empty() || is_parallel),
+                "{settings} {plan:#?}"
+            );
+            let rows = sqlx::query(AssertSqlSafe(page.as_str()))
                 .fetch_all(&mut *tx)
                 .await
-                .expect("plan");
-        assert!(plan.iter().any(|line| line.contains(holds)), "{plan:#?}");
-        let mut below = plan
-            .iter()
-            .map(|line| line.trim_start().trim_start_matches("->  "))
-            .skip_while(|line| !line.starts_with("WindowAgg"))
-            .skip(1);
-        let limit = below.find(|line| {
-            // PostgreSQL 19 says which rows the window has, on a line of its own.
-            !line.starts_with("Window: ") && !line.starts_with("Subquery Scan on page")
-        });
-        assert_eq!(limit, Some("Limit"), "{plan:#?}");
+                .expect("page");
+            let found: Vec<String> = rows.iter().map(|row| row.get("Id")).collect();
+            assert!(found == expected, "another order: {settings} {plan:#?}");
+        }
     }
 }

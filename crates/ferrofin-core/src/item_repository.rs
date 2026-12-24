@@ -8815,6 +8815,13 @@ mod tests {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].id, guid_to_db(episode));
         }
+
+        // `GET /Items/{id}/Ancestors`: the nearest first.
+        let chain = repository.get_ancestor_chain(episode).await.expect("chain");
+        assert_eq!(
+            chain.map(|rows| rows.into_iter().map(|row| row.id).collect::<Vec<_>>()),
+            Some(vec![guid_to_db(series), guid_to_db(library)])
+        );
     }
 
     #[tokio::test]
@@ -9193,11 +9200,12 @@ mod tests {
             sql::query(
                 r#"INSERT INTO "BaseItemImageInfos"
                     ("Id", "Blurhash", "DateModified", "Height", "ImageType", "ItemId", "Path", "Width")
-                    VALUES (?1, X'6162', NULL, 1080, 2, ?2, ?3, 1920)"#,
+                    VALUES (?1, ?4, NULL, 1080, 2, ?2, ?3, 1920)"#,
             )
             .bind(guid_to_db(Uuid::from_u128(0x9210 + n as u128)))
             .bind(guid_to_db(item))
             .bind(path)
+            .bind(b"ab".to_vec())
             .execute(db.writer())
             .await
             .expect("insert backdrop");
@@ -12247,7 +12255,8 @@ mod tests {
     /// in another, and have ids in a third: they keep the order the library's
     /// walk gave them (`RESUME_CANDIDATE_TIES`). Asked by kind, the old
     /// statement walked another index, which ordered them its own way, so
-    /// there only those ties may differ.
+    /// there only those ties may differ. PostgreSQL promises no walk's order, so
+    /// there the old statement names the ties for every query.
     #[tokio::test]
     #[allow(clippy::too_many_lines)] // one library of every resumable shape, then three queries
     async fn untyped_resume_lists_what_the_row_by_row_statement_lists() {
@@ -12451,7 +12460,7 @@ mod tests {
                 every_row.push_bind(PLACEHOLDER_ID);
                 append_predicates(&mut every_row, &filter);
                 crate::translate_query::append_order_by(&mut every_row, &filter);
-                if !same_walk {
+                if !same_walk || !ferrofin_db::test_support::is_sqlite(&db) {
                     every_row.push(crate::translate_query::RESUME_CANDIDATE_TIES);
                 }
                 if let Some(limit) = limit {
@@ -16697,6 +16706,13 @@ mod tests {
     #[tokio::test]
     async fn by_name_link_ids_prepare_one_statement_per_padded_length() {
         let db = test_db().await;
+        // The cache is one connection's own. The test pool has one on SQLite and
+        // two on PostgreSQL: with one held, the other runs every read.
+        let _held = if ferrofin_db::test_support::is_sqlite(&db) {
+            None
+        } else {
+            Some(db.pool().acquire().await.expect("held"))
+        };
         let cached = async |db: &ferrofin_db::Database| {
             let reader = db.pool().acquire().await.expect("reader");
             reader.cached_statements_size()
