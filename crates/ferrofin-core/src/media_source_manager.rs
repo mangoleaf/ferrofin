@@ -1201,8 +1201,9 @@ fn parse_live_tv_open_token(token: &str) -> Option<(Uuid, Option<String>)> {
 ///
 /// Upstream's dictionary is `StringComparer.OrdinalIgnoreCase`; the ids are
 /// generated hex, so lower-casing is the whole of that comparison and a client
-/// that echoes the id back in another case still resolves its stream.
-fn stream_key(id: &str) -> String {
+/// that echoes the id back in another case still resolves its stream. The
+/// session manager keys the streams' holders by it too.
+pub(crate) fn stream_key(id: &str) -> String {
     id.to_ascii_lowercase()
 }
 
@@ -2202,7 +2203,7 @@ impl MediaSourceManager for FerrofinMediaSourceManager {
         // (which may differ in case) is first resolved back to the one the
         // stream was opened under. Closing under the caller's spelling would
         // miss the tuner entry and leak the handle while still forgetting the
-        // source.
+        // source. An id with no open stream closes nothing.
         let key = stream_key(id);
         let canonical = {
             let open = self
@@ -2212,7 +2213,9 @@ impl MediaSourceManager for FerrofinMediaSourceManager {
             open.get(&key)
                 .and_then(|source| source.live_stream_id.clone())
         };
-        let canonical = canonical.unwrap_or_else(|| id.to_owned());
+        let Some(canonical) = canonical else {
+            return Ok(());
+        };
         let gone = match self.live_tv.as_ref() {
             // The Live TV manager keys its streams by the id IT minted, before
             // `SetKeyProperties` prefixed it with the provider key.
@@ -3976,6 +3979,39 @@ mod tests {
         );
         // …and the source is forgotten either way.
         assert!(mgr.get_live_stream(&live_id).await.is_err());
+    }
+
+    /// Upstream's `CloseLiveStream` finds the stream in `_openStreams` or does
+    /// nothing. The id the tuner side minted, without the provider key, is not
+    /// one of those: a close under it must not take a consumer from a viewer.
+    #[tokio::test]
+    async fn a_close_naming_no_open_stream_reaches_no_tuner() {
+        let db = test_db().await;
+        let live_tv = Arc::new(FakeLiveTv::default());
+        let mgr = manager(&db).with_live_tv(Arc::clone(&live_tv) as Arc<_>);
+        let channel = Uuid::from_u128(0x77B);
+        let opened = mgr
+            .open_live_stream(&LiveStreamRequest {
+                open_token: Some(format!(
+                    "{}_LiveTvChannel_{}_source-1",
+                    live_tv_provider_key(),
+                    channel.simple()
+                )),
+                item_id: channel,
+                ..Default::default()
+            })
+            .await
+            .expect("open");
+        let live_id = opened.live_stream_id.clone().expect("live stream id");
+
+        for id in [strip_provider_key(&live_id), "made-up"] {
+            mgr.close_live_stream(id).await.expect("close");
+        }
+        assert_eq!(
+            *live_tv.closed.lock().expect("closed"),
+            Vec::<String>::new()
+        );
+        assert!(mgr.get_live_stream(&live_id).await.is_ok());
     }
 
     #[test]

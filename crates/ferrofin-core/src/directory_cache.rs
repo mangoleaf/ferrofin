@@ -314,7 +314,8 @@ impl FileSystem for DirectoryCache {
 /// else (`ImageListing`). A file's length is read to pass over empty images
 /// (`LocalImageProvider.GetImage`, `PopulateBackdropsFromExtraFanart`), so
 /// image files are stat'ed; a subdirectory reports length `0`. A link counts
-/// as what it points to, as the listing classifies it.
+/// as what it points to, as the listing classifies it: an image name that ends
+/// at no file (a dangling link, or one back up its own path) does not exist.
 impl ferrofin_providers::DirectoryService for DirectoryCache {
     fn file_system_entries(&self, path: &str) -> Arc<[FileSystemMetadata]> {
         let (hit, generation) = {
@@ -353,21 +354,22 @@ fn image_metadata(entry: &FileSystemEntryInfo) -> Option<FileSystemMetadata> {
     let extension = Path::new(&entry.path)
         .extension()
         .map(|e| format!(".{}", e.to_string_lossy()));
-    let length = if is_directory {
-        0
-    } else if extension
+    let image = extension
         .as_deref()
-        .is_some_and(ferrofin_providers::local_images::is_supported_image_extension)
-    {
-        std::fs::metadata(&entry.path)
-            .ok()
-            .and_then(|m| i64::try_from(m.len()).ok())
-            .unwrap_or(0)
-    } else {
+        .is_some_and(ferrofin_providers::local_images::is_supported_image_extension);
+    if !is_directory && !image {
         return None;
-    };
+    }
+    let file = (!is_directory)
+        .then(|| std::fs::metadata(&entry.path).ok())
+        .flatten()
+        .filter(|file| !file.is_dir());
+    let length = file
+        .as_ref()
+        .and_then(|file| i64::try_from(file.len()).ok())
+        .unwrap_or(0);
     Some(FileSystemMetadata {
-        exists: true,
+        exists: is_directory || file.is_some(),
         full_name: entry.path.clone(),
         name: entry.name.clone(),
         extension,
@@ -529,6 +531,50 @@ mod tests {
         cache.file_system_entries(&dir);
         cache.get_file_system_entries(&dir);
         assert_eq!(fs.listings(), 1);
+    }
+
+    /// gl-1828: the scan's listing and the image providers' own answer a
+    /// folder of images alike: a link is what it points at, and an image name
+    /// that dangles or leads back to a folder on its own path is no file.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_of_links_lists_as_the_image_providers_own_service_lists_it() {
+        use std::os::unix::fs::symlink;
+        let (tmp, dir, _fs, cache) = cache();
+        let root = tmp.path();
+        std::fs::create_dir(root.join("art")).unwrap();
+        std::fs::write(root.join("cover.png"), b"xy").unwrap();
+        symlink(root.join("art"), root.join("extrafanart")).unwrap();
+        symlink(root.join("cover.png"), root.join("poster.png")).unwrap();
+        symlink(root.join("gone.png"), root.join("logo.png")).unwrap();
+        symlink(root, root.join("loop.png")).unwrap();
+        // The cache lists no other file (see the impl above).
+        std::fs::remove_file(root.join("a.mkv")).unwrap();
+        let listed = |entries: Arc<[FileSystemMetadata]>| {
+            let mut entries = entries.to_vec();
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            entries
+        };
+
+        let cached = listed(cache.file_system_entries(&dir));
+
+        let own = ferrofin_providers::FsDirectoryService::new();
+        assert_eq!(cached, listed(own.file_system_entries(&dir)));
+        let read: Vec<_> = cached
+            .iter()
+            .map(|e| (e.name.as_str(), e.is_directory, e.exists, e.length))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("art", true, true, 0),
+                ("cover.png", false, true, 2),
+                ("extrafanart", true, true, 0),
+                ("logo.png", false, false, 0),
+                ("loop.png", false, false, 0),
+                ("poster.png", false, true, 2),
+            ]
+        );
     }
 
     #[test]
