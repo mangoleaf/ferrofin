@@ -622,6 +622,36 @@ mod tests {
         assert_eq!(page.items[0].access_token, "tok-1");
     }
 
+    /// A device id with a NUL character is not the device without it.
+    #[tokio::test]
+    async fn a_nul_character_makes_another_device() {
+        let db = test_db().await;
+        let uid = Uuid::from_u128(1);
+        seed_user(&db, uid).await;
+        let mgr = FerrofinDeviceManager::new(db);
+        mgr.create_device(&device_row(uid, "dev-1", "tok-1"))
+            .await
+            .expect("create");
+        mgr.update_device_options("dev-1", Some("TV"))
+            .await
+            .expect("options");
+
+        assert!(mgr.get_device("dev-1").await.expect("get").is_some());
+        for id in ["\0dev-1", "dev\0-1", "dev-1\0"] {
+            assert_eq!(mgr.get_device(id).await.expect("get"), None, "{id:?}");
+            let options = mgr.get_device_options(id).await.expect("get");
+            assert_eq!(options, None, "{id:?}");
+            let page = mgr
+                .get_devices(&DeviceQuery {
+                    device_id: Some(id.to_owned()),
+                    ..Default::default()
+                })
+                .await
+                .expect("query");
+            assert_eq!(page.total_record_count, 0, "{id:?}");
+        }
+    }
+
     #[tokio::test]
     async fn capabilities_round_trip_in_memory() {
         let db = test_db().await;

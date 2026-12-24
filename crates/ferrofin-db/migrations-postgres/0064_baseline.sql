@@ -963,11 +963,13 @@ RETURN ferrofin_json_type(doc::JSON);
 -- One value as SQL text, as json_extract and json_each return it: a string
 -- decoded, null as NULL, true and false as 1 and 0, a list or object as JSON, and
 -- a number as it is written (SQLite spells `1e2` 100.0).
--- A string holding `\u0000` is refused: PostgreSQL text cannot hold the character.
+-- PostgreSQL text cannot hold `\u0000`: in a string it reads as U+FFFD, as it does in
+-- the text a statement binds (`into_postgres` in src/sql/postgres.rs).
 CREATE FUNCTION ferrofin_json_text(doc JSON) RETURNS TEXT
 LANGUAGE sql IMMUTABLE PARALLEL SAFE
 RETURN CASE json_typeof(doc)
-    WHEN 'string' THEN doc #>> '{}'
+    WHEN 'string' THEN CASE WHEN strpos(doc::TEXT, '\u0000') = 0 THEN doc #>> '{}'
+        ELSE regexp_replace(doc::TEXT, '(?<!\\)((?:\\\\)*)\\u0000', '\1\\uFFFD', 'g')::JSON #>> '{}' END
     WHEN 'null' THEN NULL
     WHEN 'boolean' THEN CASE ferrofin_json_type(doc) WHEN 'true' THEN '1' ELSE '0' END
     WHEN 'number' THEN btrim(doc::TEXT, E' \t\n\r')
@@ -1027,6 +1029,7 @@ CREATE OPERATOR -> (LEFTARG = TEXT, RIGHTARG = TEXT, FUNCTION = ferrofin_json_ar
 -- `ORDER BY value` would follow the locale instead of the bytes. A position is
 -- padded to the ten digits an INTEGER can have, so that text order is list order.
 -- 100 rows is PostgreSQL's own estimate for json_array_elements.
+-- An object with `\u0000` in it anywhere is refused; a list is not.
 CREATE TYPE ferrofin_json_row AS (key TEXT COLLATE "C", value TEXT COLLATE "C");
 
 CREATE FUNCTION ferrofin_json_each(doc JSON) RETURNS SETOF ferrofin_json_row
