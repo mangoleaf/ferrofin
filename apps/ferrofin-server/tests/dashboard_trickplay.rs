@@ -83,11 +83,10 @@ async fn blocking_custom_provider_service_error_still_updates_the_refresh_stamp(
     )
     .unwrap();
     let original_tile = std::fs::read(grid.join("0.jpg")).unwrap();
-    let db = ferrofin_db::Database::connect(
-        &ferrofin_server::config::Config::test_stub(fixture.tmp.path()).database_url(),
+    let db = ferrofin_db::test_support::file_db(
+        &ferrofin_server::config::Config::test_stub(fixture.tmp.path()).database_path(),
     )
-    .await
-    .unwrap();
+    .await;
     // A real repository failure stops discovery before disabled cleanup. An
     // undecodable JPEG returns zero dimensions in the source and is not an error.
     sql::query(

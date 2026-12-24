@@ -992,6 +992,7 @@ mod tests {
     };
     use ferrofin_db::Database;
     use ferrofin_db::store::guid_to_db;
+    use ferrofin_db::test_support::test_db;
     use ferrofin_model::updates::{PackageInfo, RepositoryInfo};
     use ferrofin_traits::persistence::LinkedChildrenService;
     use ferrofin_traits::plugins::PluginImage;
@@ -1147,12 +1148,6 @@ mod tests {
     }
 
     // ---- harness -----------------------------------------------------------
-
-    async fn test_db() -> Database {
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrations");
-        db
-    }
 
     fn service_over(
         db: &Database,

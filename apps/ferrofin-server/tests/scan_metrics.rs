@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
-use ferrofin_db::Database;
+use ferrofin_db::test_support::file_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo, TypeOptions};
 use ferrofin_model::entities::CollectionTypeOptions;
 use ferrofin_server::config::Config;
@@ -142,10 +142,7 @@ async fn scans_record_trigger_outcomes_passes_and_probes() {
     let calls = temp.path().join("ffprobe.calls");
     let ffprobe = write_ffprobe_stub(temp.path(), &calls);
 
-    let db = Database::connect(&config.database_url())
-        .await
-        .expect("open db");
-    db.run_migrations().await.expect("migrations");
+    let db = file_db(&config.database_path()).await;
     let ffmpeg = ferrofin_server::bootstrap::FfmpegPaths {
         encoder_app_path_display: None,
         ffmpeg: "ffmpeg".into(),

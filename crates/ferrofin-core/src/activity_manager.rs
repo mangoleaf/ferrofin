@@ -277,6 +277,7 @@ mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
     use ferrofin_db::Database;
+    use ferrofin_db::test_support::test_db;
 
     /// Inserts a raw activity-log row for the tests.
     async fn insert_entry(
@@ -305,19 +306,11 @@ mod tests {
         .expect("insert entry");
     }
 
-    async fn memory_db() -> Database {
-        let db = Database::connect_in_memory()
-            .await
-            .expect("open in-memory db");
-        db.run_migrations().await.expect("run migrations");
-        db
-    }
-
     /// C# `CleanAsync` deletes `DateCreated <= startDate`: an entry dated at
     /// the cutoff goes with the older ones.
     #[tokio::test]
     async fn clean_deletes_the_entries_up_to_and_at_the_cutoff() {
-        let db = memory_db().await;
+        let db = test_db().await;
         let cutoff = Utc.with_ymd_and_hms(2024, 1, 2, 3, 4, 5).unwrap()
             + chrono::Duration::microseconds(123_456);
         let user = "11111111-1111-1111-1111-111111111111";
@@ -341,7 +334,7 @@ mod tests {
 
     #[tokio::test]
     async fn orders_by_every_upstream_key_and_keeps_undefined_severities() {
-        let db = memory_db().await;
+        let db = test_db().await;
         let user = "11111111-1111-1111-1111-111111111111";
         insert_entry(
             &db,
@@ -410,7 +403,7 @@ mod tests {
 
     #[tokio::test]
     async fn returns_entries_ordered_newest_first() {
-        let db = memory_db().await;
+        let db = test_db().await;
         insert_entry(
             &db,
             "old",
@@ -445,7 +438,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_entry_persists_and_reads_back() {
-        let db = memory_db().await;
+        let db = test_db().await;
         let mgr = FerrofinActivityManager::new(db);
         let user = Uuid::from_u128(0x42);
         let item = Uuid::from_u128(0x99);
@@ -487,7 +480,7 @@ mod tests {
     }
 
     /// `CreateAsync` raises `EntryCreated` once per saved entry, after the
-    /// save: an insert that fails (here, no `ActivityLogs` table) raises
+    /// save: an insert that fails (here, on a closed database) raises
     /// nothing.
     #[tokio::test]
     async fn create_entry_raises_entry_created_only_once_saved() {
@@ -496,14 +489,15 @@ mod tests {
             type_: "T".to_owned(),
             ..Default::default()
         };
-        let mgr = FerrofinActivityManager::new(memory_db().await);
+        let mgr = FerrofinActivityManager::new(test_db().await);
         let mut created = mgr.subscribe_entry_created().expect("raises events");
         mgr.create_entry(entry()).await.expect("create");
         assert_eq!(created.try_recv(), Ok(()));
         assert!(created.try_recv().is_err(), "raised once");
 
-        let unmigrated = Database::connect_in_memory().await.expect("open db");
-        let mgr = FerrofinActivityManager::new(unmigrated);
+        let closed = test_db().await;
+        closed.close().await;
+        let mgr = FerrofinActivityManager::new(closed);
         let mut created = mgr.subscribe_entry_created().expect("raises events");
         mgr.create_entry(entry()).await.unwrap_err();
         assert!(
@@ -514,7 +508,7 @@ mod tests {
 
     #[tokio::test]
     async fn filters_by_has_user_id_and_min_date() {
-        let db = memory_db().await;
+        let db = test_db().await;
         insert_entry(
             &db,
             "with-user",
@@ -561,7 +555,7 @@ mod tests {
 
     #[tokio::test]
     async fn name_like_and_paging() {
-        let db = memory_db().await;
+        let db = test_db().await;
         for i in 0..5 {
             insert_entry(
                 &db,

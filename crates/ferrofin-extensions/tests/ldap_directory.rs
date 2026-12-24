@@ -761,10 +761,7 @@ impl SignIn {
 
     /// As [`new`](Self::new), the provider connecting through `directory`.
     async fn with_directory(config: &LdapConfig, directory: Arc<dyn LdapDirectory>) -> Self {
-        let db = ferrofin_db::Database::connect_in_memory()
-            .await
-            .expect("connect");
-        db.run_migrations().await.expect("migrations");
+        let db = ferrofin_db::test_support::test_db().await;
         let profile_dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("profiles");
         let users = Arc::new(
             FerrofinUserManager::new(db.clone())

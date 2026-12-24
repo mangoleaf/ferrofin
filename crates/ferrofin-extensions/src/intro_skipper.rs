@@ -2515,10 +2515,7 @@ mod tests {
             std::fs::write(&file, b"").expect("media file");
             file.to_string_lossy().into_owned()
         };
-        let db = ferrofin_db::Database::connect_in_memory()
-            .await
-            .expect("connect");
-        db.run_migrations().await.expect("migrations");
+        let db = ferrofin_db::test_support::test_db().await;
 
         let persistence = Arc::new(ferrofin_core::FerrofinItemPersistenceService::new(
             db.clone(),
@@ -3310,10 +3307,7 @@ mod tests {
         ferrofin_core::FerrofinLibraryManager,
         Arc<crate::library_pages::tests::OnePageAtATime>,
     ) {
-        let db = ferrofin_db::Database::connect_in_memory()
-            .await
-            .expect("connect");
-        db.run_migrations().await.expect("migrations");
+        let db = ferrofin_db::test_support::test_db().await;
         let lookup: Arc<dyn ferrofin_traits::persistence::ItemTypeLookup> =
             Arc::new(ferrofin_core::item_type_lookup::ItemTypeLookup::new());
         let items = Arc::new(crate::library_pages::tests::OnePageAtATime::new(Arc::new(
