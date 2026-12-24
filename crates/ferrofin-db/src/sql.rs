@@ -1,9 +1,10 @@
-//! SQL statements that run on whichever database backend is open. SQLite is the
-//! only one so far; PostgreSQL is to be the second.
+//! SQL statements that run on whichever database backend is open, SQLite or
+//! PostgreSQL.
 //!
 //! [`query`], [`query_as`] and [`query_scalar`] have sqlx's names and call
 //! shape, so a call site moves from `sqlx::query(…)` to `sql::query(…)` and
-//! keeps its SQL text, which is SQLite's and which SQLite executes unchanged.
+//! keeps its SQL text, which is SQLite's and which SQLite executes unchanged. On
+//! PostgreSQL it runs as written too, so only what both accept runs there yet.
 //! Four things differ from sqlx:
 //!
 //! - [`query_as`] and [`query_scalar`] take one type argument, the result
@@ -31,6 +32,7 @@ use std::sync::Arc;
 use futures_util::stream::{BoxStream, StreamExt as _, TryStreamExt as _};
 use sqlx::error::BoxDynError;
 use sqlx::pool::PoolConnection;
+use sqlx::postgres::{PgPool, PgRow, Postgres};
 use sqlx::sqlite::{Sqlite, SqliteArguments, SqliteConnection, SqlitePool, SqliteRow};
 use sqlx::{
     Arguments as _, ColumnIndex, Connection as _, Decode, Error, Execute, FromRow, Row as _,
@@ -39,9 +41,11 @@ use sqlx::{
 
 pub use sqlx::{AssertSqlSafe, SqlSafeStr};
 
+mod postgres;
 mod query_builder;
 mod render;
 
+pub use postgres::On;
 pub use query_builder::{QueryBuilder, Separated};
 pub use render::{RenderError, render};
 
@@ -50,6 +54,8 @@ pub use render::{RenderError, render};
 pub enum Backend {
     /// SQLite.
     Sqlite,
+    /// PostgreSQL.
+    Postgres,
 }
 
 /// How many binds a statement keeps without allocating: as many as the first
@@ -242,6 +248,8 @@ pub enum Handle<'c> {
     SqlitePool(&'c SqlitePool),
     /// One SQLite connection, in a transaction or not.
     SqliteConn(&'c mut SqliteConnection),
+    /// PostgreSQL's pools and connections.
+    Postgres(On<'c>),
 }
 
 /// A connection pool, of whichever backend is open.
@@ -249,6 +257,8 @@ pub enum Handle<'c> {
 pub enum Pool {
     /// SQLite.
     Sqlite(SqlitePool),
+    /// PostgreSQL.
+    Postgres(PgPool),
 }
 
 impl Pool {
@@ -260,35 +270,46 @@ impl Pool {
     pub async fn acquire(&self) -> Result<Conn<'static>, Error> {
         match self {
             Self::Sqlite(pool) => pool.acquire().await.map(Conn::SqlitePooled),
+            Self::Postgres(pool) => pool.acquire().await.map(Conn::PostgresPooled),
         }
     }
 
-    /// Begins a transaction on a connection of the pool. One that writes begins
-    /// with [`Pool::begin_write`].
+    /// Begins a transaction on a connection of the pool, for reads that must see
+    /// the same rows: `REPEATABLE READ READ ONLY` on PostgreSQL, where a write in
+    /// it is an error. One that writes begins with [`Pool::begin_write`].
     ///
     /// # Errors
     /// As [`Pool::acquire`], or when `BEGIN` fails.
     pub async fn begin(&self) -> Result<Tx<'static>, Error> {
         match self {
             Self::Sqlite(pool) => pool.begin().await.map(Conn::SqliteTx).map(Tx),
+            Self::Postgres(pool) => pool
+                .begin_with(postgres::BEGIN_READ)
+                .await
+                .map(Tx::on_postgres),
         }
     }
 
     /// Begins a transaction that writes, on [`Database::writer`]. It holds the
-    /// database's write lock from the start (`BEGIN IMMEDIATE`), so what it
-    /// reads is still so when it writes.
+    /// database's write lock from the start (`BEGIN IMMEDIATE`; on PostgreSQL an
+    /// advisory lock every server takes), so what it reads is still so when it
+    /// writes.
     ///
     /// [`Database::writer`]: crate::Database::writer
     ///
     /// # Errors
-    /// As [`Pool::begin`], and `SQLITE_BUSY` when another process kept the lock
-    /// for longer than the busy timeout.
+    /// As [`Pool::begin`], and `SQLITE_BUSY`, or PostgreSQL's
+    /// `lock_not_available`, when another process kept the lock for longer than
+    /// the busy timeout.
     pub async fn begin_write(&self) -> Result<Tx<'static>, Error> {
         match self {
-            Self::Sqlite(pool) => pool.begin_with("BEGIN IMMEDIATE").await,
+            Self::Sqlite(pool) => pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map(Conn::SqliteTx)
+                .map(Tx),
+            Self::Postgres(pool) => postgres::begin_write(pool).await.map(Tx::on_postgres),
         }
-        .map(Conn::SqliteTx)
-        .map(Tx)
     }
 
     /// How many connections it holds, idle ones included.
@@ -296,6 +317,7 @@ impl Pool {
     pub fn size(&self) -> u32 {
         match self {
             Self::Sqlite(pool) => pool.size(),
+            Self::Postgres(pool) => pool.size(),
         }
     }
 
@@ -304,6 +326,7 @@ impl Pool {
     pub fn num_idle(&self) -> usize {
         match self {
             Self::Sqlite(pool) => pool.num_idle(),
+            Self::Postgres(pool) => pool.num_idle(),
         }
     }
 
@@ -311,6 +334,7 @@ impl Pool {
     pub async fn close(&self) {
         match self {
             Self::Sqlite(pool) => pool.close().await,
+            Self::Postgres(pool) => pool.close().await,
         }
     }
 
@@ -319,6 +343,7 @@ impl Pool {
     pub fn is_closed(&self) -> bool {
         match self {
             Self::Sqlite(pool) => pool.is_closed(),
+            Self::Postgres(pool) => pool.is_closed(),
         }
     }
 }
@@ -327,6 +352,7 @@ impl<'c> Executor<'c> for &'c Pool {
     fn handle(self) -> Handle<'c> {
         match self {
             Pool::Sqlite(pool) => Handle::SqlitePool(pool),
+            Pool::Postgres(pool) => Handle::Postgres(On::Pool(pool)),
         }
     }
 }
@@ -339,20 +365,36 @@ pub enum Conn<'c> {
     SqlitePooled(PoolConnection<Sqlite>),
     /// A SQLite transaction.
     SqliteTx(Transaction<'c, Sqlite>),
+    /// A pooled PostgreSQL connection.
+    PostgresPooled(PoolConnection<Postgres>),
+    /// A PostgreSQL transaction.
+    PostgresTx {
+        /// sqlx's.
+        tx: Transaction<'c, Postgres>,
+        /// Whether a statement in it failed, one undone with its savepoint not
+        /// counted: nothing of the transaction can be kept then.
+        failed: bool,
+    },
 }
 
 impl Conn<'_> {
-    /// Begins a transaction, or a savepoint when this is one already.
+    /// Begins a transaction as [`Pool::begin`] does, or a savepoint when this is
+    /// one already.
     ///
     /// # Errors
     /// Returns sqlx's error when the statement that begins it fails.
     pub async fn begin(&mut self) -> Result<Tx<'_>, Error> {
         match self {
-            Self::SqlitePooled(conn) => conn.begin().await,
-            Self::SqliteTx(tx) => tx.begin().await,
+            Self::SqlitePooled(conn) => conn.begin().await.map(Conn::SqliteTx).map(Tx),
+            Self::SqliteTx(tx) => tx.begin().await.map(Conn::SqliteTx).map(Tx),
+            Self::PostgresPooled(conn) => conn
+                .begin_with(postgres::BEGIN_READ)
+                .await
+                .map(Tx::on_postgres),
+            Self::PostgresTx { tx, failed } => {
+                postgres::noted(tx.begin().await, failed).map(Tx::on_postgres)
+            }
         }
-        .map(Conn::SqliteTx)
-        .map(Tx)
     }
 
     /// How many prepared statements it keeps, for the tests that count them.
@@ -361,16 +403,20 @@ impl Conn<'_> {
         match self {
             Self::SqlitePooled(conn) => conn.cached_statements_size(),
             Self::SqliteTx(tx) => tx.cached_statements_size(),
+            Self::PostgresPooled(conn) => conn.cached_statements_size(),
+            Self::PostgresTx { tx, .. } => tx.cached_statements_size(),
         }
     }
 }
 
 impl<'c> Executor<'c> for &'c mut Conn<'_> {
     fn handle(self) -> Handle<'c> {
-        Handle::SqliteConn(match self {
-            Conn::SqlitePooled(conn) => conn,
-            Conn::SqliteTx(tx) => tx,
-        })
+        match self {
+            Conn::SqlitePooled(conn) => Handle::SqliteConn(conn),
+            Conn::SqliteTx(tx) => Handle::SqliteConn(tx),
+            Conn::PostgresPooled(conn) => Handle::Postgres(On::Conn(conn)),
+            Conn::PostgresTx { tx, failed } => Handle::Postgres(On::Tx(tx, failed)),
+        }
     }
 }
 
@@ -380,16 +426,26 @@ impl<'c> Executor<'c> for &'c mut Conn<'_> {
 #[derive(Debug)]
 pub struct Tx<'c>(Conn<'c>);
 
+impl<'c> Tx<'c> {
+    fn on_postgres(tx: Transaction<'c, Postgres>) -> Self {
+        Self(Conn::PostgresTx { tx, failed: false })
+    }
+}
+
 impl Tx<'_> {
     /// Keeps what the transaction did.
     ///
     /// # Errors
     /// Returns sqlx's error when `COMMIT` fails, and [`Error::Protocol`] when
-    /// the connection was swapped for one in no transaction.
+    /// the connection was swapped for one in no transaction. On PostgreSQL also
+    /// when a statement in it failed: that undoes the whole transaction there,
+    /// where SQLite undoes the statement. A savepoint keeps the rest, one that
+    /// [`Conn::begin`] began: a `SAVEPOINT` sent as a statement is not seen here.
     pub async fn commit(self) -> Result<(), Error> {
         match self.0 {
             Conn::SqliteTx(tx) => tx.commit().await,
-            Conn::SqlitePooled(_) => Err(not_a_transaction()),
+            Conn::PostgresTx { tx, failed } => postgres::commit(tx, failed).await,
+            Conn::SqlitePooled(_) | Conn::PostgresPooled(_) => Err(not_a_transaction()),
         }
     }
 
@@ -401,7 +457,8 @@ impl Tx<'_> {
     pub async fn rollback(self) -> Result<(), Error> {
         match self.0 {
             Conn::SqliteTx(tx) => tx.rollback().await,
-            Conn::SqlitePooled(_) => Err(not_a_transaction()),
+            Conn::PostgresTx { tx, .. } => tx.rollback().await,
+            Conn::SqlitePooled(_) | Conn::PostgresPooled(_) => Err(not_a_transaction()),
         }
     }
 }
@@ -431,7 +488,31 @@ impl DerefMut for Tx<'_> {
 pub enum Row {
     /// SQLite's.
     Sqlite(SqliteRow),
+    /// PostgreSQL's.
+    Postgres(PgRow),
 }
+
+/// A type a column reads as, whichever the backend.
+pub trait Column<'r>:
+    Decode<'r, Sqlite> + Type<Sqlite> + Decode<'r, Postgres> + Type<Postgres>
+{
+}
+
+impl<'r, T> Column<'r> for T where
+    T: Decode<'r, Sqlite> + Type<Sqlite> + Decode<'r, Postgres> + Type<Postgres>
+{
+}
+
+/// What names a column of a [`Row`]: its name or its position.
+pub trait ColumnKey: ColumnIndex<SqliteRow> + ColumnIndex<PgRow> {}
+
+impl<I: ColumnIndex<SqliteRow> + ColumnIndex<PgRow>> ColumnKey for I {}
+
+/// A type a whole [`Row`] reads as: a struct that derives `sqlx::FromRow`, or a
+/// tuple of its columns.
+pub trait FromAnyRow: for<'r> FromRow<'r, SqliteRow> + for<'r> FromRow<'r, PgRow> {}
+
+impl<T> FromAnyRow for T where T: for<'r> FromRow<'r, SqliteRow> + for<'r> FromRow<'r, PgRow> {}
 
 impl Row {
     /// The value of a column, by name or position.
@@ -443,11 +524,12 @@ impl Row {
     #[track_caller]
     pub fn get<'r, T, I>(&'r self, index: I) -> T
     where
-        T: Decode<'r, Sqlite> + Type<Sqlite>,
-        I: ColumnIndex<SqliteRow>,
+        T: Column<'r>,
+        I: ColumnKey,
     {
         match self {
             Self::Sqlite(row) => row.get(index),
+            Self::Postgres(row) => row.get(index),
         }
     }
 
@@ -458,11 +540,12 @@ impl Row {
     /// its value is not a `T`.
     pub fn try_get<'r, T, I>(&'r self, index: I) -> Result<T, Error>
     where
-        T: Decode<'r, Sqlite> + Type<Sqlite>,
-        I: ColumnIndex<SqliteRow>,
+        T: Column<'r>,
+        I: ColumnKey,
     {
         match self {
             Self::Sqlite(row) => row.try_get(index),
+            Self::Postgres(row) => row.try_get(index),
         }
     }
 
@@ -471,9 +554,10 @@ impl Row {
     ///
     /// # Errors
     /// Returns sqlx's error when the row is not a `T`.
-    pub fn decode<T: for<'r> FromRow<'r, SqliteRow>>(&self) -> Result<T, Error> {
+    pub fn decode<T: FromAnyRow>(&self) -> Result<T, Error> {
         match self {
             Self::Sqlite(row) => T::from_row(row),
+            Self::Postgres(row) => T::from_row(row),
         }
     }
 }
@@ -583,6 +667,13 @@ impl<'q> Query<'q> {
         let done = match executor.handle() {
             Handle::SqlitePool(pool) => sqlx::Executor::execute(pool, self).await,
             Handle::SqliteConn(conn) => sqlx::Executor::execute(conn, self).await,
+            // Boxed here and below: the futures of the many calls on SQLite
+            // would hold it otherwise.
+            Handle::Postgres(on) => {
+                return Box::pin(postgres::execute(on, self))
+                    .await
+                    .map(|rows_affected| QueryResult { rows_affected });
+            }
         }?;
         Ok(QueryResult {
             rows_affected: done.rows_affected(),
@@ -626,13 +717,17 @@ impl<'q> Query<'q> {
         let row = match executor.handle() {
             Handle::SqlitePool(pool) => sqlx::Executor::fetch_optional(pool, self).await,
             Handle::SqliteConn(conn) => sqlx::Executor::fetch_optional(conn, self).await,
+            Handle::Postgres(on) => {
+                let row = Box::pin(postgres::fetch_optional(on, self)).await?;
+                return Ok(row.map(Row::Postgres));
+            }
         }?;
         Ok(row.map(Row::Sqlite))
     }
 
     /// The rows, each through `read`, in the one stream every `fetch` and
     /// `fetch_all` is.
-    fn stream<'e, 'c: 'e, T: 'e>(
+    fn stream<'e, 'c: 'e, T: Send + 'e>(
         self,
         executor: impl Executor<'c>,
         read: impl Fn(Row) -> Result<T, Error> + Send + 'e,
@@ -643,6 +738,7 @@ impl<'q> Query<'q> {
         let rows = match executor.handle() {
             Handle::SqlitePool(pool) => sqlx::Executor::fetch(pool, self),
             Handle::SqliteConn(conn) => sqlx::Executor::fetch(conn, self),
+            Handle::Postgres(on) => return postgres::stream(on, self, read),
         };
         rows.map(move |row| read(Row::Sqlite(row?))).boxed()
     }
@@ -658,7 +754,7 @@ impl<'q, T> QueryAs<'q, T> {
 
 impl<'q, T> QueryAs<'q, T>
 where
-    T: Send + Unpin + for<'r> FromRow<'r, SqliteRow>,
+    T: Send + Unpin + FromAnyRow,
 {
     /// Streams the rows. The statement runs once the stream is polled.
     pub fn fetch<'e, 'c: 'e>(self, executor: impl Executor<'c>) -> BoxStream<'e, Result<T, Error>>
@@ -707,7 +803,7 @@ impl<'q, T> QueryScalar<'q, T> {
 impl<'q, T> QueryScalar<'q, T>
 where
     T: Send + Unpin,
-    (T,): for<'r> FromRow<'r, SqliteRow>,
+    (T,): FromAnyRow,
 {
     /// Streams the values. The statement runs once the stream is polled.
     pub fn fetch<'e, 'c: 'e>(self, executor: impl Executor<'c>) -> BoxStream<'e, Result<T, Error>>

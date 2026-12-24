@@ -141,7 +141,6 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use crate::database::BackendParts;
     use crate::{Database, sql};
 
     /// The checkpoint sequence number in the WAL file's header (offset 12,
@@ -195,7 +194,7 @@ mod tests {
     async fn the_writer_never_checkpoints_inside_a_commit() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = file_db(dir.path()).await;
-        let BackendParts::Sqlite(parts) = &db.backend;
+        let parts = db.backend.sqlite().expect("SQLite");
         let held = parts
             .checkpointer
             .acquire()
@@ -248,7 +247,7 @@ mod tests {
     async fn the_task_checkpoints_once_the_log_passes_the_threshold() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = file_db(dir.path()).await;
-        let BackendParts::Sqlite(parts) = &db.backend;
+        let parts = db.backend.sqlite().expect("SQLite");
         let before = log_restarts(dir.path());
         write_frames(&db, 1_500).await;
         let restarted = tokio::time::timeout(Duration::from_secs(10), async {
@@ -276,7 +275,7 @@ mod tests {
         let db = file_db(dir.path()).await;
         write_frames(&db, 300).await;
 
-        let BackendParts::Sqlite(parts) = &db.backend;
+        let parts = db.backend.sqlite().expect("SQLite");
         let running = parts.checkpoints.turn.lock().await;
         let mut truncate = tokio::spawn({
             let db = db.clone();
@@ -327,7 +326,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = file_db(dir.path()).await;
         write_frames(&db, 1_500).await;
-        let BackendParts::Sqlite(parts) = &db.backend;
+        let parts = db.backend.sqlite().expect("SQLite");
         let holders = Arc::strong_count(&parts.checkpoints);
         db.close().await;
         assert!(parts.checkpointer.is_closed());

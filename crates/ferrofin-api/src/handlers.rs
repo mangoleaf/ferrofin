@@ -1063,11 +1063,14 @@ pub const VERIFIED_SUBSYSTEMS_AGAINST_EARLIER_PIN: &[(&str, &str)] = &[];
 /// which of a series timer's recordings a starting capture deletes past its
 /// "Keep up to", and `direct-recording` how the DVR copies an unshared tuner
 /// URL and how that copy's end settles the timer (completed, or failed and
-/// retried), which no HTTP response describes either. `outbound-http` is what
-/// the requests Ferrofin sends where upstream sends them through
-/// `NamedClient.Default` carry (their headers) and which redirects they
-/// follow, which shows only where a response carries what such a request got
-/// back: the remote static stream, and the Live TV source operations' errors.
+/// retried), which no HTTP response describes either. `live-stream-probe` is
+/// what an opened Live TV stream's probe writes onto its media source and how
+/// long it is kept, which the operations that open one share and whose rows do
+/// not exist yet. `outbound-http` is what the requests Ferrofin sends where
+/// upstream sends them through `NamedClient.Default` carry (their headers) and
+/// which redirects they follow, which shows only where a response carries what
+/// such a request got back: the remote static stream, and the Live TV source
+/// operations' errors.
 /// `metadata-refresh` is
 /// which metadata and image providers an item's refresh runs, in which order
 /// and with what lookup, the Identify case first, shared by Identify → Apply,
@@ -1121,6 +1124,7 @@ pub const SUBSYSTEM_KEYS: &[&str] = &[
     "recording-images",
     "recording-keep-up-to",
     "direct-recording",
+    "live-stream-probe",
     "outbound-http",
     "metadata-refresh",
     "metadata-providers",
@@ -1769,6 +1773,43 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
             "A tuner answering an error status fails the attempt, which retries; upstream never \
              checks the status, records the error body as the programme and settles it \
              Completed. Jellyfin bug not ported.",
+        ],
+    },
+    VerifiedSubsystem {
+        key: "live-stream-probe",
+        upstream_file: "Emby.Server.Implementations/Library/LiveStreamHelper.cs",
+        upstream_method: "AddMediaInfoWithProbe",
+        ferrofin: "ferrofin-core media_source_manager.rs add_media_info_with_probe, as \
+                   open_live_stream calls it (OpenLiveStreamInternal: the open token for a cache \
+                   key, the probe delay on): the probe kept in \
+                   {cache}/mediainfo/{md5 of the open token}.json is used without a wait or a \
+                   probe, else the stream is given max(3000 ms, its AnalyzeDurationMs) to fill, \
+                   probed with a 3000 ms analyze duration and the result written to that file -> \
+                   apply_probed_media_info (the first video and the first audio stream, each \
+                   with index -1 and no language, the nine probed members, no default subtitle, \
+                   no runtime for a source that had none, the width's bitrate for a video \
+                   without one, IsAVC cleared, InferTotalBitrate forced) -> add_media_info when \
+                   the probe fails (OpenLiveStreamInternal's catch). Checked live against a stock \
+                   12.4 container on one synthetic M3U tuner: the same file name for the same \
+                   channel, each server reading the other's file, and the tune after a restart \
+                   without the wait on both.",
+        date: "2026-12-24",
+        divergences: &[
+            "The file holds the nine members that are read back (Bitrate, Container, Formats, \
+             MediaStreams, RunTimeTicks, Size, Timestamp, Video3DFormat, VideoType) and defaults \
+             for the rest. Upstream writes the whole MediaInfo, whose Path is the tuner's URL, and \
+             so often the provider's credentials, for a stream that is not shared.",
+            "A file last written more than 30 days ago is not read. Upstream reads it until \
+             \"Clean Cache Directory\", which deletes it at that age, has run.",
+            "A probe that names a container and neither video nor audio is not kept, nor read \
+             from a file, so the next open probes again. Upstream keeps it for the 30 days. \
+             Jellyfin bug not ported.",
+            "The file is replaced whole (a temporary file renamed over it), also one that does \
+             not parse. Upstream writes over it in place without truncating it, so one longer \
+             than the new probe stays unreadable. Jellyfin bug not ported.",
+            "When the file cannot be written, the open keeps what the probe found and logs a \
+             warning. Upstream's write throws, and the open falls back to the tuner's own info. \
+             Jellyfin bug not ported.",
         ],
     },
     VerifiedSubsystem {
@@ -3291,7 +3332,13 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    reader skip. An item the provider manager refreshes (a box set, a playlist, \
                    a person, genre or studio, a virtual season or episode): ferrofin-providers \
                    provider_manager.rs \
-                   refresh_item (the chosen ids stored first, RemoveImages under \
+                   refresh_item (metadata_sources and fetch_remote_metadata run the built-in \
+                   and the plugins' sources by the scan's own provider_order and fold, \
+                   remote_fold.rs, a named plugin only for the kinds it declares, as \
+                   IRemoteMetadataProvider is typed by the item's, and one without \
+                   provider-info only for a box set, person, season or episode; an item in no library \
+                   takes the server-wide MetadataOptions, as GetLibraryOptions gives it a new \
+                   LibraryOptions; the chosen ids stored first, RemoveImages under \
                    RemoveOldMetadata with ReplaceAllImages by local_images/merge.rs \
                    remove_images over the item's metadata folders and, when \
                    image_save.rs ImageFileSaver::beside_art says its art is saved beside it \
@@ -3391,12 +3438,14 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    ApplySearchResult, \
                    GetProviders, RefreshWithProviders, \
                    GetNonLocalImageProviders, ProviderManager.RefreshItem, \
-                   GetMetadataProvidersInternal and GetImageProvidersInternal, and \
+                   GetMetadataProvidersInternal and GetImageProvidersInternal, \
+                   LibraryManager.GetLibraryOptions, \
+                   BaseItemManager.IsMetadataFetcherEnabled, and \
                    ItemImageProvider.RemoveImages and RefreshImages at the pinned v12.4 tag. What TheMovieDb's \
                    movie, series, season and episode providers answer is the \
                    metadata-providers row's; what the other providers answer (gl-1815) and how \
                    the answers merge field by field (gl-1813) are not part of this row.",
-        date: "2026-11-26",
+        date: "2026-12-24",
         divergences: &[
             "A full refresh that changes nothing saves a row with a generated Primary for its \
              DateLastRefreshed stamp before the closing pass draws it, so a draw that then \
@@ -3417,8 +3466,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              again at the scan after (refresh_plan.rs probe_changed, RefreshReason::Timestamp); upstream's \
              ProbeProvider.HasChanged has no such arm, as its probe always stored the value. \
              Owner decision 2026-11-28 (gl-2040).",
-            "An item the provider manager refreshes (a box set, person, genre, studio, or \
-             virtual season or episode) asks no plugin metadata source. Fix path: gl-1773.",
+            "The scan asks a named plugin about every kind its library does not turn it off \
+             for, not only the kinds it declares; upstream's providers are typed by kind. Fix \
+             path: gl-2273.",
             "An item the provider manager refreshes runs no local image provider \
              (ValidateImages), except for a virtual season, whose refresh registers new \
              files but does not count a stored image whose file is gone (the save drops \
@@ -4629,10 +4679,10 @@ const LEGACY_HLS_AUDIO_KEEP_ALIVE: &str = "The job whose playlist's file stem pr
 macro_rules! remote_image_provider_divergences {
     ($($own:expr),* $(,)?) => {
         &[
-            "TheTVDB (series, seasons and episodes) and fanart.tv (movies, trailers, series, \
-             seasons, artists and albums) are listed and asked too: Ferrofin compiles its remote \
-             providers in (CLAUDE.md, Current scope), where stock v12.4 lists them only with \
-             jellyfin-plugin-tvdb and jellyfin-plugin-fanart installed.",
+            "TheTVDB (series, seasons and episodes) and fanart.tv (movies, box sets, music \
+             videos, series, seasons, artists and albums) are listed and asked too: Ferrofin \
+             compiles its remote providers in (CLAUDE.md, Current scope), where stock v12.4 \
+             lists them only with jellyfin-plugin-tvdb and jellyfin-plugin-fanart installed.",
             "TheTVDB's movie and person image providers (TvdbMovieImageProvider, \
              TvdbPersonImageProvider) are not ported, so a movie or a person lists no TheTVDB \
              where the plugin offers its artwork. Fix paths: gl-1405 (movies), gl-1124 \
@@ -4640,8 +4690,6 @@ macro_rules! remote_image_provider_divergences {
             "fanart.tv's provider is named FanArt (in the provider list and each candidate's \
              ProviderName), where every provider of the Fanart plugin is named Fanart. Fix path: \
              gl-1990.",
-            "fanart.tv's movie artwork is offered for movies and trailers, where the plugin's \
-             MovieProvider supports movies, box sets and music videos. Fix path: gl-1991.",
             "A season's fanart.tv and TheMovieDb providers, which tie on IHasOrder (1), are \
              listed and asked TheMovieDb first when no image order is saved; Jellyfin registers \
              plugin assemblies first, so with the Fanart plugin it lists Fanart first (seen on \
@@ -9931,8 +9979,10 @@ pub const VERIFIED: &[Verified] = &[
          Image Location hand their per-item work no token, and Optimize database checks only \
          before its first statement (gl-2006). The guide refresh writes a tuner's channels, \
          and a listings provider's airings, as one write each and checks before it, where \
-         upstream checks before each channel (gl-2006). The extensions' and WASM bodies \
-         check none (gl-2005). Fix path: gl-2005 and gl-2006; the value is a candidate \
+         upstream checks before each channel (gl-2006). The compiled-in extensions check \
+         where their plugins do (gl-2005): LDAP-Auth's profile image task nowhere, so its \
+         run is cut off after the wait where upstream's goes on to its end and is recorded \
+         Completed. Fix path: gl-2006, after which the wait can go; the value is a candidate \
          setting (gl-1710).",
             "Optimize database records a run stopped before its optimisation Cancelled; \
          upstream's catch (Exception) around RunScheduledOptimisation swallows the \
@@ -10038,7 +10088,8 @@ pub const VERIFIED: &[Verified] = &[
          Cancelling until \
          ValidateMediaLibraryInternal returns, however long. The scan queue still starts the \
          new scan after the stopping one. Fix path: the wait goes once every task body \
-         stops on its own (gl-2005, gl-2006); its value is a candidate setting (gl-1710).",
+         whose upstream passes its token to its work does so too (gl-2006); its value is a \
+         candidate setting (gl-1710).",
             "The 401 (no or bad token) and 403 (not an administrator) bodies are Ferrofin's \
          error shape, not upstream's. Fix path: gl-666.",
         ],
@@ -10250,21 +10301,21 @@ pub const VERIFIED: &[Verified] = &[
                MetadataOptions order, IHasOrder, registration; fetched_image_types in the image \
                fetchers' order, the extractors last; the similarity providers \
                remote first, only the local ones ticked) → ferrofin-model configuration.rs \
-               default_image_options (TypeOptions.DefaultImageOptions)",
-        date: "2026-12-23",
+               default_image_options (TypeOptions.DefaultImageOptions). The image fetchers \
+               and image types of a movie, a box set, a music video, an artist and an album \
+               compared live on 12.4 with Fanart 15.0.0.0 installed",
+        date: "2026-12-24",
         divergences: &[
-            "TheTVDB (series, seasons and episodes), fanart.tv (movies, series and seasons), \
-             Open Subtitles, LrcLib Lyrics and Intro Skipper are listed, and the image types \
-             the first two supply are supported, without a plugin installed: Ferrofin \
-             compiles them in (CLAUDE.md, Current scope), where stock v12.4 lists them only \
-             with their plugins.",
+            "TheTVDB (series, seasons and episodes), fanart.tv (movies, box sets, music videos, \
+             series, seasons, artists and albums), Open Subtitles, LrcLib Lyrics and Intro \
+             Skipper are listed, and the image types the first two supply are supported, \
+             without a plugin installed: Ferrofin compiles them in (CLAUDE.md, Current scope), \
+             where stock v12.4 lists them only with their plugins.",
             "TheTVDB plugin's movie providers and its Missing Episode Fetcher (series) are not \
              ported, so neither is listed where Jellyfin with the plugin lists them. Fix \
              paths: gl-1405 (movies), gl-2254 (missing episodes).",
             "fanart.tv is named FanArt, where the Fanart plugin's providers are named Fanart. \
              Fix path: gl-1990.",
-            "fanart.tv is not listed for box sets, music videos, artists and albums, nor the \
-             image types only it supplies, where the plugin supports them. Fix path: gl-1991.",
             "A season's fanart.tv and TheMovieDb providers, which tie on IHasOrder (1), are \
              listed TheMovieDb first, and the season's SupportedImageTypes in that order; \
              Jellyfin registers plugin assemblies first, so with the Fanart plugin it lists \
@@ -10581,7 +10632,8 @@ pub const VERIFIED: &[Verified] = &[
                tvdb_image_language, NormalizeToJellyfin's culture match and its zhtw, pt and \
                por overrides), fanart_images and fanart_season_images through fanart.rs \
                (jellyfin-plugin-fanart 15, the release Jellyfin 12.4's plugin catalogue \
-               installs: MovieProvider, SeriesProvider, SeasonProvider, ArtistProvider and \
+               installs: MovieProvider for a movie, a box set by its TMDb collection id and \
+               a music video, SeriesProvider, SeasonProvider, ArtistProvider and \
                AlbumProvider, their Order 1, 1, 1, 0 and 1; each array's fixed width and \
                height, a series or season thumb added before 2016-01-08 at 500x281, the \
                series leg's season filter, the URL as given and its /bigpreview/ twin as \
@@ -10597,7 +10649,7 @@ pub const VERIFIED: &[Verified] = &[
                StudiosImageProvider through studios.rs, GetComparableName against the \
                repository's thumbs.txt, kept a day). Compared at the pinned v12.4 tag, and \
                live on 12.4 with Fanart 15.0.0.0 installed",
-        date: "2026-12-23",
+        date: "2026-12-24",
         divergences: REMOTE_IMAGES_DIVERGENCES,
         refs: &[],
     },
@@ -10614,7 +10666,7 @@ pub const VERIFIED: &[Verified] = &[
                GetSupportedImages, RemoteImageSource::supported_images, each list verbatim \
                from the C# provider). Compared at the pinned v12.4 tag, and live on 12.4 \
                with Fanart 15.0.0.0 installed",
-        date: "2026-11-26",
+        date: "2026-12-24",
         divergences: REMOTE_IMAGE_PROVIDERS_DIVERGENCES,
         refs: &[],
     },

@@ -1952,10 +1952,8 @@ impl UserManager for FerrofinUserManager {
             .accepted_cast_receiver_id(config.cast_receiver_id.as_deref())
             .await;
 
-        // One writer transaction, as upstream's single `SaveChangesAsync`. It
-        // starts with the UPDATE, so it holds the write lock from its first
-        // statement and never reads a snapshot a scan write could invalidate.
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        // One writer transaction, as upstream's single `SaveChangesAsync`.
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         sql::query(
             r#"UPDATE "Users" SET
                 "AudioLanguagePreference" = ?2, "PlayDefaultAudioTrack" = ?3,
@@ -2089,7 +2087,7 @@ impl UserManager for FerrofinUserManager {
         std::fs::write(&dest, content)
             .map_err(|e| ServiceError::backend(format!("write profile image: {e}")))?;
         // One image per user: replace any existing row (unique index on UserId).
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         user_repository::replace_profile_image(&mut tx, &user.id, &dest.to_string_lossy())
             .await
             .map_err(db_err)?;
@@ -2101,7 +2099,7 @@ impl UserManager for FerrofinUserManager {
     async fn clear_profile_image(&self, user: &UserEntity) -> Result<(), ServiceError> {
         // `DeleteUserImage`: delete the file, then the row. The row delete is held
         // open so a failure C# lets escape keeps it, as upstream does.
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let path = user_repository::delete_profile_image(&mut *tx, &user.id)
             .await
             .map_err(db_err)?;

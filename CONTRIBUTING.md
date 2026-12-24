@@ -221,9 +221,10 @@ migration lock is a no-op. Only SQLite's own file locks apply. Write for that:
   until its pod goes.
 - **Keep write transactions short.** The other version waits 30 seconds for the write lock (the
   busy timeout), then its request fails.
-- **A repair's transaction that reads before it writes takes the lock first**
-  (`Pool::begin_write`). A deferred one fails at once with `SQLITE_BUSY_SNAPSHOT`
-  if the previous version commits in between, whatever the busy timeout, and fails the boot.
+- **Every write transaction takes the lock first** (`db.writer().begin_write()`; a test refuses
+  `begin()` on the writer). A deferred one that reads before it writes fails at once with
+  `SQLITE_BUSY_SNAPSHOT` if the previous version commits in between, whatever the busy timeout, and
+  fails the boot.
 - **Never answer this with a refusal or a process-long lock.** With `maxUnavailable: 0` the old
   pod stays until the new one is ready, so a new pod that waits for the old one to leave never
   starts. Boot-time safety checks need a fallback that cannot wedge a rollout, plus a warning.
@@ -233,6 +234,38 @@ migration lock is a no-op. Only SQLite's own file locks apply. Write for that:
 
 Nothing tests two versions running against one database at the same time, so a review is the
 only check on this.
+
+### Both databases: every schema change is two files
+
+SQLite migrations are in `crates/ferrofin-db/migrations/`, PostgreSQL ones in
+`migrations-postgres/` beside it. The PostgreSQL chain starts with `0064_baseline.sql`, which
+creates what the SQLite chain up to `0064` leaves. From there on:
+
+- **A migration has a file of the same number in both** (`tests/migration_versions.rs`). Where
+  one database needs no change, its file is a comment that says why. A PostgreSQL file without
+  SQL is also listed in the test with its reason. Where the SQLite file calls a Rust function
+  (`ferrofin_sort_name`, …) or a Rust step follows it, do that work in Rust from
+  `postgres::schema::migrate`.
+- **Both leave the same schema.** `tests/postgres_schema.rs` compares them, and has lists for the
+  differences below. On PostgreSQL:
+  - a column has the type of the Rust field that reads it: `i64` is `BIGINT`, `i32` `INTEGER`,
+    `bool` `BOOLEAN`, `f64` `DOUBLE PRECISION`, `Vec<u8>` `BYTEA`, and everything else, GUIDs and
+    dates included, `TEXT COLLATE "C"`. The comparison cannot see a wrong integer type; reading a
+    row does (`tests/postgres_entities.rs`);
+  - an index column is `NULLS FIRST`, or `DESC NULLS LAST`, and a foreign key is `DEFERRABLE`;
+  - a table whose rows are read in `rowid` order gets a `"FerrofinSeq"` column;
+  - no name is longer than 63 bytes: a longer index name is shortened.
+- **A row that a migration inserts is also listed in `postgres::schema::SEEDED_ROWS`.** A database
+  with any other row in it does not count as new.
+- **A released file of either is never edited, comments included** (`tests/migration_immutability.rs`
+  pins both and says how to add a line).
+- **On PostgreSQL, a statement that waits for a table's lock stops every later query on that
+  table, reads too.** So it gives up after a few seconds, its migration is rolled back, and the
+  boot tries again (`postgres/schema.rs` has the numbers). A migration keeps the locks it
+  already has while it waits for the next one, so change one table per migration where you can.
+  No file may start with `-- no-transaction`, so `CREATE INDEX CONCURRENTLY` is out.
+- **Run the PostgreSQL tests** with a server of your own: `src/test_support/postgres.rs` says how.
+  Without `FERROFIN_TEST_DATABASE_URL` they pass without testing anything.
 
 ## Commits: Conventional Commits + sign-off
 
