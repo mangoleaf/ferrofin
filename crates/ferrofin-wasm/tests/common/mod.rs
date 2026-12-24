@@ -41,6 +41,39 @@ pub fn one_shot_http(
     (format!("http://{addr}/hook"), handle)
 }
 
+/// The real plugin manager over `plugins` installed in `dir`, able to
+/// uninstall them; its own state goes in `dir/manager`.
+pub fn installed_plugins(
+    dir: &std::path::Path,
+    plugins: Vec<ferrofin_traits::plugins::RegisteredPlugin>,
+) -> ferrofin_core::plugin_manager::FerrofinPluginManager {
+    ferrofin_core::plugin_manager::FerrofinPluginManager::new(plugins, dir.join("manager"))
+        .with_installer(
+            dir.to_path_buf(),
+            Arc::new(ferrofin_wasm::WasmArtifactValidator::new(
+                &ferrofin_wasm::WasmSettings::default(),
+            )),
+            Arc::new(NoLifecycle),
+        )
+}
+
+/// A lifecycle that never restarts anything.
+struct NoLifecycle;
+
+#[async_trait::async_trait]
+impl ferrofin_core::system_manager::LifecycleController for NoLifecycle {
+    async fn stop(&self, _restart: bool) -> Result<(), ServiceError> {
+        Ok(())
+    }
+    fn has_pending_restart(&self) -> bool {
+        false
+    }
+    fn mark_restart_required(&self) {}
+    fn is_shutting_down(&self) -> bool {
+        false
+    }
+}
+
 /// A plugin manager stub: every plugin enabled, canned config JSON.
 pub struct EnabledStub(pub Vec<u8>);
 
@@ -284,6 +317,9 @@ impl LibraryManager for OneMovieLibrary {
 pub struct RecordingSegments {
     pub deleted: Mutex<Vec<(Uuid, String)>>,
     pub created: Mutex<Vec<(MediaSegmentDto, String)>>,
+    /// A plugin uninstalled just before a producer's output is kept, which is
+    /// after the write passed the host's installed-and-enabled check.
+    pub uninstalls: Option<(Arc<dyn PluginManager>, Uuid)>,
 }
 
 #[async_trait::async_trait]
@@ -319,6 +355,20 @@ impl MediaSegmentManager for RecordingSegments {
             .unwrap()
             .push((item_id, provider_id.to_owned()));
         Ok(())
+    }
+    async fn replace_loaded_producer_segments(
+        &self,
+        item_id: Uuid,
+        provider: Arc<dyn ferrofin_traits::media_segments::MediaSegmentProvider>,
+        segments: &[MediaSegmentDto],
+    ) -> Result<(), ServiceError> {
+        if let Some((plugins, id)) = &self.uninstalls {
+            plugins.remove_plugin(*id).await?;
+        }
+        provider.cache_segments(item_id, segments).await?;
+        let id = ferrofin_traits::media_segments::media_segment_provider_id(provider.name());
+        self.replace_producer_segments(item_id, &id, None, segments)
+            .await
     }
     async fn get_segments(
         &self,
