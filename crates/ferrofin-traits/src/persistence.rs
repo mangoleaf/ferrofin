@@ -1417,6 +1417,24 @@ pub trait ItemPersistenceService: Send + Sync {
         Ok(())
     }
 
+    /// [`Self::save_item_images`], but only while the item's images are still
+    /// exactly `expected`, as [`Self::scan_stored_links`] lists them: the same
+    /// number, in the same order, each with the same path, type, date, width,
+    /// height and blurhash. The comparison and the write are one step, so an
+    /// image stored since that read is never deleted. Returns whether the
+    /// images were saved; `false` changes nothing. Callers read again and retry
+    /// on `false`, so rows nobody changed must compare equal to that read.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Backend`] on a storage failure.
+    async fn save_item_images_if_unchanged(
+        &self,
+        item_id: Uuid,
+        expected: &[ItemImageInfo],
+        images: &[ItemImageInfo],
+    ) -> Result<bool, ServiceError>;
+
     /// Adds `image` to the item only while it has no image of that type,
     /// leaving every other row alone: upstream's `if (!item.HasImage(type))
     /// item.SetImage(image, 0)`, decided by the write itself so an image

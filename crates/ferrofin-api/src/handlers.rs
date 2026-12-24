@@ -2337,6 +2337,10 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    edit save), with image_metadata.rs fill_image_metadata (the scan's too: \
                    0x0 when the size cannot be read, an empty blurhash when it cannot be \
                    computed), dating it by its file and dropping one whose file is gone, \
+                   the rows written only while they are the ones it read, else read and \
+                   changed again (edit_stored_images over \
+                   ItemPersistenceService::save_item_images_if_unchanged), since \
+                   SaveImagesAsync writes the item's one list as it is at the save, \
                    and what a symbolic link counts as where the local image providers list a \
                    folder (ferrofin-providers local_images/directory_service.rs \
                    FsDirectoryService, for a library's own folder and media locations and a \
@@ -2364,6 +2368,8 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    MediaBrowser.XbmcMetadata/Parsers/BaseNfoParser.cs (FetchThumbNode), \
                    MediaBrowser.Providers/Manager/MetadataService.cs (RefreshWithProviders' \
                    local-provider loop, MergePeople) and \
+                   Jellyfin.Server.Implementations/Item/ItemPersistenceService.cs \
+                   (SaveImagesAsync), \
                    Emby.Server.Implementations/Library/LibraryManager.cs \
                    (SavePeopleMetadataAsync, UpdateImagesAsync, ImageNeedsRefresh, \
                    RunMetadataSavers, UpdateItemsAsync, ConvertImageToLocal), \
@@ -2372,7 +2378,7 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    (UpdateToRepositoryAsync), Jellyfin.Api/Controllers/ItemUpdateController.cs \
                    (UpdateItem and its cascades' UpdateToRepositoryAsync(MetadataEdit)) and \
                    src/Jellyfin.Drawing/ImageProcessor.cs (GetImageBlurHash)",
-        date: "2026-12-23",
+        date: "2026-12-24",
         divergences: &[
             "A remote image row is not downloaded into a local file when its item is saved \
              (UpdateImagesAsync's ConvertImageToLocal): it stays a URL, downloaded when it is \

@@ -4138,6 +4138,14 @@ mod tests {
         ) -> Result<(), ServiceError> {
             self.write()
         }
+        async fn save_item_images_if_unchanged(
+            &self,
+            _: uuid::Uuid,
+            _: &[ferrofin_traits::options::ItemImageInfo],
+            _: &[ferrofin_traits::options::ItemImageInfo],
+        ) -> Result<bool, ServiceError> {
+            self.write().map(|()| true)
+        }
         async fn item_exists(&self, id: uuid::Uuid) -> Result<bool, ServiceError> {
             Ok(self.saved.lock().expect("saved").contains(&id))
         }
