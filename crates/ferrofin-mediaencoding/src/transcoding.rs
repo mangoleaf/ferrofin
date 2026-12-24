@@ -2,7 +2,6 @@
 
 mod ffmpeg_log;
 pub mod fs_wait;
-pub mod held_live_stream;
 pub mod limits;
 pub mod manager;
 pub mod progress;
@@ -11,9 +10,9 @@ pub mod segment_transcoder;
 pub mod throttler;
 pub mod tokio_segment_transcoder;
 
+pub use ferrofin_traits::held_live_stream::HeldLiveStream;
 pub(crate) use ffmpeg_log::shown_argument_line;
 pub use fs_wait::FsWaiter;
-pub use held_live_stream::HeldLiveStream;
 pub use limits::{StartFfmpegError, TRANSCODE_RETRY_AFTER_SECS, TranscodeLimits, TranscodeRefused};
 pub use manager::{
     FileCleaner, FsFileCleaner, HLS_PING_TIMEOUT_MS, NoopSessionReporter,

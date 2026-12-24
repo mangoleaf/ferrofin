@@ -1065,7 +1065,8 @@ pub const VERIFIED_SUBSYSTEMS_AGAINST_EARLIER_PIN: &[(&str, &str)] = &[];
 /// URL and how that copy's end settles the timer (completed, or failed and
 /// retried), which no HTTP response describes either. `live-stream-probe` is
 /// what an opened Live TV stream's probe writes onto its media source and how
-/// long it is kept, which the operations that open one share and whose rows do
+/// long it is kept, and what closes a stream whose open no client saw through,
+/// which the operations that open one share and whose rows do
 /// not exist yet. `outbound-http` is what the requests Ferrofin sends where
 /// upstream sends them through `NamedClient.Default` carry (their headers) and
 /// which redirects they follow, which shows only where a response carries what
@@ -1792,7 +1793,11 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    the probe fails (OpenLiveStreamInternal's catch). Checked live against a stock \
                    12.4 container on one synthetic M3U tuner: the same file name for the same \
                    channel, each server reading the other's file, and the tune after a restart \
-                   without the wait on both.",
+                   without the wait on both. The open around the probe \
+                   (Jellyfin.Api/Helpers/MediaInfoHelper.cs \
+                   OpenMediaSource) is compared for what closes a stream nobody took: \
+                   open_live_stream and handlers/media_info.rs open_media_source hold it in a \
+                   ferrofin-traits HeldLiveStream until hold_until_sent's body is read.",
         date: "2026-12-24",
         divergences: &[
             "The file holds the nine members that are read back (Bitrate, Container, Formats, \
@@ -1810,6 +1815,12 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
             "When the file cannot be written, the open keeps what the probe found and logs a \
              warning. Upstream's write throws, and the open falls back to the tuner's own info. \
              Jellyfin bug not ported.",
+            "An open whose client hangs up closes the stream, in the connect, the wait or the \
+             probe (open_live_stream) and up to the answer being sent (handlers/media_info.rs \
+             hold_until_sent), and so does one that fails once the tuner has answered. \
+             Upstream's MediaInfoHelper.OpenMediaSource opens with CancellationToken.None and \
+             closes neither: nobody has the stream's id, so the tuner stays taken until the \
+             server stops. Jellyfin bug not ported.",
         ],
     },
     VerifiedSubsystem {
@@ -2916,8 +2927,8 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    (AttachMediaSourceInfo and TryStreamCopy) and waits out BufferMs, which an \
                    opened Live TV source has only when its tuner gives one \
                    (GetMediaSourcesInternal's 1500 ms default is for listed sources); \
-                   the job (ferrofin-mediaencoding transcoding/manager.rs and \
-                   held_live_stream.rs) closes the stream once its ffmpeg has exited \
+                   the job (ferrofin-mediaencoding transcoding/manager.rs, holding a \
+                   ferrofin-traits HeldLiveStream) closes the stream once its ffmpeg has exited \
                    (StreamState.Dispose). Checked live with a synthetic M3U \
                    tuner.",
         date: "2026-12-24",

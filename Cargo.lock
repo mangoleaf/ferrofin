@@ -1934,6 +1934,7 @@ dependencies = [
  "ferrofin-keyframes",
  "ferrofin-model",
  "ferrofin-util",
+ "futures-util",
  "rstest",
  "serde",
  "serde_json",
