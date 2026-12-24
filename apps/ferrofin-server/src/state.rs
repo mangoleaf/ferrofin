@@ -880,11 +880,15 @@ pub async fn build_app_state(
         ferrofin_health::RELEASE_VERSION,
     ));
     // TheAudioDb — artist bio/genre + artist/album artwork by MusicBrainz id
-    // (built-in free key). Shared by the scan and the "Choose Image" methods.
-    let audiodb_client = Arc::new(match endpoints.audiodb.as_deref() {
+    // (built-in free key). Shared by the scan, the "Choose Image" methods and
+    // Identify. Its answers by id are kept for two days under
+    // `{cache}/audiodb-artist` and `{cache}/audiodb-album`, as Jellyfin keeps
+    // them.
+    let audiodb_client = match endpoints.audiodb.as_deref() {
         Some(base) => ferrofin_providers::AudioDbClient::with_base_url(base),
         None => ferrofin_providers::AudioDbClient::new(),
-    });
+    };
+    let audiodb_client = Arc::new(audiodb_client.with_cache_dir(cache_root.clone()));
     // fanart.tv — logos/clear-art/disc/banners keyed off the Tmdb/Imdb/Tvdb/
     // MusicBrainz ids. Built-in key works keyless; FERROFIN_FANART_KEY adds a
     // personal client_key. Shared by the scan and the "Choose Image" methods.
@@ -2041,7 +2045,7 @@ pub async fn build_app_state(
             ),
         )
         .with_config(Arc::clone(&config_trait))
-        .with_recording_paths(recording_paths),
+        .with_recording_paths(Arc::clone(&recording_paths)),
     );
     scanner = scanner
         .with_events(Arc::clone(&event_manager))
@@ -2085,6 +2089,8 @@ pub async fn build_app_state(
         .with_chapters(Arc::clone(&chapter_repository))
         // A merge re-points playlist and collection entries to the primary.
         .with_linked_children(Arc::clone(&linked_children_service))
+        // A delete spares the file Live TV is writing.
+        .with_recording_paths(recording_paths)
         // `Items/Root` creates the root on first use; `/Years/{year}` creates
         // the year on first use — both as Jellyfin does.
         .with_user_root(user_root_store)
@@ -3106,6 +3112,12 @@ pub async fn build_app_state(
             SessionMessageType::ScheduledTaskEnded,
             true,
         );
+        forward(
+            &event_bus,
+            ferrofin_traits::events::PLUGIN_INSTALLATION_CANCELLED,
+            SessionMessageType::PackageInstallationCancelled,
+            true,
+        );
 
         // Session start/end also land in the dashboard's activity feed — the
         // bulk of what Jellyfin's feed shows (port of the SessionStartedLogger
@@ -3694,6 +3706,19 @@ pub async fn build_app_state(
             parent: None,
             "intro_skipper_projections",
             task = "intro_skipper_projections",
+            trigger = "startup"
+        ),
+    )));
+
+    // The timers created and cancelled, by a request or by the guide refresh,
+    // reach the users who may use Live TV (upstream's `RecordingNotifier`).
+    // Endless too, so started here.
+    background.push(tokio::spawn(tracing::Instrument::instrument(
+        live_tv_impl.relay_timer_events(Arc::clone(&state.sessions)),
+        tracing::info_span!(
+            parent: None,
+            "timer_event_relay",
+            task = "timer_event_relay",
             trigger = "startup"
         ),
     )));

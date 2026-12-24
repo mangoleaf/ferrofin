@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 use ferrofin_db::entities::base_items::{BaseItemEntity, item_values_of};
 use ferrofin_db::entities::users::UserEntity;
+use ferrofin_db::enums::PermissionKind;
 use ferrofin_model::data::{BaseItemKind, MediaType};
 use ferrofin_model::dto::{
     BaseItemDto, DayOfWeek, MediaSourceInfo, MediaSourceType, NameIdPair, NameValuePair, SortOrder,
@@ -36,6 +37,7 @@ use ferrofin_model::live_tv::{
 };
 use ferrofin_model::media_info::MediaProtocol;
 use ferrofin_model::querying::{ItemFields, QueryResult};
+use ferrofin_model::session::SessionMessageType;
 use ferrofin_traits::drawing::ImageProcessor;
 use ferrofin_traits::dto::DtoService;
 use ferrofin_traits::error::{ServiceError, db_err};
@@ -44,12 +46,14 @@ use ferrofin_traits::media_encoding::MediaEncoder;
 use ferrofin_traits::options::{DtoOptions, InternalItemsQuery, ItemImageInfo};
 use ferrofin_traits::persistence::{ItemPersistenceService, ItemRepository, ParentalRestrictions};
 use ferrofin_traits::providers::{ItemUpdateType, ParentalRatingScorer, ProviderManager};
+use ferrofin_traits::session::SessionManager;
 use ferrofin_traits::stubs::{
     LiveStreamFile, LiveTvChannelQuery, LiveTvManager, SchedulesDirectImages,
 };
 use ferrofin_traits::system::LocalApiAccess;
 use ferrofin_traits::tasks::{ScanCancel, TaskProgress};
 use serde::de::DeserializeOwned;
+use tokio::sync::mpsc::UnboundedSender;
 
 use crate::dvr::{ActiveRecording, RecorderKind, RecordingInput, TimerRecordingInfo};
 use crate::error::LiveTvError;
@@ -588,6 +592,11 @@ pub struct FerrofinLiveTvManager {
     /// The resolved Live TV `UserView` id, memoized after the first successful
     /// lookup (it is stable for the life of the database).
     live_tv_view: OnceLock<Uuid>,
+    /// The timer events raised and not pushed yet, each with its JSON body;
+    /// [`relay_timer_events`](Self::relay_timer_events) sends them. Unset (unit
+    /// tests), they go nowhere. An `Arc`, so every clone of the manager raises
+    /// into the one queue.
+    timer_events: Arc<OnceLock<UnboundedSender<(SessionMessageType, String)>>>,
     /// The registered tuner backends, one per tuner *kind*.
     ///
     /// Port of `TunerHostManager._tunerHosts` (v10.11.8 TunerHostManager.cs:44),
@@ -1325,6 +1334,7 @@ impl FerrofinLiveTvManager {
             item_store: OnceLock::new(),
             images: OnceLock::new(),
             live_tv_view: OnceLock::new(),
+            timer_events: Arc::new(OnceLock::new()),
             tuner_flag: Arc::new(AtomicBool::new(false)),
             dto: OnceLock::new(),
             paths: LiveTvPaths::default(),
@@ -1531,6 +1541,55 @@ impl FerrofinLiveTvManager {
             providers,
             processor,
         });
+    }
+
+    /// Pushes the timer events this manager raises, in the order it raised
+    /// them, to the sessions of the users holding `EnableLiveTvAccess`
+    /// (`RecordingNotifier.SendMessage`). The composition root runs the
+    /// returned task for the host's lifetime; a second call relays nothing.
+    ///
+    /// The events are queued, so a push never waits under a lock its timer
+    /// change holds (a guide refresh's `guide_lock`) and a failed one does not
+    /// fail the change.
+    pub fn relay_timer_events(
+        &self,
+        sessions: Arc<dyn SessionManager>,
+    ) -> impl Future<Output = ()> + Send + use<> {
+        let (events, mut raised) = tokio::sync::mpsc::unbounded_channel();
+        let _ = self.timer_events.set(events);
+        async move {
+            while let Some((message_type, data)) = raised.recv().await {
+                if let Err(error) = sessions
+                    .send_message_to_sessions_with_permission(
+                        PermissionKind::EnableLiveTvAccess,
+                        message_type,
+                        &data,
+                    )
+                    .await
+                {
+                    tracing::debug!(%error, ?message_type, "live tv: could not push a timer event");
+                }
+            }
+        }
+    }
+
+    /// Raises one of the four timer events, its body C#'s `TimerEventInfo`:
+    /// the timer's `Id` and, for a created one, its `ProgramId`.
+    fn raise_timer_event(
+        &self,
+        message_type: SessionMessageType,
+        timer_id: &str,
+        program_id: Option<&str>,
+    ) {
+        let Some(events) = self.timer_events.get() else {
+            return;
+        };
+        let mut data = serde_json::json!({ "Id": timer_id });
+        if let Some(program_id) = program_id {
+            data["ProgramId"] = program_id.into();
+        }
+        // Refused only once the relay has stopped with its host.
+        let _ = events.send((message_type, data.to_string()));
     }
 
     /// Port of `GuideManager.PreCacheImages`: the remote images of the
@@ -2439,8 +2498,8 @@ impl FerrofinLiveTvManager {
     }
 
     /// Saves a timer a guide pass has decided on when it differs from
-    /// `stored_row` (`None` for a timer not stored yet), and arms it again
-    /// when it changed or has no arm.
+    /// `stored_row` (`None` for a timer not stored yet, which raises
+    /// `TimerCreated`), and arms it again when it changed or has no arm.
     ///
     /// Upstream re-arms every live timer whether or not the guide changed it
     /// (`_timerManager.Update(timer)` → `AddOrUpdateSystemTimer`). Re-arming
@@ -2465,6 +2524,13 @@ impl FerrofinLiveTvManager {
             .is_some_and(|id| self.armed_timers_lock().contains_key(id));
         if changed || !armed {
             self.arm_timer(timer);
+        }
+        if stored_row.is_none() {
+            self.raise_timer_event(
+                SessionMessageType::TimerCreated,
+                timer.base.id.as_deref().unwrap_or_default(),
+                timer.base.program_id.as_deref(),
+            );
         }
         Ok(())
     }
@@ -4775,6 +4841,7 @@ impl LiveTvManager for FerrofinLiveTvManager {
                 // `existingTimer.IsManual = true` (DefaultLiveTvService.cs:226).
                 self.persist_manual_timer(&revived).await?;
                 self.arm_timer(&revived);
+                // No `TimerCreated`: upstream raises it for a new timer only.
                 return Ok(existing_id);
             }
             return Err(ServiceError::InvalidInput(
@@ -4795,9 +4862,17 @@ impl LiveTvManager for FerrofinLiveTvManager {
         timer.base.server_id = Some(self.server_id.clone());
         // `ExternalChannelId = info.ChannelId` (LiveTvDtoService.cs:69).
         timer.base.external_channel_id = self.channel_external_id(timer.base.channel_id).await?;
+        // "Set priority from default values" (`LiveTvManager.CreateTimer`): the
+        // posted one is dropped, as in `create_series_timer`.
+        timer.base.priority = self.get_new_timer_defaults(None).await?.base.priority;
         // `info.IsManual = true` (DefaultLiveTvService.cs:255).
         let id = self.persist_manual_timer(&timer).await?;
         self.arm_timer(&timer);
+        self.raise_timer_event(
+            SessionMessageType::TimerCreated,
+            &id,
+            timer.base.program_id.as_deref(),
+        );
         Ok(id)
     }
 
@@ -5008,6 +5083,11 @@ impl LiveTvManager for FerrofinLiveTvManager {
         self.adopt_existing_timers(&stored).await?;
         self.update_timers_for_series_timer(&stored, true, false)
             .await?;
+        self.raise_timer_event(
+            SessionMessageType::SeriesTimerCreated,
+            &id,
+            stored.dto.base.program_id.as_deref(),
+        );
         Ok(id)
     }
 
@@ -5108,7 +5188,9 @@ impl LiveTvManager for FerrofinLiveTvManager {
             r#"DELETE FROM "FerrofinLiveTvSeriesTimers" WHERE "Id" = ?1"#,
             id,
         )
-        .await
+        .await?;
+        self.raise_timer_event(SessionMessageType::SeriesTimerCancelled, id, None);
+        Ok(())
     }
 
     async fn get_active_recording_path(
@@ -6178,7 +6260,8 @@ impl FerrofinLiveTvManager {
     /// Port of `DefaultLiveTvService.CancelTimerInternal` (v10.11.8
     /// DefaultLiveTvService.cs:168-197): the timer goes to `Cancelled`; one that
     /// nothing scheduled — or whose whole series timer is being cancelled — is
-    /// deleted outright, and any capture it started stops.
+    /// deleted outright, and any capture it started stops. `TimerCancelled` is
+    /// raised unless it was `Cancelled` already (`statusChanging`).
     ///
     /// `is_manual_cancellation` is upstream's third parameter (`:176-180`), and
     /// it is load-bearing rather than decorative: a person cancelling ONE
@@ -6198,6 +6281,7 @@ impl FerrofinLiveTvManager {
     ) -> Result<(), ServiceError> {
         match self.get_timer(id).await? {
             Some(mut timer) => {
+                let status_changing = timer.status != RecordingStatus::Cancelled;
                 timer.status = RecordingStatus::Cancelled;
                 if is_series_cancelled
                     || timer
@@ -6211,6 +6295,9 @@ impl FerrofinLiveTvManager {
                     self.persist_manual_timer(&timer).await?;
                 } else {
                     self.persist_timer(&timer).await?;
+                }
+                if status_changing {
+                    self.raise_timer_event(SessionMessageType::TimerCancelled, id, None);
                 }
             }
             None => self.delete_by_id(DELETE_TIMER_SQL, id).await?,
@@ -6406,6 +6493,10 @@ impl FerrofinLiveTvManager {
     /// [`refresh_timer`](Self::refresh_timer) does. The guide refresh runs
     /// this for every series timer, and saving the same rows again would
     /// rewrite and re-arm every showing each time (gl-1292).
+    ///
+    /// `TimerCreated` is raised for each timer it adds, one added as
+    /// `Cancelled` included; a stored timer whose status this pass changes
+    /// raises nothing, as upstream.
     async fn update_timers_for_series_timer(
         &self,
         stored: &StoredSeriesTimer,
@@ -7567,9 +7658,9 @@ impl FerrofinLiveTvManager {
     /// recording has started, its oldest finished recordings past the series
     /// timer's `KeepUpTo` are deleted, the one starting counted among those
     /// kept (`Skip(KeepUpTo - 1)`); then the oldest files in the series'
-    /// folder past it. A file being recorded is never one of them; the
-    /// library's delete of a non-episode video that is not in a mixed folder
-    /// still removes that folder, as upstream's `Video.GetDeletePaths` does.
+    /// folder past it. A file being recorded is never one of them, and the
+    /// library's delete of a video leaves its folder while a capture is
+    /// written there.
     async fn enforce_keep_up_to(
         &self,
         series_timer_id: Option<&str>,

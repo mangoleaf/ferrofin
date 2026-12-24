@@ -947,14 +947,6 @@ kind = "value"
 issue = 862
 reason = "Owner decision 2026-10-24: a Ferrofin backup records Ferrofin's own release version, not Jellyfin's."
 
-# Cancelling a package installation always answers 404.
-[[entry]]
-request = "CancelPackageInstallation"
-path = "$status"
-kind = "status"
-issue = 844
-reason = "Cancelling a package installation always answers 404."
-
 # Ferrofin sends the session's NowPlayingItem with every field; Jellyfin trims it (SessionManager.GetItemInfo).
 [[entry]]
 request = "screen-playback-start/sessions"
