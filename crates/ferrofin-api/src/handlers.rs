@@ -8036,15 +8036,18 @@ pub const VERIFIED: &[Verified] = &[
                GetUserById's 400 for a nil id, an API key's userId ?? User.GetUserId() \
                included; assert_can_update_user: RequestHelpers.AssertCanUpdateUser with \
                restrictUserPreferences; CurrentPw asked of a non-administrator and of an \
-               administrator naming their own userId) → ferrofin-core user_manager.rs \
+               administrator changing their own password) → ferrofin-core user_manager.rs \
                authenticate_user (AuthenticateUser, compared in the \
                /Users/AuthenticateByName row), reset_password and change_password \
                (UserManager.ResetPassword and ChangePassword: the user lock, the 400 for an \
                administrator's blank password, the account's provider, an empty password \
                stored as null, the UserPasswordChanged activity entry) → session_manager.rs \
                revoke_user_tokens (RevokeUserTokens: every device but the caller's token)",
-        date: "2026-12-23",
+        date: "2026-12-24",
         divergences: &[
+            "An administrator changing their own password gives the current one whether or not \
+         the request names their userId; upstream asks only when it does. Jellyfin bug not \
+         ported (gl-2292).",
             "ResetPassword from a caller who is not an administrator answers 403; upstream \
          accepts it. The user can still remove the password with CurrentPw \
          and an empty NewPw. jellyfin-web offers its Reset Password button to these users \
