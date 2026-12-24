@@ -553,3 +553,23 @@ async fn the_handle_answers_on_postgresql() {
     db.close().await;
     assert!(db.is_closed() && db.writer().is_closed());
 }
+
+/// A statement with a text of its own for PostgreSQL runs that one there, whichever
+/// way it is made, and the writer takes it for the write it is.
+#[tokio::test]
+async fn a_text_written_for_postgres_runs_in_place_of_the_other() {
+    const SQLITE: &str = "PRAGMA nothing";
+    const ADD: &str = "UPDATE counter SET n = n + $1 RETURNING n";
+    let Some((_database, db, _other)) = two_servers(COUNTER).await else {
+        return;
+    };
+    let added = sql::query(SQLITE).on_postgres(ADD).bind(1_i64);
+    let added = added.execute(db.writer()).await.expect("add");
+    assert_eq!(added.rows_affected(), 1);
+    let read = sql::query_as::<(i64,)>(SQLITE).on_postgres(ADD).bind(2_i64);
+    assert_eq!(read.fetch_one(db.writer()).await.expect("a row"), (3,));
+    let read = sql::query_scalar::<i64>(SQLITE)
+        .on_postgres(ADD)
+        .bind(4_i64);
+    assert_eq!(read.fetch_all(db.writer()).await.expect("rows"), [7]);
+}

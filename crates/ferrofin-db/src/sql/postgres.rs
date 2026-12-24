@@ -40,6 +40,16 @@ pub enum On<'c> {
     Tx(&'c mut PgConnection, &'c mut bool),
 }
 
+impl Query<'_> {
+    /// The statement with the text PostgreSQL runs.
+    fn in_postgres(mut self) -> Self {
+        if let Some(text) = self.on_postgres.take() {
+            self.sql = SqlStr::from_static(text);
+        }
+        self
+    }
+}
+
 impl On<'_> {
     /// Where a statement runs: on the writer a read needs no lock, and `VACUUM`
     /// runs in no transaction, so they run as on any other connection. A read
@@ -112,6 +122,7 @@ pub(super) async fn commit(tx: Transaction<'_, Postgres>, failed: bool) -> Resul
 
 /// Runs the statement; how many rows it changed.
 pub(super) async fn execute(on: On<'_>, statement: Query<'_>) -> Result<u64, Error> {
+    let statement = statement.in_postgres();
     match on.of(&statement) {
         On::Pool(pool) => pool.execute(statement).await,
         On::Conn(conn) => conn.execute(statement).await,
@@ -133,6 +144,7 @@ pub(super) async fn fetch_optional(
     on: On<'_>,
     statement: Query<'_>,
 ) -> Result<Option<PgRow>, Error> {
+    let statement = statement.in_postgres();
     let rows = match on.of(&statement) {
         On::Pool(pool) => return pool.fetch_optional(statement).await,
         On::Conn(conn) => return conn.fetch_optional(statement).await,
@@ -150,6 +162,7 @@ pub(super) fn stream<'e, 'c: 'e, 'q: 'e, T: Send + 'e>(
     statement: Query<'q>,
     read: impl Fn(Row) -> Result<T, Error> + Send + 'e,
 ) -> BoxStream<'e, Result<T, Error>> {
+    let statement = statement.in_postgres();
     let read = move |row: Result<PgRow, Error>| read(Row::Postgres(row?));
     match on.of(&statement) {
         On::Pool(pool) => pool.fetch(statement).map(read).boxed(),

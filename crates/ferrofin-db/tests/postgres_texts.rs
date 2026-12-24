@@ -34,7 +34,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use ferrofin_db::sql::render;
+use ferrofin_db::sql::{RenderError, render};
 use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
 
 #[path = "postgres_texts/prepare.rs"]
@@ -75,6 +75,11 @@ const STARTS: [&str; 11] = [
     "REPLACE",
     "VACUUM",
 ];
+
+/// The statements that say PostgreSQL's text themselves (`on_postgres`) because no
+/// rule can make it, by file and SQLite text, each with the reason. A `…` stands
+/// for the rest of a long one.
+const BY_HAND: &[(&str, &str, &str)] = &[];
 
 /// Texts that start like a statement and that the reader finds no call for, by
 /// file, each with the reason. A `…` stands for the rest of a long one.
@@ -197,6 +202,8 @@ struct Call {
     line: usize,
     /// SQLite's text, `None` when only the running program has it.
     text: Option<String>,
+    /// PostgreSQL's text, where the call says it (`on_postgres`).
+    by_hand: Option<String>,
     /// Whether the call says that its text is put together at run time
     /// (`AssertSqlSafe`).
     is_built: bool,
@@ -206,6 +213,16 @@ struct Call {
     /// The PostgreSQL type of each value the call binds where it is made, `None`
     /// where the source does not say.
     binds: Vec<Option<&'static str>>,
+}
+
+impl Call {
+    /// The text PostgreSQL runs for `text`, SQLite's.
+    fn on_postgres(&self, text: &str) -> Result<String, RenderError> {
+        match &self.by_hand {
+            Some(by_hand) => Ok(by_hand.clone()),
+            None => render(text),
+        }
+    }
 }
 
 /// A function that makes a statement of a text it is given: its calls say what
@@ -500,11 +517,12 @@ impl Sources {
         let mut calls = self.found_calls();
         for (file, trees) in &self.files {
             for Text { line, sql, .. } in statement_texts(trees) {
-                if no_call_found(file, &sql).is_some_and(|(.., reason)| *reason == WHOLE) {
+                if entry(NO_CALL_FOUND, file, &sql).is_some_and(|(.., reason)| *reason == WHOLE) {
                     calls.push(Call {
                         file: file.clone(),
                         line,
                         text: Some(sql),
+                        by_hand: None,
                         is_built: false,
                         result: String::new(),
                         binds: Vec::new(),
@@ -543,6 +561,7 @@ impl Sources {
         calls: &mut Vec<Call>,
     ) {
         let names = names(trees);
+        let mut by_hand_at = None;
         for at in 0..trees.len() {
             let scope = Scope {
                 before: &trees[..at],
@@ -574,6 +593,16 @@ impl Sources {
                     calls,
                 );
             }
+            let line = || trees[at].span().start().line;
+            assert!(
+                by_hand_at == Some(at)
+                    || !is_ident(trees.get(at), "on_postgres")
+                    || !is_punct(trees.get(at.wrapping_sub(1)), '.')
+                    || group(trees.get(at + 1), Delimiter::Parenthesis).is_none(),
+                "{file}:{}: call `on_postgres` on `sql::query…(…)` itself, before the binds, so \
+                 that this test finds it",
+                line()
+            );
             let Some((constructor, open)) = statement_call(trees, at) else {
                 continue;
             };
@@ -581,7 +610,7 @@ impl Sources {
                 !is_ident(trees.get(at), "sqlx") || file.starts_with("crates/ferrofin-db/"),
                 "{file}:{}: make the statement with `sql::{constructor}`, which runs on either \
                  backend",
-                trees[at].span().start().line
+                line()
             );
             let Some(arguments) = group(trees.get(open), Delimiter::Parenthesis)
                 .filter(|_| is_ident(trees.get(at), "sql"))
@@ -589,7 +618,23 @@ impl Sources {
                 continue;
             };
             let arguments: Vec<TokenTree> = arguments.stream().into_iter().collect();
-            let reads = (result(trees, at, open), binds(&trees[open + 1..]));
+            let mut binds_at = open + 1;
+            let mut by_hand = None;
+            if is_ident(trees.get(open + 2), "on_postgres")
+                && let Some(text) = group(trees.get(open + 3), Delimiter::Parenthesis)
+            {
+                let text: Vec<TokenTree> = text.stream().into_iter().collect();
+                by_hand = self.text(&text, &scope);
+                assert!(
+                    by_hand.is_some(),
+                    "{file}:{}: `on_postgres` takes a literal, a `const` or a `concat!`",
+                    line()
+                );
+                by_hand_at = Some(open + 2);
+                binds_at = open + 4;
+            }
+            let first = calls.len();
+            let reads = (result(trees, at, open), binds(&trees[binds_at..]));
             self.add_call(
                 (file, &trees[at]),
                 &arguments,
@@ -598,6 +643,15 @@ impl Sources {
                 helpers,
                 calls,
             );
+            if by_hand.is_some() {
+                assert!(
+                    matches!(&calls[first..], [Call { text: Some(_), .. }]),
+                    "{file}:{}: a statement with `on_postgres` has one text, SQLite's, that this \
+                     test can read",
+                    line()
+                );
+                calls[first].by_hand = by_hand;
+            }
         }
     }
 
@@ -637,6 +691,7 @@ impl Sources {
                 file: file.clone(),
                 line: place.1.span().start().line,
                 text,
+                by_hand: None,
                 is_built: argument
                     .iter()
                     .any(|tree| is_ident(Some(tree), "AssertSqlSafe")),
@@ -741,13 +796,14 @@ fn add_statement_texts(trees: &[TokenTree], is_piece: bool, texts: &mut Vec<Text
     }
 }
 
-/// The entry of [`NO_CALL_FOUND`] for the text.
-fn no_call_found(
+/// The entry of `list` for the text.
+fn entry<'a>(
+    list: &'a [(&'a str, &'a str, &'a str)],
     file: &str,
     sql: &str,
-) -> Option<&'static (&'static str, &'static str, &'static str)> {
+) -> Option<&'a (&'a str, &'a str, &'a str)> {
     let sql = one_line(sql);
-    NO_CALL_FOUND.iter().find(|(of, text, _)| {
+    list.iter().find(|(of, text, _)| {
         *of == file
             && match text.strip_suffix('…') {
                 Some(start) => sql.starts_with(start.trim_end()),
@@ -952,7 +1008,9 @@ fn every_text_that_starts_like_a_statement_belongs_to_a_call() {
     let run: HashSet<String> = sources
         .found_calls()
         .iter()
-        .filter_map(|call| call.text.as_deref().map(one_line))
+        .flat_map(|call| [&call.text, &call.by_hand])
+        .flatten()
+        .map(|text| one_line(text))
         .collect();
     let mut problems = Vec::new();
     let mut unused: Vec<_> = NO_CALL_FOUND.iter().collect();
@@ -970,7 +1028,7 @@ fn every_text_that_starts_like_a_statement_belongs_to_a_call() {
             if run.contains(&text) || is_piece && run.iter().any(|whole| whole.contains(&text)) {
                 continue;
             }
-            match no_call_found(file, &sql) {
+            match entry(NO_CALL_FOUND, file, &sql) {
                 Some(entry) => unused.retain(|other| *other != entry),
                 None => problems.push(format!("{file}:{line}: {text}")),
             }
@@ -984,6 +1042,30 @@ fn every_text_that_starts_like_a_statement_belongs_to_a_call() {
         "The reader finds no call for these texts, so nothing checks them for PostgreSQL. Pass the \
          text to `sql::query…` itself or through a function of the same file, or list it in \
          NO_CALL_FOUND with the reason.",
+    );
+}
+
+#[test]
+fn every_text_written_by_hand_is_listed() {
+    let mut problems = Vec::new();
+    let mut unused: Vec<_> = BY_HAND.iter().collect();
+    for call in Sources::read().calls() {
+        let Some(text) = call.text.as_deref().filter(|_| call.by_hand.is_some()) else {
+            continue;
+        };
+        match entry(BY_HAND, &call.file, text) {
+            Some(entry) => unused.retain(|other| *other != entry),
+            None => problems.push(format!("{}:{}: {}", call.file, call.line, one_line(text))),
+        }
+    }
+    for (file, text, _) in unused {
+        problems.push(format!("{file}: gone, or has no such text now: {text}"));
+    }
+    report(
+        &problems,
+        "These statements say PostgreSQL's text themselves (`on_postgres`), and nothing keeps it the \
+         same as SQLite's. Write one text that both run if you can, or list it in BY_HAND with the \
+         reason.",
     );
 }
 
@@ -1005,7 +1087,7 @@ fn every_statement_is_rendered_as_the_snapshot_says() {
             seen.clear();
             snapshot.push(format!("\n# {file}"));
         }
-        let rendered = render(text);
+        let rendered = call.on_postgres(text);
         let listed = pending.get_key_value(&(call.file.clone(), one_line(text)));
         if let Some((statement, cause)) = listed {
             match &rendered {
@@ -1019,7 +1101,12 @@ fn every_statement_is_rendered_as_the_snapshot_says() {
             }
         }
         match rendered {
-            Ok(postgres) if seen.insert(text) => snapshot.push(postgres),
+            Ok(postgres) if seen.insert((text, &call.by_hand)) => {
+                snapshot.push(match &call.by_hand {
+                    Some(by_hand) => format!("(by hand) {}", one_line(by_hand)),
+                    None => postgres,
+                });
+            }
             Err(error) if listed.is_none() => {
                 problems.push(format!("{file}:{}: {error}", call.line));
             }
@@ -1169,6 +1256,27 @@ fn calls_in(source: &str) -> Vec<Call> {
     let files = BTreeMap::from([("a.rs".to_owned(), trees.into_iter().collect())]);
     let names = Vec::new();
     Sources { files, names }.calls()
+}
+
+#[test]
+fn a_text_written_by_hand_goes_with_its_call() {
+    let calls = calls_in(
+        r#"sql::query_as::<Row>("SELECT ?1").on_postgres("SELECT $1").bind(true).bind(x);
+           sql::query("SELECT 2").bind(1);"#,
+    );
+    let found: Vec<_> = calls
+        .iter()
+        .map(|call| (call.by_hand.as_deref(), &call.binds[..]))
+        .collect();
+    let bound = [Some("boolean"), None];
+    assert_eq!(found, [(Some("SELECT $1"), &bound[..]), (None, &[None])]);
+}
+
+/// One that the reader would miss stops the test instead.
+#[test]
+#[should_panic(expected = "a.rs:1: call `on_postgres` on `sql::query…(…)` itself")]
+fn a_text_written_by_hand_comes_before_the_binds() {
+    calls_in(r#"sql::query("SELECT ?1").bind(1).on_postgres("SELECT $1");"#);
 }
 
 /// What counts as a statement's text, wherever it stands.

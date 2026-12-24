@@ -407,9 +407,18 @@ async fn every_statement_prepares_and_reads_as_its_type() {
     let (mut rejected, mut undecoded) = (Listed::new(), Listed::new());
     let mut lines = BTreeMap::new();
     let mut compared = 0;
+    let mut needless = Vec::new();
     for call in sources.calls() {
         let Some(text) = &call.text else { continue };
-        let Ok(postgres) = render(text) else { continue };
+        let Ok(postgres) = call.on_postgres(text) else {
+            continue;
+        };
+        if call.by_hand.is_some()
+            && let Ok(rendered) = render(text)
+            && let Ok(None) = check(&mut connection, &row_types, &call, &rendered).await
+        {
+            needless.push(format!("{}:{}: {}", call.file, call.line, one_line(text)));
+        }
         compared += usize::from(!call.result.is_empty());
         let (list, cause) = match check(&mut connection, &row_types, &call, &postgres).await {
             Err(error) => (&mut rejected, format!("{REJECTED}{error}")),
@@ -423,6 +432,11 @@ async fn every_statement_prepares_and_reads_as_its_type() {
     assert!(
         compared >= COMPARED_AT_LEAST,
         "the reader finds the row type of only {compared} calls"
+    );
+    report(
+        &needless,
+        "PostgreSQL runs the text the renderer makes of these statements. Take their `on_postgres` \
+         away: a second text is the last resort.",
     );
     let mut problems = Vec::new();
     for (list, found, is_rejected) in [(PENDING, rejected, true), (UNDECODED, undecoded, false)] {
