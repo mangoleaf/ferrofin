@@ -7875,6 +7875,41 @@ pub const VERIFIED: &[Verified] = &[
         refs: &[],
     },
     Verified {
+        method: "post",
+        path: "/Users/Password",
+        upstream_file: "Jellyfin.Api/Controllers/UserController.cs",
+        upstream_method: "UpdateUserPassword",
+        ferrofin: "handlers/users.rs update_user_password (also behind the hidden \
+               POST /Users/{userId}/Password; JsonBody for the [Required] body; load_user: \
+               GetUserById's 400 for a nil id, an API key's userId ?? User.GetUserId() \
+               included; assert_can_update_user: RequestHelpers.AssertCanUpdateUser with \
+               restrictUserPreferences; CurrentPw asked of a non-administrator and of an \
+               administrator naming their own userId) → ferrofin-core user_manager.rs \
+               authenticate_user (AuthenticateUser, compared in the \
+               /Users/AuthenticateByName row), reset_password and change_password \
+               (UserManager.ResetPassword and ChangePassword: the user lock, the 400 for an \
+               administrator's blank password, the account's provider, an empty password \
+               stored as null, the UserPasswordChanged activity entry) → session_manager.rs \
+               revoke_user_tokens (RevokeUserTokens: every device but the caller's token)",
+        date: "2026-12-23",
+        divergences: &[
+            "ResetPassword from a caller who is not an administrator answers 403; upstream \
+         accepts it. The user can still remove the password with CurrentPw \
+         and an empty NewPw. jellyfin-web offers its Reset Password button to these users \
+         too; refused, it shows no message and never hides its loading spinner. Jellyfin bug \
+         not ported (gl-2255).",
+            "An administrator's ResetPassword revokes the user's tokens, as a change does. \
+         Upstream's reset leaves them working. Jellyfin bug not ported (gl-2255).",
+            "The CurrentPw check is paced by Ferrofin's login backoff (the \
+         /Users/AuthenticateByName row): an address that would wait longer than the limit is \
+         answered as a wrong password.",
+            "The 400 (nil user id, an administrator's blank password), 403 (update or reset not \
+         allowed, wrong current password) and 404 (unknown user) bodies are Ferrofin's error \
+         shape, not upstream's. Fix path: gl-666.",
+        ],
+        refs: &[],
+    },
+    Verified {
         method: "get",
         path: "/Items/Counts",
         upstream_file: "Jellyfin.Api/Controllers/LibraryController.cs",
