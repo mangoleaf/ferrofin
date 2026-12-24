@@ -12592,10 +12592,9 @@ mod tests {
     async fn an_image_another_process_stores_first_is_not_deleted() {
         let tmp = tempfile::tempdir().expect("tempdir");
         // A file database opened twice: two processes' connections.
-        let url = format!("sqlite://{}", tmp.path().join("images.db").display());
-        let db = ferrofin_db::Database::connect(&url).await.expect("connect");
-        db.run_migrations().await.expect("migrations apply");
-        let other = ferrofin_db::Database::connect(&url).await.expect("connect");
+        let file = tmp.path().join("images.db");
+        let db = ferrofin_db::test_support::file_db(&file).await;
+        let other = ferrofin_db::test_support::file_db(&file).await;
         let svc = std::sync::Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let item = Uuid::new_v4();
         seed_item(&db, item, BaseItemKind::Movie).await;
