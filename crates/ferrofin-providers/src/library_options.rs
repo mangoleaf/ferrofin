@@ -1008,11 +1008,11 @@ pub fn image_types_for_fetcher(kind: &str, name: &str) -> &'static [ImageType] {
 }
 
 /// The image types a library of `type_name` can carry: the union of every
-/// compiled image provider's `GetSupportedImages`, in provider-registration
-/// order, deduplicated.
+/// compiled image provider's `GetSupportedImages`, in the order of `provs`,
+/// deduplicated.
 ///
-/// Port of `ProviderManager.AddMetadataPlugins` (v10.11.8
-/// `MediaBrowser.Providers/Manager/ProviderManager.cs:706-714`):
+/// Port of `ProviderManager.GetPluginSummary` (v12.4
+/// `MediaBrowser.Providers/Manager/ProviderManager.cs:727-734`):
 /// `imageProviders.OfType<IRemoteImageProvider>().SelectMany(GetSupportedImages)`
 /// plus the `IDynamicImageProvider`s, `.Distinct()`. Local image providers
 /// (`ILocalImageProvider`) are deliberately NOT part of that union.
@@ -1020,10 +1020,13 @@ pub fn image_types_for_fetcher(kind: &str, name: &str) -> &'static [ImageType] {
 /// This replaced a hardcoded per-type-name table that advertised `Menu`,
 /// `BoxRear`, `Screenshot` and `Box` for every video type — image types no
 /// provider Ferrofin ships can supply.
-fn supported_image_types(provs: &[Provider], type_name: &str) -> Vec<ImageType> {
+fn supported_image_types<'a>(
+    provs: impl IntoIterator<Item = &'a Provider>,
+    type_name: &str,
+) -> Vec<ImageType> {
     let mut types: Vec<ImageType> = Vec::new();
     for provider in provs
-        .iter()
+        .into_iter()
         .filter(|p| p.compiled && p.caps.contains(&Cap::ImageFetcher) && p.applies_to(type_name))
     {
         for image_type in provider.images_for(type_name) {
@@ -1033,6 +1036,37 @@ fn supported_image_types(provs: &[Provider], type_name: &str) -> Vec<ImageType> 
         }
     }
     types
+}
+
+/// The extractors, upstream's `IDynamicImageProvider`s.
+const DYNAMIC_IMAGE_PROVIDERS: &[&str] = &[
+    fetcher_names::EMBEDDED_IMAGES,
+    fetcher_names::SCREEN_GRABBER,
+    fetcher_names::AUDIO_IMAGES,
+    fetcher_names::COMIC_COVERS,
+    fetcher_names::EPUB,
+];
+
+/// [`supported_image_types`] of a type's ordered `fetchers`: the remote ones
+/// first, then the extractors, as `GetPluginSummary` reads them.
+fn fetched_image_types(
+    provs: &[Provider],
+    fetchers: &[LibraryOptionInfoDto],
+    type_name: &str,
+) -> Vec<ImageType> {
+    let mut rows: Vec<&Provider> = fetchers
+        .iter()
+        .filter_map(|fetcher| {
+            // OMDb has two rows: take the one that supplies this type's images.
+            provs.iter().find(|p| {
+                Some(p.name) == fetcher.name.as_deref()
+                    && p.caps.contains(&Cap::ImageFetcher)
+                    && p.applies_to(type_name)
+            })
+        })
+        .collect();
+    rows.sort_by_key(|p| DYNAMIC_IMAGE_PROVIDERS.contains(&p.name));
+    supported_image_types(rows, type_name)
 }
 
 /// Assembles the [`LibraryOptionsResultDto`] for a library whose representative
@@ -1165,9 +1199,9 @@ pub fn library_options_info(
             LibraryTypeOptionsDto {
                 type_: Some(type_name.clone()),
                 metadata_fetchers,
+                supported_image_types: fetched_image_types(&provs, &image_fetchers, type_name),
                 image_fetchers,
                 similar_item_providers,
-                supported_image_types: supported_image_types(&provs, type_name),
                 default_image_options: ferrofin_model::configuration::default_image_options(
                     type_name,
                 )
@@ -1331,6 +1365,9 @@ mod tests {
 
     use super::{all_metadata_plugins, library_options_info};
     use ferrofin_model::configuration::MetadataPluginType;
+    use ferrofin_model::entities::ImageType::{
+        self, Art, Backdrop, Banner, Disc, Logo, Primary, Thumb,
+    };
 
     use super::{channel_fetcher_override, image_fetcher_enabled, metadata_fetcher_enabled};
     use ferrofin_model::configuration::{LibraryOptions, TypeOptions};
@@ -1761,6 +1798,31 @@ mod tests {
         );
     }
 
+    /// `SupportedImageTypes` lists the image types in the order of the fetchers
+    /// that supply them, the extractors last (`GetPluginSummary`). Jellyfin 12.4
+    /// with the Fanart and TheTVDB plugins answers the first case.
+    #[rstest::rstest]
+    #[case("Series", &[], &[Primary, Thumb, Art, Logo, Backdrop, Banner])]
+    #[case("Series", &["TheMovieDb"], &[Primary, Backdrop, Logo, Thumb, Art, Banner])]
+    #[case(
+        "Movie",
+        &["Embedded Image Extractor", "FanArt"],
+        &[Primary, Thumb, Art, Logo, Disc, Banner, Backdrop]
+    )]
+    fn supported_image_types_follow_the_image_fetchers_order(
+        #[case] type_name: &str,
+        #[case] server_order: &[&str],
+        #[case] expected: &[ImageType],
+    ) {
+        let global = [ferrofin_model::configuration::MetadataOptions {
+            item_type: Some(type_name.to_owned()),
+            image_fetcher_order: server_order.iter().map(|&n| n.to_owned()).collect(),
+            ..Default::default()
+        }];
+        let info = library_options_info(&[type_name.to_owned()], true, &[], &global);
+        assert_eq!(info.type_options[0].supported_image_types, expected);
+    }
+
     #[test]
     fn movie_options_expose_real_fetchers_and_savers() {
         let info = library_options_info(&["Movie".to_owned()], false, &[], &[]);
@@ -1922,7 +1984,7 @@ mod tests {
                 "no compiled provider supplies {absent:?}"
             );
         }
-        // TMDb leads the registration order, so its list leads the union.
+        // TMDb leads the fetchers' order, so its list leads the union.
         assert_eq!(
             &block("Movie").supported_image_types[..4],
             &[
@@ -1932,16 +1994,16 @@ mod tests {
                 ImageType::Thumb
             ]
         );
-        // TmdbSeasonImageProvider yields Primary; TheTVDB's season provider
-        // adds Banner and Backdrop (`TvdbSeasonImageProvider.cs:59-64`), and
-        // fanart.tv's `SeasonProvider` adds Thumb.
+        // TmdbSeasonImageProvider yields Primary; fanart.tv's `SeasonProvider`
+        // adds Backdrop, Thumb and Banner, and TheTVDB's nothing new
+        // (`TvdbSeasonImageProvider.cs:59-64`).
         assert_eq!(
             block("Season").supported_image_types,
             vec![
                 ImageType::Primary,
-                ImageType::Banner,
                 ImageType::Backdrop,
-                ImageType::Thumb
+                ImageType::Thumb,
+                ImageType::Banner
             ]
         );
         // Episode also has the embedded extractor, which yields Primary there.
