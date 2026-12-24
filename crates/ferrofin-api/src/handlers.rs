@@ -7428,9 +7428,8 @@ pub const VERIFIED: &[Verified] = &[
                revoke_user_tokens (RevokeUserTokens: every device but the caller's token)",
         date: "2026-12-23",
         divergences: &[
-            "ResetPassword from a caller who is not an administrator answers 403. Upstream \
-         clears the password without asking for the current one, so a session token alone \
-         opens the account to an empty password. The user can still remove it with CurrentPw \
+            "ResetPassword from a caller who is not an administrator answers 403; upstream \
+         accepts it. The user can still remove the password with CurrentPw \
          and an empty NewPw. jellyfin-web offers its Reset Password button to these users \
          too; refused, it shows no message and never hides its loading spinner. Jellyfin bug \
          not ported (gl-2255).",

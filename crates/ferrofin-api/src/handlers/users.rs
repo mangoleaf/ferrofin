@@ -906,9 +906,8 @@ async fn update_user_configuration(
 /// Port of `UserController.UpdateUserPassword`: an administrator (or an API key)
 /// resets the password with `ResetPassword`; otherwise (for a non-admin caller, or a caller
 /// updating their own account) verifies the current password before changing it.
-/// Both revoke the user's other tokens. Upstream also lets a user reset their
-/// own password, and no reset there revokes a token, an administrator's
-/// included (the `handlers::VERIFIED` row).
+/// Both revoke the user's other tokens. The `handlers::VERIFIED` row lists where
+/// upstream differs.
 #[utoipa::path(
     post,
     path = "/Users/Password",
@@ -939,8 +938,7 @@ async fn update_user_password(
     // The password change writes its own activity entry, as C#'s
     // `ChangePassword` publishes `UserPasswordChangedEventArgs`.
     if body.reset_password {
-        // A reset carries no current password, so a non-admin's session token
-        // alone would be enough to open the account to an empty one.
+        // Anyone else changes or removes the password with the current one.
         if !caller_is_admin {
             return Err(ApiError::Forbidden(
                 "only an administrator may reset a password".to_owned(),

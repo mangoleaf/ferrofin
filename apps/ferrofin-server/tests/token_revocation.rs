@@ -325,8 +325,8 @@ async fn an_administrator_setting_the_password_signs_out_every_device_of_the_use
     assert!(found.is_empty(), "{found:?}");
 }
 
-/// A reset removes the password without asking for it, so only an administrator
-/// may do one: a user's own token is not proof they know the password.
+/// Only an administrator may reset a password; a user changes or removes their
+/// own with the current one.
 #[tokio::test]
 async fn a_user_cannot_reset_their_own_password() {
     let s = signed_in_twice().await;
