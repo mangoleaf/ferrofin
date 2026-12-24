@@ -18,6 +18,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::entities::date_time_text::DateTimeText;
 use ferrofin_db::sql;
 use ferrofin_db::store::{datetime_to_db, guid_to_db, opt_datetime_to_db};
 use uuid::Uuid;
@@ -4710,16 +4711,15 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         let mut out = HashMap::with_capacity(folder_ids.len());
         for chunk in folder_ids.chunks(ferrofin_db::BATCH_BIND_CHUNK) {
             let sql = folder_last_media_added_sql(chunk.len());
-            let mut query = sql::query_as::<(
-                String,
-                Option<chrono::DateTime<chrono::Utc>>,
-                Option<chrono::DateTime<chrono::Utc>>,
-            )>(sql::AssertSqlSafe(sql.as_str()));
+            let mut query = sql::query_as::<(String, DateTimeText, DateTimeText)>(
+                sql::AssertSqlSafe(sql.as_str()),
+            );
             for id in chunk {
                 query = query.bind(guid_to_db(*id));
             }
             for (id, stored, aggregate) in query.fetch_all(self.db.pool()).await.map_err(db_err)? {
                 if let Ok(id) = Uuid::parse_str(&id) {
+                    let (stored, aggregate) = (stored.into(), aggregate.into());
                     out.insert(id, FolderAggregate { stored, aggregate });
                 }
             }
