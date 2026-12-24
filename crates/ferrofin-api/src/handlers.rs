@@ -4581,10 +4581,11 @@ const REMOTE_IMAGE_PROVIDERS_DIVERGENCES: &[&str] = remote_image_provider_diverg
 /// What `GET /Items/{itemId}/RemoteImages` does unlike upstream: which
 /// providers are offered, then the providers' candidates.
 const REMOTE_IMAGES_DIVERGENCES: &[&str] = remote_image_provider_divergences!(
-    "TheMovieDb's image providers look an item with no id up by its name (and a series by an \
-     IMDb or TVDB id through /find), and a season's or an episode's need the series' name, \
-     where upstream's ask only by the Tmdb id (a movie also by its IMDb id through /find) and \
-     return nothing without it. Fix path: gl-1045.",
+    "TheMovieDb's image providers read a Tmdb id with a sign or surrounding whitespace, one of \
+     0 or less and one past the 32-bit range as an id; v12.4's TryParseTmdbId takes digits \
+     only, within an int and above 0. Anything else is no id there, so a movie goes on to its \
+     Imdb id and the other providers offer nothing. A padded Imdb id is trimmed before \
+     TMDb's /find, where v12.4 sends it as typed. Fix path: gl-1774.",
     "TheMovieDb's candidates still pass through 10.11's AdjustImageLanguage after \
      GetImageLanguage, so under a preferred language that is neither two letters nor two \
      parts (fil, zh-Hans-CN, set through the API) an image whose code is the tag's first two \
@@ -10410,13 +10411,15 @@ pub const VERIFIED: &[Verified] = &[
                images_from, each provider's GetImages: tmdb_images through tmdb.rs \
                all_images, season_images, episode_images, collection_images and \
                person_images (TmdbMovieImageProvider, Order 0, a Tmdb id else an Imdb id \
-               through /find; TmdbSeriesImageProvider, 2; TmdbSeasonImageProvider and \
+               through /find; TmdbSeriesImageProvider, 2, a Tmdb id alone; \
+               TmdbSeasonImageProvider and \
                TmdbEpisodeImageProvider, 1, by the series' Tmdb id and the season and \
                episode numbers, an episode with no season number in season 1, an episode's \
                numbers mapped through the series' episode group of its DisplayOrder, asked \
                with no language as GetEpisodeAsync asks it, tmdb.rs episode_group (the \
                metadata-providers row), a failed group request offering nothing; \
-               TmdbBoxSetImageProvider and TmdbPersonImageProvider, 0; \
+               TmdbBoxSetImageProvider and TmdbPersonImageProvider, 0, a Tmdb id alone; none \
+               searches by name; \
                ConvertToRemoteImageInfo: the size setting per family, the ThumbnailSizes \
                preview, the dimensions only at the original size, vote average and count, \
                GetImageLanguage with the region added only when it contradicts the request \
@@ -10441,7 +10444,7 @@ pub const VERIFIED: &[Verified] = &[
                StudiosImageProvider through studios.rs, GetComparableName against the \
                repository's thumbs.txt, kept a day). Compared at the pinned v12.4 tag, and \
                live on 12.4 with Fanart 15.0.0.0 installed",
-        date: "2026-11-27",
+        date: "2026-12-23",
         divergences: REMOTE_IMAGES_DIVERGENCES,
         refs: &[],
     },
