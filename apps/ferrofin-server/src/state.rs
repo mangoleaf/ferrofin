@@ -3706,6 +3706,19 @@ pub async fn build_app_state(
         ),
     )));
 
+    // The timers created and cancelled, by a request or by the guide refresh,
+    // reach the users who may use Live TV (upstream's `RecordingNotifier`).
+    // Endless too, so started here.
+    background.push(tokio::spawn(tracing::Instrument::instrument(
+        live_tv_impl.relay_timer_events(Arc::clone(&state.sessions)),
+        tracing::info_span!(
+            parent: None,
+            "timer_event_relay",
+            task = "timer_event_relay",
+            trigger = "startup"
+        ),
+    )));
+
     // Establishing the watches is a FILESYSTEM WALK, not a registration: an
     // inotify recursive watch adds one kernel watch per directory under every
     // library root, so its cost scales with the library's directory count and

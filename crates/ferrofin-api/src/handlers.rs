@@ -7453,12 +7453,12 @@ pub const VERIFIED: &[Verified] = &[
                (LiveTvManager.CancelTimer's GetTimer: none is a 404) → ferrofin-livetv \
                manager.rs cancel_timer → cancel_timer_internal (DefaultLiveTvService.\
                CancelTimerAsync → CancelTimerInternal(id, false, true): Cancelled and manual, \
-               deleted without a SeriesTimerId, else kept; disarm_timer and cancel_recording for \
-               RecordingsManager.CancelRecording) → notify_timer_event TimerCancelled only when \
-               the status was not already Cancelled (statusChanging), to the sessions of the \
-               users holding EnableLiveTvAccess (RecordingNotifier.SendMessage: ferrofin-core \
-               session_manager.rs send_message_to_sessions_with_permission)",
-        date: "2026-11-14",
+               deleted without a SeriesTimerId, else kept; raise_timer_event TimerCancelled only \
+               when the status was not already Cancelled (statusChanging); disarm_timer and \
+               cancel_recording for RecordingsManager.CancelRecording) → relay_timer_events, to \
+               the sessions of the users holding EnableLiveTvAccess (RecordingNotifier.SendMessage: \
+               ferrofin-core session_manager.rs send_message_to_sessions_with_permission)",
+        date: "2026-12-24",
         divergences: &[
             "TimerCancelled carries the timer's own Id, as Ferrofin's TimerCreated does. \
          Upstream's default service relays its external id for both \
@@ -7572,8 +7572,9 @@ pub const VERIFIED: &[Verified] = &[
         upstream_file: "Jellyfin.Api/Controllers/LiveTvController.cs",
         upstream_method: "GetSeriesTimer",
         ferrofin: "handlers/live_tv.rs get_series_timer (RequiredRouteString: a blank timerId \
-               is a 400; LiveTvManager.GetSeriesTimer: GetSeriesTimers with a default query, \
-               then the first whose Id equals timerId ignoring case; none is a 404) → \
+               is a 400; find_series_timer, LiveTvManager.GetSeriesTimer: GetSeriesTimers \
+               with a default query, then the first whose Id equals timerId ignoring case; \
+               none is a 404) → \
                ferrofin-livetv manager.rs get_series_timers (as GET /LiveTv/SeriesTimers: \
                series_timer_rows, build_series_timer_dto with ProgramId derived from the \
                stored listing id (as stored without one), and fill_images)",
