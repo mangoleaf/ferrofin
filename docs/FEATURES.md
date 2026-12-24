@@ -1,7 +1,7 @@
 # Feature status
 
 **Parity: 234 / 412 operations deep-verified against Jellyfin v12.4** (`83d0d0e7f7`), plus
-2 compared against an earlier release and owed a re-check, 36 subsystem rows (as of 2026-12-24;
+2 compared against an earlier release and owed a re-check, 37 subsystem rows (as of 2026-12-24;
 the `contract_superset` test prints the current line).
 **Live parity:** the latest release's overview, how many of the requests jellyfin-web makes
 Ferrofin answers the way Jellyfin does (identical, in another order, a known difference, filed, new), is in
@@ -330,10 +330,24 @@ Wired and working, with a documented limitation or lighter verification:
 - **Photo keywords** — a photo's comment (its `Overview`) is the first of its XMP packet's
   (`dc:description`, else `exif:UserComment`), its IPTC caption's, its EXIF comment's, then a JPEG's
   COM segment's or a PNG's `Description` or `Comment` text, as Jellyfin's is. Its other fields come
-  from the EXIF alone, where Jellyfin takes an XMP or IPTC value first, and `Genres` and `Tags` are
-  not set: Jellyfin empties a photo's genres and makes its XMP or IPTC keywords its tags. A photo
-  whose XMP packet, IPTC caption or PNG text chunk Jellyfin's tag library cannot read is left
-  alone there, its EXIF fields too; Ferrofin reads the rest of such a photo.
+  from the EXIF alone (a PNG's software from its text too), where Jellyfin takes an XMP or IPTC
+  value first, and `Genres` and `Tags` are not set: Jellyfin empties a photo's genres and
+  makes its XMP or IPTC keywords its tags. A photo whose XMP packet, IPTC caption or PNG text
+  chunk Jellyfin's tag library cannot read is left alone there, its EXIF fields too; Ferrofin
+  reads the rest of such a photo.
+- **Photo tags removed from the file** — when a photo is read again (its file changed, or a
+  metadata refresh), its stored position, camera, software, orientation, exposure time, focal
+  length, ISO, comment and rating go if the file no longer holds them, as in Jellyfin. The
+  aperture, shutter speed, title and dates stay, as they do there. A camera, software,
+  orientation, exposure, focal length, ISO or rating the file's XMP packet still names stays as
+  well, as Ferrofin does not read it there yet. **Accepted divergence:** an overview the user
+  locked stays too; Jellyfin overwrites it.
+- **Damaged photo EXIF** — of a JPEG, TIFF or CR2 whose EXIF is damaged, the fields Jellyfin
+  reads are stored: those in the IFDs and values that are whole. **Accepted divergences:** a
+  number cut short by the end of the EXIF is none, where Jellyfin makes one up, and a text
+  stops there, where Jellyfin adds what follows it in a JPEG; a photo with an EXIF field of a
+  kind Jellyfin's tag library does not implement (a double-precision number, say), and a PNG
+  cut short after its EXIF, are read, where Jellyfin leaves them alone.
 - **Photo comment character sets** — **Accepted divergence:** a photo's EXIF comment
   (its `Overview`) reads as Jellyfin reads it where Jellyfin's text is readable, and as the
   text where it is not. Jellyfin 12.4 reads a comment under the `ASCII` or the all-zero code
@@ -351,7 +365,8 @@ Wired and working, with a documented limitation or lighter verification:
   WebP, an AVIF or a PNG's `eXIf` chunk holds (date taken, title, caption, rating, camera,
   GPS, exposure). Jellyfin 12.4 lists these formats as photos, but its tag library cannot
   open a WebP or an AVIF, so it keeps none of those fields for them, and never reads a PNG's
-  `eXIf` chunk, so a PNG keeps only what its text chunks or XMP hold.
+  `eXIf` chunk, so a PNG keeps only what its text chunks or XMP hold. The camera, GPS and
+  exposure go again once the file has lost them.
 - **Playlist files are read, never written** — a library scan makes a playlist of each
   `.m3u`/`.m3u8`/`.pls`/`.wpl`/`.zpl` file in a music or untyped library and of each folder
   named `… [playlist]` or holding a `playlist.xml` (members from the file, or from the

@@ -938,7 +938,10 @@ impl FerrofinMediaSourceManager {
                 }
                 None => crate::video_versions::media_source_name(None, item, None),
             }),
-            container: container_of(item),
+            // `item.Container`, the extension only when no probe stored one
+            // (`BaseItem.cs:1237`, `:1283-1295`).
+            container: crate::item_data::stored_container(item.data.as_deref())
+                .or_else(|| container_of(item)),
             size: item.size,
             run_time_ticks: item.run_time_ticks,
             media_streams: streams,
@@ -979,9 +982,9 @@ impl FerrofinMediaSourceManager {
 
 /// `BaseItem.GetVersionInfo`'s shortcut arm: a video `.strm` whose
 /// `ShortcutPath` names a remote target is served from that target (remote,
-/// over its own protocol, with the container the remote probe found). A target
-/// on the local file protocol is never followed — a `.strm` could otherwise
-/// name any file the server can read — so the source keeps the `.strm` path.
+/// over its own protocol). A target on the local file protocol is never
+/// followed — a `.strm` could otherwise name any file the server can read — so
+/// the source keeps the `.strm` path.
 fn apply_remote_shortcut(source: &mut MediaSourceInfo, item: &BaseItemEntity) {
     let Some(remote) = remote_shortcut(item) else {
         return;
@@ -989,9 +992,6 @@ fn apply_remote_shortcut(source: &mut MediaSourceInfo, item: &BaseItemEntity) {
     source.is_remote = true;
     source.path = Some(remote.target);
     source.protocol = remote.protocol;
-    if let Some(container) = remote.container {
-        source.container = Some(container);
-    }
 }
 
 /// The `VideoType`, `IsoType` and `Video3DFormat` `item`'s media source
@@ -1013,8 +1013,6 @@ pub(crate) fn is_remote_shortcut(item: &BaseItemEntity) -> bool {
 struct RemoteShortcut {
     target: String,
     protocol: MediaProtocol,
-    /// The container the remote probe stored, if any.
-    container: Option<String>,
 }
 
 /// `item`'s [`RemoteShortcut`], when it is a video `.strm` naming a target
@@ -1038,13 +1036,7 @@ fn remote_shortcut(item: &BaseItemEntity) -> Option<RemoteShortcut> {
     if protocol == MediaProtocol::File {
         return None;
     }
-    let container =
-        crate::item_data::read_data_string(&data, "Container").filter(|c| !c.is_empty());
-    Some(RemoteShortcut {
-        target,
-        protocol,
-        container,
-    })
+    Some(RemoteShortcut { target, protocol })
 }
 
 /// Refreshes the item at a path with the remote content probe enabled.
@@ -1510,13 +1502,10 @@ async fn read_source_timestamps(
         }) {
             continue;
         }
-        let container = row
-            .and_then(|row| crate::item_data::stored_container(row.data.as_deref()))
-            .or_else(|| source.container.clone());
         if TransportStreamTimestamp::applies_to(
             source.video_type,
             source.protocol,
-            container.as_deref(),
+            source.container.as_deref(),
         ) && let Some(path) = source.path.as_deref()
         {
             source.timestamp = read_mpeg_timestamp(item_id, path).await;
@@ -1539,14 +1528,17 @@ async fn read_mpeg_timestamp(item_id: Uuid, path: &str) -> Option<TransportStrea
     }
 }
 
-/// The container of an item, derived from its stored path extension when present.
+/// The container of an item no probe answered for: its path's extension as
+/// written, empty for a path without one
+/// (`Path.GetExtension(item.Path).TrimStart('.')`).
 fn container_of(item: &BaseItemEntity) -> Option<String> {
-    item.path
-        .as_deref()
-        .and_then(|p| std::path::Path::new(p).extension())
-        .and_then(|ext| ext.to_str())
-        .map(str::to_lowercase)
-        .filter(|ext| !ext.is_empty())
+    let extension = std::path::Path::new(item.path.as_deref()?).extension();
+    Some(
+        extension
+            .and_then(|ext| ext.to_str())
+            .unwrap_or_default()
+            .to_owned(),
+    )
 }
 
 /// The `ETag` of a static (file) media source.
@@ -2214,28 +2206,6 @@ impl MediaSourceManager for FerrofinMediaSourceManager {
             .get(&stream_key(id))
             .cloned()
             .ok_or_else(|| ServiceError::not_found(format!("live stream {id}")))
-    }
-
-    async fn input_container(
-        &self,
-        source: &MediaSourceInfo,
-    ) -> Result<Option<String>, ServiceError> {
-        // A static source's id is its item's; an open live stream keeps the
-        // container it was opened with.
-        let item_id = source
-            .id
-            .as_deref()
-            .filter(|_| source.live_stream_id.is_none())
-            .and_then(|id| Uuid::parse_str(id).ok());
-        let probed = match item_id {
-            Some(id) => self
-                .items
-                .retrieve_item(id)
-                .await?
-                .and_then(|item| crate::item_data::stored_container(item.data.as_deref())),
-            None => None,
-        };
-        Ok(probed.or_else(|| source.container.clone()))
     }
 
     async fn close_live_stream(&self, id: &str) -> Result<(), ServiceError> {
@@ -2957,59 +2927,50 @@ mod tests {
         );
     }
 
-    /// `AttachMediaSourceInfo`'s `InputContainer = mediaSource.Container`,
-    /// which `BaseItem.GetVersionInfo` fills with the probed container and
-    /// falls back to the extension: a transcode names the probed demuxer for
-    /// an `.ogv` holding Ogg and an `.mp4` holding Matroska, the extension for
-    /// a file never probed, and a source with no item id or an open live
-    /// stream keeps its own container.
-    #[tokio::test]
-    async fn a_stream_is_read_as_its_probed_container() {
-        let db = test_db().await;
-        let mgr = manager(&db);
-        let ogv = Uuid::from_u128(0x321);
-        let mislabelled = Uuid::from_u128(0x322);
-        let unprobed = Uuid::from_u128(0x323);
-        seed_strm(&db, ogv, "/lib/clip.ogv", r#"{"Container":"ogg"}"#).await;
-        seed_strm(&db, mislabelled, "/lib/clip.mp4", r#"{"Container":"mkv"}"#).await;
-        seed_strm(&db, unprobed, "/lib/clip.m2t", "{}").await;
-        let input = |id| {
-            let mgr = &mgr;
-            async move {
-                let source = mgr
-                    .get_stream_media_source(id, None, None, None)
-                    .await
-                    .expect("source");
-                mgr.input_container(&source).await.expect("container")
-            }
-        };
-
-        assert_eq!(input(ogv).await.as_deref(), Some("ogg"));
-        assert_eq!(input(mislabelled).await.as_deref(), Some("mkv"));
-        // Upstream's fallback too: an unprobed `.m2t` still names no demuxer.
-        assert_eq!(input(unprobed).await.as_deref(), Some("m2t"));
-        let not_a_guid = MediaSourceInfo {
-            id: Some("tuner-1".to_owned()),
-            container: Some("ts".to_owned()),
-            ..MediaSourceInfo::default()
-        };
-        assert_eq!(
-            mgr.input_container(&not_a_guid)
-                .await
-                .expect("channel")
-                .as_deref(),
-            Some("ts")
-        );
-        let live = MediaSourceInfo {
-            id: Some(ogv.simple().to_string()),
-            live_stream_id: Some("live".to_owned()),
-            container: Some("ts".to_owned()),
-            ..MediaSourceInfo::default()
-        };
-        assert_eq!(
-            mgr.input_container(&live).await.expect("live").as_deref(),
-            Some("ts")
-        );
+    /// `BaseItem.GetVersionInfo`'s `Container = item.Container`: a source names
+    /// the container the probe stored, a comma list as it is, whatever the
+    /// file's extension says; a file no probe answered for names its extension
+    /// as written (`GetExtension(item.Path).TrimStart('.')`), the `.strm` of a
+    /// remote shortcut included.
+    #[rstest::rstest]
+    #[case::mp4(
+        "/lib/a.mp4",
+        r#"{"Container":"mov,mp4,m4a,3gp,3g2,mj2"}"#,
+        "mov,mp4,m4a,3gp,3g2,mj2"
+    )]
+    #[case::webm_codecs("/lib/a.mkv", r#"{"Container":"mkv,webm"}"#, "mkv,webm")]
+    #[case::mislabelled("/lib/a.mp4", r#"{"Container":"mkv"}"#, "mkv")]
+    #[case::ogv("/lib/a.ogv", r#"{"Container":"ogg"}"#, "ogg")]
+    #[case::m2ts("/lib/a.m2ts", r#"{"Container":"ts"}"#, "ts")]
+    #[case::unprobed("/lib/a.MKV", r"{}", "MKV")]
+    #[case::probed_as_nothing("/lib/a.m2t", r#"{"Container":""}"#, "m2t")]
+    #[case::no_extension("/lib/Disc", r"{}", "")]
+    #[case::shortcut(
+        "/lib/a.strm",
+        r#"{"IsShortcut":true,"ShortcutPath":"https://origin/a","Container":"mkv"}"#,
+        "mkv"
+    )]
+    #[case::unprobed_shortcut(
+        "/lib/a.strm",
+        r#"{"IsShortcut":true,"ShortcutPath":"https://origin/a.mp4"}"#,
+        "strm"
+    )]
+    fn a_source_names_its_probed_container(
+        #[case] path: &str,
+        #[case] data: &str,
+        #[case] container: &str,
+    ) {
+        for media_type in ["Video", "Audio"] {
+            let item = BaseItemEntity {
+                id: "item-1".to_owned(),
+                path: Some(path.to_owned()),
+                media_type: Some(media_type.to_owned()),
+                data: Some(data.to_owned()),
+                ..Default::default()
+            };
+            let source = FerrofinMediaSourceManager::static_source(&item, Vec::new(), Vec::new());
+            assert_eq!(source.container.as_deref(), Some(container), "{media_type}");
+        }
     }
 
     /// `BaseItem.GetVersionInfo`'s shortcut arm: a `.strm` whose `ShortcutPath`

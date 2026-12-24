@@ -93,8 +93,16 @@ async fn complete_wizard(
     State(state): State<AppState>,
     FirstTimeSetupOrElevated(_): FirstTimeSetupOrElevated,
 ) -> Result<StatusCode, ApiError> {
-    crate::handlers::run_detached(async move { state.config.complete_startup_wizard().await })
-        .await?;
+    crate::handlers::run_detached(async move {
+        state
+            .config
+            .edit_configuration(Box::new(|config| {
+                config.is_startup_wizard_completed = true;
+                true
+            }))
+            .await
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -123,7 +131,11 @@ async fn get_startup_configuration(
 /// `POST /Startup/Configuration` — apply the wizard's server-config changes.
 ///
 /// Port of `StartupController.UpdateInitialConfiguration`. Each field defaults to
-/// an empty string when omitted, matching the C# `?? string.Empty`.
+/// an empty string when omitted, matching the C# `?? string.Empty`. It saves on
+/// [`run_detached`]'s task, so a client that hangs up does not stop the
+/// synchronous action's save.
+///
+/// [`run_detached`]: crate::handlers::run_detached
 #[utoipa::path(
     post,
     path = "/Startup/Configuration",
@@ -135,12 +147,20 @@ async fn update_initial_configuration(
     FirstTimeSetupOrElevated(_): FirstTimeSetupOrElevated,
     JsonBody(body): JsonBody<StartupConfigurationDto>,
 ) -> Result<StatusCode, ApiError> {
-    let mut config = (*state.config.configuration().await?).clone();
-    config.server_name = body.server_name.unwrap_or_default();
-    config.ui_culture = body.ui_culture.unwrap_or_default();
-    config.metadata_country_code = body.metadata_country_code.unwrap_or_default();
-    config.preferred_metadata_language = body.preferred_metadata_language.unwrap_or_default();
-    state.config.update_configuration(&config).await?;
+    crate::handlers::run_detached(async move {
+        state
+            .config
+            .edit_configuration(Box::new(move |config| {
+                config.server_name = body.server_name.unwrap_or_default();
+                config.ui_culture = body.ui_culture.unwrap_or_default();
+                config.metadata_country_code = body.metadata_country_code.unwrap_or_default();
+                config.preferred_metadata_language =
+                    body.preferred_metadata_language.unwrap_or_default();
+                true
+            }))
+            .await
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

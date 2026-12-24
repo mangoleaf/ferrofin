@@ -18,7 +18,7 @@ use ferrofin_api::create_router;
 use ferrofin_api::state::AppState;
 use ferrofin_api::test_support::{
     FakeConfig, FakeMediaSources, FakeMusic, FakeSearch, FakeSessions, FakeSimilarItems,
-    FakeSystem, FakeUserData, FakeUserViews, FixedAuth, fake_user_entity,
+    FakeSystem, FakeUserData, FakeUserViews, FixedAuth, RacedConfig, fake_user_entity,
 };
 use ferrofin_db::entities::base_items::{BaseItemEntity, PeopleEntity};
 use ferrofin_db::entities::users::UserEntity;
@@ -2727,6 +2727,55 @@ async fn setting_a_content_type_keys_the_items_containing_folder() {
         entries(&config),
         vec![pair("/media/mixed/Heat (1995)", "movies")]
     );
+}
+
+/// The override is one member of the server configuration: a save of another
+/// that lands while the handler runs is kept.
+#[tokio::test]
+async fn setting_a_content_type_keeps_a_configuration_save_that_raced_it() {
+    let config = Arc::new(RacedConfig::default());
+    let state = state_with_library_and_config(
+        content_type_library(
+            item_at(BaseItemKind::Series, "/media/mixed/Blade (1998)", true),
+            None,
+            None,
+        ),
+        Arc::clone(&config) as _,
+    );
+    let (status, _) = send_to(
+        state,
+        "POST",
+        &format!("/Items/{ITEM_ID}/ContentType?contentType=tvshows"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        config.stored().content_types,
+        vec![NameValuePair {
+            name: Some("/media/mixed/Blade (1998)".to_owned()),
+            value: Some("tvshows".to_owned()),
+        }]
+    );
+}
+
+/// `UpdateItemContentType` is a synchronous action: a client that hangs up
+/// once its request is in does not stop the save.
+#[tokio::test]
+async fn a_content_type_save_finishes_for_a_client_that_hangs_up() {
+    let config = Arc::new(RacedConfig::default());
+    let state = state_with_library_and_config(
+        content_type_library(
+            item_at(BaseItemKind::Series, "/media/mixed/Blade (1998)", true),
+            None,
+            None,
+        ),
+        Arc::clone(&config) as _,
+    );
+    let uri = format!("/Items/{ITEM_ID}/ContentType?contentType=tvshows");
+    config
+        .hang_up_at_the_save(send_to(state, "POST", &uri))
+        .await;
+    assert_eq!(config.stored().content_types.len(), 1);
 }
 
 // ---- from batch14_handlers.rs -------------------------------------------------

@@ -1237,44 +1237,20 @@ fn parse_art_file_stem(path: &Path) -> Option<ImageType> {
     })
 }
 
-/// Cap on how many ffprobe processes the scan keeps in flight by default.
+/// The ffprobe processes a scan keeps in flight when nothing sets
+/// `scan_probe_concurrency`: one for each usable core.
 ///
-/// The probe dominates scan wall time — ffprobe child processes burn 82.2 s of
-/// CPU against the server's own 13.3 s, ~86% of everything a scan costs — and
-/// it is a pure per-file read, so a narrow window leaves cores idle waiting on
-/// I/O. Measured on a local SSD over a 1,100-item library:
+/// This is one of two limits, and the smaller one wins. The other is the
+/// dashboard's "Parallel library scan tasks limit" ([`fanout`]), the usable
+/// cores minus 3 when unset, as in Jellyfin, which has no limit for probes
+/// alone. So by default the dashboard's limit decides.
 ///
-/// | window | items/s | ffprobe wait as share of the scan loop |
-/// |---|---|---|
-/// | 4 | 133 | 64.1% |
-/// | 8 | 239 | — |
-/// | 16 | 365 | — |
-/// | 32 | 405 | 1.4% |
-///
-/// 4 -> 8 is the largest marginal step (+80%); the curve flattens after 16.
-///
-/// Still deliberately modest rather than core-count-wide. The win is close to
-/// linear on a local SSD, but a library on a spinning disk or a network mount
-/// turns a wide window into seek thrash, and a scan must never starve playback.
-/// Note what bounds the risk: `default_probe_concurrency` clamps this to the
-/// visible cores, so raising it from 4 to 8 changes NOTHING on a 1-, 2- or
-/// 4-core NAS — the machines the conservative value was protecting. It only
-/// widens the window where there are already 8+ cores to fill.
-///
-/// Honest limit on the evidence: the seek-thrash concern is reasoned, not
-/// measured, and it was equally unmeasured when this was 4. Operators who know
-/// their storage tune it with `FERROFIN_SCAN_PROBE_CONCURRENCY` /
-/// `scan_probe_concurrency`; a spinning-disk or NFS library is the case to
-/// lower it for.
-pub const DEFAULT_SCAN_PROBE_CONCURRENCY: usize = 8;
-
-/// The effective default probe window: [`DEFAULT_SCAN_PROBE_CONCURRENCY`],
-/// never more than the visible cores (a single-core NAS gains nothing from
-/// four concurrent probes but pays for all four).
+/// What a wider window gains, measured before the dashboard's limit bounded
+/// probes too (local SSD, 32 cores): 133 items/s at 4, 239 at 8,
+/// 365 at 16 and 405 at 32. A spinning disk or a network mount was not
+/// measured; there, either limit can be lowered.
 fn default_probe_concurrency() -> usize {
-    std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(DEFAULT_SCAN_PROBE_CONCURRENCY)
+    usize::try_from(ferrofin_db::database::usable_cores()).unwrap_or(1)
 }
 
 /// The ffprobe request for a leaf media item, or `None` when the row must not
@@ -4693,7 +4669,7 @@ pub struct LibraryScanner {
     /// Where probed streams are stored (paired with `media_encoder`).
     media_streams: Option<Arc<dyn MediaStreamRepository>>,
     /// How many ffprobe processes the scan keeps in flight
-    /// ([`DEFAULT_SCAN_PROBE_CONCURRENCY`]). The probe dominates scan wall
+    /// ([`default_probe_concurrency`]). The probe dominates scan wall
     /// time and is a pure per-file read, so the scan runs this many files
     /// ahead of the (still strictly ordered) persistence loop.
     probe_concurrency: usize,
@@ -5287,12 +5263,11 @@ impl LibraryScanner {
     /// Overrides how many ffprobe processes the scan keeps in flight
     /// (`0` is clamped to 1 — the old strictly-serial behaviour).
     ///
-    /// Wired from the `FERROFIN_SCAN_PROBE_CONCURRENCY` bootstrap knob; unit
-    /// tests keep [`DEFAULT_SCAN_PROBE_CONCURRENCY`]. Raising it trades
-    /// concurrent ffmpeg processes (and their I/O) for scan throughput: on a
-    /// local disk it scales close to linearly with cores, but on a spinning
-    /// disk or a network mount a wide window turns sequential reads into seek
-    /// thrash, which is why the default is deliberately modest.
+    /// Wired from the `FERROFIN_SCAN_PROBE_CONCURRENCY` bootstrap knob; unset,
+    /// it is the usable cores. The limit [`with_scan_fanout`](Self::with_scan_fanout)
+    /// reads bounds the probes too, so this only narrows them below it: for a
+    /// library on a spinning disk or a network mount, where many probes at once
+    /// can turn sequential reads into seeks.
     #[must_use]
     pub fn with_probe_concurrency(mut self, concurrency: usize) -> Self {
         self.probe_concurrency = concurrency.max(1);
@@ -9319,13 +9294,13 @@ impl LibraryScanner {
         // does), so a remote provider fills only what they left. A photo's
         // Primary image is the file itself; a book's is the cover extracted
         // from its archive.
-        let (embedded_people, embedded_ids, embedded_images, embedded_read) = if plan.local_metadata
-        {
-            self.enrich_from_file(&mut entity, locked, run_local, policy)
-                .await
-        } else {
-            (Vec::new(), Vec::new(), Vec::new(), false)
-        };
+        let (embedded_people, embedded_ids, embedded_images, embedded_read, photo_read) =
+            if plan.local_metadata {
+                self.enrich_from_file(&mut entity, locked, run_local, policy)
+                    .await
+            } else {
+                (Vec::new(), Vec::new(), Vec::new(), false, None)
+            };
         let embedded_found =
             embedded_read || !embedded_people.is_empty() || !embedded_images.is_empty();
         // The first local reader that found metadata supplies `temp`'s ids,
@@ -9590,7 +9565,7 @@ impl LibraryScanner {
         // The dates this pass's readers supplied: a new extra's file-name year
         // is the resolver's guess, which its owner's dates replace.
         let read_dates = (entity.production_year, entity.premiere_date);
-        entity = match &local_row {
+        let mut saved = match &local_row {
             // The local change first, by the pass's mode; then the
             // backfill's answers fill what is still empty.
             Some(local_row) => {
@@ -9616,6 +9591,10 @@ impl LibraryScanner {
             }
             None => saved_row(metadata_stored, &guesses, &entity, facts),
         };
+        if let Some(photo) = photo_read {
+            overlay_photo(&mut saved, photo, locked_fields);
+        }
+        entity = saved;
         // A new extra's row is the pass's own result: the owner's title
         // metadata it held before its refresh is merged under it as a stored
         // row's would be ([`saved_row`]), a theme song's tags filling only
@@ -13320,22 +13299,28 @@ impl LibraryScanner {
     ///
     /// Sets the Primary image to the photo file itself, reads the EXIF tags off
     /// it, and writes them onto the row: the dedicated columns Ferrofin has
-    /// (name/overview/rating/dates/width/height) plus the EXIF-only fields,
-    /// which live in the `Data` blob under Jellyfin's own property names.
+    /// (name/dates/width/height).
     ///
-    /// Returns the Primary image row for the artwork pass to persist. A locked
-    /// item is skipped entirely — C# `RefreshMetadata` returns before any
-    /// provider runs when `item.IsLocked` — so nothing here, not even the
-    /// dimensions or the `Data` blob, touches a locked row.
-    async fn enrich_photo(&self, entity: &mut BaseItemEntity, locked: bool) -> Vec<ItemImageInfo> {
+    /// Returns the Primary image row for the artwork pass to persist, and the
+    /// overview, the rating and the EXIF-only fields, which live in the `Data`
+    /// blob under Jellyfin's own property names, for [`overlay_photo`] to lay
+    /// over the merged row. A locked item is skipped entirely — C#
+    /// `RefreshMetadata` returns before any provider runs when `item.IsLocked`
+    /// — so nothing here, not even the dimensions or the `Data` blob, touches a
+    /// locked row.
+    async fn enrich_photo(
+        &self,
+        entity: &mut BaseItemEntity,
+        locked: bool,
+    ) -> (Vec<ItemImageInfo>, Option<PhotoRead>) {
         if !entity.type_.ends_with(".Photo") || locked {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         let Some(processor) = self.image_processor.as_ref() else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
         let Some(path) = entity.path.clone().filter(|p| !p.is_empty()) else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
         let item_id = Uuid::parse_str(&entity.id).unwrap_or_else(|_| Uuid::nil());
         let mut photo = ferrofin_drawing::photo_provider::PhotoItem {
@@ -13359,9 +13344,14 @@ impl LibraryScanner {
         let provider = ferrofin_drawing::photo_provider::PhotoProvider::new(Arc::clone(processor));
         if let Err(err) = provider.fetch(&mut photo).await {
             tracing::warn!(%err, item_id = %entity.id, "photo embedded-information pass failed");
-            return Vec::new();
+            return (Vec::new(), None);
         }
-        let exif_fields = photo_exif_written(&photo);
+        let read = PhotoRead {
+            exif: photo_exif_written(&photo),
+            overview: photo.overview,
+            rating: photo.community_rating,
+            rating_lost: photo.exif_was_read && !photo.kept_fields.contains(&"CommunityRating"),
+        };
         if photo.width > 0 {
             entity.width = Some(i64::from(photo.width));
         }
@@ -13374,14 +13364,6 @@ impl LibraryScanner {
             entity.sort_name = Some(derived_sort_name(entity, &name));
             entity.name = Some(name);
         }
-        // C# assigns both straight from the tag, so a photo whose comment or
-        // rating was removed has the field cleared. That only holds when the
-        // file was READ — one that failed to open says nothing about either
-        // field and must not wipe them.
-        if photo.exif_was_read {
-            entity.overview = photo.overview;
-            entity.community_rating = photo.community_rating;
-        }
         if let Some(taken) = photo.date_taken {
             // C# sets all three from DateTaken. `DateCreated` is what the
             // client sorts "Date Added" by, so a scanned photo album orders
@@ -13390,18 +13372,7 @@ impl LibraryScanner {
             entity.premiere_date = Some(taken);
             entity.production_year = photo.production_year.map(i64::from);
         }
-        // Same rule as the overview/rating above: these keys are written from
-        // the tags, so a `None` CLEARS the stored value — but only when the
-        // file was actually read. A photo whose EXIF failed to open says
-        // nothing about its camera or GPS and must keep what it had, and one
-        // read only up to its missing size writes its camera fields alone
-        // (`photo_exif_written`).
-        if let Some(data) =
-            crate::item_data::merge_data_fields(entity.data.as_deref(), &exif_fields)
-        {
-            entity.data = Some(data);
-        }
-        photo.images
+        (photo.images, Some(read))
     }
 
     /// The OMDb provider — port of `OmdbItemProvider` and `OmdbEpisodeProvider`.
@@ -20195,8 +20166,8 @@ impl LibraryScanner {
     /// the file rather than on a remote provider: photos (EXIF) and books
     /// (`ComicInfo`/`ComicBookInfo`/OPF). Returns the credits, a book's
     /// provider ids, the image extracted from the file, for the artwork pass,
-    /// and whether a book's reader found metadata at all (a text-only OPF
-    /// answers too: `MetadataImport`).
+    /// whether a book's reader found metadata at all (a text-only OPF
+    /// answers too: `MetadataImport`), and what a photo's reader read.
     ///
     /// The book readers run only when `run_local`: they are upstream's
     /// `ILocalMetadataProvider<Book>`s, which identifying skips
@@ -20213,14 +20184,15 @@ impl LibraryScanner {
         Vec<(String, String)>,
         Vec<ItemImageInfo>,
         bool,
+        Option<PhotoRead>,
     ) {
-        let images = self.enrich_photo(entity, locked).await;
+        let (images, photo) = self.enrich_photo(entity, locked).await;
         let (people, ids, book_found) = if run_local {
             self.enrich_book(entity, locked, policy).await
         } else {
             (Vec::new(), Vec::new(), false)
         };
-        (people, ids, images, book_found)
+        (people, ids, images, book_found, photo)
     }
 
     /// The book embedded-metadata pass — port of `ComicProvider`,
@@ -21194,6 +21166,41 @@ fn collage_item_kinds(folder: &VirtualFolderInfo) -> Vec<BaseItemKind> {
     }
 }
 
+/// What [`LibraryScanner::enrich_photo`] read of a photo's file, nothing for
+/// one that did not open.
+struct PhotoRead {
+    /// The `Data` keys to write, and with `None` to clear
+    /// ([`photo_exif_written`]).
+    exif: Vec<(&'static str, Option<serde_json::Value>)>,
+    /// The comment: "" for none, `None` for a file that does not speak for the
+    /// overview, one not read or a WebP or an AVIF without a comment.
+    overview: Option<String>,
+    /// The rating.
+    rating: Option<f64>,
+    /// Without a rating, the stored one goes
+    /// ([`PhotoItem::kept_fields`](ferrofin_drawing::photo_provider::PhotoItem::kept_fields)).
+    rating_lost: bool,
+}
+
+/// Lays what a photo's file says over its merged row, clearing what the file
+/// no longer holds (gl-1986): `PhotoProvider` is a custom provider, which
+/// upstream runs after the merge and straight on the item, so nothing fills a
+/// stripped position back in from the stored row.
+///
+/// Upstream overwrites a locked overview too, as it checks the name's lock
+/// alone: a text the user locked is kept here.
+fn overlay_photo(row: &mut BaseItemEntity, photo: PhotoRead, locked_fields: &[MetadataField]) {
+    if let Some(data) = crate::item_data::merge_data_fields(row.data.as_deref(), &photo.exif) {
+        row.data = Some(data);
+    }
+    if photo.overview.is_some() && !locked_fields.contains(&MetadataField::Overview) {
+        row.overview = photo.overview;
+    }
+    if photo.rating.is_some() || photo.rating_lost {
+        row.community_rating = photo.rating;
+    }
+}
+
 /// Projects the EXIF fields onto their `Data` keys, in C#'s `Photo` property
 /// spelling. A `None` clears the key (see
 /// [`merge_data_fields`](crate::item_data::merge_data_fields)).
@@ -21225,25 +21232,28 @@ fn photo_exif_fields(
     ]
 }
 
-/// The [`photo_exif_fields`] a photo's embedded-information pass writes: all
-/// of them for a file read whole; for one read only up to its missing size
-/// ([`PhotoItem::exif_partly_read`](ferrofin_drawing::photo_provider::PhotoItem::exif_partly_read)),
-/// the camera make and model, and the aperture and shutter speed it holds;
-/// none for a file not read.
+/// The [`photo_exif_fields`] a photo's embedded-information pass writes: each
+/// one the file holds, and a `None`, which clears the stored value, for each
+/// one it is known to have lost. That is none for a file not read, and for one
+/// read only up to its missing size
+/// ([`PhotoItem::exif_partly_read`](ferrofin_drawing::photo_provider::PhotoItem::exif_partly_read))
+/// the camera make and model alone. The aperture and shutter speed are never
+/// cleared, as upstream assigns them only from a tag
+/// (`PhotoProvider.cs:77-85`; gl-1984), nor is a field the file may still hold
+/// ([`PhotoItem::kept_fields`](ferrofin_drawing::photo_provider::PhotoItem::kept_fields)).
 fn photo_exif_written(
     photo: &ferrofin_drawing::photo_provider::PhotoItem,
 ) -> Vec<(&'static str, Option<serde_json::Value>)> {
     let mut fields = photo_exif_fields(&photo.exif);
-    if !photo.exif_was_read {
-        fields.retain(|(key, value)| {
-            photo.exif_partly_read
-                && match *key {
-                    "CameraMake" | "CameraModel" => true,
-                    "Aperture" | "ShutterSpeed" => value.is_some(),
-                    _ => false,
-                }
-        });
-    }
+    let opened = photo.exif_was_read || photo.exif_partly_read;
+    fields.retain(|(key, value)| {
+        let clears = match *key {
+            "Aperture" | "ShutterSpeed" => false,
+            "CameraMake" | "CameraModel" => true,
+            _ => photo.exif_was_read,
+        };
+        opened && (value.is_some() || (clears && !photo.kept_fields.contains(key)))
+    });
     fields
 }
 
@@ -43129,10 +43139,12 @@ mod tests {
         }
     }
 
-    // `0` is not a legal window — it would deadlock the scan on an empty
+    // Unset, the window is every usable core, so the dashboard's scan limit is
+    // the tighter one. (On 8 cores or fewer this passes with the old cap of 8
+    // too.) `0` is not a legal window — it would deadlock the scan on an empty
     // pipeline — so the builder clamps it to the serial case.
     #[tokio::test]
-    async fn probe_concurrency_zero_clamps_to_serial() {
+    async fn probe_concurrency_defaults_to_the_cores_and_zero_clamps_to_serial() {
         let tmp = tempfile::tempdir().unwrap();
         let db = Database::connect_in_memory().await.unwrap();
         db.run_migrations().await.unwrap();
@@ -43141,9 +43153,11 @@ mod tests {
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
                 .with_item_store(persistence.clone()),
         );
-        let scanner = LibraryScanner::new(vf, Arc::new(FerrofinFileSystem::new()), persistence)
-            .with_probe_concurrency(0);
-        assert_eq!(scanner.probe_concurrency, 1);
+        let scanner = LibraryScanner::new(vf, Arc::new(FerrofinFileSystem::new()), persistence);
+        let cores = usize::try_from(ferrofin_db::database::usable_cores()).unwrap();
+        assert_eq!(scanner.probe_concurrency, cores);
+        assert_eq!(scanner.probe_slots.available_permits(), cores);
+        assert_eq!(scanner.with_probe_concurrency(0).probe_concurrency, 1);
     }
 
     /// Reads back the scanned movies' `(Name, SortName, ProductionYear)` rows,

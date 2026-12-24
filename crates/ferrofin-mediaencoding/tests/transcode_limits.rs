@@ -229,6 +229,7 @@ fn request<'a>(
         env: Vec::new(),
         hardware_acceleration_type: HardwareAccelerationType::none,
         user_id,
+        live_stream: None,
     }
 }
 
