@@ -116,6 +116,11 @@ pub struct FerrofinLibraryManager {
     /// The scans library changes asked for that no "Scan Media Library" run
     /// has started on yet.
     requested_scans: Arc<Mutex<Vec<ScanTarget>>>,
+    /// Held by a version merge or split from its first read to its last
+    /// write: each decides from the links it read, and two at once could
+    /// leave a version of a version, or a group half split. Upstream has no
+    /// such lock.
+    version_links: Arc<tokio::sync::Mutex<()>>,
     scan_tracker: Option<crate::scan_progress::ScanProgressTracker>,
     /// Chapter rows, for serving chapter thumbnails. Set by the composition
     /// root; `None` (unit tests) means an item has no chapter images. The
@@ -170,6 +175,10 @@ pub struct FerrofinLibraryManager {
     /// covers the item ([`LibraryManager::queue_item_refresh`]). Set by the
     /// composition root; `None` (unit tests) refuses such a refresh.
     providers: Option<Arc<dyn ferrofin_traits::providers::ProviderManager>>,
+    /// The files Live TV is writing right now
+    /// ([`FerrofinLibraryManager::with_recording_paths`]); `None` (unit tests)
+    /// has none.
+    recording_paths: Option<Arc<dyn Fn() -> Vec<String> + Send + Sync>>,
 }
 
 /// `Folder.QueryRecursive`'s post-filter gate (v12.2 Folder.cs:1008-1014): a
@@ -1255,6 +1264,7 @@ impl FerrofinLibraryManager {
             scan_progress: Arc::new(tokio::sync::watch::Sender::new(0)),
             refresh_task: Arc::new(std::sync::OnceLock::new()),
             requested_scans: Arc::new(Mutex::new(Vec::new())),
+            version_links: Arc::default(),
             scan_tracker: None,
             chapters: None,
             linked_children: None,
@@ -1270,6 +1280,7 @@ impl FerrofinLibraryManager {
             item_data: None,
             item_values_write_chunk: DEFAULT_ITEM_VALUES_WRITE_CHUNK as usize,
             providers: None,
+            recording_paths: None,
         }
     }
 
@@ -1754,6 +1765,17 @@ impl FerrofinLibraryManager {
         self
     }
 
+    /// Reads the files Live TV is writing right now: deleting a video leaves
+    /// its folder in place while one of them is inside it.
+    #[must_use]
+    pub fn with_recording_paths(
+        mut self,
+        read: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    ) -> Self {
+        self.recording_paths = Some(read);
+        self
+    }
+
     /// Attaches the metadata-folder and extracted-data cleanup every delete
     /// runs before the rows go, the one the scanner's removals share.
     #[must_use]
@@ -2093,7 +2115,8 @@ impl FerrofinLibraryManager {
     /// item's `GetDeletePaths`, in order, through `DeleteItemPath`. A
     /// channel item's media is its channel's (`options.DeleteFileLocation =
     /// false`, `:425-440`), and an item with no path or a streamed one has
-    /// nothing to delete.
+    /// nothing to delete. A video's folder stays while a recording is written
+    /// in it ([`Self::with_recording_paths`]).
     ///
     /// # Errors
     ///
@@ -2119,9 +2142,10 @@ impl FerrofinLibraryManager {
             return Ok(());
         }
         let (_, protected) = self.delete_guard().await?;
-        let row = row.clone();
+        let recording_paths = self.recording_paths.clone();
+        let mut row = row.clone();
         tokio::task::spawn_blocking(move || {
-            let paths = crate::item_deletion::delete_paths(&row, kind, &path)?;
+            let mut paths = crate::item_deletion::delete_paths(&row, kind, &path)?;
             // A delete never removes a protected folder — a video wrongly
             // stored as not mixed at a library's root would name the
             // library's own folder.
@@ -2136,6 +2160,23 @@ impl FerrofinLibraryManager {
                         target.path.display()
                     ),
                 ));
+            }
+            let recordings = recording_paths.map_or_default(|read| read());
+            // ACCEPTED DIVERGENCE (owner decision 2026-12-23, gl-1693): while
+            // Live TV records into the folder a video would take with it, the
+            // video goes as one in a mixed folder does, its own file and
+            // sidecars alone. Upstream removes the folder, recording and all.
+            if let Some(recording) =
+                crate::item_deletion::recording_beside(&paths, &path, &recordings)
+            {
+                tracing::info!(
+                    item_id = %id,
+                    path,
+                    recording,
+                    "a recording is in progress in this item's folder; deleting only the item's own files"
+                );
+                row.is_in_mixed_folder = true;
+                paths = crate::item_deletion::delete_paths(&row, kind, &path)?;
             }
             crate::item_deletion::delete_item_paths(&paths)
         })
@@ -2333,7 +2374,8 @@ impl FerrofinLibraryManager {
     /// Promotion comes before any file is deleted, as upstream: deleting a
     /// primary not in a mixed folder then removes its whole folder — the
     /// promoted version's file included — and the next scan removes that
-    /// row, its file gone.
+    /// row, its file gone. (Not while a recording is written in that folder:
+    /// the folder stays, and the promoted version with it.)
     ///
     /// One divergence: upstream counts a version as gone when
     /// `FileExists(Path)` is false, which is also the case for a DVD or
@@ -2440,7 +2482,7 @@ impl FerrofinLibraryManager {
     /// `DeleteItem` of an alternate version (`LibraryManager.cs:539-552`):
     /// its playlist and collection entries move to its primary
     /// (`RerouteLinkedChildReferencesAsync`), and the primary no longer
-    /// lists it ([`ItemPersistenceService::drop_version`]).
+    /// lists it ([`ItemPersistenceService::drop_version`]) and is saved.
     async fn detach_alternate_version(
         &self,
         id: Uuid,
@@ -2452,7 +2494,8 @@ impl FerrofinLibraryManager {
         }
         self.persistence
             .drop_version(primary, id, version.path.as_deref())
-            .await
+            .await?;
+        self.save_relinked(&[primary]).await
     }
 }
 
@@ -2597,20 +2640,19 @@ impl FerrofinLibraryManager {
         lock_queue(&self.scan_queue).record_edited(ids);
     }
 
-    /// `item.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit)` through the
-    /// provider manager. Nothing without one (unit tests).
-    async fn save_metadata_edit(&self, id: Uuid) -> Result<(), ServiceError> {
-        match &self.providers {
-            Some(providers) => {
-                providers
-                    .update_to_repository(
-                        id,
-                        ferrofin_traits::providers::ItemUpdateType::MetadataEdit,
-                    )
-                    .await
-            }
-            None => Ok(()),
+    /// Saves the videos whose version links changed, in order: `DateLastSaved`
+    /// (the Etag) and `ItemUpdated`, not upstream's whole
+    /// `UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit)`, whose metadata
+    /// savers and image measurements have nothing new to write (owner decision
+    /// 2026-12-23 for a merge and a split; a version's delete follows them).
+    /// One that fails keeps none of the others from being saved; the first
+    /// error is returned.
+    async fn save_relinked(&self, videos: &[Uuid]) -> Result<(), ServiceError> {
+        let mut saved = Ok(());
+        for &video in videos {
+            saved = saved.and(self.persistence.touch_item_updated(video).await.map(drop));
         }
+        saved
     }
 
     /// [`containing_folder_path`] of `item`, its stored path expanded; `None`
@@ -3444,6 +3486,7 @@ impl LibraryManager for FerrofinLibraryManager {
     }
 
     async fn merge_versions(&self, ids: &[Uuid]) -> Result<(), ServiceError> {
+        let _links = self.version_links.lock().await;
         // Resolve each supplied id to a persisted row, dropping any that are
         // missing, then de-duplicate and order by id (C# `.OrderBy(i => i.Id)`).
         let mut items = Vec::new();
@@ -3453,12 +3496,20 @@ impl LibraryManager for FerrofinLibraryManager {
             }
         }
         items.sort_by(|a, b| a.id.cmp(&b.id));
-        items.dedup_by(|a, b| a.id == b.id);
-
+        // C# counts the entries `.OfType<Video>()` keeps, a repeated id once
+        // for each time it is named, so `[A, A]` passes (`:192-196`).
         if items.len() < 2 {
             return Err(ServiceError::invalid_input(
                 "please supply at least two videos to merge",
             ));
+        }
+        items.dedup_by(|a, b| a.id == b.id);
+        // One video named twice is its own primary and no other is merged:
+        // upstream links nothing and saves it alone (`:253-254`).
+        if let [only] = items.as_slice() {
+            let id = Uuid::parse_str(&only.id)
+                .map_err(|_| ServiceError::invalid_input("malformed item id"))?;
+            return self.save_relinked(&[id]).await;
         }
 
         // Pick the primary (`VideosController.MergeVersions`): the first item,
@@ -3488,40 +3539,61 @@ impl LibraryManager for FerrofinLibraryManager {
         let primary_uuid = Uuid::parse_str(&primary_id)
             .map_err(|_| ServiceError::invalid_input("malformed item id"))?;
         let merging: std::collections::HashSet<Uuid> = ids.iter().copied().collect();
-        for item in &items {
-            let Ok(id) = Uuid::parse_str(&item.id) else {
-                continue;
-            };
-            if item.id == primary_id {
-                if item.primary_version_id.is_some() {
-                    self.persistence.set_primary_version_id(id, None).await?;
+        let mut changed: Vec<Uuid> = Vec::new();
+        let written = async {
+            for item in &items {
+                let Ok(id) = Uuid::parse_str(&item.id) else {
+                    continue;
+                };
+                if item.id == primary_id {
+                    if item.primary_version_id.is_some() {
+                        self.persistence.set_primary_version_id(id, None).await?;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            if item.primary_version_id.as_deref() != Some(primary_id.as_str()) {
-                self.persistence
-                    .set_primary_version_id(id, Some(primary_uuid))
-                    .await?;
-            }
-            // Its playlist and collection entries now name the primary
-            // (`RerouteLinkedChildReferencesAsync`, `LinkedChildrenService.
-            // RerouteLinkedChildren`: a parent already listing the primary
-            // drops the entry instead).
-            if let Some(linked) = &self.linked_children {
-                linked.reroute_linked_children(id, primary_uuid).await?;
-            }
-            // Its own merged versions move to the primary
-            // (`alternateVersionsOfPrimary.Add(linkedItem)`, `:238-250`), so
-            // no version is left behind a version.
-            for version in self.items.get_merged_version_ids(id).await? {
-                if version != primary_uuid && !merging.contains(&version) {
+                if item.primary_version_id.as_deref() != Some(primary_id.as_str()) {
                     self.persistence
-                        .set_primary_version_id(version, Some(primary_uuid))
+                        .set_primary_version_id(id, Some(primary_uuid))
                         .await?;
+                    changed.push(id);
+                }
+                // Its playlist and collection entries now name the primary
+                // (`RerouteLinkedChildReferencesAsync`, `LinkedChildrenService.
+                // RerouteLinkedChildren`: a parent already listing the primary
+                // drops the entry instead).
+                if let Some(linked) = &self.linked_children {
+                    linked.reroute_linked_children(id, primary_uuid).await?;
+                }
+                // Its own merged versions move to the primary
+                // (`alternateVersionsOfPrimary.Add(linkedItem)`, `:238-244`), so
+                // no version is left behind a version.
+                for version in self.items.get_merged_version_ids(id).await? {
+                    if version != primary_uuid && !merging.contains(&version) {
+                        self.persistence
+                            .set_primary_version_id(version, Some(primary_uuid))
+                            .await?;
+                        changed.push(version);
+                        if !changed.contains(&id) {
+                            changed.push(id);
+                        }
+                    }
                 }
             }
+            Ok(())
         }
-        Ok(())
+        .await;
+        // Saved once every link is written, or the writes failed: a retry
+        // finds what was linked before the failure linked already. A merge
+        // with nothing left to link may be that retry, after the saves
+        // failed: it saves every video, as upstream always does (`:224`),
+        // and the primary's other versions, which may have moved to it then.
+        if written.is_ok() && changed.is_empty() {
+            changed.extend(ids.iter().filter(|&&id| id != primary_uuid));
+            let versions = self.items.get_merged_version_ids(primary_uuid).await?;
+            changed.extend(versions.iter().filter(|id| !merging.contains(id)));
+        }
+        changed.push(primary_uuid);
+        written.and(self.save_relinked(&changed).await)
     }
 
     async fn get_additional_parts(
@@ -3578,6 +3650,7 @@ impl LibraryManager for FerrofinLibraryManager {
     }
 
     async fn remove_alternate_sources(&self, item_id: Uuid) -> Result<(), ServiceError> {
+        let _links = self.version_links.lock().await;
         let Some(item) = self.items.retrieve_item(item_id).await? else {
             return Err(ServiceError::not_found(format!("item {item_id}")));
         };
@@ -3610,26 +3683,31 @@ impl LibraryManager for FerrofinLibraryManager {
 
         // Clear the pointer of every merged version
         // (`GetLinkedAlternateVersions`), then the primary's own, so each
-        // becomes a standalone version again, and save each with
-        // `UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit)`: the
-        // metadata savers, `DateLastSaved`, the images and `ItemUpdated`,
-        // which tells clients the versions split. Only merged versions split:
+        // becomes a standalone version again, then save them all, which tells
+        // clients the versions split. The primary is saved with nothing to
+        // split too, as upstream does (`:169-171`). Only merged versions split:
         // the files the scan grouped with the primary (its local versions)
         // stay in the group. Targeted single-column writes — a full-row save
         // of the loaded copies would revert any column another writer
         // changed since the load.
-        for id in merged {
-            self.persistence.set_primary_version_id(id, None).await?;
-            self.save_metadata_edit(id).await?;
+        let mut changed: Vec<Uuid> = Vec::new();
+        let written = async {
+            for id in merged {
+                self.persistence.set_primary_version_id(id, None).await?;
+                changed.push(id);
+            }
+            if let Some(primary) = self.items.retrieve_item(primary_id).await?
+                && primary.primary_version_id.is_some()
+            {
+                self.persistence
+                    .set_primary_version_id(primary_id, None)
+                    .await?;
+            }
+            Ok(())
         }
-        if let Some(primary) = self.items.retrieve_item(primary_id).await?
-            && primary.primary_version_id.is_some()
-        {
-            self.persistence
-                .set_primary_version_id(primary_id, None)
-                .await?;
-        }
-        self.save_metadata_edit(primary_id).await
+        .await;
+        changed.push(primary_id);
+        written.and(self.save_relinked(&changed).await)
     }
 
     async fn update_people(

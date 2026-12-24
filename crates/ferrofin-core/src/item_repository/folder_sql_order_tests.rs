@@ -102,3 +102,86 @@ async fn reading_only_the_ids_keeps_the_full_row_plan() {
         assert!(ids.contains("USE TEMP B-TREE FOR ORDER BY"), "{ids}");
     }
 }
+
+/// A folder on either side of the most ids one statement binds (gl-2142): the
+/// binds before the ids (the user's rating limit) and after them (the
+/// user-data sorts) count too, and both forms of the list read the children by
+/// key.
+#[tokio::test]
+async fn a_folder_at_the_bind_limit_is_sorted_by_every_user_data_key() {
+    let db = test_db().await;
+    let repo = FerrofinItemRepository::new(
+        db.clone(),
+        Arc::new(crate::item_type_lookup::ItemTypeLookup::new()),
+    );
+    let mut user = seed_user_with_defaults(&db, Uuid::new_v4()).await;
+    user.max_parental_rating_score = Some(10);
+    let filter = InternalItemsQuery {
+        user: Some(Arc::new(user)),
+        order_by: [
+            ItemSortBy::IsFolder,
+            ItemSortBy::IsPlayed,
+            ItemSortBy::IsUnplayed,
+            ItemSortBy::DatePlayed,
+            ItemSortBy::PlayCount,
+            ItemSortBy::IsFavoriteOrLiked,
+            ItemSortBy::SortName,
+        ]
+        .map(|by| (by, SortOrder::Ascending))
+        .to_vec(),
+        ..Default::default()
+    };
+    let mut stored = Vec::new();
+    for name in ["Charlie", "Alpha", "Bravo"] {
+        let id = Uuid::new_v4();
+        seed_named_item(&db, id, BaseItemKind::Photo, name).await;
+        let mut row = fetch_item(&db, id).await;
+        row.sort_name = Some(name.to_lowercase());
+        save_item(&db, &row).await;
+        stored.push(row);
+    }
+    // The stored children, last of `count`: SQL leaves the others out.
+    let children = |count: usize| {
+        let mut rows = Vec::from_fn(count - stored.len(), |n| BaseItemEntity {
+            id: Uuid::from_u128(n as u128 + 1).to_string(),
+            ..Default::default()
+        });
+        rows.extend(stored.iter().cloned());
+        rows
+    };
+    let statement = |rows: &[BaseItemEntity]| {
+        build_query(&folder_sql_order_query(rows, &filter), QueryShape::IdsOnly)
+    };
+    let binds = |sql: &str| sql.matches('?').count();
+    let small = statement(&stored).into_sql();
+    let (before, _) = small.as_str().split_once(r#"bi."Id" IN ("#).unwrap();
+    // The placeholder id and the two halves of the rating limit.
+    assert_eq!(binds(before), 7);
+
+    let fits = crate::translate_query::MAX_LIST_BINDS - binds(before);
+    for (count, json) in [
+        (fits, false),
+        (fits + 1, true),
+        (crate::translate_query::MAX_BINDS - binds(before), true),
+        (crate::translate_query::MAX_BINDS + 1, true),
+    ] {
+        let rows = children(count);
+        let sql = statement(&rows).into_sql();
+        assert_eq!(sql.as_str().contains("json_each"), json, "{count}");
+        assert!(
+            binds(sql.as_str()) <= crate::translate_query::MAX_BINDS,
+            "{count}"
+        );
+        let plan = explain(&db, statement(&rows)).await;
+        assert!(
+            plan.contains("SEARCH bi USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)"),
+            "{count}: {plan}"
+        );
+        let sorted = repo.sort_folder_children(rows, &filter).await.unwrap();
+        let names: Vec<_> = sorted
+            .iter()
+            .filter_map(|row| row.name.as_deref())
+            .collect();
+        assert_eq!(names, ["Alpha", "Bravo", "Charlie"], "{count}");
+    }
+}

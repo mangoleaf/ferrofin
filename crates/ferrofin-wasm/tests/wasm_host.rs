@@ -1263,6 +1263,7 @@ async fn metadata_lookup_flows_through_the_adapter_and_caches_the_gate() {
     };
 
     // Unarmed collaborators: inert, not an error.
+    assert!(!providers[0].is_enabled().await);
     assert!(providers[0].lookup(&lookup).await.unwrap().is_none());
 
     // Armed: the fixture's metadata-lookup answers ok(none); the second call
@@ -1286,6 +1287,7 @@ async fn metadata_lookup_flows_through_the_adapter_and_caches_the_gate() {
         media_segments: std::sync::Arc::new(common::RecordingSegments::default()),
         plugins: manager(),
     });
+    assert!(providers[0].is_enabled().await);
     assert!(providers[0].lookup(&lookup).await.unwrap().is_none());
     assert!(providers[0].lookup(&lookup).await.unwrap().is_none());
 
@@ -1654,6 +1656,8 @@ async fn analysis_driver_skips_disabled_plugins() {
     task.execute(&ferrofin_core::TaskProgress::default())
         .await
         .expect("pass succeeds");
+    // Nor is its metadata source a fetcher the library options offer.
+    assert!(!host.metadata_providers()[0].is_enabled().await);
     // Disabled plugin: never offered, so nothing recorded either.
     assert_eq!(offers(&host).await, 0);
     assert_eq!(offered_to(&db, plugin_id).await, Vec::<uuid::Uuid>::new());

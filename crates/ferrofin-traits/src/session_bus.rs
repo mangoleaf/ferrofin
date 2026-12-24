@@ -18,7 +18,8 @@
 /// Invoking it must be cheap and non-blocking (it typically pushes onto a
 /// **bounded** channel drained by the socket's write task). A failed enqueue
 /// (socket already gone, or a client so far behind that its queue is full) is
-/// swallowed by the sink; the socket unregisters on disconnect.
+/// swallowed by the sink; the socket unregisters on disconnect. The bus dropping
+/// the sink ([`SessionMessageBus::disconnect`]) tells the socket to close.
 pub type MessageSink = Box<dyn Fn(String) + Send + Sync>;
 
 /// Identifies one socket's registration on the bus, so a socket that closes
@@ -43,13 +44,19 @@ pub trait SessionMessageBus: Send + Sync {
     fn register(&self, session_id: String, sink: MessageSink) -> SinkToken;
 
     /// Removes the registration `token` identifies (called when its socket
-    /// closes) and reports whether the session still has a live socket
-    /// afterwards. A token that is no longer registered is a no-op.
+    /// closes) and answers `false` only when it was the session's last one. A
+    /// token that is no longer registered is a no-op.
     ///
     /// The return value is what lets the caller end a session only when its
-    /// **last** socket goes, as `WebSocketController.OnConnectionClosed` does:
-    /// `false` means that was the last one.
+    /// **last** socket goes, as `WebSocketController.OnConnectionClosed` does.
+    /// A session with no registrations answers `true`:
+    /// [`disconnect`](Self::disconnect) already took them, and a device that
+    /// signed in again since has a new session under the same id.
     fn unregister(&self, session_id: &str, token: SinkToken) -> bool;
+
+    /// Drops every sink of `session_id`, which closes its sockets: the session
+    /// ended (C# `SessionInfo.DisposeAsync` -> `WebSocketController.DisposeAsync`).
+    fn disconnect(&self, session_id: &str);
 
     /// Delivers `message` to the session if it is connected, returning whether a
     /// sink existed to receive it.

@@ -1,8 +1,80 @@
-//! Automatic acquisition: per-type limits, width checks and lazy replacement.
-use super::{ItemImageInfo, RemoteImage, TmdbClient, file_date_modified};
+//! Automatic acquisition: per-type limits, width checks and lazy replacement;
+//! and the artwork an NFO names.
+use super::{
+    BaseItemEntity, ItemImageInfo, RemoteImage, TmdbClient, file_date_modified, local_image_infos,
+    merge_local_images, nfo_image_file, off_runtime,
+};
 use ferrofin_model::entities::ImageType;
 use ferrofin_providers::image_policy::ImageAcquisitionPolicy;
+use ferrofin_providers::{DirectoryService, FileSystemMetadata, LocalImageInfo};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// The artwork an item's NFO names (`<thumb>`, `<fanart><thumb>`), the first
+/// of each type by URL and by file.
+#[derive(Debug, Default)]
+pub(super) struct NfoArtwork {
+    /// Upstream's `localItem.RemoteImages`.
+    pub(super) urls: Vec<(String, ImageType)>,
+    /// Upstream's `localItem.Images`: each an [`nfo_image_file`].
+    pub(super) files: Vec<LocalImageInfo>,
+}
+
+/// Resolves the paths an NFO names as artwork: an [`nfo_image_file`], looked
+/// up off the runtime. It lists no folder.
+pub(super) struct NfoImageFiles;
+
+impl DirectoryService for NfoImageFiles {
+    fn file_system_entries(&self, _path: &str) -> Arc<[FileSystemMetadata]> {
+        Arc::from([])
+    }
+
+    fn get_file(&self, path: &str) -> Option<FileSystemMetadata> {
+        off_runtime(|| nfo_image_file(path))
+    }
+}
+
+/// `ItemImageProvider.MergeImages(item, localItem.Images)`: each of the NFO's
+/// `files` takes the place of the item's image of its type, one found beside
+/// the item included, and a backdrop joins those the item has. The next local
+/// image validation gives the type back to an image it finds beside the item
+/// or in its art folder, as upstream's does.
+///
+/// Under "Replace existing images" (`replacing`), `images` holds only what the
+/// image providers may not replace. A file of a type it lacks stays out of
+/// their reach only when it is stored with the media ([`stored_with`]); any
+/// other is returned, for the caller to add when no provider replaced it.
+pub(super) fn merge_nfo_files(
+    entity: &BaseItemEntity,
+    files: Vec<LocalImageInfo>,
+    images: &mut Vec<ItemImageInfo>,
+    replacing: bool,
+) -> Vec<ItemImageInfo> {
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let (settled, replaceable): (Vec<_>, Vec<_>) = off_runtime(|| local_image_infos(files))
+        .into_iter()
+        .partition(|file| {
+            !replacing
+                || images
+                    .iter()
+                    .any(|image| image.image_type == file.image_type)
+                || stored_with(entity, &file.path)
+        });
+    merge_local_images(images, &settled);
+    replaceable
+}
+
+/// "if image file is stored with media, don't replace that later":
+/// `item.ContainingFolderPath.Contains(GetDirectoryName(file))`, so in the
+/// item's folder or one above it.
+pub(super) fn stored_with(entity: &BaseItemEntity, file: &str) -> bool {
+    let folder = crate::video_versions::containing_folder_path(entity).to_lowercase();
+    Path::new(file)
+        .parent()
+        .is_some_and(|dir| folder.contains(&dir.to_string_lossy().to_lowercase()))
+}
 
 /// Download one provider's candidates; callers pass the images already kept
 /// or acquired so later providers fill only the remaining capacity.
