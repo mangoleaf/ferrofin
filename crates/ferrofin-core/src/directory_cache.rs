@@ -10,7 +10,9 @@
 //!
 //! - It is a [`FileSystem`]: a listing is memoised, and every other call but
 //!   `directory_exists` goes to the filesystem it wraps. A listing that
-//!   fails is not memoised, so the next reader tries again.
+//!   fails is not memoised, so the next reader tries again. Upstream
+//!   memoises a missing folder, and one it may not read, as empty; any other
+//!   failure throws there and is not memoised either.
 //! - [`directory_exists`](FileSystem::directory_exists) says yes for a
 //!   folder it holds a listing of (over a filesystem whose listing fails for
 //!   anything but a directory, as `FerrofinFileSystem`'s does), so the
@@ -323,7 +325,10 @@ impl ferrofin_providers::DirectoryService for DirectoryCache {
         if let Some(hit) = hit {
             return hit;
         }
-        let whole = self.shared_file_system_entries(path);
+        // A listing that failed is not memoised: the next reader tries again.
+        let Some(whole) = or_empty(path, self.try_shared(path).map(Some), || None) else {
+            return Arc::from([]);
+        };
         let entries: Arc<[FileSystemMetadata]> = whole.iter().filter_map(image_metadata).collect();
         let mut state = self.state();
         if state.generation == generation {
@@ -462,11 +467,16 @@ mod tests {
         assert!(cache.try_get_file_system_entries(&missing).is_err());
         let file_system_entries = cache.get_file_system_entries(&missing);
         assert!(file_system_entries.is_empty(), "{file_system_entries:?}");
+        let images = cache.file_system_entries(&missing);
+        assert!(images.is_empty(), "{images:?}");
         assert!(!cache.directory_exists(&missing));
         std::fs::create_dir(&missing).unwrap();
+        std::fs::write(Path::new(&missing).join("poster.jpg"), b"jpeg").unwrap();
         assert!(cache.directory_exists(&missing), "a no is never memoised");
+        let images = cache.file_system_entries(&missing);
+        assert_eq!(images.len(), 1, "nor is an empty image listing");
         assert!(cache.try_get_file_system_entries(&missing).is_ok());
-        assert_eq!(fs.listings(), 3);
+        assert_eq!(fs.listings(), 4);
     }
 
     #[test]
