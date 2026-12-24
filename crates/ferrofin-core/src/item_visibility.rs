@@ -577,33 +577,26 @@ impl ItemVisibility {
             .collect())
     }
 
-    /// [`Self::hidden_playlists`] over rows the caller already holds: the ids
-    /// of the playlists among `rows` that a listing leaves out for `user`, by
-    /// the same rule. A query for named ids never runs the listing's exclusion,
-    /// so a caller that lists rows found by id applies it with this.
+    /// [`Self::hidden_playlists`] of `playlists` alone, by the same rule: what a
+    /// search asks of the few it found.
     ///
     /// # Errors
     /// As [`Self::hidden_playlists`].
     pub(crate) async fn hidden_playlists_among(
         &self,
         user: &UserEntity,
-        rows: &[BaseItemEntity],
+        playlists: &[Uuid],
     ) -> Result<HashSet<Uuid>, ServiceError> {
-        let playlists: Vec<BaseItemEntity> = rows
-            .iter()
-            .filter(|row| kind(row) == BaseItemKind::Playlist)
-            .cloned()
-            .collect();
-        if playlists.is_empty()
-            || crate::user_entity_ext::cached_permission(
-                &self.db,
-                &user.id,
-                PermissionKind::IsAdministrator,
-            )
-            .await?
+        if crate::user_entity_ext::cached_permission(
+            &self.db,
+            &user.id,
+            PermissionKind::IsAdministrator,
+        )
+        .await?
         {
             return Ok(HashSet::new());
         }
+        let playlists = self.items.retrieve_items(playlists).await?;
         let visible = self.visible(&playlists, user, true).await?;
         Ok(playlists
             .iter()

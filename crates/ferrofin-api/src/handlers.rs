@@ -1024,6 +1024,9 @@ pub const VERIFIED_SUBSYSTEMS_AGAINST_EARLIER_PIN: &[(&str, &str)] = &[];
 /// with the same decoder, a book's `ComicInfo.xml` or OPF and an XMLTV guide;
 /// and which line ends the text of an XML metadata file is read and saved
 /// with (a book's, an NFO, a `collection.xml` or a `playlist.xml`).
+/// `subtitle-cache` is when the extracted or converted copy of a subtitle
+/// track is served and when it is made again, which the subtitle stream
+/// operations, whose rows do not exist yet, and a burned-in track share.
 /// `websocket-streams` is
 /// the `/socket` dashboard streams, which no contract operation describes;
 /// `trickplay-extraction` is the ffmpeg run that writes a video's trickplay
@@ -1097,6 +1100,7 @@ pub const SUBSYSTEM_KEYS: &[&str] = &[
     "images",
     "static-file-ranges",
     "escape-charsets",
+    "subtitle-cache",
     "paging-sort",
     "websocket-streams",
     "scan-failure-isolation",
@@ -2461,10 +2465,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    GetPostedPlaybackInfo); item_repository.rs \
                    resolve_views_with_parent and item_visibility.rs hidden_playlists on \
                    listings that can hold a playlist (Folder.QueryRecursive, \
-                   Folder.QueryWithPostFiltering, Playlist.IsVisible), and \
-                   hidden_playlists_among, through search_manager.rs \
-                   without_hidden_playlists, on the rows a GET /Search/Hints search reads \
-                   back by id (compared 2026-12-22); dto_service.rs \
+                   Folder.QueryWithPostFiltering, Playlist.IsVisible), and through \
+                   without_hidden_playlists on the providers' candidates of a GET \
+                   /Search/Hints or GET /Items search (compared 2026-12-23); dto_service.rs \
                    get_base_item_dtos' IsVisible pass (DtoService.GetBaseItemDtos), which of \
                    the handlers GET /Items/Suggestions and the six /{kind}/{itemId}/Similar \
                    routes ask for, as their controllers do, and GET /Movies/Recommendations \
@@ -2473,7 +2476,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    filter_visible_items_standalone over a GET /Items search's rows before ranking \
                    them (ItemsController.GetItems' GetBaseItemDtos(orderedItems, dtoOptions, \
                    user)); translate_query.rs build_search_provider_query over \
-                   item_repository.rs search_provider_candidates' scope_to_user_libraries \
+                   item_repository.rs search_access' scope_to_user_libraries (a parent that is \
+                   one of the user's libraries narrows it to that library's top parents, which \
+                   the parent filter's rows carry) \
                    (SqlSearchProvider.ApplyUserAccessFilter: SearchQueryAccessFilter.Build, \
                    ConfigureUserAccess, ApplyAccessFiltering), append_ancestor_predicates for \
                    the library scope, the by-name exemption and the by-name access \
@@ -2485,11 +2490,11 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
         date: "2026-11-01",
         divergences: &[
             "A listing with a user leaves out the playlists that fail \
-             Playlist.IsVisibleStandalone, by id in its SQL (GET /Search/Hints: from the \
-             candidates it reads back, before it counts them), so its paging and \
-             TotalRecordCount stay right: GET /Items, GET /Search/Hints and the facet routes \
-             over the same query. Upstream checks only a recursive query limited to BoxSet \
-             and Playlist, so a mixed one lists every user's private playlists. GET \
+             Playlist.IsVisibleStandalone, so its paging and TotalRecordCount stay right: GET \
+             /Items and the facet routes over the same query by id in its SQL, GET \
+             /Search/Hints and a GET /Items search from the providers' candidates before they \
+             are cut to the window (gl-2251). Upstream checks only a recursive query limited \
+             to BoxSet and Playlist, so a mixed one lists every user's private playlists. GET \
              /Items/Suggestions hides them upstream too, through IsVisible on the page; here \
              they leave the SQL as well, so these rows no longer shorten a non-administrator's \
              page or count in its total. An administrator keeps upstream's answer on every \
@@ -3525,6 +3530,54 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              a full metadata refresh keeps a downloaded Primary where upstream keeps the \
              copy, and Replace all images keeps the copy where upstream keeps the \
              download. Fix path: gl-1909.",
+        ],
+    },
+    VerifiedSubsystem {
+        key: "subtitle-cache",
+        upstream_file: "MediaBrowser.MediaEncoding/Subtitles/SubtitleEncoder.cs",
+        upstream_method: "IsCachedSubtitleFresh",
+        ferrofin: "When the extracted or converted copy of a subtitle track is served and when \
+                   it is made again: ferrofin-mediaencoding subtitles/encoder.rs \
+                   get_readable_file, extract_all_extractable_subtitles, \
+                   extract_all_extractable_subtitles_mks, convert_text_subtitle_to_srt, \
+                   is_cached_subtitle_fresh, format_cache_meta, extract, write_cache_meta and \
+                   validate_extraction, compared with GetReadableFile, \
+                   ExtractAllExtractableSubtitles, ExtractAllExtractableSubtitlesInternal, \
+                   ExtractAllExtractableSubtitlesMKS, ConvertTextSubtitleToSrt, FormatCacheMeta, \
+                   WriteCacheMeta and ExtractSubtitlesForFile, and api handlers/subtitles.rs \
+                   graphical_subtitle_path with SubtitleController.GetGraphicalSubtitlePath. \
+                   ExtractTextSubtitle, which GetSubtitleFileCharacterSet calls for an .mks \
+                   sidecar, has no counterpart: the planner reads no charset for one. \
+                   Checked live on an embedded English and French track: a sidecar added, then \
+                   removed, with a scan after each, for a file, a symlink and a .strm.",
+        date: "2026-12-23",
+        divergences: &[
+            "A cache file's .meta records the track and the source's size, time and hashed \
+             path, a missing or remote source is no longer always fresh, a cache still stale \
+             after the extraction is a 404, and any failed ffmpeg run deletes its outputs: \
+             upstream PR 18577 (805600b46a), ported ahead of its release. v12.4 records the \
+             size and time alone, and once a sidecar is added or removed serves the track \
+             that had the index before (gl-2143); it deletes the outputs only of a run it \
+             killed. Re-check against the release that ships it.",
+            "When ffmpeg writes nothing for one track of a run (one without a cue), the \
+             others are recorded and served; upstream throws and records none, so v12.4 \
+             extracts them again on every request and PR 18577 answers them 404. A Jellyfin \
+             bug, deliberately not ported.",
+            "A request for a track whose cache is current checks that track alone. Upstream \
+             first goes through every track of the file, and extracts the ones that are not \
+             current before it answers.",
+            "The old .meta files go before a run starts, so one cut short leaves no new file \
+             beside another track's record; upstream overwrites them after it.",
+            "A track in an .mks sidecar is read from its own file; of two .mks files whose \
+             names differ only in case, upstream extracts both files' tracks from the last \
+             one. A Jellyfin bug, deliberately not ported.",
+            "A failed run over the video does not keep the .mks sidecars from being \
+             extracted, as upstream's throw does, except when a disc rip's playlist cannot \
+             be read.",
+            "A PGS or VobSub track's file is resolved from the playback sources, as every \
+             other reader of the cache does; upstream reads the static ones, whose path of a \
+             symlinked file is the link and not its target, so with PR 18577 each switch \
+             between a graphical and a text track there extracts the file again.",
         ],
     },
     VerifiedSubsystem {
@@ -4934,11 +4987,11 @@ pub const VERIFIED: &[Verified] = &[
                    virtual items, so no LiveTvProgram (virtual from its constructor) is a hint; \
                    no candidate answering an empty result; item_query, the InternalItemsQuery(user) the \
                    candidates are read back by, through ItemRepository::get_item_list; \
-                   without_hidden_playlists; the stable sort by score; the count, then \
+                   the stable sort by score; the count, then \
                    StartIndex and Limit) → to_hint, attach_channel_names and attach_artwork \
                    (SearchController.GetSearchHintResult, SetThumbImageInfo, \
                    SetBackdropImageInfo, GetParentWithImage) → SearchHintResult",
-        date: "2026-12-22",
+        date: "2026-12-23",
         divergences: &[
             "A search for MusicArtist alone (includeItemTypes=MusicArtist, or media and every \
              other category turned off) lists the artists the providers found. Upstream reads \
@@ -4947,7 +5000,7 @@ pub const VERIFIED: &[Verified] = &[
              bug not ported.",
             SEARCH_PROVIDER_ORIGINAL_TITLE_DIVERGENCE,
         ],
-        refs: &["access-filtering", "images", "query-binding"],
+        refs: &["access-filtering", "images", "paging-sort", "query-binding"],
     },
     Verified {
         method: "get",
