@@ -5,6 +5,7 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_server::{config::Config, state::build_app_state};
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
@@ -41,7 +42,7 @@ async fn call(router: &axum::Router, token: &str, path: &str, body: Option<Value
 /// Inserts the photos `from..=to` into [`FOLDER`] in one statement, stored
 /// backwards so the listing has to sort them.
 async fn add_photos(db: &Database, from: i64, to: i64) {
-    sqlx::query(
+    sql::query(
         r#"WITH RECURSIVE n(i) AS (SELECT ?2 UNION ALL SELECT i - 1 FROM n WHERE i > ?1)
            INSERT INTO "BaseItems"
            ("Id", "Type", "Name", "SortName", "CleanName", "MediaType", "ParentId", "TopParentId",
@@ -107,7 +108,7 @@ async fn a_folder_of_more_children_than_sqlite_binds_is_browsed() {
     let user = auth["User"]["Id"].as_str().unwrap();
     let browse = format!("/Items?userId={user}&parentId={FOLDER}&sortOrder=Ascending");
 
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "BaseItems" ("Id", "Type", "Name", "SortName", "IsFolder", "IsInMixedFolder",
             "IsLocked", "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem")
            VALUES (?1, 'MediaBrowser.Controller.Entities.Folder', 'Dump', 'dump', 1, 0, 0, 0, 0, 0, 0)"#,

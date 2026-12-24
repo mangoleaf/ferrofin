@@ -1,5 +1,6 @@
 //! The database pools the composition root opens from its configuration.
 
+use ferrofin_db::sql;
 use ferrofin_server::bootstrap::open_database;
 use ferrofin_server::config::Config;
 
@@ -18,7 +19,7 @@ async fn the_configured_statement_cache_reaches_both_pools() {
     for pool in [db.pool(), db.writer()] {
         let mut conn = pool.acquire().await.expect("connection");
         for i in 0..300 {
-            sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {i}")))
+            sql::query(sql::AssertSqlSafe(format!("SELECT {i}")))
                 .execute(&mut *conn)
                 .await
                 .expect("select");

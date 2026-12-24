@@ -11,6 +11,7 @@ use axum::{
     body::Body,
     http::{Request, StatusCode, header},
 };
+use ferrofin_db::sql;
 use ferrofin_db::{Database, store::guid_to_db};
 use ferrofin_server::{config::Config, state::build_app_state};
 use rstest::rstest;
@@ -147,7 +148,7 @@ async fn first_scan_end(router: &axum::Router, token: &str) {
 
 /// Every stored path the repair may rewrite, in a fixed order.
 async fn stored_paths(db: &Database) -> Vec<String> {
-    sqlx::query_scalar(
+    sql::query_scalar(
         r#"SELECT "Path" FROM "BaseItems" WHERE "Path" IS NOT NULL
            UNION ALL SELECT "Path" FROM "BaseItemImageInfos"
            UNION ALL SELECT "Path" FROM "ImageInfos"
@@ -220,7 +221,7 @@ async fn a_start_after_the_program_data_directory_moved_rewrites_the_moved_paths
         .unwrap();
     let status = router.clone().oneshot(request).await.unwrap().status();
     assert!(status.is_success(), "{status}");
-    let library: String = sqlx::query_scalar(
+    let library: String = sql::query_scalar(
         r#"SELECT "Id" FROM "BaseItems"
            WHERE "Type" = 'MediaBrowser.Controller.Entities.CollectionFolder' AND "Name" = 'Media'"#,
     )
@@ -246,7 +247,7 @@ async fn a_start_after_the_program_data_directory_moved_rewrites_the_moved_paths
         png(&old.join("metadata/library/me/poster.png"));
     }
     let (old, pd) = (old.to_str().unwrap(), program_data.to_str().unwrap());
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItems" SET "Path" = ?1 || substr("Path", length(?2) + 1)
            WHERE substr("Path", 1, length(?2) + 1) = ?2 || '/'"#,
     )
@@ -259,7 +260,7 @@ async fn a_start_after_the_program_data_directory_moved_rewrites_the_moved_paths
         (0, format!("{old}/metadata/library/me/poster.png")),
         (2, format!("{old}/metadata/library/gone/backdrop.png")),
     ] {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "BaseItemImageInfos"
                ("Id", "ItemId", "Path", "ImageType", "DateModified", "Width", "Height")
                VALUES (?1, ?2, ?3, ?4, '2026-01-01 00:00:00', 2, 2)"#,
@@ -272,7 +273,7 @@ async fn a_start_after_the_program_data_directory_moved_rewrites_the_moved_paths
         .await
         .unwrap();
     }
-    sqlx::query(r#"INSERT INTO "ImageInfos" ("LastModified", "Path", "UserId") VALUES ('2026-01-01 00:00:00', ?1, ?2)"#)
+    sql::query(r#"INSERT INTO "ImageInfos" ("LastModified", "Path", "UserId") VALUES ('2026-01-01 00:00:00', ?1, ?2)"#)
         .bind(old_profile.to_str().unwrap())
         .bind(guid_to_db(admin))
         .execute(db.writer())
@@ -281,7 +282,7 @@ async fn a_start_after_the_program_data_directory_moved_rewrites_the_moved_paths
     if aggregate_already_repathed {
         // What a v1.4.x start left: `ensure()` re-pathed the aggregate root, and
         // nothing else.
-        sqlx::query(
+        sql::query(
             r#"UPDATE "BaseItems" SET "Path" = ?1
                WHERE "Type" = 'MediaBrowser.Controller.Entities.AggregateFolder'"#,
         )
@@ -372,13 +373,11 @@ async fn a_box_set_and_a_playlist_follow_a_move_with_no_rewrite() {
         let db = db.clone();
         async move {
             let id: Uuid = id.parse().unwrap();
-            sqlx::query_scalar::<_, Option<String>>(
-                r#"SELECT "Path" FROM "BaseItems" WHERE "Id" = ?1"#,
-            )
-            .bind(guid_to_db(id))
-            .fetch_one(db.pool())
-            .await
-            .unwrap()
+            sql::query_scalar::<Option<String>>(r#"SELECT "Path" FROM "BaseItems" WHERE "Id" = ?1"#)
+                .bind(guid_to_db(id))
+                .fetch_one(db.pool())
+                .await
+                .unwrap()
         }
     };
     let served = |router: axum::Router, id: String| {

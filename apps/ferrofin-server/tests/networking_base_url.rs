@@ -3,7 +3,7 @@
 //! Jellyfin `network.xml`, so an install Jellyfin served under a prefix keeps
 //! that prefix from its first boot.
 
-use ferrofin_db::Database;
+use ferrofin_db::test_support::test_db;
 use ferrofin_server::config::Config;
 use ferrofin_server::state::build_app_state;
 use ferrofin_traits::system::ServerApplicationHost as _;
@@ -22,8 +22,7 @@ async fn an_adopted_network_xml_base_url_applies_on_the_first_boot() {
     )
     .expect("network.xml");
     let config = Config::test_stub(tmp.path());
-    let db = Database::connect_in_memory().await.expect("database");
-    db.run_migrations().await.expect("migrations");
+    let db = test_db().await;
     let ffmpeg = ferrofin_server::bootstrap::FfmpegPaths {
         encoder_app_path_display: None,
         ffmpeg: "ffmpeg".into(),

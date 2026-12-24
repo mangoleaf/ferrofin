@@ -27,7 +27,9 @@ use ferrofin_core::{
 };
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::MediaSourceInfo;
@@ -65,8 +67,7 @@ impl Fixture {
         for file in files {
             touch(&media, file);
         }
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = test_db().await;
         let store = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("views"))
@@ -131,7 +132,7 @@ impl Fixture {
 
     /// The one row stored at `relative`.
     async fn row(&self, relative: &str) -> BaseItemEntity {
-        sqlx::query_as(r#"SELECT * FROM "BaseItems" WHERE "Path" = ?"#)
+        sql::query_as(r#"SELECT * FROM "BaseItems" WHERE "Path" = ?"#)
             .bind(self.path(relative))
             .fetch_one(self.db.pool())
             .await
@@ -140,7 +141,7 @@ impl Fixture {
 
     /// How many rows are stored at `relative`.
     async fn rows_at(&self, relative: &str) -> i64 {
-        sqlx::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Path" = ?"#)
+        sql::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Path" = ?"#)
             .bind(self.path(relative))
             .fetch_one(self.db.pool())
             .await
@@ -149,7 +150,7 @@ impl Fixture {
 
     /// `parent`'s version rows: (child, `ChildType`), in order.
     async fn links(&self, parent: &str) -> Vec<(String, i64)> {
-        sqlx::query_as(
+        sql::query_as(
             r#"SELECT "ChildId", "ChildType" FROM "LinkedChildren"
                WHERE "ParentId" = ?1 ORDER BY "SortOrder""#,
         )
@@ -162,7 +163,7 @@ impl Fixture {
     /// Whether `user` played the item `id` (under any of its user-data
     /// keys: an episode's are its id and its series position).
     async fn played(&self, id: &str, user: Uuid) -> bool {
-        sqlx::query_scalar::<_, i64>(
+        sql::query_scalar::<i64>(
             r#"SELECT COUNT(*) FROM "UserData" WHERE "ItemId" = ?1 AND "UserId" = ?2
                AND "Played" = 1"#,
         )
@@ -176,7 +177,7 @@ impl Fixture {
 
     /// The non-extra rows no one owns: what browse lists.
     async fn titles(&self) -> Vec<(String, String)> {
-        let mut rows: Vec<(String, String)> = sqlx::query_as(
+        let mut rows: Vec<(String, String)> = sql::query_as(
             r#"SELECT "Type", "Path" FROM "BaseItems" WHERE "OwnerId" IS NULL
                AND "ExtraType" IS NULL AND "IsFolder" = 0 AND "Path" IS NOT NULL"#,
         )
@@ -230,7 +231,7 @@ impl Fixture {
 
 /// Empties `primary`'s `LocalAlternateVersions`, as Ferrofin v1.0.0 left it.
 async fn unlist_versions(db: &Database, primary: &str) {
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItems" SET "Data" = json_remove("Data", '$.LocalAlternateVersions')
            WHERE "Id" = ?1"#,
     )
@@ -258,7 +259,7 @@ fn kind_of(row: &BaseItemEntity) -> &str {
 
 async fn seed_user(db: &Database) -> Uuid {
     let user = Uuid::new_v4();
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Users"
            ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
             "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -280,7 +281,7 @@ async fn seed_user(db: &Database) -> Uuid {
 
 /// `user` played the item `id`.
 async fn play(db: &Database, id: &str, user: Uuid) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "UserData" ("ItemId", "UserId", "CustomDataKey", "IsFavorite",
            "PlayCount", "PlaybackPositionTicks", "Played") VALUES (?1, ?2, ?1, 0, 1, 0, 1)"#,
     )
@@ -293,16 +294,16 @@ async fn play(db: &Database, id: &str, user: Uuid) {
 
 /// Counts the writes to `BaseItems` from here on.
 async fn count_item_writes(db: &Database) {
-    sqlx::query(r#"CREATE TABLE "TestItemWrites" ("N" INTEGER NOT NULL)"#)
+    sql::query(r#"CREATE TABLE "TestItemWrites" ("N" INTEGER NOT NULL)"#)
         .execute(db.writer())
         .await
         .unwrap();
-    sqlx::query(r#"INSERT INTO "TestItemWrites" VALUES (0)"#)
+    sql::query(r#"INSERT INTO "TestItemWrites" VALUES (0)"#)
         .execute(db.writer())
         .await
         .unwrap();
     for event in ["INSERT", "UPDATE", "DELETE"] {
-        sqlx::query(sqlx::AssertSqlSafe(format!(
+        sql::query(sql::AssertSqlSafe(format!(
             r#"CREATE TRIGGER "TestItemWrites_{event}" AFTER {event} ON "BaseItems"
                BEGIN UPDATE "TestItemWrites" SET "N" = "N" + 1; END"#
         )))
@@ -313,7 +314,7 @@ async fn count_item_writes(db: &Database) {
 }
 
 async fn item_writes(db: &Database) -> i64 {
-    sqlx::query_scalar(r#"SELECT "N" FROM "TestItemWrites""#)
+    sql::query_scalar(r#"SELECT "N" FROM "TestItemWrites""#)
         .fetch_one(db.pool())
         .await
         .unwrap()
@@ -709,7 +710,7 @@ async fn an_adopted_alternate_becomes_the_primarys_local_version() {
     f.scanner.scan_all().await.unwrap();
     let primary = f.row(PRIMARY).await;
     let adopted = guid_to_db(f.id(BaseItemKind::Video, ALTERNATE));
-    sqlx::query(r#"DELETE FROM "LinkedChildren""#)
+    sql::query(r#"DELETE FROM "LinkedChildren""#)
         .execute(f.db.writer())
         .await
         .unwrap();
@@ -768,7 +769,7 @@ async fn an_adopted_group_repaired_at_boot_scans_quietly() {
     let primary = f.row(PRIMARY).await;
     let planned = f.row(ALTERNATE).await;
     let part = f.row(PART).await;
-    sqlx::query(r#"DELETE FROM "LinkedChildren""#)
+    sql::query(r#"DELETE FROM "LinkedChildren""#)
         .execute(f.db.writer())
         .await
         .unwrap();
@@ -850,7 +851,7 @@ async fn a_version_ferrofin_1_0_split_off_is_reunited_at_boot() {
     f.scanner.scan_all().await.unwrap();
     let primary = f.row(PRIMARY).await;
     let planned = f.row(ALTERNATE).await;
-    sqlx::query(r#"DELETE FROM "LinkedChildren""#)
+    sql::query(r#"DELETE FROM "LinkedChildren""#)
         .execute(f.db.writer())
         .await
         .unwrap();
@@ -916,7 +917,7 @@ async fn every_split_version_of_a_primary_is_reunited() {
     for relative in SPLIT {
         kept.push(f.split_off(relative, &primary.id).await.0);
     }
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItems"
            SET "Data" = json_set("Data", '$.LocalAlternateVersions', json_array(?2))
            WHERE "Id" = ?1"#,
@@ -987,7 +988,7 @@ async fn an_adopted_alternate_takes_its_primarys_rating_at_boot() {
     let primary = f.row(PRIMARY).await;
     let planned = f.row(ALTERNATE).await;
     // `MA15+` scores 15, sub-score 3.
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItems" SET "OfficialRating" = 'MA15+',
                "InheritedParentalRatingValue" = 15, "InheritedParentalRatingSubValue" = 3
            WHERE "Id" = ?1"#,
@@ -996,7 +997,7 @@ async fn an_adopted_alternate_takes_its_primarys_rating_at_boot() {
     .execute(f.db.writer())
     .await
     .unwrap();
-    sqlx::query(r#"DELETE FROM "LinkedChildren""#)
+    sql::query(r#"DELETE FROM "LinkedChildren""#)
         .execute(f.db.writer())
         .await
         .unwrap();
@@ -1019,7 +1020,7 @@ async fn an_adopted_alternate_takes_its_primarys_rating_at_boot() {
     .await;
     // 10.11 keeps the version under its primary in `Data` only; the boot's
     // membership import links it as 12.0's migration does.
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
            VALUES (?1, 0, ?2, 2)"#,
     )
@@ -1155,7 +1156,7 @@ type StreamRow = (
 );
 
 async fn streams(db: &Database, id: &str) -> Vec<StreamRow> {
-    sqlx::query_as(
+    sql::query_as(
         r#"SELECT "StreamIndex", "Codec", "BitRate", "Height", "Width", "IsAvc", "Level"
            FROM "MediaStreamInfos" WHERE "ItemId" = ?1 ORDER BY "StreamIndex""#,
     )
@@ -1168,7 +1169,7 @@ async fn streams(db: &Database, id: &str) -> Vec<StreamRow> {
 /// `(UserId, Played, IsFavorite, PlaybackPositionTicks)` of each user's data
 /// on `id`.
 async fn user_data_of(db: &Database, id: &str) -> Vec<(String, bool, bool, i64)> {
-    sqlx::query_as(
+    sql::query_as(
         r#"SELECT "UserId", "Played", "IsFavorite", "PlaybackPositionTicks"
            FROM "UserData" WHERE "ItemId" = ?1 ORDER BY "UserId""#,
     )
@@ -1236,7 +1237,7 @@ async fn an_adopted_alternate_is_derived_afresh_keeping_its_user_data(
     let planned = f.row(ALTERNATE).await;
     let fresh = streams(&f.db, &planned.id).await;
     // The primary since rated otherwise than its NFO, as the fixture's is.
-    sqlx::query(r#"UPDATE "BaseItems" SET "OfficialRating" = 'MA15+' WHERE "Id" = ?1"#)
+    sql::query(r#"UPDATE "BaseItems" SET "OfficialRating" = 'MA15+' WHERE "Id" = ?1"#)
         .bind(&primary.id)
         .execute(f.db.writer())
         .await
@@ -1249,11 +1250,11 @@ async fn an_adopted_alternate_is_derived_afresh_keeping_its_user_data(
             "Twin Horizon -"
         })
     );
-    sqlx::query(r#"DELETE FROM "LinkedChildren""#)
+    sql::query(r#"DELETE FROM "LinkedChildren""#)
         .execute(f.db.writer())
         .await
         .unwrap();
-    sqlx::query(
+    sql::query(
         r#"CREATE TABLE "TestStreams" AS SELECT * FROM "MediaStreamInfos" WHERE "ItemId" = ?1"#,
     )
     .bind(&planned.id)
@@ -1276,7 +1277,7 @@ async fn an_adopted_alternate_is_derived_afresh_keeping_its_user_data(
     })
     .await;
     // 10.11's probe stored zeros where the probe now reads nothing.
-    sqlx::query(
+    sql::query(
         r#"UPDATE "TestStreams" SET "ItemId" = ?1, "Height" = coalesce("Height", 0),
                "Width" = coalesce("Width", 0), "IsAvc" = coalesce("IsAvc", 0),
                "Level" = coalesce("Level", 0), "BitRate" = coalesce("BitRate", 825)"#,
@@ -1285,12 +1286,12 @@ async fn an_adopted_alternate_is_derived_afresh_keeping_its_user_data(
     .execute(f.db.writer())
     .await
     .unwrap();
-    sqlx::query(r#"INSERT INTO "MediaStreamInfos" SELECT * FROM "TestStreams""#)
+    sql::query(r#"INSERT INTO "MediaStreamInfos" SELECT * FROM "TestStreams""#)
         .execute(f.db.writer())
         .await
         .unwrap();
     if name_locked {
-        sqlx::query(r#"INSERT INTO "BaseItemMetadataFields" ("Id", "ItemId") VALUES (5, ?1)"#)
+        sql::query(r#"INSERT INTO "BaseItemMetadataFields" ("Id", "ItemId") VALUES (5, ?1)"#)
             .bind(&adopted)
             .execute(f.db.writer())
             .await
@@ -1298,7 +1299,7 @@ async fn an_adopted_alternate_is_derived_afresh_keeping_its_user_data(
     }
     // 10.11 keeps the version under its primary in `Data` only; the boot's
     // membership import links it as 12.0's migration does.
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
            VALUES (?1, 0, ?2, 2)"#,
     )
@@ -1308,7 +1309,7 @@ async fn an_adopted_alternate_is_derived_afresh_keeping_its_user_data(
     .await
     .unwrap();
     let (watched, resuming) = (seed_user(&f.db).await, seed_user(&f.db).await);
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "UserData" ("ItemId", "UserId", "CustomDataKey", "IsFavorite",
            "PlayCount", "PlaybackPositionTicks", "Played") VALUES
            (?1, ?2, ?1, 1, 1, 0, 1), (?1, ?3, ?1, 0, 0, 1234000000, 0)"#,
@@ -1423,7 +1424,7 @@ async fn an_unowned_alternate_keeps_its_id_and_joins_its_primary() {
     let f = Fixture::movies(&[PRIMARY, ALTERNATE]).await;
     f.scanner.scan_all().await.unwrap();
     let primary = f.row(PRIMARY).await;
-    sqlx::query(r#"DELETE FROM "LinkedChildren""#)
+    sql::query(r#"DELETE FROM "LinkedChildren""#)
         .execute(f.db.writer())
         .await
         .unwrap();
@@ -1454,7 +1455,7 @@ async fn a_stored_part_keeps_its_name_and_mixed_folder_state() {
     f.scanner.scan_all().await.unwrap();
     let part = f.row(SECOND).await;
     assert!(!part.is_in_mixed_folder);
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItems" SET "Name" = 'Heat, part two', "IsInMixedFolder" = 1
            WHERE "Id" = ?1"#,
     )
@@ -1598,15 +1599,13 @@ async fn the_prune_releases_a_surviving_part_it_did_not_plan() {
     let primary = f.row("A/Film cd1.mkv").await;
     // The owned row is elsewhere: no walk of `A` plans it.
     let other = f.row("B/Other.mkv").await;
-    sqlx::query(
-        r#"UPDATE "BaseItems" SET "OwnerId" = ?2, "PrimaryVersionId" = ?2 WHERE "Id" = ?1"#,
-    )
-    .bind(&other.id)
-    .bind(&primary.id)
-    .execute(f.db.writer())
-    .await
-    .unwrap();
-    sqlx::query(
+    sql::query(r#"UPDATE "BaseItems" SET "OwnerId" = ?2, "PrimaryVersionId" = ?2 WHERE "Id" = ?1"#)
+        .bind(&other.id)
+        .bind(&primary.id)
+        .execute(f.db.writer())
+        .await
+        .unwrap();
+    sql::query(
         r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
            VALUES (?1, 0, ?2, 2)"#,
     )
@@ -1696,7 +1695,7 @@ async fn replacing_one_versions_metadata_leaves_its_primarys() {
     )
     .unwrap();
     f.scanner.scan_all().await.unwrap();
-    sqlx::query(r#"UPDATE "BaseItems" SET "Overview" = 'Edited' WHERE "Path" IN (?1, ?2)"#)
+    sql::query(r#"UPDATE "BaseItems" SET "Overview" = 'Edited' WHERE "Path" IN (?1, ?2)"#)
         .bind(f.path(PRIMARY))
         .bind(f.path(VERSION))
         .execute(f.db.writer())
@@ -1807,7 +1806,7 @@ async fn a_primarys_metadata_reaches_its_versions_and_parts_once() {
     let ids = |id: String| {
         let db = f.db.clone();
         async move {
-            sqlx::query_as::<_, (String, String)>(
+            sql::query_as::<(String, String)>(
                 r#"SELECT "ProviderId", "ProviderValue" FROM "BaseItemProviders"
                    WHERE "ItemId" = ? ORDER BY 1"#,
             )
@@ -1820,7 +1819,7 @@ async fn a_primarys_metadata_reaches_its_versions_and_parts_once() {
     assert_eq!(ids(version.id.clone()).await, ids(primary.id.clone()).await);
     let found = ids(primary.id.clone()).await;
     assert!(!found.is_empty(), "{found:?}");
-    let genre_links: i64 = sqlx::query_scalar(
+    let genre_links: i64 = sql::query_scalar(
         r#"SELECT COUNT(*) FROM "ItemValuesMap" m JOIN "ItemValues" v
            ON v."ItemValueId" = m."ItemValueId" WHERE m."ItemId" = ? AND v."Type" = 2"#,
     )
@@ -1853,7 +1852,7 @@ async fn a_primarys_metadata_reaches_its_versions_and_parts_once() {
     assert_eq!(owned().await, before, "the owned rows are not rewritten");
 
     // With its media info in place nothing refreshes, and nothing is written.
-    sqlx::query(r#"UPDATE "BaseItems" SET "RunTimeTicks" = 1 WHERE "IsFolder" = 0"#)
+    sql::query(r#"UPDATE "BaseItems" SET "RunTimeTicks" = 1 WHERE "IsFolder" = 0"#)
         .execute(f.db.writer())
         .await
         .unwrap();
@@ -1974,13 +1973,13 @@ async fn a_restricted_user_gets_no_parts_of_a_movie_rated_above_them() {
     let user_row = |max: Option<i64>| {
         let db = f.db.clone();
         async move {
-            sqlx::query(r#"UPDATE "Users" SET "MaxParentalRatingScore" = ?2 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "Users" SET "MaxParentalRatingScore" = ?2 WHERE "Id" = ?1"#)
                 .bind(guid_to_db(user))
                 .bind(max)
                 .execute(db.writer())
                 .await
                 .unwrap();
-            sqlx::query_as::<_, ferrofin_db::entities::users::UserEntity>(
+            sql::query_as::<ferrofin_db::entities::users::UserEntity>(
                 r#"SELECT * FROM "Users" WHERE "Id" = ?1"#,
             )
             .bind(guid_to_db(user))
@@ -2032,7 +2031,7 @@ async fn a_version_with_its_own_nfo_does_not_flip_flop() {
         "the primary's save wins"
     );
     // Media info in place, so nothing refreshes for want of it.
-    sqlx::query(r#"UPDATE "BaseItems" SET "RunTimeTicks" = 1 WHERE "IsFolder" = 0"#)
+    sql::query(r#"UPDATE "BaseItems" SET "RunTimeTicks" = 1 WHERE "IsFolder" = 0"#)
         .execute(f.db.writer())
         .await
         .unwrap();
@@ -2081,12 +2080,12 @@ async fn the_scan_scores_the_custom_rating_first_and_clears_a_lost_one() {
     // The official rating's score, as stored before; and a stale score on a
     // movie with no rating at all. Media info in place, so nothing else
     // refreshes.
-    sqlx::query(r#"UPDATE "BaseItems" SET "RunTimeTicks" = 1 WHERE "IsFolder" = 0"#)
+    sql::query(r#"UPDATE "BaseItems" SET "RunTimeTicks" = 1 WHERE "IsFolder" = 0"#)
         .execute(f.db.writer())
         .await
         .unwrap();
     for (path, value) in [(MOVIE, r), (SOLO, Some(13))] {
-        sqlx::query(
+        sql::query(
             r#"UPDATE "BaseItems" SET "InheritedParentalRatingValue" = ?2 WHERE "Path" = ?1"#,
         )
         .bind(f.path(path))
@@ -2445,7 +2444,7 @@ async fn a_two_part_episode_is_one_episode_its_season_counts_once() {
         play(&f.db, &f.row(path).await.id, user).await;
     }
     let user: ferrofin_db::entities::users::UserEntity =
-        sqlx::query_as(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
+        sql::query_as(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
             .bind(guid_to_db(user))
             .fetch_one(f.db.pool())
             .await
@@ -2514,7 +2513,7 @@ async fn per_file_episodes_regroup_with_their_user_data() {
     f.scanner.scan_all().await.unwrap();
     let primary = f.row(E01_1080).await;
     let stack = f.row(E03_PART1).await;
-    sqlx::query(r#"DELETE FROM "LinkedChildren""#)
+    sql::query(r#"DELETE FROM "LinkedChildren""#)
         .execute(f.db.writer())
         .await
         .unwrap();
@@ -2614,7 +2613,7 @@ async fn mark_played(f: &Fixture, relative: &str, user: Uuid) {
 
 /// The user's row, for the next-up query.
 async fn user_row(f: &Fixture, user: Uuid) -> ferrofin_db::entities::users::UserEntity {
-    sqlx::query_as(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
+    sql::query_as(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
         .bind(guid_to_db(user))
         .fetch_one(f.db.pool())
         .await
@@ -2685,7 +2684,7 @@ async fn next_up_shows_one_item_per_episode_group() {
 async fn merge_onto(f: &Fixture, relative: &str, onto: &str) {
     let (row, target) = (f.row(relative).await, f.row(onto).await);
     let key = Uuid::parse_str(&target.id).unwrap().simple().to_string();
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItems" SET "OwnerId" = NULL, "PrimaryVersionId" = ?2,
                "PresentationUniqueKey" = ?3 WHERE "Id" = ?1"#,
     )
@@ -2695,7 +2694,7 @@ async fn merge_onto(f: &Fixture, relative: &str, onto: &str) {
     .execute(f.db.writer())
     .await
     .unwrap();
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
            VALUES (?1, (SELECT COUNT(*) FROM "LinkedChildren" WHERE "ParentId" = ?1), ?2, 3)"#,
     )
@@ -2737,7 +2736,7 @@ async fn a_hand_merged_version_whose_file_is_gone_is_pruned() {
 async fn unversion(f: &Fixture, relative: &str) {
     let row = f.row(relative).await;
     let key = Uuid::parse_str(&row.id).unwrap().simple().to_string();
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItems" SET "OwnerId" = NULL, "PrimaryVersionId" = NULL,
                "PresentationUniqueKey" = ?2 WHERE "Id" = ?1"#,
     )
@@ -2746,7 +2745,7 @@ async fn unversion(f: &Fixture, relative: &str) {
     .execute(f.db.writer())
     .await
     .unwrap();
-    sqlx::query(r#"DELETE FROM "LinkedChildren" WHERE "ParentId" = ?1 OR "ChildId" = ?1"#)
+    sql::query(r#"DELETE FROM "LinkedChildren" WHERE "ParentId" = ?1 OR "ChildId" = ?1"#)
         .bind(&row.id)
         .execute(f.db.writer())
         .await
@@ -2756,7 +2755,7 @@ async fn unversion(f: &Fixture, relative: &str) {
 /// The episodes browse lists: no owner (or an extra) and no version of a
 /// primary in the same library (`TranslateQuery`'s default arm).
 async fn visible_episodes(f: &Fixture) -> Vec<String> {
-    let mut paths: Vec<String> = sqlx::query_scalar(
+    let mut paths: Vec<String> = sql::query_scalar(
         r#"SELECT bi."Path" FROM "BaseItems" bi
            WHERE bi."Type" LIKE '%.Episode'
              AND (bi."OwnerId" IS NULL OR bi."ExtraType" IS NOT NULL)
@@ -2881,7 +2880,7 @@ async fn a_new_episode_version_is_no_new_media_of_its_series() {
     f.scanner.scan_all().await.unwrap();
     let series_added = || async {
         let series = f.row(E02).await.series_id.unwrap();
-        sqlx::query_scalar::<_, Option<String>>(
+        sql::query_scalar::<Option<String>>(
             r#"SELECT "DateLastMediaAdded" FROM "BaseItems" WHERE "Id" = ?1"#,
         )
         .bind(series)

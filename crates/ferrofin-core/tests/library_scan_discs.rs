@@ -24,7 +24,9 @@ use ferrofin_core::{
 };
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -53,8 +55,7 @@ impl Fixture {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, b"").unwrap();
         }
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = test_db().await;
         let store = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("views"))
@@ -102,7 +103,7 @@ impl Fixture {
 
     /// The one row stored at `relative`.
     async fn row(&self, relative: &str) -> BaseItemEntity {
-        sqlx::query_as(r#"SELECT * FROM "BaseItems" WHERE "Path" = ?"#)
+        sql::query_as(r#"SELECT * FROM "BaseItems" WHERE "Path" = ?"#)
             .bind(self.path(relative))
             .fetch_one(self.db.pool())
             .await
@@ -111,7 +112,7 @@ impl Fixture {
 
     /// How many rows are stored at `relative`.
     async fn rows_at(&self, relative: &str) -> i64 {
-        sqlx::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Path" = ?"#)
+        sql::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Path" = ?"#)
             .bind(self.path(relative))
             .fetch_one(self.db.pool())
             .await
@@ -122,7 +123,7 @@ impl Fixture {
     /// and path relative to the library, sorted.
     async fn media_rows(&self) -> Vec<(String, String)> {
         let prefix = format!("{}/", self.media.to_string_lossy());
-        let mut rows: Vec<(String, String)> = sqlx::query_as(
+        let mut rows: Vec<(String, String)> = sql::query_as(
             r#"SELECT "Type", "Path" FROM "BaseItems"
                WHERE "IsFolder" = 0 AND "Path" LIKE ?1 || '%'"#,
         )
@@ -140,7 +141,7 @@ impl Fixture {
 
     /// Whether `user` played the item `id`.
     async fn played(&self, id: &str, user: Uuid) -> bool {
-        sqlx::query_scalar::<_, i64>(
+        sql::query_scalar::<i64>(
             r#"SELECT COUNT(*) FROM "UserData" WHERE "ItemId" = ?1 AND "UserId" = ?2
                AND "Played" = 1"#,
         )
@@ -159,7 +160,7 @@ fn data(row: &BaseItemEntity) -> serde_json::Value {
 
 async fn seed_user(db: &Database) -> Uuid {
     let user = Uuid::new_v4();
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Users"
            ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
             "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -181,7 +182,7 @@ async fn seed_user(db: &Database) -> Uuid {
 
 /// `user` played the item `id`.
 async fn play(db: &Database, id: &str, user: Uuid) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "UserData" ("ItemId", "UserId", "CustomDataKey", "IsFavorite",
            "PlayCount", "PlaybackPositionTicks", "Played") VALUES (?1, ?2, ?1, 0, 1, 0, 1)"#,
     )
@@ -194,16 +195,16 @@ async fn play(db: &Database, id: &str, user: Uuid) {
 
 /// Counts the writes to `BaseItems` from here on.
 async fn count_item_writes(db: &Database) {
-    sqlx::query(r#"CREATE TABLE "TestItemWrites" ("N" INTEGER NOT NULL)"#)
+    sql::query(r#"CREATE TABLE "TestItemWrites" ("N" INTEGER NOT NULL)"#)
         .execute(db.writer())
         .await
         .unwrap();
-    sqlx::query(r#"INSERT INTO "TestItemWrites" VALUES (0)"#)
+    sql::query(r#"INSERT INTO "TestItemWrites" VALUES (0)"#)
         .execute(db.writer())
         .await
         .unwrap();
     for event in ["INSERT", "UPDATE", "DELETE"] {
-        sqlx::query(sqlx::AssertSqlSafe(format!(
+        sql::query(sql::AssertSqlSafe(format!(
             r#"CREATE TRIGGER "TestItemWrites_{event}" AFTER {event} ON "BaseItems"
                BEGIN UPDATE "TestItemWrites" SET "N" = "N" + 1; END"#
         )))
@@ -214,7 +215,7 @@ async fn count_item_writes(db: &Database) {
 }
 
 async fn item_writes(db: &Database) -> i64 {
-    sqlx::query_scalar(r#"SELECT "N" FROM "TestItemWrites""#)
+    sql::query_scalar(r#"SELECT "N" FROM "TestItemWrites""#)
         .fetch_one(db.pool())
         .await
         .unwrap()
@@ -688,7 +689,7 @@ async fn a_rip_stored_as_a_folder_is_rewritten_once() {
     .await;
     f.scanner.scan_all().await.unwrap();
     let id = f.row(RIP).await.id;
-    sqlx::query(r#"UPDATE "BaseItems" SET "IsFolder" = 1 WHERE "Id" = ?1"#)
+    sql::query(r#"UPDATE "BaseItems" SET "IsFolder" = 1 WHERE "Id" = ?1"#)
         .bind(&id)
         .execute(f.db.writer())
         .await
@@ -723,7 +724,7 @@ async fn a_rips_stale_date_modified_is_cleared() {
     .await;
     f.scanner.scan_all().await.unwrap();
     let id = f.row(RIP).await.id;
-    sqlx::query(r#"UPDATE "BaseItems" SET "DateModified" = '2001-09-09 01:46:40' WHERE "Id" = ?1"#)
+    sql::query(r#"UPDATE "BaseItems" SET "DateModified" = '2001-09-09 01:46:40' WHERE "Id" = ?1"#)
         .bind(&id)
         .execute(f.db.writer())
         .await

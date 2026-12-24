@@ -84,6 +84,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::MediaStreamInfoEntity;
+use ferrofin_db::sql;
 use ferrofin_model::entities::MediaStreamType;
 use ferrofin_server::config::Config;
 use ferrofin_server::state::{WiredApp, build_app_state};
@@ -1341,7 +1342,7 @@ async fn a_warm_views_read_finds_its_view_rows_in_its_listing() {
     // Each row deleted is made again by the next read, under the same id.
     for (kind, id) in listed.iter().filter(|(kind, _)| kind != "movies") {
         let id = uuid::Uuid::parse_str(id).expect("view id");
-        sqlx::query(r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query(r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(ferrofin_db::store::guid_to_db(id))
             .execute(harness.db.writer())
             .await

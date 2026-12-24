@@ -12,7 +12,9 @@ use ferrofin_core::item_type_lookup::ItemTypeLookup;
 use ferrofin_core::{FerrofinItemPersistenceService, FerrofinItemRepository};
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::sql;
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::SortOrder;
 use ferrofin_model::live_tv::ItemSortBy;
@@ -36,19 +38,12 @@ async fn movie(db: &Database, id: Uuid, name: &str, premiere: Option<&str>, year
         }])
         .await
         .expect("save movie");
-    sqlx::query(r#"UPDATE "BaseItems" SET "PremiereDate" = ?2 WHERE "Id" = ?1"#)
+    sql::query(r#"UPDATE "BaseItems" SET "PremiereDate" = ?2 WHERE "Id" = ?1"#)
         .bind(guid_to_db(id))
         .bind(premiere)
         .execute(db.pool())
         .await
         .expect("premiere text");
-}
-
-/// A migrated in-memory database.
-async fn database() -> Database {
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrations");
-    db
 }
 
 fn repository(db: &Database) -> FerrofinItemRepository {
@@ -57,7 +52,7 @@ fn repository(db: &Database) -> FerrofinItemRepository {
 
 #[tokio::test]
 async fn a_premiere_date_filter_keeps_the_item_at_its_bound() {
-    let db = database().await;
+    let db = test_db().await;
     let film = Uuid::from_u128(0xF111);
     movie(&db, film, "Film", Some("2020-01-01 00:00:00"), Some(2020)).await;
     let bound = Utc
@@ -93,7 +88,7 @@ async fn a_premiere_date_filter_keeps_the_item_at_its_bound() {
 
 #[tokio::test]
 async fn a_jan_1_premiere_ties_with_a_year_only_item() {
-    let db = database().await;
+    let db = test_db().await;
     let (dated, year_only) = (Uuid::from_u128(0xF111), Uuid::from_u128(0xF112));
     // Sorted by name after the tie: the year-only item first.
     movie(&db, dated, "Bravo", Some("2020-01-01 00:00:00"), Some(2020)).await;
@@ -115,7 +110,7 @@ async fn a_jan_1_premiere_ties_with_a_year_only_item() {
 
 #[tokio::test]
 async fn an_unchanged_row_in_jellyfins_text_is_not_rewritten() {
-    let db = database().await;
+    let db = test_db().await;
     let persistence = FerrofinItemPersistenceService::new(db.clone());
     let id = Uuid::from_u128(0xF111);
     let modified = Utc
@@ -139,7 +134,7 @@ async fn an_unchanged_row_in_jellyfins_text_is_not_rewritten() {
         .await
         .expect("save");
     // As Jellyfin stores them: a whole second without a fraction.
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItems" SET "DateModified" = '2026-01-02 03:04:05',
                   "DateLastMediaAdded" = '2026-01-02 03:04:05', "DateLastSaved" = 'before'
             WHERE "Id" = ?1"#,
@@ -162,7 +157,7 @@ async fn an_unchanged_row_in_jellyfins_text_is_not_rewritten() {
             .expect("media added")
     );
     let saved: String =
-        sqlx::query_scalar(r#"SELECT "DateLastSaved" FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_scalar(r#"SELECT "DateLastSaved" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(guid_to_db(id))
             .fetch_one(db.pool())
             .await
@@ -172,7 +167,7 @@ async fn an_unchanged_row_in_jellyfins_text_is_not_rewritten() {
 
 #[tokio::test]
 async fn a_by_name_row_made_on_demand_stores_jellyfins_text() {
-    let db = database().await;
+    let db = test_db().await;
     let now = chrono::Utc::now();
     let id = FerrofinItemPersistenceService::new(db.clone())
         .ensure_by_name_item(
@@ -186,7 +181,7 @@ async fn a_by_name_row_made_on_demand_stores_jellyfins_text() {
         .expect("ensure")
         .expect("a genre row");
     let (created, modified): (String, String) =
-        sqlx::query_as(r#"SELECT "DateCreated", "DateModified" FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_as(r#"SELECT "DateCreated", "DateModified" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(guid_to_db(id))
             .fetch_one(db.pool())
             .await

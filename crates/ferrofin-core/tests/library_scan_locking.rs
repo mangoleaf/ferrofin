@@ -37,6 +37,8 @@ use ferrofin_core::{
     LibraryScanner,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::entities::{CollectionTypeOptions, ImageType};
 use ferrofin_providers::TmdbClient;
@@ -58,8 +60,7 @@ async fn one_movie_library(root: &Path) -> (LibraryScanner, Database) {
     std::fs::write(folder.join("Movie 0001 (2020).mkv"), b"").expect("media file");
     std::fs::write(folder.join("poster.jpg"), b"jpeg").expect("poster");
 
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
 
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
@@ -93,7 +94,7 @@ async fn one_movie_library(root: &Path) -> (LibraryScanner, Database) {
 
 /// How many artwork rows the library currently holds.
 async fn image_rows(db: &Database) -> i64 {
-    sqlx::query_scalar(r#"SELECT COUNT(*) FROM "BaseItemImageInfos""#)
+    sql::query_scalar(r#"SELECT COUNT(*) FROM "BaseItemImageInfos""#)
         .fetch_one(db.pool())
         .await
         .expect("count images")
@@ -101,7 +102,7 @@ async fn image_rows(db: &Database) -> i64 {
 
 /// Sets `IsLocked` on the movie row, as the metadata editor's lock does.
 async fn set_locked(db: &Database, locked: i64) {
-    sqlx::query(r#"UPDATE "BaseItems" SET "IsLocked" = ?1 WHERE "Type" LIKE '%Movies.Movie'"#)
+    sql::query(r#"UPDATE "BaseItems" SET "IsLocked" = ?1 WHERE "Type" LIKE '%Movies.Movie'"#)
         .bind(locked)
         .execute(db.writer())
         .await
@@ -123,7 +124,7 @@ async fn a_locked_item_still_validates_its_local_artwork() {
     // The item is locked and its image rows are lost; the poster is still
     // on disk beside the movie.
     set_locked(&db, 1).await;
-    sqlx::query(r#"DELETE FROM "BaseItemImageInfos""#)
+    sql::query(r#"DELETE FROM "BaseItemImageInfos""#)
         .execute(db.writer())
         .await
         .expect("clear images");
@@ -138,7 +139,7 @@ async fn a_locked_item_still_validates_its_local_artwork() {
 
 /// The `Tmdb` id rows the movie carries.
 async fn tmdb_ids(db: &Database) -> Vec<String> {
-    sqlx::query_scalar(
+    sql::query_scalar(
         r#"SELECT "ProviderValue" FROM "BaseItemProviders" WHERE "ProviderId" = 'Tmdb'"#,
     )
     .fetch_all(db.pool())
@@ -246,7 +247,7 @@ impl PriorityLane for EditingLane {
         if walking && edited.is_none() {
             let ids: Vec<String> = tokio::task::block_in_place(|| {
                 tokio::runtime::Handle::current()
-                    .block_on(sqlx::query_scalar(self.edit).fetch_all(self.db.writer()))
+                    .block_on(sql::query_scalar(self.edit).fetch_all(self.db.writer()))
             })
             .expect("edit");
             let ids: Vec<Uuid> = ids.iter().map(|id| id.parse().expect("id")).collect();
@@ -324,7 +325,7 @@ async fn an_edit_made_mid_scan_survives_the_scan_saving_the_item() {
            WHERE "Type" LIKE '%Movies.Movie' RETURNING "Id""#,
     )
     .await;
-    let overviews: Vec<Option<String>> = sqlx::query_scalar(
+    let overviews: Vec<Option<String>> = sql::query_scalar(
         r#"SELECT "Overview" FROM "BaseItems" WHERE "Type" LIKE '%Movies.Movie' ORDER BY "Name""#,
     )
     .fetch_all(db.pool())
@@ -440,7 +441,7 @@ impl EditDuringFetch {
     /// Overwrites the movie's overview as the metadata editor's save does,
     /// and records the edit.
     async fn edit(&self) {
-        let ids: Vec<String> = sqlx::query_scalar(
+        let ids: Vec<String> = sql::query_scalar(
             r#"UPDATE "BaseItems" SET "Overview" = 'Typed mid-pass'
                WHERE "Type" LIKE '%Movies.Movie' RETURNING "Id""#,
         )
@@ -515,7 +516,7 @@ fn tmdb_stand_in(lane: Arc<EditDuringFetch>) -> String {
 
 /// The movie's overview and refresh stamp.
 async fn overview_and_stamp(db: &Database) -> (Option<String>, Option<String>) {
-    sqlx::query_as(
+    sql::query_as(
         r#"SELECT "Overview", "DateLastRefreshed" FROM "BaseItems"
            WHERE "Type" LIKE '%Movies.Movie'"#,
     )
@@ -738,7 +739,7 @@ impl ProviderManager for LockingProviders {
 /// [`LockingProviders`] for the one movie in `db`.
 async fn locking_providers(db: &Database) -> Arc<LockingProviders> {
     let movie: String =
-        sqlx::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "Type" LIKE '%Movies.Movie'"#)
+        sql::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "Type" LIKE '%Movies.Movie'"#)
             .fetch_one(db.pool())
             .await
             .expect("movie");
@@ -853,7 +854,7 @@ impl DynamicMetadataProvider for CancelOnArt {
 
 /// The movie's `DateLastSaved`, which every save of its row moves.
 async fn date_last_saved(db: &Database) -> Option<String> {
-    sqlx::query_scalar(
+    sql::query_scalar(
         r#"SELECT "DateLastSaved" FROM "BaseItems" WHERE "Type" LIKE '%Movies.Movie'"#,
     )
     .fetch_one(db.pool())

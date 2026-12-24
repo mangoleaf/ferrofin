@@ -111,14 +111,7 @@ fn persistence_over(db: &Database) -> FerrofinItemPersistenceService {
     FerrofinItemPersistenceService::new(db.clone())
 }
 
-/// Opens a fresh in-memory database with the head schema applied.
-pub async fn test_db() -> Database {
-    let db = Database::connect_in_memory()
-        .await
-        .expect("in-memory connect");
-    db.run_migrations().await.expect("migrations apply");
-    db
-}
+pub use ferrofin_db::test_support::test_db;
 
 /// The stored `Type` name for a kind, panicking if the kind has none (a test-
 /// authoring error).

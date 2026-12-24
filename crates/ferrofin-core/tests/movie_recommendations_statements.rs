@@ -25,7 +25,9 @@ use ferrofin_core::{
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::enums::{ItemValueType, PermissionKind};
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::RecommendationType;
 use ferrofin_traits::library::SimilarItemsManager;
@@ -37,7 +39,7 @@ use uuid::Uuid;
 /// Inserts a `Users` row and grants it every library (`EnableAllFolders`), as
 /// a Jellyfin-created user holds.
 async fn seed_user(db: &Database, id: Uuid) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Users"
            ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
             "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -92,7 +94,7 @@ async fn seed_item(
 
 /// Marks `item` played by `user`.
 async fn seed_played(db: &Database, user: Uuid, item: Uuid) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "UserData"
            ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
             "PlaybackPositionTicks", "Played")
@@ -108,7 +110,7 @@ async fn seed_played(db: &Database, user: Uuid, item: Uuid) {
 
 /// Marks `item` a favourite of `user`, unplayed.
 async fn seed_favourite(db: &Database, user: Uuid, item: Uuid) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "UserData"
            ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
             "PlaybackPositionTicks", "Played")
@@ -129,8 +131,7 @@ async fn seed_favourite(db: &Database, user: Uuid, item: Uuid) {
 #[tokio::test]
 async fn recommendations_read_the_user_and_score_each_stream_once_per_request() {
     record_statements();
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrations");
+    let db = test_db().await;
     db.enable_row_cache(ferrofin_db::row_cache::ROW_CACHE_TTL);
     let user = Uuid::new_v4();
     seed_user(&db, user).await;

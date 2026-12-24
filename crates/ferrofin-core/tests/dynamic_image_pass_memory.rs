@@ -20,9 +20,10 @@ use ferrofin_core::FerrofinItemPersistenceService;
 use ferrofin_core::FerrofinItemRepository;
 use ferrofin_core::dynamic_images::{BetweenFuture, DynamicImageProviders};
 use ferrofin_core::item_type_lookup::ItemTypeLookup;
+use ferrofin_db::BATCH_BIND_CHUNK;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::store::guid_to_db;
-use ferrofin_db::{BATCH_BIND_CHUNK, Database};
+use ferrofin_db::test_support::test_db;
 use ferrofin_drawing::{ImageCrateEncoder, ImageProcessor};
 use ferrofin_traits::persistence::ItemPersistenceService as _;
 
@@ -99,8 +100,7 @@ async fn pass_peak(providers: &DynamicImageProviders) -> (usize, usize) {
 
 #[tokio::test(flavor = "current_thread")]
 async fn the_closing_pass_holds_a_window_of_folders_not_all_of_them() {
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let tmp = tempfile::tempdir().expect("tempdir");
     let items = Arc::new(FerrofinItemRepository::new(
         db.clone(),

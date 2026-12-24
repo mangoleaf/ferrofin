@@ -24,6 +24,8 @@ use ferrofin_core::{
     LibraryScanner, ScanOutcome,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -121,8 +123,7 @@ async fn a_rescan_hands_the_stored_episode_text_to_the_gate() {
         std::fs::write(season.join(ep), b"").expect("write");
     }
 
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -227,8 +228,7 @@ async fn a_changed_episode_under_an_unchanged_series_resolves_through_the_record
     for ep in ["GoT S01E01.mkv", "GoT S01E02.mkv"] {
         std::fs::write(season.join(ep), b"").expect("write");
     }
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -343,7 +343,7 @@ async fn a_multi_episode_file_is_titled_from_every_episode_in_its_range() {
     // missing one): a stored end of 1 looks up episode 1 alone, whose
     // overview "Search for missing metadata" fills in. Under "Replace all metadata"
     // the file name's end replaces it (`forceRefresh`).
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItems" SET "Data" = json_set("Data", '$.IndexNumberEnd', 1),
            "Name" = NULL, "Overview" = NULL WHERE "Path" = ?1"#,
     )
@@ -411,8 +411,7 @@ async fn multi_episode_library(
     if let Some(nfo) = nfo {
         std::fs::write(season.join("GoT S01E01-E02.nfo"), nfo).expect("write nfo");
     }
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(root.join("default"))
@@ -552,7 +551,7 @@ async fn a_probed_multi_episode_file_looks_up_the_items_range_not_its_nfos() {
         "the file name's range, not the NFO's"
     );
 
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItems" SET "Data" = json_set("Data", '$.IndexNumberEnd', 1),
            "Overview" = NULL WHERE "Path" = ?1"#,
     )

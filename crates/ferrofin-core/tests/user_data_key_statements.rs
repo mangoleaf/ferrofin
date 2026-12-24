@@ -19,7 +19,9 @@ use ferrofin_core::{
     FerrofinServerApplicationPaths, FerrofinServerConfigurationManager, FerrofinUserDataManager,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::UpdateUserItemDataDto;
 use ferrofin_traits::configuration::ServerConfigurationManager;
@@ -43,7 +45,7 @@ async fn key_reads<T>(call: impl std::future::Future<Output = T>) -> (T, usize) 
 
 /// Inserts the minimal `Users` row the user-data foreign key needs.
 async fn seed_user(db: &Database, id: Uuid) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Users"
            ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
             "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -71,7 +73,7 @@ async fn seed_item(
     series: Option<Uuid>,
     numbers: (Option<i32>, Option<i32>),
 ) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "BaseItems"
            ("Id", "Type", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie",
             "IsRepeat", "IsSeries", "IsVirtualItem", "Name", "ParentId", "SeriesId",
@@ -114,8 +116,7 @@ async fn show() -> Show {
             .await
             .expect("configuration"),
     );
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrations");
+    let db = test_db().await;
     let user = Uuid::new_v4();
     seed_user(&db, user).await;
     let [series, season, episode] = [(); 3].map(|()| Uuid::new_v4());
@@ -138,7 +139,7 @@ async fn show() -> Show {
         (Some(1), Some(2)),
     )
     .await;
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "BaseItemProviders" ("ItemId", "ProviderId", "ProviderValue")
            VALUES (?1, 'Tvdb', ?2)"#,
     )
@@ -198,7 +199,7 @@ async fn an_episode_s_save_reads_its_series_in_the_same_key_read() {
 
     saved.expect("save");
     assert_eq!(reads, 1, "one key read for the episode and its series");
-    let mut keys: Vec<String> = sqlx::query_scalar(
+    let mut keys: Vec<String> = sql::query_scalar(
         r#"SELECT "CustomDataKey" FROM "UserData" WHERE "ItemId" = ?1 AND "IsFavorite""#,
     )
     .bind(guid_to_db(show.episode))

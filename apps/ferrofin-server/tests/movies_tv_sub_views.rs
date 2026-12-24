@@ -8,6 +8,7 @@ use axum::{
 };
 use chrono::{TimeZone as _, Utc};
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_db::{entities::base_items::BaseItemEntity, store::guid_to_db};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_server::{config::Config, state::build_app_state};
@@ -396,7 +397,7 @@ async fn a_tv_view_lists_its_sub_views_and_next_up_lists_the_queue() {
     .await;
     // The save derives the series' presentation key; its episodes carry it.
     let stored_series: (Option<String>,) =
-        sqlx::query_as(r#"SELECT "PresentationUniqueKey" FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_as(r#"SELECT "PresentationUniqueKey" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(guid_to_db(series))
             .fetch_one(f.db.pool())
             .await

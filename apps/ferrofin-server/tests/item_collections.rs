@@ -5,6 +5,7 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_server::{config::Config, state::build_app_state};
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
@@ -256,7 +257,7 @@ async fn item_collections_lists_sorted_pages_and_guards() {
     )
     .await;
     assert!(status.is_success(), "{status} {body}");
-    sqlx::query(r#"UPDATE "BaseItems" SET "OfficialRating" = 'R' WHERE "Id" = ?"#)
+    sql::query(r#"UPDATE "BaseItems" SET "OfficialRating" = 'R' WHERE "Id" = ?"#)
         .bind(guid_to_db(Uuid::parse_str(&sets[1]).unwrap()))
         .execute(db.writer())
         .await

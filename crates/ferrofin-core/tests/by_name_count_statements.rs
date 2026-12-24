@@ -97,6 +97,7 @@ fn tagged_series_statements(statements: &[String]) -> Vec<&str> {
 #[tokio::test]
 async fn tagged_series_are_read_from_their_own_map_rows() {
     record_statements();
+    // SQLite only: reads `EXPLAIN QUERY PLAN`.
     let db = Database::connect_in_memory().await.expect("connect");
     db.run_migrations().await.expect("migrations");
     // A series carrying the genre with two episodes, and a movie carrying it.
@@ -155,6 +156,8 @@ async fn tagged_series_are_read_from_their_own_map_rows() {
 #[tokio::test]
 async fn counts_without_a_series_read_no_tagged_series() {
     record_statements();
+    // SQLite only: checks that no statement starts with SQLite's text, which any
+    // other text would pass.
     let db = Database::connect_in_memory().await.expect("connect");
     db.run_migrations().await.expect("migrations");
     seed_item(

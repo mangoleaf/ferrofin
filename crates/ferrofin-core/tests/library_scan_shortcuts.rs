@@ -17,6 +17,8 @@ use ferrofin_core::{
     FerrofinPeopleRepository, FerrofinVirtualFolderManager, LibraryScanner,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::dto::MediaSourceInfo;
 use ferrofin_model::entities::{CollectionTypeOptions, MediaStreamType, Video3DFormat};
@@ -121,8 +123,7 @@ async fn harness(strms: &[(&str, &str)]) -> Harness {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(format!("{name}.strm")), contents).unwrap();
     }
-    let db = Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(tmp.path().join("views"))
@@ -173,7 +174,7 @@ impl Harness {
 
     /// The stored `Data` of the movie named `name`, as JSON.
     async fn data(&self, name: &str) -> serde_json::Value {
-        let data: Option<String> = sqlx::query_scalar(
+        let data: Option<String> = sql::query_scalar(
             r#"SELECT "Data" FROM "BaseItems" WHERE "Path" LIKE ?1 AND "Type" LIKE '%Movie'"#,
         )
         .bind(format!("%{name}.strm"))
@@ -184,7 +185,7 @@ impl Harness {
     }
 
     async fn stream_count(&self, name: &str) -> i64 {
-        sqlx::query_scalar(
+        sql::query_scalar(
             r#"SELECT COUNT(*) FROM "MediaStreamInfos" WHERE "ItemId" =
                (SELECT "Id" FROM "BaseItems" WHERE "Path" LIKE ?1 AND "Type" LIKE '%Movie')"#,
         )
@@ -205,7 +206,7 @@ impl Harness {
 
     /// How many movie rows the shortcut named `name` has.
     async fn movie_count(&self, name: &str) -> i64 {
-        sqlx::query_scalar(
+        sql::query_scalar(
             r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Path" LIKE ?1 AND "Type" LIKE '%Movie'"#,
         )
         .bind(format!("%{name}.strm"))

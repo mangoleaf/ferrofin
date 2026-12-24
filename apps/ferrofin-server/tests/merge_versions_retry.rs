@@ -9,6 +9,7 @@ use ferrofin_core::FerrofinItemPersistenceService;
 use ferrofin_core::item_type_lookup::stored_type_name;
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_server::config::Config;
@@ -32,7 +33,7 @@ async fn merge(service: &dyn MergeVersionsManager, kind: BaseItemKind) -> Result
 async fn state_of(db: &Database, ids: &[Uuid]) -> Vec<(bool, bool)> {
     let mut states = Vec::new();
     for &id in ids {
-        let (primary, saved): (Option<String>, String) = sqlx::query_as(
+        let (primary, saved): (Option<String>, String) = sql::query_as(
             r#"SELECT "PrimaryVersionId", "DateLastSaved" FROM "BaseItems" WHERE "Id" = ?1"#,
         )
         .bind(guid_to_db(id))
@@ -45,7 +46,7 @@ async fn state_of(db: &Database, ids: &[Uuid]) -> Vec<(bool, bool)> {
 }
 
 async fn run(db: &Database, sql: String) {
-    sqlx::query(sqlx::AssertSqlSafe(sql))
+    sql::query(sql::AssertSqlSafe(sql))
         .execute(db.writer())
         .await
         .expect("statement");

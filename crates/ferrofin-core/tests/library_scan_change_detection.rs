@@ -44,7 +44,9 @@ use ferrofin_core::{
     FerrofinMediaStreamRepository, FerrofinVirtualFolderManager, LibraryScanner, ScanOutcome,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::MediaSourceInfo;
@@ -332,8 +334,7 @@ impl Fixture {
             std::fs::create_dir_all(file.parent().expect("dir")).expect("mkdir");
             std::fs::write(file, b"0123456789").expect("write");
         }
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrate");
+        let db = test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(root.join("views"))
@@ -407,7 +408,7 @@ impl Fixture {
 
     /// `(DateLastSaved, DateLastRefreshed)` as stored, per movie path.
     async fn stamps(&self, path: &Path) -> (Option<String>, Option<String>) {
-        sqlx::query_as(
+        sql::query_as(
             r#"SELECT "DateLastSaved", "DateLastRefreshed" FROM "BaseItems" WHERE "Id" = ?1"#,
         )
         .bind(Self::id(path))
@@ -417,7 +418,7 @@ impl Fixture {
     }
 
     async fn set(&self, path: &Path, column: &str, value: Option<String>) {
-        sqlx::query(sqlx::AssertSqlSafe(format!(
+        sql::query(sql::AssertSqlSafe(format!(
             r#"UPDATE "BaseItems" SET "{column}" = ?1 WHERE "Id" = ?2"#
         )))
         .bind(value)
@@ -432,7 +433,7 @@ impl Fixture {
     /// call.
     async fn writes(&self) -> HashMap<String, i64> {
         let rows: Vec<(String, i64)> =
-            sqlx::query_as(r#"SELECT "Tbl", "N" FROM "TestWrites" WHERE "N" > 0"#)
+            sql::query_as(r#"SELECT "Tbl", "N" FROM "TestWrites" WHERE "N" > 0"#)
                 .fetch_all(self.db.pool())
                 .await
                 .expect("writes");
@@ -443,7 +444,7 @@ impl Fixture {
 
 /// Counts every row written to every table from here on.
 async fn count_writes(db: &Database) {
-    sqlx::query(r#"CREATE TABLE "TestWrites" ("Tbl" TEXT PRIMARY KEY, "N" INTEGER NOT NULL)"#)
+    sql::query(r#"CREATE TABLE "TestWrites" ("Tbl" TEXT PRIMARY KEY, "N" INTEGER NOT NULL)"#)
         .execute(db.writer())
         .await
         .expect("counter table");
@@ -455,13 +456,13 @@ async fn count_writes(db: &Database) {
     .await
     .expect("tables");
     for table in tables {
-        sqlx::query(r#"INSERT INTO "TestWrites" VALUES (?1, 0)"#)
+        sql::query(r#"INSERT INTO "TestWrites" VALUES (?1, 0)"#)
             .bind(&table)
             .execute(db.writer())
             .await
             .expect("counter row");
         for event in ["INSERT", "UPDATE", "DELETE"] {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
+            sql::query(sql::AssertSqlSafe(format!(
                 r#"CREATE TRIGGER "TestWrites_{table}_{event}" AFTER {event} ON "{table}"
                    BEGIN UPDATE "TestWrites" SET "N" = "N" + 1 WHERE "Tbl" = '{table}'; END"#
             )))
@@ -473,7 +474,7 @@ async fn count_writes(db: &Database) {
 }
 
 async fn reset_writes(db: &Database) {
-    sqlx::query(r#"UPDATE "TestWrites" SET "N" = 0"#)
+    sql::query(r#"UPDATE "TestWrites" SET "N" = 0"#)
         .execute(db.writer())
         .await
         .expect("reset");
@@ -616,7 +617,7 @@ async fn an_nfo_newer_than_the_last_save_rereads_only_that_items_local_metadata(
     assert!(fx.probe.take().is_empty(), "the NFO needs no probe");
     assert!(fx.tmdb.take().is_empty(), "and no remote provider");
     let overview: Option<String> =
-        sqlx::query_scalar(r#"SELECT "Overview" FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_scalar(r#"SELECT "Overview" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(Fixture::id(&fx.heat))
             .fetch_one(fx.db.pool())
             .await
@@ -652,7 +653,7 @@ async fn a_new_sidecar_subtitle_reprobes_only_that_video() {
         fx.tmdb.take().is_empty(),
         "a sidecar is not a reason to refetch"
     );
-    let external: i64 = sqlx::query_scalar(
+    let external: i64 = sql::query_scalar(
         r#"SELECT COUNT(*) FROM "MediaStreamInfos" WHERE "ItemId" = ?1 AND "IsExternal" = 1"#,
     )
     .bind(Fixture::id(&fx.heat))
@@ -815,8 +816,7 @@ async fn an_unchanged_album_with_a_cover_is_not_rewritten() {
     std::fs::create_dir_all(&album).expect("mkdir");
     std::fs::write(album.join("01 - Opening.mp3"), b"0123").expect("track");
     std::fs::write(album.join("cover.jpg"), b"\xFF\xD8\xFFcover").expect("cover");
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(tmp.path().join("views"))
@@ -855,7 +855,7 @@ async fn an_unchanged_album_with_a_cover_is_not_rewritten() {
     let rescan = scanner.scan_all().await.expect("rescan");
     assert_eq!(rescan.unchanged, first.created, "{rescan:?}");
     let writes: Vec<(String, i64)> =
-        sqlx::query_as(r#"SELECT "Tbl", "N" FROM "TestWrites" WHERE "N" > 0"#)
+        sql::query_as(r#"SELECT "Tbl", "N" FROM "TestWrites" WHERE "N" > 0"#)
             .fetch_all(db.pool())
             .await
             .expect("writes");
@@ -871,8 +871,7 @@ async fn library(
     kind: CollectionTypeOptions,
     tmdb: Option<&str>,
 ) -> (Database, LibraryScanner) {
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(root.join("views")).with_item_store(persistence.clone()),
@@ -916,7 +915,7 @@ async fn library(
 }
 
 async fn written(db: &Database) -> Vec<(String, i64)> {
-    let rows = sqlx::query_as(r#"SELECT "Tbl", "N" FROM "TestWrites" WHERE "N" > 0"#)
+    let rows = sql::query_as(r#"SELECT "Tbl", "N" FROM "TestWrites" WHERE "N" > 0"#)
         .fetch_all(db.pool())
         .await
         .expect("writes");
@@ -1004,12 +1003,12 @@ async fn a_backfill_pass_keeps_the_nfo_and_writes_nothing_when_nothing_changed()
     let overview_and_cast = || async {
         let id = Fixture::id(&file);
         let overview: Option<String> =
-            sqlx::query_scalar(r#"SELECT "Overview" FROM "BaseItems" WHERE "Id" = ?1"#)
+            sql::query_scalar(r#"SELECT "Overview" FROM "BaseItems" WHERE "Id" = ?1"#)
                 .bind(&id)
                 .fetch_one(db.pool())
                 .await
                 .expect("overview");
-        let cast: Vec<String> = sqlx::query_scalar(
+        let cast: Vec<String> = sql::query_scalar(
             r#"SELECT p."Name" FROM "PeopleBaseItemMap" m JOIN "Peoples" p ON p."Id" = m."PeopleId"
                WHERE m."ItemId" = ?1 ORDER BY m."ListOrder""#,
         )
@@ -1080,7 +1079,7 @@ async fn tmdb_credits_fill_the_nfo_cast_without_adding_to_it() {
     .await;
 
     assert_eq!(scanner.scan_all().await.expect("scan").created, 1);
-    let cast: Vec<(String, String)> = sqlx::query_as(
+    let cast: Vec<(String, String)> = sql::query_as(
         r#"SELECT p."Name", m."Role" FROM "PeopleBaseItemMap" m
            JOIN "Peoples" p ON p."Id" = m."PeopleId"
            WHERE m."ItemId" = ?1 ORDER BY m."ListOrder""#,
@@ -1118,7 +1117,7 @@ async fn a_new_replaced_or_deleted_poster_is_validated_on_an_unchanged_item() {
         }]
     });
     let images = || async {
-        sqlx::query_as::<_, (String, Option<String>)>(
+        sql::query_as::<(String, Option<String>)>(
             r#"SELECT "Path", "DateModified" FROM "BaseItemImageInfos" WHERE "ItemId" = ?1"#,
         )
         .bind(Fixture::id(&file))
@@ -1176,7 +1175,7 @@ async fn a_new_episode_leaves_its_season_and_its_siblings_alone() {
     let saved = |path: PathBuf, kind: BaseItemKind| {
         let db = db.clone();
         async move {
-            sqlx::query_scalar::<_, Option<String>>(
+            sql::query_scalar::<Option<String>>(
                 r#"SELECT "DateLastSaved" FROM "BaseItems" WHERE "Id" = ?1"#,
             )
             .bind(guid_to_db(
@@ -1226,7 +1225,7 @@ async fn a_new_episode_leaves_its_season_and_its_siblings_alone() {
 async fn a_locked_item_is_quiet_and_asks_no_provider() {
     let tmp = tempfile::tempdir().expect("tmp");
     let fx = scanned_once(tmp.path(), 0).await;
-    sqlx::query(r#"UPDATE "BaseItems" SET "IsLocked" = 1 WHERE "Id" = ?1"#)
+    sql::query(r#"UPDATE "BaseItems" SET "IsLocked" = 1 WHERE "Id" = ?1"#)
         .bind(Fixture::id(&fx.heat))
         .execute(fx.db.writer())
         .await
@@ -1291,7 +1290,7 @@ async fn a_cast_with_one_person_in_two_roles_is_unchanged_on_a_backfill_pass() {
 
 /// A movie row's stored `(CommunityRating, Overview)`.
 async fn rating_and_overview(fx: &Fixture, path: &Path) -> (Option<f64>, Option<String>) {
-    sqlx::query_as(r#"SELECT "CommunityRating", "Overview" FROM "BaseItems" WHERE "Id" = ?1"#)
+    sql::query_as(r#"SELECT "CommunityRating", "Overview" FROM "BaseItems" WHERE "Id" = ?1"#)
         .bind(Fixture::id(path))
         .fetch_one(fx.db.pool())
         .await
@@ -1324,7 +1323,7 @@ async fn an_edit_survives_a_quiet_rescan_and_a_provider_pass_only_where_locked()
 
     // Lock the Overview field (`MetadataField.Overview = 6`), then change
     // the file so the providers run.
-    sqlx::query(r#"INSERT INTO "BaseItemMetadataFields" ("Id", "ItemId") VALUES (6, ?1)"#)
+    sql::query(r#"INSERT INTO "BaseItemMetadataFields" ("Id", "ItemId") VALUES (6, ?1)"#)
         .bind(&id)
         .execute(fx.db.writer())
         .await
@@ -1339,7 +1338,7 @@ async fn an_edit_survives_a_quiet_rescan_and_a_provider_pass_only_where_locked()
     );
 
     // Unlocked, the next provider pass replaces the overview too.
-    sqlx::query(r#"DELETE FROM "BaseItemMetadataFields" WHERE "ItemId" = ?1"#)
+    sql::query(r#"DELETE FROM "BaseItemMetadataFields" WHERE "ItemId" = ?1"#)
         .bind(&id)
         .execute(fx.db.writer())
         .await
@@ -1362,13 +1361,13 @@ async fn a_locked_item_asks_no_provider_but_discovers_a_new_local_poster() {
     let tmp = tempfile::tempdir().expect("tmp");
     let fx = scanned_once(tmp.path(), 0).await;
     let id = Fixture::id(&fx.heat);
-    sqlx::query(r#"UPDATE "BaseItems" SET "IsLocked" = 1 WHERE "Id" = ?1"#)
+    sql::query(r#"UPDATE "BaseItems" SET "IsLocked" = 1 WHERE "Id" = ?1"#)
         .bind(&id)
         .execute(fx.db.writer())
         .await
         .expect("lock");
     let images = || async {
-        sqlx::query_scalar::<_, String>(
+        sql::query_scalar::<String>(
             r#"SELECT "Path" FROM "BaseItemImageInfos" WHERE "ItemId" = ?1"#,
         )
         .bind(&id)
@@ -1449,7 +1448,7 @@ async fn a_cast_lock_keeps_the_stored_credits_through_a_provider_pass() {
         )
         .await
         .expect("user cast");
-    sqlx::query(r#"INSERT INTO "BaseItemMetadataFields" ("Id", "ItemId") VALUES (0, ?1)"#)
+    sql::query(r#"INSERT INTO "BaseItemMetadataFields" ("Id", "ItemId") VALUES (0, ?1)"#)
         .bind(guid_to_db(item))
         .execute(db.writer())
         .await
@@ -1465,7 +1464,7 @@ async fn a_cast_lock_keeps_the_stored_credits_through_a_provider_pass() {
         "the provider pass kept the lock"
     );
 
-    sqlx::query(r#"DELETE FROM "BaseItemMetadataFields""#)
+    sql::query(r#"DELETE FROM "BaseItemMetadataFields""#)
         .execute(db.writer())
         .await
         .expect("unlock");
@@ -1510,7 +1509,7 @@ async fn an_nfo_lockdata_locks_the_item_and_its_lockedfields_join_the_set() {
     );
     assert!(requests.iter().any(|r| r.contains("Heat")), "{requests:?}");
     let row: (i64, Option<String>) =
-        sqlx::query_as(r#"SELECT "IsLocked", "Overview" FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_as(r#"SELECT "IsLocked", "Overview" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(Fixture::id(&fx.matrix))
             .fetch_one(fx.db.pool())
             .await
@@ -1520,7 +1519,7 @@ async fn an_nfo_lockdata_locks_the_item_and_its_lockedfields_join_the_set() {
         let id = Fixture::id(path);
         let db = fx.db.clone();
         async move {
-            sqlx::query_scalar::<_, i64>(
+            sql::query_scalar::<i64>(
                 r#"SELECT "Id" FROM "BaseItemMetadataFields" WHERE "ItemId" = ?1 ORDER BY "Id""#,
             )
             .bind(id)
@@ -1533,7 +1532,7 @@ async fn an_nfo_lockdata_locks_the_item_and_its_lockedfields_join_the_set() {
     assert_eq!(locks(&fx.matrix).await, [0, 6]);
     assert_eq!(locks(&fx.heat).await, [1]);
     let heat_locked: i64 =
-        sqlx::query_scalar(r#"SELECT "IsLocked" FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_scalar(r#"SELECT "IsLocked" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(Fixture::id(&fx.heat))
             .fetch_one(fx.db.pool())
             .await
@@ -1545,7 +1544,7 @@ async fn an_nfo_lockdata_locks_the_item_and_its_lockedfields_join_the_set() {
 
 /// A movie row's stored `(Overview, CommunityRating, Tagline)`.
 async fn edited_fields(fx: &Fixture, path: &Path) -> (Option<String>, Option<f64>, Option<String>) {
-    sqlx::query_as(
+    sql::query_as(
         r#"SELECT "Overview", "CommunityRating", "Tagline" FROM "BaseItems" WHERE "Id" = ?1"#,
     )
     .bind(Fixture::id(path))
@@ -1671,7 +1670,7 @@ async fn replace_all_metadata_replaces_and_clears_but_keeps_locked_fields() {
     );
 
     // Lock the Overview field (`MetadataField.Overview = 6`) and edit again.
-    sqlx::query(r#"INSERT INTO "BaseItemMetadataFields" ("Id", "ItemId") VALUES (6, ?1)"#)
+    sql::query(r#"INSERT INTO "BaseItemMetadataFields" ("Id", "ItemId") VALUES (6, ?1)"#)
         .bind(Fixture::id(&fx.matrix))
         .execute(fx.db.writer())
         .await
@@ -1736,13 +1735,13 @@ type Metadata = (
 async fn a_locked_item_keeps_its_metadata_and_asks_no_provider_in_every_mode() {
     let tmp = tempfile::tempdir().expect("tmp");
     let fx = edited_matrix(tmp.path()).await;
-    sqlx::query(r#"UPDATE "BaseItems" SET "IsLocked" = 1 WHERE "Id" = ?1"#)
+    sql::query(r#"UPDATE "BaseItems" SET "IsLocked" = 1 WHERE "Id" = ?1"#)
         .bind(Fixture::id(&fx.matrix))
         .execute(fx.db.writer())
         .await
         .expect("lock");
     let metadata = || async {
-        sqlx::query_as::<_, Metadata>(
+        sql::query_as::<Metadata>(
             r#"SELECT "Name", "Overview", "CommunityRating", "Tagline", "Data"
                FROM "BaseItems" WHERE "Id" = ?1"#,
         )
@@ -1962,7 +1961,7 @@ async fn an_item_refresh_replacing_all_metadata_replaces_but_keeps_locked_fields
     );
 
     // `MetadataField.Overview = 6`.
-    sqlx::query(r#"INSERT INTO "BaseItemMetadataFields" ("Id", "ItemId") VALUES (6, ?1)"#)
+    sql::query(r#"INSERT INTO "BaseItemMetadataFields" ("Id", "ItemId") VALUES (6, ?1)"#)
         .bind(Fixture::id(&fx.matrix))
         .execute(fx.db.writer())
         .await
@@ -2031,7 +2030,7 @@ async fn an_item_refresh_reads_the_items_nfo() {
     assert_eq!(outcome.updated, 1);
     assert!(fx.tmdb.take().is_empty(), "local metadata only");
     let row: (Option<String>, Option<String>) =
-        sqlx::query_as(r#"SELECT "Overview", "OfficialRating" FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_as(r#"SELECT "Overview", "OfficialRating" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(Fixture::id(&fx.matrix))
             .fetch_one(fx.db.pool())
             .await
@@ -2046,7 +2045,7 @@ async fn an_item_refresh_reads_the_items_nfo() {
     )
     .await;
     let rating: Option<String> =
-        sqlx::query_scalar(r#"SELECT "OfficialRating" FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_scalar(r#"SELECT "OfficialRating" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(Fixture::id(&fx.matrix))
             .fetch_one(fx.db.pool())
             .await
@@ -2070,7 +2069,7 @@ fn apply(result: ferrofin_model::providers::RemoteSearchResult) -> MetadataRefre
 
 /// The item's stored provider ids.
 async fn provider_ids(fx: &Fixture, path: &Path) -> Vec<(String, String)> {
-    sqlx::query_as(
+    sql::query_as(
         r#"SELECT "ProviderId", "ProviderValue" FROM "BaseItemProviders" WHERE "ItemId" = ?1
              ORDER BY "ProviderId""#,
     )
@@ -2097,7 +2096,7 @@ async fn identify_pins_the_chosen_id_skips_the_nfo_and_keeps_locked_fields() {
     )
     .expect("nfo");
     // `MetadataField.Tags = 5` is not the one locked; `Overview = 6` is.
-    sqlx::query(r#"INSERT INTO "BaseItemMetadataFields" ("Id", "ItemId") VALUES (6, ?1)"#)
+    sql::query(r#"INSERT INTO "BaseItemMetadataFields" ("Id", "ItemId") VALUES (6, ?1)"#)
         .bind(Fixture::id(&fx.matrix))
         .execute(fx.db.writer())
         .await
@@ -2123,7 +2122,7 @@ async fn identify_pins_the_chosen_id_skips_the_nfo_and_keeps_locked_fields() {
             .all(|l| !l.contains("/search/") && !l.contains("/movie/603")),
         "the chosen id is fetched, never the old one or a search: {asked:?}"
     );
-    let row: (Option<String>, Option<f64>, Option<String>, Option<String>) = sqlx::query_as(
+    let row: (Option<String>, Option<f64>, Option<String>, Option<String>) = sql::query_as(
         r#"SELECT "Overview", "CommunityRating", "Tagline", "OfficialRating"
              FROM "BaseItems" WHERE "Id" = ?1"#,
     )
@@ -2311,7 +2310,7 @@ async fn identify_with_omdb_first_then_tmdb_fills_what_omdb_left() {
         by_the_moviedb.iter().all(|l| !l.contains("/search/")),
         "no search by name: {by_the_moviedb:?}"
     );
-    let row: IdentifiedRow = sqlx::query_as(
+    let row: IdentifiedRow = sql::query_as(
         r#"SELECT "Overview", "CommunityRating", "CriticRating", "PremiereDate", "Data"
              FROM "BaseItems" WHERE "Id" = ?1"#,
     )
@@ -2668,8 +2667,7 @@ async fn two_shows_library(
         std::fs::create_dir_all(file.parent().expect("dir")).expect("mkdir");
         std::fs::write(&file, b"0123456789").expect("write");
     }
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(tmp.join("views")).with_item_store(persistence.clone()),
@@ -2714,7 +2712,7 @@ async fn an_identified_series_episodes_never_take_the_old_shows_season() {
     let tmp = tempfile::tempdir().expect("tmp");
     let (db, scanner, show, requests) = two_shows_library(tmp.path()).await;
     let names = |db: Database| async move {
-        let rows: Vec<(Option<String>,)> = sqlx::query_as(
+        let rows: Vec<(Option<String>,)> = sql::query_as(
             r#"SELECT "Name" FROM "BaseItems" WHERE "Type" LIKE '%TV.Episode'
                  ORDER BY "IndexNumber""#,
         )
@@ -2788,7 +2786,7 @@ async fn an_identified_series_episodes_never_take_the_old_shows_season() {
 
 /// A movie row's stored `ProductionYear`.
 async fn year(fx: &Fixture, path: &Path) -> Option<i64> {
-    sqlx::query_scalar(r#"SELECT "ProductionYear" FROM "BaseItems" WHERE "Id" = ?1"#)
+    sql::query_scalar(r#"SELECT "ProductionYear" FROM "BaseItems" WHERE "Id" = ?1"#)
         .bind(Fixture::id(path))
         .fetch_one(fx.db.pool())
         .await
@@ -2862,7 +2860,7 @@ async fn a_locked_seasons_number_is_refilled_on_a_full_refresh() {
     let tmp = tempfile::tempdir().expect("tmp");
     let (db, scanner, show, _requests) = two_shows_library(tmp.path()).await;
     let season = r#""Type" LIKE '%TV.Season'"#;
-    sqlx::query(sqlx::AssertSqlSafe(format!(
+    sql::query(sql::AssertSqlSafe(format!(
         r#"UPDATE "BaseItems" SET "IsLocked" = 1, "IndexNumber" = NULL WHERE {season}"#
     )))
     .execute(db.writer())
@@ -2878,7 +2876,7 @@ async fn a_locked_seasons_number_is_refilled_on_a_full_refresh() {
         )
         .await
         .expect("folder refresh");
-    let number: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+    let number: Option<i64> = sql::query_scalar(sql::AssertSqlSafe(format!(
         r#"SELECT "IndexNumber" FROM "BaseItems" WHERE {season}"#
     )))
     .fetch_one(db.pool())
@@ -2904,7 +2902,7 @@ async fn adopted_generic_video_version_moves_to_the_movie_id_once() {
         .unwrap()
         .join("The Matrix (1999) - alternate.mkv");
     std::fs::write(&path, b"0123456789").unwrap();
-    let mut alternate: BaseItemEntity = sqlx::query_as(r#"SELECT * FROM "BaseItems" WHERE "Id"=?"#)
+    let mut alternate: BaseItemEntity = sql::query_as(r#"SELECT * FROM "BaseItems" WHERE "Id"=?"#)
         .bind(&primary)
         .fetch_one(fx.db.pool())
         .await
@@ -2920,7 +2918,7 @@ async fn adopted_generic_video_version_moves_to_the_movie_id_once() {
     persistence.save_items(&[alternate]).await.unwrap();
     for _ in 0..2 {
         fx.scan().await;
-        let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        let rows: Vec<(String, String, Option<String>)> = sql::query_as(
             r#"SELECT "Id", "Type", "PrimaryVersionId" FROM "BaseItems" WHERE "Path"=?"#,
         )
         .bind(path.to_string_lossy().as_ref())
@@ -2935,7 +2933,7 @@ async fn adopted_generic_video_version_moves_to_the_movie_id_once() {
                 Some(primary.clone())
             )]
         );
-        let old: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Id"=?"#)
+        let old: i64 = sql::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Id"=?"#)
             .bind(guid_to_db(id))
             .fetch_one(fx.db.pool())
             .await
@@ -2980,7 +2978,7 @@ async fn embedded_title_obeys_refresh_merge_and_name_locks() {
     .unwrap();
     fixture.scan().await;
     let names = || async {
-        sqlx::query_scalar::<_, String>(
+        sql::query_scalar::<String>(
             "SELECT Name FROM BaseItems WHERE Type LIKE '%Movie' ORDER BY Path",
         )
         .fetch_all(fixture.db.pool())
@@ -3003,7 +3001,7 @@ async fn embedded_title_obeys_refresh_merge_and_name_locks() {
     fixture
         .set(&fixture.matrix, "Name", Some("Locked".to_owned()))
         .await;
-    sqlx::query("INSERT INTO BaseItemMetadataFields (Id, ItemId) VALUES (?1, ?2)")
+    sql::query("INSERT INTO BaseItemMetadataFields (Id, ItemId) VALUES (?1, ?2)")
         .bind(ferrofin_db::enums::metadata_field::to_i32(
             ferrofin_model::entities::MetadataField::Name,
         ))
