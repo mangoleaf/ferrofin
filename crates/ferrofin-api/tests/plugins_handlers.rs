@@ -40,6 +40,8 @@ struct RecordingPlugins {
     image_file: Mutex<Option<std::path::PathBuf>>,
     /// Whether the known plugin was turned on since the start.
     restart_required: std::sync::atomic::AtomicBool,
+    /// The package ids `cancel_installation` was asked to cancel, in order.
+    cancelled: Mutex<Vec<Uuid>>,
 }
 
 impl RecordingPlugins {
@@ -74,6 +76,12 @@ impl PluginManager for RecordingPlugins {
         let mut all = vec![Self::descriptor()];
         all.extend(self.extra.lock().expect("extra lock").iter().cloned());
         Ok(all)
+    }
+    fn cancel_installation(&self, package_id: Uuid) {
+        self.cancelled
+            .lock()
+            .expect("cancelled lock")
+            .push(package_id);
     }
     async fn get_plugin(&self, id: Uuid) -> Result<Option<PluginDescriptor>, ServiceError> {
         Ok((id == known_id())
@@ -819,7 +827,9 @@ async fn packages_are_listed_and_install_rejected() {
         .expect("resp");
     assert_eq!(install.status(), StatusCode::BAD_REQUEST);
 
-    let cancel = router(fake)
+    // Always 204, whether or not an install of that id runs
+    // (`PackageController.CancelPackageInstallation`, gl-844).
+    let cancel = router(fake.clone())
         .oneshot(authed(
             "DELETE",
             &format!("/Packages/Installing/{}", Uuid::from_u128(7)),
@@ -827,7 +837,12 @@ async fn packages_are_listed_and_install_rejected() {
         ))
         .await
         .expect("resp");
-    assert_eq!(cancel.status(), StatusCode::NOT_FOUND);
+    assert_eq!(cancel.status(), StatusCode::NO_CONTENT);
+    assert_eq!(body_string(cancel).await, "");
+    assert_eq!(
+        *fake.cancelled.lock().expect("cancelled lock"),
+        [Uuid::from_u128(7)]
+    );
 }
 
 #[tokio::test]
