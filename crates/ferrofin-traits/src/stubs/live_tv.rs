@@ -625,6 +625,10 @@ pub trait LiveTvManager: Send + Sync {
     }
 
     // ---- DVR: recording timers -------------------------------------------
+    //
+    // The implementation raises the timer events itself (`TimerCreated`,
+    // `TimerCancelled` and their series-timer siblings), for a caller of any
+    // method here: a caller pushes none of its own.
 
     /// Lists the scheduled recording timers.
     async fn get_timers(&self) -> Result<Vec<TimerInfoDto>, ServiceError>;
@@ -656,10 +660,10 @@ pub trait LiveTvManager: Send + Sync {
     ) -> Result<Vec<SeriesTimerInfoDto>, ServiceError>;
 
     /// Gets a single series timer by id, or `None` when unknown: the stored row
-    /// as it is, which the manager's own paths read. `GET
-    /// /LiveTv/SeriesTimers/{timerId}` lists through
-    /// [`get_series_timers`](Self::get_series_timers) instead, as upstream's
-    /// `GetSeriesTimer` does.
+    /// as it is, which the manager's own paths read. `GET` and `DELETE
+    /// /LiveTv/SeriesTimers/{timerId}` find it through
+    /// [`get_series_timers`](Self::get_series_timers) instead, ignoring the
+    /// id's case, as upstream's `GetSeriesTimer` does.
     async fn get_series_timer(&self, id: &str) -> Result<Option<SeriesTimerInfoDto>, ServiceError>;
 
     /// Creates a series timer, returning the id the server minted for it.
@@ -673,7 +677,8 @@ pub trait LiveTvManager: Send + Sync {
         timer: SeriesTimerInfoDto,
     ) -> Result<(), ServiceError>;
 
-    /// Cancels (deletes) the series timer and its pending timers.
+    /// Cancels (deletes) the series timer and its pending timers. `id` is the
+    /// stored one, exactly.
     ///
     /// Returns [`ServiceError::NotFound`] when no such series timer exists
     /// (C# `LiveTvManager.CancelSeriesTimer`).

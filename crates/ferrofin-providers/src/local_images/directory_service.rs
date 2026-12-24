@@ -14,6 +14,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use ferrofin_util::file_helper::link_target;
+
 use crate::container_types::FileSystemMetadata;
 
 /// The image extensions the local-image providers recognise.
@@ -50,6 +52,46 @@ pub fn is_supported_image_extension(extension: &str) -> bool {
     SUPPORTED_IMAGE_EXTENSIONS
         .iter()
         .any(|e| e.eq_ignore_ascii_case(extension))
+}
+
+/// The file at `path`, when an NFO may name it as artwork: the one check
+/// between a path in an NFO's `<thumb>` and an image row, whose file
+/// `GET /Items/{id}/Images/{type}` serves without a sign-in.
+///
+/// Upstream takes any file that exists (`BaseNfoParser.FetchThumbNode` →
+/// `IDirectoryService.GetFile`), and that route then serves it.
+/// Accepted divergence (owner decision 2026-12-23): only an existing regular
+/// file whose extension is in [`SUPPORTED_IMAGE_EXTENSIONS`], and for a
+/// symbolic link the file it ends at must have one too. The path must be
+/// absolute; a `file:` URI is not one, as upstream looks the URI up as a path
+/// and never finds it. Its `.` and `..` are resolved, as `FileInfo.FullName`
+/// has them: callers decide by a path's first folders which files the server
+/// may move or delete.
+///
+/// A path that is no image name costs no filesystem call, any other one stat
+/// (a link, its resolution and a second one).
+#[must_use]
+pub fn nfo_image_file(path: &str) -> Option<FileSystemMetadata> {
+    let named_as_image = |path: &Path| {
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| is_supported_image_extension(&format!(".{extension}")))
+    };
+    let path = ferrofin_util::path_helper::get_full_path(path);
+    if !path.is_absolute() || !named_as_image(&path) {
+        return None;
+    }
+    let mut metadata = std::fs::symlink_metadata(&path).ok()?;
+    if metadata.is_symlink() {
+        let target = std::fs::canonicalize(&path).ok()?;
+        if !named_as_image(&target) {
+            return None;
+        }
+        metadata = std::fs::metadata(target).ok()?;
+    }
+    metadata
+        .is_file()
+        .then(|| fs_metadata_from(&path, &metadata))
 }
 
 /// The directory seam the local-image providers scan through and the NFO
@@ -146,8 +188,9 @@ pub trait DirectoryService: Send + Sync {
 /// the instance**, exactly like the upstream `DirectoryService._cache`
 /// (`ConcurrentDictionary<string, FileSystemMetadata[]>`). The memo is the
 /// reason that class exists: every lookup of a folder within the instance's
-/// lifetime shares one `readdir` sweep (plus a `stat` per entry), so a caller
-/// that looks a folder up more than once lists it once. A missing directory
+/// lifetime shares one `readdir` sweep (plus a `stat` per entry, and a link's
+/// [`link_target`]), so a caller that looks a folder up more than once lists
+/// it once. A missing directory
 /// memoizes as an empty listing, matching the upstream
 /// `DirectoryNotFoundException → []` branch.
 ///
@@ -170,7 +213,9 @@ impl FsDirectoryService {
         Self::default()
     }
 
-    /// Reads `path` off disk (the uncached listing).
+    /// Reads `path` off disk (the uncached listing). A link lists as its
+    /// [`link_target`], as in the scan's own listing; one without a target is
+    /// a file of no length that does not exist (`GetFileSystemMetadata`).
     fn read_entries(path: &str) -> Vec<FileSystemMetadata> {
         let Ok(read_dir) = std::fs::read_dir(path) else {
             return Vec::new();
@@ -182,7 +227,18 @@ impl FsDirectoryService {
                 continue;
             };
             let full_path = entry.path();
-            out.push(fs_metadata_from(&full_path, &metadata));
+            out.push(if metadata.is_symlink() {
+                link_target(&full_path).map_or_else(
+                    |_| FileSystemMetadata {
+                        exists: false,
+                        length: 0,
+                        ..fs_metadata_from(&full_path, &metadata)
+                    },
+                    |target| fs_metadata_from(&full_path, &target),
+                )
+            } else {
+                fs_metadata_from(&full_path, &metadata)
+            });
         }
         out
     }

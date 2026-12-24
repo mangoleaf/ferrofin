@@ -188,10 +188,13 @@ making its `Id` opaque turns the collapse off. A body that is not JSON must be b
 ### Normalisation (`normalise.toml`)
 
 Nothing is normalised implicitly. A rule names the **exact field paths** it applies to (`Items[].ServerId`: `[]`
-means each element of that array; there are no wildcards over names) and says **why**. Three kinds:
+means each element of that array; there are no wildcards over names) and says **why**. Four kinds:
 
 - `opaque`: the values may differ; the JSON type and nullness may not.
 - `opaque-keys`: the object is keyed by something opaque (an image tag): the keys may differ, the number of entries and their values may not.
+- `own-id`: Jellyfin's value may be the id of the object the field is in, which the field named in `by` holds, where
+  Ferrofin's is another string, whatever that string is. Any other difference counts, the reverse included. The rule
+  counts as matched only when it accepts such a value.
 - `unordered`: the array has no order the contract specifies; elements are matched by the field in `by`.
 
 A rule may name `requests` (ids or globs, `["playlist-create", "playlist-create/*"]`): it then applies to

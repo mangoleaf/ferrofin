@@ -62,9 +62,8 @@ impl DirectoryService for FakeDirectoryService {
     }
 }
 
-// The service the scan parses NFOs with resolves no path, even an existing
-// file: an NFO's local `<thumb>` must not reach the item until gl-1818 decides
-// which files an NFO may name.
+// A parse with no use for local artwork resolves no path, even an existing
+// file's.
 #[test]
 fn no_directory_service_resolves_no_file() {
     let existing = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");

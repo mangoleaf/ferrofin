@@ -8,9 +8,10 @@
 //!   password's lowercase SHA1 hex, the account's lineups and adding one to it.
 //! - **Lineups and channels:** [`SchedulesDirect::get_lineups`] (a postal
 //!   code's headends) and [`SchedulesDirect::get_channels`] (a lineup's
-//!   station map).
-//! - **Guide:** [`SchedulesDirect::get_programs`] (schedules, program
-//!   details, artwork in 500-id batches).
+//!   station map, downloaded again when `/status` says it changed).
+//! - **Guide:** [`SchedulesDirect::get_programs`] (the days `/schedules/md5`
+//!   says changed and their program details, the others from the `cache`
+//!   module; artwork in 500-id batches).
 //! - **Errors:** the per-code table ([`SdErrorCode`]), as
 //!   jellyfin/jellyfin#18048 has it, which is in no release yet:
 //!   - permanent account errors, and too many addresses (4010), disable SD
@@ -37,11 +38,14 @@
 //! Credentials go only to [`API_URL`]. The password, its hash and the token
 //! are never logged (upstream logs the token at info; that is not copied).
 
+mod cache;
 mod dto;
 mod guide;
 
 #[cfg(test)]
-mod client_tests;
+mod cache_tests;
+#[cfg(test)]
+pub(crate) mod client_tests;
 #[cfg(test)]
 mod image_tests;
 
@@ -100,9 +104,13 @@ pub const OFFLINE_BACKOFF_MINUTES: i64 = 60;
 /// How long one `/status` answer counts, so that a guide refresh, which asks
 /// before every station, sends one.
 ///
-/// Upstream's `StatusCacheMinutes` (jellyfin/jellyfin#18048), a candidate
-/// setting that keeps upstream's value until the owner decides.
+/// Upstream's `StatusCacheMinutes` (jellyfin/jellyfin#18048), not a setting
+/// (owner decision on gl-2137).
 pub const STATUS_CACHE_MINUTES: i64 = 10;
+
+/// How long before the subscription ends the log starts to say so
+/// (`IsSystemOnline`, jellyfin/jellyfin#18048).
+const EXPIRY_WARNING_DAYS: i64 = 7;
 
 /// How long a token is reused before the next login.
 ///
@@ -178,6 +186,9 @@ struct SdState {
     /// `_rejectedImageUris`: the [`image_key`] of every image SD said does not
     /// exist, read from its file the first time it is needed.
     rejected_images: OnceLock<Mutex<HashSet<String>>>,
+    /// `_scheduleRetryTimes`: `station|date` → when SD, which is still building
+    /// that day, may be asked for it again.
+    queued_days: Mutex<HashMap<String, DateTime<Utc>>>,
 }
 
 /// The account half of [`SdState`].
@@ -192,6 +203,8 @@ struct AccountState {
     offline_until: Option<DateTime<Utc>>,
     /// When `/status` was last asked, whatever came back.
     status_checked: Option<DateTime<Utc>>,
+    /// The lineups that `/status` listed; none after a check that failed.
+    lineups: Vec<dto::StatusLineupDto>,
     /// `_accountError`: a permanent account error disables SD until the
     /// provider is saved again (or the server restarts).
     account_error: bool,
@@ -264,6 +277,8 @@ enum SdError {
         status: u16,
         /// The code the body carried, when it named one.
         code: Option<i64>,
+        /// When the body said to ask again.
+        retry_time: Option<DateTime<Utc>>,
         url: String,
     },
     /// A transport failure or an unreadable response.
@@ -277,7 +292,9 @@ enum SdError {
 impl From<SdError> for ServiceError {
     fn from(error: SdError) -> Self {
         match error {
-            SdError::Status { status, code, url } => {
+            SdError::Status {
+                status, code, url, ..
+            } => {
                 let code = code.map_or_default(|code| format!(", code {code}"));
                 ServiceError::backend(format!("Schedules Direct {url}: HTTP {status}{code}"))
             }
@@ -639,18 +656,8 @@ impl SchedulesDirect {
             return Ok(None);
         };
 
-        let root = self
-            .request::<dto::ChannelDto>(
-                SdRequest::new(
-                    RequestMethod::Get,
-                    &format!("/lineups/{listings_id}"),
-                    Some(&token),
-                ),
-                true,
-                Some(info),
-            )
-            .await?
-            .ok_or_else(|| null_reply("/lineups"))?;
+        self.prune_cache().await;
+        let root = self.lineup(info, listings_id, &token).await?;
         tracing::debug!(
             channels = root.map.len(),
             "found the lineup's channels on Schedules Direct"
@@ -685,6 +692,53 @@ impl SchedulesDirect {
                 })
                 .collect(),
         ))
+    }
+
+    /// Port of `GetLineup` (jellyfin/jellyfin#18048): the lineup's channel map,
+    /// from the cache while `/status` gives it the date it was stored under.
+    async fn lineup(
+        &self,
+        info: &ListingsProviderInfo,
+        listings_id: &str,
+        token: &str,
+    ) -> Result<dto::ChannelDto, SdError> {
+        let status = {
+            let account = self.account();
+            let mut lineups = account.lineups.iter();
+            lineups
+                .find(|lineup| {
+                    let id = lineup.lineup.as_deref().or(lineup.id.as_deref());
+                    id.is_some_and(|id| eq_ordinal_ignore_case(id, listings_id))
+                })
+                .cloned()
+                .unwrap_or_default()
+        };
+        if status.is_deleted == Some(true) {
+            tracing::warn!(
+                lineup = listings_id,
+                "Schedules Direct no longer has this lineup: pick a new one for the listings provider"
+            );
+        }
+        if status.modified.is_some()
+            && let Some(cached) = self.cached_lineup(listings_id).await
+            && Some(&cached.modified) == status.modified.as_ref()
+        {
+            return Ok(cached.lineup);
+        }
+
+        let path = format!("/lineups/{listings_id}");
+        let request = SdRequest::new(RequestMethod::Get, &path, Some(token));
+        let lineup = self
+            .request::<dto::ChannelDto>(request, true, Some(info))
+            .await?
+            .ok_or_else(|| null_reply("/lineups"))?;
+        // An empty map would leave the guide without a station until the date changes.
+        let Some(modified) = status.modified.filter(|_| !lineup.map.is_empty()) else {
+            return Ok(lineup);
+        };
+        let cached = cache::CachedLineup { modified, lineup };
+        self.cache_lineup(listings_id, &cached).await;
+        Ok(cached.lineup)
     }
 
     /// Whether the image daily limit is in force (`IsImageDailyLimitActive`).
@@ -937,12 +991,20 @@ impl SchedulesDirect {
             .await;
         let mut account = self.account();
         account.status_checked = Some(Utc::now());
+        account.lineups = Vec::new();
         match status {
             Ok(status) => {
+                let status = status.unwrap_or_default();
+                account.lineups = status.lineups;
+                let expires = status.account.and_then(|account| account.expires);
+                if let Some(expires) = expires
+                    && expires < Utc::now() + chrono::Duration::days(EXPIRY_WARNING_DAYS)
+                {
+                    tracing::warn!(%expires, "the Schedules Direct subscription ends soon or has ended");
+                }
                 // The spec gives the entries no order, so any of them can be
                 // the one that takes the service down.
-                let entries = status.unwrap_or_default().system_status;
-                if let Some(offline) = entries.iter().find(|entry| {
+                if let Some(offline) = status.system_status.iter().find(|entry| {
                     (entry.status.as_deref()).is_some_and(|s| s.eq_ignore_ascii_case("offline"))
                 }) {
                     tracing::warn!(
@@ -1049,7 +1111,11 @@ impl SchedulesDirect {
                 .send(request.to_source())
                 .await
                 .map_err(SdError::Backend)?;
-            let dto::ErrorDto { code, message } = sd_error(&response.body);
+            let dto::ErrorDto {
+                code,
+                message,
+                retry_time,
+            } = sd_error(&response.body);
             if response.is_success() && code.is_none() {
                 return serde_json::from_slice::<Option<T>>(&response.body).map_err(|e| {
                     SdError::Backend(ServiceError::backend(format!(
@@ -1072,6 +1138,7 @@ impl SchedulesDirect {
             let refused = SdError::Status {
                 status,
                 code,
+                retry_time,
                 url: request.url.clone(),
             };
             if !known.is_some_and(|code| self.apply_error_code(code))
@@ -1239,7 +1306,7 @@ impl SchedulesDirect {
         if response.is_success() {
             return Ok(());
         }
-        let dto::ErrorDto { code, message } = sd_error(&response.body);
+        let dto::ErrorDto { code, message, .. } = sd_error(&response.body);
         tracing::debug!(
             lineup = listings_id,
             status = response.status,
@@ -1253,6 +1320,7 @@ impl SchedulesDirect {
         Err(SdError::Status {
             status: response.status,
             code,
+            retry_time: None,
             url: request.url,
         })
     }
