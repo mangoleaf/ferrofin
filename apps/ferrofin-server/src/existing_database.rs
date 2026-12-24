@@ -127,6 +127,7 @@ pub(crate) async fn ensure_existing_database(config: &Config) -> anyhow::Result<
 mod tests {
     use super::{MigrationHistory, ensure_existing_database, refusal};
     use crate::config::Config;
+    use ferrofin_db::test_support::create_sqlite_file;
     use std::path::{Path, PathBuf};
 
     fn system_json(root: &Path) -> PathBuf {
@@ -319,24 +320,15 @@ mod tests {
     /// Upstream `CheckFirstTimeRunOrMigration_SetUpServerWithEmptyHistory_Throws`.
     #[tokio::test]
     async fn set_up_server_with_empty_history_refuses() {
-        use sqlx::ConnectOptions as _;
         let tmp = tempfile::tempdir().expect("tempdir");
         let config = Config::test_stub(tmp.path());
         write_wizard_flag(tmp.path(), true);
         std::fs::create_dir_all(&config.data_dir).expect("data dir");
-        let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(config.database_path())
-            .create_if_missing(true)
-            .connect()
-            .await
-            .expect("create");
-        sqlx::raw_sql(
+        create_sqlite_file(
+            &config.database_path(),
             r#"CREATE TABLE "__EFMigrationsHistory" ("MigrationId" TEXT, "ProductVersion" TEXT)"#,
         )
-        .execute(&mut conn)
-        .await
-        .expect("history table");
-        sqlx::Connection::close(conn).await.expect("close");
+        .await;
 
         let error = ensure_existing_database(&config)
             .await
@@ -397,7 +389,6 @@ mod tests {
     /// `system.xml`; its adopted database passes, a missing one refuses.
     #[tokio::test]
     async fn adopted_jellyfin_config_is_checked_against_its_database() {
-        use sqlx::ConnectOptions as _;
         let tmp = tempfile::tempdir().expect("tempdir");
         let config = Config::test_stub(tmp.path());
         std::fs::create_dir_all(&config.config_dir).expect("config dir");
@@ -423,20 +414,12 @@ mod tests {
 
         let jellyfin_db = config.data_dir.join("data").join("jellyfin.db");
         std::fs::create_dir_all(jellyfin_db.parent().expect("parent")).expect("data dir");
-        let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
-            .filename(&jellyfin_db)
-            .create_if_missing(true)
-            .connect()
-            .await
-            .expect("create");
-        sqlx::raw_sql(
+        create_sqlite_file(
+            &jellyfin_db,
             r#"CREATE TABLE "__EFMigrationsHistory" ("MigrationId" TEXT, "ProductVersion" TEXT);
                INSERT INTO "__EFMigrationsHistory" VALUES ('20250000000000_Initial', '9.0.0');"#,
         )
-        .execute(&mut conn)
-        .await
-        .expect("history");
-        sqlx::Connection::close(conn).await.expect("close");
+        .await;
         assert_eq!(config.database_path(), jellyfin_db);
 
         ensure_existing_database(&config)

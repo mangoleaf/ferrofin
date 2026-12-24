@@ -3,8 +3,8 @@
 //! `VACUUM INTO` snapshot, and the explicit close the composition root uses
 //! around an in-process restart.
 
-use ferrofin_db::Database;
 use ferrofin_db::entities::display_preferences::HomeSectionEntity;
+use ferrofin_db::{Database, sql};
 
 /// A migrated in-memory database.
 async fn memory_db() -> Database {
@@ -35,7 +35,7 @@ async fn meta_round_trips_and_replaces_on_conflict() {
 /// Inserts the user + display-preferences pair the `HomeSection` FK needs and
 /// returns the display-preferences row id.
 async fn display_preferences_row(db: &Database, id: i64, user: &str) -> i64 {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Users" (
             "Id", "AuthenticationProviderId", "DisplayCollectionsView",
             "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -54,7 +54,7 @@ async fn display_preferences_row(db: &Database, id: i64, user: &str) -> i64 {
     .execute(db.writer())
     .await
     .expect("insert user");
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "DisplayPreferences" ("Id", "ChromecastVersion", "Client",
             "EnableNextVideoInfoOverlay", "ItemId", "ScrollDirection", "ShowBackdrop",
             "ShowSidebar", "SkipBackwardLength", "SkipForwardLength", "UserId")
@@ -127,7 +127,7 @@ async fn duplicate_home_sections_read_back_oldest_first_within_an_order() {
     let prefs = display_preferences_row(&db, 1, "00000000-0000-0000-0000-0000000000A1").await;
     // Three saves, as Jellyfin left them: Ids 6-10, two orders, newest last.
     for (id, order, type_) in [(10, 0, 3), (6, 0, 4), (9, 1, 8), (7, 1, 6), (8, 0, 7)] {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "HomeSection" ("Id", "DisplayPreferencesId", "Order", "Type")
                VALUES (?1, ?2, ?3, ?4)"#,
         )
@@ -212,7 +212,7 @@ async fn snapshot_runs_while_both_pools_are_busy() {
     // one reader. The snapshot must queue behind neither: it reads on a
     // connection of its own.
     let mut tx = db.writer().begin().await.expect("begin");
-    sqlx::query(
+    sql::query(
         r#"UPDATE "FerrofinMeta" SET "Value" = 'uncommitted' WHERE "Key" = 'snapshot_probe'"#,
     )
     .execute(&mut *tx)
@@ -334,14 +334,14 @@ async fn close_is_idempotent_and_observable() {
 
 /// Runs `n` statements of distinct text on `conn`, then returns how many its
 /// statement cache holds, which is at most the cache's capacity.
-async fn statements_cached_after(conn: &mut sqlx::SqliteConnection, n: usize) -> usize {
+async fn statements_cached_after(conn: &mut sql::Conn<'_>, n: usize) -> usize {
     for i in 0..n {
-        sqlx::query(sqlx::AssertSqlSafe(format!("SELECT {i}")))
+        sql::query(sql::AssertSqlSafe(format!("SELECT {i}")))
             .execute(&mut *conn)
             .await
             .expect("select");
     }
-    sqlx::Connection::cached_statements_size(conn)
+    conn.cached_statements_size()
 }
 
 /// Each pooled connection, reader and writer, keeps 150 prepared statements
@@ -373,7 +373,7 @@ async fn an_in_list_read_prepares_one_statement_per_padded_length() {
         .expect("file connect");
     let cached = async |db: &Database| {
         let reader = db.pool().acquire().await.expect("reader");
-        sqlx::Connection::cached_statements_size(&*reader)
+        reader.cached_statements_size()
     };
     let before = cached(&db).await;
     for n in 1..=20 {

@@ -129,7 +129,7 @@ async fn plan(db: &Database, sql: &str) -> String {
     use sqlx::Row as _;
 
     sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
-        .fetch_all(db.pool())
+        .fetch_all(db.sqlite_pool().expect("SQLite"))
         .await
         .expect("explain")
         .iter()

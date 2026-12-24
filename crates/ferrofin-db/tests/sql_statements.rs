@@ -2,7 +2,7 @@
 //! helpers over a transaction and a connection, functions generic over the
 //! executor, nested transactions, composed statements, and the builder, which
 //! writes the text and binds the values sqlx's does. `raw_sql` has no
-//! counterpart there and stays on sqlx.
+//! counterpart there: without binds, `query` runs a text of several statements.
 
 use std::borrow::Cow;
 
@@ -11,7 +11,7 @@ use ferrofin_db::sql::{
 };
 use ferrofin_db::{numbered_placeholders, padded_in_list};
 use futures_util::TryStreamExt as _;
-use sqlx::sqlite::{Sqlite, SqlitePool, SqlitePoolOptions};
+use sqlx::sqlite::{Sqlite, SqliteConnectOptions, SqlitePoolOptions};
 
 /// A row of the `Things` table the tests write.
 #[derive(Debug, PartialEq, sqlx::FromRow)]
@@ -24,18 +24,15 @@ struct Thing {
 const CREATE: &str = r#"CREATE TABLE "Things" ("Id" INTEGER PRIMARY KEY, "Name" TEXT)"#;
 
 /// One in-memory database on one connection, holding an empty `Things`.
-async fn raw_pool() -> SqlitePool {
+async fn pool() -> Pool {
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
         .connect("sqlite::memory:")
         .await
+        .map(Pool::Sqlite)
         .expect("connect");
     sql::query(CREATE).execute(&pool).await.expect("create");
     pool
-}
-
-async fn pool() -> Pool {
-    Pool::Sqlite(raw_pool().await)
 }
 
 /// Generic over the executor, as `user_entity_ext::has_permission` is.
@@ -88,10 +85,11 @@ where
     T: Bind<'q> + sqlx::Encode<'q, Sqlite> + sqlx::Type<Sqlite> + Clone + 'q,
 {
     const STORED: &str = "SELECT typeof(?1), CAST(?1 AS TEXT)";
-    let pool = raw_pool().await;
+    let pool = pool().await;
+    let Pool::Sqlite(raw) = &pool;
     let through_sqlx: (String, Option<String>) = sqlx::query_as(STORED)
         .bind(value.clone())
-        .fetch_one(&pool)
+        .fetch_one(raw)
         .await
         .expect("typeof through sqlx");
     let stored = sql::query_as(STORED)
@@ -176,28 +174,22 @@ async fn a_long_bind_list_keeps_its_order() {
 
 #[tokio::test]
 async fn one_function_runs_on_every_handle() {
-    let raw = raw_pool().await;
-    assert_eq!(insert(&raw, 1, None).await.expect("raw pool"), 1);
-    let mut conn = raw.acquire().await.expect("raw connection");
-    insert(&mut *conn, 2, Some("raw")).await.expect("raw conn");
-    drop(conn);
-
-    let pool = Pool::Sqlite(raw);
-    insert(&pool, 3, Some("pool")).await.expect("pool");
+    let pool = pool().await;
+    assert_eq!(insert(&pool, 1, None).await.expect("pool"), 1);
     let mut conn = pool.acquire().await.expect("connection");
-    insert(&mut conn, 4, Some("conn")).await.expect("conn");
+    insert(&mut conn, 2, Some("conn")).await.expect("conn");
     drop(conn);
     let mut tx = pool.begin().await.expect("begin");
-    insert(&mut *tx, 5, Some("tx")).await.expect("tx");
-    assert_eq!(count(&mut *tx).await, 5);
+    insert(&mut *tx, 3, Some("tx")).await.expect("tx");
+    assert_eq!(count(&mut *tx).await, 3);
     tx.commit().await.expect("commit");
-    assert_eq!(count(&pool).await, 5);
+    assert_eq!(count(&pool).await, 3);
 }
 
 #[tokio::test]
 async fn transactions_nest_commit_and_roll_back() {
     let pool = pool().await;
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.expect("begin");
+    let mut tx = pool.begin_write().await.expect("begin");
     insert_two(&mut tx, 1).await.expect("two rows");
     insert_nested(&mut tx, 3, false).await.expect("undone");
     tx.commit().await.expect("commit");
@@ -223,11 +215,37 @@ async fn transactions_nest_commit_and_roll_back() {
     insert_two(&mut tx, 20).await.expect("two rows");
     drop(tx);
     assert_eq!(count(&pool).await, 3);
+}
 
-    // The statement given is the one that runs: sqlx refuses one that begins
-    // nothing.
-    let refused = pool.begin_with("SELECT 1").await;
-    assert!(matches!(refused, Err(sqlx::Error::BeginFailed)));
+/// `begin_write` holds the write lock before its first statement, so no other
+/// writer gets in between what it reads and what it writes; `begin` takes the
+/// lock only at its first write.
+#[tokio::test]
+async fn a_write_transaction_holds_the_lock_from_its_start() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let options = SqliteConnectOptions::new()
+        .filename(dir.path().join("lock.db"))
+        .create_if_missing(true)
+        .busy_timeout(std::time::Duration::ZERO);
+    let pool = Pool::Sqlite(SqlitePoolOptions::new().connect_lazy_with(options));
+    sql::query(CREATE).execute(&pool).await.expect("create");
+
+    let reading = pool.begin().await.expect("begin");
+    insert(&pool, 1, None)
+        .await
+        .expect("begin alone locks nothing");
+    reading.rollback().await.expect("rollback");
+
+    let writing = pool.begin_write().await.expect("begin_write");
+    for second in [
+        pool.begin_write().await.map(drop),
+        insert(&pool, 2, None).await.map(drop),
+    ] {
+        let error = second.expect_err("one writer at a time");
+        assert!(error.to_string().contains("locked"), "{error}");
+    }
+    writing.commit().await.expect("commit");
+    assert!(pool.begin_write().await.is_ok(), "released at the commit");
 }
 
 #[tokio::test]
@@ -410,7 +428,8 @@ macro_rules! built {
 /// they were pushed.
 #[tokio::test]
 async fn a_built_statement_is_the_one_sqlx_builds() {
-    let pool = raw_pool().await;
+    let pool = pool().await;
+    let Pool::Sqlite(raw) = &pool;
     let (sql, rows) = built!(sql, &pool);
     assert_eq!(
         sql,
@@ -423,7 +442,7 @@ async fn a_built_statement_is_the_one_sqlx_builds() {
         (id, name, format!("N{id}"), 3.5, "borrowed".to_owned())
     };
     assert_eq!(rows, [row(1, Some("one")), row(2, None)]);
-    assert_eq!((sql, rows), built!(sqlx, &pool));
+    assert_eq!((sql, rows), built!(sqlx, raw));
 }
 
 /// A statement taken apart is gone on with: its binds stay before the ones
@@ -490,8 +509,8 @@ async fn a_swapped_connection_does_not_commit() {
         .connect("sqlite::memory:")
         .await
         .expect("connect");
-    sql::query(CREATE).execute(&raw).await.expect("create");
     let pool = Pool::Sqlite(raw);
+    sql::query(CREATE).execute(&pool).await.expect("create");
     for commit in [true, false] {
         let mut other = pool.acquire().await.expect("acquire");
         let mut tx = pool.begin().await.expect("begin");

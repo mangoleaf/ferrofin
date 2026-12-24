@@ -17,7 +17,6 @@
 use ferrofin_db::Database;
 use ferrofin_db::enums::{PermissionKind, PreferenceKind};
 use ferrofin_db::sql;
-use sqlx::Sqlite;
 
 use crate::db_error::db_err;
 use ferrofin_traits::error::ServiceError;
@@ -359,7 +358,7 @@ fn day_matches(day: i32, weekday: chrono::Weekday) -> bool {
 /// # Errors
 /// Returns [`ServiceError::Db`] if any insert fails.
 pub async fn seed_defaults(
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut sql::Tx<'_>,
     user_id: &str,
     granted: &[PermissionKind],
 ) -> Result<(), ServiceError> {
@@ -400,7 +399,7 @@ pub async fn seed_defaults(
 ///
 /// Returns a backend error when either statement fails.
 pub async fn set_preference_tx(
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut sql::Tx<'_>,
     user_id: &str,
     kind: PreferenceKind,
     values: &[String],
@@ -440,7 +439,7 @@ pub async fn set_preference_tx(
 /// # Errors
 /// Returns [`ServiceError::Db`] if either statement fails.
 pub async fn set_permission_tx(
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut sql::Tx<'_>,
     user_id: &str,
     kind: PermissionKind,
     value: bool,

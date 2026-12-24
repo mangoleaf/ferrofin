@@ -1134,7 +1134,7 @@ impl FerrofinItemRepository {
         )
         .bind(guid_to_db(user))
         .bind(folder_row_ids_json(rows)?)
-        .fetch_all(&mut *connection)
+        .fetch_all(&mut connection)
         .await
         .map_err(db_err)?;
         let mut by_item: HashMap<String, Vec<UserDataEntity>> = HashMap::new();
@@ -5587,7 +5587,7 @@ pub(crate) async fn select_item_rows(
 /// [`select_item_rows`] on a given connection — inside a transaction, the
 /// owned-video copy reads what it is about to write.
 pub(crate) async fn select_item_rows_on(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     column: &str,
     ids: &[Uuid],
 ) -> Result<Vec<BaseItemEntity>, ServiceError> {
@@ -16704,7 +16704,7 @@ mod tests {
         let db = test_db().await;
         let cached = async |db: &ferrofin_db::Database| {
             let reader = db.pool().acquire().await.expect("reader");
-            sqlx::Connection::cached_statements_size(&*reader)
+            reader.cached_statements_size()
         };
         let before = cached(&db).await;
         for n in 1..=20 {

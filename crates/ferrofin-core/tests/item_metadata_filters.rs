@@ -785,8 +785,9 @@ async fn dead_parent_ids_name_a_parent_no_real_row_has() {
     };
     // A dangling parent only exists where foreign keys were off when it was
     // written, as in an adopted database.
+    let keys = db.sqlite_writer().expect("SQLite");
     sqlx::query("PRAGMA foreign_keys = OFF")
-        .execute(db.writer())
+        .execute(keys)
         .await
         .expect("keys off");
     FerrofinItemPersistenceService::new(db.clone())
@@ -798,7 +799,7 @@ async fn dead_parent_ids_name_a_parent_no_real_row_has() {
         .await
         .expect("save");
     sqlx::query("PRAGMA foreign_keys = ON")
-        .execute(db.writer())
+        .execute(keys)
         .await
         .expect("keys on");
     let query = |dead| InternalItemsQuery {

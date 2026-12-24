@@ -95,11 +95,7 @@ impl Save {
 
 /// Runs `saves` at once behind a held writer, releases it, and waits for them.
 async fn behind_a_held_writer(db: &Database, mgr: &FerrofinUserDataManager, saves: &[Save]) {
-    let held = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .expect("hold the writer");
+    let held = db.writer().begin_write().await.expect("hold the writer");
     let mut tasks = tokio::task::JoinSet::new();
     for &save in saves {
         let mgr = mgr.clone();
@@ -169,11 +165,7 @@ async fn a_played_mark_keeps_a_favourite_saved_on_another_version() {
     let (primary, copy) = version_pair(&db).await;
     let mgr = FerrofinUserDataManager::new(db.clone(), config());
 
-    let held = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .expect("hold the writer");
+    let held = db.writer().begin_write().await.expect("hold the writer");
     let mark = {
         let mgr = mgr.clone();
         tokio::spawn(async move { mgr.mark_played(USER, primary, None).await })
@@ -209,11 +201,7 @@ async fn a_report_that_saves_nothing_does_not_wait_for_the_writer() {
         ..Default::default()
     };
 
-    let held = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .expect("hold the writer");
+    let held = db.writer().begin_write().await.expect("hold the writer");
     let played = tokio::time::timeout(NO_WAIT, mgr.update_play_progress(USER, ITEM, None, streams))
         .await
         .expect("the report waited for the writer")
@@ -237,11 +225,7 @@ async fn a_track_change_keeps_a_favourite_saved_while_it_waited() {
         ..Default::default()
     };
 
-    let held = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .expect("hold the writer");
+    let held = db.writer().begin_write().await.expect("hold the writer");
     let report = {
         let mgr = mgr.clone();
         tokio::spawn(async move { mgr.update_play_progress(USER, ITEM, None, streams).await })

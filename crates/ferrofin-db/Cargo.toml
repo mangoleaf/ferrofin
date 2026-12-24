@@ -10,7 +10,7 @@ description = "SQLite persistence for Ferrofin (port of Jellyfin.Database) — e
 workspace = true
 
 [features]
-# The database other crates' tests open (`test_support::test_db`). Enable it from
+# The databases other crates' tests open (`test_support`). Enable it from
 # `[dev-dependencies]` only: no production build may contain it.
 test-util = []
 

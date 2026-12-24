@@ -20,7 +20,8 @@ use ferrofin_core::{
     FerrofinMediaStreamRepository, FerrofinVirtualFolderManager, LaneRefresh, LibraryScanner,
     PriorityLane, ScanCancel, ScanOutcome, ScanPasses, ScanRun,
 };
-use ferrofin_db::Database;
+use ferrofin_db::test_support::test_db;
+use ferrofin_db::{Database, sql};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::MediaSourceInfo;
@@ -131,8 +132,7 @@ impl Change {
 /// A scanner over a TV and a music library in `root`, on a new database,
 /// which probes the files ahead of its walk.
 async fn libraries(root: &Path) -> (Database, LibraryScanner) {
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let views = root.join("views");
     let _ = std::fs::remove_dir_all(&views);
@@ -174,7 +174,7 @@ async fn libraries(root: &Path) -> (Database, LibraryScanner) {
 /// local version whose file is gone is left out: no scan removes its row, so
 /// it stands wherever the walk stored it first.
 async fn stored(db: &Database) -> Vec<String> {
-    let rows: Vec<(String, Option<String>, bool)> = sqlx::query_as(
+    let rows: Vec<(String, Option<String>, bool)> = sql::query_as(
         r#"SELECT "Type" || ' ' || COALESCE("Path", '-') || ' ' || COALESCE("Name", '-')
                   || ' id=' || "Id" || ' parent=' || COALESCE("ParentId", '-')
                   || ' owner=' || COALESCE("OwnerId", '-')
@@ -196,7 +196,7 @@ async fn stored(db: &Database) -> Vec<String> {
         })
         .map(|(row, _, _)| row)
         .collect();
-    let links: Vec<String> = sqlx::query_scalar(
+    let links: Vec<String> = sql::query_scalar(
         r#"SELECT 'link ' || "ParentId" || ' > ' || "ChildId" || ' ' || "ChildType"
              FROM "LinkedChildren" ORDER BY "ParentId", "SortOrder", "ChildId""#,
     )
@@ -559,7 +559,7 @@ async fn an_item_edited_during_a_folder_refresh_is_still_probed() {
     let path = file.to_string_lossy().into_owned();
     let id = derive_item_id(BaseItemKind::Episode, &path).expect("id");
     // What the probe of the changed file replaces.
-    sqlx::query(r#"UPDATE "BaseItems" SET "RunTimeTicks" = 1 WHERE "Path" = ?1"#)
+    sql::query(r#"UPDATE "BaseItems" SET "RunTimeTicks" = 1 WHERE "Path" = ?1"#)
         .bind(&path)
         .execute(db.writer())
         .await
@@ -575,7 +575,7 @@ async fn an_item_edited_during_a_folder_refresh_is_still_probed() {
     scan_with(&scanner, &MetadataRefreshOptions::default(), &lane).await;
     assert!(lane.edited.lock().expect("edited").is_none(), "taken");
     let ticks: Option<i64> =
-        sqlx::query_scalar(r#"SELECT "RunTimeTicks" FROM "BaseItems" WHERE "Path" = ?1"#)
+        sql::query_scalar(r#"SELECT "RunTimeTicks" FROM "BaseItems" WHERE "Path" = ?1"#)
             .bind(&path)
             .fetch_one(db.pool())
             .await

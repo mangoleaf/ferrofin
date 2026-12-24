@@ -249,9 +249,9 @@ mod tests {
     use super::{
         FIRST_START, RECORDED, TABLE_NOTES, first_start_effects, recorded_as_applied, table_note,
     };
-    use crate::Database;
     use crate::database::JELLYFIN_GENERATIONS;
     use crate::export::{Disposition, JELLYFIN_MIGRATIONS};
+    use crate::{Database, sql};
 
     /// A table a migration adds must say what it holds, or the loss report
     /// names it without saying what is lost.
@@ -259,7 +259,7 @@ mod tests {
     async fn every_ferrofin_table_has_a_note() {
         let db = Database::connect_in_memory().await.unwrap();
         db.run_migrations().await.unwrap();
-        let tables: Vec<String> = sqlx::query_scalar(
+        let tables: Vec<String> = sql::query_scalar(
             "SELECT name FROM sqlite_master WHERE type = 'table' \
              AND (name GLOB 'Ferrofin*' OR name = '_sqlx_migrations')",
         )

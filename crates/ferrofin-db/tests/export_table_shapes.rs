@@ -112,7 +112,10 @@ async fn native_source(scratch: &Path) -> std::path::PathBuf {
         } else {
             query
         };
-        query.execute(db.writer()).await.unwrap();
+        query
+            .execute(db.sqlite_writer().expect("SQLite"))
+            .await
+            .unwrap();
     }
     db.record_started(BUILD).await.unwrap();
     db.pool().close().await;

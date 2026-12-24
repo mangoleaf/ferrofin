@@ -26,7 +26,7 @@ async fn the_media_versions_are_added_empty_beside_the_previous_versions_writes(
     let db = ferrofin_db::Database::connect_in_memory()
         .await
         .expect("database");
-    let pool = db.pool().clone();
+    let pool = db.sqlite_pool().expect("SQLite").clone();
     let full = sqlx::migrate!("./migrations");
     let before = Migrator {
         migrations: Cow::Owned(

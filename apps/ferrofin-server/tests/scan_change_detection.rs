@@ -841,7 +841,7 @@ impl Writes {
             r#"SELECT "name" FROM sqlite_master WHERE "type" = 'table'
                  AND "name" NOT LIKE 'sqlite_%' AND "name" NOT LIKE 'Test%'"#,
         )
-        .fetch_all(db.pool())
+        .fetch_all(db.sqlite_pool().expect("SQLite"))
         .await
         .expect("tables");
         for table in tables {
@@ -854,7 +854,7 @@ impl Writes {
                 r#"SELECT COUNT(*) FROM pragma_table_info(?1) WHERE "name" = 'ItemId'"#,
             )
             .bind(&table)
-            .fetch_one(db.pool())
+            .fetch_one(db.sqlite_pool().expect("SQLite"))
             .await
             .expect("columns");
             for (event, row) in [("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")] {
@@ -950,7 +950,7 @@ impl Writes {
     async fn row(&self, name: &str) -> BTreeMap<String, String> {
         let columns: Vec<String> =
             sqlx::query_scalar(r#"SELECT "name" FROM pragma_table_info('BaseItems')"#)
-                .fetch_all(self.db.pool())
+                .fetch_all(self.db.sqlite_pool().expect("SQLite"))
                 .await
                 .expect("columns");
         let select = columns

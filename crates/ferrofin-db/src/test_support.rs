@@ -1,9 +1,15 @@
-//! The database other crates' tests open.
+//! The databases other crates' tests open.
 //!
 //! Gated behind the `test-util` feature, which only `[dev-dependencies]` turn
 //! on: no production build contains it.
 
+use std::path::Path;
+
+use sqlx::ConnectOptions as _;
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePool};
+
 use crate::Database;
+use crate::sql::Pool;
 
 /// Opens a fresh in-memory database with the head schema applied.
 ///
@@ -15,4 +21,30 @@ pub async fn test_db() -> Database {
         .expect("in-memory connect");
     db.run_migrations().await.expect("migrations apply");
     db
+}
+
+/// Creates the SQLite file `path` and runs `sql`, any number of statements, in
+/// it: a database this server did not make.
+///
+/// # Panics
+/// When the file cannot be created or a statement fails.
+pub async fn create_sqlite_file(path: &Path, sql: &'static str) {
+    let mut conn = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .connect()
+        .await
+        .expect("create");
+    sqlx::raw_sql(sql).execute(&mut conn).await.expect("sql");
+    sqlx::Connection::close(conn).await.expect("close");
+}
+
+/// Opens the SQLite file `path` read-only and as it is, a snapshot for
+/// instance: [`Database::connect`] would migrate it.
+///
+/// # Panics
+/// When the file cannot be opened.
+pub async fn open_sqlite_file(path: &Path) -> Pool {
+    let options = SqliteConnectOptions::new().filename(path).read_only(true);
+    Pool::Sqlite(SqlitePool::connect_with(options).await.expect("open"))
 }

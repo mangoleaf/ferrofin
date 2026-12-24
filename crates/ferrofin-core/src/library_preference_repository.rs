@@ -62,11 +62,7 @@ pub(crate) async fn rewrite_preferences(
 ) -> Result<usize, ServiceError> {
     // It reads before it writes, and a boot repair calls it while the previous
     // version may be writing: take the lock first (CONTRIBUTING.md).
-    let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     let users: Vec<String> = sql::query_scalar(r#"SELECT "Id" FROM "Users""#)
         .fetch_all(&mut *tx)
         .await

@@ -452,7 +452,7 @@ async fn count_writes(db: &Database) {
         r#"SELECT "name" FROM sqlite_master WHERE "type" = 'table'
              AND "name" NOT LIKE 'sqlite_%' AND "name" <> 'TestWrites'"#,
     )
-    .fetch_all(db.pool())
+    .fetch_all(db.sqlite_pool().expect("SQLite"))
     .await
     .expect("tables");
     for table in tables {

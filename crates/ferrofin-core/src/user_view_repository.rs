@@ -37,7 +37,6 @@ use ferrofin_db::sql;
 use ferrofin_db::store::{guid_to_db, opt_datetime_to_db};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::error::ServiceError;
-use sqlx::{Sqlite, Transaction};
 use uuid::Uuid;
 
 use crate::db_error::db_err;
@@ -104,11 +103,7 @@ pub async fn consolidate_localized_user_views(
     }
 
     // Reads before it writes: lock first (see `Database::writer`).
-    let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     let mut dropped = 0u64;
     for (view_type, group) in typed_views(&mut tx).await? {
         let folder = item_type_lookup::valid_filename(&view_type);
@@ -169,7 +164,7 @@ pub async fn consolidate_localized_user_views(
 /// .GroupBy(view => view.ViewType)`. Groups are keyed by the enum's own
 /// (lowercase) name, which is what `viewType.ToString()` yields.
 async fn typed_views(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut sql::Tx<'_>,
 ) -> Result<BTreeMap<String, Vec<BaseItemEntity>>, ServiceError> {
     let Some(user_view) = stored_type_name(BaseItemKind::UserView) else {
         return Ok(BTreeMap::new());
@@ -236,7 +231,7 @@ fn placeholders(n: usize) -> String {
 /// the user settings, and — last, because `BaseItems` cascades on `ParentId`
 /// — deletes the stale views. Returns the number of stale views dropped.
 async fn consolidate(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut sql::Tx<'_>,
     view_type: &str,
     path: &Path,
     canonical: Uuid,
@@ -311,7 +306,7 @@ async fn consolidate(
 /// cannot be re-pointed without risking a collision, and a view listing
 /// linked children is meaningless anyway.
 async fn move_remaining_references(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     canonical_db: &str,
     stale_ids: &[String],
 ) -> Result<(), ServiceError> {
@@ -337,7 +332,7 @@ async fn move_remaining_references(
 /// (`BaseItems.ParentId`), ties broken by the oldest `DateCreated`. Both
 /// orderings are stable, so full ties keep the query order.
 async fn pick_source<'a>(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut sql::Tx<'_>,
     stale: &[&'a BaseItemEntity],
     stale_ids: &[String],
 ) -> Result<&'a BaseItemEntity, ServiceError> {
@@ -379,7 +374,7 @@ async fn pick_source<'a>(
 /// stale → canonical rewrite then lands it on the new id, which is what
 /// `GetTopParent()` computes for a fresh one.
 async fn create_canonical_copy(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut sql::Tx<'_>,
     source: &BaseItemEntity,
     canonical_db: &str,
     path: &Path,
@@ -435,7 +430,7 @@ async fn create_canonical_copy(
 /// under the canonical one instead. The pair is the primary key, so anything
 /// already recorded against the canonical view stays put.
 async fn move_ancestors(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut sql::Tx<'_>,
     canonical_db: &str,
     stale_ids: &[String],
 ) -> Result<(), ServiceError> {
@@ -498,7 +493,7 @@ const DISPLAY_SETTING_TABLES: [&str; 3] = [
 /// dropped. Then every `OrderedViews` / `MyMediaExcludes` preference has its
 /// stale ids rewritten to the canonical one ([`rewrite_view_preference`]).
 async fn move_user_settings(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut sql::Tx<'_>,
     canonical: Uuid,
     source_id: Option<&str>,
     stale_ids: &[String],
