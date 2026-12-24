@@ -4707,7 +4707,8 @@ mod tests {
                 .is_favorite
         );
         assert_eq!(observer.seen.lock().unwrap().len(), 1);
-        sql::query(r#"CREATE TRIGGER nfo_reject_userdata BEFORE INSERT ON "UserData" BEGIN SELECT RAISE(ABORT, 'fixture write rejection'); END"#).execute(db.writer()).await.unwrap();
+        ferrofin_db::test_support::writes::refuse_writes(&db, r#"INSERT ON "UserData""#, "TRUE")
+            .await;
         assert!(manager.mark_unplayed(user, item).await.is_err());
         assert_eq!(
             observer.seen.lock().unwrap().len(),

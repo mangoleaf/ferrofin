@@ -25,6 +25,7 @@ use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_db::test_support::test_db;
+use ferrofin_db::test_support::writes;
 use ferrofin_drawing::{ImageCrateEncoder, ImageProcessor};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
@@ -629,53 +630,32 @@ async fn saved(db: &Database, id: Uuid) -> bool {
 
 /// Logs each later save of a `DateLastSaved`, for [`saves`].
 async fn log_saves(db: &Database) {
-    for sql in [
-        r#"CREATE TABLE "Saves" ("Id" TEXT NOT NULL)"#,
-        r#"CREATE TRIGGER "log_saves" AFTER UPDATE OF "DateLastSaved" ON "BaseItems"
-           BEGIN INSERT INTO "Saves" VALUES (new."Id"); END"#,
-    ] {
-        sql::query(sql)
-            .execute(db.writer())
-            .await
-            .expect("log saves");
-    }
+    let save = r#"UPDATE OF "DateLastSaved" ON "BaseItems""#;
+    writes::record_writes(db, save, "TRUE", r#"NEW."Id""#).await;
 }
 
 /// The videos saved since the last call, in order, one entry per save.
 async fn saves(db: &Database) -> Vec<Uuid> {
-    let ids: Vec<String> = sql::query_scalar(r#"SELECT "Id" FROM "Saves" ORDER BY rowid"#)
-        .fetch_all(db.pool())
-        .await
-        .expect("saves");
-    sql::query(r#"DELETE FROM "Saves""#)
-        .execute(db.writer())
-        .await
-        .expect("clear");
-    ids.iter()
-        .map(|id| Uuid::parse_str(id).expect("guid"))
+    let writes = writes::take_writes(db).await;
+    writes
+        .into_iter()
+        .map(|(_, id)| Uuid::parse_str(&id.expect("id")).expect("guid"))
         .collect()
 }
 
 /// Makes every write of `column` in `id`'s row fail, any row's without an
-/// `id`, until [`accept_writes`].
+/// `id`, until [`writes::allow_writes`].
 async fn refuse_writes(db: &Database, column: &str, id: Option<Uuid>) {
-    let when = id.map_or_else(String::new, |id| {
-        format!(r#"WHEN old."Id" = '{}'"#, guid_to_db(id))
-    });
-    sql::query(sql::AssertSqlSafe(format!(
-        r#"CREATE TRIGGER "refused" BEFORE UPDATE OF "{column}" ON "BaseItems" {when}
-           BEGIN SELECT RAISE(ABORT, 'disk full'); END"#
-    )))
-    .execute(db.writer())
-    .await
-    .expect("refuse");
-}
-
-async fn accept_writes(db: &Database) {
-    sql::query(r#"DROP TRIGGER "refused""#)
-        .execute(db.writer())
-        .await
-        .expect("accept");
+    let when = id.map_or_else(
+        || "TRUE".to_owned(),
+        |id| format!(r#"OLD."Id" = '{}'"#, guid_to_db(id)),
+    );
+    writes::refuse_writes(
+        db,
+        &format!(r#"UPDATE OF "{column}" ON "BaseItems""#),
+        &when,
+    )
+    .await;
 }
 
 /// `DeleteAlternateSources` saves each version, then the primary
@@ -891,7 +871,7 @@ async fn a_merge_whose_saves_failed_saves_every_video_when_asked_again() {
     assert_eq!(saves(&db).await, Vec::<Uuid>::new());
     assert_eq!(announcing.updated().await, Vec::<String>::new());
 
-    accept_writes(&db).await;
+    writes::allow_writes(&db).await;
     announcing
         .library
         .merge_versions(&[a, b, primary])
@@ -929,7 +909,7 @@ async fn a_moved_version_whose_save_failed_is_saved_when_asked_again() {
     assert!(merged.is_err(), "{merged:?}");
     assert_eq!(version_of(&db, v).await.0, Some(p));
 
-    accept_writes(&db).await;
+    writes::allow_writes(&db).await;
     announcing
         .library
         .merge_versions(&[m, p])
@@ -967,7 +947,7 @@ async fn a_merge_that_fails_part_way_saves_what_it_linked() {
     assert_eq!(version_of(&db, refused).await.0, None);
     assert_eq!(saves(&db).await, vec![linked, primary]);
 
-    accept_writes(&db).await;
+    writes::allow_writes(&db).await;
     announcing
         .library
         .merge_versions(&ids)
@@ -1012,7 +992,7 @@ async fn a_split_unlinks_every_version_before_it_saves() {
             assert_eq!(version_of(&db, version).await.0, None, "{refused}");
         }
         if refused {
-            accept_writes(&db).await;
+            writes::allow_writes(&db).await;
         }
     }
     let mut saved = saves(&db).await;

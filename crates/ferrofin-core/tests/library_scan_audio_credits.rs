@@ -19,6 +19,7 @@ use ferrofin_core::{
 use ferrofin_db::Database;
 use ferrofin_db::sql;
 use ferrofin_db::test_support::test_db;
+use ferrofin_db::test_support::writes::{record_table_writes, record_writes, take_writes};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::dto::MediaSourceInfo;
 use ferrofin_model::entities::{CollectionTypeOptions, MediaStreamType, Video3DFormat};
@@ -321,24 +322,13 @@ async fn a_cast_lock_keeps_the_stored_credits() {
 /// credit row and every new `Peoples` row is counted, a delete-and-reinsert of
 /// identical rows included.
 async fn audit_credit_writes(h: &Harness) {
-    sql::query(
-        r#"CREATE TABLE "Writes" ("TableName" TEXT);
-           CREATE TRIGGER "MapInsert" AFTER INSERT ON "PeopleBaseItemMap" BEGIN INSERT INTO "Writes" VALUES ('map'); END;
-           CREATE TRIGGER "MapUpdate" AFTER UPDATE ON "PeopleBaseItemMap" BEGIN INSERT INTO "Writes" VALUES ('map'); END;
-           CREATE TRIGGER "MapDelete" AFTER DELETE ON "PeopleBaseItemMap" BEGIN INSERT INTO "Writes" VALUES ('map'); END;
-           CREATE TRIGGER "PeopleInsert" AFTER INSERT ON "Peoples" BEGIN INSERT INTO "Writes" VALUES ('people'); END;"#,
-    )
-    .execute(h.db.pool())
-    .await
-    .unwrap();
+    record_table_writes(&h.db, "PeopleBaseItemMap", "NULL").await;
+    record_writes(&h.db, r#"INSERT ON "Peoples""#, "TRUE", "NULL").await;
 }
 
-/// The writes counted since [`audit_credit_writes`].
-async fn credit_writes(h: &Harness) -> i64 {
-    sql::query_scalar(r#"SELECT count(*) FROM "Writes""#)
-        .fetch_one(h.db.pool())
-        .await
-        .unwrap()
+/// The writes counted since [`audit_credit_writes`], or since the last call.
+async fn credit_writes(h: &Harness) -> usize {
+    take_writes(&h.db).await.len()
 }
 
 /// A scan of the unchanged library: nothing created or updated, nothing probed.
@@ -392,13 +382,15 @@ async fn every_album_refresh_credits_its_album_artists_then_its_artists() {
         expected,
         "an unchanged album is credited"
     );
-    let written = credit_writes(&h).await;
-    assert!(written > 0, "the audit counts the credits just written");
+    assert!(
+        credit_writes(&h).await > 0,
+        "the audit counts the credits just written"
+    );
 
     unchanged_rescan(&h).await;
     assert_eq!(
         credit_writes(&h).await,
-        written,
+        0,
         "nothing to change, nothing written"
     );
     assert_eq!(h.album_credits().await, expected);

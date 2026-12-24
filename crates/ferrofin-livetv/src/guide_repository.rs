@@ -860,48 +860,36 @@ pub async fn channel_stream_source(
 pub mod test_support {
     use super::{ChannelUserDataRow, Database, PROGRAM_SELECT, ProgramRow, db_err};
     use ferrofin_db::sql;
+    use ferrofin_db::test_support::writes::{record_writes, take_writes};
     use ferrofin_traits::error::ServiceError;
+
+    /// A programme row inserted, or updated by an upsert.
+    const PROGRAM_WRITES: [&str; 2] = [r#"INSERT ON "BaseItems""#, r#"UPDATE ON "BaseItems""#];
 
     /// From now on, counts each programme row written to `BaseItems` (an
     /// insert, or an upsert that updates the stored row) and each
     /// `ItemValuesMap` link written or removed. Call it once per database.
-    pub async fn count_program_writes(db: &Database) -> Result<(), ServiceError> {
-        for statement in [
-            r#"CREATE TABLE "TestProgramWrites" ("Kind" TEXT, "Id" TEXT)"#,
-            r#"CREATE TRIGGER "TestProgramInserted" AFTER INSERT ON "BaseItems"
-               WHEN NEW."Type" = 'MediaBrowser.Controller.LiveTv.LiveTvProgram'
-               BEGIN INSERT INTO "TestProgramWrites" VALUES ('item', NEW."Id"); END"#,
-            r#"CREATE TRIGGER "TestProgramUpdated" AFTER UPDATE ON "BaseItems"
-               WHEN NEW."Type" = 'MediaBrowser.Controller.LiveTv.LiveTvProgram'
-               BEGIN INSERT INTO "TestProgramWrites" VALUES ('item', NEW."Id"); END"#,
-            r#"CREATE TRIGGER "TestValueLinked" AFTER INSERT ON "ItemValuesMap"
-               BEGIN INSERT INTO "TestProgramWrites" VALUES ('value', NEW."ItemId"); END"#,
-            r#"CREATE TRIGGER "TestValueUnlinked" AFTER DELETE ON "ItemValuesMap"
-               BEGIN INSERT INTO "TestProgramWrites" VALUES ('value', OLD."ItemId"); END"#,
-        ] {
-            sql::query(statement)
-                .execute(db.writer())
-                .await
-                .map_err(db_err)?;
+    pub async fn count_program_writes(db: &Database) {
+        let program = r#"NEW."Type" = 'MediaBrowser.Controller.LiveTv.LiveTvProgram'"#;
+        for event in PROGRAM_WRITES {
+            record_writes(db, event, program, "NULL").await;
         }
-        Ok(())
+        for event in [
+            r#"INSERT ON "ItemValuesMap""#,
+            r#"DELETE ON "ItemValuesMap""#,
+        ] {
+            record_writes(db, event, "TRUE", "NULL").await;
+        }
     }
 
     /// The writes [`count_program_writes`] has counted since it started, or
     /// since the last call: `(programme rows, value links)`.
-    pub async fn take_program_writes(db: &Database) -> Result<(i64, i64), ServiceError> {
-        let counts = sql::query_as(
-            r#"SELECT COALESCE(SUM("Kind" = 'item'), 0), COALESCE(SUM("Kind" = 'value'), 0)
-               FROM "TestProgramWrites""#,
-        )
-        .fetch_one(db.pool())
-        .await
-        .map_err(db_err)?;
-        sql::query(r#"DELETE FROM "TestProgramWrites""#)
-            .execute(db.writer())
-            .await
-            .map_err(db_err)?;
-        Ok(counts)
+    pub async fn take_program_writes(db: &Database) -> (usize, usize) {
+        let writes = take_writes(db).await;
+        let (rows, links): (Vec<_>, Vec<_>) = writes
+            .into_iter()
+            .partition(|(event, _)| PROGRAM_WRITES.contains(&event.as_str()));
+        (rows.len(), links.len())
     }
 
     /// Every stored guide programme, channel-joined, in one read.
@@ -1181,15 +1169,6 @@ pub mod test_support {
         .fetch_all(db.pool())
         .await
         .map_err(db_err)
-    }
-
-    /// The rows `conn` has inserted, updated or deleted since it opened
-    /// (`total_changes()`), so a test can tell what a statement wrote.
-    pub async fn total_changes(conn: &mut sql::Conn<'_>) -> Result<i64, ServiceError> {
-        sql::query_scalar("SELECT total_changes()")
-            .fetch_one(conn)
-            .await
-            .map_err(db_err)
     }
 
     /// Every channel's stored `DateCreated`.

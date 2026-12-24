@@ -14,6 +14,7 @@ use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_db::test_support::test_db;
+use ferrofin_db::test_support::writes::{allow_writes, copy_item, refuse_writes};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -1436,14 +1437,12 @@ async fn a_failed_extra_fold_keeps_the_other_row_until_it_folds() {
     let other = store_duplicate(&f, theme, BaseItemKind::Audio).await;
     let playlist = link_in_playlist(&f, other).await;
     // A fold re-points the other row's playlist entry: make that fail.
-    sql::query(sql::AssertSqlSafe(format!(
-        r#"CREATE TRIGGER "fail_fold" BEFORE UPDATE ON "LinkedChildren"
-           WHEN OLD."ChildId" = '{}' BEGIN SELECT RAISE(ABORT, 'injected'); END"#,
-        guid_to_db(other)
-    )))
-    .execute(f.db.writer())
-    .await
-    .unwrap();
+    refuse_writes(
+        &f.db,
+        r#"UPDATE ON "LinkedChildren""#,
+        &format!(r#"OLD."ChildId" = '{}'"#, guid_to_db(other)),
+    )
+    .await;
     for _ in 0..2 {
         f.scanner.scan_all().await.unwrap();
         assert!(f.repo.retrieve_item(watched).await.unwrap().is_some());
@@ -1452,10 +1451,7 @@ async fn a_failed_extra_fold_keeps_the_other_row_until_it_folds() {
             "an unfolded row is not pruned"
         );
     }
-    sql::query(r#"DROP TRIGGER "fail_fold""#)
-        .execute(f.db.writer())
-        .await
-        .unwrap();
+    allow_writes(&f.db).await;
     f.scanner.scan_all().await.unwrap();
     assert_eq!(rows_at(&f, theme).await, 1);
     assert!(f.repo.retrieve_item(other).await.unwrap().is_none());
@@ -3275,20 +3271,12 @@ async fn an_items_refresh_reaches_an_extra_stored_under_another_id() {
     f.scanner.scan_all().await.unwrap();
     let derived = f.row(THEME).await.id;
     let legacy = guid_to_db(Uuid::from_u128(0x0607));
-    for sql in [
-        r#"CREATE TEMP TABLE "Copy" AS SELECT * FROM "BaseItems" WHERE "Id" = ?1"#,
-        r#"UPDATE "Copy" SET "Id" = ?2"#,
-        r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#,
-        r#"INSERT INTO "BaseItems" SELECT * FROM "Copy""#,
-        r#"DROP TABLE "Copy""#,
-    ] {
-        sql::query(sql)
-            .bind(&derived)
-            .bind(&legacy)
-            .execute(f.db.pool())
-            .await
-            .unwrap();
-    }
+    copy_item(&f.db, &derived, &legacy).await;
+    sql::query(r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#)
+        .bind(&derived)
+        .execute(f.db.writer())
+        .await
+        .unwrap();
     let stamp = f.row(THEME).await.date_last_refreshed;
 
     refresh_item(&f, BR).await;

@@ -9220,6 +9220,8 @@ mod tests {
         }
     }
 
+    use ferrofin_db::Database;
+    use ferrofin_db::test_support::writes::{record_table_writes, tables, take_writes};
     use ferrofin_model::live_tv::{ListingsProviderInfo, TunerHostInfo};
     use ferrofin_traits::options::{DtoOptions, InternalItemsQuery};
     use ferrofin_traits::stubs::LiveTvManager;
@@ -11987,13 +11989,11 @@ mod tests {
         let tagged = || crate::guide_repository::programs_with_tag_values(&lab.mgr.db, &news_ids);
         assert!(tagged().await.expect("read").is_empty());
         let db = &lab.mgr.db;
-        crate::guide_repository::test_support::count_program_writes(db)
-            .await
-            .expect("count writes");
+        crate::guide_repository::test_support::count_program_writes(db).await;
         let writes = || crate::guide_repository::test_support::take_program_writes(db);
 
         lab.mgr.refresh_guide().await.expect("second refresh");
-        let (rows, links) = writes().await.expect("writes");
+        let (rows, links) = writes().await;
         assert_eq!(rows, 1, "the unscored row, and only it");
         assert!(links > 0, "the unindexed row's values");
         assert_eq!(
@@ -12008,7 +12008,7 @@ mod tests {
 
         // Nothing changed since: the refresh scores every airing and writes none.
         lab.mgr.refresh_guide().await.expect("third refresh");
-        assert_eq!(writes().await.expect("writes"), (0, 0));
+        assert_eq!(writes().await, (0, 0));
     }
 
     /// The names a guide read as `user` lists, in guide order.
@@ -14182,22 +14182,24 @@ mod tests {
             "a listing id the guide lacks finds nothing"
         );
 
-        let query = InternalItemsQuery {
-            item_ids: vec![super::internal_program_id(&external)],
-            ..InternalItemsQuery::default()
-        };
-        let plan = crate::guide_repository::test_support::plan(
-            &mgr.db,
-            super::program_rows_query(&query, Utc::now(), None),
-        )
-        .await
-        .expect("plan");
-        assert!(
-            plan.iter().any(|d| d
-                .starts_with("SEARCH p USING INDEX sqlite_autoindex_FerrofinLiveTvPrograms")
-                && d.ends_with("(Id=?)")),
-            "the programme by its key: {plan:?}"
-        );
+        if ferrofin_db::test_support::is_sqlite(&mgr.db) {
+            let query = InternalItemsQuery {
+                item_ids: vec![super::internal_program_id(&external)],
+                ..InternalItemsQuery::default()
+            };
+            let plan = crate::guide_repository::test_support::plan(
+                &mgr.db,
+                super::program_rows_query(&query, Utc::now(), None),
+            )
+            .await
+            .expect("plan");
+            assert!(
+                plan.iter().any(|d| d
+                    .starts_with("SEARCH p USING INDEX sqlite_autoindex_FerrofinLiveTvPrograms")
+                    && d.ends_with("(Id=?)")),
+                "the programme by its key: {plan:?}"
+            );
+        }
     }
 
     /// A series timer's fan-out reads only its own channel's airings, off the
@@ -15154,6 +15156,13 @@ mod tests {
         );
     }
 
+    /// Records the writes to every table from here on.
+    async fn record_every_write(db: &Database) {
+        for table in tables(db).await {
+            record_table_writes(db, &table, "NULL").await;
+        }
+    }
+
     /// Every guide refresh re-expands every series timer, so a fan-out over a
     /// guide that has not moved must leave each showing as it is. Nothing is
     /// rewritten and no arm is replaced, as `refresh_timer` treats an
@@ -15163,13 +15172,6 @@ mod tests {
     /// re-armed (gl-1292).
     #[tokio::test]
     async fn a_fan_out_over_an_unchanged_guide_rewrites_and_rearms_nothing() {
-        /// The rows the test database's one connection has written so far.
-        async fn writes(mgr: &FerrofinLiveTvManager) -> i64 {
-            let mut conn = mgr.db.writer().acquire().await.expect("connection");
-            crate::guide_repository::test_support::total_changes(&mut conn)
-                .await
-                .expect("changes")
-        }
         /// The series timer's showings' statuses, earliest first.
         async fn statuses(mgr: &FerrofinLiveTvManager) -> Vec<RecordingStatus> {
             let mut timers = mgr.get_timers().await.expect("timers");
@@ -15207,13 +15209,13 @@ mod tests {
             .expect("read")
             .expect("stored series timer");
 
-        let before = writes(&mgr).await;
+        record_every_write(&mgr.db).await;
         mgr.update_timers_for_series_timer(&stored, false, true)
             .await
             .expect("fan-out");
         assert_eq!(
-            writes(&mgr).await - before,
-            0,
+            take_writes(&mgr.db).await,
+            [],
             "an unchanged showing is not rewritten"
         );
         assert!(
@@ -15233,12 +15235,12 @@ mod tests {
 
         stored.dto.base.pre_padding_seconds += 60;
         let arm = Arc::clone(&mgr.armed_timers_lock()[&recorded]);
-        let before = writes(&mgr).await;
+        take_writes(&mgr.db).await;
         mgr.update_timers_for_series_timer(&stored, true, true)
             .await
             .expect("fan-out");
         assert_eq!(
-            writes(&mgr).await - before,
+            take_writes(&mgr.db).await.len(),
             3,
             "each showing the series timer's new padding changes is written once"
         );
@@ -16291,7 +16293,7 @@ mod tests {
     async fn a_guide_write_rewrites_only_the_airings_that_changed() {
         use super::{CategoryClasses, GuideWrite, XmltvProgramme, xmltv_program_rows};
         use crate::guide_repository::test_support::{
-            channel_ids, pin_program_dates, program_dates, program_rows, total_changes,
+            channel_ids, pin_program_dates, program_dates, program_rows,
         };
 
         /// Writes `airing` in a guide write of its own, answering how many
@@ -16300,18 +16302,16 @@ mod tests {
             mgr: &FerrofinLiveTvManager,
             airing: &XmltvProgramme,
             by_epg_channel: &HashMap<String, Vec<(String, String)>>,
-        ) -> i64 {
+        ) -> usize {
             let classes = CategoryClasses::from_provider(&ListingsProviderInfo::default());
             let mut write = GuideWrite::begin(&mgr.db).await.expect("begin");
-            let before = total_changes(&mut write.tx).await.expect("changes");
             let mut rows: Vec<_> = xmltv_program_rows(airing, by_epg_channel, &classes).collect();
             write.upsert(&mut rows).await.expect("upsert");
-            let changed = total_changes(&mut write.tx).await.expect("changes") - before;
             write
                 .finish(&[], &mut std::collections::HashSet::new())
                 .await
                 .expect("finish");
-            changed
+            take_writes(&mgr.db).await.len()
         }
 
         let mgr = manager_with_relative_guide().await;
@@ -16325,6 +16325,7 @@ mod tests {
             ..XmltvProgramme::default()
         };
 
+        record_every_write(&mgr.db).await;
         assert_eq!(
             write(&mgr, &airing, &by_epg_channel).await,
             1,
@@ -16353,6 +16354,7 @@ mod tests {
         );
 
         pin_program_dates(&mgr.db, None).await.expect("unpin");
+        take_writes(&mgr.db).await;
         assert_eq!(
             write(&mgr, &airing, &by_epg_channel).await,
             1,
@@ -18807,9 +18809,7 @@ mod tests {
     /// Hides (or restores) the timers table, so a timer read fails with the
     /// pool still open: what a busy or I/O error looks like to the fire path.
     async fn hide_timers_table(mgr: &FerrofinLiveTvManager, hidden: bool) {
-        crate::dvr_repository::test_support::set_timers_table_hidden(&mgr.db, hidden)
-            .await
-            .expect("rename");
+        crate::dvr_repository::test_support::set_timers_table_hidden(&mgr.db, hidden).await;
     }
 
     /// The fire path's failed reads so far for `id`.

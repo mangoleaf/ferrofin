@@ -30,6 +30,7 @@ use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_db::test_support::test_db;
+use ferrofin_db::test_support::writes::{record_table_writes, run_ddl, take_writes};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::MediaSourceInfo;
@@ -294,30 +295,12 @@ async fn play(db: &Database, id: &str, user: Uuid) {
 
 /// Counts the writes to `BaseItems` from here on.
 async fn count_item_writes(db: &Database) {
-    sql::query(r#"CREATE TABLE "TestItemWrites" ("N" INTEGER NOT NULL)"#)
-        .execute(db.writer())
-        .await
-        .unwrap();
-    sql::query(r#"INSERT INTO "TestItemWrites" VALUES (0)"#)
-        .execute(db.writer())
-        .await
-        .unwrap();
-    for event in ["INSERT", "UPDATE", "DELETE"] {
-        sql::query(sql::AssertSqlSafe(format!(
-            r#"CREATE TRIGGER "TestItemWrites_{event}" AFTER {event} ON "BaseItems"
-               BEGIN UPDATE "TestItemWrites" SET "N" = "N" + 1; END"#
-        )))
-        .execute(db.writer())
-        .await
-        .unwrap();
-    }
+    record_table_writes(db, "BaseItems", "NULL").await;
 }
 
-async fn item_writes(db: &Database) -> i64 {
-    sql::query_scalar(r#"SELECT "N" FROM "TestItemWrites""#)
-        .fetch_one(db.pool())
-        .await
-        .unwrap()
+/// The writes counted since the last call.
+async fn item_writes(db: &Database) -> usize {
+    take_writes(db).await.len()
 }
 
 /// Upstream `MovieResolverTests.ResolveMultiple_GivenMoviesCollection_CreatesMovieItems`:
@@ -1254,14 +1237,17 @@ async fn an_adopted_alternate_is_derived_afresh_keeping_its_user_data(
         .execute(f.db.writer())
         .await
         .unwrap();
-    sql::query(
-        r#"CREATE TABLE "TestStreams" AS SELECT * FROM "MediaStreamInfos" WHERE "ItemId" = ?1"#,
-    )
-    .bind(&planned.id)
-    .execute(f.db.writer())
-    .await
-    .unwrap();
     let adopted = guid_to_db(f.id(BaseItemKind::Video, ALTERNATE));
+    run_ddl(
+        &f.db,
+        &format!(
+            r#"CREATE TABLE "TestStreams" AS SELECT * FROM "MediaStreamInfos"
+               WHERE "ItemId" = '{}';
+               UPDATE "TestStreams" SET "ItemId" = '{adopted}'"#,
+            planned.id
+        ),
+    )
+    .await;
     f.restore_as(ALTERNATE, |row| {
         row.id.clone_from(&adopted);
         row.type_ = stored_type_name(BaseItemKind::Video).unwrap().to_owned();
@@ -1276,20 +1262,22 @@ async fn an_adopted_alternate_is_derived_afresh_keeping_its_user_data(
         row.top_parent_id = None;
     })
     .await;
+    run_ddl(
+        &f.db,
+        r#"INSERT INTO "MediaStreamInfos" SELECT * FROM "TestStreams""#,
+    )
+    .await;
     // 10.11's probe stored zeros where the probe now reads nothing.
     sql::query(
-        r#"UPDATE "TestStreams" SET "ItemId" = ?1, "Height" = coalesce("Height", 0),
+        r#"UPDATE "MediaStreamInfos" SET "Height" = coalesce("Height", 0),
                "Width" = coalesce("Width", 0), "IsAvc" = coalesce("IsAvc", 0),
-               "Level" = coalesce("Level", 0), "BitRate" = coalesce("BitRate", 825)"#,
+               "Level" = coalesce("Level", 0), "BitRate" = coalesce("BitRate", 825)
+           WHERE "ItemId" = ?1"#,
     )
     .bind(&adopted)
     .execute(f.db.writer())
     .await
     .unwrap();
-    sql::query(r#"INSERT INTO "MediaStreamInfos" SELECT * FROM "TestStreams""#)
-        .execute(f.db.writer())
-        .await
-        .unwrap();
     if name_locked {
         sql::query(r#"INSERT INTO "BaseItemMetadataFields" ("Id", "ItemId") VALUES (5, ?1)"#)
             .bind(&adopted)

@@ -570,18 +570,18 @@ pub fn status_name(status: RecordingStatus) -> String {
 pub mod test_support {
     use super::{Database, db_err};
     use ferrofin_db::sql;
+    use ferrofin_db::test_support::writes::run_ddl;
     use ferrofin_traits::error::ServiceError;
 
     /// Hides (or restores) the timers table by renaming it, so a timer read
     /// fails with the pool still open.
-    pub async fn set_timers_table_hidden(db: &Database, hidden: bool) -> Result<(), ServiceError> {
-        let sql = if hidden {
+    pub async fn set_timers_table_hidden(db: &Database, hidden: bool) {
+        let ddl = if hidden {
             r#"ALTER TABLE "FerrofinLiveTvTimers" RENAME TO "HiddenTimers""#
         } else {
             r#"ALTER TABLE "HiddenTimers" RENAME TO "FerrofinLiveTvTimers""#
         };
-        sql::query(sql).execute(db.writer()).await.map_err(db_err)?;
-        Ok(())
+        run_ddl(db, ddl).await;
     }
 
     /// Overwrites a stored timer's `Data` with JSON that no longer parses.

@@ -3348,15 +3348,6 @@ mod tests {
         }
     }
 
-    /// `PRAGMA foreign_key_check` finds nothing.
-    async fn foreign_keys_whole(db: &Database) {
-        let broken: Vec<(String, i64, String, i64)> = sql::query_as("PRAGMA foreign_key_check")
-            .fetch_all(db.pool())
-            .await
-            .expect("check");
-        assert!(broken.is_empty(), "{broken:?}");
-    }
-
     /// Every id the Intro Skipper's tables hold, in their stored spelling.
     async fn stored_spellings(db: &Database) -> Vec<String> {
         let mut ids: Vec<String> = sql::query_scalar(
@@ -3493,7 +3484,7 @@ mod tests {
         .await
         .expect("move");
         assert_eq!(done.len(), 1);
-        foreign_keys_whole(&db).await;
+        ferrofin_db::test_support::writes::assert_foreign_keys(&db).await;
         // The publishing it owed moved with it, onto the pruned item's.
         assert_eq!(store.projection_work(episode).await.unwrap(), None);
         let owed_now = store.projection_work(to).await.unwrap().expect("moved");
@@ -3543,7 +3534,7 @@ mod tests {
         .await
         .expect("move season");
         assert_eq!(done.len(), 1);
-        foreign_keys_whole(&db).await;
+        ferrofin_db::test_support::writes::assert_foreign_keys(&db).await;
         assert!(store.season_states(season).await.unwrap().is_empty());
         assert!(store.excluded_episodes(season).await.unwrap().is_empty());
         let states = store.season_states(new_season).await.unwrap();
@@ -3615,7 +3606,7 @@ mod tests {
         )
         .await
         .expect("fold");
-        foreign_keys_whole(&db).await;
+        ferrofin_db::test_support::writes::assert_foreign_keys(&db).await;
         assert_eq!(store.analysis_overrides(bare).await.unwrap(), percent(10));
         assert_eq!(store.analysis_overrides(owned).await.unwrap(), percent(20));
         for gone in [lost, overridden] {
@@ -3694,7 +3685,7 @@ mod tests {
         .await
         .expect("fold");
         assert_eq!(done.len(), 2);
-        foreign_keys_whole(&db).await;
+        ferrofin_db::test_support::writes::assert_foreign_keys(&db).await;
 
         let found = store.segments(loser).await.unwrap();
         assert!(found.is_empty(), "{found:?}");
