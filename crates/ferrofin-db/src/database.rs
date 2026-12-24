@@ -8,6 +8,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, S
 
 use crate::entities::display_preferences::HomeSectionEntity;
 use crate::error::Result;
+use crate::sql;
 
 /// The bundled initial-schema migration set (`./migrations`).
 ///
@@ -504,12 +505,12 @@ impl Database {
         }
         let generation = self.rows.policy_generation();
         let permissions =
-            sqlx::query_as(r#"SELECT "Kind", "Value" FROM "Permissions" WHERE "UserId" = ?"#)
+            sql::query_as(r#"SELECT "Kind", "Value" FROM "Permissions" WHERE "UserId" = ?"#)
                 .bind(user_id)
                 .fetch_all(&self.pool)
                 .await?;
         let preferences =
-            sqlx::query_as(r#"SELECT "Kind", "Value" FROM "Preferences" WHERE "UserId" = ?"#)
+            sql::query_as(r#"SELECT "Kind", "Value" FROM "Preferences" WHERE "UserId" = ?"#)
                 .bind(user_id)
                 .fetch_all(&self.pool)
                 .await?;
@@ -568,7 +569,7 @@ impl Database {
     /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the query fails.
     pub async fn item_counts_by_type(&self) -> Result<Vec<(String, i64)>> {
         let rows: Vec<(String, i64)> =
-            sqlx::query_as(r#"SELECT "Type", COUNT(*) FROM "BaseItems" GROUP BY "Type""#)
+            sql::query_as(r#"SELECT "Type", COUNT(*) FROM "BaseItems" GROUP BY "Type""#)
                 .fetch_all(&self.pool)
                 .await?;
         Ok(rows)
@@ -580,7 +581,7 @@ impl Database {
     ///
     /// Returns an error if the query fails.
     pub async fn live_tv_tuner_count(&self) -> Result<i64> {
-        let count: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM "FerrofinLiveTvTunerHosts""#)
+        let count: i64 = sql::query_scalar(r#"SELECT COUNT(*) FROM "FerrofinLiveTvTunerHosts""#)
             .fetch_one(&self.pool)
             .await?;
         Ok(count)
@@ -620,7 +621,7 @@ impl Database {
     ///
     /// Returns an error if the write fails.
     pub async fn meta_set(&self, key: &str, value: &str) -> Result<()> {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, ?2)
                ON CONFLICT("Key") DO UPDATE SET "Value" = excluded."Value""#,
         )
@@ -647,7 +648,7 @@ impl Database {
         &self,
         display_preferences_id: i64,
     ) -> Result<Vec<HomeSectionEntity>> {
-        let rows = sqlx::query_as::<_, HomeSectionEntity>(
+        let rows = sql::query_as::<HomeSectionEntity>(
             r#"SELECT "Id", "DisplayPreferencesId", "Order", "Type"
                FROM "HomeSection"
                WHERE "DisplayPreferencesId" = ?1
@@ -676,12 +677,12 @@ impl Database {
         sections: &[(i32, i32)],
     ) -> Result<()> {
         let mut tx = self.writer.begin().await?;
-        sqlx::query(r#"DELETE FROM "HomeSection" WHERE "DisplayPreferencesId" = ?1"#)
+        sql::query(r#"DELETE FROM "HomeSection" WHERE "DisplayPreferencesId" = ?1"#)
             .bind(display_preferences_id)
             .execute(&mut *tx)
             .await?;
         for (order, type_) in sections {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "HomeSection" ("DisplayPreferencesId", "Order", "Type")
                    VALUES (?1, ?2, ?3)"#,
             )
@@ -707,7 +708,7 @@ impl Database {
         path: &str,
         data: &str,
     ) -> Result<()> {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "FerrofinLiveTvListingProviders" ("Id","Type","Path","Data") VALUES (?1,?2,?3,?4)
                ON CONFLICT("Id") DO UPDATE SET "Type"=excluded."Type","Path"=excluded."Path","Data"=excluded."Data""#,
         )
@@ -729,7 +730,7 @@ impl Database {
     ///
     /// Returns an error if the query fails.
     pub async fn live_tv_tuner_hosts(&self) -> Result<Vec<(String, String, String, String)>> {
-        let rows = sqlx::query_as(
+        let rows = sql::query_as(
             r#"SELECT "Id", "Url", "Type", "Data" FROM "FerrofinLiveTvTunerHosts" ORDER BY "Id""#,
         )
         .fetch_all(&self.pool)
@@ -746,7 +747,7 @@ impl Database {
     ///
     /// Returns an error if the query fails.
     pub async fn live_tv_listing_providers(&self) -> Result<Vec<(String, String, String)>> {
-        let rows = sqlx::query_as(
+        let rows = sql::query_as(
             r#"SELECT "Id", "Type", "Path" FROM "FerrofinLiveTvListingProviders" ORDER BY "Id""#,
         )
         .fetch_all(&self.pool)
@@ -764,7 +765,7 @@ impl Database {
     ///
     /// Returns an error if the delete fails.
     pub async fn delete_all_live_tv_tuner_hosts(&self) -> Result<()> {
-        sqlx::query(r#"DELETE FROM "FerrofinLiveTvTunerHosts""#)
+        sql::query(r#"DELETE FROM "FerrofinLiveTvTunerHosts""#)
             .execute(&self.writer)
             .await?;
         self.invalidate_live_tv_tuner_hosts();
@@ -784,7 +785,7 @@ impl Database {
         kind: &str,
         data: &str,
     ) -> Result<()> {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "FerrofinLiveTvTunerHosts" ("Id","Url","Type","Data") VALUES (?1,?2,?3,?4)
                ON CONFLICT("Id") DO UPDATE SET "Url"=excluded."Url","Type"=excluded."Type","Data"=excluded."Data""#,
         )
@@ -815,7 +816,7 @@ impl Database {
                 r#"SELECT "ItemId", "ProviderId", "ProviderValue" FROM "BaseItemProviders"
                    WHERE "ItemId" IN ({placeholders})"#,
             );
-            let mut query = sqlx::query_as::<_, (String, String, String)>(sqlx::AssertSqlSafe(sql));
+            let mut query = sql::query_as::<(String, String, String)>(sql::AssertSqlSafe(sql));
             for id in chunk {
                 query = query.bind(id);
             }
@@ -842,7 +843,7 @@ impl Database {
                 r#"SELECT "Id", "Data" FROM "BaseItems"
                    WHERE "Id" IN ({placeholders}) AND "Data" IS NOT NULL"#,
             );
-            let mut query = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(sql));
+            let mut query = sql::query_as::<(String, String)>(sql::AssertSqlSafe(sql));
             for id in chunk {
                 query = query.bind(id);
             }
@@ -870,7 +871,7 @@ impl Database {
                 r#"SELECT "Id", "Studios" FROM "BaseItems"
                    WHERE "Id" IN ({placeholders}) AND "Studios" IS NOT NULL AND "Studios" <> ''"#,
             );
-            let mut query = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(sql));
+            let mut query = sql::query_as::<(String, String)>(sql::AssertSqlSafe(sql));
             for id in chunk {
                 query = query.bind(id);
             }
@@ -898,7 +899,7 @@ impl Database {
                 r#"SELECT "Id", "OriginalLanguage" FROM "BaseItems"
                    WHERE "Id" IN ({placeholders}) AND "OriginalLanguage" IS NOT NULL"#,
             );
-            let mut query = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(sql));
+            let mut query = sql::query_as::<(String, String)>(sql::AssertSqlSafe(sql));
             for id in chunk {
                 query = query.bind(id);
             }
@@ -934,7 +935,7 @@ impl Database {
                    GROUP BY "PrimaryVersionId""#,
                 chunk.len() + 1
             );
-            let mut query = sqlx::query_as::<_, (String, i64)>(sqlx::AssertSqlSafe(sql));
+            let mut query = sql::query_as::<(String, i64)>(sql::AssertSqlSafe(sql));
             for id in chunk {
                 query = query.bind(id);
             }
@@ -963,7 +964,7 @@ impl Database {
                           "AlbumArtists", "Path", "LUFS", "NormalizationGain"
                    FROM "BaseItems" WHERE "Id" IN ({placeholders})"#,
             );
-            let mut query = sqlx::query_as::<_, ImageParentRow>(sqlx::AssertSqlSafe(sql));
+            let mut query = sql::query_as::<ImageParentRow>(sql::AssertSqlSafe(sql));
             for id in chunk {
                 query = query.bind(id);
             }
@@ -991,7 +992,7 @@ impl Database {
         type_name: &str,
     ) -> Result<Vec<(String, Option<String>, Option<String>)>> {
         Ok(
-            sqlx::query_as(r#"SELECT "Id", "Path", "Data" FROM "BaseItems" WHERE "Type" = ?1"#)
+            sql::query_as(r#"SELECT "Id", "Path", "Data" FROM "BaseItems" WHERE "Type" = ?1"#)
                 .bind(type_name)
                 .fetch_all(self.pool())
                 .await?,
@@ -1018,7 +1019,7 @@ impl Database {
                    WHERE "Id" IN ({placeholders})
                      AND "Type" LIKE '%.PhotoAlbum' AND "Name" IS NOT NULL"#,
             );
-            let mut query = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(sql));
+            let mut query = sql::query_as::<(String, String)>(sql::AssertSqlSafe(sql));
             for id in chunk {
                 query = query.bind(id);
             }
@@ -1044,7 +1045,7 @@ impl Database {
                 r#"SELECT "PlaylistId", "OwnerUserId" FROM "FerrofinPlaylists"
                    WHERE "PlaylistId" IN ({placeholders}) AND "OwnerUserId" IS NOT NULL"#,
             );
-            let mut query = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(sql));
+            let mut query = sql::query_as::<(String, String)>(sql::AssertSqlSafe(sql));
             for id in chunk {
                 query = query.bind(id);
             }
@@ -1073,7 +1074,7 @@ impl Database {
     /// # Errors
     /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the write fails.
     pub async fn clear_started(&self) -> Result<()> {
-        sqlx::query(r#"DELETE FROM "FerrofinMeta" WHERE "Key" = ?1"#)
+        sql::query(r#"DELETE FROM "FerrofinMeta" WHERE "Key" = ?1"#)
             .bind(STARTED_KEY)
             .execute(&self.writer)
             .await?;
@@ -1087,7 +1088,7 @@ impl Database {
     /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the query fails.
     pub async fn meta_get(&self, key: &str) -> Result<Option<String>> {
         let value =
-            sqlx::query_scalar(r#"SELECT "Value" FROM "FerrofinMeta" WHERE "Key" = ?1 LIMIT 1"#)
+            sql::query_scalar(r#"SELECT "Value" FROM "FerrofinMeta" WHERE "Key" = ?1 LIMIT 1"#)
                 .bind(key)
                 .fetch_optional(&self.pool)
                 .await?;
@@ -1184,7 +1185,7 @@ impl Database {
     /// Returns the error when no connection can be acquired (the pool is
     /// closed, or saturated past its acquire timeout) or the query fails.
     pub async fn can_connect(&self) -> Result<()> {
-        sqlx::query("SELECT 1").execute(&self.pool).await?;
+        sql::query("SELECT 1").execute(&self.pool).await?;
         Ok(())
     }
 

@@ -55,6 +55,7 @@ mod tests {
         PreferenceEntity, UserEntity,
     };
     use crate::Database;
+    use crate::sql;
     use crate::store::{datetime_to_db, guid_to_db};
 
     /// A fixed timestamp used across the round-trip fixtures.
@@ -66,7 +67,7 @@ mod tests {
 
     /// Inserts a user with the given id so the FK-bearing fixtures resolve.
     async fn insert_user(db: &Database, id: Uuid) {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "Users" (
                 "Id", "AuthenticationProviderId", "DisplayCollectionsView",
                 "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -90,7 +91,7 @@ mod tests {
     /// Inserts a minimal `BaseItems` row with the given id so FK-bearing child
     /// and map fixtures resolve.
     async fn insert_base_item(db: &Database, id: Uuid) {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "BaseItems" (
                 "Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie",
                 "IsRepeat", "IsSeries", "IsVirtualItem", "Type"
@@ -109,7 +110,7 @@ mod tests {
         let id = Uuid::from_u128(1);
         insert_user(&db, id).await;
 
-        let user: UserEntity = sqlx::query_as(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
+        let user: UserEntity = sql::query_as(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
             .bind(guid_to_db(id))
             .fetch_one(db.pool())
             .await
@@ -136,7 +137,7 @@ mod tests {
         insert_user(&db, user_id).await;
         let now = instant();
 
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "ApiKeys" ("Id", "AccessToken", "DateCreated",
                 "DateLastActivity", "Name") VALUES (1, 'tok', ?1, ?1, 'cli')"#,
         )
@@ -145,7 +146,7 @@ mod tests {
         .await
         .expect("insert api key");
 
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "Devices" ("Id", "AccessToken", "AppName", "AppVersion",
                 "DateCreated", "DateLastActivity", "DateModified", "DeviceId",
                 "DeviceName", "IsActive", "UserId")
@@ -157,7 +158,7 @@ mod tests {
         .await
         .expect("insert device");
 
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "DeviceOptions" ("Id", "CustomName", "DeviceId")
                 VALUES (1, 'Kitchen', 'dev')"#,
         )
@@ -165,14 +166,14 @@ mod tests {
         .await
         .expect("insert device options");
 
-        let key: ApiKeyEntity = sqlx::query_as(r#"SELECT * FROM "ApiKeys" WHERE "Id" = 1"#)
+        let key: ApiKeyEntity = sql::query_as(r#"SELECT * FROM "ApiKeys" WHERE "Id" = 1"#)
             .fetch_one(db.pool())
             .await
             .expect("read api key");
         assert_eq!(key.access_token, "tok");
         assert_eq!(key.date_created, now);
 
-        let device: DeviceEntity = sqlx::query_as(r#"SELECT * FROM "Devices" WHERE "Id" = 1"#)
+        let device: DeviceEntity = sql::query_as(r#"SELECT * FROM "Devices" WHERE "Id" = 1"#)
             .fetch_one(db.pool())
             .await
             .expect("read device");
@@ -181,7 +182,7 @@ mod tests {
         assert_eq!(device.app_name, "app");
 
         let options: DeviceOptionsEntity =
-            sqlx::query_as(r#"SELECT * FROM "DeviceOptions" WHERE "Id" = 1"#)
+            sql::query_as(r#"SELECT * FROM "DeviceOptions" WHERE "Id" = 1"#)
                 .fetch_one(db.pool())
                 .await
                 .expect("read device options");
@@ -196,7 +197,7 @@ mod tests {
         insert_user(&db, user_id).await;
         let now = instant();
 
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "AccessSchedules" ("Id", "DayOfWeek", "EndHour",
                 "StartHour", "UserId") VALUES (1, 3, 18.5, 8.0, ?1)"#,
         )
@@ -205,7 +206,7 @@ mod tests {
         .await
         .expect("insert schedule");
 
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "Permissions" ("Id", "Kind", "RowVersion", "UserId",
                 "Value") VALUES (1, 4, 2, ?1, 1)"#,
         )
@@ -214,7 +215,7 @@ mod tests {
         .await
         .expect("insert permission");
 
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "Preferences" ("Id", "Kind", "RowVersion", "UserId",
                 "Value") VALUES (1, 5, 2, ?1, 'a,b,c')"#,
         )
@@ -223,7 +224,7 @@ mod tests {
         .await
         .expect("insert preference");
 
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "ImageInfos" ("Id", "LastModified", "Path", "UserId")
                 VALUES (1, ?1, '/img.png', ?2)"#,
         )
@@ -233,7 +234,7 @@ mod tests {
         .await
         .expect("insert image info");
 
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "ActivityLogs" ("Id", "DateCreated", "LogSeverity",
                 "Name", "RowVersion", "Type", "UserId")
                 VALUES (1, ?1, 2, 'Login', 1, 'AuthenticationSucceeded', ?2)"#,
@@ -245,7 +246,7 @@ mod tests {
         .expect("insert activity log");
 
         let schedule: AccessScheduleEntity =
-            sqlx::query_as(r#"SELECT * FROM "AccessSchedules" WHERE "Id" = 1"#)
+            sql::query_as(r#"SELECT * FROM "AccessSchedules" WHERE "Id" = 1"#)
                 .fetch_one(db.pool())
                 .await
                 .expect("read schedule");
@@ -254,7 +255,7 @@ mod tests {
         assert_eq!(schedule.user_id, guid_to_db(user_id));
 
         let permission: PermissionEntity =
-            sqlx::query_as(r#"SELECT * FROM "Permissions" WHERE "Id" = 1"#)
+            sql::query_as(r#"SELECT * FROM "Permissions" WHERE "Id" = 1"#)
                 .fetch_one(db.pool())
                 .await
                 .expect("read permission");
@@ -263,13 +264,13 @@ mod tests {
         assert_eq!(permission.user_id, Some(guid_to_db(user_id)));
 
         let preference: PreferenceEntity =
-            sqlx::query_as(r#"SELECT * FROM "Preferences" WHERE "Id" = 1"#)
+            sql::query_as(r#"SELECT * FROM "Preferences" WHERE "Id" = 1"#)
                 .fetch_one(db.pool())
                 .await
                 .expect("read preference");
         assert_eq!(preference.value, "a,b,c");
 
-        let image: ImageInfoEntity = sqlx::query_as(r#"SELECT * FROM "ImageInfos" WHERE "Id" = 1"#)
+        let image: ImageInfoEntity = sql::query_as(r#"SELECT * FROM "ImageInfos" WHERE "Id" = 1"#)
             .fetch_one(db.pool())
             .await
             .expect("read image info");
@@ -277,7 +278,7 @@ mod tests {
         assert_eq!(image.user_id, Some(guid_to_db(user_id)));
 
         let log: ActivityLogEntity =
-            sqlx::query_as(r#"SELECT * FROM "ActivityLogs" WHERE "Id" = 1"#)
+            sql::query_as(r#"SELECT * FROM "ActivityLogs" WHERE "Id" = 1"#)
                 .fetch_one(db.pool())
                 .await
                 .expect("read activity log");
@@ -295,7 +296,7 @@ mod tests {
         insert_user(&db, user_id).await;
         let item_id = Uuid::from_u128(99);
 
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "DisplayPreferences" ("Id", "ChromecastVersion", "Client",
                 "DashboardTheme", "EnableNextVideoInfoOverlay", "IndexBy", "ItemId",
                 "ScrollDirection", "ShowBackdrop", "ShowSidebar", "SkipBackwardLength",
@@ -308,7 +309,7 @@ mod tests {
         .await
         .expect("insert display preferences");
 
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "HomeSection" ("Id", "DisplayPreferencesId", "Order", "Type")
                 VALUES (1, 1, 3, 5)"#,
         )
@@ -316,7 +317,7 @@ mod tests {
         .await
         .expect("insert home section");
 
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "ItemDisplayPreferences" ("Id", "Client", "IndexBy", "ItemId",
                 "RememberIndexing", "RememberSorting", "SortBy", "SortOrder", "UserId",
                 "ViewType")
@@ -328,7 +329,7 @@ mod tests {
         .await
         .expect("insert item display preferences");
 
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "CustomItemDisplayPreferences" ("Id", "Client", "ItemId",
                 "Key", "UserId", "Value")
                 VALUES (1, 'web', ?1, 'poster', ?2, 'large')"#,
@@ -340,7 +341,7 @@ mod tests {
         .expect("insert custom item display preferences");
 
         let prefs: DisplayPreferencesEntity =
-            sqlx::query_as(r#"SELECT * FROM "DisplayPreferences" WHERE "Id" = 1"#)
+            sql::query_as(r#"SELECT * FROM "DisplayPreferences" WHERE "Id" = 1"#)
                 .fetch_one(db.pool())
                 .await
                 .expect("read display preferences");
@@ -357,7 +358,7 @@ mod tests {
         assert_eq!(prefs.user_id, guid_to_db(user_id));
 
         let section: HomeSectionEntity =
-            sqlx::query_as(r#"SELECT * FROM "HomeSection" WHERE "Id" = 1"#)
+            sql::query_as(r#"SELECT * FROM "HomeSection" WHERE "Id" = 1"#)
                 .fetch_one(db.pool())
                 .await
                 .expect("read home section");
@@ -366,7 +367,7 @@ mod tests {
         assert_eq!(section.type_, 5);
 
         let item_prefs: ItemDisplayPreferencesEntity =
-            sqlx::query_as(r#"SELECT * FROM "ItemDisplayPreferences" WHERE "Id" = 1"#)
+            sql::query_as(r#"SELECT * FROM "ItemDisplayPreferences" WHERE "Id" = 1"#)
                 .fetch_one(db.pool())
                 .await
                 .expect("read item display preferences");
@@ -378,7 +379,7 @@ mod tests {
         assert_eq!(item_prefs.view_type, 4);
 
         let custom: CustomItemDisplayPreferencesEntity =
-            sqlx::query_as(r#"SELECT * FROM "CustomItemDisplayPreferences" WHERE "Id" = 1"#)
+            sql::query_as(r#"SELECT * FROM "CustomItemDisplayPreferences" WHERE "Id" = 1"#)
                 .fetch_one(db.pool())
                 .await
                 .expect("read custom item display preferences");
@@ -396,7 +397,7 @@ mod tests {
         insert_base_item(&db, owner).await;
         let now = instant();
 
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "BaseItems" (
                 "Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie",
                 "IsRepeat", "IsSeries", "IsVirtualItem", "Type", "Name", "OwnerId",
@@ -411,7 +412,7 @@ mod tests {
         .await
         .expect("insert base item");
 
-        let item: BaseItemEntity = sqlx::query_as(r#"SELECT * FROM "BaseItems" WHERE "Id" = ?1"#)
+        let item: BaseItemEntity = sql::query_as(r#"SELECT * FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(guid_to_db(id))
             .fetch_one(db.pool())
             .await
@@ -448,7 +449,7 @@ mod tests {
             (beyond_float, "1e39", "-1e39", "1e39", "-1e39"),
             (finite, "80.0", "7.5", "-14.0", "-3.5"),
         ] {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
+            sql::query(sql::AssertSqlSafe(format!(
                 r#"INSERT INTO "BaseItems" (
                     "Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie",
                     "IsRepeat", "IsSeries", "IsVirtualItem", "Type", "Name", "OwnerId",
@@ -463,7 +464,7 @@ mod tests {
             .expect("insert base item");
         }
         let stored: f64 =
-            sqlx::query_scalar(r#"SELECT "CriticRating" FROM "BaseItems" WHERE "Id" = ?1"#)
+            sql::query_scalar(r#"SELECT "CriticRating" FROM "BaseItems" WHERE "Id" = ?1"#)
                 .bind(guid_to_db(infinite))
                 .fetch_one(db.pool())
                 .await
@@ -473,7 +474,7 @@ mod tests {
         let read = |id: Uuid| {
             let db = db.clone();
             async move {
-                sqlx::query_as::<_, BaseItemEntity>(r#"SELECT * FROM "BaseItems" WHERE "Id" = ?1"#)
+                sql::query_as::<BaseItemEntity>(r#"SELECT * FROM "BaseItems" WHERE "Id" = ?1"#)
                     .bind(guid_to_db(id))
                     .fetch_one(db.pool())
                     .await
@@ -529,7 +530,7 @@ mod tests {
         insert_base_item(&db, parent_id).await;
         let now = instant();
 
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "BaseItemImageInfos" ("Id", "Blurhash", "DateModified",
                 "Height", "ImageType", "ItemId", "Path", "Width")
                 VALUES (?1, ?2, ?3, 1080, 0, ?4, '/poster.jpg', 1920)"#,
@@ -542,13 +543,13 @@ mod tests {
         .await
         .expect("insert image info");
 
-        sqlx::query(r#"INSERT INTO "BaseItemMetadataFields" ("Id", "ItemId") VALUES (3, ?1)"#)
+        sql::query(r#"INSERT INTO "BaseItemMetadataFields" ("Id", "ItemId") VALUES (3, ?1)"#)
             .bind(guid_to_db(item_id))
             .execute(db.writer())
             .await
             .expect("insert metadata field");
 
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "BaseItemProviders" ("ItemId", "ProviderId", "ProviderValue")
                 VALUES (?1, 'Imdb', 'tt0083658')"#,
         )
@@ -557,13 +558,13 @@ mod tests {
         .await
         .expect("insert provider");
 
-        sqlx::query(r#"INSERT INTO "BaseItemTrailerTypes" ("Id", "ItemId") VALUES (1, ?1)"#)
+        sql::query(r#"INSERT INTO "BaseItemTrailerTypes" ("Id", "ItemId") VALUES (1, ?1)"#)
             .bind(guid_to_db(item_id))
             .execute(db.writer())
             .await
             .expect("insert trailer type");
 
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "Chapters" ("ItemId", "ChapterIndex", "Name",
                 "StartPositionTicks") VALUES (?1, 0, 'Opening', 0)"#,
         )
@@ -572,7 +573,7 @@ mod tests {
         .await
         .expect("insert chapter");
 
-        sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+        sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
             .bind(guid_to_db(item_id))
             .bind(guid_to_db(parent_id))
             .execute(db.writer())
@@ -580,7 +581,7 @@ mod tests {
             .expect("insert ancestor id");
 
         let image: BaseItemImageInfoEntity =
-            sqlx::query_as(r#"SELECT * FROM "BaseItemImageInfos" WHERE "ItemId" = ?1"#)
+            sql::query_as(r#"SELECT * FROM "BaseItemImageInfos" WHERE "ItemId" = ?1"#)
                 .bind(guid_to_db(item_id))
                 .fetch_one(db.pool())
                 .await
@@ -591,7 +592,7 @@ mod tests {
         assert_eq!(image.item_id, guid_to_db(item_id));
 
         let field: BaseItemMetadataFieldEntity =
-            sqlx::query_as(r#"SELECT * FROM "BaseItemMetadataFields" WHERE "ItemId" = ?1"#)
+            sql::query_as(r#"SELECT * FROM "BaseItemMetadataFields" WHERE "ItemId" = ?1"#)
                 .bind(guid_to_db(item_id))
                 .fetch_one(db.pool())
                 .await
@@ -599,7 +600,7 @@ mod tests {
         assert_eq!(field.id, 3);
 
         let provider: BaseItemProviderEntity =
-            sqlx::query_as(r#"SELECT * FROM "BaseItemProviders" WHERE "ItemId" = ?1"#)
+            sql::query_as(r#"SELECT * FROM "BaseItemProviders" WHERE "ItemId" = ?1"#)
                 .bind(guid_to_db(item_id))
                 .fetch_one(db.pool())
                 .await
@@ -608,7 +609,7 @@ mod tests {
         assert_eq!(provider.provider_value, "tt0083658");
 
         let trailer: BaseItemTrailerTypeEntity =
-            sqlx::query_as(r#"SELECT * FROM "BaseItemTrailerTypes" WHERE "ItemId" = ?1"#)
+            sql::query_as(r#"SELECT * FROM "BaseItemTrailerTypes" WHERE "ItemId" = ?1"#)
                 .bind(guid_to_db(item_id))
                 .fetch_one(db.pool())
                 .await
@@ -616,7 +617,7 @@ mod tests {
         assert_eq!(trailer.id, 1);
 
         let chapter: ChapterEntity =
-            sqlx::query_as(r#"SELECT * FROM "Chapters" WHERE "ItemId" = ?1"#)
+            sql::query_as(r#"SELECT * FROM "Chapters" WHERE "ItemId" = ?1"#)
                 .bind(guid_to_db(item_id))
                 .fetch_one(db.pool())
                 .await
@@ -625,7 +626,7 @@ mod tests {
         assert_eq!(chapter.chapter_index, 0);
 
         let ancestor: AncestorIdEntity =
-            sqlx::query_as(r#"SELECT * FROM "AncestorIds" WHERE "ItemId" = ?1"#)
+            sql::query_as(r#"SELECT * FROM "AncestorIds" WHERE "ItemId" = ?1"#)
                 .bind(guid_to_db(item_id))
                 .fetch_one(db.pool())
                 .await
@@ -642,7 +643,7 @@ mod tests {
         let people_id = Uuid::from_u128(0x32);
         insert_base_item(&db, item_id).await;
 
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "ItemValues" ("ItemValueId", "CleanValue", "Type", "Value")
                 VALUES (?1, 'action', 2, 'Action')"#,
         )
@@ -651,14 +652,14 @@ mod tests {
         .await
         .expect("insert item value");
 
-        sqlx::query(r#"INSERT INTO "ItemValuesMap" ("ItemValueId", "ItemId") VALUES (?1, ?2)"#)
+        sql::query(r#"INSERT INTO "ItemValuesMap" ("ItemValueId", "ItemId") VALUES (?1, ?2)"#)
             .bind(guid_to_db(value_id))
             .bind(guid_to_db(item_id))
             .execute(db.writer())
             .await
             .expect("insert item value map");
 
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "Peoples" ("Id", "Name", "PersonType")
                 VALUES (?1, 'Harrison Ford', 'Actor')"#,
         )
@@ -667,7 +668,7 @@ mod tests {
         .await
         .expect("insert people");
 
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "PeopleBaseItemMap" ("ItemId", "PeopleId", "Role",
                 "ListOrder", "SortOrder") VALUES (?1, ?2, 'Deckard', 0, 0)"#,
         )
@@ -678,7 +679,7 @@ mod tests {
         .expect("insert people map");
 
         let value: ItemValueEntity =
-            sqlx::query_as(r#"SELECT * FROM "ItemValues" WHERE "ItemValueId" = ?1"#)
+            sql::query_as(r#"SELECT * FROM "ItemValues" WHERE "ItemValueId" = ?1"#)
                 .bind(guid_to_db(value_id))
                 .fetch_one(db.pool())
                 .await
@@ -688,14 +689,14 @@ mod tests {
         assert_eq!(value.clean_value, "action");
 
         let map: ItemValueMapEntity =
-            sqlx::query_as(r#"SELECT * FROM "ItemValuesMap" WHERE "ItemId" = ?1"#)
+            sql::query_as(r#"SELECT * FROM "ItemValuesMap" WHERE "ItemId" = ?1"#)
                 .bind(guid_to_db(item_id))
                 .fetch_one(db.pool())
                 .await
                 .expect("read item value map");
         assert_eq!(map.item_value_id, guid_to_db(value_id));
 
-        let person: PeopleEntity = sqlx::query_as(r#"SELECT * FROM "Peoples" WHERE "Id" = ?1"#)
+        let person: PeopleEntity = sql::query_as(r#"SELECT * FROM "Peoples" WHERE "Id" = ?1"#)
             .bind(guid_to_db(people_id))
             .fetch_one(db.pool())
             .await
@@ -704,7 +705,7 @@ mod tests {
         assert_eq!(person.person_type.as_deref(), Some("Actor"));
 
         let credit: PeopleBaseItemMapEntity =
-            sqlx::query_as(r#"SELECT * FROM "PeopleBaseItemMap" WHERE "ItemId" = ?1"#)
+            sql::query_as(r#"SELECT * FROM "PeopleBaseItemMap" WHERE "ItemId" = ?1"#)
                 .bind(guid_to_db(item_id))
                 .fetch_one(db.pool())
                 .await
@@ -723,7 +724,7 @@ mod tests {
         insert_base_item(&db, item_id).await;
         insert_base_item(&db, child_id).await;
 
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "LinkedChildren" ("ParentId", "ChildId", "ChildType",
                 "SortOrder") VALUES (?1, ?2, 1, 5)"#,
         )
@@ -733,7 +734,7 @@ mod tests {
         .await
         .expect("insert linked child");
 
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "AttachmentStreamInfos" ("ItemId", "Index", "Codec",
                 "Filename", "MimeType") VALUES (?1, 0, 'ttf', 'font.ttf', 'font/ttf')"#,
         )
@@ -742,7 +743,7 @@ mod tests {
         .await
         .expect("insert attachment");
 
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "MediaStreamInfos" ("ItemId", "StreamIndex", "Codec",
                 "IsDefault", "IsExternal", "IsForced", "StreamType",
                 "Width", "Height", "IsAvc", "AverageFrameRate", "Level")
@@ -753,7 +754,7 @@ mod tests {
         .await
         .expect("insert media stream");
 
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "KeyframeData" ("ItemId", "KeyframeTicks", "TotalDuration")
                 VALUES (?1, '[0,10000,20000]', 30000)"#,
         )
@@ -763,7 +764,7 @@ mod tests {
         .expect("insert keyframe data");
 
         let link: LinkedChildEntity =
-            sqlx::query_as(r#"SELECT * FROM "LinkedChildren" WHERE "ParentId" = ?1"#)
+            sql::query_as(r#"SELECT * FROM "LinkedChildren" WHERE "ParentId" = ?1"#)
                 .bind(guid_to_db(item_id))
                 .fetch_one(db.pool())
                 .await
@@ -773,7 +774,7 @@ mod tests {
         assert_eq!(link.sort_order, Some(5));
 
         let attachment: AttachmentStreamInfoEntity =
-            sqlx::query_as(r#"SELECT * FROM "AttachmentStreamInfos" WHERE "ItemId" = ?1"#)
+            sql::query_as(r#"SELECT * FROM "AttachmentStreamInfos" WHERE "ItemId" = ?1"#)
                 .bind(guid_to_db(item_id))
                 .fetch_one(db.pool())
                 .await
@@ -783,7 +784,7 @@ mod tests {
         assert_eq!(attachment.mime_type.as_deref(), Some("font/ttf"));
 
         let stream: MediaStreamInfoEntity =
-            sqlx::query_as(r#"SELECT * FROM "MediaStreamInfos" WHERE "ItemId" = ?1"#)
+            sql::query_as(r#"SELECT * FROM "MediaStreamInfos" WHERE "ItemId" = ?1"#)
                 .bind(guid_to_db(item_id))
                 .fetch_one(db.pool())
                 .await
@@ -799,7 +800,7 @@ mod tests {
         assert_eq!(stream.level, Some(4.1));
 
         let keyframes: KeyframeDataEntity =
-            sqlx::query_as(r#"SELECT * FROM "KeyframeData" WHERE "ItemId" = ?1"#)
+            sql::query_as(r#"SELECT * FROM "KeyframeData" WHERE "ItemId" = ?1"#)
                 .bind(guid_to_db(item_id))
                 .fetch_one(db.pool())
                 .await
@@ -819,7 +820,7 @@ mod tests {
         insert_user(&db, user_id).await;
         let now = instant();
 
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "UserData" ("ItemId", "UserId", "CustomDataKey",
                 "AudioStreamIndex", "IsFavorite", "LastPlayedDate", "Likes",
                 "PlayCount", "PlaybackPositionTicks", "Played", "Rating",
@@ -833,7 +834,7 @@ mod tests {
         .await
         .expect("insert user data");
 
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "TrickplayInfos" ("ItemId", "Width", "Bandwidth",
                 "Height", "Interval", "ThumbnailCount", "TileHeight", "TileWidth")
                 VALUES (?1, 320, 500000, 180, 10000, 240, 10, 10)"#,
@@ -843,7 +844,7 @@ mod tests {
         .await
         .expect("insert trickplay info");
 
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "MediaSegments" ("Id", "EndTicks", "ItemId",
                 "SegmentProviderId", "StartTicks", "Type")
                 VALUES (?1, 6000000, ?2, 'chapter-provider', 0, 1)"#,
@@ -854,7 +855,7 @@ mod tests {
         .await
         .expect("insert media segment");
 
-        let data: UserDataEntity = sqlx::query_as(
+        let data: UserDataEntity = sql::query_as(
             r#"SELECT * FROM "UserData" WHERE "ItemId" = ?1 AND "UserId" = ?2
                 AND "CustomDataKey" = 'default'"#,
         )
@@ -876,7 +877,7 @@ mod tests {
         assert_eq!(data.subtitle_stream_index, None);
 
         let trickplay: TrickplayInfoEntity =
-            sqlx::query_as(r#"SELECT * FROM "TrickplayInfos" WHERE "ItemId" = ?1"#)
+            sql::query_as(r#"SELECT * FROM "TrickplayInfos" WHERE "ItemId" = ?1"#)
                 .bind(guid_to_db(item_id))
                 .fetch_one(db.pool())
                 .await
@@ -890,7 +891,7 @@ mod tests {
         assert_eq!(trickplay.tile_width, 10);
 
         let segment: MediaSegmentEntity =
-            sqlx::query_as(r#"SELECT * FROM "MediaSegments" WHERE "Id" = ?1"#)
+            sql::query_as(r#"SELECT * FROM "MediaSegments" WHERE "Id" = ?1"#)
                 .bind(guid_to_db(segment_id))
                 .fetch_one(db.pool())
                 .await
