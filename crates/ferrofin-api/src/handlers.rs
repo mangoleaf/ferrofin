@@ -2702,7 +2702,12 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    ApplyItemByNameAccessFiltering) and push_access_filter for the parental, \
                    alternate-version and owner rules (compared 2026-12-21); \
                    handlers/live_tv.rs query_programs_inner \
-                   (LiveTvController.GetLiveTvPrograms, GetPrograms)",
+                   (LiveTvController.GetLiveTvPrograms, GetPrograms); and the country an \
+                   item's rating is scored by, metadata_country over the libraries in the order \
+                   of item_visibility_repository.rs LIBRARIES_SQL \
+                   (BaseItem.GetPreferredMetadataCountryCode, LibraryManager.GetCollectionFolders, \
+                   GetLibraryOptions, and BaseItemRepository.ApplyOrder's SortName, which \
+                   orders the user root's children; compared 2026-12-24)",
         date: "2026-11-01",
         divergences: &[
             "A listing with a user leaves out the playlists that fail \

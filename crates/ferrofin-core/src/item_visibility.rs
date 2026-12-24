@@ -1698,10 +1698,9 @@ impl Context<'_> {
                     .find_map(|row| nonempty(row.preferred_metadata_country_code.as_deref()))
             })
             .or_else(|| {
-                libraries
-                    .iter()
-                    .filter_map(|id| self.libraries.options.get(id))
-                    .find_map(|opts| nonempty(opts.metadata_country_code.as_deref()))
+                // `GetLibraryOptions` is the first library's, whatever the others set.
+                let options = self.libraries.options.get(libraries.first()?)?;
+                nonempty(options.metadata_country_code.as_deref())
             }))
     }
 
@@ -2562,6 +2561,30 @@ mod tests {
             let score = score(&f, &mut movie).await;
             assert_eq!(score, Some(expected), "library {library} saved again");
         }
+    }
+
+    /// Where no library's row prefers a country, only the first library's options are asked
+    /// (`GetLibraryOptions`): when they set none, the server's country rates the item, not
+    /// the second library's. The first by name is the one added second.
+    #[rstest::rstest]
+    #[case::the_first_sets_one(Some("CA"), None, 8)]
+    #[case::the_first_sets_an_empty_one(Some(""), Some("CA"), 10)]
+    #[case::only_the_second_sets_one(None, Some("CA"), 10)]
+    #[case::neither_sets_one(None, None, 10)]
+    #[tokio::test]
+    async fn only_the_first_librarys_options_name_the_rating_country(
+        #[case] first: Option<&str>,
+        #[case] second: Option<&str>,
+        #[case] expected: i64,
+    ) {
+        let f = Fixture::new().await;
+        let views = tempfile::tempdir().expect("views");
+        let libraries = [("b", None, second), ("a", None, first)];
+        let (libraries, mut movie) = movie_in_two_libraries(&f, views.path(), libraries).await;
+
+        assert_eq!(score(&f, &mut movie).await, Some(expected));
+        f.save(&libraries[1]).await;
+        assert_eq!(score(&f, &mut movie).await, Some(expected), "saved again");
     }
 
     /// A library holding a series rated PG for Canada, one season of it and three episodes:
