@@ -14,10 +14,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_db::store::{datetime_to_db, guid_to_db, opt_datetime_to_db};
 use ferrofin_util::numeric_collation::invariant_numeric_cmp;
 use ferrofin_util::string_extensions::lower_invariant;
-use sqlx::{QueryBuilder, Row, Sqlite};
+use sqlx::{QueryBuilder, Sqlite};
 use uuid::Uuid;
 
 use ferrofin_db::entities::base_items::{BaseItemEntity, item_values_of};
@@ -3525,7 +3526,7 @@ impl LiveTvManager for FerrofinLiveTvManager {
         // keeps them (`SaveTunerHost` appends or replaces in place): a row's
         // rowid survives the save's upsert and an id rename.
         let rows =
-            sqlx::query(r#"SELECT "Id", "Data" FROM "FerrofinLiveTvTunerHosts" ORDER BY rowid"#)
+            sql::query(r#"SELECT "Id", "Data" FROM "FerrofinLiveTvTunerHosts" ORDER BY rowid"#)
                 .fetch_all(self.db.pool())
                 .await
                 .map_err(db_err)?;
@@ -3690,7 +3691,7 @@ impl LiveTvManager for FerrofinLiveTvManager {
         // case-differing id silently deletes nothing. SQLite's NOCASE folds
         // ASCII only, which is exact here: both servers mint this id as
         // `Guid.NewGuid().ToString("N")`, so the key space is 32 hex digits.
-        sqlx::query(r#"DELETE FROM "FerrofinLiveTvTunerHosts" WHERE "Id" = ?1 COLLATE NOCASE"#)
+        sql::query(r#"DELETE FROM "FerrofinLiveTvTunerHosts" WHERE "Id" = ?1 COLLATE NOCASE"#)
             .bind(id)
             .execute(self.db.writer())
             .await
@@ -3719,7 +3720,7 @@ impl LiveTvManager for FerrofinLiveTvManager {
     async fn get_listing_providers(&self) -> Result<Vec<ListingsProviderInfo>, ServiceError> {
         // In the order they were added, as `get_tuner_hosts`: the order the
         // guide refresh asks them in.
-        let rows = sqlx::query(
+        let rows = sql::query(
             r#"SELECT "Id", "Data" FROM "FerrofinLiveTvListingProviders" ORDER BY rowid"#,
         )
         .fetch_all(self.db.pool())
@@ -3767,7 +3768,7 @@ impl LiveTvManager for FerrofinLiveTvManager {
 
     async fn delete_listing_provider(&self, id: &str) -> Result<(), ServiceError> {
         // `ListingsManager.DeleteListingsProvider` filters OrdinalIgnoreCase.
-        sqlx::query(
+        sql::query(
             r#"DELETE FROM "FerrofinLiveTvListingProviders" WHERE "Id" = ?1 COLLATE NOCASE"#,
         )
         .bind(id)
@@ -8071,7 +8072,7 @@ impl FerrofinLiveTvManager {
         table: &'static str,
         sql: &'static str,
     ) -> Result<Vec<T>, ServiceError> {
-        let rows = sqlx::query(sql)
+        let rows = sql::query(sql)
             .fetch_all(self.db.pool())
             .await
             .map_err(db_err)?;
@@ -8107,7 +8108,7 @@ impl FerrofinLiveTvManager {
         sql: &'static str,
         id: &str,
     ) -> Result<Option<String>, ServiceError> {
-        sqlx::query_scalar(sql)
+        sql::query_scalar(sql)
             .bind(id)
             .fetch_optional(self.db.pool())
             .await
@@ -8165,7 +8166,7 @@ impl FerrofinLiveTvManager {
     /// Runs a `DELETE … WHERE "Id" = ?1` statement over a timer or series
     /// timer row, and forgets the in-memory state kept for that row.
     async fn delete_by_id(&self, sql: &'static str, id: &str) -> Result<(), ServiceError> {
-        sqlx::query(sql)
+        sql::query(sql)
             .bind(id)
             .execute(self.db.writer())
             .await
