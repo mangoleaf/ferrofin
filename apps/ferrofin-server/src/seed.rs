@@ -296,7 +296,7 @@ async fn library_location(root: &Path, taken: &[String]) -> Result<(String, Stri
 mod tests {
     use super::*;
     use ferrofin_core::{FerrofinUserManager, FerrofinVirtualFolderManager};
-    use ferrofin_db::Database;
+    use ferrofin_db::test_support::test_db;
     use ferrofin_model::entities::CollectionTypeOptions;
 
     /// A bootstrap [`Config`] with the given admin credentials, pointing paths at
@@ -309,17 +309,9 @@ mod tests {
         }
     }
 
-    async fn fresh_db() -> Database {
-        let db = Database::connect_in_memory()
-            .await
-            .expect("in-memory db opens");
-        db.run_migrations().await.expect("migrations apply");
-        db
-    }
-
     #[tokio::test]
     async fn seeds_admin_with_configured_password() {
-        let db = fresh_db().await;
+        let db = test_db().await;
         let users = FerrofinUserManager::new(db.clone());
         let config = seed_config("boss", "s3cret-pass");
 
@@ -358,7 +350,7 @@ mod tests {
 
     #[tokio::test]
     async fn seeds_passwordless_admin_when_unconfigured() {
-        let db = fresh_db().await;
+        let db = test_db().await;
         let users = FerrofinUserManager::new(db.clone());
         let config = seed_config("admin", "");
 
@@ -434,7 +426,7 @@ mod tests {
 
     #[tokio::test]
     async fn is_idempotent_once_a_user_exists() {
-        let db = fresh_db().await;
+        let db = test_db().await;
         let users = FerrofinUserManager::new(db.clone());
         let config = seed_config("admin", "pw");
 

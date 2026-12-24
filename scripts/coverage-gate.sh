@@ -58,7 +58,7 @@ esac
 
 # FERROFIN_TEST_DATABASE_URL, when set, names a PostgreSQL server, and ferrofin-db is then measured over
 # two runs: its whole suite on SQLite, as without the variable, and its PostgreSQL tests. No other run sees
-# the variable: it moves every test that opens `test_db()` to PostgreSQL.
+# the variable: it moves every test that opens `test_db()` or `file_db()` to PostgreSQL.
 postgres_url=${FERROFIN_TEST_DATABASE_URL:-}
 unset FERROFIN_TEST_DATABASE_URL
 

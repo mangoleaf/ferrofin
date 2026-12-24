@@ -26,14 +26,17 @@ use std::path::{Path, PathBuf};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use ferrofin_db::Database;
 use ferrofin_db::sql;
+use ferrofin_db::test_support::file_db;
 use ferrofin_server::config::Config;
 use ferrofin_server::state::{WiredApp, build_app_state};
 use ferrofin_traits::library::ScanTrigger;
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
 use uuid::Uuid;
+
+#[path = "support/boot.rs"]
+mod boot;
 
 const ADMIN_USER: &str = "admin";
 const ADMIN_PASSWORD: &str = "cleanup-admin-pw";
@@ -98,10 +101,7 @@ async fn boot(plant: impl FnOnce(&Path)) -> Harness {
     )
     .expect("nfo");
     plant(temp.path());
-    let db = Database::connect(&config.database_url())
-        .await
-        .expect("open db");
-    db.run_migrations().await.expect("migrations");
+    let db = file_db(&config.database_path()).await;
     let (shutdown_tx, _shutdown_rx) = tokio::sync::oneshot::channel();
     let wired = build_app_state(&db, &config, &no_ffmpeg(), None, shutdown_tx)
         .await
@@ -419,7 +419,7 @@ async fn boot_repairs_delete_the_folders_of_the_rows_they_delete() {
     for d in ["config", "data", "cache"] {
         std::fs::create_dir_all(root.join(d)).expect("dir");
     }
-    let config = Config::test_stub(root);
+    let config = boot::on_test_database(Config::test_stub(root)).await;
     let (extra, live, keeper, dup) = (
         Uuid::new_v4(),
         Uuid::new_v4(),
@@ -439,10 +439,7 @@ async fn boot_repairs_delete_the_folders_of_the_rows_they_delete() {
         (dup, movie, "media/dup/Dup.mkv", None, older),
     ];
     {
-        let db = Database::connect(&config.database_url())
-            .await
-            .expect("open db");
-        db.run_migrations().await.expect("migrations");
+        let db = file_db(&config.database_path()).await;
         for (id, kind, media, owner, created) in rows {
             touch(&root.join(media));
             sql::query(

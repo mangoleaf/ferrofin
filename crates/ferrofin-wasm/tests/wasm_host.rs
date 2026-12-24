@@ -1641,8 +1641,7 @@ async fn analysis_driver_offers_each_item_once() {
     use ferrofin_traits::persistence::ItemPersistenceService;
     let dir = tempfile::tempdir().unwrap();
     write_fixture(dir.path(), "analyzer", &counting_analyzer_wat());
-    let db = ferrofin_db::Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = ferrofin_db::test_support::test_db().await;
     let movie = uuid::Uuid::new_v4();
     ferrofin_core::FerrofinItemPersistenceService::new(db.clone())
         .save_items(&[dated_movie(movie, &dir.path().join("movie.mkv"), None)])
@@ -1678,8 +1677,7 @@ async fn analysis_driver_skips_disabled_plugins() {
     use ferrofin_traits::persistence::ItemPersistenceService;
     let dir = tempfile::tempdir().unwrap();
     write_fixture(dir.path(), "analyzer", &counting_analyzer_wat());
-    let db = ferrofin_db::Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = ferrofin_db::test_support::test_db().await;
     ferrofin_core::FerrofinItemPersistenceService::new(db.clone())
         .save_items(&[dated_movie(
             uuid::Uuid::new_v4(),
@@ -1737,8 +1735,7 @@ async fn a_library_disabled_analyzer_item_is_offered_once_its_library_allows_it(
     let name = host.plugins()[0].descriptor.name.clone();
     let plugin_id = host.plugins()[0].descriptor.id;
     let plugins: Arc<dyn PluginManager> = Arc::new(common::EnabledStub(b"{}".to_vec()));
-    let db = ferrofin_db::Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = ferrofin_db::test_support::test_db().await;
     let persistence = Arc::new(ferrofin_core::FerrofinItemPersistenceService::new(
         db.clone(),
     ));
@@ -1980,8 +1977,7 @@ async fn a_dead_analyzer_leaves_the_items_it_never_reached_for_after_the_restart
         "analyzer",
         &FIXTURE_WAT.replace(scan_media, &format!("{scan_media} unreachable")),
     );
-    let db = ferrofin_db::Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = ferrofin_db::test_support::test_db().await;
     let movies: Vec<_> = dates
         .iter()
         .enumerate()
@@ -2137,8 +2133,7 @@ async fn an_item_added_after_a_pass_with_an_older_date_created_is_still_offered(
     use ferrofin_traits::persistence::ItemPersistenceService;
     let dir = tempfile::tempdir().unwrap();
     write_fixture(dir.path(), "analyzer", &counting_analyzer_wat());
-    let db = ferrofin_db::Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = ferrofin_db::test_support::test_db().await;
     let persistence = ferrofin_core::FerrofinItemPersistenceService::new(db.clone());
     persistence
         .save_items(&[dated_movie(
@@ -2188,8 +2183,7 @@ async fn the_switch_from_the_watermark_offers_nothing_twice() {
     use ferrofin_traits::persistence::ItemPersistenceService;
     let dir = tempfile::tempdir().unwrap();
     write_fixture(dir.path(), "analyzer", &counting_analyzer_wat());
-    let db = ferrofin_db::Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = ferrofin_db::test_support::test_db().await;
     let persistence = ferrofin_core::FerrofinItemPersistenceService::new(db.clone());
     let movie = |name: &str, date| dated_movie(uuid::Uuid::new_v4(), &dir.path().join(name), date);
     let put_aside = uuid::Uuid::new_v4();
@@ -2275,8 +2269,7 @@ async fn a_switch_that_cannot_be_noted_offers_nothing_yet() {
     use ferrofin_traits::persistence::ItemPersistenceService;
     let dir = tempfile::tempdir().unwrap();
     write_fixture(dir.path(), "analyzer", &counting_analyzer_wat());
-    let db = ferrofin_db::Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = ferrofin_db::test_support::test_db().await;
     let movie = |name: &str, date| dated_movie(uuid::Uuid::new_v4(), &dir.path().join(name), date);
     ferrofin_core::FerrofinItemPersistenceService::new(db.clone())
         .save_items(&[movie("before.mkv", Some(10)), movie("after.mkv", Some(30))])
@@ -2503,8 +2496,7 @@ async fn an_uninstall_during_an_analysis_leaves_nothing_behind() {
     use ferrofin_traits::persistence::ItemPersistenceService;
     let dir = tempfile::tempdir().unwrap();
     write_fixture(dir.path(), "policy-writer", &policy_writer_wat());
-    let db = ferrofin_db::Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = ferrofin_db::test_support::test_db().await;
     let item = uuid::Uuid::new_v4();
     ferrofin_core::FerrofinItemPersistenceService::new(db.clone())
         .save_items(&[dated_movie(item, &dir.path().join("a.mkv"), Some(1))])
@@ -2563,8 +2555,7 @@ async fn a_stopped_analysis_keeps_its_offers_and_the_next_run_goes_on() {
     use ferrofin_traits::persistence::ItemPersistenceService;
     let dir = tempfile::tempdir().unwrap();
     write_fixture(dir.path(), "policy-writer", &policy_writer_wat());
-    let db = ferrofin_db::Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = ferrofin_db::test_support::test_db().await;
     let items: Vec<uuid::Uuid> = (0..4).map(|_| uuid::Uuid::new_v4()).collect();
     let rows: Vec<_> = (1..)
         .zip(&items)
@@ -2629,8 +2620,7 @@ async fn analyzer_retains_a_host_skipped_write_even_when_library_is_reenabled_be
     .unwrap();
     let plugins: Arc<dyn PluginManager> = Arc::new(common::EnabledStub(b"{}".to_vec()));
     let item = uuid::Uuid::parse_str("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeff01").unwrap();
-    let db = ferrofin_db::Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = ferrofin_db::test_support::test_db().await;
     let media = dir.path().join("media");
     let library = common::persisted_movie_library(&db, &media, item).await;
     assert_eq!(
@@ -2779,8 +2769,7 @@ async fn state_only_analyzer_is_not_advertised_or_blocked_as_a_segment_producer(
         seen: std::sync::Mutex::new(None),
     });
     let item = uuid::Uuid::parse_str("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeff01").unwrap();
-    let db = ferrofin_db::Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = ferrofin_db::test_support::test_db().await;
     ferrofin_core::FerrofinItemPersistenceService::new(db.clone())
         .save_items(&[ferrofin_traits::library::LibraryManager::get_item_by_id(
             library.as_ref(),

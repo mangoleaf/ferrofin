@@ -25,6 +25,7 @@ use axum::{
 use ferrofin_db::Database;
 use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::file_db;
 use ferrofin_server::{config::Config, state::build_app_state};
 use ferrofin_traits::persistence::PeopleRepository as _;
 use ferrofin_traits::providers::{MetadataRefreshMode, MetadataRefreshOptions};
@@ -170,8 +171,7 @@ async fn a_playlists_xml_follows_its_changes_and_is_read_back() {
     };
     std::fs::create_dir_all(&config.data_dir).unwrap();
     std::fs::create_dir_all(temp.path().join("config")).unwrap();
-    let db = Database::connect(&config.database_url()).await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = file_db(&config.database_path()).await;
     let ffmpeg = ferrofin_server::bootstrap::FfmpegPaths {
         encoder_app_path_display: None,
         ffmpeg: "ffmpeg".into(),
@@ -729,8 +729,7 @@ async fn the_first_boot_writes_the_playlists_folders_files_from_the_database() {
     let config = Config::test_stub(temp.path());
     std::fs::create_dir_all(&config.data_dir).unwrap();
     std::fs::create_dir_all(temp.path().join("config")).unwrap();
-    let db = Database::connect(&config.database_url()).await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = file_db(&config.database_path()).await;
     let playlists = config.data_dir.join("data/playlists");
     let (playlist, broken, library, owner, kept, removed) = (
         Uuid::new_v4(),

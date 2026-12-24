@@ -3,7 +3,7 @@ use axum::{
     body::Body,
     http::{Request, StatusCode, header},
 };
-use ferrofin_db::Database;
+use ferrofin_db::test_support::file_db;
 use ferrofin_server::{config::Config, state::build_app_state};
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
@@ -78,8 +78,7 @@ async fn live_collection_flags_and_request_overrides_reach_real_folder_queries()
     };
     std::fs::create_dir_all(&config.data_dir).unwrap();
     std::fs::create_dir_all(temp.path().join("config")).unwrap();
-    let db = Database::connect(&config.database_url()).await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = file_db(&config.database_path()).await;
     let ffmpeg = ferrofin_server::bootstrap::FfmpegPaths {
         encoder_app_path_display: None,
         ffmpeg: "ffmpeg".into(),

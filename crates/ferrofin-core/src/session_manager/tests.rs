@@ -40,6 +40,7 @@ use crate::item_repository::FerrofinItemRepository;
 use crate::item_type_lookup::ItemTypeLookup;
 use crate::library_manager::FerrofinLibraryManager;
 use crate::people_repository::FerrofinPeopleRepository;
+use crate::test_support::test_db;
 use crate::user_data_manager::FerrofinUserDataManager;
 use crate::user_entity_ext::set_permission;
 use crate::user_manager::FerrofinUserManager;
@@ -154,12 +155,6 @@ async fn seed_named_user(db: &Database, id: Uuid, username: &str) -> UserEntity 
         .fetch_one(db.pool())
         .await
         .expect("fetch user")
-}
-
-async fn test_db() -> Database {
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
-    db
 }
 
 #[tokio::test]

@@ -320,10 +320,7 @@ impl Harness {
 
     /// LDAP-Auth registered but disabled, with its seed configuration.
     async fn disabled() -> Self {
-        let db = ferrofin_db::Database::connect_in_memory()
-            .await
-            .expect("connect");
-        db.run_migrations().await.expect("migrations");
+        let db = ferrofin_db::test_support::test_db().await;
         let events = FerrofinEventManager::new();
         let profile_dir = tempfile::tempdir().expect("tempdir");
         let users = Arc::new(
