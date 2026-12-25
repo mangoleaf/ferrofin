@@ -3699,7 +3699,7 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              replace it under a replacing mode.",
             "An edit, and a change of a playlist's or collection's name, shares, access or \
              members, holds that lock until the item's playlist.xml or collection.xml is \
-             written, so no refresh merges a file from before the change over it. \
+             written, so no refresh or scan merges a file from before the change over it. \
              Upstream's \
              refresh reads the file, runs its other providers and then assigns the file's \
              Shares to the cached playlist, or joins them when it does not replace \
