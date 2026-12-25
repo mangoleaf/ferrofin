@@ -837,6 +837,10 @@ async fn live_stream_open_then_close() {
         .await
         .expect("open response");
     assert_eq!(open.status(), StatusCode::OK);
+    // A client that takes the answer keeps the stream.
+    axum::body::to_bytes(open.into_body(), usize::MAX)
+        .await
+        .unwrap();
     assert_eq!(opened.lock().unwrap().len(), 1);
 
     let close = router
