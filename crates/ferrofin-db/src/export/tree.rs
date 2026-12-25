@@ -92,19 +92,18 @@ pub(super) struct Skip {
 
 impl Skip {
     /// The files `files` name, each of which may or may not exist.
-    pub(super) fn new(files: impl IntoIterator<Item = PathBuf>) -> Result<Self> {
+    pub(super) fn new(files: impl IntoIterator<Item = PathBuf>) -> Self {
         let mut skip = Self::default();
         for file in files {
             if let Some(name) = file.file_name() {
                 skip.names.insert(name.to_owned());
             }
-            if file.try_exists().map_err(failed(&file))? {
-                skip.paths
-                    .insert(std::fs::canonicalize(&file).map_err(failed(&file))?);
-            }
+            // One that cannot be looked at is outside what is copied (the walk
+            // reports it inside), so it must not stop the export.
+            skip.paths.extend(std::fs::canonicalize(&file));
             skip.paths.insert(file);
         }
-        Ok(skip)
+        skip
     }
 
     /// Also leaves out the directories `dirs`, relative to the root: neither
@@ -481,7 +480,7 @@ mod tests {
         write(&source, "skipped.db", b"database");
         std::fs::create_dir(source.join("empty")).unwrap();
 
-        let skip = Skip::new([source.join("skipped.db")]).unwrap();
+        let skip = Skip::new([source.join("skipped.db")]);
         let copied = copy(&source, &out, &skip).unwrap();
 
         assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), b"one");
@@ -725,7 +724,7 @@ mod tests {
         std::os::unix::fs::symlink(&real, dir.path().join("via")).unwrap();
         let out = dir.path().join("out");
 
-        let skip = Skip::new([real.join("ferrofin.db")]).unwrap();
+        let skip = Skip::new([real.join("ferrofin.db")]);
         let copied = copy(&dir.path().join("via"), &out, &skip).unwrap();
 
         assert!(!out.join("ferrofin.db").exists());
@@ -733,6 +732,21 @@ mod tests {
             std::fs::read(out.join("other/ferrofin.db")).unwrap(),
             b"not the database"
         );
+        assert_eq!(copied.files, 1);
+    }
+
+    /// A listed file outside the copied tree that cannot be looked at (here under a
+    /// file, as one in a directory the user may not enter) does not stop the copy.
+    #[test]
+    fn a_listed_file_that_cannot_be_looked_at_stops_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "source/kept", b"x");
+        let listed = dir.path().join("source/kept/config.toml");
+        assert!(listed.try_exists().is_err());
+
+        let out = dir.path().join("out");
+        let copied = copy(&dir.path().join("source"), &out, &Skip::new([listed])).unwrap();
+
         assert_eq!(copied.files, 1);
     }
 

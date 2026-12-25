@@ -6183,8 +6183,8 @@ async fn move_one(
 }
 
 /// The `FerrofinMeta` key prefix recording, per library (its stored
-/// `CollectionFolder` id follows), the scanner generation that last completed
-/// a full scan of it ([`ItemPersistenceService::record_library_scanned`]).
+/// `CollectionFolder` id follows), the scanner generation whose full scan last
+/// went over it ([`ItemPersistenceService::record_library_scanned`]).
 const LIBRARY_SCANNED_KEY_PREFIX: &str = "library_scanned_by:";
 
 /// Whether `item` is a video another one owns — a local alternate version

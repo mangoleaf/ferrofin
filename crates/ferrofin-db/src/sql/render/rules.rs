@@ -54,13 +54,13 @@ pub(super) fn apply(statement: &mut Statement<'_>) -> Result<(), Refusal> {
         json_ordered(statement, comparison)?;
     }
     sort_keys(statement, &mut folded)?;
-    // Before the next one: what a rule adds at the end goes after what is there.
+    // Before the next two: what a rule adds at the end goes after what is there.
+    planner_pins(statement);
     list_order(statement);
     conflicts_ignored(statement)?;
     if (0..statement.len()).any(|at| statement.word(at, "COLLATE") && !folded.contains(&at)) {
         return Err("COLLATE outside a comparison, a sort key or a COUNT(DISTINCT …)".to_owned());
     }
-    planner_pins(statement);
     no_limit(statement)?;
     // Last, because these copy, replace or add to what the other rules have written.
     recursive_queries(statement)?;
@@ -1346,6 +1346,11 @@ fn carries_items(statement: &Statement<'_>, source: Source<'_>, depth: usize) ->
 
 /// What only steers SQLite's planner: a unary `+`, `INDEXED BY`, `NOT INDEXED`,
 /// and the `CROSS` of a join that has an `ON`, which PostgreSQL takes none with.
+///
+/// A `CROSS JOIN` to `"UserData"` keeps its order ([`joined_row_by_row`]): for each
+/// item, such a statement reads the user's rows of that item's few versions.
+/// PostgreSQL joins by its statistics, and has none of a table that has just been
+/// filled. It then reads all of the user's rows for each item.
 fn planner_pins(statement: &mut Statement<'_>) {
     for at in 0..statement.len() {
         if statement.symbol(at, "+") && is_unary(statement, at) {
@@ -1356,10 +1361,39 @@ fn planner_pins(statement: &mut Statement<'_>) {
             } else {
                 statement.drop(at - 1..at + 1);
             }
-        } else if statement.word(at, "CROSS") && joins_on(statement, at + 1) {
-            statement.drop(at..at + 1);
+        } else if statement.word(at, "CROSS")
+            && let Some(on) = join_condition(statement, at + 1)
+        {
+            let looked_up = statement.name(at + 2) == Some("UserData")
+                && joined_row_by_row(statement, at + 1, on);
+            if !looked_up {
+                statement.drop(at..at + 1);
+            }
         }
     }
+}
+
+/// Rewrites `t [AS] x ON c` after the `JOIN` at `join` as `LATERAL (SELECT * FROM t x
+/// WHERE c OFFSET 0) AS x`. PostgreSQL then reads `t` once for each row before it,
+/// whatever its planner expects. `on` is what [`join_condition`] found.
+///
+/// `OFFSET 0` stops PostgreSQL from folding the subquery into the query around it. It
+/// also keeps the `WHERE` after the join out of it, so what limits the rows belongs in
+/// `c`. Returns `false`, with nothing changed, when `t` has no alias, or an index hint.
+pub(super) fn joined_row_by_row(
+    statement: &mut Statement<'_>,
+    join: usize,
+    on: Range<usize>,
+) -> bool {
+    let (table, alias) = (join + 1, on.start - 1);
+    let has_as = alias == table + 2 && statement.word(table + 1, "AS");
+    if alias != table + 1 && !has_as {
+        return false;
+    }
+    let after = format!(" OFFSET 0) AS {}", statement.written(alias..alias + 1));
+    statement.wrap(table..on.end, "LATERAL (SELECT * FROM ", &after);
+    statement.replace(on.start, "WHERE");
+    true
 }
 
 /// Whether the sign at `at` has nothing on its left.
@@ -1380,18 +1414,33 @@ fn is_unary(statement: &Statement<'_>, at: usize) -> bool {
     }
 }
 
-/// Whether the `JOIN` at `join` has an `ON`.
-fn joins_on(statement: &Statement<'_>, join: usize) -> bool {
+/// The `ON` and the condition of the `JOIN` at `join`, if it has them.
+pub(super) fn join_condition(statement: &Statement<'_>, join: usize) -> Option<Range<usize>> {
     const AFTER: [&str; 11] = [
-        "JOIN", "CROSS", "LEFT", "INNER", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "UNION",
-        "SET",
+        "JOIN",
+        "CROSS",
+        "LEFT",
+        "INNER",
+        "WHERE",
+        "GROUP",
+        "HAVING",
+        "ORDER",
+        "LIMIT",
+        "UNION",
+        "RETURNING",
     ];
-    statement
-        .level(join + 1..statement.len())
-        .take_while(|&at| {
-            !statement.closes(at) && !statement.symbol(at, ",") && !statement.any_word(at, &AFTER)
-        })
-        .any(|at| statement.word(at, "ON") && !statement.word(at + 1, "CONFLICT"))
+    let ends = |&at: &usize| {
+        statement.closes(at)
+            || statement.symbol(at, ",")
+            || statement.any_word(at, &AFTER)
+            || (statement.word(at, "ON") && statement.word(at + 1, "CONFLICT"))
+    };
+    let mut inside = statement.level(join + 1..statement.len());
+    let end = inside.find(ends).unwrap_or(statement.len());
+    let on = statement
+        .level(join + 1..end)
+        .find(|&at| statement.word(at, "ON"))?;
+    Some(on..end)
 }
 
 /// A negative `LIMIT` is no limit in SQLite and an error in PostgreSQL.

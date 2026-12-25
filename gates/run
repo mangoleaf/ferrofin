@@ -130,6 +130,7 @@ else
   if wants roundtrip; then   # the Jellyfin release it returns to, which it never pulls
     if ! RETURN_IMAGE=$(rt_jellyfin_image crates/ferrofin-api/src/handlers.rs 2>&1); then problem "roundtrip: $RETURN_IMAGE"
     else image_id "$RETURN_IMAGE" >/dev/null || problem "the Jellyfin image the round trip returns to is missing: docker pull $RETURN_IMAGE"; fi
+    image_id "$RT_POSTGRES_IMAGE" >/dev/null || problem "the PostgreSQL image of the round trip's routes is missing: docker pull $RT_POSTGRES_IMAGE"
   fi
   # roundtrip has no entry: its containers are named for their run, and its runs share nothing (its README)
   declare -A PREFIX=([verify]=gates-verify [adoption]=adopt- [parity]=parity- [bench]=bench-)

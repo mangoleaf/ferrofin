@@ -1,7 +1,7 @@
 # Feature status
 
-**Parity: 234 / 412 operations deep-verified against Jellyfin v12.4** (`83d0d0e7f7`), plus
-2 compared against an earlier release and owed a re-check, 37 subsystem rows (as of 2026-12-24;
+**Parity: 236 / 412 operations deep-verified against Jellyfin v12.4** (`83d0d0e7f7`), plus
+2 compared against an earlier release and owed a re-check, 39 subsystem rows (as of 2026-12-24;
 the `contract_superset` test prints the current line).
 **Live parity:** the latest release's overview, how many of the requests jellyfin-web makes
 Ferrofin answers the way Jellyfin does (identical, in another order, a known difference, filed, new), is in
@@ -214,6 +214,10 @@ Wired and working, with a documented limitation or lighter verification:
   synthetic libraries before every release ([round-trip gate](../gates/roundtrip/README.md)).
   The export writes the docker layout only, for Jellyfin 12.4 only; its other limits, and
   what is not tested, are in [Export to Jellyfin](EXPORT.md).
+- **PostgreSQL instead of SQLite** — Ferrofin's own, with no Jellyfin counterpart: the server runs on
+  a PostgreSQL 17 (or later) server you provide, `ferrofin-server database copy` moves the database there
+  and back, and the dashboard's backups restore on either. One running Ferrofin per database. SQLite stays
+  the default ([`POSTGRESQL.md`](POSTGRESQL.md)).
 - **Ferrofin settings page** — Ferrofin's own, with no Jellyfin counterpart, so checked in
   jellyfin-web only. Dashboard → Plugins → **Ferrofin Settings** → Settings, or the dashboard menu's
   Ferrofin Settings entry, lists every Ferrofin setting in ten tabs in a pane on the left, with a

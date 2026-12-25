@@ -10,6 +10,7 @@
 
 use std::sync::Arc;
 
+use axum::body::{Body, HttpBody};
 use axum::extract::{Path, State};
 use axum::http::request::Parts;
 use axum::http::{StatusCode, header};
@@ -27,7 +28,9 @@ use ferrofin_model::media_info::{
 use ferrofin_model::secret::Secret;
 use ferrofin_model::session::PlayMethod;
 use ferrofin_traits::error::ServiceError;
+use ferrofin_traits::held_live_stream::HeldLiveStream;
 use ferrofin_traits::net::RequestContext;
+use futures_util::StreamExt;
 use uuid::Uuid;
 
 use crate::auth::RequireAuth;
@@ -369,7 +372,8 @@ fn sort_media_sources(
 /// Resolves the playback info for `item_id` and the effective user.
 ///
 /// Shared by the `GET` and `POST` handlers; port of
-/// `MediaInfoController.GetPostedPlaybackInfo` from the user lookup on.
+/// `MediaInfoController.GetPostedPlaybackInfo` from the user lookup on. A live
+/// stream it opened comes back held, for [`hold_until_sent`].
 #[allow(clippy::too_many_lines)] // one upstream action, step for step
 async fn playback_info(
     state: &AppState,
@@ -377,7 +381,7 @@ async fn playback_info(
     client: &RequestContext,
     item_id: Uuid,
     request: PlaybackRequest,
-) -> Result<PlaybackInfoResponse, ApiError> {
+) -> Result<(PlaybackInfoResponse, Option<HeldLiveStream>), ApiError> {
     let user = resolve_user_opt(state, auth, request.user_id).await?;
     let item = state
         .library
@@ -401,11 +405,12 @@ async fn playback_info(
     )
     .await?;
     if media_sources.is_empty() {
-        return Ok(PlaybackInfoResponse {
+        let response = PlaybackInfoResponse {
             media_sources,
             play_session_id: None,
             error_code: Some(ferrofin_model::dlna::PlaybackErrorCode::NoCompatibleStream),
-        });
+        };
+        return Ok((response, None));
     }
     // `GetPlaybackInfo` rewrites its clones before any device-specific data.
     for source in &mut media_sources {
@@ -489,6 +494,7 @@ async fn playback_info(
         }
     }
 
+    let mut held = None;
     if request.auto_open_live_stream {
         let source = match non_blank(request.media_source_id.as_deref()) {
             None => media_sources.first(),
@@ -519,15 +525,18 @@ async fn playback_info(
                 direct_play_protocols: vec![ferrofin_model::media_info::MediaProtocol::Http],
             };
             // The same open as `POST /LiveStreams/Open` (`OpenMediaSource`).
-            media_sources = vec![open_media_source(state, auth, client, &open).await?];
+            let (source, opened) = open_media_source(state, auth, client, &open).await?;
+            media_sources = vec![source];
+            held = Some(opened);
         }
     }
 
-    Ok(PlaybackInfoResponse {
+    let response = PlaybackInfoResponse {
         media_sources,
         play_session_id: Some(play_session_id),
         error_code: None,
-    })
+    };
+    Ok((response, held))
 }
 
 /// `MediaInfoHelper.OpenMediaSource`: opens the live stream `request` names,
@@ -537,13 +546,16 @@ async fn playback_info(
 /// and stream copy allowed). Without either profile, an existing transcoding
 /// URL is tagged with the live stream. Last, the source's container list is
 /// narrowed to the one the profile plays (`NormalizeMediaSourceContainer`).
+///
+/// The stream comes back held: only the answer tells anyone its id, so it is
+/// closed when this fails or its caller is dropped. Upstream leaves it open.
 async fn open_media_source(
     state: &AppState,
     auth: &ferrofin_traits::options::AuthorizationInfo,
     client: &RequestContext,
     request: &LiveStreamRequest,
-) -> Result<MediaSourceInfo, ApiError> {
-    let mut source = state.media_sources.open_live_stream(request).await?;
+) -> Result<(MediaSourceInfo, HeldLiveStream), ApiError> {
+    let (mut source, held) = HeldLiveStream::open(&state.media_sources, request).await?;
     publish_live_stream_path(state, client, &mut source).await;
     let stored;
     let profile = if let Some(profile) = &request.device_profile {
@@ -611,7 +623,31 @@ async fn open_media_source(
             ferrofin_model::dlna::DlnaProfileType::Video,
             None,
         );
-    Ok(source)
+    Ok((source, held))
+}
+
+/// `answer`, holding the live stream opened for it until the connection takes
+/// the body: a client that has hung up by then leaves the body unread, and the
+/// stream closes with it.
+fn hold_until_sent(answer: impl IntoResponse, held: Option<HeldLiveStream>) -> Response {
+    let mut response = answer.into_response();
+    let Some(held) = held else {
+        return response;
+    };
+    // The stream below reports no length of its own.
+    if let Some(length) = response.body().size_hint().exact() {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, length.into());
+    }
+    let mut held = Some(held);
+    response.map(|body| {
+        Body::from_stream(body.into_data_stream().inspect(move |_| {
+            if let Some(held) = held.take() {
+                held.keep();
+            }
+        }))
+    })
 }
 
 /// `MediaInfoHelper.SetDeviceSpecificData` over every source of an item: the
@@ -1282,7 +1318,8 @@ async fn get_playback_info(
         ..PlaybackRequest::default()
     };
     let client = super::system::context_from_parts(&state, &parts);
-    let mut response = playback_info(&state, &auth, &client, item_id, request).await?;
+    // This form opens nothing, so there is no stream to hold.
+    let (mut response, _) = playback_info(&state, &auth, &client, item_id, request).await?;
     hide_live_source_urls(&state, &auth, &mut response.media_sources).await?;
     Ok(Json(response))
 }
@@ -1385,7 +1422,7 @@ async fn post_playback_info(
     Query(query): Query<PlaybackInfoQuery>,
     parts: Parts,
     body: Option<JsonBody<PlaybackInfoBody>>,
-) -> Result<Json<PlaybackInfoResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     let mut body = body.map_or_default(|JsonBody(b)| b);
     // A client that posts no profile negotiates with the one its device last
     // reported through `/Sessions/Capabilities`.
@@ -1428,9 +1465,9 @@ async fn post_playback_info(
         flags: flags_from(&query, Some(&body)),
     };
     let client = super::system::context_from_parts(&state, &parts);
-    let mut response = playback_info(&state, &auth, &client, item_id, request).await?;
+    let (mut response, held) = playback_info(&state, &auth, &client, item_id, request).await?;
     hide_live_source_urls(&state, &auth, &mut response.media_sources).await?;
-    Ok(Json(response))
+    Ok(hold_until_sent(Json(response), held))
 }
 
 /// Query parameters for `POST /LiveStreams/Open`.
@@ -1557,7 +1594,7 @@ async fn open_live_stream(
     Query(query): Query<OpenLiveStreamQuery>,
     parts: Parts,
     body: Option<JsonBody<OpenLiveStreamDto>>,
-) -> Result<Json<LiveStreamResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     let dto = body.map_or_default(|JsonBody(dto)| dto);
     // C# `userId ??= openLiveStreamDto?.UserId; userId =
     // RequestHelpers.GetUserId(User, userId)`: the query id wins over the body
@@ -1567,9 +1604,10 @@ async fn open_live_stream(
     let effective = effective_user_id(&state, &auth, query.user_id.or(dto.user_id)).await?;
     let request = live_stream_request(query, dto, effective);
     let client = super::system::context_from_parts(&state, &parts);
-    let mut media_source = open_media_source(&state, &auth, &client, &request).await?;
+    let (mut media_source, held) = open_media_source(&state, &auth, &client, &request).await?;
     hide_live_source_urls(&state, &auth, std::slice::from_mut(&mut media_source)).await?;
-    Ok(Json(LiveStreamResponse::new(media_source)))
+    let answer = Json(LiveStreamResponse::new(media_source));
+    Ok(hold_until_sent(answer, Some(held)))
 }
 
 /// Takes, from a caller who is not an administrator, the `Path` of every

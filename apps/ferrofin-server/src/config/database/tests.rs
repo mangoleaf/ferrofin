@@ -62,14 +62,42 @@ fn sqlite_starts(#[case] section: &str, #[case] vars: &[(&str, &str)]) {
 }
 
 /// A Kubernetes Service named `ferrofin-database` sets this variable to a
-/// URL: a warning, and no PostgreSQL setting.
-#[test]
-fn a_service_variable_in_the_port_is_ignored_with_a_warning() {
+/// URL: a warning, and no port, so the next layer's applies.
+#[rstest]
+#[case::on_sqlite("", None)]
+#[case::on_postgres(&format!("{COMPLETE}port = 5433\n"), Some(5433))]
+fn a_service_variable_in_the_port_is_ignored_with_a_warning(
+    #[case] section: &str,
+    #[case] port: Option<u16>,
+) {
     let vars = [("FERROFIN_DATABASE_PORT", "tcp://10.0.0.5:5432")];
-    let config = start("", &vars, &[]).expect("starts");
-    assert_eq!(config.database.port, None);
+    let config = start(section, &vars, &[]).expect("starts");
+    assert_eq!(config.database.port, port);
     assert_eq!(config.load_warnings.len(), 1);
     assert!(config.load_warnings[0].contains("FERROFIN_DATABASE_PORT"));
+}
+
+/// Any other variable that holds no port number stops the start, whatever the
+/// backend, and so does 0 from every layer: the port of the layer below could
+/// be another server's.
+#[rstest]
+#[case::typing_error("", &[("FERROFIN_DATABASE_PORT", "5433x")], &[])]
+#[case::out_of_range("", &[("FERROFIN_DATABASE_PORT", "70000")], &[])]
+#[case::a_connection_url("", &[("FERROFIN_DATABASE_PORT", "postgres://u:hunter2@db:5433")], &[])]
+#[case::zero_in_the_variable("", &[("FERROFIN_DATABASE_PORT", "0")], &[])]
+#[case::zero_in_the_flag("", &[], &["--database-port", "0"])]
+#[case::zero_in_the_file("port = 0\n", &[], &[])]
+fn an_unusable_port_stops_the_start(
+    #[case] port: &str,
+    #[case] vars: &[(&str, &str)],
+    #[case] flags: &[&str],
+) {
+    for section in ["", COMPLETE] {
+        assert_eq!(
+            refusal(&format!("{section}{port}"), vars, flags),
+            "invalid database.port (FERROFIN_DATABASE_PORT): expected a port number from 1 to 65535"
+        );
+    }
 }
 
 /// B4: each invalid combination stops the start, naming the setting at fault

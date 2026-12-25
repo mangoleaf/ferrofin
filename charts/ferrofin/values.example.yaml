@@ -85,7 +85,8 @@ affinity:
 
 # -----------------------------------------------------------------------------
 # Persistence — TWO separate volumes on purpose (see the volumes block below):
-#   /data       → database, config.toml, metadata   (small, precious)
+#   /data       → database, config.toml, metadata   (small, precious; needed on
+#                 PostgreSQL too, for everything but the database)
 #   /data/cache → resized-image cache + transcodes   (large, regenerable, churny)
 # Keeping the cache OFF the database volume means cache growth or transcode churn
 # can never fill the volume your SQLite DB lives on and wedge the server.
@@ -137,6 +138,27 @@ volumeMounts:
 # Full config is FERROFIN_* env or {data_dir}/config.toml.
 # -----------------------------------------------------------------------------
 ferrofin:
+  # Run on a PostgreSQL server of your own (version 17 or later) instead of the
+  # SQLite file. The data volume is needed either way. Create the database and the
+  # Secret first, and copy an existing install's database over: docs/POSTGRESQL.md
+  # has the steps.
+  #   kubectl create secret generic <ferrofin-database> -n <namespace> \
+  #     --from-file=password=<file-with-the-password>
+  # database:
+  #   backend: postgres
+  #   host: <postgres-host>
+  #   port: 5432
+  #   user: ferrofin
+  #   name: ferrofin
+  #   passwordSecret:
+  #     name: <ferrofin-database>
+  #     key: password
+  #   # Check the server's certificate against your own authority:
+  #   sslMode: verify-full
+  #   sslRootCert:
+  #     configMap: <postgres-ca>
+  #     key: ca.crt
+
   # Raw env (secrets, device flags). For a metadata provider key, prefer a Secret
   # referenced via `ferrofin.envFrom` rather than putting it here in plaintext.
   env:

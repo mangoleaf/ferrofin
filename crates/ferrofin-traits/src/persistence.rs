@@ -1694,7 +1694,7 @@ pub trait ItemPersistenceService: Send + Sync {
 
     /// Every library (`CollectionFolder` row) with its media locations — the
     /// `PhysicalLocationsList` of its `Data`, as stored — and the scanner
-    /// generation that last completed a full scan of it
+    /// generation whose full scan last went over every stored row of it
     /// ([`Self::record_library_scanned`]). The default (stub/fake services)
     /// knows no library.
     ///
@@ -1706,8 +1706,9 @@ pub trait ItemPersistenceService: Send + Sync {
     }
 
     /// Records that a full scan of `library` by scanner generation
-    /// `generation` ran to its end (Ferrofin's own bookkeeping,
-    /// `FerrofinMeta`). The default (stub/fake services) records nothing.
+    /// `generation` ran to its end and skipped none of its stored rows
+    /// (Ferrofin's own bookkeeping, `FerrofinMeta`). The default (stub/fake
+    /// services) records nothing.
     ///
     /// # Errors
     ///
@@ -2803,17 +2804,17 @@ pub struct PathlessSeasonRow {
     pub name: Option<String>,
 }
 
-/// One library's media locations and the scanner generation that last
-/// completed a full scan of it ([`ItemPersistenceService::library_locations`]).
+/// One library's media locations and the scanner generation whose full scan
+/// last went over it ([`ItemPersistenceService::library_locations`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LibraryLocations {
     /// The library's `CollectionFolder` id.
     pub id: Uuid,
     /// Its media folders, as stored (`%AppDataPath%`-style tokens unexpanded).
     pub locations: Vec<String>,
-    /// The scanner generation of its last completed full scan; `None` when
-    /// this build's scanner (or any Ferrofin since the marker exists) never
-    /// finished one.
+    /// The scanner generation of the last full scan that ran to its end and
+    /// skipped none of its stored rows; `None` when this build's scanner (or
+    /// any Ferrofin since the marker exists) never did.
     pub scanned_by: Option<String>,
 }
 

@@ -660,7 +660,7 @@ fn the_source_is_the_layer_the_loader_applied() {
         let Ok(file_only) = Config::load_from(Cli::default(), &base) else {
             panic!("{line} does not load");
         };
-        for raw in ["7", "", " ", "x?"] {
+        for raw in ["7", "", " ", "x?", "tcp://10.0.0.5:5432"] {
             let env = base.clone().with(var, raw);
             let Ok(loaded) = Config::load_from(Cli::default(), &env) else {
                 // The loader refuses this value: no server runs with it.

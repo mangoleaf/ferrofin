@@ -2,17 +2,18 @@
 # The Jellyfin stage of a round-trip route, sourced by run.sh: boot the Jellyfin release under test on what
 # the export wrote, read its log (checks_boot.py), refresh every playlist's metadata in full (api.py
 # refresh-playlists), compare its answers with Ferrofin's oracle, compare its Live TV with Ferrofin's before and
-# after its first guide refresh (livetv.py), probe the files it serves (probes.py), scan its libraries, compare its
-# answers again, stop it, and check its file and library rows (checks_paths.py); then start it a second time on the
-# same file, which must run no migration, change no row the allowlist does not explain and give the same answers,
-# and last refresh every library's metadata in full (api.py refresh-libraries).
+# after its first guide refresh (livetv.py), probe the files it serves (probes.py), find Jellyfin's backup in its list
+# (backups.py listed), scan its libraries, compare its answers again, stop it, and check its file and library rows
+# (checks_paths.py); then start it a second time on the same file, which must run no migration, change no row the
+# allowlist does not explain and give the same answers, and last refresh every library's metadata in full (api.py
+# refresh-libraries).
 # Its database is copied at the end of each window (allowlist.py WINDOWS: its start, the gate's requests, its scan,
 # the rest until its stop, its second start, the full refresh), and every row a window added, removed or changed must
 # be explained by an allowlist entry (checks_db.py rows); its scan must keep every item and the counts by type
 # (checks_db.py counts). On the scale route, where Ferrofin captured no answers, there is no playlist refresh, answer,
-# Live TV check, probe, scan or full refresh (stage_ferrofin.sh says why): its starts, logs, windows, stops and file
-# are checked. Jellyfin runs in the layout the route returns to (routes.sh): JELLYFIN_DIRS, its image's /config or
-# the Debian package's four directories (run.sh). It uses run.sh's state: route, kind, returns, dst, first_start,
+# Live TV check, probe, backup, scan or full refresh (stage_ferrofin.sh says why): its starts, logs, windows, stops and
+# file are checked. Jellyfin runs in the layout the route returns to (routes.sh): JELLYFIN_DIRS, its image's /config or
+# the Debian package's four directories (run.sh). It uses run.sh's state: route, kind, returns, dst, source_db, first_start,
 # the settings, FIXTURES, JELLYFIN_ID, JELLYFIN_DIRS, MEDIA, MADE, and why[] through check and mark.
 # shellcheck disable=SC2154  # run.sh sets what this reads
 
@@ -97,7 +98,7 @@ jellyfin_stage() {
     # what Jellyfin's own first start on this route's source ran, as build-fixtures.sh logged it, less what the
     # source's history (as Ferrofin stopped with it) records and what the export records as applied (classify.rs)
     check reasons python3 "$HERE/checks_boot.py" ran "$dst/jellyfin-boot.log" "$FIXTURES/$first_start.server.log" \
-      "$dst/ferrofin/data/jellyfin.db"
+      "$source_db"
     mark Jellyfin "it ran the code migrations it runs on the source, and no schema migration"
     check reasons python3 "$HERE/checks_boot.py" errors "$dst/jellyfin-boot.log"
     mark Jellyfin "no ERR or FTL outside the allowlist"
@@ -115,9 +116,11 @@ jellyfin_stage() {
       --data-dir "$dst/jellyfin" --ferrofin "$dst/livetv-ferrofin.json" --timeout "$SCAN_TIMEOUT"
     mark Jellyfin "Live TV: timers, a favourite channel and the guide equal Ferrofin's before and after its first guide refresh"
     check reasons_within "$SCAN_TIMEOUT" "the probes" \
-      python3 "$HERE/probes.py" --base-url "$url" --data-dir "$dst/jellyfin" --before "$dst/ferrofin/data/jellyfin.db" \
+      python3 "$HERE/probes.py" --base-url "$url" --data-dir "$dst/jellyfin" --before "$source_db" \
       --out "$dst/probes.txt"
     mark Jellyfin "it serves every image, trickplay tile, subtitle and attachment its database lists"
+    check reasons python3 "$HERE/backups.py" listed --base-url "$url" --data-dir "$dst/jellyfin"
+    mark Jellyfin "it lists the backup shaped as its own"
     window Jellyfin capture started captured "every row the gate's requests changed is explained"
     check reasons python3 "$HERE/api.py" scan --base-url "$url" --data-dir "$dst/jellyfin" --timeout "$SCAN_TIMEOUT"
     [ "$mark_from" != "${#why[@]}" ] ||
@@ -140,7 +143,7 @@ jellyfin_stage() {
   check adoption_check_db "$dst/jellyfin/data/jellyfin.db"
   mark Jellyfin "integrity_check and foreign_key_check"
   if [ -n "$url" ] && [ -n "$full" ]; then   # a Jellyfin that never answered scanned nothing
-    check reasons python3 "$HERE/checks_paths.py" libraries --before "$dst/ferrofin/data/jellyfin.db" \
+    check reasons python3 "$HERE/checks_paths.py" libraries --before "$source_db" \
       --after "$dst/jellyfin/data/jellyfin.db"
     mark Jellyfin "every library keeps its folder row and DateCreated through its scan"
   fi

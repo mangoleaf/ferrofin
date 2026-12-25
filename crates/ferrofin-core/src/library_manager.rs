@@ -328,8 +328,9 @@ struct ScanRequest {
     /// for, or a folder's, which runs ahead of every queued scan and inside a
     /// running one.
     priority: bool,
-    /// It is a folder's refresh in the priority lane, which only a plain
-    /// library validation serves, and only where the folder can be left to it
+    /// It is a folder's refresh in the priority lane that no user waits for
+    /// (all but an Identify's), which only a plain library validation serves,
+    /// and only where the folder can be left to it
     /// ([`PriorityLane::next_folder`]).
     folder: bool,
     /// It is the `AggregateFolder`'s refresh, which reaches the root's own
@@ -1116,6 +1117,10 @@ impl QueueLane {
 impl PriorityLane for QueueLane {
     fn next(&self) -> Option<LaneRefresh> {
         self.take(|request| !request.folder)
+    }
+
+    fn next_item(&self) -> Option<LaneRefresh> {
+        self.take(|request| matches!(request.scope, ScanTarget::Items(_)))
     }
 
     fn next_folder(&self, options: &MetadataRefreshOptions) -> Option<LaneRefresh> {
@@ -2304,8 +2309,8 @@ impl FerrofinLibraryManager {
     ///   folder above one, the collections or playlists folder — is never
     ///   deleted (`401`, as a refused `CanDelete`; a divergence from
     ///   upstream, [`crate::item_deletion::ProtectedPaths`]);
-    /// - with `delete_file_location`, an item in a library whose last
-    ///   completed full scan was not this scanner's
+    /// - with `delete_file_location`, an item in a library of which no full
+    ///   scan by this scanner has gone over every stored row yet
     ///   ([`crate::library_scan::LIBRARY_LAYOUT_GENERATION`]): its row may be
     ///   one an older build stored in a shape that names more than the item
     ///   (1.3.x kept a music library's own folder as an album), so its files
@@ -3949,9 +3954,15 @@ impl LibraryManager for FerrofinLibraryManager {
         }
         // Through the priority lane: it runs ahead of every queued scan, and
         // inside a running one between two of its items, so the caller waits
-        // for about one item plus its own refresh — never a library scan.
-        self.run_scan(ScanRequest::item_refresh(target, options.clone()), None)
-            .await
+        // for about one item plus its own refresh — never a library scan. No
+        // user waits for a folder's refresh that is no Identify (the scheduled
+        // series refresh): a scan serves it only where it serves the item
+        // menu's folder refresh.
+        let request = ScanRequest {
+            folder: options.search_result.is_none() && !matches!(target, ScanTarget::Items(_)),
+            ..ScanRequest::item_refresh(target, options.clone())
+        };
+        self.run_scan(request, None).await
     }
 
     async fn queue_item_refresh(
@@ -5253,6 +5264,57 @@ mod tests {
         assert_eq!(runner.served(), vec![(0, covers)]);
         let scopes: Vec<ScanTarget> = runner.runs().into_iter().map(|r| r.scope).collect();
         assert_eq!(scopes, vec![ScanTarget::All, less, ScanTarget::All]);
+    }
+
+    /// The scheduled refresh of a series does less than a library scan does
+    /// there, so a running scan, whose listing of the series it would make
+    /// out of date, does not serve it: it runs once the scan has ended. An
+    /// Identify's folder, whose user waits, is served at once.
+    #[tokio::test]
+    async fn a_scan_serves_an_identified_folder_but_no_scheduled_series_refresh() {
+        let db = test_db().await;
+        let runner = GatedRunner::new();
+        let mgr = Arc::new(manager(&db).with_scan_runner(runner.clone()));
+        mgr.queue_library_scan().await.expect("queued");
+        runner.started(1).await;
+        let scheduled = ScanTarget::Paths(vec!["/m/Show".into()]);
+        let identified = ScanTarget::Paths(vec!["/m/Other".into()]);
+        let mut waiting = Vec::new();
+        for (target, options) in [
+            (
+                &scheduled,
+                MetadataRefreshOptions {
+                    image_refresh_mode: MetadataRefreshMode::ValidationOnly,
+                    ..MetadataRefreshOptions::default()
+                },
+            ),
+            (
+                &identified,
+                MetadataRefreshOptions {
+                    search_result: Some(ferrofin_model::providers::RemoteSearchResult::default()),
+                    ..replace_all()
+                },
+            ),
+        ] {
+            let (mgr, target) = (Arc::clone(&mgr), target.clone());
+            waiting.push(tokio::spawn(async move {
+                mgr.run_refresh_scan(target, &options).await
+            }));
+        }
+        for _ in 0..500 {
+            if lock_queue(&mgr.scan_queue).lane.len() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        runner.release(2 * GatedRunner::ITEMS);
+        until_idle(&mgr).await;
+        for refresh in waiting {
+            assert!(refresh.await.expect("task").expect("refresh"));
+        }
+        assert_eq!(runner.served(), vec![(0, identified)]);
+        let scopes: Vec<ScanTarget> = runner.runs().into_iter().map(|r| r.scope).collect();
+        assert_eq!(scopes, vec![ScanTarget::All, scheduled]);
     }
 
     /// A folder's refresh is never served inside another refresh, only item
