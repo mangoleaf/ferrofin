@@ -149,9 +149,12 @@ was left behind and what to do about it:
   web client, and the copies of the database it took before it changed it
   (`jellyfin.db.pre-ferrofin` among them), which stay in Ferrofin's data directory. So do the
   leftovers of unfinished backups, restores and saves, which the report counts.
-- **Backups and scheduled tasks**: Ferrofin's backup archives, which are copied although Jellyfin
-  cannot restore them, and hold Ferrofin's settings, passwords among them; and the scheduled
-  tasks, which keep the triggers Jellyfin had before adoption, or its defaults.
+- **Backups and scheduled tasks**: how many backups Ferrofin made in `data/backups`. They are left
+  out of the copy: Jellyfin cannot restore them, and they can hold a whole database and Ferrofin's
+  settings, with password hashes, tokens and passwords. They stay in Ferrofin's data directory,
+  and whoever deletes that directory deletes them. Backups that Jellyfin made before adoption are
+  copied. And the scheduled tasks, which keep the triggers Jellyfin had before adoption, or its
+  defaults.
 
 ## Start Jellyfin
 

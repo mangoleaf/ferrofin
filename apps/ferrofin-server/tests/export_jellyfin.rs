@@ -1606,7 +1606,7 @@ async fn export_jellyfin_reports_every_ferrofin_table_and_leaves_jellyfins_schem
     );
     assert!(
         report.contains(
-            "Backups and scheduled tasks:\n  1 backup archive in data/backups made by Ferrofin, which Jellyfin cannot restore. Each holds Ferrofin's settings, passwords among them.\n  Scheduled tasks: "
+            "Backups and scheduled tasks:\n  1 backup archive in data/backups made by Ferrofin: left out of the copy; those Jellyfin made are copied. Jellyfin cannot restore Ferrofin's backups, and they can hold a whole database and Ferrofin's settings, with password hashes, tokens and passwords. They stay in Ferrofin's data directory: whoever deletes that directory deletes them.\n  Scheduled tasks: "
         ),
         "{report}"
     );
@@ -1919,10 +1919,10 @@ async fn export_jellyfin_leaves_out_the_plugins_own_settings() {
 }
 
 /// `config.toml`, which can hold passwords and keys, under any name `--config`
-/// gives it, and the copies of the database Ferrofin took before it changed it stay
-/// out of the directory made for Jellyfin, and so does what a backup, a restore or a
-/// save of the settings that was killed left of either. The administrator's own files
-/// are copied (gl-2301).
+/// gives it, the copies of the database Ferrofin took before it changed it and
+/// Ferrofin's backups stay out of the directory made for Jellyfin, and so does what a
+/// backup, a restore or a save of the settings that was killed left of them. The
+/// administrator's own files and Jellyfin's backups are copied (gl-2301).
 #[tokio::test]
 async fn export_jellyfin_leaves_out_config_toml_and_the_database_copies() {
     const SECRET: &str = "an-invented-secret";
@@ -1942,6 +1942,7 @@ async fn export_jellyfin_leaves_out_config_toml_and_the_database_copies() {
         ("plugins/.ferrofin-config-a-plugin", SECRET),
         ("data/backups/.snapshot-1700000000.db", SECRET),
         ("data/backups/ferrofin-backup-1.zip.partial", SECRET),
+        ("data/backups/ferrofin-backup-2.zip", SECRET),
         ("data/jellyfin.db.restore-tmp", SECRET),
         ("config/system.json.restore-tmp", SECRET),
         ("data/notes.db.pre-2025", "the administrator's own"),
@@ -1972,13 +1973,19 @@ async fn export_jellyfin_leaves_out_config_toml_and_the_database_copies() {
         .map(|(path, _)| path)
         .collect();
     assert_eq!(holding, Vec::<PathBuf>::new());
-    for path in ["data/notes.db.pre-2025", "data/.snapshot-of-mine.db"] {
+    assert!(!out.join("data/backups/ferrofin-backup.zip").exists());
+    for path in [
+        "data/notes.db.pre-2025",
+        "data/.snapshot-of-mine.db",
+        "data/backups/jellyfin-backup.zip",
+    ] {
         assert!(out.join(path).exists(), "{path}");
     }
     for line in [
         "Ferrofin's configuration file (config.toml) is left out of the copy.\n",
         "\n  data/jellyfin.db.pre-ferrofin: left out of the copy; a copy of the database from before Ferrofin changed it, which stays in Ferrofin's data directory.\n",
         "\n  ferrofin.db.pre-0044: left out of the copy; ",
+        "\n  2 backup archives in data/backups made by Ferrofin: left out of the copy; ",
         "\n  9 leftovers of unfinished backups, restores and saves: left out of the copy, ",
     ] {
         assert!(report.contains(line), "{line}\nnot in:\n{report}");

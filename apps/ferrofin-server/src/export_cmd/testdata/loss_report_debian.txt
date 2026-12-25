@@ -60,5 +60,5 @@ Files and stored paths:
   1 playlist or collection in media libraries not found where the export ran (the first: /media/music/Gone [playlist]/playlist.xml): whether each has a metadata file that Jellyfin's metadata refresh may merge back is not known. Export where the media is mounted at the paths Ferrofin used, so each can be checked.
 
 Backups and scheduled tasks:
-  2 backup archives in data/backups made by Ferrofin, which Jellyfin cannot restore. Each holds Ferrofin's settings, passwords among them.
+  2 backup archives in data/backups made by Ferrofin: left out of the copy; those Jellyfin made are copied. Jellyfin cannot restore Ferrofin's backups, and they can hold a whole database and Ferrofin's settings, with password hashes, tokens and passwords. They stay in Ferrofin's data directory: whoever deletes that directory deletes them.
   Scheduled tasks: Ferrofin keeps their triggers in task_triggers.json and their last results in task_results.json, which Jellyfin does not read. Its tasks keep what its own files held before adoption, or its defaults.
