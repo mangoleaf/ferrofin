@@ -450,12 +450,22 @@ surface is: `log`, `get-config` (its own config only), `http-fetch` (host-execut
 the destination logged, the response capped at the plugin's memory limit, and —
 crucially — **gated by the plugin's own declared egress allowlist**, below), `query-items`
 (a read-only item projection — filterable by kind/genre/user state, sortable, user-scopable
-so parental limits apply and per-user played/favorite/resume fields populate; max 1000 rows
-per call), `next-up` (the user's next-episodes queue), `get-state`/`set-state` (a small
-per-plugin key/value store — 256 B keys, 1 MiB values, 8 MiB total by default
-(`FERROFIN_WASM_STATE_LIMIT_MB`) — for per-user settings and cursors; the admin never
-sees it), and `write-media-segments` (scoped to the plugin's
+so the user's library access and parental limits apply and per-user played/favorite/resume
+fields populate; max 1000 rows per call), `next-up` (the user's next-episodes queue),
+`get-state`/`set-state` (a small per-plugin key/value store — 256 B keys, 1 MiB values,
+8 MiB total by default (`FERROFIN_WASM_STATE_LIMIT_MB`) — for per-user settings and
+cursors; the admin never sees it), and `write-media-segments` (scoped to the plugin's
 own provider id — it can never touch another provider's or a user's segments).
+
+**Querying for a user (`query-items`)** — with a `user-id` the answer holds only items
+that user may open, by library access and parental limits, whichever other filter asks
+for them: an id or a parent in a library they cannot open answers nothing, and a
+collection answers only the members they can open. An empty or malformed `user-id` is an
+error. Without one (`none`) the query is the server's own view of every library, which is
+for the plugin's own work. A `plugin-request`'s `user-id` is `none` for an anonymous
+caller, so a page that forwards it as it is answers that caller with the whole catalog:
+refuse them first (`is-authenticated`). It is `none` for an API key as well, which acts as
+an administrator.
 
 **Declared egress (`declared-egress`)** — every plugin ships its own public-network
 allowlist inside the artifact (and, for template-built plugins, in plain sight in the
