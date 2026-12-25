@@ -267,7 +267,8 @@ async fn library_options(
 /// and web client directories, which hold nothing Jellyfin reads, and its own
 /// files Jellyfin does not read: the configuration the export writes as
 /// Jellyfin's XML, which a later adoption by Ferrofin would read over the XML
-/// Jellyfin kept, and the scheduled tasks' last results.
+/// Jellyfin kept, the scheduled tasks' last results, the bootstrap file, which
+/// can hold passwords, and the copies of the database.
 fn source_dirs(config: &Config) -> SourceDirs {
     SourceDirs {
         program_data: config.data_dir.clone(),
@@ -282,9 +283,39 @@ fn source_dirs(config: &Config) -> SourceDirs {
         not_needed_files: config_export::exported_sources(&config.config_dir)
             .into_iter()
             .chain(plugins::exported_sources(config))
-            .chain([config.data_dir.join(TASK_RESULTS)])
+            .chain([
+                config.data_dir.join(TASK_RESULTS),
+                config.data_dir.join(crate::config::CONFIG_FILE_NAME),
+                config.config_file.clone(),
+            ])
+            .chain(database_snapshots(config))
             .collect(),
     }
+}
+
+/// The copies of the database Ferrofin's starts took before they changed it
+/// (`jellyfin.db.pre-ferrofin`, `<database>.pre-0044`), in either directory that
+/// holds one. In name order.
+fn database_snapshots(config: &Config) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = [config.data_dir.clone(), config.data_dir.join("data")]
+        .iter()
+        // The copy itself reports a directory that cannot be listed.
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| is_database_snapshot(path))
+        .collect();
+    found.sort();
+    found
+}
+
+/// Whether `path` is named as a copy of the database a start of Ferrofin took.
+fn is_database_snapshot(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.split_once(".db.pre-"))
+        .is_some_and(|(database, _)| ["ferrofin", "jellyfin"].contains(&database))
 }
 
 /// Whether the metadata directory the server's settings name, outside its
@@ -449,8 +480,8 @@ struct ReportInputs {
     backups: usize,
     /// Whether the source keeps scheduled-task state Jellyfin does not read.
     task_state: bool,
-    /// The directories of the data directory left out of the copy, relative
-    /// to it, each with why.
+    /// The directories and database copies of the data directory left out of
+    /// the copy, relative to it, each with why.
     left_out: Vec<(PathBuf, &'static str)>,
     /// Whether the database's root and library rows name another data
     /// directory than the one exported.
@@ -521,6 +552,19 @@ async fn report_inputs(
             };
             (dir.clone(), why)
         })
+        .chain(
+            dirs.not_needed_files
+                .iter()
+                .filter(|file| is_database_snapshot(file))
+                .map(|file| {
+                    (
+                        file.strip_prefix(&config.data_dir)
+                            .unwrap_or(file)
+                            .to_owned(),
+                        "a copy of the database from before Ferrofin changed it, which stays in Ferrofin's data directory",
+                    )
+                }),
+        )
         .collect();
     Ok(ReportInputs {
         database_bytes,
@@ -650,7 +694,7 @@ fn loss_report(
         );
     }
     report.push_str(
-        "  Settings given to Ferrofin in config.toml, FERROFIN_* environment variables or command-line flags are not exported, but for the MusicBrainz server and the Studio Images repository, which outrank those plugins' own settings and are written into them.\n",
+        "  Settings given to Ferrofin in config.toml, FERROFIN_* environment variables or command-line flags are not exported, but for the MusicBrainz server and the Studio Images repository, which outrank those plugins' own settings and are written into them. Ferrofin's configuration file (config.toml) is left out of the copy.\n",
     );
     report.push_str(
         "  Ferrofin's own files for the documents and plugin settings written as XML (system.json, the named documents beside it, a written plugin's config.json) are left out of the copy",
@@ -702,7 +746,7 @@ fn loss_report(
     if inputs.backups > 0 {
         let _ = writeln!(
             report,
-            "  {} in {JELLYFIN_BACKUPS} made by Ferrofin, which Jellyfin cannot restore.",
+            "  {} in {JELLYFIN_BACKUPS} made by Ferrofin, which Jellyfin cannot restore. Each holds Ferrofin's settings, passwords among them.",
             count(inputs.backups as u64, "backup archive", "backup archives")
         );
     }
@@ -953,7 +997,7 @@ fn plugin_lines(report: &mut String, plugins: &plugins::PluginsExport, layout: E
     if !plugins.without_counterpart.is_empty() {
         let _ = writeln!(
             report,
-            "  No Jellyfin counterpart, so their settings are not carried: {}.",
+            "  No Jellyfin counterpart, so their settings are not carried: {}. Ferrofin's own files of them (config.json and private.json in config/plugins) are in the output as they were, with any secret they hold.",
             plugins.without_counterpart.join(", ")
         );
     }
