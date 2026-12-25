@@ -881,8 +881,10 @@ mod tests {
     /// when it has no path, as here, so below the hidden folder it adds
     /// nothing (what a playlist file in it links). The playlist files sit in
     /// plain folders, as one in an album is never walked
-    /// (`a_folder_seed_walks_no_link_owner_inside_a_music_album`); a song in a
-    /// disc folder inside a visible album still counts, as one of its tracks.
+    /// (`a_folder_seed_walks_no_link_owner_inside_a_music_album`). A song in a
+    /// disc folder inside a visible album counts even when the folder is rated
+    /// above the limit: the album's `Tracks` take it with no test of the
+    /// folders between. One in a disc folder inside the rated album does not.
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn a_folder_seed_stops_at_the_physical_folders_the_user_cannot_see() {
@@ -901,8 +903,9 @@ mod tests {
             below,
             set,
             disc,
+            rated_disc,
         ] = [
-            0x201, 0x202, 0x203, 0x204, 0x205, 0x206, 0x207, 0x208, 0x209, 0x20a, 0x20b,
+            0x201, 0x202, 0x203, 0x204, 0x205, 0x206, 0x207, 0x208, 0x209, 0x20a, 0x20b, 0x20c,
         ]
         .map(Uuid::from_u128);
         seed_folder_item(&db, seed, BaseItemKind::Folder, "Folder", None).await;
@@ -952,7 +955,14 @@ mod tests {
                 &[deep, rated_folder, seed],
                 "G",
             ),
-            (disc, BaseItemKind::Folder, "Disc 2", &[open, seed], "PG"),
+            (disc, BaseItemKind::Folder, "Disc 2", &[open, seed], "R"),
+            (
+                rated_disc,
+                BaseItemKind::Folder,
+                "Disc 1",
+                &[rated, seed],
+                "PG",
+            ),
         ] {
             seed_folder_item(&db, id, kind, name, Some(parent[0])).await;
             set_ancestors(&db, id, parent).await;
@@ -964,8 +974,10 @@ mod tests {
             })
             .await;
         }
-        let [rock, jazz, pop, blues, country, folk, soul, funk] =
-            [0x101, 0x102, 0x103, 0x104, 0x105, 0x106, 0x107, 0x108].map(Uuid::from_u128);
+        let [rock, jazz, pop, blues, country, folk, soul, funk, ska] = [
+            0x101, 0x102, 0x103, 0x104, 0x105, 0x106, 0x107, 0x108, 0x109,
+        ]
+        .map(Uuid::from_u128);
         for (id, name, genre, ancestors) in [
             (rock, "Rock A", "Rock", &[rated, seed][..]),
             (jazz, "Jazz A", "Jazz", &[open, seed]),
@@ -975,6 +987,7 @@ mod tests {
             (folk, "Folk A", "Folk", &[]),
             (soul, "Soul A", "Soul", &[]),
             (funk, "Funk A", "Funk", &[disc, open, seed]),
+            (ska, "Ska A", "Ska", &[rated_disc, rated, seed]),
         ] {
             seed_rated_song(&db, id, name, genre, library, ancestors).await;
         }
@@ -1017,6 +1030,7 @@ mod tests {
                     "Jazz A",
                     "Pop A",
                     "Rock A",
+                    "Ska A",
                     "Soul A",
                 ],
             ),

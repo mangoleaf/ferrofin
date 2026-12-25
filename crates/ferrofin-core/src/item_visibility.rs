@@ -256,9 +256,10 @@ impl ItemVisibility {
     /// `GetLinkedChildren(user)` check against the user's root children
     /// ([`Context::linked_allowed`]); one found in a root's physical tree
     /// (`false`) when it and the folders above it up to the nearest of `roots`
-    /// pass ([`Context::reached`]), and, with `owners` (it is a link owner the
-    /// walk would descend into), no music album is among those folders. An id
-    /// with no row has no answer.
+    /// pass ([`Context::reached`]): with `owners` (it is a link owner the walk
+    /// would descend into) no music album is among those folders, and without
+    /// it (it holds songs) the folders below such an album are not tested. An
+    /// id with no row has no answer.
     ///
     /// # Errors
     /// Returns storage errors or an error for cyclic hierarchy/channel corruption.
@@ -1464,12 +1465,14 @@ impl Context<'_> {
     /// root's physical tree: `item` and each folder above it, up to the
     /// nearest of `roots`, pass `IsVisible(user)`. A library's physical
     /// folder (a child of the aggregate root), whose children a
-    /// `CollectionFolder` lists as its own, ends the walk untested. With
-    /// `owner`, `item` is a folder the walk would descend into for its links,
-    /// which a music album above it, up to and including that root, ends:
-    /// `MusicAlbum.GetEligibleChildrenForRecursiveChildren` returns only its
-    /// `Tracks`, and `AddChildrenToList` follows no link below the album.
-    /// `seen` keeps each row's answer across calls.
+    /// `CollectionFolder` lists as its own, ends the walk untested. A music
+    /// album above `item`, up to and including that root, takes only its
+    /// `Tracks` (`MusicAlbum.GetEligibleChildrenForRecursiveChildren`), which
+    /// `AddChildrenToList` collects below it with no visibility test and no
+    /// link followed. So with `owner` (`item` is a folder the walk would
+    /// descend into for its links) the album ends the walk, and without it
+    /// (`item` holds songs) the folders below the album go untested. `seen`
+    /// keeps each row's answer across calls.
     fn reached(
         &self,
         item: &BaseItemEntity,
@@ -1478,16 +1481,24 @@ impl Context<'_> {
         owner: bool,
     ) -> Result<bool, ServiceError> {
         let chain = self.chain(item, false)?;
+        // A folder below the rows tested so far failed IsVisible(user).
+        let mut hidden = false;
         for (index, row) in chain.iter().enumerate() {
             let id = row_id(row);
-            if owner && index > 0 && kind(row) == BaseItemKind::MusicAlbum {
-                return Ok(false);
+            if index > 0 && kind(row) == BaseItemKind::MusicAlbum {
+                if owner {
+                    return Ok(false);
+                }
+                hidden = false;
             }
             let library_folder = chain
                 .get(index + 1)
                 .is_some_and(|parent| kind(parent) == BaseItemKind::AggregateFolder);
             if roots.contains(&id) || library_folder {
-                return Ok(true);
+                return Ok(!hidden);
+            }
+            if hidden {
+                continue;
             }
             let visible = if let Some(visible) = seen.get(&id) {
                 *visible
@@ -1497,10 +1508,13 @@ impl Context<'_> {
                 visible
             };
             if !visible {
-                return Ok(false);
+                if owner {
+                    return Ok(false);
+                }
+                hidden = true;
             }
         }
-        Ok(true)
+        Ok(!hidden)
     }
 
     fn visible(&self, item: &BaseItemEntity, skip_allowed: bool) -> Result<bool, ServiceError> {

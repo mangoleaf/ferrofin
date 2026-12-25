@@ -5143,7 +5143,8 @@ macro_rules! instant_mix_tail {
          album is never walked), one batch of reads per level, so a \
          hidden one adds neither its members nor what it links, and a dropped one is found \
          again through a root a later level adds. Then walked keeps the songs whose parent \
-         passes Context::reached or that a root links, read only for a user whose rating, \
+         passes Context::reached (the folders below a music album above it go untested, as the \
+         album's Tracks take its songs) or that a root links, read only for a user whose rating, \
          unrated or tag rules can hide a folder (parental_can_reject; IsVisible's library, \
          channel, playlist and box set rules apply to no row that holds a song physically), \
          one hierarchy read for the songs' parents and one LinkedChildren read when a song is \
