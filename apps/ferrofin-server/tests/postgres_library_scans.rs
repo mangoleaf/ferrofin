@@ -74,6 +74,14 @@ fn write(path: &Path, contents: impl AsRef<[u8]>, changed: SystemTime) {
         .expect("the time of the change");
 }
 
+/// The time a step starts. The kernel dates a new file by its last clock tick, up to
+/// 10 ms ago, so the step waits for the next tick before it makes one.
+async fn begin_step() -> DateTime<Utc> {
+    let start = Utc::now();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    start
+}
+
 fn first_change() -> SystemTime {
     SystemTime::UNIX_EPOCH + FILES_CHANGED
 }
@@ -207,7 +215,7 @@ struct Server {
 
 impl Server {
     async fn start(root: &Path, db: Database) -> Self {
-        let steps = vec![Utc::now()];
+        let steps = vec![begin_step().await];
         write_media(root);
         let config = Config::test_stub(&root.join("server"));
         for dir in [&config.data_dir, &config.config_dir, &config.cache_dir] {
@@ -347,7 +355,7 @@ impl Server {
             rows.sort_unstable();
         }
         self.taken.push((after, rows));
-        self.steps.push(Utc::now());
+        self.steps.push(begin_step().await);
     }
 
     /// Edits, watch state, merged versions, a collection and a playlist, as a
@@ -382,6 +390,9 @@ impl Server {
         self.call("POST", &uri, None).await;
         let uri = format!("/Collections?name=Set&ids={film},{loose}");
         self.call("POST", &uri, None).await;
+        // The scan of the first collection's new library ends before the playlist
+        // brings a genre: the end of a scan fills in the rows of new ones.
+        self.settle().await;
         let list = json!({"Name": "Liste é", "Ids": [track, film, episode], "UserId": user});
         self.call("POST", "/Playlists", Some(list)).await;
         self.settle().await;
