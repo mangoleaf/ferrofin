@@ -60,19 +60,21 @@ gates/parity/run.sh --databases sqlite --ferrofin ferrofin:parity         # SQLi
 
 It is the run described below, but for this:
 
-1. **Boot.** The SQLite server boots first. Once it is isolated, `requests/edits.jsonl` renames and re-dates some
-   movies over HTTP (names and tags with `%`, `_` and a backslash, in several cases and scripts, equal sort names,
-   dates that only their seventh digit tells apart), and its snapshot is taken. `ferrofin-server database copy`
-   fills an empty PostgreSQL container from that snapshot, and the second server starts on it. The second server's
-   data directory is that snapshot without its `jellyfin.db`, so one that fell back to SQLite knows no browse user
-   and the run fails at the sign-in. No Jellyfin takes part: neither the oracle image nor its pin is checked. The
-   configuration is still the one Jellyfin prepared (`jellyfin/config`). Both servers get a proxy that does not
-   answer, so neither can ask the internet, whose answers change from one request to the next: the remote
+1. **Boot.** The SQLite server boots first. Once it is isolated, `requests/edits.jsonl` renames and re-dates
+   some movies over HTTP (names and tags with `%`, `_` and a backslash, in several cases and scripts, equal sort
+   names, dates that only their seventh digit tells apart, critic ratings), and its snapshot is taken.
+   `ferrofin-server database copy` fills an empty PostgreSQL container from that snapshot, `ANALYZE` gathers the
+   planner's statistics (the copy does not do that yet, gl-652), and the second server starts on it. The second
+   server's data directory is that snapshot without its `jellyfin.db`, so one that fell back to SQLite knows no
+   browse user and the run fails at the sign-in. No Jellyfin takes part: neither the oracle image nor its pin is
+   checked. The configuration is still the one Jellyfin prepared (`jellyfin/config`). Both servers get a proxy that
+   does not answer, so neither can ask the internet, whose answers change from one request to the next: the remote
    searches are compared by how they fail.
-2. **Requests.** By default the sweep, the edge cases, the writes and `requests/databases/`: whole lists read page
-   by page in every sort order (`lists.jsonl`, written by `generate.py`), searches and filters by the edited names
-   (`traps.jsonl`, by hand), and a library switched off and on (`writes.jsonl`). A write's reset puts the
-   PostgreSQL database back too, from a copy made at boot.
+2. **Requests.** By default the sweep, the edge cases, the writes and `requests/databases/`: whole lists read
+   page by page in every sort order (`lists.jsonl`, written by `generate.py`), searches and filters by the edited
+   names (`traps.jsonl`, by hand), filters and sort keys that no other request sends (`filters.jsonl`, by hand),
+   and two writes (`writes.jsonl`): a library switched off and on, and a person saved in another case. A write's
+   reset puts the PostgreSQL database back too, from a copy made at boot.
 3. **Rows that tie.** Rows equal in every sort key of the request have no order the two databases share. Such rows
    form a group: the group must hold the same rows on both sides, and each row is compared with its own. The keys
    are read from the SQLite snapshot (`diff.py`, `Ties`), because an answer does not show them all. That holds for
@@ -87,6 +89,20 @@ It is the run described below, but for this:
 5. **Report.** New differences are sorted by endpoint. Accepted ones are in `databases.toml`, in the ledger's
    format; `ledger.toml` and `filed.toml` are about Jellyfin and are not read (give `diff.py findings`
    `--filed /dev/null` too). The run directory is `runs/parity-databases-<name>`.
+
+A run that reports nothing says that these requests answer the same on this corpus, and no more. It does not cover:
+
+- **what a scan or a scheduled task writes.** The requests that start one are compared by their answer, and the next
+  reset discards what it wrote. Film versions are compared as the copy brought them, not as a scan on
+  PostgreSQL would link them;
+- **the order of rows that tie**, which is free (3. above);
+- **what the corpus lacks.** It holds movies, series, seasons, episodes, music, and their people, genres and studios.
+  Box sets and playlists exist only as the writes create them. There is no Live TV, no photo, no book, no music
+  video and no trailer;
+- **playback and real clients.** Streams are fetched, not played: no seeking, no transcode past its first segment, no
+  Jellyfin app;
+- **reads and writes at the same time.** Each write runs alone, after every read;
+- **speed.** An answer slower than `PARITY_REQUEST_TIMEOUT` is reported as a timeout, and a faster one is not judged.
 
 ## What a run does
 

@@ -313,6 +313,9 @@ start_database() {   # the PostgreSQL of --databases, filled by `database copy` 
     -e FERROFIN_DATA_DIR=/config -e FERROFIN_DATABASE_TO_PASSWORD=parity "$FERROFIN_IMAGE" \
     database copy --to postgres --to-host "$(cat "$D/host")" --to-user postgres --to-name ferrofin > "$OUT/copy/copy.log" 2>&1 \
     || { reason "database copy failed: $(tail -n1 "$OUT/copy/copy.log")"; return 1; }
+  # `database copy` leaves the tables without statistics, and a list then takes minutes until autovacuum
+  # reaches them. This line goes once the copy gathers them itself (gl-652).
+  database_exec psql -U postgres -d ferrofin -qc ANALYZE >&2 || { reason "cannot analyze the database"; return 1; }
   database_exec createdb -U postgres -T ferrofin pristine >&2 || { reason "cannot snapshot the database"; return 1; }
 }
 

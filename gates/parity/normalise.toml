@@ -94,7 +94,8 @@ reason = "Each server stamps the time the harness's device was last active on it
 paths = ["RequestReceptionTime", "ResponseTransmissionTime", "StartDate", "EndDate", "PinExpirationDate", "DateAdded",
          "LastUpdatedAt", "Items[].Date"]
 kind = "opaque"
-requests = ["GetUtcTime", "GetGuideInfo", "ForgotPassword", "InitiateQuickConnect", "SyncPlayCreateGroup", "GetLogEntries"]
+requests = ["GetUtcTime", "GetGuideInfo", "ForgotPassword", "InitiateQuickConnect", "SyncPlayCreateGroup", "GetLogEntries",
+            "filter.log.*"]
 reason = "The server's clock at the request (the guide's window starts now, a PIN or a Quick Connect code expires from now, the activity log records the sign-in)."
 
 [[rule]]
