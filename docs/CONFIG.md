@@ -428,10 +428,50 @@ them.
 - A text longer than about 2,700 bytes may not fit one of PostgreSQL's indexes. On the way to
   PostgreSQL the command warns about each such column and tries; if PostgreSQL refuses the row, the
   copy stops and names it.
+- **After the rows are in PostgreSQL the command has it collect statistics on them** (`ANALYZE`), and
+  so does a restore of a backup. Without them a list of a large library can take longer than a
+  minute. If that fails the command says so; the copy is good all the same, and PostgreSQL collects
+  them by itself within minutes.
 - Run it as the user the server runs as, who then owns the new SQLite file.
 
 Only the database is copied. Everything else, such as artwork and settings files, stays in the data
 directory, which the server needs with either database.
+
+### Backups on PostgreSQL
+
+**Dashboard → Backups** works on PostgreSQL as it does on SQLite. The archive holds the database as a
+SQLite file either way, so one made on PostgreSQL restores on a server that runs on SQLite, and the
+other way round.
+
+- **A backup holds one moment of the database**, and the server goes on reading and writing
+  meanwhile. It needs free space in the data directory: twice what the tables and indexes take on
+  the PostgreSQL server, and at least 5 GiB.
+- **A restore replaces the rows of Ferrofin's tables in one transaction**, then the settings and
+  other files. If it fails or is killed while the rows go in, the database and the files stay as
+  they were, the server starts on them, and the activity log (**Dashboard → Activity**) says so. If
+  it is killed or loses PostgreSQL at the commit or after it, the server can have the backup's rows
+  and only some of its files. The activity log says so there too, and restoring the backup again
+  completes it. Until the rows are in, the PostgreSQL server holds the old and the new ones, so it
+  needs room for both.
+- **No other server may use the database during a restore**, such as the old one in a rolling update.
+  The restore waits 5 seconds for another server's connections to end, and as long for another
+  program that holds a lock on a table. Then it gives up and changes nothing.
+- **PostgreSQL takes a backup that version 1.7.0 or a later one made**, but none whose database is
+  newer than the server knows. Restore an older one on a server that runs on SQLite, start this
+  release there once, then [copy the database](#copying-the-database-to-postgresql-and-back).
+
+When the PostgreSQL database itself is lost, the server does not start on the empty one that takes
+its place, so there is no dashboard to restore from. `ferrofin-server database restore` fills that
+database from a backup. Run it with the server's own settings, and with the server stopped:
+
+```bash
+ferrofin-server --data-dir /var/lib/ferrofin database restore \
+  /var/lib/ferrofin/data/backups/ferrofin-backup-20260101-000000.zip
+```
+
+The database has to exist and to be empty; the command creates the tables. It restores the database
+alone, not the settings and other files in the backup. To bring those back as well, start the server
+afterwards and restore the same backup from the dashboard.
 
 ## Library & database
 

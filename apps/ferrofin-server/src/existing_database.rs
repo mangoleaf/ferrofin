@@ -11,8 +11,8 @@
 //! Jellyfin runs the check when `IsStartupWizardCompleted` is true, the start
 //! mode is `MediaServer` and no `--restore-archive` is pending. Ferrofin has no
 //! start modes — every start is a media-server start — so that condition always
-//! holds. It has no `--restore-archive` either: its only restore is the one
-//! `POST /Backup/Restore` schedules, which [`crate::serve_once`] applies before
+//! holds. It has no `--restore-archive` either: the only restore at a start is the
+//! one `POST /Backup/Restore` schedules, which [`crate::serve_once`] applies before
 //! this check runs. Jellyfin skips the check for a pending restore only because
 //! the restore replaces the database later in its startup; here it already has,
 //! so the check reads the restored database instead of being skipped. A

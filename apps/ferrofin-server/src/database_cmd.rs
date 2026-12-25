@@ -1,5 +1,8 @@
 //! `ferrofin-server database copy`: copies a stopped install's database from
-//! its SQLite file to a PostgreSQL database, or back.
+//! its SQLite file to a PostgreSQL database, or back. `ferrofin-server database
+//! restore`: fills an empty PostgreSQL database with the one in a backup archive,
+//! for an install that lost its own and cannot start without it, to restore the
+//! backup from the dashboard.
 //!
 //! The copy is [`ferrofin_db::copy`]; this file holds the subcommand's
 //! arguments, the settings of the target and what the command prints. The
@@ -8,14 +11,14 @@
 //! password has no flag, for the reason the server's has none.
 
 use std::cell::Cell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use ferrofin_db::DbError;
-use ferrofin_db::copy::CopyReport;
+use ferrofin_db::copy::{CopyReport, Existing};
 use ferrofin_db::postgres::setting;
 
-use crate::config::{Config, DatabaseFlags, DatabaseSettings, Env, EnvProvider};
+use crate::config::{Config, DatabaseBackend, DatabaseFlags, DatabaseSettings, Env, EnvProvider};
 
 /// The `database` subcommand's arguments.
 #[derive(Debug, Clone, clap::Args)]
@@ -31,6 +34,19 @@ pub enum DatabaseCommand {
     /// Copy the database of a stopped server to PostgreSQL, or from PostgreSQL
     /// into a new SQLite file, and check that both hold the same rows.
     Copy(CopyArgs),
+    /// Fill the empty PostgreSQL database of a stopped server with the database
+    /// of a backup, after the server lost its own. The settings and other files
+    /// in the backup are not restored.
+    Restore(RestoreArgs),
+}
+
+/// The `database restore` subcommand's arguments. The target is the PostgreSQL
+/// database the server would run on.
+#[derive(Debug, Clone, clap::Args)]
+pub struct RestoreArgs {
+    /// The backup, a `.zip` file that the dashboard made.
+    #[arg(value_name = "ARCHIVE")]
+    pub archive: PathBuf,
 }
 
 /// The `database copy` subcommand's arguments: where to copy to, and how to
@@ -93,16 +109,57 @@ const PATIENCE: &str = "A large library takes minutes, and nothing is kept befor
 /// Runs the `database` subcommand `args` names on `config`'s install.
 ///
 /// # Errors
-/// Returns what stopped the copy: settings that name no target, a server that
-/// is running, or the copy's own error
+/// Returns what stopped it: settings that name no target, a server that is
+/// running, an archive that cannot be restored, or the copy's own error
 /// ([`ferrofin_db::copy::sqlite_to_postgres`],
-/// [`ferrofin_db::copy::postgres_to_sqlite`]).
+/// [`ferrofin_db::copy::postgres_to_sqlite`],
+/// [`ferrofin_db::copy::archive::restore`]).
 pub async fn run(config: &Config, args: &DatabaseArgs) -> anyhow::Result<()> {
     crate::export_cmd::log_warnings_to_stderr();
     for warning in &config.load_warnings {
         tracing::warn!("{warning}");
     }
-    let DatabaseCommand::Copy(args) = &args.command;
+    match &args.command {
+        DatabaseCommand::Copy(args) => copy(config, args).await,
+        DatabaseCommand::Restore(args) => restore(config, &args.archive).await,
+    }
+}
+
+/// `database restore`: fills `config`'s empty PostgreSQL database.
+async fn restore(config: &Config, archive: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        config.database.backend == DatabaseBackend::Postgres,
+        "this command fills a PostgreSQL database, and {} is `sqlite`; restore a backup of a \
+         server on SQLite from its dashboard",
+        setting("backend")
+    );
+    let target = config.database.postgres()?;
+    let backup = archive.display();
+    anyhow::ensure!(archive.is_file(), "there is no backup at {backup}");
+    crate::export_cmd::refuse_running(config).await?;
+    println!("Restoring the database in {backup} into PostgreSQL. {PATIENCE}");
+    let failed = || format!("could not restore {backup}");
+    let extracted =
+        ferrofin_core::backup::archived_database(archive, &crate::boot_tree_roots(config))
+            .with_context(failed)?;
+    let report = ferrofin_db::copy::archive::restore(
+        &extracted.path(),
+        &target,
+        Existing::Refuse,
+        ferrofin_health::build_version(),
+    )
+    .await
+    .with_context(failed)?;
+    let source = format!("the database in {backup}");
+    print!("{}", summary(&report, &source, "the PostgreSQL database"));
+    println!(
+        "The settings and other files in the backup were not restored. Start the server to go on."
+    );
+    Ok(())
+}
+
+/// `database copy`: copies `config`'s database to the target `args` name.
+async fn copy(config: &Config, args: &CopyArgs) -> anyhow::Result<()> {
     let target = target(args, &EnvProvider)?;
     anyhow::ensure!(
         config.database.backend != target.backend,
@@ -296,7 +353,9 @@ mod tests {
         let Some(Command::Database(args)) = cli.command else {
             panic!("another command");
         };
-        let DatabaseCommand::Copy(args) = args.command;
+        let DatabaseCommand::Copy(args) = args.command else {
+            panic!("another command");
+        };
         target(&args, &Vars(vars.iter().copied().collect()))
     }
 

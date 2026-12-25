@@ -47,6 +47,14 @@ pub fn schema_head() -> i64 {
 /// has to export.
 pub const STARTED_KEY: &str = "started_by";
 
+/// How long the health check waits for PostgreSQL to answer. Kubernetes gives up
+/// a probe of the chart after 5 seconds, and a server in the same network answers
+/// in milliseconds. Without it a server that hangs would hold the check for the
+/// reader pool's 30 seconds.
+///
+/// FLAGGED as a candidate setting: 1 to 4 seconds, default 3.
+const HEALTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// A `BaseItems` row projected down to what the inherited-images walk and
 /// the Episode/Season/Audio parent blocks of the DTO service read off a
 /// parent: its kind, the three ids the walk follows, the album-artist name
@@ -1312,16 +1320,24 @@ impl Database {
     /// Checks that a reader connection can be had and answers a query: the
     /// `/health` and `/health/ready` probe (upstream
     /// `DbContextFactoryHealthCheck`, which asks `CanConnectAsync`). It never
-    /// touches the writer, so a long write cannot fail it. It waits at most
-    /// the reader pool's acquire timeout, which is not set here (sqlx's
-    /// default, 30 s).
+    /// touches the writer, so a long write cannot fail it. On SQLite it waits at
+    /// most the reader pool's acquire timeout, which is not set here (sqlx's
+    /// default, 30 s), and on PostgreSQL at most [`HEALTH_TIMEOUT`].
     ///
     /// # Errors
     ///
     /// Returns the error when no connection can be acquired (the pool is
     /// closed, or saturated past its acquire timeout) or the query fails.
     pub async fn can_connect(&self) -> Result<()> {
-        sql::query("SELECT 1").execute(&self.pool).await?;
+        let answer = sql::query("SELECT 1").execute(&self.pool);
+        match self.backend {
+            BackendParts::Sqlite(_) => answer.await?,
+            BackendParts::Postgres => tokio::time::timeout(HEALTH_TIMEOUT, answer)
+                .await
+                .map_err(|_| crate::DbError::Postgres {
+                    reason: format!("it did not answer within {} s", HEALTH_TIMEOUT.as_secs()),
+                })??,
+        };
         Ok(())
     }
 
@@ -1330,7 +1346,9 @@ impl Database {
     /// The composition root calls this when a server lifetime ends so that an
     /// in-process restart reopens the file with NO connection from the previous
     /// host still holding it (a lingering connection closing later would
-    /// checkpoint its stale WAL over a freshly restored database). Idempotent.
+    /// checkpoint its stale WAL over a freshly restored database). It also waits,
+    /// however long that takes, for a backup or a vacuum that is running.
+    /// Idempotent.
     pub async fn close(&self) {
         self.pool.close().await;
         self.writer.close().await;
@@ -1339,6 +1357,10 @@ impl Database {
             // After the writer, whose commits start checkpoints. It waits for a
             // running one, and the checkpoint task ends with it.
             sqlite.checkpointer.close().await;
+        } else if self.try_maintenance_turn().is_none() {
+            // They have a connection of their own there. Minutes for a large library.
+            tracing::info!("waiting for the running backup or vacuum of the database to finish");
+            drop(self.maintenance.lock().await);
         }
     }
 
@@ -1457,18 +1479,71 @@ impl Database {
     /// the database is not SQLite.
     pub async fn snapshot_to(&self, dest: &std::path::Path) -> Result<()> {
         let sqlite = self.backend.sqlite()?;
-        let _turn = if let Ok(turn) = Arc::clone(&self.maintenance).try_lock_owned() {
-            turn
-        } else {
-            // A vacuum of a large database can take minutes: say why the
-            // backup is not copying yet.
-            tracing::info!("database snapshot waiting for database maintenance to finish");
-            Arc::clone(&self.maintenance).lock_owned().await
-        };
+        let _turn = self.snapshot_turn().await;
         sqlx::query(sqlx::AssertSqlSafe(vacuum_into(dest)))
             .execute(&sqlite.snapshotter)
             .await?;
         Ok(())
+    }
+
+    /// The maintenance turn for a snapshot, once it is free.
+    async fn snapshot_turn(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        if let Some(turn) = self.try_maintenance_turn() {
+            return turn;
+        }
+        // A vacuum of a large database can take minutes: say why the
+        // backup is not copying yet.
+        tracing::info!("database snapshot waiting for database maintenance to finish");
+        Arc::clone(&self.maintenance).lock_owned().await
+    }
+
+    /// Writes the database, as it is at one moment, into a new SQLite file at
+    /// `dest` for a backup archive of a server of `build`. On SQLite that is
+    /// [`Database::snapshot_to`]. On PostgreSQL every table is copied and read
+    /// back, on a connection of its own, while reads and writes go on; it takes
+    /// the maintenance turn as well.
+    ///
+    /// # Errors
+    /// As [`Database::snapshot_to`], and on PostgreSQL as
+    /// [`postgres_to_sqlite`](crate::copy::postgres_to_sqlite).
+    pub async fn backup_to(&self, dest: &std::path::Path, build: &str) -> Result<()> {
+        let options = match &self.writer {
+            Pool::Sqlite(_) => return self.snapshot_to(dest).await,
+            Pool::Postgres(writer) | Pool::PostgresWriter(writer) => writer.connect_options(),
+        };
+        let turn = self.snapshot_turn().await;
+        if self.is_closed() {
+            return Err(sqlx::Error::PoolClosed.into());
+        }
+        let (dest, build) = (dest.to_owned(), build.to_owned());
+        let runtime = tokio::runtime::Handle::current();
+        // Off the workers, which answer requests: it hashes every value it copies.
+        tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            runtime.block_on(crate::copy::archive::snapshot(&options, &dest, &build))
+        })
+        .await
+        .map_err(|error| sqlx::Error::Io(std::io::Error::other(error)))?
+    }
+
+    /// The bytes that the tables in Ferrofin's schema of a PostgreSQL database
+    /// take there, with their indexes and the long values stored apart from
+    /// them, and 0 on SQLite.
+    ///
+    /// # Errors
+    /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the query fails.
+    pub async fn postgres_table_bytes(&self) -> Result<i64> {
+        let (Pool::Postgres(pool) | Pool::PostgresWriter(pool)) = &self.pool else {
+            return Ok(0);
+        };
+        Ok(sqlx::query_scalar(
+            "SELECT COALESCE(SUM(pg_total_relation_size(t.oid)), 0)::bigint
+             FROM pg_class AS t
+             JOIN pg_namespace AS n ON n.oid = t.relnamespace AND n.nspname = current_schema()
+             WHERE t.relkind = 'r'",
+        )
+        .fetch_one(pool)
+        .await?)
     }
 
     /// The database's maintenance turn when it is free, `None` while a
