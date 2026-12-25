@@ -3,7 +3,8 @@
 //! (`FillMissingEpisodeNumbersFromPath`), from a multi-episode NFO, whose
 //! `<episodedetails>` blocks are sorted by episode number first (PR 17805),
 //! and never ending before the episode starts
-//! (`EpisodeMetadataService.BeforeSaveInternal`).
+//! (`EpisodeMetadataService.BeforeSaveInternal`). And the air date and year of
+//! an episode named by its date.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -116,6 +117,29 @@ async fn episode(db: &Database) -> (String, Option<i64>, Option<i64>) {
         .and_then(|d| serde_json::from_str::<serde_json::Value>(&d).ok())
         .and_then(|d| d.get("IndexNumberEnd").and_then(serde_json::Value::as_i64));
     (name, index, end)
+}
+
+/// The scanned episode's air date and year.
+async fn air_date(db: &Database) -> (Option<String>, Option<i64>) {
+    sqlx::query_as(
+        r#"SELECT date("PremiereDate"), "ProductionYear" FROM "BaseItems"
+           WHERE "Type" LIKE '%.Episode'"#,
+    )
+    .fetch_one(db.pool())
+    .await
+    .expect("the episode was stored")
+}
+
+/// Stores `date` as the scanned episode's air date, with its year.
+async fn set_air_date(db: &Database, date: Option<&str>) {
+    sqlx::query(
+        r#"UPDATE "BaseItems" SET "PremiereDate" = ?1, "ProductionYear" = CAST(strftime('%Y', ?1) AS INTEGER)
+           WHERE "Type" LIKE '%.Episode'"#,
+    )
+    .bind(date)
+    .execute(db.writer())
+    .await
+    .expect("set the air date");
 }
 
 /// Sonarr writes a multi-episode NFO highest episode first; the episode is
@@ -350,4 +374,67 @@ async fn replace_all_keeps_an_absolute_series_episode_number(#[case] file: &str)
         .expect("unlock the episode");
     replace_all(&scanner).await;
     assert_eq!(episode(&db).await.1, Some(12), "replaced again");
+}
+
+/// A first scan gives an episode named by its date the air date and year of
+/// its file name, and so does "Replace all metadata", whatever it was stored
+/// with since, where Jellyfin's merge erases both. What an NFO names still
+/// wins, and no other name gives a date.
+#[rstest::rstest]
+#[case::by_date("Show 2024-03-01.mkv", "", (Some("2024-03-01"), Some(2024)))]
+#[case::nfo_date(
+    "Show 2024-03-01.mkv",
+    "<aired>2023-12-31</aired>",
+    (Some("2023-12-31"), Some(2023))
+)]
+#[case::nfo_year("Show 2024-03-01.mkv", "<year>2023</year>", (Some("2024-03-01"), Some(2023)))]
+#[case::numbered("Show S01E03.mkv", "", (None, None))]
+#[tokio::test]
+async fn replace_all_takes_the_air_date_from_the_file_name(
+    #[case] file: &str,
+    #[case] nfo: &str,
+    #[case] (date, year): (Option<&str>, Option<i64>),
+    #[values("aired", "absolute")] order: &str,
+) {
+    let expected = (date.map(str::to_owned), year);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let nfo = format!("<episodedetails><title>T</title>{nfo}</episodedetails>");
+    let (scanner, db) = episode_library_saving(tmp.path(), file, Some(&nfo), &[]).await;
+    std::fs::write(
+        tmp.path().join("tv/Show/tvshow.nfo"),
+        format!("<tvshow><title>Show</title><displayorder>{order}</displayorder></tvshow>"),
+    )
+    .expect("series nfo");
+    scanner.scan_all().await.expect("first scan");
+    assert_eq!(air_date(&db).await, expected, "the first scan");
+
+    replace_all(&scanner).await;
+    assert_eq!(air_date(&db).await, expected, "replaced");
+
+    for stored in [None, Some("2020-05-05 00:00:00")] {
+        set_air_date(&db, stored).await;
+        replace_all(&scanner).await;
+        assert_eq!(air_date(&db).await, expected, "stored {stored:?}, replaced");
+    }
+}
+
+/// A locked episode keeps the air date it has, also none.
+#[rstest::rstest]
+#[case::none(None)]
+#[case::another(Some("2020-05-05"))]
+#[tokio::test]
+async fn replace_all_leaves_a_locked_episodes_air_date(#[case] stored: Option<&str>) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (scanner, db) =
+        episode_library_saving(tmp.path(), "Show 2024-03-01.mkv", Some(NUMBERLESS_NFO), &[]).await;
+    scanner.scan_all().await.expect("first scan");
+    set_air_date(&db, stored).await;
+    sqlx::query(r#"UPDATE "BaseItems" SET "IsLocked" = 1 WHERE "Type" LIKE '%.Episode'"#)
+        .execute(db.writer())
+        .await
+        .expect("lock the episode");
+    let before = air_date(&db).await;
+
+    replace_all(&scanner).await;
+    assert_eq!(air_date(&db).await, before);
 }
