@@ -28,6 +28,17 @@ What PostgreSQL does not change:
   files in it, with either database.
 - **The clients stay the same.** They use the same API, with either database.
 
+One thing differs: PostgreSQL cannot index a very long text, so Ferrofin does not store it there.
+The limit is about 2,600 bytes for a tag or a provider ID. It is about half of that for the name of
+an item, person, genre or studio, because each is stored twice, once for sorting.
+
+- **A scan** leaves out that one text and keeps the rest of the item. A title or an album gets the
+  name of its file or folder instead. The log has one warning per scan, "texts too long for
+  PostgreSQL were left out", with the number of items and the first of them.
+- **An `.nfo` file** that Ferrofin writes for such an item afterwards does not have the text either,
+  even if it was read from that file.
+- **An app** that sends such a text gets an error.
+
 ## What it needs
 
 - **PostgreSQL 17 or later.**
