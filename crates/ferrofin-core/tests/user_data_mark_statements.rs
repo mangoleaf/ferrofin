@@ -25,7 +25,7 @@ use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
-use ferrofin_db::test_support::test_db;
+use ferrofin_db::test_support::{is_sqlite, test_db};
 use ferrofin_traits::configuration::ServerConfigurationManager;
 use ferrofin_traits::library::{LibraryManager, UserDataManager};
 use ferrofin_traits::persistence::{ItemCountService, ItemPersistenceService as _, ItemRepository};
@@ -186,27 +186,29 @@ async fn a_series_mark_reads_its_episodes_together() {
         .await;
         let dto = dto.expect("mark");
         assert_eq!(dto.played, played, "the series' rolled-up state");
-        assert_eq!(
-            count(&statements, r#"INSERT INTO "UserData""#),
-            2 * EPISODES,
-            "each episode under its series-derived key and its own id"
-        );
-        assert_eq!(
-            count(&statements, r#"UPDATE "UserData" SET "AudioStreamIndex""#),
-            EPISODES,
-            "each episode's retired keys"
-        );
-        assert_eq!(count(&statements, "identity_ids"), 1, "key reads");
-        assert_eq!(
-            count(&statements, r#"x."PrimaryVersionId" = b."Id""#),
-            1,
-            "version checks"
-        );
-        assert_eq!(
-            count(&statements, r#"SELECT * FROM "UserData""#),
-            2,
-            "the episodes' rows, then the series' own for the answer"
-        );
+        if is_sqlite(&db) {
+            assert_eq!(
+                count(&statements, r#"INSERT INTO "UserData""#),
+                2 * EPISODES,
+                "each episode under its series-derived key and its own id"
+            );
+            assert_eq!(
+                count(&statements, r#"UPDATE "UserData" SET "AudioStreamIndex""#),
+                EPISODES,
+                "each episode's retired keys"
+            );
+            assert_eq!(count(&statements, "identity_ids"), 1, "key reads");
+            assert_eq!(
+                count(&statements, r#"x."PrimaryVersionId" = b."Id""#),
+                1,
+                "version checks"
+            );
+            assert_eq!(
+                count(&statements, r#"SELECT * FROM "UserData""#),
+                2,
+                "the episodes' rows, then the series' own for the answer"
+            );
+        }
         for (number, &episode) in (1..).zip(&episodes) {
             let data = manager
                 .get_user_data_dto(episode, user)

@@ -7899,18 +7899,16 @@ pub(crate) async fn seed_presentation_key(db: &Database, id: Uuid, key: &str) {
         .expect("seed presentation key");
 }
 
-/// Test-only: makes every delete of row `id` abort (a `BEFORE DELETE`
-/// trigger), to prove a failed delete leaves everything as it was.
+/// Test-only: makes every delete of row `id` fail, to prove a failed delete
+/// leaves everything as it was.
 #[cfg(test)]
 pub(crate) async fn fail_deletes_of(db: &Database, id: Uuid) {
-    sql::query(sql::AssertSqlSafe(format!(
-        r#"CREATE TRIGGER "TestFailDelete" BEFORE DELETE ON "BaseItems"
-           WHEN old."Id" = '{}' BEGIN SELECT RAISE(ABORT, 'injected'); END"#,
-        guid_to_db(id)
-    )))
-    .execute(db.writer())
-    .await
-    .expect("trigger");
+    ferrofin_db::test_support::writes::refuse_writes(
+        db,
+        r#"DELETE ON "BaseItems""#,
+        &format!(r#"OLD."Id" = '{}'"#, guid_to_db(id)),
+    )
+    .await;
 }
 
 /// One owned video's planned copy from its owner
@@ -8668,6 +8666,9 @@ async fn write_owned_relations(
 }
 #[cfg(test)]
 mod tests {
+    use ferrofin_db::test_support::writes::{
+        allow_writes, record_table_writes, refuse_writes, take_writes,
+    };
     use ferrofin_model::data::BaseItemKind;
     use ferrofin_traits::persistence::{ItemPersistenceService, LinkedChildrenService};
     use uuid::Uuid;
@@ -9343,13 +9344,7 @@ mod tests {
         let svc = FerrofinItemPersistenceService::new(db.clone());
         svc.delete_items(&[item]).await.unwrap();
         seed_item(&db, item, BaseItemKind::Movie).await;
-        sql::query(
-            r#"CREATE TRIGGER FailRetainedDelete BEFORE DELETE ON "UserData"
-            BEGIN SELECT RAISE(ABORT, 'injected'); END"#,
-        )
-        .execute(db.writer())
-        .await
-        .unwrap();
+        refuse_writes(&db, r#"DELETE ON "UserData""#, "TRUE").await;
         let row = crate::test_support::fetch_item(&db, item).await;
         assert!(svc.reattach_user_data(&row).await.is_err());
         let owners: Vec<String> = sql::query_scalar(r#"SELECT "ItemId" FROM "UserData""#)
@@ -9357,10 +9352,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(owners, vec![super::PLACEHOLDER_ID]);
-        sql::query("DROP TRIGGER FailRetainedDelete")
-            .execute(db.writer())
-            .await
-            .unwrap();
+        allow_writes(&db).await;
         // Simultaneous retries serialize and consume the snapshot only once.
         let (first, second) =
             tokio::join!(svc.reattach_user_data(&row), svc.reattach_user_data(&row));
@@ -9769,7 +9761,7 @@ mod tests {
                 .await
                 .is_none()
         );
-        let rows: Vec<(String, i64, Option<String>)> = sql::query_as(
+        let rows: Vec<(String, bool, Option<String>)> = sql::query_as(
             r#"SELECT "ItemId", "Played", "RetentionDate" FROM "UserData"
                WHERE "UserId" = ?1 AND "CustomDataKey" = ?2"#,
         )
@@ -9780,7 +9772,7 @@ mod tests {
         .expect("read retained history");
         assert_eq!(rows.len(), 1, "history must survive deletion");
         assert_eq!(rows[0].0, super::PLACEHOLDER_ID);
-        assert_eq!(rows[0].1, 1);
+        assert!(rows[0].1);
         assert!(rows[0].2.is_some());
     }
 
@@ -9820,7 +9812,7 @@ mod tests {
             .reattach_user_data(&row)
             .await
             .expect("reattach");
-        let (owner, played, retention): (String, i64, Option<String>) = sql::query_as(
+        let (owner, played, retention): (String, bool, Option<String>) = sql::query_as(
             r#"SELECT "ItemId", "Played", "RetentionDate" FROM "UserData"
                WHERE "UserId" = ?1"#,
         )
@@ -9829,7 +9821,7 @@ mod tests {
         .await
         .expect("read history");
         assert_eq!(owner, guid_to_db(item), "match the user-data key");
-        assert_eq!(played, 1);
+        assert!(played);
         assert!(retention.is_none(), "clear retention on reattachment");
     }
 
@@ -12439,18 +12431,17 @@ mod tests {
         );
     }
 
-    /// Observe real SQLite mutations: identical final values alone would miss
+    /// Observe the writes themselves: identical final values alone would miss
     /// a DELETE/INSERT replacement or an unconditional UPDATE.
     async fn image_writes(db: &ferrofin_db::Database) -> Vec<(String, String)> {
-        let rows = sql::query_as(r#"SELECT "Op", "ImageId" FROM "TestImageWrites" ORDER BY rowid"#)
-            .fetch_all(db.pool())
-            .await
-            .unwrap();
-        sql::query(r#"DELETE FROM "TestImageWrites""#)
-            .execute(db.writer())
-            .await
-            .unwrap();
-        rows
+        let writes = take_writes(db).await;
+        writes
+            .into_iter()
+            .map(|(event, id)| {
+                let (op, _) = event.split_once(' ').expect("an event names its table");
+                (op.to_owned(), id.expect("image id"))
+            })
+            .collect()
     }
 
     /// The batched image write and read: each item gets its own list, in one
@@ -12515,19 +12506,7 @@ mod tests {
         let svc = FerrofinItemPersistenceService::new(db.clone());
         let item = Uuid::new_v4();
         seed_item(&db, item, BaseItemKind::Person).await;
-        sql::query(r#"CREATE TABLE "TestImageWrites" ("Op" TEXT, "ImageId" TEXT)"#)
-            .execute(db.writer())
-            .await
-            .unwrap();
-        for (op, row) in [("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")] {
-            sql::query(sql::AssertSqlSafe(format!(
-                r#"CREATE TRIGGER "TestImage_{op}" AFTER {op} ON "BaseItemImageInfos"
-                   BEGIN INSERT INTO "TestImageWrites" VALUES ('{op}', {row}."Id"); END"#
-            )))
-            .execute(db.writer())
-            .await
-            .unwrap();
-        }
+        record_table_writes(&db, "BaseItemImageInfos", r#"ROW."Id""#).await;
         let primary = ItemImageInfo {
             path: "/metadata/person/primary.jpg".to_owned(),
             image_type: ImageType::Primary,
@@ -12895,15 +12874,14 @@ mod tests {
 
         // A parent row gone with foreign keys off, as an adopted database can
         // hold: its link would fail the key, so it is skipped.
-        let pragma = |on: &'static str| sql::query(on).execute(db.writer());
-        pragma("PRAGMA foreign_keys = OFF").await.expect("fk off");
+        ferrofin_db::test_support::writes::check_foreign_keys(&db, false).await;
         sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?1 WHERE "Id" = ?2"#)
             .bind(guid_to_db(Uuid::new_v4()))
             .bind(guid_to_db(dangling))
             .execute(db.writer())
             .await
             .expect("dangling parent");
-        pragma("PRAGMA foreign_keys = ON").await.expect("fk on");
+        ferrofin_db::test_support::writes::check_foreign_keys(&db, true).await;
 
         svc.set_parent_ancestors(&[item, orphan, dangling])
             .await
@@ -13067,16 +13045,18 @@ mod tests {
             .expect("locked save");
         assert_eq!(names(episode).await.0.as_deref(), Some("Show"));
 
-        // Both pushes stay on their parent-id index.
-        for (sql, index) in [
-            (super::CHILD_SERIES_NAME_SQL, "IX_BaseItems_SeriesId"),
-            (super::CHILD_SEASON_NAME_SQL, "IX_BaseItems_SeasonId"),
-        ] {
-            let plan = query_plan(&db, sql, 2).await;
-            assert!(
-                plan.iter().any(|detail| detail.contains(index)),
-                "{sql}: {plan:?}"
-            );
+        if ferrofin_db::test_support::is_sqlite(&db) {
+            // Both pushes stay on their parent-id index.
+            for (sql, index) in [
+                (super::CHILD_SERIES_NAME_SQL, "IX_BaseItems_SeriesId"),
+                (super::CHILD_SEASON_NAME_SQL, "IX_BaseItems_SeasonId"),
+            ] {
+                let plan = query_plan(&db, sql, 2).await;
+                assert!(
+                    plan.iter().any(|detail| detail.contains(index)),
+                    "{sql}: {plan:?}"
+                );
+            }
         }
     }
 
@@ -14865,7 +14845,7 @@ mod tests {
         svc.set_primary_version_id(alt, Some(primary))
             .await
             .expect("link");
-        let links: Vec<(String, String, i64)> =
+        let links: Vec<(String, String, i32)> =
             sql::query_as(r#"SELECT "ParentId", "ChildId", "ChildType" FROM "LinkedChildren""#)
                 .fetch_all(db.pool())
                 .await
@@ -16743,11 +16723,7 @@ mod tests {
                 .await
                 .expect("user data");
         assert_eq!(user_data, vec![(guid_to_db(to), to.to_string())]);
-        let broken: Vec<(String, i64, String, i64)> = sql::query_as("PRAGMA foreign_key_check")
-            .fetch_all(db.pool())
-            .await
-            .expect("check");
-        assert!(broken.is_empty(), "{broken:?}");
+        ferrofin_db::test_support::writes::assert_foreign_keys(&db).await;
         assert!(
             svc.rekey_items(&moves[..1])
                 .await
@@ -16770,10 +16746,7 @@ mod tests {
                WHERE "ChildId" <> '{}'"#,
             guid_to_db(episode)
         );
-        sql::query(sql::AssertSqlSafe(refuse))
-            .execute(db.writer())
-            .await
-            .expect("index");
+        ferrofin_db::test_support::writes::run_ddl(&db, &refuse).await;
         let video = crate::item_type_lookup::stored_type_name(BaseItemKind::Video).expect("type");
         let moves = [episode, extra].map(|from| ItemRekey {
             from,
@@ -16897,7 +16870,7 @@ mod tests {
                 .await
                 .is_none()
         );
-        let mut user_data: Vec<(String, String, String, i64)> = sql::query_as(
+        let mut user_data: Vec<(String, String, String, i32)> = sql::query_as(
             r#"SELECT "ItemId", "UserId", "CustomDataKey", "PlayCount" FROM "UserData""#,
         )
         .fetch_all(db.pool())
@@ -16937,11 +16910,7 @@ mod tests {
             crate::test_support::fetch_item(&db, extra).await.owner_id,
             Some(guid_to_db(target))
         );
-        let broken: Vec<(String, i64, String, i64)> = sql::query_as("PRAGMA foreign_key_check")
-            .fetch_all(db.pool())
-            .await
-            .expect("check");
-        assert!(broken.is_empty(), "{broken:?}");
+        ferrofin_db::test_support::writes::assert_foreign_keys(&db).await;
         assert!(
             svc.rekey_items(&[ItemRekey {
                 to: Uuid::from_u128(0x98),
@@ -16999,11 +16968,7 @@ mod tests {
             extra,
         };
         assert_eq!(svc.rekey_items(&[merge]).await.expect("fold").len(), 1);
-        let broken: Vec<(String, i64, String, i64)> = sql::query_as("PRAGMA foreign_key_check")
-            .fetch_all(db.pool())
-            .await
-            .expect("check");
-        assert!(broken.is_empty(), "{broken:?}");
+        ferrofin_db::test_support::writes::assert_foreign_keys(&db).await;
         db
     }
 
@@ -17014,10 +16979,10 @@ mod tests {
         kept: Uuid,
     ) -> (
         (Option<String>, Option<String>, Option<String>),
-        Vec<(String, String, i64)>,
+        Vec<(String, String, i32)>,
     ) {
         let row = crate::test_support::fetch_item(db, kept).await;
-        let mut links: Vec<(String, String, i64)> =
+        let mut links: Vec<(String, String, i32)> =
             sql::query_as(r#"SELECT "ParentId", "ChildId", "ChildType" FROM "LinkedChildren""#)
                 .fetch_all(db.pool())
                 .await
@@ -17214,7 +17179,7 @@ mod tests {
             extra: false,
         };
         assert_eq!(svc.rekey_items(&[merge]).await.expect("fold").len(), 1);
-        let rows: Vec<(String, String, i64)> =
+        let rows: Vec<(String, String, i32)> =
             sql::query_as(r#"SELECT "ItemId", "CustomDataKey", "PlayCount" FROM "UserData""#)
                 .fetch_all(db.pool())
                 .await
@@ -17223,23 +17188,39 @@ mod tests {
     }
 
     /// `user`'s user-data rows of `item`: each key and its nine user fields
-    /// as one JSON array, sorted by key.
+    /// as one text, sorted by key.
     async fn user_fields(
         db: &ferrofin_db::Database,
         item: Uuid,
         user: Uuid,
     ) -> Vec<(String, String)> {
-        sql::query_as(
-            r#"SELECT "CustomDataKey", json_array("AudioStreamIndex", "IsFavorite",
-                 "LastPlayedDate", "Likes", "PlaybackPositionTicks", "PlayCount", "Played",
-                 "Rating", "SubtitleStreamIndex")
+        type Row = (
+            String,
+            Option<i32>,
+            bool,
+            Option<String>,
+            Option<bool>,
+            i64,
+            i32,
+            bool,
+            Option<f64>,
+            Option<i32>,
+        );
+        let rows: Vec<Row> = sql::query_as(
+            r#"SELECT "CustomDataKey", "AudioStreamIndex", "IsFavorite", "LastPlayedDate",
+                 "Likes", "PlaybackPositionTicks", "PlayCount", "Played", "Rating",
+                 "SubtitleStreamIndex"
                FROM "UserData" WHERE "ItemId" = ?1 AND "UserId" = ?2 ORDER BY 1"#,
         )
         .bind(guid_to_db(item))
         .bind(guid_to_db(user))
         .fetch_all(db.pool())
         .await
-        .expect("user data")
+        .expect("user data");
+        // The key leaves the row first, so the text is the nine fields alone.
+        rows.into_iter()
+            .map(|mut row| (std::mem::take(&mut row.0), format!("{row:?}")))
+            .collect()
     }
 
     /// A fold leaves each user's rows of the kept item agreeing with the row

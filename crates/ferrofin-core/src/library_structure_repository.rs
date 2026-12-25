@@ -428,13 +428,7 @@ pub(crate) async fn ancestors_of(db: &Database, item: Uuid) -> Vec<String> {
 /// Test-only: makes every delete of a `BaseItems` row fail while `on`.
 #[cfg(test)]
 pub(crate) async fn fail_item_deletes(db: &Database, on: bool) {
-    let sql = if on {
-        r#"CREATE TRIGGER "fail_delete" BEFORE DELETE ON "BaseItems"
-           BEGIN SELECT RAISE(ABORT, 'disk full'); END"#
-    } else {
-        r#"DROP TRIGGER "fail_delete""#
-    };
-    sql::query(sql).execute(db.writer()).await.expect("trigger");
+    refuse_while(db, r#"DELETE ON "BaseItems""#, on).await;
 }
 
 /// Test-only: the items `user` has user data on.
@@ -450,13 +444,17 @@ pub(crate) async fn user_data_items(db: &Database, user: Uuid) -> Vec<String> {
 /// Test-only: makes every change of a `BaseItems` row's id fail while `on`.
 #[cfg(test)]
 pub(crate) async fn fail_item_rekeys(db: &Database, on: bool) {
-    let sql = if on {
-        r#"CREATE TRIGGER "fail_rekey" BEFORE UPDATE OF "Id" ON "BaseItems"
-           BEGIN SELECT RAISE(ABORT, 'disk full'); END"#
+    refuse_while(db, r#"UPDATE OF "Id" ON "BaseItems""#, on).await;
+}
+
+#[cfg(test)]
+async fn refuse_while(db: &Database, event: &str, on: bool) {
+    use ferrofin_db::test_support::writes::{allow_writes, refuse_writes};
+    if on {
+        refuse_writes(db, event, "TRUE").await;
     } else {
-        r#"DROP TRIGGER "fail_rekey""#
-    };
-    sql::query(sql).execute(db.writer()).await.expect("trigger");
+        allow_writes(db).await;
+    }
 }
 
 /// Test-only: a `LinkedChildren` row, `parent` holding `child`.

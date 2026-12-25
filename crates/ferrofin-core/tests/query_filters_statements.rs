@@ -25,7 +25,7 @@ use ferrofin_core::{FerrofinItemRepository, ItemTypeLookup};
 use ferrofin_db::Database;
 use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
-use ferrofin_db::test_support::test_db;
+use ferrofin_db::test_support::{is_sqlite, test_db};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::options::InternalItemsQuery;
 use ferrofin_traits::persistence::ItemRepository;
@@ -99,11 +99,13 @@ async fn years_and_ratings_come_from_one_statement() {
 
     assert_eq!(filters.years, vec![1977, 1999, 2010]);
     assert_eq!(filters.official_ratings, ["G", "PG-13", "R", "pg"]);
-    let reads = statements
-        .iter()
-        .filter(|s| s.contains(r#""ProductionYear""#) || s.contains(r#""OfficialRating""#))
-        .count();
-    assert_eq!(reads, 1, "{statements:#?}");
+    if is_sqlite(&db) {
+        let reads = statements
+            .iter()
+            .filter(|s| s.contains(r#""ProductionYear""#) || s.contains(r#""OfficialRating""#))
+            .count();
+        assert_eq!(reads, 1, "{statements:#?}");
+    }
 }
 
 #[tokio::test]
@@ -155,20 +157,22 @@ async fn genres_and_tags_come_from_one_statement_driven_by_the_items() {
 
     assert_eq!(filters.genres, ["DRAMA", "Western"]);
     assert_eq!(filters.tags, ["Alpha", "Western"]);
-    let reads: Vec<_> = statements
-        .iter()
-        .filter(|s| s.contains(r#""ItemValues""#))
-        .collect();
-    assert_eq!(reads.len(), 1, "{statements:#?}");
-    // Driven from the items: `BaseItems` is the first table the statement
-    // names, the value map and the values come after it.
-    let at = |table: &str| reads[0].find(table).unwrap_or(usize::MAX);
-    assert!(
-        at(r#""BaseItems""#) < at(r#""ItemValuesMap""#)
-            && at(r#""ItemValuesMap""#) < at(r#""ItemValues" "#),
-        "{}",
-        reads[0]
-    );
+    if is_sqlite(&db) {
+        let reads: Vec<_> = statements
+            .iter()
+            .filter(|s| s.contains(r#""ItemValues""#))
+            .collect();
+        assert_eq!(reads.len(), 1, "{statements:#?}");
+        // Driven from the items: `BaseItems` is the first table the statement
+        // names, the value map and the values come after it.
+        let at = |table: &str| reads[0].find(table).unwrap_or(usize::MAX);
+        assert!(
+            at(r#""BaseItems""#) < at(r#""ItemValuesMap""#)
+                && at(r#""ItemValuesMap""#) < at(r#""ItemValues" "#),
+            "{}",
+            reads[0]
+        );
+    }
 
     // Under a folder (an ancestor scope, which no item index serves) the
     // per-type statements stay, each driven from its values; the folder's one
@@ -201,15 +205,17 @@ async fn genres_and_tags_come_from_one_statement_driven_by_the_items() {
     let filters = filters.expect("filters");
     assert_eq!(filters.genres, ["Drama"]);
     assert_eq!(filters.tags, ["alpha"]);
-    let reads: Vec<_> = statements
-        .iter()
-        .filter(|s| s.contains(r#""ItemValues""#))
-        .collect();
-    assert_eq!(reads.len(), 2, "{statements:#?}");
-    assert!(
-        reads.iter().all(|s| s
-            .trim_start()
-            .starts_with(r#"SELECT MIN(iv."Value") FROM "ItemValues""#)),
-        "{reads:#?}"
-    );
+    if is_sqlite(&db) {
+        let reads: Vec<_> = statements
+            .iter()
+            .filter(|s| s.contains(r#""ItemValues""#))
+            .collect();
+        assert_eq!(reads.len(), 2, "{statements:#?}");
+        assert!(
+            reads.iter().all(|s| s
+                .trim_start()
+                .starts_with(r#"SELECT MIN(iv."Value") FROM "ItemValues""#)),
+            "{reads:#?}"
+        );
+    }
 }

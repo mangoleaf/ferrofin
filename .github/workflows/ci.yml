@@ -136,7 +136,7 @@ jobs:
       # with ~17 GB (a 72 GB disk). A lint-tests partition grows target to ~33 GB and
       # the core coverage shard to ~19 GB, so on a small runner the preinstalled SDKs
       # these jobs never use are deleted first. The df/du steps record the margin.
-      # coverage-shard reuses this step (*disk-at-start).
+      # coverage-shard and postgres reuse this step (*disk-at-start), postgres also *disk-at-end.
       - &disk-at-start
         name: disk at start
         env:
@@ -197,14 +197,15 @@ jobs:
       - name: sccache stats
         if: always()
         run: ${SCCACHE_PATH} --show-stats
-      - name: disk at end
+      - &disk-at-end
+        name: disk at end
         if: always()
         run: |
           df -h /
           du -sh target || true # absent when the job failed before building
 
-  # The PostgreSQL tests, which return early in lint-tests for want of a server, on the oldest
-  # supported major and the newest released one.
+  # lint-tests' tests on PostgreSQL, on the oldest supported major and the newest released one, against
+  # the lists in ci/ of the tests that fail there for now and of those about SQLite alone.
   postgres:
     if: *not-release-pr
     runs-on: ubuntu-latest
@@ -214,9 +215,10 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
     strategy:
-      fail-fast: false # one failing major must not hide the other's result
+      fail-fast: false # one failing major or partition must not hide another's result
       matrix:
         postgres: [17, 19] # move the second to each new major once it is released
+        partition: [1, 2, 3] # the suite step's "/3" is this list's length
     services:
       postgres:
         image: postgres:${{ matrix.postgres }}-alpine
@@ -232,6 +234,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
+      - *disk-at-start # target grows as in a lint-tests partition
       # Same master-commit pin as clippy (see the note there).
       - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
         with:
@@ -243,18 +246,20 @@ jobs:
           version: v0.16.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2 # zizmor: ignore[cache-poisoning] -- CI publishes no artifact; the cache only speeds up checks
         with:
-          save-if: ${{ github.event_name == 'push' && matrix.postgres == 17 }} # both majors build the same thing
+          save-if: ${{ github.event_name == 'push' && matrix.postgres == 17 }} # both majors and all partitions build the same thing
       # Same release-tag pin as lint-tests (see the note there): never a per-tool tag.
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: nextest
-      - *build-libjpeg-turbo # the libjpeg-turbo ferrofin-server links (see clippy)
+      - *build-libjpeg-turbo # the libjpeg-turbo the workspace links (see clippy)
       - env:
           FERROFIN_TEST_DATABASE_URL: postgres://postgres:ferrofin-test@127.0.0.1:5432/postgres
-        run: scripts/postgres-tests.sh
+          PARTITION: ${{ matrix.partition }}
+        run: scripts/postgres-suite.py --locked --workspace --partition "hash:$PARTITION/3"
       - name: sccache stats
         if: always()
         run: ${SCCACHE_PATH} --show-stats
+      - *disk-at-end
 
   # The SQL that is put together at run time, which `postgres` cannot read in the sources: every
   # statement the tests of lint-tests ran on SQLite, prepared by both majors with the types it bound
@@ -452,8 +457,8 @@ jobs:
           fetch-depth: 0   # version.bats reads tags
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bats shellcheck sqlite3 jq curl python3-pil python3-icu python3-yaml
       - run: pip install git-cliff==2.14.2   # = mise.toml and release.yml; git-cliff.bats runs it
-      - run: shellcheck -x scripts/version.sh scripts/ci-config-check.sh scripts/coverage-gate.sh scripts/postgres-tests.sh scripts/third-party-notices.sh scripts/libjpeg-turbo.sh
-      - run: shellcheck -x -s bash scripts/tests/version.bats scripts/tests/ci-config-check.bats scripts/tests/coverage-gate.bats scripts/tests/postgres-tests.bats scripts/tests/git-cliff.bats scripts/tests/third-party-notices.bats scripts/tests/libjpeg-turbo.bats
+      - run: shellcheck -x scripts/version.sh scripts/ci-config-check.sh scripts/coverage-gate.sh scripts/third-party-notices.sh scripts/libjpeg-turbo.sh
+      - run: shellcheck -x -s bash scripts/tests/version.bats scripts/tests/ci-config-check.bats scripts/tests/coverage-gate.bats scripts/tests/git-cliff.bats scripts/tests/third-party-notices.bats scripts/tests/libjpeg-turbo.bats
       - run: bats scripts/tests
       - run: make test-gates-offline   # the gates' own shellcheck, bats and Python tests: one list, in the Makefile
       - run: python3 -m unittest discover -s scripts/tests -p 'test_*.py'

@@ -12,6 +12,7 @@ use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::sql::QueryBuilder;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::{is_sqlite, test_db};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::SortOrder;
 use ferrofin_model::live_tv::ItemSortBy;
@@ -44,7 +45,11 @@ fn series_query() -> InternalItemsQuery {
     }
 }
 
+/// SQLite's plan. Empty on PostgreSQL, whose plans no test compares.
 async fn plan_of(db: &Database, filter: &InternalItemsQuery, shape: QueryShape) -> Vec<String> {
+    if !is_sqlite(db) {
+        return Vec::new();
+    }
     let (sql, args) = build_query(filter, shape).build().into_parts();
     let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
     QueryBuilder::with_arguments(sql, args)
@@ -59,9 +64,7 @@ async fn plan_of(db: &Database, filter: &InternalItemsQuery, shape: QueryShape) 
 
 #[tokio::test]
 async fn the_narrow_read_keeps_the_rows_order_and_order_columns() {
-    // SQLite only: reads `EXPLAIN QUERY PLAN`.
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let (series, season) = (Uuid::from_u128(0x5E), Uuid::from_u128(0x5EA));
     let mut season_row = row(season, BaseItemKind::Season, "Season 1");
     season_row.parent_id = Some(guid_to_db(series));
@@ -172,9 +175,7 @@ fn seasons_query(is_special_season: Option<bool>) -> InternalItemsQuery {
 /// changes no access path.
 #[tokio::test]
 async fn is_special_season_false_keeps_a_season_with_no_number() {
-    // SQLite only: reads `EXPLAIN QUERY PLAN`.
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let season = |id: u128, name: &str, number: Option<i64>| BaseItemEntity {
         index_number: number,
         presentation_unique_key: Some(format!("{KEY}-{id}")),

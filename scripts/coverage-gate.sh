@@ -73,7 +73,7 @@ for crate in "${crates[@]}"; do
     cargo llvm-cov clean --profraw-only &&
       cargo llvm-cov nextest -p "$crate" --locked --no-report &&
       FERROFIN_TEST_DATABASE_URL=$postgres_url cargo llvm-cov nextest -p "$crate" --locked --no-report \
-        -E 'binary(/^postgres/) | test(/(^|::)postgres::/)' && # as postgres-tests.sh
+        -E 'binary(/^postgres/) | test(/(^|::)postgres::/)' && # as needs_a_server in postgres-suite.py
       cargo llvm-cov report -p "$crate" "${gate[@]}"
   else
     cargo llvm-cov nextest -p "$crate" --locked "${gate[@]}"

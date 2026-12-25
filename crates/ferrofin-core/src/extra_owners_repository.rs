@@ -220,7 +220,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_large_and_missing_inputs_and_query_plan() {
+    async fn empty_large_and_missing_inputs() {
         let (db, store) = fixture().await;
         assert!(
             get_extra_owner_ids_batch(&db, &[], &[])
@@ -235,9 +235,24 @@ mod tests {
         let got = get_extra_owner_ids_batch(&db, &rows, &[]).await.unwrap();
         assert_eq!(got.len(), rows.len());
         assert!(got.iter().all(|(id, owners)| owners == &vec![*id]));
+        let missing = item(2000, "MediaBrowser.Controller.Entities.Video");
+        assert_eq!(
+            get_extra_owner_ids_batch(&db, &[missing], &[])
+                .await
+                .unwrap()[&Uuid::from_u128(2000)],
+            vec![Uuid::from_u128(2000)]
+        );
+        db.pool().close().await;
+        assert!(get_extra_owner_ids_batch(&db, &rows, &[]).await.is_err());
+    }
+
+    /// Query plan (SQLite only): no table is read whole.
+    #[tokio::test]
+    async fn video_owners_are_found_by_index_seeks() {
+        let (db, _store) = fixture().await;
         let sql = format!("EXPLAIN QUERY PLAN {}", video_owners_sql(1));
         let plan: Vec<(i64, i64, i64, String)> = sql::query_as(sql::AssertSqlSafe(sql))
-            .bind(&rows[0].id)
+            .bind(guid_to_db(Uuid::from_u128(100)))
             .fetch_all(db.pool())
             .await
             .unwrap();
@@ -248,14 +263,5 @@ mod tests {
                 || line.contains("SCAN v")),
             "{plan:?}"
         );
-        let missing = item(2000, "MediaBrowser.Controller.Entities.Video");
-        assert_eq!(
-            get_extra_owner_ids_batch(&db, &[missing], &[])
-                .await
-                .unwrap()[&Uuid::from_u128(2000)],
-            vec![Uuid::from_u128(2000)]
-        );
-        db.pool().close().await;
-        assert!(get_extra_owner_ids_batch(&db, &rows, &[]).await.is_err());
     }
 }

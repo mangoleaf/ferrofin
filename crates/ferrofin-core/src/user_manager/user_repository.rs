@@ -124,19 +124,6 @@ where
     Ok(())
 }
 
-/// Makes every later write of a password fail, for the test of what such a
-/// failure leaves behind.
-#[cfg(test)]
-pub(super) async fn refuse_password_writes(pool: &sql::Pool) -> Result<(), sqlx::Error> {
-    sql::query(
-        r#"CREATE TRIGGER "refuse_passwords" BEFORE UPDATE OF "Password" ON "Users"
-           BEGIN SELECT RAISE(ABORT, 'no password today'); END"#,
-    )
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
 /// A user's `ImageInfos` row, or `None` when they have no profile image.
 pub(super) async fn profile_image<'e, E>(
     executor: E,

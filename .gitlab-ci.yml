@@ -398,8 +398,8 @@ lint:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
     - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+(-rc\.\d+)?$/'
 
-# The PostgreSQL tests, which return early in `lint` for want of a server, on the oldest supported
-# major and the newest released one.
+# lint's tests on PostgreSQL, on the oldest supported major and the newest released one, against the
+# lists in ci/ of the tests that fail there for now and of those about SQLite alone.
 postgres:
   stage: test
   image: $CI_REGISTRY_IMAGE/ci:rust-1.100.1   # toolchain + nextest/llvm-cov baked in
@@ -422,8 +422,8 @@ postgres:
   before_script:
     - !reference [.sccache-setup, script]
   script:
-    - scripts/libjpeg-turbo.sh   # the libjpeg-turbo ferrofin-server links (see lint)
-    - scripts/postgres-tests.sh
+    - scripts/libjpeg-turbo.sh   # the libjpeg-turbo the workspace links (see lint)
+    - scripts/postgres-suite.py --locked --workspace
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
       interruptible: true
@@ -526,7 +526,7 @@ vet:
     - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+(-rc\.\d+)?$/'
 
 # The shell tooling has its own tests, the same as GitHub's shell-tests job (ci.yml, which says what each
-# suite covers): scripts/ (version.sh, ci-config-check.sh, coverage-gate.sh, postgres-tests.sh,
+# suite covers): scripts/ (version.sh, ci-config-check.sh, coverage-gate.sh,
 # third-party-notices.sh, the git-cliff config and the Python helpers) and every gate's own shellcheck, bats and Python tests, one
 # list in the Makefile's test-gates-offline target. None needs docker, a server or fixtures.
 shell-tests:
@@ -543,8 +543,8 @@ shell-tests:
     # (Alpine's PEP 668 marker needs --break-system-packages in this throwaway container).
     - pip install --break-system-packages git-cliff==2.14.2
   script:
-    - shellcheck -x scripts/version.sh scripts/ci-config-check.sh scripts/coverage-gate.sh scripts/postgres-tests.sh scripts/third-party-notices.sh scripts/libjpeg-turbo.sh
-    - shellcheck -x -s bash scripts/tests/version.bats scripts/tests/ci-config-check.bats scripts/tests/coverage-gate.bats scripts/tests/postgres-tests.bats scripts/tests/git-cliff.bats scripts/tests/third-party-notices.bats scripts/tests/libjpeg-turbo.bats
+    - shellcheck -x scripts/version.sh scripts/ci-config-check.sh scripts/coverage-gate.sh scripts/third-party-notices.sh scripts/libjpeg-turbo.sh
+    - shellcheck -x -s bash scripts/tests/version.bats scripts/tests/ci-config-check.bats scripts/tests/coverage-gate.bats scripts/tests/git-cliff.bats scripts/tests/third-party-notices.bats scripts/tests/libjpeg-turbo.bats
     # Without this wrapper, five signal tests fail in this job, and on no other host, exactly as when
     # the step runs as a background job of sh (SIGINT and SIGQUIT ignored on entry, which bash cannot
     # trap) under a PID 1 that never reaps (killed processes stay zombies that pgrep -s still lists).

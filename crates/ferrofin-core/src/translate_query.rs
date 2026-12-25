@@ -6074,23 +6074,25 @@ mod tests {
             .collect();
         assert_eq!(found, [super::guid_to_db(wanted)]);
 
-        let builder = build_query(&long, QueryShape::FullRows);
-        let (sql, args) = builder.build().into_parts();
-        let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
-        let plan: Vec<String> = QueryBuilder::with_arguments(sql, args)
-            .build()
-            .fetch_all(db.pool())
-            .await
-            .expect("explain query plan")
-            .iter()
-            .map(|row| row.get::<String, _>("detail"))
-            .collect();
-        assert!(
-            plan.iter()
-                .any(|d| d == "SEARCH bi USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)"),
-            "{plan:#?}"
-        );
-        assert!(!plan.iter().any(|d| d.starts_with("SCAN bi")), "{plan:#?}");
+        if ferrofin_db::test_support::is_sqlite(&db) {
+            let builder = build_query(&long, QueryShape::FullRows);
+            let (sql, args) = builder.build().into_parts();
+            let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+            let plan: Vec<String> = QueryBuilder::with_arguments(sql, args)
+                .build()
+                .fetch_all(db.pool())
+                .await
+                .expect("explain query plan")
+                .iter()
+                .map(|row| row.get::<String, _>("detail"))
+                .collect();
+            assert!(
+                plan.iter()
+                    .any(|d| d == "SEARCH bi USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)"),
+                "{plan:#?}"
+            );
+            assert!(!plan.iter().any(|d| d.starts_with("SCAN bi")), "{plan:#?}");
+        }
 
         // A list that fits alone but not after the binds before it: the ids
         // keep their binds and the excluded ids go as JSON, and still exclude.

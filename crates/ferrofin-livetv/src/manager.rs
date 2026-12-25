@@ -14431,22 +14431,24 @@ mod tests {
             "a listing id the guide lacks finds nothing"
         );
 
-        let query = InternalItemsQuery {
-            item_ids: vec![super::internal_program_id(&external)],
-            ..InternalItemsQuery::default()
-        };
-        let plan = crate::guide_repository::test_support::plan(
-            &mgr.db,
-            super::program_rows_query(&query, Utc::now(), None),
-        )
-        .await
-        .expect("plan");
-        assert!(
-            plan.iter().any(|d| d
-                .starts_with("SEARCH p USING INDEX sqlite_autoindex_FerrofinLiveTvPrograms")
-                && d.ends_with("(Id=?)")),
-            "the programme by its key: {plan:?}"
-        );
+        if ferrofin_db::test_support::is_sqlite(&mgr.db) {
+            let query = InternalItemsQuery {
+                item_ids: vec![super::internal_program_id(&external)],
+                ..InternalItemsQuery::default()
+            };
+            let plan = crate::guide_repository::test_support::plan(
+                &mgr.db,
+                super::program_rows_query(&query, Utc::now(), None),
+            )
+            .await
+            .expect("plan");
+            assert!(
+                plan.iter().any(|d| d
+                    .starts_with("SEARCH p USING INDEX sqlite_autoindex_FerrofinLiveTvPrograms")
+                    && d.ends_with("(Id=?)")),
+                "the programme by its key: {plan:?}"
+            );
+        }
     }
 
     /// A series timer's fan-out reads only its own channel's airings, off the

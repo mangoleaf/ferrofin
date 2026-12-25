@@ -468,15 +468,13 @@ fn weighted_scores_sql(seed_count: usize, type_count: usize) -> String {
 pub(crate) mod test_hooks {
     use ferrofin_db::Database;
     use ferrofin_db::sql;
+    use ferrofin_db::test_support::writes::run_ddl;
 
     /// Drops `PeopleBaseItemMap`, so the score pass fails while the item and
     /// provider-id reads still work: a database error confined to the local
     /// scorer.
     pub(crate) async fn break_the_score_pass(db: &Database) {
-        sql::query(r#"DROP TABLE "PeopleBaseItemMap""#)
-            .execute(db.writer())
-            .await
-            .expect("drop PeopleBaseItemMap");
+        run_ddl(db, r#"DROP TABLE "PeopleBaseItemMap""#).await;
     }
 
     /// Clears `id`'s `PresentationUniqueKey`, the keyless shape v12.4 writes
