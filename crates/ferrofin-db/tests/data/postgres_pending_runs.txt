@@ -1,8 +1,0 @@
-crates/ferrofin-core/src/item_persistence_service.rs merge_one: UPDATE OR IGNORE
-crates/ferrofin-core/src/item_persistence_service.rs upsert_item: JSON inside json_object, which would store a number as a string (json(…) keeps it)
-crates/ferrofin-core/src/item_repository.rs fetch_ids: PostgreSQL: recursive reference to query "link_parents" must not appear within its non-recursive term
-crates/ferrofin-core/src/item_repository.rs fetch_page_resolved: PostgreSQL: column "bi.Id" must appear in the GROUP BY clause or be used in an aggregate function
-crates/ferrofin-core/src/item_repository.rs fetch_page_resolved: PostgreSQL: recursive reference to query "link_parents" must not appear within its non-recursive term
-crates/ferrofin-core/src/item_repository.rs fetch_rows_resolved: PostgreSQL: recursive reference to query "link_parents" must not appear within its non-recursive term
-crates/ferrofin-livetv/src/manager.rs get_programs: the function ferrofin_clean_value
-crates/ferrofin-livetv/src/manager.rs query_program_rows: the function ferrofin_clean_value
