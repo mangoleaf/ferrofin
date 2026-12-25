@@ -25,6 +25,7 @@ The request sets:
 - `requests/writes.jsonl`: a starter set of writes with read-backs (played and unplayed, favourite and
   unfavourite, a resume position, a new playlist and a new collection).
 - `requests/tracer.jsonl`: the item-details call of `gates/bench/screens.js` alone.
+- `requests/databases/`: what two databases part on, for `--databases` (below).
 
 A release run sends the sweep and the edge cases as one set; a new difference in either fails it. The seeded
 ledger and the filing of new differences as issues extend this same path in later steps.
@@ -46,6 +47,62 @@ python3 gates/bench/report.py --serve 8097 "$FERROFIN_GATES_DIR/runs" --parity-d
 and the cores must be pinned. The oracle is the same pinned image and the same check as the benchmark
 (`gates/bench/oracle.py`): a run is measured against the Jellyfin release its branch pins, so a newer
 release is noted and recorded with the oracle in `run.json`, never refused, on `--gate` too.
+
+## Comparing the two databases (`--databases`)
+
+`run.sh --databases postgres:17` asks another question: **does Ferrofin answer the same on PostgreSQL as on
+SQLite?** One image runs twice on the same data, and SQLite takes the oracle's place.
+
+```bash
+gates/parity/run.sh --databases postgres:17 --ferrofin ferrofin:parity    # every request set, on both databases
+gates/parity/run.sh --databases sqlite --ferrofin ferrofin:parity         # SQLite against itself: it must report nothing
+```
+
+It is the run described below, but for this:
+
+1. **Boot.** The SQLite server boots first. Once it is isolated, `requests/edits.jsonl` renames and re-dates
+   some movies over HTTP (names and tags with `%`, `_` and a backslash, in several cases and scripts, equal sort
+   names, dates that only their seventh digit tells apart, critic ratings), and its snapshot is taken.
+   `ferrofin-server database copy` fills an empty PostgreSQL container from that snapshot, `ANALYZE` gathers the
+   planner's statistics (the copy does not do that yet, gl-652), and the second server starts on it. The second
+   server's data directory is that snapshot without its `jellyfin.db`, so one that fell back to SQLite knows no
+   browse user and the run fails at the sign-in. No Jellyfin takes part: neither the oracle image nor its pin is
+   checked. The configuration is still the one Jellyfin prepared (`jellyfin/config`). Both servers get a proxy that
+   does not answer, so neither can ask the internet, whose answers change from one request to the next: the remote
+   searches are compared by how they fail.
+2. **Requests.** By default the sweep, the edge cases, the writes and `requests/databases/`: whole lists read
+   page by page in every sort order (`lists.jsonl`, written by `generate.py`), searches and filters by the edited
+   names (`traps.jsonl`, by hand), filters and sort keys that no other request sends (`filters.jsonl`, by hand),
+   and two writes (`writes.jsonl`): a library switched off and on, and a person saved in another case. A write's
+   reset puts the PostgreSQL database back too, from a copy made at boot.
+3. **Rows that tie.** Rows equal in every sort key of the request have no order the two databases share. Such rows
+   form a group: the group must hold the same rows on both sides, and each row is compared with its own. The keys
+   are read from the SQLite snapshot (`diff.py`, `Ties`), because an answer does not show them all. That holds for
+   the lists of items and the search hints, never for a list inside a row or for people, genres, studios and
+   artists, whose order leaves no tie. A page may cut a group and then show other rows of it. A request with
+   `pages` reads the whole list and compares it as one, and each server must give every row of its total exactly
+   once.
+4. **Comparison.** `normalise.toml` applies (its two rules on `UserData.Key` are about Jellyfin and hide that field
+   here on ten requests; the whole lists compare it), and the content type is compared too. An `oracle_trap` is an
+   excuse of Jellyfin's: here it excuses only a failure both databases answer with the same status and body, which
+   counts as `oracle failed`.
+5. **Report.** New differences are sorted by endpoint. Accepted ones are in `databases.toml`, in the ledger's
+   format; `ledger.toml` and `filed.toml` are about Jellyfin and are not read (give `diff.py findings`
+   `--filed /dev/null` too). The run directory is `runs/parity-databases-<name>`.
+
+A run that reports nothing says that these requests answer the same on this corpus, and no more. It does not cover:
+
+- **what a scan or a scheduled task writes.** The requests that start one are compared by their answer, and the next
+  reset discards what it wrote. Film versions are compared as the copy brought them, not as a scan on
+  PostgreSQL would link them;
+- **the order of rows that tie**, which is free (3. above);
+- **what the corpus lacks.** It holds movies, series, seasons, episodes, music, and their people, genres and studios.
+  Box sets and playlists exist only as the writes create them. There is no Live TV, no photo, no book, no music
+  video and no trailer;
+- **playback and real clients.** Streams are fetched, not played: no seeking, no transcode past its first segment, no
+  Jellyfin app;
+- **reads and writes at the same time.** Each write runs alone, after every read;
+- **speed.** An answer slower than `PARITY_REQUEST_TIMEOUT` is reported as a timeout, and a faster one is not judged.
 
 ## What a run does
 
@@ -112,10 +169,12 @@ isolation snapshots): remove the directory when you are done with the run.
 | `../isolation.sh` | the readiness check and the isolation steps (no WASM plugin, real-time monitoring off, plugins and task triggers off, the check that they stay off, the wait for idle tasks), shared with `gates/bench/run.sh` |
 | `diff.py` | the requests, the comparison, the ledger, the report (`diff.py --help`) |
 | `requests/*.jsonl`, `requests/sweep/`, `requests/edge/` | the request sets; `--requests` takes a file or a directory (every `*.jsonl` in it, in name order), and repeats to send several as one set |
-| `generate.py`, `sweep.toml` | build `requests/sweep/contract.jsonl` and `combos.jsonl` from the vendored contract (see below) |
+| `generate.py`, `sweep.toml` | build `requests/sweep/contract.jsonl`, `combos.jsonl` and `requests/databases/lists.jsonl` from the vendored contract (see below) |
 | `discover.toml` | names the corpus does not record, read from the oracle at run start (`{found.<name>}`) |
 | `normalise.toml` | what the comparison treats as equal although two servers cannot agree |
 | `ledger.toml` | the accepted divergences |
+| `databases.toml` | the accepted differences between the two databases (`--databases`) |
+| `requests/edits.jsonl` | the edits `--databases` makes to the corpus before the comparison |
 | `filed.toml` | the new differences already filed as issues, so the report names them (see "Filing new differences") |
 | `tests/` | `test_diff.py` (the comparison, over fixture pairs and local servers), `test_generate.py` (the sweep covers every operation and is current), `test_edge.py` (every edge category has requests) and `parity.bats` (the runner, over a fake docker) |
 
@@ -126,7 +185,8 @@ and optionally `query`, `source` (where jellyfin-web issues it) and `oracle_trap
 stall or fail on it: a timeout there is recorded as `oracle failed` and is no difference; on any other
 request, or on Ferrofin, a timeout is a difference).
 `{name}` in a path or query value is read from the corpus's `ids.json` (`{user}`, `{movie}`, `{views.movies}`);
-the runner checks that every template resolves before it boots anything.
+the runner checks that every template resolves before it boots anything. A number names an element of a list
+(`{pools.movies.0}`).
 `expect_status` (default 200) is the status the oracle answers: **two servers that agree on an error are not a
 pass**, so an oracle that answers anything else makes the request a difference unless it says an error is expected.
 `oracle_trap` covers any oracle answer other than the expected one (a stall, a connection failure or a 5xx).
@@ -149,6 +209,9 @@ A write may also carry `setup`: writes (with a request's fields, without read-ba
 before it, to build the state it acts on. An unfavourite first favourites the movie, so it clears something
 rather than nothing. Setup steps are compared like everything else and reported as `<write id>/<step id>`; ids
 are unique among a write's setup steps and read-backs.
+
+A GET with `"pages": true` is a whole list: it is asked page by page at its `limit`, to the last row either server
+counts, and the pages are compared as one answer. Each server must give every row of its total exactly once.
 
 ```json
 {"id": "playlist-create", "method": "POST", "path": "/Playlists", "body": {"Name": "Parity playlist", "Ids": ["{movie}"], "UserId": "{user}"},
@@ -289,6 +352,8 @@ set is a diff to review, and a self-test fails when they are stale or an operati
 - A write that reads `{setup.<name>.…}` gets the `[setups.<name>]` sequence in front of it (a playlist to add
   to, the session to send a command to). A setup step may be a read; its answer on each server is what
   `{setup.<step>.Field}` reads there (list indices allowed: `{setup.session.0.Id}`).
+- `[lists]` names the lists that `requests/databases/lists.jsonl` reads to the end: movies, series, seasons,
+  episodes, albums and songs by every documented sort key, up and down, and the lists of names.
 - `[combos]` lists the query-heavy operations; each gets its base query plus one parameter at a time, once per
   enum value, true and false, or the values `[combos.values]` names.
 

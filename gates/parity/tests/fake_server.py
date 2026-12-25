@@ -12,6 +12,7 @@ request is logged to $FAKE_STATE/requests.log. BEHAVIOUR:
     nulled   the same, with Overview null
     slow     the item answers after 60 seconds
     quiet    nothing answers (a server that never becomes ready)
+    emptied  nulled only where CONFIG_DIR has no SQLite database (the PostgreSQL side of --databases)
     leaky    the scheduled task keeps a trigger however it is told to drop them
 """
 
@@ -70,7 +71,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/Users/u1/Items/m1":
             if self.behaviour == "slow":
                 time.sleep(60)
-            return self.send(200, {"Id": "m1", "Name": "Movie", "Overview": None if self.behaviour == "nulled" else "text"})
+            nulled = self.behaviour == "nulled" or self.behaviour == "emptied" and not (CONFIG / "data/jellyfin.db").exists()
+            return self.send(200, {"Id": "m1", "Name": "Movie", "Overview": None if nulled else "text"})
         return self.send(404, {})
 
     def do_POST(self):

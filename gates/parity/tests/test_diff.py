@@ -10,6 +10,7 @@ import contextlib
 import io
 import json
 import signal
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -70,6 +71,20 @@ class Requests(Scratch):
         (request,) = self.load('{"id": "a", "method": "GET", "path": "/Users/{user}/Items/{movie}", '
                                '"query": {"ParentId": "{views.movies}", "Recursive": true, "Fields": ["Path", "Overview"], "Limit": 12}}')
         self.assertEqual(diff.target(request, IDS), "/Users/u1/Items/m1?ParentId=v1&Recursive=true&Fields=Path,Overview&Limit=12")
+
+    def test_a_template_may_name_an_element_of_a_list(self):
+        (request,) = self.load('{"id": "a", "method": "GET", "path": "/Items/{pools.movies.1}"}')
+        ids = {**IDS, "pools": {"movies": ["m1", "m2"]}}
+        self.assertEqual(diff.target(request, ids), "/Items/m2")
+        with self.assertRaises(diff.ParityError):
+            diff.target(request, {**IDS, "pools": {"movies": ["m1"]}})
+
+    def test_a_list_asked_page_by_page_needs_its_page_size_and_starts_at_the_first_row(self):
+        for query in ('{}', '{"limit": 0}', '{"limit": "{movie}"}', '{"limit": true}', '{"limit": 5, "startIndex": 5}'):
+            with self.subTest(query), self.assertRaises(diff.ParityError):
+                self.load('{"id": "a", "method": "GET", "path": "/Items", "pages": true, "query": %s}' % query)
+        with self.assertRaises(diff.ParityError):
+            self.load('{"id": "a", "method": "POST", "path": "/Items", "pages": true, "query": {"limit": 5}}')
 
     def test_a_path_is_percent_encoded_after_its_templates_are_filled(self):
         (request,) = self.load('{"id": "a", "method": "GET", "path": "/Items/{name}/Caf\u00e9 x"}')
@@ -878,6 +893,184 @@ class RunRequests(Scratch):
         self.assertEqual((len(results), cap), (1, False))
 
 
+def rows(ids, **extra):
+    return {"Items": [{"Id": id, **extra} for id in ids], "TotalRecordCount": len(ids)}
+
+
+def create_tables(db):
+    """The tables `Ties` reads its keys from, as parity.bats makes them too."""
+    db.execute('CREATE TABLE "BaseItems" ("Id", "SortName", "Name", "CleanName", "Album", "DateCreated", "DateLastMediaAdded", "PremiereDate", '
+               '"StartDate", "ProductionYear", "RunTimeTicks", "CommunityRating", "CriticRating", "TotalBitrate", "ParentIndexNumber", '
+               '"IndexNumber", "IsFolder", "InheritedParentalRatingValue", "SeriesName", "PrimaryVersionId", "PresentationUniqueKey", '
+               '"SeriesPresentationUniqueKey")')
+    db.execute('CREATE TABLE "ItemValues" ("ItemValueId", "Type", "CleanValue")')
+    db.execute('CREATE TABLE "ItemValuesMap" ("ItemId", "ItemValueId")')
+    db.execute('CREATE TABLE "Users" ("Id")')
+    db.execute('CREATE TABLE "UserData" ("ItemId", "UserId", "CustomDataKey", "LastPlayedDate", "PlayCount", "IsFavorite", "Played")')
+
+
+class Ties(Scratch):
+    """`--ties`: rows equal in every sort key are a group, whose order is each database's own choice."""
+
+    #: a, b and c share a year and a sort name, and d is alone; b and c share their name too. m and n have no sort name.
+    ITEMS = {"a": ("same", "Same A", 1999), "b": ("same", "Same", 1999), "c": ("same", "Same", 1999), "d": ("tail", "Tail", 2001),
+             "m": (None, "Mia", None), "n": (None, "Noa", None)}
+
+    def setUp(self):
+        super().setUp()
+        path = self.dir / "jellyfin.db"
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            create_tables(db)
+            db.executemany('INSERT INTO "BaseItems" ("Id", "SortName", "Name", "CleanName", "ProductionYear") VALUES (?, ?, ?, ?, ?)',
+                           [(id.upper(), sort, name, name.lower(), year) for id, (sort, name, year) in self.ITEMS.items()])
+            db.execute('INSERT INTO "Users" VALUES (?)', ("U1",))
+            db.executemany('INSERT INTO "UserData" ("ItemId", "UserId", "PlayCount") VALUES (?, ?, ?)', [("A", "U1", 0), ("C", "U2", 4)])
+            db.commit()
+        self.ties = diff.Ties(path, "u1")
+
+    def compare(self, target, oracle, ferrofin, whole=False):
+        return kinds(diff.compare_bodies(oracle, ferrofin, [], set(), self.ties.of(target, whole)))
+
+    def test_rows_that_tie_may_come_in_any_order_and_are_compared_with_their_own(self):
+        by_year = "/Items?sortBy=ProductionYear"
+        self.assertEqual(self.compare(by_year, rows("abcd"), rows("cabd")), [])
+        other = rows("cabd")
+        other["Items"][1]["Name"] = "changed"
+        self.assertEqual(self.compare(by_year, rows("abcd"), other), [("Items[0].Name", "extra")])
+
+    def test_rows_that_do_not_tie_keep_their_order(self):
+        self.assertEqual(self.compare("/Items?sortBy=ProductionYear", rows("abcd"), rows("dabc")), [("Items", "order")])
+        # a leading sort name is followed by the name: only b and c tie
+        self.assertEqual(self.compare("/Items?SortBy=SortName", rows("abc"), rows("acb")), [])
+        self.assertEqual(self.compare("/Items?SortBy=SortName", rows("abc"), rows("bac")), [("Items", "order")])
+
+    def test_a_group_that_holds_another_row_is_a_difference(self):
+        self.assertEqual(self.compare("/Items?sortBy=ProductionYear", rows("abd"), rows("acd")), [("Items[1].Id", "value")])
+
+    def test_a_group_the_page_cuts_may_hold_other_rows_of_the_tie(self):
+        self.assertEqual(self.compare("/Items?sortBy=ProductionYear&limit=2", rows("ab"), rows("ca")), [])
+        self.assertEqual(self.compare("/Items?sortBy=ProductionYear&limit=2&startIndex=2", rows("cd"), rows("bd")), [])
+        # a page that is not full ends the list: nothing is cut
+        self.assertEqual(self.compare("/Items?sortBy=ProductionYear&limit=3", rows("ab"), rows("ca")), [("Items[0].Id", "value"), ("Items[1].Id", "value")])
+
+    def test_a_cut_group_does_not_hide_a_repeated_row(self):
+        self.assertTrue(self.compare("/Items?sortBy=ProductionYear&limit=2", rows("ab"), rows("aa")))
+        self.assertTrue(self.compare("/Items?sortBy=ProductionYear&limit=2", rows("aa"), rows("ab")))
+
+    def test_a_list_inside_a_row_keeps_its_order(self):
+        inside = lambda ids: {"Items": [{"Id": "d", "Parts": rows(ids)["Items"]}]}
+        self.assertEqual(self.compare("/Items?sortBy=ProductionYear", inside("ab"), inside("ba")), [("Items[0].Parts", "order")])
+
+    def test_a_users_own_data_is_part_of_the_key(self):
+        played = lambda ids, count: rows(ids, UserData={"PlayCount": count})["Items"]
+        order = "/Items?sortBy=PlayCount"
+        self.assertEqual(self.compare(order, {"Items": played("bc", 1)}, {"Items": played("cb", 1)}), [])
+        self.assertTrue(self.compare(order, {"Items": played("b", 2) + played("c", 1)}, {"Items": played("c", 1) + played("b", 2)}))
+        # the answer shows 0 for both, but only a has a row, and a missing one sorts apart
+        self.assertEqual(self.compare(order, {"Items": played("ab", 0)}, {"Items": played("ba", 0)}), [("Items", "order")])
+
+    def test_rows_without_a_sort_name_tie_and_rows_the_database_does_not_hold_tie_with_none(self):
+        self.assertEqual(self.compare("/Items", rows("mn"), rows("nm")), [])
+        for target in ("/Items", "/Items?sortBy=ProductionYear", "/Items?sortBy=SortName"):
+            with self.subTest(target):
+                self.assertEqual(self.compare(target, rows("xy"), rows("yx")), [("Items", "order")])
+
+    def test_a_search_ranks_the_match_first_and_ties_the_rest(self):
+        self.assertEqual(self.compare("/Items?searchTerm=S%C3%81ME", rows("bca"), rows("cba")), [])        # b and c are the term itself
+        self.assertEqual(self.compare("/Items?searchTerm=same", rows("bca"), rows("bac")), [("Items", "order")])   # a only starts with it
+        self.assertEqual(self.compare("/Items?searchTerm=ail&sortBy=SortName", rows("ab"), rows("ba")), [("Items", "order")])
+
+    def test_a_search_for_a_symbol_ranks_every_row_alike(self):
+        self.assertEqual(self.compare("/Items?searchTerm=%F0%9F%8E%AC", rows("abd"), rows("dba")), [])   # it cleans to nothing
+
+    def test_a_term_is_cleaned_as_the_server_cleans_it(self):
+        for text, clean in (("Zoë Trap", "zoe trap"), ("Øl", "ol"), ("ISTANBUL İı", "istanbul ii"), ("Straße", "straße"), ("ΟΔΟΣ", "οδοσ"),
+                            ("under_score (100%)", "under score 100"), ("\U00020000大", "大"), ("🎬", ""), ("ТРАП", "трап")):
+            with self.subTest(text):
+                self.assertEqual(diff.clean_name(text), clean)
+
+    def test_the_browse_user_must_be_in_the_database(self):
+        with self.assertRaisesRegex(diff.ParityError, "nobody"):
+            diff.Ties(self.dir / "jellyfin.db", "nobody")
+
+    def test_search_hints_are_in_the_order_of_their_sort_names(self):
+        hints = lambda ids: {"SearchHints": rows(ids)["Items"]}
+        self.assertEqual(self.compare("/Search/Hints?searchTerm=a", hints("abd"), hints("bad")), [])
+        self.assertEqual(self.compare("/Search/Hints?searchTerm=a", hints("ad"), hints("da")), [("SearchHints", "order")])
+
+    def test_the_latest_items_are_in_the_order_of_their_dates_and_names(self):
+        self.assertEqual(kinds(diff.compare_bodies(rows("ab")["Items"], rows("ba")["Items"], [], set(), self.ties.of("/Items/Latest", False))), [])
+        self.assertEqual(kinds(diff.compare_bodies(rows("ad")["Items"], rows("da")["Items"], [], set(), self.ties.of("/Items/Latest", False))), [("$", "order")])
+
+    def test_a_route_with_an_order_of_its_own_has_no_ties(self):
+        for path in ("/Shows/NextUp", "/Playlists/p1/Items", "/Items/a/Similar", "/Persons", "/Genres", "/Studios", "/Artists/AlbumArtists"):
+            with self.subTest(path):
+                self.assertIsNone(self.ties.of(path, False))
+
+    def walk(self, oracle, ferrofin):
+        """A whole list asked two rows a page; `oracle` and `ferrofin` are the rows of each page."""
+        query = {"sortBy": "ProductionYear", "limit": 2}
+        request = diff.Request("list", "GET", "/Items", query, None, "", "", 200, pages=True)
+        answers = {(base, f"/Items?sortBy=ProductionYear&limit=2&startIndex={2 * n}"): {**rows(page), "TotalRecordCount": 4}
+                   for base, pages in (("o", oracle), ("f", ferrofin)) for n, page in enumerate(pages)}
+        servers = FakeServers(answers)
+        results, *_ = diff.run_requests([request], IDS, "o", "f", {"oracle": "t", "ferrofin": "t"}, [], [], 30, None, send=servers, ties=self.ties)
+        self.assertEqual([path[-1] for base, path, _ in servers.sent if base == "o"], ["0", "2"])
+        return results[0]
+
+    def test_a_list_read_to_its_end_may_spread_a_tie_over_its_pages(self):
+        self.assertEqual(self.walk(("ab", "cd"), ("ca", "bd"))["state"], "match")
+
+    def test_a_row_that_repeats_on_the_next_page_is_a_difference(self):
+        result = self.walk(("ab", "cd"), ("ab", "bd"))
+        self.assertEqual([(d["at"], d["kind"]) for d in result["differences"]], [("Items[2].Id", "value"), ("Items", "length")])
+
+    def test_a_row_that_repeats_on_both_servers_is_a_difference_too(self):
+        (difference,) = self.walk(("ab", "bd"), ("ab", "bd"))["differences"]
+        self.assertEqual((difference["at"], difference["oracle"]), ("Items", "4 rows, 3 different ones, of 4"))
+
+    def test_a_trap_of_jellyfins_hides_no_difference_between_two_databases(self):
+        status = lambda code, body=b"{}": diff.Response(code, body, 0.01)
+        trapped = diff.Request("r1", "GET", "/r1", {}, None, "", "Jellyfin fails here", 200)
+        def state(oracle, ferrofin, ties):
+            servers = FakeServers({("o", "/r1"): oracle, ("f", "/r1"): ferrofin})
+            results, *_ = diff.run_requests([trapped], IDS, "o", "f", {"oracle": "t", "ferrofin": "t"}, [], [], 30, None, send=servers, ties=ties)
+            return results[0]["state"]
+        self.assertEqual(state(status(500), status(200), None), "oracle failed")
+        self.assertEqual(state(status(500), status(200), self.ties), "differences")
+        self.assertEqual(state(status(404), status(404, b'{"A": 1}'), self.ties), "differences")
+        self.assertEqual(state(status(404), status(404), self.ties), "oracle failed")
+
+    def test_the_content_type_is_compared_between_two_databases_even_where_the_body_never_agrees(self):
+        text, binary = (diff.Response(200, body, 0.01, content_type=kind) for body, kind in ((b"a", "text/plain"), (b"b", "application/octet-stream")))
+        found = lambda databases: kinds(diff.examine(request(), text, binary, [], set(), databases)[1])
+        self.assertEqual(found(True), [("$content-type", "value"), ("$", "value")])
+        self.assertEqual(found(False), [("$", "value")])
+
+    def test_a_page_that_is_no_list_ends_the_walk_and_is_the_answer(self):
+        request = diff.Request("list", "GET", "/Items", {"limit": 2}, None, "", "", 200, pages=True)
+        servers = FakeServers({("o", "/Items?limit=2&startIndex=0"): {**rows("ab"), "TotalRecordCount": 4},
+                               ("f", "/Items?limit=2&startIndex=0"): diff.Response(500, b"{}", 0.01)})
+        results, *_ = diff.run_requests([request], IDS, "o", "f", {"oracle": "t", "ferrofin": "t"}, [], [], 30, None, send=servers, ties=self.ties)
+        self.assertEqual([(d["path"], d["ferrofin"]) for d in results[0]["differences"]], [("$status", "500")])
+
+
+class Databases(Scratch):
+    """What `run.sh --databases` brings: its request sets, its list of accepted differences, the edits."""
+
+    IDS = {**IDS, "viewer": "v", "pools": {"movies": [f"m{n}" for n in range(500)]}}
+
+    def test_the_request_sets_and_the_accepted_list_are_valid(self):
+        requests = diff.load_requests(diff.HERE / "requests" / "databases", self.IDS)
+        self.assertTrue(any(request.pages for request in requests))
+        self.assertTrue(diff.load_ledger(diff.HERE / "databases.toml"))
+
+    def test_each_edit_is_a_write_to_a_movie_of_its_own(self):
+        edits = diff.load_requests(diff.HERE / "requests" / "edits.jsonl", self.IDS)
+        self.assertEqual(len({edit.path for edit in edits}), len(edits))
+        self.assertEqual({edit.method for edit in edits}, {"POST"})
+
+
 class WriteRuns(Scratch):
     def load(self, *lines):
         return diff.load_requests(write(self.dir, "w.jsonl", "\n".join(lines) + "\n"), IDS)
@@ -1104,6 +1297,15 @@ class Report(Scratch):
         self.assertIn("Jellyfin response", page)
         self.assertIn("jf:12.2", page)
         self.assertIn("1.5 s of the 7200 s cap", page)
+
+    def test_a_run_between_two_databases_names_them_and_sorts_new_differences_by_endpoint(self):
+        late, early = (self.result(id, "differences", [self.difference()], {"oracle": "1", "ferrofin": "2"}) for id in ("z", "a"))
+        summary = self.summary([late, early])
+        summary["run"]["sides"] = ["SQLite", "PostgreSQL"]
+        page = diff.render(summary)
+        self.assertLess(page.index("<code>a</code>"), page.index("<code>z</code>"))
+        self.assertIn("PostgreSQL response", page)
+        self.assertNotIn("Jellyfin response", page)
 
     def test_a_pass_says_so_and_lists_what_matched_nothing(self):
         page = diff.render(self.summary([self.result("ok", "match")], unused_rules=[{"paths": ["Gone.X"], "reason": "r"}],
