@@ -31,6 +31,7 @@ use ferrofin_db::enums::LinkedChildType;
 use ferrofin_db::sql::{self, QueryBuilder};
 use ferrofin_db::store::guid_to_db;
 use ferrofin_db::test_support::test_db;
+use ferrofin_db::test_support::writes::check_foreign_keys;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::{SeriesStatus, TrailerType};
 use ferrofin_model::entities_media::ParentalRatingScore;
@@ -68,7 +69,7 @@ const ALL: [Uuid; 9] = [
     EXTENDED_CUT,
 ];
 
-/// SQLite only: for the tests that read `EXPLAIN QUERY PLAN` or run a `PRAGMA`.
+/// SQLite only: for the tests that read `EXPLAIN QUERY PLAN`.
 async fn sqlite_db() -> Database {
     let db = Database::connect_in_memory().await.expect("connect");
     db.run_migrations().await.expect("migrate");
@@ -773,7 +774,7 @@ async fn trailer_types_match_the_items_trailer_type_rows() {
 /// placeholder has. `false` is no filter, as upstream tests only `true`.
 #[tokio::test]
 async fn dead_parent_ids_name_a_parent_no_real_row_has() {
-    let db = seed(sqlite_db().await).await;
+    let db = seeded().await;
     let (live, placeholder, missing) = (
         Uuid::from_u128(0x3101),
         Uuid::from_u128(0x3102),
@@ -785,11 +786,7 @@ async fn dead_parent_ids_name_a_parent_no_real_row_has() {
     };
     // A dangling parent only exists where foreign keys were off when it was
     // written, as in an adopted database.
-    let keys = db.sqlite_writer().expect("SQLite");
-    sqlx::query("PRAGMA foreign_keys = OFF")
-        .execute(keys)
-        .await
-        .expect("keys off");
+    check_foreign_keys(&db, false).await;
     FerrofinItemPersistenceService::new(db.clone())
         .save_items(&[
             child(live, &guid_to_db(CONTINUING)),
@@ -798,10 +795,7 @@ async fn dead_parent_ids_name_a_parent_no_real_row_has() {
         ])
         .await
         .expect("save");
-    sqlx::query("PRAGMA foreign_keys = ON")
-        .execute(keys)
-        .await
-        .expect("keys on");
+    check_foreign_keys(&db, true).await;
     let query = |dead| InternalItemsQuery {
         has_dead_parent_id: Some(dead),
         ..InternalItemsQuery::default()

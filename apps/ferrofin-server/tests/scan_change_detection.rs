@@ -93,6 +93,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ferrofin_db::sql;
+use ferrofin_db::test_support::writes::{
+    columns, record_table_writes, row_text, tables, take_writes,
+};
 use ferrofin_server::config::{Config, ProviderEndpoints};
 use serde_json::{Value, json};
 
@@ -824,59 +827,18 @@ struct Writes {
 impl Writes {
     async fn install(database: &Path, media: &Path) -> Self {
         let db = ferrofin_db::test_support::file_db(database).await;
-        sql::query(r#"CREATE TABLE "TestWrites" ("Tbl" TEXT PRIMARY KEY, "N" INTEGER NOT NULL)"#)
-            .execute(db.writer())
-            .await
-            .expect("counter table");
-        sql::query(
-            r#"CREATE TABLE "TestItemWrites" ("Seq" INTEGER PRIMARY KEY, "Tbl" TEXT, "Op" TEXT,
-                 "Id" TEXT, "Path" TEXT, "Name" TEXT, "Type" TEXT)"#,
-        )
-        .execute(db.writer())
-        .await
-        .expect("item log table");
-        let tables: Vec<String> = sqlx::query_scalar(
-            r#"SELECT "name" FROM sqlite_master WHERE "type" = 'table'
-                 AND "name" NOT LIKE 'sqlite_%' AND "name" NOT LIKE 'Test%'"#,
-        )
-        .fetch_all(db.sqlite_pool().expect("SQLite"))
-        .await
-        .expect("tables");
-        for table in tables {
-            sql::query(r#"INSERT INTO "TestWrites" VALUES (?1, 0)"#)
-                .bind(&table)
-                .execute(db.writer())
-                .await
-                .expect("counter row");
-            let keyed: i64 = sqlx::query_scalar(
-                r#"SELECT COUNT(*) FROM pragma_table_info(?1) WHERE "name" = 'ItemId'"#,
-            )
-            .bind(&table)
-            .fetch_one(db.sqlite_pool().expect("SQLite"))
-            .await
-            .expect("columns");
-            for (event, row) in [("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")] {
-                let item_log = if table == "BaseItems" {
-                    format!(
-                        r#"INSERT INTO "TestItemWrites" ("Tbl", "Op", "Id", "Path", "Name", "Type")
-                           VALUES ('{table}', '{event}', {row}."Id", {row}."Path", {row}."Name", {row}."Type");"#
-                    )
-                } else if keyed > 0 {
-                    format!(
-                        r#"INSERT INTO "TestItemWrites" ("Tbl", "Op", "Id")
-                           VALUES ('{table}', '{event}', {row}."ItemId");"#
-                    )
-                } else {
-                    String::new()
-                };
-                sql::query(sql::AssertSqlSafe(format!(
-                    r#"CREATE TRIGGER "TestWrites_{table}_{event}" AFTER {event} ON "{table}"
-                       BEGIN UPDATE "TestWrites" SET "N" = "N" + 1 WHERE "Tbl" = '{table}'; {item_log} END"#
-                )))
-                .execute(db.writer())
-                .await
-                .expect("trigger");
-            }
+        for table in tables(&db).await {
+            let item = if table == "BaseItems" {
+                // Its id, path, name and type, for `take`.
+                ["Id", "Path", "Name", "Type"]
+                    .map(|column| format!(r#"COALESCE(ROW."{column}", '')"#))
+                    .join(format!(" || '{COLUMN_END}' || ").as_str())
+            } else if columns(&db, &table).await.iter().any(|c| c == "ItemId") {
+                r#"ROW."ItemId""#.to_owned()
+            } else {
+                "NULL".to_owned()
+            };
+            record_table_writes(&db, &table, &item).await;
         }
         Self {
             db,
@@ -901,14 +863,7 @@ impl Writes {
     }
 
     async fn reset(&self) {
-        sql::query(r#"UPDATE "TestWrites" SET "N" = 0"#)
-            .execute(self.db.writer())
-            .await
-            .expect("reset counts");
-        sql::query(r#"DELETE FROM "TestItemWrites""#)
-            .execute(self.db.writer())
-            .await
-            .expect("reset item log");
+        take_writes(&self.db).await;
     }
 
     /// Asserts that no item data was written since the last reset: a write
@@ -931,71 +886,37 @@ impl Writes {
     /// `datetime_to_db` writes one (no fraction).
     async fn backdate_last_saved(&self, name: &str) {
         self.assert_quiet("before the backdate").await;
-        let done = sql::query(
-            r#"UPDATE "BaseItems"
-               SET "DateLastSaved" = strftime('%Y-%m-%d %H:%M:%S', 'now', '-10 minutes')
-               WHERE "Name" = ?1"#,
-        )
-        .bind(name)
-        .execute(self.db.writer())
-        .await
-        .expect("backdate");
+        let at = chrono::Utc::now() - chrono::Duration::minutes(10);
+        let done = sql::query(r#"UPDATE "BaseItems" SET "DateLastSaved" = ?1 WHERE "Name" = ?2"#)
+            .bind(at.format("%Y-%m-%d %H:%M:%S").to_string())
+            .bind(name)
+            .execute(self.db.writer())
+            .await
+            .expect("backdate");
         assert_eq!(done.rows_affected(), 1, "one row named {name}");
         self.reset().await;
     }
 
-    /// Every column of the `BaseItems` row named `name`, as SQL literals.
+    /// Every column of the `BaseItems` row named `name`, as text (`NULL` for
+    /// none).
     async fn row(&self, name: &str) -> BTreeMap<String, String> {
-        let columns: Vec<String> =
-            sqlx::query_scalar(r#"SELECT "name" FROM pragma_table_info('BaseItems')"#)
-                .fetch_all(self.db.sqlite_pool().expect("SQLite"))
-                .await
-                .expect("columns");
-        let select = columns
-            .iter()
-            .map(|c| format!(r#"quote("{c}")"#))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let row = sql::query(sql::AssertSqlSafe(format!(
-            r#"SELECT {select} FROM "BaseItems" WHERE "Name" = ?1"#
-        )))
-        .bind(name)
-        .fetch_one(self.db.pool())
-        .await
-        .expect("row");
-        columns
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let value: String = row.try_get(i).expect("quoted column");
-                (c.clone(), value)
-            })
-            .collect()
+        row_text(&self.db, "BaseItems", &format!(r#""Name" = '{name}'"#)).await
     }
 
     /// Rows written per table, and every item-attributed row written
-    /// (table, operation, item key), since the last reset.
+    /// (table, operation, item key), since the last call or reset.
     async fn take(&self) -> (BTreeMap<String, i64>, Vec<(String, String, String)>) {
-        type Logged = (
-            String,
-            String,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        );
         type Stored = (String, Option<String>, Option<String>, Option<String>);
-        let tables: Vec<(String, i64)> =
-            sql::query_as(r#"SELECT "Tbl", "N" FROM "TestWrites" WHERE "N" > 0"#)
-                .fetch_all(self.db.pool())
-                .await
-                .expect("writes");
-        let logged: Vec<Logged> = sql::query_as(
-            r#"SELECT "Tbl", "Op", "Id", "Path", "Name", "Type" FROM "TestItemWrites" ORDER BY "Seq""#,
-        )
-        .fetch_all(self.db.pool())
-        .await
-        .expect("item writes");
+        let mut tables = BTreeMap::new();
+        let mut logged = Vec::new();
+        for (event, item) in take_writes(&self.db).await {
+            let (op, table) = event.split_once(" ON ").expect("an event names its table");
+            let table = table.trim_matches('"');
+            *tables.entry(table.to_owned()).or_default() += 1;
+            if let Some(item) = item {
+                logged.push((table.to_owned(), op.to_owned(), item));
+            }
+        }
         let stored: Vec<Stored> =
             sql::query_as(r#"SELECT "Id", "Path", "Name", "Type" FROM "BaseItems""#)
                 .fetch_all(self.db.pool())
@@ -1007,15 +928,16 @@ impl Writes {
             keys.insert(id.to_lowercase(), key);
         }
         // A BaseItems row logs its own path (a deleted item's included).
-        for (table, _, id, path, name, kind) in &logged {
-            if table == "BaseItems" {
-                let key = self.key(path.as_deref(), name.as_deref(), kind.as_deref());
-                keys.insert(id.to_lowercase(), key);
-            }
+        for (_, _, item) in logged.iter_mut().filter(|(table, ..)| table == "BaseItems") {
+            let columns: Vec<String> = item.split(COLUMN_END).map(str::to_owned).collect();
+            let [id, path, name, kind] = columns.try_into().expect("four columns");
+            let key = self.key(Some(&path), Some(&name), Some(&kind));
+            keys.insert(id.to_lowercase(), key);
+            *item = id;
         }
         let items = logged
             .into_iter()
-            .map(|(table, op, id, ..)| {
+            .map(|(table, op, id)| {
                 let key = keys
                     .get(&id.to_lowercase())
                     .cloned()
@@ -1023,9 +945,12 @@ impl Writes {
                 (table, op, key)
             })
             .collect();
-        (tables.into_iter().collect(), items)
+        (tables, items)
     }
 }
+
+/// Between two columns of a `BaseItems` row's entry in the write log.
+const COLUMN_END: char = '\u{1f}';
 
 /// The item tables a new, removed or re-probed media file writes: its row,
 /// its ancestors, its provider ids, its streams.
@@ -2961,7 +2886,7 @@ async fn omdb_works_without_an_operator_key(h: &Harness) {
 }
 
 /// External identities, newly mapped fields, artwork order and quiet rescans
-/// through the real server, its persistence layer and SQLite write triggers.
+/// through the real server, its persistence layer and the recorded writes.
 #[allow(clippy::too_many_lines)]
 async fn provider_identity_fields_and_artwork(h: &Harness) {
     let movie_root = h.media.library("provider-movies");

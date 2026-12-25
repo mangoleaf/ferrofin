@@ -32,6 +32,7 @@ pub(crate) async fn prune(db: &Database, before: DateTime<Utc>) -> Result<u64, S
 pub(crate) mod test_rows {
     use super::{Database, DateTime, Utc, datetime_to_db};
     use ferrofin_db::sql;
+    use ferrofin_db::test_support::writes::run_ddl;
 
     /// Inserts a minimal row for `psid`, decided at `at`.
     pub(crate) async fn insert(db: &Database, psid: &str, at: DateTime<Utc>) {
@@ -49,12 +50,7 @@ pub(crate) mod test_rows {
 
     /// Drops the table, so the next prune fails.
     pub(crate) async fn drop_table(db: &Database) {
-        sql::query(r#"DROP TABLE "FerrofinPlaybackSessions""#)
-            // By hand: the renderer refuses to change a schema.
-            .on_postgres(r#"DROP TABLE "FerrofinPlaybackSessions""#)
-            .execute(db.writer())
-            .await
-            .expect("drop playback sessions");
+        run_ddl(db, r#"DROP TABLE "FerrofinPlaybackSessions""#).await;
     }
 
     /// The `PlaySessionId`s left, sorted.

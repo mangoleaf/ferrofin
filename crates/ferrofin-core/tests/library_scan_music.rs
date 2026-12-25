@@ -33,6 +33,7 @@ use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::sql;
 use ferrofin_db::test_support::test_db;
+use ferrofin_db::test_support::writes::{allow_writes, refuse_writes};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo, TypeOptions};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -2681,14 +2682,12 @@ async fn a_failed_write_leaves_the_album_due() {
     let tmp = tempfile::tempdir().expect("tmp");
     let fx = Fixture::new(tmp.path(), LibraryOptions::default()).await;
     let album = ferrofin_db::store::guid_to_db(fx.album_id());
-    sql::query(sql::AssertSqlSafe(format!(
-        r#"CREATE TRIGGER "test_refuse_ids" BEFORE INSERT ON "BaseItemProviders"
-           WHEN NEW."ItemId" = '{album}'
-           BEGIN SELECT RAISE(ABORT, 'refused'); END"#
-    )))
-    .execute(fx.db.writer())
-    .await
-    .expect("trigger");
+    refuse_writes(
+        &fx.db,
+        r#"INSERT ON "BaseItemProviders""#,
+        &format!(r#"NEW."ItemId" = '{album}'"#),
+    )
+    .await;
     fx.scan().await;
     let row = fx.row(fx.album_id()).await;
     assert_eq!(row.date_last_refreshed, None, "unstamped: still due");
@@ -2698,10 +2697,7 @@ async fn a_failed_write_leaves_the_album_due() {
         "the other items go on"
     );
 
-    sql::query(r#"DROP TRIGGER "test_refuse_ids""#)
-        .execute(fx.db.writer())
-        .await
-        .expect("drop trigger");
+    allow_writes(&fx.db).await;
     fx.scan().await;
     let row = fx.row(fx.album_id()).await;
     assert!(row.date_last_refreshed.is_some(), "stamped once written");

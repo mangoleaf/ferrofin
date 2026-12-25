@@ -1,0 +1,347 @@
+# Tests of SQLite itself, one per line, sorted: `<binary id> <test name>  # <reason>`; `*` stands for
+# any text. They cover its query plans, its migration chain, adoption and its repairs, the export and
+# the text of its statements. Their result on PostgreSQL says nothing, and scripts/postgres-suite.py
+# does not read it: whatever else such a test checks is not checked there either. An entry whose
+# reason says `until` comes off with that ticket.
+ferrofin-core adoption_repairs::has_subtitles_tests::*  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::orphaned_playlists_tests::*  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::playlist_container_tests::*  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::a_10_11_adoption_removes_an_item_whose_file_is_gone_and_keeps_its_play_state  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::a_10_11_linked_child_resolves_like_upstream::*  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::a_10_11_linked_child_stored_tokenised_resolves_by_its_resolved_path  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::a_box_set_keeps_one_row_per_child  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::a_by_name_row_whose_derived_id_is_taken_stays  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::a_copy_owed_by_a_stopped_boot_is_made_with_nothing_left_to_move  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::a_failed_copy_is_made_on_the_next_boot  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::a_failed_move_is_undone_and_tried_again  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::a_failed_playlist_move_is_undone_and_retried_on_the_next_boot  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::a_linked_alternate_version_with_a_stale_id_resolves_by_path  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::a_moved_version_takes_what_its_primarys_save_copies  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::a_noted_disc_rip_is_cleaned_inside_its_folder_and_a_bad_note_is_replaced  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::a_noted_row_stored_again_keeps_its_folders  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::a_playlist_with_no_folder_gets_one_and_the_id_its_path_derives  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::a_playlist_with_no_folder_skips_a_name_whose_id_is_taken  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::a_removal_snapshots_the_database_first_and_keeps_an_earlier_copy  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::a_removed_item_keeps_its_file_and_folders_and_virtual_items_are_not_swept  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::a_restored_entry_lands_on_the_row_the_duplicate_path_fold_keeps  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::a_reunited_versions_stale_row_loses_its_folders  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::a_snapshot_is_taken_only_when_there_is_work  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::a_stored_target_users_made_more_of_keeps_its_row  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::a_version_linked_by_the_repair_takes_its_primarys_rating::*  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::adopted_10_11_versions_are_handed_back_to_the_scan_once::*  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::alternate_version_links_repair_matches_12_1  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::an_empty_10_11_playlist_is_restored_from_its_playlist_xml  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::an_item_stored_during_the_walk_keeps_its_folder  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::an_item_under_the_metadata_directory_is_kept_through_its_token  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::an_item_whose_path_cannot_be_checked_is_kept  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::an_item_whose_top_parent_is_gone_is_removed_with_its_children  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::an_unavailable_location_keeps_its_items_and_every_unrooted_one  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::an_unlistable_folder_is_swept_on_the_next_boot::*  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::an_unrooted_item_goes_unless_its_library_definition_is_gone  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::by_name_rows_move_to_the_ids_jellyfin_derives  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::case_only_duplicate_artists_fold_onto_the_keeper_once  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::case_only_duplicate_people_rows_fold_their_map_entries  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::child_parent_names_are_synced_once  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::deleted_rows_lose_their_folders_and_the_keepers_trickplay_beside_the_media_stays  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::embedded_linked_children_keys_are_stripped_once  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::episode_versions_and_parts_take_their_owners_shape  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::group_edges_resolve_like_the_scan  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::harmonize_collapses_conflicting_rows_to_the_most_recent_play  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::harmonize_compares_dates_by_instant_not_by_text::*  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::harmonize_copies_the_nine_columns_of_the_dated_winner  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::harmonize_copies_the_winners_stored_date_text::*  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::harmonize_leaves_detached_rows_and_retention_snapshots_alone  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::harmonize_resumes_after_a_failed_partition  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::harmonize_runs_once  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::harmonize_snapshots_only_when_rows_conflict  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::harmonize_ties_go_to_the_lower_custom_data_key::*  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::local_versions_and_parts_take_their_owners_shape  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::membership_is_imported_once_for_a_new_10_11_adoption::*  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::membership_is_never_imported_for_12_0_or_native_databases  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::merged_version_links_are_retyped_once  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::missing_roots_are_skipped_and_the_sweep_is_done  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::no_library_location_keeps_every_item  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::no_playlist_is_restored_outside_a_new_10_11_import::*  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::only_a_10_11_adoption_is_swept  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::only_videos_whose_list_holds_an_entry_are_listed  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::orphaned_extracted_data_is_removed_once  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::orphaned_extras_find_their_directory_literally_in_any_case  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::orphaned_extras_owned_by_the_placeholder_are_deleted_once  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::owned_versions_and_parts_keep_their_owner  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::owner_id_relationships_are_repaired_like_upstream  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::the_12_x_shape_is_left_alone  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::tests::version_links_are_backfilled_from_primary_version_id_once  # a repair of an adopted SQLite file
+ferrofin-core adoption_repairs::virtual_path_tests::*  # a repair of an adopted SQLite file
+ferrofin-core backup::tests::a_create_sweeps_the_scratch_files_an_interrupted_one_left  # a backup archives an SQLite file, until gl-652
+ferrofin-core backup::tests::a_create_whose_caller_went_away_still_holds_the_permit  # a backup archives an SQLite file, until gl-652
+ferrofin-core backup::tests::a_failed_snapshot_is_removed  # a backup archives an SQLite file, until gl-652
+ferrofin-core backup::tests::a_second_concurrent_create_is_refused  # a backup archives an SQLite file, until gl-652
+ferrofin-core backup::tests::an_unreadable_backups_directory_fails_the_listing  # a backup archives an SQLite file, until gl-652
+ferrofin-core backup::tests::create_is_refused_below_the_free_space_floor  # a backup archives an SQLite file, until gl-652
+ferrofin-core backup::tests::create_is_refused_while_a_library_scan_runs  # a backup archives an SQLite file, until gl-652
+ferrofin-core backup::tests::create_list_manifest_and_restore  # a backup archives an SQLite file, until gl-652
+ferrofin-core backup::tests::creating_a_backup_goes_through_the_blocking_pool  # a backup archives an SQLite file, until gl-652
+ferrofin-core backup::tests::listing_keeps_directory_order_and_matches_zip_exactly  # a backup archives an SQLite file, until gl-652
+ferrofin-core backup::tests::manifest_and_restore_read_the_archive_on_the_blocking_pool  # a backup archives an SQLite file, until gl-652
+ferrofin-core backup::tests::manifest_answers_as_upstream  # a backup archives an SQLite file, until gl-652
+ferrofin-core backup::tests::restore_answers_as_upstream  # a backup archives an SQLite file, until gl-652
+ferrofin-core backup::tests::restore_refuses_an_archive_from_a_newer_schema  # a backup archives an SQLite file, until gl-652
+ferrofin-core collections_library::tests::a_box_set_with_no_folder_gets_the_folder_and_id_a_create_gives  # start-up repair; PostgreSQL skips it (gl-641)
+ferrofin-core collections_library::tests::a_box_set_with_no_folder_goes_in_the_folder_a_create_finds  # start-up repair; PostgreSQL skips it (gl-641)
+ferrofin-core collections_library::tests::a_failed_box_set_move_is_undone_and_retried_on_the_next_boot  # start-up repair; PostgreSQL skips it (gl-641)
+ferrofin-core collections_library::tests::a_failed_move_leaves_the_box_sets_where_they_were  # start-up repair; PostgreSQL skips it (gl-641)
+ferrofin-core collections_library::tests::a_library_that_took_the_name_is_left_alone  # start-up repair; PostgreSQL skips it (gl-641)
+ferrofin-core collections_library::tests::a_repair_that_cannot_make_the_library_changes_nothing  # start-up repair; PostgreSQL skips it (gl-641)
+ferrofin-core collections_library::tests::the_database_is_copied_before_box_sets_get_folders  # a copy of the SQLite file
+ferrofin-core collections_library::tests::the_database_is_copied_only_when_there_is_work  # a copy of the SQLite file
+ferrofin-core collections_library::tests::the_repair_finds_a_row_left_at_an_old_data_directory  # start-up repair; PostgreSQL skips it (gl-641)
+ferrofin-core collections_library::tests::the_repair_follows_the_databases_derivation  # start-up repair; PostgreSQL skips it (gl-641)
+ferrofin-core collections_library::tests::the_repair_merges_a_duplicate_into_the_adopted_library  # start-up repair; PostgreSQL skips it (gl-641)
+ferrofin-core collections_library::tests::the_repair_retires_the_bare_row  # start-up repair; PostgreSQL skips it (gl-641)
+ferrofin-core device_repository::tests::filtered_device_lookups_seek_an_index  # query plan
+ferrofin-core dynamic_images::tests::folder_source_query_is_driven_by_the_folders_subtree  # query plan
+ferrofin-core dynamic_images::tests::ids_list_kinds_in_the_row_order  # query plan
+ferrofin-core extra_owners_repository::tests::video_owners_are_found_by_index_seeks  # query plan
+ferrofin-core item_count_service::tests::access_filtered_name_counts_keep_their_seeks  # query plan
+ferrofin-core item_count_service::tests::by_name_count_aggregates_seek_from_the_name_side  # query plan
+ferrofin-core item_count_service::tests::descendant_leaf_counts_drive_from_the_descendant_set  # query plan
+ferrofin-core item_count_service::tests::folder_leaf_counts_seek_from_the_page_folders  # query plan
+ferrofin-core item_count_service::tests::restricted_child_counts_keep_their_seeks  # query plan
+ferrofin-core item_count_service::tests::the_child_counts_seek_their_grouped_column  # query plan
+ferrofin-core item_count_service::tests::the_per_item_count_tests_each_leaf_not_the_watch_history  # query plan
+ferrofin-core item_count_service::tests::the_presentation_key_groups_seek_by_key  # query plan
+ferrofin-core item_count_service::tests::the_tagged_series_roll_up_seeks_from_the_values  # query plan
+ferrofin-core item_count_service::tests::whole_server_leaf_counts_seek_from_the_roots  # query plan
+ferrofin-core item_count_service::tests::whole_server_leaf_counts_seek_from_the_user  # query plan
+ferrofin-core item_persistence_service::tests::folder_aggregates_seek_from_the_ancestor_closure  # query plan
+ferrofin-core item_persistence_service::tests::item_value_writes_seek_their_indexes  # query plan
+ferrofin-core item_persistence_service::tests::owned_extra_pruning_seeks_only_its_scope  # query plan
+ferrofin-core item_persistence_service::tests::pathless_seasons_seek_by_parent  # query plan
+ferrofin-core item_persistence_service::tests::the_clean_value_repair_rewrites_10_11_8_columns_once  # a repair of an adopted SQLite file
+ferrofin-core item_persistence_service::tests::the_clean_value_repair_skips_a_database_jellyfin_already_ran_it_on  # a repair of an adopted SQLite file
+ferrofin-core item_persistence_service::tests::the_closing_pass_selections_seek_by_type  # query plan
+ferrofin-core item_persistence_service::tests::the_closure_credits_read_seeks_each_items_credits  # query plan
+ferrofin-core item_persistence_service::tests::the_item_values_prune_seeks_each_values_maps  # query plan
+ferrofin-core item_persistence_service::tests::the_library_read_seeks_by_top_parent  # query plan
+ferrofin-core item_persistence_service::tests::the_parent_ancestor_writes_walk_the_chain_once  # query plan
+ferrofin-core item_persistence_service::tests::the_path_scoped_reads_seek_by_path  # query plan
+ferrofin-core item_repository::by_name_count_tests::tagged_series_statement_walks_series_then_their_map_rows  # query plan
+ferrofin-core item_repository::folder_sql_order_tests::reading_only_the_ids_keeps_the_full_row_plan  # query plan
+ferrofin-core item_repository::query_filter_facet_tests::genres_and_tags_statement_walks_items_then_map_then_values  # query plan
+ferrofin-core item_repository::tests::an_audio_walk_below_a_descendant_seed_reads_the_set_once  # query plan
+ferrofin-core item_repository::tests::by_name_semijoin_under_a_media_type_probes_items_by_id  # query plan
+ferrofin-core item_repository::tests::by_name_semijoin_under_a_parent_probes_items_by_id  # query plan
+ferrofin-core item_repository::tests::folder_children_seek_the_parent_index_never_scan_every_item  # query plan
+ferrofin-core item_repository::tests::is_played_query_seeks_the_folders_rows  # query plan
+ferrofin-core item_repository::tests::item_ids_by_clean_name_seeks_the_type_clean_name_index  # query plan
+ferrofin-core item_repository::tests::item_value_names_statement_reads_values_by_type_and_probes_the_map  # query plan
+ferrofin-core item_repository::tests::item_values_statement_walks_values_then_map_then_items  # query plan
+ferrofin-core item_repository::tests::locked_item_ids_seeks_the_partial_index  # query plan
+ferrofin-core item_repository::tests::max_parental_rating_container_probes_keep_their_index_seeks  # query plan
+ferrofin-core item_repository::tests::media_stream_languages_plan_seeks_the_stream_index  # query plan
+ferrofin-core item_repository::tests::page_image_read_needs_no_sort  # query plan
+ferrofin-core item_repository::tests::resumable_played_arm_drives_from_the_played_leaf_list  # query plan
+ferrofin-core item_repository::tests::tag_query_keeps_tag_value_map_and_ancestor_index_seeks  # query plan
+ferrofin-core item_repository::tests::years_and_ratings_statement_reads_items_once_like_the_year_statement  # query plan
+ferrofin-core item_visibility_repository::tests::the_playlist_candidates_seek_their_type  # query plan
+ferrofin-core latest_tv_repository::tests::child_counts_seek_the_parent_id_index  # query plan
+ferrofin-core latest_tv_repository::tests::latest_tv_statements_seek_the_library  # query plan
+ferrofin-core latest_tv_repository::tests::step_two_tests_played_per_row  # query plan
+ferrofin-core latest_tv_repository::tests::the_newest_series_stream_walks_each_library_by_date  # query plan
+ferrofin-core media_segment_repository::tests::per_item_statements_seek_the_item_index  # query plan
+ferrofin-core media_stream_repository::tests::subtitle_probe_uses_the_item_id_index  # query plan
+ferrofin-core people_repository::tests::appears_in_item_is_driven_by_the_items_credits  # query plan
+ferrofin-core people_repository::tests::favorite_filter_reads_the_favourite_set_once::*  # query plan
+ferrofin-core people_repository::tests::must_have_item_page_seeks_the_name_index  # query plan
+ferrofin-core people_repository::tests::narrowed_by_name_dedup_keeps_the_name_index_plan  # query plan
+ferrofin-core people_repository::tests::the_cast_reads_stay_on_their_indexes  # query plan
+ferrofin-core people_repository::tests::the_uncredited_person_delete_seeks_by_key  # query plan
+ferrofin-core people_repository::tests::unnarrowed_by_name_page_has_no_second_aggregate_pass  # query plan
+ferrofin-core playback_sessions_repository::tests::prune_seeks_the_decided_at_index  # query plan
+ferrofin-core plugin_offered_item_repository::tests::not_offered_items_probe_the_offered_key  # query plan
+ferrofin-core scheduled_tasks::maintenance::tests::optimize_database_fails_when_the_vacuum_fails  # makes SQLite's VACUUM fail
+ferrofin-core similar_items_manager::tests::the_score_filter_query_seeks_its_candidates_by_id_ungrouped  # query plan
+ferrofin-core similar_items_repository::tests::the_batched_scores_start_from_each_seed_and_read_the_types_once  # query plan
+ferrofin-core similar_items_repository::tests::the_seed_people_are_read_distinct_off_the_map_key  # query plan
+ferrofin-core translate_query::tests::a_box_set_collapse_builds_every_row_shape  # query plan
+ferrofin-core translate_query::tests::a_keys_page_keeps_the_page_loop  # query plan
+ferrofin-core translate_query::tests::a_locked_filter_seeks_the_partial_index  # query plan
+ferrofin-core translate_query::tests::a_resume_query_by_media_type_starts_from_the_users_progress  # query plan
+ferrofin-core translate_query::tests::a_resume_query_without_a_media_type_starts_from_the_users_history  # query plan
+ferrofin-core translate_query::tests::a_search_probes_type_and_library_not_the_virtual_item_index  # query plan
+ferrofin-core translate_query::tests::a_searchs_candidates_are_read_back_by_id::*  # query plan
+ferrofin-core translate_query::tests::a_typed_search_provider_statement_seeks_type_and_library::*  # query plan
+ferrofin-core translate_query::tests::an_id_list_tests_the_played_state_row_by_row  # query plan
+ferrofin-core translate_query::tests::an_untyped_search_provider_statement_seeks_the_libraries::*  # query plan
+ferrofin-core translate_query::tests::date_played_seeks_each_arm_by_item::*  # query plan
+ferrofin-core translate_query::tests::excluding_hidden_playlists_keeps_the_listing_plan::*  # query plan
+ferrofin-core translate_query::tests::item_value_sort_keys_read_each_rows_own_values::*  # query plan
+ferrofin-core translate_query::tests::latest_movies_rows_seek_the_libraries::*  # query plan
+ferrofin-core translate_query::tests::latest_music_albums_walk_each_library_by_date  # query plan
+ferrofin-core translate_query::tests::the_dead_by_name_selections_seek_the_values_by_type_and_value  # query plan
+ferrofin-core translate_query::tests::the_folder_played_roll_up_seeks_each_folders_own_rows  # query plan
+ferrofin-core translate_query::tests::the_media_filters_keep_the_type_seek_over_three_kinds  # query plan
+ferrofin-core translate_query::tests::the_resumable_filter_keeps_the_type_seek_over_three_kinds  # query plan
+ferrofin-core translate_query::tests::visible_item_candidates_seek_the_type_top_parent_index  # query plan
+ferrofin-core user_data_key_repository::tests::the_key_read_joins_the_providers_by_their_key  # query plan
+ferrofin-core user_data_manager::tests::the_version_check_reads_by_key_and_the_version_index  # query plan
+ferrofin-core::item_metadata_filters descendant_roll_up_plan_builds_its_set_once  # query plan
+ferrofin-core::item_metadata_filters extras_roll_up_plan_reads_the_extras_once  # query plan
+ferrofin-core::item_metadata_filters provider_match_plan_seeks_the_items_rows  # query plan
+ferrofin-core::item_repository a_counted_grouped_page_keeps_the_page_plan_and_groups_once  # query plan
+ferrofin-core::item_repository grouped_browse_plan_computes_representatives_once  # query plan
+ferrofin-core::item_repository id_list_queries_are_driven_by_the_primary_key_not_the_type_index  # query plan
+ferrofin-core::item_repository movie_page_hydration_plan_materializes_keys_before_primary_key_fetches  # query plan
+ferrofin-core::item_repository name_sort_plan_sorts_rather_than_walking_the_clean_name_index  # query plan
+ferrofin-core::item_repository named_item_id_lookup_seeks_the_type_clean_name_index  # query plan
+ferrofin-core::item_repository person_filters_plan_starts_from_the_persons_credits  # query plan
+ferrofin-core::item_repository series_date_played_plan_groups_the_users_plays_once  # query plan
+ferrofin-core::item_repository sort_name_browse_uses_the_index_and_the_pinned_shapes_do_not  # query plan
+ferrofin-core::item_stream_filters absence_and_chapter_filter_plans_keep_the_browse_steps  # query plan
+ferrofin-core::item_stream_filters filtered_browse_plan_is_index_driven  # query plan
+ferrofin-core::library_scan_versions a_version_ferrofin_1_0_split_off_is_reunited_at_boot  # start-up repair; PostgreSQL skips it (gl-641)
+ferrofin-core::library_scan_versions a_video_owned_from_another_folder_is_not_reunited  # start-up repair; PostgreSQL skips it (gl-641)
+ferrofin-core::library_scan_versions an_adopted_alternate_is_derived_afresh_keeping_its_user_data::*  # start-up repair; PostgreSQL skips it (gl-641)
+ferrofin-core::library_scan_versions an_adopted_alternate_takes_its_primarys_rating_at_boot  # start-up repair; PostgreSQL skips it (gl-641)
+ferrofin-core::library_scan_versions an_adopted_group_repaired_at_boot_scans_quietly  # start-up repair; PostgreSQL skips it (gl-641)
+ferrofin-core::library_scan_versions every_split_version_of_a_primary_is_reunited  # start-up repair; PostgreSQL skips it (gl-641)
+ferrofin-core::next_up_query_plan series_keys_are_driven_from_the_users_rows_by_primary_key  # query plan
+ferrofin-core::next_up_query_plan series_keys_under_a_box_set_stay_index_driven  # query plan
+ferrofin-core::next_up_query_plan the_projection_is_index_driven  # query plan
+ferrofin-core::next_up_query_plan the_projection_skips_the_primary_version_probes_without_rewatching  # query plan
+ferrofin-core::next_up_query_plan the_specials_statement_keeps_the_full_row_plan  # query plan
+ferrofin-core::virtual_seasons an_older_scans_season_with_no_folder_moves_to_jellyfins_id::*  # start-up repair; PostgreSQL skips it (gl-641)
+ferrofin-db database::tests::a_copy_another_process_wrote_through_is_taken_again  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::a_copy_nothing_wrote_through_is_the_file_itself  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::a_copy_taken_while_another_process_reads_has_every_commit  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::a_database_without_an_adoption_record_reports_none  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::a_failed_pre_rebuild_snapshot_refuses_to_open_and_leaves_the_schema_alone  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::a_failed_upgrade_keeps_a_snapshot_even_without_a_rebuild  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::a_file_that_is_not_a_database_is_an_error  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::a_migrated_database_has_recorded_history  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::a_missing_database_is_reported_and_not_created  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::a_native_database_dates_its_undated_played_rows  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::a_repair_snapshot_is_taken_once_beside_the_file  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::a_repair_snapshot_keeps_an_earlier_one_and_refuses_a_directory  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::a_retried_adoption_keeps_its_first_copy_and_redoes_an_interrupted_one  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::a_retried_upgrade_keeps_the_snapshot_its_first_attempt_took  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::a_start_record_is_written_and_cleared  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::adopted_database_accepts_live_tv_writes  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::adoption_bumps_row_versions_as_update_normalized_username_does::*  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::adoption_converges_old_and_new_username_schemas::*  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::adoption_keeps_a_played_row_without_a_date  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::adoption_keeps_a_songs_position  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::adoption_survives_a_crash_between_baseline_and_migrations  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::adopts_a_fresh_jellyfin_12_x_install::*  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::adopts_a_jellyfin_10_11_8_database_in_place  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::adopts_a_jellyfin_12_0_database_in_place  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::adopts_a_jellyfin_12_1_database_on_either_upgrade_route::*  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::adopts_a_jellyfin_12_2_database_on_every_upgrade_route::*  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::an_empty_file_has_no_migration_history_and_stays_empty  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::an_in_memory_database_survives_a_dropped_acquire  # the pool of an in-memory SQLite database
+ferrofin-db database::tests::an_interrupted_repair_snapshot_is_redone  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::an_ordinary_migration_gets_a_snapshot_for_the_boot_to_delete  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::an_unwritable_snapshot_before_an_ordinary_migration_does_not_stop_the_upgrade  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::an_upgrade_that_passes_deletes_its_snapshot  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::applied_migration_count_tracks_the_chain_and_is_stable_on_reopen  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::concurrent_writes_serialize_through_the_writer  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::connect_and_migrate_creates_expected_tables  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::connect_file_roundtrips  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::dangling_child_rows_after_a_migration_refuse_the_open  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::every_boot_drops_the_planner_statistics  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::fresh_database_has_no_dangling_foreign_keys  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::in_memory_writer_and_reader_share_one_database  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::item_counts_group_by_type  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::jellyfin_migration_applied_reads_the_ef_history::*  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::migration_history_is_read_from_either_table::*  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::migration_is_idempotent  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::mmap_ceiling_is_clamped_and_survives_database_growth  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::refuses_a_12_0_database_missing_one_id  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::refuses_a_12_0_set_with_only_part_of_12_1  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::refuses_a_12_1_set_with_only_part_of_12_2  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::refuses_a_database_between_generations  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::refuses_a_jellyfin_database_with_an_unknown_migration  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::refuses_a_wrong_generation_jellyfin_database  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::refuses_partial_normalized_username_history::*  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::seeds_placeholder_base_item  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::temp_store_stays_on_disk  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::the_pre_rebuild_snapshot_is_complete_and_replaces_an_interrupted_one  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::upgrading_a_populated_database_leaves_no_lowercase_guid  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::upgrading_a_populated_database_preserves_fk_child_rows  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::upgrading_version_29_preserves_users_and_checks_collisions::*  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db database::tests::write_lands_while_readers_hold_connections  # adoption, snapshots and pragmas of an SQLite file
+ferrofin-db export::carried::tests::a_table_or_column_an_older_database_lacks_reads_as_none  # the export to Jellyfin reads an SQLite file
+ferrofin-db export::carried::tests::tuners_and_listing_providers_are_read_in_the_order_they_were_added  # the export to Jellyfin reads an SQLite file
+ferrofin-db export::counts::tests::each_count_is_the_rows_its_routine_changes  # the export to Jellyfin reads an SQLite file
+ferrofin-db export::data_shape::tests::a_database_without_the_columns_is_left_alone  # the export to Jellyfin reads an SQLite file
+ferrofin-db export::data_shape::tests::rows_ferrofin_wrote_take_the_shape_jellyfin_saves_them_in  # the export to Jellyfin reads an SQLite file
+ferrofin-db export::data_shape::tests::rows_jellyfin_wrote_are_written_back_as_they_are  # the export to Jellyfin reads an SQLite file
+ferrofin-db export::data_shape::tests::rows_of_odd_shapes_are_read_as_jellyfin_reads_them  # the export to Jellyfin reads an SQLite file
+ferrofin-db export::drop_objects::tests::counts_every_table_before_a_cascade_empties_it  # the export to Jellyfin reads an SQLite file
+ferrofin-db export::paths::tests::a_source_at_config_changes_nothing  # the export to Jellyfin reads an SQLite file
+ferrofin-db export::paths::tests::rewrites_the_paths_items_store_in_their_data  # the export to Jellyfin reads an SQLite file
+ferrofin-db export::paths::tests::rewrites_the_stored_paths_onto_the_layout  # the export to Jellyfin reads an SQLite file
+ferrofin-db export::refusal::tests::a_log_damaged_before_its_end_is_refused  # the export to Jellyfin reads an SQLite file
+ferrofin-db export::refusal::tests::a_rolled_back_transactions_frames_are_not_a_loss  # the export to Jellyfin reads an SQLite file
+ferrofin-db export::report::tests::every_ferrofin_table_has_a_note  # the export to Jellyfin reads an SQLite file
+ferrofin-db normalized_usernames::*  # a step of the SQLite migration chain
+ferrofin-db presentation_key::tests::backfill_keys_every_by_name_row_and_leaves_the_guide_alone  # a step of the SQLite migration chain
+ferrofin-db presentation_key::tests::migration_0028_keys_a_parentless_non_by_name_row  # a step of the SQLite migration chain
+ferrofin-db presentation_key::tests::run_migrations_keys_a_keyless_by_name_row  # a step of the SQLite migration chain
+ferrofin-db sqlite_casing::*  # functions added to SQLite
+ferrofin-db sqlite_mapping::*  # how SQLite maps its file into memory
+ferrofin-db sqlite_plans::*  # query plan
+ferrofin-db sqlite_random::tests::random_function_is_registered_on_in_memory_and_file_pools  # functions added to SQLite
+ferrofin-db wal_checkpoints::*  # SQLite's write-ahead log
+ferrofin-db::by_name_is_folder *  # a step of the SQLite migration chain
+ferrofin-db::datetime_text_migration ferrofins_datetime_text_takes_jellyfins_form  # a step of the SQLite migration chain
+ferrofin-db::duplicate_indexes_migration *  # a step of the SQLite migration chain
+ferrofin-db::export_data_dir *  # the export to Jellyfin reads an SQLite file
+ferrofin-db::export_history a_database_without_a_lock_table_is_rewritten_without_one  # the export to Jellyfin reads an SQLite file
+ferrofin-db::export_history a_native_database_gets_exactly_a_fresh_install_s_history  # the export to Jellyfin reads an SQLite file
+ferrofin-db::export_history a_source_without_the_proof_of_a_recorded_routine_s_work_is_refused  # the export to Jellyfin reads an SQLite file
+ferrofin-db::export_history every_generation_records_the_target_schema_and_leaves_the_code_migrations_it_lacks  # the export to Jellyfin reads an SQLite file
+ferrofin-db::export_table_shapes *  # the export to Jellyfin reads an SQLite file
+ferrofin-db::external_identities_migration *  # a step of the SQLite migration chain
+ferrofin-db::intro_skipper_analyzed_items_migration *  # a step of the SQLite migration chain
+ferrofin-db::intro_skipper_media_file_versions_migration *  # a step of the SQLite migration chain
+ferrofin-db::intro_skipper_projection_journal_migration *  # a step of the SQLite migration chain
+ferrofin-db::intro_skipper_segment_store_migration *  # a step of the SQLite migration chain
+ferrofin-db::intro_skipper_subtitle_file_versions_migration *  # a step of the SQLite migration chain
+ferrofin-db::intro_skipper_tombstones_migration *  # a step of the SQLite migration chain
+ferrofin-db::invariant_clean_names *  # a step of the SQLite migration chain
+ferrofin-db::live_tv_channel_keys *  # a step of the SQLite migration chain
+ferrofin-db::orphaned_parents *  # a step of the SQLite migration chain
+ferrofin-db::pending_child_metadata_migration *  # a step of the SQLite migration chain
+ferrofin-db::plugin_offered_items_migration *  # a step of the SQLite migration chain
+ferrofin-db::schema_conformance *  # the SQLite migration chain
+ferrofin-db::sql_statement_allocations *  # counts what one SQLite statement allocates
+ferrofin-db::sqlite_setup *  # how SQLite is set up
+ferrofin-db::unresumable_positions *  # a step of the SQLite migration chain
+ferrofin-db::user_cleanup *  # a step of the SQLite migration chain
+ferrofin-livetv manager::tests::a_restricted_guide_read_probes_the_programme_item_by_key  # query plan
+ferrofin-livetv manager::tests::a_series_fan_out_reads_its_channel_off_the_channel_index  # query plan
+ferrofin-livetv manager::tests::channel_list::a_restricted_lineup_read_probes_the_channel_item_by_key  # query plan
+ferrofin-livetv manager::tests::channel_list::each_kind_filter_probes_the_channel_item_by_key::*  # query plan
+ferrofin-livetv manager::tests::channel_list::favourite_sorting_seeks_each_channels_user_data  # query plan
+ferrofin-livetv manager::tests::channel_list::no_lineup_read_touches_the_guide  # query plan
+ferrofin-livetv manager::tests::channel_list::the_no_user_last_played_key_seeks_user_data_by_item  # query plan
+ferrofin-livetv manager::tests::guide_mirror::one_channels_airings_are_read_through_the_channel_index  # query plan
+ferrofin-livetv manager::tests::program_list::the_category_flags_keep_the_guide_plans::*  # query plan
+ferrofin-livetv manager::tests::program_list::the_genre_id_filter_reads_each_airing_values_by_its_id  # query plan
+ferrofin-livetv manager::tests::program_list::the_guide_order_reads_each_airing_item_by_its_id  # query plan
+ferrofin-livetv manager::tests::the_program_query_plans_alike_at_every_padded_channel_count  # query plan
+ferrofin-server existing_database::tests::a_missing_database_may_be_restored_to_the_adopted_location::*  # the check of an SQLite file at boot
+ferrofin-server existing_database::tests::a_set_up_server_needs_a_recorded_history::*  # the check of an SQLite file at boot
+ferrofin-server existing_database::tests::adopted_jellyfin_config_is_checked_against_its_database  # the check of an SQLite file at boot
+ferrofin-server existing_database::tests::set_up_server_with_empty_history_refuses  # the check of an SQLite file at boot
+ferrofin-server::export_jellyfin *  # the export to Jellyfin reads an SQLite file
+ferrofin-server::playlist_items a_start_expands_the_containers_an_older_ferrofin_stored  # a repair of an adopted SQLite file
+ferrofin-server::playlist_xml the_first_boot_restores_an_emptied_10_11_playlist_before_rewriting_its_file  # a repair of an adopted SQLite file
+ferrofin-server::playlist_xml the_first_boot_writes_the_playlists_folders_files_from_the_database  # start-up repair; PostgreSQL skips it (gl-2287)
+ferrofin-server::request_statements *  # matches the text of SQLite's statements; gl-1534 compares what requests do on PostgreSQL
+ferrofin-server::restart a_set_up_server_refuses_a_missing_database_until_a_restore_brings_it_back  # a backup archives an SQLite file, until gl-652
+ferrofin-server::restart backup_restore_applies_on_the_in_process_restart  # a backup archives an SQLite file, until gl-652
+ferrofin-server::scan_item_data_cleanup boot_repairs_delete_the_folders_of_the_rows_they_delete  # start-up repairs (cleanup_orphaned_extras, fix_owner_id_relationships); PostgreSQL skips them, and no database that needs them gets there (gl-641)
+ferrofin-server::scan_item_data_cleanup the_first_boot_sweeps_extracted_data_no_item_owns  # start-up repair (cleanup_orphaned_external_data); PostgreSQL skips it (gl-641)
+ferrofin-server::scan_statements *  # matches the text of SQLite's statements; gl-2284 compares what scans do on PostgreSQL

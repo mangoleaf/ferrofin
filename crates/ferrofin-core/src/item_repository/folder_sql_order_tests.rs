@@ -9,6 +9,7 @@ use crate::latest_tv_repository::explain;
 use crate::test_support::{
     fetch_item, save_item, seed_folder_item, seed_named_item, seed_user_with_defaults, test_db,
 };
+use ferrofin_db::test_support::is_sqlite;
 use ferrofin_model::dto::SortOrder;
 use ferrofin_model::live_tv::ItemSortBy;
 
@@ -170,11 +171,13 @@ async fn a_folder_at_the_bind_limit_is_sorted_by_every_user_data_key() {
         let sql = built.sql();
         assert_eq!(sql.contains("json_each"), json, "{count}");
         assert!(binds(sql) <= crate::translate_query::MAX_BINDS, "{count}");
-        let plan = explain(&db, statement(&rows)).await;
-        assert!(
-            plan.contains("SEARCH bi USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)"),
-            "{count}: {plan}"
-        );
+        if is_sqlite(&db) {
+            let plan = explain(&db, statement(&rows)).await;
+            assert!(
+                plan.contains("SEARCH bi USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)"),
+                "{count}: {plan}"
+            );
+        }
         let sorted = repo.sort_folder_children(rows, &filter).await.unwrap();
         let names: Vec<_> = sorted
             .iter()

@@ -10,7 +10,7 @@
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use ferrofin_db::sql;
+use ferrofin_db::test_support::writes::run_ddl;
 use ferrofin_server::config::Config;
 use ferrofin_server::state::{WiredApp, build_app_state};
 use serde_json::{Value, json};
@@ -304,10 +304,11 @@ async fn a_sign_in_whose_user_cannot_be_read_mints_nothing() {
     assert_eq!(signed_in["User"]["Policy"]["IsAdministrator"], json!(true));
 
     // The profile-image read is the one the sign-in makes only for its DTO.
-    sql::query(r#"ALTER TABLE "ImageInfos" RENAME TO "ImageInfosUnreadable""#)
-        .execute(harness.db.writer())
-        .await
-        .expect("rename");
+    run_ddl(
+        &harness.db,
+        r#"ALTER TABLE "ImageInfos" RENAME TO "ImageInfosUnreadable""#,
+    )
+    .await;
     let failed = login(&router, ADMIN_USER, ADMIN_PASSWORD).await;
     assert_eq!(
         failed.status,

@@ -32,6 +32,7 @@ use ferrofin_db::entities::base_items::MediaStreamInfoEntity;
 use ferrofin_db::entities::playback::TrickplayInfoEntity;
 use ferrofin_db::sql;
 use ferrofin_db::test_support::test_db;
+use ferrofin_db::test_support::writes::{record_writes, take_writes};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo, TrickplayScanBehavior};
 use ferrofin_model::dto::MediaSourceInfo;
 use ferrofin_model::entities::{CollectionTypeOptions, ImageType, MediaStreamType, Video3DFormat};
@@ -762,15 +763,13 @@ async fn no_row_is_stamped_while_its_streams_are_written(
             .expect("touch");
     }
     let before = stamp(&db, "Heat (1995)").await;
-    for sql in [
-        r#"CREATE TABLE "StampsSeen" ("Stamp" TEXT)"#,
-        r#"CREATE TRIGGER "stamp_seen" AFTER INSERT ON "MediaStreamInfos"
-           BEGIN INSERT INTO "StampsSeen"
-                 SELECT "DateLastRefreshed" FROM "BaseItems" WHERE "Id" = NEW."ItemId";
-           END"#,
-    ] {
-        sql::query(sql).execute(db.writer()).await.expect(sql);
-    }
+    record_writes(
+        &db,
+        r#"INSERT ON "MediaStreamInfos""#,
+        r#"EXISTS (SELECT 1 FROM "BaseItems" WHERE "Id" = NEW."ItemId")"#,
+        r#"SELECT "DateLastRefreshed" FROM "BaseItems" WHERE "Id" = NEW."ItemId""#,
+    )
+    .await;
     let options = MetadataRefreshOptions {
         metadata_refresh_mode: mode,
         image_refresh_mode: mode,
@@ -785,10 +784,11 @@ async fn no_row_is_stamped_while_its_streams_are_written(
         .await
         .expect("scan");
 
-    let seen: Vec<Option<String>> = sql::query_scalar(r#"SELECT "Stamp" FROM "StampsSeen""#)
-        .fetch_all(db.pool())
+    let seen: Vec<Option<String>> = take_writes(&db)
         .await
-        .expect("seen");
+        .into_iter()
+        .map(|(_, stamp)| stamp)
+        .collect();
     assert_eq!(seen, vec![None; if new { 3 } else { 1 }]);
     let after = stamp(&db, "Heat (1995)").await;
     if mode == MetadataRefreshMode::ValidationOnly {
@@ -1047,7 +1047,7 @@ impl DynamicMetadataProvider for PluginArt {
 }
 
 /// `(image type, path)` of every stored image row.
-async fn image_rows(db: &Database) -> Vec<(i64, String)> {
+async fn image_rows(db: &Database) -> Vec<(i32, String)> {
     sql::query_as(r#"SELECT "ImageType", "Path" FROM "BaseItemImageInfos" ORDER BY "Path""#)
         .fetch_all(db.pool())
         .await
@@ -1100,11 +1100,7 @@ async fn a_hung_image_provider_cannot_keep_a_cancelled_scan_alive() {
     assert_eq!(saved[0].2, 1, "the item is whole: {saved:?}");
     let images = image_rows(&db).await;
     assert_eq!(images.len(), 1, "the quick Primary only: {images:?}");
-    assert_eq!(
-        images[0].0,
-        i64::from(ImageType::Primary.json_value()),
-        "{images:?}"
-    );
+    assert_eq!(images[0].0, ImageType::Primary.json_value(), "{images:?}");
     assert!(Path::new(&images[0].1).exists(), "{images:?}");
 
     // The next scan finishes it, and the rest; the source answers now.
