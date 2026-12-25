@@ -660,6 +660,11 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         "starts servers on PostgreSQL, and one on SQLite beside them",
     ),
     (
+        "apps/ferrofin-server/tests/postgres_playlists_collections.rs",
+        1,
+        COMPARES,
+    ),
+    (
         "apps/ferrofin-server/tests/request_statements.rs",
         1,
         "matches the text of the statements SQLite runs",
@@ -779,6 +784,16 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
     (
         "crates/ferrofin-core/tests/postgres_accounts.rs",
         1,
+        COMPARES,
+    ),
+    (
+        "crates/ferrofin-core/tests/postgres_home_rows.rs",
+        1,
+        COMPARES,
+    ),
+    (
+        "crates/ferrofin-core/tests/postgres_item_lifecycle.rs",
+        2,
         COMPARES,
     ),
     (

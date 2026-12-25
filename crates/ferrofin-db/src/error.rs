@@ -25,6 +25,15 @@ pub enum DbError {
     #[error("database error: {0}")]
     Sqlx(#[from] sqlx::Error),
 
+    /// An item was not stored.
+    #[error("save item {item}: {source}")]
+    ItemNotSaved {
+        /// Its id and what it is called: a new item has no row to look the id up in.
+        item: String,
+        /// What the database answered.
+        source: sqlx::Error,
+    },
+
     /// The PostgreSQL database cannot be used as the `[database]` settings
     /// describe it.
     #[error("cannot use the PostgreSQL database: {reason}")]
@@ -162,8 +171,11 @@ impl DbError {
     /// its indexes (over about 2,700 bytes after compression). SQLite takes any.
     #[must_use]
     pub fn is_too_long_for_an_index(&self) -> bool {
+        let (Self::Sqlx(cause) | Self::ItemNotSaved { source: cause, .. }) = self else {
+            return false;
+        };
         // `program_limit_exceeded`
-        matches!(self, Self::Sqlx(sqlx::Error::Database(cause)) if cause.code().as_deref() == Some("54000"))
+        matches!(cause, sqlx::Error::Database(cause) if cause.code().as_deref() == Some("54000"))
     }
 }
 
@@ -202,11 +214,14 @@ mod tests {
 
     #[test]
     fn only_one_code_says_that_a_text_is_too_long_for_an_index() {
-        let refused = |code| {
-            DbError::from(sqlx::Error::Database(Box::new(Answered(code))))
-                .is_too_long_for_an_index()
-        };
+        let answered = |code| sqlx::Error::Database(Box::new(Answered(code)));
+        let refused = |code| DbError::from(answered(code)).is_too_long_for_an_index();
         assert!(refused("54000"));
+        let of_an_item = DbError::ItemNotSaved {
+            item: "1".to_owned(),
+            source: answered("54000"),
+        };
+        assert!(of_an_item.is_too_long_for_an_index());
         // The rest of its class, and a key that is stored already.
         assert!(
             !["54001", "54011", "54023", "23505"]

@@ -72,9 +72,10 @@ use crate::translate_query::PLACEHOLDER_ID;
 /// Rows per partition for the one-shot startup repairs — upstream's
 /// `const int Limit = 10000` in every 12.0 `Refresh*` migration routine
 /// (`RefreshCleanNamesAndValues`, `RefreshForcedSortNames`). Each partition is
-/// read with one keyset query and its rewrites committed as one transaction,
-/// which bounds both the memory a pass holds and the length of any single
-/// write lock. `adoption_repairs::harmonize_conflicting_user_data` reuses it
+/// read with one keyset query and its rewrites committed in one write
+/// transaction, so that no save of another server lands between the two; the
+/// size bounds both the memory a pass holds and the length of any single write
+/// lock. `adoption_repairs::harmonize_conflicting_user_data` reuses it
 /// as its partition size in conflict groups (upstream batches 500).
 pub(crate) const REPAIR_PARTITION: i64 = 10_000;
 
@@ -89,19 +90,56 @@ fn refolded_clean_value(source: Option<&str>, stored: Option<&str>) -> Option<(S
     (stored == Some(previous.as_str()) && want != previous).then_some((previous, want))
 }
 
-/// The `(stored, re-derived)` sort name
-/// [`FerrofinItemPersistenceService::repair_diacritic_folds`] rewrites: `stored`
-/// is what builds before gl-1908 derived from the row's non-ASCII
-/// `ForcedSortName` (when set) or `Name`, and the row's sort name derivation
-/// ([`crate::kinds::fallback_sort_name`]) now gives another.
-fn refolded_sort_name(row: &BaseItemEntity, stored: Option<&str>) -> Option<(String, String)> {
+/// The rows of `select`, each with what `derive` makes of it, and the write
+/// transaction they were read in. `None`, and no lock taken, when there are none.
+///
+/// Derived before the lock is taken: a romanised sort name takes some 2 ms, so a
+/// [`REPAIR_PARTITION`] of them would keep another server's saves waiting for
+/// 20 s and more. Then read again under the lock, where only a row that differs
+/// in any column of `select` is derived anew.
+async fn derived_rows<'q, Row, Derived>(
+    db: &Database,
+    select: impl Fn() -> sql::QueryAs<'q, Row>,
+    derive: impl Fn(&Row) -> Derived,
+) -> Result<Option<(sql::Tx<'static>, Vec<(Row, Derived)>)>, ServiceError>
+where
+    Row: sql::FromAnyRow + Eq + std::hash::Hash + Send + Unpin,
+{
+    let rows = select().fetch_all(db.pool()).await.map_err(db_err)?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let mut known: HashMap<Row, Derived> = HashMap::with_capacity(rows.len());
+    for row in rows {
+        let derived = derive(&row);
+        known.insert(row, derived);
+    }
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
+    let rows = select().fetch_all(&mut *tx).await.map_err(db_err)?;
+    let derived = rows.into_iter().map(|row| {
+        let derived = known.remove(&row).unwrap_or_else(|| derive(&row));
+        (row, derived)
+    });
+    Ok(Some((tx, derived.collect())))
+}
+
+/// The `(stored, re-derived)` sort name a repair rewrites: `stored` is what the
+/// earlier builds' `derivation` gave for the row's non-ASCII `ForcedSortName`
+/// (when set) or `Name`, and the row's sort name derivation
+/// ([`crate::kinds::fallback_sort_name`]) now gives another. An ASCII source
+/// derives the same either way.
+fn rederived_sort_name(
+    row: &BaseItemEntity,
+    stored: Option<&str>,
+    derivation: fn(&str) -> String,
+) -> Option<(String, String)> {
     let source = row
         .forced_sort_name
         .as_deref()
         .filter(|forced| !forced.is_empty())
         .or(row.name.as_deref())
         .filter(|source| !source.is_ascii())?;
-    let previous = ferrofin_util::sort_name::nfd_folded_sort_name(source);
+    let previous = derivation(source);
     if stored != Some(previous.as_str()) {
         return None;
     }
@@ -1188,22 +1226,34 @@ async fn set_container_path<'e>(
     Ok(())
 }
 
-/// The stored id of the `type_name` by-name row whose `CleanName` is `clean`.
-/// An existing row wins, whatever id it carries: Jellyfin's own on an adopted
-/// database, or the one a scan materialized (gl-1597, gl-1624).
+/// The id of the `BaseItems` row of the type bound as `?1` whose `CleanName` is
+/// `?2`. Of several artists, the one `CreateItemByName<MusicArtist>` takes
+/// (`LibraryManager.cs:1351-1361`, v12.4): one with a parent folder before one
+/// accessed by name alone (no `ParentId`), then by `SortName`. Upstream looks
+/// up the other kinds by id, so it has no order for them: the oldest row wins.
+/// `EXPLAIN QUERY PLAN` pinned by `the_closing_pass_selections_seek_by_type`.
+const BY_NAME_ID_SQL: &str = r#"SELECT "Id" FROM "BaseItems" WHERE "Type" = ?1 AND "CleanName" = ?2
+   ORDER BY CASE WHEN "Type" = 'MediaBrowser.Controller.Entities.Audio.MusicArtist'
+                 THEN "ParentId" IS NULL END,
+            CASE WHEN "Type" = 'MediaBrowser.Controller.Entities.Audio.MusicArtist'
+                 THEN "SortName" END,
+            rowid LIMIT 1"#;
+
+/// The stored id of the `type_name` by-name row whose `CleanName` is `clean`
+/// ([`BY_NAME_ID_SQL`]). An existing row wins, whatever id it carries:
+/// Jellyfin's own on an adopted database, or the one a scan materialized
+/// (gl-1597, gl-1624).
 async fn existing_by_name_id<'e>(
     conn: impl sql::Executor<'e>,
     type_name: &str,
     clean: &str,
 ) -> Result<Option<String>, ServiceError> {
-    sql::query_scalar(
-        r#"SELECT "Id" FROM "BaseItems" WHERE "Type" = ?1 AND "CleanName" = ?2 LIMIT 1"#,
-    )
-    .bind(type_name)
-    .bind(clean)
-    .fetch_optional(conn)
-    .await
-    .map_err(db_err)
+    sql::query_scalar(BY_NAME_ID_SQL)
+        .bind(type_name)
+        .bind(clean)
+        .fetch_optional(conn)
+        .await
+        .map_err(db_err)
 }
 
 /// Puts the orphans an older Ferrofin created into `container`.
@@ -1560,6 +1610,7 @@ impl FerrofinItemPersistenceService {
         let mut repaired: u64 = 0;
         let mut last_id = String::new();
         loop {
+            let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
             let rows: Vec<(String, String, Option<String>)> = sql::query_as(
                 r#"SELECT "Id", "Name", "CleanName" FROM "BaseItems"
                    WHERE "Name" IS NOT NULL AND "Name" <> '' AND "Id" > ?1
@@ -1570,7 +1621,7 @@ impl FerrofinItemPersistenceService {
             .bind(REPAIR_PARTITION)
             .bind(skip_placeholder)
             .bind(PLACEHOLDER_ID)
-            .fetch_all(self.db.pool())
+            .fetch_all(&mut *tx)
             .await
             .map_err(db_err)?;
             let Some((tail, _, _)) = rows.last() else {
@@ -1578,8 +1629,6 @@ impl FerrofinItemPersistenceService {
             };
             last_id.clone_from(tail);
             let full_partition = rows.len() == usize::try_from(REPAIR_PARTITION).unwrap_or(0);
-
-            let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
             for (id, name, stored) in &rows {
                 let want = if name.trim().is_empty() {
                     String::new()
@@ -1617,6 +1666,7 @@ impl FerrofinItemPersistenceService {
         let mut repaired: u64 = 0;
         let mut last_id = String::new();
         loop {
+            let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
             let rows: Vec<(String, String, String)> = sql::query_as(
                 r#"SELECT "ItemValueId", "Value", "CleanValue" FROM "ItemValues"
                    WHERE "Value" <> '' AND "ItemValueId" > ?1
@@ -1624,7 +1674,7 @@ impl FerrofinItemPersistenceService {
             )
             .bind(&last_id)
             .bind(REPAIR_PARTITION)
-            .fetch_all(self.db.pool())
+            .fetch_all(&mut *tx)
             .await
             .map_err(db_err)?;
             let Some((tail, _, _)) = rows.last() else {
@@ -1632,8 +1682,6 @@ impl FerrofinItemPersistenceService {
             };
             last_id.clone_from(tail);
             let full_partition = rows.len() == usize::try_from(REPAIR_PARTITION).unwrap_or(0);
-
-            let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
             for (id, value, stored) in &rows {
                 let want = if value.trim().is_empty() {
                     String::new()
@@ -1695,31 +1743,34 @@ impl FerrofinItemPersistenceService {
         let mut repaired: u64 = 0;
         let mut last_id = String::new();
         loop {
-            let rows: Vec<(String, String, String, Option<String>)> = sql::query_as(
-                r#"SELECT "Id", "Type", "ForcedSortName", "SortName" FROM "BaseItems"
+            let select = || {
+                sql::query_as::<(String, String, String, Option<String>)>(
+                    r#"SELECT "Id", "Type", "ForcedSortName", "SortName" FROM "BaseItems"
                    WHERE "ForcedSortName" IS NOT NULL AND "ForcedSortName" <> '' AND "Id" > ?1
                    ORDER BY "Id" LIMIT ?2"#,
-            )
-            .bind(&last_id)
-            .bind(REPAIR_PARTITION)
-            .fetch_all(self.db.pool())
-            .await
-            .map_err(db_err)?;
-            let Some((tail, _, _, _)) = rows.last() else {
+                )
+                .bind(&last_id)
+                .bind(REPAIR_PARTITION)
+            };
+            let found = derived_rows(&self.db, select, |(_, type_name, forced, _)| {
+                // Upstream: `enableAlphaNumericSorting = Type != typeof(Person)`
+                // — every other type, known to Ferrofin or not, takes the
+                // alphanumeric branch.
+                match crate::item_type_lookup::kind_from_type_name(type_name) {
+                    Some(kind) => crate::kinds::forced_sort_name_for(kind, forced),
+                    None => ferrofin_util::sort_name::forced_sort_key(forced),
+                }
+            })
+            .await?;
+            let Some((mut tx, rows)) = found else {
+                break;
+            };
+            let Some(((tail, ..), _)) = rows.last() else {
                 break;
             };
             last_id.clone_from(tail);
             let full_partition = rows.len() == usize::try_from(REPAIR_PARTITION).unwrap_or(0);
-
-            let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
-            for (id, type_name, forced, stored) in &rows {
-                // Upstream: `enableAlphaNumericSorting = Type != typeof(Person)`
-                // — every other type, known to Ferrofin or not, takes the
-                // alphanumeric branch.
-                let want = match crate::item_type_lookup::kind_from_type_name(type_name) {
-                    Some(kind) => crate::kinds::forced_sort_name_for(kind, forced),
-                    None => ferrofin_util::sort_name::forced_sort_key(forced),
-                };
+            for ((id, _, _, stored), want) in &rows {
                 if stored.as_deref() == Some(want.as_str()) {
                     continue;
                 }
@@ -1731,7 +1782,7 @@ impl FerrofinItemPersistenceService {
                 );
                 sql::query(r#"UPDATE "BaseItems" SET "SortName" = ?2 WHERE "Id" = ?1"#)
                     .bind(id)
-                    .bind(&want)
+                    .bind(want)
                     .execute(&mut *tx)
                     .await
                     .map_err(db_err)?;
@@ -1757,9 +1808,9 @@ impl FerrofinItemPersistenceService {
     /// ([`ferrofin_util::sort_name::untransliterated_sort_name`]), and the
     /// derivation now gives another ([`crate::kinds::fallback_sort_name`]).
     /// Jellyfin's own keys, a kind's number-ordered key and anything else
-    /// stored are left alone. The write is conditional on the stored key, so
-    /// a row the previous version saves during a rolling update is not
-    /// overwritten; it keeps its old key until its next save.
+    /// stored are left alone. A row the previous version saves during a
+    /// rolling update, after its partition, keeps its old key until its next
+    /// save.
     ///
     /// Completion is recorded in `FerrofinMeta` under
     /// `transliterated_sort_names_v1`. Returns the number of rows rewritten.
@@ -1778,60 +1829,55 @@ impl FerrofinItemPersistenceService {
         let mut last_id = String::new();
         loop {
             #[allow(clippy::type_complexity)]
-            let rows: Vec<(
-                String,
-                String,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                Option<i64>,
-                Option<i64>,
-            )> = sql::query_as(
-                r#"SELECT "Id", "Type", "Name", "ForcedSortName", "SortName",
+            let select = || {
+                sql::query_as::<(
+                    String,
+                    String,
+                    Option<String>,
+                    Option<String>,
+                    Option<String>,
+                    Option<i64>,
+                    Option<i64>,
+                )>(
+                    r#"SELECT "Id", "Type", "Name", "ForcedSortName", "SortName",
                           "ParentIndexNumber", "IndexNumber"
                    FROM "BaseItems" WHERE "Id" > ?1 ORDER BY "Id" LIMIT ?2"#,
+                )
+                .bind(&last_id)
+                .bind(REPAIR_PARTITION)
+            };
+            let found = derived_rows(
+                &self.db,
+                select,
+                |(_, type_, name, forced, stored, parent, index)| {
+                    let row = BaseItemEntity {
+                        type_: type_.clone(),
+                        name: name.clone(),
+                        forced_sort_name: forced.clone(),
+                        parent_index_number: *parent,
+                        index_number: *index,
+                        ..BaseItemEntity::default()
+                    };
+                    rederived_sort_name(
+                        &row,
+                        stored.as_deref(),
+                        ferrofin_util::sort_name::untransliterated_sort_name,
+                    )
+                },
             )
-            .bind(&last_id)
-            .bind(REPAIR_PARTITION)
-            .fetch_all(self.db.pool())
-            .await
-            .map_err(db_err)?;
-            let Some((tail, ..)) = rows.last() else {
+            .await?;
+            let Some((mut tx, rows)) = found else {
+                break;
+            };
+            let Some(((tail, ..), _)) = rows.last() else {
                 break;
             };
             last_id.clone_from(tail);
             let full_partition = rows.len() == usize::try_from(REPAIR_PARTITION).unwrap_or(0);
-
-            let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
-            for (id, type_, name, forced_sort_name, sort_name, parent_index_number, index_number) in
-                rows
-            {
-                let source = forced_sort_name
-                    .as_deref()
-                    .filter(|forced| !forced.is_empty())
-                    .or(name.as_deref());
-                // An ASCII name derives the same key before and after.
-                let Some(source) = source.filter(|source| !source.is_ascii()) else {
+            for ((id, ..), rewrite) in rows {
+                let Some((previous, want)) = rewrite else {
                     continue;
                 };
-                let previous = ferrofin_util::sort_name::untransliterated_sort_name(source);
-                if sort_name.as_deref() != Some(previous.as_str()) {
-                    continue;
-                }
-                let row = BaseItemEntity {
-                    type_,
-                    name,
-                    forced_sort_name,
-                    parent_index_number,
-                    index_number,
-                    ..BaseItemEntity::default()
-                };
-                let Some(want) = crate::kinds::fallback_sort_name(&row) else {
-                    continue;
-                };
-                if want == previous {
-                    continue;
-                }
                 tracing::debug!(item_id = %id, old = %previous, new = %want, "sort name transliterated");
                 let written = sql::query(
                     r#"UPDATE "BaseItems" SET "SortName" = ?2 WHERE "Id" = ?1 AND "SortName" = ?3"#,
@@ -1867,9 +1913,9 @@ impl FerrofinItemPersistenceService {
     /// [`ferrofin_util::string_extensions::get_clean_value_nfd`],
     /// [`ferrofin_util::sort_name::nfd_folded_sort_name`]) and the derivation
     /// now gives another. Jellyfin's own keys, a person's verbatim sort name
-    /// and anything else stored are left alone. Each write is conditional on
-    /// the stored key, so a row the previous version saves during a rolling
-    /// update is not overwritten; it keeps its old key until its next save.
+    /// and anything else stored are left alone. A row the previous version
+    /// saves during a rolling update, after its partition, keeps its old key
+    /// until its next save.
     ///
     /// Completion is recorded in `FerrofinMeta` under
     /// `diacritics_package_names_v1`. Returns the number of columns rewritten.
@@ -1896,54 +1942,57 @@ impl FerrofinItemPersistenceService {
         let mut last_id = String::new();
         loop {
             #[allow(clippy::type_complexity)]
-            let rows: Vec<(
-                String,
-                String,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                Option<i64>,
-                Option<i64>,
-            )> = sql::query_as(
-                r#"SELECT "Id", "Type", "Name", "ForcedSortName", "SortName", "CleanName",
+            let select = || {
+                sql::query_as::<(
+                    String,
+                    String,
+                    Option<String>,
+                    Option<String>,
+                    Option<String>,
+                    Option<String>,
+                    Option<i64>,
+                    Option<i64>,
+                )>(
+                    r#"SELECT "Id", "Type", "Name", "ForcedSortName", "SortName", "CleanName",
                           "ParentIndexNumber", "IndexNumber"
                    FROM "BaseItems" WHERE "Id" > ?1 ORDER BY "Id" LIMIT ?2"#,
+                )
+                .bind(&last_id)
+                .bind(REPAIR_PARTITION)
+            };
+            let found = derived_rows(
+                &self.db,
+                select,
+                |(_, type_, name, forced, sort_name, clean_name, parent, index)| {
+                    let row = BaseItemEntity {
+                        type_: type_.clone(),
+                        name: name.clone(),
+                        forced_sort_name: forced.clone(),
+                        parent_index_number: *parent,
+                        index_number: *index,
+                        ..BaseItemEntity::default()
+                    };
+                    (
+                        refolded_clean_value(name.as_deref(), clean_name.as_deref()),
+                        rederived_sort_name(
+                            &row,
+                            sort_name.as_deref(),
+                            ferrofin_util::sort_name::nfd_folded_sort_name,
+                        ),
+                    )
+                },
             )
-            .bind(&last_id)
-            .bind(REPAIR_PARTITION)
-            .fetch_all(self.db.pool())
-            .await
-            .map_err(db_err)?;
-            let Some((tail, ..)) = rows.last() else {
+            .await?;
+            let Some((mut tx, rows)) = found else {
+                break;
+            };
+            let Some(((tail, ..), _)) = rows.last() else {
                 break;
             };
             last_id.clone_from(tail);
             let full_partition = rows.len() == usize::try_from(REPAIR_PARTITION).unwrap_or(0);
-
-            let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
-            for (
-                id,
-                type_,
-                name,
-                forced_sort_name,
-                sort_name,
-                clean_name,
-                parent_index_number,
-                index_number,
-            ) in rows
-            {
-                let row = BaseItemEntity {
-                    type_,
-                    name,
-                    forced_sort_name,
-                    parent_index_number,
-                    index_number,
-                    ..BaseItemEntity::default()
-                };
-                if let Some((previous, want)) =
-                    refolded_clean_value(row.name.as_deref(), clean_name.as_deref())
-                {
+            for ((id, ..), (clean_name, sort_name)) in rows {
+                if let Some((previous, want)) = clean_name {
                     let written = sql::query(
                         r#"UPDATE "BaseItems" SET "CleanName" = ?2
                            WHERE "Id" = ?1 AND "CleanName" = ?3"#,
@@ -1956,7 +2005,7 @@ impl FerrofinItemPersistenceService {
                     .map_err(db_err)?;
                     repaired += written.rows_affected();
                 }
-                let Some((previous, want)) = refolded_sort_name(&row, sort_name.as_deref()) else {
+                let Some((previous, want)) = sort_name else {
                     continue;
                 };
                 tracing::debug!(item_id = %id, old = %previous, new = %want, "sort name refolded");
@@ -1985,13 +2034,14 @@ impl FerrofinItemPersistenceService {
         let mut repaired: u64 = 0;
         let mut last_id = String::new();
         loop {
+            let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
             let rows: Vec<(String, String, String)> = sql::query_as(
                 r#"SELECT "ItemValueId", "Value", "CleanValue" FROM "ItemValues"
                    WHERE "ItemValueId" > ?1 ORDER BY "ItemValueId" LIMIT ?2"#,
             )
             .bind(&last_id)
             .bind(REPAIR_PARTITION)
-            .fetch_all(self.db.pool())
+            .fetch_all(&mut *tx)
             .await
             .map_err(db_err)?;
             let Some((tail, _, _)) = rows.last() else {
@@ -1999,8 +2049,6 @@ impl FerrofinItemPersistenceService {
             };
             last_id.clone_from(tail);
             let full_partition = rows.len() == usize::try_from(REPAIR_PARTITION).unwrap_or(0);
-
-            let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
             for (id, value, stored) in rows {
                 let Some((previous, want)) = refolded_clean_value(Some(&value), Some(&stored))
                 else {
@@ -2065,6 +2113,8 @@ impl FerrofinItemPersistenceService {
         if self.repair_done(META_KEY).await? {
             return Ok(0);
         }
+        // Reads before it writes: lock first (see `Database::writer`).
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let mut rows = Vec::new();
         for kind in [BaseItemKind::BoxSet, BaseItemKind::Playlist] {
             let type_name = stored_type_name(kind).ok_or_else(|| {
@@ -2075,13 +2125,12 @@ impl FerrofinItemPersistenceService {
                    WHERE "Type" = ?1 AND "DateCreated" IS NULL"#,
             )
             .bind(type_name)
-            .fetch_all(self.db.pool())
+            .fetch_all(&mut *tx)
             .await
             .map_err(db_err)?;
             rows.extend(found.into_iter().map(|row| (kind, row)));
         }
         let now = datetime_to_db(chrono::Utc::now());
-        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let mut repaired: u64 = 0;
         for (kind, (id, name, forced)) in &rows {
             let name = name.as_deref().unwrap_or_default();
@@ -2159,6 +2208,9 @@ impl FerrofinItemPersistenceService {
             stored_type_name(kind)
                 .ok_or_else(|| ServiceError::backend(format!("no stored type name for {kind:?}")))
         };
+        // Reads before it writes: lock first (see `Database::writer`). The rows
+        // are the server's own two or so, each a directory to stat.
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let rows: Vec<(String, Option<String>)> = sql::query_as(
             r#"SELECT "Id", "Path" FROM "BaseItems"
                WHERE ("Type" = ?1 OR ("Type" = ?2 AND "Path" IN (?3, ?4)))
@@ -2171,7 +2223,7 @@ impl FerrofinItemPersistenceService {
         .bind(collections_path)
         // stored tokenised, as every save writes it (gl-1581)
         .bind(self.virtual_paths.reverse(collections_path))
-        .fetch_all(self.db.pool())
+        .fetch_all(&mut *tx)
         .await
         .map_err(db_err)?;
         let now = chrono::Utc::now();
@@ -2189,7 +2241,6 @@ impl FerrofinItemPersistenceService {
             let is_dir = dir.as_ref().is_some_and(std::fs::Metadata::is_dir);
             dated.push((id, created, modified, is_dir));
         }
-        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let mut repaired: u64 = 0;
         for (id, created, modified, is_dir) in &dated {
             let written = sql::query(
@@ -2267,12 +2318,13 @@ impl FerrofinItemPersistenceService {
             self.mark_repair_done(META_KEY).await?;
             return Ok(0);
         }
+        // Reads before it writes: lock first (see `Database::writer`).
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let ratings: Vec<Option<String>> =
             sql::query_scalar(r#"SELECT DISTINCT "OfficialRating" FROM "BaseItems""#)
-                .fetch_all(self.db.pool())
+                .fetch_all(&mut *tx)
                 .await
                 .map_err(db_err)?;
-        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let mut updated: u64 = 0;
         for rating in ratings {
             let result = match rating.as_deref().filter(|r| !r.is_empty()) {
@@ -2339,6 +2391,8 @@ impl FerrofinItemPersistenceService {
         if self.repair_done(META_KEY).await? {
             return Ok(0);
         }
+        // Reads before it writes: lock first (see `Database::writer`).
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         #[allow(clippy::type_complexity)]
         let series: Vec<(
             String,
@@ -2353,17 +2407,14 @@ impl FerrofinItemPersistenceService {
                FROM "BaseItems" WHERE "Type" = ?1"#,
         )
         .bind(stored_type_name(BaseItemKind::Series).unwrap_or_default())
-        .fetch_all(self.db.pool())
+        .fetch_all(&mut *tx)
         .await
         .map_err(db_err)?;
         let ids: Vec<Uuid> = series
             .iter()
             .filter_map(|row| Uuid::parse_str(&row.0).ok())
             .collect();
-        let provider_ids = self.provider_ids_for_items(&ids).await?;
-
-        // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
+        let provider_ids = provider_id_sets(&mut tx, &ids).await?;
         let mut updated: u64 = 0;
         // Every processed series, changed or not — a season whose own key went
         // stale under an unchanged series key is repaired too (upstream fills
@@ -2536,7 +2587,10 @@ impl FerrofinItemPersistenceService {
         });
         if let Some(playlist) = playlist {
             let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
-            query.execute(&mut *tx).await.map_err(db_err)?;
+            query
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| not_saved(item, e))?;
             if scan {
                 // `PlaylistResolver`'s playlist is saved with its owner and
                 // open access, so a scanned one is never without the row
@@ -2547,7 +2601,10 @@ impl FerrofinItemPersistenceService {
             crate::item_data::sync_saved_playlist_in(&mut tx, playlist).await?;
             tx.commit().await.map_err(db_err)?;
         } else {
-            query.execute(self.db.writer()).await.map_err(db_err)?;
+            query
+                .execute(self.db.writer())
+                .await
+                .map_err(|e| not_saved(item, e))?;
         }
         note_written(
             &self.db,
@@ -2584,6 +2641,28 @@ impl FerrofinItemPersistenceService {
             .map_err(db_err)?;
         Ok(())
     }
+}
+
+/// The failed save of `item`, by its id and, as a new item has no row to look
+/// that up in, by the last two names of its path (a whole path can be 4 kB
+/// long). By its name where it has no path or a URL, which can carry a token.
+fn not_saved(item: &BaseItemEntity, source: sqlx::Error) -> ServiceError {
+    use std::path::{Path, PathBuf};
+    let file = item
+        .path
+        .as_deref()
+        .filter(|path| !path.is_empty() && crate::media_info_resolver::is_file_protocol(path))
+        .map(|path| {
+            let names: Vec<_> = Path::new(path).components().rev().take(2).collect();
+            names.iter().rev().collect::<PathBuf>()
+        });
+    let named = file
+        .as_deref()
+        .map(Path::to_string_lossy)
+        .or_else(|| item.name.as_deref().map(Into::into))
+        .unwrap_or_default();
+    let item = format!("{} ({named})", item.id);
+    ferrofin_db::DbError::ItemNotSaved { item, source }.into()
 }
 
 /// [`FerrofinItemPersistenceService::push_name_to_children`] for a series:
@@ -6491,9 +6570,10 @@ async fn write_scanned_members(
 }
 
 /// The stored item a playlist entry names: the item at its path —
-/// `LibraryManager.FindByPath`, the newest `DateCreated` first — else its id
-/// when that is stored (`ItemPersistenceService` resolves a `LinkedChild` by
-/// `Path` before its `LibraryItemId`).
+/// `LibraryManager.FindByPath`, the newest `DateCreated` first, then by
+/// `SortName` (`BaseItemRepository.ApplyOrder`'s last key), then the oldest
+/// row — else its id when that is stored (`ItemPersistenceService` resolves a
+/// `LinkedChild` by `Path` before its `LibraryItemId`).
 async fn resolve_playlist_member(
     conn: &mut sql::Conn<'_>,
     member: &PlaylistMember,
@@ -6504,7 +6584,7 @@ async fn resolve_playlist_member(
         // one an earlier build stored (gl-1581)
         let id: Option<String> = sql::query_scalar(
             r#"SELECT "Id" FROM "BaseItems" WHERE "Path" IN (?1, ?2)
-               ORDER BY "DateCreated" DESC LIMIT 1"#,
+               ORDER BY "DateCreated" DESC, "SortName", rowid LIMIT 1"#,
         )
         .bind(virtual_paths.reverse(path))
         .bind(path)
@@ -6989,7 +7069,8 @@ fn build_scan_upsert_sql(writes_date_created: bool) -> String {
 ///
 /// The derivation cannot be expressed in SQLite: it strips articles as whole
 /// words and left-pads every run of digits to width 10. So the rows are read,
-/// computed in Rust, and written back in one transaction on the single writer.
+/// computed in Rust, and written back in one transaction on the single writer,
+/// after a second read under its lock.
 ///
 /// Only NULL `SortName`s are touched — an adopted Jellyfin database, where the
 /// column is already populated, is left byte-identical. The one exception is
@@ -7009,35 +7090,35 @@ pub async fn backfill_missing_sort_names(db: &Database) -> Result<usize, Service
         Option<i64>,
         Option<i64>,
     );
-    let rows: Vec<Unsorted> = sql::query_as(
-        r#"SELECT "Id", "Name", "ForcedSortName", "Type", "IndexNumber", "ParentIndexNumber"
+    let select = || {
+        sql::query_as::<Unsorted>(
+            r#"SELECT "Id", "Name", "ForcedSortName", "Type", "IndexNumber", "ParentIndexNumber"
            FROM "BaseItems"
            WHERE "SortName" IS NULL AND "Name" IS NOT NULL AND "Name" <> ''
              AND "Type" <> 'PLACEHOLDER'"#,
-    )
-    .fetch_all(db.pool())
-    .await
-    .map_err(db_err)?;
-    if rows.is_empty() {
-        return Ok(0);
-    }
-
-    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
-    for (id, name, forced, type_name, index_number, parent_index_number) in &rows {
+        )
+    };
+    let derive = |(_, name, forced, type_name, index_number, parent_index_number): &Unsorted| {
         // `Type` and the numbers are selected so the per-kind rules apply
         // to both the derived and the forced key: a `Person` keeps its name
         // verbatim (`EnableAlphaNumericSorting => false`), and an episode,
         // season or track sorts by its numbers (`CreateSortName`).
         // Backfilling the generic key here wrote the WRONG value into
         // exactly the rows this function exists to repair.
-        let Some(sort_name) = crate::kinds::fallback_sort_name(&BaseItemEntity {
+        crate::kinds::fallback_sort_name(&BaseItemEntity {
             name: Some(name.clone()),
             forced_sort_name: forced.clone(),
             type_: type_name.clone(),
             index_number: *index_number,
             parent_index_number: *parent_index_number,
             ..BaseItemEntity::default()
-        }) else {
+        })
+    };
+    let Some((mut tx, rows)) = derived_rows(db, select, derive).await? else {
+        return Ok(0);
+    };
+    for ((id, ..), sort_name) in &rows {
+        let Some(sort_name) = sort_name else {
             continue;
         };
         sql::query(r#"UPDATE "BaseItems" SET "SortName" = ?1 WHERE "Id" = ?2"#)
@@ -7897,7 +7978,7 @@ async fn write_item_images(
     use ferrofin_db::entities::base_items::BaseItemImageInfoEntity;
     let item = guid_to_db(item_id);
     let mut stored = sql::query_as::<BaseItemImageInfoEntity>(
-        r#"SELECT * FROM "BaseItemImageInfos" WHERE "ItemId" = ?1"#,
+        r#"SELECT * FROM "BaseItemImageInfos" WHERE "ItemId" = ?1 ORDER BY "ImageType", rowid"#,
     )
     .bind(&item)
     .fetch_all(&mut *tx)
@@ -11929,32 +12010,14 @@ mod tests {
             .map(|(name, _)| name)
             .filter(|name| *name != "Id")
             .collect();
-        // The fractions as they are: a cast to text rounds them, each database its own way.
-        let fractions = [
-            "CommunityRating",
-            "CriticRating",
-            "LUFS",
-            "NormalizationGain",
-        ];
-        let snapshot_sql = format!(
-            r#"SELECT "{}", {} FROM "BaseItems" WHERE "Id" = ?1"#,
-            fractions.join(r#"", ""#),
-            columns
-                .iter()
-                .filter(|c| **c != "DateLastSaved" && !fractions.contains(c))
-                .map(|c| format!(r#"COALESCE(CAST("{c}" AS TEXT), 'NULL')"#))
-                .collect::<Vec<_>>()
-                .join(" || '|' || ")
-        );
         let snapshot = || async {
-            type Fraction = Option<f64>;
-            sql::query_as::<(Fraction, Fraction, Fraction, Fraction, String)>(sql::AssertSqlSafe(
-                snapshot_sql.as_str(),
-            ))
-            .bind(guid_to_db(id))
-            .fetch_one(db.pool())
-            .await
-            .expect("snapshot")
+            let mut rows =
+                ferrofin_db::test_support::rows::sorted_rows(&db, r#"SELECT * FROM "BaseItems""#)
+                    .await;
+            for row in &mut rows {
+                row.remove("DateLastSaved");
+            }
+            rows
         };
         let other = guid_to_db(other);
         let (mut checked, mut changed_cases) = (0, 0);
@@ -15822,7 +15885,8 @@ mod tests {
 
     /// The selections every library validation's closing passes run
     /// (never-refreshed by-name artists and studios, superseded by-name
-    /// artists) seek `BaseItems` by `Type` — never a scan of the table,
+    /// artists), and the lookup of a by-name row, seek `BaseItems` by `Type`
+    /// — never a scan of the table,
     /// which on an unchanged rescan of a large library would be the pass's
     /// whole cost.
     #[tokio::test]
@@ -15832,6 +15896,7 @@ mod tests {
             (super::never_refreshed_ids_sql(true), 1),
             (super::never_refreshed_ids_sql(false), 1),
             (super::SUPERSEDED_BY_NAME_ARTISTS_SQL, 1),
+            (super::BY_NAME_ID_SQL, 2),
         ] {
             let plan = query_plan(&db, sql, binds).await;
             assert!(
@@ -15845,6 +15910,12 @@ mod tests {
                 "every read sought by Type, got: {plan:?}"
             );
         }
+        let plan = query_plan(&db, super::BY_NAME_ID_SQL, 2).await;
+        assert!(
+            plan.iter()
+                .any(|s| s.contains("IX_BaseItems_Type_CleanName (Type=? AND CleanName=?)")),
+            "the by-name row by Type and CleanName, got: {plan:?}"
+        );
         let plan = query_plan(&db, super::SUPERSEDED_BY_NAME_ARTISTS_SQL, 1).await;
         assert!(
             // SQLite 3.50+ words a correlated subquery's seek `SEARCH f EXISTS

@@ -147,7 +147,8 @@ impl SimilarItemsRepository {
     }
 
     /// The items whose `provider_key` id is one of `values`, as
-    /// `(item_id, value)` pairs.
+    /// `(item_id, value)` pairs, by item id: matches with the same score keep
+    /// this order.
     ///
     /// The targeted form of `ItemRepository::get_items_with_provider_id`: a
     /// remote provider returns tens of ids, and loading every item that has a
@@ -184,6 +185,8 @@ impl SimilarItemsRepository {
                 }
             }
         }
+        // SQLite's index already gives each chunk in this order; PostgreSQL gives none.
+        out.sort_unstable_by_key(|(id, _)| *id);
         Ok(out)
     }
 

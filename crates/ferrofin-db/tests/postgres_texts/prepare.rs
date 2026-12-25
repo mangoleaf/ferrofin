@@ -330,7 +330,9 @@ fn other_type(text: &str, message: &str, operator: Option<usize>) -> Option<(usi
     let types = message.strip_prefix("operator does not exist: ")?;
     let kind = ["bigint", "integer", "boolean", "double precision"]
         .into_iter()
-        .find(|kind| types.starts_with(kind) && types.ends_with(" text"))?;
+        .find(|kind| types.starts_with(kind) && types.ends_with(" text"))
+        // Every integer is bound as a BIGINT.
+        .map(|kind| if kind == "integer" { "bigint" } else { kind })?;
     let after: String = text.chars().skip(operator? - 1).collect();
     let (between, parameter) = after.split_once('$')?;
     let is_next = between
@@ -527,6 +529,8 @@ fn the_type_of_a_parameter_is_read_from_the_error() {
     );
     let compared = "operator does not exist: bigint = text";
     let text = r#"SELECT 'é' WHERE "n" = $2"#;
+    assert_eq!(other_type(text, compared, Some(22)), Some((2, "bigint")));
+    let compared = "operator does not exist: integer = text";
     assert_eq!(other_type(text, compared, Some(22)), Some((2, "bigint")));
     // Two columns, a parameter further on.
     let text = r#"SELECT 'é' WHERE "n" = "t" AND "t" = $2"#;

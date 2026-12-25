@@ -301,8 +301,8 @@ struct ItemCollectionsQuery {
 /// Port of `LibraryController.GetItemCollections` (Jellyfin 12.1; not in the
 /// 10.11.8 contract): no user is a `401`, an item the user cannot see a `404`;
 /// the visible box sets that manually link the item are sorted by `SortName`
-/// then `Name` (both `OrdinalIgnoreCase`) and paged, with the pre-paging count
-/// as the total. The projection is `new DtoOptions { Fields = fields }` — no
+/// then `Name` (both `OrdinalIgnoreCase`), here then by id, and paged, with the
+/// pre-paging count as the total. The projection is `new DtoOptions { Fields = fields }` — no
 /// client or image options.
 #[utoipa::path(
     get,
@@ -357,12 +357,13 @@ async fn get_item_collections(
             .unwrap_or_default()
     };
     collections.sort_by(|a, b| {
-        compare_ordinal_ignore_case(&sort_name(a), &sort_name(b)).then_with(|| {
-            match (a.name.as_deref(), b.name.as_deref()) {
+        compare_ordinal_ignore_case(&sort_name(a), &sort_name(b))
+            .then_with(|| match (a.name.as_deref(), b.name.as_deref()) {
                 (Some(a), Some(b)) => compare_ordinal_ignore_case(a, b),
                 (a, b) => a.is_some().cmp(&b.is_some()),
-            }
-        })
+            })
+            // Two of one name keep their places from page to page.
+            .then_with(|| a.id.cmp(&b.id))
     });
     let total = i32::try_from(collections.len()).unwrap_or(i32::MAX);
     // LINQ `Skip`/`Take`: a negative count skips nothing / takes nothing.

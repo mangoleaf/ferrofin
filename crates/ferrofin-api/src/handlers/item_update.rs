@@ -143,20 +143,28 @@ pub(crate) async fn update_item(
             .update_item_locked_fields(item_id, fields)
             .await?;
     }
-    // The item's own writes are done; the cascade takes each child's lock.
-    drop(metadata);
-    cascade_to_children(&state, &item, &previous_ratings, &request, &current_tags).await?;
     // `item.UpdateToRepositoryAsync(MetadataEdit)` (`ItemUpdateController.cs:
     // 107-109`): the savers, then `UpdateImagesAsync` measures every image and
     // drops one whose file is gone, and a video's local versions take the
-    // measured rows.
-    state
+    // measured rows. Under the lock, and so before the cascade (upstream
+    // cascades before this save): until the savers have written, a box set's
+    // or playlist's file says what it said before the edit, and a refresh
+    // that merged it now would undo the edit.
+    let saved = state
         .providers
         .update_to_repository(
             item_id,
             ferrofin_traits::providers::ItemUpdateType::MetadataEdit,
         )
-        .await?;
+        .await;
+    // For a scan that read the item's file before it was written.
+    state.library.item_edited(item_id);
+    // The item's own writes are done; the cascade takes each child's lock. It
+    // follows a failed save too, as it comes before that upstream: the row is
+    // stored by now, so a retried edit would find no changed rating to pass on.
+    drop(metadata);
+    cascade_to_children(&state, &item, &previous_ratings, &request, &current_tags).await?;
+    saved?;
     // `if (isLockedChanged && item.IsFolder)`: every descendant takes the
     // new lock (`:111-120`).
     if lock_changed && item.is_folder {

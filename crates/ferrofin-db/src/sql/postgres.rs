@@ -219,16 +219,18 @@ impl Binds<'_> {
     fn into_postgres(self) -> Result<PgArguments, BoxDynError> {
         let mut arguments = PgArguments::default();
         arguments.reserve(self.len(), 0);
+        // A connection keeps the types a text first ran with, so every integer
+        // has one width: an `i32` would be too short where the text first bound
+        // an `i64`.
         for value in self.inline.into_iter().flatten().chain(self.rest) {
             match value {
                 BindValue::Null(BindKind::Bool) => arguments.add(None::<bool>),
-                BindValue::Null(BindKind::I32) => arguments.add(None::<i32>),
-                BindValue::Null(BindKind::I64) => arguments.add(None::<i64>),
+                BindValue::Null(BindKind::I32 | BindKind::I64) => arguments.add(None::<i64>),
                 BindValue::Null(BindKind::F64) => arguments.add(None::<f64>),
                 BindValue::Null(BindKind::Text) => arguments.add(None::<&str>),
                 BindValue::Null(BindKind::Bytes) => arguments.add(None::<&[u8]>),
                 BindValue::Bool(value) => arguments.add(value),
-                BindValue::I32(value) => arguments.add(value),
+                BindValue::I32(value) => arguments.add(i64::from(value)),
                 BindValue::I64(value) => arguments.add(value),
                 // SQLite stores NaN as NULL. PostgreSQL would keep it, above
                 // every number.
