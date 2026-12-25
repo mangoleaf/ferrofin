@@ -8147,6 +8147,31 @@ pub const VERIFIED: &[Verified] = &[
         refs: &[],
     },
     Verified {
+        method: "delete",
+        path: "/Auth/Keys/{key}",
+        upstream_file: "Jellyfin.Api/Controllers/ApiKeyController.cs",
+        upstream_method: "RevokeKey",
+        ferrofin: "handlers/api_key.rs revoke_key (RequireAdmin, Policies.RequiresElevation; \
+               RequiredRouteString for [FromRoute, Required]) → ferrofin-core \
+               api_key_manager.rs delete_api_key (AuthenticationManager.DeleteApiKey: the rows \
+               with exactly that AccessToken, none being no error; the auth cache forgets the \
+               token, where upstream reads the table on each request), then \
+               handlers/websocket.rs close_deleted_api_key_sockets, both finished for a client \
+               that hung up (run_detached: upstream reads no RequestAborted). Compared live with 12.4: \
+               the 204, the 401 for the deleted key, and its open WebSocket",
+        date: "2026-12-24",
+        divergences: &[
+            "The WebSockets opened with the deleted key are closed (api_key_deleted: with the \
+             frame a signed-out device's get, also one whose upgrade was under way or whose \
+             key cannot be looked up), and the session, which keys of one name share, ends \
+             with its last socket. Upstream leaves them open and sending. Jellyfin bug not \
+             ported (gl-2293).",
+            "The 401 (no or bad token) and 403 (not an administrator) bodies are Ferrofin's error \
+             shape, not upstream's. Fix path: gl-666.",
+        ],
+        refs: &[],
+    },
+    Verified {
         method: "get",
         path: "/Auth/Providers",
         upstream_file: "Jellyfin.Api/Controllers/SessionController.cs",
