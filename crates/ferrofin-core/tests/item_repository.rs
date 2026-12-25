@@ -10,6 +10,7 @@ mod sql_statements;
 use std::sync::Arc;
 
 use ferrofin_core::item_type_lookup::ItemTypeLookup;
+use ferrofin_core::video_versions::{DbVersionReader, VersionRowReader as _};
 use ferrofin_core::{
     FerrofinItemCountService, FerrofinItemPersistenceService, FerrofinItemRepository,
 };
@@ -319,6 +320,30 @@ async fn movie_page_hydration_preserves_versions_filters_ties_and_totals() {
             .items,
         full_row_page(&db, &by_name).await,
     );
+}
+
+/// A film's neighbours are the films beside it on the page, also among films
+/// that tie on every sort key: they are read from the list's ids, unpaged,
+/// by another statement than the page.
+#[tokio::test]
+async fn a_tied_films_neighbours_are_those_beside_it_on_the_page() {
+    let (db, base) = movie_page_fixture().await;
+    let repository = repo(&db);
+    let page = InternalItemsQuery {
+        limit: Some(100),
+        ..base.clone()
+    };
+    let page = repository.get_item_list(&page).await.expect("page");
+    let page: Vec<Uuid> = page.iter().map(|row| row.id.parse().unwrap()).collect();
+    assert_eq!(page.len(), 23);
+    for beside in page.windows(3) {
+        let filter = InternalItemsQuery {
+            adjacent_to: Some(beside[1]),
+            ..base.clone()
+        };
+        let listed = repository.get_item_ids(&filter).await.expect("neighbours");
+        assert_eq!(listed, beside);
+    }
 }
 
 #[tokio::test]
@@ -1921,6 +1946,110 @@ async fn paging_limits_and_reports_total() {
     assert_eq!(result.items.len(), 2);
     assert_eq!(result.start_index, 1);
     assert_eq!(result.total_record_count, 5);
+}
+
+/// The versions of a film are its version menu, in the order their rows were
+/// added. An edit of one must not move it to the end, as it does on PostgreSQL
+/// for a statement that names no order.
+#[tokio::test]
+async fn an_edited_version_keeps_its_place() {
+    let db = test_db().await;
+    let persist = FerrofinItemPersistenceService::new(db.clone());
+    let repository = repo(&db);
+    // Added from the highest id to the lowest, so sorting by id fails the test.
+    let films = [Uuid::from_u128(0xB_0900), Uuid::from_u128(0xB_0800)];
+    let versions = films.map(|film| [3, 2, 1].map(|n| Uuid::from_u128(film.as_u128() + n)));
+    let mut rows = Vec::new();
+    for (film, versions) in films.iter().zip(&versions) {
+        rows.push(item(*film, BaseItemKind::Movie, "Film"));
+        for id in versions {
+            let mut row = item(*id, BaseItemKind::Movie, "Film");
+            row.primary_version_id = Some(ferrofin_db::store::guid_to_db(*film));
+            rows.push(row);
+        }
+    }
+    for row in &mut rows {
+        row.id = row.id.to_uppercase();
+    }
+    persist.save_items(&rows).await.expect("save");
+
+    let ids = |rows: &[BaseItemEntity]| -> Vec<Uuid> {
+        rows.iter()
+            .map(|row| Uuid::parse_str(&row.id).expect("id"))
+            .collect()
+    };
+    for edited in [None, Some(versions[0][0]), Some(versions[1][1])] {
+        if let Some(id) = edited {
+            // An indexed column: PostgreSQL then gives the row new index entries.
+            sql::query(r#"UPDATE "BaseItems" SET "SortName" = 'edited' WHERE "Id" = ?"#)
+                .bind(ferrofin_db::store::guid_to_db(id))
+                .execute(db.writer())
+                .await
+                .expect("edit");
+        }
+        let batch = repository
+            .get_items_by_primary_version_batch(&films)
+            .await
+            .expect("batch");
+        let flagged = repository
+            .get_items_by_primary_version_batch_flagged(&films)
+            .await
+            .expect("flagged batch");
+        let read = DbVersionReader(&db).rows_by_primary(&films).await;
+        let read = read.expect("version reader");
+        for (film, versions) in films.iter().zip(&versions) {
+            let one = repository
+                .get_items_by_primary_version(*film)
+                .await
+                .expect("versions");
+            assert_eq!(ids(&one), versions, "after {edited:?}");
+            assert_eq!(ids(&batch[film]), versions, "batch, after {edited:?}");
+            assert_eq!(ids(&read[film]), versions, "reader, after {edited:?}");
+            let flagged: Vec<_> = flagged[film].iter().map(|(row, _)| row.clone()).collect();
+            assert_eq!(ids(&flagged), versions, "flagged, after {edited:?}");
+            let mut merged = *versions;
+            merged.sort_unstable();
+            assert_eq!(
+                repository
+                    .get_merged_version_ids(*film)
+                    .await
+                    .expect("merged"),
+                merged,
+                "merged ids, after {edited:?}"
+            );
+        }
+    }
+}
+
+/// The order the version reads name is the one SQLite read them in already: it
+/// plans them as it does without.
+#[tokio::test]
+async fn the_order_of_the_version_reads_changes_no_plan() {
+    sql_statements::record_statements();
+    let db = sqlite_db().await;
+    let repository = repo(&db);
+    let films = [Uuid::from_u128(1), Uuid::from_u128(2)];
+    let ((), statements) = sql_statements::statements_of(async {
+        let _ = repository.get_items_by_primary_version(films[0]).await;
+        let _ = repository.get_items_by_primary_version_batch(&films).await;
+        let _ = repository
+            .get_items_by_primary_version_batch_flagged(&films)
+            .await;
+        let _ = DbVersionReader(&db).rows_by_primary(&films).await;
+        let _ = DbVersionReader(&db).rows_by_id(&films).await;
+    })
+    .await;
+    assert_eq!(statements.len(), 5, "{statements:#?}");
+    for statement in statements {
+        // The summary, when it is cut short, then the whole statement.
+        let ordered = statement.rsplit("\n\n").next().unwrap().trim();
+        let unordered = &ordered[..ordered.rfind("ORDER BY").expect("an order")];
+        assert_eq!(
+            plan(&db, ordered).await,
+            plan(&db, unordered).await,
+            "{ordered}"
+        );
+    }
 }
 
 #[tokio::test]
