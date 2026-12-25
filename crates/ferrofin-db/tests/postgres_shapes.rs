@@ -67,7 +67,7 @@ impl Both {
 
     /// PostgreSQL has no statistics of these tables until [`Self::plan`] makes them.
     async fn never_analyse_alone(&self) {
-        for table in ["BaseItems", "UserData"] {
+        for table in ["BaseItems", "UserData", "ItemValues", "ItemValuesMap"] {
             let off = format!(r#"ALTER TABLE "{table}" SET (autovacuum_enabled = false)"#);
             let done = sqlx::raw_sql(AssertSqlSafe(off));
             let done = done.execute(&self.postgres.write).await;
@@ -289,12 +289,7 @@ async fn a_page_of_groups_reads_the_items_it_names() {
     let Some(both) = Both::open().await else {
         return;
     };
-    let run = async |sql: &'static str| {
-        let write = &both.postgres.write;
-        sqlx::raw_sql(sql).execute(write).await.expect(sql);
-    };
-    // Autovacuum would gather statistics whenever it comes to the table.
-    run(r#"ALTER TABLE "BaseItems" SET (autovacuum_enabled = false)"#).await;
+    both.never_analyse_alone().await;
     // Two items to a group, one of them a version of the other.
     let items: Vec<[String; 5]> = (0..6_000)
         .map(|n| {
@@ -313,24 +308,12 @@ async fn a_page_of_groups_reads_the_items_it_names() {
         })
         .collect();
     both.add_items("grouped", &items).await;
-    for with_statistics in [false, true] {
-        if with_statistics {
-            run(r#"ANALYZE "BaseItems""#).await;
-        }
-        let mut read = both.postgres.read.acquire().await.expect("connection");
-        assert_eq!(has_statistics(&mut read).await, with_statistics);
+    for analysed in [false, true] {
         for page in GROUPS_PAGES {
             assert_eq!(both.ids(page, &[]).await.len(), 20);
-            let explain = format!("EXPLAIN (COSTS OFF) {}", render(page).expect("renders"));
-            let plan: Vec<String> = sqlx::query_scalar(AssertSqlSafe(explain))
-                .fetch_all(&mut *read)
-                .await
-                .expect("plan");
+            let plan = both.plan(page, &[], analysed).await;
             let by_id = |line: &String| line.contains(r#"Index Cond: ("Id" = ANY ("#);
-            assert!(
-                plan.iter().any(by_id),
-                "statistics: {with_statistics} {plan:#?}"
-            );
+            assert!(plan.iter().any(by_id), "{analysed} {plan:#?}");
         }
     }
 }
@@ -641,5 +624,59 @@ async fn a_walk_up_from_an_item_reads_no_other() {
                 && by.starts_with(r#"Index Cond: ("Id" = "#)),
             "{analysed} {plan:#?}"
         );
+    }
+}
+
+/// The items by their first artist, as `SortBy=Artist` sorts them (`translate_query.rs`).
+const BY_ARTIST: &str = r#"SELECT bi."Id" FROM "BaseItems" AS bi ORDER BY (
+        SELECT iv."CleanValue" FROM "ItemValuesMap" ivm
+            CROSS JOIN "ItemValues" iv ON iv."ItemValueId" = ivm."ItemValueId"
+            WHERE ivm."ItemId" = bi."Id" AND iv."Type" = 0
+            ORDER BY iv."CleanValue" LIMIT 1), bi."Id""#;
+
+/// A sort key that runs for each item starts from the item's few values, before
+/// PostgreSQL has analysed the tables and after, and never from every artist.
+#[tokio::test]
+async fn a_sort_key_starts_from_its_item() {
+    let Some(both) = Both::open().await else {
+        return;
+    };
+    both.never_analyse_alone().await;
+    let null = || "NULL".to_owned();
+    let items: Vec<[String; 5]> = (0..MANY)
+        .map(|n| [format!("'I{n:05}'"), null(), null(), null(), null()])
+        .collect();
+    both.add_items("library", &items).await;
+    // 600 artists and 400 genres; an item has up to two of them, by its number.
+    both.write(
+        r#"INSERT INTO "ItemValues" ("ItemValueId", "CleanValue", "Type", "Value")
+           SELECT DISTINCT 'V' || substr("Id", 4), 'n' || substr("Id", 4),
+               CASE WHEN substr("Id", 4) < '600' THEN 0 ELSE 2 END, 'n' || substr("Id", 4)
+           FROM "BaseItems" WHERE "Type" = 'library'"#,
+        &[],
+    )
+    .await;
+    both.write(
+        r#"INSERT INTO "ItemValuesMap" ("ItemValueId", "ItemId")
+           SELECT 'V' || substr("Id", 4), "Id" FROM "BaseItems" WHERE "Type" = 'library'
+           UNION
+           SELECT 'V' || substr("Id", 3, 3), "Id" FROM "BaseItems" WHERE "Type" = 'library'"#,
+        &[],
+    )
+    .await;
+
+    // One more than were added: the schema has a placeholder item.
+    assert_eq!(both.ids(BY_ARTIST, &[]).await.len(), MANY + 1);
+    for analysed in [false, true] {
+        let plan = both.plan(BY_ARTIST, &[], analysed).await;
+        for by in [
+            r#"Index Cond: ("ItemId" = bi."Id")"#,
+            r#"Index Cond: ("ItemValueId" = ivm."ItemValueId")"#,
+        ] {
+            assert!(
+                plan.iter().any(|line| line.trim() == by),
+                "{by} {analysed} {plan:#?}"
+            );
+        }
     }
 }
