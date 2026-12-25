@@ -1914,7 +1914,8 @@ impl FerrofinLibraryManager {
                 continue;
             };
             // Prefer the entity just written; a year whose row exists but
-            // did not match by CleanName reads back from storage.
+            // did not match by CleanName, or that another request created
+            // meanwhile, reads back from storage.
             let row = match created
                 .iter()
                 .find(|e| e.id.eq_ignore_ascii_case(&guid_to_db(id)))
@@ -8101,6 +8102,19 @@ mod tests {
             .await
             .expect("list");
         assert_eq!(years.len(), 2);
+
+        // Two requests at once for years with no item: both get them.
+        let names = ["2010".to_owned(), "2011".to_owned()];
+        let (one, two) = tokio::join!(
+            mgr.get_named_items(BaseItemKind::Year, &names),
+            mgr.get_named_items(BaseItemKind::Year, &names),
+        );
+        let ids = |rows: Vec<Option<BaseItemEntity>>| -> Vec<Option<String>> {
+            rows.into_iter().map(|row| Some(row?.id)).collect()
+        };
+        let (one, two) = (ids(one.expect("one")), ids(two.expect("two")));
+        assert!(one.iter().all(Option::is_some), "{one:?}");
+        assert_eq!(one, two);
     }
 
     /// Sets a row's `Width` column so the merge primary-selection heuristic has a
