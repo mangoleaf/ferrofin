@@ -2336,7 +2336,7 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    GetStandardSavePath's name for a save that is not local (ferrofin-db \
                    art.rs own_art_dir and internal_image_stem, re-exported by \
                    ferrofin-providers local_images/merge.rs; used by \
-                   provider_manager.rs write_image_file and write_automatic_image for an \
+                   provider_manager.rs write_image_file and write_acquired_image for an \
                    upload, a chosen remote image, a refresh's downloads and a plugin's \
                    images; ferrofin-core dynamic_images.rs refresh_item for a collage or a \
                    copy, and library_scan.rs refresh_library_image, art_dir_for, \
@@ -2404,6 +2404,15 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              served (cached_remote_image). Upstream's rows of that kind are a Live TV \
              channel's logo, which gl-1560 proposes as an accepted divergence (its P8), \
              pending the owner's decision.",
+            "An image uploaded while the item is refreshed stays (owner decision \
+             2026-12-24, gl-2277): \"Replace all images\" replaces the images the item had when \
+             its refresh started, told by the stored rows (local_images/merge.rs same_image), and \
+             a downloaded image that meets an uploaded one of its type is dropped. Upstream's \
+             RefreshImages does the same while it fills missing images, as SaveImage sets each on \
+             the one item, but under ReplaceAllImages replaces an upload that lands before its \
+             type's download. library_scan/uploads.rs for an item with a file, \
+             provider_manager.rs persist_acquired_images for one without. Not yet for a drawn \
+             collage or library tile, a studio's first thumb or a person's photo (gl-2317).",
             "Ahead of the pin (gl-2135): a Schedules Direct image is asked for only while \
              Schedules Direct allows it, as jellyfin/jellyfin#18048 does (85fa90cb75, merged \
              after v12.4 and in no release yet). cached_remote_image asks ferrofin-livetv \
@@ -3686,7 +3695,7 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              the providers answer can replace it. Fix path: gl-1968.",
             "A refresh the provider manager runs (provider_manager.rs refresh_item) takes \
              ProviderManager::lock_item_metadata only after its metadata and image \
-             providers, reads the row, its LockedFields and its ids again, and when an \
+             providers (and before that while it removes or saves images), reads the row, its LockedFields and its ids again, and when an \
              edit, an edit's cascade (item_update.rs rewrite_child, under each child's \
              lock) or any other writer changed them since its first read, merges again \
              onto them with the answers it has (RefreshReplay), fetching nothing; a row \

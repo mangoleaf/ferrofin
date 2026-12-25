@@ -287,7 +287,12 @@ pub trait ProviderManager: Send + Sync {
     /// what it loaded first. A change of a playlist or
     /// box set (its name, shares, access or members) holds it too. It and an
     /// edit keep it until the item's own files are written, so a refresh
-    /// never reads one from before them. No holder waits for a second item's
+    /// never reads one from before them. An upload
+    /// ([`save_image`](Self::save_image)) holds it from its read of the item's
+    /// images to its save, and a refresh of either kind around each image file
+    /// it writes over or deletes and the save that follows, so neither removes
+    /// a file of the other's (not yet around a drawn image, a studio's first
+    /// thumb or a person's photo: gl-2317). No holder waits for a second item's
     /// lock while it holds one, and it is taken before the playlist entry
     /// lock and the database writer.
     ///

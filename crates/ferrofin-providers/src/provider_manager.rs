@@ -2965,6 +2965,13 @@ impl LocalProviderManager {
         let Some(stored) = items.retrieve_item(item_id).await? else {
             return Err(ServiceError::not_found(format!("item {item_id}")));
         };
+        // The images this refresh may replace: one stored from here on is an
+        // upload, which it keeps ([`replaceable`]).
+        let mut images_at_start = if replay.is_none() {
+            self.stored_images(item_id).await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         // `if (refreshOptions.RemoveOldMetadata &&
         // refreshOptions.ReplaceAllImages) ImageProvider.RemoveImages(item)`
         // (`MetadataService.cs:112-118`): before every provider, whatever the
@@ -2974,7 +2981,9 @@ impl LocalProviderManager {
             None => {
                 options.remove_old_metadata
                     && options.replace_all_images
-                    && self.remove_own_images(item_id, &stored).await?
+                    && self
+                        .remove_own_images(item_id, &stored, &images_at_start)
+                        .await?
             }
         };
         // The item's `LockedFields`: the merge leaves them as stored.
@@ -3012,7 +3021,10 @@ impl LocalProviderManager {
         } else if saves_local_and_replaces {
             (false, false)
         } else {
-            match self.validate_virtual_season_images(item_id, &stored).await {
+            match self
+                .validate_virtual_season_images(item_id, &stored, &mut images_at_start)
+                .await
+            {
                 Ok(saved) => (saved, false),
                 Err(err) => {
                     tracing::warn!(%item_id, %err, "could not validate the item's local images");
@@ -3402,6 +3414,16 @@ impl LocalProviderManager {
             }
             _ => false,
         };
+        // The Primary just drawn is this refresh's own, no upload.
+        if generated {
+            images_at_start.extend(
+                self.stored_images(item_id)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|image| image.image_type == ImageType::Primary),
+            );
+        }
         let image_saved = if replay.is_none() && fetch.images && self.image_store.is_some() {
             let (saved, image_failures) = Box::pin(crate::rate_limit::count_request_failures(
                 self.refresh_ordered_images(
@@ -3413,6 +3435,7 @@ impl LocalProviderManager {
                         .search_result
                         .as_ref()
                         .and_then(|r| r.search_provider_name.as_deref()),
+                    &images_at_start,
                 ),
             ))
             .await;
@@ -3749,20 +3772,18 @@ impl LocalProviderManager {
     /// [`remove_images`](crate::local_images::remove_images) over the item's
     /// stored images in its own metadata folders, and beside it when its art
     /// is saved there, the rows it removed saved at once so the providers
-    /// after it see them gone. Returns whether any image was removed.
+    /// after it see them gone. An image uploaded since the refresh started
+    /// (not in `at_start`) stays. Returns whether any image was removed.
     async fn remove_own_images(
         &self,
         item_id: Uuid,
         row: &BaseItemEntity,
+        at_start: &[ItemImageInfo],
     ) -> Result<bool, ServiceError> {
         let Some(root) = &self.metadata_dir else {
             return Ok(false);
         };
-        if self
-            .stored_images(item_id)
-            .await
-            .is_none_or(|images| images.is_empty())
-        {
+        if at_start.is_empty() {
             return Ok(false);
         }
         let folders = crate::local_images::internal_metadata_dirs(&root.resolve(), item_id);
@@ -3770,16 +3791,22 @@ impl LocalProviderManager {
             Some(saver) => saver.beside_art(row).await?,
             None => None,
         };
+        // An upload may be writing over one of these files.
+        let _metadata = self.lock_item_metadata(item_id).await;
         // Kept across a second run: the image list may have dropped the rows
         // of the files the first one deleted.
         let mut removed = false;
         self.edit_stored_images(item_id, |images| {
+            let uploaded: Vec<_> = images
+                .extract_if(.., |image| !replaceable(image, at_start))
+                .collect();
             removed |= crate::local_images::remove_images(
                 images,
                 &folders,
                 &item_id.to_string(),
                 beside.as_ref(),
             );
+            images.extend(uploaded);
         })
         .await?;
         Ok(removed)
@@ -3791,12 +3818,14 @@ impl LocalProviderManager {
     /// `PopulateSeasonImagesFromSeriesFolder`). What it finds merges onto the
     /// stored images by `MergeImages`' rule, as the library scan merges a
     /// season's. `CanRefreshImages` enables every `ILocalImageProvider` before
-    /// the lock and the fetcher checkboxes, so neither gates it. Returns
-    /// whether the images were saved.
+    /// the lock and the fetcher checkboxes, so neither gates it. What it adds
+    /// or changes joins the images the item had `at_start`: it is no upload.
+    /// Returns whether the images were saved.
     async fn validate_virtual_season_images(
         &self,
         item_id: Uuid,
         row: &BaseItemEntity,
+        at_start: &mut Vec<ItemImageInfo>,
     ) -> Result<bool, ServiceError> {
         use crate::local_images::{
             FsDirectoryService, ImageItem, LocalImageProvider, local_image_infos,
@@ -3838,13 +3867,19 @@ impl LocalProviderManager {
             return Ok(false);
         }
         self.edit_stored_images(item_id, |images| {
+            let before = images.clone();
             merge_local_images(images, &found);
+            let merged = images.iter().filter(|image| !before.contains(image));
+            at_start.extend(merged.cloned());
         })
         .await
     }
 
     /// Remote and dynamic image providers share one ordered acquisition pass,
-    /// an Identify's chosen provider (`identified_by`) first.
+    /// an Identify's chosen provider (`identified_by`) first. `at_start` is
+    /// what the item had when its refresh started, the images "Replace all
+    /// images" replaces ([`replaceable`]). Returns whether the item's images
+    /// changed.
     async fn refresh_ordered_images(
         &self,
         item_id: Uuid,
@@ -3852,6 +3887,7 @@ impl LocalProviderManager {
         ids: &[(String, String)],
         fetch: ImageFetch,
         identified_by: Option<&str>,
+        at_start: &[ItemImageInfo],
     ) -> Result<bool, ServiceError> {
         let kind = short_kind(row);
         let library = self.library_options_for(row).await;
@@ -3860,11 +3896,11 @@ impl LocalProviderManager {
             return Ok(false);
         };
         let preferences = crate::image_policy::ImageAcquisitionPolicy::new(library.as_ref(), kind);
-        let mut images = if fetch == ImageFetch::MissingOnly {
-            stored.clone()
-        } else {
-            Vec::new()
-        };
+        // What fills a type's slots already.
+        let kept: Vec<_> = stored
+            .into_iter()
+            .filter(|image| fetch != ImageFetch::All || !replaceable(image, at_start))
+            .collect();
         let remote_sources = self.image_sources_for(row);
         let mut sources: Vec<(
             &str,
@@ -3901,15 +3937,13 @@ impl LocalProviderManager {
             path: row.path.clone(),
             provider_ids: ids.to_vec(),
         };
-        let mut saved = false;
+        let mut acquired = Vec::new();
         // One provider at a time, as `ItemImageProvider.RefreshImages`: each
-        // reads `images` as the earlier ones left it, to skip a provider whose
-        // slots are filled and to stop downloading at each type's limit.
+        // reads `acquired` as the earlier ones left it, to skip a provider
+        // whose slots are filled and to stop downloading at each type's limit.
         for (name, dynamic) in sources {
             if let Some(provider) = dynamic {
-                saved |= self
-                    .refresh_plugin_images(item_id, &lookup, provider, preferences, &mut images)
-                    .await;
+                fetch_plugin_images(&lookup, provider, preferences, &kept, &mut acquired).await;
             } else {
                 if fetch != ImageFetch::All
                     && remote_sources
@@ -3917,11 +3951,7 @@ impl LocalProviderManager {
                         .find(|source| source.name() == name)
                         .is_none_or(|source| {
                             !source.supported_images().iter().any(|kind| {
-                                images
-                                    .iter()
-                                    .filter(|image| image.image_type == *kind)
-                                    .count()
-                                    < preferences.limit(*kind)
+                                filled_slots(*kind, &kept, &acquired) < preferences.limit(*kind)
                             })
                         })
                 {
@@ -3934,165 +3964,186 @@ impl LocalProviderManager {
                     ..Default::default()
                 };
                 let candidates = self.available_images_for(row, ids, &query).await?;
-                saved |= self
-                    .download_candidate_images(
-                        item_id,
-                        kind,
-                        candidates,
-                        preferences,
-                        &mut images,
-                        fetch == ImageFetch::All,
-                    )
-                    .await;
+                download_candidate_images(
+                    candidates,
+                    preferences,
+                    &kept,
+                    &mut acquired,
+                    fetch == ImageFetch::All,
+                )
+                .await;
             }
         }
-        if saved {
-            self.persist_acquired_images(item_id, row, &mut images, &stored, fetch)
-                .await?;
+        if acquired.is_empty() {
+            return Ok(false);
         }
-        Ok(saved)
+        self.persist_acquired_images(item_id, row, acquired, at_start, preferences, fetch)
+            .await
     }
 
+    /// Saves what a refresh acquired onto the item's images as they are now,
+    /// not as the refresh read them before its downloads. An image uploaded
+    /// meanwhile stays: it fills its type's slot, so the acquired one it meets
+    /// is dropped, and only the images the item had `at_start` are replaced
+    /// ([`ImageFetch::All`]). Returns whether the item's images changed.
     async fn persist_acquired_images(
         &self,
         item_id: Uuid,
         row: &BaseItemEntity,
-        images: &mut Vec<ItemImageInfo>,
-        stored: &[ItemImageInfo],
+        acquired: Vec<AcquiredImage>,
+        at_start: &[ItemImageInfo],
+        policy: crate::image_policy::ImageAcquisitionPolicy<'_>,
         fetch: ImageFetch,
-    ) -> Result<(), ServiceError> {
-        let acquired: std::collections::HashSet<_> =
-            images.iter().map(|image| image.image_type).collect();
-        if fetch == ImageFetch::All {
-            images.extend(
-                stored
-                    .iter()
-                    .filter(|image| !acquired.contains(&image.image_type))
-                    .cloned(),
-            );
+    ) -> Result<bool, ServiceError> {
+        // An upload holds it from its read of the images to its save, so no
+        // file is written or deleted under one.
+        let _metadata = self.lock_item_metadata(item_id).await;
+        let Some(stored) = self.stored_images(item_id).await else {
+            return Ok(false);
+        };
+        let outdated = |image: &ItemImageInfo, types: &[ImageType]| {
+            fetch == ImageFetch::All
+                && types.contains(&image.image_type)
+                && replaceable(image, at_start)
+        };
+        let wanted: Vec<_> = acquired.iter().map(|image| image.image_type).collect();
+        // The types this refresh settled, by an image of its own or an upload.
+        let mut types = Vec::new();
+        let mut new: Vec<ItemImageInfo> = Vec::new();
+        for image in acquired {
+            let kind = image.image_type;
+            let filled = stored
+                .iter()
+                .filter(|image| !outdated(image, &wanted))
+                .chain(&new)
+                .filter(|image| image.image_type == kind)
+                .count();
+            if filled < policy.limit(kind) {
+                match self
+                    .write_acquired_image(item_id, short_kind(row), image)
+                    .await
+                {
+                    Ok(image) => new.push(image),
+                    Err(err) => {
+                        tracing::warn!(%err, %item_id, "failed to save acquired artwork");
+                        continue;
+                    }
+                }
+            }
+            types.push(kind);
         }
+        let (replaced, kept): (Vec<_>, Vec<_>) = stored
+            .into_iter()
+            .partition(|image| outdated(image, &types));
+        let kept_count = kept.len();
+        let mut images = kept.clone();
+        images.extend(new);
         let published = if let (Some(saver), Some(items)) = (&self.image_saver, &self.items)
             && let Some(mut owner) = items.retrieve_item(item_id).await?
         {
             // At the path this refresh gives the item: `BeforeMetadataRefresh`
             // may have moved a by-name item, and its art goes beside it there.
             owner.path.clone_from(&row.path);
-            saver.save_all(&owner, images, stored).await
+            // The saver deletes the previous image at a new one's index of its
+            // type. With the kept images first in both lists, that is always a
+            // replaced one.
+            let mut previous = kept;
+            let named = previous.len();
+            for old in &replaced {
+                if !previous[..named].iter().any(|image| image.path == old.path) {
+                    previous.push(old.clone());
+                }
+            }
+            saver.save_all(&owner, &mut images, &previous).await
         } else {
             Ok(())
         };
-        if let Some(store) = &self.image_store {
-            store.save_item_images(item_id, images).await?;
-        }
+        let new = images.split_off(kept_count);
+        // Not every writer holds the lock, so the change is made again on the
+        // rows as they are when another save comes first.
+        let mut replaced = Vec::new();
+        let mut current = Vec::new();
+        let mut unchanged = false;
+        let changed = self
+            .edit_stored_images(item_id, |images| {
+                let before = images.clone();
+                (replaced, *images) = std::mem::take(images)
+                    .into_iter()
+                    .partition(|image| outdated(image, &types));
+                for image in &new {
+                    if image.image_type == ImageType::Backdrop
+                        || !images
+                            .iter()
+                            .any(|kept| kept.image_type == image.image_type)
+                    {
+                        images.push(image.clone());
+                    }
+                }
+                unchanged = *images == before;
+                current.clone_from(images);
+            })
+            .await?;
         published?;
-        // `ImageSaver.SaveImage` deletes each image a save replaces when the
-        // server keeps it: every type acquired, in any of the item's own
-        // folders (an earlier build's `{ID}` one too).
-        if fetch == ImageFetch::All
-            && let Some(root) = &self.metadata_dir
-        {
-            let folders = crate::local_images::internal_metadata_dirs(&root.resolve(), item_id);
-            for old in stored.iter().filter(|image| {
-                acquired.contains(&image.image_type)
-                    && !images.iter().any(|kept| kept.path == image.path)
-                    && folders
-                        .iter()
-                        .any(|folder| std::path::Path::new(&image.path).starts_with(folder))
-            }) {
-                let _ = std::fs::remove_file(&old.path);
-            }
+        // Neither when the rows could not be read: they may name any file.
+        if changed || unchanged {
+            // One dropped for an image stored since it was written goes too.
+            replaced.extend(new);
+            replaced.retain(|old| !current.iter().any(|kept| kept.path == old.path));
+            self.delete_replaced_files(item_id, row, &replaced).await;
         }
-        Ok(())
+        Ok(changed)
     }
 
-    async fn download_candidate_images(
+    /// `ImageSaver.SaveImage` deletes each image a save replaces when the
+    /// server keeps it: every type acquired, in any of the item's own folders
+    /// (an earlier build's `{ID}` one too). An old Backdrop beside the item
+    /// goes as well when its art is saved there (`PruneImages`): the saver
+    /// deleted only those it wrote a new one for. No row names any of
+    /// `replaced` any more.
+    async fn delete_replaced_files(
         &self,
         item_id: Uuid,
-        item_kind: &str,
-        mut candidates: Vec<RemoteImageInfo>,
-        policy: crate::image_policy::ImageAcquisitionPolicy<'_>,
-        images: &mut Vec<ItemImageInfo>,
-        replacing: bool,
-    ) -> bool {
-        let mut saved = false;
-        let mut stopped = std::collections::HashSet::new();
-        candidates.sort_by_key(|image| {
-            image.type_ == ImageType::Backdrop
-                && image
-                    .language
-                    .as_deref()
-                    .is_some_and(|language| !language.is_empty())
-        });
-        for candidate in candidates {
-            let kind = candidate.type_;
-            if stopped.contains(&kind)
-                || !policy.accepts(kind, candidate.width)
-                || images
+        row: &BaseItemEntity,
+        replaced: &[ItemImageInfo],
+    ) {
+        let Some(root) = &self.metadata_dir else {
+            return;
+        };
+        if replaced.is_empty() {
+            return;
+        }
+        let folders = crate::local_images::internal_metadata_dirs(&root.resolve(), item_id);
+        let beside = match &self.image_saver {
+            Some(saver) => saver.beside_art(row).await.unwrap_or_else(|err| {
+                tracing::warn!(%err, %item_id, "could not tell whether the item's art is saved beside it");
+                None
+            }),
+            None => None,
+        };
+        for old in replaced.iter().filter(|image| {
+            image.is_local_file()
+                && (folders
                     .iter()
-                    .filter(|image| image.image_type == kind)
-                    .count()
-                    >= policy.limit(kind)
-            {
-                continue;
-            }
-            let Some(url) = candidate.url else {
-                continue;
-            };
-            let download = match crate::image_download::download_artwork(&url).await {
-                Ok(download) => download,
-                Err(crate::ArtworkDownloadFailure::Skip) => continue,
-                Err(crate::ArtworkDownloadFailure::Stop) => {
-                    stopped.insert(kind);
-                    continue;
-                }
-            };
-            if kind == ImageType::Backdrop
-                && !replacing
-                && download.content_length.is_some_and(|length| {
-                    images
-                        .iter()
-                        .filter(|image| image.image_type == kind)
-                        .any(|image| {
-                            std::fs::metadata(&image.path)
-                                .is_ok_and(|metadata| metadata.len() == length)
-                        })
-                })
-            {
-                continue;
-            }
-            match self
-                .write_automatic_image(
-                    item_id,
-                    item_kind,
-                    kind,
-                    download.bytes,
-                    &download.content_type,
-                )
-                .await
-            {
-                Ok(image) => {
-                    images.push(image);
-                    saved = true;
-                }
-                Err(err) => tracing::warn!(%err, %item_id, "failed to save acquired artwork"),
-            }
+                    .any(|folder| std::path::Path::new(&image.path).starts_with(folder))
+                    || beside.as_ref().is_some_and(|beside| beside.removes(image)))
+        }) {
+            let _ = std::fs::remove_file(&old.path);
         }
-        saved
     }
 
-    async fn write_automatic_image(
+    /// Writes an acquired image into the item's own folder, a Backdrop beside
+    /// those already there.
+    async fn write_acquired_image(
         &self,
         item_id: Uuid,
         item_kind: &str,
-        kind: ImageType,
-        bytes: Vec<u8>,
-        mime: &str,
+        image: AcquiredImage,
     ) -> Result<ItemImageInfo, ServiceError> {
-        let index = if kind == ImageType::Backdrop {
+        let index = if image.image_type == ImageType::Backdrop {
             let root = self
                 .metadata_dir
                 .as_ref()
-                .ok_or_else(|| Self::unwired("write_automatic_image"))?;
+                .ok_or_else(|| Self::unwired("write_acquired_image"))?;
             let dir = crate::local_images::own_art_dir(&root.resolve(), item_id);
             (0..i32::MAX).find(|index| {
                 let stem = backdrop_stem(Some(*index));
@@ -4103,56 +4154,15 @@ impl LocalProviderManager {
         } else {
             None
         };
-        self.write_image_file(item_id, item_kind, bytes, mime, kind, index)
-            .await
-    }
-
-    async fn refresh_plugin_images(
-        &self,
-        item_id: Uuid,
-        lookup: &ferrofin_traits::providers::DynamicMetadataLookup,
-        provider: &dyn ferrofin_traits::providers::DynamicMetadataProvider,
-        policy: crate::image_policy::ImageAcquisitionPolicy<'_>,
-        images: &mut Vec<ItemImageInfo>,
-    ) -> bool {
-        let mut saved = false;
-        let wanted: Vec<_> = [ImageType::Primary, ImageType::Backdrop]
-            .into_iter()
-            .filter(|kind| {
-                policy.limit(*kind) > 0 && !images.iter().any(|image| image.image_type == *kind)
-            })
-            .collect();
-        if wanted.is_empty() {
-            return false;
-        }
-        let contributed = match provider.images(lookup, &wanted).await {
-            Ok(images) => images,
-            Err(err) => {
-                crate::rate_limit::note_request_failure();
-                tracing::warn!(%err, provider = provider.name(), %item_id, "plugin image provider failed");
-                return false;
-            }
-        };
-        for (kind, bytes) in contributed {
-            if !wanted.contains(&kind) || images.iter().any(|image| image.image_type == kind) {
-                continue;
-            }
-            let Some(ext) = crate::sniff_image_ext(&bytes) else {
-                continue;
-            };
-            let mime = mime_types::get_mime_type(&format!("image.{ext}"));
-            match self
-                .write_automatic_image(item_id, &lookup.kind, kind, bytes, mime)
-                .await
-            {
-                Ok(image) => {
-                    images.push(image);
-                    saved = true;
-                }
-                Err(err) => tracing::warn!(%err, %item_id, "failed to save plugin artwork"),
-            }
-        }
-        saved
+        self.write_image_file(
+            item_id,
+            item_kind,
+            image.bytes,
+            &image.mime,
+            image.image_type,
+            index,
+        )
+        .await
     }
 
     async fn write_image_file(
@@ -4377,6 +4387,134 @@ struct Fetched {
     /// null list), which [`pass_credits`](crate::metadata_merge::pass_credits)
     /// folds.
     credits: Vec<Option<Vec<ferrofin_db::entities::base_items::PeopleEntity>>>,
+}
+
+/// An image a refresh downloaded or a plugin gave it, not on disk before the
+/// refresh saves its images: an upload may take its place until then.
+// shortcut: an item's images are held in memory together, at most its types'
+// limits of them; stage them on disk if a refresh of many Backdrops grows.
+struct AcquiredImage {
+    image_type: ImageType,
+    bytes: Vec<u8>,
+    mime: String,
+}
+
+/// Whether "Replace all images" replaces `image`: the item had it `at_start`,
+/// when the refresh started. One stored since, or an earlier one's path with
+/// new content (its date), was uploaded meanwhile and stays. ACCEPTED
+/// DIVERGENCE (owner decision 2026-12-24, gl-2277): upstream's
+/// `RefreshImages` replaces an upload that lands before its type's download.
+fn replaceable(image: &ItemImageInfo, at_start: &[ItemImageInfo]) -> bool {
+    at_start
+        .iter()
+        .any(|old| crate::local_images::same_image(old, image))
+}
+
+/// How many images of `kind` an item has, with those a refresh acquired.
+fn filled_slots(kind: ImageType, kept: &[ItemImageInfo], acquired: &[AcquiredImage]) -> usize {
+    kept.iter().filter(|image| image.image_type == kind).count()
+        + acquired
+            .iter()
+            .filter(|image| image.image_type == kind)
+            .count()
+}
+
+/// Downloads one provider's `candidates` into the slots still open.
+async fn download_candidate_images(
+    mut candidates: Vec<RemoteImageInfo>,
+    policy: crate::image_policy::ImageAcquisitionPolicy<'_>,
+    kept: &[ItemImageInfo],
+    acquired: &mut Vec<AcquiredImage>,
+    replacing: bool,
+) {
+    let mut stopped = std::collections::HashSet::new();
+    candidates.sort_by_key(|image| {
+        image.type_ == ImageType::Backdrop
+            && image
+                .language
+                .as_deref()
+                .is_some_and(|language| !language.is_empty())
+    });
+    for candidate in candidates {
+        let kind = candidate.type_;
+        if stopped.contains(&kind)
+            || !policy.accepts(kind, candidate.width)
+            || filled_slots(kind, kept, acquired) >= policy.limit(kind)
+        {
+            continue;
+        }
+        let Some(url) = candidate.url else {
+            continue;
+        };
+        let download = match crate::image_download::download_artwork(&url).await {
+            Ok(download) => download,
+            Err(crate::ArtworkDownloadFailure::Skip) => continue,
+            Err(crate::ArtworkDownloadFailure::Stop) => {
+                stopped.insert(kind);
+                continue;
+            }
+        };
+        if kind == ImageType::Backdrop
+            && !replacing
+            && download.content_length.is_some_and(|length| {
+                kept.iter()
+                    .filter(|image| image.image_type == kind)
+                    .any(|image| {
+                        std::fs::metadata(&image.path)
+                            .is_ok_and(|metadata| metadata.len() == length)
+                    })
+                    || acquired.iter().any(|image| {
+                        image.image_type == kind
+                            && u64::try_from(image.bytes.len()).is_ok_and(|size| size == length)
+                    })
+            })
+        {
+            continue;
+        }
+        acquired.push(AcquiredImage {
+            image_type: kind,
+            bytes: download.bytes,
+            mime: download.content_type,
+        });
+    }
+}
+
+/// Takes from a plugin the Primary and Backdrop the item still lacks.
+async fn fetch_plugin_images(
+    lookup: &ferrofin_traits::providers::DynamicMetadataLookup,
+    provider: &dyn ferrofin_traits::providers::DynamicMetadataProvider,
+    policy: crate::image_policy::ImageAcquisitionPolicy<'_>,
+    kept: &[ItemImageInfo],
+    acquired: &mut Vec<AcquiredImage>,
+) {
+    let wanted: Vec<_> = [ImageType::Primary, ImageType::Backdrop]
+        .into_iter()
+        .filter(|kind| policy.limit(*kind) > 0 && filled_slots(*kind, kept, acquired) == 0)
+        .collect();
+    if wanted.is_empty() {
+        return;
+    }
+    let contributed = match provider.images(lookup, &wanted).await {
+        Ok(images) => images,
+        Err(err) => {
+            crate::rate_limit::note_request_failure();
+            tracing::warn!(%err, provider = provider.name(), item_id = %lookup.item_id, "plugin image provider failed");
+            return;
+        }
+    };
+    for (image_type, bytes) in contributed {
+        if !wanted.contains(&image_type) || filled_slots(image_type, kept, acquired) > 0 {
+            continue;
+        }
+        let Some(ext) = crate::sniff_image_ext(&bytes) else {
+            continue;
+        };
+        acquired.push(AcquiredImage {
+            image_type,
+            bytes,
+            mime: mime_types::get_mime_type(&format!("image.{ext}")).to_owned(),
+        });
+    }
 }
 
 /// What a single-item refresh did before it read its row again and found it
@@ -5965,6 +6103,9 @@ impl ProviderManager for LocalProviderManager {
             .image_store
             .as_ref()
             .ok_or_else(|| Self::unwired("save_image"))?;
+        // Held to the save, so a refresh of the item saves its own images
+        // before this one or keeps it (`persist_acquired_images`).
+        let metadata = self.lock_item_metadata(item_id).await;
         let current = if let Some(items) = &self.items {
             items.get_image_infos(item_id).await?
         } else {
@@ -6015,6 +6156,7 @@ impl ProviderManager for LocalProviderManager {
             return Err(error);
         }
         backdrop?;
+        drop(metadata);
         self.update_to_repository(item_id, ItemUpdateType::ImageUpdate)
             .await
     }
@@ -14268,31 +14410,154 @@ mod tests {
             stored_at("primary.jpg", ImageType::Primary),
             stored_at("logo.png", ImageType::Logo),
         ];
-        let new = manager
-            .write_image_file(
-                item_id,
-                "Movie",
-                b"new",
-                "image/png",
-                ImageType::Primary,
-                None,
-            )
-            .await
-            .unwrap();
-        let mut images = vec![new.clone()];
-        manager
-            .persist_acquired_images(
-                item_id,
-                &row("Movie", "Heat"),
-                &mut images,
-                &stored,
-                super::ImageFetch::All,
-            )
-            .await
-            .unwrap();
-        assert!(std::path::Path::new(&new.path).is_file());
+        store
+            .images
+            .lock()
+            .unwrap()
+            .extend(stored.iter().map(|image| (item_id, image.clone())));
+        let acquired = super::AcquiredImage {
+            image_type: ImageType::Primary,
+            bytes: b"new".to_vec(),
+            mime: "image/png".to_owned(),
+        };
+        assert!(
+            manager
+                .persist_acquired_images(
+                    item_id,
+                    &row("Movie", "Heat"),
+                    vec![acquired],
+                    &stored,
+                    crate::image_policy::ImageAcquisitionPolicy::new(None, "Movie"),
+                    super::ImageFetch::All,
+                )
+                .await
+                .unwrap()
+        );
+        let saved = store.images.lock().unwrap().clone();
+        let new = &saved
+            .iter()
+            .find(|(_, image)| image.image_type == ImageType::Primary)
+            .unwrap()
+            .1;
+        assert_eq!(std::fs::read(&new.path).unwrap(), b"new");
+        assert_eq!(saved.len(), 2);
         assert!(!std::path::Path::new(&stored[0].path).exists(), "replaced");
         assert!(std::path::Path::new(&stored[1].path).is_file(), "kept");
+    }
+
+    /// An image uploaded since the refresh started is neither removed nor
+    /// replaced, and takes one of its type's slots.
+    #[tokio::test]
+    async fn a_replacing_refresh_keeps_what_was_uploaded_since_it_started() {
+        use ferrofin_model::configuration::{ImageOption, LibraryOptions, TypeOptions};
+        let directory = tempfile::tempdir().unwrap();
+        let item_id = Uuid::from_u128(0x2277);
+        let store = Arc::new(RecordingStore::default());
+        let manager = LocalProviderManager::default()
+            .with_image_store(Arc::clone(&store) as _, directory.path().to_path_buf());
+        let own = crate::local_images::own_art_dir(directory.path(), item_id);
+        std::fs::create_dir_all(&own).unwrap();
+        let backdrop = |name: &str| {
+            let path = own.join(name);
+            std::fs::write(&path, name).unwrap();
+            ItemImageInfo {
+                path: path.to_string_lossy().into_owned(),
+                image_type: ImageType::Backdrop,
+                date_modified: chrono::Utc::now(),
+                width: 0,
+                height: 0,
+                blur_hash: None,
+            }
+        };
+        let at_start = [backdrop("backdrop.png")];
+        let upload = backdrop("backdrop1.png");
+        store
+            .images
+            .lock()
+            .unwrap()
+            .extend([(item_id, at_start[0].clone()), (item_id, upload.clone())]);
+
+        let movie = row("Movie", "Heat");
+        let removed = manager.remove_own_images(item_id, &movie, &at_start).await;
+        assert!(removed.unwrap());
+        assert_eq!(store.stored(), std::slice::from_ref(&upload));
+        assert!(!std::path::Path::new(&at_start[0].path).exists());
+
+        let library = LibraryOptions {
+            type_options: vec![TypeOptions {
+                type_: Some("Movie".to_owned()),
+                image_options: vec![ImageOption {
+                    type_: ImageType::Backdrop,
+                    limit: 2,
+                    min_width: 0,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let acquired = |bytes: &[u8]| super::AcquiredImage {
+            image_type: ImageType::Backdrop,
+            bytes: bytes.to_vec(),
+            mime: "image/png".to_owned(),
+        };
+        let changed = manager
+            .persist_acquired_images(
+                item_id,
+                &movie,
+                vec![acquired(b"first"), acquired(b"second")],
+                &at_start,
+                crate::image_policy::ImageAcquisitionPolicy::new(Some(&library), "Movie"),
+                super::ImageFetch::All,
+            )
+            .await;
+        assert!(changed.unwrap());
+        let content: Vec<_> = store
+            .stored()
+            .iter()
+            .map(|image| std::fs::read(&image.path).unwrap())
+            .collect();
+        assert_eq!(content, [b"backdrop1.png".to_vec(), b"first".to_vec()]);
+        assert_eq!(
+            std::fs::read_dir(&own).unwrap().count(),
+            2,
+            "no file left over"
+        );
+    }
+
+    /// A writer that does not wait for the lock can store an image after the
+    /// refresh wrote its own of that type: the refresh's file goes, though it
+    /// changes no row.
+    #[tokio::test]
+    async fn an_acquired_image_dropped_at_the_save_leaves_no_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let item_id = Uuid::from_u128(0x2277);
+        let store = Arc::new(RecordingStore::default());
+        let manager = LocalProviderManager::default()
+            .with_image_store(Arc::clone(&store) as _, directory.path().to_path_buf());
+        let photo = ItemImageInfo {
+            path: "https://img.example/photo.jpg".to_owned(),
+            image_type: ImageType::Primary,
+            ..ItemImageInfo::default()
+        };
+        *store.saved_meanwhile.lock().unwrap() = Some(vec![(item_id, photo.clone())]);
+        let changed = manager
+            .persist_acquired_images(
+                item_id,
+                &row("Person", "Al Pacino"),
+                vec![super::AcquiredImage {
+                    image_type: ImageType::Primary,
+                    bytes: b"acquired".to_vec(),
+                    mime: "image/png".to_owned(),
+                }],
+                &[],
+                crate::image_policy::ImageAcquisitionPolicy::new(None, "Person"),
+                super::ImageFetch::MissingOnly,
+            )
+            .await;
+        assert!(!changed.unwrap());
+        assert_eq!(store.stored(), [photo]);
+        let own = crate::local_images::own_art_dir(directory.path(), item_id);
+        assert_eq!(std::fs::read_dir(own).unwrap().count(), 0);
     }
 
     /// `SetImagePath(…, FileInfo)`: an upload records its file's own
@@ -16767,6 +17032,33 @@ mod tests {
         );
     }
 
+    /// The refresh's own validation counts only the images it found as the
+    /// item's from before, not an upload stored meanwhile (gl-2277).
+    #[tokio::test]
+    async fn a_seasons_validation_counts_only_the_images_it_found() {
+        let season = SeriesArtSeason::new(ferrofin_model::configuration::LibraryOptions::default());
+        let upload = ItemImageInfo {
+            path: "https://img.example/banner.jpg".to_owned(),
+            image_type: ImageType::Banner,
+            ..ItemImageInfo::default()
+        };
+        *season.store.saved_meanwhile.lock().expect("lock") =
+            Some(vec![(season.season_id, upload.clone())]);
+        let items = season.mgr.items.as_ref().expect("items");
+        let row = items.retrieve_item(season.season_id).await.expect("read");
+        let mut at_start = Vec::new();
+        let changed = season
+            .mgr
+            .validate_virtual_season_images(season.season_id, &row.expect("row"), &mut at_start)
+            .await;
+        assert!(changed.expect("validated"));
+        assert!(season.images().contains(&(upload.path, ImageType::Banner)));
+        for (path, _) in season.images() {
+            let found = at_start.iter().any(|image| image.path == path);
+            assert_eq!(found, !path.starts_with("https:"), "{path}");
+        }
+    }
+
     /// A local image validation that fails (here the image store refuses the
     /// write) does not fail the refresh: upstream logs it and goes on
     /// without the remote image providers, and the item is saved unstamped
@@ -18230,22 +18522,31 @@ mod tests {
                 .map(|(_, image)| std::fs::read(&image.path).unwrap())
                 .collect();
             assert_eq!(bytes, [b"GIF89afirst".to_vec(), b"GIF89asecond".to_vec()]);
+            let at_start: Vec<_> = first.iter().map(|(_, image)| image.clone()).collect();
             assert!(
                 !mgr.refresh_ordered_images(
                     item_id,
                     &movie,
                     &ids,
                     super::ImageFetch::MissingOnly,
-                    None
+                    None,
+                    &at_start,
                 )
                 .await
                 .unwrap()
             );
             assert_eq!(*store.images.lock().unwrap(), first);
             assert!(
-                mgr.refresh_ordered_images(item_id, &movie, &ids, super::ImageFetch::All, None)
-                    .await
-                    .unwrap()
+                mgr.refresh_ordered_images(
+                    item_id,
+                    &movie,
+                    &ids,
+                    super::ImageFetch::All,
+                    None,
+                    &at_start,
+                )
+                .await
+                .unwrap()
             );
             assert!(
                 first
