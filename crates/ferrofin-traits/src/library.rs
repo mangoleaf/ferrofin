@@ -855,7 +855,9 @@ pub trait LibraryManager: Send + Sync {
     ///
     /// Port of `VideosController.MergeVersions`: picks a primary version among
     /// `ids` (preferring one that already owns multiple sources, else the best by
-    /// video type / resolution) and links every other supplied id to it by
+    /// video type / resolution; one so picked that is a version of a video
+    /// heading its group in the same library gives way to that video, a
+    /// Ferrofin rule) and links every other supplied id to it by
     /// setting its `PrimaryVersionId`, which also writes its link row. Their
     /// playlist and collection entries move to the primary, and so do their own
     /// versions. Once every link is written, each video that changed, then the
