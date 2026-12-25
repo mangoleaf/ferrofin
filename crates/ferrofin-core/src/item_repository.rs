@@ -4666,7 +4666,10 @@ impl ItemRepository for FerrofinItemRepository {
             return Ok(Vec::new());
         }
         let rows = sql::query_as::<BaseItemEntity>(
-            r#"SELECT * FROM "BaseItems" WHERE "PrimaryVersionId" = ?1 AND "Id" <> ?2"#,
+            // SQLite's index gives the rows in the order they were added
+            // unasked; on PostgreSQL an edited one would move to the end.
+            r#"SELECT * FROM "BaseItems" WHERE "PrimaryVersionId" = ?1 AND "Id" <> ?2
+               ORDER BY rowid"#,
         )
         .bind(guid_to_db(primary_id))
         .bind(PLACEHOLDER_ID)
@@ -4695,10 +4698,13 @@ impl ItemRepository for FerrofinItemRepository {
         .fetch_all(self.db.pool())
         .await
         .map_err(db_err)?;
-        Ok(ids
+        let mut ids: Vec<Uuid> = ids
             .iter()
             .filter_map(|id| Uuid::parse_str(id).ok())
-            .collect())
+            .collect();
+        // As SQLite's `UNION` returns them; PostgreSQL's gives no order.
+        ids.sort_unstable();
+        Ok(ids)
     }
 
     async fn get_items_by_primary_version_batch(
@@ -4709,7 +4715,8 @@ impl ItemRepository for FerrofinItemRepository {
         for chunk in ferrofin_db::padded_in_chunks(primary_ids) {
             let sql = format!(
                 r#"SELECT * FROM "BaseItems"
-                   WHERE "PrimaryVersionId" IN ({}) AND "Id" <> ?{}"#,
+                   WHERE "PrimaryVersionId" IN ({}) AND "Id" <> ?{}
+                   ORDER BY "PrimaryVersionId", rowid"#,
                 placeholders(chunk.len()),
                 chunk.len() + 1
             );
@@ -5590,7 +5597,11 @@ pub(crate) async fn select_item_rows_on(
     let mut rows = Vec::new();
     for chunk in ferrofin_db::padded_in_chunks(ids) {
         let marks = ferrofin_db::numbered_placeholders(1..=chunk.len());
-        let sql = format!(r#"SELECT * FROM "BaseItems" WHERE {column} IN ({marks})"#);
+        // The rows of one value in the order they were added, as the column's
+        // index yields them.
+        let sql = format!(
+            r#"SELECT * FROM "BaseItems" WHERE {column} IN ({marks}) ORDER BY {column}, rowid"#
+        );
         let mut query = sql::query_as::<BaseItemEntity>(sql::AssertSqlSafe(sql));
         for id in chunk {
             query = query.bind(guid_to_db(*id));
@@ -5612,14 +5623,16 @@ struct FlaggedRow {
 /// The statement [`rows_by_primary_flagged`] runs over `n` primary ids: the
 /// rows pointing at them (never the placeholder row, never one pointing at
 /// itself), each with whether a row points at IT — an `EXISTS` the partial
-/// `IX_BaseItems_PrimaryVersionId` answers by one seek per row.
+/// `IX_BaseItems_PrimaryVersionId` answers by one seek per row. A primary's
+/// rows come in the order they were added, which that index yields too.
 pub(crate) fn rows_by_primary_flagged_sql(n: usize) -> String {
     format!(
         r#"SELECT b.*, EXISTS (SELECT 1 FROM "BaseItems" x
                                WHERE x."PrimaryVersionId" = b."Id" AND x."Id" <> b."Id")
                    AS "HasVersions"
            FROM "BaseItems" b
-           WHERE b."PrimaryVersionId" IN ({}) AND b."Id" <> ?{} AND b."Id" <> b."PrimaryVersionId""#,
+           WHERE b."PrimaryVersionId" IN ({}) AND b."Id" <> ?{} AND b."Id" <> b."PrimaryVersionId"
+           ORDER BY b."PrimaryVersionId", b.rowid"#,
         placeholders(n),
         n + 1
     )
@@ -12690,6 +12703,53 @@ mod tests {
             .await
             .expect("latest tvshows, none");
         assert!(none.is_empty(), "{none:?}");
+    }
+
+    /// Series whose newest episodes were added at the same instant come by name,
+    /// last first, on both of the statements that pick them: the one a request
+    /// for the whole server sends, and the one per library.
+    #[tokio::test]
+    async fn latest_tv_series_that_tie_are_picked_by_name() {
+        let db = test_db().await;
+        let repository = repo(&db);
+        let library = Uuid::from_u128(0xD300);
+        // The card of a show whose episodes are all new is the show.
+        let show = |n: u128| Uuid::from_u128(0xD400 + n * 0x10);
+        // Added in an order that is neither the names' nor its reverse.
+        for n in (0..30_u128).map(|n| (n * 7) % 30) {
+            seed_latest_show(
+                &db,
+                show(n),
+                &format!("Show {n:02}"),
+                &[(
+                    Uuid::from_u128(0xD400 + n * 0x10 + 1),
+                    &[(Uuid::from_u128(0xD400 + n * 0x10 + 2), day(5))],
+                )],
+            )
+            .await;
+        }
+        sql::query(r#"UPDATE "BaseItems" SET "TopParentId" = ?1 WHERE "SeriesName" IS NOT NULL"#)
+            .bind(guid_to_db(library))
+            .execute(db.writer())
+            .await
+            .expect("library");
+        for top_parent_ids in [vec![], vec![library]] {
+            let rows = repository
+                .get_latest_item_list(
+                    &InternalItemsQuery {
+                        top_parent_ids: top_parent_ids.clone(),
+                        ..latest_tv_filter(4)
+                    },
+                    CollectionType::tvshows,
+                )
+                .await
+                .expect("latest tvshows");
+            let ids: Vec<Uuid> = rows
+                .iter()
+                .map(|row| Uuid::parse_str(&row.id).unwrap())
+                .collect();
+            assert_eq!(ids, [29, 28, 27, 26].map(show), "in {top_parent_ids:?}");
+        }
     }
 
     /// A Season card the user's parental limit hides is replaced by the

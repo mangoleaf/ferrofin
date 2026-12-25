@@ -414,9 +414,7 @@ pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuild
         append_predicates(&mut qb, filter);
         // `AS bi`: the names [`append_order_by`] sorts by, over a subquery
         // the planner flattens away, so that `SCAN bi` in a plan still means
-        // a scan of `BaseItems` (what the plan tests refuse). The page sorts
-        // the representatives in group order where it used to read them by
-        // id, so `Id` keeps the order rows that tie on every key had.
+        // a scan of `BaseItems` (what the plan tests refuse).
         qb.push(
             r#" GROUP BY bi."PresentationUniqueKey"),
             movie_page AS MATERIALIZED (
@@ -455,7 +453,11 @@ pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuild
         | QueryShape::IdAndCleanName
         | QueryShape::EpisodeOrder => {
             append_order_by(&mut qb, filter);
-            if page_movie_keys {
+            if groups {
+                // Rows that tie on every key come by id in every shape, so a
+                // list's page, its ids and its unpaged rows agree. SQLite
+                // reads the representatives by id anyway, but not those of
+                // the film page, which it lists by group.
                 qb.push(r#", bi."Id" ASC"#);
             }
             if candidates_user.is_some() {
@@ -763,6 +765,9 @@ fn push_group_tail(qb: &mut QueryBuilder<'_>) {
 /// No grouping by presentation key: v12's `GetLatestItemList` builds its base
 /// query with `TranslateQuery` alone, without `ApplyGroupingFilter`. The
 /// caller's `order_by` and `start_index` play no part, as upstream.
+///
+/// Series whose newest rows tie come by name, last first: the order SQLite's
+/// sort gave them before the statement said so.
 #[must_use]
 pub(crate) fn build_latest_tv_series_query(filter: &InternalItemsQuery) -> QueryBuilder<'static> {
     let mut qb = QueryBuilder::new(
@@ -771,7 +776,8 @@ pub(crate) fn build_latest_tv_series_query(filter: &InternalItemsQuery) -> Query
     );
     qb.push_bind(PLACEHOLDER_ID);
     append_predicates(&mut qb, filter);
-    qb.push(r#" AND bi."SeriesName" IS NOT NULL GROUP BY bi."SeriesName" ORDER BY "MaxDate" DESC"#);
+    qb.push(r#" AND bi."SeriesName" IS NOT NULL GROUP BY bi."SeriesName""#)
+        .push(r#" ORDER BY "MaxDate" DESC, bi."SeriesName" DESC"#);
     if let Some(limit) = filter.limit {
         // A literal, as in `append_paging`.
         qb.push(" LIMIT ").push(limit.max(0));
@@ -933,8 +939,7 @@ fn append_predicates_played_per_row(qb: &mut QueryBuilder<'_>, filter: &Internal
 /// of a series carries its newest `DateCreated`, so the first `limit`
 /// distinct names read are the grouped statement's rows, and the caller stops
 /// there. `SeriesName DESC` puts the rows of one instant in the order the
-/// grouped statement gives series whose newest rows tie: the groups arrive by
-/// name and SQLite's sort hands ties back last first.
+/// grouped statement gives series whose newest rows tie.
 #[must_use]
 pub(crate) fn build_newest_series_rows_query(
     filter: &InternalItemsQuery,
@@ -5598,7 +5603,7 @@ mod tests {
         assert!(sql.contains(r#"bi."Type" IN"#), "{sql}");
         assert!(
             sql.ends_with(
-                r#" AND bi."SeriesName" IS NOT NULL GROUP BY bi."SeriesName" ORDER BY "MaxDate" DESC LIMIT 3"#
+                r#" AND bi."SeriesName" IS NOT NULL GROUP BY bi."SeriesName" ORDER BY "MaxDate" DESC, bi."SeriesName" DESC LIMIT 3"#
             ),
             "{sql}"
         );
@@ -5606,7 +5611,7 @@ mod tests {
             .sql()
             .to_owned();
         assert!(
-            uncapped.ends_with(r#"ORDER BY "MaxDate" DESC"#),
+            uncapped.ends_with(r#"ORDER BY "MaxDate" DESC, bi."SeriesName" DESC"#),
             "{uncapped}"
         );
     }
@@ -5767,6 +5772,43 @@ mod tests {
             "{plan}"
         );
         assert!(!plan.contains("SCAN bi"), "{plan}");
+    }
+
+    /// Every row shape of a grouped list ends in the same key, the item's id,
+    /// as a page or as a whole. SQLite gives rows that tie in that order
+    /// unasked; on PostgreSQL the statements of one list would disagree.
+    #[tokio::test]
+    async fn every_shape_of_a_grouped_list_ends_in_the_items_id() {
+        let db = crate::test_support::test_db().await;
+        let user = crate::test_support::seed_user(&db, uuid::Uuid::from_u128(0x8711)).await;
+        let user = std::sync::Arc::new(user);
+        for kind in [Some(BaseItemKind::Movie), Some(BaseItemKind::Episode), None] {
+            for limit in [None, Some(10)] {
+                let filter = InternalItemsQuery {
+                    user: Some(user.clone()),
+                    include_item_types: kind.into_iter().collect(),
+                    order_by: vec![(ItemSortBy::SortName, SortOrder::Ascending)],
+                    limit,
+                    ..InternalItemsQuery::default()
+                };
+                assert!(super::group_by_presentation_unique_key(&filter));
+                for shape in [
+                    QueryShape::FullRows,
+                    QueryShape::CountedRows,
+                    QueryShape::IdsOnly,
+                    QueryShape::IdAndCleanName,
+                    QueryShape::EpisodeOrder,
+                ] {
+                    let sql = build_query(&filter, shape).sql().to_owned();
+                    let keys = sql.rsplit("ORDER BY").next().expect("an order");
+                    let keys = keys.split(" LIMIT").next().expect("its keys");
+                    assert!(
+                        keys.ends_with(r#""Id" ASC"#),
+                        "{kind:?}, {limit:?}, {shape:?}: {sql}"
+                    );
+                }
+            }
+        }
     }
 
     /// Every row shape of a box-set collapse is a statement SQLite accepts:
