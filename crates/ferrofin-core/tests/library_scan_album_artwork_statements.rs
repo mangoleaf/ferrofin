@@ -23,7 +23,8 @@ use ferrofin_core::{
     FerrofinItemPersistenceService, FerrofinItemRepository, FerrofinVirtualFolderManager,
     LibraryScanner,
 };
-use ferrofin_db::test_support::test_db;
+use ferrofin_db::Database;
+use ferrofin_db::test_support::{is_sqlite, test_db};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -34,8 +35,12 @@ use sql_statements::{record_statements, statements_of};
 use uuid::Uuid;
 
 /// A music library of `albums` albums, each with a `cover.jpg` and two
-/// tracks, under `root`, and a scanner over it.
-async fn music_library(root: &Path, albums: usize) -> (LibraryScanner, Arc<dyn ItemRepository>) {
+/// tracks, under `root`, and a scanner that stores it in `db`.
+async fn music_library(
+    db: &Database,
+    root: &Path,
+    albums: usize,
+) -> (LibraryScanner, Arc<dyn ItemRepository>) {
     let media = root.join("music");
     for album in 0..albums {
         let dir = media.join("Artist").join(format!("Album {album}"));
@@ -47,7 +52,6 @@ async fn music_library(root: &Path, albums: usize) -> (LibraryScanner, Arc<dyn I
             std::fs::write(dir.join(format!("0{track} Track.flac")), b"").unwrap();
         }
     }
-    let db = test_db().await;
     let store = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(root.join("views")).with_item_store(store.clone()),
@@ -65,7 +69,7 @@ async fn music_library(root: &Path, albums: usize) -> (LibraryScanner, Arc<dyn I
     .await
     .unwrap();
     let items: Arc<dyn ItemRepository> = Arc::new(FerrofinItemRepository::new(
-        db,
+        db.clone(),
         Arc::new(ItemTypeLookup::new()),
     ));
     let scanner = LibraryScanner::new(vf, Arc::new(FerrofinFileSystem::new()), store)
@@ -109,10 +113,12 @@ fn one_item_image_reads(statements: &[String]) -> usize {
 }
 
 /// How many statements a rescan of a library of `albums` albums runs that
-/// read one item's image rows.
-async fn rescan_one_item_image_reads(albums: usize) -> usize {
+/// read one item's image rows. `None` on PostgreSQL, whose statement text the
+/// count does not match.
+async fn rescan_one_item_image_reads(albums: usize) -> Option<usize> {
     let root = tempfile::tempdir().unwrap();
-    let (scanner, items) = music_library(root.path(), albums).await;
+    let db = test_db().await;
+    let (scanner, items) = music_library(&db, root.path(), albums).await;
     Box::pin(scanner.scan_all()).await.unwrap();
     let before = stored_images(items.as_ref()).await;
     assert_eq!(before.len(), albums * 3, "the albums and their tracks");
@@ -130,7 +136,7 @@ async fn rescan_one_item_image_reads(albums: usize) -> usize {
         before,
         "an unchanged rescan keeps every image"
     );
-    one_item_image_reads(&statements)
+    is_sqlite(&db).then(|| one_item_image_reads(&statements))
 }
 
 // A multi-thread runtime, as the server runs the scan on.
@@ -138,7 +144,8 @@ async fn rescan_one_item_image_reads(albums: usize) -> usize {
 async fn a_rescan_reads_no_album_images_one_album_at_a_time() {
     record_statements();
     // The rescan's own reads of single rows (the root folders it refreshes
-    // at its opening) do not grow with the albums.
+    // at its opening) do not grow with the albums. On PostgreSQL there are no
+    // counts, and only the rows are checked.
     assert_eq!(
         rescan_one_item_image_reads(3).await,
         rescan_one_item_image_reads(6).await,

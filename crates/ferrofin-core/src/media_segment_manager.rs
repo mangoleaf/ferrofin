@@ -903,7 +903,6 @@ impl MediaSegmentManager for FerrofinMediaSegmentManager {
 #[cfg(test)]
 mod tests {
     use ferrofin_db::entities::playback::MediaSegmentEntity;
-    use ferrofin_db::sql;
     use ferrofin_model::data::BaseItemKind;
     use ferrofin_model::media_segments::{MediaSegmentDto, MediaSegmentType};
     use uuid::Uuid;
@@ -1890,14 +1889,12 @@ mod tests {
             .await
             .unwrap();
         // The legacy namespace is cleared after the producer's own id: make it fail.
-        sql::query(
-            r#"CREATE TRIGGER "FailLegacyDelete" BEFORE DELETE ON "MediaSegments"
-               WHEN OLD."SegmentProviderId" = 'legacy:Producer'
-               BEGIN SELECT RAISE(ABORT, 'injected'); END"#,
+        ferrofin_db::test_support::writes::refuse_writes(
+            &db,
+            r#"DELETE ON "MediaSegments""#,
+            r#"OLD."SegmentProviderId" = 'legacy:Producer'"#,
         )
-        .execute(db.writer())
-        .await
-        .unwrap();
+        .await;
         let snapshot = manager
             .get_producer_segments(item, "legacy:Producer")
             .await

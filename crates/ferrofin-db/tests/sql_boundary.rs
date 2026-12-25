@@ -97,7 +97,7 @@ const CEILINGS: &[(&str, usize)] = &[
     ("crates/ferrofin-core/src/library_scan.rs", 24),
     ("crates/ferrofin-core/src/linked_children_service.rs", 9),
     ("crates/ferrofin-core/src/lyric_manager.rs", 1),
-    ("crates/ferrofin-core/src/media_segment_manager.rs", 5),
+    ("crates/ferrofin-core/src/media_segment_manager.rs", 4),
     ("crates/ferrofin-core/src/media_source_manager.rs", 1),
     ("crates/ferrofin-core/src/music_manager.rs", 1),
     ("crates/ferrofin-core/src/next_up_service.rs", 3),
@@ -385,32 +385,16 @@ const SQLITE_ONLY: &[(&str, &str)] = &[
         "makes the SQLite files the export reads and opens the ones it writes",
     ),
     (
-        "apps/ferrofin-server/tests/scan_change_detection.rs",
-        "lists the tables and columns to audit in sqlite_master",
-    ),
-    (
         "crates/ferrofin-core/tests/by_name_count_statements.rs",
         "reads EXPLAIN QUERY PLAN",
-    ),
-    (
-        "crates/ferrofin-core/tests/item_metadata_filters.rs",
-        "turns PRAGMA foreign_keys off to seed a dangling parent",
     ),
     (
         "crates/ferrofin-core/tests/item_repository.rs",
         "reads EXPLAIN QUERY PLAN",
     ),
     (
-        "crates/ferrofin-core/tests/library_scan_change_detection.rs",
-        "lists the tables to audit in sqlite_master",
-    ),
-    (
         "crates/ferrofin-core/tests/next_up_query_plan.rs",
         "reads EXPLAIN QUERY PLAN",
-    ),
-    (
-        "crates/ferrofin-core/tests/virtual_seasons.rs",
-        "reads PRAGMA foreign_key_check",
     ),
 ];
 
@@ -749,16 +733,6 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         "reads EXPLAIN QUERY PLAN",
     ),
     (
-        "crates/ferrofin-core/tests/by_name_count_statements.rs",
-        2,
-        "reads EXPLAIN QUERY PLAN, and matches the text of the statements SQLite runs",
-    ),
-    (
-        "crates/ferrofin-core/tests/episode_order_rows.rs",
-        2,
-        "reads EXPLAIN QUERY PLAN",
-    ),
-    (
         "crates/ferrofin-core/tests/folder_child_sort_allocations.rs",
         1,
         "counts allocations, and never queries the database",
@@ -771,7 +745,7 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
     (
         "crates/ferrofin-core/tests/item_metadata_filters.rs",
         1,
-        "reads EXPLAIN QUERY PLAN, or runs a PRAGMA",
+        "reads EXPLAIN QUERY PLAN",
     ),
     (
         "crates/ferrofin-core/tests/item_repository.rs",
@@ -807,11 +781,6 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         "crates/ferrofin-core/tests/postgres_item_writes.rs",
         1,
         COMPARES,
-    ),
-    (
-        "crates/ferrofin-core/tests/virtual_seasons.rs",
-        1,
-        "reads PRAGMA foreign_key_check",
     ),
     (
         "crates/ferrofin-db/src/test_support.rs",

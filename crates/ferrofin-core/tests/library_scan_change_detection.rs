@@ -31,7 +31,7 @@
 //! touching nothing else of its library — and "Identify → Apply" is that
 //! scan with the chosen result pinning the lookup and the NFO skipped.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -47,6 +47,7 @@ use ferrofin_db::Database;
 use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_db::test_support::test_db;
+use ferrofin_db::test_support::writes::{record_table_writes, tables, take_writes};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::MediaSourceInfo;
@@ -417,11 +418,13 @@ impl Fixture {
         .expect("row")
     }
 
+    /// Sets one column. The value is a literal, which takes the column's type;
+    /// a bound text does not.
     async fn set(&self, path: &Path, column: &str, value: Option<String>) {
+        let value = value.map_or_else(|| "NULL".to_owned(), |value| format!("'{value}'"));
         sql::query(sql::AssertSqlSafe(format!(
-            r#"UPDATE "BaseItems" SET "{column}" = ?1 WHERE "Id" = ?2"#
+            r#"UPDATE "BaseItems" SET "{column}" = {value} WHERE "Id" = ?1"#
         )))
-        .bind(value)
         .bind(Self::id(path))
         .execute(self.db.writer())
         .await
@@ -432,52 +435,19 @@ impl Fixture {
     /// Rows written (inserted, updated or deleted) per table since the last
     /// call.
     async fn writes(&self) -> HashMap<String, i64> {
-        let rows: Vec<(String, i64)> =
-            sql::query_as(r#"SELECT "Tbl", "N" FROM "TestWrites" WHERE "N" > 0"#)
-                .fetch_all(self.db.pool())
-                .await
-                .expect("writes");
-        reset_writes(&self.db).await;
-        rows.into_iter().collect()
+        written(&self.db).await.into_iter().collect()
     }
 }
 
 /// Counts every row written to every table from here on.
 async fn count_writes(db: &Database) {
-    sql::query(r#"CREATE TABLE "TestWrites" ("Tbl" TEXT PRIMARY KEY, "N" INTEGER NOT NULL)"#)
-        .execute(db.writer())
-        .await
-        .expect("counter table");
-    let tables: Vec<String> = sqlx::query_scalar(
-        r#"SELECT "name" FROM sqlite_master WHERE "type" = 'table'
-             AND "name" NOT LIKE 'sqlite_%' AND "name" <> 'TestWrites'"#,
-    )
-    .fetch_all(db.sqlite_pool().expect("SQLite"))
-    .await
-    .expect("tables");
-    for table in tables {
-        sql::query(r#"INSERT INTO "TestWrites" VALUES (?1, 0)"#)
-            .bind(&table)
-            .execute(db.writer())
-            .await
-            .expect("counter row");
-        for event in ["INSERT", "UPDATE", "DELETE"] {
-            sql::query(sql::AssertSqlSafe(format!(
-                r#"CREATE TRIGGER "TestWrites_{table}_{event}" AFTER {event} ON "{table}"
-                   BEGIN UPDATE "TestWrites" SET "N" = "N" + 1 WHERE "Tbl" = '{table}'; END"#
-            )))
-            .execute(db.writer())
-            .await
-            .expect("trigger");
-        }
+    for table in tables(db).await {
+        record_table_writes(db, &table, "NULL").await;
     }
 }
 
 async fn reset_writes(db: &Database) {
-    sql::query(r#"UPDATE "TestWrites" SET "N" = 0"#)
-        .execute(db.writer())
-        .await
-        .expect("reset");
+    take_writes(db).await;
 }
 
 /// Moves `path`'s mtime `seconds` from now.
@@ -854,11 +824,7 @@ async fn an_unchanged_album_with_a_cover_is_not_rewritten() {
 
     let rescan = scanner.scan_all().await.expect("rescan");
     assert_eq!(rescan.unchanged, first.created, "{rescan:?}");
-    let writes: Vec<(String, i64)> =
-        sql::query_as(r#"SELECT "Tbl", "N" FROM "TestWrites" WHERE "N" > 0"#)
-            .fetch_all(db.pool())
-            .await
-            .expect("writes");
+    let writes = written(&db).await;
     assert!(writes.is_empty(), "no row written anywhere: {writes:?}");
 }
 
@@ -914,13 +880,14 @@ async fn library(
     (db, scanner)
 }
 
+/// Rows written per table since the last call.
 async fn written(db: &Database) -> Vec<(String, i64)> {
-    let rows = sql::query_as(r#"SELECT "Tbl", "N" FROM "TestWrites" WHERE "N" > 0"#)
-        .fetch_all(db.pool())
-        .await
-        .expect("writes");
-    reset_writes(db).await;
-    rows
+    let mut rows = BTreeMap::new();
+    for (event, _) in take_writes(db).await {
+        let (_, table) = event.split_once(" ON ").expect("an event names its table");
+        *rows.entry(table.trim_matches('"').to_owned()).or_default() += 1;
+    }
+    rows.into_iter().collect()
 }
 
 /// A TMDB stand-in for The Matrix with NO trailers (so the kept D2
@@ -1508,13 +1475,13 @@ async fn an_nfo_lockdata_locks_the_item_and_its_lockedfields_join_the_set() {
         "no remote metadata for the NFO-locked item: {requests:?}"
     );
     assert!(requests.iter().any(|r| r.contains("Heat")), "{requests:?}");
-    let row: (i64, Option<String>) =
+    let row: (bool, Option<String>) =
         sql::query_as(r#"SELECT "IsLocked", "Overview" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(Fixture::id(&fx.matrix))
             .fetch_one(fx.db.pool())
             .await
             .expect("row");
-    assert_eq!(row, (1, Some("From the NFO.".to_owned())));
+    assert_eq!(row, (true, Some("From the NFO.".to_owned())));
     let locks = |path: &Path| {
         let id = Fixture::id(path);
         let db = fx.db.clone();
@@ -1531,13 +1498,13 @@ async fn an_nfo_lockdata_locks_the_item_and_its_lockedfields_join_the_set() {
     // Cast = 0, Overview = 6; Genres = 1.
     assert_eq!(locks(&fx.matrix).await, [0, 6]);
     assert_eq!(locks(&fx.heat).await, [1]);
-    let heat_locked: i64 =
+    let heat_locked: bool =
         sql::query_scalar(r#"SELECT "IsLocked" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(Fixture::id(&fx.heat))
             .fetch_one(fx.db.pool())
             .await
             .expect("row");
-    assert_eq!(heat_locked, 0, "no <lockdata>: not locked");
+    assert!(!heat_locked, "no <lockdata>: not locked");
     let _ = fx.writes().await;
     assert_eq!(fx.scan().await.unchanged, 2, "and a rescan is quiet");
 }

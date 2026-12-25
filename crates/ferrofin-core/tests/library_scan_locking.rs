@@ -101,7 +101,7 @@ async fn image_rows(db: &Database) -> i64 {
 }
 
 /// Sets `IsLocked` on the movie row, as the metadata editor's lock does.
-async fn set_locked(db: &Database, locked: i64) {
+async fn set_locked(db: &Database, locked: bool) {
     sql::query(r#"UPDATE "BaseItems" SET "IsLocked" = ?1 WHERE "Type" LIKE '%Movies.Movie'"#)
         .bind(locked)
         .execute(db.writer())
@@ -123,7 +123,7 @@ async fn a_locked_item_still_validates_its_local_artwork() {
 
     // The item is locked and its image rows are lost; the poster is still
     // on disk beside the movie.
-    set_locked(&db, 1).await;
+    set_locked(&db, true).await;
     sql::query(r#"DELETE FROM "BaseItemImageInfos""#)
         .execute(db.writer())
         .await
@@ -164,7 +164,7 @@ async fn a_locked_item_never_reads_its_nfo() {
     let (scanner, db) = one_movie_library(tmp.path()).await;
     scanner.scan_all().await.expect("first scan");
 
-    set_locked(&db, 1).await;
+    set_locked(&db, true).await;
     let nfo = tmp
         .path()
         .join("movies")
@@ -179,7 +179,7 @@ async fn a_locked_item_never_reads_its_nfo() {
     );
 
     // Control: unlocked, the same (changed) NFO is read.
-    set_locked(&db, 0).await;
+    set_locked(&db, false).await;
     scanner.scan_all().await.expect("rescan while unlocked");
     assert_eq!(tmdb_ids(&db).await, ["603"]);
 }
@@ -200,7 +200,7 @@ async fn the_scan_reads_the_locked_set_from_the_repository() {
         "a freshly scanned library locks nothing"
     );
 
-    set_locked(&db, 1).await;
+    set_locked(&db, true).await;
     assert_eq!(
         items.locked_item_ids().await.expect("locked ids").len(),
         1,
@@ -375,7 +375,7 @@ async fn a_lock_applied_mid_scan_keeps_the_nfo_from_the_item_not_reached_yet() {
     );
 
     // Control: unlocked, the same (changed) NFOs are read.
-    set_locked(&db, 0).await;
+    set_locked(&db, false).await;
     scanner.scan_all().await.expect("rescan while unlocked");
     let mut ids = tmdb_ids(&db).await;
     ids.sort();
@@ -391,7 +391,7 @@ async fn an_unlock_applied_mid_scan_lets_the_item_not_reached_yet_read_its_nfo()
     let (scanner, db) = one_movie_library(tmp.path()).await;
     add_second_movie(tmp.path());
     scanner.scan_all().await.expect("first scan");
-    set_locked(&db, 1).await;
+    set_locked(&db, true).await;
 
     for (movie, id) in [("Movie 0001 (2020)", 601), ("Movie 0002 (2020)", 602)] {
         let nfo = tmp

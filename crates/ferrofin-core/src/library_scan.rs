@@ -44401,7 +44401,7 @@ mod tests {
         scanner.scan_all().await.unwrap();
 
         // Dimensions come from the poster; the blurhash (a BLOB) is non-empty.
-        let (w, h, blur_len): (i64, i64, Option<i64>) = sql::query_as(
+        let (w, h, blur_len): (i64, i64, Option<i32>) = sql::query_as(
             r#"SELECT "Width","Height",LENGTH("Blurhash") FROM "BaseItemImageInfos" WHERE "ImageType" = 0"#,
         )
         .fetch_one(db.pool())

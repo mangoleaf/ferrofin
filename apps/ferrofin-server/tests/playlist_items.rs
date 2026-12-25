@@ -11,6 +11,7 @@ use axum::{
 };
 use ferrofin_db::sql;
 use ferrofin_db::test_support::file_db;
+use ferrofin_db::test_support::writes::refuse_writes;
 use ferrofin_db::{Database, entities::base_items::BaseItemEntity, store::guid_to_db};
 use ferrofin_server::{config::Config, state::build_app_state};
 use ferrofin_traits::persistence::ItemPersistenceService as _;
@@ -1004,13 +1005,7 @@ async fn a_create_keeps_its_media_type_and_shares_in_data() {
 #[tokio::test]
 async fn a_create_that_fails_part_way_leaves_no_playlist() {
     let fx = fixture().await;
-    sql::query(
-        r#"CREATE TRIGGER "fail_playlist_owner" BEFORE INSERT ON "FerrofinPlaylists"
-           BEGIN SELECT RAISE(ABORT, 'injected failure'); END"#,
-    )
-    .execute(fx.db.writer())
-    .await
-    .unwrap();
+    refuse_writes(&fx.db, r#"INSERT ON "FerrofinPlaylists""#, "TRUE").await;
 
     let (status, body) = fx
         .call("POST", "/Playlists", Some(json!({"Name": "Doomed"})))
@@ -1029,15 +1024,13 @@ async fn a_create_that_fails_part_way_leaves_no_playlist() {
 async fn a_create_whose_last_write_fails_leaves_nothing() {
     let fx = fixture().await;
     let music = seed_music(&fx).await;
-    sql::query(
-        r#"CREATE TRIGGER "fail_playlist_data" BEFORE UPDATE OF "Data" ON "BaseItems"
-           WHEN old."Type" = 'MediaBrowser.Controller.Playlists.Playlist'
-             AND new."Data" LIKE '%PlaylistMediaType%'
-           BEGIN SELECT RAISE(ABORT, 'injected failure'); END"#,
+    refuse_writes(
+        &fx.db,
+        r#"UPDATE OF "Data" ON "BaseItems""#,
+        r#"OLD."Type" = 'MediaBrowser.Controller.Playlists.Playlist'
+           AND NEW."Data" LIKE '%PlaylistMediaType%'"#,
     )
-    .execute(fx.db.writer())
-    .await
-    .unwrap();
+    .await;
 
     let (status, body) = fx
         .call(

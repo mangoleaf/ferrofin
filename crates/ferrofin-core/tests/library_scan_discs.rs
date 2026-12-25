@@ -27,6 +27,7 @@ use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_db::test_support::test_db;
+use ferrofin_db::test_support::writes::{record_table_writes, take_writes};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -195,30 +196,12 @@ async fn play(db: &Database, id: &str, user: Uuid) {
 
 /// Counts the writes to `BaseItems` from here on.
 async fn count_item_writes(db: &Database) {
-    sql::query(r#"CREATE TABLE "TestItemWrites" ("N" INTEGER NOT NULL)"#)
-        .execute(db.writer())
-        .await
-        .unwrap();
-    sql::query(r#"INSERT INTO "TestItemWrites" VALUES (0)"#)
-        .execute(db.writer())
-        .await
-        .unwrap();
-    for event in ["INSERT", "UPDATE", "DELETE"] {
-        sql::query(sql::AssertSqlSafe(format!(
-            r#"CREATE TRIGGER "TestItemWrites_{event}" AFTER {event} ON "BaseItems"
-               BEGIN UPDATE "TestItemWrites" SET "N" = "N" + 1; END"#
-        )))
-        .execute(db.writer())
-        .await
-        .unwrap();
-    }
+    record_table_writes(db, "BaseItems", "NULL").await;
 }
 
-async fn item_writes(db: &Database) -> i64 {
-    sql::query_scalar(r#"SELECT "N" FROM "TestItemWrites""#)
-        .fetch_one(db.pool())
-        .await
-        .unwrap()
+/// The writes counted since the last call.
+async fn item_writes(db: &Database) -> usize {
+    take_writes(db).await.len()
 }
 
 /// `IsDvdFile` (`BaseVideoResolver.cs:274-277`): a `VIDEO_TS.IFO` file
