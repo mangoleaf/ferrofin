@@ -4,8 +4,8 @@
 //! is. [`render`] writes PostgreSQL's from it, token by token: placeholders,
 //! planner pins, null-safe `IS`, booleans, `LIKE`, `COLLATE NOCASE`, `OR IGNORE`,
 //! `rowid`, `LIMIT -1`, functions, the order of NULLs and of an inserted list,
-//! recursive queries, a column beside a `MIN` and the order of a joined page. The
-//! rules are in `render/rules.rs`, `render/update_or_ignore.rs`,
+//! recursive queries, a column beside a `MIN`, a list of groups and the order of a
+//! joined page. The rules are in `render/rules.rs`, `render/update_or_ignore.rs`,
 //! `render/recursive.rs` and `render/pages.rs`, each with the difference it bridges.
 //!
 //! **It fails closed.** A function, a keyword or an operator that no rule knows,

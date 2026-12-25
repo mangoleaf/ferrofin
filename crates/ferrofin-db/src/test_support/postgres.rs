@@ -17,8 +17,8 @@
 //!
 //! With the variable set, [`test_db`](super::test_db) and
 //! [`file_db`](super::file_db) open a PostgreSQL database too. The script
-//! compares what then fails with two lists: `ci/postgres-known-failures.txt`
-//! and, for the tests of SQLite itself, `ci/postgres-sqlite-only.txt`.
+//! fails for each test that then fails, but for the tests of SQLite itself
+//! (`ci/postgres-sqlite-only.txt`).
 //!
 //! A test that cannot run without a server lives in a test binary named
 //! `postgres*` or in a module named `postgres`: by that name the script counts

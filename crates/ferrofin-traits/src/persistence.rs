@@ -901,6 +901,12 @@ fn _assert_object_safe_parental_restrictions(_: &dyn ParentalRestrictions) {}
 /// [`BaseItemEntity`] rows; every method is `async` since it touches storage.
 #[async_trait]
 pub trait ItemPersistenceService: Send + Sync {
+    /// How many bytes of text an index of the database can hold in one entry; an item
+    /// with more in one is not saved. `None`, the default, where any length fits.
+    fn indexed_text_limit(&self) -> Option<usize> {
+        None
+    }
+
     /// Deletes the items with the given ids and everything under them —
     /// their `ParentId` descendants and the extras they own (`OwnerId`),
     /// recursively — in one transaction, first clearing every
@@ -1345,8 +1351,8 @@ pub trait ItemPersistenceService: Send + Sync {
     /// The `(id, name)` of every by-name row of `kind` whose `Path` is `NULL`.
     ///
     /// Jellyfin's by-name rows always carry their metadata path and `DtoService`
-    /// emits it unconditionally; Ferrofin's scanner-materialized rows were
-    /// written without one, so the field was missing from every by-name DTO.
+    /// emits it unconditionally; an older version's rows, and those of a
+    /// database whose ids are not Jellyfin's, were written without one.
     /// Paired with [`set_item_path`](Self::set_item_path) for a one-time
     /// backfill. The default returns nothing (no rows to fix).
     async fn by_name_rows_without_path(

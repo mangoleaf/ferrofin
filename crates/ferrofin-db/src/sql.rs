@@ -61,6 +61,24 @@ pub enum Backend {
     Postgres,
 }
 
+/// How long an entry of a PostgreSQL btree index can be: a third of an 8 KiB page,
+/// `BTMaxItemSize` there. A longer one fits only if it compresses to less.
+pub(crate) const INDEX_ENTRY_LIMIT: usize = 2704;
+
+/// How many bytes of text such an entry has room for. The others are for two ids of 36
+/// bytes beside a text, a user's and an item's, and 32 for the entry's header and the
+/// length and alignment of each column.
+const INDEXED_TEXT_LIMIT: usize = INDEX_ENTRY_LIMIT - 104;
+
+impl Backend {
+    /// How many bytes of text one entry of an index can hold, all its columns
+    /// together; `None` where any fits. A row with more is refused whole.
+    #[must_use]
+    pub fn indexed_text_limit(self) -> Option<usize> {
+        (self == Self::Postgres).then_some(INDEXED_TEXT_LIMIT)
+    }
+}
+
 /// How many binds a statement keeps without allocating: as many as the first
 /// allocation of the argument list sqlx builds holds (a `Vec`'s smallest), so
 /// a point lookup allocates no more here than through sqlx. The binds past
@@ -392,6 +410,17 @@ pub enum Conn<'c> {
 }
 
 impl Conn<'_> {
+    /// Which database it is a connection of.
+    #[must_use]
+    pub fn backend(&self) -> Backend {
+        match self {
+            Self::SqlitePooled(_) | Self::SqliteTx(_) => Backend::Sqlite,
+            Self::PostgresPooled(_) | Self::PostgresWriter(_) | Self::PostgresTx { .. } => {
+                Backend::Postgres
+            }
+        }
+    }
+
     /// Begins a transaction as [`Pool::begin`] does, or a savepoint when this is
     /// one already.
     ///

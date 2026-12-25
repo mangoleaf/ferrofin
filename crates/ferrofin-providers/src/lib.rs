@@ -32,6 +32,7 @@ pub mod local_images;
 pub mod local_xml;
 #[cfg(test)]
 mod log_capture;
+pub mod long_text;
 pub mod lrclib;
 pub mod mediainfo;
 pub mod metadata_merge;

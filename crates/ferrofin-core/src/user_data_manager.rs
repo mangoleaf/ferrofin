@@ -4439,6 +4439,28 @@ mod tests {
         assert_eq!(cleared.subtitle_stream_index, None);
     }
 
+    /// A track's key holds its album's name, which an adopted database may have too long
+    /// for PostgreSQL's indexes: its id serves then, and an unplay finds the row.
+    #[tokio::test]
+    async fn a_track_of_an_album_with_a_very_long_name_is_marked_played() {
+        let db = test_db().await;
+        let user = Uuid::from_u128(1);
+        let item = Uuid::from_u128(2);
+        seed_user(&db, user).await;
+        seed_item(&db, item, BaseItemKind::Audio).await;
+        let mut track = crate::test_support::fetch_item(&db, item).await;
+        track.album = Some(ferrofin_db::test_support::incompressible(5_000));
+        crate::test_support::save_item(&db, &track).await;
+        let mgr = FerrofinUserDataManager::new(db.clone(), config());
+
+        let played = mgr.mark_played(user, item, None).await.expect("played");
+        assert!(played.played);
+        assert_eq!(data(&mgr, item, user).await.play_count, 1);
+        let unplayed = mgr.mark_unplayed(user, item).await.expect("unplayed");
+        assert!(!unplayed.played);
+        assert!(!data(&mgr, item, user).await.played);
+    }
+
     #[tokio::test]
     async fn mark_played_sets_played_and_increments_count() {
         let db = test_db().await;

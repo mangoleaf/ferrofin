@@ -37,6 +37,7 @@ use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::{ImageType, MetadataField};
 use ferrofin_model::providers::RemoteSearchResult;
 use ferrofin_providers::library_options::fetcher_names;
+use ferrofin_providers::long_text;
 use ferrofin_providers::metadata_merge::{
     ALL_LOCKABLE_FIELDS, MetadataResult, RefreshAnswers, RefreshMerge, merge_provider_ids,
     merge_refresh, settle_sort_name,
@@ -1215,7 +1216,7 @@ impl LibraryScanner {
             _ => current,
         };
         let mut row = merged.item;
-        let ids = merged.provider_ids;
+        let mut ids = merged.provider_ids;
         // The merge ran (a provider answered for an unlocked item).
         if answered && !stored.is_locked && heals_from_children(work.kind, &locked_fields) {
             restore_from_children(&mut row, &derived, work.kind);
@@ -1225,6 +1226,17 @@ impl LibraryScanner {
         // directory, which has none (D2).
         row.date_modified = None;
         settle_sort_name(&mut row);
+        if let Some(limit) = self.persistence.indexed_text_limit() {
+            let file = long_text::FileNames {
+                title: stored.name.as_deref(),
+                album: None,
+            };
+            let mut left_out = long_text::leave_out(limit, &mut row, None, file);
+            if long_text::leave_out_ids(limit, &mut ids) {
+                left_out.push("ProviderIds");
+            }
+            skipped.note_shortened(work.id, row.path.as_deref(), &left_out);
+        }
         // The prober sets it on the album entity whatever the album's lock
         // (only the track's own lock gates `FetchDataFromTags`).
         if row.normalization_gain.is_none() {

@@ -32,9 +32,10 @@ use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo, UserConfigura
 use ferrofin_model::data::UnratedItem;
 use ferrofin_model::dto::UserDto;
 use ferrofin_model::entities::CollectionTypeOptions;
+use ferrofin_model::entities_media::VirtualFolderInfo;
 use ferrofin_model::users::{AccessSchedule, DynamicDayOfWeek, SyncPlayUserAccessType, UserPolicy};
 use ferrofin_traits::configuration::DisplayPreferencesManager as _;
-use ferrofin_traits::devices::DeviceManager as _;
+use ferrofin_traits::devices::{DeviceManager as _, DeviceQuery};
 use ferrofin_traits::external_identities::{ExternalIdentityKey, ExternalIdentityStore as _};
 use ferrofin_traits::library::{UserManager as _, VirtualFolderManager as _};
 use ferrofin_traits::persistence::{ChapterRepository as _, ItemPersistenceService as _};
@@ -210,8 +211,8 @@ async fn the_same_names_are_the_same_account() {
     .await;
 }
 
-/// What an account's calls store, in every table of it, and the policy and
-/// configuration a client then reads.
+/// What an account's calls store, in every table of it, and the policy, the
+/// configuration and the lists a client then reads.
 #[tokio::test]
 async fn an_accounts_calls_store_the_same_rows() {
     const TABLES: [&str; 12] = [
@@ -235,24 +236,87 @@ async fn an_accounts_calls_store_the_same_rows() {
         sign_in_and_out(&db, &users, user).await;
         let read = save_policy_and_configuration(&users, user).await;
         save_display_preferences(&db, user).await;
-        FerrofinExternalIdentityStore::new(db.clone())
-            .link(
-                user,
-                ExternalIdentityKey {
-                    provider_id: "Ferrofin.Oidc",
-                    issuer: "https://idp.example",
-                    subject: "Zoë",
-                },
-                Some("hash"),
-            )
-            .await
-            .expect("link");
-        (read, rows(&db, &TABLES, user, start).await)
+        for issuer in ["https://idp.example", "https://Z.example"] {
+            FerrofinExternalIdentityStore::new(db.clone())
+                .link(
+                    user,
+                    ExternalIdentityKey {
+                        provider_id: "Ferrofin.Oidc",
+                        issuer,
+                        subject: "Zoë",
+                    },
+                    Some("hash"),
+                )
+                .await
+                .expect("link");
+        }
+        let listed = lists(&db, user).await;
+        (read, listed, rows(&db, &TABLES, user, start).await)
     })
     .await;
 }
 
-/// A password, a wrong one, two devices of which one signs out, and an API key.
+/// The lists an account's calls answer, without what differs from run to run:
+/// four in their order, which by a language's rules would be another than by
+/// bytes, and the custom preferences, which are a map.
+async fn lists(db: &Database, user: Uuid) -> [Vec<String>; 5] {
+    // PostgreSQL writes a changed row at the end of its table.
+    for first in [
+        r#"UPDATE "Devices" SET "IsActive" = "IsActive" WHERE "AccessToken" = 'kept'"#,
+        r#"UPDATE "ApiKeys" SET "Name" = "Name" WHERE "Name" = 'sonarr'"#,
+        r#"UPDATE "FerrofinExternalIdentities" SET "Subject" = "Subject"
+           WHERE "Issuer" = 'https://idp.example'"#,
+    ] {
+        let moved = sql::query(first).execute(db.writer()).await.expect(first);
+        assert_eq!(moved.rows_affected(), 1, "{first}");
+    }
+    let devices = FerrofinDeviceManager::new(db.clone());
+    let of_user = devices.get_devices_for_user(Some(user)).await;
+    let query = DeviceQuery {
+        user_id: Some(user),
+        ..DeviceQuery::default()
+    };
+    let rows = devices.get_devices(&query).await;
+    let keys = FerrofinApiKeyManager::new(db.clone()).get_api_keys().await;
+    let links = FerrofinExternalIdentityStore::new(db.clone())
+        .list_for_user("Ferrofin.Oidc", user)
+        .await;
+    let custom = FerrofinDisplayPreferencesManager::new(db.clone())
+        .list_custom_item_display_preferences(user, Uuid::from_u128(0xA1), "emby")
+        .await;
+    let devices = of_user.expect("devices").items.into_iter().map(|mut d| {
+        assert_eq!(d.last_user_id.take(), Some(user));
+        format!("{d:?}")
+    });
+    let rows = rows.expect("device rows").items.into_iter().map(|mut row| {
+        assert_eq!(std::mem::take(&mut row.user_id), guid_to_db(user));
+        // SQLite uses a deleted one's number again.
+        row.id = 0;
+        format!("{row:?}")
+    });
+    let keys = keys.expect("keys").into_iter();
+    let links = links.expect("links").into_iter();
+    let mut custom: Vec<_> = custom.expect("custom").into_iter().collect();
+    custom.sort_unstable();
+    let lists = [
+        devices.collect(),
+        rows.collect(),
+        keys.map(|key| format!("{:?} {:?}", key.app_name, key.device_name))
+            .collect(),
+        links
+            .map(|link| format!("{} {} {:?}", link.issuer, link.subject, link.avatar_hash))
+            .collect(),
+        custom
+            .into_iter()
+            .map(|entry| format!("{entry:?}"))
+            .collect::<Vec<_>>(),
+    ];
+    let lengths = lists.each_ref().map(Vec::len);
+    assert_eq!(lengths, [2; 5], "{lists:?}");
+    lists
+}
+
+/// A password, a wrong one, three devices of which one signs out, and two API keys.
 async fn sign_in_and_out(db: &Database, users: &FerrofinUserManager, user: Uuid) {
     users.change_password(user, "pässword").await.expect("set");
     let signed_in = users
@@ -267,7 +331,7 @@ async fn sign_in_and_out(db: &Database, users: &FerrofinUserManager, user: Uuid)
     assert_eq!(refused, None);
 
     let devices = FerrofinDeviceManager::new(db.clone());
-    for token in ["kept", "signed-out"] {
+    for token in ["kept", "signed-out", "Zoë"] {
         let device = devices
             .create_device(&DeviceEntity {
                 id: 0,
@@ -292,10 +356,12 @@ async fn sign_in_and_out(db: &Database, users: &FerrofinUserManager, user: Uuid)
             devices.delete_device(&device).await.expect("sign out");
         }
     }
-    FerrofinApiKeyManager::new(db.clone())
-        .create_api_key("sonarr")
-        .await
-        .expect("key");
+    for name in ["sonarr", "Unmanic"] {
+        FerrofinApiKeyManager::new(db.clone())
+            .create_api_key(name)
+            .await
+            .expect("key");
+    }
 }
 
 /// Saves every field of the policy that is not a flag, and the configuration.
@@ -471,7 +537,7 @@ async fn a_moved_row_keeps_its_place() {
 }
 
 /// Adding, renaming and removing a library, and a path of one, store the same
-/// rows and move the same preferences.
+/// rows, move the same preferences and list the same libraries.
 #[tokio::test]
 async fn a_librarys_calls_store_the_same_rows() {
     let home = tempfile::tempdir().expect("tempdir");
@@ -485,7 +551,7 @@ async fn a_librarys_calls_store_the_same_rows() {
     .await;
 }
 
-async fn library_calls(db: &Database, root: &Path) -> Vec<Tables> {
+async fn library_calls(db: &Database, root: &Path) -> Vec<(Vec<VirtualFolderInfo>, Tables)> {
     const TABLES: [&str; 4] = [
         r#"SELECT * FROM "BaseItems""#,
         r#"SELECT * FROM "AncestorIds""#,
@@ -543,22 +609,22 @@ async fn library_calls(db: &Database, root: &Path) -> Vec<Tables> {
         ..policy(&users, user).await
     };
     users.update_policy(user, &limited).await.expect("policy");
-    seen.push(rows(db, &TABLES, user, start).await);
+    seen.push((listed, rows(db, &TABLES, user, start).await));
 
     let more = media("more movies");
     libraries
         .add_media_path("Movies", &more)
         .await
         .expect("add path");
-    libraries.get_virtual_folders().await.expect("list");
-    seen.push(rows(db, &TABLES, user, start).await);
+    let listed = libraries.get_virtual_folders().await.expect("list");
+    seen.push((listed, rows(db, &TABLES, user, start).await));
 
     libraries
         .rename_virtual_folder("Movies", "Films")
         .await
         .expect("rename");
-    libraries.get_virtual_folders().await.expect("list");
-    seen.push(rows(db, &TABLES, user, start).await);
+    let listed = libraries.get_virtual_folders().await.expect("list");
+    seen.push((listed, rows(db, &TABLES, user, start).await));
 
     libraries
         .remove_media_path("Films", &more.path)
@@ -568,7 +634,7 @@ async fn library_calls(db: &Database, root: &Path) -> Vec<Tables> {
         .remove_virtual_folder("Séries")
         .await
         .expect("remove");
-    libraries.get_virtual_folders().await.expect("list");
-    seen.push(rows(db, &TABLES, user, start).await);
+    let listed = libraries.get_virtual_folders().await.expect("list");
+    seen.push((listed, rows(db, &TABLES, user, start).await));
     seen
 }

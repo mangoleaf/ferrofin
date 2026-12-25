@@ -1,13 +1,14 @@
 //! The queries that PostgreSQL's text turns around find SQLite's rows: a recursive
-//! query with several parts that read it, the columns beside a `MIN`, a page that
-//! gives a join its order, and a join that looks up a user's rows.
+//! query with several parts that read it, the columns beside a `MIN`, a page of
+//! groups, a page that gives a join its order, and a join that looks up a user's
+//! rows. A path of any length is found by its index.
 
 use std::fmt::Write as _;
 
 use ferrofin_db::postgres::PostgresPools;
 use ferrofin_db::sql::render;
 use ferrofin_db::test_support::postgres::{TestDatabase, TestServer};
-use ferrofin_db::test_support::sqlite_test_db;
+use ferrofin_db::test_support::{incompressible, sqlite_test_db};
 use sqlx::{AssertSqlSafe, Row as _, SqlitePool};
 
 /// The same rows on SQLite and on PostgreSQL.
@@ -66,7 +67,7 @@ impl Both {
 
     /// PostgreSQL has no statistics of these tables until [`Self::plan`] makes them.
     async fn never_analyse_alone(&self) {
-        for table in ["BaseItems", "UserData"] {
+        for table in ["BaseItems", "UserData", "ItemValues", "ItemValuesMap"] {
             let off = format!(r#"ALTER TABLE "{table}" SET (autovacuum_enabled = false)"#);
             let done = sqlx::raw_sql(AssertSqlSafe(off));
             let done = done.execute(&self.postgres.write).await;
@@ -259,6 +260,124 @@ async fn recursive_queries_and_groups_find_the_same_rows() {
     );
 }
 
+/// The page of the items that stand for their groups (`translate_query.rs`,
+/// `push_group_head`), and the same page with its total.
+const GROUPS_PAGES: [&str; 2] = [
+    r#"SELECT bi.* FROM "BaseItems" AS bi WHERE bi."Id" IN (SELECT "rep" FROM (
+        SELECT COALESCE(MIN(CASE WHEN bi."PrimaryVersionId" IS NULL THEN bi."Id" END), MIN(bi."Id")) AS "rep"
+        FROM "BaseItems" AS bi WHERE bi."Type" = 'grouped' GROUP BY bi."PresentationUniqueKey"))
+    ORDER BY bi."SortName", bi."Id" LIMIT 20"#,
+    r#"WITH page_reps AS MATERIALIZED (
+        SELECT COALESCE(MIN(CASE WHEN bi."PrimaryVersionId" IS NULL THEN bi."Id" END), MIN(bi."Id")) AS "rep"
+        FROM "BaseItems" AS bi WHERE bi."Type" = 'grouped' GROUP BY bi."PresentationUniqueKey")
+    SELECT bi.*, (SELECT COUNT(*) FROM page_reps) AS "Total" FROM "BaseItems" AS bi
+    WHERE bi."Id" IN (SELECT "rep" FROM page_reps) ORDER BY bi."SortName", bi."Id" LIMIT 20"#,
+];
+
+/// Whether PostgreSQL has statistics of the items.
+async fn has_statistics(tx: &mut sqlx::PgConnection) -> bool {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stats WHERE tablename = 'BaseItems')")
+        .fetch_one(tx)
+        .await
+        .expect("statistics")
+}
+
+/// A page of groups finds its items by their ids, with statistics of the table or
+/// without: it does not read all others to look each up among the groups.
+#[tokio::test]
+async fn a_page_of_groups_reads_the_items_it_names() {
+    let Some(both) = Both::open().await else {
+        return;
+    };
+    both.never_analyse_alone().await;
+    // Two items to a group, one of them a version of the other.
+    let items: Vec<[String; 5]> = (0..6_000)
+        .map(|n| {
+            let primary = if n % 2 == 0 {
+                "NULL".to_owned()
+            } else {
+                format!("'P{:05}'", n - 1)
+            };
+            [
+                format!("'P{n:05}'"),
+                format!("'{:05}'", n * 7_919 % 6_000),
+                format!("'{}'", n / 2),
+                "NULL".to_owned(),
+                primary,
+            ]
+        })
+        .collect();
+    both.add_items("grouped", &items).await;
+    for analysed in [false, true] {
+        for page in GROUPS_PAGES {
+            assert_eq!(both.ids(page, &[]).await.len(), 20);
+            let plan = both.plan(page, &[], analysed).await;
+            let by_id = |line: &String| line.contains(r#"Index Cond: ("Id" = ANY ("#);
+            assert!(plan.iter().any(by_id), "{analysed} {plan:#?}");
+        }
+    }
+}
+
+/// The longest path Linux has is stored, and found by the index on paths. A list of
+/// paths and the range of those under a folder use it too.
+#[tokio::test]
+async fn a_path_of_any_length_is_found_by_its_index() {
+    let Some(both) = Both::open().await else {
+        return;
+    };
+    let null = || "NULL".to_owned();
+    let items: Vec<[String; 5]> = (0..2_000)
+        .map(|n| [format!("'P{n:05}'"), null(), null(), null(), null()])
+        .collect();
+    both.add_items("paths", &items).await;
+    both.write(
+        r#"UPDATE "BaseItems" SET "Path" = '/media/' || "Id", "TopParentId" = 'library'"#,
+        &[],
+    )
+    .await;
+    let folder = "/shows";
+    let (under, end) = (format!("{folder}/"), format!("{folder}0"));
+    let long = format!("{under}{}", incompressible(4_095 - under.len()));
+    both.write(
+        r#"UPDATE "BaseItems" SET "Path" = ?1 WHERE "Id" = 'P00007'"#,
+        &[&long],
+    )
+    .await;
+    sqlx::raw_sql(r#"ANALYZE "BaseItems""#)
+        .execute(&both.postgres.write)
+        .await
+        .expect("statistics");
+    for (sql, args) in [
+        (
+            r#"SELECT "Id" FROM "BaseItems" WHERE "Path" = ?1 ORDER BY rowid LIMIT 1"#,
+            vec![long.as_str()],
+        ),
+        (
+            r#"SELECT "Id" FROM "BaseItems" WHERE "Path" IN (?1, ?2) ORDER BY "Id" LIMIT 1"#,
+            vec![long.as_str(), "/none"],
+        ),
+        // The items under a folder (`item_persistence_service.rs`, `items_under_roots_sql`).
+        (
+            r#"SELECT "Id" FROM "BaseItems" WHERE +"TopParentId" IN (?1)
+               AND ("Path" = ?2 OR ("Path" >= ?3 AND "Path" < ?4))"#,
+            vec!["library", folder, under.as_str(), end.as_str()],
+        ),
+    ] {
+        assert_eq!(both.ids(sql, &args).await, ["P00007"]);
+        let explain = format!("EXPLAIN (COSTS OFF) {}", render(sql).expect("renders"));
+        let mut query = sqlx::query_scalar(AssertSqlSafe(explain));
+        for arg in args {
+            query = query.bind(arg);
+        }
+        let plan: Vec<String> = query.fetch_all(&both.postgres.read).await.expect("plan");
+        assert!(
+            plan.iter().any(|line| line.contains("IX_BaseItems_Path"))
+                && !plan.concat().contains("TopParentId_"),
+            "{plan:#?}"
+        );
+    }
+}
+
 /// How many items the page is read from.
 const LIBRARY: usize = 21_000;
 
@@ -341,19 +460,13 @@ async fn a_large_joined_page_keeps_its_order() {
             "Merge Join",
         ),
     ];
-    for has_statistics in [false, true] {
-        if has_statistics {
+    for with_statistics in [false, true] {
+        if with_statistics {
             run(r#"ANALYZE "BaseItems""#).await;
         }
         for (settings, holds) in &plans {
             let mut tx = both.postgres.read.begin().await.expect("begin");
-            let gathered: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM pg_stats WHERE tablename = 'BaseItems')",
-            )
-            .fetch_one(&mut *tx)
-            .await
-            .expect("statistics");
-            assert_eq!(gathered, has_statistics);
+            assert_eq!(has_statistics(&mut tx).await, with_statistics);
             sqlx::raw_sql(AssertSqlSafe(settings.as_str()))
                 .execute(&mut *tx)
                 .await
@@ -377,7 +490,7 @@ async fn a_large_joined_page_keeps_its_order() {
             // choose no parallel plan. With them it has to, or this shows nothing.
             let is_parallel = below.next() == Some("Gather Merge");
             assert!(
-                !has_statistics
+                !with_statistics
                     || plan.iter().any(|line| line.contains(holds))
                         && (settings.is_empty() || is_parallel),
                 "{settings} {plan:#?}"
@@ -511,5 +624,59 @@ async fn a_walk_up_from_an_item_reads_no_other() {
                 && by.starts_with(r#"Index Cond: ("Id" = "#)),
             "{analysed} {plan:#?}"
         );
+    }
+}
+
+/// The items by their first artist, as `SortBy=Artist` sorts them (`translate_query.rs`).
+const BY_ARTIST: &str = r#"SELECT bi."Id" FROM "BaseItems" AS bi ORDER BY (
+        SELECT iv."CleanValue" FROM "ItemValuesMap" ivm
+            CROSS JOIN "ItemValues" iv ON iv."ItemValueId" = ivm."ItemValueId"
+            WHERE ivm."ItemId" = bi."Id" AND iv."Type" = 0
+            ORDER BY iv."CleanValue" LIMIT 1), bi."Id""#;
+
+/// A sort key that runs for each item starts from the item's few values, before
+/// PostgreSQL has analysed the tables and after, and never from every artist.
+#[tokio::test]
+async fn a_sort_key_starts_from_its_item() {
+    let Some(both) = Both::open().await else {
+        return;
+    };
+    both.never_analyse_alone().await;
+    let null = || "NULL".to_owned();
+    let items: Vec<[String; 5]> = (0..MANY)
+        .map(|n| [format!("'I{n:05}'"), null(), null(), null(), null()])
+        .collect();
+    both.add_items("library", &items).await;
+    // 600 artists and 400 genres; an item has up to two of them, by its number.
+    both.write(
+        r#"INSERT INTO "ItemValues" ("ItemValueId", "CleanValue", "Type", "Value")
+           SELECT DISTINCT 'V' || substr("Id", 4), 'n' || substr("Id", 4),
+               CASE WHEN substr("Id", 4) < '600' THEN 0 ELSE 2 END, 'n' || substr("Id", 4)
+           FROM "BaseItems" WHERE "Type" = 'library'"#,
+        &[],
+    )
+    .await;
+    both.write(
+        r#"INSERT INTO "ItemValuesMap" ("ItemValueId", "ItemId")
+           SELECT 'V' || substr("Id", 4), "Id" FROM "BaseItems" WHERE "Type" = 'library'
+           UNION
+           SELECT 'V' || substr("Id", 3, 3), "Id" FROM "BaseItems" WHERE "Type" = 'library'"#,
+        &[],
+    )
+    .await;
+
+    // One more than were added: the schema has a placeholder item.
+    assert_eq!(both.ids(BY_ARTIST, &[]).await.len(), MANY + 1);
+    for analysed in [false, true] {
+        let plan = both.plan(BY_ARTIST, &[], analysed).await;
+        for by in [
+            r#"Index Cond: ("ItemId" = bi."Id")"#,
+            r#"Index Cond: ("ItemValueId" = ivm."ItemValueId")"#,
+        ] {
+            assert!(
+                plan.iter().any(|line| line.trim() == by),
+                "{by} {analysed} {plan:#?}"
+            );
+        }
     }
 }

@@ -50,6 +50,7 @@ use ferrofin_providers::local_images::{
     file_date_modified, first_of_each_singular_type, local_image_infos, merge_local_images,
     nfo_image_file,
 };
+use ferrofin_providers::long_text;
 #[cfg(test)]
 use ferrofin_providers::metadata_merge::audio_sort_name;
 use ferrofin_providers::metadata_merge::{
@@ -2148,9 +2149,10 @@ fn note_served(served: &mut Served, touched: &[(Uuid, RefreshReach)]) {
 /// The items a scan pass skipped because reading or writing one of them
 /// failed — so one unreadable row never stops the pass for every item after
 /// it — those it refreshed treating every field as locked because their
-/// field locks could not be read, and those it scored without their parent
-/// chain. Reported once per pass ([`report`](Self::report)): the per-item
-/// detail is `debug!`, as its volume scales with the library.
+/// field locks could not be read, those it scored without their parent
+/// chain, and those it saved without a text that is too long for the database.
+/// Reported once per pass ([`report`](Self::report)): the per-item detail is
+/// `debug!`, as its volume scales with the library.
 #[derive(Debug, Default)]
 struct SkippedItems {
     /// How many items were skipped.
@@ -2163,6 +2165,11 @@ struct SkippedItems {
     stamps_kept: usize,
     /// The first item of any of these, and why.
     first: Option<(Uuid, String)>,
+    /// How many items go without a text that is too long for the database
+    /// ([`long_text`]).
+    shortened: usize,
+    /// The first of those: its id, its path and the fields.
+    first_shortened: Option<(Uuid, String, String)>,
 }
 
 impl SkippedItems {
@@ -2199,11 +2206,33 @@ impl SkippedItems {
         self.first.get_or_insert_with(|| (id, err.to_string()));
     }
 
+    /// Records that the texts of `fields`, if any, were left out of the item `id` at `path`.
+    fn note_shortened(&mut self, id: Uuid, path: Option<&str>, fields: &[&str]) {
+        if fields.is_empty() {
+            return;
+        }
+        let (path, fields) = (path.unwrap_or_default(), fields.join(", "));
+        tracing::debug!(item_id = %id, path, fields, "texts too long for the database left out");
+        self.shortened += 1;
+        self.first_shortened
+            .get_or_insert_with(|| (id, path.to_owned(), fields));
+    }
+
     /// One warning naming how many items `pass` skipped, refreshed without
     /// their field locks, scored without their parent chain or left stamped,
     /// and the first, when there were any; the skipped ones are retried by
-    /// the next validation.
+    /// the next validation. One more for the items it shortened.
     fn report(&self, pass: &'static str) {
+        if let Some((id, path, fields)) = &self.first_shortened {
+            tracing::warn!(
+                pass,
+                items = self.shortened,
+                item_id = %id,
+                path,
+                fields,
+                "texts too long for PostgreSQL were left out of these items; the first is named"
+            );
+        }
         if let Some((id, err)) = &self.first {
             tracing::warn!(
                 pass,
@@ -4714,9 +4743,9 @@ pub struct LibraryScanner {
     /// pass.
     item_repository: Option<Arc<dyn ItemRepository>>,
     /// The `Genre`/`MusicGenre`/`Studio`/`MusicArtist` by-name provisioner. The
-    /// scan uses it only to backfill the metadata `Path` of the by-name rows it
-    /// materialized itself — Jellyfin's carry one and the DTO emits it
-    /// unconditionally. Absent → those rows keep a `NULL` `Path`.
+    /// scan uses it only to backfill the metadata `Path` of the by-name rows an
+    /// older version wrote without one, and of a database whose ids are not
+    /// Jellyfin's. Absent → those rows keep a `NULL` `Path`.
     by_name: Option<crate::by_name_store::ByNameStore>,
     /// The files being recorded ([`with_recording_paths`](Self::with_recording_paths)).
     recording_paths: Option<Arc<dyn Fn() -> Vec<String> + Send + Sync>>,
@@ -9354,7 +9383,7 @@ impl LibraryScanner {
         // item's own: all are `info.GetProviderId`, which the fetchers
         // resolve by before they ever search by title. (A scan's pass
         // replaces ids, so the sidecar's lead the settled set too.)
-        let known_ids = match search {
+        let mut known_ids = match search {
             Some(_) if series_child => Vec::new(),
             Some(result) => search_result_ids(result),
             None => prefer_local_ids(
@@ -9362,6 +9391,10 @@ impl LibraryScanner {
                 resolved_ids.clone(),
             ),
         };
+        let text_limit = self.persistence.indexed_text_limit();
+        if let Some(limit) = text_limit {
+            long_text::leave_out_ids(limit, &mut known_ids);
+        }
         // The identified item itself — the one at the refresh's own path —
         // takes the chosen ids as its own (the controller's
         // `item.SetProviderIds(searchResult.ProviderIds)`), written with its
@@ -9551,7 +9584,7 @@ impl LibraryScanner {
         // TODO(parity, open work item — NOT an accepted divergence; gl-1955):
         // credits an earlier build stored for such a kind stay as they are
         // until the owner decides whether a repair removes them.
-        let credits = credits.filter(|_| kind.is_some_and(crate::kinds::supports_people));
+        let mut credits = credits.filter(|_| kind.is_some_and(crate::kinds::supports_people));
         // `BeforeSaveInternal`: a stored file that changed on disk is
         // re-dated under "Use file creation date" (`RefreshContext::redated`).
         let redated = stored_row.and_then(|row| state.refresh.redated(row, item));
@@ -9681,6 +9714,18 @@ impl LibraryScanner {
         ) {
             settle_sort_name(&mut entity);
         }
+        // The row's texts are settled, and nothing of the item is written yet.
+        let mut left_out = Vec::new();
+        if let Some(limit) = text_limit {
+            let file = long_text::FileNames {
+                title: item.entity.name.as_deref(),
+                album: guesses.folder_album.as_deref(),
+            };
+            left_out = long_text::leave_out(limit, &mut entity, credits.as_mut(), file);
+            if long_text::leave_out_languages(limit, &mut rows.streams) {
+                left_out.push("Language");
+            }
+        }
         self.sync_series_name(&mut entity, state.art_cache).await;
         self.sync_season_name(&mut entity, state.art_cache).await;
         self.remember_series_folder(&entity, state.art_cache).await;
@@ -9718,8 +9763,16 @@ impl LibraryScanner {
                 merges: merge.merges && !locked,
                 replace: MergeMode::replaces_ids(options, answers),
                 replace_all_metadata: options.replace_all_metadata,
+                text_limit,
             },
         );
+        if settled_ids.too_long {
+            left_out.push("ProviderIds");
+        }
+        state
+            .art_cache
+            .skipped
+            .note_shortened(item.id, item.entity.path.as_deref(), &left_out);
         if chosen_ids_differ {
             // An assignment, not a merge: the ids the item had are gone.
             settled_ids.drops_stored = true;
@@ -10721,6 +10774,12 @@ impl LibraryScanner {
             .into_iter()
             .map(|s| stream_dto_to_entity(&entity.id, s))
             .collect();
+        if let Some(limit) = self.persistence.indexed_text_limit()
+            && long_text::leave_out_languages(limit, &mut rows.streams)
+        {
+            let fields = "Language";
+            tracing::warn!(%item_id, fields, "texts too long for PostgreSQL were left out");
+        }
         downloader
             .save_probed_streams(item_id, &rows.streams)
             .await?;
@@ -11114,10 +11173,9 @@ impl LibraryScanner {
         if !self.between_passes(run, &mut done).await {
             return false;
         }
-        // The metadata `Path` of the by-name rows the item-values step wrote
-        // (`{metadata}/Genre/Action`, …). Jellyfin's `CreateItemByName` sets it
-        // at insert time; here the row is a by-product of `save_item_values`,
-        // which has no notion of the metadata root, so it is filled here.
+        // The metadata `Path` (`{metadata}/Genre/Action`, …) of the by-name
+        // rows written without one: an older version's, and those of a
+        // database whose ids are not Jellyfin's.
         timings.by_name_paths = post_scan_pass(by_name_paths, done + 1, run.cancel, async {
             let mut succeeded = true;
             if let Some(store) = &self.by_name
@@ -19293,14 +19351,20 @@ impl LibraryScanner {
                 ids.push((key.clone(), value.clone()));
             }
         }
-        crate::kinds::series_presentation_unique_key(
+        let key = crate::kinds::series_presentation_unique_key(
             series_id,
             scope.enable_automatic_series_grouping,
             series.name.as_deref(),
             &ids,
             scope.preferred_metadata_language.as_deref(),
             &scope.collection_folder_ids,
-        )
+        );
+        let limit = self.persistence.indexed_text_limit();
+        if limit.is_some_and(|limit| !long_text::series_key_fits(limit, &key)) {
+            // Its own id, as for a series with neither ids nor a name.
+            return series_id.as_simple().to_string();
+        }
+        key
     }
 
     /// The per-item half of C# `SeriesMetadataService.UpdateSeriesChildrenInfoAsync`.
@@ -23837,10 +23901,10 @@ struct ResolverGuesses {
     /// local reader's (an NFO's) never reaches it, as upstream's lookup takes
     /// only a local reader's ids (`MergeNewData`).
     index_number_end: Option<i32>,
-    /// A track's album folder name. Never persisted and never filled back:
-    /// upstream never sets `Audio.Album` from the path, so a tagless track's
-    /// `Album` stays empty. Only the legacy carve-out in
-    /// [`keep_stored_audio_tags`] reads it.
+    /// A track's album folder name. Not filled back: upstream never sets
+    /// `Audio.Album` from the path, so a tagless track's `Album` stays empty.
+    /// Only the legacy carve-out in [`keep_stored_audio_tags`] reads it, and
+    /// [`long_text`] puts it in the place of an album name the database cannot store.
     folder_album: Option<String>,
     series_name: Option<String>,
     date_created: Option<chrono::DateTime<Utc>>,
@@ -25570,6 +25634,8 @@ struct SettledProviderIds {
     /// The pairs of `merged` the record does not hold as they are: what an
     /// additive save writes.
     upserts: Vec<(String, String)>,
+    /// An id was dropped as too long for the database ([`IdSettle::text_limit`]).
+    too_long: bool,
 }
 
 /// How a pass's ids settle onto the item's ([`settle_provider_ids`]).
@@ -25583,6 +25649,9 @@ struct IdSettle {
     replace: bool,
     /// `ReplaceAllMetadata`: an audio tag's id replaces the item's.
     replace_all_metadata: bool,
+    /// The longest text the database can store in an index
+    /// ([`ItemPersistenceService::indexed_text_limit`]): a longer id is dropped.
+    text_limit: Option<usize>,
 }
 
 /// The item's provider ids after this pass, from the ids the scan pre-read
@@ -25636,13 +25705,16 @@ fn settle_provider_ids(
             }
         }
     }
-    let merged = if rule.merges {
+    let mut merged = if rule.merges {
         let merged =
             ferrofin_providers::metadata_merge::merge_provider_ids(pass_ids, &ids, rule.replace);
         ferrofin_providers::metadata_merge::merge_provider_ids(fill_ids, &merged, false)
     } else {
         ids
     };
+    let too_long = rule
+        .text_limit
+        .is_some_and(|limit| long_text::leave_out_ids(limit, &mut merged));
     let recorded: &[(String, String)] = stored.map_or(&[], Vec::as_slice);
     let drops_stored = recorded
         .iter()
@@ -25663,6 +25735,7 @@ fn settle_provider_ids(
         drops_stored,
         changed,
         upserts,
+        too_long,
     }
 }
 
@@ -37501,6 +37574,7 @@ mod tests {
                 merges,
                 replace,
                 replace_all_metadata,
+                text_limit: None,
             },
         );
         assert_eq!(settled.merged, pairs(expected));
@@ -37536,6 +37610,7 @@ mod tests {
                     merges: false,
                     replace: false,
                     replace_all_metadata,
+                    text_limit: None,
                 },
             );
             assert_eq!(settled.merged, vec![pair("Ärzte", expected)]);
@@ -37598,6 +37673,7 @@ mod tests {
                     merges,
                     replace: false,
                     replace_all_metadata: false,
+                    text_limit: None,
                 },
             )
         };

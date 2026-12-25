@@ -165,7 +165,8 @@ pub enum QueryShape {
 }
 
 /// [`push_group_head`]'s representative of a group, for statements built
-/// with `concat!`.
+/// with `concat!`. PostgreSQL's text knows a list of them by the name `"rep"`
+/// (`listed_groups` in `ferrofin_db::sql::render`).
 macro_rules! group_representative {
     () => {
         r#"SELECT COALESCE(MIN(CASE WHEN bi."PrimaryVersionId" IS NULL THEN bi."Id" END), MIN(bi."Id")) AS "rep""#
@@ -920,12 +921,11 @@ fn append_predicates_played_per_row(qb: &mut QueryBuilder<'_>, filter: &Internal
         },
     );
     if let (Some(user_id), Some(want)) = (filter.user_id(), filter.is_played) {
-        qb.push(if want { " AND " } else { " AND NOT " });
-        push_is_played_with(
+        push_is_played_filter(
             qb,
-            "bi",
             &guid_to_db(user_id),
             filter,
+            want,
             push_leaf_is_played_per_row,
         );
     }
@@ -2923,13 +2923,12 @@ fn append_user_data_predicates(qb: &mut QueryBuilder<'_>, filter: &InternalItems
         push_user_data_exists(qb, &uid, r#"ud."Rating" >= 6.5"#, want);
     }
     if let Some(want) = filter.is_played {
-        qb.push(if want { " AND " } else { " AND NOT " });
         let leaf = if filter.item_ids.is_empty() {
             push_leaf_is_played
         } else {
             push_leaf_is_played_per_row
         };
-        push_is_played_with(qb, "bi", &uid, filter, leaf);
+        push_is_played_filter(qb, &uid, filter, want, leaf);
     }
     if let Some(want) = filter.is_resumable {
         push_resumable_predicate(qb, &uid, want, filter);
@@ -2955,6 +2954,29 @@ pub(crate) fn push_is_played(
     filter: &InternalItemsQuery,
 ) {
     push_is_played_with(qb, alias, user_id, filter, push_leaf_is_played);
+}
+
+/// The `IsPlayed` filter on `bi`: [`push_is_played_with`], or its negation.
+///
+/// Where the filter leaves folders out (the "latest" rows), "not played" asks
+/// the leaf alone. The half for folders matches no row there, but PostgreSQL
+/// plans its three walks of a folder's descendants for every statement: 25 ms of
+/// planning against 16 for the latest episodes of the home screen. "Played" keeps
+/// both halves, because the leaf's lists by themselves are something SQLite can
+/// seek by, which would be another plan.
+fn push_is_played_filter(
+    qb: &mut QueryBuilder<'_>,
+    user_id: &str,
+    filter: &InternalItemsQuery,
+    want: bool,
+    leaf: fn(&mut QueryBuilder<'_>, &str, &str),
+) {
+    qb.push(if want { " AND " } else { " AND NOT " });
+    if !want && filter.is_folder == Some(false) {
+        leaf(qb, "bi", user_id);
+    } else {
+        push_is_played_with(qb, "bi", user_id, filter, leaf);
+    }
 }
 
 /// [`push_is_played`] with `leaf` testing a leaf's own state:
@@ -4445,8 +4467,8 @@ pub(crate) fn non_blank(value: Option<&String>) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::{
-        QueryShape, build_latest_music_albums_query, build_latest_tv_episodes_query,
-        build_latest_tv_series_query, build_query,
+        QueryShape, build_latest_movies_query, build_latest_music_albums_query,
+        build_latest_tv_episodes_query, build_latest_tv_series_query, build_query,
     };
     use ferrofin_db::sql::{self, QueryBuilder};
     use ferrofin_model::data::BaseItemKind;
@@ -5678,6 +5700,39 @@ mod tests {
         }
     }
 
+    /// "Not played" walks no folder's descendants where the query has no folders,
+    /// and "played", which could change SQLite's plan, still does.
+    #[rstest::rstest]
+    #[case(Some(false), false, false)]
+    #[case(Some(false), true, true)]
+    #[case(Some(true), false, true)]
+    #[case(None, false, true)]
+    #[tokio::test]
+    async fn unplayed_leaves_are_not_asked_as_folders(
+        #[case] is_folder: Option<bool>,
+        #[case] is_played: bool,
+        #[case] walks: bool,
+    ) {
+        let id = uuid::Uuid::from_u128;
+        let db = crate::test_support::test_db().await;
+        let user = crate::test_support::seed_user_with_defaults(&db, id(0x2289)).await;
+        let filter = InternalItemsQuery {
+            user: Some(std::sync::Arc::new(user)),
+            is_folder,
+            is_played: Some(is_played),
+            top_parent_ids: vec![id(1)],
+            limit: Some(16),
+            ..InternalItemsQuery::default()
+        };
+        for (name, statement) in [
+            ("page", build_query(&filter, QueryShape::FullRows)),
+            ("latest", build_latest_movies_query(&filter, false)),
+        ] {
+            let sql = statement.sql();
+            assert_eq!(sql.contains(r#""LinkedChildren""#), walks, "{name}: {sql}");
+        }
+    }
+
     /// v12's music arm, library-scoped: album rows by their own `TopParentId`,
     /// `DateCreated DESC, Id DESC`, `LIMIT limit` — and NOT one predicate of
     /// the caller's track query, whose `MediaTypes`/`IsFolder`/`order_by` are
@@ -5808,6 +5863,37 @@ mod tests {
                         "{kind:?}, {limit:?}, {shape:?}: {sql}"
                     );
                 }
+            }
+        }
+    }
+
+    /// Every shape of a grouped list, collapsed into box sets or not, is one whose
+    /// groups PostgreSQL's text lists once.
+    #[tokio::test]
+    async fn every_shape_of_a_grouped_list_is_made_once_on_postgresql() {
+        let db = crate::test_support::test_db().await;
+        let user = crate::test_support::seed_user(&db, uuid::Uuid::from_u128(0x8712)).await;
+        for collapse in [None, Some(true)] {
+            let filter = InternalItemsQuery {
+                user: Some(std::sync::Arc::new(user.clone())),
+                collapse_box_set_items: collapse,
+                limit: Some(10),
+                ..InternalItemsQuery::default()
+            };
+            for shape in [
+                QueryShape::FullRows,
+                QueryShape::CountedRows,
+                QueryShape::IdsOnly,
+                QueryShape::IdAndCleanName,
+                QueryShape::EpisodeOrder,
+                QueryShape::GroupedCount,
+            ] {
+                let sql = ferrofin_db::sql::render(build_query(&filter, shape).sql());
+                let sql = sql.expect("PostgreSQL's text");
+                assert!(
+                    sql.contains(r#""Id" = ANY (ARRAY(SELECT "rep""#),
+                    "{collapse:?}, {shape:?}: {sql}"
+                );
             }
         }
     }

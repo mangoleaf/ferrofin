@@ -325,11 +325,12 @@ impl FerrofinAuthorizationContext {
         info.is_api_key = true;
     }
 
-    /// Looks up the most-recently-active device row bearing this access token.
+    /// Looks up the most-recently-active device row bearing this access token,
+    /// the newest of those that tie.
     async fn device_by_token(&self, token: &str) -> Result<Option<DeviceEntity>, ServiceError> {
         sql::query_as::<DeviceEntity>(
             r#"SELECT * FROM "Devices" WHERE "AccessToken" = ?1
-               ORDER BY "DateLastActivity" DESC LIMIT 1"#,
+               ORDER BY "DateLastActivity" DESC, "Id" DESC LIMIT 1"#,
         )
         .bind(token)
         .fetch_optional(self.db.pool())
@@ -1779,6 +1780,40 @@ mod tests {
         keys.delete_api_key(token.expose()).await.unwrap();
         let info = ctx.get_authorization_info(&request).await.unwrap();
         assert!(!info.is_authenticated, "a deleted key is rejected at once");
+    }
+
+    /// Two rows with one token and one activity date: the newer is the device,
+    /// wherever the database holds them.
+    #[tokio::test]
+    async fn the_newer_of_two_rows_that_tie_has_the_token() {
+        use ferrofin_traits::devices::DeviceManager as _;
+        let db = crate::test_support::test_db().await;
+        let uid = Uuid::from_u128(0x9d);
+        crate::test_support::seed_user(&db, uid).await;
+        let now = Utc::now();
+        for _ in 0..2 {
+            seed_device_dated(&db, uid, now, now).await;
+        }
+        let rows = crate::device_repository::DeviceRepository::new(db.clone());
+        let mut rows = rows.all_by_last_activity().await.expect("rows");
+        rows.sort_by_key(|row| row.id);
+        let devices = crate::device_manager::FerrofinDeviceManager::new(db.clone());
+        let context = context(db);
+        for moved in [false, true] {
+            if moved {
+                // PostgreSQL writes a changed row at the end of its table, and of its
+                // indexes when a column of theirs changed.
+                for access_token in ["other", "dev-tok"].map(str::to_owned) {
+                    let row = DeviceEntity {
+                        access_token,
+                        ..rows[0].clone()
+                    };
+                    devices.update_device(&row).await.expect("update");
+                }
+            }
+            let device = context.device_by_token("dev-tok").await.expect("read");
+            assert_eq!(device.expect("device").id, rows[1].id, "moved: {moved}");
+        }
     }
 
     /// A token that matched nothing is rejected from the cache: a device row

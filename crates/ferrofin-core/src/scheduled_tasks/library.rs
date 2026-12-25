@@ -2900,6 +2900,14 @@ mod tests {
         fn item_edited(&self, item_id: Uuid) {
             self.0.item_edited(item_id);
         }
+        fn texts_too_long(
+            &self,
+            item: &BaseItemEntity,
+            people: &[ferrofin_db::entities::base_items::PeopleEntity],
+            provider_ids: &[(String, String)],
+        ) -> Vec<&'static str> {
+            self.0.texts_too_long(item, people, provider_ids)
+        }
         async fn get_locked_fields_batch(
             &self,
             item_ids: &[Uuid],

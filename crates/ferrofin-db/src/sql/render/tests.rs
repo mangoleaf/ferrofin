@@ -78,6 +78,41 @@ fn refused(sql: &str) -> String {
     r#"SELECT ud.a FROM t CROSS JOIN "UserData" ud ON ud.b = t.b UNION ALL SELECT ud.a FROM u CROSS JOIN "UserData" ud ON ud.b = u.b LIMIT 1"#,
     r#"SELECT ud.a FROM t CROSS JOIN LATERAL (SELECT * FROM "UserData" ud WHERE ud.b = t.b OFFSET 0) AS ud UNION ALL SELECT ud.a FROM u CROSS JOIN LATERAL (SELECT * FROM "UserData" ud WHERE ud.b = u.b OFFSET 0) AS ud LIMIT 1"#
 )]
+// The same to any table, in a subquery that runs for each row around it.
+#[case(
+    "SELECT t.a FROM t ORDER BY (SELECT x.a FROM u CROSS JOIN v x ON x.b = u.b WHERE u.c = t.c AND x.d = 1 ORDER BY x.a LIMIT 1), t.b",
+    "SELECT t.a FROM t ORDER BY (SELECT x.a FROM u CROSS JOIN LATERAL (SELECT * FROM v x WHERE x.b = u.b OFFSET 0) AS x WHERE u.c = t.c AND x.d = 1 ORDER BY x.a NULLS FIRST LIMIT 1) NULLS FIRST, t.b NULLS FIRST"
+)]
+#[case(
+    "SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u CROSS JOIN v x ON x.b = u.b CROSS JOIN w AS y ON y.b = x.c WHERE u.c = t.c)",
+    "SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u CROSS JOIN LATERAL (SELECT * FROM v x WHERE x.b = u.b OFFSET 0) AS x CROSS JOIN LATERAL (SELECT * FROM w AS y WHERE y.b = x.c OFFSET 0) AS y WHERE u.c = t.c)"
+)]
+#[case(
+    "SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM w UNION ALL SELECT 1 FROM u CROSS JOIN v x ON x.b = u.b WHERE u.d = 1 ORDER BY t.c)",
+    "SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM w UNION ALL SELECT 1 FROM u CROSS JOIN LATERAL (SELECT * FROM v x WHERE x.b = u.b OFFSET 0) AS x WHERE u.d = 1 ORDER BY t.c NULLS FIRST)"
+)]
+// Not in one that runs once, nor in the part of a `UNION` that names no row outside, nor
+// where only a bracket or the join's own condition names one, nor at the top.
+#[case(
+    "SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u CROSS JOIN v x ON x.b = t.b)",
+    "SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u JOIN v x ON x.b = t.b)"
+)]
+#[case(
+    "SELECT x.a FROM u CROSS JOIN v x ON x.b = u.b WHERE u.c = 1",
+    "SELECT x.a FROM u JOIN v x ON x.b = u.b WHERE u.c = 1"
+)]
+#[case(
+    "SELECT 1 FROM t WHERE t.c IN (SELECT u.c FROM u CROSS JOIN v x ON x.b = u.b WHERE u.d = x.d)",
+    "SELECT 1 FROM t WHERE t.c IN (SELECT u.c FROM u JOIN v x ON x.b = u.b WHERE u.d = x.d)"
+)]
+#[case(
+    "SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u CROSS JOIN v x ON x.b = u.b UNION ALL SELECT 1 FROM w WHERE w.c = t.c)",
+    "SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u JOIN v x ON x.b = u.b UNION ALL SELECT 1 FROM w WHERE w.c = t.c)"
+)]
+#[case(
+    "SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u CROSS JOIN v x ON x.b = u.b WHERE (u.c = t.c OR u.c = 1))",
+    "SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u JOIN v x ON x.b = u.b WHERE (u.c = t.c OR u.c = 1))"
+)]
 // As before the rule: without an `ON`, without an alias, with more than an alias,
 // and a join SQLite's text does not pin.
 #[case(

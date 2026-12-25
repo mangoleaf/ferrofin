@@ -13,23 +13,15 @@
 //! reads: sqlx decodes an `i64` from a BIGINT only. Both fail with the file and the
 //! line of the call.
 //!
-//! `data/postgres_pending.txt` lists the statements PostgreSQL cannot run yet,
-//! with the reason: the renderer's, or the server's (`PostgreSQL: …`) when it
-//! prepares the rendered text. `data/postgres_undecoded.txt` lists those it runs and
-//! whose columns have another type than the source reads. The lists only get
-//! shorter. A statement that does not pass and is on neither fails the test, and so
-//! does one that is on a list and is gone from the sources, or passes now.
-//!
 //! Text put together at run time (`format!`, a `QueryBuilder`) is in no source: a
 //! third test (`run_time`) checks what the suites ran. A whole statement behind an
 //! `AssertSqlSafe` is here, once [`NO_CALL_FOUND`] lists it.
 //!
 //! After a change of a statement or a rule, write the snapshot again and read what
-//! changed in it. That also takes what is done off the lists, those of the second
-//! test only with the server. One test at a time, because they write the same file:
+//! changed in it:
 //!
 //! ```bash
-//! FERROFIN_UPDATE_STATEMENTS=1 cargo nextest run -j1 -p ferrofin-db --test postgres_texts
+//! FERROFIN_UPDATE_STATEMENTS=1 cargo nextest run -p ferrofin-db --test postgres_texts
 //! ```
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -54,12 +46,6 @@ const SQLITE_ONLY: &[&str] = &["crates/ferrofin-core/src/adoption_repairs.rs"];
 
 /// PostgreSQL's text of every statement, by file.
 const SNAPSHOT: &str = "postgres_statements.txt";
-
-/// The statements PostgreSQL cannot run yet.
-const PENDING: &str = "postgres_pending.txt";
-
-/// What a reason on that list starts with when it is the server's.
-const REJECTED: &str = "PostgreSQL: ";
 
 /// How many calls of a file run a text that only the running program has, though
 /// they do not say so with `AssertSqlSafe`. A test has to run each.
@@ -965,56 +951,10 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Statements that do not pass a check, with the reason, by file and SQLite text.
-type Listed = BTreeMap<(String, String), String>;
-
-fn data(file: &str) -> PathBuf {
+fn snapshot() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/data")
-        .join(file)
-}
-
-/// Whether to write the files of `data` anew instead of comparing with them.
-fn updates() -> bool {
-    std::env::var_os("FERROFIN_UPDATE_STATEMENTS").is_some()
-}
-
-fn read_list(file: &str) -> Listed {
-    let text = std::fs::read_to_string(data(file)).unwrap_or_default();
-    let (mut source, mut cause) = ("", "");
-    let mut listed = Listed::new();
-    for line in text.lines() {
-        if let Some(name) = line.strip_prefix("# ") {
-            source = name;
-        } else if let Some(reason) = line.strip_prefix("- ") {
-            cause = reason;
-        } else if let Some(statement) = line.strip_prefix("  ") {
-            listed.insert((source.to_owned(), statement.to_owned()), cause.to_owned());
-        }
-    }
-    listed
-}
-
-fn write_list(file: &str, listed: &Listed) {
-    let mut lines = Vec::new();
-    let mut source = "";
-    for ((name, statement), cause) in listed {
-        if name != source {
-            source = name;
-            lines.push(format!("\n# {name}"));
-        }
-        lines.push(format!("- {cause}\n  {statement}"));
-    }
-    write(file, &lines);
-}
-
-/// Writes one of the files of `data`.
-fn write(file: &str, lines: &[String]) {
-    let mut text = lines.join("\n").trim_start().to_owned();
-    if !text.is_empty() {
-        text.push('\n');
-    }
-    std::fs::write(data(file), text).expect("write the file");
+        .join(SNAPSHOT)
 }
 
 /// Fails with `problems`, one per line, if there are any.
@@ -1026,10 +966,6 @@ fn report(problems: &[String], what_to_do: &str) {
         problems.join("\n  ")
     );
 }
-
-/// How to write the files of `data` anew.
-const UPDATE: &str = "FERROFIN_UPDATE_STATEMENTS=1 cargo nextest run -j1 -p ferrofin-db --test \
-                      postgres_texts";
 
 #[test]
 fn every_call_says_its_text_or_is_listed() {
@@ -1155,10 +1091,8 @@ fn every_statement_is_rendered_as_the_snapshot_says() {
     let calls = Sources::read().calls();
     assert!(!calls.is_empty(), "no statement found in the sources");
 
-    let pending = read_list(PENDING);
-    let mut still_pending = Listed::new();
     let mut problems = Vec::new();
-    let mut snapshot = Vec::new();
+    let mut lines = Vec::new();
     let mut seen = HashSet::new();
     let mut file = "";
     for call in &calls {
@@ -1166,32 +1100,17 @@ fn every_statement_is_rendered_as_the_snapshot_says() {
         if call.file != file {
             file = &call.file;
             seen.clear();
-            snapshot.push(format!("\n# {file}"));
+            lines.push(format!("\n# {file}"));
         }
-        let rendered = call.on_postgres(text);
-        let listed = pending.get_key_value(&(call.file.clone(), one_line(text)));
-        if let Some((statement, cause)) = listed {
-            match &rendered {
-                Err(error) => {
-                    still_pending.insert(statement.clone(), error.cause.clone());
-                }
-                Ok(_) if cause.starts_with(REJECTED) => {
-                    still_pending.insert(statement.clone(), cause.clone());
-                }
-                Ok(_) => {}
-            }
-        }
-        match rendered {
+        match call.on_postgres(text) {
             Ok(postgres) if seen.insert((text, &call.by_hand)) => {
-                snapshot.push(match &call.by_hand {
+                lines.push(match &call.by_hand {
                     Some(by_hand) => format!("(by hand) {}", one_line(by_hand)),
                     None => postgres,
                 });
             }
-            Err(error) if listed.is_none() => {
-                problems.push(format!("{file}:{}: {error}", call.line));
-            }
-            _ => {}
+            Ok(_) => {}
+            Err(error) => problems.push(format!("{file}:{}: {error}", call.line)),
         }
     }
     report(
@@ -1199,28 +1118,17 @@ fn every_statement_is_rendered_as_the_snapshot_says() {
         "PostgreSQL cannot run these statements. Write them another way, or add a rule to \
          crates/ferrofin-db/src/sql/render/rules.rs.",
     );
-    if updates() {
-        write_list(PENDING, &still_pending);
-        write(SNAPSHOT, &snapshot);
+    let now = format!("{}\n", lines.join("\n").trim_start());
+    if std::env::var_os("FERROFIN_UPDATE_STATEMENTS").is_some() {
+        std::fs::write(snapshot(), now).expect("write the snapshot");
         return;
     }
-    let done = pending
-        .iter()
-        .filter(|(statement, cause)| still_pending.get(*statement) != Some(*cause))
-        .map(|((file, text), cause)| format!("{file}: {text} ({cause})"));
-    report(
-        &done.collect::<Vec<_>>(),
-        &format!(
-            "These statements are gone, render now, or fail for another reason. Bring \
-             data/{PENDING} up to date:\n  {UPDATE}"
-        ),
-    );
-    compare_with_snapshot(&snapshot.join("\n"));
+    compare_with_snapshot(&now);
 }
 
 /// Fails with the lines the snapshot has and `now` has not, and the reverse.
 fn compare_with_snapshot(now: &str) {
-    let committed = std::fs::read_to_string(data(SNAPSHOT)).unwrap_or_default();
+    let committed = std::fs::read_to_string(snapshot()).unwrap_or_default();
     let (old, new) = (committed.trim(), now.trim());
     let only_in = |these: &str, others: &str, sign: &str| -> Vec<String> {
         let others: HashSet<&str> = others.lines().collect();
@@ -1236,7 +1144,8 @@ fn compare_with_snapshot(now: &str) {
         &changed,
         &format!(
             "PostgreSQL's text of these statements changed (`-` was, `+` is). Read it, then write \
-             data/{SNAPSHOT} again:\n  {UPDATE}"
+             data/{SNAPSHOT} again:\n  FERROFIN_UPDATE_STATEMENTS=1 cargo nextest run -p \
+             ferrofin-db --test postgres_texts"
         ),
     );
 }

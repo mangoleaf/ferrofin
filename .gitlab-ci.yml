@@ -60,7 +60,7 @@ request-release:
   stage: .pre
   image: alpine:3
   script:
-    - echo "Release requested — create-release runs once lint + dependencies + vet + coverage + postgres pass."
+    - echo "Release requested — create-release runs once lint + dependencies + vet + coverage + postgres + postgres-run-time pass."
   rules:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
       when: manual
@@ -68,8 +68,8 @@ request-release:
 
 # ---------------------------------------------------------------------------
 # create-release — main only. GATED by the manual request-release job above plus
-# lint + dependencies + vet + coverage + postgres (via needs): it is SKIPPED unless you clicked request-release
-# AND all the checks passed. This is how a release is triggered early WITHOUT waiting
+# lint + dependencies + vet + coverage + postgres + postgres-run-time (via needs): it is SKIPPED unless
+# you clicked request-release AND all the checks passed. This is how a release is triggered early WITHOUT waiting
 # — click request-release any time; this then runs automatically once the checks
 # go green, or is skipped/cancelled if they fail. It never auto-releases: no
 # request-release click means this is skipped.
@@ -100,6 +100,10 @@ create-release:
       parallel:
         matrix:
           - POSTGRES: ["17", "19"]   # both majors; keep in step with the `postgres` job's matrix
+    - job: postgres-run-time
+      parallel:
+        matrix:
+          - POSTGRES: ["17", "19"]   # as above, for `postgres-run-time`
     - job: benchmark-report
   image: alpine/git:v2.54.0       # has git + busybox awk/grep/sed; NO git-cliff
   variables:
@@ -142,7 +146,7 @@ create-release:
       fi
   rules:
     # No `when:` -> on_success. The manual gate is request-release (a need above);
-    # this runs automatically once request-release + lint + dependencies + vet + coverage + postgres all succeed,
+    # this runs automatically once request-release + lint + dependencies + vet + coverage + postgres + postgres-run-time all succeed,
     # and is skipped otherwise — so it never releases without a request-release click.
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
 

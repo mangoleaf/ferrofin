@@ -1184,7 +1184,8 @@ async fn a_server_that_starts_during_the_copy_waits_for_it() {
 }
 
 /// A value too long for an index of PostgreSQL's: found before the copy, tried
-/// all the same, and named by table, column and row when it is refused.
+/// all the same, and named by table, column and row when it is refused. An item's
+/// path is of any length.
 #[tokio::test(flavor = "current_thread")]
 async fn a_value_too_long_for_an_index_is_named() {
     let Some((_server, dir, tables, target)) = setup().await else {
@@ -1194,7 +1195,9 @@ async fn a_value_too_long_for_an_index_is_named() {
     // Random, so that it cannot be compressed to less.
     alter(
         &source,
-        r#"UPDATE "ItemValues" SET "Value" = hex(randomblob(4000)) WHERE rowid = 2"#,
+        r#"UPDATE "ItemValues" SET "Value" = hex(randomblob(4000)) WHERE rowid = 2;
+           UPDATE "BaseItems" SET "Path" = hex(randomblob(4000))
+           WHERE "Id" = (SELECT MIN("Id") FROM "BaseItems")"#,
     )
     .await;
     let log = Log::default();
@@ -1215,7 +1218,8 @@ async fn a_value_too_long_for_an_index_is_named() {
             && warned.contains(&format!(
                 "table=ItemValues column=Type, Value index=IX_ItemValues_Type_Value \
                  limit_bytes=2704 rows=1 first={row}"
-            )),
+            ))
+            && !warned.contains("index=IX_BaseItems_Path"),
         "{warned}"
     );
     assert!(

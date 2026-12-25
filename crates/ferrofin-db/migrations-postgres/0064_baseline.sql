@@ -13,6 +13,9 @@
 --   rows were added.
 -- * Every index column is NULLS FIRST: SQLite sorts NULL first, and an index in
 --   another NULL order cannot serve that sort.
+-- * The index on an item's path is an SP-GiST index. A btree takes no text of more
+--   than about 2,700 bytes, and Linux has paths of 4,095. It finds a path and the
+--   paths under a folder, but has no order.
 -- * Every foreign key is DEFERRABLE (and immediate unless a transaction says
 --   otherwise), as item deletion and re-keying defer them on SQLite.
 -- * PostgreSQL cuts a name after 63 bytes, so six index names are shortened by
@@ -174,7 +177,7 @@ CREATE INDEX "IX_BaseItems_MediaType_TopParentId_IsVirtualItem_PUK" ON "BaseItem
 CREATE INDEX "IX_BaseItems_Name" ON "BaseItems" ("Name" NULLS FIRST);
 CREATE INDEX "IX_BaseItems_OwnerId" ON "BaseItems" ("OwnerId" NULLS FIRST) WHERE "OwnerId" IS NOT NULL;
 CREATE INDEX "IX_BaseItems_ParentId" ON "BaseItems" ("ParentId" NULLS FIRST);
-CREATE INDEX "IX_BaseItems_Path" ON "BaseItems" ("Path" NULLS FIRST);
+CREATE INDEX "IX_BaseItems_Path" ON "BaseItems" USING spgist ("Path");
 CREATE INDEX "IX_BaseItems_PresentationUniqueKey" ON "BaseItems" ("PresentationUniqueKey" NULLS FIRST);
 CREATE INDEX "IX_BaseItems_PrimaryVersionId" ON "BaseItems" ("PrimaryVersionId" NULLS FIRST) WHERE "PrimaryVersionId" IS NOT NULL;
 CREATE INDEX "IX_BaseItems_SeasonId" ON "BaseItems" ("SeasonId" NULLS FIRST);

@@ -29,6 +29,7 @@ use crate::export::history::EF_TABLES;
 use crate::export::refusal::{self, Records};
 use crate::export::with_suffix;
 use crate::postgres::{PostgresSettings, SERVER_NAME, schema};
+use crate::sql::INDEX_ENTRY_LIMIT;
 use crate::{DbError, Result, database};
 
 pub(crate) use check::check;
@@ -66,10 +67,6 @@ const SERVERS_END: Duration = Duration::from_secs(5);
 /// database in between.
 const NO_LIMITS: &str = "SET statement_timeout = 0; SET transaction_timeout = 0;
      SET idle_in_transaction_session_timeout = 0";
-
-/// How long an index entry can be: a third of an 8 KiB page, `BTMaxItemSize` in
-/// PostgreSQL. A longer value fits only if it compresses to less.
-const INDEX_ENTRY_LIMIT: usize = 2704;
 
 /// Jellyfin's two bookkeeping tables, which only a database that came from
 /// Jellyfin has, in the order of [`EF_TABLES`], with their PostgreSQL form.

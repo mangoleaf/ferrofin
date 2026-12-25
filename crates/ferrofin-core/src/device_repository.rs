@@ -33,12 +33,13 @@ impl DeviceRepository {
         Self { db }
     }
 
-    /// Every device row, most recently active first (C# `GetDevices` ordering),
-    /// with an ordinal `DeviceId` tiebreak; the device manager's
-    /// `sort_by_activity` then breaks ties in the current culture, as C# does.
+    /// Every device row, most recently active first (C# `GetDevicesForUser`),
+    /// with an ordinal `DeviceId` tiebreak, then the oldest row; the device
+    /// manager's `sort_by_activity` then breaks ties in the current culture, as
+    /// C# does.
     pub(crate) async fn all_by_last_activity(&self) -> Result<Vec<DeviceEntity>, ServiceError> {
         sql::query_as::<DeviceEntity>(
-            r#"SELECT * FROM "Devices" ORDER BY "DateLastActivity" DESC, "DeviceId""#,
+            r#"SELECT * FROM "Devices" ORDER BY "DateLastActivity" DESC, "DeviceId", "Id""#,
         )
         .fetch_all(self.db.pool())
         .await
