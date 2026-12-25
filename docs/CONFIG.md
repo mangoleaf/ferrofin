@@ -43,8 +43,7 @@ told the key to use (`tvdb_subscriber_pin`). A number or on/off variable whose v
 parse (`FERROFIN_PORT=80g`) is ignored with a warning naming it, so what it would outrank
 applies, and a blank one counts as unset; the rows that say so (`FERROFIN_DB_POOL`,
 `FERROFIN_DB_STATEMENT_CACHE`, the cache lifetimes, `FERROFIN_TRICKPLAY_CONCURRENCY`, the login
-backoff's numbers, the [database](#database) settings but the port) stop the server on a bad value
-instead.
+backoff's numbers, the [database](#database) settings) stop the server on a bad value instead.
 
 The file is `--config`, else `FERROFIN_CONFIG_FILE` (blank counts as unset), else `config.toml` in the data directory
 that `--data-dir`, `FERROFIN_DATA_DIR` or the default location names, in that order. A
@@ -343,7 +342,7 @@ a restart.
 |---|---|---|
 | `FERROFIN_DATABASE_BACKEND` | `sqlite` | The database to run on: `sqlite` or `postgres`. Also `--database-backend`. |
 | `FERROFIN_DATABASE_HOST` | none | Host name or address of the PostgreSQL server; `postgres` needs it. Also `--database-host`. |
-| `FERROFIN_DATABASE_PORT` | `5432` | Port of the PostgreSQL server. A value that is no port is ignored with a warning: Kubernetes sets this variable to a URL when a Service is named `ferrofin-database`. Also `--database-port`. |
+| `FERROFIN_DATABASE_PORT` | `5432` | Port of the PostgreSQL server, `1` to `65535`. A value that starts with `tcp://` is ignored with a warning, since Kubernetes sets this variable to such a URL when a Service is named `ferrofin-database`; any other that is no port number stops the server. Also `--database-port`. |
 | `FERROFIN_DATABASE_USER` | none | The PostgreSQL user to connect as; `postgres` needs it. Also `--database-user`. |
 | `FERROFIN_DATABASE_NAME` | none | Name of the database on the PostgreSQL server; `postgres` needs it. Also `--database-name`. |
 | `FERROFIN_DATABASE_PASSWORD` | none | The PostgreSQL user's password, taken exactly as written. It has no flag, since every user of the host can read a command line, and it is never logged or reported. |
@@ -352,11 +351,12 @@ a restart.
 | `FERROFIN_DATABASE_SSL_ROOT_CERT` | none | A PEM file with a certificate authority to trust for the PostgreSQL server's certificate, besides those of the operating system (libpq's `sslrootcert` trusts only the file's). `disable` and `prefer` check no certificate, so the server logs a warning when it is set with one of them. Also `--database-ssl-root-cert`. |
 
 A blank value counts as unset. The server stops, naming the setting, on an unknown backend or TLS
-mode, on any other of these settings while the backend is `sqlite`, on a missing host, user or
-name while it is `postgres`, and on a password and a password file both set. With `postgres` it also
-stops while one of these variables of PostgreSQL's own clients is in its environment (`PGHOST`,
-`PGHOSTADDR`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`, `PGSSLROOTCERT`,
-`PGSSLCERT`, `PGSSLKEY`, `PGAPPNAME`, `PGOPTIONS`): they would change the connection unseen.
+mode, on a port that is no number from `1` to `65535`, on any other of these settings while the
+backend is `sqlite`, on a missing host, user or name while it is `postgres`, and on a password and a
+password file both set. With `postgres` it also stops while one of these variables of PostgreSQL's
+own clients is in its environment (`PGHOST`, `PGHOSTADDR`, `PGPORT`, `PGUSER`, `PGPASSWORD`,
+`PGDATABASE`, `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT`, `PGSSLKEY`, `PGAPPNAME`, `PGOPTIONS`): they
+would change the connection unseen.
 
 The user needs the right to create tables in the database, whose encoding has to be `UTF8`.
 The PostgreSQL server has to be up first: when it does not answer at the start, Ferrofin exits with an

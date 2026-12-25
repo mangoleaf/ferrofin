@@ -32,6 +32,7 @@ use ferrofin_providers::rate_limit::RequestLimits;
 use ferrofin_providers::{DEFAULT_IMAGE_NEGATIVE_CACHE_TTL_SECS, IMAGE_NEGATIVE_CACHE_TTL_SECS};
 use serde::Deserialize;
 
+pub(crate) use database::invalid_port;
 pub use database::{DatabaseBackend, DatabaseFlags, DatabaseSettings, SSL_MODES};
 
 mod database;
