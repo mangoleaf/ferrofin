@@ -3426,7 +3426,8 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
         ferrofin: "What a refresh reads off a photo's file onto the item, and which stored \
                    values it clears. ferrofin-drawing photo_provider.rs fetch, read_exif, \
                    primary_tiff (TagLibSharp 2.3.0 IFDReader, which reads on past a damaged \
-                   IFD or entry) and apply_exif (the image.ImageTag reads) and \
+                   IFD or entry, for the EXIF block of every format; container.rs finds a \
+                   WebP's and an AVIF's) and apply_exif (the image.ImageTag reads) and \
                    ferrofin-core library_scan.rs enrich_photo, photo_exif_written and \
                    overlay_photo: a custom provider runs after the merge, straight on the item, \
                    so the camera, software, orientation, exposure time, focal length, ISO, \
