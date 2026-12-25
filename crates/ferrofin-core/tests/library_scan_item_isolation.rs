@@ -24,6 +24,7 @@ use ferrofin_core::{
 use ferrofin_db::Database;
 use ferrofin_db::sql;
 use ferrofin_db::test_support::test_db;
+use ferrofin_db::test_support::writes::{allow_writes, refuse_writes};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -655,10 +656,10 @@ async fn a_failed_save_skips_only_that_item() {
     let doomed = fx.movie("Doomed");
     fx.scanner.scan_all().await.expect("first scan");
     fx.added().await;
-    fx.run(
-        r#"CREATE TRIGGER "refuse_broken" BEFORE INSERT ON "BaseItems"
-           WHEN NEW."Name" = 'Broken'
-           BEGIN SELECT RAISE(ABORT, 'refused'); END"#,
+    refuse_writes(
+        &fx.db,
+        r#"INSERT ON "BaseItems""#,
+        r#"NEW."Name" = 'Broken'"#,
     )
     .await;
     let broken = fx.movie("Broken");
@@ -681,7 +682,7 @@ async fn a_failed_save_skips_only_that_item() {
     assert!(fx.names(&doomed).await.is_none(), "the prune ran");
     assert_eq!(fx.added().await, vec![movie_id(&later)]);
 
-    fx.run(r#"DROP TRIGGER "refuse_broken""#).await;
+    allow_writes(&fx.db).await;
     let retry = fx.scanner.scan_all().await.expect("retry");
     assert_eq!(retry.created, 1, "the next scan creates it");
     assert_eq!(retry.skipped, 0);
@@ -716,12 +717,14 @@ async fn a_failure_after_the_row_is_saved_leaves_the_item_to_retry(#[case] new: 
             "the row starts stamped"
         );
     }
-    fx.run(&format!(
-        r#"CREATE TRIGGER "refuse_closure" BEFORE INSERT ON "AncestorIds"
-           WHEN NEW."ItemId" = (SELECT "Id" FROM "BaseItems" WHERE "Path" = '{}')
-           BEGIN SELECT RAISE(ABORT, 'refused'); END"#,
-        failing.to_string_lossy()
-    ))
+    refuse_writes(
+        &fx.db,
+        r#"INSERT ON "AncestorIds""#,
+        &format!(
+            r#"NEW."ItemId" = (SELECT "Id" FROM "BaseItems" WHERE "Path" = '{}')"#,
+            failing.to_string_lossy()
+        ),
+    )
     .await;
 
     let rescan = fx.scanner.scan_all().await.expect("rescan");
@@ -739,7 +742,7 @@ async fn a_failure_after_the_row_is_saved_leaves_the_item_to_retry(#[case] new: 
         }
     );
 
-    fx.run(r#"DROP TRIGGER "refuse_closure""#).await;
+    allow_writes(&fx.db).await;
     let retry = fx.scanner.scan_all().await.expect("retry");
     assert_eq!(retry.skipped, 0);
     assert_eq!(retry.updated, 1, "the next scan finishes it");
@@ -773,10 +776,10 @@ async fn children_of_a_series_that_failed_to_save_keep_its_stored_key() {
            WHERE "Type" LIKE '%.Season' OR "Type" LIKE '%.Episode'"#,
     )
     .await;
-    fx.run(
-        r#"CREATE TRIGGER "refuse_series" BEFORE UPDATE ON "BaseItems"
-           WHEN OLD."Type" LIKE '%.Series'
-           BEGIN SELECT RAISE(ABORT, 'refused'); END"#,
+    refuse_writes(
+        &fx.db,
+        r#"UPDATE ON "BaseItems""#,
+        r#"OLD."Type" LIKE '%.Series'"#,
     )
     .await;
     let new_episode = fx.episode("Show", 2);
@@ -807,10 +810,10 @@ async fn a_save_that_fails_after_writing_the_row_leaves_it_to_retry() {
         .await;
     fx.run(r#"UPDATE "BaseItems" SET "SeriesName" = 'Stale' WHERE "Type" LIKE '%.Season'"#)
         .await;
-    fx.run(
-        r#"CREATE TRIGGER "refuse_name" BEFORE UPDATE OF "SeriesName" ON "BaseItems"
-           WHEN OLD."Type" LIKE '%.Season'
-           BEGIN SELECT RAISE(ABORT, 'refused'); END"#,
+    refuse_writes(
+        &fx.db,
+        r#"UPDATE OF "SeriesName" ON "BaseItems""#,
+        r#"OLD."Type" LIKE '%.Season'"#,
     )
     .await;
 
@@ -819,7 +822,7 @@ async fn a_save_that_fails_after_writing_the_row_leaves_it_to_retry() {
     assert!(rescan.skipped > 0);
     assert_eq!(fx.refreshed(&series).await, None, "no stamp");
 
-    fx.run(r#"DROP TRIGGER "refuse_name""#).await;
+    allow_writes(&fx.db).await;
     let retry = fx.scanner.scan_all().await.expect("retry");
     assert_eq!(retry.skipped, 0);
     assert!(fx.refreshed(&series).await.is_some(), "stamped now");
@@ -830,10 +833,10 @@ async fn a_save_that_fails_after_writing_the_row_leaves_it_to_retry() {
 #[tokio::test]
 async fn a_scan_that_skipped_an_item_does_not_record_the_library() {
     let fx = Fixture::new().await;
-    fx.run(
-        r#"CREATE TRIGGER "refuse_broken" BEFORE INSERT ON "BaseItems"
-           WHEN NEW."Name" = 'Broken'
-           BEGIN SELECT RAISE(ABORT, 'refused'); END"#,
+    refuse_writes(
+        &fx.db,
+        r#"INSERT ON "BaseItems""#,
+        r#"NEW."Name" = 'Broken'"#,
     )
     .await;
     fx.movie("Broken");
@@ -851,7 +854,7 @@ async fn a_scan_that_skipped_an_item_does_not_record_the_library() {
     assert_eq!(scan.skipped, 1);
     assert_eq!(recorded().await, 0);
 
-    fx.run(r#"DROP TRIGGER "refuse_broken""#).await;
+    allow_writes(&fx.db).await;
     fx.scanner.scan_all().await.expect("retry");
     assert_eq!(recorded().await, 2, "both libraries");
 }
@@ -864,10 +867,10 @@ async fn a_scan_that_skipped_an_item_does_not_record_the_library() {
 async fn a_new_series_that_fails_takes_its_children_along() {
     let fx = Fixture::new().await;
     fx.scanner.scan_all().await.expect("first scan");
-    fx.run(
-        r#"CREATE TRIGGER "refuse_broken" BEFORE INSERT ON "BaseItems"
-           WHEN NEW."Name" = 'Broken'
-           BEGIN SELECT RAISE(ABORT, 'refused'); END"#,
+    refuse_writes(
+        &fx.db,
+        r#"INSERT ON "BaseItems""#,
+        r#"NEW."Name" = 'Broken'"#,
     )
     .await;
     let child = fx.episode("Broken", 1);
@@ -879,7 +882,7 @@ async fn a_new_series_that_fails_takes_its_children_along() {
     assert!(fx.names(&child).await.is_none(), "no orphan");
     assert!(fx.names(&later).await.is_some(), "the walk went on");
 
-    fx.run(r#"DROP TRIGGER "refuse_broken""#).await;
+    allow_writes(&fx.db).await;
     let retry = fx.scanner.scan_all().await.expect("retry");
     assert_eq!(retry.created, 3);
     assert_eq!(retry.skipped, 0);
@@ -907,10 +910,10 @@ async fn an_item_refresh_ends_with_its_items_failure() {
         image_refresh_mode: MetadataRefreshMode::None,
         ..MetadataRefreshOptions::default()
     };
-    fx.run(
-        r#"CREATE TRIGGER "refuse_stored" BEFORE UPDATE OF "Name" ON "BaseItems"
-           WHEN OLD."Name" = 'Stored'
-           BEGIN SELECT RAISE(ABORT, 'refused'); END"#,
+    refuse_writes(
+        &fx.db,
+        r#"UPDATE OF "Name" ON "BaseItems""#,
+        r#"OLD."Name" = 'Stored'"#,
     )
     .await;
 
@@ -939,10 +942,10 @@ async fn an_item_refresh_ends_with_its_items_failure() {
 
     // The refresh of a new item whose new parent cannot be saved applied
     // nothing either, though the item itself never ran.
-    fx.run(
-        r#"CREATE TRIGGER "refuse_series" BEFORE INSERT ON "BaseItems"
-           WHEN NEW."Type" LIKE '%.Series'
-           BEGIN SELECT RAISE(ABORT, 'refused'); END"#,
+    refuse_writes(
+        &fx.db,
+        r#"INSERT ON "BaseItems""#,
+        r#"NEW."Type" LIKE '%.Series'"#,
     )
     .await;
     let episode = fx.episode("New", 1);
@@ -991,10 +994,10 @@ async fn a_folder_refresh_ends_with_the_folders_own_failure() {
     let series = fx.shows.join("Show");
     fx.scanner.scan_all().await.expect("first scan");
     let (options, none) = identify_options();
-    fx.run(
-        r#"CREATE TRIGGER "refuse_series" BEFORE UPDATE OF "Name" ON "BaseItems"
-           WHEN OLD."Type" LIKE '%.Series'
-           BEGIN SELECT RAISE(ABORT, 'refused'); END"#,
+    refuse_writes(
+        &fx.db,
+        r#"UPDATE OF "Name" ON "BaseItems""#,
+        r#"OLD."Type" LIKE '%.Series'"#,
     )
     .await;
 
@@ -1033,10 +1036,10 @@ async fn a_watcher_scan_skips_a_failed_item_at_its_root() {
     let series = fx.shows.join("Show");
     fx.scanner.scan_all().await.expect("first scan");
     let (options, none) = identify_options();
-    fx.run(
-        r#"CREATE TRIGGER "refuse_series" BEFORE UPDATE OF "Name" ON "BaseItems"
-           WHEN OLD."Type" LIKE '%.Series'
-           BEGIN SELECT RAISE(ABORT, 'refused'); END"#,
+    refuse_writes(
+        &fx.db,
+        r#"UPDATE OF "Name" ON "BaseItems""#,
+        r#"OLD."Type" LIKE '%.Series'"#,
     )
     .await;
 
@@ -1068,12 +1071,11 @@ async fn a_refresh_survives_an_owned_parts_failure() {
     fx.scanner.scan_all().await.expect("first scan");
     assert!(fx.names(&second).await.is_some(), "the part has a row");
     let (options, none) = identify_options();
-    fx.run(&format!(
-        r#"CREATE TRIGGER "refuse_part" BEFORE UPDATE OF "Name" ON "BaseItems"
-           WHEN OLD."Path" = '{}'
-           BEGIN SELECT RAISE(ABORT, 'refused'); END"#,
-        second.to_string_lossy()
-    ))
+    refuse_writes(
+        &fx.db,
+        r#"UPDATE OF "Name" ON "BaseItems""#,
+        &format!(r#"OLD."Path" = '{}'"#, second.to_string_lossy()),
+    )
     .await;
 
     let refreshed = fx
@@ -1100,10 +1102,10 @@ async fn a_stopped_refresh_answers_as_stopped_over_a_failure() {
     let series = fx.shows.join("Show");
     fx.scanner.scan_all().await.expect("first scan");
     let (options, none) = identify_options();
-    fx.run(
-        r#"CREATE TRIGGER "refuse_series" BEFORE UPDATE OF "Name" ON "BaseItems"
-           WHEN OLD."Type" LIKE '%.Series'
-           BEGIN SELECT RAISE(ABORT, 'refused'); END"#,
+    refuse_writes(
+        &fx.db,
+        r#"UPDATE OF "Name" ON "BaseItems""#,
+        r#"OLD."Type" LIKE '%.Series'"#,
     )
     .await;
     let cancel = Arc::new(ScanCancel::new());

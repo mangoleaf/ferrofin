@@ -1396,7 +1396,10 @@ mod tests {
             ["recent"],
             "the run went through"
         );
-        assert_eq!(test_rows::stat_tables(&db).await, Vec::<String>::new());
+        // SQLite only: `sqlite_stat1` would change the plans its pins rely on.
+        if ferrofin_db::test_support::is_sqlite(&db) {
+            assert_eq!(test_rows::stat_tables(&db).await, Vec::<String>::new());
+        }
     }
 
     #[tokio::test]

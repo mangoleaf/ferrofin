@@ -58,6 +58,7 @@ mod tests {
     use crate::Database;
     use crate::sql;
     use crate::store::{datetime_to_db, guid_to_db};
+    use crate::test_support::{is_sqlite, test_db};
 
     /// A fixed timestamp used across the round-trip fixtures.
     fn instant() -> chrono::DateTime<Utc> {
@@ -106,8 +107,7 @@ mod tests {
 
     #[tokio::test]
     async fn user_row_round_trips() {
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrate");
+        let db = test_db().await;
         let id = Uuid::from_u128(1);
         insert_user(&db, id).await;
 
@@ -132,8 +132,7 @@ mod tests {
 
     #[tokio::test]
     async fn security_rows_round_trip() {
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrate");
+        let db = test_db().await;
         let user_id = Uuid::from_u128(2);
         insert_user(&db, user_id).await;
         let now = instant();
@@ -192,8 +191,7 @@ mod tests {
 
     #[tokio::test]
     async fn user_dependent_rows_round_trip() {
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrate");
+        let db = test_db().await;
         let user_id = Uuid::from_u128(3);
         insert_user(&db, user_id).await;
         let now = instant();
@@ -291,8 +289,7 @@ mod tests {
 
     #[tokio::test]
     async fn display_preferences_rows_round_trip() {
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrate");
+        let db = test_db().await;
         let user_id = Uuid::from_u128(4);
         insert_user(&db, user_id).await;
         let item_id = Uuid::from_u128(99);
@@ -391,8 +388,7 @@ mod tests {
 
     #[tokio::test]
     async fn base_item_row_round_trips() {
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrate");
+        let db = test_db().await;
         let owner = Uuid::from_u128(0x10);
         let id = Uuid::from_u128(0x11);
         insert_base_item(&db, owner).await;
@@ -438,15 +434,19 @@ mod tests {
     /// into the `float` column as an infinity; a finite one is read as it is.
     #[tokio::test]
     async fn a_stored_non_finite_rating_or_gain_is_read_as_no_value() {
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrate");
+        let db = test_db().await;
         let owner = Uuid::from_u128(0x10);
         insert_base_item(&db, owner).await;
         let infinite = Uuid::from_u128(0x12);
         let finite = Uuid::from_u128(0x13);
         let beyond_float = Uuid::from_u128(0x14);
+        let (above, below) = if is_sqlite(&db) {
+            ("9e999", "-9e999")
+        } else {
+            ("'Infinity'", "'-Infinity'")
+        };
         for (id, critic, community, lufs, gain) in [
-            (infinite, "9e999", "-9e999", "9e999", "-9e999"),
+            (infinite, above, below, above, below),
             (beyond_float, "1e39", "-1e39", "1e39", "-1e39"),
             (finite, "80.0", "7.5", "-14.0", "-3.5"),
         ] {
@@ -470,7 +470,7 @@ mod tests {
                 .fetch_one(db.pool())
                 .await
                 .expect("raw read");
-        assert!(stored.is_infinite(), "SQLite keeps the infinity: {stored}");
+        assert!(stored.is_infinite(), "the infinity is stored: {stored}");
 
         let read = |id: Uuid| {
             let db = db.clone();
@@ -523,8 +523,7 @@ mod tests {
 
     #[tokio::test]
     async fn base_item_child_rows_round_trip() {
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrate");
+        let db = test_db().await;
         let item_id = Uuid::from_u128(0x20);
         let parent_id = Uuid::from_u128(0x21);
         insert_base_item(&db, item_id).await;
@@ -637,8 +636,7 @@ mod tests {
 
     #[tokio::test]
     async fn item_value_and_people_maps_round_trip() {
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrate");
+        let db = test_db().await;
         let item_id = Uuid::from_u128(0x30);
         let value_id = Uuid::from_u128(0x31);
         let people_id = Uuid::from_u128(0x32);
@@ -718,8 +716,7 @@ mod tests {
 
     #[tokio::test]
     async fn stream_and_keyframe_rows_round_trip() {
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrate");
+        let db = test_db().await;
         let item_id = Uuid::from_u128(0x40);
         let child_id = Uuid::from_u128(0x41);
         insert_base_item(&db, item_id).await;
@@ -812,8 +809,7 @@ mod tests {
 
     #[tokio::test]
     async fn playback_leaf_rows_round_trip() {
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrate");
+        let db = test_db().await;
         let item_id = Uuid::from_u128(0x50);
         let user_id = Uuid::from_u128(0x51);
         let segment_id = Uuid::from_u128(0x52);

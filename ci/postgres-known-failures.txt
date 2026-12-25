@@ -1,0 +1,4 @@
+# Tests that fail on PostgreSQL for now, one per line, sorted: `<binary id> <test name>  # <reason>`.
+# scripts/postgres-suite.py compares a run with this list. It only gets shorter: a test that fails
+# and is not on it fails the run, and so does one on it that passes or is gone. `--write` takes those
+# off after a run of any part of the tests, and never adds one.

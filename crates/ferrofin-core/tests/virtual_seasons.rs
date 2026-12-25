@@ -23,6 +23,7 @@ use ferrofin_db::Database;
 use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_db::test_support::test_db;
+use ferrofin_db::test_support::writes::copy_item;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -356,9 +357,7 @@ async fn a_virtual_season_real_episodes_joined_is_no_longer_virtual() {
 #[tokio::test]
 async fn an_older_scans_season_with_no_folder_moves_to_jellyfins_id(#[case] mode: IdDerivation) {
     let tmp = tempfile::tempdir().expect("tmp");
-    // SQLite only: runs `PRAGMA foreign_key_check`.
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let fx = Fixture::scanned_with(
         tmp.path(),
         Setup {
@@ -438,11 +437,7 @@ async fn an_older_scans_season_with_no_folder_moves_to_jellyfins_id(#[case] mode
             .await
             .expect("user data");
     assert_eq!(user_data, vec![(second_db, second.to_string(), true)]);
-    let broken: Vec<(String, i64, String, i64)> = sqlx::query_as("PRAGMA foreign_key_check")
-        .fetch_all(fx.db.sqlite_pool().expect("SQLite"))
-        .await
-        .expect("check");
-    assert!(broken.is_empty(), "{broken:?}");
+    ferrofin_db::test_support::writes::assert_foreign_keys(&fx.db).await;
     assert_eq!(
         ferrofin_core::adoption_repairs::rekey_virtual_seasons(
             &fx.db,
@@ -623,20 +618,8 @@ async fn of_two_stored_seasons_of_a_number_the_scan_keeps_the_first_by_id() {
         Uuid::from_u128(0xFFFF_0001_0000_0000_0000_0000_0000_0001),
     );
     fx.rekey_season(ours, high).await;
-    for sql in [
-        r#"CREATE TEMP TABLE "Copy" AS SELECT * FROM "BaseItems" WHERE "Id" = ?1"#,
-        r#"UPDATE "Copy" SET "Id" = ?2"#,
-        r#"INSERT INTO "BaseItems" SELECT * FROM "Copy""#,
-        r#"DROP TABLE "Copy""#,
-    ] {
-        sql::query(sql)
-            .bind(guid_to_db(high))
-            .bind(guid_to_db(low))
-            .execute(fx.db.writer())
-            .await
-            .expect("a second season of the number");
-    }
     let low_db = guid_to_db(low);
+    copy_item(&fx.db, &guid_to_db(high), &low_db).await;
 
     let series_db = guid_to_db(
         derive_item_id_with(&fx.mode, BaseItemKind::Series, &fx.series.to_string_lossy())

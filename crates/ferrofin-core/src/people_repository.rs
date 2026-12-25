@@ -2260,6 +2260,8 @@ fn like_literal(term: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use ferrofin_db::test_support::is_sqlite;
+    use ferrofin_db::test_support::writes::{record_writes, take_writes};
     /// `Person` is the only 10.11.8 entity with
     /// `EnableAlphaNumericSorting => false`, so `BaseItem.CreateSortName`
     /// returns `Name.TrimStart()` — the name verbatim, not the lowercased
@@ -3899,42 +3901,28 @@ mod tests {
         (db, item, repo)
     }
 
-    /// Logs every write to the tables a credit update touches
-    /// (`PeopleBaseItemMap`, `Peoples`, `BaseItems`) into `people_writes`, as
-    /// `"{table} {op}"`.
+    /// Records the writes a credit update can make from here on
+    /// (`PeopleBaseItemMap`, `Peoples`, `BaseItems`), for [`people_writes`].
     async fn log_people_writes(db: &ferrofin_db::Database) {
-        sql::query(r#"CREATE TABLE "people_writes" ("Op" TEXT NOT NULL)"#)
-            .execute(db.writer())
-            .await
-            .expect("log table");
-        for trigger in [
-            r#"CREATE TRIGGER "log_map_insert" AFTER INSERT ON "PeopleBaseItemMap"
-               BEGIN INSERT INTO "people_writes" VALUES ('map INSERT'); END"#,
-            r#"CREATE TRIGGER "log_map_update" AFTER UPDATE ON "PeopleBaseItemMap"
-               BEGIN INSERT INTO "people_writes" VALUES ('map UPDATE'); END"#,
-            r#"CREATE TRIGGER "log_map_delete" AFTER DELETE ON "PeopleBaseItemMap"
-               BEGIN INSERT INTO "people_writes" VALUES ('map DELETE'); END"#,
-            r#"CREATE TRIGGER "log_peoples_insert" AFTER INSERT ON "Peoples"
-               BEGIN INSERT INTO "people_writes" VALUES ('Peoples INSERT'); END"#,
-            r#"CREATE TRIGGER "log_peoples_update" AFTER UPDATE ON "Peoples"
-               BEGIN INSERT INTO "people_writes" VALUES ('Peoples UPDATE'); END"#,
-            r#"CREATE TRIGGER "log_items_insert" AFTER INSERT ON "BaseItems"
-               BEGIN INSERT INTO "people_writes" VALUES ('BaseItems INSERT'); END"#,
-            r#"CREATE TRIGGER "log_items_update" AFTER UPDATE ON "BaseItems"
-               BEGIN INSERT INTO "people_writes" VALUES ('BaseItems UPDATE'); END"#,
+        for event in [
+            r#"INSERT ON "PeopleBaseItemMap""#,
+            r#"UPDATE ON "PeopleBaseItemMap""#,
+            CREDIT_DELETE,
+            r#"INSERT ON "Peoples""#,
+            r#"UPDATE ON "Peoples""#,
+            r#"INSERT ON "BaseItems""#,
+            r#"UPDATE ON "BaseItems""#,
         ] {
-            sql::query(trigger)
-                .execute(db.writer())
-                .await
-                .expect("log trigger");
+            record_writes(db, event, "TRUE", "NULL").await;
         }
     }
 
+    /// A credit row deleted, as [`people_writes`] names it.
+    const CREDIT_DELETE: &str = r#"DELETE ON "PeopleBaseItemMap""#;
+
     async fn people_writes(db: &ferrofin_db::Database) -> Vec<String> {
-        sql::query_scalar(r#"SELECT "Op" FROM "people_writes""#)
-            .fetch_all(db.pool())
-            .await
-            .expect("people writes")
+        let writes = take_writes(db).await;
+        writes.into_iter().map(|(event, _)| event).collect()
     }
 
     /// `UnchangedCredits_DoNotWriteOrLookUpAllPeople` (v12.2
@@ -3986,7 +3974,7 @@ mod tests {
         repo.update_people(item, &[ordered(2)])
             .await
             .expect("second");
-        let sort_orders: Vec<Option<i32>> =
+        let sort_orders: Vec<Option<i64>> =
             sql::query_scalar(r#"SELECT "SortOrder" FROM "PeopleBaseItemMap" WHERE "ItemId" = ?1"#)
                 .bind(guid_to_db(item))
                 .fetch_all(db.pool())
@@ -4028,10 +4016,7 @@ mod tests {
         assert_eq!(first.len(), 2, "one per person, whatever its credits");
 
         repo.update_people(item, &[]).await.expect("cleared");
-        assert_eq!(
-            people_writes(&db).await,
-            ["map DELETE", "map DELETE", "map DELETE"]
-        );
+        assert_eq!(people_writes(&db).await, [CREDIT_DELETE; 3]);
     }
 
     /// An unchanged update reads each person's stored biography: a person
@@ -4437,31 +4422,34 @@ mod tests {
             assert_eq!(names, ["alice", "Bob", "de Niro", "Zoe", "Émile", "élodie"]);
         }
 
-        // The default `/Persons` page. (A narrowed page sorts its window-counted
-        // matches through a temp B-tree with either collation.)
-        let sql = super::by_name_page_query(&InternalPeopleQuery {
-            must_have_item: true,
-            ..Default::default()
-        })
-        .sql()
-        .to_owned();
-        let plan: Vec<(i64, i64, i64, String)> =
-            sql::query_as(sql::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
-                .fetch_all(db.pool())
-                .await
-                .expect("plan");
-        let details: Vec<&str> = plan.iter().map(|r| r.3.as_str()).collect();
-        assert!(
-            details.contains(&"SCAN p USING COVERING INDEX FerrofinIX_Peoples_NameNoCase_Cover"),
-            "the page is read off the NOCASE index in order: {details:?}"
-        );
-        // The total's distinct count keeps its own temp B-tree (gl-2158).
-        assert!(
-            !details
-                .iter()
-                .any(|d| d.contains("TEMP B-TREE") && !d.contains("count(DISTINCT)")),
-            "{details:?}"
-        );
+        if is_sqlite(&db) {
+            // The default `/Persons` page. (A narrowed page sorts its window-counted
+            // matches through a temp B-tree with either collation.)
+            let sql = super::by_name_page_query(&InternalPeopleQuery {
+                must_have_item: true,
+                ..Default::default()
+            })
+            .sql()
+            .to_owned();
+            let plan: Vec<(i64, i64, i64, String)> =
+                sql::query_as(sql::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+                    .fetch_all(db.pool())
+                    .await
+                    .expect("plan");
+            let details: Vec<&str> = plan.iter().map(|r| r.3.as_str()).collect();
+            assert!(
+                details
+                    .contains(&"SCAN p USING COVERING INDEX FerrofinIX_Peoples_NameNoCase_Cover"),
+                "the page is read off the NOCASE index in order: {details:?}"
+            );
+            // The total's distinct count keeps its own temp B-tree (gl-2158).
+            assert!(
+                !details
+                    .iter()
+                    .any(|d| d.contains("TEMP B-TREE") && !d.contains("count(DISTINCT)")),
+                "{details:?}"
+            );
+        }
     }
 
     /// Whichever shape computes it, the total is the number of deduped people
@@ -5432,51 +5420,56 @@ mod tests {
             assert_eq!(page.total_record_count, 1);
         }
 
-        // The accessible set is built once, from the libraries' items to their
-        // credits; the page still walks the name index in order and the total
-        // stays the scalar distinct count, so the `LIMIT` still ends the walk.
         let sql = super::by_name_page_query(&query(vec![open], 100))
             .sql()
             .to_owned();
         assert!(!sql.contains("OVER()"), "{sql}");
-        let plan: Vec<(i64, i64, i64, String)> =
-            sql::query_as(sql::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
-                .fetch_all(db.pool())
-                .await
-                .expect("plan");
-        let details: Vec<&str> = plan.iter().map(|r| r.3.as_str()).collect();
-        let count = |needle: &str| details.iter().filter(|d| d.contains(needle)).count();
-        assert_eq!(count("MATERIALIZE AccessiblePeople"), 1, "{details:?}");
-        assert_eq!(
-            count("SEARCH aci USING COVERING INDEX IX_BaseItems_TopParentId_Id (TopParentId=?)"),
-            1,
-            "{details:?}"
-        );
-        assert!(
-            details
-                .iter()
-                .any(|d| d.starts_with("SEARCH acm ") && d.ends_with("(ItemId=?)")),
-            "{details:?}"
-        );
-        assert!(
-            details.iter().any(|d| d
-                .starts_with("SCAN p USING COVERING INDEX FerrofinIX_Peoples_NameNoCase_Cover")),
-            "{details:?}"
-        );
-        assert!(
-            !details
-                .iter()
-                .any(|d| d.contains("TEMP B-TREE FOR ORDER BY")),
-            "{details:?}"
-        );
-        // The total walks the Person items, as without the filter (gl-2158).
-        assert!(
-            details
-                .iter()
-                .any(|d| d.starts_with("SEARCH b USING ") && d.ends_with("(Type=?)"))
-                && !details.iter().any(|d| d.starts_with("SCAN c")),
-            "{details:?}"
-        );
+        if is_sqlite(&db) {
+            // The accessible set is built once, from the libraries' items to their
+            // credits; the page still walks the name index in order and the total
+            // stays the scalar distinct count, so the `LIMIT` still ends the walk.
+            let plan: Vec<(i64, i64, i64, String)> =
+                sql::query_as(sql::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+                    .fetch_all(db.pool())
+                    .await
+                    .expect("plan");
+            let details: Vec<&str> = plan.iter().map(|r| r.3.as_str()).collect();
+            let count = |needle: &str| details.iter().filter(|d| d.contains(needle)).count();
+            assert_eq!(count("MATERIALIZE AccessiblePeople"), 1, "{details:?}");
+            assert_eq!(
+                count(
+                    "SEARCH aci USING COVERING INDEX IX_BaseItems_TopParentId_Id (TopParentId=?)"
+                ),
+                1,
+                "{details:?}"
+            );
+            assert!(
+                details
+                    .iter()
+                    .any(|d| d.starts_with("SEARCH acm ") && d.ends_with("(ItemId=?)")),
+                "{details:?}"
+            );
+            assert!(
+                details.iter().any(|d| d.starts_with(
+                    "SCAN p USING COVERING INDEX FerrofinIX_Peoples_NameNoCase_Cover"
+                )),
+                "{details:?}"
+            );
+            assert!(
+                !details
+                    .iter()
+                    .any(|d| d.contains("TEMP B-TREE FOR ORDER BY")),
+                "{details:?}"
+            );
+            // The total walks the Person items, as without the filter (gl-2158).
+            assert!(
+                details
+                    .iter()
+                    .any(|d| d.starts_with("SEARCH b USING ") && d.ends_with("(Type=?)"))
+                    && !details.iter().any(|d| d.starts_with("SCAN c")),
+                "{details:?}"
+            );
+        }
     }
 
     /// A cast larger than one statement's rows is written whole and in
@@ -5580,7 +5573,7 @@ mod tests {
                     r#"SELECT "Id" FROM "Peoples"
                        WHERE "Name" = ?1 COLLATE NOCASE
                          AND ("PersonType" IS ?2 OR "PersonType" = ?2)
-                       LIMIT 1"#,
+                       ORDER BY "Id" LIMIT 1"#,
                 )
                 .bind(name)
                 .bind("Actor")

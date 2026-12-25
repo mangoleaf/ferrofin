@@ -750,10 +750,7 @@ mod tests {
     async fn a_link_whose_user_id_is_not_a_guid_is_skipped() {
         let (store, _users, ids) = fixture(&["alice"]).await;
         store.link(ids[0], ldap("a"), None).await.expect("link");
-        sql::query("PRAGMA foreign_keys = OFF")
-            .execute(store.db.writer())
-            .await
-            .expect("foreign keys off");
+        ferrofin_db::test_support::writes::check_foreign_keys(&store.db, false).await;
         sql::query(
             r#"INSERT INTO "FerrofinExternalIdentities"
                    ("UserId", "ProviderId", "Subject", "DateCreated")
@@ -1023,10 +1020,7 @@ mod tests {
     async fn deleting_a_user_removes_their_links_without_the_cascade() {
         let (store, users, ids) = fixture(&["alice", "bob"]).await;
         store.link(ids[0], ldap("a"), None).await.expect("link a");
-        sql::query("PRAGMA foreign_keys = OFF")
-            .execute(store.db.writer())
-            .await
-            .expect("foreign keys off");
+        ferrofin_db::test_support::writes::check_foreign_keys(&store.db, false).await;
 
         users.delete_user(ids[0]).await.expect("delete alice");
 

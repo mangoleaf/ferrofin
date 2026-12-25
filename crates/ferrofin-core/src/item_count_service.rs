@@ -1867,14 +1867,16 @@ mod tests {
                 local_trailers: 0
             }
         );
-        // At every length a padded list takes (gl-1243).
-        for n in (0..=ferrofin_db::PADDED_LIST_MAX.ilog2()).map(|k| 1_usize << k) {
-            let plan = query_plan(&db, &extra_counts_sql(n), n).await;
-            assert!(
-                plan.iter()
-                    .any(|d| d.contains("SEARCH BaseItems USING INDEX IX_BaseItems_OwnerId")),
-                "{n} owners: {plan:?}"
-            );
+        if ferrofin_db::test_support::is_sqlite(&db) {
+            // At every length a padded list takes (gl-1243).
+            for n in (0..=ferrofin_db::PADDED_LIST_MAX.ilog2()).map(|k| 1_usize << k) {
+                let plan = query_plan(&db, &extra_counts_sql(n), n).await;
+                assert!(
+                    plan.iter()
+                        .any(|d| d.contains("SEARCH BaseItems USING INDEX IX_BaseItems_OwnerId")),
+                    "{n} owners: {plan:?}"
+                );
+            }
         }
         db.close().await;
         assert!(svc.get_extra_counts_batch(&[owner]).await.is_err());
@@ -2336,12 +2338,14 @@ mod tests {
         }
     }
 
-    /// Sets one `BaseItems` column of `id` for a child-count fixture.
+    /// Sets one `BaseItems` column of `id` for a child-count fixture. The value
+    /// is a literal (one without a quote), which takes the column's type; a
+    /// bound text does not.
     async fn set_column(db: &Database, id: Uuid, column: &str, value: Option<String>) {
+        let value = value.map_or_else(|| "NULL".to_owned(), |value| format!("'{value}'"));
         sql::query(sql::AssertSqlSafe(format!(
-            r#"UPDATE "BaseItems" SET "{column}" = ?1 WHERE "Id" = ?2"#
+            r#"UPDATE "BaseItems" SET "{column}" = {value} WHERE "Id" = ?1"#
         )))
-        .bind(value)
         .bind(guid_to_db(id))
         .execute(db.writer())
         .await

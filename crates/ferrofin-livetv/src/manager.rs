@@ -9444,6 +9444,8 @@ mod tests {
         }
     }
 
+    use ferrofin_db::Database;
+    use ferrofin_db::test_support::writes::{record_table_writes, tables, take_writes};
     use ferrofin_model::live_tv::{ListingsProviderInfo, TunerHostInfo};
     use ferrofin_traits::options::{DtoOptions, InternalItemsQuery};
     use ferrofin_traits::stubs::LiveTvManager;
@@ -14431,22 +14433,24 @@ mod tests {
             "a listing id the guide lacks finds nothing"
         );
 
-        let query = InternalItemsQuery {
-            item_ids: vec![super::internal_program_id(&external)],
-            ..InternalItemsQuery::default()
-        };
-        let plan = crate::guide_repository::test_support::plan(
-            &mgr.db,
-            super::program_rows_query(&query, Utc::now(), None),
-        )
-        .await
-        .expect("plan");
-        assert!(
-            plan.iter().any(|d| d
-                .starts_with("SEARCH p USING INDEX sqlite_autoindex_FerrofinLiveTvPrograms")
-                && d.ends_with("(Id=?)")),
-            "the programme by its key: {plan:?}"
-        );
+        if ferrofin_db::test_support::is_sqlite(&mgr.db) {
+            let query = InternalItemsQuery {
+                item_ids: vec![super::internal_program_id(&external)],
+                ..InternalItemsQuery::default()
+            };
+            let plan = crate::guide_repository::test_support::plan(
+                &mgr.db,
+                super::program_rows_query(&query, Utc::now(), None),
+            )
+            .await
+            .expect("plan");
+            assert!(
+                plan.iter().any(|d| d
+                    .starts_with("SEARCH p USING INDEX sqlite_autoindex_FerrofinLiveTvPrograms")
+                    && d.ends_with("(Id=?)")),
+                "the programme by its key: {plan:?}"
+            );
+        }
     }
 
     /// A series timer's fan-out reads only its own channel's airings, off the
@@ -15403,6 +15407,13 @@ mod tests {
         );
     }
 
+    /// Records the writes to every table from here on.
+    async fn record_every_write(db: &Database) {
+        for table in tables(db).await {
+            record_table_writes(db, &table, "NULL").await;
+        }
+    }
+
     /// Every guide refresh re-expands every series timer, so a fan-out over a
     /// guide that has not moved must leave each showing as it is. Nothing is
     /// rewritten and no arm is replaced, as `refresh_timer` treats an
@@ -15412,8 +15423,6 @@ mod tests {
     /// re-armed (gl-1292).
     #[tokio::test]
     async fn a_fan_out_over_an_unchanged_guide_rewrites_and_rearms_nothing() {
-        use ferrofin_db::test_support::writes::{record_table_writes, take_writes};
-
         /// The timers and series timers written since the last call.
         async fn writes(mgr: &FerrofinLiveTvManager) -> usize {
             take_writes(&mgr.db).await.len()
@@ -16588,6 +16597,7 @@ mod tests {
             title: "Earlier listing".to_owned(),
             ..airing.clone()
         };
+        record_every_write(&mgr.db).await;
         assert_eq!(
             write(&mgr, &[&earlier, &airing], &by_epg_channel).await,
             1,
@@ -16616,6 +16626,7 @@ mod tests {
         );
 
         pin_program_dates(&mgr.db, None).await.expect("unpin");
+        take_writes(&mgr.db).await;
         assert_eq!(
             write(&mgr, &[&airing], &by_epg_channel).await,
             1,

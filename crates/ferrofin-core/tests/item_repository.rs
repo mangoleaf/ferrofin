@@ -16,7 +16,7 @@ use ferrofin_core::{
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::sql::{self, QueryBuilder};
-use ferrofin_db::test_support::test_db;
+use ferrofin_db::test_support::{is_sqlite, test_db};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::SortOrder;
 use ferrofin_model::live_tv::ItemSortBy;
@@ -236,20 +236,22 @@ async fn a_movie_page_and_its_total_are_one_statement() {
     let (page, statements) = sql_statements::statements_of(repository.get_items(&filter)).await;
     let page = page.expect("page");
     assert_eq!((page.items.len(), page.total_record_count), (5, 23));
-    assert_eq!(
-        statements
-            .iter()
-            .filter(|statement| statement.contains("movie_reps"))
-            .count(),
-        1,
-        "{statements:#?}"
-    );
-    assert!(
-        !statements
-            .iter()
-            .any(|statement| statement.trim_start().starts_with("SELECT COUNT(*)")),
-        "no count statement: {statements:#?}"
-    );
+    if is_sqlite(&db) {
+        assert_eq!(
+            statements
+                .iter()
+                .filter(|statement| statement.contains("movie_reps"))
+                .count(),
+            1,
+            "{statements:#?}"
+        );
+        assert!(
+            !statements
+                .iter()
+                .any(|statement| statement.trim_start().starts_with("SELECT COUNT(*)")),
+            "no count statement: {statements:#?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -384,7 +386,7 @@ async fn movie_page_hydration_plan_materializes_keys_before_primary_key_fetches(
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // the fixture, then the matrix of pages
 async fn a_keys_page_keeps_rows_ties_and_totals() {
-    let db = sqlite_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let user = seed_user_who_sees_everything(&db, Uuid::from_u128(0x2150)).await;
     let (library, other_library) = (Uuid::from_u128(0x2151), Uuid::from_u128(0x2152));
@@ -426,30 +428,33 @@ async fn a_keys_page_keeps_rows_ties_and_totals() {
     let (asc, desc) = (SortOrder::Ascending, SortOrder::Descending);
     // The fixture turns ties around only under this index. (The driving
     // index also follows the `LIMIT` literal.)
-    for (top_parent_ids, is_folder, limit) in [
-        (vec![library, other_library], None, 4),
-        (vec![library], Some(false), 100),
-    ] {
-        let filter = InternalItemsQuery {
-            recursive: true,
-            top_parent_ids,
-            is_folder,
-            include_item_types: vec![BaseItemKind::Audio],
-            order_by: vec![(ItemSortBy::SortName, desc)],
-            limit: Some(limit),
-            ..Default::default()
-        };
-        let plan = plan_rows(
-            &db,
-            &filter,
-            ferrofin_core::translate_query::QueryShape::FullRows,
-        )
-        .await;
-        assert!(
-            plan.iter()
-                .any(|(_, _, detail)| detail.contains("IX_BaseItems_Type_TopParentId_StartDate")),
-            "{plan:?}"
-        );
+    if is_sqlite(&db) {
+        for (top_parent_ids, is_folder, limit) in [
+            (vec![library, other_library], None, 4),
+            (vec![library], Some(false), 100),
+        ] {
+            let filter = InternalItemsQuery {
+                recursive: true,
+                top_parent_ids,
+                is_folder,
+                include_item_types: vec![BaseItemKind::Audio],
+                order_by: vec![(ItemSortBy::SortName, desc)],
+                limit: Some(limit),
+                ..Default::default()
+            };
+            let plan = plan_rows(
+                &db,
+                &filter,
+                ferrofin_core::translate_query::QueryShape::FullRows,
+            )
+            .await;
+            assert!(
+                plan.iter().any(
+                    |(_, _, detail)| detail.contains("IX_BaseItems_Type_TopParentId_StartDate")
+                ),
+                "{plan:?}"
+            );
+        }
     }
     let orders = [
         vec![],
@@ -773,23 +778,25 @@ async fn a_grouped_page_and_its_total_are_one_statement() {
         };
         let (page, statements) = sql_statements::statements_of(repository.get_items(&filter)).await;
         let page = page.expect("page");
-        assert!(
-            !statements
-                .iter()
-                .any(|statement| statement.trim_start().starts_with("SELECT COUNT(*)")),
-            "no count statement: {statements:#?}"
-        );
         assert_eq!(page.items.len(), 1, "{statements:#?}");
-        assert_eq!(
-            statements
-                .iter()
-                .filter(|statement| {
-                    statement.contains("page_reps") || statement.contains("collapsed_ids")
-                })
-                .count(),
-            1,
-            "{statements:#?}"
-        );
+        if is_sqlite(&db) {
+            assert!(
+                !statements
+                    .iter()
+                    .any(|statement| statement.trim_start().starts_with("SELECT COUNT(*)")),
+                "no count statement: {statements:#?}"
+            );
+            assert_eq!(
+                statements
+                    .iter()
+                    .filter(|statement| {
+                        statement.contains("page_reps") || statement.contains("collapsed_ids")
+                    })
+                    .count(),
+                1,
+                "{statements:#?}"
+            );
+        }
     }
 }
 
@@ -1707,7 +1714,7 @@ async fn artist_lookups_match_on_the_clean_name(#[case] stored: &str, #[case] re
     use ferrofin_core::translate_query::{QueryShape, build_query};
     use ferrofin_traits::persistence::LinkedChildrenService as _;
 
-    let db = sqlite_db().await;
+    let db = test_db().await;
     let (artist, person) = (Uuid::new_v4(), Uuid::new_v4());
     FerrofinItemPersistenceService::new(db.clone())
         .save_items(&[
@@ -1729,23 +1736,25 @@ async fn artist_lookups_match_on_the_clean_name(#[case] stored: &str, #[case] re
         .collect();
     assert_eq!(ids, [artist]);
 
-    let (sql, args) = build_query(&filter, QueryShape::FullRows)
-        .build()
-        .into_parts();
-    let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
-    let plan = QueryBuilder::with_arguments(sql, args)
-        .build()
-        .fetch_all(db.pool())
-        .await
-        .expect("explain")
-        .iter()
-        .map(|row| row.get::<String, _>("detail"))
-        .collect::<Vec<_>>()
-        .join(" | ");
-    assert!(
-        plan.contains("IX_BaseItems_Type_CleanName (Type=? AND CleanName=?)"),
-        "{plan}"
-    );
+    if is_sqlite(&db) {
+        let (sql, args) = build_query(&filter, QueryShape::FullRows)
+            .build()
+            .into_parts();
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        let plan = QueryBuilder::with_arguments(sql, args)
+            .build()
+            .fetch_all(db.pool())
+            .await
+            .expect("explain")
+            .iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(
+            plan.contains("IX_BaseItems_Type_CleanName (Type=? AND CleanName=?)"),
+            "{plan}"
+        );
+    }
 
     let found = FerrofinLinkedChildrenService::new(db)
         .find_artists(&[requested.to_owned(), "absent".to_owned()])
@@ -3257,7 +3266,7 @@ async fn image_infos_carry_what_their_owner_decides_about_serving_them() {
     use ferrofin_model::entities::ImageType;
     use ferrofin_traits::options::{ItemImageInfo, ItemImagesToServe};
 
-    let db = sqlite_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let rotated = Uuid::new_v4();
     let upright = Uuid::new_v4();
@@ -3327,26 +3336,28 @@ async fn image_infos_carry_what_their_owner_decides_about_serving_them() {
         .expect("read");
     assert_eq!(served, ItemImagesToServe::default());
 
-    // The owner is read by primary key beside the image rows' own index, and
-    // that index already yields the order: no scan, no sort.
-    let shown = plan(
-        &db,
-        r#"SELECT ii.*, bi."Type" = 'x' AS "IsPhoto",
+    if is_sqlite(&db) {
+        // The owner is read by primary key beside the image rows' own index, and
+        // that index already yields the order: no scan, no sort.
+        let shown = plan(
+            &db,
+            r#"SELECT ii.*, bi."Type" = 'x' AS "IsPhoto",
                 CASE WHEN bi."Type" = 'x' THEN bi."Data" END AS "PhotoData",
                 bi."Type" IN ('a', 'b') AS "IsLiveTv"
             FROM "BaseItemImageInfos" ii
             JOIN "BaseItems" bi ON bi."Id" = ii."ItemId"
             WHERE ii."ItemId" = 'y'
             ORDER BY ii."ImageType", ii.rowid"#,
-    )
-    .await;
-    assert!(
-        shown.contains("SEARCH bi USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)")
-            && shown.contains("SEARCH ii USING INDEX")
-            && !shown.contains("SCAN")
-            && !shown.contains("TEMP B-TREE"),
-        "{shown}"
-    );
+        )
+        .await;
+        assert!(
+            shown.contains("SEARCH bi USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)")
+                && shown.contains("SEARCH ii USING INDEX")
+                && !shown.contains("SCAN")
+                && !shown.contains("TEMP B-TREE"),
+            "{shown}"
+        );
+    }
 }
 
 /// What `GET /Items`' `albums` and `artists` name filters resolve to and

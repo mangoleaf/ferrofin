@@ -15,8 +15,7 @@ use uuid::Uuid;
 use super::remove_orphaned_playlists;
 use crate::FerrofinPlaylistManager;
 use crate::item_data::{
-    allow_data_writes, fail_data_writes_of, json_guid, reconcile_playlist_permissions,
-    reimport_from_data,
+    fail_data_writes_of, json_guid, reconcile_playlist_permissions, reimport_from_data,
 };
 use crate::test_support::{
     item_repository_over, library_manager_over, seed_item_with_data, seed_named_user, test_db,
@@ -309,7 +308,7 @@ async fn a_failed_hand_over_is_retried_by_the_next_boot_and_then_never_again() {
     );
     assert!(db.meta_get(MARKER).await.expect("meta").is_none());
 
-    allow_data_writes(&db).await;
+    ferrofin_db::test_support::writes::allow_writes(&db).await;
     assert_eq!(
         remove_orphaned_playlists(&db, &mgr)
             .await
