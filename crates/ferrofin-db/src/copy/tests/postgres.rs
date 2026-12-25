@@ -6,12 +6,16 @@ use std::path::{Path, PathBuf};
 
 use rstest::rstest;
 use sqlx::AssertSqlSafe;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::super::*;
 use crate::postgres::PostgresPools;
 use crate::sql::{BindKind, BindValue};
 use crate::test_support::postgres::{TestDatabase, TestServer};
 use crate::{Database, JELLYFIN_GENERATIONS, repair_markers};
+
+mod archive;
+mod export;
 
 const BUILD: &str = "v0.0.0-test";
 
@@ -919,6 +923,80 @@ async fn a_database_in_use_is_refused() {
     assert!(!returned.exists());
 }
 
+/// The way to the database `settings` name on which PostgreSQL never learns that a
+/// client has gone, so that the session stays. Otherwise it stays for a moment.
+async fn lingering(settings: &PostgresSettings) -> PostgresSettings {
+    /// The last message of a client.
+    const TERMINATE: &[u8] = b"X\0\0\0\x04";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let there = PostgresSettings {
+        host: "127.0.0.1".to_owned(),
+        port: Some(listener.local_addr().expect("address").port()),
+        // The proxy reads the client's messages.
+        ssl_mode: Some("disable"),
+        ..settings.clone()
+    };
+    let upstream = (settings.host.clone(), settings.port.expect("set"));
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let server = tokio::net::TcpStream::connect(&upstream).await;
+            let (mut from_server, mut to_server) = server.expect("connect").into_split();
+            let (mut from_client, mut to_client) = client.into_split();
+            tokio::spawn(async move { tokio::io::copy(&mut from_server, &mut to_client).await });
+            tokio::spawn(async move {
+                let mut buffer = vec![0; 1 << 16];
+                while let Ok(read @ 1..) = from_client.read(&mut buffer).await {
+                    if buffer[..read] == *TERMINATE {
+                        break;
+                    }
+                    to_server.write_all(&buffer[..read]).await.expect("pass on");
+                }
+                std::future::pending::<()>().await;
+                drop(to_server);
+            });
+        }
+    });
+    there
+}
+
+/// A refused copy is over when it says so, and the next one can start at once,
+/// though PostgreSQL may not have ended the session of the first.
+#[tokio::test]
+async fn a_refused_copy_does_not_stop_the_next() {
+    let Some((server, dir, tables, _)) = setup().await else {
+        return;
+    };
+    let source = native(dir.path(), &tables).await;
+    let target = server.migrated().await;
+    let there = lingering(&target.settings).await;
+
+    let running = target.connect().await;
+    let error = message(sqlite_to_postgres(&source, &there, BUILD).await);
+    assert!(error.contains("a Ferrofin server is running on"), "{error}");
+    stop(running, &target.settings).await;
+    // Refused once more, now in the middle of the transaction.
+    let row = r#"INSERT INTO "FerrofinMeta" VALUES ('mine', 'kept')"#;
+    alter_postgres(&target.settings, row).await;
+    let error = message(sqlite_to_postgres(&source, &there, BUILD).await);
+    assert!(error.contains("is not empty"), "{error}");
+    let row = r#"DELETE FROM "FerrofinMeta" WHERE "Key" = 'mine'"#;
+    alter_postgres(&target.settings, row).await;
+    sqlite_to_postgres(&source, &there, BUILD)
+        .await
+        .expect("the next copy");
+
+    let returned = dir.path().join("returned.db");
+    let running = target.connect().await;
+    let error = message(postgres_to_sqlite(&there, &returned, BUILD).await);
+    assert!(error.contains("a Ferrofin server is running on"), "{error}");
+    stop(running, &target.settings).await;
+    postgres_to_sqlite(&there, &returned, BUILD)
+        .await
+        .expect("the next copy back");
+}
+
 /// Of two copies started at once on one empty database, one is whole and the
 /// other is refused.
 #[tokio::test]
@@ -1015,7 +1093,7 @@ async fn a_write_to_the_source_during_the_copy_is_noticed() {
     assert_eq!(
         message(copied),
         "the copy is refused: another program wrote to the source while it was copied; stop it, \
-         then run the command again"
+         then try again"
     );
     assert_eq!(
         number(&target.settings, r#"SELECT COUNT(*) FROM "Users""#).await,

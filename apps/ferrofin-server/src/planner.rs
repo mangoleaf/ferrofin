@@ -798,35 +798,17 @@ impl StreamStatePlanner for FerrofinStreamStatePlanner {
         names
     }
 
-    /// `OpenLiveStream(new LiveStreamRequest { OpenToken })`, on a task of its
-    /// own: an open dropped halfway, by a client that hangs up during the
-    /// probe, would leave the tuner to nobody. The hold it returns is dropped
-    /// with the answer then, which closes the stream.
+    /// `OpenLiveStream(new LiveStreamRequest { OpenToken })`.
     async fn open_live_stream(
         &self,
         open_token: Option<&str>,
     ) -> Result<HeldLiveStream, ServiceError> {
-        let media_sources = Arc::clone(&self.media_sources);
         let request = LiveStreamRequest {
             open_token: open_token.map(str::to_owned),
             ..LiveStreamRequest::default()
         };
-        let open = async move {
-            let id = media_sources
-                .open_live_stream(&request)
-                .await?
-                .live_stream_id
-                .ok_or_else(|| ServiceError::backend("the opened source has no live stream id"))?;
-            let closed = id.clone();
-            Ok(HeldLiveStream::new(id, async move {
-                if let Err(error) = media_sources.close_live_stream(&closed).await {
-                    tracing::error!(live_stream_id = %closed, %error, "error closing a transcode's live stream");
-                }
-            }))
-        };
-        tokio::spawn(tracing::Instrument::in_current_span(open))
-            .await
-            .map_err(|error| ServiceError::backend(format!("opening the live stream: {error}")))?
+        let (_, held) = HeldLiveStream::open(&self.media_sources, &request).await?;
+        Ok(held)
     }
 
     async fn hls_output(
@@ -3081,8 +3063,7 @@ mod tests {
             &self,
             request: &LiveStreamRequest,
         ) -> Result<MediaSourceInfo, ServiceError> {
-            // The open token is the id of the stream it opens; a probe follows.
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            // The open token is the id of the stream it opens.
             let id = request.open_token.as_deref().unwrap_or_default();
             self.get_live_stream(id).await
         }
@@ -4627,10 +4608,9 @@ mod tests {
     }
 
     /// The planner's half of `AcquireResources`: the token's stream is opened,
-    /// and closed when its hold goes. A client that hangs up during the open
-    /// leaves no tuner behind.
+    /// and closed when its hold goes.
     #[tokio::test]
-    async fn a_start_opens_a_live_stream_and_never_leaves_it_behind() {
+    async fn a_start_opens_a_live_stream_and_its_hold_closes_it() {
         let sources = Arc::new(FakeMediaSources {
             live_streams: HashMap::from([(
                 "live".to_owned(),
@@ -4650,17 +4630,6 @@ mod tests {
         assert_eq!(closed(), Vec::<String>::new());
         held.release().await;
         assert_eq!(closed(), ["live"]);
-
-        let mut hung_up = p.open_live_stream(Some("live"));
-        assert!(futures_util::poll!(hung_up.as_mut()).is_pending());
-        drop(hung_up);
-        for _ in 0..1000 {
-            if closed().len() == 2 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        assert_eq!(closed(), ["live", "live"]);
     }
 
     #[tokio::test]

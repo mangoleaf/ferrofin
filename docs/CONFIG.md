@@ -187,10 +187,11 @@ held for the life of the process, so they need the process itself to restart:
 - `metrics_scan_duration_buckets` (the metrics pipeline is set up once per process).
 
 When one of them has changed, the in-process restart keeps its current value and logs a warning
-naming it. When `config.toml` no longer loads (a syntax error, an invalid value), the in-process
-restart logs an error naming the file and comes back on the configuration it was running; at a
-process start the same file stops the server. Environment variables and flags are read from the
-process, so a change to one applies only when the process restarts.
+naming it. When `config.toml` no longer loads (a syntax error, an invalid value), or would take a
+server that ran on PostgreSQL [back to SQLite](#copying-the-database-to-postgresql-and-back), the
+in-process restart logs an error naming the file and comes back on the configuration it was
+running; at a process start the same file stops the server. Environment variables and flags are
+read from the process, so a change to one applies only when the process restarts.
 
 ### Saving from the web
 
@@ -310,6 +311,53 @@ proxy's `X-Forwarded-Proto` and `X-Forwarded-Host`.
 | `FERROFIN_ADMIN_USER` | `admin` | Username of the admin seeded on first boot. |
 | `FERROFIN_ADMIN_PASSWORD` | none (passwordless) | Admin password. Set it for a headless install. Unset, the admin is seeded **without a password** (as in Jellyfin) and signs in with an empty one until the setup wizard at `/web` sets it — finish the wizard before exposing the server. |
 
+## Lost administrator password
+
+Changing your own password takes the current one, for administrators too. If you have lost it,
+there are three ways back in:
+
+- **Another administrator** sets a new one: **Dashboard → Users**, the account, **Password**,
+  with **Current password** left empty.
+- **An API key** you already have sets it (`GET /Users`, with the same `Authorization` header,
+  lists the ids):
+
+  ```sh
+  curl -X POST http://localhost:8096/Users/<user id>/Password \
+    -H 'Authorization: MediaBrowser Token="<api key>"' \
+    -H 'Content-Type: application/json' -d '{"NewPw":"<new password>"}'
+  ```
+
+- **Forgot Password** on the sign-in page needs a device in the server's local network and access
+  to the server's files:
+  1. On that device, choose **Forgot Password** and enter the user name. The server writes a PIN,
+     valid for 30 minutes, to a `passwordreset….json` file at the top of its data directory. The
+     page names the file even when none was written, which is what happens to an unknown name or
+     a request from outside the local network.
+  2. Read the `Pin` in that file on the server:
+
+     ```sh
+     sudo sh -c 'cat /var/lib/ferrofin/passwordreset*.json'                                       # the .deb
+     docker exec ferrofin sh -c 'cat /data/passwordreset*.json'                                   # Docker
+     kubectl exec -n ferrofin deploy/ferrofin -- sh -c 'cat /data/passwordreset*.json'            # Helm
+     ```
+
+  3. Enter the PIN on the page. It is now the password, exactly as you typed it: sign in with it,
+     then set a new password in your profile, where the PIN is the current one.
+
+If the account's profile sets **Failed login tries before user is locked out** (off by default),
+reaching that number disables the account, and a new password does not enable it again:
+
+- another administrator clears **Disable this user** in the account's profile, or
+- an API key does: take `Policy` from `GET /Users/<user id>`, set its `IsDisabled` to `false` and
+  send the whole object to `POST /Users/<user id>/Policy`. A field left out goes back to its
+  default, administrator rights included.
+
+Without either there is no way to enable it, so have a second administrator or an API key before
+you set that limit on the only administrator.
+
+This is for accounts whose password Ferrofin keeps. One that signs in through
+[LDAP](EXTENSIONS.md#ldap-auth) or [Single Sign-On](SINGLE_SIGN_ON.md) follows that page.
+
 ## ffmpeg
 
 | Variable | Default | Purpose |
@@ -408,6 +456,12 @@ them.
   the new database first: that adds an administrator. It never replaces a SQLite file. After a copy
   to PostgreSQL the old file is still in the data directory, and reading it can leave a `-wal` and a
   `-shm` file beside it; move all of them away before you copy back.
+- **A server that ran on PostgreSQL does not start on SQLite by mistake.** It leaves the file
+  `ferrofin-on-postgresql` in the data directory. While that file is there, a server without the
+  `[database]` settings, which would use the old SQLite database or make a new one, does not start
+  and says why, and the command does not copy the old database to PostgreSQL again. A finished copy
+  back to SQLite removes the file. Delete it yourself only to use the old SQLite database as it is,
+  without anything that was done on PostgreSQL.
 - **It refuses what the target cannot hold** before it copies anything, and names the table, the
   column and the first row: text with a NUL character for PostgreSQL, a `NaN` for SQLite, a value of
   the wrong type. Of a reference to a row that does not exist it names the table, and SQLite's
@@ -428,10 +482,59 @@ them.
 - A text longer than about 2,700 bytes may not fit one of PostgreSQL's indexes. On the way to
   PostgreSQL the command warns about each such column and tries; if PostgreSQL refuses the row, the
   copy stops and names it.
-- Run it as the user the server runs as, who then owns the new SQLite file.
+- **After the rows are in PostgreSQL the command has it collect statistics on them** (`ANALYZE`), and
+  so does a restore of a backup. Without them a list of a large library can take longer than a
+  minute. If that fails the command says so; the copy is good all the same, and PostgreSQL collects
+  them by itself within minutes.
+- Run it as the user the server runs as, who then owns the new SQLite file. Only the owner can
+  read or write that file, since it holds password hashes and tokens. After a copy as another user
+  (with `sudo`, say, or in a container that runs as root), give the file to the server's user with
+  `chown` before you start the server.
 
 Only the database is copied. Everything else, such as artwork and settings files, stays in the data
 directory, which the server needs with either database.
+
+To go back to Jellyfin you need no copy: [`export-jellyfin`](EXPORT.md#with-the-database-on-postgresql)
+reads a database on PostgreSQL itself. On either database it leaves `config.toml` out of the
+directory it makes for Jellyfin, and the settings and stored data of the plugins that Jellyfin has no
+version of (Single Sign-On, WASM plugins): Jellyfin could not read them, and they can hold passwords
+and keys.
+
+### Backups on PostgreSQL
+
+**Dashboard → Backups** works on PostgreSQL as it does on SQLite. The archive holds the database as a
+SQLite file either way, so one made on PostgreSQL restores on a server that runs on SQLite, and the
+other way round.
+
+- **A backup holds one moment of the database**, and the server goes on reading and writing
+  meanwhile. It needs free space in the data directory: twice what the tables and indexes take on
+  the PostgreSQL server, and at least 5 GiB.
+- **A restore replaces the rows of Ferrofin's tables in one transaction**, then the settings and
+  other files. If it fails or is killed while the rows go in, the database and the files stay as
+  they were, the server starts on them, and the activity log (**Dashboard → Activity**) says so. If
+  it is killed or loses PostgreSQL at the commit or after it, the server can have the backup's rows
+  and only some of its files. The activity log says so there too, and restoring the backup again
+  completes it. Until the rows are in, the PostgreSQL server holds the old and the new ones, so it
+  needs room for both.
+- **No other server may use the database during a restore**, such as the old one in a rolling update.
+  The restore waits 5 seconds for another server's connections to end, and as long for another
+  program that holds a lock on a table. Then it gives up and changes nothing.
+- **PostgreSQL takes a backup that version 1.7.0 or a later one made**, but none whose database is
+  newer than the server knows. Restore an older one on a server that runs on SQLite, start this
+  release there once, then [copy the database](#copying-the-database-to-postgresql-and-back).
+
+When the PostgreSQL database itself is lost, the server does not start on the empty one that takes
+its place, so there is no dashboard to restore from. `ferrofin-server database restore` fills that
+database from a backup. Run it with the server's own settings, and with the server stopped:
+
+```bash
+ferrofin-server --data-dir /var/lib/ferrofin database restore \
+  /var/lib/ferrofin/data/backups/ferrofin-backup-20260101-000000.zip
+```
+
+The database has to exist and to be empty; the command creates the tables. It restores the database
+alone, not the settings and other files in the backup. To bring those back as well, start the server
+afterwards and restore the same backup from the dashboard.
 
 ## Library & database
 

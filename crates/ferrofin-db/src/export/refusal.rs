@@ -8,7 +8,8 @@
 //! The first four are checked before anything is written ([`super::refuse_unsafe`]).
 //! The database is checked on the copy the snapshot stages, never on the
 //! source: a connection to a database in WAL mode, even a read-only one, may
-//! create files beside it.
+//! create files beside it. What a PostgreSQL database records of itself is read
+//! before anything is written ([`super::refuse_unsafe_postgres`]).
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -21,6 +22,15 @@ use crate::{DbError, Result};
 /// A refusal naming its cause.
 fn refused(reason: String) -> DbError {
     DbError::ExportRefused { reason }
+}
+
+/// The database copy's refusal of a PostgreSQL database, as the export's: what stops
+/// the one stops the other, and the way out is the same.
+pub(super) fn copy_refused(error: DbError) -> DbError {
+    match error {
+        DbError::CopyRefused { reason } => refused(reason),
+        error => error,
+    }
 }
 
 /// Refuses an output that is not empty, is the source, holds it or sits in
@@ -234,17 +244,57 @@ pub struct Preflight {
     pub available: u64,
 }
 
-/// Walks what the copy will read in each of `trees` (links followed, as the
-/// copy follows them), and refuses an output inside a directory a tree reaches
-/// through a link (the copy would read what it writes), and an export the
-/// partial's filesystem (the output's parent's) has too little free space for.
-/// The export holds a copy of everything it reads and, while the snapshot is
-/// taken, a second copy of the database and its log beside it: `database` is
-/// its path as given (under the data directory, as the walk finds it) and
-/// `real` its real path. Returns the sizes it found.
+/// The room an export of the SQLite database `database` needs ([`fit`]): it holds a
+/// copy of everything it reads and, while the snapshot is taken, a second copy of the
+/// database and its log. `database` is its path as given (under the data directory, as
+/// the walk finds it) and `real` its real path.
 pub(super) fn reach(
     trees: &Trees,
     (database, real): (&Path, &Path),
+    not_needed: &[PathBuf],
+    target: PathBuf,
+) -> Result<Preflight> {
+    let source = &trees.copied[0].0;
+    let files: Vec<PathBuf> = database
+        .strip_prefix(source)
+        .map_or_else(|_| Vec::new(), super::database_files);
+    let second_copy: u64 = ["", "-wal"]
+        .iter()
+        .map(|suffix| std::fs::metadata(super::with_suffix(real, suffix)).map_or(0, |m| m.len()))
+        .sum();
+    let what = format!("{} and a second copy of its database", source.display());
+    fit(trees, not_needed, &files, None, second_copy, &what, target)
+}
+
+/// The room an export of a PostgreSQL database of `bytes` needs ([`fit`]): its rows are
+/// in no file yet, so both the temporary SQLite file and the exported one count, each at
+/// the database's size.
+pub(super) fn reach_postgres(
+    trees: &Trees,
+    bytes: u64,
+    not_needed: &[PathBuf],
+    target: PathBuf,
+) -> Result<Preflight> {
+    let source = trees.copied[0].0.display();
+    let what = format!("{source}, its PostgreSQL database and a second copy of that database");
+    fit(trees, not_needed, &[], Some(bytes), bytes, &what, target)
+}
+
+/// Walks what the copy will read in each of `trees` (links followed, as the
+/// copy follows them), and refuses an output inside a directory a tree reaches
+/// through a link (the copy would read what it writes), and an export (of
+/// `what`) the partial's filesystem (the output's parent's) has too little free
+/// space for: what the walk finds but for the files `not_needed` names, which are
+/// not copied, and `second_copy` bytes besides. The database is the
+/// `database_files` under the data directory, or `elsewhere` bytes in their place.
+/// Returns the sizes it found.
+fn fit(
+    trees: &Trees,
+    not_needed: &[PathBuf],
+    database_files: &[PathBuf],
+    elsewhere: Option<u64>,
+    second_copy: u64,
+    what: &str,
     target: PathBuf,
 ) -> Result<Preflight> {
     let mut classes: Vec<(&'static str, u64)> = CLASSES
@@ -252,13 +302,9 @@ pub(super) fn reach(
         .map(|(_, class)| (*class, 0))
         .chain([(CHAPTERS, 0), (DATABASE, 0), (OTHER, 0)])
         .collect();
-    let source = &trees.copied[0].0;
-    let database_files: Vec<PathBuf> = database
-        .strip_prefix(source)
-        .map_or_else(|_| Vec::new(), super::database_files);
     for (index, (root, place)) in trees.copied.iter().enumerate() {
         let (left_out, database_files) = if index == 0 {
-            (trees.left_out_dirs(), &database_files[..])
+            (trees.left_out_dirs(), database_files)
         } else {
             (Vec::new(), &[][..])
         };
@@ -267,6 +313,9 @@ pub(super) fn reach(
             &target,
             &left_out,
             &mut |relative: &Path, bytes: u64| {
+                if not_needed.contains(&root.join(relative)) {
+                    return;
+                }
                 let placed = place.join(relative);
                 let class = if database_files.iter().any(|file| file == relative) {
                     DATABASE
@@ -286,10 +335,11 @@ pub(super) fn reach(
             },
         )?;
     }
-    let second_copy: u64 = ["", "-wal"]
-        .iter()
-        .map(|suffix| std::fs::metadata(super::with_suffix(real, suffix)).map_or(0, |m| m.len()))
-        .sum();
+    if let Some(bytes) = elsewhere
+        && let Some((_, total)) = classes.iter_mut().find(|(name, _)| *name == DATABASE)
+    {
+        *total = bytes;
+    }
     let needed = classes
         .iter()
         .fold(second_copy, |sum, (_, bytes)| sum.saturating_add(*bytes));
@@ -304,10 +354,8 @@ pub(super) fn reach(
     let available = available(&dir).map_err(super::failed(&dir))?;
     if needed > available {
         return Err(refused(format!(
-            "the export needs about {} ({needed} bytes: {} and a second copy of its database), and {} \
-             has {} free: {} short",
+            "the export needs about {} ({needed} bytes: {what}), and {} has {} free: {} short",
             gib(needed),
-            source.display(),
             dir.display(),
             gib(available),
             gib(needed - available)
@@ -465,6 +513,13 @@ pub(crate) async fn database(
     conn: &mut sqlx::SqliteConnection,
     build: &str,
 ) -> Result<Option<SourceHistory>> {
+    consistent(conn).await?;
+    let records = Records::read(&mut Side::Sqlite(conn)).await?;
+    judge(&records, build).map_err(refused)
+}
+
+/// Refuses a database that fails `integrity_check` or `foreign_key_check`.
+pub(crate) async fn consistent(conn: &mut sqlx::SqliteConnection) -> Result<()> {
     let integrity: Vec<String> = sqlx::query_scalar("PRAGMA integrity_check")
         .fetch_all(&mut *conn)
         .await
@@ -491,8 +546,7 @@ pub(crate) async fn database(
             tables.join(", ")
         )));
     }
-    let records = Records::read(&mut Side::Sqlite(conn)).await?;
-    judge(&records, build).map_err(refused)
+    Ok(())
 }
 
 /// What a database records of the starts, the adoption and the one-shot
@@ -569,6 +623,12 @@ pub(crate) fn judge(
         return Err(NOT_FERROFINS.to_owned());
     };
     started(head, records.meta.get(crate::STARTED_KEY), build)?;
+    history(records)
+}
+
+/// The part of [`judge`] about the release an adopted database came from and the
+/// repairs that ran on it.
+pub(crate) fn history(records: &Records) -> std::result::Result<Option<SourceHistory>, String> {
     let Some(ids) = &records.jellyfin else {
         return Ok(None);
     };
@@ -608,13 +668,8 @@ pub const START_FIRST: &str = "start this release on the data directory once, st
 /// exported before the new version started would carry the older rows, and a
 /// newer version's database could hold rows this build does not know.
 fn started(head: i64, recorded: Option<&String>, build: &str) -> std::result::Result<(), String> {
+    not_newer(head)?;
     let last = crate::schema_head();
-    if head > last {
-        return Err(format!(
-            "the database was migrated by a newer Ferrofin release (migration {head}, past this \
-             release's last, {last}): use that release"
-        ));
-    }
     if head < last {
         return Err(format!(
             "an earlier Ferrofin release last started on the database (migration {head} of this \
@@ -633,6 +688,18 @@ fn started(head: i64, recorded: Option<&String>, build: &str) -> std::result::Re
              {START_FIRST}"
         )),
     }
+}
+
+/// Refuses a database whose last migration, `head`, this build does not know.
+pub(crate) fn not_newer(head: i64) -> std::result::Result<(), String> {
+    let last = crate::schema_head();
+    if head > last {
+        return Err(format!(
+            "the database was migrated by a newer Ferrofin release (migration {head}, past this \
+             release's last, {last}): use that release"
+        ));
+    }
+    Ok(())
 }
 
 /// Refuses a write-ahead log the snapshot would not fold in whole.
@@ -881,8 +948,13 @@ mod tests {
             left_out: vec![(PathBuf::from("cache"), super::super::LeftOut::NotNeeded)],
         };
         let database = source.join("a/one");
-        let preflight =
-            reach(&trees, (&database, &database), scratch.path().join("out")).expect("2 KiB fits");
+        let preflight = reach(
+            &trees,
+            (&database, &database),
+            &[],
+            scratch.path().join("out"),
+        )
+        .expect("2 KiB fits");
         let class = |name: &str| {
             preflight
                 .classes
@@ -898,6 +970,28 @@ mod tests {
         assert_eq!(class("chapter images"), Some(3));
         assert_eq!(preflight.needed, 1039 + 1000);
         assert!(preflight.available > 0);
+
+        // A file the copy leaves out needs no room.
+        let snapshot = [source.join("a/b/two")];
+        let out = scratch.path().join("out");
+        let preflight = reach(&trees, (&database, &database), &snapshot, out).expect("2 KiB fits");
+        assert_eq!(preflight.needed, 1015 + 1000);
+
+        // A PostgreSQL database counts twice, at the size it says; the SQLite
+        // file it has replaced does not count, since it is not copied.
+        let stale = [source.join("a/one"), source.join("missing")];
+        let out = scratch.path().join("out");
+        let preflight = reach_postgres(&trees, 5000, &stale, out.clone()).expect("11 KiB fits");
+        assert!(preflight.classes.contains(&("the database", 5000)));
+        assert_eq!(preflight.needed, 39 + 2 * 5000);
+        // One copy would fit, two do not.
+        let most = available(scratch.path()).expect("statvfs") / 10 * 9;
+        let message = reason(reach_postgres(&trees, most, &stale, out));
+        assert!(
+            message.contains("its PostgreSQL database and a second copy of that database")
+                && message.contains("short"),
+            "{message}"
+        );
         trees.copied.truncate(1);
 
         // An output under a directory the source links to is refused, naming
@@ -906,7 +1000,12 @@ mod tests {
         std::fs::create_dir(&volume).expect("volume");
         std::os::unix::fs::symlink(&volume, source.join("a/linked")).expect("link");
         let real = std::fs::canonicalize(&volume).expect("real");
-        let message = reason(reach(&trees, (&database, &database), real.join("export")));
+        let message = reason(reach(
+            &trees,
+            (&database, &database),
+            &[],
+            real.join("export"),
+        ));
         assert!(
             message.contains("reaches through") && message.contains("linked"),
             "{message}"
@@ -926,6 +1025,7 @@ mod tests {
         let message = reason(reach(
             &trees,
             (&database, &database),
+            &[],
             scratch.path().join("out"),
         ));
         assert!(message.contains("short"), "{message}");

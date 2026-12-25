@@ -612,6 +612,7 @@ pub async fn open_database(config: &Config) -> anyhow::Result<Database> {
             "database ready"
         ),
     }
+    crate::last_backend::record(config);
     spawn_pool_sampler(&db);
     Ok(db)
 }
@@ -2159,6 +2160,10 @@ mod tests {
             "{message}"
         );
         assert!(!cfg.database_path().exists());
+        assert!(
+            !crate::last_backend::marker(&cfg).exists(),
+            "it did not run there"
+        );
     }
 
     /// Writes an executable fake `ffmpeg`-family shell script at `dir/name` that

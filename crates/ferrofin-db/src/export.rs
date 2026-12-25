@@ -19,8 +19,8 @@
 //! - `proof`: what proves Ferrofin did the work of a code migration the history
 //!   records as applied;
 //! - `drop_objects`: removing Ferrofin's own tables and indexes from the copy;
-//! - `shapes`: a native database's Jellyfin tables, rebuilt in the shape of
-//!   Jellyfin's (column order, `AUTOINCREMENT`);
+//! - `shapes`: the Jellyfin tables Ferrofin's migrations made, rebuilt in the
+//!   shape of Jellyfin's (column order, `AUTOINCREMENT`);
 //! - `paths`: the stored paths, rewritten onto the output's layout;
 //! - `earlier_art`: the art earlier builds saved in an item's `{ID}` folder,
 //!   moved into the item's own folder in the output, its rows with it;
@@ -37,14 +37,17 @@
 //!   for the same report;
 //! - `refusal`: the conditions under which an export must not run.
 //!
-//! The database steps are SQLite-only by design: the export takes a SQLite
-//! file, never a backend-neutral handle.
+//! The database steps are SQLite-only by design: they edit a SQLite file, never
+//! a backend-neutral handle. An install on PostgreSQL is copied into one first
+//! ([`export_postgres_data_dir`]), in the place where the file of an install on
+//! SQLite is staged, so every step after that is the same for both.
 
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use sqlx::SqliteConnection;
 
+use crate::postgres::PostgresSettings;
 use crate::{DbError, Result};
 
 pub use carried::{
@@ -144,16 +147,74 @@ pub async fn refuse_unsafe(
     let (dirs, layout, database, out) =
         (dirs.clone(), *layout, database.to_owned(), out.to_owned());
     blocking(move || {
-        let target = refusal::paths(&dirs.program_data, &out)?;
-        let trees = dirs.trees(&layout)?;
-        for (tree, _) in trees.copied.iter().skip(1) {
-            refusal::apart(tree, &target)?;
-        }
+        let (trees, target) = refuse_unsafe_output(&dirs, &layout, &out)?;
         let real = std::fs::canonicalize(&database).map_err(failed(&database))?;
         refusal::not_in_use(&real)?;
-        refusal::reach(&trees, (&database, &real), target)
+        refusal::reach(&trees, (&database, &real), &dirs.not_needed_files, target)
     })
     .await
+}
+
+/// [`refuse_unsafe`] for an install whose database is on PostgreSQL, the one
+/// `database` names. Besides the output, it refuses:
+/// - a database a server or a database copy is using;
+/// - one that is not Ferrofin's, that `build`, the exporter's own version, did
+///   not start last, or that its own records do not vouch for (on SQLite, the
+///   staged copy says so);
+/// - less free space beside the output than the export needs, the temporary
+///   SQLite copy of the database included.
+///
+/// It only reads the database.
+///
+/// # Errors
+/// As [`refuse_unsafe`], and [`DbError::Postgres`] or a database error when the
+/// database cannot be connected to or read.
+pub async fn refuse_unsafe_postgres(
+    dirs: &SourceDirs,
+    layout: &Layout,
+    database: &PostgresSettings,
+    out: &Path,
+    build: &str,
+) -> Result<Preflight> {
+    let (dirs, layout, out) = (dirs.clone(), *layout, out.to_owned());
+    let (trees, target, dirs) = blocking(move || {
+        let (trees, target) = refuse_unsafe_output(&dirs, &layout, &out)?;
+        Ok((trees, target, dirs))
+    })
+    .await?;
+    let bytes = crate::copy::check(database, build)
+        .await
+        .map_err(refusal::copy_refused)?;
+    blocking(move || {
+        let mut not_needed = database_files(&dirs.program_data.join(EXPORTED_DATABASE));
+        not_needed.extend(dirs.not_needed_files);
+        refusal::reach_postgres(&trees, bytes, &not_needed, target)
+    })
+    .await
+}
+
+/// What an export of `dirs` into `out` copies, and `out` resolved, once it is
+/// known to be an output the export may write.
+fn refuse_unsafe_output(
+    dirs: &SourceDirs,
+    layout: &Layout,
+    out: &Path,
+) -> Result<(layout::Trees, PathBuf)> {
+    let target = refusal::paths(&dirs.program_data, out)?;
+    let trees = dirs.trees(layout)?;
+    for (tree, _) in trees.copied.iter().skip(1) {
+        refusal::apart(tree, &target)?;
+    }
+    Ok((trees, target))
+}
+
+/// Where an export reads the database.
+#[derive(Clone, Copy)]
+enum Database<'a> {
+    /// The SQLite file at this real path.
+    File(&'a Path),
+    /// The PostgreSQL database these settings name.
+    Postgres(&'a PostgresSettings),
 }
 
 /// What [`export_data_dir`] wrote.
@@ -193,9 +254,10 @@ pub struct DatabaseEdits {
     pub history: HistoryRewrite,
     /// Ferrofin's own tables and indexes, removed.
     pub dropped: DroppedObjects,
-    /// The Jellyfin tables of a Ferrofin-native database rebuilt in the shape
-    /// of Jellyfin's (its columns in Jellyfin's order, its `AUTOINCREMENT`
-    /// key), rows and all, in name order; none for an adopted database.
+    /// The Jellyfin tables Ferrofin's migrations made, rebuilt in the shape of
+    /// Jellyfin's (its columns in Jellyfin's order, its `AUTOINCREMENT` key),
+    /// rows and all, in name order: those of a Ferrofin-native database, and of
+    /// an adopted one copied back from PostgreSQL; none for one adopted in place.
     pub rebuilt: Vec<String>,
     /// The stored paths, rewritten onto the output's layout.
     pub paths: PathRewrite,
@@ -229,8 +291,9 @@ async fn edit_staged(
     out: &Path,
     (dirs, layout): (&SourceDirs, &Layout),
 ) -> Result<DatabaseEdits> {
-    let native = history.is_none();
-    if native {
+    // No step before the rebuild changes the shape of a Jellyfin table.
+    let misshapen = shapes::misshapen(conn).await?;
+    if !misshapen.is_empty() {
         // Outside the transaction, where SQLite ignores it: the shapes'
         // rebuild drops tables that others reference, which would delete
         // their rows.
@@ -246,11 +309,7 @@ async fn edit_staged(
         history,
         dropped: drop_objects::remove(&mut tx).await?,
         // After the drop, which counts the indexes of Ferrofin's on them.
-        rebuilt: if native {
-            shapes::rebuild(&mut tx).await?
-        } else {
-            Vec::new()
-        },
+        rebuilt: shapes::rebuild(&mut tx, misshapen).await?,
         paths: paths::rewrite(&mut tx, dirs, layout).await?,
         carried,
         counts: counts::read(&mut tx).await?,
@@ -296,9 +355,9 @@ async fn edit_staged(
 /// The snapshot's `__EFMigrationsHistory` is rewritten ([`HistoryRewrite`]),
 /// what Ferrofin's own tables hold that Jellyfin keeps in files is read
 /// ([`CarriedRows`]) before those tables and Ferrofin's indexes are removed
-/// from it ([`DroppedObjects`]). In a database Ferrofin created itself, the
-/// Jellyfin tables `0001` made in another shape are then rebuilt in
-/// Jellyfin's ([`DatabaseEdits::rebuilt`]), and its stored paths are
+/// from it ([`DroppedObjects`]). The Jellyfin tables that Ferrofin's own `0001`
+/// made in another shape are then rebuilt in Jellyfin's
+/// ([`DatabaseEdits::rebuilt`]), and the stored paths are
 /// rewritten onto the layout ([`PathRewrite`]). The art earlier builds saved
 /// in an item's `{ID}` or `{id}` folder is then moved in the output into the
 /// item's own folder, where Jellyfin keeps it, and its rows follow
@@ -333,20 +392,10 @@ pub async fn export_data_dir(
     out: &Path,
     build: &str,
 ) -> Result<ExportSummary> {
-    let source = &dirs.program_data;
-    let (db, from, source_dirs, into) = (
-        database.to_owned(),
-        source.to_owned(),
-        dirs.clone(),
-        *layout,
-    );
-    let (resolved, real_source, mut trees) = blocking(move || {
+    let (db, from) = (database.to_owned(), dirs.program_data.clone());
+    let (resolved, real_source) = blocking(move || {
         let real_source = std::fs::canonicalize(&from).map_err(failed(&from))?;
-        Ok((
-            resolve_database(&db)?,
-            real_source,
-            source_dirs.trees(&into)?,
-        ))
+        Ok((resolve_database(&db)?, real_source))
     })
     .await?;
     // SQLite keeps a database's log beside its real file. Inside the source the
@@ -356,10 +405,54 @@ pub async fn export_data_dir(
         .into_iter()
         .filter(|file| !file.starts_with(&real_source))
         .collect();
-    let mut skipped = [database, &source.join(EXPORTED_DATABASE), &resolved]
+    let skipped = [database, &resolved]
         .into_iter()
         .flat_map(database_files)
-        .collect::<Vec<_>>();
+        .collect();
+    let from = Database::File(&resolved);
+    export_from(dirs, layout, from, (skipped, companions), out, build).await
+}
+
+/// [`export_data_dir`] for an install whose database is on PostgreSQL, the one
+/// `database` names. Its rows are copied into a SQLite file in `out`, which only
+/// its owner can read, the export's steps run on that file, and it is removed,
+/// after a failure too. PostgreSQL is only read, in one state of it. A SQLite
+/// database in the data directory is not the install's: the export leaves out
+/// [`EXPORTED_DATABASE`], and any other one has to be in
+/// [`SourceDirs::not_needed_files`].
+///
+/// Run [`refuse_unsafe_postgres`] first.
+///
+/// # Errors
+/// As [`export_data_dir`]; [`DbError::ExportRefused`] too when a server uses the
+/// database by now or the database holds what a SQLite file cannot, and
+/// [`DbError::Postgres`], [`DbError::CopyFailed`] or [`DbError::CopyDiffers`]
+/// when the rows cannot be copied.
+pub async fn export_postgres_data_dir(
+    dirs: &SourceDirs,
+    layout: &Layout,
+    database: &PostgresSettings,
+    out: &Path,
+    build: &str,
+) -> Result<ExportSummary> {
+    let from = Database::Postgres(database);
+    export_from(dirs, layout, from, (Vec::new(), Vec::new()), out, build).await
+}
+
+/// Exports `dirs` with `database`. Of its files, `skipped` are not copied, and
+/// `companions` (outside the source) are digested with it.
+async fn export_from(
+    dirs: &SourceDirs,
+    layout: &Layout,
+    database: Database<'_>,
+    (mut skipped, companions): (Vec<PathBuf>, Vec<PathBuf>),
+    out: &Path,
+    build: &str,
+) -> Result<ExportSummary> {
+    let source = &dirs.program_data;
+    let (source_dirs, into) = (dirs.clone(), *layout);
+    let mut trees = blocking(move || source_dirs.trees(&into)).await?;
+    skipped.extend(database_files(&source.join(EXPORTED_DATABASE)));
     skipped.push(source.join(LEGACY_MIGRATIONS_FILE));
     skipped.push(dirs.config.join(LEGACY_MIGRATIONS_NAME));
     skipped.extend(dirs.not_needed_files.iter().cloned());
@@ -372,10 +465,10 @@ pub async fn export_data_dir(
     let (companions_before, copied, skip) = blocking(move || {
         // The data directory's walk leaves directories out; the others' do not.
         let skip = (
-            tree::Skip::new(skipped.clone())?
+            tree::Skip::new(skipped.clone())
                 .leaving_out(left_out)
                 .with_containers(),
-            tree::Skip::new(skipped)?,
+            tree::Skip::new(skipped),
         );
         let companions = tree::digest_files(&files)?;
         let copied = tree::walk_all(&copied_trees, Some(&to), &skip.0, &skip.1)?;
@@ -384,7 +477,7 @@ pub async fn export_data_dir(
     .await?;
     let exported = out.join(EXPORTED_DATABASE);
     let (edits, library_containers) =
-        snapshot::snapshot_database(&resolved, &exported, out, (dirs, layout), build).await?;
+        snapshot::snapshot_database(database, &exported, out, (dirs, layout), build).await?;
     let mut dirs_copied = copied.dirs;
     // The folders the art's move made take the mode and time of the folder
     // the art came from; those it left empty are no longer there to finish.
@@ -447,7 +540,8 @@ fn resolve_database(database: &Path) -> Result<PathBuf> {
 }
 
 /// A SQLite database file and the files SQLite keeps beside it.
-fn database_files(database: &Path) -> Vec<PathBuf> {
+#[must_use]
+pub fn database_files(database: &Path) -> Vec<PathBuf> {
     ["", "-wal", "-shm", "-journal"]
         .map(|suffix| with_suffix(database, suffix))
         .into()

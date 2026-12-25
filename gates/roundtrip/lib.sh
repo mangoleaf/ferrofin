@@ -45,6 +45,10 @@ RT_SCHEMA=crates/ferrofin-db/tests/data/jellyfin-12.2-schema.sql
 # shellcheck disable=SC2034
 RT_LOSS_REPORT=ferrofin-export-report.txt
 
+# The PostgreSQL server of a route that goes through it (routes.sh): the oldest release Ferrofin supports, pinned.
+# shellcheck disable=SC2034  # read by run.sh, gates/run and the Adoption workflow
+RT_POSTGRES_IMAGE=postgres:17@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
+
 # Where Jellyfin keeps its program data, configuration, cache and logs on a route that returns to the Debian
 # package's layout (routes.sh): the package's directories, as the adoption gate models them
 # (gates/adoption/synthetic.py DEBIAN, which tests/test_routes.py holds these to).
@@ -92,8 +96,9 @@ rt_http_port() {
 
 # rt_run_once <seconds> <name> <cidfile> <image> <docker run arguments…> -- <command arguments…>: run a
 # one-shot container of <image> to its end, in the foreground, as the calling user, its id in <cidfile> (which
-# must not exist) for the run's cleanup should the run stop meanwhile. With no network: what it runs is offline
-# by design (the export's check for a running server then finds none, as for a stopped one). Prints its output;
+# must not exist) for the run's cleanup should the run stop meanwhile. With no network, unless RT_NETWORK names one:
+# what it runs is offline by design (the export's check for a running server then finds none, as for a stopped
+# one), but for a database on PostgreSQL. Prints its output;
 # its status is the container's, or 124 when it ran past <seconds>, 137 when the docker client then had to be
 # killed (a container that ignores TERM); the cleanup then removes it.
 rt_run_once() {
@@ -101,7 +106,23 @@ rt_run_once() {
   while [ $# -gt 0 ] && [ "$1" != -- ]; do options+=("$1"); shift; done
   [ $# -eq 0 ] || shift
   ROUNDTRIP_DOCKER_TIMEOUT=$seconds rt_docker run --pull never --cidfile "$cidfile" --name "$name" \
-    --user "$(id -u):$(id -g)" --network none "${options[@]}" "$image" "$@"
+    --user "$(id -u):$(id -g)" --network "${RT_NETWORK:-none}" "${options[@]}" "$image" "$@"
+}
+
+# rt_postgres <name> <cidfile> <seconds>: start an empty PostgreSQL server, its id in <cidfile>, and print its address on
+# docker's default network once it answers there (while it initialises, it answers on its socket only). Its files are
+# in the container's anonymous volume, which rt_remove removes with it.
+rt_postgres() {
+  local deadline=$((SECONDS + $3))
+  # fsync=off: the files do not outlive the run
+  rt_docker run -d --pull never --cidfile "$2" --name "$1" -e POSTGRES_USER=ferrofin -e POSTGRES_PASSWORD=ferrofin \
+    "$RT_POSTGRES_IMAGE" -c fsync=off >/dev/null || return 1
+  until rt_docker exec "$1" pg_isready -q -h 127.0.0.1 -U ferrofin 2>/dev/null; do
+    [ "$SECONDS" -lt "$deadline" ] || { echo "it did not answer within $3 s" >&2; return 1; }
+    [ "$(rt_docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ] || { echo "it exited" >&2; return 1; }
+    sleep 1   # it initialises in seconds
+  done
+  rt_docker inspect -f '{{.NetworkSettings.Networks.bridge.IPAddress}}' "$1"
 }
 
 # rt_wait_up <name> <port> <seconds> [give-up ERE]: the server answers, or status 1 as soon as its

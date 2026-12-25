@@ -266,6 +266,8 @@ migration lock is a no-op. Only SQLite's own file locks apply. Write for that:
   `once_on_sqlite` for one that only leaves its marker on PostgreSQL. When one of those fails or
   stops short, it ends the start or clears `converted` in `state.rs`: `database copy` takes a
   database only once a start of the same release has got through them all.
+- **A repair added after v1.7.0 runs on both databases**: PostgreSQL restores a backup that any
+  release from v1.7.0 on made on SQLite, so rows from before the repair get there.
 - **Say so in the pull request's [upgrade note](#upgrade-notes)** when a migration or repair is
   heavy, or when rows written during the overlap stay wrong, so Kubernetes users know to
   [stop the old pod first](docs/UPGRADING.md#kubernetes-stop-the-old-pod-first-for-heavy-migrations).

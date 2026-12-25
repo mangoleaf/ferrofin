@@ -4,31 +4,30 @@
 //! What the copy does to the rows is tested in ferrofin-db
 //! (`copy/tests/postgres.rs`).
 
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, Stdio};
 
 use ferrofin_db::postgres::PostgresSettings;
 use ferrofin_db::test_support::postgres::{TestDatabase, TestServer};
 use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::{AssertSqlSafe, ConnectOptions as _, Connection as _, PgConnection};
+use sqlx::{AssertSqlSafe, ConnectOptions as _, Connection as _};
 
+#[path = "support/binary.rs"]
+mod binary;
 #[path = "support/boot.rs"]
 mod boot;
+#[path = "postgres_database_copy/export.rs"]
+mod export;
 
+use binary::{
+    Child, PORT, fail, ferrofin, number, on_postgres, session, start, start_on, stop, succeed,
+    until,
+};
 use boot::free_port;
 
-/// The binary without the settings of the environment the tests run in.
-fn ferrofin(data_dir: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ferrofin-server"));
-    for (key, _) in std::env::vars_os() {
-        if key.to_string_lossy().starts_with("FERROFIN_") {
-            command.env_remove(key);
-        }
-    }
-    command.arg("--data-dir").arg(data_dir).stdin(Stdio::null());
-    command
-}
+/// What a server on PostgreSQL leaves in its data directory.
+const MARKER: &str = "ferrofin-on-postgresql";
 
 /// `database copy --to postgres` of `data_dir` into the database `target` names.
 fn to_postgres(data_dir: &Path, target: &PostgresSettings) -> Command {
@@ -46,118 +45,12 @@ fn to_postgres(data_dir: &Path, target: &PostgresSettings) -> Command {
     command
 }
 
-/// The binary on `data_dir` and the PostgreSQL database `database` names.
-fn on_postgres(data_dir: &Path, database: &PostgresSettings) -> Command {
-    let mut command = ferrofin(data_dir);
-    command
-        .args(["--database-backend", "postgres"])
-        .args(["--database-host", &database.host])
-        .args(["--database-port", &database.port.expect("set").to_string()])
-        .args(["--database-user", &database.user])
-        .args(["--database-name", &database.name])
-        .env(
-            "FERROFIN_DATABASE_PASSWORD",
-            database.password.as_ref().expect("a password").expose(),
-        );
-    command
-}
-
 /// `database copy --to sqlite` into `data_dir`, from the database `source`
 /// names.
 fn to_sqlite(data_dir: &Path, source: &PostgresSettings) -> Command {
     let mut command = on_postgres(data_dir, source);
     command.args(["database", "copy", "--to", "sqlite"]);
     command
-}
-
-/// What `command` wrote and whether it succeeded.
-fn run(command: &mut Command) -> (bool, String) {
-    let Output {
-        status,
-        stdout,
-        stderr,
-    } = command.output().expect("run ferrofin-server");
-    let text = [stdout, stderr].concat();
-    (
-        status.success(),
-        String::from_utf8(text).expect("UTF-8 output"),
-    )
-}
-
-/// Runs `command`, which has to succeed.
-fn succeed(command: &mut Command) -> String {
-    let (success, text) = run(command);
-    assert!(success, "{text}");
-    text
-}
-
-/// Runs `command`, which has to fail.
-fn fail(command: &mut Command) -> String {
-    let (success, text) = run(command);
-    assert!(!success, "{text}");
-    text
-}
-
-/// A child process, killed when a test fails before it ended it.
-struct Child(std::process::Child);
-
-/// The variable that names the port a server listens on.
-const PORT: &str = "FERROFIN_PORT";
-
-impl Drop for Child {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-/// A server on `data_dir`, once it answers.
-fn start(data_dir: &Path) -> Child {
-    start_on(ferrofin(data_dir), free_port())
-}
-
-/// The server `command` starts, listening on `port`, once it answers.
-fn start_on(mut command: Command, port: u16) -> Child {
-    let mut server = Child(
-        command
-            .args(["--bind", "127.0.0.1"])
-            .env(PORT, port.to_string())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("start ferrofin-server"),
-    );
-    let deadline = Instant::now() + boot::STARTUP_DEADLINE;
-    while Instant::now() < deadline {
-        assert!(server.0.try_wait().expect("status").is_none(), "it stopped");
-        if answers(port) {
-            return server;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    panic!("the server never answered");
-}
-
-/// Whether a server answers `/System/Info/Public` on `port`.
-fn answers(port: u16) -> bool {
-    use std::io::{Read as _, Write as _};
-    let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
-        return false;
-    };
-    let mut answer = String::new();
-    stream
-        .write_all(b"GET /System/Info/Public HTTP/1.0\r\nHost: localhost\r\n\r\n")
-        .and_then(|()| stream.read_to_string(&mut answer))
-        .is_ok()
-        && answer.contains(" 200 ")
-}
-
-/// Stops `server` as a service manager does, and waits for it.
-fn stop(mut server: Child) {
-    let pid = i32::try_from(server.0.id()).expect("a pid");
-    // SAFETY: a signal to the child, which `server` keeps from being reaped.
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
-    assert!(server.0.wait().expect("wait").success());
 }
 
 /// Runs `statements` on the SQLite file `path`.
@@ -266,32 +159,6 @@ async fn differing(one: &Path, two: &Path) -> Vec<String> {
     differing
 }
 
-/// A session on the database `target` names, called nothing.
-async fn session(target: &PostgresSettings) -> PgConnection {
-    TestServer {
-        settings: target.clone(),
-    }
-    .admin()
-    .await
-}
-
-/// The number `query` returns in `conn`.
-async fn number(conn: &mut PgConnection, query: &'static str) -> i64 {
-    sqlx::query_scalar(query)
-        .fetch_one(conn)
-        .await
-        .expect(query)
-}
-
-/// Waits until `query` returns `expected`.
-async fn until(conn: &mut PgConnection, query: &'static str, expected: i64) {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while number(conn, query).await != expected {
-        assert!(Instant::now() < deadline, "never {expected}: {query}");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
 /// How many tables there are.
 const TABLES: &str = "SELECT COUNT(*) FROM pg_tables WHERE schemaname = 'public'";
 
@@ -325,6 +192,10 @@ async fn an_install_moves_to_postgresql_and_back() {
         free_port(),
     ));
     assert!(!database.exists(), "it ran on PostgreSQL alone");
+    // Without the settings it would make a new, empty database.
+    let text = no_start(&data_dir);
+    assert!(text.contains("last ran on a PostgreSQL database"), "{text}");
+    assert!(!database.exists() && data_dir.join(MARKER).exists());
     // What a killed copy left is replaced, not taken for a database.
     std::fs::write(data_dir.join("ferrofin.db.partial"), "half").expect("write");
     let text = succeed(&mut to_sqlite(&data_dir, &target.settings));
@@ -333,6 +204,11 @@ async fn an_install_moves_to_postgresql_and_back() {
         "{text}"
     );
     assert!(!data_dir.join("ferrofin.db.partial").exists());
+    assert!(!data_dir.join(MARKER).exists(), "the copy is the database");
+    let mode = std::fs::metadata(&database)
+        .expect("metadata")
+        .permissions();
+    assert_eq!(mode.mode() & 0o777, 0o600, "its owner's alone");
     assert_eq!(
         differing(&before, &database).await,
         Vec::<String>::new(),
@@ -397,6 +273,82 @@ async fn a_killed_copy_leaves_nothing() {
     succeed(&mut to_postgres(&data_dir, &target.settings));
 }
 
+/// `command`, run by `program` with `args` before it.
+fn run_by(program: &str, args: &[&str], command: &Command) -> Command {
+    let mut outer = Command::new(program);
+    outer
+        .args(args)
+        .arg(command.get_program())
+        .args(command.get_args());
+    for (key, value) in command.get_envs() {
+        match value {
+            Some(value) => outer.env(key, value),
+            None => outer.env_remove(key),
+        };
+    }
+    outer
+}
+
+/// `command`, unable to write a file of the size the empty tables take.
+fn on_a_full_disk(command: &Command) -> Command {
+    // A write past the limit fails, once the signal that would end the process is
+    // ignored.
+    let script = r#"trap '' XFSZ; ulimit -f 512; exec "$0" "$@""#;
+    run_by("bash", &["-c", script], command)
+}
+
+/// What a server on `data_dir` without its PostgreSQL settings says when it does not
+/// start.
+fn no_start(data_dir: &Path) -> String {
+    let mut command = ferrofin(data_dir);
+    command
+        .args(["--bind", "127.0.0.1"])
+        .env(PORT, free_port().to_string());
+    // One that starts is stopped, and says nothing a test looks for.
+    let limit = boot::STARTUP_DEADLINE.as_secs().to_string();
+    fail(&mut run_by("timeout", &[&limit], &command))
+}
+
+/// A server that ran on PostgreSQL does not start on the old SQLite database, nor is
+/// that copied: not before its file in the data directory is deleted.
+#[test]
+fn a_start_without_the_postgresql_settings_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir(&data_dir).expect("create");
+    stop(start(&data_dir));
+    let (marker, database) = (data_dir.join(MARKER), data_dir.join("ferrofin.db"));
+    // What a start on PostgreSQL leaves, and a restore scheduled there, which would
+    // replace the SQLite database.
+    std::fs::write(&marker, "").expect("write");
+    let restore = data_dir.join("data/backups/restore-pending");
+    std::fs::create_dir_all(restore.parent().expect("a parent")).expect("create");
+    std::fs::write(&restore, "none.zip").expect("write");
+    let before = std::fs::read(&database).expect("read");
+
+    let mut copy = ferrofin(&data_dir);
+    copy.args(["database", "copy", "--to", "postgres", "--to-host", "x"])
+        .args(["--to-user", "x", "--to-name", "x"])
+        .env(PORT, free_port().to_string());
+    for text in [no_start(&data_dir), fail(&mut copy)] {
+        for part in [
+            "this data directory's server last ran on a PostgreSQL database",
+            "FERROFIN_DATABASE_BACKEND=postgres",
+            "`ferrofin-server database copy --to sqlite`",
+            &format!("delete {}", marker.display()),
+            &database.display().to_string(),
+        ] {
+            assert!(text.contains(part), "{part}\n{text}");
+        }
+    }
+    assert!(marker.exists() && restore.exists());
+    assert_eq!(std::fs::read(&database).expect("read"), before);
+
+    std::fs::remove_file(&restore).expect("remove");
+    std::fs::remove_file(&marker).expect("remove");
+    stop(start(&data_dir));
+}
+
 /// A SQLite file that cannot grow any further, as on a full disk: the command
 /// says so and leaves neither the file nor its working copy.
 #[tokio::test]
@@ -409,22 +361,10 @@ async fn a_full_disk_leaves_no_file() {
     let target = server.create("").await;
     succeed(&mut to_postgres(&data_dir, &target.settings));
     move_away(&data_dir);
+    let marker = data_dir.join(MARKER);
+    std::fs::write(&marker, "").expect("write");
 
-    let copy = to_sqlite(&data_dir, &target.settings);
-    // Less than the empty tables take. A write past it fails, once the signal
-    // that would end the process is ignored.
-    let mut limited = Command::new("bash");
-    limited
-        .args(["-c", r#"trap '' XFSZ; ulimit -f 512; exec "$0" "$@""#])
-        .arg(copy.get_program())
-        .args(copy.get_args());
-    for (key, value) in copy.get_envs() {
-        match value {
-            Some(value) => limited.env(key, value),
-            None => limited.env_remove(key),
-        };
-    }
-    let text = fail(&mut limited);
+    let text = fail(&mut on_a_full_disk(&to_sqlite(&data_dir, &target.settings)));
     assert!(
         text.contains("could not copy the PostgreSQL database"),
         "{text}"
@@ -441,7 +381,9 @@ async fn a_full_disk_leaves_no_file() {
         .filter(|name| name.starts_with("ferrofin.db"))
         .collect();
     assert_eq!(left, Vec::<String>::new());
+    assert!(marker.exists(), "no copy to start on");
     succeed(&mut to_sqlite(&data_dir, &target.settings));
+    assert!(!marker.exists());
 }
 
 /// The command refuses a data directory whose server is running, in its own

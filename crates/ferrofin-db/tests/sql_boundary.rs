@@ -377,8 +377,20 @@ const HANDED_OUT: &[&str] = &[
 /// SQLite is what each one tests.
 const SQLITE_ONLY: &[(&str, &str)] = &[
     (
+        "apps/ferrofin-server/tests/postgres_backup.rs",
+        "holds up a restore from another session on PostgreSQL",
+    ),
+    (
         "apps/ferrofin-server/tests/postgres_database_copy.rs",
         "compares SQLite files row by row and holds up a copy from another session",
+    ),
+    (
+        "apps/ferrofin-server/tests/support/binary.rs",
+        "watches PostgreSQL's sessions for those two",
+    ),
+    (
+        "apps/ferrofin-server/tests/postgres_database_copy/export.rs",
+        "digests the PostgreSQL tables an export into a SQLite file only reads",
     ),
     (
         "apps/ferrofin-server/tests/export_jellyfin.rs",
@@ -652,12 +664,12 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         "starts servers on PostgreSQL, and one on SQLite beside them",
     ),
     (
-        "apps/ferrofin-server/tests/postgres_database_copy.rs",
+        "apps/ferrofin-server/tests/postgres_library_scans.rs",
         1,
-        "runs `database copy`, from a SQLite file and back",
+        COMPARES,
     ),
     (
-        "apps/ferrofin-server/tests/postgres_library_scans.rs",
+        "apps/ferrofin-server/tests/postgres_playlists_collections.rs",
         1,
         COMPARES,
     ),
@@ -696,7 +708,13 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         1,
         THE_BINARY,
     ),
+    (
+        "apps/ferrofin-server/tests/support/binary.rs",
+        1,
+        "runs the binary, on SQLite unless the test names a PostgreSQL database",
+    ),
     ("apps/ferrofin-server/tests/support/boot.rs", 2, THE_SERVER),
+    ("crates/ferrofin-core/src/activity_manager.rs", 1, COMPARES),
     (
         "crates/ferrofin-core/src/adoption_repairs.rs",
         2,
@@ -774,6 +792,11 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
     ),
     (
         "crates/ferrofin-core/tests/postgres_accounts.rs",
+        1,
+        COMPARES,
+    ),
+    (
+        "crates/ferrofin-core/tests/postgres_home_rows.rs",
         1,
         COMPARES,
     ),

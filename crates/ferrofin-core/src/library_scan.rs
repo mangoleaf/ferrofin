@@ -1957,11 +1957,21 @@ pub enum ScanPasses {
 /// scanner stays the one writer, so no item is ever written by two scans at
 /// once. What the lane's refreshes touched, the running scan reads again
 /// before it goes on, so it never saves over them with what it read before.
-/// A folder one of them went over during the walk it leaves to that refresh
-/// ([`LibraryScanner::hand_over`]).
+/// A folder one of them went over during the walk, or right after it, it
+/// leaves to that refresh ([`LibraryScanner::hand_over`]); while it plans, it
+/// lists the folder's library again ([`LibraryScanner::plan_libraries`]).
 pub trait PriorityLane: Send + Sync {
-    /// Takes the next waiting item refresh off the lane, if any.
+    /// Takes the next waiting refresh off the lane, if any: an item's, or the
+    /// folder's of an Identify.
     fn next(&self) -> Option<LaneRefresh>;
+    /// Takes the next waiting refresh of a file item off the lane, if any. A
+    /// folder's refresh served inside a scan asks for these alone: an
+    /// Identify's folder waits until that refresh ends, and then the scan
+    /// serves it, as only the scan can leave the folder to it
+    /// ([`LibraryScanner::hand_over`]).
+    fn next_item(&self) -> Option<LaneRefresh> {
+        None
+    }
     /// Takes the next waiting refresh of a folder that goes at least as far
     /// as one with `options` ([`refresh_covers`]). Only a plain library
     /// validation asks, and only where the refresh can make nothing it holds
@@ -2110,11 +2120,15 @@ fn lock_late(late: &LatePlaylists) -> std::sync::MutexGuard<'_, Option<Vec<LaneR
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The next refresh `run` serves from its lane: an item's, or else a folder's
-/// where it may ([`ScanRun::folders`]). None once `run` is cancelled: the
+/// The next refresh `run` serves from its lane: an item's or an Identify's,
+/// or else another folder's where it may ([`ScanRun::folders`]); only a file
+/// item's when `run` is served itself. None once `run` is cancelled: the
 /// queue's worker runs them next.
 fn next_refresh(run: ScanRun<'_>) -> Option<LaneRefresh> {
     let lane = run.lane.filter(|_| !run.cancel.is_cancelled())?;
+    if run.touched.is_some() {
+        return lane.next_item();
+    }
     lane.next()
         .or_else(|| run.folders.then(|| lane.next_folder(run.options)).flatten())
 }
@@ -5916,10 +5930,10 @@ impl LibraryScanner {
     }
 
     /// Runs the refreshes waiting in `run.lane` between two items of a walk
-    /// over `planned`; returns what they touched, as
+    /// over `planned`, or at its end; returns what they touched, as
     /// [`serve_lane_reach`](Self::serve_lane_reach) does. A folder's refresh
-    /// that goes at least as far as a plain library validation takes the
-    /// folder over from it ([`hand_over`](Self::hand_over)); one that did not
+    /// that goes at least as far as this scan takes the folder over from it
+    /// ([`hand_over`](Self::hand_over)); one that did not
     /// finish leaves its folder unscanned, so the walk counts what it left as
     /// skipped and the next scan goes over it.
     async fn serve_walk(
@@ -5931,8 +5945,15 @@ impl LibraryScanner {
         let mut touched = Vec::new();
         while let Some(refresh) = next_refresh(run) {
             let reach = RefreshReach::of(&refresh.options);
-            let handed = run.folders
-                && reach.covers(RefreshReach::of(run.options))
+            // Stricter than `covers` alone: an Identify that keeps the images
+            // or the trickplay tiles does not stand in for a scan that
+            // replaces them.
+            let whole = RefreshReach {
+                identify: false,
+                ..reach
+            };
+            let handed = whole.covers(RefreshReach::of(run.options))
+                && (refresh.options.regenerate_trickplay || !run.options.regenerate_trickplay)
                 && self.hand_over(planned, &refresh.target, &mut end).await;
             let (ids, undone) = Box::pin(self.serve_refresh(refresh, run)).await;
             touched.extend(ids);
@@ -6212,48 +6233,12 @@ impl LibraryScanner {
             from_root: only.is_none(),
             ..run
         };
-        // One library at a time (sync: `NamingOptions` never crosses an
-        // await), serving the lane between two: the walk writes nothing, so
-        // a refresh served here needs nothing read again. Every library of
-        // the scan dates by the rule as it stood when the scan started.
-        let date_added = self.date_added();
-        let mut plan = PlanOutput {
-            date_added,
-            ..PlanOutput::default()
-        };
-        for library in folders.chunks(1) {
-            if run.cancel.is_cancelled() {
-                return Ok(ScanOutcome {
-                    stopped: true,
-                    ..ScanOutcome::default()
-                });
-            }
-            Box::pin(self.serve_lane(run)).await;
-            let part = off_runtime(|| {
-                self.plan_in(
-                    library,
-                    &all_folders,
-                    PlanScope::ALL,
-                    date_added,
-                    Some(run.cancel),
-                    run.dirs,
-                )
-            });
-            plan.items.extend(part.items);
-            plan.owner_paths.extend(part.owner_paths);
-            plan.rip_folds.extend(part.rip_folds);
-            plan.local_versions.extend(part.local_versions);
-            plan.excluded.extend(part.excluded);
-            plan.superseded.extend(part.superseded);
-            plan.unlisted.extend(part.unlisted);
-            plan.inaccessible.extend(part.inaccessible);
-        }
-        if run.cancel.is_cancelled() {
+        let Some(plan) = Box::pin(self.plan_libraries(&folders, &all_folders, run)).await else {
             return Ok(ScanOutcome {
                 stopped: true,
                 ..ScanOutcome::default()
             });
-        }
+        };
         let mut not_rewritten = std::collections::HashSet::new();
         let mut result = self
             .run_scan(&folders, &all_folders, plan, None, run, &mut not_rewritten)
@@ -6286,6 +6271,65 @@ impl LibraryScanner {
             .finish(result.as_ref().is_ok_and(|outcome| !outcome.stopped))
             .await;
         result
+    }
+
+    /// Lists the libraries `folders` for a scan of them, one at a time (sync:
+    /// `NamingOptions` never crosses an await), serving the lane between two;
+    /// `None` when the scan is stopped. A folder's refresh served here may
+    /// find files gone or new since its library was listed, so that library
+    /// is listed again. Every library dates by the rule as it stood when the
+    /// scan started.
+    async fn plan_libraries(
+        &self,
+        folders: &[VirtualFolderInfo],
+        all_folders: &[VirtualFolderInfo],
+        run: ScanRun<'_>,
+    ) -> Option<PlanOutput> {
+        let date_added = self.date_added();
+        let mut plan = PlanOutput {
+            date_added,
+            ..PlanOutput::default()
+        };
+        let mut parts: Vec<Option<PlanOutput>> = folders.iter().map(|_| None).collect();
+        while let Some(next) = parts.iter().position(Option::is_none) {
+            if run.cancel.is_cancelled() {
+                return None;
+            }
+            while let Some(refresh) = next_refresh(run) {
+                let (roots, also) = match &refresh.target {
+                    ScanTarget::Paths(paths) => (paths.clone(), None),
+                    ScanTarget::Artist { path, folders, .. } => (folders.clone(), path.clone()),
+                    _ => (Vec::new(), None),
+                };
+                Box::pin(self.serve_refresh(refresh, run)).await;
+                for (library, part) in folders.chunks(1).zip(&mut parts) {
+                    if !affected_libraries(library, &roots, also.as_deref()).is_empty() {
+                        *part = None;
+                    }
+                }
+            }
+            parts[next] = Some(off_runtime(|| {
+                self.plan_in(
+                    &folders[next..=next],
+                    all_folders,
+                    PlanScope::ALL,
+                    date_added,
+                    Some(run.cancel),
+                    run.dirs,
+                )
+            }));
+        }
+        for part in parts.into_iter().flatten() {
+            plan.items.extend(part.items);
+            plan.owner_paths.extend(part.owner_paths);
+            plan.rip_folds.extend(part.rip_folds);
+            plan.local_versions.extend(part.local_versions);
+            plan.excluded.extend(part.excluded);
+            plan.superseded.extend(part.superseded);
+            plan.unlisted.extend(part.unlisted);
+            plan.inaccessible.extend(part.inaccessible);
+        }
+        (!run.cancel.is_cancelled()).then_some(plan)
     }
 
     /// Refreshes the box sets of each Collections (`boxsets`) library in
@@ -7658,10 +7702,11 @@ impl LibraryScanner {
         let targeted = |item: &Planned| scope.is_some_and(|scope| scope.is_requested(item));
         // Whether the closing passes draw generated Primaries at all.
         let has_image_providers = self.dynamic_image_providers().is_some();
-        // The folders left to a refresh served between two items. Only a
-        // plain library validation takes a folder's refresh: a refresh that
-        // goes as far does all of its work there, and upstream's refresh
-        // queue runs beside a validation, never beside another refresh.
+        // The folders left to a refresh served between two items. Any scan
+        // serves an Identify's; only a plain library validation takes
+        // another folder's refresh: one that goes as far does all of its work
+        // there, and upstream's refresh queue runs beside a validation, never
+        // beside another refresh.
         let mut handed = HandedOver::default();
         // The others that failed: an earlier scan stored their row, and this
         // one did not write it.
@@ -8027,9 +8072,10 @@ impl LibraryScanner {
                         || playlist_xml.as_ref().is_some_and(|xml| xml.locked),
                     xml: playlist_xml,
                     stamp: playlist_stamp,
+                    edit_mark: stored_rows.edit_mark,
                 };
                 // Unstamped, so the next scan reads it again.
-                if let Err(err) = Box::pin(self.read_playlist(due, key_folders)).await {
+                if let Err(err) = Box::pin(self.read_playlist(due, key_folders, run.edits)).await {
                     art_cache.skipped.note(item.id, &err);
                     outcome.skipped += 1;
                     if targeted(item) {
@@ -8168,16 +8214,6 @@ impl LibraryScanner {
         }
         art_cache.skipped.report("library walk");
         probes.abort();
-        // What an unfinished refresh left is not known, so all of its folder,
-        // though it may be a new item alone. The next scan goes over it.
-        if handed.unfinished {
-            left_as_stored.extend(&handed.ids);
-        }
-        // Every copy of an item that lies in two libraries, not only the one
-        // refreshed: either library may be removed, and the other one's record
-        // alone then lets its files be deleted.
-        let left = planned.iter().filter(|p| left_as_stored.contains(&p.id));
-        not_rewritten.extend(left.filter_map(|p| p.ancestors.first()));
         // After every row is saved, so each version is stored, and before
         // the prune, whose delete follows `OwnerId`.
         resolved_groups.retain(|(primary, versions)| {
@@ -8194,8 +8230,32 @@ impl LibraryScanner {
         self.copy_to_owned_videos(&owners, |owner| PathScope::found_extras_of(scope, owner))
             .await;
         outcome.skipped += self.refresh_late_playlists(run, handed.unfinished).await;
-        let touched = Box::pin(self.serve_lane_reach(run)).await;
+        let touched = Box::pin(self.serve_walk(
+            run,
+            &planned,
+            WalkEnd {
+                superseded: &mut refresh.superseded,
+                released: &mut released,
+                owners: &mut owners,
+                added: &mut items_added,
+                updated: &mut items_updated,
+                handed: &mut handed,
+                skipped: &mut outcome.skipped,
+            },
+        ))
+        .await;
         work.served(&touched);
+        // What an unfinished refresh left is not known, so all of its folder,
+        // though it may be a new item alone. The next scan goes over it. After
+        // one served just now, a row of a file that is gone may be left.
+        if handed.unfinished {
+            left_as_stored.extend(&handed.ids);
+        }
+        // Every copy of an item that lies in two libraries, not only the one
+        // refreshed: either library may be removed, and the other one's record
+        // alone then lets its files be deleted.
+        let left = planned.iter().filter(|p| left_as_stored.contains(&p.id));
+        not_rewritten.extend(left.filter_map(|p| p.ancestors.first()));
         // What this scan did not go over itself it does not judge: the
         // refresh of the folder removed what is gone there.
         unlisted.append(&mut handed.roots);

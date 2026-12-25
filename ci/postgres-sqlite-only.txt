@@ -72,20 +72,6 @@ ferrofin-core adoption_repairs::tests::owner_id_relationships_are_repaired_like_
 ferrofin-core adoption_repairs::tests::the_12_x_shape_is_left_alone  # a repair of an adopted SQLite file
 ferrofin-core adoption_repairs::tests::version_links_are_backfilled_from_primary_version_id_once  # a repair of an adopted SQLite file
 ferrofin-core adoption_repairs::virtual_path_tests::*  # a repair of an adopted SQLite file
-ferrofin-core backup::tests::a_create_sweeps_the_scratch_files_an_interrupted_one_left  # a backup archives an SQLite file, until gl-652
-ferrofin-core backup::tests::a_create_whose_caller_went_away_still_holds_the_permit  # a backup archives an SQLite file, until gl-652
-ferrofin-core backup::tests::a_failed_snapshot_is_removed  # a backup archives an SQLite file, until gl-652
-ferrofin-core backup::tests::a_second_concurrent_create_is_refused  # a backup archives an SQLite file, until gl-652
-ferrofin-core backup::tests::an_unreadable_backups_directory_fails_the_listing  # a backup archives an SQLite file, until gl-652
-ferrofin-core backup::tests::create_is_refused_below_the_free_space_floor  # a backup archives an SQLite file, until gl-652
-ferrofin-core backup::tests::create_is_refused_while_a_library_scan_runs  # a backup archives an SQLite file, until gl-652
-ferrofin-core backup::tests::create_list_manifest_and_restore  # a backup archives an SQLite file, until gl-652
-ferrofin-core backup::tests::creating_a_backup_goes_through_the_blocking_pool  # a backup archives an SQLite file, until gl-652
-ferrofin-core backup::tests::listing_keeps_directory_order_and_matches_zip_exactly  # a backup archives an SQLite file, until gl-652
-ferrofin-core backup::tests::manifest_and_restore_read_the_archive_on_the_blocking_pool  # a backup archives an SQLite file, until gl-652
-ferrofin-core backup::tests::manifest_answers_as_upstream  # a backup archives an SQLite file, until gl-652
-ferrofin-core backup::tests::restore_answers_as_upstream  # a backup archives an SQLite file, until gl-652
-ferrofin-core backup::tests::restore_refuses_an_archive_from_a_newer_schema  # a backup archives an SQLite file, until gl-652
 ferrofin-core collections_library::tests::a_box_set_with_no_folder_gets_the_folder_and_id_a_create_gives  # start-up repair; PostgreSQL skips it (gl-641)
 ferrofin-core collections_library::tests::a_box_set_with_no_folder_goes_in_the_folder_a_create_finds  # start-up repair; PostgreSQL skips it (gl-641)
 ferrofin-core collections_library::tests::a_failed_box_set_move_is_undone_and_retried_on_the_next_boot  # start-up repair; PostgreSQL skips it (gl-641)
@@ -340,8 +326,7 @@ ferrofin-server::playlist_items a_start_expands_the_containers_an_older_ferrofin
 ferrofin-server::playlist_xml the_first_boot_restores_an_emptied_10_11_playlist_before_rewriting_its_file  # a repair of an adopted SQLite file
 ferrofin-server::playlist_xml the_first_boot_writes_the_playlists_folders_files_from_the_database  # start-up repair; PostgreSQL skips it (gl-2287)
 ferrofin-server::request_statements *  # matches the text of SQLite's statements; gl-1534 compares what requests do on PostgreSQL
-ferrofin-server::restart a_set_up_server_refuses_a_missing_database_until_a_restore_brings_it_back  # a backup archives an SQLite file, until gl-652
-ferrofin-server::restart backup_restore_applies_on_the_in_process_restart  # a backup archives an SQLite file, until gl-652
+ferrofin-server::restart a_set_up_server_refuses_a_missing_database_until_a_restore_brings_it_back  # deletes the SQLite file a start looks for; postgres_backup::an_archive_restores_into_an_empty_database_and_into_sqlite has the same on PostgreSQL
 ferrofin-server::scan_item_data_cleanup boot_repairs_delete_the_folders_of_the_rows_they_delete  # start-up repairs (cleanup_orphaned_extras, fix_owner_id_relationships); PostgreSQL skips them, and no database that needs them gets there (gl-641)
 ferrofin-server::scan_item_data_cleanup the_first_boot_sweeps_extracted_data_no_item_owns  # start-up repair (cleanup_orphaned_external_data); PostgreSQL skips it (gl-641)
 ferrofin-server::scan_statements *  # matches the text of SQLite's statements; gl-2284 compares what scans do on PostgreSQL

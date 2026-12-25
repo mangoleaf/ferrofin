@@ -7,6 +7,9 @@ use std::time::Duration;
 
 use ferrofin_server::config::{Cli, Config, OFFLINE_PROVIDER_URL, ProviderEndpoints};
 
+#[cfg(unix)]
+#[path = "support/binary.rs"]
+mod binary;
 #[path = "support/boot.rs"]
 mod boot;
 
@@ -816,6 +819,118 @@ async fn backup_restore_applies_on_the_in_process_restart() {
         .expect("join task")
         .expect("server thread did not panic")
         .expect("run exits cleanly");
+}
+
+/// The server's binary on the SQLite database of `data_dir`, once it answers, and
+/// where; what it logs goes to `log`.
+#[cfg(unix)]
+async fn start_binary(
+    client: &reqwest::Client,
+    data_dir: &std::path::Path,
+    log: &std::path::Path,
+) -> (binary::Child, String) {
+    let (port, name) = (free_port(), unique_name("ferrofin-killed-restore"));
+    let output = std::fs::File::create(log).expect("log");
+    let mut server = binary::Child(
+        binary::ferrofin(data_dir)
+            .args(["--bind", "127.0.0.1", "--port", &port.to_string()])
+            .env("FERROFIN_SERVER_NAME", &name)
+            .env("FERROFIN_ADMIN_USER", ADMIN_USER)
+            .env("FERROFIN_ADMIN_PASSWORD", ADMIN_PASSWORD)
+            // It would decide what is logged.
+            .env_remove("RUST_LOG")
+            .stderr(output.try_clone().expect("log"))
+            .stdout(output)
+            .spawn()
+            .expect("start ferrofin-server"),
+    );
+    let base = format!("http://127.0.0.1:{port}");
+    let deadline = std::time::Instant::now() + STARTUP_DEADLINE;
+    while !is_up(client, &base, &name).await {
+        assert!(std::time::Instant::now() < deadline, "it never answered");
+        assert!(
+            server.0.try_wait().expect("status").is_none(),
+            "it did not start: {}",
+            std::fs::read_to_string(log).expect("log")
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    (server, base)
+}
+
+/// A restore that is killed while it extracts the archive has replaced nothing. The
+/// next start serves what was there, and its log says what became of the restore.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_killed_while_it_extracts_does_not_stop_the_next_start() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (data_dir, log) = (tmp.path().join("data"), tmp.path().join("log"));
+    // The archive's last two files.
+    let [before, last] = ["collections/before", "playlists/last"].map(|file| {
+        let file = data_dir.join("data").join(file);
+        std::fs::create_dir_all(file.parent().expect("a folder")).expect("mkdir");
+        std::fs::write(&file, "").expect("write");
+        file
+    });
+    let client = reqwest::Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .expect("client");
+    let (server, base) = start_binary(&client, &data_dir, &log).await;
+    let tok = token(&client, &base).await;
+    let (st, manifest) = post_json(
+        &client,
+        &base,
+        "/Backup/Create",
+        &tok,
+        &serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(st, 200, "{manifest}");
+    let branding = serde_json::json!({"LoginDisclaimer": "after", "SplashscreenEnabled": false});
+    let user = serde_json::json!({"Name": "after", "Password": "pw"});
+    let changes = [
+        ("/System/Configuration/Branding", &branding),
+        ("/Users/New", &user),
+    ];
+    for (path, change) in changes {
+        let (st, answer) = post_json(&client, &base, path, &tok, change).await;
+        assert!(st < 300, "{path}: {st} {answer}");
+    }
+
+    // The restore stops at its last file: nobody reads this pipe.
+    let pipe = format!("{}.restore-tmp", last.display());
+    let name = std::ffi::CString::new(pipe).expect("a path");
+    // SAFETY: a valid path, which `name` outlives.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let archive = serde_json::json!({"ArchiveFileName": manifest["Path"]});
+    let (st, _) = post_json(&client, &base, "/Backup/Restore", &tok, &archive).await;
+    assert_eq!(st, 204);
+    let extracted = before.with_file_name("before.restore-tmp");
+    let deadline = std::time::Instant::now() + STARTUP_DEADLINE;
+    while !extracted.exists() {
+        assert!(std::time::Instant::now() < deadline, "never extracted");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(server);
+    let warning = "a restore was stopped before it was done";
+    let first_log = std::fs::read_to_string(&log).expect("log");
+    assert!(!first_log.contains(warning), "{first_log}");
+
+    let (server, base) = start_binary(&client, &data_dir, &log).await;
+    let tok = token(&client, &base).await;
+    let users = get_json(&client, &base, "/Users", &tok).await;
+    let users = users.as_array().expect("users");
+    assert!(
+        users.iter().any(|user| user["Name"] == "after"),
+        "{users:?}"
+    );
+    let branding = get_json(&client, &base, "/Branding/Configuration", &tok).await;
+    assert_eq!(branding["LoginDisclaimer"], "after");
+    drop(server);
+    let log = std::fs::read_to_string(&log).expect("log");
+    let warned = log.lines().find(|line| line.contains(warning)).expect(&log);
+    assert!(warned.contains("ferrofin.db.restore-tmp"), "{warned}");
 }
 
 /// `Program.StartApp` checks the server's directories first (Ferrofin, once

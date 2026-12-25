@@ -30,6 +30,7 @@ use ferrofin_model::media_info::{LiveStreamRequest, MediaProtocol, TransportStre
 use uuid::Uuid;
 
 use ferrofin_traits::error::ServiceError;
+use ferrofin_traits::held_live_stream::HeldLiveStream;
 use ferrofin_traits::library::{LibraryManager, MediaSourceManager, ScanTarget};
 use ferrofin_traits::media_encoding::MediaEncoder;
 use ferrofin_traits::persistence::{
@@ -2156,16 +2157,41 @@ impl MediaSourceManager for FerrofinMediaSourceManager {
         if let (Some(live_tv), Some(token)) = (self.live_tv.as_ref(), token)
             && let Some((channel_id, media_source_id)) = parse_live_tv_open_token(token)
         {
-            let mut source = live_tv
-                .open_channel_stream(channel_id, media_source_id.as_deref())
-                .await?;
+            // On a task of its own: a connect dropped halfway would leave the
+            // tuner to nobody. The hold closes the stream for a caller that
+            // stops waiting, now or during the probe; upstream registers it
+            // before the probe too.
+            let (this, live_tv) = (self.clone(), Arc::clone(live_tv));
+            let opening = async move {
+                let mut source = live_tv
+                    .open_channel_stream(channel_id, media_source_id.as_deref())
+                    .await?;
+                set_live_tv_key_properties(&mut source);
+                let live_id = source.live_stream_id.clone().ok_or_else(|| {
+                    ServiceError::backend("the opened channel has no live stream id")
+                })?;
+                this.open_streams
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .entry(stream_key(&live_id))
+                    .or_insert_with(|| source.clone());
+                Ok::<_, ServiceError>((source, HeldLiveStream::of(Arc::new(this), live_id)))
+            };
+            let (answer, opened) = tokio::sync::oneshot::channel();
+            tokio::spawn(tracing::Instrument::in_current_span(async move {
+                if let Err(Err(error)) = answer.send(opening.await) {
+                    // Nobody waits for it any more, so nobody else logs it.
+                    tracing::warn!(item_id = %channel_id, %error, "a live stream its viewer left did not open");
+                }
+            }));
+            let (mut source, held) = opened
+                .await
+                .map_err(|_| ServiceError::backend("opening the live stream was stopped"))??;
             // Validate that this is actually possible.
             if source.supports_direct_stream {
                 source.supports_direct_stream =
                     supports_direct_stream(source.path.as_deref(), source.protocol);
             }
-            set_live_tv_key_properties(&mut source);
-            let live_id = source.live_stream_id.clone().unwrap_or_default();
             // Either the tuner already knows its streams (or forbids probing),
             // or the probe fills them in — never both, and a failed probe falls
             // back to the tuner's own info (C# `OpenLiveStreamInternal`).
@@ -2187,7 +2213,8 @@ impl MediaSourceManager for FerrofinMediaSourceManager {
             self.open_streams
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(stream_key(&live_id), source.clone());
+                .insert(stream_key(held.id()), source.clone());
+            held.keep();
             return Ok(source);
         }
 
@@ -3253,6 +3280,10 @@ mod tests {
         more_sources: Vec<MediaSourceInfo>,
         /// The file a capture is writing, if any.
         recording: Option<String>,
+        /// How long the tuner takes to answer an open.
+        connect: std::time::Duration,
+        /// Whether an opened stream is worth probing, which waits first.
+        probes: bool,
     }
 
     #[async_trait]
@@ -3447,6 +3478,7 @@ mod tests {
             channel_id: Uuid,
             media_source_id: Option<&str>,
         ) -> Result<MediaSourceInfo, ServiceError> {
+            tokio::time::sleep(self.connect).await;
             let mut source = self.get_channel_media_sources(channel_id).await?.remove(0);
             source.open_token = None;
             source.path =
@@ -3456,8 +3488,7 @@ mod tests {
                 "servicekey_{}",
                 media_source_id.unwrap_or("source-1")
             ));
-            // The fake has no tuner to probe, so skip the probe branch.
-            source.supports_probing = false;
+            source.supports_probing = self.probes;
             Ok(source)
         }
         async fn close_channel_stream(&self, live_stream_id: &str) -> Result<bool, ServiceError> {
@@ -3959,6 +3990,70 @@ mod tests {
         );
         mgr.close_live_stream(&live_id).await.expect("close");
         assert!(mgr.get_live_stream(&live_id).await.is_err());
+    }
+
+    /// A viewer who leaves during the connect, or during the wait before the
+    /// probe, never learns the stream's id, so no close is coming from them.
+    #[rstest::rstest]
+    #[case::connecting(FakeLiveTv { connect: std::time::Duration::from_millis(50), ..Default::default() })]
+    #[case::waiting_to_probe(FakeLiveTv { probes: true, ..Default::default() })]
+    #[tokio::test]
+    async fn an_open_its_viewer_leaves_releases_the_tuner(#[case] live_tv: FakeLiveTv) {
+        let db = test_db().await;
+        let live_tv = Arc::new(live_tv);
+        let mgr = manager(&db).with_live_tv(Arc::clone(&live_tv) as Arc<_>);
+        leave_while_opening(&mgr, &live_tv).await;
+        assert!(mgr.open_streams.lock().expect("lock").is_empty());
+    }
+
+    /// One who leaves a channel another viewer watches takes only their own
+    /// place on it.
+    #[tokio::test]
+    async fn an_open_its_viewer_leaves_keeps_the_other_viewers_stream() {
+        let db = test_db().await;
+        let live_tv = Arc::new(FakeLiveTv {
+            connect: std::time::Duration::from_millis(50),
+            remaining_consumers: std::sync::Mutex::new(vec![false]),
+            ..Default::default()
+        });
+        let mgr = manager(&db).with_live_tv(Arc::clone(&live_tv) as Arc<_>);
+        let watched = mgr
+            .open_live_stream(&channel_request())
+            .await
+            .expect("open");
+        leave_while_opening(&mgr, &live_tv).await;
+        let live_id = watched.live_stream_id.as_deref().expect("live stream id");
+        assert_eq!(mgr.get_live_stream(live_id).await.expect("open"), watched);
+    }
+
+    fn channel_request() -> LiveStreamRequest {
+        LiveStreamRequest {
+            open_token: Some(format!(
+                "{}_LiveTvChannel_{}_source-1",
+                live_tv_provider_key(),
+                Uuid::from_u128(0x77A).simple()
+            )),
+            ..Default::default()
+        }
+    }
+
+    /// Starts an open, drops it 10 ms later and waits for the tuner's close.
+    async fn leave_while_opening(mgr: &FerrofinMediaSourceManager, live_tv: &FakeLiveTv) {
+        let request = channel_request();
+        let hung_up = tokio::time::timeout(
+            std::time::Duration::from_millis(10),
+            mgr.open_live_stream(&request),
+        );
+        assert!(hung_up.await.is_err(), "the open must still be running");
+
+        let closed = || live_tv.closed.lock().expect("lock").clone();
+        for _ in 0..1000 {
+            if !closed().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(closed(), ["servicekey_source-1"], "the tuner was left open");
     }
 
     #[tokio::test]
