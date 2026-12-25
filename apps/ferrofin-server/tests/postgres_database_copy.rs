@@ -26,6 +26,9 @@ use binary::{
 };
 use boot::free_port;
 
+/// What a server on PostgreSQL leaves in its data directory.
+const MARKER: &str = "ferrofin-on-postgresql";
+
 /// `database copy --to postgres` of `data_dir` into the database `target` names.
 fn to_postgres(data_dir: &Path, target: &PostgresSettings) -> Command {
     let mut command = ferrofin(data_dir);
@@ -189,6 +192,10 @@ async fn an_install_moves_to_postgresql_and_back() {
         free_port(),
     ));
     assert!(!database.exists(), "it ran on PostgreSQL alone");
+    // Without the settings it would make a new, empty database.
+    let text = no_start(&data_dir);
+    assert!(text.contains("last ran on a PostgreSQL database"), "{text}");
+    assert!(!database.exists() && data_dir.join(MARKER).exists());
     // What a killed copy left is replaced, not taken for a database.
     std::fs::write(data_dir.join("ferrofin.db.partial"), "half").expect("write");
     let text = succeed(&mut to_sqlite(&data_dir, &target.settings));
@@ -197,6 +204,7 @@ async fn an_install_moves_to_postgresql_and_back() {
         "{text}"
     );
     assert!(!data_dir.join("ferrofin.db.partial").exists());
+    assert!(!data_dir.join(MARKER).exists(), "the copy is the database");
     let mode = std::fs::metadata(&database)
         .expect("metadata")
         .permissions();
@@ -265,22 +273,80 @@ async fn a_killed_copy_leaves_nothing() {
     succeed(&mut to_postgres(&data_dir, &target.settings));
 }
 
-/// `command`, unable to write a file of the size the empty tables take.
-fn on_a_full_disk(command: &Command) -> Command {
-    // A write past the limit fails, once the signal that would end the process is
-    // ignored.
-    let mut limited = Command::new("bash");
-    limited
-        .args(["-c", r#"trap '' XFSZ; ulimit -f 512; exec "$0" "$@""#])
+/// `command`, run by `program` with `args` before it.
+fn run_by(program: &str, args: &[&str], command: &Command) -> Command {
+    let mut outer = Command::new(program);
+    outer
+        .args(args)
         .arg(command.get_program())
         .args(command.get_args());
     for (key, value) in command.get_envs() {
         match value {
-            Some(value) => limited.env(key, value),
-            None => limited.env_remove(key),
+            Some(value) => outer.env(key, value),
+            None => outer.env_remove(key),
         };
     }
-    limited
+    outer
+}
+
+/// `command`, unable to write a file of the size the empty tables take.
+fn on_a_full_disk(command: &Command) -> Command {
+    // A write past the limit fails, once the signal that would end the process is
+    // ignored.
+    let script = r#"trap '' XFSZ; ulimit -f 512; exec "$0" "$@""#;
+    run_by("bash", &["-c", script], command)
+}
+
+/// What a server on `data_dir` without its PostgreSQL settings says when it does not
+/// start.
+fn no_start(data_dir: &Path) -> String {
+    let mut command = ferrofin(data_dir);
+    command
+        .args(["--bind", "127.0.0.1"])
+        .env(PORT, free_port().to_string());
+    // One that starts is stopped, and says nothing a test looks for.
+    let limit = boot::STARTUP_DEADLINE.as_secs().to_string();
+    fail(&mut run_by("timeout", &[&limit], &command))
+}
+
+/// A server that ran on PostgreSQL does not start on the old SQLite database, nor is
+/// that copied: not before its file in the data directory is deleted.
+#[test]
+fn a_start_without_the_postgresql_settings_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir(&data_dir).expect("create");
+    stop(start(&data_dir));
+    let (marker, database) = (data_dir.join(MARKER), data_dir.join("ferrofin.db"));
+    // What a start on PostgreSQL leaves, and a restore scheduled there, which would
+    // replace the SQLite database.
+    std::fs::write(&marker, "").expect("write");
+    let restore = data_dir.join("data/backups/restore-pending");
+    std::fs::create_dir_all(restore.parent().expect("a parent")).expect("create");
+    std::fs::write(&restore, "none.zip").expect("write");
+    let before = std::fs::read(&database).expect("read");
+
+    let mut copy = ferrofin(&data_dir);
+    copy.args(["database", "copy", "--to", "postgres", "--to-host", "x"])
+        .args(["--to-user", "x", "--to-name", "x"])
+        .env(PORT, free_port().to_string());
+    for text in [no_start(&data_dir), fail(&mut copy)] {
+        for part in [
+            "this data directory's server last ran on a PostgreSQL database",
+            "FERROFIN_DATABASE_BACKEND=postgres",
+            "`ferrofin-server database copy --to sqlite`",
+            &format!("delete {}", marker.display()),
+            &database.display().to_string(),
+        ] {
+            assert!(text.contains(part), "{part}\n{text}");
+        }
+    }
+    assert!(marker.exists() && restore.exists());
+    assert_eq!(std::fs::read(&database).expect("read"), before);
+
+    std::fs::remove_file(&restore).expect("remove");
+    std::fs::remove_file(&marker).expect("remove");
+    stop(start(&data_dir));
 }
 
 /// A SQLite file that cannot grow any further, as on a full disk: the command
@@ -295,6 +361,8 @@ async fn a_full_disk_leaves_no_file() {
     let target = server.create("").await;
     succeed(&mut to_postgres(&data_dir, &target.settings));
     move_away(&data_dir);
+    let marker = data_dir.join(MARKER);
+    std::fs::write(&marker, "").expect("write");
 
     let text = fail(&mut on_a_full_disk(&to_sqlite(&data_dir, &target.settings)));
     assert!(
@@ -313,7 +381,9 @@ async fn a_full_disk_leaves_no_file() {
         .filter(|name| name.starts_with("ferrofin.db"))
         .collect();
     assert_eq!(left, Vec::<String>::new());
+    assert!(marker.exists(), "no copy to start on");
     succeed(&mut to_sqlite(&data_dir, &target.settings));
+    assert!(!marker.exists());
 }
 
 /// The command refuses a data directory whose server is running, in its own

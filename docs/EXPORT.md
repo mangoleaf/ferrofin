@@ -132,8 +132,9 @@ container reaches PostgreSQL on.
 
 - **Without those settings it refuses.** A server on PostgreSQL leaves the file
   `ferrofin-on-postgresql` in the data directory, and while it is there the command does not
-  export a SQLite database, which could be the old one from before the move. A start on SQLite
-  removes the file. With the settings, the export leaves out an old SQLite database in the data
+  export a SQLite database, which could be the old one from before the move.
+  [`database copy --to sqlite`](CONFIG.md#copying-the-database-to-postgresql-and-back) removes the
+  file. With the settings, the export leaves out an old SQLite database in the data
   directory, and `config.toml` and the password file, which can hold the database's password.
   Before it copies anything, it prints which database it reads.
 - **PostgreSQL is only read.** The export refuses while a Ferrofin server runs on that database,

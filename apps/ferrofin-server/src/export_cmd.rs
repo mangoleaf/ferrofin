@@ -220,7 +220,11 @@ impl Database {
     /// warned about, which can be about the ones that name it.
     fn of(config: &Config) -> anyhow::Result<Self> {
         if config.database.backend == DatabaseBackend::Sqlite {
-            last_backend::refuse_export_of_sqlite(config)?;
+            last_backend::refuse_sqlite(config).map_err(|error| {
+                ferrofin_db::DbError::ExportRefused {
+                    reason: format!("{error:#}"),
+                }
+            })?;
             return Ok(Self::Sqlite(config.database_path()));
         }
         for warning in &config.load_warnings {

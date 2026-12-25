@@ -12,9 +12,6 @@ use sqlx::PgConnection;
 
 use super::*;
 
-/// What a server on PostgreSQL leaves in its data directory.
-const MARKER: &str = "ferrofin-on-postgresql";
-
 /// Enough rows that each step of the export takes a while, in a table whose shape
 /// it changes.
 const MANY_ROWS: &str = r#"
@@ -196,14 +193,12 @@ async fn an_install_on_postgresql_is_exported() {
         assert!(data_dir.join(file).exists() && !out.join(file).exists());
     }
 
-    // The way in steps, whose start on SQLite is the last word on what the server
-    // runs on.
+    // The way in steps.
     move_away(&data_dir);
     std::fs::remove_file(data_dir.join("jellyfin.db")).expect("remove");
     std::fs::remove_file(bootstrap).expect("remove");
     succeed(&mut to_sqlite(&data_dir, &target.settings));
     stop(start(&data_dir));
-    assert!(!data_dir.join(MARKER).exists());
     let steps = dir.path().join("steps");
     let text = succeed(&mut into(ferrofin(&data_dir), &steps));
     assert!(
@@ -291,8 +286,8 @@ async fn an_export_from_postgresql_is_refused_before_it_writes() {
     );
 }
 
-/// Whoever goes back to the old SQLite file on purpose starts the server on it, and
-/// then exports that file.
+/// Whoever goes back to the old SQLite file on purpose deletes the server's file, and
+/// then exports that database.
 #[tokio::test]
 async fn an_install_back_on_its_old_sqlite_file_is_exported() {
     let Some(server) = TestServer::from_env() else {
@@ -301,9 +296,7 @@ async fn an_install_back_on_its_old_sqlite_file_is_exported() {
     let dir = tempfile::tempdir().expect("tempdir");
     let target = server.create("").await;
     let data_dir = on_postgresql(dir.path(), &target.settings).await;
-    assert!(data_dir.join(MARKER).exists());
-    stop(start(&data_dir));
-    assert!(!data_dir.join(MARKER).exists());
+    std::fs::remove_file(data_dir.join(MARKER)).expect("remove");
     let text = succeed(&mut into(ferrofin(&data_dir), &dir.path().join("out")));
     let database = data_dir.join("ferrofin.db");
     assert!(

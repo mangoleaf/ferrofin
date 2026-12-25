@@ -2141,11 +2141,6 @@ mod tests {
             .expect("database opens and migrates");
         assert!(data_dir.exists(), "data dir created");
         assert!(cfg.database_path().exists(), "sqlite file created");
-        // A start here ends what a start on PostgreSQL recorded.
-        let marker = crate::last_backend::marker(&cfg);
-        std::fs::write(&marker, "").unwrap();
-        let _db = open_database(&cfg).await.expect("it opens again");
-        assert!(!marker.exists(), "the server runs on SQLite");
     }
 
     /// With `postgres` the server looks there, and creates no SQLite file when it
