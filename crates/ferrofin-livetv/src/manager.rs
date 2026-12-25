@@ -13434,16 +13434,10 @@ mod tests {
     async fn a_second_timer_for_the_same_programme_is_a_conflict_until_the_first_is_cancelled() {
         let dir = tempfile::tempdir().expect("temp dir");
         let mgr = manager_with_dvr(dir.path()).await;
-        let program = now_playing(&mgr).await;
-        let program_id = Uuid::parse_str(&program.id).expect("guid");
-        // A timer far enough out that it never fires during the test.
-        let mut defaults = mgr
-            .get_new_timer_defaults(Some(program_id))
-            .await
-            .expect("defaults");
-        defaults.base.start_date = chrono::Utc::now() + chrono::Duration::hours(6);
-        defaults.base.end_date = chrono::Utc::now() + chrono::Duration::hours(7);
-        let timer = timer_from_defaults(&defaults);
+        // A programme far enough out that its timer never fires during the
+        // test: a timer takes its programme's start, whatever the body says.
+        let later = airings_of(&mgr, "Later").await.remove(0);
+        let timer = timer_from_defaults(&defaults_for(&mgr, &later).await);
 
         let id = mgr.create_timer(timer.clone()).await.expect("create");
         assert_ne!(id, "");
@@ -14441,8 +14435,10 @@ mod tests {
             base: BaseTimerInfoDto {
                 channel_id: ch,
                 name: Some("Record the news".to_owned()),
-                start_date: parse_dt("2026-07-25T06:00:00Z").unwrap(),
-                end_date: parse_dt("2026-07-25T07:00:00Z").unwrap(),
+                // Not yet due: a timer whose programme has ended fires at once
+                // and is deleted.
+                start_date: Utc::now() + chrono::Duration::hours(6),
+                end_date: Utc::now() + chrono::Duration::hours(7),
                 ..BaseTimerInfoDto::default()
             },
             ..TimerInfoDto::default()
