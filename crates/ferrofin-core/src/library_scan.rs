@@ -9552,7 +9552,6 @@ impl LibraryScanner {
                     || plan.requires_refresh),
             replace_all: options.replace_all_metadata,
             naming,
-            remote_answered: has_remote_metadata,
         };
         // The season date fields this pass's readers and providers answered
         // with (the row starts without the resolver's guesses): a value they
@@ -24051,11 +24050,6 @@ struct SaveFacts<'a> {
     /// How an episode's path is read for its numbers: its series' display
     /// order and the library holding it.
     naming: EpisodeNaming<'a>,
-    /// A remote provider answered with metadata. A season's or an
-    /// episode's put the number it was looked up by on its result (TMDB's
-    /// `IndexNumber = info.IndexNumber`); Ferrofin's fetchers leave that to
-    /// the merge ([`merge_onto_stored`]).
-    remote_answered: bool,
     /// The stored row's new `DateCreated`, when its file changed on disk
     /// under "Use file creation date" ([`RefreshContext::redated`]). Set
     /// before the merge, as `BeforeSave` runs before the providers: an NFO
@@ -24937,18 +24931,6 @@ fn merge_onto_stored(
     let mut row = stored.clone();
     if !locked {
         let mut temp = MetadataResult::of(scanned.clone());
-        // The number the lookup read — the stored row's after
-        // `BeforeMetadataRefresh` — is on a season's or an episode's remote
-        // result, so a replace keeps it.
-        if facts.remote_answered
-            && temp.item.index_number.is_none()
-            && matches!(
-                item_type_lookup::kind_from_type_name(&stored.type_),
-                Some(BaseItemKind::Season | BaseItemKind::Episode)
-            )
-        {
-            temp.item.index_number = stored.index_number;
-        }
         // With `keep_existing`, "add existing metadata to provider result if
         // it does not exist there" (`MergeData(metadata, temp, [], false,
         // false)`) fills all of these from the stored row.
@@ -24960,6 +24942,26 @@ fn merge_onto_stored(
             // episode under a replace, the path's).
             if temp.item.parent_index_number.is_none() {
                 temp.item.parent_index_number = parent_index;
+            }
+            // The number and range end the lookup read (the stored row's
+            // after `BeforeMetadataRefresh`, for an episode its file name's)
+            // are on a season's or an episode's remote result (TMDB's
+            // `IndexNumber = info.IndexNumber`), so a replace keeps them.
+            // ACCEPTED DIVERGENCE (owner decision 2026-12-24, gl-2295): it
+            // keeps them too when only the probe or an NFO answered, where
+            // upstream's merge erases what neither names.
+            if matches!(
+                item_type_lookup::kind_from_type_name(&stored.type_),
+                Some(BaseItemKind::Season | BaseItemKind::Episode)
+            ) {
+                if temp.item.index_number.is_none() {
+                    temp.item.index_number = stored.index_number;
+                }
+                if let Some(end) = index_number_end(stored)
+                    && index_number_end(&temp.item).is_none()
+                {
+                    set_index_number_end(&mut temp.item, Some(end));
+                }
             }
             for (value, kept) in [
                 (
@@ -35106,7 +35108,6 @@ mod tests {
                 before_refresh: true,
                 replace_all: false,
                 naming: crate::library_scan::EpisodeNaming::default(),
-                remote_answered: false,
                 redated: None,
             },
         )
@@ -35403,7 +35404,6 @@ mod tests {
                 before_refresh: true,
                 replace_all: options.replace_all_metadata,
                 naming: crate::library_scan::EpisodeNaming::default(),
-                remote_answered: answered,
                 redated: None,
             },
         )
@@ -35876,10 +35876,9 @@ mod tests {
             (saved.parent_index_number, saved.index_number),
             (Some(1), Some(3))
         );
-        // An answer that carries no episode number (an NFO without
-        // `<episode>`, no remote provider) clears it under
-        // `RemoveOldMetadata`, as upstream's merge does; the season number
-        // rides on the provider result from the item itself.
+        // An answer that carries no episode number (the probe alone, an NFO
+        // without `<episode>`) leaves the path's, where upstream's merge
+        // clears it.
         let saved = save_in_mode(
             Some(&stored),
             &planned,
@@ -35892,11 +35891,12 @@ mod tests {
         );
         assert_eq!(
             (saved.parent_index_number, saved.index_number),
-            (Some(1), None)
+            (Some(1), Some(3))
         );
+        assert_eq!(saved.sort_name.as_deref(), Some("001 - 0003 - Edited"));
 
-        // A season's number comes back too (its provider answers with the
-        // number it was looked up by); it stays the stored one.
+        // A season's number comes back too, whoever answered; it stays the
+        // stored one.
         let season = BaseItemEntity {
             id: "SEASON".into(),
             type_: "MediaBrowser.Controller.Entities.TV.Season".into(),
@@ -35910,18 +35910,49 @@ mod tests {
             overview: Some("Stored".into()),
             ..season.clone()
         };
+        for answered in [true, false] {
+            let saved = save_in_mode(
+                Some(&stored),
+                &season,
+                |_, _| {},
+                &[],
+                true,
+                &dashboard("replace"),
+                false,
+                answered,
+            );
+            assert_eq!(saved.index_number, Some(4), "answered {answered}");
+            assert_eq!(saved.overview, None, "the rest is cleared");
+        }
+    }
+
+    /// A multi-episode file keeps its range end through a replace, whoever
+    /// answered: TheMovieDb's result carries the one it was looked up by
+    /// (`IndexNumberEnd = info.IndexNumberEnd`, `TmdbEpisodeProvider.cs:182`).
+    #[rstest::rstest]
+    #[case::remote_answered(true)]
+    #[case::probe_alone(false)]
+    fn a_replace_keeps_a_multi_episode_files_range_end(#[case] answered: bool) {
+        let planned = BaseItemEntity {
+            path: Some("/tv/Show/Season 01/Show S01E01-E02.mkv".into()),
+            ..planned_episode(1)
+        };
+        let stored = BaseItemEntity {
+            data: Some(r#"{"IndexNumberEnd":2}"#.into()),
+            ..planned.clone()
+        };
         let saved = save_in_mode(
             Some(&stored),
-            &season,
+            &planned,
             |_, _| {},
             &[],
-            false,
+            true,
             &dashboard("replace"),
             false,
-            true,
+            answered,
         );
-        assert_eq!(saved.index_number, Some(4));
-        assert_eq!(saved.overview, None, "the rest is cleared");
+        assert_eq!(saved.index_number, Some(1));
+        assert_eq!(super::index_number_end(&saved), Some(2));
     }
 
     /// `AudioFileProber` under `ReplaceAllMetadata`: the tags replace the
@@ -36789,7 +36820,6 @@ mod tests {
                     before_refresh,
                     replace_all: false,
                     naming: crate::library_scan::EpisodeNaming::default(),
-                    remote_answered: false,
                     redated: None,
                 },
             )
@@ -37408,7 +37438,6 @@ mod tests {
                     before_refresh: true,
                     replace_all: false,
                     naming: crate::library_scan::EpisodeNaming::default(),
-                    remote_answered: false,
                     redated: None,
                 },
             )
@@ -37872,7 +37901,6 @@ mod tests {
                 before_refresh: true,
                 replace_all: false,
                 naming: crate::library_scan::EpisodeNaming::default(),
-                remote_answered: true,
                 redated: None,
             },
         );
@@ -38251,7 +38279,6 @@ mod tests {
                 before_refresh: true,
                 replace_all: false,
                 naming: crate::library_scan::EpisodeNaming::default(),
-                remote_answered: true,
                 redated: None,
             },
         )
@@ -50201,7 +50228,6 @@ mod chapter_image_refresh_tests {
                             before_refresh: false,
                             replace_all: replace,
                             naming: crate::library_scan::EpisodeNaming::default(),
-                            remote_answered: false,
                             redated: None,
                         },
                         None,
@@ -50297,7 +50323,6 @@ mod chapter_image_refresh_tests {
                         before_refresh: false,
                         replace_all: false,
                         naming: crate::library_scan::EpisodeNaming::default(),
-                        remote_answered: false,
                         redated: None,
                     },
                     None,
@@ -50369,7 +50394,6 @@ mod chapter_image_refresh_tests {
                         before_refresh: false,
                         replace_all: false,
                         naming: crate::library_scan::EpisodeNaming::default(),
-                        remote_answered: false,
                         redated: None,
                     },
                     None,
