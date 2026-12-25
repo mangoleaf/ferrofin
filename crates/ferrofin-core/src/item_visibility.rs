@@ -256,7 +256,9 @@ impl ItemVisibility {
     /// `GetLinkedChildren(user)` check against the user's root children
     /// ([`Context::linked_allowed`]); one found in a root's physical tree
     /// (`false`) when it and the folders above it up to the nearest of `roots`
-    /// pass ([`Context::reached`]). An id with no row has no answer.
+    /// pass ([`Context::reached`]), and, with `owners` (it is a link owner the
+    /// walk would descend into), no music album is among those folders. An id
+    /// with no row has no answer.
     ///
     /// # Errors
     /// Returns storage errors or an error for cyclic hierarchy/channel corruption.
@@ -266,6 +268,7 @@ impl ItemVisibility {
         user: &UserEntity,
         roots: &HashSet<Uuid>,
         per_user: &HashSet<Uuid>,
+        owners: bool,
     ) -> Result<HashMap<Uuid, bool>, ServiceError> {
         if found.is_empty() {
             return Ok(HashMap::new());
@@ -297,7 +300,7 @@ impl ItemVisibility {
                 (!per_user.contains(&id) || context.linked_allowed(item, &open)?)
                     && context.visible(item, false)?
             } else {
-                context.reached(item, roots, &mut seen)?
+                context.reached(item, roots, &mut seen, owners)?
             };
             reached.insert(id, kept);
         }
@@ -348,7 +351,7 @@ impl ItemVisibility {
             .collect();
         let found: Vec<(Uuid, bool)> = parents.into_iter().map(|id| (id, false)).collect();
         let reached = self
-            .reached_ids(&found, user, &walked_from, &HashSet::new())
+            .reached_ids(&found, user, &walked_from, &HashSet::new(), false)
             .await?;
         let blocked = |row: &BaseItemEntity| {
             uuid(row.parent_id.as_deref()).is_some_and(|id| reached.get(&id) == Some(&false))
@@ -1461,17 +1464,25 @@ impl Context<'_> {
     /// root's physical tree: `item` and each folder above it, up to the
     /// nearest of `roots`, pass `IsVisible(user)`. A library's physical
     /// folder (a child of the aggregate root), whose children a
-    /// `CollectionFolder` lists as its own, ends the walk untested. `seen`
-    /// keeps each row's answer across calls.
+    /// `CollectionFolder` lists as its own, ends the walk untested. With
+    /// `owner`, `item` is a folder the walk would descend into for its links,
+    /// which a music album above it, up to and including that root, ends:
+    /// `MusicAlbum.GetEligibleChildrenForRecursiveChildren` returns only its
+    /// `Tracks`, and `AddChildrenToList` follows no link below the album.
+    /// `seen` keeps each row's answer across calls.
     fn reached(
         &self,
         item: &BaseItemEntity,
         roots: &HashSet<Uuid>,
         seen: &mut HashMap<Uuid, bool>,
+        owner: bool,
     ) -> Result<bool, ServiceError> {
         let chain = self.chain(item, false)?;
         for (index, row) in chain.iter().enumerate() {
             let id = row_id(row);
+            if owner && index > 0 && kind(row) == BaseItemKind::MusicAlbum {
+                return Ok(false);
+            }
             let library_folder = chain
                 .get(index + 1)
                 .is_some_and(|parent| kind(parent) == BaseItemKind::AggregateFolder);

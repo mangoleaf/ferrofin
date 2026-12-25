@@ -5137,7 +5137,10 @@ macro_rules! instant_mix_tail {
          IsVisibleStandalone), a link owner found in a root's physical tree by \
          IsVisible(user) and Context::reached, every folder above it up to the nearest root \
          passing IsVisible(user) too (a library's physical folder, which a \
-         CollectionFolder's children skip, ends the walk), one batch of reads per level, so a \
+         CollectionFolder's children skip, ends the walk) and no music album among them, that \
+         root included (MusicAlbum.GetEligibleChildrenForRecursiveChildren returns Tracks, which \
+         AddChildrenToList collects following no link below the album, so a playlist file in an \
+         album is never walked), one batch of reads per level, so a \
          hidden one adds neither its members nor what it links, and a dropped one is found \
          again through a root a later level adds. Then walked keeps the songs whose parent \
          passes Context::reached or that a root links, read only for a user whose rating, \
@@ -5176,14 +5179,6 @@ const INSTANT_MIX_FOLDER_WITHOUT_USER: &str = "A folder seed other than a playli
      its songs' genres; upstream's Folder.GetRecursiveChildren throws ArgumentNullException for \
      the null user, a 400 (measured on 12.4 for a series, a season and a library). Jellyfin bug \
      not ported.";
-/// InstantMix walks a link owner inside a music album.
-const INSTANT_MIX_FOLDER_ALBUM_LINK_OWNERS: &str = "A folder seed's walk follows a link owner \
-     (a playlist file, a box set) inside a music album's folder, so the genres of what it links \
-     feed the mix; upstream's MusicAlbum.GetEligibleChildrenForRecursiveChildren returns only \
-     Tracks, the album's physical Audio through AddChildrenToList, which follows no link below \
-     the album, so nothing inside an album is walked as a folder (measured on 12.4: a box set \
-     linking an album whose folder holds an .m3u adds none of the playlist's genres, while one \
-     linking a plain folder holding it does). Fix path: gl-2316.";
 /// The error bodies of the InstantMix rows.
 const INSTANT_MIX_ERROR_BODIES: &str = "The 400 for a nil seed id (upstream's \
      ExceptionMiddleware text/plain \"Error processing request.\") or, on the {itemId} routes, a \
@@ -5193,11 +5188,8 @@ const INSTANT_MIX_ERROR_BODIES: &str = "The 400 for a nil seed id (upstream's \
      (NotFound()'s ProblemDetails) carry Ferrofin's error shape. Fix path: gl-666.";
 
 /// The divergences of the six InstantMix rows whose seed may be any item.
-const INSTANT_MIX_DIVERGENCES: &[&str] = &[
-    INSTANT_MIX_FOLDER_WITHOUT_USER,
-    INSTANT_MIX_FOLDER_ALBUM_LINK_OWNERS,
-    INSTANT_MIX_ERROR_BODIES,
-];
+const INSTANT_MIX_DIVERGENCES: &[&str] =
+    &[INSTANT_MIX_FOLDER_WITHOUT_USER, INSTANT_MIX_ERROR_BODIES];
 
 /// The code path the two item image upload rows share after their binding.
 macro_rules! item_image_upload_tail {
