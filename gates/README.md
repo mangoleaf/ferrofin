@@ -8,7 +8,7 @@ own README defines its numbers:
 | [`verify/`](verify/README.md) | Does a library scan reprocess only what changed? | the image; `ffmpeg` for the scratch clips |
 | [`adoption/`](adoption/README.md) | Does every supported Jellyfin database adopt, intact? | the synthetic fixtures (`adoption/build-fixtures.sh`) |
 | [`parity/`](parity/README.md) | Do Jellyfin and Ferrofin answer jellyfin-web's requests alike? With `--databases`: does Ferrofin answer alike on SQLite and PostgreSQL? | the benchmark corpus, prepared for Jellyfin |
-| [`bench/`](bench/README.md) | How fast, and how much memory, against Jellyfin or the previous release? | the benchmark corpus; idle cores |
+| [`bench/`](bench/README.md) | How fast, and how much memory, against Jellyfin or the previous release? With `--servers ferrofin,ferrofin-postgres`: on PostgreSQL beside SQLite? | the benchmark corpus; idle cores |
 | [`roundtrip/`](roundtrip/README.md) | Does the latest Jellyfin start on what Ferrofin leaves, with what the user did? | the adoption fixtures; the Jellyfin image `UPSTREAM_TAG` names; the PostgreSQL image it pins |
 
 Two gates also run per change. Adoption runs for any change to the migration chain, the adoption gate or the boot

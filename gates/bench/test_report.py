@@ -593,11 +593,12 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(row['ratio'], 2)
         self.assertIn('failed', row['servers']['ferrofin-postgres']['flag'])
 
-    def test_the_benchmarks_postgres_is_the_oldest_that_ci_tests(self):
+    def test_the_benchmarks_postgres_is_the_oldest_that_ci_tests_and_the_round_trips(self):
         root = Path(__file__).parent.parent.parent
         pin = (root/'gates/bench/testdata/postgres-image.txt').read_text().strip()
         oldest = re.search(r'postgres: \[(\d+),', (root/'.github/workflows/ci.yml').read_text()).group(1)
         self.assertRegex(pin, rf'^postgres:{oldest}@sha256:[0-9a-f]{{64}}$')
+        self.assertIn(f'RT_POSTGRES_IMAGE={pin}\n', (root/'gates/roundtrip/lib.sh').read_text())
 
     def test_required_image_failure_withholds_its_screen(self):
         for server in ('jellyfin', 'ferrofin'):

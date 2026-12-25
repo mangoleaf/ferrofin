@@ -21,7 +21,7 @@ postgres_start() {
     (( SECONDS < give_up )) || { FAIL_REASON="PostgreSQL did not accept connections within ${READY_TIMEOUT_S}s"; return 1; }
     sleep 1
   done
-  postgres_docker "$HTTP_TIMEOUT_S" exec "$name" createdb -U "$POSTGRES_USER" "$POSTGRES_DB" >&2 || { FAIL_REASON="cannot create the database"; return 1; }
+  postgres_docker "$READY_TIMEOUT_S" exec "$name" createdb -U "$POSTGRES_USER" "$POSTGRES_DB" >&2 || { FAIL_REASON="cannot create the database"; return 1; }
   postgres_docker "$HTTP_TIMEOUT_S" inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$name" > "$host" ||
     { FAIL_REASON="PostgreSQL has no address"; return 1; }
 }

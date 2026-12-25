@@ -187,7 +187,8 @@ containers_gone() { # no container left in the fake docker, no server process le
 
 @test "run.sh: a ledger entry without a link fails the run before anything boots" {
   mkdir -p repo/gates && cp -r "$PARITY" repo/gates/parity && ln -s "$PARITY/../bench" repo/gates/bench \
-    && ln -s "$PARITY/../lib.sh" repo/gates/lib.sh && ln -s "$PARITY/../isolation.sh" repo/gates/isolation.sh   # the layout run.sh finds its helpers in
+    && ln -s "$PARITY/../lib.sh" repo/gates/lib.sh && ln -s "$PARITY/../isolation.sh" repo/gates/isolation.sh \
+    && ln -s "$PARITY/../postgres.sh" repo/gates/postgres.sh   # the layout run.sh finds its helpers in
   printf 'version = 1\n[[entry]]\nrequest = "a"\npath = "X"\nreason = "no link"\n' > repo/gates/parity/ledger.toml
   run repo/gates/parity/run.sh --testdata td --out out --oracle "$PIN" --ferrofin ferrofin:ok
   [ "$status" -eq 2 ]
@@ -568,7 +569,7 @@ EOS
   run databases postgres:17 --requests "$PARITY/tests/favourite.jsonl"
   [ "$status" -eq 0 ]
   grep -q "^run .*--name parity-database .* postgres:17$" "$FAKE_STATE/calls"
-  grep -q "^run .*--name parity-copy .*/oracle/pristine/config:/config .* ferrofin:ok database copy --to postgres --to-host 172.17.0.9 " "$FAKE_STATE/calls"
+  grep -q "^run .*/oracle/pristine/config:/config .*--name parity-copy ferrofin:ok database copy --to postgres --to-host 172.17.0.9 " "$FAKE_STATE/calls"
   grep -q "^run .*--name parity-ferrofin .*FERROFIN_DATABASE_BACKEND=postgres .*FERROFIN_DATABASE_HOST=172.17.0.9 " "$FAKE_STATE/calls"
   ! grep "^run .*--name parity-oracle " "$FAKE_STATE/calls" | grep -q FERROFIN_DATABASE || false
   [ "$(grep "^run .*--name parity-\(oracle\|ferrofin\) " "$FAKE_STATE/calls" | grep -c "HTTPS_PROXY=http://127.0.0.1:9 ")" = 2 ]   # neither asks the internet
@@ -589,6 +590,14 @@ EOS
   [ "$status" -eq 1 ]
   grep -q "PostgreSQL response" out/report.html
   ! grep -q "Jellyfin response" out/report.html || false
+}
+
+@test "run.sh --databases postgres: a PostgreSQL that does not start ends the run with its message" {
+  run databases postgres:wontstart
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"database: docker could not start PostgreSQL"* ]]
+  ! grep -q "database copy" "$FAKE_STATE/calls" || false
+  containers_gone
 }
 
 @test "run.sh --databases postgres: a copy that fails ends the run with its message" {

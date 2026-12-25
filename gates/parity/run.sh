@@ -44,6 +44,8 @@ cd "$(dirname "$0")/../.."
 START_EPOCH=$(date +%s)
 # shellcheck source=gates/lib.sh
 source gates/lib.sh          # the output root and the local-disk check
+# shellcheck source=gates/postgres.sh
+source gates/postgres.sh     # the PostgreSQL of --databases, and the copy into it
 # shellcheck source=gates/parity/lib.sh
 source gates/parity/lib.sh   # READY_TIMEOUT_S, HTTP_TIMEOUT_S, CLEANUP_TIMEOUT_S, KILL_GRACE_S; POLL_S, the readiness check and the isolation steps (gates/isolation.sh)
 gates_supervise "$CALLER" "$0" "$@"   # the run itself goes to a worker (gates/lib.sh, gl-968)
@@ -57,7 +59,7 @@ SERVER_CPUS=${SERVER_CPUS:-$GATES_SERVER_CPUS}         # the benchmark's server 
 CLIENT_CPUS=${CLIENT_CPUS:-$GATES_CLIENT_CPUS}
 MEMORY=${MEMORY:-8g}                   # per server, swap disabled
 PIN=${PARITY_PIN:-1}
-ORACLE_PORT=${PARITY_ORACLE_PORT:-18111}    # beside the benchmark's 18101 and 18103
+ORACLE_PORT=${PARITY_ORACLE_PORT:-18111}    # beside the benchmark's 18101 to 18105
 FERROFIN_PORT=${PARITY_FERROFIN_PORT:-18113}
 
 ORACLE_IMAGE=""; FERROFIN_IMAGE=""; DATABASES=""; GATE=false
@@ -272,8 +274,8 @@ boot_server() {   # boot_server NAME IMAGE CONFIG_SOURCE PORT CPUS: runs in a ba
   if [ "$NAME" = ferrofin ] && [ -n "$DATABASES" ]; then   # CONFIG_SOURCE is the first server's snapshot, so this one's too
     isolated=true
     if [ -d "$OUT/database" ]; then
-      env+=(-e FERROFIN_DATABASE_BACKEND=postgres -e "FERROFIN_DATABASE_HOST=$(cat "$OUT/database/host")" -e FERROFIN_DATABASE_USER=postgres
-            -e FERROFIN_DATABASE_NAME=ferrofin -e FERROFIN_DATABASE_PASSWORD=parity)
+      env+=(-e FERROFIN_DATABASE_BACKEND=postgres -e "FERROFIN_DATABASE_HOST=$(cat "$OUT/database/host")" -e "FERROFIN_DATABASE_USER=$POSTGRES_USER"
+            -e "FERROFIN_DATABASE_NAME=$POSTGRES_DB" -e "FERROFIN_DATABASE_PASSWORD=$POSTGRES_PASSWORD")
       rm -f -- "$cfg"/data/jellyfin.db*   # a server that fell back to SQLite must not find the data there
     fi
     cp -r --reflink=auto "$source/../cache/." "$cache" || { reason "cannot copy the cache"; return 1; }
@@ -297,24 +299,15 @@ boot_server() {   # boot_server NAME IMAGE CONFIG_SOURCE PORT CPUS: runs in a ba
 }
 
 start_database() {   # the PostgreSQL of --databases, filled by `database copy` from the first server's snapshot
-  local give_up=$((SECONDS + READY_TIMEOUT_S)) cpuset=()
+  local cpuset=()
   NAME=database; D=$OUT/database
   mkdir -p "$D" "$OUT/copy"
   [ "$PIN" = 0 ] || cpuset=(--cpuset-cpus "$FERROFIN_CPUS")
-  timeout --kill-after="$KILL_GRACE_S" "$READY_TIMEOUT_S" docker run -d --name parity-database "${cpuset[@]}" --memory "$MEMORY" --memory-swap "$MEMORY" \
-    -e POSTGRES_PASSWORD=parity "$DATABASES" >/dev/null || { reason "docker could not start $DATABASES"; return 1; }
-  # over TCP: the image's first start answers on the socket alone while it sets the database up
-  until docker_cmd exec parity-database pg_isready -q -h 127.0.0.1 -U postgres; do
-    (( SECONDS < give_up )) || { reason "did not accept connections within ${READY_TIMEOUT_S}s"; return 1; }
-    sleep "$POLL_S"
-  done
-  database_exec createdb -U postgres ferrofin >&2 || { reason "cannot create the database"; return 1; }
-  docker_cmd inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' parity-database > "$D/host" || { reason "has no address"; return 1; }
-  timeout --kill-after="$KILL_GRACE_S" "$READY_TIMEOUT_S" docker run --name parity-copy --user "$(id -u):$(id -g)" -v "$OUT/oracle/pristine/config:/config" \
-    -e FERROFIN_DATA_DIR=/config -e FERROFIN_DATABASE_TO_PASSWORD=parity "$FERROFIN_IMAGE" \
-    database copy --to postgres --to-host "$(cat "$D/host")" --to-user postgres --to-name ferrofin > "$OUT/copy/copy.log" 2>&1 \
-    || { reason "database copy failed: $(tail -n1 "$OUT/copy/copy.log")"; return 1; }
-  database_exec createdb -U postgres -T ferrofin pristine >&2 || { reason "cannot snapshot the database"; return 1; }
+  postgres_start parity-database "$D/host" "${cpuset[@]}" --memory "$MEMORY" --memory-swap "$MEMORY" "$DATABASES" ||
+    { reason "$FAIL_REASON"; return 1; }
+  postgres_copy "$(cat "$D/host")" "$OUT/oracle/pristine/config" "$OUT/copy/copy.log" --name parity-copy "$FERROFIN_IMAGE" ||
+    { reason "$FAIL_REASON"; return 1; }
+  database_exec createdb -U "$POSTGRES_USER" -T "$POSTGRES_DB" pristine >&2 || { reason "cannot snapshot the database"; return 1; }
 }
 
 # Both servers boot at once, each on half of the server cpuset, each on its own copy of the SAME
