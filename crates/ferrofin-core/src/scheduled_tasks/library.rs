@@ -2892,6 +2892,9 @@ mod tests {
         async fn update_item_rating(&self, item: BaseItemEntity) -> Result<(), ServiceError> {
             self.0.update_item_rating(item).await
         }
+        fn item_edited(&self, item_id: Uuid) {
+            self.0.item_edited(item_id);
+        }
         async fn get_locked_fields_batch(
             &self,
             item_ids: &[Uuid],

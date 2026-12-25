@@ -3682,8 +3682,8 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              checks PriorityLane::edited_since before the row's save, under \
              ProviderManager::lock_item_metadata, which the port of \
              ItemUpdateController.UpdateItem holds too, so neither saves over the other (a \
-             collection's member edits take no lock and get the check alone); an item \
-             refresh the scan serves checks the same. It saves only the artwork its pass \
+             change of a playlist or collection holds it as well); an item refresh the scan \
+             serves checks the same. It saves only the artwork its pass \
              changed on disk and keeps the stored DateLastRefreshed, so the providers' \
              answers wait for the item's next due refresh (an album's or artist's music \
              pass still refreshes and stamps it, from its own read). Upstream's edit and \
@@ -3704,6 +3704,15 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              providers run is saved as the edit wrote it there, and merged by the \
              refresh's rule here, where an unlocked field the providers answer can \
              replace it under a replacing mode.",
+            "An edit, and a change of a playlist's or collection's name, shares, access or \
+             members, holds that lock until the item's playlist.xml or collection.xml is \
+             written, so no refresh or scan merges a file from before the change over it. \
+             Upstream's \
+             refresh reads the file, runs its other providers and then assigns the file's \
+             Shares to the cached playlist, or joins them when it does not replace \
+             (PlaylistMetadataService.MergeData), so a share taken away in between comes back \
+             and, when it replaces, one granted is lost, in the database and in the file. \
+             Jellyfin bug not ported.",
             "In a library with no metadata saver list and SaveLocalMetadata off, \
              ReplaceAllMetadata reads an item's existing NFO, a box set's existing \
              collection.xml or a playlist folder's existing playlist.xml; upstream's \
@@ -7354,8 +7363,9 @@ pub const VERIFIED: &[Verified] = &[
                UpdateItemRequest, the members UpdateItem reads; a 400 for a nil id, as \
                GetItemById(Guid.Empty) throws; the item by GetItemById(itemId, \
                User.GetUserId()), a 404 when it is missing or the caller cannot see it; the \
-               item read and written under ProviderManager::lock_item_metadata, where upstream \
-               edits the cached instance a refresh of it holds). isLockedChanged and \
+               item read and written, its files by the savers included, under \
+               ProviderManager::lock_item_metadata, where upstream edits the cached instance a \
+               refresh of it holds). isLockedChanged and \
                displayOrderChanged (a series only, OrdinalIgnoreCase, null as empty) from the \
                stored row; a series' Status checked by parse_series_status (GetSeriesStatus) \
                before any write; the cast first through LibraryManager::update_people \
@@ -7385,20 +7395,25 @@ pub const VERIFIED: &[Verified] = &[
                is sent (SetProviderIds: the set replaced, its pairs in document order through \
                ferrofin-providers metadata_merge.rs set_provider_ids, TrySetProviderId's trim, \
                validity check and canonical names) and update_item_locked_fields when \
-               LockedFields is; cascade_to_children for the series, season and album walks \
+               LockedFields is; UpdateToRepositoryAsync(MetadataEdit) through \
+               ProviderManager::update_to_repository (the metadata savers, DateLastSaved, \
+               UpdateImagesAsync, the local versions); cascade_to_children for the series, \
+               season and album walks \
                (rewrite_child reads and saves each child under its own metadata lock; \
                GetPropagatedRating, the child's LockedFields guarding OfficialRating and Tags, \
                the tag edit as Concat, Except and Distinct(OrdinalIgnoreCase), SeriesName and \
-               SeasonName); UpdateToRepositoryAsync(MetadataEdit) through \
-               ProviderManager::update_to_repository (the metadata savers, DateLastSaved, \
-               UpdateImagesAsync, the local versions); a changed LockData onto every \
+               SeasonName); a changed LockData onto every \
                descendant of a folder (recursive_children for GetRecursiveChildren, a box set's \
                or playlist's linked members included) through rewrite_child; last, a series \
                whose display order changed queues a FullRefresh of metadata and images with \
                ReplaceAllMetadata through LibraryManager::queue_item_refresh, routed as the \
                POST /Items/{itemId}/Refresh row routes a series → 204",
-        date: "2026-11-27",
+        date: "2026-12-24",
         divergences: &[
+            "The item's own UpdateToRepositoryAsync runs before the cascade to its children, \
+         under the item's metadata lock; upstream's UpdateItem cascades first. A failed one \
+         still cascades and then answers its error, as upstream's order does. The rows \
+         end the same, unless the cascade fails: the item's own row is stored by then.",
             "A series' Status that does not parse is a 400 before anything is written; \
          upstream's Enum.Parse throws ArgumentException (also a 400) only after UpdatePeople \
          wrote the cast and the series' cascade saved its seasons and episodes. Jellyfin bug \
@@ -8997,7 +9012,9 @@ pub const VERIFIED: &[Verified] = &[
                every entry whose item id is requested in its N form goes, all occurrences, as \
                the compare with ItemId.ToString(\"N\") does, so any other GUID spelling \
                removes nothing; update_rating_to_items, whose rating save stamps DateLastSaved \
-               and announces ItemUpdated whatever was removed, for UpdatePlaylistInternal's \
+               and announces ItemUpdated whatever was removed, and announce_entries, which \
+               writes the playlist.xml from which a refresh takes the entries, for \
+               UpdatePlaylistInternal's \
                UpdateToRepositoryAsync(MetadataEdit); queue_refresh with ForceSave, as \
                QueueRefresh does)",
         date: "2026-12-23",
@@ -9024,9 +9041,10 @@ pub const VERIFIED: &[Verified] = &[
          new Guid (an API key) throw FormatException, which ExceptionMiddleware answers with \
          a 500. Jellyfin bug not ported.",
             "The members are re-rated before the refresh is queued; upstream re-rates them in \
-         that refresh (MetadataService's UpdateRatingToItems). The ratings end the same. A \
-         playlist folder's playlist.xml is written by the refresh's save alone, where \
-         upstream's UpdateToRepositoryAsync runs the savers once before it.",
+         that refresh (MetadataService's UpdateRatingToItems). The ratings end the same. The \
+         playlist.xml of a playlist in the data directory, whose entries no refresh reads, is \
+         written by the refresh's save alone, where upstream's UpdateToRepositoryAsync runs \
+         the savers once before it.",
             "An API key removing entries from a playlist the scan read from a file (.m3u, .m3u8, \
          .pls, .wpl, .zpl) changes its stored entries alone, where UpdatePlaylistInternal's \
          SavePlaylistFile writes the file again with the entries left, whatever the library's \
