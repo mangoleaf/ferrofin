@@ -419,3 +419,31 @@ async fn client_log_forbidden_when_upload_disabled() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
+
+/// `StatusCode(413, …)` past `MaxDocumentSize`, and the same past the router's
+/// own 2 MiB limit, where the body is not read at all.
+#[tokio::test]
+async fn an_oversized_client_log_is_413_with_the_limit() {
+    for size in [1_000_001, 3_000_000] {
+        let logger = Arc::new(StubClientLog::default());
+        let captured = logger.clone();
+        let app = state(
+            ok_auth(),
+            Arc::new(FakeDevices),
+            Arc::new(ferrofin_api::test_support::FakeApiKeys),
+            logger,
+            Arc::new(StubConfig { allow_upload: true }),
+        );
+        let (status, body) = call_with_body(
+            app,
+            "POST",
+            "/ClientLog/Document",
+            Body::from(vec![b'x'; size]),
+            Some("text/plain"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{size}");
+        assert_eq!(body, br#""Payload must be less than 1,000,000 bytes""#);
+        assert!(captured.calls.lock().unwrap().is_empty(), "{size}");
+    }
+}

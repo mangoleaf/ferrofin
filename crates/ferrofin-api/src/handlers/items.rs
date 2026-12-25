@@ -20,7 +20,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::get;
 use axum::{Json, Router};
@@ -31,13 +31,14 @@ use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::{BaseItemDto, ItemCounts};
 use ferrofin_model::entities::ImageType;
 use ferrofin_model::querying::{ItemFields, QueryResult};
+use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::options::{AuthorizationInfo, DeleteOptions, DtoOptions, InternalItemsQuery};
 use ferrofin_traits::providers::{MetadataRefreshMode, MetadataRefreshOptions};
 use uuid::Uuid;
 
 use crate::auth::RequireAuth;
-use crate::error::ApiError;
-use crate::extract::{DotnetGuid, Query};
+use crate::error::{ApiError, ProblemStatus};
+use crate::extract::{DotnetGuid, Path, Query};
 use crate::handlers::query_parse::{
     parse_csv_enums_lenient, parse_csv_i32, parse_csv_strings, parse_csv_uuids, parse_order_by,
     parse_pipe_strings,
@@ -55,7 +56,7 @@ pub(crate) async fn require_visible_item(
         .library
         .get_item_by_id_for_user(item_id, user)
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("item {item_id}")))
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))
 }
 
 /// Refuses a scope the user may not open: a `403`, before the query runs.
@@ -208,7 +209,7 @@ pub(crate) async fn effective_user_id(
     if elevated {
         Ok(requested)
     } else {
-        Err(ApiError::Forbidden("Forbidden".to_owned()))
+        Err(ServiceError::Forbidden("Forbidden".to_owned()).into())
     }
 }
 
@@ -227,7 +228,7 @@ pub(crate) async fn resolve_user(
 ) -> Result<Arc<UserEntity>, ApiError> {
     let effective = effective_user_id(state, auth, user_id).await?;
     if effective.is_nil() {
-        return Err(ApiError::BadRequest("no user for request".to_owned()));
+        return Err(ServiceError::invalid_input("no user for request").into());
     }
     load_user(state, auth, effective).await
 }
@@ -258,6 +259,16 @@ pub(crate) async fn resolve_user_or_api_key(
     load_user(state, auth, effective).await.map(Some)
 }
 
+/// [`resolve_user`]'s refusal for the two actions that throw for an id naming
+/// no account (`?? throw new ResourceNotFoundException()`) where the others
+/// answer `NotFound()`.
+pub(crate) fn unknown_user_throws(error: ApiError) -> ApiError {
+    match error {
+        ApiError::Problem(ProblemStatus::NotFound) => ServiceError::not_found("user").into(),
+        error => error,
+    }
+}
+
 /// The account `effective` names: the caller's own row when it is the caller,
 /// else a lookup, a `404` when no account has that id.
 async fn load_user(
@@ -277,7 +288,7 @@ async fn load_user(
         .get_user_by_id(effective)
         .await?
         .map(Arc::new)
-        .ok_or_else(|| ApiError::NotFound(format!("user {effective}")))
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))
 }
 
 /// The resolved user's id as a [`Uuid`].
@@ -723,9 +734,9 @@ pub(crate) async fn get_items(
     RequireAuth(auth): RequireAuth,
     Query(query): Query<ItemsQuery>,
 ) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
-    let user = resolve_user_or_api_key(&state, &auth, query.user_id).await?;
+    let user = resolve_user_or_api_key(&state, &auth, query.user_id).await;
 
-    let mut internal = items_query_options(&query, user)?;
+    let mut internal = items_query_options(&query, user.map_err(unknown_user_throws)?)?;
     // `query.MinParentalRating = _localization.GetRatingScore(minOfficialRating)`
     // and the same for the maximum, each only when the parameter is not blank
     // (v12.2 ItemsController.cs:515-525). The repository applies the stricter
@@ -770,7 +781,7 @@ pub(crate) async fn get_items(
     let filters = parse_csv_enums_lenient(query.filters.as_deref());
     internal
         .apply_filters(&filters)
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+        .map_err(|e| ServiceError::invalid_input(e.to_string()))?;
 
     // A BoxSet/Playlist-typed browse under a normal library is re-rooted: box
     // sets live outside the library tree, so the parent becomes a
@@ -909,7 +920,7 @@ async fn next_up_view_result(
         return Ok(None);
     }
     let Some(user) = internal.user.as_ref() else {
-        return Err(ApiError::BadRequest("Error processing request.".to_owned()));
+        return Err(ServiceError::invalid_input("Error processing request.").into());
     };
     let user_id = user_uuid(user)?;
     let shown = view
@@ -1444,7 +1455,7 @@ async fn get_item(
             .library
             .get_user_root_folder()
             .await?
-            .ok_or_else(|| ApiError::NotFound("user root folder".into()))?
+            .ok_or_else(|| ServiceError::not_found("user root folder"))?
     } else {
         let item = require_visible_item(&state, item_id, Some(&user)).await?;
         // A refresh that finished rewrote the row: answer with what it found.
@@ -1651,7 +1662,7 @@ async fn delete_one(state: &AppState, auth: &AuthorizationInfo, id: Uuid) -> Res
         .library
         .get_item_by_id_for_user(id, auth.user.as_deref())
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("item {id}")))?;
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
     require_can_delete(state, auth, &item).await?;
     state
         .library
@@ -1699,7 +1710,7 @@ async fn delete_item(
 ) -> Result<StatusCode, ApiError> {
     // `if (user is null && !isApiKey) return NotFound();`
     if auth.user.is_none() && !auth.is_api_key {
-        return Err(ApiError::NotFound(format!("user {}", auth.user_id())));
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
     }
     // axum drops a handler's future when its client hangs up, which could stop
     // a delete between its files and its rows, or skip the `LibraryChanged`
@@ -1938,7 +1949,7 @@ async fn get_ancestors(
         .library
         .get_ancestors(item_id)
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("item {item_id}")))?;
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
     let mut ancestors: Vec<BaseItemEntity> = Vec::with_capacity(chain.len());
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut index = 0;
@@ -2274,7 +2285,7 @@ async fn check_parent_visibility(
             .get_item_by_id(query.parent_id)
             .await?
             .ok_or_else(|| {
-                ApiError::BadRequest(format!("Invalid parent id: {}", query.parent_id))
+                ServiceError::invalid_input(format!("Invalid parent id: {}", query.parent_id))
             })?,
     );
     let kind = parent.type_.rsplit('.').next().unwrap_or(&parent.type_);

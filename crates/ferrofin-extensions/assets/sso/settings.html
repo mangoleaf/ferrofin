@@ -410,8 +410,8 @@
                     }
                     var status = ' (HTTP ' + failure.status + ')';
                     return failure.json().then(function (body) {
-                        if (body && body.error && failure.status < 500) {
-                            return prefix + ': ' + String(body.error).replace(/^invalid input: /, '') + '.';
+                        if (body && typeof body === 'string' && failure.status < 500) {
+                            return prefix + ': ' + body + '.';
                         }
                         return prefix + status + '.';
                     }, function () {
@@ -957,8 +957,8 @@
                         return Promise.resolve();
                     }
                     return failure.json().then(function (body) {
-                        showError(page, body && body.error && failure.status < 500
-                            ? prefix + ': ' + String(body.error).replace(/^invalid input: /, '') + '.'
+                        showError(page, body && typeof body === 'string' && failure.status < 500
+                            ? prefix + ': ' + body + '.'
                             : prefix + ' (HTTP ' + failure.status + ').');
                     }, function () {
                         showError(page, prefix + ' (HTTP ' + failure.status + ').');

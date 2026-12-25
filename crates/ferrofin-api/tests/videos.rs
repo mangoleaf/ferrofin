@@ -1689,10 +1689,7 @@ async fn merge_versions_refuses_a_nil_id_before_merging() {
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .expect("body");
-        assert!(
-            String::from_utf8_lossy(&body).contains("Guid can't be empty"),
-            "{ids}"
-        );
+        assert_eq!(body, "Error processing request.", "{ids}");
     }
     assert!(merged.lock().unwrap().is_empty());
 }

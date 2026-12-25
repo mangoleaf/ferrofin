@@ -22,7 +22,7 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use axum::extract::{FromRequestParts, Path, State};
+use axum::extract::{FromRequestParts, State};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
@@ -46,7 +46,7 @@ use uuid::Uuid;
 
 use crate::auth::RequireAuth;
 use crate::error::{ApiError, ProblemStatus};
-use crate::extract::{DotnetGuid, JsonBody, ProblemDetails};
+use crate::extract::{DotnetGuid, JsonBody, Path, ProblemDetails};
 use crate::handlers::items::{resolve_user_opt, user_uuid};
 use crate::handlers::session_ctx::current_session;
 use crate::state::AppState;
@@ -66,7 +66,7 @@ async fn sync_play_session(
     let session = current_session(state, auth).await?;
     let session_id = session
         .id
-        .ok_or_else(|| ApiError::NotFound("Session not found.".to_owned()))?;
+        .ok_or_else(|| ServiceError::not_found("Session not found."))?;
     Ok(SyncPlaySession {
         session_id,
         user_id: session.user_id,
@@ -169,7 +169,7 @@ async fn require_access(
     }
     // Any other caller has a user: `RequireAuth` refuses one without.
     let Some(user) = resolve_user_opt(state, auth, None).await? else {
-        return Err(ApiError::NotFound("SyncPlay user".to_owned()));
+        return Err(ServiceError::not_found("SyncPlay user").into());
     };
     // SyncPlayAccessRequirement inherits DefaultAuthorizationRequirement.
     // Its administrator success remains satisfied when this handler does not
@@ -196,9 +196,7 @@ async fn require_access(
     if permitted {
         Ok(())
     } else {
-        Err(ApiError::Forbidden(
-            "User does not have access to SyncPlay.".to_owned(),
-        ))
+        Err(ApiError::Denied("User does not have access to SyncPlay."))
     }
 }
 
@@ -344,7 +342,7 @@ impl FromRequestParts<AppState> for GuidRoute {
             .map_err(|_| StatusCode::NOT_FOUND)?;
         DotnetGuid::parse(&id)
             .map(Self)
-            .map_err(|_| StatusCode::NOT_FOUND)
+            .ok_or(StatusCode::NOT_FOUND)
     }
 }
 

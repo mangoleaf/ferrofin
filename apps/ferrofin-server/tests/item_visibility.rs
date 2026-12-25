@@ -112,9 +112,27 @@ async fn call(
     let value = if bytes.is_empty() {
         Value::Null
     } else {
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).into_owned().into())
     };
     (status, value)
+}
+
+/// Checks that `uri`, which names `hidden`, answers `token` a `404` that does
+/// not tell it from an id nobody has: the same body but for the id and the
+/// request's `traceId`.
+async fn assert_reads_as_missing(router: &axum::Router, uri: &str, hidden: &str, token: &str) {
+    let unknown = uuid::Uuid::from_u128(0xDEAD).to_string();
+    let answer = async |id: &str| {
+        let uri = uri.replace(hidden, id);
+        let (status, mut body) = call(router, "GET", &uri, Some(token), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+        if let Some(document) = body.as_object_mut() {
+            document.remove("traceId");
+        }
+        body.to_string().replace(id, "ID")
+    };
+    assert_eq!(answer(hidden).await, answer(&unknown).await, "{uri}");
 }
 
 /// Authenticates `name` and returns its token and user id.
@@ -3064,8 +3082,7 @@ async fn store_sidecar(f: &Fixture, id: &str) {
 async fn a_known_user_is_refused_what_it_cannot_open_on_every_stream_route() {
     let f = fixture().await;
     for uri in stream_routes(&f.hidden) {
-        let (status, body) = call(&f.router, "GET", &uri, Some(&f.viewer), None).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+        assert_reads_as_missing(&f.router, &uri, &f.hidden, &f.viewer).await;
     }
     // What the user may open answers as it does for the administrator, whose
     // reads of the hidden item are the same again.
@@ -3328,8 +3345,7 @@ async fn a_visible_item_does_not_lend_out_a_hidden_version() {
         format!("/Videos/{allowed}/{hidden}/Subtitles/0/subtitles.m3u8?segmentLength=30"),
         format!("/Videos/{allowed}/{hidden}/Attachments/0"),
     ] {
-        let (status, body) = call(&f.router, "GET", &uri, Some(&f.viewer), None).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+        assert_reads_as_missing(&f.router, &uri, hidden, &f.viewer).await;
     }
     let simple = hidden.replace('-', "");
     let uri = format!("/Videos/{allowed}/stream?static=true&mediaSourceId={simple}");

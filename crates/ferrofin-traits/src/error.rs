@@ -47,15 +47,15 @@ pub enum ServiceError {
     /// The service cannot take the request right now but may later: it is
     /// shedding load because a bounded queue or a concurrency limit is full.
     /// Maps to HTTP `503`. Unlike [`Backend`](Self::Backend) it is not a
-    /// failure, and the caller may retry.
+    /// failure, and the caller may retry. Its message reaches the client: keep
+    /// it free of internals.
     #[error("unavailable: {0}")]
     Unavailable(String),
 
     /// The service refuses this now because a limit is full, and the client
     /// should try again after `retry_after_secs`. Maps to HTTP `503` with a
     /// `Retry-After` header, which is what sets it apart from
-    /// [`Unavailable`](Self::Unavailable), and its message reaches the client:
-    /// keep it free of internals.
+    /// [`Unavailable`](Self::Unavailable). Its message reaches the client too.
     #[error("busy: {message}")]
     Busy {
         /// What is full, in words a client may show.

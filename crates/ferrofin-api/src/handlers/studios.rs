@@ -17,7 +17,7 @@ use ferrofin_model::querying::QueryResult;
 use ferrofin_traits::options::DtoOptions;
 
 use crate::auth::RequireAuth;
-use crate::error::ApiError;
+use crate::error::{ApiError, ProblemStatus};
 use crate::extract::{Query, RequiredRouteString, RouteParameter};
 use crate::handlers::by_name::{ByNameItemQuery, ValueListQuery, project_query_result};
 use crate::handlers::items::resolve_user_or_api_key;
@@ -98,7 +98,7 @@ async fn get_studio(
         .library
         .get_named_item(BaseItemKind::Studio, &name)
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("studio {name}")))?;
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
     let options = DtoOptions::default();
     let dto = state
         .dto

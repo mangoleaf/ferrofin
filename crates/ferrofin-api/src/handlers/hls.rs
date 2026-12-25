@@ -33,19 +33,20 @@
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{FromRequestParts, Path, RawQuery, Request, State};
+use axum::extract::{FromRequestParts, RawQuery, Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::Response;
 use axum::routing::{delete, get};
+use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::media_encoding::{HlsStreamRequest, ServedFile};
 use ferrofin_util::invariant_float;
 use uuid::Uuid;
 
 use crate::auth::RequireAuth;
-use crate::error::ApiError;
+use crate::error::{ApiError, ProblemStatus};
 use crate::extract::{
-    DotnetGuid, Query, RequiredRouteString, RouteParameter, StreamPattern, blank_route_values,
-    pattern_complaint, route_container_complaint, validation_failure,
+    DotnetGuid, Path, ProblemDetails, Query, RequiredRouteString, RouteParameter, StreamPattern,
+    blank_route_values, pattern_complaint, route_container_complaint, validation_failure,
 };
 use crate::handlers::query_parse::parse_dotnet_int;
 use crate::handlers::streaming::{opened_file_response, require_streamable_item};
@@ -521,7 +522,8 @@ fn build_audio_request(
 pub(crate) fn apply_params(req: &mut HlsStreamRequest, is_audio: bool) -> Result<(), ApiError> {
     fn number<T>(value: &str, parse: fn(&str) -> Option<T>) -> Result<Option<T>, ApiError> {
         parse(value).map(Some).ok_or_else(|| {
-            ApiError::BadRequest(format!("The value '{value}' is not valid for params."))
+            ServiceError::invalid_input(format!("The value '{value}' is not valid for params."))
+                .into()
         })
     }
     let Some(params) = req.params.take() else {
@@ -971,7 +973,7 @@ async fn get_audio_variant_playlist(
 /// (`{index}.jpg`).
 ///
 /// [`bind_route_number`]: crate::query::bind_route_number
-pub(super) fn parse_segment_index(segment_id: &str, name: &str) -> Result<i32, ApiError> {
+pub(super) fn parse_segment_index(segment_id: &str, name: &str) -> Result<i32, ProblemDetails> {
     // The captured value is `<index>.<ext>`, or `<index>` alone; take the
     // leading integer either way.
     let head = segment_id.split('.').next().unwrap_or(segment_id);
@@ -1125,8 +1127,21 @@ async fn get_hls_video_segment_legacy(
             false,
             Some(&kestrel_route_value(&playlist_id)),
         )
-        .await?;
+        .await
+        .map_err(|error| match error {
+            ServiceError::NotFound(_) => ApiError::NotFound("Hls segment not found.".to_owned()),
+            error => invalid_segment(error),
+        })?;
     served_file_response(file, request).await
+}
+
+/// `BadRequest("Invalid segment.")`, the three legacy actions' answer when
+/// `ValidateTranscodePath` refuses the name.
+fn invalid_segment(error: ServiceError) -> ApiError {
+    match error {
+        ServiceError::InvalidInput(_) => ApiError::BadRequest("Invalid segment.".to_owned()),
+        error => error.into(),
+    }
 }
 
 /// `GET /Videos/{itemId}/hls/{playlistId}/stream.m3u8` — the legacy video
@@ -1145,7 +1160,8 @@ async fn get_hls_playlist_legacy(
     let file = state
         .hls
         .resolve_transcode_file(&file_name, true, None)
-        .await?;
+        .await
+        .map_err(invalid_segment)?;
     served_file_response(file, request).await
 }
 
@@ -1163,7 +1179,8 @@ async fn get_hls_audio_segment_legacy(
     let file = state
         .hls
         .resolve_transcode_file(&file_name, false, None)
-        .await?;
+        .await
+        .map_err(invalid_segment)?;
     served_file_response(file, request).await
 }
 
@@ -1222,22 +1239,38 @@ async fn get_video_attachment(
 ) -> Result<Response, ApiError> {
     let index: i32 = crate::query::bind_route_number(&index, "index")?;
     // No token on a font URL: anonymous, as upstream.
-    require_streamable_item(
-        &state,
-        &auth,
-        &parts.extensions,
-        &parts.headers,
-        video_id,
-        Some(&media_source_id),
-    )
-    .await?;
+    let guard = |version| {
+        require_streamable_item(
+            &state,
+            &auth,
+            &parts.extensions,
+            &parts.headers,
+            video_id,
+            version,
+        )
+    };
+    match guard(Some(&media_source_id)).await {
+        // A hidden version answers as the extractor answers one that is not there.
+        Err(ApiError::Service(ServiceError::NotFound(_))) => {
+            guard(None).await.map_err(ApiError::with_problem)?;
+            return Err(ApiError::NotFound(format!(
+                "MediaSource {media_source_id} not found"
+            )));
+        }
+        allowed => allowed?,
+    }
     if state.library.get_item_by_id(video_id).await?.is_none() {
-        return Err(ApiError::NotFound(format!("video {video_id}")));
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
     }
     let extracted = state
         .attachments
         .get_attachment(video_id, &media_source_id, index)
-        .await?;
+        .await
+        .map_err(|error| match error {
+            // `catch (ResourceNotFoundException e) { return NotFound(e.Message); }`
+            ServiceError::NotFound(reason) => ApiError::NotFound(reason),
+            error => error.into(),
+        })?;
     // A type no header can carry falls back as a missing one does. Upstream's
     // `FileStreamResult` parses it (`MediaTypeHeaderValue.Parse`) and answers
     // 500 for one it refuses (Jellyfin bug not ported).
@@ -1315,10 +1348,11 @@ mod tests {
         assert_eq!(parse_segment_index("3.ts", "segmentId").ok(), Some(3));
         assert_eq!(parse_segment_index("0x10.mp4", "segmentId").ok(), Some(16));
         assert_eq!(parse_segment_index("#2", "index").ok(), Some(2));
-        let Err(ApiError::BadRequest(message)) = parse_segment_index("x.ts", "segmentId") else {
-            panic!("a word is a 400");
-        };
-        assert_eq!(message, "The value 'x' is not valid for segmentId.");
+        let problem = parse_segment_index("x.ts", "segmentId").expect_err("a word is a 400");
+        assert_eq!(
+            problem.errors.expect("the parameter")["segmentId"],
+            ["The value 'x' is not valid."]
+        );
     }
 
     /// The ordinary stream routes bind `Container` as a scalar: the first value.

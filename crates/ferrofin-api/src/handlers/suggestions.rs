@@ -102,7 +102,7 @@ async fn get_suggestions(
 async fn get_suggestions_for_user(
     state: State<AppState>,
     auth: RequireAuth,
-    axum::extract::Path(DotnetGuid(user_id)): axum::extract::Path<DotnetGuid>,
+    crate::extract::Path(DotnetGuid(user_id)): crate::extract::Path<DotnetGuid>,
     Query(mut query): Query<SuggestionsQuery>,
 ) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
     query.user_id = Some(user_id);

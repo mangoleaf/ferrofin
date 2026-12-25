@@ -12,6 +12,7 @@
 
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_model::dto::SessionInfoDto;
+use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::options::AuthorizationInfo;
 
 use crate::error::ApiError;
@@ -78,7 +79,7 @@ pub(crate) async fn current_session_id(
             user.as_deref(),
         )
         .await?
-        .ok_or_else(|| ApiError::NotFound("Session not found.".to_owned()))
+        .ok_or_else(|| ServiceError::not_found("Session not found.").into())
 }
 
 /// The client and device fields `LogSessionActivity` is called with, from the

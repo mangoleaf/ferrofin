@@ -58,18 +58,19 @@
 //! - `GET /Channels/{channelId}/Items` — a channel's items (400: no provider).
 //! - `GET /Channels/Items/Latest` — latest items across channels (empty).
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
 use ferrofin_model::channels::ChannelFeatures;
 use ferrofin_model::dto::BaseItemDto;
 use ferrofin_model::querying::{ItemFilter, QueryResult};
+use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::options::InternalItemsQuery;
 use uuid::Uuid;
 
 use crate::auth::RequireAuth;
 use crate::error::ApiError;
-use crate::extract::{DotnetGuid, Query};
+use crate::extract::{DotnetGuid, Path, Query};
 use crate::handlers::items::effective_user_id;
 use crate::handlers::query_parse::parse_csv_enums_lenient;
 use crate::state::AppState;
@@ -176,9 +177,10 @@ async fn get_channel_features(
     RequireAuth(_auth): RequireAuth,
     Path(DotnetGuid(channel_id)): Path<DotnetGuid>,
 ) -> Result<Json<ChannelFeatures>, ApiError> {
-    Err(ApiError::BadRequest(format!(
+    Err(ServiceError::invalid_input(format!(
         "no channel provider found for channel {channel_id}"
-    )))
+    ))
+    .into())
 }
 
 /// `GET /Channels/{channelId}/Items` — a channel's items.
@@ -215,9 +217,10 @@ async fn get_channel_items(
     // non-administrator naming another user's id is refused there *before* the
     // provider lookup throws. Both outcomes have to survive in that order.
     effective_user_id(&state, &auth, query.user_id).await?;
-    Err(ApiError::BadRequest(format!(
+    Err(ServiceError::invalid_input(format!(
         "no channel provider found for channel {channel_id}"
-    )))
+    ))
+    .into())
 }
 
 /// `GET /Channels/Items/Latest` — latest items across all channels.
@@ -256,7 +259,7 @@ async fn get_latest_channel_items(
         .apply_filters(&parse_csv_enums_lenient::<ItemFilter>(
             query.filters.as_deref(),
         ))
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+        .map_err(|e| ServiceError::invalid_input(e.to_string()))?;
     // `ChannelManager.GetLatestChannelItems` answers `new QueryResult(query.StartIndex,
     // total, items)`; with no channel the total is 0.
     Ok(Json(QueryResult::new(

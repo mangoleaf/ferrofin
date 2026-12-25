@@ -28,7 +28,7 @@
 
 use std::collections::HashMap;
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::{get, post, put};
@@ -49,7 +49,7 @@ use uuid::Uuid;
 
 use crate::auth::{RequireAdmin, RequireAdminWithDefault, RequireAuth};
 use crate::error::{ApiError, ProblemStatus};
-use crate::extract::{DotnetGuid, JsonBody, JsonSeqBody, Query};
+use crate::extract::{DotnetGuid, JsonBody, JsonSeqBody, Path, Query};
 use crate::state::AppState;
 
 /// The compiled-in Intro Skipper extension id (mirrors `EXTENSION_ID` in
@@ -281,7 +281,7 @@ async fn season_of_series(
         .displayed_season(season_id)
         .await?
         .filter(|season| season.series_id == series_id)
-        .ok_or_else(|| ApiError::NotFound(format!("season {season_id} of series {series_id}")))
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))
 }
 
 /// The item's timestamps from the plugin's tier, one per mode — the
@@ -358,12 +358,10 @@ async fn get_timestamps(
     Path(DotnetGuid(id)): Path<DotnetGuid>,
 ) -> Result<Json<TimeStamps>, ApiError> {
     let Some(item) = state.library.get_item_by_id(id).await? else {
-        return Err(ApiError::NotFound(format!("item {id}")));
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
     };
     if !is_episode_or_movie(&item) {
-        return Err(ApiError::NotFound(format!(
-            "item {id} is not an episode/movie"
-        )));
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
     }
     Ok(Json(timestamps_for(&state, id).await?))
 }
@@ -404,10 +402,7 @@ async fn erase_timestamps(
     let mode = query.mode;
     // The binder refused an undefined mode, the only one without a type.
     let Some(kind) = intro_store::segment_type(mode) else {
-        return Err(ApiError::BadRequest(format!(
-            "undefined mode {}",
-            mode.value()
-        )));
+        return Err(ServiceError::invalid_input(format!("undefined mode {}", mode.value())).into());
     };
     let kept = state
         .intro_skipper
@@ -810,8 +805,8 @@ fn type_name(kind: MediaSegmentType) -> String {
 
 /// An ASP.NET `ObjectResult` of a message: the status, and the message as a
 /// JSON string.
-fn message(status: StatusCode, text: impl Into<String>) -> Response {
-    (status, Json(text.into())).into_response()
+fn message(status: StatusCode, text: impl AsRef<str>) -> Response {
+    crate::error::message(status, text.as_ref())
 }
 
 /// `MediaItemHelper.FindSupported`: the item, when it is an episode or a
@@ -1689,7 +1684,14 @@ async fn erase_season(
     let season = season_of_series(&state, series_id, season_id).await?;
     if !season.episodes.is_empty() {
         tracing::info!(%series_id, %season_id, "intro skipper: erasing a season's timestamps at user request");
-        erase_items(&state, &season.episodes, &query).await?;
+        erase_items(&state, &season.episodes, &query)
+            .await
+            .map_err(|error| {
+                tracing::error!(%error, %series_id, %season_id, "intro skipper: failed to erase a season's timestamps");
+                ApiError::Problem(ProblemStatus::InternalServerError(
+                    "An unexpected error occurred while erasing season data.",
+                ))
+            })?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1736,7 +1738,7 @@ async fn erase_movie(
         .await?
         .is_some_and(|item| kind_of(&item) == Some(BaseItemKind::Movie));
     if !is_movie {
-        return Err(ApiError::NotFound(format!("movie {movie_id}")));
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
     }
     erase_items(&state, &[movie_id], &query).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -1811,10 +1813,7 @@ async fn update_disabled_episode(
                     == Some(request.season_id)
         });
     if !in_season {
-        return Err(ApiError::NotFound(format!(
-            "episode {} in season {}",
-            request.episode_id, request.season_id
-        )));
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
     }
     toggle(
         &state,
@@ -1962,7 +1961,7 @@ async fn clear_excluded_timestamps(
         })),
         Err(err) => {
             tracing::error!(%err, "intro skipper: failed to clear excluded timestamp data");
-            Err(ApiError::Service(ServiceError::backend(
+            Err(ApiError::Problem(ProblemStatus::InternalServerError(
                 "An unexpected error occurred while clearing excluded timestamp data.",
             )))
         }
@@ -1982,7 +1981,7 @@ async fn get_analyzer_actions(
     Path(DotnetGuid(season_id)): Path<DotnetGuid>,
 ) -> Result<Json<std::collections::BTreeMap<AnalysisMode, AnalyzerAction>>, ApiError> {
     if !is_known_key(&state, season_id).await? {
-        return Err(ApiError::NotFound(format!("season {season_id}")));
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
     }
     let stored = state.intro_skipper.analyzer_actions(season_id).await?;
     Ok(Json(

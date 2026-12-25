@@ -256,6 +256,11 @@ impl QuickConnect for OkQuickConnect {
         })
     }
     async fn check_request_status(&self, secret: &str) -> Result<QuickConnectResult, ServiceError> {
+        match secret {
+            "expired" => return Err(ServiceError::not_found("unable to find request")),
+            "off" => return Err(ServiceError::unauthorized("quick connect is not active")),
+            _ => {}
+        }
         Ok(QuickConnectResult {
             secret: secret.into(),
             authenticated: true,
@@ -570,6 +575,30 @@ async fn quick_connect_enabled_and_initiate_and_connect() {
     let json = body_json(connect).await;
     assert_eq!(json["Secret"], "abc");
     assert_eq!(json["Authenticated"], true);
+}
+
+/// `GetQuickConnectState` catches both failures and words its own answer.
+#[tokio::test]
+async fn quick_connect_state_refuses_with_its_own_message() {
+    for (secret, status, message) in [
+        ("expired", StatusCode::NOT_FOUND, "Unknown secret"),
+        ("off", StatusCode::UNAUTHORIZED, "Quick connect is disabled"),
+    ] {
+        let response = create_router(state(
+            Arc::new(MemUsers::default()),
+            Arc::new(MemConfig::new(true)),
+        ))
+        .oneshot(
+            Request::builder()
+                .uri(format!("/QuickConnect/Connect?secret={secret}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), status, "{secret}");
+        assert_eq!(body_json(response).await, message);
+    }
 }
 
 #[tokio::test]

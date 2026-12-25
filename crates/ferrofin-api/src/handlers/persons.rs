@@ -19,7 +19,7 @@ use ferrofin_traits::options::{DtoOptions, InternalPeopleQuery};
 use uuid::Uuid;
 
 use crate::auth::RequireAuth;
-use crate::error::ApiError;
+use crate::error::{ApiError, ProblemStatus};
 use crate::extract::{Query, RequiredRouteString, RouteParameter};
 use crate::handlers::by_name::{ByNameItemQuery, additional_dto_options, project_item_rows};
 use crate::handlers::items::{resolve_user_or_api_key, user_uuid};
@@ -194,7 +194,7 @@ async fn get_person(
         .library
         .get_named_item(BaseItemKind::Person, &name)
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("person {name}")))?;
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
     let options = DtoOptions::default();
     let dto = state
         .dto

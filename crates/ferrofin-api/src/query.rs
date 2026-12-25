@@ -538,6 +538,23 @@ fn decoded_key(key: &str) -> Cow<'_, str> {
         .map_or(Cow::Borrowed(""), |(key, _)| key)
 }
 
+/// ASP.NET's complaint about a value that does not convert to the type of the
+/// parameter `name`: the model-state `400` keyed by it.
+pub(crate) fn invalid_value(name: &str, raw: &str) -> ProblemDetails {
+    ProblemDetails::member_validation(name, format!("The value '{raw}' is not valid."))
+}
+
+/// `EnumTypeModelBinder`'s complaint about a value that names no member of the
+/// enum parameter `name`, blank included.
+pub(crate) fn undefined_value(name: &str, raw: &str) -> ProblemDetails {
+    ProblemDetails::member_validation(name, format!("The value '{raw}' is invalid."))
+}
+
+/// ASP.NET's complaint about a `[Required]` parameter the request leaves out.
+pub(crate) fn missing_value(name: &str) -> ProblemDetails {
+    ProblemDetails::member_validation(name, format!("The {name} field is required."))
+}
+
 /// Binds one required numeric route segment as ASP.NET binds a route value,
 /// with the rules the query binder ports (an integer trimmed, also in the `0x`,
 /// `#` and `&h` hex forms; a double through `DoubleModelBinder`, with group
@@ -548,14 +565,11 @@ fn decoded_key(key: &str) -> Cow<'_, str> {
 pub(crate) fn bind_route_number<T: serde::de::DeserializeOwned>(
     raw: &str,
     name: &str,
-) -> Result<T, crate::error::ApiError> {
-    let invalid = || {
-        crate::error::ApiError::BadRequest(format!("The value '{raw}' is not valid for {name}."))
-    };
+) -> Result<T, ProblemDetails> {
     if raw.contains('\0') {
-        return Err(invalid());
+        return Err(invalid_value(name, raw));
     }
-    T::deserialize(crate::query::value::Value::nullable(raw)).map_err(|_| invalid())
+    T::deserialize(crate::query::value::Value::nullable(raw)).map_err(|_| invalid_value(name, raw))
 }
 
 /// Binds a required enum route segment (`[FromRoute, Required]
@@ -570,19 +584,16 @@ pub(crate) fn bind_route_enum<T>(
     name: &str,
     bind: impl FnOnce(value::Value<'static>) -> Result<T, serde_urlencoded::de::Error>,
 ) -> Result<T, ProblemDetails> {
-    let complaint = if raw.trim().is_empty() {
-        "is invalid"
-    } else {
-        match bind(value::Value::nullable(raw.to_owned())) {
-            Ok(bound) => return Ok(bound),
-            Err(error) if error.to_string() == value::UNDEFINED_ENUM => "is invalid",
-            Err(_) => "is not valid",
+    if raw.trim().is_empty() {
+        return Err(undefined_value(name, raw));
+    }
+    bind(value::Value::nullable(raw.to_owned())).map_err(|error| {
+        if error.to_string() == value::UNDEFINED_ENUM {
+            undefined_value(name, raw)
+        } else {
+            invalid_value(name, raw)
         }
-    };
-    Err(ProblemDetails::member_validation(
-        name,
-        format!("The value '{raw}' {complaint}."),
-    ))
+    })
 }
 
 #[cfg(test)]

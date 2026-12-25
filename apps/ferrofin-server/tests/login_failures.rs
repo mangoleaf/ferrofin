@@ -5,8 +5,8 @@
 //! a caller the status and nothing else. These tests pin that for each way a
 //! login is refused, and that the status still separates the two cases clients
 //! tell apart: `401` for bad credentials, `403` for an account that may not
-//! sign in. They also pin the routes beside the login routes, which keep their
-//! own bodies, and that a sign-in whose `User` cannot be built mints nothing.
+//! sign in. They also pin the routes beside the login routes, which answer as
+//! their own C# fails, and that a sign-in whose `User` cannot be built mints nothing.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
@@ -273,10 +273,7 @@ async fn quick_connect_exchange_is_refused_like_a_login() {
 
     let initiate = send(&router, "POST", "/QuickConnect/Initiate", None, None).await;
     assert_eq!(initiate.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(
-        initiate.json()["error"],
-        "unauthorized: quick connect is not active on this server"
-    );
+    assert_eq!(initiate.json(), "Quick connect is disabled");
 }
 
 /// `AuthenticateNewSessionInternal` answers `User = GetUserDto(user)` for the
@@ -336,10 +333,10 @@ async fn a_sign_in_whose_user_cannot_be_read_mints_nothing() {
     assert_eq!(tokens, [token], "no token was minted or rotated");
 }
 
-/// The routes beside the login routes keep the error bodies they had: only
-/// `401` and `403` from a login change.
+/// The routes beside the login routes answer as their own C# fails: a throw,
+/// a message, the authentication challenge.
 #[tokio::test]
-async fn neighbouring_failures_keep_their_bodies() {
+async fn neighbouring_failures_have_their_own_bodies() {
     let harness = boot().await;
     let router = ferrofin_api::create_router(harness.wired.state.clone());
     let admin = login(&router, ADMIN_USER, ADMIN_PASSWORD).await;
@@ -355,11 +352,7 @@ async fn neighbouring_failures_keep_their_bodies() {
         .to_owned();
 
     let empty_username = login(&router, "", "guess").await;
-    assert_eq!(empty_username.status, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        empty_username.json()["error"],
-        "invalid input: username must not be empty"
-    );
+    assert_refused(&empty_username, StatusCode::BAD_REQUEST, "no username");
 
     let unknown_id = send(
         &router,
@@ -370,14 +363,11 @@ async fn neighbouring_failures_keep_their_bodies() {
     )
     .await;
     assert_eq!(unknown_id.status, StatusCode::NOT_FOUND);
-    assert_eq!(unknown_id.json()["error"], "not found: User not found");
+    assert_eq!(unknown_id.json(), "User not found");
 
     let no_token = send(&router, "GET", "/Users/Me", None, None).await;
     assert_eq!(no_token.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(
-        no_token.json()["error"],
-        "unauthorized: Request does not contain valid authentication credentials."
-    );
+    assert_eq!((no_token.body.as_str(), no_token.content_type), ("", None));
 
     let wrong_current = send(
         &router,
@@ -388,10 +378,7 @@ async fn neighbouring_failures_keep_their_bodies() {
     )
     .await;
     assert_eq!(wrong_current.status, StatusCode::FORBIDDEN);
-    assert_eq!(
-        wrong_current.json()["error"],
-        "forbidden: invalid user or password entered"
-    );
+    assert_eq!(wrong_current.json(), "Invalid user or password entered.");
 }
 
 /// A login by name from the client at `address`.

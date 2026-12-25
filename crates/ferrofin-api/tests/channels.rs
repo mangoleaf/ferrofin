@@ -231,7 +231,6 @@ async fn channel_features_for_an_unbacked_id_is_400() {
 async fn channel_features_never_fabricates_a_feature_set() {
     // The regression this replaces: a 200 carrying a default `ChannelFeatures`
     // that echoed the requested id back, asserting a channel no provider backs.
-    // The body must not parse as one — in particular it must not carry `Id`.
     let tasks = Arc::new(StubTasks::new(Vec::new()));
     let (status, body) = send(
         tasks,
@@ -239,12 +238,8 @@ async fn channel_features_never_fabricates_a_feature_set() {
         "/Channels/00000000-0000-0000-0000-000000000000/Features",
     )
     .await;
-    assert_ne!(status, StatusCode::OK);
-    let parsed: serde_json::Value = serde_json::from_slice(&body).expect("json body");
-    assert!(
-        parsed.get("Id").is_none() && parsed.get("MediaTypes").is_none(),
-        "error body still looks like a ChannelFeatures: {parsed}"
-    );
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body, *b"Error processing request.");
 }
 
 #[tokio::test]

@@ -18,7 +18,7 @@ use axum::{Json, Router};
 use ferrofin_model::plugins::ConfigurationPageInfo;
 
 use crate::auth::RequireAdmin;
-use crate::error::ApiError;
+use crate::error::{ApiError, ProblemStatus};
 use crate::extract::Query;
 use crate::state::AppState;
 
@@ -93,9 +93,7 @@ async fn get_dashboard_configuration_page(
             page.bytes,
         )
             .into_response()),
-        None => Err(ApiError::NotFound(format!(
-            "configuration page {name:?} not found"
-        ))),
+        None => Err(ApiError::Problem(ProblemStatus::NotFound)),
     }
 }
 

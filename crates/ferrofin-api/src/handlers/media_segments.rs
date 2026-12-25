@@ -7,7 +7,7 @@
 //! The plugin-owned `SegmentEditor` routes (`/MediaSegmentsApi/*`) are implemented
 //! by the Intro Skipper handlers and retain their management view of stored rows.
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{delete, get};
 use axum::{Json, Router};
@@ -15,8 +15,8 @@ use ferrofin_model::media_segments::{MediaSegmentDto, MediaSegmentType};
 use ferrofin_model::querying::QueryResult;
 
 use crate::auth::{RequireAdmin, RequireAuth};
-use crate::error::ApiError;
-use crate::extract::{DotnetGuid, Query};
+use crate::error::{ApiError, ProblemStatus};
+use crate::extract::{DotnetGuid, Path, Query};
 use crate::handlers::query_parse::parse_csv_enums_lenient;
 use crate::query::{ENUM_DEFAULT, collection_values};
 use crate::state::AppState;
@@ -54,7 +54,7 @@ async fn get_item_segments(
         .get_item_by_id_for_user(item_id, auth.user.as_deref())
         .await?
     else {
-        return Err(ApiError::NotFound(format!("item {item_id}")));
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
     };
 
     // The jellyfin SDK repeats the key; each value may also be comma-delimited.

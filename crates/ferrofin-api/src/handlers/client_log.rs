@@ -9,6 +9,7 @@
 
 use axum::body::Bytes;
 use axum::extract::State;
+use axum::extract::rejection::BytesRejection;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -58,22 +59,26 @@ pub struct ClientLogDocumentResponseDto {
 async fn log_file(
     State(state): State<AppState>,
     RequireAuth(auth): RequireAuth,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, ApiError> {
     if !state.config.configuration().await?.allow_client_log_upload {
-        return Err(ApiError::Forbidden("client log upload disabled".to_owned()));
+        return Err(ApiError::Denied("client log upload disabled"));
     }
 
-    // The contract distinguishes an over-limit upload as `413 Payload Too Large`
-    // (C# returns it manually); `ApiError` has no such variant, so build the
-    // response directly.
-    if body.len() > MAX_DOCUMENT_SIZE {
-        return Ok((
-            StatusCode::PAYLOAD_TOO_LARGE,
-            format!("Payload must be less than {MAX_DOCUMENT_SIZE} bytes"),
-        )
-            .into_response());
-    }
+    let body = match body {
+        Ok(body) if body.len() <= MAX_DOCUMENT_SIZE => body,
+        Err(error) if error.status() != StatusCode::PAYLOAD_TOO_LARGE => {
+            return Ok(error.into_response());
+        }
+        // `StatusCode(413, $"… {MaxDocumentSize:N0} bytes")`, also past the
+        // router's own limit.
+        _ => {
+            return Ok(crate::error::message(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Payload must be less than 1,000,000 bytes",
+            ));
+        }
+    };
 
     let client_name = auth.client.as_deref().unwrap_or("unknown-client");
     let client_version = if auth.is_api_key {

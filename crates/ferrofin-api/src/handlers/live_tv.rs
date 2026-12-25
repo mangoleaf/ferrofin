@@ -28,7 +28,7 @@
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -51,9 +51,9 @@ use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::stubs::LiveTvChannelQuery;
 
 use crate::auth::{RequireAdmin, RequireLiveTvAccess, RequireLiveTvManagement};
-use crate::error::ApiError;
+use crate::error::{ApiError, ProblemStatus};
 use crate::extract::{
-    DotnetGuid, JsonBody, ProblemDetails, Query, RequiredRouteString, RouteParameter,
+    DotnetGuid, JsonBody, Path, ProblemDetails, Query, RequiredRouteString, RouteParameter,
     blank_complaint, route_container_complaint, validation_failure,
 };
 use crate::handlers::items::{require_visible_item, resolve_user_opt};
@@ -232,14 +232,14 @@ async fn get_channel(
     Query(query): Query<UserIdQuery>,
 ) -> Result<Json<BaseItemDto>, ApiError> {
     let Some(m) = state.live_tv.as_ref() else {
-        return Err(ApiError::NotFound("channel".into()));
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
     };
     let user = resolve_user_opt(&state, &auth, query.user_id).await?;
     require_visible_item(&state, channel_id, user.as_deref()).await?;
     m.get_channel(channel_id, user.as_deref(), &DtoOptions::default())
         .await?
         .map(Json)
-        .ok_or_else(|| ApiError::NotFound("channel".into()))
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))
 }
 
 /// The lone optional `userId` query parameter several `{id}` lookups take.
@@ -747,13 +747,13 @@ async fn get_program(
     Query(query): Query<UserIdQuery>,
 ) -> Result<Json<BaseItemDto>, ApiError> {
     let Some(m) = state.live_tv.as_ref() else {
-        return Err(ApiError::NotFound("program".into()));
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
     };
     let user = resolve_user_opt(&state, &auth, query.user_id).await?;
     m.get_program(program_id, user.as_deref(), &DtoOptions::default())
         .await?
         .map(Json)
-        .ok_or_else(|| ApiError::NotFound("program".into()))
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))
 }
 
 /// Shared program query used by the GET/POST/Recommended program endpoints.
@@ -1206,7 +1206,7 @@ async fn get_recording(
             .get_item_by_id_for_user(recording_id, user.as_deref())
             .await?
     }
-    .ok_or_else(|| ApiError::NotFound("recording".into()))?;
+    .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
     Ok(Json(
         state
             .dto
@@ -1233,13 +1233,13 @@ async fn delete_recording(
     Path(DotnetGuid(recording_id)): Path<DotnetGuid>,
 ) -> Result<axum::http::StatusCode, ApiError> {
     if recording_id.is_nil() {
-        return Err(ApiError::BadRequest("Guid can't be empty".to_owned()));
+        return Err(ServiceError::invalid_input("Guid can't be empty").into());
     }
     let item = state
         .library
         .get_item_by_id_for_user(recording_id, auth.user.as_deref())
         .await?
-        .ok_or_else(|| ApiError::NotFound("recording".into()))?;
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
     let path = item
         .path
         .as_deref()
@@ -1357,7 +1357,7 @@ async fn get_recording_group(
     RequireLiveTvAccess(_auth): RequireLiveTvAccess,
     Path(DotnetGuid(_group_id)): Path<DotnetGuid>,
 ) -> Result<Json<BaseItemDto>, ApiError> {
-    Err(ApiError::NotFound("recording group".into()))
+    Err(ApiError::Problem(ProblemStatus::NotFound))
 }
 
 /// `GET /LiveTv/ListingProviders/SchedulesDirect/Countries` — Schedules Direct
@@ -1407,7 +1407,7 @@ async fn get_live_recording_stream(
     RequiredRouteString(recording_id, _): RequiredRouteString<RecordingId>,
 ) -> Result<Response, ApiError> {
     let Some(live_tv) = state.live_tv.as_ref() else {
-        return Err(ApiError::NotFound("recording".into()));
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
     };
     match live_tv.get_active_recording_path(&recording_id).await? {
         Some(path) => Ok(progressive_response(
@@ -1415,7 +1415,7 @@ async fn get_live_recording_stream(
             0,
             ferrofin_model::net::mime_types::get_mime_type(&path),
         )),
-        None => Err(ApiError::NotFound("recording".into())),
+        None => Err(ApiError::Problem(ProblemStatus::NotFound)),
     }
 }
 
@@ -1572,8 +1572,8 @@ async fn get_live_stream_file(
     State(state): State<AppState>,
     Path((stream_id, segment)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
-    let container = stream_route_container(&segment)
-        .ok_or_else(|| ApiError::NotFound("live stream file".into()))?;
+    let container =
+        stream_route_container(&segment).ok_or(ApiError::NoRoute("stream.{container}"))?;
     if let Some(rejection) = validation_failure(
         blank_complaint("streamId", &stream_id)
             .into_iter()
@@ -1593,10 +1593,10 @@ pub(crate) async fn live_stream_buffer(
     file_name: &str,
 ) -> Result<Response, ApiError> {
     let Some(live_tv) = state.live_tv.as_ref() else {
-        return Err(ApiError::NotFound("live stream file".into()));
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
     };
     let Some(file) = live_tv.get_live_stream_file(unique_id).await? else {
-        return Err(ApiError::NotFound("live stream file".into()));
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
     };
     let start_at = live_stream_start_offset(&file).await;
     Ok(progressive_response(
@@ -1820,9 +1820,7 @@ async fn cancel_timer(
 ) -> Result<axum::http::StatusCode, ApiError> {
     let manager = live_tv(&state)?;
     let Some(timer) = find_timer(manager.as_ref(), &timer_id).await? else {
-        return Err(ApiError::NotFound(format!(
-            "Timer with Id {timer_id} not found"
-        )));
+        return Err(ServiceError::not_found(format!("Timer with Id {timer_id} not found")).into());
     };
     manager
         .cancel_timer(timer.base.id.as_deref().unwrap_or(&timer_id))
@@ -1863,7 +1861,7 @@ async fn get_default_timer(
     Query(query): Query<TimerDefaultsQuery>,
 ) -> Result<Json<SeriesTimerInfoDto>, ApiError> {
     if query.program_id.is_some_and(|id| id.is_nil()) {
-        return Err(ApiError::BadRequest("Guid can't be empty".to_owned()));
+        return Err(ServiceError::invalid_input("Guid can't be empty").into());
     }
     match state.live_tv.as_ref() {
         Some(manager) => Ok(Json(
@@ -1939,7 +1937,7 @@ async fn get_series_timer(
     find_series_timer(live_tv(&state)?.as_ref(), &timer_id)
         .await?
         .map(Json)
-        .ok_or_else(|| ApiError::NotFound("series timer".into()))
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))
 }
 
 /// `POST /LiveTv/SeriesTimers` — create a series timer.
@@ -1974,9 +1972,9 @@ async fn cancel_series_timer(
 ) -> Result<axum::http::StatusCode, ApiError> {
     let manager = live_tv(&state)?;
     let Some(timer) = find_series_timer(manager.as_ref(), &timer_id).await? else {
-        return Err(ApiError::NotFound(format!(
-            "SeriesTimer with Id {timer_id} not found"
-        )));
+        return Err(
+            ServiceError::not_found(format!("SeriesTimer with Id {timer_id} not found")).into(),
+        );
     };
     manager
         .cancel_series_timer(timer.base.id.as_deref().unwrap_or(&timer_id))
@@ -3916,7 +3914,7 @@ mod tests {
     )]
     #[case::nil(
         Some("00000000-0000-0000-0000-000000000000"),
-        Err("Guid can't be empty")
+        Err("Error processing request.")
     )]
     #[tokio::test]
     async fn timer_defaults_bind_the_program_id_like_new_guid(
@@ -3949,7 +3947,7 @@ mod tests {
         let (status, body) =
             get_timer_defaults(crate::test_support::elevated_fake_state(), &uri).await;
         assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
-        assert!(body.contains("Guid can't be empty"), "{body}");
+        assert_eq!(body, "Error processing request.");
     }
 
     /// `/LiveTv/Timers/Defaults`, with `programId` percent-encoded when given.

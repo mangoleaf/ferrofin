@@ -28,18 +28,19 @@
 //! item routes reach. `GET /Items/Latest` ports `GetLatestMedia` (the grouping
 //! lives in the [`UserViewManager`](ferrofin_traits::library::UserViewManager)).
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use ferrofin_model::dto::{BaseItemDto, UpdateUserItemDataDto, UserItemDataDto};
 use ferrofin_model::entities::ExtraType;
 use ferrofin_model::querying::QueryResult;
+use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::options::{DtoOptions, InternalItemsQuery};
 use uuid::Uuid;
 
 use crate::auth::RequireAuth;
-use crate::error::ApiError;
-use crate::extract::{DotnetGuid, JsonBody, Query};
+use crate::error::{ApiError, ProblemStatus};
+use crate::extract::{DotnetGuid, JsonBody, Path, Query};
 use crate::handlers::items::{resolve_user, user_uuid};
 use crate::state::AppState;
 
@@ -79,9 +80,9 @@ struct UserIdQuery {
 /// empty-guid fallback: `LibraryManager.GetItemById(Guid.Empty)` throws
 /// `ArgumentException` ("Guid can't be empty"), which `ExceptionMiddleware`
 /// answers 400 (v12.4 `LibraryManager.cs:1691-1694`).
-pub(crate) fn reject_nil_item_id(item_id: Uuid) -> Result<(), ApiError> {
+pub(crate) fn reject_nil_item_id(item_id: Uuid) -> Result<(), ServiceError> {
     if item_id.is_nil() {
-        return Err(ApiError::BadRequest("Guid can't be empty".to_owned()));
+        return Err(ServiceError::invalid_input("Guid can't be empty"));
     }
     Ok(())
 }
@@ -128,7 +129,7 @@ async fn save_and_return(
         .user_data
         .get_user_data_dto(item_id, user_id)
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("user data for item {item_id}")))?;
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
     Ok(Json(dto))
 }
 
@@ -158,7 +159,7 @@ async fn resolve_user_and_item(
     let user_uuid = user_uuid(&user)?;
     let resolved_item = resolve_item_id(state, item_id, &user)
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("item {item_id}")))?;
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
     Ok((user_uuid, resolved_item))
 }
 
@@ -365,7 +366,13 @@ async fn get_item_user_data(
 ) -> Result<Json<UserItemDataDto>, ApiError> {
     let user = resolve_user(&state, &auth, query.user_id).await?;
     // C# `AssertCanUpdateUser(User, user, true)`, before the item lookup.
-    super::users::assert_can_update_user(&state, &auth, &user).await?;
+    super::users::assert_can_update_user(
+        &state,
+        &auth,
+        &user,
+        "User is not allowed to view this item user data.",
+    )
+    .await?;
     let user_uuid = user_uuid(&user)?;
     // C# `GetItemById<BaseItem>` requires a real item (no empty-guid fallback):
     // `GetItemById(Guid.Empty)` throws `ArgumentException`, a 400.
@@ -374,12 +381,12 @@ async fn get_item_user_data(
         .library
         .get_item_by_id_for_user(item_id, Some(&user))
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("item {item_id}")))?;
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
     let dto = state
         .user_data
         .get_user_data_dto(item_id, user_uuid)
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("user data for item {item_id}")))?;
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
     Ok(Json(dto))
 }
 
@@ -408,14 +415,20 @@ async fn update_item_user_data(
 ) -> Result<Json<UserItemDataDto>, ApiError> {
     let user = resolve_user(&state, &auth, query.user_id).await?;
     // C# `AssertCanUpdateUser(User, user, true)`, before the item lookup.
-    super::users::assert_can_update_user(&state, &auth, &user).await?;
+    super::users::assert_can_update_user(
+        &state,
+        &auth,
+        &user,
+        "User is not allowed to update this item user data.",
+    )
+    .await?;
     let user_uuid = user_uuid(&user)?;
     reject_nil_item_id(item_id)?;
     state
         .library
         .get_item_by_id_for_user(item_id, Some(&user))
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("item {item_id}")))?;
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
     save_and_return(
         &state,
         user_uuid,
@@ -448,7 +461,7 @@ async fn get_root_folder(
         .library
         .get_user_root_folder()
         .await?
-        .ok_or_else(|| ApiError::NotFound("user root folder".to_owned()))?;
+        .ok_or_else(|| ServiceError::not_found("user root folder"))?;
     let options = DtoOptions::default();
     let dto = state
         .dto
@@ -515,12 +528,12 @@ async fn get_extras(
     let user = resolve_user(state, auth, user_id).await?;
     let owner = resolve_item_id(state, item_id, &user)
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("item {item_id}")))?;
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
     let owner_item = state
         .library
         .get_item_by_id(owner)
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("item {owner}")))?;
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
     let mut owner_groups = state
         .library
         .get_extra_owner_ids_batch(&[owner_item])

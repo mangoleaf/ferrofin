@@ -28,11 +28,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use ferrofin_model::branding::BrandingOptionsDto;
+use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::options::ItemImageInfo;
 
 use crate::auth::{AuthenticatedIdentity, RequireAdmin, is_administrator_identity};
-use crate::error::ApiError;
-use crate::extract::{Query, upload_body_limit};
+use crate::error::{ApiError, ProblemStatus};
+use crate::extract::{Query, TextBody, upload_body_limit};
 use crate::handlers::image_upload::{decode_base64, try_get_image_extension_from_content_type};
 use crate::handlers::images::{ImageQuery, serve_image_file};
 use crate::state::AppState;
@@ -233,13 +234,13 @@ async fn get_splashscreen(
             Err(_) => false,
         };
         if !is_admin {
-            return Err(ApiError::NotFound("splashscreen is disabled".to_owned()));
+            return Err(ApiError::Problem(ProblemStatus::NotFound));
         }
     }
     let data_path = state.config.application_paths().data_path();
     let path = resolve_splashscreen_path(branding.splashscreen_location.as_deref(), &data_path)
         .await
-        .ok_or_else(|| ApiError::NotFound("no splashscreen file".to_owned()))?;
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
     // The same tail as every image route: the processor converts to the
     // requested `format`, and a `tag` earns the year-long immutable caching
     // (`GetImageResult` with a 365-day cache duration).
@@ -290,7 +291,7 @@ async fn upload_splashscreen(
     State(state): State<AppState>,
     _auth: RequireAdmin,
     headers: axum::http::HeaderMap,
-    body: String,
+    TextBody(body): TextBody,
 ) -> Result<StatusCode, ApiError> {
     let content_type = headers
         .get(header::CONTENT_TYPE)
@@ -299,7 +300,7 @@ async fn upload_splashscreen(
         .ok_or_else(|| ApiError::BadRequest("Incorrect ContentType.".to_owned()))?
         .extension;
     let bytes = decode_base64(body.trim())
-        .ok_or_else(|| ApiError::BadRequest("splashscreen data is not valid base64".to_owned()))?;
+        .ok_or_else(|| ServiceError::invalid_input("splashscreen data is not valid base64"))?;
 
     // With the whole body in, a client that hangs up stops neither the write
     // nor the save, as upstream's copy (`CancellationToken.None`) and its

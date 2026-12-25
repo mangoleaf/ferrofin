@@ -18,7 +18,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
 use ferrofin_db::entities::base_items::{is_virtual_location, presentation_key, relation_id};
@@ -34,8 +34,8 @@ use ferrofin_traits::tv::NextUpQuery;
 use uuid::Uuid;
 
 use crate::auth::RequireAuth;
-use crate::error::ApiError;
-use crate::extract::{DotnetGuid, Query};
+use crate::error::{ApiError, ProblemStatus};
+use crate::extract::{DotnetGuid, Path, Query};
 use crate::handlers::items::{resolve_user, resolve_user_opt, user_uuid};
 use crate::handlers::query_parse::parse_csv_enums_lenient;
 use crate::state::AppState;
@@ -669,7 +669,7 @@ async fn get_seasons(
         .get_item_by_id_for_user(series_id, user.as_deref())
         .await?
         .filter(|i| i.type_.ends_with("Series"))
-        .ok_or_else(|| ApiError::NotFound(format!("series {series_id}")))?;
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
     let series_key = presentation_key(&series).to_owned();
     let options = Arc::new(build_dto_options(
         query.fields.as_deref(),

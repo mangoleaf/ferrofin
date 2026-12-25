@@ -14,7 +14,7 @@
 //! whose tiles are absent yields `404` — matching the C# `File.Exists` gate.
 
 use axum::Router;
-use axum::extract::{Path, Request, State};
+use axum::extract::{Request, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -22,8 +22,8 @@ use ferrofin_model::secret::Secret;
 use uuid::Uuid;
 
 use crate::auth::RequireAuth;
-use crate::error::ApiError;
-use crate::extract::{DotnetGuid, Query};
+use crate::error::{ApiError, ProblemStatus};
+use crate::extract::{DotnetGuid, Path, Query};
 use crate::handlers::hls::parse_segment_index;
 use crate::handlers::streaming::serve_static_file_without_ranges;
 use crate::state::AppState;
@@ -85,9 +85,7 @@ async fn get_trickplay_hls_playlist(
             text,
         )
             .into_response()),
-        _ => Err(ApiError::NotFound(format!(
-            "no trickplay playlist for item {item_id} at width {width}"
-        ))),
+        _ => Err(ApiError::Problem(ProblemStatus::NotFound)),
     }
 }
 
@@ -140,9 +138,7 @@ async fn get_trickplay_tile_image(
         .get_trickplay_tile_path(source_id, width, index)
         .await?
     else {
-        return Err(ApiError::NotFound(format!(
-            "no trickplay tiles for item {item_id} at width {width}"
-        )));
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
     };
 
     // C# serves the tile with `PhysicalFile(path, MediaTypeNames.Image.Jpeg)` —

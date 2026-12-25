@@ -23,18 +23,21 @@
 //! its refresh finish for a client that hangs up, as upstream's do.
 
 use axum::body::{Bytes, HttpBody as _};
-use axum::extract::{FromRequest as _, Path, Request, State};
+use axum::extract::{FromRequest as _, Request, State};
 use axum::handler::Handler;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use ferrofin_model::lyrics::{LyricDto, RemoteLyricInfoDto};
+use ferrofin_traits::error::ServiceError;
 use uuid::Uuid;
 
 use crate::auth::{RequireAuth, RequireLyricManagement};
-use crate::error::ApiError;
-use crate::extract::{DotnetGuid, Query, RequiredRouteString, RouteParameter, upload_body_limit};
+use crate::error::{ApiError, ProblemStatus};
+use crate::extract::{
+    DotnetGuid, Path, Query, RequiredRouteString, RouteParameter, upload_body_limit,
+};
 use crate::handlers::{queue_high_priority_refresh, run_detached, run_item_refresh};
 use crate::state::AppState;
 
@@ -60,7 +63,7 @@ async fn require_item(
     auth: &ferrofin_traits::options::AuthorizationInfo,
 ) -> Result<(), ApiError> {
     if item_id.is_nil() {
-        return Err(ApiError::BadRequest("Guid can't be empty".to_owned()));
+        return Err(ServiceError::invalid_input("Guid can't be empty").into());
     }
     let is_audio = state
         .library
@@ -71,7 +74,7 @@ async fn require_item(
             matches!(short, "Audio" | "AudioBook")
         });
     if !is_audio {
-        return Err(ApiError::NotFound(format!("item {item_id}")));
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
     }
     Ok(())
 }
@@ -99,7 +102,7 @@ async fn get_lyrics(
     require_item(&state, item_id, &auth).await?;
     match state.lyrics.get_lyrics(item_id).await? {
         Some(dto) => Ok(Json(dto)),
-        None => Err(ApiError::NotFound(format!("lyrics for item {item_id}"))),
+        None => Err(ApiError::Problem(ProblemStatus::NotFound)),
     }
 }
 
@@ -153,7 +156,7 @@ async fn upload_lyrics(
     let format = upload_format(&query.file_name);
     if format.is_empty() {
         return Err(ApiError::BadRequest(
-            "extension is required on filename".to_owned(),
+            "Extension is required on filename".to_owned(),
         ));
     }
     // Upstream copies `Request.Body` only now. The route's
@@ -178,13 +181,13 @@ async fn upload_lyrics(
     .await?;
     match saved {
         Some(dto) => Ok(Json(dto).into_response()),
-        None => Err(ApiError::BadRequest("could not save lyrics".to_owned())),
+        None => Err(ApiError::Problem(ProblemStatus::BadRequest)),
     }
 }
 
 /// `BadRequest("No lyrics uploaded")`: the upload has an empty body.
 fn no_lyrics_uploaded() -> ApiError {
-    ApiError::BadRequest("no lyrics uploaded".to_owned())
+    ApiError::BadRequest("No lyrics uploaded".to_owned())
 }
 
 /// The lyric format an uploaded file name gives:
@@ -299,7 +302,7 @@ async fn download_remote_lyrics(
     .await?;
     downloaded
         .map(Json)
-        .ok_or_else(|| ApiError::NotFound(format!("remote lyric {lyric_id}")))
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))
 }
 
 /// `GET /Providers/Lyrics/{lyricId}` — fetch a remote lyric by id.
@@ -325,7 +328,7 @@ async fn get_remote_lyrics(
     // provider, fetch + parse, no item and no sidecar write. `null` → 404.
     match state.lyrics.get_remote_lyrics(&lyric_id).await? {
         Some(dto) => Ok(Json(dto)),
-        None => Err(ApiError::NotFound(format!("remote lyric {lyric_id}"))),
+        None => Err(ApiError::Problem(ProblemStatus::NotFound)),
     }
 }
 

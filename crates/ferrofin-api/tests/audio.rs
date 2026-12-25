@@ -1173,11 +1173,7 @@ async fn lyrics_upload_with_an_empty_body_is_400_after_the_item_check(
     let (status, body) = call(app, "POST", &uri).await;
     assert_eq!(status, expected);
     if expected == StatusCode::BAD_REQUEST {
-        assert!(
-            String::from_utf8_lossy(&body).contains("no lyrics uploaded"),
-            "{}",
-            String::from_utf8_lossy(&body)
-        );
+        assert_eq!(body, *br#""No lyrics uploaded""#);
     }
     assert!(saved.lock().unwrap().is_none());
 }
@@ -1210,11 +1206,7 @@ async fn lyrics_upload_with_an_empty_chunked_body_is_400() {
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();
-    assert!(
-        String::from_utf8_lossy(&body).contains("no lyrics uploaded"),
-        "{}",
-        String::from_utf8_lossy(&body)
-    );
+    assert_eq!(body, r#""No lyrics uploaded""#);
     assert!(saved.lock().unwrap().is_none());
 }
 
