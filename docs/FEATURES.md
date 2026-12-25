@@ -214,6 +214,10 @@ Wired and working, with a documented limitation or lighter verification:
   synthetic libraries before every release ([round-trip gate](../gates/roundtrip/README.md)).
   The export writes the docker layout only, for Jellyfin 12.4 only; its other limits, and
   what is not tested, are in [Export to Jellyfin](EXPORT.md).
+- **PostgreSQL instead of SQLite** — Ferrofin's own, with no Jellyfin counterpart: the server runs on
+  a PostgreSQL 17 (or later) server you provide, `ferrofin-server database copy` moves the database there
+  and back, and the dashboard's backups restore on either. One running Ferrofin per database. SQLite stays
+  the default ([`POSTGRESQL.md`](POSTGRESQL.md)).
 - **Ferrofin settings page** — Ferrofin's own, with no Jellyfin counterpart, so checked in
   jellyfin-web only. Dashboard → Plugins → **Ferrofin Settings** → Settings, or the dashboard menu's
   Ferrofin Settings entry, lists every Ferrofin setting in ten tabs in a pane on the left, with a

@@ -11,7 +11,7 @@ use anyhow::Context as _;
 use ferrofin_db::postgres::{PostgresSettings, setting as named};
 use ferrofin_model::secret::Secret;
 
-use super::{Env, FileConfig, non_blank, parse_var};
+use super::{Env, FileConfig, non_blank};
 
 /// What `database.ssl_mode` takes: libpq's `sslmode` names, without `allow`.
 pub const SSL_MODES: [&str; 5] = ["disable", "prefer", "require", "verify-ca", "verify-full"];
@@ -108,7 +108,8 @@ pub struct DatabaseSettings {
 
 impl DatabaseSettings {
     /// Resolves each setting on its own, so `config.toml` can be loaded alone
-    /// for the settings page while a variable sets the backend.
+    /// for the settings page while a variable sets the backend. An unknown
+    /// backend or TLS mode and an unusable port are errors.
     pub(super) fn resolve(
         flags: DatabaseFlags,
         env: &dyn Env,
@@ -130,6 +131,12 @@ impl DatabaseSettings {
             "FERROFIN_DATABASE_SSL_MODE",
             file.database_ssl_mode.as_ref(),
         );
+        let port = match flags.port {
+            Some(port) => Some(port),
+            None => port_variable(env)?,
+        }
+        .or(file.database_port);
+        anyhow::ensure!(port != Some(0), invalid_port());
         Ok(Self {
             backend: match backend.map(|raw| raw.to_ascii_lowercase()).as_deref() {
                 None | Some("sqlite") => DatabaseBackend::Sqlite,
@@ -144,13 +151,7 @@ impl DatabaseSettings {
                 "FERROFIN_DATABASE_HOST",
                 file.database_host.as_ref(),
             ),
-            // A Kubernetes Service named `ferrofin-database` puts
-            // `tcp://<address>:<port>` in this variable, so what is no port is
-            // ignored with a warning, as for `FERROFIN_PORT`.
-            port: flags
-                .port
-                .or_else(|| parse_var(env, "FERROFIN_DATABASE_PORT"))
-                .or(file.database_port),
+            port,
             user: text(
                 flags.user,
                 "FERROFIN_DATABASE_USER",
@@ -288,6 +289,33 @@ impl DatabaseSettings {
             ssl_root_cert: self.ssl_root_cert.clone(),
         })
     }
+}
+
+/// The port in `FERROFIN_DATABASE_PORT`. A Kubernetes Service named
+/// `ferrofin-database` puts `tcp://<address>:<port>` there, which is ignored with
+/// a warning. Any other value that is no port number is an error: ignored, it
+/// would lead to another server than the one meant.
+fn port_variable(env: &dyn Env) -> anyhow::Result<Option<u16>> {
+    match non_blank(env, "FERROFIN_DATABASE_PORT") {
+        None => Ok(None),
+        Some(raw) if raw.starts_with("tcp://") => {
+            env.warn(
+                "FERROFIN_DATABASE_PORT holds a `tcp://` URL, as Kubernetes sets it for a Service \
+                 named `ferrofin-database`, and is ignored, as if it were unset"
+                    .to_owned(),
+            );
+            Ok(None)
+        }
+        Some(raw) => raw.parse().map(Some).map_err(|_| invalid_port()),
+    }
+}
+
+/// What stops a start whose `database.port` cannot be used.
+pub(crate) fn invalid_port() -> anyhow::Error {
+    anyhow::anyhow!(
+        "invalid {}: expected a port number from 1 to 65535",
+        named("port")
+    )
 }
 
 /// The `fields` that are set, or those that are not, each [`named`].
