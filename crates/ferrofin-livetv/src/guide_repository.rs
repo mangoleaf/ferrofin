@@ -860,48 +860,35 @@ pub async fn channel_stream_source(
 pub mod test_support {
     use super::{ChannelUserDataRow, Database, PROGRAM_SELECT, ProgramRow, db_err};
     use ferrofin_db::sql;
+    use ferrofin_db::test_support::rows::sorted_rows;
+    use ferrofin_db::test_support::writes::{record_writes, take_writes};
     use ferrofin_traits::error::ServiceError;
+    use std::collections::BTreeMap;
 
     /// From now on, counts each programme row written to `BaseItems` (an
     /// insert, or an upsert that updates the stored row) and each
     /// `ItemValuesMap` link written or removed. Call it once per database.
-    pub async fn count_program_writes(db: &Database) -> Result<(), ServiceError> {
-        for statement in [
-            r#"CREATE TABLE "TestProgramWrites" ("Kind" TEXT, "Id" TEXT)"#,
-            r#"CREATE TRIGGER "TestProgramInserted" AFTER INSERT ON "BaseItems"
-               WHEN NEW."Type" = 'MediaBrowser.Controller.LiveTv.LiveTvProgram'
-               BEGIN INSERT INTO "TestProgramWrites" VALUES ('item', NEW."Id"); END"#,
-            r#"CREATE TRIGGER "TestProgramUpdated" AFTER UPDATE ON "BaseItems"
-               WHEN NEW."Type" = 'MediaBrowser.Controller.LiveTv.LiveTvProgram'
-               BEGIN INSERT INTO "TestProgramWrites" VALUES ('item', NEW."Id"); END"#,
-            r#"CREATE TRIGGER "TestValueLinked" AFTER INSERT ON "ItemValuesMap"
-               BEGIN INSERT INTO "TestProgramWrites" VALUES ('value', NEW."ItemId"); END"#,
-            r#"CREATE TRIGGER "TestValueUnlinked" AFTER DELETE ON "ItemValuesMap"
-               BEGIN INSERT INTO "TestProgramWrites" VALUES ('value', OLD."ItemId"); END"#,
+    pub async fn count_program_writes(db: &Database) {
+        let program = r#"NEW."Type" = 'MediaBrowser.Controller.LiveTv.LiveTvProgram'"#;
+        for (event, when) in [
+            (r#"INSERT ON "BaseItems""#, program),
+            (r#"UPDATE ON "BaseItems""#, program),
+            (r#"INSERT ON "ItemValuesMap""#, "TRUE"),
+            (r#"DELETE ON "ItemValuesMap""#, "TRUE"),
         ] {
-            sql::query(statement)
-                .execute(db.writer())
-                .await
-                .map_err(db_err)?;
+            record_writes(db, event, when, "NULL").await;
         }
-        Ok(())
     }
 
     /// The writes [`count_program_writes`] has counted since it started, or
     /// since the last call: `(programme rows, value links)`.
-    pub async fn take_program_writes(db: &Database) -> Result<(i64, i64), ServiceError> {
-        let counts = sql::query_as(
-            r#"SELECT COALESCE(SUM("Kind" = 'item'), 0), COALESCE(SUM("Kind" = 'value'), 0)
-               FROM "TestProgramWrites""#,
-        )
-        .fetch_one(db.pool())
-        .await
-        .map_err(db_err)?;
-        sql::query(r#"DELETE FROM "TestProgramWrites""#)
-            .execute(db.writer())
-            .await
-            .map_err(db_err)?;
-        Ok(counts)
+    pub async fn take_program_writes(db: &Database) -> (usize, usize) {
+        let writes = take_writes(db).await;
+        let links = writes
+            .iter()
+            .filter(|(event, _)| event.ends_with(r#""ItemValuesMap""#))
+            .count();
+        (writes.len() - links, links)
     }
 
     /// Every stored guide programme, channel-joined, in one read.
@@ -1062,6 +1049,15 @@ pub mod test_support {
             .map_err(db_err)
     }
 
+    /// The names of the stored items of the type `kind`, ordered.
+    pub async fn item_names(db: &Database, kind: &str) -> Result<Vec<String>, ServiceError> {
+        sql::query_scalar(r#"SELECT "Name" FROM "BaseItems" WHERE "Type" = ?1 ORDER BY "Name""#)
+            .bind(kind)
+            .fetch_all(db.pool())
+            .await
+            .map_err(db_err)
+    }
+
     /// Every programme item's genre links as `(Id, genre)`, ordered — the
     /// `ItemValues` the guide refresh's mirror wrote for its airings.
     pub async fn program_genre_links(db: &Database) -> Result<Vec<(String, String)>, ServiceError> {
@@ -1183,13 +1179,35 @@ pub mod test_support {
         .map_err(db_err)
     }
 
-    /// The rows `conn` has inserted, updated or deleted since it opened
-    /// (`total_changes()`), so a test can tell what a statement wrote.
-    pub async fn total_changes(conn: &mut sql::Conn<'_>) -> Result<i64, ServiceError> {
-        sql::query_scalar("SELECT total_changes()")
-            .fetch_one(conn)
-            .await
-            .map_err(db_err)
+    /// Every column of every channel and of every airing.
+    pub async fn stored_rows(db: &Database) -> [Vec<BTreeMap<String, String>>; 2] {
+        [
+            sorted_rows(db, r#"SELECT * FROM "FerrofinLiveTvChannels""#).await,
+            sorted_rows(db, r#"SELECT * FROM "FerrofinLiveTvPrograms""#).await,
+        ]
+    }
+
+    /// Every airing's `(Title, Genres, CleanTitle, CleanGenres)`, on PostgreSQL.
+    pub async fn clean_columns(
+        db: &Database,
+    ) -> Result<Vec<(String, Option<String>, String, Option<String>)>, ServiceError> {
+        sql::query_as(
+            r#"SELECT "Title","Genres","CleanTitle","CleanGenres" FROM "FerrofinLiveTvPrograms""#,
+        )
+        .fetch_all(db.pool())
+        .await
+        .map_err(db_err)
+    }
+
+    /// Stores wrong values in every airing's clean columns, on PostgreSQL.
+    pub async fn spoil_clean_columns(db: &Database) -> Result<(), ServiceError> {
+        sql::query(
+            r#"UPDATE "FerrofinLiveTvPrograms" SET "CleanTitle" = 'x', "CleanGenres" = '["x"]'"#,
+        )
+        .execute(db.writer())
+        .await
+        .map_err(db_err)?;
+        Ok(())
     }
 
     /// Every channel's stored `DateCreated`.

@@ -295,7 +295,11 @@ async fn a_start_after_the_program_data_directory_moved_rewrites_the_moved_paths
 
     let router = start(&db, root).await;
 
-    assert!(snapshot.is_file(), "the rewrite takes a snapshot first");
+    assert_eq!(
+        snapshot.is_file(),
+        db.backend() == sql::Backend::Sqlite,
+        "the rewrite takes a snapshot of the SQLite file first"
+    );
     let mut expected = vec![
         format!("{old}/metadata/library/gone/backdrop.png"),
         // stored as upstream's save writes it, so a move leaves it alone (gl-1581)

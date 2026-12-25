@@ -1725,6 +1725,33 @@ mod tests {
         assert_eq!(hit, first, "the hit answers as the database read did");
     }
 
+    /// A token or key with a NUL character is not the one without it.
+    #[tokio::test]
+    async fn a_nul_character_makes_another_token() {
+        let db = crate::test_support::test_db().await;
+        let uid = Uuid::from_u128(0xa0);
+        crate::test_support::seed_user(&db, uid).await;
+        seed_device(&db, uid).await;
+        seed_api_key(&db, "key-tok", "sonarr").await;
+        let ctx = context(db);
+        for (query, expected) in [
+            ("ApiKey=%00dev-tok", false),
+            ("ApiKey=dev%00-tok", false),
+            ("ApiKey=dev-tok%00", false),
+            ("ApiKey=%00key-tok", false),
+            ("ApiKey=key%00-tok", false),
+            ("ApiKey=key-tok%00", false),
+            ("ApiKey=dev-tok", true),
+            ("ApiKey=key-tok", true),
+        ] {
+            let info = ctx
+                .get_authorization_info(&query_request(query))
+                .await
+                .unwrap();
+            assert_eq!(info.is_authenticated, expected, "{query}");
+        }
+    }
+
     /// An API key deleted through the shared manager stops authenticating on
     /// the very next request, though its resolution was cached.
     #[tokio::test]

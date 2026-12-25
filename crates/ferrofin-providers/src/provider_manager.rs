@@ -1391,6 +1391,9 @@ pub struct LocalProviderManager {
     /// Year at a path (`None` for any other kind). Absent → no by-name item
     /// is ever rebased by a refresh.
     by_name_rebase: Option<ByNameRebase>,
+    /// The reads of an item's parents that failed the last time
+    /// ([`Self::parents_read`]).
+    failing_reads: Arc<std::sync::Mutex<std::collections::BTreeSet<&'static str>>>,
 }
 
 /// [`LocalProviderManager::with_by_name_rebase`]'s reader, stored.
@@ -1524,6 +1527,7 @@ impl std::fmt::Debug for LocalProviderManager {
                 "has_display_specials_within_seasons",
                 &self.display_specials_within_seasons.is_some(),
             )
+            .field("failing_reads", &self.failing_reads)
             .finish()
     }
 }
@@ -1631,6 +1635,7 @@ impl LocalProviderManager {
             metadata_options: None,
             display_specials_within_seasons: None,
             by_name_rebase: None,
+            failing_reads: Arc::default(),
         }
     }
 
@@ -1975,7 +1980,7 @@ impl LocalProviderManager {
             ) else {
                 break;
             };
-            let Ok(Some(row)) = items.retrieve_item(id).await else {
+            let Some(row) = self.parents_read("row", id, items.retrieve_item(id).await) else {
                 break;
             };
             path = row.path.filter(|p| !p.is_empty());
@@ -1988,6 +1993,42 @@ impl LocalProviderManager {
         )?
         .library_options
         .clone()
+    }
+
+    /// The `answer` of `read`, which looks up `item_id`'s parents, or `None` when it
+    /// failed: the refresh goes on without the language, country and library they
+    /// give. A library refresh meets the same failure once per item, so only the
+    /// first one after that read last worked warns.
+    fn parents_read<T>(
+        &self,
+        read: &'static str,
+        item_id: Uuid,
+        answer: Result<Option<T>, ServiceError>,
+    ) -> Option<T> {
+        let mut failing = self
+            .failing_reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match answer {
+            Ok(found) => {
+                failing.remove(read);
+                found
+            }
+            Err(err) if !failing.insert(read) => {
+                tracing::debug!(read, %item_id, %err, "could not read an item's parents");
+                None
+            }
+            Err(err) => {
+                tracing::warn!(
+                    read,
+                    %item_id,
+                    %err,
+                    "could not read an item's parents; metadata is refreshed without the \
+                     language, country and library they give (more of these are logged at debug)"
+                );
+                None
+            }
+        }
     }
 
     /// `options` with the refresh modes forced to `None` wherever the C# gate
@@ -4633,7 +4674,8 @@ impl LocalProviderManager {
         }
         if let Some(items) = &self.items
             && let Ok(id) = Uuid::parse_str(&entity.id)
-            && let Ok(Some(chain)) = items.get_ancestor_chain(id).await
+            && let Some(chain) =
+                self.parents_read("ancestors", id, items.get_ancestor_chain(id).await)
             && let Some(lang) = chain
                 .iter()
                 .find_map(|a| usable(a.preferred_metadata_language.as_deref()))
@@ -4673,7 +4715,8 @@ impl LocalProviderManager {
         }
         if let Some(items) = &self.items
             && let Ok(id) = Uuid::parse_str(&entity.id)
-            && let Ok(Some(chain)) = items.get_ancestor_chain(id).await
+            && let Some(chain) =
+                self.parents_read("ancestors", id, items.get_ancestor_chain(id).await)
             && let Some(lang) = chain
                 .iter()
                 .find_map(|a| usable(a.preferred_metadata_country_code.as_deref()))
@@ -8075,6 +8118,53 @@ mod tests {
         assert_eq!(manager.preferred_metadata_country_code(&entity).await, "FR");
     }
 
+    /// Parents that cannot be read cost an item the language they give, not its
+    /// refresh, and the log says so: once at `warn`, however many items follow,
+    /// until a read works again.
+    #[tokio::test]
+    async fn parents_that_cannot_be_read_are_logged_once() {
+        crate::log_capture::init_log_capture();
+        let logs = crate::log_capture::LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(logs.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let (seen, _) = tokio::sync::mpsc::unbounded_channel();
+        let manager = LocalProviderManager::default().with_remote_images(
+            Arc::new(crate::tmdb::TmdbClient::new()),
+            Arc::new(FakeItems {
+                rows: HashMap::new(),
+                seen,
+            }),
+        );
+        let entity = || BaseItemEntity {
+            id: Uuid::new_v4().to_string(),
+            ..BaseItemEntity::default()
+        };
+        let (first, second, readable) = (entity(), entity(), entity());
+        UNREADABLE_PARENTS
+            .lock()
+            .unwrap()
+            .extend([&first, &second].map(|item| Uuid::parse_str(&item.id).unwrap()));
+        let levels = || {
+            let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            let lines = text.lines().filter(|line| line.contains("no answer"));
+            lines
+                .map(|line| line.contains(" WARN "))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(manager.preferred_metadata_language(&first).await, "en");
+        assert_eq!(manager.preferred_metadata_country_code(&second).await, "US");
+        assert_eq!(levels(), [true, false]);
+
+        manager.preferred_metadata_language(&readable).await;
+        manager.preferred_metadata_language(&first).await;
+        assert_eq!(levels(), [true, false, true]);
+    }
+
     /// Port check for `ProviderManager.GetRemoteSearchResults`
     /// (v12.4 `ProviderManager.cs:920`) → `GetMetadataProvidersInternal` →
     /// `CanRefreshMetadata` (`:571`) → `BaseItemManager.IsMetadataFetcherEnabled`.
@@ -8942,6 +9032,10 @@ mod tests {
     static FAKE_IMAGES: std::sync::Mutex<Vec<(Uuid, ItemImageInfo)>> =
         std::sync::Mutex::new(Vec::new());
 
+    /// The items whose parents no [`FakeItems`] can read, shared as
+    /// [`FAKE_IMAGES`] is.
+    static UNREADABLE_PARENTS: std::sync::Mutex<Vec<Uuid>> = std::sync::Mutex::new(Vec::new());
+
     /// An [`ItemRepository`] over a fixed map, reporting each `retrieve_item`
     /// call on a channel so a test can observe a background refresh running.
     /// Every method the refresh path never touches is `unimplemented!`.
@@ -8985,8 +9079,11 @@ mod tests {
         }
         async fn get_ancestor_chain(
             &self,
-            _item_id: Uuid,
+            item_id: Uuid,
         ) -> Result<Option<Vec<BaseItemEntity>>, ServiceError> {
+            if UNREADABLE_PARENTS.lock().unwrap().contains(&item_id) {
+                return Err(ServiceError::Backend("no answer".to_owned()));
+            }
             // These fixtures are flat: no ancestor carries a
             // `PreferredMetadataLanguage`, so the language chain falls through
             // to the library/server tiers.

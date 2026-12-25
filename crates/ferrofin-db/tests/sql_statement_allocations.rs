@@ -12,7 +12,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use ferrofin_db::sql;
-use sqlx::sqlite::SqlitePoolOptions;
+use sqlx::sqlite::{SqlitePool, SqlitePoolOptions};
 
 thread_local! {
     /// This thread's allocations (and reallocations) while it is counting,
@@ -66,9 +66,9 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-/// How often each statement is run each way. The count varies a little with
-/// when the database's thread answers, so medians are compared; an odd number
-/// of runs has one.
+/// How often each statement is run each way. Waiting for the database's thread
+/// adds to a count, more often on a busy machine, and nothing takes from it, so
+/// the smallest counts are compared.
 const RUNS: usize = 101;
 
 /// The allocations `statement` makes on this thread.
@@ -163,8 +163,8 @@ const SHAPES: [&str; 6] = [
     "a built lookup by a list of ids",
 ];
 
-#[tokio::test(flavor = "current_thread")]
-async fn a_statement_allocates_no_more_than_through_sqlx() {
+/// One connection to a database with one thing in it, sqlx's and the statement type's.
+async fn database() -> (SqlitePool, sql::Pool) {
     let raw = SqlitePoolOptions::new()
         .max_connections(1)
         .connect("sqlite::memory:")
@@ -177,6 +177,66 @@ async fn a_statement_allocates_no_more_than_through_sqlx() {
     ] {
         sql::query(setup).execute(&pool).await.expect("setup");
     }
+    (raw, pool)
+}
+
+fn fewest(counts: impl IntoIterator<Item = usize>) -> usize {
+    counts.into_iter().min().expect("a run")
+}
+
+/// The first run of a statement on SQLite, when a debug build makes PostgreSQL's text
+/// of the server's own to check it. A release build must not: it does not compile
+/// with `sql/run_time.rs`, and this finds a text made anywhere else. CI builds
+/// `ferrofin-db` as for a release and runs this by its name, which fails where there
+/// is no such test:
+///
+/// ```bash
+/// cargo nextest run -p ferrofin-db --test sql_statement_allocations \
+///   a_release_build_renders_nothing_on_sqlite \
+///   --config profile.dev.package.ferrofin-db.debug-assertions=false
+/// ```
+#[cfg(not(debug_assertions))]
+#[tokio::test(flavor = "current_thread")]
+async fn a_release_build_renders_nothing_on_sqlite() {
+    let (raw, pool) = database().await;
+    let (mut through_sqlx, mut through_sql) = (Vec::new(), Vec::new());
+    for run in 0..RUNS {
+        // sqlx prepares each text once, so each way has its own.
+        let text = |way: usize| {
+            let sql = format!(r#"SELECT "Name" FROM "Things" WHERE "Id" = ?1 AND {run} > -{way}"#);
+            sql::AssertSqlSafe(sql)
+        };
+        let (theirs, ours) = (text(1), text(2));
+        through_sqlx.push(
+            allocations(async {
+                let name: String = sqlx::query_scalar(theirs)
+                    .bind("id")
+                    .fetch_one(&raw)
+                    .await
+                    .expect("lookup");
+                assert_eq!(name, "name");
+            })
+            .await,
+        );
+        through_sql.push(
+            allocations(async {
+                let name: String = sql::query_scalar(ours)
+                    .bind("id")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("lookup");
+                assert_eq!(name, "name");
+            })
+            .await,
+        );
+    }
+    let (theirs, ours) = (fewest(through_sqlx), fewest(through_sql));
+    assert!(ours <= theirs, "{ours} allocations, {theirs} through sqlx");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_statement_allocates_no_more_than_through_sqlx() {
+    let (raw, pool) = database().await;
 
     // In turns, so that a busy host slows both alike.
     let mut through_sqlx = Vec::with_capacity(RUNS);
@@ -186,14 +246,11 @@ async fn a_statement_allocates_no_more_than_through_sqlx() {
         through_sql.push(run_shapes!(sql, &pool));
     }
 
-    let median = |runs: &[[usize; SHAPES.len()]], shape: usize| {
-        let mut counts: Vec<usize> = runs.iter().map(|run| run[shape]).collect();
-        counts.sort_unstable();
-        counts[RUNS / 2]
-    };
+    let of_shape =
+        |runs: &[[usize; SHAPES.len()]], shape: usize| fewest(runs.iter().map(|run| run[shape]));
     for (index, shape) in SHAPES.into_iter().enumerate() {
-        let theirs = median(&through_sqlx, index);
-        let ours = median(&through_sql, index);
+        let theirs = of_shape(&through_sqlx, index);
+        let ours = of_shape(&through_sql, index);
         assert!(theirs > 0, "{shape}: nothing was counted");
         assert!(
             ours <= theirs,

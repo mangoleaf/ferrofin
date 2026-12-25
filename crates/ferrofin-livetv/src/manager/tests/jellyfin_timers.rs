@@ -1,20 +1,22 @@
 //! Adoption's import of Jellyfin's timers and series timers
-//! (`data/livetv/timers.json`, `seriestimers.json`).
+//! (`data/livetv/timers.json`, `seriestimers.json`), which runs only on SQLite.
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use ferrofin_core::config_export::{
     LIVE_TV_SERIES_TIMERS_FILE, LIVE_TV_TIMERS_FILE, export_live_tv,
 };
 use ferrofin_db::export::{CarriedRows, PathRewrite, SeriesTimerRow, TimerRow};
+use ferrofin_db::test_support::sqlite_test_db;
 use ferrofin_model::live_tv::{RecordingQuery, RecordingStatus};
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::stubs::{LiveTvManager as _, internal_timer_id};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{FakeFetcher, manager_with, manager_with_relative_guide};
+use super::{FakeFetcher, manager_on, manager_with_guide_on, relative_guide};
 use crate::manager::{
     FerrofinLiveTvManager, ImportedTimers, LiveTvPaths, import_jellyfin_timers, parse_dt,
 };
@@ -54,7 +56,10 @@ fn over(
 /// A manager with no guide over `root`, holding `timers` and `series`.
 async fn manager(root: &Path, timers: Option<&str>, series: Option<&str>) -> FerrofinLiveTvManager {
     over(
-        manager_with(FakeFetcher(HashMap::new())).await,
+        manager_on(
+            sqlite_test_db().await,
+            Arc::new(FakeFetcher(HashMap::new())),
+        ),
         root,
         timers,
         series,
@@ -167,7 +172,7 @@ async fn jellyfins_files_go_back_out_as_jellyfin_wrote_them() {
 #[tokio::test]
 async fn the_guide_refresh_finds_what_the_import_stored() {
     let root = tempfile::tempdir().expect("tempdir");
-    let mgr = manager_with_relative_guide().await;
+    let mgr = manager_with_guide_on(sqlite_test_db().await, relative_guide()).await;
     let later = guide_repository::test_support::program_rows(&mgr.db)
         .await
         .expect("programmes")

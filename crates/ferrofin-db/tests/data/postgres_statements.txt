@@ -1,5 +1,5 @@
 # crates/ferrofin-core/src/access_schedule_repository.rs
-SELECT "Id", "DayOfWeek", "StartHour", "EndHour" FROM "AccessSchedules" WHERE "UserId" = $1
+SELECT "Id", "DayOfWeek", "StartHour", "EndHour" FROM "AccessSchedules" WHERE "UserId" = $1 ORDER BY "Id" NULLS FIRST
 DELETE FROM "AccessSchedules" WHERE "UserId" = $1
 INSERT INTO "AccessSchedules" ("DayOfWeek", "StartHour", "EndHour", "UserId") VALUES ($1, $2, $3, $4)
 
@@ -19,7 +19,7 @@ UPDATE "Devices" SET "DeviceName" = $2, "AppVersion" = $3, "DateLastActivity" = 
 
 # crates/ferrofin-core/src/chapter_repository.rs
 DELETE FROM "Chapters" WHERE "ItemId" = $1
-SELECT * FROM "Chapters" WHERE "ItemId" = $1 ORDER BY "StartPositionTicks" NULLS FIRST
+SELECT * FROM "Chapters" WHERE "ItemId" = $1 ORDER BY "StartPositionTicks" NULLS FIRST, "ChapterIndex" NULLS FIRST
 SELECT * FROM "Chapters" WHERE "ItemId" = $1 AND "ChapterIndex" = $2
 
 # crates/ferrofin-core/src/collection_manager.rs
@@ -587,7 +587,7 @@ UPDATE "BaseItems" SET "PresentationUniqueKey" = $1 WHERE "Id" = $2
 INSERT INTO "FerrofinLiveTvTimers" ("Id","ChannelId","ProgramId","SeriesTimerId","Name","StartDate","EndDate","Status", "PrePaddingSeconds","PostPaddingSeconds","Data","IsManual") VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT("Id") DO UPDATE SET "ChannelId"=excluded."ChannelId","ProgramId"=excluded."ProgramId", "SeriesTimerId"=excluded."SeriesTimerId","Name"=excluded."Name", "StartDate"=excluded."StartDate","EndDate"=excluded."EndDate", "Status"=excluded."Status","Data"=excluded."Data", "IsManual"=CASE WHEN ("FerrofinLiveTvTimers"."IsManual") IS NULL OR (excluded."IsManual") IS NULL THEN NULL ELSE GREATEST("FerrofinLiveTvTimers"."IsManual", excluded."IsManual") END
 SELECT "IsManual" FROM "FerrofinLiveTvTimers" WHERE "Id" = $1
 SELECT "Data","ExternalId","SeriesId" FROM "FerrofinLiveTvSeriesTimers" WHERE "Id" = $1
-SELECT "Id","Data","SeriesId" FROM "FerrofinLiveTvSeriesTimers"
+SELECT "Id","Data","SeriesId" FROM "FerrofinLiveTvSeriesTimers" ORDER BY "FerrofinSeq" NULLS FIRST
 SELECT "Id","Name","SeriesId" FROM "FerrofinLiveTvSeriesTimers" WHERE "SeriesId" IS NOT NULL ORDER BY "FerrofinSeq" NULLS FIRST
 INSERT INTO "FerrofinLiveTvSeriesTimers" ("Id","ChannelId","ProgramId","Name","Data","ExternalId","SeriesId") VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT("Id") DO UPDATE SET "ChannelId"=excluded."ChannelId","ProgramId"=excluded."ProgramId", "Name"=excluded."Name","Data"=excluded."Data", "ExternalId"=excluded."ExternalId","SeriesId"=excluded."SeriesId"
 SELECT "Id" FROM "FerrofinLiveTvTimers" WHERE "SeriesTimerId" = $1
@@ -628,5 +628,5 @@ SELECT "Id", "Data" FROM "FerrofinLiveTvTimers" WHERE "Status" <> 'Completed' OR
 SELECT "Data" FROM "FerrofinLiveTvTimers" WHERE "Id" = $1
 SELECT "Data" FROM "FerrofinLiveTvSeriesTimers" WHERE "Id" = $1
 DELETE FROM "FerrofinLiveTvSeriesTimers" WHERE "Id" = $1
-SELECT "Id", "Data" FROM "FerrofinLiveTvTimers" ORDER BY "StartDate" NULLS FIRST
-SELECT "Id", "Data" FROM "FerrofinLiveTvSeriesTimers"
+SELECT "Id", "Data" FROM "FerrofinLiveTvTimers" ORDER BY "StartDate" NULLS FIRST, "FerrofinSeq" NULLS FIRST
+SELECT "Id", "Data" FROM "FerrofinLiveTvSeriesTimers" ORDER BY "FerrofinSeq" NULLS FIRST

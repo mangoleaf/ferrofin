@@ -580,6 +580,33 @@ mod tests {
         assert_eq!(got, expected);
     }
 
+    /// Two streams of one index are refused, and the stored ones stay.
+    #[tokio::test]
+    async fn a_failed_save_keeps_the_stored_streams() {
+        let db = test_db().await;
+        let item = Uuid::new_v4();
+        seed_item(&db, item, BaseItemKind::Movie).await;
+        let repo = FerrofinMediaStreamRepository::new(db);
+        repo.save_media_streams(item, &[stream(0, 1, Some("eng"))])
+            .await
+            .expect("save");
+
+        repo.save_media_streams(item, &[stream(1, 0, None), stream(1, 0, None)])
+            .await
+            .expect_err("one index twice");
+
+        let kept = repo
+            .get_media_streams(&MediaStreamQuery {
+                item_id: item,
+                stream_type: None,
+                index: None,
+            })
+            .await
+            .expect("read");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].language.as_deref(), Some("eng"));
+    }
+
     #[tokio::test]
     async fn save_filter_and_languages() {
         let db = test_db().await;
@@ -665,14 +692,14 @@ mod tests {
             rows.iter().map(|s| s.is_original).collect::<Vec<_>>(),
             [false, true]
         );
-        let stored: Vec<i64> = sql::query_scalar(
+        let stored: Vec<bool> = sql::query_scalar(
             r#"SELECT "IsOriginal" FROM "MediaStreamInfos" WHERE "ItemId" = ?1 ORDER BY "StreamIndex""#,
         )
         .bind(ferrofin_db::store::guid_to_db(item))
         .fetch_all(db.pool())
         .await
         .expect("column");
-        assert_eq!(stored, [0, 1]);
+        assert_eq!(stored, [false, true]);
         // And back into the DTO the playback path builds from the row.
         assert!(crate::media_source_manager::stream_to_dto(rows[1].clone()).is_original);
     }
