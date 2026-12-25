@@ -175,52 +175,57 @@ async fn fill(
         Existing::Refuse => Duration::ZERO,
         Existing::Replace => SERVERS_END,
     };
-    let mut conn = connect(target, servers_end).await?;
-    let mut writing = conn.begin_with("BEGIN").await?;
-    prepare(&mut writing, &from, existing)
-        .await
-        .map_err(waited)?;
-    for (name, create) in JELLYFIN_TABLES {
-        if from.contains_key(name) {
-            Side::Postgres(&mut writing)
-                .execute(create.to_owned())
-                .await?;
+    let mut conn = crate::postgres::connect_one(target, APPLICATION).await?;
+    let filled = async {
+        claim(&mut conn, servers_end).await?;
+        let mut writing = conn.begin_with("BEGIN").await?;
+        prepare(&mut writing, &from, existing)
+            .await
+            .map_err(waited)?;
+        for (name, create) in JELLYFIN_TABLES {
+            if from.contains_key(name) {
+                Side::Postgres(&mut writing)
+                    .execute(create.to_owned())
+                    .await?;
+            }
         }
+        let mut to = Side::Postgres(&mut writing).shape().await?;
+        if existing == Existing::Replace {
+            to.retain(|table, _| is_own(table, &from));
+        }
+        let tables = tables::read(&mut writing, &shared(&from, &to)).await?;
+        let (mut source_side, mut target_side) =
+            (Side::Sqlite(&mut reading), Side::Postgres(&mut writing));
+        let left_out = compare_shapes(&mut source_side, &from, &to).await?;
+        let survey = transfer(&mut source_side, &mut target_side, &tables).await?;
+        prove(&mut target_side, &tables, &survey.digests).await?;
+        if data_version(&mut watch).await? != before {
+            return Err(refused(
+                "another program wrote to the source while it was copied; stop it, then try again"
+                    .to_owned(),
+            ));
+        }
+        writing.commit().await.map_err(|source| match source {
+            // The server's own answer: it did not commit.
+            sqlx::Error::Database(_) => DbError::CopyFailed {
+                place: "the final commit".to_owned(),
+                source,
+            },
+            source => DbError::CopyUnconfirmed { source },
+        })?;
+        // The copy is done, whatever becomes of the rest.
+        if let Err(error) = analyze(&mut conn, &to).await {
+            tracing::warn!(
+                %error,
+                "PostgreSQL has no statistics on the copied rows yet, so the first requests may be \
+                 slow, until its autovacuum has collected them"
+            );
+        }
+        Ok(survey.report(&tables, left_out))
     }
-    let mut to = Side::Postgres(&mut writing).shape().await?;
-    if existing == Existing::Replace {
-        to.retain(|table, _| is_own(table, &from));
-    }
-    let tables = tables::read(&mut writing, &shared(&from, &to)).await?;
-    let (mut source_side, mut target_side) =
-        (Side::Sqlite(&mut reading), Side::Postgres(&mut writing));
-    let left_out = compare_shapes(&mut source_side, &from, &to).await?;
-    let survey = transfer(&mut source_side, &mut target_side, &tables).await?;
-    prove(&mut target_side, &tables, &survey.digests).await?;
-    if data_version(&mut watch).await? != before {
-        return Err(refused(
-            "another program wrote to the source while it was copied; stop it, then try again"
-                .to_owned(),
-        ));
-    }
-    writing.commit().await.map_err(|source| match source {
-        // The server's own answer: it did not commit.
-        sqlx::Error::Database(_) => DbError::CopyFailed {
-            place: "the final commit".to_owned(),
-            source,
-        },
-        source => DbError::CopyUnconfirmed { source },
-    })?;
-    // The copy is done, whatever becomes of the rest.
-    if let Err(error) = analyze(&mut conn, &to).await {
-        tracing::warn!(
-            %error,
-            "PostgreSQL has no statistics on the copied rows yet, so the first requests may be \
-             slow, until its autovacuum has collected them"
-        );
-    }
-    let _ = conn.close().await;
-    Ok(survey.report(&tables, left_out))
+    .await;
+    release(conn).await;
+    filled
 }
 
 /// Copies the PostgreSQL database `source`, as a start of `build` left it, into
@@ -235,55 +240,58 @@ pub async fn postgres_to_sqlite(
     build: &str,
 ) -> Result<CopyReport> {
     refuse_file(target)?;
-    let mut conn = connect(source, Duration::ZERO).await?;
-    // The locks come before the first query, which is when the transaction
-    // starts to see one state of the database.
-    let names = Side::Postgres(&mut conn).shape().await?;
-    let mut reading = conn
-        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .await?;
-    lock(&mut reading, &names, "SHARE").await.map_err(waited)?;
-    refuse_servers(&mut reading, Duration::ZERO).await?;
-    let records = Records::read(&mut Side::Postgres(&mut reading)).await?;
-    refusal::judge(&records, build).map_err(refused)?;
-    let from = Side::Postgres(&mut reading).shape().await?;
+    let mut conn = crate::postgres::connect_one(source, APPLICATION).await?;
+    let copied = async {
+        claim(&mut conn, Duration::ZERO).await?;
+        // The locks come before the first query, which is when the transaction
+        // starts to see one state of the database.
+        let names = Side::Postgres(&mut conn).shape().await?;
+        let mut reading = conn
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?;
+        lock(&mut reading, &names, "SHARE").await.map_err(waited)?;
+        refuse_servers(&mut reading, Duration::ZERO).await?;
+        let records = Records::read(&mut Side::Postgres(&mut reading)).await?;
+        refusal::judge(&records, build).map_err(refused)?;
+        let from = Side::Postgres(&mut reading).shape().await?;
 
-    let partial = with_suffix(target, ".partial");
-    if partial.exists() {
-        tracing::warn!(
-            path = %partial.display(),
-            "replacing the file that a copy which did not finish left"
-        );
-    }
-    let partial = database::start_snapshot(target).map_err(failed_file)?;
-    let written = async {
-        let mut file = create(&partial, &from, records.adoption.is_some()).await?;
-        let to = Side::Sqlite(&mut file).shape().await?;
-        let tables = tables::read(&mut reading, &shared(&from, &to)).await?;
-        let mut source_side = Side::Postgres(&mut reading);
-        let left_out = compare_shapes(&mut source_side, &from, &to).await?;
-        let mut writing = file.begin_with("BEGIN").await?;
-        let survey = transfer(&mut source_side, &mut Side::Sqlite(&mut writing), &tables).await?;
-        writing.commit().await?;
-        file.close().await?;
+        let partial = with_suffix(target, ".partial");
+        if partial.exists() {
+            tracing::warn!(
+                path = %partial.display(),
+                "replacing the file that a copy which did not finish left"
+            );
+        }
+        let partial = database::start_snapshot(target).map_err(failed_file)?;
+        let written = async {
+            let mut file = create(&partial, &from, records.adoption.is_some()).await?;
+            let to = Side::Sqlite(&mut file).shape().await?;
+            let tables = tables::read(&mut reading, &shared(&from, &to)).await?;
+            let mut source_side = Side::Postgres(&mut reading);
+            let left_out = compare_shapes(&mut source_side, &from, &to).await?;
+            let mut writing = file.begin_with("BEGIN").await?;
+            let survey =
+                transfer(&mut source_side, &mut Side::Sqlite(&mut writing), &tables).await?;
+            writing.commit().await?;
+            file.close().await?;
 
-        // From the file, not from the connection that wrote it.
-        let mut file = open(&partial).await?;
-        refusal::database(&mut file, build)
-            .await
-            .map_err(refused_too)?;
-        prove(&mut Side::Sqlite(&mut file), &tables, &survey.digests).await?;
-        file.close().await?;
-        refuse_file(target)?;
-        database::publish_snapshot(&partial, target)?;
-        Ok::<_, DbError>(survey.report(&tables, left_out))
+            // From the file, not from the connection that wrote it.
+            let mut file = open(&partial).await?;
+            refusal::database(&mut file, build)
+                .await
+                .map_err(refused_too)?;
+            prove(&mut Side::Sqlite(&mut file), &tables, &survey.digests).await?;
+            file.close().await?;
+            refuse_file(target)?;
+            database::publish_snapshot(&partial, target)?;
+            Ok::<_, DbError>(survey.report(&tables, left_out))
+        }
+        .await;
+        database::abandon_on_error(&partial, written).map_err(failed_file)
     }
     .await;
-    let report = database::abandon_on_error(&partial, written).map_err(failed_file)?;
-    // The copy is done, whatever becomes of the connection.
-    drop(reading);
-    let _ = conn.close().await;
-    Ok(report)
+    release(conn).await;
+    copied
 }
 
 /// A refusal naming its cause.
@@ -409,12 +417,11 @@ async fn create(path: &Path, source: &Shape, adopted: bool) -> Result<SqliteConn
     Ok(conn)
 }
 
-/// Connects to the PostgreSQL database of a copy and claims it, until the
-/// connection closes: no other copy may use it, no server may start on it, and
-/// none may be running, once those that are have had `servers_end` to stop.
-async fn connect(settings: &PostgresSettings, servers_end: Duration) -> Result<PgConnection> {
-    let mut conn = crate::postgres::connect_one(settings, APPLICATION).await?;
-    let mut side = Side::Postgres(&mut conn);
+/// Claims the PostgreSQL database of a copy for `conn`, until [`release`]: no other
+/// copy may use it, no server may start on it, and none may be running, once those
+/// that are have had `servers_end` to stop.
+async fn claim(conn: &mut PgConnection, servers_end: Duration) -> Result<()> {
+    let mut side = Side::Postgres(&mut *conn);
     side.execute(format!(
         "SET lock_timeout = {}; {NO_LIMITS}",
         LOCK_WAIT.as_millis()
@@ -437,8 +444,21 @@ async fn connect(settings: &PostgresSettings, servers_end: Duration) -> Result<P
     conn.lock()
         .await
         .map_err(|error| waited(DbError::Migrate(error)))?;
-    refuse_servers(&mut conn, servers_end).await?;
-    Ok(conn)
+    refuse_servers(conn, servers_end).await
+}
+
+/// Ends the connection of a copy, whatever the copy returns. PostgreSQL ends the
+/// session some time later, and would refuse the next copy until then, so the claim
+/// goes first. What fails here has no part in the copy: the connection is lost, and
+/// the claim goes with its session. [`LOCK_WAIT`] is only a limit for a server that
+/// does not answer.
+async fn release(mut conn: PgConnection) {
+    let mut side = Side::Postgres(&mut conn);
+    let freed = side.execute("SELECT pg_advisory_unlock_all()".to_owned());
+    if !matches!(tokio::time::timeout(LOCK_WAIT, freed).await, Ok(Ok(()))) {
+        tracing::debug!("PostgreSQL frees the copy's database when it ends the session");
+    }
+    let _ = conn.close().await;
 }
 
 /// Refuses a PostgreSQL database that a server is still connected to after
