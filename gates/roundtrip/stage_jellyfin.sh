@@ -2,16 +2,17 @@
 # The Jellyfin stage of a round-trip route, sourced by run.sh: boot the Jellyfin release under test on what
 # the export wrote, read its log (checks_boot.py), refresh every playlist's metadata in full (api.py
 # refresh-playlists), compare its answers with Ferrofin's oracle, compare its Live TV with Ferrofin's before and
-# after its first guide refresh (livetv.py), probe the files it serves (probes.py), scan its libraries, compare its
-# answers again, stop it, and check its file and library rows (checks_paths.py); then start it a second time on the
-# same file, which must run no migration, change no row the allowlist does not explain and give the same answers,
-# and last refresh every library's metadata in full (api.py refresh-libraries).
+# after its first guide refresh (livetv.py), probe the files it serves (probes.py), find Jellyfin's backup in its list
+# (backups.py listed), scan its libraries, compare its answers again, stop it, and check its file and library rows
+# (checks_paths.py); then start it a second time on the same file, which must run no migration, change no row the
+# allowlist does not explain and give the same answers, and last refresh every library's metadata in full (api.py
+# refresh-libraries).
 # Its database is copied at the end of each window (allowlist.py WINDOWS: its start, the gate's requests, its scan,
 # the rest until its stop, its second start, the full refresh), and every row a window added, removed or changed must
 # be explained by an allowlist entry (checks_db.py rows); its scan must keep every item and the counts by type
 # (checks_db.py counts). On the scale route, where Ferrofin captured no answers, there is no playlist refresh, answer,
-# Live TV check, probe, scan or full refresh (stage_ferrofin.sh says why): its starts, logs, windows, stops and file
-# are checked. Jellyfin runs in the layout the route returns to (routes.sh): JELLYFIN_DIRS, its image's /config or
+# Live TV check, probe, backup, scan or full refresh (stage_ferrofin.sh says why): its starts, logs, windows, stops and
+# file are checked. Jellyfin runs in the layout the route returns to (routes.sh): JELLYFIN_DIRS, its image's /config or
 # the Debian package's four directories (run.sh). It uses run.sh's state: route, kind, returns, dst, source_db, first_start,
 # the settings, FIXTURES, JELLYFIN_ID, JELLYFIN_DIRS, MEDIA, MADE, and why[] through check and mark.
 # shellcheck disable=SC2154  # run.sh sets what this reads
@@ -118,6 +119,8 @@ jellyfin_stage() {
       python3 "$HERE/probes.py" --base-url "$url" --data-dir "$dst/jellyfin" --before "$source_db" \
       --out "$dst/probes.txt"
     mark Jellyfin "it serves every image, trickplay tile, subtitle and attachment its database lists"
+    check reasons python3 "$HERE/backups.py" listed --base-url "$url" --data-dir "$dst/jellyfin"
+    mark Jellyfin "it lists the backup Jellyfin made"
     window Jellyfin capture started captured "every row the gate's requests changed is explained"
     check reasons python3 "$HERE/api.py" scan --base-url "$url" --data-dir "$dst/jellyfin" --timeout "$SCAN_TIMEOUT"
     [ "$mark_from" != "${#why[@]}" ] ||

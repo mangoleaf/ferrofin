@@ -3,9 +3,10 @@
 # under test, run as an operator runs it once the server has stopped, writes the copy Jellyfin boots on, for the
 # layout the route returns to; for one that keeps the configuration apart (debian), its config/ then moves out
 # to the directory Jellyfin is given for it, as the operator moves it; and its stored paths, in that layout, its
-# schema and its loss report are checked before Jellyfin opens it (checks_paths.py stored, checks_db.py export).
+# schema, its loss report and its backups are checked before Jellyfin opens it (checks_paths.py stored, checks_db.py
+# export, backups.py exported).
 # On a route whose server ran on PostgreSQL the same command reads that database, and the checks the SQLite copy of
-# it (stage_postgres.sh). It uses run.sh's state: ran_at, config_at, returns, jellyfin_config, JELLYFIN_AT,
+# it (stage_postgres.sh). It uses run.sh's state: kind, ran_at, config_at, returns, jellyfin_config, JELLYFIN_AT,
 # SERVER_DIRS, DATABASE_ENV, RT_NETWORK, source_db, media, dst, FIXTURES, and why[] through check, mark and one_shot.
 # shellcheck disable=SC2154  # run.sh sets what this reads
 
@@ -32,6 +33,10 @@ export_stage() {
     check reasons python3 "$HERE/checks_db.py" export --db "$dst/jellyfin/data/jellyfin.db" \
       --source "$source_db" --report "$dst/jellyfin/$RT_LOSS_REPORT" --schema "$RT_SCHEMA"
     mark Export "its database has Jellyfin's schema, and its loss report every table of Ferrofin's that held rows"
+    if [ "$kind" != scale ]; then   # its Ferrofin made none (stage_ferrofin.sh)
+      check reasons python3 "$HERE/backups.py" exported --data-dir "$dst/ferrofin" --out "$dst/jellyfin"
+      mark Export "the backup Jellyfin made is in it, Ferrofin's own only in its source"
+    fi
   fi
   [ "${#why[@]}" = 0 ]
 }

@@ -599,7 +599,7 @@ PY
   # no scan, no usage stage and nothing compared: the clones would measure the fixture
   [ ! -e "$TMP/w/10.11.11-scale/oracle.txt" ]
   [ ! -e "$TMP/w/10.11.11-scale/answers.txt" ]
-  run ! jq -e 'select(.event == "check" and (.check | test("scan|usage|answers|refresh")))' "$TMP/w/results.jsonl"
+  run ! jq -e 'select(.event == "check" and (.check | test("scan|usage|answers|refresh|backup")))' "$TMP/w/results.jsonl"
   [ ! -e "$TMP/w/10.11.11-scale/rows-refresh.txt" ]   # nor a full refresh
   # a failed export: what did not run says so
   FAKE_EXPORT=fails run run_gate "$TMP/w2" --only 10.11.11-scale
@@ -616,8 +616,8 @@ PY
   for route in 10.11.8 12.4-from-123; do
     checks=$(jq -r --arg r "$route" 'select(.event == "check" and .fixture == $r) | "\(.stage)|\(.check)|\(.verdict)"' \
       "$TMP/w/results.jsonl")
-    [ "$(grep -c '|PASS$' <<<"$checks")" -eq 39 ]
-    [ "$(grep -c . <<<"$checks")" -eq 39 ]
+    [ "$(grep -c '|PASS$' <<<"$checks")" -eq 42 ]
+    [ "$(grep -c . <<<"$checks")" -eq 42 ]
     grep -qx "Export|the export completes|PASS" <<<"$checks"
     grep -qx "Ferrofin|Live TV: a tuner, a guide, a timer, a series timer and a favourite channel|PASS" <<<"$checks"
     grep -qx "Jellyfin|Live TV: timers, a favourite channel and the guide equal Ferrofin's before and after its first guide refresh|PASS" <<<"$checks"
@@ -895,6 +895,14 @@ Jellyfin|no ERR or FTL after its startup outside the allowlist" ]
   [ "$status" -eq 1 ]
   [[ "$output" == *"FAIL  12.4-from-123  loss report: 1 table(s) of Ferrofin's held rows and are not in it with their count, first: FerrofinAdoption (1)"* ]]
   run ! grep -q -- '--name rt-\(extra\|unreported\)-[^ ]*-jellyfin' state/calls
+}
+
+@test "run.sh: an export that copies the backups Ferrofin made fails before Jellyfin boots" {
+  FAKE_EXPORT=keeps-backups run run_gate "$TMP/w" --run-id backups --only 12.4-from-123
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"FAIL  12.4-from-123  backups: the export's data/backups holds ['ferrofin-backup-1.zip', "* ]]
+  [ "$(failed "$TMP/w")" = "Export|the backup Jellyfin made is in it, Ferrofin's own only in its source" ]
+  run ! grep -q -- '--name rt-backups-[^ ]*-jellyfin' state/calls
 }
 
 @test "run.sh: an export that loses the settings changed in Ferrofin fails every comparison" {
