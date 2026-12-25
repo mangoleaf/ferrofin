@@ -1372,7 +1372,8 @@ impl SessionManager for FakeSessions {
         _remote_endpoint: &str,
         _user: Option<&UserEntity>,
     ) -> Result<SessionInfoDto, ServiceError> {
-        unimplemented!("fake")
+        // An API key's socket is served without a session then.
+        Err(ServiceError::backend("fake"))
     }
     async fn on_playback_start(&self, _info: &PlaybackStartInfo) -> Result<(), ServiceError> {
         unimplemented!("fake")
