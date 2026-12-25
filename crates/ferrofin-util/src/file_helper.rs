@@ -180,6 +180,17 @@ pub fn atomic_write_media(path: &Path, contents: &[u8]) -> io::Result<()> {
     atomic_replace_with_permissions(path, false, |file| file.write_all(contents))
 }
 
+/// What the name of the temporary file of an atomic write begins with.
+const UNFINISHED: &str = ".ferrofin-config-";
+
+/// Whether `path` is named as the temporary file of an atomic write of this module:
+/// on the disk of a stopped server, what one that was killed left.
+#[must_use]
+pub fn is_unfinished_write(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with(UNFINISHED))
+}
+
 fn atomic_replace_with_permissions(
     path: &Path,
     private: bool,
@@ -190,7 +201,7 @@ fn atomic_replace_with_permissions(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
-    let temporary = parent.join(format!(".ferrofin-config-{}", uuid::Uuid::new_v4()));
+    let temporary = parent.join(format!("{UNFINISHED}{}", uuid::Uuid::new_v4()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     if private {

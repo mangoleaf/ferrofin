@@ -47,6 +47,7 @@ use ferrofin_traits::backup::{BackupError, BackupService};
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::library::LibraryManager;
 use ferrofin_traits::system::{ServerApplicationPaths, SystemManager};
+use ferrofin_util::file_helper::is_unfinished_write;
 
 use crate::system_manager::LifecycleController;
 
@@ -707,6 +708,14 @@ impl Drop for ScratchFile {
 /// restore runs beside a server that takes requests.
 fn sweep_scratch_files(dir: &Path) {
     drop(ExtractedDatabase(dir.join(EXTRACTED_DATABASE_DIR)));
+    for file in scratch_files(dir) {
+        drop(ScratchFile(file));
+    }
+}
+
+/// The snapshots, and the archives still being written, in `dir`.
+fn scratch_files(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
@@ -718,16 +727,33 @@ fn sweep_scratch_files(dir: &Path) {
                 .is_some_and(|x| x.eq_ignore_ascii_case("db")))
             || (name.starts_with("ferrofin-backup-") && name.ends_with(PARTIAL_SUFFIX));
         if scratch && entry.file_type().is_ok_and(|t| t.is_file()) {
-            let path = entry.path();
-            if let Err(error) = std::fs::remove_file(&path) {
-                tracing::warn!(
-                    path = %path.display(),
-                    %error,
-                    "could not remove a stale backup scratch file"
-                );
-            }
+            found.push(entry.path());
         }
     }
+    found
+}
+
+/// What a server that was killed left on the disk while it made a backup, restored
+/// one or replaced a file: each a file, but for the folder of an extracted database.
+/// Such a file can be a copy of the database or of a settings file, so the export to
+/// Jellyfin leaves them out.
+#[must_use]
+pub fn leftovers(roots: &TreeRoots) -> Vec<PathBuf> {
+    let backups = roots.program_data.join("data").join(BACKUPS_DIR);
+    let extracted = backups.join(EXTRACTED_DATABASE_DIR);
+    let mut found = staged_files(roots, is_unfinished_write);
+    // Beside the trees, `atomic_write` writes the password resets and the WASM plugins.
+    for dir in [&roots.program_data, &roots.program_data.join("plugins")] {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        found.extend(
+            entries
+                .map(|entry| entry.path())
+                .filter(|path| is_unfinished_write(path)),
+        );
+    }
+    found.extend(scratch_files(&backups));
+    found.extend(extracted.is_dir().then_some(extracted));
+    found
 }
 
 /// Runs a blocking filesystem job on tokio's blocking pool, mapping a lost pool
@@ -1038,28 +1064,40 @@ pub fn forget_failed_restore(roots: &TreeRoots) {
 /// Removes what a restore into PostgreSQL left when it was killed: the files it had
 /// not moved into place, and the database it extracted.
 fn sweep_killed_restore(roots: &TreeRoots) {
-    fn sweep(dir: &Path) {
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            let path = entry.path();
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                sweep(&path);
-            } else if path
-                .as_os_str()
-                .as_encoded_bytes()
-                .ends_with(RESTORE_STAGING_SUFFIX.as_bytes())
-            {
-                drop(ScratchFile(path));
-            }
-        }
-    }
-    for (_, root) in roots.trees() {
-        sweep(root);
-    }
-    for file in [&roots.task_results, &roots.database] {
-        drop(ScratchFile(staging_path(file)));
+    for file in staged_files(roots, |_| false) {
+        drop(ScratchFile(file));
     }
     let backups = roots.program_data.join("data").join(BACKUPS_DIR);
     drop(ExtractedDatabase(backups.join(EXTRACTED_DATABASE_DIR)));
+}
+
+/// The files that a restore extracted and did not move into place, and the others in
+/// the trees of `roots` that `also` names.
+fn staged_files(roots: &TreeRoots, also: fn(&Path) -> bool) -> Vec<PathBuf> {
+    fn find(dir: &Path, also: fn(&Path) -> bool, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                find(&path, also, found);
+            } else if also(&path)
+                || path
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .ends_with(RESTORE_STAGING_SUFFIX.as_bytes())
+            {
+                found.push(path);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for (_, root) in roots.trees() {
+        find(root, also, &mut found);
+    }
+    for file in [&roots.task_results, &roots.database] {
+        let staged = staging_path(file);
+        found.extend(staged.symlink_metadata().is_ok().then_some(staged));
+    }
+    found
 }
 
 /// Puts the rows of an archive's database, extracted to a file that is its own to
@@ -3191,6 +3229,7 @@ mod tests {
         for leftover in [
             ".snapshot-1700000000.db",
             "ferrofin-backup-20240101-000000.zip.partial",
+            "notes.restore-tmp",
             "notes.txt",
         ] {
             std::fs::write(backups.join(leftover), b"x").expect("leftover");
@@ -3206,8 +3245,8 @@ mod tests {
             .await;
         assert!(created.is_ok(), "{created:?}");
         let names = file_names(&backups);
-        assert_eq!(names.len(), 2, "{names:?}");
-        assert_eq!(names[1], "notes.txt", "{names:?}");
+        assert_eq!(names.len(), 3, "{names:?}");
+        assert_eq!(names[1..], ["notes.restore-tmp", "notes.txt"]);
         assert!(
             names[0].starts_with("ferrofin-backup-")
                 && Path::new(&names[0]).extension().is_some_and(|x| x == "zip"),

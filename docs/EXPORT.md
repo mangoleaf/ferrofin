@@ -184,7 +184,8 @@ was left behind and what to do about it:
   nearest whole number and named here.
 - **Files and stored paths**: what was left out of the copy and why: Ferrofin's cache, logs and
   web client, and the copies of the database it took before it changed it
-  (`jellyfin.db.pre-ferrofin` among them), which stay in Ferrofin's data directory.
+  (`jellyfin.db.pre-ferrofin` among them), which stay in Ferrofin's data directory. So do the
+  leftovers of unfinished backups, restores and saves, which the report counts.
 - **Backups and scheduled tasks**: Ferrofin's backup archives, which are copied although Jellyfin
   cannot restore them, and hold Ferrofin's settings, passwords among them; and the scheduled
   tasks, which keep the triggers Jellyfin had before adoption, or its defaults.
