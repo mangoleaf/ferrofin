@@ -5310,10 +5310,18 @@ pub const VERIFIED: &[Verified] = &[
                (NextUpService, top_parent_ids → item_repository.rs view_top_parent_ids; \
                linked_container_scope: SetTopParentIdsOrAncestors' LinkedChildren test, \
                DescendantQueryHelper's set, AddUserToQuery's scope_to_user_libraries; \
-               merge_version_groups: GetMostRecentlyPlayedVersion's played version; \
+               merge_version_groups: GetMostRecentlyPlayedVersion's played version, a tie \
+               settled in get_preferred_versions by the order of GetAllVersions; \
                get_preferred_versions: the source names of video_versions.rs \
-               VersionRows::media_sources)",
-        date: "2026-11-26",
+               VersionRows::media_sources; highest_position, first_after and \
+               most_recently_played: the lowest id of two episodes with one number or one \
+               play date, a tie NextUpService.cs:113-117, 152-155, 237-240 and 295-298 leave \
+               to the row their statements read first. A live 12.4 answered the same on the home \
+               row and for one series: of two episodes with one number, the lower id is \
+               next up and dates the series once both are watched; after a five-episode \
+               season is marked as watched in one call, a rewatch continues after its \
+               lowest id, S1E5 where that is episode 4 and S1E3 where it is episode 2)",
+        date: "2026-12-24",
         divergences: &[
             "parentId naming a non-view item other than a box set or playlist: v12 routes it \
          to AncestorIds, which the keys statement ignores, so the answer is always empty; \
