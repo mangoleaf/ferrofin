@@ -23,7 +23,7 @@ use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_db::test_support::postgres::TestServer;
 use ferrofin_db::test_support::rows::{Rows, differences, every_row, sorted_rows};
-use ferrofin_db::test_support::writes::{allow_writes, refuse_writes};
+use ferrofin_db::test_support::writes::{allow_writes, refuse_writes, run_ddl};
 use ferrofin_db::test_support::{incompressible, sqlite_test_db, test_db};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
@@ -1267,4 +1267,100 @@ async fn a_path_of_4000_bytes_is_scanned() {
             assert!(err.contains(&film.id) && err.len() < 1_000, "{err}");
         }
     }
+}
+
+/// A scan has PostgreSQL gather statistics once it has stored as many items new to a
+/// library as the setting says, a library added again included: without them the
+/// lists of artists, genres and studios take seconds. With fewer it does not, nor for
+/// items stored before. A failure costs a scan one warning, and it goes on.
+#[tokio::test]
+async fn a_scan_that_fills_a_library_gathers_statistics() {
+    let Some(server) = TestServer::from_env() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().expect("a directory");
+    let db = server.migrated().await.open().await;
+    let persistence = Arc::new(store(&db));
+    let folders: Arc<dyn VirtualFolderManager> = Arc::new(
+        FerrofinVirtualFolderManager::new(tmp.path().join("root"))
+            .with_item_store(persistence.clone()),
+    );
+    let scanner = LibraryScanner::new(
+        folders.clone(),
+        Arc::new(FerrofinFileSystem::new()),
+        persistence,
+    )
+    .with_statistics_after_items(100);
+    let scan = async |libraries: &[(&str, usize)]| {
+        for &(name, photos) in libraries {
+            let media = tmp.path().join(name);
+            std::fs::create_dir_all(&media).expect("a library's directory");
+            for n in 0..photos {
+                std::fs::write(media.join(format!("{n}.jpg")), "").expect("a file");
+            }
+            let options = LibraryOptions {
+                path_infos: vec![MediaPathInfo {
+                    path: media.to_string_lossy().into_owned(),
+                }],
+                ..LibraryOptions::default()
+            };
+            folders
+                .add_virtual_folder(name, Some(CollectionTypeOptions::homevideos), &options)
+                .await
+                .expect("a library");
+        }
+        let log = tmp.path().join("log");
+        let file = std::sync::Mutex::new(std::fs::File::create(&log).expect("a log"));
+        let subscriber = tracing_subscriber::fmt().with_writer(file).finish();
+        let logging = tracing::subscriber::set_default(subscriber);
+        let outcome = scanner.scan_all().await.expect("a scan");
+        drop(logging);
+        let photos = libraries.iter().map(|(_, photos)| photos).sum();
+        assert!(outcome.created >= photos, "{outcome:?}");
+        let gathered: Vec<i64> = sql::query_scalar(
+            "SELECT analyze_count FROM pg_stat_user_tables
+             WHERE relname IN ('BaseItems', 'ItemValues', 'ItemValuesMap')",
+        )
+        .fetch_all(db.pool())
+        .await
+        .expect("PostgreSQL's counters");
+        let log = std::fs::read_to_string(&log).expect("the log");
+        let failed = log.matches("could not gather statistics").count();
+        (outcome.updated, (gathered, failed))
+    };
+
+    // Off, because a table that autovacuum is at work on is skipped, and not counted.
+    run_ddl(
+        &db,
+        r#"ALTER TABLE "BaseItems" SET (autovacuum_enabled = false);
+           ALTER TABLE "ItemValues" SET (autovacuum_enabled = false);
+           ALTER TABLE "ItemValuesMap" SET (autovacuum_enabled = false)"#,
+    )
+    .await;
+    let small = [("Small", 99), ("Small too", 99)];
+    assert_eq!(scan(&small).await.1, (vec![0; 3], 0));
+    let large = [("Large", 100), ("Large too", 100)];
+    assert_eq!(scan(&large).await.1, (vec![2; 3], 0), "each library");
+    for n in 0..100 {
+        std::fs::write(tmp.path().join(format!("Large/{n}.jpg")), "changed").expect("a file");
+    }
+    let (saved_again, gathered) = scan(&[]).await;
+    assert!(saved_again >= 100, "{saved_again}");
+    assert_eq!(gathered, (vec![2; 3], 0), "nothing new");
+    folders
+        .remove_virtual_folder("Large")
+        .await
+        .expect("the library goes");
+    assert_eq!(scan(&[("Large", 100)]).await.1, (vec![3; 3], 0));
+
+    // ANALYZE computes the expression, which fails; no write does.
+    run_ddl(
+        &db,
+        r#"CREATE FUNCTION breaks(id text) RETURNS text IMMUTABLE LANGUAGE plpgsql
+           AS $$ BEGIN RAISE EXCEPTION 'broken'; END $$;
+           CREATE STATISTICS broken ON (breaks("Id")) FROM "BaseItems""#,
+    )
+    .await;
+    let broken = [("Broken", 100), ("Broken too", 100)];
+    assert_eq!(scan(&broken).await.1, (vec![3; 3], 1));
 }

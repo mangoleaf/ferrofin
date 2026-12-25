@@ -4374,6 +4374,13 @@ const ARTIST_RUNTIME_CHILDREN: &[BaseItemKind] = &[
     BaseItemKind::MusicVideo,
 ];
 
+/// How many items new to a library a scan stores before it has PostgreSQL gather
+/// statistics ([`ItemPersistenceService::gather_statistics`]), unless the composition
+/// root sets another number ([`LibraryScanner::with_statistics_after_items`]). In a
+/// first scan of 3,000 films and 8,000 songs, 100 to 2,000 kept the lists of artists,
+/// genres and studios below 0.2 s.
+pub const DEFAULT_STATISTICS_AFTER_ITEMS: u32 = 500;
+
 /// Default scan-progress cadence: emit an `info!` every this-many items so
 /// info-level volume stays O(items/N), not O(items). Overridable via the
 /// `FERROFIN_SCAN_PROGRESS_EVERY` bootstrap knob.
@@ -4790,6 +4797,11 @@ pub struct LibraryScanner {
     /// disables progress logging. Keeps info-level volume at O(items/N) per
     /// RULES_LOGGING; per-item detail stays at `debug`.
     progress_every: usize,
+    /// How many items new to a library a scan stores before it has PostgreSQL gather
+    /// statistics (bootstrap knob `FERROFIN_DB_STATISTICS_AFTER_ITEMS`; default
+    /// [`DEFAULT_STATISTICS_AFTER_ITEMS`]). A library that gets fewer in a scan has
+    /// none gathered.
+    statistics_after_items: usize,
     /// The most entries a comic archive may hold for a book's probe to count
     /// its pages (`book_archive_max_entries`; default
     /// [`ferrofin_providers::books::DEFAULT_ARCHIVE_MAX_ENTRIES`]).
@@ -5081,6 +5093,7 @@ impl LibraryScanner {
             rating_resolver: None,
             default_metadata_language: "en".to_owned(),
             progress_every: DEFAULT_SCAN_PROGRESS_EVERY,
+            statistics_after_items: DEFAULT_STATISTICS_AFTER_ITEMS as usize,
             book_archive_max_entries: ferrofin_providers::books::DEFAULT_ARCHIVE_MAX_ENTRIES,
             events: None,
             change_notifier: None,
@@ -5434,6 +5447,15 @@ impl LibraryScanner {
     #[must_use]
     pub fn with_progress_every(mut self, every: usize) -> Self {
         self.progress_every = every;
+        self
+    }
+
+    /// Sets how many items new to a library a scan stores before it has PostgreSQL
+    /// gather statistics. Wired from the `FERROFIN_DB_STATISTICS_AFTER_ITEMS`
+    /// bootstrap knob.
+    #[must_use]
+    pub fn with_statistics_after_items(mut self, items: usize) -> Self {
+        self.statistics_after_items = items;
         self
     }
 
@@ -7743,6 +7765,10 @@ impl LibraryScanner {
         let serves_folders = scope.is_none()
             && run.passes == ScanPasses::Library
             && *options == MetadataRefreshOptions::default();
+        // The items new to each library, and whether PostgreSQL still gathers
+        // statistics when there are enough: not after it failed to.
+        let mut new_items: HashMap<Uuid, usize> = HashMap::new();
+        let mut gathers = true;
         for (scanned, item) in planned.iter().enumerate() {
             report_items(&run, scanned, planned.len(), &mut reported);
             probes.pause_foreground();
@@ -8153,7 +8179,16 @@ impl LibraryScanner {
             }
             match saved {
                 ItemSaved::Unchanged | ItemSaved::Edited => outcome.unchanged += 1,
-                ItemSaved::Saved if is_new => outcome.created += 1,
+                ItemSaved::Saved if is_new => {
+                    outcome.created += 1;
+                    if let Some(&library) = item.ancestors.first() {
+                        let new = new_items.entry(library).or_default();
+                        *new += 1;
+                        if *new == self.statistics_after_items && gathers {
+                            gathers = self.gather_statistics().await;
+                        }
+                    }
+                }
                 ItemSaved::Saved => {
                     outcome.updated += 1;
                     if announce {
@@ -8339,6 +8374,21 @@ impl LibraryScanner {
             Some(err) if !outcome.stopped => Err(err),
             _ => Ok(outcome),
         }
+    }
+
+    /// Has PostgreSQL gather statistics ([`ItemPersistenceService::gather_statistics`])
+    /// and says whether it could; a failure is logged, and costs the scan nothing else.
+    async fn gather_statistics(&self) -> bool {
+        let gathered = self.persistence.gather_statistics().await;
+        if let Err(err) = &gathered {
+            tracing::warn!(
+                %err,
+                "could not gather statistics; until PostgreSQL's autovacuum or the \
+                 \"Optimize database\" task does, the lists of artists, genres and studios can \
+                 take seconds"
+            );
+        }
+        gathered.is_ok()
     }
 
     /// Each resolved primary's local alternate versions as ids

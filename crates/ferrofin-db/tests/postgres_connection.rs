@@ -222,10 +222,55 @@ async fn has_users_waits_for_a_copy_that_is_running() {
     }
 }
 
+/// The tables whose statistics were gathered by hand, not by autovacuum.
+async fn analyzed(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT relname::text FROM pg_stat_user_tables WHERE last_analyze IS NOT NULL ORDER BY 1",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("statistics")
+}
+
+/// Gathering statistics waits neither for the one writer nor for a table that
+/// autovacuum, or another server's `ANALYZE`, is at work on: that one is skipped.
+#[tokio::test]
+async fn gathering_statistics_waits_for_nobody() {
+    let Some(server) = TestServer::from_env() else {
+        return;
+    };
+    let database = server.migrated().await;
+    let db = database.open().await;
+    let pools = database.connect().await;
+    let writing = db.writer().begin_write().await.expect("a write");
+    // The lock that ANALYZE and VACUUM take.
+    let mut other = pools.read.begin().await.expect("a transaction");
+    sqlx::raw_sql(r#"LOCK TABLE "ItemValues" IN SHARE UPDATE EXCLUSIVE MODE"#)
+        .execute(&mut *other)
+        .await
+        .expect("the lock");
+
+    let gathering =
+        tokio::time::timeout(std::time::Duration::from_secs(20), db.gather_statistics());
+    gathering
+        .await
+        .expect("it did not wait")
+        .expect("statistics");
+    assert_eq!(analyzed(&pools.write).await, ["BaseItems", "ItemValuesMap"]);
+
+    other.rollback().await.expect("the lock's end");
+    db.gather_statistics().await.expect("statistics");
+    let all = ["BaseItems", "ItemValues", "ItemValuesMap"];
+    assert_eq!(analyzed(&pools.write).await, all);
+    writing.rollback().await.expect("rollback");
+}
+
 /// The maintenance task's work: every table of Ferrofin's own is vacuumed and
 /// analyzed, one after the other, and a table that something else keeps in the
 /// database is left alone. It does not wait for the one writer. A table that
-/// cannot be done fails it.
+/// cannot be done fails it. Before the library holds an item that is no folder,
+/// nothing is done: the plans PostgreSQL makes for empty tables slow the first scan
+/// down.
 #[tokio::test]
 async fn optimize_vacuums_ferrofins_tables_and_no_other() {
     let Some(server) = TestServer::from_env() else {
@@ -238,6 +283,23 @@ async fn optimize_vacuums_ferrofins_tables_and_no_other() {
         .execute(&pools.write)
         .await
         .expect("another program's table");
+    let add = async |id: &str, folder: bool| {
+        sqlx::query(
+            r#"INSERT INTO "BaseItems" ("Id", "Type", "IsFolder", "IsInMixedFolder", "IsLocked",
+                   "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem")
+               VALUES ($1, 'A type', $2, false, false, false, false, false, false)"#,
+        )
+        .bind(id)
+        .bind(folder)
+        .execute(&pools.write)
+        .await
+        .expect("an item");
+    };
+    add("a folder", true).await;
+    db.optimize(|_| panic!("a table was vacuumed"))
+        .await
+        .expect("nothing to do");
+    add("a film", false).await;
     let writing = db.writer().begin_write().await.expect("a write");
 
     let seen = std::sync::Mutex::new(Vec::new());

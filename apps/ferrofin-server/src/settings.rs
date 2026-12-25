@@ -1059,6 +1059,21 @@ pub static SETTINGS: &[SettingSpec] = &[
         ..ROW
     },
     SettingSpec {
+        key: "db_statistics_after_items",
+        env: Some("FERROFIN_DB_STATISTICS_AFTER_ITEMS"),
+        env_read: PARSED_U32,
+        label: "New items before statistics",
+        group: Group::Performance,
+        kind: whole_numbers(config::DB_STATISTICS_AFTER_ITEMS_RANGE),
+        unit: Some(Unit::Items),
+        default: "500",
+        description: "PostgreSQL only: once a library scan has added this many items to a \
+                      library, PostgreSQL gathers statistics about the data, so that the lists of \
+                      artists, genres and studios open quickly. No effect on SQLite.",
+        running: |c| json!(c.db_statistics_after_items),
+        ..ROW
+    },
+    SettingSpec {
         key: "item_values_write_chunk",
         env: Some("FERROFIN_ITEM_VALUES_WRITE_CHUNK"),
         env_read: PARSED_U32,

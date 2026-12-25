@@ -229,11 +229,13 @@ from.
    leaves the combinations out. Whether the release session does that is still open: the
    owner decides.
 
-   **PostgreSQL.** Every release that ships PostgreSQL also measures Ferrofin on it, once, on the candidate and in
+   **PostgreSQL.** Every release that ships PostgreSQL also measures Ferrofin on it, on the candidate and in
    the same window as the gate:
    `FERROFIN_BENCH_IMAGE=ferrofin:vX.Y.Z-rc gates/bench/run.sh --servers ferrofin,ferrofin-postgres`
-   ([`gates/bench/README.md`](gates/bench/README.md#ferrofin-on-postgresql)). In the first such release the
-   numbers are recorded only (step 5) and block nothing.
+   ([`gates/bench/README.md`](gates/bench/README.md#ferrofin-on-postgresql)). The first such release makes one
+   run: its numbers are recorded only (step 5) and block nothing. Every later release makes three runs, judged
+   as SQLite's are. `gates/bench/gate.py` cannot judge `ferrofin-postgres` yet: it has to learn that before the
+   second such release.
 
    **Run the publication inputs.** Every release publishes its results in the root README
    (step 6) from local runs of the release candidate's image, all of one commit: one full gates

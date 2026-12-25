@@ -364,6 +364,7 @@ const TABS: &[(Group, &[&str])] = &[
         &[
             "db_pool",
             "db_statement_cache",
+            "db_statistics_after_items",
             "item_values_write_chunk",
             "auth_cache_ttl_secs",
             "row_cache_ttl_secs",
@@ -1461,6 +1462,15 @@ fn the_statement_cache_row_shows_the_database_default() {
     assert_eq!(
         spec("db_statement_cache").default,
         ferrofin_db::DEFAULT_STATEMENT_CACHE_CAPACITY.to_string()
+    );
+}
+
+/// The statistics row shows the library scanner's default.
+#[test]
+fn the_statistics_row_shows_the_scanners_default() {
+    assert_eq!(
+        spec("db_statistics_after_items").default,
+        ferrofin_core::library_scan::DEFAULT_STATISTICS_AFTER_ITEMS.to_string()
     );
 }
 

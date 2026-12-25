@@ -1996,6 +1996,7 @@ pub async fn build_app_state(
         let config_mgr = Arc::clone(&config_mgr);
         move || config_mgr.metadata_configuration()
     });
+    scanner = scanner.with_statistics_after_items(config.db_statistics_after_items as usize);
     // Scan-progress log cadence (bootstrap knob); `None` keeps the 100-item default.
     if let Some(every) = config.scan_progress_every {
         scanner = scanner.with_progress_every(every as usize);

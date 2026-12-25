@@ -1722,6 +1722,16 @@ pub trait ItemPersistenceService: Send + Sync {
         Ok(())
     }
 
+    /// Has PostgreSQL gather statistics on the items and their artists, genres and
+    /// studios; nothing on SQLite. The default (stub/fake services) does nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Db`] when PostgreSQL cannot.
+    async fn gather_statistics(&self) -> Result<(), ServiceError> {
+        Ok(())
+    }
+
     /// A video's version rows — the `LinkedChildren` rows under `primary`
     /// of `ChildType` 2 (`LocalAlternateVersion`) and 3
     /// (`LinkedAlternateVersion`) — as `(child id, child type)`, each type in
