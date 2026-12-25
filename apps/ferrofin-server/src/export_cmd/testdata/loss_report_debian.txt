@@ -44,7 +44,7 @@ Plugins:
   LDAP-Auth's LdapRootCaPath names a file on Ferrofin's server, written as it is: the Jellyfin server must reach it at that path.
   Intro Skipper's IntroStartOffset held a fraction, which Jellyfin's plugin reads only as a whole number: written rounded to the nearest one.
   Kept as Jellyfin left them before adoption, as Ferrofin never held settings for them: the settings of Merge Versions.
-  No Jellyfin counterpart, so nothing in Jellyfin would read their settings, which can hold passwords and keys, and they are left out of the copy: Single Sign-On, a WASM plugin (5f0e8d1c-0000-4000-8000-000000000001).
+  No Jellyfin counterpart, so nothing in Jellyfin would read their settings or the data they stored, which can hold passwords and keys, and both are left out of the copy: Single Sign-On, a WASM plugin (5f0e8d1c-0000-4000-8000-000000000001).
 
 Files and stored paths:
   cache: left out of the copy; the server's cache, log or web client, which Jellyfin does not read.

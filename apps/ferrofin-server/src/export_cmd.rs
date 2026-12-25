@@ -1064,7 +1064,7 @@ fn plugin_lines(report: &mut String, plugins: &plugins::PluginsExport, layout: E
     if !plugins.without_counterpart.is_empty() {
         let _ = writeln!(
             report,
-            "  No Jellyfin counterpart, so nothing in Jellyfin would read their settings, which can hold passwords and keys, and they are left out of the copy: {}.",
+            "  No Jellyfin counterpart, so nothing in Jellyfin would read their settings or the data they stored, which can hold passwords and keys, and both are left out of the copy: {}.",
             plugins.without_counterpart.join(", ")
         );
     }
