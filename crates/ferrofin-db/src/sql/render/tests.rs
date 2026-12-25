@@ -259,6 +259,65 @@ fn refused(sql: &str) -> String {
     r#"WITH p AS (SELECT bi.* FROM "BaseItems" bi) SELECT p."Id" FROM p ORDER BY p."Name""#,
     r#"WITH p AS (SELECT bi.* FROM "BaseItems" bi) SELECT p."Id" FROM p ORDER BY p."Name" NULLS FIRST, "p"."FerrofinSeq""#
 )]
+// The last key of a query of the activity log. It descends when the first key is the
+// date, descending.
+#[case(
+    r#"SELECT a.* FROM "ActivityLogs" a ORDER BY a."DateCreated" DESC, a."Type" LIMIT 5"#,
+    r#"SELECT a.* FROM "ActivityLogs" a ORDER BY a."DateCreated" DESC NULLS LAST, a."Type" NULLS FIRST, "a"."Id" DESC LIMIT 5"#
+)]
+#[case(
+    r#"SELECT a.* FROM "ActivityLogs" a ORDER BY a."DateCreated" ASC LIMIT 5"#,
+    r#"SELECT a.* FROM "ActivityLogs" a ORDER BY a."DateCreated" ASC NULLS FIRST, "a"."Id" LIMIT 5"#
+)]
+#[case(
+    r#"SELECT a.* FROM "ActivityLogs" a LEFT JOIN "Users" u ON a."UserId" = u."Id" ORDER BY u."Username" DESC, a."DateCreated" DESC"#,
+    r#"SELECT a.* FROM "ActivityLogs" a LEFT JOIN "Users" u ON a."UserId" = u."Id" ORDER BY u."Username" DESC NULLS LAST, a."DateCreated" DESC NULLS LAST, "a"."Id""#
+)]
+#[case(
+    r#"SELECT a.* FROM "ActivityLogs" a LEFT JOIN "Users" u ON a."UserId" = u."Id" ORDER BY u."Id""#,
+    r#"SELECT a.* FROM "ActivityLogs" a LEFT JOIN "Users" u ON a."UserId" = u."Id" ORDER BY u."Id" NULLS FIRST, "a"."Id""#
+)]
+#[case(
+    r#"SELECT a.* FROM "ActivityLogs" a ORDER BY a."Type", a."Id" DESC"#,
+    r#"SELECT a.* FROM "ActivityLogs" a ORDER BY a."Type" NULLS FIRST, a."Id" DESC NULLS LAST"#
+)]
+#[case(
+    r#"SELECT * FROM "ActivityLogs" ORDER BY "Id" DESC NULLS LAST"#,
+    r#"SELECT * FROM "ActivityLogs" ORDER BY "Id" DESC NULLS LAST"#
+)]
+#[case(
+    r#"SELECT x."Name" FROM (SELECT * FROM "ActivityLogs" ORDER BY "DateCreated" DESC LIMIT 5) x"#,
+    r#"SELECT x."Name" FROM (SELECT * FROM "ActivityLogs" ORDER BY "DateCreated" DESC NULLS LAST, "ActivityLogs"."Id" DESC LIMIT 5) x"#
+)]
+// Not where the rows are no entries.
+#[case(
+    r#"SELECT u."Id" FROM "Users" u LEFT JOIN "ActivityLogs" a ON a."UserId" = u."Id" ORDER BY u."Username""#,
+    r#"SELECT u."Id" FROM "Users" u LEFT JOIN "ActivityLogs" a ON a."UserId" = u."Id" ORDER BY u."Username" NULLS FIRST"#
+)]
+#[case(
+    r#"SELECT a."Id" FROM "ActivityLogs" a WHERE a."Type" IN (SELECT t.b FROM t ORDER BY t.b LIMIT 5)"#,
+    r#"SELECT a."Id" FROM "ActivityLogs" a WHERE a."Type" IN (SELECT t.b FROM t ORDER BY t.b NULLS FIRST LIMIT 5)"#
+)]
+#[case(
+    r#"INSERT INTO "ActivityLogs" ("Name") SELECT t.b FROM t ORDER BY t.b"#,
+    r#"INSERT INTO "ActivityLogs" ("Name") SELECT t.b FROM t ORDER BY t.b NULLS FIRST"#
+)]
+#[case(
+    r#"SELECT "Type" FROM "ActivityLogs" UNION SELECT "Name" FROM "ActivityLogs" ORDER BY "Type""#,
+    r#"SELECT "Type" FROM "ActivityLogs" UNION SELECT "Name" FROM "ActivityLogs" ORDER BY "Type" NULLS FIRST"#
+)]
+#[case(
+    r#"SELECT DISTINCT a."Type" FROM "ActivityLogs" a ORDER BY a."Type""#,
+    r#"SELECT DISTINCT a."Type" FROM "ActivityLogs" a ORDER BY a."Type" NULLS FIRST"#
+)]
+#[case(
+    r#"SELECT a."Type", COUNT(*) FROM "ActivityLogs" a GROUP BY a."Type" ORDER BY a."Type""#,
+    r#"SELECT a."Type", COUNT(*) FROM "ActivityLogs" a GROUP BY a."Type" ORDER BY a."Type" NULLS FIRST"#
+)]
+#[case(
+    r#"SELECT MAX(a."DateCreated") FROM "ActivityLogs" a ORDER BY 1"#,
+    r#"SELECT MAX(a."DateCreated") FROM "ActivityLogs" a ORDER BY 1 NULLS FIRST"#
+)]
 #[case(
     "SELECT a, row_number() OVER (PARTITION BY b ORDER BY c DESC) FROM t",
     "SELECT a, row_number() OVER (PARTITION BY b ORDER BY c DESC NULLS LAST) FROM t"
