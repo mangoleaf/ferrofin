@@ -12,6 +12,7 @@ use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_db::test_support::file_db;
+use ferrofin_db::test_support::writes::{allow_writes, refuse_writes};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_server::config::Config;
 use ferrofin_server::state::build_app_state;
@@ -46,11 +47,13 @@ async fn state_of(db: &Database, ids: &[Uuid]) -> Vec<(bool, bool)> {
     states
 }
 
-async fn run(db: &Database, sql: String) {
-    sql::query(sql::AssertSqlSafe(sql))
+/// Marks every video as one that no merge has saved.
+async fn age_saves(db: &Database) {
+    sql::query(r#"UPDATE "BaseItems" SET "DateLastSaved" = ?1"#)
+        .bind(NEVER)
         .execute(db.writer())
         .await
-        .expect("statement");
+        .expect("age");
 }
 
 /// Three copies of one title. The first run's saves fail, and with
@@ -96,21 +99,11 @@ async fn a_failed_merge_is_finished(kind: BaseItemKind, refused_link: bool) {
             .await
             .expect("provider id");
     }
-    run(
-        &db,
-        format!(r#"UPDATE "BaseItems" SET "DateLastSaved" = '{NEVER}'"#),
-    )
-    .await;
-    let refuse = |column: &str, when: &str| {
-        format!(
-            r#"CREATE TRIGGER "refused{column}" BEFORE UPDATE OF "{column}" ON "BaseItems" {when}
-               BEGIN SELECT RAISE(ABORT, 'disk full'); END"#
-        )
-    };
-    run(&db, refuse("DateLastSaved", "")).await;
+    age_saves(&db).await;
+    refuse_writes(&db, r#"UPDATE OF "DateLastSaved" ON "BaseItems""#, "TRUE").await;
     if refused_link {
-        let last = format!(r#"WHEN old."Id" = '{}'"#, guid_to_db(ids[2]));
-        run(&db, refuse("PrimaryVersionId", &last)).await;
+        let last = format!(r#"OLD."Id" = '{}'"#, guid_to_db(ids[2]));
+        refuse_writes(&db, r#"UPDATE OF "PrimaryVersionId" ON "BaseItems""#, &last).await;
     }
 
     let failed = merge(service.as_ref(), kind).await;
@@ -122,10 +115,7 @@ async fn a_failed_merge_is_finished(kind: BaseItemKind, refused_link: bool) {
         "{kind:?}"
     );
 
-    run(&db, r#"DROP TRIGGER "refusedDateLastSaved""#.to_owned()).await;
-    if refused_link {
-        run(&db, r#"DROP TRIGGER "refusedPrimaryVersionId""#.to_owned()).await;
-    }
+    allow_writes(&db).await;
     merge(service.as_ref(), kind).await.expect("the next run");
 
     assert_eq!(
@@ -134,11 +124,7 @@ async fn a_failed_merge_is_finished(kind: BaseItemKind, refused_link: bool) {
         "{kind:?}"
     );
 
-    run(
-        &db,
-        format!(r#"UPDATE "BaseItems" SET "DateLastSaved" = '{NEVER}'"#),
-    )
-    .await;
+    age_saves(&db).await;
     merge(service.as_ref(), kind).await.expect("a later run");
 
     assert_eq!(

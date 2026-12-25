@@ -203,7 +203,10 @@ impl MediaStreamRepository for FerrofinMediaStreamRepository {
     async fn sync_has_subtitles(&self, item_id: Uuid) -> Result<(), ServiceError> {
         let id = guid_to_db(item_id);
         // The JSON functions read `Data` only once `json_valid` passed: they
-        // raise on malformed input, which would fail the statement.
+        // raise on malformed input, which would fail the statement. The value
+        // is compared by its JSON type, as a boolean is a number to SQLite's
+        // `json_extract` and a text to PostgreSQL's. So a stored 0 or 1, which
+        // nothing here writes, does not agree and becomes a boolean.
         let written = sql::query(
             r#"UPDATE "BaseItems"
                SET "Data" = json_set(coalesce(nullif("Data", ''), '{}'), '$.HasSubtitles',
@@ -213,9 +216,10 @@ impl MediaStreamRepository for FerrofinMediaStreamRepository {
                WHERE "Id" = ?1
                  AND CASE WHEN json_valid(coalesce(nullif("Data", ''), '{}'))
                      THEN json_type(coalesce(nullif("Data", ''), '{}')) = 'object'
-                          AND json_extract(coalesce(nullif("Data", ''), '{}'), '$.HasSubtitles')
-                              IS NOT EXISTS (SELECT 1 FROM "MediaStreamInfos"
-                                             WHERE "ItemId" = ?1 AND "StreamType" = ?2)
+                          AND json_type(coalesce(nullif("Data", ''), '{}'), '$.HasSubtitles')
+                              IS NOT CASE WHEN EXISTS (SELECT 1 FROM "MediaStreamInfos"
+                                                       WHERE "ItemId" = ?1 AND "StreamType" = ?2)
+                                     THEN 'true' ELSE 'false' END
                      ELSE 0 END"#,
         )
         .bind(&id)
@@ -366,8 +370,9 @@ mod tests {
 
     /// `sync_has_subtitles` stores `Data.HasSubtitles` from the item's rows in
     /// one statement: a `NULL` or empty blob becomes an object holding it, a
-    /// missing, `null` or disagreeing key is written, and an agreeing key or a
-    /// blob that is no JSON object is left as it was, byte for byte.
+    /// missing, `null` or disagreeing key is written, one that holds a text or a
+    /// number among them, and an agreeing boolean or a blob that is no JSON
+    /// object is left as it was, byte for byte.
     #[rstest::rstest]
     #[case::null(None, true, Some(r#"{"HasSubtitles":true}"#))]
     #[case::empty(Some(""), false, Some(r#"{"HasSubtitles":false}"#))]
@@ -386,6 +391,22 @@ mod tests {
         Some(r#"{"HasSubtitles": true, "A" : 1}"#),
         true,
         Some(r#"{"HasSubtitles": true, "A" : 1}"#)
+    )]
+    #[case::text(
+        Some(r#"{"HasSubtitles":"true"}"#),
+        true,
+        Some(r#"{"HasSubtitles":true}"#)
+    )]
+    #[case::text_true_without_a_row(
+        Some(r#"{"HasSubtitles":"true"}"#),
+        false,
+        Some(r#"{"HasSubtitles":false}"#)
+    )]
+    #[case::number(Some(r#"{"HasSubtitles":1}"#), true, Some(r#"{"HasSubtitles":true}"#))]
+    #[case::number_without_a_row(
+        Some(r#"{"HasSubtitles":0}"#),
+        false,
+        Some(r#"{"HasSubtitles":false}"#)
     )]
     #[case::invalid(Some("not json"), true, Some("not json"))]
     #[case::array(Some("[1]"), true, Some("[1]"))]

@@ -526,6 +526,18 @@ impl<'a> Statement<'a> {
         }
     }
 
+    /// The sources in `range` that are the table, or the common table expression,
+    /// `name`.
+    pub(super) fn reads(&self, range: Range<usize>, name: &str) -> Vec<Source<'a>> {
+        let is_read = |source: &&Source<'a>| {
+            range.contains(&source.at)
+                && source
+                    .table
+                    .is_some_and(|table| table.eq_ignore_ascii_case(name))
+        };
+        self.sources.iter().filter(is_read).copied().collect()
+    }
+
     /// The table the column named at `at` is one of, if the statement says so.
     pub(super) fn table_of(&self, at: usize) -> Option<&'a str> {
         if self.is_qualified(at) {
@@ -613,8 +625,13 @@ impl<'a> Statement<'a> {
 
     /// The text the rules made.
     pub(super) fn finish(&self) -> String {
+        self.written(0..self.tokens.len())
+    }
+
+    /// The text the rules have made of `range` so far.
+    pub(super) fn written(&self, range: Range<usize>) -> String {
         let mut out = String::new();
-        self.write(0..self.tokens.len(), &mut out);
+        self.write(range, &mut out);
         out
     }
 
@@ -651,11 +668,7 @@ impl<'a> Statement<'a> {
         let arguments: Vec<String> = self
             .arguments(at)
             .into_iter()
-            .map(|argument| {
-                let mut text = String::new();
-                self.write(argument, &mut text);
-                text
-            })
+            .map(|argument| self.written(argument))
             .collect();
         let nulls: Vec<String> = arguments
             .iter()

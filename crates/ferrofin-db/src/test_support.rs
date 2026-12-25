@@ -13,6 +13,7 @@ use crate::sql::Pool;
 
 pub mod postgres;
 pub mod rows;
+pub mod writes;
 
 /// Opens a fresh database with the head schema applied: in memory, or on the
 /// PostgreSQL server [`postgres::TEST_DATABASE_URL`] names when it is set.
@@ -57,6 +58,14 @@ pub async fn file_db(path: &Path) -> Database {
         .expect("open the database file");
     db.run_migrations().await.expect("migrations apply");
     db
+}
+
+/// Whether `db` is SQLite, for the part of a test that reads SQLite's query
+/// plan or matches its statement text. Only that part goes in the `if`, never
+/// behind an early return: a check of rows runs on both databases.
+#[must_use]
+pub fn is_sqlite(db: &Database) -> bool {
+    db.sqlite_pool().is_ok()
 }
 
 /// Creates the SQLite file `path` and runs `sql`, any number of statements, in
