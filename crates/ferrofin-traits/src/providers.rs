@@ -282,9 +282,14 @@ pub trait ProviderManager: Send + Sync {
     /// its fetches to its last save, a metadata edit (`POST /Items/{itemId}`)
     /// around its own load and save and then around each child row its
     /// cascade rewrites, one at a time, and the library scan around its check
-    /// for an edit and the save that follows (`scan_item`), so none saves
-    /// over another with the row it loaded first. No holder waits for a
-    /// second item's lock while it holds one.
+    /// for an edit and the save that follows (`scan_item`), and around
+    /// merging a playlist's `playlist.xml`, so none saves over another with
+    /// what it loaded first. A change of a playlist or
+    /// box set (its name, shares, access or members) holds it too. It and an
+    /// edit keep it until the item's own files are written, so a refresh
+    /// never reads one from before them. No holder waits for a second item's
+    /// lock while it holds one, and it is taken before the playlist entry
+    /// lock and the database writer.
     ///
     /// Upstream needs no lock: the edit and the refresh both change the cached
     /// `BaseItem` that `LibraryManager.GetItemById` hands out, so the

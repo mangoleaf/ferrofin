@@ -138,6 +138,10 @@ pub struct OneMovieLibrary {
     pub seen: Mutex<Option<InternalItemsQuery>>,
 }
 
+/// The user whose visibility check a [`OneMovieLibrary`] never answers; every
+/// other one may open every item.
+pub const STALLED_USER: Uuid = Uuid::from_u128(0x5_7a11);
+
 /// The ids of the items a [`OneMovieLibrary`] was asked to refresh, in the
 /// test process that asked.
 pub static QUEUED_REFRESHES: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -163,6 +167,16 @@ impl LibraryManager for OneMovieLibrary {
             run_time_ticks: Some(5_000_000_000),
             ..BaseItemEntity::default()
         }))
+    }
+    async fn is_item_visible_standalone(
+        &self,
+        _item: &BaseItemEntity,
+        user: &UserEntity,
+    ) -> Result<bool, ServiceError> {
+        if user.id.eq_ignore_ascii_case(&STALLED_USER.to_string()) {
+            std::future::pending::<()>().await;
+        }
+        Ok(true)
     }
     async fn queue_item_refresh(
         &self,

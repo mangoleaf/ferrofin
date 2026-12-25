@@ -802,6 +802,23 @@ pub trait LibraryManager: Send + Sync {
         Ok(())
     }
 
+    /// Tells the running library scan, if any, that `item_id` was just
+    /// changed, so the scan keeps the change instead of saving over it what
+    /// it read before. For a write that did not go through this manager (a
+    /// playlist's), and for any change once the item's file (`playlist.xml`,
+    /// an `.nfo`) is written: a scan that read the old file until then read
+    /// it too early. Call it while the change still holds the item's metadata
+    /// lock ([`ProviderManager::lock_item_metadata`]), under which the scan
+    /// asks.
+    ///
+    /// The default is a no-op so the API-layer test doubles keep compiling;
+    /// the real manager holds the scan's record of edits.
+    ///
+    /// [`ProviderManager::lock_item_metadata`]: crate::providers::ProviderManager::lock_item_metadata
+    fn item_edited(&self, item_id: Uuid) {
+        let _ = item_id;
+    }
+
     /// The locked metadata fields (upstream's `BaseItem.LockedFields`) of
     /// each of `item_ids`; an item with none is absent.
     ///
@@ -855,7 +872,9 @@ pub trait LibraryManager: Send + Sync {
     ///
     /// Port of `VideosController.MergeVersions`: picks a primary version among
     /// `ids` (preferring one that already owns multiple sources, else the best by
-    /// video type / resolution) and links every other supplied id to it by
+    /// video type / resolution; one so picked that is a version of a video
+    /// heading its group in the same library gives way to that video, a
+    /// Ferrofin rule) and links every other supplied id to it by
     /// setting its `PrimaryVersionId`, which also writes its link row. Their
     /// playlist and collection entries move to the primary, and so do their own
     /// versions. Once every link is written, each video that changed, then the

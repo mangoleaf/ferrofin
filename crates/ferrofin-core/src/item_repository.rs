@@ -349,11 +349,13 @@ pub(crate) async fn resolve_descendant_query(
 
 /// [`resolve_descendant_query`]'s root sets below `parent`, one link level per
 /// read. With `visible_to`, a folder found that the user cannot see
-/// (`IsVisible(user)`), or a link owner found below a physical folder the user
-/// cannot see, is neither a root nor walked on, as
-/// `Folder.AddChildrenFromCollection` keeps and descends into only the visible
-/// children; one batched visibility check per level. A dropped one may be
-/// found again through a root a later level adds.
+/// (`IsVisible(user)`), one only a box set or playlist links from outside the
+/// user's root children (`GetLinkedChildren(user)`), or a link owner
+/// found below a physical folder the user cannot see or below a music album
+/// (whose walk takes only its tracks), is neither a root nor walked on, as
+/// `Folder.AddChildrenFromCollection` keeps and descends into only the
+/// visible children; one batched visibility check per level. A
+/// dropped one may be found again through a root a later level adds.
 pub(crate) async fn descendant_roots(
     db: &Database,
     parent: Uuid,
@@ -367,17 +369,22 @@ pub(crate) async fn descendant_roots(
     let mut visited = std::collections::HashSet::from([parent]);
     let mut frontier = vec![parent];
     while !frontier.is_empty() {
-        let mut found = Vec::new();
-        for (id, linked_folder) in discover_linked_roots(db, &frontier).await? {
+        let (mut found, mut per_user) = (Vec::new(), std::collections::HashSet::new());
+        for (id, linked_folder, filtered) in discover_linked_roots(db, &frontier).await? {
             let id =
                 Uuid::parse_str(&id).map_err(|error| ServiceError::backend(error.to_string()))?;
             if visited.insert(id) {
                 found.push((id, linked_folder));
+                if filtered {
+                    per_user.insert(id);
+                }
             }
         }
         if let Some((visibility, user)) = visible_to {
             let walked_from = roots.link_roots.iter().copied().collect();
-            let reached = visibility.reached_ids(&found, user, &walked_from).await?;
+            let reached = visibility
+                .reached_ids(&found, user, &walked_from, &per_user, true)
+                .await?;
             found.retain(|(id, _)| {
                 let kept = reached.get(id) == Some(&true);
                 if !kept {
@@ -411,12 +418,27 @@ pub(crate) async fn has_linked_children(db: &Database, parent: Uuid) -> Result<b
 
 /// One batched frontier query; all link kinds qualify, and only actual folders
 /// become new roots. Canonical JSON IDs avoid a bind per leaf or a variable cap.
+/// Each id found says whether a frontier member links it as a folder (else it
+/// is a link owner below one), and whether only box sets and playlists, whose
+/// `GetLinkedChildren(user)` filters per user (`FilterLinkedChildrenPerUser`),
+/// lead to it: one other link reaches it unfiltered, and so does a link
+/// owner's own place below a frontier member, which the walk reaches physically.
 async fn discover_linked_roots(
     db: &Database,
     frontier: &[Uuid],
-) -> Result<Vec<(String, bool)>, ServiceError> {
-    sqlx::query_as(
-        r#"WITH frontier("Id") AS (SELECT value FROM json_each(?1)),
+) -> Result<Vec<(String, bool, bool)>, ServiceError> {
+    sqlx::query_as(DISCOVER_LINKED_ROOTS_SQL)
+        .bind(serde_json::json!(to_guid_strings(frontier)).to_string())
+        .bind(stored_type_name(BaseItemKind::BoxSet).unwrap_or_default())
+        .bind(stored_type_name(BaseItemKind::Playlist).unwrap_or_default())
+        .fetch_all(db.pool())
+        .await
+        .map_err(db_err)
+}
+
+/// [`discover_linked_roots`]' statement: `?1` the frontier's ids as JSON, `?2`
+/// and `?3` the stored `BoxSet` and `Playlist` types.
+const DISCOVER_LINKED_ROOTS_SQL: &str = r#"WITH frontier("Id") AS (SELECT value FROM json_each(?1)),
         closure_direct("Id") AS (
             SELECT a."ItemId" FROM "AncestorIds" a
             JOIN frontier f ON f."Id" = a."ParentItemId"
@@ -425,23 +447,18 @@ async fn discover_linked_roots(
             UNION
             SELECT a."ItemId" FROM "AncestorIds" a
             JOIN closure_direct d ON d."Id" = a."ParentItemId"
-        ), candidates("Id", "LinkedFolder") AS (
-            SELECT child."Id", 1 FROM "LinkedChildren" link
+        ), candidates("Id", "LinkedFolder", "PerUser") AS (
+            SELECT child."Id", 1, parent."Type" IN (?2, ?3) FROM "LinkedChildren" link
             JOIN frontier f ON f."Id" = link."ParentId"
+            JOIN "BaseItems" parent ON parent."Id" = link."ParentId"
             JOIN "BaseItems" child ON child."Id" = link."ChildId"
             WHERE child."IsFolder"
             UNION ALL
-            SELECT owner."Id", 0 FROM "LinkedChildren" link
+            SELECT owner."Id", 0, 0 FROM "LinkedChildren" link
             JOIN closure_descendants d ON d."Id" = link."ParentId"
             JOIN "BaseItems" owner ON owner."Id" = link."ParentId"
             WHERE owner."IsFolder"
-        ) SELECT "Id", MAX("LinkedFolder") FROM candidates GROUP BY "Id""#,
-    )
-    .bind(serde_json::json!(to_guid_strings(frontier)).to_string())
-    .fetch_all(db.pool())
-    .await
-    .map_err(db_err)
-}
+        ) SELECT "Id", MAX("LinkedFolder"), MIN("PerUser") FROM candidates GROUP BY "Id""#;
 
 /// The columns [`FerrofinItemRepository::top_parent_ids_for_query`] reads to
 /// resolve one view.
@@ -7828,6 +7845,32 @@ mod tests {
         assert!(!plan.contains("SCAN bi"), "{plan}");
         assert!(plan.contains("MATERIALIZE all_descendants"), "{plan}");
         assert!(!plan.contains("CORRELATED LIST SUBQUERY"), "{plan}");
+    }
+
+    /// The walk's level statement ([`DISCOVER_LINKED_ROOTS_SQL`]) reads a
+    /// link's parent, for its kind, and its child by key: the parent costs one
+    /// primary-key probe per link, not a scan.
+    #[tokio::test]
+    async fn the_linked_root_statement_reads_each_links_parent_by_key() {
+        use sqlx::Row as _;
+        let db = test_db().await;
+        let plan = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {DISCOVER_LINKED_ROOTS_SQL}"
+        )))
+        .bind(serde_json::json!([guid_to_db(Uuid::from_u128(0x201))]).to_string())
+        .bind(stored_type_name(BaseItemKind::BoxSet).unwrap_or_default())
+        .bind(stored_type_name(BaseItemKind::Playlist).unwrap_or_default())
+        .fetch_all(db.pool())
+        .await
+        .expect("explain")
+        .iter()
+        .map(|row| row.get::<String, _>("detail"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+        for alias in ["parent", "child", "owner"] {
+            assert!(plan.contains(&format!("SEARCH {alias} USING")), "{plan}");
+            assert!(!plan.contains(&format!("SCAN {alias}")), "{plan}");
+        }
     }
 
     #[tokio::test]
