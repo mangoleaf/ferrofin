@@ -1,9 +1,10 @@
 //! Two saves of one item that overlap must both land (gl-142).
 //!
-//! Every test here queues its saves behind a held writer, which is what a
-//! library scan does to them for seconds at a time. They run on a **file-backed**
-//! database: an in-memory one shares a single pool between reads and writes, so a
-//! held writer would stop the reads too and hide the window.
+//! The tests queue their saves behind a held writer, which is what a library scan
+//! does to them for seconds at a time; the one with two servers has none and lets
+//! the saves race. They run on a **file-backed** database: an in-memory one shares
+//! a single pool between reads and writes, so a held writer would stop the reads
+//! too and hide the window.
 
 use std::time::Duration;
 
@@ -26,10 +27,13 @@ const POSITION_TICKS: i64 = RUNTIME_TICKS / 2;
 const USER: Uuid = Uuid::from_u128(1);
 const ITEM: Uuid = Uuid::from_u128(2);
 
+/// The database's file, in a test's directory.
+const FILE: &str = "user-data.db";
+
 /// A migrated database on disk, with the real reader pool and single writer,
 /// holding [`USER`] and the movie [`ITEM`].
 async fn file_db(dir: &tempfile::TempDir) -> Database {
-    let db = ferrofin_db::test_support::file_db(&dir.path().join("user-data.db")).await;
+    let db = ferrofin_db::test_support::file_db(&dir.path().join(FILE)).await;
     seed_user(&db, USER).await;
     seed_movie_with_runtime(&db, ITEM, RUNTIME_TICKS).await;
     db
@@ -152,6 +156,36 @@ async fn overlapping_play_starts_all_count() {
         .expect("read")
         .expect("user data");
     assert_eq!(data.play_count, STARTS);
+}
+
+/// Two servers on one database, as during a rolling update: the starts, the
+/// position and the favourite reported to them at once all count. Neither knows the other's
+/// writer, so only the database can make them take turns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reports_through_two_servers_at_once_all_count() {
+    const STARTS: usize = 10;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let one = file_db(&dir).await;
+    let two = ferrofin_db::test_support::file_db(&dir.path().join(FILE)).await;
+    let servers = [one, two].map(|db| FerrofinUserDataManager::new(db, config()));
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for (mgr, save) in servers.iter().zip([Save::Progress, Save::Favourite]) {
+        for save in std::iter::repeat_n(Save::PlayStart, STARTS).chain([save]) {
+            let mgr = mgr.clone();
+            tasks.spawn(async move { save.run(&mgr).await });
+        }
+    }
+    while let Some(joined) = tasks.join_next().await {
+        joined.expect("a save panicked");
+    }
+
+    for mgr in &servers {
+        let data = data(mgr, ITEM, USER).await;
+        assert_eq!(usize::try_from(data.play_count), Ok(2 * STARTS));
+        Save::Progress.assert_kept(&data);
+        Save::Favourite.assert_kept(&data);
+    }
 }
 
 /// A played mark reaches another version through that version's own save, which

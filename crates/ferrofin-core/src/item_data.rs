@@ -1481,28 +1481,23 @@ pub(crate) async fn reimport_from_data(db: &Database, playlist: Uuid) {
     assert_eq!(imported, 1, "`Data` names none of the permission keys");
 }
 
-/// Test-only: makes every write of `item`'s `Data` abort (a `BEFORE UPDATE OF
-/// "Data"` trigger), to prove an edit that changes no `Data` key never writes
-/// it, or to fail an edit at its `Data` sync.
+/// Test-only: makes every write of `item`'s `Data` fail, to prove an edit that
+/// changes no `Data` key never writes it, or to fail an edit at its `Data` sync.
 #[cfg(test)]
 pub(crate) async fn fail_data_writes_of(db: &Database, item: Uuid) {
-    sql::query(sql::AssertSqlSafe(format!(
-        r#"CREATE TRIGGER "TestFailDataWrite" BEFORE UPDATE OF "Data" ON "BaseItems"
-           WHEN old."Id" = '{}' BEGIN SELECT RAISE(ABORT, 'injected'); END"#,
-        guid_to_db(item)
-    )))
-    .execute(db.writer())
-    .await
-    .expect("trigger");
+    let of_item = format!(r#"OLD."Id" = '{}'"#, guid_to_db(item));
+    ferrofin_db::test_support::writes::refuse_writes(
+        db,
+        r#"UPDATE OF "Data" ON "BaseItems""#,
+        &of_item,
+    )
+    .await;
 }
 
 /// Test-only: lifts [`fail_data_writes_of`]'s failure.
 #[cfg(test)]
 pub(crate) async fn allow_data_writes(db: &Database) {
-    sql::query(r#"DROP TRIGGER "TestFailDataWrite""#)
-        .execute(db.writer())
-        .await
-        .expect("drop trigger");
+    ferrofin_db::test_support::writes::allow_writes(db).await;
 }
 
 #[cfg(test)]

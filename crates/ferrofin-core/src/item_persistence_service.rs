@@ -5805,8 +5805,9 @@ const USER_DATA_BEATS: &str = r#"(coalesce(julianday(l."LastPlayedDate"), -1)
 /// made by the fold. It follows the row the DTO reads, not the latest play:
 /// where the user holds one of the keys it changes nothing the DTO reads,
 /// only the rows the lists match, and an explicit unplay under that key is
-/// never undone by an older row's play. (Holding none, the DTO reads
-/// whichever row comes first, so no choice keeps it.)
+/// never undone by an older row's play. (Holding none, the DTO reads the row
+/// with the lowest key before the fold; the fold gives every row the values of
+/// the one played latest, so what the DTO shows can change.)
 ///
 /// No row is deleted; `CustomDataKey` and `RetentionDate` stay, and a
 /// user's source row is left as it is.
@@ -17165,7 +17166,8 @@ mod tests {
     /// row is the loser's play, the kept row's resume position takes it;
     /// where it is an unplay, it stands against the loser's later play,
     /// which the per-key rule alone keeps under the guid key. A user holding
-    /// none of the keys takes the latest play among their rows. No row is
+    /// none of the keys takes the latest play among their rows, here not the
+    /// row the DTO reads before the fold, the one with the lowest key. No row is
     /// deleted, and a user's only row is left as it is.
     #[tokio::test]
     async fn a_fold_brings_each_users_rows_into_agreement_with_the_row_its_dto_reads() {
@@ -17194,8 +17196,8 @@ mod tests {
             (kept, played, kept_key, false, false, 1, 4200, 6),
             (kept, unplayed, "603", false, false, 0, 0, 1),
             (loser, unplayed, loser_key, true, true, 3, 0, 6),
-            (loser, unkeyed, "tt0133093", true, true, 1, 0, 2),
-            (loser, unkeyed, "old-key", false, false, 1, 300, 3),
+            (loser, unkeyed, "tt0133093", true, true, 1, 0, 3),
+            (loser, unkeyed, "old-key", false, false, 1, 300, 2),
             (loser, single, loser_key, false, true, 1, 0, 1),
         ]
         .into_iter()
@@ -17227,7 +17229,7 @@ mod tests {
         for (user, from, source, keys) in [
             (played, loser, "603", vec!["603", kept_key]),
             (unplayed, kept, "603", vec!["603", kept_key]),
-            (unkeyed, loser, "old-key", vec!["old-key", "tt0133093"]),
+            (unkeyed, loser, "tt0133093", vec!["old-key", "tt0133093"]),
             (single, loser, loser_key, vec![kept_key]),
         ] {
             let fields = user_fields(&db, from, user).await;
