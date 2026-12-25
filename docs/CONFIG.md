@@ -295,6 +295,53 @@ proxy's `X-Forwarded-Proto` and `X-Forwarded-Host`.
 | `FERROFIN_ADMIN_USER` | `admin` | Username of the admin seeded on first boot. |
 | `FERROFIN_ADMIN_PASSWORD` | none (passwordless) | Admin password. Set it for a headless install. Unset, the admin is seeded **without a password** (as in Jellyfin) and signs in with an empty one until the setup wizard at `/web` sets it — finish the wizard before exposing the server. |
 
+## Lost administrator password
+
+Changing your own password takes the current one, for administrators too. If you have lost it,
+there are three ways back in:
+
+- **Another administrator** sets a new one: **Dashboard → Users**, the account, **Password**,
+  with **Current password** left empty.
+- **An API key** you already have sets it (`GET /Users`, with the same `Authorization` header,
+  lists the ids):
+
+  ```sh
+  curl -X POST http://localhost:8096/Users/<user id>/Password \
+    -H 'Authorization: MediaBrowser Token="<api key>"' \
+    -H 'Content-Type: application/json' -d '{"NewPw":"<new password>"}'
+  ```
+
+- **Forgot Password** on the sign-in page needs a device in the server's local network and access
+  to the server's files:
+  1. On that device, choose **Forgot Password** and enter the user name. The server writes a PIN,
+     valid for 30 minutes, to a `passwordreset….json` file at the top of its data directory. The
+     page names the file even when none was written, which is what happens to an unknown name or
+     a request from outside the local network.
+  2. Read the `Pin` in that file on the server:
+
+     ```sh
+     sudo sh -c 'cat /var/lib/ferrofin/passwordreset*.json'                                       # the .deb
+     docker exec ferrofin sh -c 'cat /data/passwordreset*.json'                                   # Docker
+     kubectl exec -n ferrofin deploy/ferrofin -- sh -c 'cat /data/passwordreset*.json'            # Helm
+     ```
+
+  3. Enter the PIN on the page. It is now the password, exactly as you typed it: sign in with it,
+     then set a new password in your profile, where the PIN is the current one.
+
+If the account's profile sets **Failed login tries before user is locked out** (off by default),
+reaching that number disables the account, and a new password does not enable it again:
+
+- another administrator clears **Disable this user** in the account's profile, or
+- an API key does: take `Policy` from `GET /Users/<user id>`, set its `IsDisabled` to `false` and
+  send the whole object to `POST /Users/<user id>/Policy`. A field left out goes back to its
+  default, administrator rights included.
+
+Without either there is no way to enable it, so have a second administrator or an API key before
+you set that limit on the only administrator.
+
+This is for accounts whose password Ferrofin keeps. One that signs in through
+[LDAP](EXTENSIONS.md#ldap-auth) or [Single Sign-On](SINGLE_SIGN_ON.md) follows that page.
+
 ## ffmpeg
 
 | Variable | Default | Purpose |
