@@ -1,21 +1,14 @@
 #!/usr/bin/env python3
-"""Run the tests on PostgreSQL and compare the result with the two lists in ci/.
+"""Run the tests on PostgreSQL: any that fails fails the run, but for those of SQLite itself.
 
-    FERROFIN_TEST_DATABASE_URL=postgres://… scripts/postgres-suite.py [--write] <what to run>
+    FERROFIN_TEST_DATABASE_URL=postgres://… scripts/postgres-suite.py <what to run>
     scripts/postgres-suite.py --locked --workspace --partition hash:1/3      (a third of all tests)
     scripts/postgres-suite.py -p ferrofin-core next_up                       (some of one crate)
-    scripts/postgres-suite.py --fill --locked --workspace                    (writes the first list)
 
 <what to run> goes to both `cargo nextest list` and `cargo nextest run`: only arguments both take.
 
-Both lists hold one test per line, `<binary id> <test name>  # <reason>`, sorted:
-
-- ci/postgres-known-failures.txt: tests that fail on PostgreSQL for now. A test that fails and is
-  not listed fails the run, and so does a listed test that passes or is gone, so the list only gets
-  shorter. --write takes the tests off that passed in this run or are gone; it never adds one.
-  --fill lists every failure of a whole run, and refuses a list that has an entry.
-- ci/postgres-sqlite-only.txt: tests of SQLite itself, whose result here says nothing and is not
-  read. `*` stands for any text.
+ci/postgres-sqlite-only.txt lists the tests of SQLite itself, whose result here says nothing and is
+not read: one per line, `<binary id> <test name>  # <reason>`, sorted. `*` stands for any text.
 
 Every test nextest selects must have a result: a run that crashed or stopped early fails. Exit 1
 with what is wrong, or 2 when the run cannot be judged.
@@ -30,11 +23,9 @@ import sys
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
-KNOWN_FAILURES = Path("ci/postgres-known-failures.txt")
 SQLITE_ONLY = Path("ci/postgres-sqlite-only.txt")
 # nextest writes it below the workspace, wherever the target directory is.
 JUNIT = Path("target/nextest/postgres/junit.xml")
-WHOLE = {"--workspace", "--locked"}
 # The tests written for PostgreSQL alone: a whole run with fewer has lost some, to a rename for example.
 NEED_A_SERVER = 140  # 2026-12 has 173
 
@@ -109,43 +100,24 @@ def gone(entries, every, whole):
             and not any(matches(test, entry) for test in every)}
 
 
-def compare(every, selected, results, known, sqlite_only, whole):
+def compare(every, selected, results, sqlite_only, whole):
     """What is wrong with the run: (test, problem) pairs, sorted."""
     problems = [(test, "no result: the run stopped early") for test in selected - results.keys()]
-    for listed, path in ((known, KNOWN_FAILURES), (sqlite_only, SQLITE_ONLY)):
-        problems += [(entry, f"no such test: take it off {path}")
-                     for entry in gone(listed, every, whole)]
-    problems += [(test, "on both lists") for test in known if is_sqlite_only(test, sqlite_only)]
-    for test, said in results.items():
-        if is_sqlite_only(test, sqlite_only):
-            continue
-        if said is None and test in known:
-            problems.append((test, f"passes: take it off {KNOWN_FAILURES}"))
-        elif said is not None and test not in known:
-            problems.append((test, f"fails on PostgreSQL: {reason(said)}"))
+    problems += [(entry, f"no such test: take it off {SQLITE_ONLY}")
+                 for entry in gone(sqlite_only, every, whole)]
+    problems += [(test, f"fails on PostgreSQL: {reason(said)}") for test, said in results.items()
+                 if said is not None and not is_sqlite_only(test, sqlite_only)]
     return sorted(problems)
 
 
-def write_known_failures(path, known):
-    """Writes `known` to `path`, below its comment lines."""
-    header = [line for line in path.read_text().splitlines() if line.startswith("#")]
-    entries = [f"{binary} {name}  # {why}" for (binary, name), why in sorted(known.items())]
-    path.write_text("\n".join(header + entries) + "\n")
-
-
-def main(argv, root=ROOT):
-    write, fill = "--write" in argv, "--fill" in argv
-    arguments = [a for a in argv if a not in ("--write", "--fill")]
+def main(arguments, root=ROOT):
     if not os.environ.get("FERROFIN_TEST_DATABASE_URL"):
         print("FERROFIN_TEST_DATABASE_URL is not set: the tests would run on SQLite")
         return 2
-    known, sqlite_only = read_list(root / KNOWN_FAILURES), read_list(root / SQLITE_ONLY)
-    if fill and (known or "--workspace" not in arguments or set(arguments) - WHOLE):
-        print("--fill needs an empty list and the result of every test: --workspace, no filter")
-        return 2
+    sqlite_only = read_list(root / SQLITE_ONLY)
     # A partition selects some of the tests and builds all of them.
     built = re.sub(r"--partition[ =]\S+", "", " ".join(arguments)).split()
-    whole = "--workspace" in built and set(built) <= WHOLE
+    whole = "--workspace" in built and set(built) <= {"--workspace", "--locked"}
 
     arguments = ["--profile", "postgres", *arguments]
     listing = subprocess.run(
@@ -182,27 +154,16 @@ def main(argv, root=ROOT):
         print(f"cargo nextest run exited with {code}, and its results hold {failed} failure(s)")
         return 2
 
-    counted = {test: said for test, said in results.items()
-               if not is_sqlite_only(test, sqlite_only)}
-    if (write or fill) and selected <= results.keys():
-        before = len(known)
-        if fill:
-            known = {test: reason(said) for test, said in counted.items() if said is not None}
-        else:
-            passed = {test for test, said in counted.items() if said is None}
-            off = passed | gone(known, every, whole)
-            known = {test: why for test, why in known.items() if test not in off}
-        write_known_failures(root / KNOWN_FAILURES, known)
-        print(f"{KNOWN_FAILURES}: {before} entries before, {len(known)} now")
-    problems = compare(every, selected, results, known, sqlite_only, whole)
+    problems = compare(every, selected, results, sqlite_only, whole)
     for (binary, name), problem in problems:
         print(f"{binary} {name}\n    {problem}")
     if any(problem.startswith("fails") for _, problem in problems):
         print(f"\nFix a test that fails (nextest's output above has all it said). Only a test of "
               f"SQLite itself goes on {SQLITE_ONLY}, with the reason.")
-    print(f"\n{len(selected)} tests, {len(results)} results ({len(results) - len(counted)} on the "
-          f"SQLite-only list, not read), {sum(map(needs_a_server, results))} need a server, {failed} "
-          f"failed, {len(known)} known failures listed: {len(problems)} problem(s)")
+    not_read = sum(is_sqlite_only(test, sqlite_only) for test in results)
+    print(f"\n{len(selected)} tests, {len(results)} results ({not_read} on the SQLite-only list, not "
+          f"read), {sum(map(needs_a_server, results))} need a server, {failed} failed: "
+          f"{len(problems)} problem(s)")
     return 1 if problems else 0
 
 

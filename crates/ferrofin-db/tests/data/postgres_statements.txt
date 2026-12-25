@@ -13,7 +13,7 @@ INSERT INTO "ApiKeys" ("AccessToken", "DateCreated", "DateLastActivity", "Name")
 DELETE FROM "ApiKeys" WHERE "AccessToken" = $1
 
 # crates/ferrofin-core/src/authorization_context.rs
-SELECT * FROM "Devices" WHERE "AccessToken" = $1 ORDER BY "DateLastActivity" DESC NULLS LAST LIMIT 1
+SELECT * FROM "Devices" WHERE "AccessToken" = $1 ORDER BY "DateLastActivity" DESC NULLS LAST, "Id" DESC NULLS LAST LIMIT 1
 SELECT * FROM "ApiKeys" WHERE "AccessToken" = $1 LIMIT 1
 UPDATE "Devices" SET "DeviceName" = $2, "AppVersion" = $3, "DateLastActivity" = $4 WHERE "Id" = $1
 
@@ -37,14 +37,14 @@ INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType") S
 SELECT * FROM "DeviceOptions" WHERE "DeviceId" = $1 LIMIT 1
 INSERT INTO "Devices" ("AccessToken", "AppName", "AppVersion", "DateCreated", "DateLastActivity", "DateModified", "DeviceId", "DeviceName", "IsActive", "UserId") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 SELECT * FROM "Devices" WHERE "AccessToken" = $1 ORDER BY "Id" DESC NULLS LAST LIMIT 1
-SELECT * FROM "Devices" WHERE "DeviceId" = $1 ORDER BY "DateLastActivity" DESC NULLS LAST LIMIT 1
+SELECT * FROM "Devices" WHERE "DeviceId" = $1 ORDER BY "DateLastActivity" DESC NULLS LAST, "Id" DESC NULLS LAST LIMIT 1
 SELECT * FROM "Users" WHERE "Id" = $1 LIMIT 1
 DELETE FROM "Devices" WHERE "Id" = $1 RETURNING "AccessToken"
 UPDATE "Devices" SET "AccessToken" = $2, "AppName" = $3, "AppVersion" = $4, "DateCreated" = $5, "DateLastActivity" = $6, "DateModified" = $7, "DeviceId" = $8, "DeviceName" = $9, "IsActive" = $10, "UserId" = $11 WHERE "Id" = $1
 INSERT INTO "DeviceOptions" ("CustomName", "DeviceId") VALUES ($2, $1) ON CONFLICT("DeviceId") DO UPDATE SET "CustomName" = excluded."CustomName"
 
 # crates/ferrofin-core/src/device_repository.rs
-SELECT * FROM "Devices" ORDER BY "DateLastActivity" DESC NULLS LAST, "DeviceId" NULLS FIRST
+SELECT * FROM "Devices" ORDER BY "DateLastActivity" DESC NULLS LAST, "DeviceId" NULLS FIRST, "Id" NULLS FIRST
 
 # crates/ferrofin-core/src/display_preferences_manager.rs
 SELECT * FROM "DisplayPreferences" WHERE "UserId" = $1 AND "ItemId" = $2 AND "Client" = $3

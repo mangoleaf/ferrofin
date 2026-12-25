@@ -31,6 +31,9 @@ const ORDERED_BY_FERROFIN_SEQ: [&str; 7] = [
 /// The one index on it, for the page read that joins back on `rowid`.
 const FERROFIN_SEQ_INDEX: &str = "FerrofinIX_BaseItems_Seq";
 
+/// The one index that is no btree. It takes a text of any length, and has no order.
+const PATH_INDEX: &str = "IX_BaseItems_Path";
+
 /// What an index is called on PostgreSQL, which cuts a name after 63 bytes.
 fn index_name(sqlite: &str) -> String {
     if sqlite.len() <= 63 {
@@ -195,6 +198,7 @@ async fn postgres_schema(pool: &PgPool) -> Schema {
         name: String,
         unique: bool,
         columns: Vec<String>,
+        method: String,
         nulls_smallest: bool,
         filter: Option<String>,
     }
@@ -298,6 +302,7 @@ async fn postgres_schema(pool: &PgPool) -> Schema {
                 ARRAY(SELECT pg_get_indexdef(i.indexrelid, n, false)
                              || CASE WHEN i.indoption[n - 1] & 1 = 1 THEN ' DESC' ELSE '' END
                       FROM generate_series(1, i.indnkeyatts) AS n ORDER BY n) AS columns,
+                (SELECT amname::text FROM pg_am WHERE oid = c.relam) AS method,
                 NOT EXISTS (SELECT 1 FROM unnest(i.indoption::int2[]) AS o WHERE o & 3 IN (0, 3))
                     AS nulls_smallest,
                 pg_get_expr(i.indpred, i.indrelid) AS filter
@@ -310,8 +315,11 @@ async fn postgres_schema(pool: &PgPool) -> Schema {
     .await
     .expect("indexes");
     for index in indexes {
+        let unordered = index.name == PATH_INDEX;
+        let method = if unordered { "spgist" } else { "btree" };
+        assert_eq!(index.method, method, "{}", index.name);
         assert!(
-            index.nulls_smallest,
+            unordered || index.nulls_smallest,
             "{}: NULLS FIRST, and NULLS LAST after a DESC, as SQLite sorts",
             index.name
         );

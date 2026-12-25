@@ -34,7 +34,7 @@ pub(crate) struct Table {
     pub(super) columns: Vec<Column>,
     /// The primary key's columns, by their place in `columns`.
     key: Vec<usize>,
-    /// Each index, by name, with the columns it is built from.
+    /// Each btree index, by name, with the columns it is built from.
     pub(super) indexes: Vec<(String, Vec<usize>)>,
     /// The foreign keys to the table itself. They are checked once it is
     /// loaded, since a row can come before the one it names.
@@ -133,12 +133,14 @@ pub(super) async fn read(conn: &mut PgConnection, names: &BTreeSet<String>) -> R
     .await?;
     // A key's or an index's columns. One on an expression does not list what it
     // reads, but depends on it (the columns of its `WHERE` too, so an entry can
-    // be taken for longer than it is).
+    // be taken for longer than it is). Only the btree indexes: the one on an
+    // item's path is of another kind and takes any length.
     let indexes: Vec<(String, String, bool, String)> = sqlx::query_as(
         "SELECT t.relname::text, x.relname::text, i.indisprimary, a.attname::text
          FROM pg_index AS i
          JOIN pg_class AS t ON t.oid = i.indrelid
          JOIN pg_class AS x ON x.oid = i.indexrelid
+         JOIN pg_am AS m ON m.oid = x.relam AND m.amname = 'btree'
          JOIN pg_namespace AS n ON n.oid = t.relnamespace AND n.nspname = current_schema()
          JOIN pg_attribute AS a ON a.attrelid = t.oid AND a.attnum > 0
          WHERE a.attnum = ANY (i.indkey::int2[])

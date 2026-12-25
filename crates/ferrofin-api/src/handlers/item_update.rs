@@ -109,17 +109,35 @@ pub(crate) async fn update_item(
     if is_series {
         parse_series_status(request.status.as_deref()).map_err(ApiError::BadRequest)?;
     }
-    // "Do this first so that metadata savers can pull the updates from the
-    // database" (`ItemUpdateController.cs:93-103`).
-    if let Some(people) = &request.people {
-        let people: Vec<PeopleEntity> = people.iter().filter_map(PersonRequest::entity).collect();
-        state.library.update_people(&item, &people).await?;
-    }
     // `item.IsLocked = request.LockData ?? false` (`ItemUpdateController.cs:
     // 422`) — exactly, inside `apply_update`. Editing a field never locks the
     // row: the scan merges onto the stored row and honours `LockedFields`,
     // so an unlocked edit survives a rescan that runs no provider.
     apply_update(&mut item, &request, &*state.localization);
+    let people: Option<Vec<PeopleEntity>> = request
+        .people
+        .as_ref()
+        .map(|people| people.iter().filter_map(PersonRequest::entity).collect());
+    // Checked before anything is written, so that no part of the edit is stored.
+    let too_long = state.library.texts_too_long(
+        &item,
+        people.as_deref().unwrap_or_default(),
+        request
+            .provider_ids
+            .as_ref()
+            .map_or(&[], |ProviderIdPairs(pairs)| pairs.as_slice()),
+    );
+    if !too_long.is_empty() {
+        let fields = too_long.join(", ");
+        return Err(ApiError::BadRequest(format!(
+            "too long for the database to store: {fields}"
+        )));
+    }
+    // "Do this first so that metadata savers can pull the updates from the
+    // database" (`ItemUpdateController.cs:93-103`).
+    if let Some(people) = &people {
+        state.library.update_people(&item, people).await?;
+    }
     state
         .library
         .update_items(std::slice::from_ref(&item), None)

@@ -36,6 +36,12 @@ pub struct YearStore {
     persistence: Arc<dyn ItemPersistenceService>,
     id_derivation: IdDerivation,
     year_root: PathBuf,
+    /// Held while missing years are looked up and created, so that of two
+    /// requests for one year the second finds the first one's row instead of
+    /// saving over it.
+    /// shortcut: another server process still can, which changes only the row's
+    /// `DateLastSaved`; take the write lock over both when that matters.
+    creating: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl std::fmt::Debug for YearStore {
@@ -59,6 +65,7 @@ impl YearStore {
             persistence,
             id_derivation,
             year_root: year_path.into(),
+            creating: Arc::default(),
         }
     }
 
@@ -108,6 +115,7 @@ impl YearStore {
     /// Returns an error if a directory cannot be created or its dates read, or
     /// a row cannot be written.
     pub async fn ensure_missing(&self, years: &[i32]) -> Result<Vec<BaseItemEntity>, ServiceError> {
+        let _creating = self.creating.lock().await;
         let mut created = Vec::new();
         for &year in years {
             if year <= 0 {
@@ -262,5 +270,17 @@ mod tests {
             .await
             .expect("list");
         assert_eq!(years.len(), 2);
+    }
+
+    /// Two first requests for `/Years` at once: each year is created by one.
+    #[tokio::test]
+    async fn two_requests_create_a_missing_year_once() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (_db, store) = store(&tmp).await;
+        let other = store.clone();
+        let years = [1999, 2004, 2010];
+        let (one, two) = tokio::join!(store.ensure_missing(&years), other.ensure_missing(&years));
+        let (one, two) = (one.expect("one"), two.expect("two"));
+        assert_eq!(one.len() + two.len(), years.len(), "{one:?} {two:?}");
     }
 }

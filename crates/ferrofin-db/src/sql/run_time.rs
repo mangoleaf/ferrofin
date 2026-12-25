@@ -14,16 +14,10 @@ use std::panic::Location;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, PoisonError};
 
-use super::{BindKind, BindValue, Query, RenderError, render};
+use super::{BindKind, BindValue, Query, render};
 
 // A release build runs nothing of this file, and does not compile with it.
 const _: () = assert!(cfg!(debug_assertions));
-
-/// The literal texts PostgreSQL cannot run yet, each on a line of its own.
-const PENDING: &str = include_str!("../../tests/data/postgres_pending.txt");
-
-/// The functions whose statements it cannot run yet: `file function: reason`.
-const PENDING_RUNS: &str = include_str!("../../tests/data/postgres_pending_runs.txt");
 
 /// Where a statement was made, and the type its rows are read as, if they are not
 /// read as [`Row`](super::Row)s.
@@ -57,8 +51,7 @@ impl Origin {
 /// Checks and logs `statement`, which is about to run on SQLite.
 ///
 /// # Panics
-/// When no rule makes PostgreSQL's text of it and it is on neither list, or when the
-/// log cannot be written.
+/// When no rule makes PostgreSQL's text of it, or when the log cannot be written.
 pub(super) fn check(statement: &Query<'_>) {
     static SEEN: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Mutex::default);
 
@@ -90,7 +83,7 @@ fn check_new(key: u64, statement: &Query<'_>) -> Result<(), String> {
         log(dir, key, statement).map_err(|error| format!("FERROFIN_STATEMENT_LOG: {error}"))?;
     }
     if statement.on_postgres.is_none()
-        && let Some(error) = refused(file, statement.sql.as_str())
+        && let Err(error) = render(statement.sql.as_str())
         && !source(file).is_ok_and(|source| is_in_tests(&source, line))
     {
         return Err(format!(
@@ -182,18 +175,6 @@ fn log(dir: &Path, key: u64, statement: &Query<'_>) -> std::io::Result<()> {
     std::fs::rename(part, path)
 }
 
-/// Why no rule makes PostgreSQL's text of `sql`, a statement made in `file`, unless
-/// it is on a list.
-fn refused(file: &str, sql: &str) -> Option<RenderError> {
-    let error = render(sql).err()?;
-    let (file, cause) = (format!("{file} "), format!(": {}", error.cause));
-    let is_known = PENDING.lines().any(|line| line.trim_start() == error.sql)
-        || PENDING_RUNS
-            .lines()
-            .any(|line| line.starts_with(&file) && line.ends_with(&cause));
-    (!is_known).then_some(error)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,11 +235,7 @@ mod tests {
     }
 
     #[test]
-    fn the_server_s_own_statement_has_to_render() {
-        let unknown = "SELECT nothing_known(1)";
-        let error = refused("crates/a/src/b.rs", unknown).expect("refused");
-        assert_eq!(error.cause, "the function nothing_known");
-        assert_eq!(refused("crates/a/src/b.rs", "SELECT 1"), None);
+    fn the_server_s_own_files_are_told_from_the_tests() {
         assert!(is_the_servers("crates/a/src/b.rs"));
         for file in [
             "crates/a/tests/b.rs",

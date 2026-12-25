@@ -24,7 +24,7 @@ use ferrofin_db::store::guid_to_db;
 use ferrofin_db::test_support::postgres::TestServer;
 use ferrofin_db::test_support::rows::{Rows, differences, every_row, sorted_rows};
 use ferrofin_db::test_support::writes::{allow_writes, refuse_writes};
-use ferrofin_db::test_support::{sqlite_test_db, test_db};
+use ferrofin_db::test_support::{incompressible, sqlite_test_db, test_db};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::{CollectionTypeOptions, ImageType};
@@ -1188,53 +1188,39 @@ async fn a_failed_save_names_its_item() {
     }
 }
 
-/// PostgreSQL stores no path of more than about 2,700 bytes that does not
-/// compress: its index takes none. The scan leaves that item out, stores the one
-/// beside it, and the next scan does the same. Only on Linux: other systems take
-/// no path that long.
+/// A path almost as long as Linux takes is stored on both databases by the first scan
+/// and by the second. Only on Linux: other systems take no path that long.
 #[tokio::test]
-async fn a_path_too_long_for_postgres() {
+async fn a_path_of_4000_bytes_is_scanned() {
     let server = TestServer::from_env().filter(|_| cfg!(target_os = "linux"));
     let Some(server) = server else {
         return;
     };
     let tmp = tempfile::tempdir().expect("a directory");
     let films = tmp.path().join("films");
-    // Names that do not compress, some 4,000 bytes in all; Linux takes 4,096.
-    let mut state = 1_u64;
-    let mut name = |length: usize| -> String {
-        (0..length)
-            .map(|_| {
-                // Knuth's MMIX generator.
-                state = state
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1_442_695_040_888_963_407);
-                char::from(
-                    b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
-                        [usize::try_from(state >> 33).expect("31 bits") % 62],
-                )
-            })
-            .collect()
-    };
+    // Some 4,000 bytes in all; Linux takes 4,095.
+    let names = incompressible(4_000);
     let mut long = PathBuf::from(&films);
+    let mut at = 0;
     while long.as_os_str().len() < 3_700 {
-        long.push(name(200));
+        long.push(&names[at..at + 200]);
+        at += 200;
     }
     let rest = 4_000 - long.as_os_str().len() - "/.mkv".len();
-    let long = long.join(format!("{}.mkv", name(rest.min(250))));
+    let long = long.join(format!("{}.mkv", &names[at..at + rest.min(250)]));
     let ordinary = films.join("Film (1999)").join("Film (1999).mkv");
     for file in [&long, &ordinary] {
         std::fs::create_dir_all(file.parent().expect("a parent")).expect("directories");
         std::fs::write(file, "").expect("a file");
     }
 
-    for (db, stores_it) in [
-        (sqlite_test_db().await, true),
-        (server.migrated().await.open().await, false),
+    for (name, db) in [
+        ("sqlite", sqlite_test_db().await),
+        ("postgres", server.migrated().await.open().await),
     ] {
         let persistence = Arc::new(store(&db));
         let folders: Arc<dyn VirtualFolderManager> = Arc::new(
-            FerrofinVirtualFolderManager::new(tmp.path().join(format!("root-{stores_it}")))
+            FerrofinVirtualFolderManager::new(tmp.path().join(name))
                 .with_item_store(persistence.clone()),
         );
         folders
@@ -1263,25 +1249,17 @@ async fn a_path_too_long_for_postgres() {
             .fetch_all(db.pool())
             .await
             .expect("the videos");
-            let mut stored = vec![ordinary.to_string_lossy().into_owned()];
-            if stores_it {
-                stored.push(long.to_string_lossy().into_owned());
-            }
+            let mut stored = [&ordinary, &long].map(|path| path.to_string_lossy().into_owned());
             stored.sort_unstable();
-            assert_eq!(paths, stored, "the {scan} scan, stores it: {stores_it}");
+            assert_eq!(paths, stored, "the {scan} scan on {name}");
         }
-        // The error behind that: it names the item and not its whole path.
-        let film = item(
-            MOVIE,
-            BaseItemKind::Movie,
-            "Long",
-            &long.to_string_lossy(),
-            None,
-        );
+        // A name that long is refused on PostgreSQL. The error names the item and
+        // not its whole text, and by its kind a guide refresh leaves out that row alone.
+        let long = long.to_string_lossy();
+        let film = item(MOVIE, BaseItemKind::Movie, &long, "/media/Long.mkv", None);
         let saved = persistence.save_items(std::slice::from_ref(&film)).await;
-        assert_eq!(saved.is_ok(), stores_it, "{saved:?}");
+        assert_eq!(saved.is_ok(), name == "sqlite", "{saved:?}");
         if let Err(err) = saved {
-            // By this a guide refresh leaves out that row alone.
             let too_long =
                 matches!(&err, ServiceError::Db(cause) if cause.is_too_long_for_an_index());
             assert!(too_long, "{err:?}");

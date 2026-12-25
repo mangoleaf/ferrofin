@@ -1,10 +1,10 @@
-//! Two forms the item queries take that mean something to SQLite only: a column
-//! beside a `MIN`, and a `CROSS JOIN` that keeps a page's order.
+//! Three forms the item queries take that need another text on PostgreSQL: a column
+//! beside a `MIN`, a list of groups, and a `CROSS JOIN` that keeps a page's order.
 
 use std::ops::Range;
 
 use super::rules::{aggregates, branches, is_rowid};
-use super::statement::Statement;
+use super::statement::{Comparison, Statement};
 use super::token::Kind;
 
 /// Where the query of the `SELECT` at `select` ends.
@@ -142,6 +142,31 @@ fn is_own(statement: &Statement<'_>, range: Range<usize>) -> bool {
                 .all(|text| text.len() == 1 && statement.is(text.start, Kind::Text))
     };
     is_id && (range.len() == 3 || is_behind_text())
+}
+
+/// `"Id" IN (SELECT "rep" FROM …)`, the items that stand for their groups: SQLite
+/// makes the list once and reads the items it names. PostgreSQL may turn an `IN`
+/// into a join and, for a page, read every item in the page's order to look each up
+/// in the list. It builds an array once, and finds the items by the index on their
+/// ids.
+///
+/// Only speed is at stake, so any other `IN` stays one: without an index on the
+/// column, each row would read the whole array.
+pub(super) fn listed_groups(statement: &mut Statement<'_>, comparison: &Comparison) {
+    let list = &comparison.right;
+    let select = list.start + 1;
+    let gives_groups = statement.word(select, "SELECT")
+        && matches!(
+            statement.select_list(select).as_slice(),
+            [only] if column(statement, only) == Some("rep")
+        );
+    if gives_groups
+        && comparison.left.end == comparison.at
+        && column(statement, &comparison.left) == Some("Id")
+    {
+        statement.replace(comparison.at, "= ANY");
+        statement.wrap(list.clone(), "(ARRAY", ")");
+    }
 }
 
 /// `SELECT … FROM (SELECT … ORDER BY … LIMIT ?) AS page CROSS JOIN t ON …`: SQLite
@@ -296,6 +321,33 @@ mod tests {
             render(&sql).expect_err(&sql).cause,
             "a column beside the MIN of what two items can share: end it in the item's \"Id\""
         );
+    }
+
+    #[rstest]
+    #[case(
+        r#"SELECT bi.* FROM "BaseItems" AS bi WHERE bi."Id" IN (SELECT "rep" FROM (SELECT MIN(bi."Id") AS "rep" FROM "BaseItems" AS bi GROUP BY bi."Type")) LIMIT 20"#,
+        r#"SELECT bi.* FROM "BaseItems" AS bi WHERE bi."Id" = ANY (ARRAY(SELECT "rep" FROM (SELECT MIN(bi."Id") AS "rep" FROM "BaseItems" AS bi GROUP BY bi."Type"))) LIMIT 20"#
+    )]
+    // The page that is counted too.
+    #[case(
+        r#"WITH page_reps AS MATERIALIZED (SELECT MIN(bi."Id") AS "rep" FROM "BaseItems" AS bi GROUP BY bi."Type") SELECT bi.*, (SELECT COUNT(*) FROM page_reps) AS "Total" FROM "BaseItems" AS bi WHERE bi."Id" IN (SELECT "rep" FROM page_reps) LIMIT 20"#,
+        r#"WITH page_reps AS MATERIALIZED (SELECT MIN(bi."Id") AS "rep" FROM "BaseItems" AS bi GROUP BY bi."Type") SELECT bi.*, (SELECT COUNT(*) FROM page_reps) AS "Total" FROM "BaseItems" AS bi WHERE bi."Id" = ANY (ARRAY(SELECT "rep" FROM page_reps)) LIMIT 20"#
+    )]
+    fn a_list_of_groups_is_made_once(#[case] sqlite: &str, #[case] postgres: &str) {
+        assert_eq!(render(sqlite).as_deref(), Ok(postgres));
+    }
+
+    /// No list of groups, or no item looked up in one.
+    #[rstest]
+    #[case(r#""Id" NOT IN (SELECT "rep" FROM reps)"#)]
+    #[case(r#""ParentId" IN (SELECT "rep" FROM reps)"#)]
+    #[case(r#""Id" IN (SELECT "ItemId" FROM reps)"#)]
+    #[case(r#""Id" IN (SELECT MIN(a) AS "rep" FROM reps)"#)]
+    #[case(r#"("Id", a) IN (SELECT "rep", b FROM reps)"#)]
+    #[case(r#""Id" IN ("rep", 'b')"#)]
+    fn any_other_list_stays_an_in(#[case] condition: &str) {
+        let sql = format!("SELECT 1 FROM t WHERE {condition}");
+        assert_eq!(render(&sql), Ok(sql));
     }
 
     #[rstest]

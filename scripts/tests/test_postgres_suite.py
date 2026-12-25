@@ -61,11 +61,10 @@ class Suite(unittest.TestCase):
         enough = mock.patch.object(suite, "NEED_A_SERVER", 0)
         enough.start()
         self.addCleanup(enough.stop)
-        self.lists()
+        self.sqlite_only("")
 
-    def lists(self, known="", sqlite_only=""):
-        (self.root / suite.KNOWN_FAILURES).write_text(known)
-        (self.root / suite.SQLITE_ONLY).write_text(sqlite_only)
+    def sqlite_only(self, entries):
+        (self.root / suite.SQLITE_ONLY).write_text(entries)
 
     def tests(self, *names, ignored=()):
         """The workspace holds one binary, `x`, with these tests."""
@@ -87,10 +86,10 @@ class Suite(unittest.TestCase):
             code = suite.main(list(arguments) or ["--workspace"], self.root)
         return code, out.getvalue()
 
-    def test_a_run_that_matches_the_lists_passes(self):
-        self.tests("good", "bad", "plan", ignored=["bench"])
-        self.lists("x bad  # no julianday\n", "x bench  # a benchmark\nx pl*  # a query plan\n")
-        self.results(case("good"), case("bad", "no"), case("plan", "no"), code=100)
+    def test_a_listed_failure_passes(self):
+        self.tests("good", "plan", ignored=["bench"])
+        self.sqlite_only("x bench  # a benchmark\nx pl*  # a query plan\n")
+        self.results(case("good"), case("plan", "no"), code=100)
         code, out = self.run_suite()
         self.assertEqual(code, 0, out)
 
@@ -118,21 +117,12 @@ class Suite(unittest.TestCase):
             "nextest list --message-format json --profile postgres -p x a::b",
             "nextest run --profile postgres -p x a::b"])
 
-    def test_a_listed_test_that_passes_fails(self):
-        self.tests("good")
-        self.lists("x good  # was broken\n")
-        self.results(case("good"), code=0)
-        code, out = self.run_suite()
-        self.assertEqual(code, 1)
-        self.assertIn("x good\n    passes: take it off", out)
-
     def test_a_listed_test_that_is_gone_fails(self):
         self.tests("good")
         self.results(case("good"), code=0)
-        for lists in (("x old  # broken\n", ""), ("", "x old*  # a query plan\n"),
-                      ("gone old  # broken\n", ""), ("", "gone *  # a query plan\n")):
-            with self.subTest(lists):
-                self.lists(*lists)
+        for entry in ("x old*  # a query plan\n", "gone *  # a query plan\n"):
+            with self.subTest(entry):
+                self.sqlite_only(entry)
                 code, out = self.run_suite()
                 self.assertEqual(code, 1)
                 self.assertIn("no such test: take it off", out)
@@ -140,28 +130,27 @@ class Suite(unittest.TestCase):
     def test_part_of_the_workspace_is_not_asked_about_the_rest(self):
         self.tests("good")
         self.results(case("good"), code=0)
-        self.lists("y other  # broken\n", "y plan*  # a query plan\n")
+        self.sqlite_only("y plan*  # a query plan\n")
         self.assertEqual(self.run_suite("-p", "x")[0], 0)
         self.assertEqual(self.run_suite("--workspace", "--lib")[0], 0)
         self.assertEqual(self.run_suite("--locked", "--workspace", "--partition", "hash:1/3")[0], 1)
-        self.lists("x old  # broken\n")
+        self.sqlite_only("x old  # a query plan\n")
         self.assertEqual(self.run_suite("-p", "x")[0], 1)
 
     def test_a_run_that_stopped_early_fails(self):
-        self.tests("good", "bad", "later")
-        self.lists("x bad  # broken\n")
-        self.results(case("good"), case("bad", "no"), code=100)
+        self.tests("good", "plan", "later")
+        self.sqlite_only("x plan  # a query plan\n")
+        self.results(case("good"), case("plan", "no"), code=100)
         code, out = self.run_suite()
         self.assertEqual(code, 1)
         self.assertIn("x later\n    no result", out)
 
     def test_a_listed_test_without_a_result_fails(self):
-        self.tests("good", "bad", "plan")
-        self.lists("x bad  # broken\n", "x plan  # a query plan\n")
+        self.tests("good", "plan")
+        self.sqlite_only("x plan  # a query plan\n")
         self.results(case("good"), code=0)
         code, out = self.run_suite()
         self.assertEqual(code, 1)
-        self.assertIn("x bad\n    no result", out)
         self.assertIn("x plan\n    no result", out)
 
     def test_a_run_without_a_result_file_fails(self):
@@ -183,7 +172,7 @@ class Suite(unittest.TestCase):
         self.tests("good")
         self.results(case("good"), code=100)
         self.assertEqual(self.run_suite()[0], 2)
-        self.lists("x good  # broken\n")
+        self.sqlite_only("x good  # a query plan\n")
         self.results(case("good", "no"), code=0)
         self.assertEqual(self.run_suite()[0], 2)
         self.results(case("good", "no"), code=101)
@@ -225,60 +214,17 @@ class Suite(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("would run on SQLite", out)
 
-    def test_a_test_on_both_lists_fails(self):
-        self.tests("plan")
-        self.lists("x plan  # broken\n", "x plan  # a query plan\n")
-        self.results(case("plan", "no"), code=100)
-        code, out = self.run_suite()
-        self.assertEqual(code, 1)
-        self.assertIn("on both lists", out)
-
     def test_a_malformed_list_is_refused(self):
         self.tests("a", "b")
         self.results(case("a"), case("b"), code=0)
-        for text in ("x a\n", "x a  # \n", "a  # broken\n", "x b  # broken\nx a  # broken\n",
-                     "x a  # broken\nx a  # broken\n"):
+        for text in ("x a\n", "x a  # \n", "a  # a plan\n", "x b  # a plan\nx a  # a plan\n",
+                     "x a  # a plan\nx a  # a plan\n"):
             with self.subTest(text), self.assertRaises(SystemExit):
-                self.lists(text)
+                self.sqlite_only(text)
                 self.run_suite()
 
-    def test_the_lists_in_ci_are_well_formed(self):
-        for path in (suite.KNOWN_FAILURES, suite.SQLITE_ONLY):
-            suite.read_list(suite.ROOT / path)
-
-    def test_only_fill_adds_tests_and_only_to_an_empty_list(self):
-        known = self.root / suite.KNOWN_FAILURES
-        self.tests("good", "bad", "plan")
-        self.lists("# Header\n", "x plan  # a query plan\n")
-        self.results(case("good"), case("bad", PANIC), case("plan", "no"), code=100)
-        self.assertEqual(self.run_suite("--write", "--workspace")[0], 1)
-        self.assertEqual(known.read_text(), "# Header\n")
-        for part in ([], ["-p", "x"], ["--workspace", "a::b"],
-                     ["--workspace", "--partition", "hash:1/3"]):
-            with self.subTest(part):
-                self.assertEqual(self.run_suite("--fill", *part)[0], 2)
-        self.assertEqual(self.run_suite("--fill", "--workspace")[0], 0)
-        filled = "# Header\nx bad  # crates/x/src/a.rs:3:5: no such function: julianday\n"
-        self.assertEqual(known.read_text(), filled)
-        self.results(case("good", "no"), case("bad", "no"), case("plan"), code=100)
-        self.assertEqual(self.run_suite("--fill", "--workspace")[0], 2)
-        self.assertEqual(known.read_text(), filled)
-
-    def test_write_only_takes_tests_off_a_list(self):
-        self.tests("good", "bad", "new")
-        self.lists("# Header\nx bad  # by hand\nx good  # fixed\nx old  # gone\ny z  # not built\n")
-        self.results(case("good"), case("bad", "no"), case("new", PANIC), code=100)
-        code, out = self.run_suite("--write", "-p", "x")
-        self.assertEqual(code, 1)
-        self.assertIn("4 entries before, 2 now", out)
-        self.assertIn("x new\n    fails on PostgreSQL", out)
-        written = (self.root / suite.KNOWN_FAILURES).read_text()
-        self.assertEqual(written, "# Header\nx bad  # by hand\ny z  # not built\n")
-        # A run that did not reach every test writes nothing.
-        self.tests("bad", "new")
-        self.results(case("bad"), code=0)
-        self.assertEqual(self.run_suite("--write", "-p", "x")[0], 1)
-        self.assertEqual((self.root / suite.KNOWN_FAILURES).read_text(), written)
+    def test_the_list_in_ci_is_well_formed(self):
+        suite.read_list(suite.ROOT / suite.SQLITE_ONLY)
 
 
 if __name__ == "__main__":

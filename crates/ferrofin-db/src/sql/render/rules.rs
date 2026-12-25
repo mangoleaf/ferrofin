@@ -7,7 +7,7 @@
 use std::ops::Range;
 
 use super::names;
-use super::pages::{columns_beside_min, joined_pages};
+use super::pages::{columns_beside_min, joined_pages, listed_groups};
 use super::recursive::recursive_queries;
 use super::statement::{Comparison, Operator, Source, Statement};
 use super::token::Kind;
@@ -34,7 +34,10 @@ pub(super) fn apply(statement: &mut Statement<'_>) -> Result<(), Refusal> {
         match comparison.operator {
             Operator::Is { not } => null_safe(statement, comparison, not),
             Operator::Like => like(statement, comparison),
-            Operator::In => empty_list(statement, comparison),
+            Operator::In => {
+                empty_list(statement, comparison);
+                listed_groups(statement, comparison);
+            }
             Operator::InTable => {
                 statement.wrap(comparison.right.clone(), "(SELECT * FROM ", ")");
             }
@@ -1344,10 +1347,12 @@ fn carries_items(statement: &Statement<'_>, source: Source<'_>, depth: usize) ->
 /// What only steers SQLite's planner: a unary `+`, `INDEXED BY`, `NOT INDEXED`,
 /// and the `CROSS` of a join that has an `ON`, which PostgreSQL takes none with.
 ///
-/// A `CROSS JOIN` to `"UserData"` keeps its order ([`joined_row_by_row`]): for each
-/// item, such a statement reads the user's rows of that item's few versions.
-/// PostgreSQL joins by its statistics, and has none of a table that has just been
-/// filled. It then reads all of the user's rows for each item.
+/// Two kinds of `CROSS JOIN` keep their order ([`joined_row_by_row`]). One to
+/// `"UserData"`: for each item, such a statement reads the user's rows of that item's
+/// few versions. PostgreSQL joins by its statistics, and has none of a table that has
+/// just been filled. It then reads all of the user's rows for each item. And one in a
+/// subquery that runs for each row around it ([`refers_outward`]): it starts from that
+/// row's few rows, where PostgreSQL starts from every value of a type or every item.
 fn planner_pins(statement: &mut Statement<'_>) {
     for at in 0..statement.len() {
         if statement.symbol(at, "+") && is_unary(statement, at) {
@@ -1361,13 +1366,30 @@ fn planner_pins(statement: &mut Statement<'_>) {
         } else if statement.word(at, "CROSS")
             && let Some(on) = join_condition(statement, at + 1)
         {
-            let looked_up = statement.name(at + 2) == Some("UserData")
+            let looked_up = (statement.name(at + 2) == Some("UserData")
+                || refers_outward(statement, on.end))
                 && joined_row_by_row(statement, at + 1, on);
             if !looked_up {
                 statement.drop(at..at + 1);
             }
         }
     }
+}
+
+/// Whether a query names a source of a query around it, from its `WHERE` on, where `from`
+/// is the end of the condition of one of its joins. A name inside a bracket or past a
+/// `UNION` does not count.
+fn refers_outward(statement: &Statement<'_>, from: usize) -> bool {
+    statement
+        .level(from..statement.len())
+        .take_while(|&at| !statement.closes(at) && !statement.word(at, "UNION"))
+        .skip_while(|&at| !statement.word(at, "WHERE"))
+        .filter(|&at| statement.is_qualified(at))
+        .filter_map(|at| Some((at, statement.name(at.checked_sub(2)?)?)))
+        .any(|(at, alias)| {
+            let mut own = statement.sources_around(at).into_iter();
+            statement.source(alias, at).is_some() && !own.any(|source| source.alias == Some(alias))
+        })
 }
 
 /// Rewrites `t [AS] x ON c` after the `JOIN` at `join` as `LATERAL (SELECT * FROM t x

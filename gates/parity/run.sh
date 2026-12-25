@@ -175,14 +175,15 @@ cleanup() {   # the EXIT trap: stops what runs, removes the containers, and make
   for job in ${ORACLE_PID:-} ${FERROFIN_PID:-} ${COMPARE_PID:-}; do kill "$job" 2>/dev/null; wait "$job" 2>/dev/null; done
   # A boot's `timeout docker run` leads its own process group and outlives its killed subshell (a signal
   # to the script's group kills the subshell first, so the create is orphaned). Find it by its command
-  # line and stop it before the removals below: a container must not appear after them.
+  # line and stop it before the removals below: a container must not appear after them. Look only in this
+  # run's own session (-s 0, gates_supervise makes it): another run of the harness's tests has the same names.
   give_up=$((SECONDS + CLEANUP_TIMEOUT_S))
   # A reset in flight leads a session of its own (diff.py stops it on a signal; this is the backstop for a
   # diff.py killed outright): stop its whole session, the docker calls it is waiting on included.
   for pid in $(pgrep -f -- "gates/parity/reset.sh $OUT\$"); do pkill -KILL -s "$pid" 2>/dev/null; done
   for name in oracle ferrofin copy database; do
-    pkill -TERM -f -- "--name parity-$name " 2>/dev/null
-    while pgrep -f -- "--name parity-$name " >/dev/null 2>&1 && (( SECONDS < give_up )); do sleep 0.1; done   # a short poll, bounded by give_up
+    pkill -TERM -s 0 -f -- "--name parity-$name " 2>/dev/null
+    while pgrep -s 0 -f -- "--name parity-$name " >/dev/null 2>&1 && (( SECONDS < give_up )); do sleep 0.1; done   # a short poll, bounded by give_up
   done
   for name in oracle ferrofin copy database; do
     if [ -s "$OUT/$name/container.cid" ] || [ -d "$OUT/$name" ]; then
@@ -313,9 +314,6 @@ start_database() {   # the PostgreSQL of --databases, filled by `database copy` 
     -e FERROFIN_DATA_DIR=/config -e FERROFIN_DATABASE_TO_PASSWORD=parity "$FERROFIN_IMAGE" \
     database copy --to postgres --to-host "$(cat "$D/host")" --to-user postgres --to-name ferrofin > "$OUT/copy/copy.log" 2>&1 \
     || { reason "database copy failed: $(tail -n1 "$OUT/copy/copy.log")"; return 1; }
-  # `database copy` leaves the tables without statistics, and a list then takes minutes until autovacuum
-  # reaches them. This line goes once the copy gathers them itself (gl-652).
-  database_exec psql -U postgres -d ferrofin -qc ANALYZE >&2 || { reason "cannot analyze the database"; return 1; }
   database_exec createdb -U postgres -T ferrofin pristine >&2 || { reason "cannot snapshot the database"; return 1; }
 }
 

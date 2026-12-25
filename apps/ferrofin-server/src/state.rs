@@ -1817,7 +1817,7 @@ pub async fn build_app_state(
     // The rest of the `CreateItemByName<T>` family (`GetGenre`/`GetMusicGenre`/
     // `GetStudio`/`GetArtist`): a by-name lookup upstream MATERIALIZES the row
     // at `{metadata}/<Kind>/{name}` rather than 404-ing. Shared by the scan's
-    // post-pass (which backfills the `Path` on rows the scan itself wrote) and
+    // post-pass (which backfills the `Path` of rows written without one) and
     // the library manager's on-demand `/MusicGenres/{name}` resolution.
     let by_name_store = ferrofin_core::by_name_store::ByNameStore::new(
         Arc::clone(&item_persistence_service),

@@ -41,6 +41,26 @@ pub async fn sqlite_test_db() -> Database {
     db
 }
 
+/// `length` letters and digits that do not compress: PostgreSQL stores a long text in an
+/// index if it compresses to little enough.
+///
+/// # Panics
+/// Never.
+#[must_use]
+pub fn incompressible(length: usize) -> String {
+    const LETTERS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let mut state = 1_u64;
+    (0..length)
+        .map(|_| {
+            // Knuth's MMIX generator.
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            char::from(LETTERS[usize::try_from(state >> 33).expect("31 bits") % LETTERS.len()])
+        })
+        .collect()
+}
+
 /// Opens the database whose SQLite file is `path`, with the head schema
 /// applied: for a test that needs a file on disk, opens the database twice, or
 /// opens it again. The first call creates it. On PostgreSQL it is the database

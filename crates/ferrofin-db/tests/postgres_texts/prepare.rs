@@ -1,8 +1,6 @@
 //! Whether PostgreSQL takes each rendered text, with the types of the values its
 //! call binds, and answers with the types the call reads.
 
-use std::collections::BTreeMap;
-
 use ferrofin_db::sql::render;
 use ferrofin_db::test_support::postgres::TestServer;
 use proc_macro2::{Delimiter, Group, TokenTree};
@@ -11,13 +9,7 @@ use sqlx::{
     Column as _, Connection as _, Executor as _, SqlSafeStr as _, Statement as _, TypeInfo as _,
 };
 
-use super::{
-    Call, Listed, PENDING, REJECTED, Sources, UPDATE, calls_in, group, is_ident, is_punct,
-    one_line, read_list, report, updates, write_list,
-};
-
-/// The statements PostgreSQL runs and whose rows sqlx cannot read yet.
-const UNDECODED: &str = "postgres_undecoded.txt";
+use super::{Call, Sources, calls_in, group, is_ident, is_punct, one_line, report};
 
 /// A `struct` that sqlx reads a row into, or a `type` that may stand for one.
 pub(super) struct RowType {
@@ -404,8 +396,7 @@ async fn every_statement_prepares_and_reads_as_its_type() {
         add_row_types(file, trees, &mut row_types);
     }
 
-    let (mut rejected, mut undecoded) = (Listed::new(), Listed::new());
-    let mut lines = BTreeMap::new();
+    let mut problems = Vec::new();
     let mut compared = 0;
     let mut needless = Vec::new();
     for call in sources.calls() {
@@ -420,14 +411,11 @@ async fn every_statement_prepares_and_reads_as_its_type() {
             needless.push(format!("{}:{}: {}", call.file, call.line, one_line(text)));
         }
         compared += usize::from(!call.result.is_empty());
-        let (list, cause) = match check(&mut connection, &row_types, &call, &postgres).await {
-            Err(error) => (&mut rejected, format!("{REJECTED}{error}")),
-            Ok(Some(misread)) => (&mut undecoded, misread),
-            Ok(None) => continue,
-        };
-        let statement = (call.file, one_line(text));
-        lines.entry(statement.clone()).or_insert(call.line);
-        list.insert(statement, cause);
+        let checked = check(&mut connection, &row_types, &call, &postgres).await;
+        if let Some(cause) = checked.unwrap_or_else(Some) {
+            let (file, line, text) = (&call.file, call.line, one_line(text));
+            problems.push(format!("{file}:{line}: {cause}\n    {text}"));
+        }
     }
     assert!(
         compared >= COMPARED_AT_LEAST,
@@ -438,36 +426,9 @@ async fn every_statement_prepares_and_reads_as_its_type() {
         "PostgreSQL runs the text the renderer makes of these statements. Take their `on_postgres` \
          away: a second text is the last resort.",
     );
-    let mut problems = Vec::new();
-    for (list, found, is_rejected) in [(PENDING, rejected, true), (UNDECODED, undecoded, false)] {
-        let mut listed = read_list(list);
-        // The other reasons on the first list are the renderer's.
-        let is_done = |statement: &_, cause: &String| {
-            cause.starts_with(REJECTED) == is_rejected && !found.contains_key(statement)
-        };
-        for (statement, cause) in &found {
-            if !listed.contains_key(statement) {
-                let (file, text) = statement;
-                problems.push(format!("{file}:{}: {cause}\n    {text}", lines[statement]));
-            }
-        }
-        if updates() {
-            listed.retain(|statement, cause| !is_done(statement, cause));
-            write_list(list, &listed);
-        }
-        let done = listed
-            .iter()
-            .filter(|(statement, cause)| is_done(statement, cause));
-        problems.extend(done.map(|((file, text), _)| {
-            format!("{file}: passes, or is gone. Take it off data/{list}:\n    {text}")
-        }));
-    }
     report(
         &problems,
-        &format!(
-            "PostgreSQL cannot run the statements with a line, or answers with another type than the \
-             source reads: correct them. To take the others off the lists:\n  {UPDATE}"
-        ),
+        "PostgreSQL cannot run these statements, or answers with another type than the source reads.",
     );
 }
 

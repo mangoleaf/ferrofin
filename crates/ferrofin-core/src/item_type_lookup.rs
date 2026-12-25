@@ -367,10 +367,10 @@ impl ByNameIdentity {
         })
     }
 
-    /// The id Jellyfin derives for `name`'s `kind` row, or [`None`] for a
+    /// The path of `name`'s `kind` row (`T.GetPath(name)`), or [`None`] for a
     /// kind other than `Genre`, `MusicGenre`, `Studio` and `MusicArtist`.
     #[must_use]
-    pub fn id(&self, kind: BaseItemKind, name: &str) -> Option<uuid::Uuid> {
+    pub fn path(&self, kind: BaseItemKind, name: &str) -> Option<String> {
         let root = match kind {
             BaseItemKind::Genre => &self.genre_root,
             BaseItemKind::MusicGenre => &self.music_genre_root,
@@ -378,7 +378,14 @@ impl ByNameIdentity {
             BaseItemKind::MusicArtist => &self.artists_root,
             _ => return None,
         };
-        by_name_item_id(&self.mode, kind, &by_name_path(root, name.trim()))
+        Some(by_name_path(root, name.trim()))
+    }
+
+    /// The id Jellyfin derives for `name`'s `kind` row, or [`None`] for a
+    /// kind [`Self::path`] has none for.
+    #[must_use]
+    pub fn id(&self, kind: BaseItemKind, name: &str) -> Option<uuid::Uuid> {
+        by_name_item_id(&self.mode, kind, &self.path(kind, name)?)
     }
 }
 

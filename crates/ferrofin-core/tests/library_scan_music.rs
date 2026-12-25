@@ -32,8 +32,8 @@ use ferrofin_core::{
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::sql;
-use ferrofin_db::test_support::test_db;
 use ferrofin_db::test_support::writes::{allow_writes, refuse_writes};
+use ferrofin_db::test_support::{incompressible, test_db};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo, TypeOptions};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -2118,12 +2118,19 @@ const PLUGIN: &str = "PluginDb";
 /// and records the kind and name of every item it is asked about.
 struct PluginDb {
     asked: Mutex<Vec<(String, String)>>,
+    /// The genre it answers with, in place of the usual one.
+    genre: Option<String>,
 }
 
 impl PluginDb {
     fn new() -> Arc<Self> {
+        Self::with_genre(None)
+    }
+
+    fn with_genre(genre: Option<String>) -> Arc<Self> {
         Arc::new(Self {
             asked: Mutex::new(Vec::new()),
+            genre,
         })
     }
 
@@ -2163,7 +2170,7 @@ impl DynamicMetadataProvider for PluginDb {
         };
         Ok(Some(DynamicMetadataResult {
             overview: Some(overview.to_owned()),
-            genres: vec![genre.to_owned()],
+            genres: vec![self.genre.clone().unwrap_or_else(|| genre.to_owned())],
             tagline: Some("PluginDb tagline.".to_owned()),
             ..DynamicMetadataResult::default()
         }))
@@ -2337,6 +2344,23 @@ async fn a_plugin_is_never_asked_by_an_unchanged_rescan() {
 
     fx.scan().await;
     assert_eq!(plugin.take(), [], "a stamped by-name artist asks nothing");
+}
+
+/// A plugin's genre that is too long for PostgreSQL's indexes costs the album and the
+/// artist that genre alone. SQLite stores it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugins_long_genre_costs_only_itself() {
+    let long = incompressible(5_000);
+    let plugin = PluginDb::with_genre(Some(long.clone()));
+    let tmp = tempfile::tempdir().expect("tmp");
+    let fx = Fixture::with_plugins(tmp.path(), plugin_ranked(true), plugin.source()).await;
+    fx.scan().await;
+    for id in [fx.album_id(), fx.artist_id()] {
+        let row = fx.row(id).await;
+        assert_eq!(row.tagline.as_deref(), Some("PluginDb tagline."));
+        let stored = (fx.db.backend() == sql::Backend::Sqlite).then_some(long.as_str());
+        assert_eq!(row.genres.as_deref(), stored);
+    }
 }
 
 /// An `album.nfo` and an `artist.nfo` are the items' local metadata, merged

@@ -390,10 +390,10 @@ impl DeviceManager for FerrofinDeviceManager {
 
     async fn get_device(&self, id: &str) -> Result<Option<DeviceInfoDto>, ServiceError> {
         // Most recently active row for this reported device id (C# orders by
-        // DateLastActivity descending).
+        // DateLastActivity descending), the newest of those that tie.
         let device = sql::query_as::<DeviceEntity>(
             r#"SELECT * FROM "Devices" WHERE "DeviceId" = ?1
-               ORDER BY "DateLastActivity" DESC LIMIT 1"#,
+               ORDER BY "DateLastActivity" DESC, "Id" DESC LIMIT 1"#,
         )
         .bind(id)
         .fetch_optional(self.db.pool())
@@ -823,6 +823,46 @@ mod tests {
             ids(&mgr.get_devices_for_user(Some(uid)).await.expect("list")),
             vec!["dév-1"]
         );
+    }
+
+    /// Of two rows of a device with one activity date the newer is the device, and
+    /// the list has the older first, wherever the database holds them.
+    #[tokio::test]
+    async fn device_rows_that_tie_are_told_apart_by_age() {
+        let db = test_db().await;
+        let uid = Uuid::from_u128(1);
+        seed_user(&db, uid).await;
+        let mgr = FerrofinDeviceManager::new(db);
+        let mut rows = Vec::new();
+        for name in ["old", "new"] {
+            rows.push(
+                mgr.create_device(&DeviceEntity {
+                    device_name: name.to_owned(),
+                    date_last_activity: chrono::DateTime::UNIX_EPOCH,
+                    ..device_row(uid, "dev", name)
+                })
+                .await
+                .expect("create"),
+            );
+        }
+        for moved in [false, true] {
+            if moved {
+                // PostgreSQL writes a changed row at the end of its table, and of its
+                // indexes when a column of theirs changed.
+                for device_id in ["other", "dev"].map(str::to_owned) {
+                    let row = DeviceEntity {
+                        device_id,
+                        ..rows[0].clone()
+                    };
+                    mgr.update_device(&row).await.expect("update");
+                }
+            }
+            let device = mgr.get_device("dev").await.expect("read").expect("device");
+            assert_eq!(device.name.as_deref(), Some("new"), "moved: {moved}");
+            let listed = mgr.get_devices_for_user(None).await.expect("list").items;
+            let names: Vec<_> = listed.iter().map(|d| d.name.as_deref()).collect();
+            assert_eq!(names, [Some("old"), Some("new")], "moved: {moved}");
+        }
     }
 
     /// The access check is now resolved once per listing instead of once per

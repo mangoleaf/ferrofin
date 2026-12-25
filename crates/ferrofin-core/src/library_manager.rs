@@ -1919,7 +1919,8 @@ impl FerrofinLibraryManager {
                 continue;
             };
             // Prefer the entity just written; a year whose row exists but
-            // did not match by CleanName reads back from storage.
+            // did not match by CleanName, or that another request created
+            // meanwhile, reads back from storage.
             let row = match created
                 .iter()
                 .find(|e| e.id.eq_ignore_ascii_case(&guid_to_db(id)))
@@ -3404,6 +3405,30 @@ impl LibraryManager for FerrofinLibraryManager {
 
     fn item_edited(&self, item_id: Uuid) {
         self.edited([item_id]);
+    }
+
+    fn texts_too_long(
+        &self,
+        item: &BaseItemEntity,
+        people: &[PeopleEntity],
+        provider_ids: &[(String, String)],
+    ) -> Vec<&'static str> {
+        use ferrofin_providers::long_text::{FileNames, leave_out, leave_out_ids};
+        let Some(limit) = self.persistence.indexed_text_limit() else {
+            return Vec::new();
+        };
+        let (mut item, mut people) = (item.clone(), people.to_vec());
+        settle_saved_sort_name(&mut item);
+        // The cast of a kind that has none is not stored.
+        let kind = crate::item_type_lookup::kind_from_type_name(&item.type_);
+        let people = kind
+            .is_some_and(crate::kinds::supports_people)
+            .then_some(&mut people);
+        let mut fields = leave_out(limit, &mut item, people, FileNames::default());
+        if leave_out_ids(limit, &mut provider_ids.to_vec()) {
+            fields.push("ProviderIds");
+        }
+        fields
     }
 
     async fn update_item_provider_ids(
@@ -8163,6 +8188,19 @@ mod tests {
             .await
             .expect("list");
         assert_eq!(years.len(), 2);
+
+        // Two requests at once for years with no item: both get them.
+        let names = ["2010".to_owned(), "2011".to_owned()];
+        let (one, two) = tokio::join!(
+            mgr.get_named_items(BaseItemKind::Year, &names),
+            mgr.get_named_items(BaseItemKind::Year, &names),
+        );
+        let ids = |rows: Vec<Option<BaseItemEntity>>| -> Vec<Option<String>> {
+            rows.into_iter().map(|row| Some(row?.id)).collect()
+        };
+        let (one, two) = (ids(one.expect("one")), ids(two.expect("two")));
+        assert!(one.iter().all(Option::is_some), "{one:?}");
+        assert_eq!(one, two);
     }
 
     /// Sets a row's `Width` column so the merge primary-selection heuristic has a

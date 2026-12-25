@@ -189,10 +189,10 @@ FERROFIN_TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:15432/postgres \
 
 With the variable set, `test_db()`, `file_db()` and the tests' servers open PostgreSQL, so
 set it for one command and do not export it: a plain `cargo nextest run` would fail in the
-tests of SQLite. The script fails for a test that fails and is not in
-`ci/postgres-known-failures.txt`, and for a listed one that passes: take that off the list
-(`--write` does). Never add one: fix the test or what it found. Only a test of SQLite itself
-(a query plan, a migration, adoption) goes on `ci/postgres-sqlite-only.txt`, with its reason.
+tests of SQLite. The script ignores the result of those, which `ci/postgres-sqlite-only.txt`
+names, and fails for any other test that fails. Only a test of SQLite itself that the variable
+still moves to PostgreSQL (a query plan, a start-up repair that PostgreSQL skips) goes on that
+list, with its reason.
 
 A test that cannot run without a server lives in a test binary named `postgres*` or in a
 module named `postgres`: by that name the script counts them, and the coverage run picks
@@ -293,6 +293,8 @@ creates what the SQLite chain up to `0064` leaves. From there on:
     dates included, `TEXT COLLATE "C"`. The comparison cannot see a wrong integer type; reading a
     row does (`tests/postgres_entities.rs`);
   - an index column is `NULLS FIRST`, or `DESC NULLS LAST`, and a foreign key is `DEFERRABLE`;
+  - the index on an item's path is an SP-GiST index, which has no order: a btree takes no path
+    of more than about 2,700 bytes;
   - a table whose rows are read in `rowid` order gets a `"FerrofinSeq"` column;
   - a value that SQLite computes with a Rust function while it reads is stored in a column of its
     own, which every writer fills: `"CleanTitle"` and `"CleanGenres"` of the guide

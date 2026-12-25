@@ -29,6 +29,7 @@ print(*[s.getsockname()[1] for s in sockets])")
 teardown() {
   # nothing a failed test started may outlive it
   [ ! -f "$TMP/leader" ] || kill -TERM -- "-$(cat "$TMP/leader")" 2>/dev/null || true
+  [ -z "${outsider:-}" ] || kill "$outsider" 2>/dev/null || true
   pkill -f "fake_server.py $PARITY_ORACLE_PORT " 2>/dev/null || true
   pkill -f "fake_server.py $PARITY_FERROFIN_PORT " 2>/dev/null || true
 }
@@ -447,8 +448,17 @@ containers_gone() { # no container left in the fake docker, no server process le
 }
 
 # ── teardown ──────────────────────────────────────────────────────────────────────────────────
+@test "run.sh: the teardown leaves a process outside the run alone, whatever its command line says" {
+  setsid bash -c 'exec -a "docker run --name parity-oracle image" sleep 60' &
+  outsider=$!
+  FAKE_JQ_FAIL=3 run parity
+  [ "$status" -eq 1 ]
+  kill "$outsider"   # still there
+  containers_gone
+}
+
 @test "run.sh: a termination while a container is still being created leaves no container behind" {
-  FAKE_RUN_DELAY=8 setsid "$PARITY/run.sh" --testdata td --out out --oracle "$PIN" --ferrofin ferrofin:ok &
+  FAKE_RUN_DELAY=$((READY_TIMEOUT_S - 2)) setsid "$PARITY/run.sh" --testdata td --out out --oracle "$PIN" --ferrofin ferrofin:ok &
   leader=$!
   echo "$leader" > "$TMP/leader"
   for _ in $(seq 1 40); do [ -f "$FAKE_STATE/calls" ] && grep -q '^run ' "$FAKE_STATE/calls" && break; sleep 0.25; done
@@ -456,7 +466,7 @@ containers_gone() { # no container left in the fake docker, no server process le
   asked=$SECONDS
   kill -TERM -- "-$leader"
   wait "$leader" || true
-  [ $((SECONDS - asked)) -lt 5 ]        # the create is stopped, not waited out (it would take 8 s)
+  [ $((SECONDS - asked)) -lt 5 ]        # the create is stopped, not waited out (it would take 6 s, and end by itself after READY_TIMEOUT_S)
   sleep 9                               # longer than the delay: a leaked create would have registered by now
   [ -f out/report.html ]
   containers_gone
@@ -550,7 +560,7 @@ EOS
   grep -q "^$PARITY_ORACLE_PORT POST /Items/m0$" "$FAKE_STATE/requests.log"
   ! grep -q "^$PARITY_FERROFIN_PORT POST /Items/" "$FAKE_STATE/requests.log" || false
   [ -f out/ferrofin/config/data/jellyfin.db ]
-  ! grep -q "postgres" "$FAKE_STATE/calls" || false
+  ! grep -q -e "--name parity-database " -e "FERROFIN_DATABASE" "$FAKE_STATE/calls" || false   # no server of its own
   containers_gone
 }
 
@@ -564,8 +574,8 @@ EOS
   [ "$(grep "^run .*--name parity-\(oracle\|ferrofin\) " "$FAKE_STATE/calls" | grep -c "HTTPS_PROXY=http://127.0.0.1:9 ")" = 2 ]   # neither asks the internet
   [ -f out/oracle/config/data/jellyfin.db ]
   [ ! -e out/ferrofin/config/data/jellyfin.db ]
-  # the snapshot is taken once, with the planner's statistics in it, and every write starts from it
-  [ "$(grep -A1 "^exec parity-database psql -U postgres -d ferrofin -qc ANALYZE$" "$FAKE_STATE/calls" | tail -n1)" = "exec parity-database createdb -U postgres -T ferrofin pristine" ]
+  # the snapshot is taken once, right after the copy, and every write starts from it
+  [ "$(grep -A1 "^run .*--name parity-copy " "$FAKE_STATE/calls" | tail -n1)" = "exec parity-database createdb -U postgres -T ferrofin pristine" ]
   [ "$(grep -c "^exec parity-database createdb -U postgres -T ferrofin pristine$" "$FAKE_STATE/calls")" = 1 ]
   [ "$(grep -c "^exec parity-database dropdb -U postgres --force ferrofin$" "$FAKE_STATE/calls")" = 1 ]
   [ "$(grep -c "^exec parity-database createdb -U postgres -T pristine ferrofin$" "$FAKE_STATE/calls")" = 1 ]
