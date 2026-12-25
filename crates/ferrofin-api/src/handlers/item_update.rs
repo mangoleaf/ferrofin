@@ -157,6 +157,8 @@ pub(crate) async fn update_item(
             ferrofin_traits::providers::ItemUpdateType::MetadataEdit,
         )
         .await;
+    // For a scan that read the item's file before it was written.
+    state.library.item_edited(item_id);
     // The item's own writes are done; the cascade takes each child's lock. It
     // follows a failed save too, as it comes before that upstream: the row is
     // stored by now, so a retried edit would find no changed rating to pass on.

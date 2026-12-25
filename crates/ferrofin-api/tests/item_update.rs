@@ -307,6 +307,10 @@ struct Tree {
     /// Every row as last saved (`update_items`, or a test's stand-in for a
     /// refresh), which `get_item_by_id` reads before the rows above.
     rows: Mutex<std::collections::HashMap<Uuid, BaseItemEntity>>,
+    /// [`MetadataLock::held_by_saves`], where a test compares the order.
+    file_saves: Arc<Mutex<Vec<bool>>>,
+    /// How many files were written before each `item_edited` call.
+    scan_told_after: Mutex<Vec<usize>>,
 }
 
 /// The refreshes the library was asked to queue: the item and the options.
@@ -314,6 +318,12 @@ type RecordedRefreshes = Arc<Mutex<Vec<(Uuid, MetadataRefreshOptions)>>>;
 
 #[async_trait]
 impl LibraryManager for OkLibrary {
+    fn item_edited(&self, _item_id: Uuid) {
+        self.assert_metadata_locked();
+        let written = self.tree.file_saves.lock().unwrap().len();
+        self.tree.scan_told_after.lock().unwrap().push(written);
+    }
+
     async fn update_people(
         &self,
         item: &BaseItemEntity,
@@ -1037,8 +1047,11 @@ async fn an_edit_waits_for_the_items_metadata_lock() {
     let item_id = Uuid::from_u128(0x59);
     let updated: Arc<Mutex<Vec<BaseItemEntity>>> = Arc::default();
     let provider_ids = RecordedProviderIds::default();
-    let tree = Arc::new(Tree::default());
     let lock = MetadataLock::default();
+    let tree = Arc::new(Tree {
+        file_saves: Arc::clone(&lock.held_by_saves),
+        ..Tree::default()
+    });
     let refresh = Arc::clone(&lock.lock).lock_owned().await;
     let router = create_router(build_state(
         Arc::new(OkLibrary {
@@ -1092,6 +1105,8 @@ async fn an_edit_waits_for_the_items_metadata_lock() {
     // Its file too: a refresh in between would read the one from before the
     // edit and merge it over the edit (gl-2287).
     assert_eq!(*lock.held_by_saves.lock().unwrap(), [true]);
+    // And a scan that read that file is told once it is written.
+    assert_eq!(*tree.scan_told_after.lock().unwrap(), [1]);
     let written = updated.lock().unwrap();
     assert_eq!(
         written.first().and_then(|row| row.overview.as_deref()),

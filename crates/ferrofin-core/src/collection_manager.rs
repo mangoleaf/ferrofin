@@ -1383,8 +1383,11 @@ impl FerrofinPlaylistManager {
     /// runs the metadata savers (`PlaylistXmlSaver` writes the folder's
     /// `playlist.xml`), stamps the playlist's `DateLastSaved` (its Etag
     /// moves) and announces `ItemUpdated`. The change is committed by now, so
-    /// a failure is logged, not returned.
+    /// a failure is logged, not returned. A running scan is told, for it to
+    /// keep the change ([`LibraryManager::item_edited`]): first for what it
+    /// has read already, and again for a file it read before it was written.
     async fn announce_updated(&self, playlist_id: Uuid) {
+        self.library_manager.item_edited(playlist_id);
         if let Some(providers) = &self.providers {
             if let Err(err) = providers
                 .update_to_repository(playlist_id, ItemUpdateType::MetadataEdit)
@@ -1392,6 +1395,7 @@ impl FerrofinPlaylistManager {
             {
                 tracing::warn!(item_id = %playlist_id, %err, "could not save a playlist change");
             }
+            self.library_manager.item_edited(playlist_id);
             return;
         }
         let Some(persistence) = &self.persistence else {
@@ -2428,6 +2432,8 @@ impl PlaylistManager for FerrofinPlaylistManager {
 
 #[cfg(test)]
 mod container_refresh_tests;
+#[cfg(test)]
+mod container_scan_tests;
 #[cfg(test)]
 mod data_directory_tests;
 #[cfg(test)]
