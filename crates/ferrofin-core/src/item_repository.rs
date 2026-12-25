@@ -7038,6 +7038,140 @@ mod tests {
         assert_eq!(result[0].id, guid_to_db(id));
     }
 
+    /// Names whose characters mean something to `LIKE` or fold differently from
+    /// one language to the next.
+    const AWKWARD_NAMES: [&str; 20] = [
+        r"Back\slash",
+        "Backslash",
+        r"Ends with \",
+        "Ends with %",
+        "100% Wolf",
+        "100 Wolf",
+        "Under_score",
+        "Under-score",
+        "Amélie",
+        "AMÉLIE",
+        "Amelie",
+        "İstanbul",
+        "istanbul",
+        "ISTANBUL",
+        "ıstanbul",
+        "Straße",
+        "STRASSE",
+        "Ünder",
+        "Zoo",
+        "apple",
+    ];
+
+    /// The names of the films `query` lists, by sort name.
+    async fn film_names(
+        repository: &FerrofinItemRepository,
+        query: InternalItemsQuery,
+    ) -> Vec<String> {
+        let query = InternalItemsQuery {
+            include_item_types: vec![BaseItemKind::Movie],
+            order_by: vec![(
+                ferrofin_model::live_tv::ItemSortBy::SortName,
+                ferrofin_model::dto::SortOrder::Ascending,
+            )],
+            ..query
+        };
+        let rows = repository.get_item_list(&query).await.expect("list");
+        rows.into_iter().filter_map(|row| row.name).collect()
+    }
+
+    /// A search of `OriginalTitle` and the letter filters on `SortName`, over
+    /// [`AWKWARD_NAMES`]. PostgreSQL has a `LIKE` escape SQLite has not (`\`),
+    /// and folds and sorts by the database's own language unless told.
+    #[tokio::test]
+    async fn awkward_names_are_found_and_sorted_as_text() {
+        let db = test_db().await;
+        let repository = repo(&db);
+        for (n, name) in (1_u128..).zip(AWKWARD_NAMES) {
+            let id = Uuid::from_u128(0xE100 + n);
+            seed_named_item(&db, id, BaseItemKind::Movie, "Movie").await;
+            sql::query(
+                r#"UPDATE "BaseItems" SET "Name" = ?1, "SortName" = ?1, "OriginalTitle" = ?1
+                   WHERE "Id" = ?2"#,
+            )
+            .bind(name)
+            .bind(guid_to_db(id))
+            .execute(db.writer())
+            .await
+            .expect("name it");
+        }
+        let sorted = |matches: &dyn Fn(&str) -> bool| -> Vec<String> {
+            let mut kept = AWKWARD_NAMES.map(str::to_owned).to_vec();
+            kept.retain(|name| matches(name));
+            kept.sort_unstable(); // by bytes
+            kept
+        };
+        assert_eq!(
+            film_names(&repository, InternalItemsQuery::default()).await,
+            sorted(&|_| true)
+        );
+        for (term, expected) in [
+            (r"back\slash", &[r"Back\slash"][..]),
+            (r"with \", &[r"Ends with \"]),
+            ("AMÉL", &["AMÉLIE", "Amélie"]),
+            ("amel", &["Amelie"]),
+            ("strass", &["STRASSE"]),
+            ("STRAß", &["Straße"]),
+            ("ünd", &["Ünder"]),
+            ("istan", &["ISTANBUL", "istanbul"]),
+            ("İstan", &["İstanbul"]),
+            ("ıstan", &["ıstanbul"]),
+            // A `LIKE` wildcard in the term stays one (`push_search_term`).
+            ("100% w", &["100 Wolf", "100% Wolf"]),
+            ("r_s", &["STRASSE", "Under-score", "Under_score"]),
+        ] {
+            let query = InternalItemsQuery {
+                search_term: Some(term.to_owned()),
+                ..Default::default()
+            };
+            assert_eq!(
+                film_names(&repository, query).await,
+                expected,
+                "searchTerm={term}"
+            );
+        }
+        // The row is folded as SQLite's `lower` does, `A` to `Z` alone, and the
+        // request's text as .NET does.
+        for term in [
+            r"BACK\", "100%", "under_", "amé", "AMÉ", "İ", "I", "ı", "STRAß", "%", "_", r"\", "z",
+        ] {
+            let bound = lower_invariant(term);
+            let folded = |name: &str| name.to_ascii_lowercase();
+            let starts_with = InternalItemsQuery {
+                name_starts_with: Some(term.to_owned()),
+                ..Default::default()
+            };
+            assert_eq!(
+                film_names(&repository, starts_with).await,
+                sorted(&|name| folded(name).starts_with(&bound)),
+                "nameStartsWith={term}"
+            );
+            let less_than = InternalItemsQuery {
+                name_less_than: Some(term.to_owned()),
+                ..Default::default()
+            };
+            assert_eq!(
+                film_names(&repository, less_than).await,
+                sorted(&|name| folded(name) < bound),
+                "nameLessThan={term}"
+            );
+            let or_greater = InternalItemsQuery {
+                name_starts_with_or_greater: Some(term.to_owned()),
+                ..Default::default()
+            };
+            assert_eq!(
+                film_names(&repository, or_greater).await,
+                sorted(&|name| folded(name) >= bound),
+                "nameStartsWithOrGreater={term}"
+            );
+        }
+    }
+
     /// Fixtures persist the actual folder flag and ancestor rows. Raw ParentId
     /// alone intentionally does not make a recursive descendant.
     async fn seed_linked_descendant_item(
