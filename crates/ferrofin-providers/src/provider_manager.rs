@@ -395,6 +395,7 @@ impl RemoteSearchProvider for TvdbSearchProvider {
             let Some(details) = self.tvdb.series_details(id, "usa").await else {
                 return Ok(Vec::new());
             };
+            let images = self.tvdb.series_images(&details).await;
             let mut provider_ids = indexmap::IndexMap::from([("Tvdb".to_owned(), id.to_string())]);
             for (key, value) in [
                 ("Imdb", details.imdb_id),
@@ -409,11 +410,10 @@ impl RemoteSearchProvider for TvdbSearchProvider {
                 name: details.name,
                 overview: details.overview,
                 production_year: details.production_year,
-                image_url: details
-                    .images
-                    .iter()
+                image_url: images
+                    .into_iter()
                     .find(|image| image.image_type == ImageType::Primary)
-                    .map(|image| image.url.clone()),
+                    .map(|image| image.url),
                 provider_ids: Some(provider_ids),
                 search_provider_name: Some(self.name().to_owned()),
                 ..RemoteSearchResult::default()
@@ -5098,10 +5098,10 @@ impl LocalProviderManager {
         };
         let mut images = if source == RemoteImageSource::TvdbSeries {
             match id_of(ids) {
-                Some(id) => client
-                    .series_details(id, "usa")
-                    .await
-                    .map_or_default(|details| details.images),
+                Some(id) => match client.series_details(id, "usa").await {
+                    Some(details) => client.series_images(&details).await,
+                    None => Vec::new(),
+                },
                 None => Vec::new(),
             }
         } else {
@@ -18638,7 +18638,7 @@ mod tests {
     ) {
         let server = crate::mock_http::MockServer::start(vec![
             ("/login", r#"{"data":{"token":"tok"}}"#.to_owned()),
-            ("/artwork/types", r#"{"data":[{"id":7,"name":"Poster","recordType":"season"}]}"#.to_owned()),
+            ("/artwork/types", r#"{"data":[{"id":2,"name":"Poster","recordType":"series"},{"id":7,"name":"Poster","recordType":"season"}]}"#.to_owned()),
             ("/series/5/extended", r#"{"data":{"id":5,"seasons":[{"id":51,"number":1,"type":{"type":"dvd"}},{"id":52,"number":1,"type":{"type":"official"}}],"artworks":[{"type":2,"image":"series.jpg","language":"eng"}]}}"#.to_owned()),
             ("/seasons/51/extended", r#"{"data":{"artwork":[{"type":7,"image":"season.jpg","language":"fre"}]}}"#.to_owned()),
             ("/seasons/52/extended", r#"{"data":{"artwork":[{"type":7,"image":"official.jpg","language":"fre"}]}}"#.to_owned()),
@@ -18739,18 +18739,9 @@ mod tests {
         }
     }
 
-    /// TheTVDB's series artwork carries TheTVDB's score as its
-    /// `CommunityRating` and keeps a missing dimension unknown, as v1.5.1 did
-    /// (accepted divergence from jellyfin-plugin-tvdb's `CreateRemoteImageInfo`,
-    /// see `tvdb::ArtworkWire::into_series_image`). `OrderByLanguageDescending`
-    /// breaks a same-language tie by rating, so the higher-scored poster comes
-    /// first although TheTVDB lists it second.
-    #[tokio::test]
-    async fn tvdb_series_images_carry_the_score_and_sort_by_it() {
-        let server = crate::mock_http::MockServer::start(vec![
-            ("/login", r#"{"data":{"token":"tok"}}"#.to_owned()),
-            ("/series/5/extended", r#"{"data":{"id":5,"artworks":[{"type":2,"image":"low.jpg","language":"eng","score":1,"width":680,"height":1000},{"type":2,"image":"high.jpg","language":"eng","score":9}]}}"#.to_owned()),
-        ]).await;
+    /// A manager whose one item, the returned series, has the Tvdb id 5 in a
+    /// library with TheTVDB as its image fetcher, TheTVDB being at `base_url`.
+    fn tvdb_series_manager(base_url: &str) -> (LocalProviderManager, Uuid) {
         let series_id = Uuid::new_v4();
         let library_id = Uuid::new_v4();
         let mut series = row("TV.Series", "Show");
@@ -18765,7 +18756,7 @@ mod tests {
             .insert(series_id, vec![("Tvdb".to_owned(), "5".to_owned())]);
         let mut mgr = LocalProviderManager::default()
             .with_tvdb(Arc::new(
-                crate::tvdb::TvdbClient::new().with_base_url(&server.base_url),
+                crate::tvdb::TvdbClient::new().with_base_url(base_url),
             ))
             .with_image_store(store, std::env::temp_dir())
             .with_localization(Arc::new(EnglishAndFrench))
@@ -18784,6 +18775,23 @@ mod tests {
             rows: HashMap::from([(series_id, series)]),
             seen: tx,
         }));
+        (mgr, series_id)
+    }
+
+    /// TheTVDB's series artwork carries TheTVDB's score as its
+    /// `CommunityRating` and keeps a missing dimension unknown, as v1.5.1 did
+    /// (accepted divergence from jellyfin-plugin-tvdb's `CreateRemoteImageInfo`,
+    /// see `tvdb::TvdbArtwork::into_series_image`). `OrderByLanguageDescending`
+    /// breaks a same-language tie by rating, so the higher-scored poster comes
+    /// first although TheTVDB lists it second.
+    #[tokio::test]
+    async fn tvdb_series_images_carry_the_score_and_sort_by_it() {
+        let server = crate::mock_http::MockServer::start(vec![
+            ("/login", r#"{"data":{"token":"tok"}}"#.to_owned()),
+            ("/artwork/types", r#"{"data":[{"id":2,"name":"Poster","recordType":"series"}]}"#.to_owned()),
+            ("/series/5/extended", r#"{"data":{"id":5,"artworks":[{"type":2,"image":"low.jpg","language":"eng","score":1,"width":680,"height":1000},{"type":2,"image":"high.jpg","language":"eng","score":9}]}}"#.to_owned()),
+        ]).await;
+        let (mgr, series_id) = tvdb_series_manager(&server.base_url);
         let images = mgr
             .get_available_remote_images(series_id, &RemoteImageQuery::default())
             .await
@@ -18806,6 +18814,35 @@ mod tests {
                 (Some("low.jpg"), Some(1.0), Some(680), Some(1000)),
             ]
         );
+    }
+
+    /// A series' TheTVDB clear logo is offered as its Logo and its clear art
+    /// as its Art, by the names TheTVDB's `/artwork/types` gives 23 and 22
+    /// (gl-1856: a fixed table had them the other way round).
+    #[rstest::rstest]
+    #[case::logo(ImageType::Logo, "clearlogo.png")]
+    #[case::art(ImageType::Art, "clearart.png")]
+    #[tokio::test]
+    async fn tvdb_series_clear_logo_and_clear_art_are_offered_as_logo_and_art(
+        #[case] image_type: ImageType,
+        #[case] url: &str,
+    ) {
+        let server = crate::mock_http::MockServer::start(vec![
+            ("/login", r#"{"data":{"token":"tok"}}"#.to_owned()),
+            ("/artwork/types", r#"{"data":[{"id":22,"name":"ClearArt","recordType":"series"},{"id":23,"name":"ClearLogo","recordType":"series"}]}"#.to_owned()),
+            ("/series/5/extended", r#"{"data":{"id":5,"artworks":[{"type":22,"image":"clearart.png"},{"type":23,"image":"clearlogo.png"}]}}"#.to_owned()),
+        ]).await;
+        let (mgr, series_id) = tvdb_series_manager(&server.base_url);
+        let query = RemoteImageQuery {
+            image_type: Some(image_type),
+            ..Default::default()
+        };
+        let images = mgr
+            .get_available_remote_images(series_id, &query)
+            .await
+            .unwrap();
+        let urls: Vec<_> = images.iter().map(|image| image.url.as_deref()).collect();
+        assert_eq!(urls, [Some(url)]);
     }
 
     #[tokio::test]

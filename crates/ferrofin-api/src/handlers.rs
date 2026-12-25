@@ -4942,10 +4942,6 @@ const REMOTE_IMAGES_DIVERGENCES: &[&str] = remote_image_provider_divergences!(
      jellyfin/jellyfin#18072, merged after v12.4 and in no release yet); v12.4 labels each \
      with its own country (es-MX, es-AR, de-DE), leaves it out unless includeAllLanguages is \
      set, and takes the English one.",
-    "TheTVDB's series artwork maps artwork types 22 and 23 through a fixed table (22 a logo, \
-     23 clear art, which TheTVDB's own Kodi scraper numbers the other way round; not yet \
-     confirmed against /artwork/types), where the plugin maps each by its name through \
-     /artwork/types. Fix path: gl-1856.",
     "TheTVDB's lookups differ from plugin v24 where a request fails or TheTVDB's data is \
      unusual: a series' artwork comes from /series/{id}/extended rather than \
      /series/{id}/artworks; a season whose request fails (by its own Tvdb id or not), or a \
@@ -10906,7 +10902,9 @@ pub const VERIFIED: &[Verified] = &[
                Score), tvdb_images and tvdb.rs (jellyfin-plugin-tvdb v24 \
                TvdbSeriesImageProvider, TvdbSeasonImageProvider and TvdbEpisodeImageProvider, \
                a season or an episode by its own Tvdb id, else by its numbers in the series' \
-               display order, a season's art else the aired season's; no IHasOrder so 50; \
+               display order, a season's art else the aired season's; a series' and a \
+               season's artwork typed by the name /artwork/types lists its type id under, \
+               GetImageType; no IHasOrder so 50; \
                tvdb_image_language, NormalizeToJellyfin's culture match and its zhtw, pt and \
                por overrides), fanart_images and fanart_season_images through fanart.rs \
                (jellyfin-plugin-fanart 15, the release Jellyfin 12.4's plugin catalogue \
