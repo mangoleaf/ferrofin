@@ -210,6 +210,65 @@ async fn a_restore_that_fails_changes_nothing(
     );
 }
 
+/// Right after a copy or a restore PostgreSQL has statistics on Ferrofin's tables,
+/// and on no other. When it cannot collect them, the rows are there all the same.
+#[tokio::test]
+async fn the_filled_tables_have_statistics() {
+    const WITHOUT: &str = "SELECT COUNT(*) FROM pg_class
+        WHERE relnamespace = 'public'::regnamespace AND relkind = 'r' AND reltuples < 0
+        AND relname <> '_sqlx_migrations'";
+    let Some((server, dir, tables, _)) = setup().await else {
+        return;
+    };
+    let source = native(dir.path(), &tables).await;
+    let database = filled(&server, &source).await;
+    let settings = &database.settings;
+    assert_eq!(number(settings, WITHOUT).await, 0);
+    let users = r#"SELECT reltuples::bigint - (SELECT COUNT(*) FROM "Users") FROM pg_class
+                   WHERE oid = '"Users"'::regclass"#;
+    assert_eq!(number(settings, users).await, 0);
+
+    alter_postgres(settings, "CREATE TABLE theirs (a int)").await;
+    restore(&source, settings, Existing::Replace, BUILD)
+        .await
+        .expect("restore");
+    assert_eq!(number(settings, WITHOUT).await, 1, "theirs");
+
+    // Another program is next in line for a table, and gets it before the
+    // statistics.
+    alter_postgres(settings, PAUSE).await;
+    let mut pause = hold(settings).await;
+    let mut other = crate::postgres::connect_one(settings, "a test")
+        .await
+        .expect("connect");
+    let (restored, ()) = tokio::join!(
+        restore(&source, settings, Existing::Replace, BUILD),
+        async {
+            paused(&mut pause).await;
+            let mut waiting = Side::Postgres(&mut other);
+            let lock = waiting.execute(
+                r#"BEGIN; LOCK TABLE "AccessSchedules" IN SHARE UPDATE EXCLUSIVE MODE"#.to_owned(),
+            );
+            tokio::join!(lock, async {
+                let queued = r#"SELECT COUNT(*) FROM pg_locks WHERE NOT granted
+                    AND mode = 'ShareUpdateExclusiveLock'
+                    AND relation = '"AccessSchedules"'::regclass"#;
+                let mut watch = Side::Postgres(&mut pause);
+                while watch.number(queued.to_owned()).await.expect("locks") == 0 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                pause.close().await.expect("release");
+            })
+            .0
+            .expect("lock");
+        }
+    );
+    restored.expect("the restore is done");
+    let accounts = r#"SELECT COUNT(*) FROM "Users""#;
+    assert!(number(settings, accounts).await > 0);
+    assert!(number(settings, WITHOUT).await > 1, "no statistics");
+}
+
 /// Adds one user to a SQLite file.
 fn user_statement() -> String {
     // Every column that must have a value; the rest does not matter here.

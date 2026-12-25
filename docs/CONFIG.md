@@ -428,6 +428,10 @@ them.
 - A text longer than about 2,700 bytes may not fit one of PostgreSQL's indexes. On the way to
   PostgreSQL the command warns about each such column and tries; if PostgreSQL refuses the row, the
   copy stops and names it.
+- **After the rows are in PostgreSQL the command has it collect statistics on them** (`ANALYZE`), as
+  a restore does. Without them a list of a large library can take longer than a minute. If that fails
+  the command says so; the copy is good all the same, and PostgreSQL collects them by itself within
+  minutes.
 - Run it as the user the server runs as, who then owns the new SQLite file.
 
 Only the database is copied. Everything else, such as artwork and settings files, stays in the data

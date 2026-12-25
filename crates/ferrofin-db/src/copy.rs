@@ -211,7 +211,14 @@ async fn fill(
         },
         source => DbError::CopyUnconfirmed { source },
     })?;
-    // The copy is done, whatever becomes of the connection.
+    // The copy is done, whatever becomes of the rest.
+    if let Err(error) = analyze(&mut conn, &to).await {
+        tracing::warn!(
+            %error,
+            "PostgreSQL has no statistics on the copied rows yet, so the first requests may be \
+             slow, until its autovacuum has collected them"
+        );
+    }
     let _ = conn.close().await;
     Ok(survey.report(&tables, left_out))
 }
@@ -469,6 +476,18 @@ async fn lock(conn: &mut PgConnection, shape: &Shape, mode: &str) -> Result<()> 
     let names: Vec<String> = shape.keys().map(|name| quoted(name)).collect();
     Side::Postgres(conn)
         .execute(format!("LOCK TABLE {} IN {mode} MODE", names.join(", ")))
+        .await
+}
+
+/// Collects the statistics by which PostgreSQL plans its queries, on the tables of
+/// `shape`. A new table has none until autovacuum comes by, a minute or more after
+/// the copy, and without them a list of a large library can take longer than a
+/// minute. (That Ferrofin never runs `ANALYZE` is a rule for SQLite, whose
+/// statistics lead its planner to the wrong indexes.)
+async fn analyze(conn: &mut PgConnection, shape: &Shape) -> Result<()> {
+    let names: Vec<String> = shape.keys().map(|table| quoted(table)).collect();
+    Side::Postgres(conn)
+        .execute(format!("ANALYZE {}", names.join(", ")))
         .await
 }
 
