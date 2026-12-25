@@ -3112,9 +3112,10 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    pinned v12.4 tag and against a stock 12.4 container (2026-12-24), by the ffmpeg \
                    command lines of the same request made with params and with the named \
                    parameters. Positions 0, 19, 21, 23 and 28 (DeviceProfileId, cabac, api_key, the \
-                   item id, Tag) change nothing on either side. Not part of this row: \
-                   CopyTimestamps (24), RequireAvc (29) and RequireNonAnamorphic (31), whose own \
-                   parameters are not bound either (gl-1040)",
+                   item id, Tag) change nothing on either side. CopyTimestamps (24), \
+                   RequireAvc (29) and RequireNonAnamorphic (31) apply to a video request \
+                   alone, as ParseParams applies them, and their parameters are bound now \
+                   (gl-1040)",
         date: "2026-12-24",
         divergences: &[
             "A number that does not parse answers 400 with nothing looked up or started. \
@@ -3198,8 +3199,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    hardware device and decoder arguments (GetInputVideoHwaccelArgs, \
                    GetHardwareVideoDecoder) and the video filter graph, gl-1766; the video \
                    encoder and its arguments, gl-1765; the audio arguments, gl-1767; and the \
-                   output and HLS muxer arguments, the -copyts of upstream's HLS command line \
-                   among them, gl-1768",
+                   output and HLS muxer arguments, gl-1768 — of which gl-1040 ports the \
+                   progressive output's -copyts, -start_at_zero and -mpegts_m2ts_mode, the \
+                   HLS command line's -copyts still gl-1768's",
         date: "2026-11-17",
         divergences: &[
             "The -f input format reads IsVideoRequest as is_input_video, the item's media \
@@ -3216,10 +3218,15 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              start at the seek target while the copied video starts at the keyframe before \
              it, measured 3 s apart (gl-406). Deliberate divergence; the timing model it \
              rests on is to be recorded by gl-1768.",
-            "Each external input is synced to the media file's clock with -isync 0 from \
-             ffmpeg 5.1, which upstream does not pass: without -copyts each input's timeline \
-             would start at its own first packet. Deliberate divergence; the timing model it \
-             rests on is to be recorded by gl-1768.",
+            "Each external input of a job that counts from the media file's start is synced \
+             to its clock with -isync 0 from ffmpeg 5.1, which upstream does not pass: \
+             without -copyts each input's timeline would start at its own first packet. A \
+             progressive job that copies timestamps keeps the file's absolute clock instead \
+             (-copyts without -start_at_zero), so -isync, -seek_timestamp and -itsoffset are \
+             dropped and a trimmed bitmap copy takes -itsoffset <ss>; a copied video that \
+             embeds a bitmap sidecar then keeps absolute timestamps on an ffmpeg without \
+             -isync (before 5.1), as upstream's does on every version (gl-1040). Deliberate \
+             divergence; the timing model it rests on is to be recorded by gl-1768.",
             "A bitmap sidecar (.sup, VobSub), embedded or burned in, is read from its start \
              rather than seeked like the media file (gl-1200), and on an ffmpeg before 5.1 \
              (or of a version that cannot be read) with -seek_timestamp 1 and -itsoffset \
