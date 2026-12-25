@@ -13,6 +13,8 @@ use crate::sql::{BindKind, BindValue};
 use crate::test_support::postgres::{TestDatabase, TestServer};
 use crate::{Database, JELLYFIN_GENERATIONS, repair_markers};
 
+mod export;
+
 const BUILD: &str = "v0.0.0-test";
 
 /// How many rows [`fill`] adds to each table.

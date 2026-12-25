@@ -27,6 +27,7 @@ pub mod database_cmd;
 mod encoding_options;
 mod existing_database;
 pub mod export_cmd;
+mod last_backend;
 pub mod listen;
 mod log_file;
 mod log_lines;

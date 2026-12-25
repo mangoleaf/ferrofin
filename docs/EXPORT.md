@@ -113,6 +113,34 @@ The export finds the data directory as the server does (`--data-dir`, `FERROFIN_
 paths are kept as they are. Other layouts, such as the Debian package's or directories you
 name, are not written yet.
 
+### With the database on PostgreSQL
+
+The same command exports an install that [runs on PostgreSQL](CONFIG.md#database): the database
+from the PostgreSQL server, the rest from the data directory. Give it the server's own
+`FERROFIN_DATABASE_*` settings, the password among them, and with Docker the network the server's
+container reaches PostgreSQL on.
+
+- **Without those settings it refuses.** A server on PostgreSQL leaves the file
+  `ferrofin-on-postgresql` in the data directory, and while it is there the command does not
+  export a SQLite database, which could be the old one from before the move. A start on SQLite
+  removes the file. With the settings, the export leaves out an old SQLite database in the data
+  directory, and `config.toml` and the password file, which can hold the database's password.
+  Before it copies anything, it prints which database it reads.
+- **PostgreSQL is only read.** The export refuses while a Ferrofin server runs on that database,
+  and a database that this build has not started on.
+- **Room:** it copies the database into a temporary SQLite file inside `<out>.partial` and works on
+  that, so it needs twice the size PostgreSQL reports for the database, besides the other files.
+  The temporary file is removed when the export is done and when it fails. An export that was
+  killed leaves `<out>.partial`; the next one names it, and you delete it.
+- **The exported database belongs to the user who ran the command**, and nobody else can read or
+  write it. Run Jellyfin as that user, or give the output to Jellyfin's user with `chown -R`.
+- What PostgreSQL holds and SQLite cannot (a `NaN`) stops the export, which names the row, as
+  [the copy](CONFIG.md#copying-the-database-to-postgresql-and-back) does.
+
+You can also go back to SQLite first: move the old SQLite file out of the data directory, run
+[`database copy --to sqlite`](CONFIG.md#copying-the-database-to-postgresql-and-back), start Ferrofin
+once without the database settings, stop it, and export without them too.
+
 ## Read the loss report
 
 The export prints what it wrote and a loss report, which it also saves as

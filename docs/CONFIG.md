@@ -436,6 +436,9 @@ them.
 Only the database is copied. Everything else, such as artwork and settings files, stays in the data
 directory, which the server needs with either database.
 
+To go back to Jellyfin you need no copy: [`export-jellyfin`](EXPORT.md#with-the-database-on-postgresql)
+reads a database on PostgreSQL itself.
+
 ## Library & database
 
 | Variable | Default | Purpose |

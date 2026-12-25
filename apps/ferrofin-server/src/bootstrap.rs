@@ -612,6 +612,7 @@ pub async fn open_database(config: &Config) -> anyhow::Result<Database> {
             "database ready"
         ),
     }
+    crate::last_backend::record(config);
     spawn_pool_sampler(&db);
     Ok(db)
 }
@@ -2140,6 +2141,11 @@ mod tests {
             .expect("database opens and migrates");
         assert!(data_dir.exists(), "data dir created");
         assert!(cfg.database_path().exists(), "sqlite file created");
+        // A start here ends what a start on PostgreSQL recorded.
+        let marker = crate::last_backend::marker(&cfg);
+        std::fs::write(&marker, "").unwrap();
+        let _db = open_database(&cfg).await.expect("it opens again");
+        assert!(!marker.exists(), "the server runs on SQLite");
     }
 
     /// With `postgres` the server looks there, and creates no SQLite file when it
@@ -2159,6 +2165,10 @@ mod tests {
             "{message}"
         );
         assert!(!cfg.database_path().exists());
+        assert!(
+            !crate::last_backend::marker(&cfg).exists(),
+            "it did not run there"
+        );
     }
 
     /// Writes an executable fake `ffmpeg`-family shell script at `dir/name` that

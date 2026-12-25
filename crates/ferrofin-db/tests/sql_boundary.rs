@@ -381,6 +381,10 @@ const SQLITE_ONLY: &[(&str, &str)] = &[
         "compares SQLite files row by row and holds up a copy from another session",
     ),
     (
+        "apps/ferrofin-server/tests/postgres_database_copy/export.rs",
+        "digests the PostgreSQL tables an export into a SQLite file only reads",
+    ),
+    (
         "apps/ferrofin-server/tests/export_jellyfin.rs",
         "makes the SQLite files the export reads and opens the ones it writes",
     ),
@@ -606,7 +610,7 @@ const THE_BINARY: &str = "`#[ignore]`d, and starts the server's binary on SQLite
 const OPENS_SQLITE: &[(&str, usize, &str)] = &[
     (
         "apps/ferrofin-server/src/bootstrap.rs",
-        4,
+        5,
         "the server\'s own `open_database`, and its tests",
     ),
     (

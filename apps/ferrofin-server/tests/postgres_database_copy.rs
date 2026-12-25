@@ -16,6 +16,8 @@ use sqlx::{AssertSqlSafe, ConnectOptions as _, Connection as _, PgConnection};
 
 #[path = "support/boot.rs"]
 mod boot;
+#[path = "postgres_database_copy/export.rs"]
+mod export;
 
 use boot::free_port;
 
@@ -402,6 +404,24 @@ async fn a_killed_copy_leaves_nothing() {
     succeed(&mut to_postgres(&data_dir, &target.settings));
 }
 
+/// `command`, unable to write a file of the size the empty tables take.
+fn on_a_full_disk(command: &Command) -> Command {
+    // A write past the limit fails, once the signal that would end the process is
+    // ignored.
+    let mut limited = Command::new("bash");
+    limited
+        .args(["-c", r#"trap '' XFSZ; ulimit -f 512; exec "$0" "$@""#])
+        .arg(command.get_program())
+        .args(command.get_args());
+    for (key, value) in command.get_envs() {
+        match value {
+            Some(value) => limited.env(key, value),
+            None => limited.env_remove(key),
+        };
+    }
+    limited
+}
+
 /// A SQLite file that cannot grow any further, as on a full disk: the command
 /// says so and leaves neither the file nor its working copy.
 #[tokio::test]
@@ -415,21 +435,7 @@ async fn a_full_disk_leaves_no_file() {
     succeed(&mut to_postgres(&data_dir, &target.settings));
     move_away(&data_dir);
 
-    let copy = to_sqlite(&data_dir, &target.settings);
-    // Less than the empty tables take. A write past it fails, once the signal
-    // that would end the process is ignored.
-    let mut limited = Command::new("bash");
-    limited
-        .args(["-c", r#"trap '' XFSZ; ulimit -f 512; exec "$0" "$@""#])
-        .arg(copy.get_program())
-        .args(copy.get_args());
-    for (key, value) in copy.get_envs() {
-        match value {
-            Some(value) => limited.env(key, value),
-            None => limited.env_remove(key),
-        };
-    }
-    let text = fail(&mut limited);
+    let text = fail(&mut on_a_full_disk(&to_sqlite(&data_dir, &target.settings)));
     assert!(
         text.contains("could not copy the PostgreSQL database"),
         "{text}"

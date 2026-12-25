@@ -30,11 +30,13 @@ use crate::export::with_suffix;
 use crate::postgres::{PostgresSettings, SERVER_NAME, schema};
 use crate::{DbError, Result, database};
 
+pub(crate) use check::check;
 pub(crate) use side::Side;
 use side::{Batch, Shape};
 use tables::Table;
 use value::Digest;
 
+mod check;
 mod side;
 mod tables;
 mod value;

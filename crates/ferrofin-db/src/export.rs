@@ -37,14 +37,17 @@
 //!   for the same report;
 //! - `refusal`: the conditions under which an export must not run.
 //!
-//! The database steps are SQLite-only by design: the export takes a SQLite
-//! file, never a backend-neutral handle.
+//! The database steps are SQLite-only by design: they edit a SQLite file, never
+//! a backend-neutral handle. An install on PostgreSQL is copied into one first
+//! ([`export_postgres_data_dir`]), in the place where the file of an install on
+//! SQLite is staged, so every step after that is the same for both.
 
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use sqlx::SqliteConnection;
 
+use crate::postgres::PostgresSettings;
 use crate::{DbError, Result};
 
 pub use carried::{
@@ -144,16 +147,74 @@ pub async fn refuse_unsafe(
     let (dirs, layout, database, out) =
         (dirs.clone(), *layout, database.to_owned(), out.to_owned());
     blocking(move || {
-        let target = refusal::paths(&dirs.program_data, &out)?;
-        let trees = dirs.trees(&layout)?;
-        for (tree, _) in trees.copied.iter().skip(1) {
-            refusal::apart(tree, &target)?;
-        }
+        let (trees, target) = refuse_unsafe_output(&dirs, &layout, &out)?;
         let real = std::fs::canonicalize(&database).map_err(failed(&database))?;
         refusal::not_in_use(&real)?;
         refusal::reach(&trees, (&database, &real), &dirs.not_needed_files, target)
     })
     .await
+}
+
+/// [`refuse_unsafe`] for an install whose database is on PostgreSQL, the one
+/// `database` names. Besides the output, it refuses:
+/// - a database a server or a database copy is using;
+/// - one that is not Ferrofin's, that `build`, the exporter's own version, did
+///   not start last, or that its own records do not vouch for (on SQLite, the
+///   staged copy says so);
+/// - less free space beside the output than the export needs, the temporary
+///   SQLite copy of the database included.
+///
+/// It only reads the database.
+///
+/// # Errors
+/// As [`refuse_unsafe`], and [`DbError::Postgres`] or a database error when the
+/// database cannot be connected to or read.
+pub async fn refuse_unsafe_postgres(
+    dirs: &SourceDirs,
+    layout: &Layout,
+    database: &PostgresSettings,
+    out: &Path,
+    build: &str,
+) -> Result<Preflight> {
+    let (dirs, layout, out) = (dirs.clone(), *layout, out.to_owned());
+    let (trees, target, dirs) = blocking(move || {
+        let (trees, target) = refuse_unsafe_output(&dirs, &layout, &out)?;
+        Ok((trees, target, dirs))
+    })
+    .await?;
+    let bytes = crate::copy::check(database, build)
+        .await
+        .map_err(refusal::copy_refused)?;
+    blocking(move || {
+        let mut not_needed = database_files(&dirs.program_data.join(EXPORTED_DATABASE));
+        not_needed.extend(dirs.not_needed_files);
+        refusal::reach_postgres(&trees, bytes, &not_needed, target)
+    })
+    .await
+}
+
+/// What an export of `dirs` into `out` copies, and `out` resolved, once it is
+/// known to be an output the export may write.
+fn refuse_unsafe_output(
+    dirs: &SourceDirs,
+    layout: &Layout,
+    out: &Path,
+) -> Result<(layout::Trees, PathBuf)> {
+    let target = refusal::paths(&dirs.program_data, out)?;
+    let trees = dirs.trees(layout)?;
+    for (tree, _) in trees.copied.iter().skip(1) {
+        refusal::apart(tree, &target)?;
+    }
+    Ok((trees, target))
+}
+
+/// Where an export reads the database.
+#[derive(Clone, Copy)]
+enum Database<'a> {
+    /// The SQLite file at this real path.
+    File(&'a Path),
+    /// The PostgreSQL database these settings name.
+    Postgres(&'a PostgresSettings),
 }
 
 /// What [`export_data_dir`] wrote.
@@ -331,20 +392,10 @@ pub async fn export_data_dir(
     out: &Path,
     build: &str,
 ) -> Result<ExportSummary> {
-    let source = &dirs.program_data;
-    let (db, from, source_dirs, into) = (
-        database.to_owned(),
-        source.to_owned(),
-        dirs.clone(),
-        *layout,
-    );
-    let (resolved, real_source, mut trees) = blocking(move || {
+    let (db, from) = (database.to_owned(), dirs.program_data.clone());
+    let (resolved, real_source) = blocking(move || {
         let real_source = std::fs::canonicalize(&from).map_err(failed(&from))?;
-        Ok((
-            resolve_database(&db)?,
-            real_source,
-            source_dirs.trees(&into)?,
-        ))
+        Ok((resolve_database(&db)?, real_source))
     })
     .await?;
     // SQLite keeps a database's log beside its real file. Inside the source the
@@ -354,10 +405,54 @@ pub async fn export_data_dir(
         .into_iter()
         .filter(|file| !file.starts_with(&real_source))
         .collect();
-    let mut skipped = [database, &source.join(EXPORTED_DATABASE), &resolved]
+    let skipped = [database, &resolved]
         .into_iter()
         .flat_map(database_files)
-        .collect::<Vec<_>>();
+        .collect();
+    let from = Database::File(&resolved);
+    export_from(dirs, layout, from, (skipped, companions), out, build).await
+}
+
+/// [`export_data_dir`] for an install whose database is on PostgreSQL, the one
+/// `database` names. Its rows are copied into a SQLite file in `out`, which only
+/// its owner can read, the export's steps run on that file, and it is removed,
+/// after a failure too. PostgreSQL is only read, in one state of it. A SQLite
+/// database in the data directory is not the install's: the export leaves out
+/// [`EXPORTED_DATABASE`], and any other one has to be in
+/// [`SourceDirs::not_needed_files`].
+///
+/// Run [`refuse_unsafe_postgres`] first.
+///
+/// # Errors
+/// As [`export_data_dir`]; [`DbError::ExportRefused`] too when a server uses the
+/// database by now or the database holds what a SQLite file cannot, and
+/// [`DbError::Postgres`], [`DbError::CopyFailed`] or [`DbError::CopyDiffers`]
+/// when the rows cannot be copied.
+pub async fn export_postgres_data_dir(
+    dirs: &SourceDirs,
+    layout: &Layout,
+    database: &PostgresSettings,
+    out: &Path,
+    build: &str,
+) -> Result<ExportSummary> {
+    let from = Database::Postgres(database);
+    export_from(dirs, layout, from, (Vec::new(), Vec::new()), out, build).await
+}
+
+/// Exports `dirs` with `database`. Of its files, `skipped` are not copied, and
+/// `companions` (outside the source) are digested with it.
+async fn export_from(
+    dirs: &SourceDirs,
+    layout: &Layout,
+    database: Database<'_>,
+    (mut skipped, companions): (Vec<PathBuf>, Vec<PathBuf>),
+    out: &Path,
+    build: &str,
+) -> Result<ExportSummary> {
+    let source = &dirs.program_data;
+    let (source_dirs, into) = (dirs.clone(), *layout);
+    let mut trees = blocking(move || source_dirs.trees(&into)).await?;
+    skipped.extend(database_files(&source.join(EXPORTED_DATABASE)));
     skipped.push(source.join(LEGACY_MIGRATIONS_FILE));
     skipped.push(dirs.config.join(LEGACY_MIGRATIONS_NAME));
     skipped.extend(dirs.not_needed_files.iter().cloned());
@@ -382,7 +477,7 @@ pub async fn export_data_dir(
     .await?;
     let exported = out.join(EXPORTED_DATABASE);
     let (edits, library_containers) =
-        snapshot::snapshot_database(&resolved, &exported, out, (dirs, layout), build).await?;
+        snapshot::snapshot_database(database, &exported, out, (dirs, layout), build).await?;
     let mut dirs_copied = copied.dirs;
     // The folders the art's move made take the mode and time of the folder
     // the art came from; those it left empty are no longer there to finish.
@@ -445,7 +540,8 @@ fn resolve_database(database: &Path) -> Result<PathBuf> {
 }
 
 /// A SQLite database file and the files SQLite keeps beside it.
-fn database_files(database: &Path) -> Vec<PathBuf> {
+#[must_use]
+pub fn database_files(database: &Path) -> Vec<PathBuf> {
     ["", "-wal", "-shm", "-journal"]
         .map(|suffix| with_suffix(database, suffix))
         .into()
