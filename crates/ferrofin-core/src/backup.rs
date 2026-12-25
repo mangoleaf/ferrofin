@@ -34,6 +34,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use ferrofin_db::sql::Backend;
 use ferrofin_model::backup::{BackupManifest, BackupOptions};
 use ferrofin_traits::backup::{BackupError, BackupService};
 use ferrofin_traits::error::ServiceError;
@@ -232,16 +233,22 @@ fn restorable(manifest: &BackupManifest) -> bool {
         || manifest.backup_engine_version == BACKUP_ENGINE_VERSION
 }
 
-/// Why `archive` cannot be restored, or `None` when it can: a foreign or
-/// unreadable archive, or one written by a newer Ferrofin. Upstream refuses a
-/// newer `ServerVersion`; a Ferrofin build's is a release or `git describe`
-/// string, which does not order, so the newer-build test compares the recorded
-/// schema head (its database would not open here) instead.
-fn restore_refusal(archive: &Path) -> Option<String> {
+/// Why `archive` cannot be restored, or `None` when it can: any archive on
+/// PostgreSQL, a foreign or unreadable one, or one written by a newer Ferrofin.
+/// Upstream refuses a newer `ServerVersion`; a Ferrofin build's is a release or
+/// `git describe` string, which does not order, so the newer-build test compares
+/// the recorded schema head (its database would not open here) instead.
+fn restore_refusal(archive: &Path, backend: Backend) -> Option<String> {
     let name = archive.file_name().map_or_else(
         || archive.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
     );
+    if backend == Backend::Postgres {
+        return Some(format!(
+            "backup {name} cannot be restored: a restore puts a SQLite database file in place, \
+             and this server runs on PostgreSQL"
+        ));
+    }
     if !read_manifest(archive).is_ok_and(|m| m.is_some_and(|m| restorable(&m))) {
         return Some(format!(
             "backup {name} is not a Ferrofin {BACKUP_ENGINE_VERSION} archive"
@@ -424,19 +431,23 @@ pub struct FerrofinBackupService {
     /// Where a scheduled restore raises the pending restart
     /// (`NotifyPendingRestart`).
     lifecycle: Arc<dyn LifecycleController>,
+    /// The database the server runs on; a restore is refused on PostgreSQL.
+    backend: Backend,
     /// The release recorded as each manifest's `ServerVersion`.
     server_version: &'static str,
 }
 
 impl FerrofinBackupService {
-    /// A service over `paths` whose manifests record `server_version`, and
-    /// whose scheduled restore flags its restart in `lifecycle`.
+    /// A service over `paths` for a server on `backend`, whose manifests record
+    /// `server_version`, and whose scheduled restore flags its restart in
+    /// `lifecycle`.
     #[must_use]
     pub fn new(
         paths: Arc<dyn ServerApplicationPaths>,
         library: Arc<dyn LibraryManager>,
         system: Arc<dyn SystemManager>,
         lifecycle: Arc<dyn LifecycleController>,
+        backend: Backend,
         server_version: &'static str,
     ) -> Self {
         Self {
@@ -444,6 +455,7 @@ impl FerrofinBackupService {
             library,
             system,
             lifecycle,
+            backend,
             server_version,
         }
     }
@@ -582,6 +594,7 @@ impl BackupService for FerrofinBackupService {
         let requested = archive_file_name.to_owned();
         let name = sanitized_file_name(archive_file_name);
         let dir = self.backups_dir();
+        let backend = self.backend;
         // Checking the archive (two zip reads) and writing the marker is blocking
         // file I/O, as in `list_backups`.
         let refusal = blocking(move || {
@@ -592,8 +605,8 @@ impl BackupService for FerrofinBackupService {
             }
             // Refuse an archive this engine cannot restore BEFORE scheduling a
             // restart for nothing (a Jellyfin archive in a shared backups dir, a
-            // stray zip, an archive from a newer Ferrofin).
-            if let Some(reason) = restore_refusal(&archive) {
+            // stray zip, an archive from a newer Ferrofin, any on PostgreSQL).
+            if let Some(reason) = restore_refusal(&archive, backend) {
                 return Ok(Some(BackupError::Unrestorable(reason)));
             }
             std::fs::write(dir.join(RESTORE_PENDING_FILE), &name)?;
@@ -602,6 +615,11 @@ impl BackupService for FerrofinBackupService {
         .await
         .map_err(|e| io_err("schedule restore", &e))?;
         if let Some(refusal) = refusal {
+            // jellyfin-web shows no reason ("An unknown error occurred"), and a
+            // `400` is not logged.
+            if let BackupError::Unrestorable(reason) = &refusal {
+                tracing::warn!(%reason, "backup restore refused");
+            }
             return Err(refusal);
         }
         // `ScheduleRestoreAndRestartServer`: `NotifyPendingRestart`, then the stop.
@@ -843,6 +861,9 @@ pub fn restore_pending(roots: &TreeRoots) -> bool {
 /// marker is durable, so a restore scheduled right before a crash still
 /// applies on the next boot (logged).
 ///
+/// A server on PostgreSQL (`backend`) refuses every archive: nothing here fills
+/// that database, and the restored folders would not match it.
+///
 /// # Errors
 ///
 /// A [`RestoreFailure`]. The marker is removed before anything else; one that
@@ -850,7 +871,10 @@ pub fn restore_pending(roots: &TreeRoots) -> bool {
 /// files are moved into place leaves the trees partly replaced
 /// ([`RestoreFailure::partially_applied`]); any earlier one leaves them as
 /// they were.
-pub fn apply_pending_restore(roots: &TreeRoots) -> Result<Option<PathBuf>, RestoreFailure> {
+pub fn apply_pending_restore(
+    roots: &TreeRoots,
+    backend: Backend,
+) -> Result<Option<PathBuf>, RestoreFailure> {
     let dir = roots.program_data.join("data").join(BACKUPS_DIR);
     let marker = dir.join(RESTORE_PENDING_FILE);
     let Ok(name) = std::fs::read_to_string(&marker) else {
@@ -883,7 +907,7 @@ pub fn apply_pending_restore(roots: &TreeRoots) -> Result<Option<PathBuf>, Resto
             )
         })?;
     let archive = dir.join(name);
-    if let Some(reason) = restore_refusal(&archive) {
+    if let Some(reason) = restore_refusal(&archive, backend) {
         return Err(untouched(Some(archive), std::io::Error::other(reason)));
     }
     let staged =
@@ -1070,7 +1094,7 @@ mod tests {
     static TEST_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     use super::{
-        BACKUP_IN_FLIGHT, BackupError, BackupManifest, BackupOptions, BackupService as _,
+        BACKUP_IN_FLIGHT, Backend, BackupError, BackupManifest, BackupOptions, BackupService as _,
         FerrofinBackupService, ServiceError, TreeRoots, add_dir_to_zip, read_manifest,
     };
     use ferrofin_traits::library::LibraryManager;
@@ -1217,7 +1241,7 @@ mod tests {
             .unwrap();
             let roots = TreeRoots::defaults(&boot, &boot.join("config"), &boot.join("ferrofin.db"));
 
-            let failure = apply_pending_restore(&roots).unwrap_err();
+            let failure = apply_pending_restore(&roots, Backend::Sqlite).unwrap_err();
             assert!(failure.partially_applied, "{case}: {failure}");
             assert!(failure.archive.is_some());
             assert_eq!(boot.join(moved).is_file(), case == "config", "{case}");
@@ -1233,7 +1257,7 @@ mod tests {
 
         // A marker naming no file at all touches nothing.
         std::fs::write(backups.join(super::RESTORE_PENDING_FILE), "").unwrap();
-        let nameless = apply_pending_restore(&boot_roots).unwrap_err();
+        let nameless = apply_pending_restore(&boot_roots, Backend::Sqlite).unwrap_err();
         assert!(!nameless.partially_applied);
         assert!(nameless.archive.is_none());
         assert!(nameless.to_string().starts_with("restoring a backup:"));
@@ -1321,7 +1345,7 @@ mod tests {
             let boot_roots =
                 TreeRoots::defaults(&boot, &boot.join("config"), &boot.join("ferrofin.db"));
 
-            let failure = apply_pending_restore(&boot_roots).unwrap_err();
+            let failure = apply_pending_restore(&boot_roots, Backend::Sqlite).unwrap_err();
             for (rel, contents) in live {
                 assert_eq!(
                     std::fs::read_to_string(boot.join(rel)).unwrap(),
@@ -1353,7 +1377,7 @@ mod tests {
         // Root ignores the mode bits: then there is nothing to show.
         let removable = std::fs::File::create(backups.join("probe")).is_ok();
         let roots = TreeRoots::defaults(&boot, &boot.join("config"), &boot.join("ferrofin.db"));
-        let result = super::apply_pending_restore(&roots);
+        let result = super::apply_pending_restore(&roots, Backend::Sqlite);
         std::fs::set_permissions(&backups, std::fs::Permissions::from_mode(0o755)).unwrap();
         if removable {
             return;
@@ -1402,7 +1426,7 @@ mod tests {
         std::fs::write(backups.join(super::RESTORE_PENDING_FILE), "newer.zip").unwrap();
         let roots = TreeRoots::defaults(&boot, &boot.join("config"), &boot.join("ferrofin.db"));
 
-        let refused = super::apply_pending_restore(&roots).unwrap_err();
+        let refused = super::apply_pending_restore(&roots, Backend::Sqlite).unwrap_err();
         assert!(!refused.partially_applied, "{refused}");
         assert!(refused.to_string().contains("newer"), "{refused}");
         assert_eq!(std::fs::read(boot.join("ferrofin.db")).unwrap(), b"LIVE");
@@ -1419,7 +1443,7 @@ mod tests {
             zip.write_all(b"v2").unwrap();
             zip.finish().unwrap();
         }
-        let reason = super::restore_refusal(&garbled).expect("refused");
+        let reason = super::restore_refusal(&garbled, Backend::Sqlite).expect("refused");
         assert!(reason.contains("unreadable"), "{reason}");
 
         // An archive this build writes records its own head and is restorable.
@@ -1437,7 +1461,7 @@ mod tests {
             super::read_schema_head(&written),
             Ok(Some(ferrofin_db::schema_head()))
         );
-        assert_eq!(super::restore_refusal(&written), None);
+        assert_eq!(super::restore_refusal(&written, Backend::Sqlite), None);
 
         // An archive from before the entry existed is no newer than this build.
         let legacy = backups.join("legacy.zip");
@@ -1449,7 +1473,7 @@ mod tests {
             zip.write_all(manifest.as_bytes()).unwrap();
             zip.finish().unwrap();
         }
-        assert_eq!(super::restore_refusal(&legacy), None);
+        assert_eq!(super::restore_refusal(&legacy, Backend::Sqlite), None);
     }
 
     /// A backup whose configuration relocates the metadata tree restores its
@@ -1601,7 +1625,7 @@ mod tests {
             &boot_root.join("ferrofin.db"),
         );
         assert!(super::restore_pending(&boot_roots), "the marker is seen");
-        let applied = super::apply_pending_restore(&boot_roots).unwrap();
+        let applied = super::apply_pending_restore(&boot_roots, Backend::Sqlite).unwrap();
         assert!(!super::restore_pending(&boot_roots), "nothing pends after");
         assert_eq!(
             applied.as_deref(),
@@ -1615,14 +1639,37 @@ mod tests {
             !boot_backups.join(super::RESTORE_PENDING_FILE).exists(),
             "marker consumed"
         );
-        assert_eq!(super::apply_pending_restore(&boot_roots).unwrap(), None);
+        assert_eq!(
+            super::apply_pending_restore(&boot_roots, Backend::Sqlite).unwrap(),
+            None
+        );
+        // A server on PostgreSQL refuses the same archive at boot, and changes
+        // nothing but the marker.
+        std::fs::write(
+            boot_backups.join(super::RESTORE_PENDING_FILE),
+            archive.file_name().unwrap().to_str().unwrap(),
+        )
+        .unwrap();
+        let live = boot_root.join("config/system.json");
+        std::fs::write(&live, b"live").unwrap();
+        let refused = super::apply_pending_restore(&boot_roots, Backend::Postgres).unwrap_err();
+        assert!(!refused.partially_applied);
+        assert!(
+            refused.to_string().contains("runs on PostgreSQL"),
+            "{refused}"
+        );
+        assert_eq!(std::fs::read(&live).unwrap(), b"live");
+        assert!(!super::restore_pending(&boot_roots), "marker consumed");
         // A marker naming a missing archive errors once and is dropped; nothing
         // was written, so the server may still boot.
         std::fs::write(boot_backups.join(super::RESTORE_PENDING_FILE), "gone.zip").unwrap();
-        let rejected = super::apply_pending_restore(&boot_roots).unwrap_err();
+        let rejected = super::apply_pending_restore(&boot_roots, Backend::Sqlite).unwrap_err();
         assert!(!rejected.partially_applied);
         assert!(rejected.to_string().contains("gone.zip"), "{rejected}");
-        assert_eq!(super::apply_pending_restore(&boot_roots).unwrap(), None);
+        assert_eq!(
+            super::apply_pending_restore(&boot_roots, Backend::Sqlite).unwrap(),
+            None
+        );
         // A foreign archive (Jellyfin's engine) is refused, marker dropped.
         let foreign = boot_backups.join("jellyfin-backup.zip");
         {
@@ -1639,11 +1686,14 @@ mod tests {
         )
         .unwrap();
         assert!(
-            !super::apply_pending_restore(&boot_roots)
+            !super::apply_pending_restore(&boot_roots, Backend::Sqlite)
                 .unwrap_err()
                 .partially_applied
         );
-        assert_eq!(super::apply_pending_restore(&boot_roots).unwrap(), None);
+        assert_eq!(
+            super::apply_pending_restore(&boot_roots, Backend::Sqlite).unwrap(),
+            None
+        );
 
         // Listing the backups directory finds the archive: a second, newer
         // backup is listed beside it and a non-zip file is ignored.
@@ -2081,6 +2131,7 @@ mod tests {
             library,
             system.clone(),
             system,
+            Backend::Sqlite,
             TEST_VERSION,
         )
     }
@@ -2275,6 +2326,28 @@ mod tests {
         assert!(
             matches!(&refused, Err(BackupError::Unrestorable(reason))
                 if reason.contains("newer version of Ferrofin")),
+            "{refused:?}"
+        );
+        assert!(!backups.join(super::RESTORE_PENDING_FILE).exists());
+        assert_eq!(system.restarts.load(Ordering::SeqCst), 0);
+    }
+
+    /// On PostgreSQL a restore is refused (a `400`) before the restart, whatever
+    /// the archive.
+    #[tokio::test]
+    async fn restore_refuses_on_postgres() {
+        let tmp = tempfile::tempdir().unwrap();
+        let system = Arc::new(DiskSystem::with_free_space(i64::MAX));
+        let mut service = service_over(tmp.path(), idle_library().await, system.clone());
+        service.backend = Backend::Postgres;
+        let backups = backups_of(tmp.path());
+        std::fs::create_dir_all(&backups).unwrap();
+        std::fs::write(backups.join("backup.zip"), b"").unwrap();
+
+        let refused = service.schedule_restore("backup.zip").await;
+        assert!(
+            matches!(&refused, Err(BackupError::Unrestorable(reason))
+                if reason.contains("runs on PostgreSQL")),
             "{refused:?}"
         );
         assert!(!backups.join(super::RESTORE_PENDING_FILE).exists());

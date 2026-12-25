@@ -1099,7 +1099,8 @@ impl FerrofinItemRepository {
         Ok(rows)
     }
 
-    /// Resolve the source's first current key, then its attached-row fallback.
+    /// Each row's user data, by the rule of the item's own page
+    /// (`FerrofinUserDataManager::preferred_row`).
     /// Batch queries avoid introducing a read per immediate child.
     pub(crate) async fn folder_own_user_data(
         &self,
@@ -1131,7 +1132,7 @@ impl FerrofinItemRepository {
                 .collect();
         let candidates: Vec<UserDataEntity> = sql::query_as(
             r#"SELECT * FROM "UserData" WHERE "UserId" = ?1
-               AND "ItemId" IN (SELECT value FROM json_each(?2)) ORDER BY "CustomDataKey""#,
+               AND "ItemId" IN (SELECT value FROM json_each(?2))"#,
         )
         .bind(guid_to_db(user))
         .bind(folder_row_ids_json(rows)?)
@@ -1177,12 +1178,8 @@ impl FerrofinItemRepository {
                 // the channel key is immediately before the own-Guid last key.
                 current.insert(current.len().saturating_sub(1), external.clone());
             }
-            let preferred = current.iter().find_map(|key| {
-                candidates
-                    .iter()
-                    .position(|value| value.custom_data_key == *key)
-            });
-            if let Some(value) = candidates.into_iter().nth(preferred.unwrap_or(0)) {
+            if let Some(value) = crate::FerrofinUserDataManager::preferred_row(candidates, &current)
+            {
                 selected.insert(row.id.clone(), value);
             }
         }
@@ -8818,6 +8815,13 @@ mod tests {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].id, guid_to_db(episode));
         }
+
+        // `GET /Items/{id}/Ancestors`: the nearest first.
+        let chain = repository.get_ancestor_chain(episode).await.expect("chain");
+        assert_eq!(
+            chain.map(|rows| rows.into_iter().map(|row| row.id).collect::<Vec<_>>()),
+            Some(vec![guid_to_db(series), guid_to_db(library)])
+        );
     }
 
     #[tokio::test]
@@ -9196,11 +9200,12 @@ mod tests {
             sql::query(
                 r#"INSERT INTO "BaseItemImageInfos"
                     ("Id", "Blurhash", "DateModified", "Height", "ImageType", "ItemId", "Path", "Width")
-                    VALUES (?1, X'6162', NULL, 1080, 2, ?2, ?3, 1920)"#,
+                    VALUES (?1, ?4, NULL, 1080, 2, ?2, ?3, 1920)"#,
             )
             .bind(guid_to_db(Uuid::from_u128(0x9210 + n as u128)))
             .bind(guid_to_db(item))
             .bind(path)
+            .bind(b"ab".to_vec())
             .execute(db.writer())
             .await
             .expect("insert backdrop");
@@ -12250,7 +12255,8 @@ mod tests {
     /// in another, and have ids in a third: they keep the order the library's
     /// walk gave them (`RESUME_CANDIDATE_TIES`). Asked by kind, the old
     /// statement walked another index, which ordered them its own way, so
-    /// there only those ties may differ.
+    /// there only those ties may differ. PostgreSQL promises no walk's order, so
+    /// there the old statement names the ties for every query.
     #[tokio::test]
     #[allow(clippy::too_many_lines)] // one library of every resumable shape, then three queries
     async fn untyped_resume_lists_what_the_row_by_row_statement_lists() {
@@ -12454,7 +12460,7 @@ mod tests {
                 every_row.push_bind(PLACEHOLDER_ID);
                 append_predicates(&mut every_row, &filter);
                 crate::translate_query::append_order_by(&mut every_row, &filter);
-                if !same_walk {
+                if !same_walk || !ferrofin_db::test_support::is_sqlite(&db) {
                     every_row.push(crate::translate_query::RESUME_CANDIDATE_TIES);
                 }
                 if let Some(limit) = limit {
@@ -16700,6 +16706,13 @@ mod tests {
     #[tokio::test]
     async fn by_name_link_ids_prepare_one_statement_per_padded_length() {
         let db = test_db().await;
+        // The cache is one connection's own. The test pool has one on SQLite and
+        // two on PostgreSQL: with one held, the other runs every read.
+        let _held = if ferrofin_db::test_support::is_sqlite(&db) {
+            None
+        } else {
+            Some(db.pool().acquire().await.expect("held"))
+        };
         let cached = async |db: &ferrofin_db::Database| {
             let reader = db.pool().acquire().await.expect("reader");
             reader.cached_statements_size()
@@ -18144,6 +18157,65 @@ mod folder_get_result_tests {
                 .unwrap()),
             [fallback, channel]
         );
+    }
+
+    /// A child whose stored rows are all under keys it no longer reports is
+    /// filtered by the row its own page shows: upstream has one
+    /// `ResolveUserDataRow` for both.
+    #[rstest::rstest]
+    #[case::played(|wanted| InternalItemsQuery { is_played: wanted, ..Default::default() })]
+    #[case::favourite(|wanted| InternalItemsQuery { is_favorite: wanted, ..Default::default() })]
+    #[case::resumable(|wanted| InternalItemsQuery { is_resumable: wanted, ..Default::default() })]
+    #[tokio::test]
+    async fn a_folder_filter_reads_the_row_the_childs_own_page_shows(
+        #[case] filter: fn(Option<bool>) -> InternalItemsQuery,
+    ) {
+        use ferrofin_traits::library::UserDataManager as _;
+        let db = test_db().await;
+        let repo = repository(&db);
+        let (user_id, child) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let user = Arc::new(seed_user_with_defaults(&db, user_id).await);
+        seed_named_item(&db, child, BaseItemKind::Movie, "child").await;
+        // The row with the lowest key answers, and is the only one with a state.
+        for (key, day) in [("b-old", 2), ("a-old", 3), ("c-old", 1)] {
+            let date = chrono::DateTime::from_timestamp(day * 86_400, 0);
+            crate::user_data_manager::seed_keyed_user_data(&db, user_id, child, key, false, date)
+                .await;
+        }
+        sql::query(
+            r#"UPDATE "UserData" SET "Played" = 1, "IsFavorite" = 1, "PlaybackPositionTicks" = 7
+               WHERE "CustomDataKey" = 'a-old'"#,
+        )
+        .execute(db.writer())
+        .await
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::configuration_with_path_substitution(
+            dir.path(),
+            "/unused",
+            "/unused",
+        )
+        .await;
+        let page = crate::user_data_manager::FerrofinUserDataManager::new(db.clone(), config)
+            .get_user_data_dto(child, user_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(page.played && page.is_favorite && page.playback_position_ticks == 7);
+
+        let rows = ordered_rows(&repo, &[child]).await;
+        for (wanted, listed) in [(true, vec![child]), (false, Vec::new())] {
+            let query = InternalItemsQuery {
+                user: Some(Arc::clone(&user)),
+                ..filter(Some(wanted))
+            };
+            let children = repo
+                .filter_folder_children(rows.clone(), &query)
+                .await
+                .unwrap();
+            assert_eq!(ids(&children), listed, "asked for {wanted}");
+        }
     }
 
     #[tokio::test]

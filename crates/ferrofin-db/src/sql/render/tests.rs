@@ -352,6 +352,19 @@ fn refused(sql: &str) -> String {
     "SELECT a || '/' || b FROM t WHERE a == b",
     "SELECT a || '/' || b FROM t WHERE a = b"
 )]
+// What the guide stores clean, by whatever alias.
+#[case(
+    r#"SELECT 1 FROM "FerrofinLiveTvPrograms" airing JOIN c ON c.a = airing."ChannelId" WHERE ferrofin_clean_value(airing."Title") = ?"#,
+    r#"SELECT 1 FROM "FerrofinLiveTvPrograms" airing JOIN c ON c.a = airing."ChannelId" WHERE airing."CleanTitle" = $1"#
+)]
+#[case(
+    r#"SELECT ferrofin_clean_value(Title) FROM "FerrofinLiveTvPrograms""#,
+    r#"SELECT "CleanTitle" FROM "FerrofinLiveTvPrograms""#
+)]
+#[case(
+    r#"SELECT 1 FROM "FerrofinLiveTvPrograms" g WHERE EXISTS (SELECT 1 FROM json_each(g."Genres") WHERE ferrofin_clean_value("value") IN (?,?)) AND g."IsNew" = 1"#,
+    r#"SELECT 1 FROM "FerrofinLiveTvPrograms" g WHERE EXISTS (SELECT 1 FROM ferrofin_json_each(g."CleanGenres") WHERE "value" IN ($1,$2)) AND g."IsNew" = TRUE"#
+)]
 fn a_statement_is_rendered(#[case] sqlite: &str, #[case] postgres: &str) {
     assert_eq!(render(sqlite).as_deref(), Ok(postgres));
 }
@@ -410,7 +423,6 @@ fn a_statement_is_rendered(#[case] sqlite: &str, #[case] postgres: &str) {
 )]
 #[case("PRAGMA foreign_keys", "a PRAGMA statement")]
 #[case("CREATE TABLE t (a)", "a CREATE statement")]
-#[case("UPDATE OR IGNORE t SET a = 1", "UPDATE OR IGNORE")]
 #[case("INSERT OR REPLACE INTO t (a) VALUES (1)", "INSERT OR REPLACE")]
 #[case(
     "INSERT OR IGNORE INTO t (a) VALUES (1) ON CONFLICT (a) DO NOTHING",
@@ -519,6 +531,63 @@ fn a_statement_is_rendered(#[case] sqlite: &str, #[case] postgres: &str) {
 #[case(
     "SELECT ?1, ?",
     "a bare ? after a numbered one, which SQLite and sqlx number apart"
+)]
+#[case(
+    r#"SELECT 1 FROM "FerrofinLiveTvPrograms" p WHERE ferrofin_clean_value(p."EpisodeTitle") = ?"#,
+    "ferrofin_clean_value of what is not stored clean"
+)]
+#[case(
+    r#"SELECT 1 FROM "FerrofinLiveTvPrograms" p JOIN "BaseItems" b ON b."Id" = p."Id" WHERE ferrofin_clean_value(b."Title") = ?"#,
+    "ferrofin_clean_value of what is not stored clean"
+)]
+#[case(
+    r#"SELECT ferrofin_clean_value(p."Title" || ?) FROM "FerrofinLiveTvPrograms" p"#,
+    "ferrofin_clean_value of what is not stored clean"
+)]
+#[case(
+    r#"SELECT ferrofin_clean_value(?) FROM "FerrofinLiveTvPrograms" p"#,
+    "ferrofin_clean_value of what is not stored clean"
+)]
+#[case(
+    r#"SELECT 1 FROM "BaseItems" p JOIN "FerrofinLiveTvPrograms" q ON q."Id" = p."Id" WHERE ferrofin_clean_value(p."Title") = ?"#,
+    "ferrofin_clean_value of what is not stored clean"
+)]
+#[case(
+    r#"SELECT 1 FROM "FerrofinLiveTvPrograms" p JOIN "BaseItems" b ON b."Id" = p."Id" WHERE ferrofin_clean_value("Title") = ?"#,
+    "ferrofin_clean_value of what is not stored clean"
+)]
+#[case(
+    r#"SELECT 1 FROM "BaseItems" p WHERE EXISTS (SELECT 1 FROM json_each(p."Genres") WHERE ferrofin_clean_value("value") = ?)"#,
+    "ferrofin_clean_value of what is not stored clean"
+)]
+#[case(
+    r#"SELECT 1 FROM json_each(?) WHERE ferrofin_clean_value("value") = ?"#,
+    "ferrofin_clean_value of what is not stored clean"
+)]
+#[case(
+    r#"SELECT 1 FROM "FerrofinLiveTvPrograms" p WHERE EXISTS (SELECT 1 FROM json_each(p."Genres", '$') WHERE ferrofin_clean_value("value") = ?)"#,
+    "ferrofin_clean_value of what is not stored clean"
+)]
+#[case(
+    r#"SELECT 1 FROM "FerrofinLiveTvPrograms" p WHERE EXISTS (SELECT 1 FROM json_each(p."Genres"), "BaseItems" b WHERE ferrofin_clean_value("value") = ?)"#,
+    "ferrofin_clean_value of what is not stored clean"
+)]
+#[case(
+    r#"SELECT 1 FROM "FerrofinLiveTvPrograms" p WHERE EXISTS (SELECT 1 FROM json_each(p."Genres") WHERE ferrofin_clean_value("value" || ?) = ?)"#,
+    "ferrofin_clean_value of what is not stored clean"
+)]
+#[case(
+    r#"SELECT 1 FROM "FerrofinLiveTvPrograms" p WHERE EXISTS (SELECT 1 FROM json_each(p."Genres") WHERE ferrofin_clean_value("key") = ? AND "value" = ?)"#,
+    "ferrofin_clean_value of what is not stored clean"
+)]
+// The genres are read as they are, too.
+#[case(
+    r#"SELECT 1 FROM "FerrofinLiveTvPrograms" p WHERE EXISTS (SELECT 1 FROM json_each(p."Genres") WHERE ferrofin_clean_value("value") = ? OR "value" = ?)"#,
+    "ferrofin_clean_value of what is not stored clean"
+)]
+#[case(
+    r#"SELECT 1 FROM "FerrofinLiveTvPrograms" p WHERE EXISTS (SELECT * FROM json_each(p."Genres") WHERE ferrofin_clean_value("value") = ?)"#,
+    "ferrofin_clean_value of what is not stored clean"
 )]
 fn a_form_no_rule_knows_is_refused(#[case] sql: &str, #[case] cause: &str) {
     assert_eq!(refused(sql), cause);

@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ferrofin_db::live_tv_clean;
 use ferrofin_db::postgres::schema::{self, SEEDED_ROWS, SeededRow};
 use ferrofin_db::test_support::postgres::TestServer;
 use ferrofin_db::test_support::sqlite_test_db;
@@ -359,6 +360,24 @@ fn without_postgres_own(mut postgres: Schema) -> Schema {
                 Some((true, vec!["\"FerrofinSeq\"".to_owned()], None))
             );
         }
+    }
+    let programs = postgres
+        .get_mut("FerrofinLiveTvPrograms")
+        .expect("programs");
+    let [title, genres] = live_tv_clean::COLUMNS;
+    for (name, not_null) in [(title, true), (genres, false)] {
+        assert_eq!(
+            programs.columns.remove(name),
+            Some(Column {
+                kind: "TEXT".to_owned(),
+                not_null,
+                // None, so that a writer that forgets the title's fails.
+                default: None,
+                key: 0,
+                generated: false,
+            }),
+            "{name}"
+        );
     }
     postgres
 }

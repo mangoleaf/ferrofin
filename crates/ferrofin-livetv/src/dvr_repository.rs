@@ -129,7 +129,7 @@ pub async fn series_timer_row(
 
 /// Every stored series timer as `(Id, Data, SeriesId)`: its id, the published
 /// DTO JSON, unparsed (as [`series_timer_row`] leaves it), and the listings
-/// series id its artwork is found by.
+/// series id its artwork is found by. In stored order.
 ///
 /// # Errors
 ///
@@ -137,10 +137,12 @@ pub async fn series_timer_row(
 pub async fn series_timer_rows(
     db: &Database,
 ) -> Result<Vec<(String, String, Option<String>)>, ServiceError> {
-    sql::query_as(r#"SELECT "Id","Data","SeriesId" FROM "FerrofinLiveTvSeriesTimers""#)
-        .fetch_all(db.pool())
-        .await
-        .map_err(db_err)
+    sql::query_as(
+        r#"SELECT "Id","Data","SeriesId" FROM "FerrofinLiveTvSeriesTimers" ORDER BY rowid"#,
+    )
+    .fetch_all(db.pool())
+    .await
+    .map_err(db_err)
 }
 
 /// Every stored series timer with a listings series id, as `(Id, Name,
@@ -574,14 +576,13 @@ pub mod test_support {
 
     /// Hides (or restores) the timers table by renaming it, so a timer read
     /// fails with the pool still open.
-    pub async fn set_timers_table_hidden(db: &Database, hidden: bool) -> Result<(), ServiceError> {
+    pub async fn set_timers_table_hidden(db: &Database, hidden: bool) {
         let sql = if hidden {
             r#"ALTER TABLE "FerrofinLiveTvTimers" RENAME TO "HiddenTimers""#
         } else {
             r#"ALTER TABLE "HiddenTimers" RENAME TO "FerrofinLiveTvTimers""#
         };
-        sql::query(sql).execute(db.writer()).await.map_err(db_err)?;
-        Ok(())
+        ferrofin_db::test_support::writes::run_ddl(db, sql).await;
     }
 
     /// Overwrites a stored timer's `Data` with JSON that no longer parses.

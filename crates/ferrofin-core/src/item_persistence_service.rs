@@ -353,6 +353,11 @@ async fn item_value_ids(
     Ok(ids)
 }
 
+/// Stores the id an item has at a provider, over the one it had there.
+const PROVIDER_ID_UPSERT_SQL: &str = r#"INSERT INTO "BaseItemProviders"
+    ("ItemId", "ProviderId", "ProviderValue") VALUES (?1, ?2, ?3)
+    ON CONFLICT ("ItemId", "ProviderId") DO UPDATE SET "ProviderValue" = excluded."ProviderValue""#;
+
 /// Replaces `item_id`'s external-id rows (`BaseItemProviders`) with `ids`, in
 /// `tx`. Blank keys and values are not ids (the C# `SetProviderId` drops them).
 async fn write_provider_ids(
@@ -370,16 +375,13 @@ async fn write_provider_ids(
         if provider.trim().is_empty() || value.trim().is_empty() {
             continue;
         }
-        sql::query(
-            r#"INSERT OR REPLACE INTO "BaseItemProviders"
-               ("ItemId", "ProviderId", "ProviderValue") VALUES (?1, ?2, ?3)"#,
-        )
-        .bind(&id)
-        .bind(provider)
-        .bind(value)
-        .execute(&mut **tx)
-        .await
-        .map_err(db_err)?;
+        sql::query(PROVIDER_ID_UPSERT_SQL)
+            .bind(&id)
+            .bind(provider)
+            .bind(value)
+            .execute(&mut **tx)
+            .await
+            .map_err(db_err)?;
     }
     Ok(())
 }
@@ -751,16 +753,13 @@ pub(crate) async fn set_provider_ids_in(
     ids: &[(String, String)],
 ) -> Result<(), ServiceError> {
     for (provider, value) in ids {
-        sql::query(
-            r#"INSERT OR REPLACE INTO "BaseItemProviders"
-               ("ItemId", "ProviderId", "ProviderValue") VALUES (?1, ?2, ?3)"#,
-        )
-        .bind(guid_to_db(id))
-        .bind(provider)
-        .bind(value)
-        .execute(&mut *conn)
-        .await
-        .map_err(db_err)?;
+        sql::query(PROVIDER_ID_UPSERT_SQL)
+            .bind(guid_to_db(id))
+            .bind(provider)
+            .bind(value)
+            .execute(&mut *conn)
+            .await
+            .map_err(db_err)?;
     }
     Ok(())
 }
@@ -2260,7 +2259,11 @@ impl FerrofinItemPersistenceService {
         if self.repair_done(META_KEY).await? {
             return Ok(0);
         }
-        if self.db.jellyfin_migration_applied(JELLYFIN_ROUTINE).await? {
+        // PostgreSQL does not need it either: a new database has no score an
+        // earlier version wrote, and a copied one comes from a server that ran it.
+        if self.db.backend() == sql::Backend::Postgres
+            || self.db.jellyfin_migration_applied(JELLYFIN_ROUTINE).await?
+        {
             self.mark_repair_done(META_KEY).await?;
             return Ok(0);
         }
@@ -3561,16 +3564,13 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
     ) -> Result<(), ServiceError> {
         // One row per (item, provider key) — the table's primary key — so a
         // re-save replaces the value (the C# `ProviderIds[key] = value` write).
-        sql::query(
-            r#"INSERT OR REPLACE INTO "BaseItemProviders"
-               ("ItemId", "ProviderId", "ProviderValue") VALUES (?1, ?2, ?3)"#,
-        )
-        .bind(guid_to_db(item_id))
-        .bind(provider)
-        .bind(value)
-        .execute(self.db.writer())
-        .await
-        .map_err(db_err)?;
+        sql::query(PROVIDER_ID_UPSERT_SQL)
+            .bind(guid_to_db(item_id))
+            .bind(provider)
+            .bind(value)
+            .execute(self.db.writer())
+            .await
+            .map_err(db_err)?;
         Ok(())
     }
 
@@ -5232,14 +5232,26 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         // repairs) inserts its source snapshots, and the table's
         // `AUTOINCREMENT` sequence never goes back, not even when expired
         // snapshots are purged.
-        let seq: Option<i64> = sql::query_scalar(
+        //
+        // A scan that kept a number whose rows it could not see yet would never
+        // look for them, which `begin_sequence_read` rules out.
+        let mut tx = self.db.begin_sequence_read().await.map_err(db_err)?;
+        let seq: Option<Option<i64>> = sql::query_scalar(
             r#"SELECT "seq" FROM "sqlite_sequence"
                WHERE "name" = 'FerrofinUserDataRetentionSnapshots'"#,
         )
-        .fetch_optional(self.db.pool())
+        // By hand: what both have, `max("SnapshotId")`, goes back when expired
+        // snapshots are purged, and a rule would have to know which column's
+        // sequence a row of `sqlite_sequence` stands for.
+        .on_postgres(
+            r#"SELECT pg_sequence_last_value(pg_get_serial_sequence(
+                 '"FerrofinUserDataRetentionSnapshots"', 'SnapshotId')::regclass)"#,
+        )
+        .fetch_optional(&mut *tx)
         .await
         .map_err(db_err)?;
-        Ok(Some(seq.unwrap_or(0)))
+        tx.commit().await.map_err(db_err)?;
+        Ok(Some(seq.flatten().unwrap_or(0)))
     }
 
     async fn reattach_all_user_data(&self) -> Result<(), ServiceError> {
@@ -5370,22 +5382,7 @@ pub(crate) async fn rekey_rows_at(
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-    // Read off the schema, so a table added later moves too.
-    let mut references: Vec<RekeyReference> = sql::query_as(
-        r#"SELECT m."name", p."from", upper(p."on_delete") = 'CASCADE'
-           FROM "sqlite_master" m
-           JOIN pragma_foreign_key_list(m."name") p
-           WHERE m."type" = 'table' AND p."table" = 'BaseItems' COLLATE NOCASE
-             AND (p."to" IS NULL OR p."to" = 'Id' COLLATE NOCASE)"#,
-    )
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(db_err)?;
-    references.extend(
-        REKEY_LOOSE_REFERENCES
-            .iter()
-            .map(|(table, column)| ((*table).to_owned(), (*column).to_owned(), false)),
-    );
+    let references = rekey_references(&mut tx).await.map_err(db_err)?;
     let mut done = Vec::new();
     for (i, m) in moves.iter().enumerate() {
         // One savepoint per move: a move that fails is undone alone and
@@ -5503,6 +5500,35 @@ const REKEY_PATH_COLUMNS: [(&str, &str); 3] = [
     ("Chapters", "ImagePath"),
 ];
 
+/// What a re-key carries: every foreign key on `BaseItems`, read off the schema
+/// so that a table added later moves too, and [`REKEY_LOOSE_REFERENCES`].
+async fn rekey_references(conn: &mut sql::Conn<'_>) -> Result<Vec<RekeyReference>, sqlx::Error> {
+    let mut references: Vec<RekeyReference> = sql::query_as(
+        r#"SELECT m."name", p."from", upper(p."on_delete") = 'CASCADE'
+           FROM "sqlite_master" m
+           JOIN pragma_foreign_key_list(m."name") p
+           WHERE m."type" = 'table' AND p."table" = 'BaseItems' COLLATE NOCASE
+             AND (p."to" IS NULL OR p."to" = 'Id' COLLATE NOCASE)"#,
+    )
+    // By hand: each database keeps its foreign keys in a catalog of its own, so no
+    // text reads both, and a rule would serve this one statement.
+    .on_postgres(
+        r#"SELECT c.relname::text, a.attname::text, f.confdeltype = 'c'
+           FROM pg_constraint f
+           JOIN pg_class c ON c.oid = f.conrelid
+           JOIN pg_attribute a ON a.attrelid = f.conrelid AND a.attnum = f.conkey[1]
+           WHERE f.contype = 'f' AND f.confrelid = '"BaseItems"'::regclass"#,
+    )
+    .fetch_all(conn)
+    .await?;
+    references.extend(
+        REKEY_LOOSE_REFERENCES
+            .iter()
+            .map(|(table, column)| ((*table).to_owned(), (*column).to_owned(), false)),
+    );
+    Ok(references)
+}
+
 /// One [`ItemPersistenceService::rekey_items`] move and the merges into its
 /// target, inside the caller's transaction: `false` when the old id is not
 /// stored or the new one is (for a merge alone, `from` = `to`: when it is
@@ -5604,46 +5630,20 @@ async fn merge_one(
         crate::intro_skipper_repository::listable_type(&loser_type),
     )
     .await?;
-    for (table, column, cascades) in references
+    for reference in references
         .iter()
         .filter(|(table, ..)| !table.eq_ignore_ascii_case("UserData"))
     {
-        let mut statements = Vec::new();
-        if column.eq_ignore_ascii_case("ItemId") {
-            // The loser's own data: a cascading key deletes it with the row;
-            // what has none moves where the target has none, else goes.
-            if *cascades {
-                continue;
-            }
-            let held = format!(r#"SELECT EXISTS (SELECT 1 FROM "{table}" WHERE "ItemId" = ?1)"#);
-            let held: bool = sql::query_scalar(sql::AssertSqlSafe(held))
+        let (table, column, cascades) = reference;
+        let mut held = false;
+        if !cascades && column.eq_ignore_ascii_case("ItemId") {
+            let sql = format!(r#"SELECT EXISTS (SELECT 1 FROM "{table}" WHERE "ItemId" = ?1)"#);
+            held = sql::query_scalar(sql::AssertSqlSafe(sql))
                 .bind(&into)
                 .fetch_one(&mut *conn)
                 .await?;
-            if !held {
-                statements.push(format!(
-                    r#"UPDATE OR IGNORE "{table}" SET "ItemId" = ?1 WHERE "ItemId" = ?2"#
-                ));
-            }
-            statements.push(format!(r#"DELETE FROM "{table}" WHERE "ItemId" = ?2"#));
-        } else if table.eq_ignore_ascii_case("BaseItems") {
-            statements.push(format!(
-                r#"UPDATE "BaseItems" SET "{column}" = ?1 WHERE "{column}" = ?2"#
-            ));
-        } else {
-            if column.eq_ignore_ascii_case("ChildId") {
-                // A container that already holds the target drops the loser.
-                statements.push(format!(
-                    r#"DELETE FROM "{table}" WHERE "ChildId" = ?2 AND "ParentId" IN
-                         (SELECT "ParentId" FROM "{table}" WHERE "ChildId" = ?1)"#
-                ));
-            }
-            statements.push(format!(
-                r#"UPDATE OR IGNORE "{table}" SET "{column}" = ?1 WHERE "{column}" = ?2"#
-            ));
-            statements.push(format!(r#"DELETE FROM "{table}" WHERE "{column}" = ?2"#));
         }
-        for sql in statements {
+        for sql in merge_statements(reference, held) {
             sql::query(sql::AssertSqlSafe(sql))
                 .bind(&into)
                 .bind(&from)
@@ -5687,6 +5687,43 @@ async fn merge_one(
             .await?;
     }
     Ok(())
+}
+
+/// How [`merge_one`] carries the rows of one reference from item `?2` to item
+/// `?1`. `held`, read only for an `ItemId` that does not cascade, is whether the
+/// table has rows of `?1` already.
+fn merge_statements((table, column, cascades): &RekeyReference, held: bool) -> Vec<String> {
+    let mut statements = Vec::new();
+    if column.eq_ignore_ascii_case("ItemId") {
+        // The loser's own data: a cascading key deletes it with the row;
+        // what has none moves where the target has none, else goes.
+        if *cascades {
+            return statements;
+        }
+        if !held {
+            statements.push(format!(
+                r#"UPDATE OR IGNORE "{table}" SET "ItemId" = ?1 WHERE "ItemId" = ?2"#
+            ));
+        }
+        statements.push(format!(r#"DELETE FROM "{table}" WHERE "ItemId" = ?2"#));
+    } else if table.eq_ignore_ascii_case("BaseItems") {
+        statements.push(format!(
+            r#"UPDATE "BaseItems" SET "{column}" = ?1 WHERE "{column}" = ?2"#
+        ));
+    } else {
+        if column.eq_ignore_ascii_case("ChildId") {
+            // A container that already holds the target drops the loser.
+            statements.push(format!(
+                r#"DELETE FROM "{table}" WHERE "ChildId" = ?2 AND "ParentId" IN
+                     (SELECT "ParentId" FROM "{table}" WHERE "ChildId" = ?1)"#
+            ));
+        }
+        statements.push(format!(
+            r#"UPDATE OR IGNORE "{table}" SET "{column}" = ?1 WHERE "{column}" = ?2"#
+        ));
+        statements.push(format!(r#"DELETE FROM "{table}" WHERE "{column}" = ?2"#));
+    }
+    statements
 }
 
 /// [`merge_one`]'s user data: `loser`'s rows move to `to`, its guid-keyed
@@ -5768,8 +5805,9 @@ const USER_DATA_BEATS: &str = r#"(coalesce(julianday(l."LastPlayedDate"), -1)
 /// made by the fold. It follows the row the DTO reads, not the latest play:
 /// where the user holds one of the keys it changes nothing the DTO reads,
 /// only the rows the lists match, and an explicit unplay under that key is
-/// never undone by an older row's play. (Holding none, the DTO reads
-/// whichever row comes first, so no choice keeps it.)
+/// never undone by an older row's play. (Holding none, the DTO reads the row
+/// with the lowest key before the fold; the fold gives every row the values of
+/// the one played latest, so what the DTO shows can change.)
 ///
 /// No row is deleted; `CustomDataKey` and `RetentionDate` stay, and a
 /// user's source row is left as it is.
@@ -6700,10 +6738,11 @@ const LOCKED_FILLABLE_COLUMNS: &[&str] = &[
 /// the item whole. A key the incoming blob does not carry is otherwise kept,
 /// as a failed probe on a row the scan could not read sends none. Left as
 /// stored when nothing differs, or either is not a JSON object (`NULL` or
-/// empty stored is `{}`). The probe keys compare here as their `->` text and
-/// in Rust as values, so one stored with a JSON escape the other side spells
-/// out (an adopted `ShortcutPath` with `&`) is rewritten here when another
-/// difference saves the row, the same value either way.
+/// empty stored is `{}`). The `VideoType` and the probe keys compare here as
+/// their `->` text and in Rust as values, so one stored with a JSON escape the
+/// other side spells out (an adopted `ShortcutPath` with `&`; no `VideoType`
+/// Jellyfin writes has one) is rewritten here when another difference saves
+/// the row, the same value either way.
 /// [`with_resolved_video_fields`] is the video rule in Rust, which the scan's
 /// merge applies, and [`with_locked_scan_fields`] the whole rule, which
 /// [`scan_save_changes_row`] applies; the lists compare there as
@@ -6730,13 +6769,12 @@ fn locked_data_sql() -> &'static str {
         const STORED: &str = r#"coalesce(nullif("Data", ''), '{}')"#;
         const INCOMING: &str = r#"excluded."Data""#;
         // The resolver's video fields: (differs, the one-key patch applied
-        // when it does).
+        // when it does). `->` for the type, so that a stored 1 differs from an
+        // incoming "1": PostgreSQL's `json_extract` reads both as the text 1.
+        // Only an incoming string gets here (`= 'text'` below).
         let mut fields = vec![(
-            format!(
-                "json_extract({STORED}, '$.VideoType') \
-                 IS NOT json_extract({INCOMING}, '$.VideoType')"
-            ),
-            format!("json_object('VideoType', json_extract({INCOMING}, '$.VideoType'))"),
+            format!("{STORED} -> '$.VideoType' IS NOT {INCOMING} -> '$.VideoType'"),
+            format!("json_object('VideoType', json({INCOMING} -> '$.VideoType'))"),
         )];
         for key in crate::item_data::RESOLVED_VIDEO_PATH_LISTS {
             let path = format!("'$.{key}'");
@@ -6913,7 +6951,8 @@ fn build_scan_upsert_sql(writes_date_created: bool) -> String {
     }
     for col in LOCKED_PRESERVED_COLUMNS {
         let kept = if LOCKED_FILLABLE_COLUMNS.contains(col) {
-            format!(r#""IsLocked" = 1 AND nullif("{col}", '') IS NOT NULL"#)
+            // Some of them are numbers, which PostgreSQL compares with no text.
+            format!(r#""IsLocked" = 1 AND nullif(CAST("{col}" AS TEXT), '') IS NOT NULL"#)
         } else {
             r#""IsLocked" = 1"#.to_owned()
         };
@@ -8507,16 +8546,13 @@ async fn write_owned_relations(
             .await
             .map_err(db_err)?;
         for (provider, value) in ids {
-            sql::query(
-                r#"INSERT OR REPLACE INTO "BaseItemProviders"
-                   ("ItemId", "ProviderId", "ProviderValue") VALUES (?1, ?2, ?3)"#,
-            )
-            .bind(&row.id)
-            .bind(provider)
-            .bind(value)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_err)?;
+            sql::query(PROVIDER_ID_UPSERT_SQL)
+                .bind(&row.id)
+                .bind(provider)
+                .bind(value)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_err)?;
         }
     }
     if let Some(images) = &copy.images {
@@ -8584,6 +8620,44 @@ mod tests {
             store.pending_child_metadata_ids().await.unwrap(),
             Vec::<Uuid>::new()
         );
+    }
+
+    /// The renderer lists the tables whose rows an `UPDATE OR IGNORE` may move, and
+    /// refuses another only when the statement runs, on PostgreSQL alone.
+    #[tokio::test]
+    async fn every_reference_of_a_merge_is_rendered_for_postgres() {
+        let db = test_db().await;
+        let mut tx = db.writer().begin_write().await.unwrap();
+        let references = super::rekey_references(&mut tx).await.unwrap();
+        assert!(references.len() > super::REKEY_LOOSE_REFERENCES.len());
+        let refused: Vec<_> = references
+            .iter()
+            .flat_map(|reference| super::merge_statements(reference, false))
+            .filter_map(|sql| sql::render(&sql).err())
+            .collect();
+        assert!(refused.is_empty(), "{refused:#?}");
+    }
+
+    mod postgres {
+        use ferrofin_db::test_support::postgres::TestServer;
+        use ferrofin_db::test_support::sqlite_test_db;
+
+        /// PostgreSQL's catalog names the references SQLite's schema does.
+        #[tokio::test]
+        async fn a_merge_finds_the_references_it_finds_on_sqlite() {
+            let Some(server) = TestServer::from_env() else {
+                return;
+            };
+            let postgres = server.migrated().await.open().await;
+            let mut found = Vec::new();
+            for db in [sqlite_test_db().await, postgres] {
+                let mut tx = db.writer().begin_write().await.unwrap();
+                let mut references = super::super::rekey_references(&mut tx).await.unwrap();
+                references.sort_unstable();
+                found.push(references);
+            }
+            assert_eq!(found[0], found[1], "SQLite, PostgreSQL");
+        }
     }
 
     /// One stored column of row `id`, as text.
@@ -12975,7 +13049,7 @@ mod tests {
         }
         for col in super::LOCKED_PRESERVED_COLUMNS {
             let kept = if super::LOCKED_FILLABLE_COLUMNS.contains(col) {
-                format!(r#""IsLocked" = 1 AND nullif("{col}", '') IS NOT NULL"#)
+                format!(r#""IsLocked" = 1 AND nullif(CAST("{col}" AS TEXT), '') IS NOT NULL"#)
             } else {
                 r#""IsLocked" = 1"#.to_owned()
             };
@@ -14840,13 +14914,14 @@ mod tests {
     /// every row's inherited rating columns are recomputed from its OWN
     /// `OfficialRating` through `GetRatingScore` — a bare age, a US table
     /// entry with a sub-score, a "Rated R" spelling — and cleared when the
-    /// rating is blank or resolves to nothing. It runs once per database.
+    /// rating is blank or resolves to nothing. It runs once per database, and
+    /// only on SQLite.
     #[tokio::test]
     async fn repair_rating_levels_writes_scores_from_each_rows_own_rating() {
         use crate::test_support::{fetch_item, save_item, seed_named_item};
         // (item id, OfficialRating, expected Score, expected SubScore)
         type RatingCase = (u128, Option<&'static str>, Option<i64>, Option<i64>);
-        let db = test_db().await;
+        let db = ferrofin_db::test_support::sqlite_test_db().await;
         let service = FerrofinItemPersistenceService::new(db.clone());
         let localization = crate::localization_manager::LocalizationManager::new("US");
         let cases: [RatingCase; 7] = [
@@ -14936,7 +15011,7 @@ mod tests {
     #[tokio::test]
     async fn repair_rating_levels_reruns_on_a_database_marked_by_the_all_countries_pass() {
         use crate::test_support::fetch_item;
-        let db = test_db().await;
+        let db = ferrofin_db::test_support::sqlite_test_db().await;
         let service = FerrofinItemPersistenceService::new(db.clone());
         let localization = crate::localization_manager::LocalizationManager::new("US");
         service
@@ -14977,7 +15052,7 @@ mod tests {
     #[tokio::test]
     async fn adopted_jellyfin_12_2_rating_scores_survive_the_repair() {
         use crate::test_support::fetch_item;
-        let db = test_db().await;
+        let db = ferrofin_db::test_support::sqlite_test_db().await;
         let service = FerrofinItemPersistenceService::new(db.clone());
         let localization = crate::localization_manager::LocalizationManager::new("US");
         let stored: [(&str, Option<i64>, Option<i64>); 6] = [
@@ -15022,7 +15097,7 @@ mod tests {
         #[case] expected_score: Option<i64>,
     ) {
         use crate::test_support::{fetch_item, save_item, seed_named_item};
-        let db = test_db().await;
+        let db = ferrofin_db::test_support::sqlite_test_db().await;
         let service = FerrofinItemPersistenceService::new(db.clone());
         let localization = crate::localization_manager::LocalizationManager::new("US");
         sql::query(
@@ -17091,7 +17166,8 @@ mod tests {
     /// row is the loser's play, the kept row's resume position takes it;
     /// where it is an unplay, it stands against the loser's later play,
     /// which the per-key rule alone keeps under the guid key. A user holding
-    /// none of the keys takes the latest play among their rows. No row is
+    /// none of the keys takes the latest play among their rows, here not the
+    /// row the DTO reads before the fold, the one with the lowest key. No row is
     /// deleted, and a user's only row is left as it is.
     #[tokio::test]
     async fn a_fold_brings_each_users_rows_into_agreement_with_the_row_its_dto_reads() {
@@ -17120,8 +17196,8 @@ mod tests {
             (kept, played, kept_key, false, false, 1, 4200, 6),
             (kept, unplayed, "603", false, false, 0, 0, 1),
             (loser, unplayed, loser_key, true, true, 3, 0, 6),
-            (loser, unkeyed, "tt0133093", true, true, 1, 0, 2),
-            (loser, unkeyed, "old-key", false, false, 1, 300, 3),
+            (loser, unkeyed, "tt0133093", true, true, 1, 0, 3),
+            (loser, unkeyed, "old-key", false, false, 1, 300, 2),
             (loser, single, loser_key, false, true, 1, 0, 1),
         ]
         .into_iter()
@@ -17153,7 +17229,7 @@ mod tests {
         for (user, from, source, keys) in [
             (played, loser, "603", vec!["603", kept_key]),
             (unplayed, kept, "603", vec!["603", kept_key]),
-            (unkeyed, loser, "old-key", vec!["old-key", "tt0133093"]),
+            (unkeyed, loser, "tt0133093", vec!["old-key", "tt0133093"]),
             (single, loser, loser_key, vec![kept_key]),
         ] {
             let fields = user_fields(&db, from, user).await;

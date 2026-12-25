@@ -3345,6 +3345,26 @@ mod tests {
         );
     }
 
+    /// A name with a NUL character is not the account without it.
+    #[tokio::test]
+    async fn a_name_with_a_nul_character_is_no_account() {
+        let mgr = FerrofinUserManager::new(test_db().await);
+        let alice = mgr.create_user("alice").await.unwrap();
+        let id = Uuid::parse_str(&alice.id).unwrap();
+        mgr.change_password(id, "nul-test-password").await.unwrap();
+        assert!(mgr.get_user_by_name("alice").await.unwrap().is_some());
+        for name in ["\0alice", "al\0ice", "alice\0"] {
+            assert_eq!(mgr.get_user_by_name(name).await.unwrap(), None, "{name:?}");
+            let signed_in = mgr
+                .authenticate_user(name, "nul-test-password", "127.0.0.1", true)
+                .await;
+            assert!(
+                matches!(signed_in, Err(ServiceError::Unauthorized(_))),
+                "{name:?}: {signed_in:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn concurrent_unicode_creates_allow_only_one_account() {
         let mgr = FerrofinUserManager::new(test_db().await);

@@ -9,13 +9,13 @@ setup() {
   chmod +x "$BATS_TEST_TMPDIR/bin/cargo"
   PATH="$BATS_TEST_TMPDIR/bin:$PATH"
   SCRIPT="$BATS_TEST_DIRNAME/../postgres-tests.sh"
-  export LISTED=40 FERROFIN_TEST_DATABASE_URL=postgres://localhost
+  export LISTED=120 FERROFIN_TEST_DATABASE_URL=postgres://localhost
 }
 
 @test "the tests run, with the caller's options" {
   run "$SCRIPT" --no-fail-fast
   [ "$status" -eq 0 ]
-  grep -q '^nextest run --locked -p ferrofin-db -E binary(/^postgres/) .* --no-fail-fast$' "$BATS_TEST_TMPDIR/calls"
+  grep -q '^nextest run --locked -p ferrofin-db -p ferrofin-server --lib --test postgres\* -E binary(/^postgres/) .* --no-fail-fast$' "$BATS_TEST_TMPDIR/calls"
 }
 
 @test "without a server to test on it fails" {

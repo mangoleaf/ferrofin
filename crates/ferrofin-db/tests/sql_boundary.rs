@@ -103,7 +103,7 @@ const CEILINGS: &[(&str, usize)] = &[
     ("crates/ferrofin-core/src/next_up_service.rs", 3),
     ("crates/ferrofin-core/src/playback_metrics.rs", 4),
     ("crates/ferrofin-core/src/scheduled_tasks/library.rs", 15),
-    ("crates/ferrofin-core/src/scheduled_tasks/maintenance.rs", 4),
+    ("crates/ferrofin-core/src/scheduled_tasks/maintenance.rs", 3),
     ("crates/ferrofin-core/src/session_manager.rs", 1),
     ("crates/ferrofin-core/src/session_manager/tests.rs", 5),
     ("crates/ferrofin-core/src/subtitle_manager.rs", 1),
@@ -376,6 +376,10 @@ const HANDED_OUT: &[&str] = &[
 /// The files outside `ferrofin-db` that may reach sqlx's SQLite handles, and why
 /// SQLite is what each one tests.
 const SQLITE_ONLY: &[(&str, &str)] = &[
+    (
+        "apps/ferrofin-server/tests/postgres_database_copy.rs",
+        "compares SQLite files row by row and holds up a copy from another session",
+    ),
     (
         "apps/ferrofin-server/tests/export_jellyfin.rs",
         "makes the SQLite files the export reads and opens the ones it writes",
@@ -659,6 +663,16 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         "a repair of an adopted SQLite file",
     ),
     (
+        "apps/ferrofin-server/tests/postgres_boot.rs",
+        2,
+        "starts servers on PostgreSQL, and one on SQLite beside them",
+    ),
+    (
+        "apps/ferrofin-server/tests/postgres_database_copy.rs",
+        1,
+        "runs `database copy`, from a SQLite file and back",
+    ),
+    (
         "apps/ferrofin-server/tests/request_statements.rs",
         1,
         "matches the text of the statements SQLite runs",
@@ -710,9 +724,19 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         "the copy of the SQLite file made before the work",
     ),
     (
+        "crates/ferrofin-core/src/intro_skipper_repository.rs",
+        2,
+        "compares the two databases, and stores a row only SQLite can hold",
+    ),
+    (
+        "crates/ferrofin-core/src/item_persistence_service.rs",
+        5,
+        "one compares the two databases, the others repair ratings, which only SQLite needs",
+    ),
+    (
         "crates/ferrofin-core/src/scheduled_tasks/maintenance.rs",
-        1,
-        "makes SQLite's VACUUM fail",
+        2,
+        "makes SQLite's VACUUM fail, and reads its planner's statistics",
     ),
     (
         "crates/ferrofin-core/src/similar_items_repository.rs",
@@ -733,6 +757,11 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         "crates/ferrofin-core/tests/folder_child_sort_allocations.rs",
         1,
         "counts allocations, and never queries the database",
+    ),
+    (
+        "crates/ferrofin-core/tests/item_alternate_versions.rs",
+        1,
+        COMPARES,
     ),
     (
         "crates/ferrofin-core/tests/item_metadata_filters.rs",
@@ -765,6 +794,16 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         "reads EXPLAIN QUERY PLAN",
     ),
     (
+        "crates/ferrofin-core/tests/postgres_accounts.rs",
+        1,
+        COMPARES,
+    ),
+    (
+        "crates/ferrofin-core/tests/postgres_item_writes.rs",
+        1,
+        COMPARES,
+    ),
+    (
         "crates/ferrofin-core/tests/virtual_seasons.rs",
         1,
         "reads PRAGMA foreign_key_check",
@@ -774,8 +813,19 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         2,
         "`sqlite_test_db`, and `test_db` when no server is named",
     ),
+    (
+        "crates/ferrofin-db/src/test_support/rows.rs",
+        1,
+        "`sqlite_test_db`, to read its rows as text",
+    ),
     ("crates/ferrofin-db/tests/postgres_entities.rs", 1, COMPARES),
     ("crates/ferrofin-db/tests/postgres_schema.rs", 2, COMPARES),
+    ("crates/ferrofin-db/tests/postgres_shapes.rs", 1, COMPARES),
+    (
+        "crates/ferrofin-db/tests/postgres_statements.rs",
+        1,
+        COMPARES,
+    ),
     (
         "crates/ferrofin-livetv/src/manager/tests/channel_list.rs",
         2,
@@ -785,6 +835,16 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         "crates/ferrofin-livetv/src/manager/tests/guide_mirror.rs",
         1,
         "reads EXPLAIN QUERY PLAN",
+    ),
+    (
+        "crates/ferrofin-livetv/src/manager/tests/postgres.rs",
+        1,
+        COMPARES,
+    ),
+    (
+        "crates/ferrofin-livetv/src/manager/tests/jellyfin_timers.rs",
+        2,
+        "the import of an adopted Jellyfin's timers, which only SQLite needs",
     ),
 ];
 

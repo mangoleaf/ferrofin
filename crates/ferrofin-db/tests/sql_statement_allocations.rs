@@ -5,14 +5,16 @@
 //! sqlx encodes each as it is bound. A second list of binds, a second copy of
 //! their text or a copy of the SQL would cost every point lookup of a request.
 //! This binary counts the heap allocations a lookup makes on its own thread,
-//! with its own global allocator, both ways, on one connection whose statement
-//! is already prepared.
+//! with its own global allocator, both ways, on one connection. The statement is
+//! already prepared there, but for `a_release_build_renders_nothing_on_sqlite`.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::future::poll_fn;
+use std::pin::pin;
 
 use ferrofin_db::sql;
-use sqlx::sqlite::SqlitePoolOptions;
+use sqlx::sqlite::{SqlitePool, SqlitePoolOptions};
 
 thread_local! {
     /// This thread's allocations (and reallocations) while it is counting,
@@ -66,16 +68,62 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-/// How often each statement is run each way. The count varies a little with
-/// when the database's thread answers, so medians are compared; an odd number
-/// of runs has one.
+/// How often each statement is run each way.
 const RUNS: usize = 101;
 
-/// The allocations `statement` makes on this thread.
-async fn allocations(statement: impl Future<Output = ()>) -> usize {
-    ALLOCATIONS.with(|count| count.set(Some(0)));
-    statement.await;
-    ALLOCATIONS.with(|count| count.replace(None)).unwrap_or(0)
+/// The fewest runs whose median is trusted: now and then a run allocates one more
+/// than the others that waited as often.
+const ENOUGH: usize = 10;
+
+/// What one run of a statement did on this thread.
+#[derive(Clone, Copy)]
+struct Run {
+    /// How often it waited, for the pool or for the database's thread.
+    waits: usize,
+    allocations: usize,
+}
+
+/// Runs `statement`. What other tasks of this thread allocate while it waits, such
+/// as the pool's when it takes a connection back, is not counted.
+async fn counted(statement: impl Future<Output = ()>) -> Run {
+    let mut statement = pin!(statement);
+    let (mut waits, mut allocations) = (0, 0);
+    poll_fn(|context| {
+        ALLOCATIONS.with(|count| count.set(Some(0)));
+        let poll = statement.as_mut().poll(context);
+        allocations += ALLOCATIONS.with(|count| count.replace(None)).unwrap_or(0);
+        waits += usize::from(poll.is_pending());
+        poll
+    })
+    .await;
+    Run { waits, allocations }
+}
+
+/// The median allocations through sqlx and through the statement type, of the runs
+/// with the number of waits that both ways had most. A wait for a row allocates too,
+/// and how often a run waits for one depends on how busy the machine is.
+fn usual(shape: &str, through_sqlx: &[Run], through_sql: &[Run]) -> (usize, usize) {
+    let with = |runs: &[Run], waits| {
+        let runs = runs.iter().filter(|run| run.waits == waits);
+        let mut counts: Vec<usize> = runs.map(|run| run.allocations).collect();
+        counts.sort_unstable();
+        counts
+    };
+    let pairs = through_sqlx.iter().map(|run| {
+        let waits = run.waits;
+        (with(through_sqlx, waits), with(through_sql, waits))
+    });
+    let (theirs, ours) = pairs
+        .max_by_key(|(theirs, ours)| theirs.len().min(ours.len()))
+        .expect("a run");
+    let fewest = theirs.len().min(ours.len());
+    assert!(
+        fewest >= ENOUGH,
+        "{shape}: only {fewest} runs of each way have the same number of waits"
+    );
+    let (theirs, ours) = (theirs[theirs.len() / 2], ours[ours.len() / 2]);
+    assert!(theirs > 0, "{shape}: nothing was counted");
+    (theirs, ours)
 }
 
 /// Puts together a lookup of `$ids` owned ids and runs it.
@@ -99,15 +147,15 @@ macro_rules! built {
     };
 }
 
-/// Runs each statement shape once and gives its allocations, its constructors
-/// taken from `$library` (`sqlx`, or the statement type's `sql`).
+/// Runs each statement shape once and gives what it did, its constructors taken
+/// from `$library` (`sqlx`, or the statement type's `sql`).
 macro_rules! run_shapes {
     ($library:ident, $pool:expr) => {{
         const BY_ID: &str = r#"SELECT "Name", "Id" FROM "Things" WHERE "Id" = ?1"#;
         const RENAME: &str = r#"UPDATE "Things" SET "Name" = ?2 WHERE "Id" = ?1 AND ?3 AND ?4"#;
         let pool = $pool;
         [
-            allocations(async {
+            counted(async {
                 let name: Option<String> = $library::query_scalar(BY_ID)
                     .bind("id".to_owned())
                     .fetch_optional(pool)
@@ -116,7 +164,7 @@ macro_rules! run_shapes {
                 assert_eq!(name.as_deref(), Some("name"));
             })
             .await,
-            allocations(async {
+            counted(async {
                 let name: String = $library::query_scalar(BY_ID)
                     .bind("id")
                     .fetch_one(pool)
@@ -125,7 +173,7 @@ macro_rules! run_shapes {
                 assert_eq!(name, "name");
             })
             .await,
-            allocations(async {
+            counted(async {
                 let rows: Vec<(String, String)> = $library::query_as(BY_ID)
                     .bind("id".to_owned())
                     .fetch_all(pool)
@@ -134,7 +182,7 @@ macro_rules! run_shapes {
                 assert_eq!(rows.len(), 1);
             })
             .await,
-            allocations(async {
+            counted(async {
                 let done = $library::query(RENAME)
                     .bind("id".to_owned())
                     .bind(Some("name".to_owned()))
@@ -146,8 +194,8 @@ macro_rules! run_shapes {
                 assert_eq!(done.rows_affected(), 1);
             })
             .await,
-            allocations(built!($library, pool, 1)).await,
-            allocations(built!($library, pool, 15)).await,
+            counted(built!($library, pool, 1)).await,
+            counted(built!($library, pool, 15)).await,
         ]
     }};
 }
@@ -163,10 +211,13 @@ const SHAPES: [&str; 6] = [
     "a built lookup by a list of ids",
 ];
 
-#[tokio::test(flavor = "current_thread")]
-async fn a_statement_allocates_no_more_than_through_sqlx() {
+/// One connection to a database with one thing in it, sqlx's and the statement type's.
+async fn database() -> (SqlitePool, sql::Pool) {
     let raw = SqlitePoolOptions::new()
         .max_connections(1)
+        // As on the server's pools. A wait for the ping allocates nothing, so runs that
+        // waited equally often would not allocate equally.
+        .test_before_acquire(false)
         .connect("sqlite::memory:")
         .await
         .expect("connect");
@@ -177,6 +228,63 @@ async fn a_statement_allocates_no_more_than_through_sqlx() {
     ] {
         sql::query(setup).execute(&pool).await.expect("setup");
     }
+    (raw, pool)
+}
+
+/// The first run of a statement on SQLite, when a debug build makes PostgreSQL's text
+/// of the server's own to check it. A release build must not: it does not compile
+/// with `sql/run_time.rs`, and this finds a text made anywhere else. CI builds
+/// `ferrofin-db` as for a release and runs this by its name, which fails where there
+/// is no such test:
+///
+/// ```bash
+/// cargo nextest run -p ferrofin-db --test sql_statement_allocations \
+///   a_release_build_renders_nothing_on_sqlite \
+///   --config profile.dev.package.ferrofin-db.debug-assertions=false
+/// ```
+#[cfg(not(debug_assertions))]
+#[tokio::test(flavor = "current_thread")]
+async fn a_release_build_renders_nothing_on_sqlite() {
+    let (raw, pool) = database().await;
+    let (mut through_sqlx, mut through_sql) = (Vec::new(), Vec::new());
+    for run in 0..RUNS {
+        // sqlx prepares each text once, so each way has its own.
+        let text = |way: usize| {
+            let sql = format!(r#"SELECT "Name" FROM "Things" WHERE "Id" = ?1 AND {run} > -{way}"#);
+            sql::AssertSqlSafe(sql)
+        };
+        let (theirs, ours) = (text(1), text(2));
+        // Owned ids: sqlx allocates twice for a borrowed one, which would hide a copy here.
+        through_sqlx.push(
+            counted(async {
+                let name: String = sqlx::query_scalar(theirs)
+                    .bind("id".to_owned())
+                    .fetch_one(&raw)
+                    .await
+                    .expect("lookup");
+                assert_eq!(name, "name");
+            })
+            .await,
+        );
+        through_sql.push(
+            counted(async {
+                let name: String = sql::query_scalar(ours)
+                    .bind("id".to_owned())
+                    .fetch_one(&pool)
+                    .await
+                    .expect("lookup");
+                assert_eq!(name, "name");
+            })
+            .await,
+        );
+    }
+    let (theirs, ours) = usual("a first run", &through_sqlx, &through_sql);
+    assert!(ours <= theirs, "{ours} allocations, {theirs} through sqlx");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_statement_allocates_no_more_than_through_sqlx() {
+    let (raw, pool) = database().await;
 
     // In turns, so that a busy host slows both alike.
     let mut through_sqlx = Vec::with_capacity(RUNS);
@@ -186,15 +294,15 @@ async fn a_statement_allocates_no_more_than_through_sqlx() {
         through_sql.push(run_shapes!(sql, &pool));
     }
 
-    let median = |runs: &[[usize; SHAPES.len()]], shape: usize| {
-        let mut counts: Vec<usize> = runs.iter().map(|run| run[shape]).collect();
-        counts.sort_unstable();
-        counts[RUNS / 2]
+    let of_shape = |runs: &[[Run; SHAPES.len()]], shape: usize| -> Vec<Run> {
+        runs.iter().map(|run| run[shape]).collect()
     };
     for (index, shape) in SHAPES.into_iter().enumerate() {
-        let theirs = median(&through_sqlx, index);
-        let ours = median(&through_sql, index);
-        assert!(theirs > 0, "{shape}: nothing was counted");
+        let (theirs, ours) = usual(
+            shape,
+            &of_shape(&through_sqlx, index),
+            &of_shape(&through_sql, index),
+        );
         assert!(
             ours <= theirs,
             "{shape}: {ours} allocations, {theirs} through sqlx"

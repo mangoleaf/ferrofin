@@ -50,6 +50,8 @@ pub(crate) mod test_rows {
     /// Drops the table, so the next prune fails.
     pub(crate) async fn drop_table(db: &Database) {
         sql::query(r#"DROP TABLE "FerrofinPlaybackSessions""#)
+            // By hand: the renderer refuses to change a schema.
+            .on_postgres(r#"DROP TABLE "FerrofinPlaybackSessions""#)
             .execute(db.writer())
             .await
             .expect("drop playback sessions");

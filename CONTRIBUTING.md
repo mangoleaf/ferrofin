@@ -188,6 +188,12 @@ A test that needs a server lives in a test binary named `postgres*` or in a modu
 without testing anything. Set the variable for these alone: `test_db()`, `file_db()` and
 the tests' servers open PostgreSQL then, in every crate.
 
+SQL that is put together at run time is checked when a test runs it on SQLite. A debug build
+panics when one of the server's has no PostgreSQL text ("no PostgreSQL text for …"). With
+`FERROFIN_STATEMENT_LOG` naming a directory it also logs each statement there, and CI has
+PostgreSQL prepare all of them with the types they bound and read.
+`crates/ferrofin-db/tests/postgres_texts/run_time.rs` says how to do that here.
+
 Gate each crate on its own; don't pass multiple `-p` flags to one run (that
 checks the merged total and lets a weak crate hide behind a strong one).
 
@@ -245,6 +251,11 @@ migration lock is a no-op. Only SQLite's own file locks apply. Write for that:
 - **Never answer this with a refusal or a process-long lock.** With `maxUnavailable: 0` the old
   pod stays until the new one is ready, so a new pod that waits for the old one to leave never
   starts. Boot-time safety checks need a fallback that cannot wedge a rollout, plus a warning.
+- **A repair works on both databases**, or the pull request says why its data cannot exist on
+  PostgreSQL. In `adoption_repairs.rs` that is `once` for one that runs on both, and
+  `once_on_sqlite` for one that only leaves its marker on PostgreSQL. When one of those fails or
+  stops short, it ends the start or clears `converted` in `state.rs`: `database copy` takes a
+  database only once a start of the same release has got through them all.
 - **Say so in the pull request's [upgrade note](#upgrade-notes)** when a migration or repair is
   heavy, or when rows written during the overlap stay wrong, so Kubernetes users know to
   [stop the old pod first](docs/UPGRADING.md#kubernetes-stop-the-old-pod-first-for-heavy-migrations).
@@ -271,6 +282,9 @@ creates what the SQLite chain up to `0064` leaves. From there on:
     row does (`tests/postgres_entities.rs`);
   - an index column is `NULLS FIRST`, or `DESC NULLS LAST`, and a foreign key is `DEFERRABLE`;
   - a table whose rows are read in `rowid` order gets a `"FerrofinSeq"` column;
+  - a value that SQLite computes with a Rust function while it reads is stored in a column of its
+    own, which every writer fills: `"CleanTitle"` and `"CleanGenres"` of the guide
+    (`src/live_tv_clean.rs`);
   - no name is longer than 63 bytes: a longer index name is shortened.
 - **A row that a migration inserts is also listed in `postgres::schema::SEEDED_ROWS`.** A database
   with any other row in it does not count as new.
