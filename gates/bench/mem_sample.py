@@ -2,7 +2,7 @@
 """Sample a container's memory — and the interference on its cores — from the host
 cgroup v2 tree and /proc/stat (PLAN_BENCHMARK_V3 §1).
 
-    mem_sample.py CONTAINER OUT_CSV [INTERVAL_MS=100] [CPUSET=8-15]
+    mem_sample.py CONTAINER OUT_CSV [INTERVAL_MS=100] [CPUSET=8-15] [DATABASE]
 
 Columns per sample (interval = one row):
   t        unix seconds
@@ -17,6 +17,11 @@ Columns per sample (interval = one row):
   swap     bytes — memory.swap.current (must stay 0: run.sh sets --memory-swap = --memory)
   load1    host 1-min loadavg
   cpu_usec cumulative cgroup CPU microseconds (server and its children)
+With DATABASE, the PostgreSQL container the server runs on, what is counted for the container is of the two together, and
+  anon      is the server's anon plus the database's anon and shmem: PostgreSQL keeps its shared_buffers
+            in shared memory, which the kernel charges to its container once, however many of its
+            processes map it, and counts under `file`; it is taken out of `file` here
+  database  bytes — the database's part of `anon`, in a last column
 Runs until SIGTERM/SIGINT. `--check CPUSET` prints the idle fraction of those cores
 over one second and exits (the preflight in run.sh).
 """
@@ -81,6 +86,18 @@ def container_cpu_usec(d):
     raise ValueError("cpu.stat has no usage_usec counter")
 
 
+def reading(d, database=False):
+    """One container's counters. A database's shared memory counts as its memory, not as page cache."""
+    stat = dict(line.split() for line in Path(d, "memory.stat").read_text().splitlines())
+    shared = int(stat["shmem"]) if database else 0
+    try:
+        swap = Path(d, "memory.swap.current").read_text().strip()
+    except OSError:
+        swap = "0"
+    return {"anon": int(stat["anon"]) + shared, "file": int(stat["file"]) - shared,
+            "current": int(Path(d, "memory.current").read_text()), "swap": int(swap), "cpu": container_cpu_usec(d)}
+
+
 def main():
     if sys.argv[1] == "--topology":
         print(json.dumps(topology(sys.argv[2], sys.argv[3])))
@@ -96,7 +113,7 @@ def main():
     interval = int(sys.argv[3]) / 1000 if len(sys.argv) > 3 else 0.1
     cores = cpuset_list(sys.argv[4]) if len(sys.argv) > 4 else list(range(64))
     hz = os.sysconf("SC_CLK_TCK")
-    d = cgroup_dir(container)
+    dirs = [cgroup_dir(c) for c in [container, *sys.argv[5:6]]]
     stop = False
 
     def on_sig(*_):
@@ -106,23 +123,19 @@ def main():
     signal.signal(signal.SIGTERM, on_sig)
     signal.signal(signal.SIGINT, on_sig)
     with open(out, "w") as f:
-        f.write("t,anon,file,current,cores_busy,container_cpu,interference,swap,load1,cpu_usec\n")
+        f.write("t,anon,file,current,cores_busy,container_cpu,interference,swap,load1,cpu_usec" + ",database" * (len(dirs) - 1) + "\n")
         nxt = time.monotonic()
         pb, pt = cpu_times(cores)
-        pc = container_cpu_usec(d)
+        pc = sum(map(container_cpu_usec, dirs))
         while not stop:
             try:
-                stat = dict(line.split() for line in Path(d, "memory.stat").read_text().splitlines())
-                cur = Path(d, "memory.current").read_text().strip()
-                try:
-                    swap = Path(d, "memory.swap.current").read_text().strip()
-                except OSError:
-                    swap = "0"
-                cc = container_cpu_usec(d)
+                each = [reading(d, database=i > 0) for i, d in enumerate(dirs)]
             except OSError:
                 if stop:
                     break
                 raise  # unexpected container loss is a failed sampler
+            total = {k: sum(r[k] for r in each) for k in each[0]}
+            cc = total["cpu"]
             b, t = cpu_times(cores)
             dt_j = max(1, t - pt)
             cores_busy = (b - pb) / dt_j
@@ -131,7 +144,7 @@ def main():
             load1 = Path("/proc/loadavg").read_text().split()[0]
             # Catch-up observations can share a millisecond. Keep clock precision
             # so rounding cannot manufacture nonmonotonic resource evidence.
-            f.write(f"{time.time():.9f},{stat['anon']},{stat['file']},{cur},{cores_busy:.3f},{container_cpu:.3f},{max(0.0, cores_busy - container_cpu):.3f},{swap},{load1},{cc}\n")
+            f.write(f"{time.time():.9f},{total['anon']},{total['file']},{total['current']},{cores_busy:.3f},{container_cpu:.3f},{max(0.0, cores_busy - container_cpu):.3f},{total['swap']},{load1},{cc}" + "".join(f",{r['anon']}" for r in each[1:]) + "\n")
             f.flush()
             nxt += interval
             time.sleep(max(0.0, nxt - time.monotonic()))
