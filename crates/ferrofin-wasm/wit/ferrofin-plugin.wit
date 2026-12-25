@@ -85,7 +85,9 @@ interface types {
         headers: list<tuple<string, string>>,
         /// The request body (the host caps it at 1 MiB).
         body: option<list<u8>>,
-        /// The authenticated caller's user id, when there is one.
+        /// The authenticated caller's user id, when there is one. An anonymous
+        /// caller and an API key have none, and `query-items` with `none` asks
+        /// for the whole server.
         user-id: option<string>,
         /// Whether the caller is an administrator (or an API key).
         is-admin: bool,
@@ -341,10 +343,18 @@ interface types {
         search-term: option<string>,
         /// Maximum number of rows (the host caps this at 1000 per call).
         limit: option<u32>,
-        /// Scope the query to this user (canonical UUID string): enables the
-        /// per-user fields on item-summary, the per-user filters below, and
-        /// the user's parental-rating limits. Typically forwarded from
-        /// `plugin-request.user-id`.
+        /// Scope the query to this user (canonical UUID string): only the
+        /// items the user may open are returned, by library access and
+        /// parental limits, whatever `ids`, `parent-id` and the other filters
+        /// ask for, and a parent they may not open answers like a missing one,
+        /// with no items. Enables the per-user fields on item-summary and the
+        /// per-user filters below. An empty string is an error.
+        ///
+        /// `none` is the server's own view: every library, no parental limits.
+        /// The `user-id` of a `plugin-request` is `none` for an anonymous
+        /// caller (and for an API key, which acts as an administrator): a
+        /// plugin that forwards it answers them for the whole server, so
+        /// refuse an anonymous caller first.
         user-id: option<string>,
         /// Per-user filter: only played (`true`) / unplayed (`false`) items.
         is-played: option<bool>,
@@ -361,7 +371,8 @@ interface types {
         /// Sort descending (ignored when `sort-by` is unset).
         sort-descending: bool,
         /// Fetch exactly these item ids (canonical UUID strings); other
-        /// filters still apply. Empty = no id restriction.
+        /// filters still apply, `user-id` among them. Empty = no id
+        /// restriction.
         ids: list<string>,
     }
 
