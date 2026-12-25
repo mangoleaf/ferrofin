@@ -1765,7 +1765,8 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    record_stream and settle_timer \
                    (RecordingsManager.RecordStream: a stop settles Completed; any other failure \
                    retries in RETRY_INTERVAL_SECONDS while UtcNow < EndDate and RetryCount < \
-                   MAX_RETRY_COUNT, and a non-empty partial file stays). Compared with \
+                   MAX_RETRY_COUNT, unless the timer was cancelled meanwhile (the divergence on \
+                   DELETE /LiveTv/Timers/{timerId}), and a non-empty partial file stays). Compared with \
                    RecordFromMediaSource, CopyUntilCancelled and RecordStream at the pinned v12.4 \
                    tag.",
         date: "2026-11-11",
@@ -7798,8 +7799,14 @@ pub const VERIFIED: &[Verified] = &[
                cancel_recording for RecordingsManager.CancelRecording) → relay_timer_events, to \
                the sessions of the users holding EnableLiveTvAccess (RecordingNotifier.SendMessage: \
                ferrofin-core session_manager.rs send_message_to_sessions_with_permission)",
-        date: "2026-12-24",
+        date: "2026-12-25",
         divergences: &[
+            "A timer cancelled between its fire and the start of its capture, or as a failed \
+         capture is about to retry, stays cancelled and is not recorded (update_uncancelled_timer \
+         in start_capture and settle_timer); a showing of a series timer keeps its Cancelled \
+         entry when nothing was recorded. Upstream's RecordStream puts the timer back \
+         (OnStarted's and the retry's AddOrUpdate) and records it, and its Delete drops that \
+         entry, so the next guide refresh schedules the showing again. Jellyfin bug not ported.",
             "TimerCancelled carries the timer's own Id, as Ferrofin's TimerCreated does. \
          Upstream's default service relays its external id for both \
          (OnEmbyTvTimerCancelled, OnEmbyTvTimerCreated), so jellyfin-web's onTimerCancelled \
@@ -7832,6 +7839,10 @@ pub const VERIFIED: &[Verified] = &[
                the stored listing id, as stored without one)",
         date: "2026-11-26",
         divergences: &[
+            "A guide refresh keeps a timer whose programme left the guide while its capture starts \
+         or runs, and one that is over while its capture starts (refresh_timer). Upstream's \
+         RefreshTimers deletes both, and they are gone from the list until the capture's next \
+         AddOrUpdate. Jellyfin bug not ported.",
             "A channelId or seriesTimerId that is no GUID matches no timer; upstream's new Guid \
          throws a FormatException, a 500. Jellyfin bug not ported.",
             "A seriesTimerId naming the id an empty series timer id hashes to (the new-timer \
