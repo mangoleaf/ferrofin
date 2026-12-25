@@ -329,6 +329,12 @@ fn refuse_file(target: &Path) -> Result<()> {
 /// only some databases have when `source` has them.
 async fn create(path: &Path, source: &Shape, adopted: bool) -> Result<SqliteConnection> {
     crate::init_sqlite();
+    // It holds password hashes and tokens, and SQLite would create it for everybody
+    // to read. It opens an empty file as a new database and keeps its mode.
+    ferrofin_util::file_helper::create_private(path).map_err(|error| DbError::Backup {
+        path: path.display().to_string(),
+        source: error,
+    })?;
     // Nothing reads the file before it is whole and on the disk
     // (`publish_snapshot`), so SQLite need not protect it against a crash. The
     // foreign keys are checked at the end, over all rows.

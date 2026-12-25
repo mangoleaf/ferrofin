@@ -428,7 +428,10 @@ them.
 - A text longer than about 2,700 bytes may not fit one of PostgreSQL's indexes. On the way to
   PostgreSQL the command warns about each such column and tries; if PostgreSQL refuses the row, the
   copy stops and names it.
-- Run it as the user the server runs as, who then owns the new SQLite file.
+- Run it as the user the server runs as, who then owns the new SQLite file. Only the owner can
+  read or write that file, since it holds password hashes and tokens. After a copy as another user
+  (with `sudo`, say, or in a container that runs as root), give the file to the server's user with
+  `chown` before you start the server.
 
 Only the database is copied. Everything else, such as artwork and settings files, stays in the data
 directory, which the server needs with either database.

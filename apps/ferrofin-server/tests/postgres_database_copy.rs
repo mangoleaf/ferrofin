@@ -4,6 +4,7 @@
 //! What the copy does to the rows is tested in ferrofin-db
 //! (`copy/tests/postgres.rs`).
 
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -333,6 +334,10 @@ async fn an_install_moves_to_postgresql_and_back() {
         "{text}"
     );
     assert!(!data_dir.join("ferrofin.db.partial").exists());
+    let mode = std::fs::metadata(&database)
+        .expect("metadata")
+        .permissions();
+    assert_eq!(mode.mode() & 0o777, 0o600, "its owner's alone");
     assert_eq!(
         differing(&before, &database).await,
         Vec::<String>::new(),
