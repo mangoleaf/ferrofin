@@ -37,14 +37,7 @@ const PENDING_RUNS: &str = "postgres_pending_runs.txt";
 /// The texts that are bound with two lists of types for now, with the file of one of
 /// the calls: a log without a statement of that file cannot show that the text is bound
 /// in one way now.
-const TWO_LISTS: &[(&str, &str)] = &[
-    // Until every integer goes to PostgreSQL as 64 bits (gl-642). `logged` then has to
-    // read `I32` as a bigint.
-    (
-        "crates/ferrofin-core/src/item_persistence_service.rs",
-        r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType") VALUES ($1, $2, $3, $4)"#,
-    ),
-];
+const TWO_LISTS: &[(&str, &str)] = &[];
 
 /// The function that line `line` of a file is in, empty where it is in none. `trees`
 /// has no test code, so the answer for a line of it is `None`.
@@ -91,8 +84,8 @@ fn logged(line: &str) -> Call {
     let binds = line["binds"].as_array().expect("the binds").iter();
     let binds = binds.map(|kind| match kind.as_str() {
         Some("Bool") => Some("boolean"),
-        Some("I32") => Some("integer"),
-        Some("I64") => Some("bigint"),
+        // Every integer goes to PostgreSQL as 64 bits.
+        Some("I32" | "I64") => Some("bigint"),
         Some("F64") => Some("double precision"),
         Some("Text") => Some("text"),
         Some("Bytes") => Some("bytea"),

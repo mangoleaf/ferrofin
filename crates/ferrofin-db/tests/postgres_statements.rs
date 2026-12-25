@@ -269,7 +269,8 @@ async fn session(pool: &sql::Pool) -> i32 {
 
 /// Ends the session `pid`, as a restart of the database server does.
 async fn terminate(db: &Database, pid: i32) {
-    let ended: bool = query_scalar("SELECT pg_terminate_backend($1, 5000)")
+    // Every integer is bound as 64 bits, which this function does not take.
+    let ended: bool = query_scalar("SELECT pg_terminate_backend($1::integer, 5000)")
         .bind(pid)
         .fetch_one(db.pool())
         .await
@@ -505,6 +506,44 @@ async fn values_round_trip() {
     assert_eq!(row.get::<i64, _>("c"), 1 << 40);
     assert_eq!(row.try_get::<String, _>(4).expect("text"), "é");
     assert!(row.try_get::<i64, _>("e").is_err(), "text is no number");
+}
+
+/// One text binds an `i32` here and an `i64` there on one connection, whichever
+/// comes first, the `i32` NULL too.
+#[tokio::test]
+async fn one_text_takes_either_integer() {
+    type Bound = fn(&'static str) -> sql::Query<'static>;
+    let Some((_database, db, _)) =
+        two_servers(&["CREATE TABLE n (a INTEGER, b BIGINT, c INTEGER)"]).await
+    else {
+        return;
+    };
+    let narrow: Bound = |text| query(text).bind(-7_i32).bind(i32::MAX).bind(None::<i32>);
+    let wide: Bound = |text| {
+        query(text)
+            .bind(-7_i64)
+            .bind(i64::from(i32::MAX))
+            .bind(3_i64)
+    };
+    let mut conn = db.writer().acquire().await.expect("connection");
+    for (text, binds) in [
+        ("INSERT INTO n VALUES ($1, $2, $3)", [narrow, wide]),
+        (
+            "INSERT INTO n (a, b, c) VALUES ($1, $2, $3)",
+            [wide, narrow],
+        ),
+    ] {
+        for bind in binds {
+            bind(text).execute(&mut conn).await.expect(text);
+        }
+    }
+    drop(conn);
+    for stored in [
+        "SELECT count(*) FROM n WHERE a = -7 AND b = 2147483647 AND c IS NULL",
+        "SELECT count(*) FROM n WHERE a = -7 AND b = 2147483647 AND c = 3",
+    ] {
+        assert_eq!(number(&db, stored).await, 2, "{stored}");
+    }
 }
 
 /// PostgreSQL's text holds no NUL, and U+FFFD stands for it. As on SQLite, a value

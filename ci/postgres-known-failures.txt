@@ -2,22 +2,3 @@
 # scripts/postgres-suite.py compares a run with this list. It only gets shorter: a test that fails
 # and is not on it fails the run, and so does one on it that passes or is gone. `--write` takes those
 # off after a run of any part of the tests, and never adds one.
-ferrofin-core::library_scan_folder_lane a_folder_refresh_stopped_anywhere_loses_no_member::case_1_the_playlists_own  # two integer types bound to one text (gl-642)
-ferrofin-core::library_scan_folder_lane a_folder_refresh_stopped_anywhere_loses_no_member::case_2_the_other  # two integer types bound to one text (gl-642)
-ferrofin-core::library_scan_folder_lane a_folder_refreshed_anywhere_in_a_scan_ends_as_a_plain_scan_leaves_it::case_1_show_on_a_rescan  # two integer types bound to one text (gl-642)
-ferrofin-core::library_scan_folder_lane a_folder_refreshed_anywhere_in_a_scan_ends_as_a_plain_scan_leaves_it::case_2_show_on_a_first_scan  # two integer types bound to one text (gl-642)
-ferrofin-core::library_scan_folder_lane a_folder_refreshed_anywhere_in_a_scan_ends_as_a_plain_scan_leaves_it::case_3_season_on_a_first_scan  # two integer types bound to one text (gl-642)
-ferrofin-core::library_scan_folder_lane a_folder_refreshed_anywhere_in_a_scan_ends_as_a_plain_scan_leaves_it::case_4_season_and_then_its_show  # two integer types bound to one text (gl-642)
-ferrofin-core::library_scan_folder_lane a_folder_refreshed_anywhere_in_a_scan_ends_as_a_plain_scan_leaves_it::case_5_location_on_a_rescan  # two integer types bound to one text (gl-642)
-ferrofin-core::library_scan_folder_lane a_folder_refreshed_anywhere_in_a_scan_ends_as_a_plain_scan_leaves_it::case_6_artist_on_a_first_scan  # two integer types bound to one text (gl-642)
-ferrofin-core::library_scan_folder_lane a_folder_refreshed_anywhere_in_a_scan_ends_as_a_plain_scan_leaves_it::case_7_album_on_a_rescan  # two integer types bound to one text (gl-642)
-ferrofin-core::library_scan_folder_lane a_folder_refreshed_anywhere_in_a_scan_ends_as_a_plain_scan_leaves_it::case_8_album_on_a_first_scan  # two integer types bound to one text (gl-642)
-ferrofin-core::library_scan_folder_lane a_playlist_refreshed_anywhere_in_a_first_scan_keeps_every_member::playlist_1_0::stopped_1_false  # two integer types bound to one text (gl-642)
-ferrofin-core::library_scan_folder_lane a_playlist_refreshed_anywhere_in_a_first_scan_keeps_every_member::playlist_1_0::stopped_2_true  # two integer types bound to one text (gl-642)
-ferrofin-core::library_scan_folder_lane a_playlist_refreshed_anywhere_in_a_first_scan_keeps_every_member::playlist_2_1::stopped_1_false  # two integer types bound to one text (gl-642)
-ferrofin-core::library_scan_folder_lane a_playlist_refreshed_anywhere_in_a_first_scan_keeps_every_member::playlist_2_1::stopped_2_true  # two integer types bound to one text (gl-642)
-ferrofin-core::library_scan_folder_lane a_scan_stopped_while_it_serves_a_folder_loses_nothing::case_1_show_on_a_rescan  # two integer types bound to one text (gl-642)
-ferrofin-core::library_scan_folder_lane a_scan_stopped_while_it_serves_a_folder_loses_nothing::case_2_show_on_a_first_scan  # two integer types bound to one text (gl-642)
-ferrofin-core::library_scan_folder_lane a_scan_stopped_while_it_serves_a_folder_loses_nothing::case_3_album_on_a_rescan  # two integer types bound to one text (gl-642)
-ferrofin-core::library_scan_folder_lane a_scan_stopped_while_it_serves_a_folder_loses_nothing::case_4_album_on_a_first_scan  # two integer types bound to one text (gl-642)
-ferrofin-core::library_scan_folder_lane a_scan_stopped_while_it_serves_a_folder_loses_nothing::case_5_other_album_on_a_first_scan  # two integer types bound to one text (gl-642)
