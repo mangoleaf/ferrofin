@@ -4511,6 +4511,10 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         Ok(())
     }
 
+    async fn gather_statistics(&self) -> Result<(), ServiceError> {
+        Ok(self.db.gather_statistics().await?)
+    }
+
     async fn version_links(&self, primary: Uuid) -> Result<Vec<(Uuid, i32)>, ServiceError> {
         let rows: Vec<(String, i32)> = sql::query_as(
             r#"SELECT "ChildId", "ChildType" FROM "LinkedChildren"

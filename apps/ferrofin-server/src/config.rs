@@ -223,6 +223,7 @@ struct FileConfig {
     admin_password: Option<String>,
     db_pool: Option<DbPoolFileValue>,
     db_statement_cache: Option<u32>,
+    db_statistics_after_items: Option<u32>,
     item_values_write_chunk: Option<u32>,
     enable_metrics: Option<bool>,
     disable_extensions: Option<bool>,
@@ -692,6 +693,15 @@ pub struct Config {
     /// `FERROFIN_DB_STATEMENT_CACHE` env > `db_statement_cache` in
     /// `config.toml` > default; must be within [`STATEMENT_CACHE_RANGE`].
     pub db_statement_cache: Option<u32>,
+
+    /// How many items new to a library a scan stores before it has PostgreSQL
+    /// gather the statistics by which it plans the lists of artists, genres and
+    /// studios. A library that gets fewer in a scan has none gathered. SQLite has
+    /// no use for it. Resolved `FERROFIN_DB_STATISTICS_AFTER_ITEMS` env >
+    /// `db_statistics_after_items` in `config.toml` >
+    /// [`ferrofin_core::library_scan::DEFAULT_STATISTICS_AFTER_ITEMS`], clamped to
+    /// [`DB_STATISTICS_AFTER_ITEMS_RANGE`] with a warning.
+    pub db_statistics_after_items: u32,
 
     /// How many items' genre, studio, tag and artist links (`ItemValues`) one
     /// database transaction rewrites when an edit saves many items at once (a
@@ -1339,6 +1349,15 @@ impl Config {
 
         let db_pool = resolve_db_pool(env, file.db_pool)?;
         let db_statement_cache = resolve_statement_cache(env, file.db_statement_cache)?;
+        let db_statistics_after_items = resolve_clamped(
+            env,
+            "FERROFIN_DB_STATISTICS_AFTER_ITEMS",
+            "db_statistics_after_items",
+            file.db_statistics_after_items,
+            ferrofin_core::library_scan::DEFAULT_STATISTICS_AFTER_ITEMS,
+            DB_STATISTICS_AFTER_ITEMS_RANGE,
+            "items",
+        );
         let item_values_write_chunk = resolve_clamped(
             env,
             "FERROFIN_ITEM_VALUES_WRITE_CHUNK",
@@ -1433,6 +1452,7 @@ impl Config {
             database,
             db_pool,
             db_statement_cache,
+            db_statistics_after_items,
             item_values_write_chunk,
             enable_metrics: parse_bool_var(env, "FERROFIN_ENABLE_METRICS").or(file.enable_metrics),
             disable_extensions: parse_bool_var(env, "FERROFIN_DISABLE_EXTENSIONS")
@@ -1936,6 +1956,7 @@ impl Config {
             database: DatabaseSettings::default(),
             db_pool: None,
             db_statement_cache: None,
+            db_statistics_after_items: ferrofin_core::library_scan::DEFAULT_STATISTICS_AFTER_ITEMS,
             item_values_write_chunk:
                 ferrofin_core::library_manager::DEFAULT_ITEM_VALUES_WRITE_CHUNK,
             enable_metrics: None,
@@ -2051,6 +2072,12 @@ pub const PLAYBACK_METRICS_QUEUE_RANGE: RangeInclusive<u32> = 64..=65_536;
 /// transaction per item's links, to 5000, about 2.5 s of writer hold at the debug
 /// build's measured 0.5 ms per item, well inside the 30 s other writers wait.
 pub const ITEM_VALUES_WRITE_CHUNK_RANGE: RangeInclusive<u32> = 1..=5_000;
+
+/// The items new to a library that a scan stores before PostgreSQL gathers
+/// statistics (`db_statistics_after_items`; owner decision, gl-2320): with much fewer
+/// PostgreSQL has too little to learn from, with more the lists stay slow for longer
+/// and more libraries are too small to have any gathered.
+pub const DB_STATISTICS_AFTER_ITEMS_RANGE: RangeInclusive<u32> = 100..=2_000;
 
 /// The seconds between process-metric samples (`metrics_sample_interval`).
 pub const METRICS_SAMPLE_INTERVAL_RANGE: RangeInclusive<u32> = 1..=300;
@@ -4292,6 +4319,40 @@ mod tests {
         assert!(cfg.load_warnings.is_empty(), "{:?}", cfg.load_warnings);
     }
 
+    /// gl-2320: a scan gathers statistics after 500 items, the file sets another
+    /// number, the variable beats the file, and a value outside 100 to 2000 is
+    /// clamped with a warning naming the setting.
+    #[test]
+    fn db_statistics_after_items_defaults_env_beats_file_and_clamps() {
+        let unset = Config::load_from(Cli::default(), &FakeEnv::new()).unwrap();
+        assert_eq!(unset.db_statistics_after_items, 500);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "db_statistics_after_items = 1000\n").unwrap();
+        let cli = Cli {
+            config_file: Some(path),
+            ..Cli::default()
+        };
+        let cfg = Config::load_from(cli.clone(), &FakeEnv::new()).unwrap();
+        assert!(cfg.load_warnings.is_empty(), "{:?}", cfg.load_warnings);
+        assert_eq!(cfg.db_statistics_after_items, 1_000);
+
+        for (value, used, warnings) in [("100", 100, 0), ("0", 100, 1), ("2001", 2_000, 1)] {
+            let env = FakeEnv::new().with("FERROFIN_DB_STATISTICS_AFTER_ITEMS", value);
+            let cfg = Config::load_from(cli.clone(), &env).unwrap();
+            assert_eq!(cfg.db_statistics_after_items, used, "{value}");
+            assert_eq!(cfg.load_warnings.len(), warnings, "{:?}", cfg.load_warnings);
+            assert!(
+                cfg.load_warnings
+                    .iter()
+                    .all(|w| w.contains("FERROFIN_DB_STATISTICS_AFTER_ITEMS")),
+                "{:?}",
+                cfg.load_warnings
+            );
+        }
+    }
+
     /// gl-1320: the item-values write chunk defaults to the library
     /// manager's 500, the file sets it, the variable beats the file, and a
     /// value outside 1 to 5000 is clamped with a warning naming the setting.
@@ -5198,6 +5259,11 @@ row_cache_ttl_secs = 10
                 "item_values_write_chunk",
                 ferrofin_core::library_manager::DEFAULT_ITEM_VALUES_WRITE_CHUNK,
                 ITEM_VALUES_WRITE_CHUNK_RANGE,
+            ),
+            (
+                "db_statistics_after_items",
+                ferrofin_core::library_scan::DEFAULT_STATISTICS_AFTER_ITEMS,
+                DB_STATISTICS_AFTER_ITEMS_RANGE,
             ),
             (
                 "shutdown_timeout_secs",

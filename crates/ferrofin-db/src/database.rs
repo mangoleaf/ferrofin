@@ -1453,6 +1453,38 @@ impl Database {
         Ok(())
     }
 
+    /// Has PostgreSQL gather statistics (`ANALYZE`) on the tables that the lists of
+    /// artists, genres and studios read. While its statistics do not know a library's
+    /// items, PostgreSQL expects a handful, and tries every name on every item: a list
+    /// takes seconds. Autovacuum gathers them a minute or more after the rows came,
+    /// and leaves a library out that is small beside the rest of the database.
+    ///
+    /// It has a connection of its own and takes no lock that a write waits for. A
+    /// table that autovacuum or another server is at work on is skipped. On SQLite it
+    /// does nothing: Ferrofin's query plans count on SQLite having no statistics.
+    ///
+    /// # Errors
+    /// As [`Database::optimize`].
+    pub async fn gather_statistics(&self) -> Result<()> {
+        let (Pool::Postgres(writer) | Pool::PostgresWriter(writer)) = &self.writer else {
+            return Ok(());
+        };
+        if writer.is_closed() {
+            return Err(sqlx::Error::PoolClosed.into());
+        }
+        let started = std::time::Instant::now();
+        let mut conn = crate::postgres::open(&writer.connect_options()).await?;
+        sqlx::query(r#"ANALYZE (SKIP_LOCKED) "BaseItems", "ItemValues", "ItemValuesMap""#)
+            .execute(&mut conn)
+            .await?;
+        sqlx::Connection::close(conn).await?;
+        tracing::info!(
+            elapsed_ms = started.elapsed().as_millis(),
+            "ANALYZE of the library's tables finished"
+        );
+        Ok(())
+    }
+
     /// Whether [`Database::close`] has run.
     #[must_use]
     pub fn is_closed(&self) -> bool {

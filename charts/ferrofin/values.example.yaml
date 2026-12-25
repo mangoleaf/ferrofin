@@ -231,6 +231,10 @@ ferrofin:
     # Each connection of the pool keeps its own, so a larger value costs memory
     # on every connection: 150 held 6-13 MiB more than 100 on an 8-core server.
     # FERROFIN_DB_STATEMENT_CACHE: "150"
+    # On PostgreSQL only: how many items a library scan adds to a library before
+    # PostgreSQL gathers statistics about the data (100-2000, default 500). Until it
+    # has, the lists of artists, genres and studios can take several seconds.
+    # FERROFIN_DB_STATISTICS_AFTER_ITEMS: "500"
     # Items whose genre, studio, tag and artist links one database transaction
     # rewrites when a metadata edit saves many at once (1-5000, default 500). A
     # smaller value holds the database writer for shorter stretches; "1" writes

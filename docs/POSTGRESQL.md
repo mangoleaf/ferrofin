@@ -46,8 +46,9 @@ an item, person, genre or studio, because each is stored twice, once for sorting
 - **A user that owns that database.** Ferrofin creates and changes its tables itself.
 - **Enough connections.** Ferrofin opens up to `FERROFIN_DB_POOL` connections to read (one per CPU
   core by default) and one to write. A backup and the "Optimize database" task open one more each
-  while they run, and during a Kubernetes rolling update there are two servers. PostgreSQL allows
-  100 connections in all by default (`max_connections`).
+  while they run, as does a library scan for a moment, when it has added many items. During a
+  Kubernetes rolling update there are two servers. PostgreSQL allows 100 connections in all by
+  default (`max_connections`).
 - **No `PGHOST`, `PGPASSWORD` or other variables of PostgreSQL's own clients** where Ferrofin runs
   ([the list](CONFIG.md#database)). It does not start with them.
 - **A short way to the PostgreSQL server.** Every query crosses the network between the two, and a

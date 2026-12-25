@@ -491,12 +491,13 @@ impl ScheduledTask for DeleteTranscodeFileTask {
 /// Accepted divergence (owner decision, 2026-11-11): Jellyfin 12.x's
 /// `OptimizeAsync` also runs a full `ANALYZE` (under `analysis_limit=0`, once
 /// the library holds items), as its `RefreshDatabaseStatisticsPostScanTask`
-/// does after every library scan, and Ferrofin deliberately does neither. Its
-/// plan pins and `EXPLAIN QUERY PLAN` tests assume the planner has no
-/// statistics (`sqlite_stat1` never exists). `PRAGMA optimize` is not run
+/// does after every library scan, and on SQLite Ferrofin deliberately does
+/// neither. Its plan pins and `EXPLAIN QUERY PLAN` tests assume the planner has
+/// no statistics (`sqlite_stat1` never exists). `PRAGMA optimize` is not run
 /// either: it analyses every populated, indexed table that has none.
 /// Statistics an earlier version left behind are dropped at boot
-/// (`ferrofin-db`'s `Database::connect_tuned`).
+/// (`ferrofin-db`'s `Database::connect_tuned`). On PostgreSQL a scan that
+/// fills a library gathers them ([`Database::gather_statistics`]).
 ///
 /// Accepted divergence (owner decision, 2026-11-19): upstream's
 /// `ExecuteAsync` catches whatever `RunScheduledOptimisation` throws and only
@@ -1396,6 +1397,8 @@ mod tests {
             ["recent"],
             "the run went through"
         );
+        // What a scan calls once it has filled a library does nothing on SQLite either.
+        db.gather_statistics().await.expect("nothing to do");
         assert_eq!(test_rows::stat_tables(&db).await, Vec::<String>::new());
     }
 
