@@ -34,6 +34,7 @@ ffmpeg/ffprobe are auto-discovered on `$PATH`; without them only transcoding is 
 cargo fmt --all --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo nextest run --workspace          # + cargo test --workspace --doc for doctests
+scripts/postgres-suite.py --workspace  # the same tests on PostgreSQL; needs a server (below)
 cargo deny --locked check              # advisories, licenses, bans, sources (deny.toml)
 cargo deny --manifest-path examples/wasm-hello/Cargo.toml --locked check   # the same for the WASM guest
 cargo machete apps crates              # declared but unused dependencies
@@ -174,19 +175,28 @@ tests: scaffolding, not code under test, so it never counts toward the 80%.
 For `ferrofin-db` CI adds a second run, of its PostgreSQL tests against a server, and
 gates the two together. To do the same here, start one and name it in
 `FERROFIN_TEST_DATABASE_URL`; `scripts/coverage-gate.sh rest` then measures it as CI does,
-with the other crates of that shard. The PostgreSQL tests alone:
+with the other crates of that shard.
+
+CI also runs what `cargo nextest run --workspace` runs on PostgreSQL. To do the same for
+one crate (`--workspace` takes all, and a test's name narrows it down):
 
 ```bash
 docker run -d --name ferrofin-pg --memory 1g -p 127.0.0.1:15432:5432 \
-  -e POSTGRES_PASSWORD=test postgres:17-alpine -c max_connections=300
+  -e POSTGRES_PASSWORD=test postgres:17-alpine -c max_connections=300 -c fsync=off
 FERROFIN_TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:15432/postgres \
-  scripts/postgres-tests.sh
+  scripts/postgres-suite.py -p ferrofin-core
 ```
 
-A test that needs a server lives in a test binary named `postgres*` or in a module named
-`postgres`, where the script finds it. In an ordinary run, without the variable, it passes
-without testing anything. Set the variable for these alone: `test_db()`, `file_db()` and
-the tests' servers open PostgreSQL then, in every crate.
+With the variable set, `test_db()`, `file_db()` and the tests' servers open PostgreSQL, so
+set it for one command and do not export it: a plain `cargo nextest run` would fail in the
+tests of SQLite. The script fails for a test that fails and is not in
+`ci/postgres-known-failures.txt`, and for a listed one that passes: take that off the list
+(`--write` does). Never add one: fix the test or what it found. Only a test of SQLite itself
+(a query plan, a migration, adoption) goes on `ci/postgres-sqlite-only.txt`, with its reason.
+
+A test that cannot run without a server lives in a test binary named `postgres*` or in a
+module named `postgres`: by that name the script counts them, and the coverage run picks
+`ferrofin-db`'s. In an ordinary run it passes without testing anything.
 
 SQL that is put together at run time is checked when a test runs it on SQLite. A debug build
 panics when one of the server's has no PostgreSQL text ("no PostgreSQL text for …"). With
@@ -295,8 +305,8 @@ creates what the SQLite chain up to `0064` leaves. From there on:
   boot tries again (`postgres/schema.rs` has the numbers). A migration keeps the locks it
   already has while it waits for the next one, so change one table per migration where you can.
   No file may start with `-- no-transaction`, so `CREATE INDEX CONCURRENTLY` is out.
-- **Run the PostgreSQL tests** (`scripts/postgres-tests.sh`, above): without a server they pass
-  without testing anything.
+- **Run the tests on PostgreSQL too** (`scripts/postgres-suite.py`, above): those that need a
+  server pass without testing anything when there is none.
 
 ## Commits: Conventional Commits + sign-off
 

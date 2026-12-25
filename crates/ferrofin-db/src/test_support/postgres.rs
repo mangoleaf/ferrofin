@@ -6,7 +6,7 @@
 //! docker run -d --name ferrofin-pg --memory 1g -p 127.0.0.1:15432:5432 \
 //!     -e POSTGRES_PASSWORD=test postgres:17-alpine -c max_connections=300 -c fsync=off
 //! FERROFIN_TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:15432/postgres \
-//!     scripts/postgres-tests.sh
+//!     scripts/postgres-suite.py -p ferrofin-db
 //! ```
 //!
 //! Of the URL only the host, the port, the login (written plainly, not
@@ -16,12 +16,13 @@
 //! `fsync`, creating a database is quick on a busy disk too.
 //!
 //! With the variable set, [`test_db`](super::test_db) and
-//! [`file_db`](super::file_db) open a PostgreSQL database too, so a test that
-//! uses them fails until every statement it runs is ported: hence the script,
-//! which runs only the tests below.
+//! [`file_db`](super::file_db) open a PostgreSQL database too. The script
+//! compares what then fails with two lists: `ci/postgres-known-failures.txt`
+//! and, for the tests of SQLite itself, `ci/postgres-sqlite-only.txt`.
 //!
-//! A test that needs a server lives in a test binary named `postgres*` or in a
-//! module named `postgres`, where the script finds it. It asks for
+//! A test that cannot run without a server lives in a test binary named
+//! `postgres*` or in a module named `postgres`: by that name the script counts
+//! them, and `scripts/coverage-gate.sh` runs this crate's. It asks for
 //! [`TestServer::from_env`], returns early on `None`, and creates what it needs:
 //!
 //! ```ignore

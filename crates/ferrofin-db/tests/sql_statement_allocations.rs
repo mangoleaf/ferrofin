@@ -5,8 +5,8 @@
 //! sqlx encodes each as it is bound. A second list of binds, a second copy of
 //! their text or a copy of the SQL would cost every point lookup of a request.
 //! This binary counts the heap allocations a lookup makes on its own thread,
-//! with its own global allocator, both ways, on one connection whose statement
-//! is already prepared.
+//! with its own global allocator, both ways, on one connection. The statement is
+//! already prepared there, but for `a_release_build_renders_nothing_on_sqlite`.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -71,8 +71,8 @@ static ALLOCATOR: Counting = Counting;
 /// How often each statement is run each way.
 const RUNS: usize = 101;
 
-/// The fewest runs whose median is trusted: about one run in a hundred allocates
-/// one more than the others that waited as often.
+/// The fewest runs whose median is trusted: now and then a run allocates one more
+/// than the others that waited as often.
 const ENOUGH: usize = 10;
 
 /// What one run of a statement did on this thread.
@@ -100,9 +100,9 @@ async fn counted(statement: impl Future<Output = ()>) -> Run {
 }
 
 /// The median allocations through sqlx and through the statement type, of the runs
-/// with the number of waits that both ways had most. A wait allocates too, and
-/// whether a run waits once or five times depends on how busy the machine is.
-fn usual(through_sqlx: &[Run], through_sql: &[Run]) -> (usize, usize) {
+/// with the number of waits that both ways had most. A wait for a row allocates too,
+/// and how often a run waits for one depends on how busy the machine is.
+fn usual(shape: &str, through_sqlx: &[Run], through_sql: &[Run]) -> (usize, usize) {
     let with = |runs: &[Run], waits| {
         let runs = runs.iter().filter(|run| run.waits == waits);
         let mut counts: Vec<usize> = runs.map(|run| run.allocations).collect();
@@ -119,10 +119,10 @@ fn usual(through_sqlx: &[Run], through_sql: &[Run]) -> (usize, usize) {
     let fewest = theirs.len().min(ours.len());
     assert!(
         fewest >= ENOUGH,
-        "only {fewest} runs of each way have the same number of waits"
+        "{shape}: only {fewest} runs of each way have the same number of waits"
     );
     let (theirs, ours) = (theirs[theirs.len() / 2], ours[ours.len() / 2]);
-    assert!(theirs > 0, "nothing was counted");
+    assert!(theirs > 0, "{shape}: nothing was counted");
     (theirs, ours)
 }
 
@@ -147,8 +147,8 @@ macro_rules! built {
     };
 }
 
-/// Runs each statement shape once and gives its allocations, its constructors
-/// taken from `$library` (`sqlx`, or the statement type's `sql`).
+/// Runs each statement shape once and gives what it did, its constructors taken
+/// from `$library` (`sqlx`, or the statement type's `sql`).
 macro_rules! run_shapes {
     ($library:ident, $pool:expr) => {{
         const BY_ID: &str = r#"SELECT "Name", "Id" FROM "Things" WHERE "Id" = ?1"#;
@@ -215,6 +215,9 @@ const SHAPES: [&str; 6] = [
 async fn database() -> (SqlitePool, sql::Pool) {
     let raw = SqlitePoolOptions::new()
         .max_connections(1)
+        // As on the server's pools. A wait for the ping allocates nothing, so runs that
+        // waited equally often would not allocate equally.
+        .test_before_acquire(false)
         .connect("sqlite::memory:")
         .await
         .expect("connect");
@@ -251,10 +254,11 @@ async fn a_release_build_renders_nothing_on_sqlite() {
             sql::AssertSqlSafe(sql)
         };
         let (theirs, ours) = (text(1), text(2));
+        // Owned ids: sqlx allocates twice for a borrowed one, which would hide a copy here.
         through_sqlx.push(
             counted(async {
                 let name: String = sqlx::query_scalar(theirs)
-                    .bind("id")
+                    .bind("id".to_owned())
                     .fetch_one(&raw)
                     .await
                     .expect("lookup");
@@ -265,7 +269,7 @@ async fn a_release_build_renders_nothing_on_sqlite() {
         through_sql.push(
             counted(async {
                 let name: String = sql::query_scalar(ours)
-                    .bind("id")
+                    .bind("id".to_owned())
                     .fetch_one(&pool)
                     .await
                     .expect("lookup");
@@ -274,7 +278,7 @@ async fn a_release_build_renders_nothing_on_sqlite() {
             .await,
         );
     }
-    let (theirs, ours) = usual(&through_sqlx, &through_sql);
+    let (theirs, ours) = usual("a first run", &through_sqlx, &through_sql);
     assert!(ours <= theirs, "{ours} allocations, {theirs} through sqlx");
 }
 
@@ -295,6 +299,7 @@ async fn a_statement_allocates_no_more_than_through_sqlx() {
     };
     for (index, shape) in SHAPES.into_iter().enumerate() {
         let (theirs, ours) = usual(
+            shape,
             &of_shape(&through_sqlx, index),
             &of_shape(&through_sql, index),
         );

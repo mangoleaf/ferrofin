@@ -36,7 +36,7 @@ SQLITE_ONLY = Path("ci/postgres-sqlite-only.txt")
 JUNIT = Path("target/nextest/postgres/junit.xml")
 WHOLE = {"--workspace", "--locked"}
 # The tests written for PostgreSQL alone: a whole run with fewer has lost some, to a rename for example.
-NEED_A_SERVER = 30  # 2026-12 has 64 in ferrofin-db alone
+NEED_A_SERVER = 140  # 2026-12 has 173
 
 
 def read_list(path):
@@ -88,7 +88,8 @@ def parse_results(junit):
 
 
 def needs_a_server(test):
-    """Whether it is in a test binary named `postgres*` or in a module named `postgres`."""
+    """Whether it is in a test binary named `postgres*` or in a module named `postgres`, as
+    coverage-gate.sh has it too."""
     binary, name = test
     return "::postgres" in binary or re.search(r"(^|::)postgres::", name) is not None
 
