@@ -192,7 +192,8 @@ set it for one command and do not export it: a plain `cargo nextest run` would f
 tests of SQLite. The script fails for a test that fails and is not in
 `ci/postgres-known-failures.txt`, and for a listed one that passes: take that off the list
 (`--write` does). Never add one: fix the test or what it found. Only a test of SQLite itself
-(a query plan, a migration, adoption) goes on `ci/postgres-sqlite-only.txt`, with its reason.
+that the variable still moves to PostgreSQL (a query plan, a start-up repair that PostgreSQL
+skips) goes on `ci/postgres-sqlite-only.txt`, with its reason.
 
 A test that cannot run without a server lives in a test binary named `postgres*` or in a
 module named `postgres`: by that name the script counts them, and the coverage run picks
