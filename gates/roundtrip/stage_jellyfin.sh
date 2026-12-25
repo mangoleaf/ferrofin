@@ -120,7 +120,7 @@ jellyfin_stage() {
       --out "$dst/probes.txt"
     mark Jellyfin "it serves every image, trickplay tile, subtitle and attachment its database lists"
     check reasons python3 "$HERE/backups.py" listed --base-url "$url" --data-dir "$dst/jellyfin"
-    mark Jellyfin "it lists the backup Jellyfin made"
+    mark Jellyfin "it lists the backup shaped as its own"
     window Jellyfin capture started captured "every row the gate's requests changed is explained"
     check reasons python3 "$HERE/api.py" scan --base-url "$url" --data-dir "$dst/jellyfin" --timeout "$SCAN_TIMEOUT"
     [ "$mark_from" != "${#why[@]}" ] ||

@@ -35,7 +35,7 @@ export_stage() {
     mark Export "its database has Jellyfin's schema, and its loss report every table of Ferrofin's that held rows"
     if [ "$kind" != scale ]; then   # its Ferrofin made none (stage_ferrofin.sh)
       check reasons python3 "$HERE/backups.py" exported --data-dir "$dst/ferrofin" --out "$dst/jellyfin"
-      mark Export "the backup Jellyfin made is in it, Ferrofin's own only in its source"
+      mark Export "the backup shaped as Jellyfin's is in it, Ferrofin's own only in its source"
     fi
   fi
   [ "${#why[@]}" = 0 ]

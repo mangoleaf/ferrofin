@@ -901,7 +901,7 @@ Jellyfin|no ERR or FTL after its startup outside the allowlist" ]
   FAKE_EXPORT=keeps-backups run run_gate "$TMP/w" --run-id backups --only 12.4-from-123
   [ "$status" -eq 1 ]
   [[ "$output" == *"FAIL  12.4-from-123  backups: the export's data/backups holds ['ferrofin-backup-1.zip', "* ]]
-  [ "$(failed "$TMP/w")" = "Export|the backup Jellyfin made is in it, Ferrofin's own only in its source" ]
+  [ "$(failed "$TMP/w")" = "Export|the backup shaped as Jellyfin's is in it, Ferrofin's own only in its source" ]
   run ! grep -q -- '--name rt-backups-[^ ]*-jellyfin' state/calls
 }
 

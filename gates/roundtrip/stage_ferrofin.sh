@@ -121,7 +121,7 @@ ferrofin_stage() {
     [ -s "$dst/oracle.txt" ] || [ "$mark_from" != "${#why[@]}" ] || why+=("the usage stage wrote no answers")
     mark Ferrofin "usage stage, then Ferrofin's answers"
     check reasons python3 "$HERE/backups.py" create --base-url "$url" --data-dir "$dst/ferrofin"
-    mark Ferrofin "a backup of its own beside one Jellyfin made"
+    mark Ferrofin "a backup of its own beside one shaped as Jellyfin's"
     [ -z "$database" ] || { connected_to_postgres; as_on_sqlite; }
   fi
   ferrofin_stop ferrofin.log
