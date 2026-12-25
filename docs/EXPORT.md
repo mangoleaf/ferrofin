@@ -128,7 +128,8 @@ was left behind and what to do about it:
   Ferrofin already did that work.
 - **Settings Jellyfin is not given**: Ferrofin's own settings, and every setting given in
   `config.toml`, a `FERROFIN_*` variable or a flag (except the MusicBrainz server and the
-  Studio Images repository, which are written into those plugins' settings).
+  Studio Images repository, which are written into those plugins' settings). Ferrofin's
+  configuration file, which can hold passwords and keys, is left out of the copy.
 - **Live TV**: the tuners, guide providers, timers and series timers written for Jellyfin,
   and every file and address Jellyfin's container must reach before its first guide refresh.
   A guide refresh that cannot read a tuner's channels deletes them, with their favourites,
@@ -139,14 +140,22 @@ was left behind and what to do about it:
   extensions registered are not written), where the plugin reads them; those not built into
   Jellyfin read them only once installed, from Jellyfin's catalogue or, for a third-party
   plugin, the repository its author publishes. Ferrofin's own plugins (Single Sign-On, WASM
-  plugins) have no counterpart, and their settings are not carried. Ferrofin never ran
-  Jellyfin's .NET plugins: install the ones you use again. A whole-number setting that holds a
-  fraction (an Intro Skipper offset saved by v1.6.0 or v1.6.1) is written rounded to the
-  nearest whole number and named here.
-- **Files and stored paths**: what was left out of the copy (Ferrofin's cache, logs and web
-  client) and why.
-- **Backups and scheduled tasks**: Ferrofin's backup archives, which Jellyfin cannot restore,
-  and the scheduled tasks, which keep the triggers Jellyfin had before adoption, or its defaults.
+  plugins) have no counterpart, so nothing in Jellyfin would read their settings or the data they
+  stored, which can hold passwords and keys: both are left out of the copy, and the report names
+  each such plugin.
+  Ferrofin never ran Jellyfin's .NET plugins: install the ones you use again. A whole-number
+  setting that holds a fraction (an Intro Skipper offset saved by v1.6.0 or v1.6.1) is written
+  rounded to the nearest whole number and named here.
+- **Files and stored paths**: what was left out of the copy and why: Ferrofin's cache, logs and
+  web client, and the copies of the database it took before it changed it
+  (`jellyfin.db.pre-ferrofin` among them), which stay in Ferrofin's data directory. So do the
+  leftovers of unfinished backups, restores and saves, which the report counts.
+- **Backups and scheduled tasks**: how many backups Ferrofin made in `data/backups`. They are left
+  out of the copy: Jellyfin cannot restore them, and they can hold a whole database and Ferrofin's
+  settings, with password hashes, tokens and passwords. They stay in Ferrofin's data directory,
+  and whoever deletes that directory deletes them. Backups that Jellyfin made before adoption are
+  copied. And the scheduled tasks, which keep the triggers Jellyfin had before adoption, or its
+  defaults.
 
 ## Start Jellyfin
 
