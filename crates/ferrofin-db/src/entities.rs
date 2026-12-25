@@ -58,7 +58,7 @@ mod tests {
     use crate::Database;
     use crate::sql;
     use crate::store::{datetime_to_db, guid_to_db};
-    use crate::test_support::{is_sqlite, test_db};
+    use crate::test_support::test_db;
 
     /// A fixed timestamp used across the round-trip fixtures.
     fn instant() -> chrono::DateTime<Utc> {
@@ -440,26 +440,25 @@ mod tests {
         let infinite = Uuid::from_u128(0x12);
         let finite = Uuid::from_u128(0x13);
         let beyond_float = Uuid::from_u128(0x14);
-        let (above, below) = if is_sqlite(&db) {
-            ("9e999", "-9e999")
-        } else {
-            ("'Infinity'", "'-Infinity'")
-        };
+        let (above, below) = (f64::INFINITY, f64::NEG_INFINITY);
         for (id, critic, community, lufs, gain) in [
             (infinite, above, below, above, below),
-            (beyond_float, "1e39", "-1e39", "1e39", "-1e39"),
-            (finite, "80.0", "7.5", "-14.0", "-3.5"),
+            (beyond_float, 1e39, -1e39, 1e39, -1e39),
+            (finite, 80.0, 7.5, -14.0, -3.5),
         ] {
-            sql::query(sql::AssertSqlSafe(format!(
+            sql::query(
                 r#"INSERT INTO "BaseItems" (
                     "Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie",
                     "IsRepeat", "IsSeries", "IsVirtualItem", "Type", "Name", "OwnerId",
                     "CriticRating", "CommunityRating", "LUFS", "NormalizationGain"
-                ) VALUES (?1, 0, 0, 0, 1, 0, 0, 0, 'Movie', 'Rated', ?2,
-                    {critic}, {community}, {lufs}, {gain})"#
-            )))
+                ) VALUES (?1, 0, 0, 0, 1, 0, 0, 0, 'Movie', 'Rated', ?2, ?3, ?4, ?5, ?6)"#,
+            )
             .bind(guid_to_db(id))
             .bind(guid_to_db(owner))
+            .bind(critic)
+            .bind(community)
+            .bind(lufs)
+            .bind(gain)
             .execute(db.writer())
             .await
             .expect("insert base item");

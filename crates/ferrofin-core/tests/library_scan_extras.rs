@@ -1320,9 +1320,13 @@ async fn duplicate_rows_both_played_fold_into_the_one_played_last() {
         (older, only, "2021-01-01 00:00:00", 4),
     ] {
         sql::query(
-            r#"INSERT OR REPLACE INTO "UserData" ("ItemId", "UserId", "CustomDataKey",
+            r#"INSERT INTO "UserData" ("ItemId", "UserId", "CustomDataKey",
                "IsFavorite", "LastPlayedDate", "PlayCount", "PlaybackPositionTicks", "Played")
-               VALUES (?1, ?2, ?3, 0, ?4, ?5, 0, 1)"#,
+               VALUES (?1, ?2, ?3, 0, ?4, ?5, 0, 1)
+               ON CONFLICT ("ItemId", "UserId", "CustomDataKey") DO UPDATE SET
+               "IsFavorite" = excluded."IsFavorite", "LastPlayedDate" = excluded."LastPlayedDate",
+               "PlayCount" = excluded."PlayCount", "Played" = excluded."Played",
+               "PlaybackPositionTicks" = excluded."PlaybackPositionTicks""#,
         )
         .bind(guid_to_db(item))
         .bind(guid_to_db(user))
