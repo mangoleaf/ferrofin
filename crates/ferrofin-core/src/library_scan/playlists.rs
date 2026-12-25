@@ -87,8 +87,8 @@ use unicode_normalization::UnicodeNormalization as _;
 use uuid::Uuid;
 
 use super::{
-    LaneRefresh, LibraryScanner, LocalNfo, PlanCtx, Planned, ScanPasses, ScanRun, entry_name,
-    file_stem, lock_late, off_runtime,
+    LaneRefresh, LibraryScanner, LocalNfo, PlanCtx, Planned, PriorityLane, ScanPasses, ScanRun,
+    entry_name, file_stem, lock_late, off_runtime,
 };
 
 /// `PlaylistResolver`'s directory marker, matched case-insensitively.
@@ -162,6 +162,9 @@ pub(super) struct DuePlaylist {
     pub(super) xml: Option<PlaylistXmlRead>,
     /// The `DateLastRefreshed` it is owed once its members are written.
     pub(super) stamp: Option<DateTime<Utc>>,
+    /// The edits recorded before its stored row was read
+    /// ([`PriorityLane::edit_mark`]).
+    pub(super) edit_mark: u64,
 }
 
 /// Whether a refresh with `options` replaces a playlist's members with what
@@ -431,6 +434,12 @@ impl LibraryScanner {
     /// `MetadataImport`, which `PlaylistXmlSaver` writes, where the library
     /// lets it.
     ///
+    /// `playlist.xml` is merged under the playlist's metadata lock, which
+    /// every change of a playlist holds until its file is written. A playlist
+    /// changed over the API since the file was read keeps that change: the
+    /// file would undo it, and give a user whose share was taken away their
+    /// access back.
+    ///
     /// # Errors
     ///
     /// [`ServiceError::Backend`] on a storage failure, which leaves the
@@ -442,8 +451,22 @@ impl LibraryScanner {
         &self,
         due: DuePlaylist,
         folders: &[VirtualFolderInfo],
+        edits: Option<&dyn PriorityLane>,
     ) -> Result<(), ServiceError> {
         let from_xml = due.xml.is_some();
+        let _metadata = match &self.metadata_savers {
+            Some(providers) if from_xml => Some(providers.lock_item_metadata(due.id).await),
+            _ => None,
+        };
+        if from_xml && edits.is_some_and(|lane| lane.edited_since(due.id, due.edit_mark)) {
+            tracing::debug!(item_id = %due.id, "playlist changed during its refresh: its playlist.xml is left unread");
+            if due.stamp.is_some() {
+                self.persistence
+                    .set_date_last_refreshed(due.id, due.stamp)
+                    .await?;
+            }
+            return Ok(());
+        }
         let (members, shares, from_file) = match due.xml {
             Some(xml) => (Some(xml.members), Some(xml.shares), false),
             None => off_runtime(|| {
