@@ -1,6 +1,6 @@
 //! The queries that PostgreSQL's text turns around find SQLite's rows: a recursive
-//! query with several parts that read it, the columns beside a `MIN`, and a page
-//! that gives a join its order.
+//! query with several parts that read it, the columns beside a `MIN`, a page that
+//! gives a join its order, and a join that looks up a user's rows.
 
 use std::fmt::Write as _;
 
@@ -62,6 +62,30 @@ impl Both {
         let found: Vec<String> = found.iter().map(|row| row.get("Id")).collect();
         assert_eq!(found, expected, "{sql} {args:?}");
         found
+    }
+
+    /// PostgreSQL has no statistics of these tables until [`Self::plan`] makes them.
+    async fn never_analyse_alone(&self) {
+        for table in ["BaseItems", "UserData"] {
+            let off = format!(r#"ALTER TABLE "{table}" SET (autovacuum_enabled = false)"#);
+            let done = sqlx::raw_sql(AssertSqlSafe(off));
+            let done = done.execute(&self.postgres.write).await;
+            done.expect("autovacuum off");
+        }
+    }
+
+    /// How PostgreSQL runs the statement, `analysed` first or as it is.
+    async fn plan(&self, sql: &str, args: &[&str], analysed: bool) -> Vec<String> {
+        if analysed {
+            let made = sqlx::raw_sql("ANALYZE").execute(&self.postgres.write).await;
+            made.expect("ANALYZE");
+        }
+        let explain = format!("EXPLAIN (COSTS OFF) {}", render(sql).expect("renders"));
+        let mut plan = sqlx::query_scalar(AssertSqlSafe(explain));
+        for arg in args {
+            plan = plan.bind(*arg);
+        }
+        plan.fetch_all(&self.postgres.read).await.expect("plan")
     }
 
     /// Adds items: each one's id, sort name, presentation key, parent and primary
@@ -365,5 +389,75 @@ async fn a_large_joined_page_keeps_its_order() {
             let found: Vec<String> = rows.iter().map(|row| row.get("Id")).collect();
             assert!(found == expected, "another order: {settings} {plan:#?}");
         }
+    }
+}
+
+/// The items by the day the user last played them or a version of them, as
+/// `SortBy=DatePlayed` sorts them (`translate_query.rs`).
+const BY_DATE_PLAYED: &str = r#"SELECT bi."Id" FROM "BaseItems" AS bi ORDER BY (
+        SELECT MAX(d."LastPlayedDate") FROM (
+            SELECT oud."LastPlayedDate" FROM "UserData" oud
+                WHERE oud."ItemId" = bi."Id" AND oud."UserId" = 'U'
+            UNION ALL
+            SELECT oud."LastPlayedDate" FROM "BaseItems" alt
+                CROSS JOIN "UserData" oud ON oud."ItemId" = alt."Id" AND oud."UserId" = 'U'
+                WHERE alt."PrimaryVersionId" = bi."Id") AS d) DESC, bi."Id""#;
+
+/// Enough items for PostgreSQL to choose the wrong plan when no rule prevents it.
+/// With 6,000 it chooses the right one.
+const MANY: usize = 15_000;
+
+/// A sort key that looks up the user's rows finds them by item, before PostgreSQL
+/// has analysed the tables and after, and never reads all of them for each item.
+#[tokio::test]
+async fn a_users_rows_are_looked_up_by_item() {
+    let Some(both) = Both::open().await else {
+        return;
+    };
+    both.never_analyse_alone().await;
+    let items: Vec<[String; 5]> = (0..MANY)
+        .map(|n| {
+            let null = || "NULL".to_owned();
+            // Every tenth is a version of the one before it.
+            let primary = if n % 10 == 9 {
+                format!("'I{:05}'", n - 1)
+            } else {
+                null()
+            };
+            [format!("'I{n:05}'"), null(), null(), null(), primary]
+        })
+        .collect();
+    both.add_items("library", &items).await;
+    both.write(
+        r#"INSERT INTO "Users" ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
+           "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
+           "EnableNextEpisodeAutoPlay", "EnableUserPreferenceAccess", "HidePlayedInLatest",
+           "InternalId", "InvalidLoginAttemptCount", "MaxActiveSessions", "MustUpdatePassword",
+           "PasswordResetProviderId", "PlayDefaultAudioTrack", "RememberAudioSelections",
+           "RememberSubtitleSelections", "RowVersion", "SubtitleMode", "SyncPlayAccess",
+           "Username", "NormalizedUsername")
+           VALUES ('U', '', 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, '', 1, 1, 1, 0, 0, 0, 'u', 'U')"#,
+        &[],
+    )
+    .await;
+    both.write(
+        r#"INSERT INTO "UserData" ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
+           "PlaybackPositionTicks", "Played", "LastPlayedDate")
+           SELECT "Id", 'U', "Id", 0, 1, 0, 1, '2026-01-01 00:00:0' || substr("Id", 6) FROM "BaseItems"
+           WHERE "Type" = 'library' ORDER BY "Id" LIMIT 1650"#,
+        &[],
+    )
+    .await;
+
+    // One more than were added: the schema has a placeholder item.
+    assert_eq!(both.ids(BY_DATE_PLAYED, &[]).await.len(), MANY + 1);
+    let by_item = |line: &&String| line.contains("Index Cond: ") && line.contains(r#""ItemId" = "#);
+    for analysed in [false, true] {
+        let plan = both.plan(BY_DATE_PLAYED, &[], analysed).await;
+        assert_eq!(
+            plan.iter().filter(by_item).count(),
+            2,
+            "{analysed} {plan:#?}"
+        );
     }
 }

@@ -57,6 +57,46 @@ fn refused(sql: &str) -> String {
     "SELECT a FROM t JOIN u ON u.b = t.b"
 )]
 #[case(
+    r#"SELECT MAX(ud.a) FROM t CROSS JOIN "UserData" ud ON ud."ItemId" = t.b AND ud."UserId" = ? WHERE t.c = ?"#,
+    r#"SELECT MAX(ud.a) FROM t CROSS JOIN LATERAL (SELECT * FROM "UserData" ud WHERE ud."ItemId" = t.b AND ud."UserId" = $1 OFFSET 0) AS ud WHERE t.c = $2"#
+)]
+#[case(
+    r#"SELECT 1 FROM t CROSS JOIN "UserData" AS ud ON ud."ItemId" = t.b LEFT JOIN u ON u.b = ud."ItemId""#,
+    r#"SELECT 1 FROM t CROSS JOIN LATERAL (SELECT * FROM "UserData" AS ud WHERE ud."ItemId" = t.b OFFSET 0) AS ud LEFT JOIN u ON u.b = ud."ItemId""#
+)]
+// Two in one statement, one of them the end of a subquery, a pin in the condition.
+#[case(
+    r#"SELECT (SELECT 1 FROM u CROSS JOIN "UserData" v ON v.a = u.a) FROM t CROSS JOIN "UserData" ud ON +ud.b = t.b GROUP BY t.a"#,
+    r#"SELECT (SELECT 1 FROM u CROSS JOIN LATERAL (SELECT * FROM "UserData" v WHERE v.a = u.a OFFSET 0) AS v) FROM t CROSS JOIN LATERAL (SELECT * FROM "UserData" ud WHERE ud.b = t.b OFFSET 0) AS ud GROUP BY t.a"#
+)]
+// What follows the condition stays outside, and so does what another rule adds there.
+#[case(
+    r#"INSERT OR IGNORE INTO t (a) SELECT ud.a FROM u CROSS JOIN "UserData" ud ON ud.b = u.b"#,
+    r#"INSERT INTO t (a) SELECT ud.a FROM u CROSS JOIN LATERAL (SELECT * FROM "UserData" ud WHERE ud.b = u.b OFFSET 0) AS ud ON CONFLICT DO NOTHING"#
+)]
+#[case(
+    r#"SELECT ud.a FROM t CROSS JOIN "UserData" ud ON ud.b = t.b UNION ALL SELECT ud.a FROM u CROSS JOIN "UserData" ud ON ud.b = u.b LIMIT 1"#,
+    r#"SELECT ud.a FROM t CROSS JOIN LATERAL (SELECT * FROM "UserData" ud WHERE ud.b = t.b OFFSET 0) AS ud UNION ALL SELECT ud.a FROM u CROSS JOIN LATERAL (SELECT * FROM "UserData" ud WHERE ud.b = u.b OFFSET 0) AS ud LIMIT 1"#
+)]
+// As before the rule: without an `ON`, without an alias, with more than an alias,
+// and a join SQLite's text does not pin.
+#[case(
+    r#"SELECT 1 FROM t CROSS JOIN "UserData" ud WHERE ud."ItemId" = t.b"#,
+    r#"SELECT 1 FROM t CROSS JOIN "UserData" ud WHERE ud."ItemId" = t.b"#
+)]
+#[case(
+    r#"SELECT 1 FROM t CROSS JOIN "UserData" ON "UserData"."ItemId" = t.b"#,
+    r#"SELECT 1 FROM t JOIN "UserData" ON "UserData"."ItemId" = t.b"#
+)]
+#[case(
+    r#"SELECT 1 FROM t CROSS JOIN "UserData" ud INDEXED BY i ON ud."ItemId" = t.b"#,
+    r#"SELECT 1 FROM t JOIN "UserData" ud ON ud."ItemId" = t.b"#
+)]
+#[case(
+    r#"SELECT 1 FROM t JOIN "UserData" ud ON ud."ItemId" = t.b"#,
+    r#"SELECT 1 FROM t JOIN "UserData" ud ON ud."ItemId" = t.b"#
+)]
+#[case(
     "SELECT a FROM t CROSS JOIN u WHERE u.b = t.b",
     "SELECT a FROM t CROSS JOIN u WHERE u.b = t.b"
 )]
@@ -388,6 +428,35 @@ fn refused(sql: &str) -> String {
 )]
 fn a_statement_is_rendered(#[case] sqlite: &str, #[case] postgres: &str) {
     assert_eq!(render(sqlite).as_deref(), Ok(postgres));
+}
+
+/// Whatever follows the condition of a pinned join is outside its subquery.
+#[rstest]
+fn a_pinned_join_ends_with_its_condition(
+    #[values(
+        "JOIN v ON v.c = u.c",
+        "CROSS JOIN v",
+        "LEFT JOIN v ON v.c = u.c",
+        "INNER JOIN v ON v.c = u.c",
+        ", v",
+        "WHERE u.c = 1",
+        "GROUP BY u.c",
+        "HAVING count(*) > 1",
+        "ORDER BY u.c",
+        "LIMIT 1",
+        "UNION SELECT 1",
+        "RETURNING a",
+        "ON CONFLICT (a) DO UPDATE SET a = 1"
+    )]
+    after: &str,
+) {
+    let sqlite = format!(
+        r#"INSERT INTO t (a) SELECT 1 FROM u CROSS JOIN "UserData" ud ON ud.b = u.b {after}"#
+    );
+    let postgres = render(&sqlite).expect(after);
+    let (_, inside) = postgres.split_once(" LATERAL (").expect(&postgres);
+    let (inside, _) = inside.split_once(" OFFSET 0) AS ud").expect(&postgres);
+    assert_eq!(inside, r#"SELECT * FROM "UserData" ud WHERE ud.b = u.b"#);
 }
 
 #[rstest]
