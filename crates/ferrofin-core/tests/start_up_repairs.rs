@@ -4,10 +4,10 @@
 
 use std::time::Duration;
 
-use ferrofin_core::FerrofinItemPersistenceService;
 use ferrofin_core::item_persistence_service::backfill_missing_sort_names;
-use ferrofin_core::item_type_lookup::stored_type_name;
+use ferrofin_core::item_type_lookup::{IdDerivation, stored_type_name};
 use ferrofin_core::localization_manager::LocalizationManager;
+use ferrofin_core::{FerrofinItemPersistenceService, FerrofinPeopleRepository};
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_model::data::BaseItemKind;
@@ -119,6 +119,30 @@ async fn the_sort_name_backfill_leaves_a_saved_name() {
     )
     .await;
     assert_eq!(sort_name, "saved");
+}
+
+/// A person's sort title is the user's, and the start-up repair of the persons
+/// leaves one alone.
+#[tokio::test]
+async fn persons_keep_a_sort_title_that_is_just_saved() {
+    let people = tempfile::tempdir().expect("a directory");
+    let person = stored_type_name(BaseItemKind::Person).expect("a stored kind");
+    let sort_name = repaired(
+        &[film(&format!(r#""Type" = '{person}', "SortName" = 'old'"#))],
+        film(r#""ForcedSortName" = 'Mine', "SortName" = 'Mine'"#),
+        SORT_NAME,
+        async |db| {
+            FerrofinPeopleRepository::new(db.clone())
+                .with_identity(
+                    IdDerivation::LegacyLowercase,
+                    people.path().display().to_string(),
+                )
+                .repair_person_items()
+                .await
+        },
+    )
+    .await;
+    assert_eq!(sort_name, "Mine");
 }
 
 /// [`repaired`] with a repair that records itself as done. The other server saves
