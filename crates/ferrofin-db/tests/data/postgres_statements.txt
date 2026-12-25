@@ -335,7 +335,7 @@ DELETE FROM "UserData" AS l WHERE l."ItemId" = $1 AND l."CustomDataKey" = $2 AND
 
 # crates/ferrofin-core/src/item_repository.rs
 SELECT EXISTS (SELECT 1 FROM "LinkedChildren" WHERE "ParentId" = $1)
-WITH frontier("Id") AS (SELECT value FROM ferrofin_json_each($1)), closure_direct("Id") AS ( SELECT a."ItemId" FROM "AncestorIds" a JOIN frontier f ON f."Id" = a."ParentItemId"), closure_descendants("Id") AS ( SELECT "Id" FROM closure_direct UNION SELECT a."ItemId" FROM "AncestorIds" a JOIN closure_direct d ON d."Id" = a."ParentItemId"), candidates("Id", "LinkedFolder") AS ( SELECT child."Id", 1 FROM "LinkedChildren" link JOIN frontier f ON f."Id" = link."ParentId" JOIN "BaseItems" child ON child."Id" = link."ChildId" WHERE child."IsFolder" UNION ALL SELECT owner."Id", 0 FROM "LinkedChildren" link JOIN closure_descendants d ON d."Id" = link."ParentId" JOIN "BaseItems" owner ON owner."Id" = link."ParentId" WHERE owner."IsFolder") SELECT "Id", MAX("LinkedFolder") FROM candidates GROUP BY "Id"
+WITH frontier("Id") AS (SELECT value FROM ferrofin_json_each($1)), closure_direct("Id") AS ( SELECT a."ItemId" FROM "AncestorIds" a JOIN frontier f ON f."Id" = a."ParentItemId"), closure_descendants("Id") AS ( SELECT "Id" FROM closure_direct UNION SELECT a."ItemId" FROM "AncestorIds" a JOIN closure_direct d ON d."Id" = a."ParentItemId"), candidates("Id", "LinkedFolder", "PerUser") AS ( SELECT child."Id", 1, CASE WHEN parent."Type" IN ($2, $3) THEN 1 ELSE 0 END FROM "LinkedChildren" link JOIN frontier f ON f."Id" = link."ParentId" JOIN "BaseItems" parent ON parent."Id" = link."ParentId" JOIN "BaseItems" child ON child."Id" = link."ChildId" WHERE child."IsFolder" UNION ALL SELECT owner."Id", 0, 0 FROM "LinkedChildren" link JOIN closure_descendants d ON d."Id" = link."ParentId" JOIN "BaseItems" owner ON owner."Id" = link."ParentId" WHERE owner."IsFolder") SELECT "Id", MAX("LinkedFolder"), MIN("PerUser") FROM candidates GROUP BY "Id"
 SELECT * FROM "BaseItems" WHERE "Id" IN (SELECT value FROM ferrofin_json_each($1)) ORDER BY "DateCreated" DESC NULLS LAST, "Id" DESC NULLS LAST
 SELECT "ItemId", "ProviderId", "ProviderValue" FROM "BaseItemProviders" WHERE "ItemId" IN (SELECT value FROM ferrofin_json_each($1))
 SELECT "ItemId", "ImageType" FROM "BaseItemImageInfos" WHERE "ImageType" <> 10 AND "ItemId" IN (SELECT value FROM ferrofin_json_each($1)) UNION ALL SELECT "ItemId", 10 FROM "Chapters" WHERE "ChapterIndex" = 0 AND "ImagePath" IS NOT NULL AND "ImagePath" <> '' AND "ItemId" IN (SELECT value FROM ferrofin_json_each($1))
@@ -434,8 +434,8 @@ DELETE FROM "BaseItems" WHERE "Id" = $1
 SELECT "Value" FROM "FerrofinMeta" WHERE "Key" = $1 LIMIT 1
 SELECT "Id", "Name" FROM "BaseItems" WHERE "Type" = $1 ORDER BY "Id" NULLS FIRST
 INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES ($1, '1') ON CONFLICT("Key") DO UPDATE SET "Value" = '1'
-SELECT "Id", "Name", "SortName", "Path", coalesce("ForcedSortName", '') FROM "BaseItems" WHERE "Type" = $1
 UPDATE "BaseItems" SET "SortName" = COALESCE($2, "SortName"), "Path" = COALESCE("Path", $3) WHERE "Id" = $1
+SELECT "Id", "Name", "SortName", "Path", coalesce("ForcedSortName", '') FROM "BaseItems" WHERE "Type" = $1
 DELETE FROM "Peoples" WHERE "Id" IN (SELECT value FROM ferrofin_json_each($1)) AND NOT EXISTS (SELECT 1 FROM "PeopleBaseItemMap" m WHERE m."PeopleId" = "Peoples"."Id")
 SELECT "PeopleId", "Role", "SortOrder" FROM "PeopleBaseItemMap" WHERE "ItemId" = $1 ORDER BY "ListOrder" NULLS FIRST
 SELECT p."Name", p."PersonType", m."Role", m."PeopleId", m."ListOrder", m."SortOrder" FROM "PeopleBaseItemMap" m JOIN "Peoples" p ON p."Id" = m."PeopleId" WHERE m."ItemId" = $1

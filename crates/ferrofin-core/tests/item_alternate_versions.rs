@@ -1173,6 +1173,164 @@ async fn merge_versions_keeps_a_video_with_versions_as_the_primary() {
     }
 }
 
+/// A library manager over two movie libraries, at `tmp/a` and `tmp/b`.
+async fn two_libraries(db: &Database, tmp: &Path) -> FerrofinLibraryManager {
+    let vf: Arc<dyn VirtualFolderManager> = Arc::new(
+        FerrofinVirtualFolderManager::new(tmp.join("default"))
+            .with_item_store(Arc::new(FerrofinItemPersistenceService::new(db.clone()))),
+    );
+    for name in ["a", "b"] {
+        let location = tmp.join(name);
+        std::fs::create_dir_all(&location).expect("mkdir");
+        vf.add_virtual_folder(
+            name,
+            Some(CollectionTypeOptions::movies),
+            &LibraryOptions {
+                path_infos: vec![MediaPathInfo {
+                    path: location.to_string_lossy().into_owned(),
+                }],
+                ..LibraryOptions::default()
+            },
+        )
+        .await
+        .expect("add library");
+    }
+    library_manager(db).with_virtual_folders(vf)
+}
+
+/// Merging Alpha (1920 wide) and Beta (1280), then Beta and Gamma (640):
+/// Beta, the widest of the second merge, is a version of Alpha, so Alpha
+/// heads that merge too. One group of all three, Alpha saved last as its
+/// primary. Upstream makes Beta the primary and hangs Gamma under it, out of
+/// every listing and every version picker (owner decision 2026-12-25).
+#[tokio::test]
+async fn a_merge_whose_widest_video_is_a_version_joins_its_heads_group() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let db = test_db().await;
+    let library = two_libraries(&db, tmp.path()).await;
+    let (alpha, beta, gamma) = (
+        Uuid::from_u128(0xc1),
+        Uuid::from_u128(0xc2),
+        Uuid::from_u128(0xc3),
+    );
+    for (id, width) in [(alpha, 1920), (beta, 1280), (gamma, 640)] {
+        let path = tmp.path().join(format!("a/{id}/Movie.mkv"));
+        movie(&db, id, &path.to_string_lossy(), None, None).await;
+        set_width(&db, id, width).await;
+    }
+    library
+        .merge_versions(&[alpha, beta])
+        .await
+        .expect("first merge");
+    log_saves(&db).await;
+
+    library
+        .merge_versions(&[beta, gamma])
+        .await
+        .expect("second merge");
+
+    assert_eq!(version_of(&db, alpha).await.0, None);
+    for version in [beta, gamma] {
+        assert_eq!(
+            version_of(&db, version).await,
+            (Some(alpha), Some(key(alpha))),
+            "{version}"
+        );
+    }
+    assert_eq!(
+        links_under(&db, alpha).await,
+        vec![(beta, 3, 0), (gamma, 3, 1)]
+    );
+    let found = links_under(&db, beta).await;
+    assert!(found.is_empty(), "{found:?}");
+    assert_eq!(saves(&db).await, vec![gamma, alpha]);
+}
+
+/// With no library configured, the `TopParentId` decides whether Beta's head
+/// is in its library; a head that is a version itself never heads the merge.
+/// Each case merges Beta, a version of Alpha, with the narrower Gamma.
+#[tokio::test]
+async fn without_libraries_the_top_parent_decides_and_a_chained_head_never_heads() {
+    for case in ["same top parent", "other top parent", "chained head"] {
+        let db = test_db().await;
+        let library = library_manager(&db);
+        let persistence = FerrofinItemPersistenceService::new(db.clone());
+        let (alpha, beta, gamma, zeta) = (
+            Uuid::from_u128(0xe1),
+            Uuid::from_u128(0xe2),
+            Uuid::from_u128(0xe3),
+            Uuid::from_u128(0xe4),
+        );
+        for (id, width) in [(alpha, 1920), (beta, 1280), (gamma, 640), (zeta, 3840)] {
+            movie(&db, id, &format!("/movies/{id}/Movie.mkv"), None, None).await;
+            set_width(&db, id, width).await;
+        }
+        persistence
+            .set_primary_version_id(beta, Some(alpha))
+            .await
+            .expect("earlier merge");
+        match case {
+            "other top parent" => {
+                sql::query(r#"UPDATE "BaseItems" SET "TopParentId" = 'elsewhere' WHERE "Id" = ?1"#)
+                    .bind(guid_to_db(alpha))
+                    .execute(db.writer())
+                    .await
+                    .expect("top parent");
+            }
+            "chained head" => persistence
+                .set_primary_version_id(alpha, Some(zeta))
+                .await
+                .expect("chain"),
+            _ => {}
+        }
+
+        library.merge_versions(&[beta, gamma]).await.expect("merge");
+
+        let (head, beta_points_at) = if case == "same top parent" {
+            (alpha, Some(alpha))
+        } else {
+            (beta, None)
+        };
+        assert_eq!(version_of(&db, beta).await.0, beta_points_at, "{case}");
+        assert_eq!(version_of(&db, gamma).await.0, Some(head), "{case}");
+    }
+}
+
+/// The same merges with Alpha in another library: Beta leaves Alpha's group
+/// and heads Gamma, so no group gains a video from another library.
+#[tokio::test]
+async fn a_version_whose_head_is_in_another_library_heads_the_merge() {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let db = test_db().await;
+    let library = two_libraries(&db, tmp.path()).await;
+    let (alpha, beta, gamma) = (
+        Uuid::from_u128(0xd1),
+        Uuid::from_u128(0xd2),
+        Uuid::from_u128(0xd3),
+    );
+    for (id, library, width) in [(alpha, "b", 1920), (beta, "a", 1280), (gamma, "a", 640)] {
+        let path = tmp.path().join(format!("{library}/{id}/Movie.mkv"));
+        movie(&db, id, &path.to_string_lossy(), None, None).await;
+        set_width(&db, id, width).await;
+    }
+    library
+        .merge_versions(&[alpha, beta])
+        .await
+        .expect("first merge");
+    assert_eq!(version_of(&db, beta).await.0, Some(alpha));
+
+    library
+        .merge_versions(&[beta, gamma])
+        .await
+        .expect("second merge");
+
+    assert_eq!(version_of(&db, beta).await.0, None);
+    assert_eq!(version_of(&db, gamma).await, (Some(beta), Some(key(beta))));
+    let found = links_under(&db, alpha).await;
+    assert!(found.is_empty(), "{found:?}");
+    assert_eq!(links_under(&db, beta).await, vec![(gamma, 3, 0)]);
+}
+
 /// A tvshows scan groups an episode's versions as `GetEpisodesGroupedByVersion`
 /// does — the resolution-named file first (`OrganizeAlternateVersions`) — and
 /// regroups a database that grouped them the other way round (a 12.x merge
