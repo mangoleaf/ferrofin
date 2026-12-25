@@ -367,14 +367,13 @@ async fn every_album_refresh_credits_its_album_artists_then_its_artists() {
     assert_eq!(h.album_credits().await, expected);
 
     // An adopted 10.11 database: no artist credit and no artist `Peoples` row.
-    sql::query(
+    for delete in [
         r#"DELETE FROM "PeopleBaseItemMap" WHERE "PeopleId" IN
-             (SELECT "Id" FROM "Peoples" WHERE "PersonType" IN ('Artist', 'AlbumArtist'));
-           DELETE FROM "Peoples" WHERE "PersonType" IN ('Artist', 'AlbumArtist');"#,
-    )
-    .execute(h.db.pool())
-    .await
-    .unwrap();
+             (SELECT "Id" FROM "Peoples" WHERE "PersonType" IN ('Artist', 'AlbumArtist'))"#,
+        r#"DELETE FROM "Peoples" WHERE "PersonType" IN ('Artist', 'AlbumArtist')"#,
+    ] {
+        sql::query(delete).execute(h.db.writer()).await.unwrap();
+    }
     audit_credit_writes(&h).await;
     unchanged_rescan(&h).await;
     assert_eq!(

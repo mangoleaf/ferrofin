@@ -148,7 +148,7 @@ impl Library {
     async fn members(&self, playlist: &str) -> Option<Vec<String>> {
         let path = self.media.join(playlist).to_string_lossy().into_owned();
         let id = guid_to_db(derive_item_id(BaseItemKind::Playlist, &path).expect("id"));
-        sql::query_scalar::<i64>(r#"SELECT 1 FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_scalar::<String>(r#"SELECT "Id" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(&id)
             .fetch_optional(self.db.pool())
             .await

@@ -86,8 +86,18 @@ ferrofin-core backup::tests::manifest_and_restore_read_the_archive_on_the_blocki
 ferrofin-core backup::tests::manifest_answers_as_upstream  # a backup archives an SQLite file, until gl-652
 ferrofin-core backup::tests::restore_answers_as_upstream  # a backup archives an SQLite file, until gl-652
 ferrofin-core backup::tests::restore_refuses_an_archive_from_a_newer_schema  # a backup archives an SQLite file, until gl-652
+ferrofin-core collections_library::tests::a_box_set_with_no_folder_gets_the_folder_and_id_a_create_gives  # start-up repair; PostgreSQL skips it (gl-641)
+ferrofin-core collections_library::tests::a_box_set_with_no_folder_goes_in_the_folder_a_create_finds  # start-up repair; PostgreSQL skips it (gl-641)
+ferrofin-core collections_library::tests::a_failed_box_set_move_is_undone_and_retried_on_the_next_boot  # start-up repair; PostgreSQL skips it (gl-641)
+ferrofin-core collections_library::tests::a_failed_move_leaves_the_box_sets_where_they_were  # start-up repair; PostgreSQL skips it (gl-641)
+ferrofin-core collections_library::tests::a_library_that_took_the_name_is_left_alone  # start-up repair; PostgreSQL skips it (gl-641)
+ferrofin-core collections_library::tests::a_repair_that_cannot_make_the_library_changes_nothing  # start-up repair; PostgreSQL skips it (gl-641)
 ferrofin-core collections_library::tests::the_database_is_copied_before_box_sets_get_folders  # a copy of the SQLite file
 ferrofin-core collections_library::tests::the_database_is_copied_only_when_there_is_work  # a copy of the SQLite file
+ferrofin-core collections_library::tests::the_repair_finds_a_row_left_at_an_old_data_directory  # start-up repair; PostgreSQL skips it (gl-641)
+ferrofin-core collections_library::tests::the_repair_follows_the_databases_derivation  # start-up repair; PostgreSQL skips it (gl-641)
+ferrofin-core collections_library::tests::the_repair_merges_a_duplicate_into_the_adopted_library  # start-up repair; PostgreSQL skips it (gl-641)
+ferrofin-core collections_library::tests::the_repair_retires_the_bare_row  # start-up repair; PostgreSQL skips it (gl-641)
 ferrofin-core device_repository::tests::filtered_device_lookups_seek_an_index  # query plan
 ferrofin-core dynamic_images::tests::folder_source_query_is_driven_by_the_folders_subtree  # query plan
 ferrofin-core dynamic_images::tests::ids_list_kinds_in_the_row_order  # query plan
@@ -103,11 +113,14 @@ ferrofin-core item_count_service::tests::the_presentation_key_groups_seek_by_key
 ferrofin-core item_count_service::tests::the_tagged_series_roll_up_seeks_from_the_values  # query plan
 ferrofin-core item_count_service::tests::whole_server_leaf_counts_seek_from_the_roots  # query plan
 ferrofin-core item_count_service::tests::whole_server_leaf_counts_seek_from_the_user  # query plan
+ferrofin-core item_persistence_service::tests::adopted_jellyfin_12_2_rating_scores_survive_the_repair  # start-up repair; PostgreSQL skips it (gl-641)
 ferrofin-core item_persistence_service::tests::folder_aggregates_seek_from_the_ancestor_closure  # query plan
 ferrofin-core item_persistence_service::tests::item_value_writes_seek_their_indexes  # query plan
 ferrofin-core item_persistence_service::tests::owned_extra_pruning_seeks_only_its_scope  # query plan
 ferrofin-core item_persistence_service::tests::pathless_seasons_seek_by_parent  # query plan
+ferrofin-core item_persistence_service::tests::repair_rating_levels_reruns_on_a_database_marked_by_the_all_countries_pass  # start-up repair; PostgreSQL skips it (gl-641)
 ferrofin-core item_persistence_service::tests::repair_rating_levels_skips_a_routine_jellyfin_already_ran::*  # a repair of an adopted SQLite file
+ferrofin-core item_persistence_service::tests::repair_rating_levels_writes_scores_from_each_rows_own_rating  # start-up repair; PostgreSQL skips it (gl-641)
 ferrofin-core item_persistence_service::tests::the_clean_value_repair_rewrites_10_11_8_columns_once  # a repair of an adopted SQLite file
 ferrofin-core item_persistence_service::tests::the_clean_value_repair_skips_a_database_jellyfin_already_ran_it_on  # a repair of an adopted SQLite file
 ferrofin-core item_persistence_service::tests::the_closing_pass_selections_seek_by_type  # query plan
@@ -190,11 +203,18 @@ ferrofin-core::item_repository series_date_played_plan_groups_the_users_plays_on
 ferrofin-core::item_repository sort_name_browse_uses_the_index_and_the_pinned_shapes_do_not  # query plan
 ferrofin-core::item_stream_filters absence_and_chapter_filter_plans_keep_the_browse_steps  # query plan
 ferrofin-core::item_stream_filters filtered_browse_plan_is_index_driven  # query plan
+ferrofin-core::library_scan_versions a_version_ferrofin_1_0_split_off_is_reunited_at_boot  # start-up repair; PostgreSQL skips it (gl-641)
+ferrofin-core::library_scan_versions a_video_owned_from_another_folder_is_not_reunited  # start-up repair; PostgreSQL skips it (gl-641)
+ferrofin-core::library_scan_versions an_adopted_alternate_is_derived_afresh_keeping_its_user_data::*  # start-up repair; PostgreSQL skips it (gl-641)
+ferrofin-core::library_scan_versions an_adopted_alternate_takes_its_primarys_rating_at_boot  # start-up repair; PostgreSQL skips it (gl-641)
+ferrofin-core::library_scan_versions an_adopted_group_repaired_at_boot_scans_quietly  # start-up repair; PostgreSQL skips it (gl-641)
+ferrofin-core::library_scan_versions every_split_version_of_a_primary_is_reunited  # start-up repair; PostgreSQL skips it (gl-641)
 ferrofin-core::next_up_query_plan series_keys_are_driven_from_the_users_rows_by_primary_key  # query plan
 ferrofin-core::next_up_query_plan series_keys_under_a_box_set_stay_index_driven  # query plan
 ferrofin-core::next_up_query_plan the_projection_is_index_driven  # query plan
 ferrofin-core::next_up_query_plan the_projection_skips_the_primary_version_probes_without_rewatching  # query plan
 ferrofin-core::next_up_query_plan the_specials_statement_keeps_the_full_row_plan  # query plan
+ferrofin-core::virtual_seasons an_older_scans_season_with_no_folder_moves_to_jellyfins_id::*  # start-up repair; PostgreSQL skips it (gl-641)
 ferrofin-db database::tests::a_copy_another_process_wrote_through_is_taken_again  # adoption, snapshots and pragmas of an SQLite file
 ferrofin-db database::tests::a_copy_nothing_wrote_through_is_the_file_itself  # adoption, snapshots and pragmas of an SQLite file
 ferrofin-db database::tests::a_copy_taken_while_another_process_reads_has_every_commit  # adoption, snapshots and pragmas of an SQLite file

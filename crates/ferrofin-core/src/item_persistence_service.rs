@@ -11925,21 +11925,32 @@ mod tests {
             .map(|(name, _)| name)
             .filter(|name| *name != "Id")
             .collect();
+        // The fractions as they are: a cast to text rounds them, each database its own way.
+        let fractions = [
+            "CommunityRating",
+            "CriticRating",
+            "LUFS",
+            "NormalizationGain",
+        ];
         let snapshot_sql = format!(
-            r#"SELECT {} FROM "BaseItems" WHERE "Id" = ?1"#,
+            r#"SELECT "{}", {} FROM "BaseItems" WHERE "Id" = ?1"#,
+            fractions.join(r#"", ""#),
             columns
                 .iter()
-                .filter(|c| **c != "DateLastSaved")
-                .map(|c| format!(r#"quote("{c}")"#))
+                .filter(|c| **c != "DateLastSaved" && !fractions.contains(c))
+                .map(|c| format!(r#"COALESCE(CAST("{c}" AS TEXT), 'NULL')"#))
                 .collect::<Vec<_>>()
                 .join(" || '|' || ")
         );
         let snapshot = || async {
-            sql::query_scalar::<String>(sql::AssertSqlSafe(snapshot_sql.as_str()))
-                .bind(guid_to_db(id))
-                .fetch_one(db.pool())
-                .await
-                .expect("snapshot")
+            type Fraction = Option<f64>;
+            sql::query_as::<(Fraction, Fraction, Fraction, Fraction, String)>(sql::AssertSqlSafe(
+                snapshot_sql.as_str(),
+            ))
+            .bind(guid_to_db(id))
+            .fetch_one(db.pool())
+            .await
+            .expect("snapshot")
         };
         let other = guid_to_db(other);
         let (mut checked, mut changed_cases) = (0, 0);

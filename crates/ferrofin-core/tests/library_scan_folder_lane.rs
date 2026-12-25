@@ -192,8 +192,8 @@ async fn stored(db: &Database) -> Vec<String> {
                   || ' primary=' || COALESCE("PrimaryVersionId", '-')
                   || ' season=' || COALESCE("SeasonId", '-')
                   || ' series=' || COALESCE("SeriesId", '-')
-                  || ' ticks=' || COALESCE("RunTimeTicks", '-')
-                  || ' virtual=' || "IsVirtualItem" || ' data=' || COALESCE("Data", '-'),
+                  || ' ticks=' || COALESCE(CAST("RunTimeTicks" AS TEXT), '-')
+                  || ' virtual=' || CAST("IsVirtualItem" AS TEXT) || ' data=' || COALESCE("Data", '-'),
                   "Path", "PrimaryVersionId" IS NOT NULL
              FROM "BaseItems" ORDER BY "Path", "Id""#,
     )
