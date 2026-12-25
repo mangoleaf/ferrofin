@@ -128,7 +128,8 @@ was left behind and what to do about it:
   Ferrofin already did that work.
 - **Settings Jellyfin is not given**: Ferrofin's own settings, and every setting given in
   `config.toml`, a `FERROFIN_*` variable or a flag (except the MusicBrainz server and the
-  Studio Images repository, which are written into those plugins' settings).
+  Studio Images repository, which are written into those plugins' settings). Ferrofin's
+  configuration file, which can hold passwords and keys, is left out of the copy.
 - **Live TV**: the tuners, guide providers, timers and series timers written for Jellyfin,
   and every file and address Jellyfin's container must reach before its first guide refresh.
   A guide refresh that cannot read a tuner's channels deletes them, with their favourites,
@@ -139,14 +140,17 @@ was left behind and what to do about it:
   extensions registered are not written), where the plugin reads them; those not built into
   Jellyfin read them only once installed, from Jellyfin's catalogue or, for a third-party
   plugin, the repository its author publishes. Ferrofin's own plugins (Single Sign-On, WASM
-  plugins) have no counterpart, and their settings are not carried. Ferrofin never ran
-  Jellyfin's .NET plugins: install the ones you use again. A whole-number setting that holds a
-  fraction (an Intro Skipper offset saved by v1.6.0 or v1.6.1) is written rounded to the
+  plugins) have no counterpart, and their settings are not carried: Ferrofin's own files of them
+  are copied as they are, with any secret they hold, and Jellyfin does not read them. Ferrofin
+  never ran Jellyfin's .NET plugins: install the ones you use again. A whole-number setting that
+  holds a fraction (an Intro Skipper offset saved by v1.6.0 or v1.6.1) is written rounded to the
   nearest whole number and named here.
-- **Files and stored paths**: what was left out of the copy (Ferrofin's cache, logs and web
-  client) and why.
-- **Backups and scheduled tasks**: Ferrofin's backup archives, which Jellyfin cannot restore,
-  and the scheduled tasks, which keep the triggers Jellyfin had before adoption, or its defaults.
+- **Files and stored paths**: what was left out of the copy and why: Ferrofin's cache, logs and
+  web client, and the copies of the database it took before it changed it
+  (`jellyfin.db.pre-ferrofin` among them), which stay in Ferrofin's data directory.
+- **Backups and scheduled tasks**: Ferrofin's backup archives, which are copied although Jellyfin
+  cannot restore them, and hold Ferrofin's settings, passwords among them; and the scheduled
+  tasks, which keep the triggers Jellyfin had before adoption, or its defaults.
 
 ## Start Jellyfin
 

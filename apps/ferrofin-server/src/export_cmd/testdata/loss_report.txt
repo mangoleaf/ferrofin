@@ -24,7 +24,7 @@ What Jellyfin does not run, as Ferrofin already did it (its history marks it don
 
 Settings Jellyfin is not given:
   CertificatePath in config/network.xml: a path in Ferrofin's filesystem.
-  Settings given to Ferrofin in config.toml, FERROFIN_* environment variables or command-line flags are not exported, but for the MusicBrainz server and the Studio Images repository, which outrank those plugins' own settings and are written into them.
+  Settings given to Ferrofin in config.toml, FERROFIN_* environment variables or command-line flags are not exported, but for the MusicBrainz server and the Studio Images repository, which outrank those plugins' own settings and are written into them. Ferrofin's configuration file (config.toml) is left out of the copy.
   Ferrofin's own files for the documents and plugin settings written as XML (system.json, the named documents beside it, a written plugin's config.json) are left out of the copy, so the settings listed above from those documents and plugins are not in the output in any form.
 
 Live TV:
@@ -44,7 +44,7 @@ Plugins:
   LDAP-Auth's LdapRootCaPath names a file on Ferrofin's server, written as it is: Jellyfin's container must reach it at that path.
   Intro Skipper's IntroStartOffset held a fraction, which Jellyfin's plugin reads only as a whole number: written rounded to the nearest one.
   Kept as Jellyfin left them before adoption, as Ferrofin never held settings for them: the settings of Merge Versions.
-  No Jellyfin counterpart, so their settings are not carried: Single Sign-On, a WASM plugin (5f0e8d1c-0000-4000-8000-000000000001).
+  No Jellyfin counterpart, so their settings are not carried: Single Sign-On, a WASM plugin (5f0e8d1c-0000-4000-8000-000000000001). Ferrofin's own files of them (config.json and private.json in config/plugins) are in the output as they were, with any secret they hold.
 
 Files and stored paths:
   cache: left out of the copy; the server's cache, log or web client, which Jellyfin does not read.
@@ -59,5 +59,5 @@ Files and stored paths:
   1 playlist or collection in media libraries not found where the export ran (the first: /media/music/Gone [playlist]/playlist.xml): whether each has a metadata file that Jellyfin's metadata refresh may merge back is not known. Export where the media is mounted at the paths Ferrofin used, so each can be checked.
 
 Backups and scheduled tasks:
-  2 backup archives in data/backups made by Ferrofin, which Jellyfin cannot restore.
+  2 backup archives in data/backups made by Ferrofin, which Jellyfin cannot restore. Each holds Ferrofin's settings, passwords among them.
   Scheduled tasks: Ferrofin keeps their triggers in task_triggers.json and their last results in task_results.json, which Jellyfin does not read. Its tasks keep what its own files held before adoption, or its defaults.
