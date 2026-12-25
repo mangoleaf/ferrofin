@@ -20,6 +20,7 @@ use ferrofin_db::export::{
 };
 
 use crate::config::Config;
+use crate::settings::save;
 
 pub mod plugins;
 
@@ -121,7 +122,8 @@ pub async fn run(config: &Config, args: &ExportJellyfinArgs) -> anyhow::Result<(
             out.display()
         )
     };
-    let dirs = source_dirs(config);
+    let leftovers = leftovers(config);
+    let dirs = source_dirs(config, &leftovers);
     let layout = args.layout.layout();
     let preflight = ferrofin_db::export::refuse_unsafe(&dirs, layout, &config.database_path(), out)
         .await
@@ -162,7 +164,8 @@ pub async fn run(config: &Config, args: &ExportJellyfinArgs) -> anyhow::Result<(
         let libraries = library_options(config, &summary, libraries).await?;
         configuration.files.extend(libraries.files);
         configuration.not_exported.extend(libraries.not_exported);
-        let mut inputs = report_inputs(config, args.layout, &dirs, &summary, &partial).await?;
+        let mut inputs =
+            report_inputs(config, args.layout, (&dirs, &leftovers), &summary, &partial).await?;
         live_tv_and_plugins(config, &summary, &partial, &mut configuration, &mut inputs).await?;
         write_configuration(&configuration, &partial).await?;
         let report = loss_report(&summary.edits, &configuration, &inputs);
@@ -279,8 +282,9 @@ async fn library_options(
 /// files Jellyfin does not read: the configuration the export writes as
 /// Jellyfin's XML, which a later adoption by Ferrofin would read over the XML
 /// Jellyfin kept, every plugin's settings, the scheduled tasks' last results,
-/// the bootstrap file, which can hold passwords, and the copies of the database.
-fn source_dirs(config: &Config) -> SourceDirs {
+/// the bootstrap file, which can hold passwords, the copies of the database, and
+/// `leftovers`, what a process that was killed left of either.
+fn source_dirs(config: &Config, leftovers: &[PathBuf]) -> SourceDirs {
     SourceDirs {
         program_data: config.data_dir.clone(),
         config: config.config_dir.clone(),
@@ -300,6 +304,7 @@ fn source_dirs(config: &Config) -> SourceDirs {
                 config.config_file.clone(),
             ])
             .chain(database_snapshots(config))
+            .chain(leftovers.iter().cloned())
             .collect(),
     }
 }
@@ -318,6 +323,19 @@ fn database_snapshots(config: &Config) -> Vec<PathBuf> {
         .filter(|path| is_database_snapshot(path))
         .collect();
     found.sort();
+    found
+}
+
+/// What a backup, a restore or a save left when it was killed.
+fn leftovers(config: &Config) -> Vec<PathBuf> {
+    let mut found = ferrofin_core::backup::leftovers(&crate::boot_tree_roots(config));
+    found.extend(save::leftovers(&config.config_file));
+    found.extend(save::leftovers(
+        &config.data_dir.join(crate::config::CONFIG_FILE_NAME),
+    ));
+    // Both can be the same file.
+    found.sort();
+    found.dedup();
     found
 }
 
@@ -494,6 +512,9 @@ struct ReportInputs {
     /// The directories and database copies of the data directory left out of
     /// the copy, relative to it, each with why.
     left_out: Vec<(PathBuf, &'static str)>,
+    /// How many files were left out because a process that was killed left them
+    /// ([`leftovers`]).
+    leftovers: usize,
     /// Whether the database's root and library rows name another data
     /// directory than the one exported.
     ran_elsewhere: bool,
@@ -525,7 +546,7 @@ struct ReportInputs {
 async fn report_inputs(
     config: &Config,
     layout: ExportLayout,
-    dirs: &SourceDirs,
+    (dirs, leftovers): (&SourceDirs, &[PathBuf]),
     summary: &ExportSummary,
     partial: &Path,
 ) -> anyhow::Result<ReportInputs> {
@@ -577,11 +598,16 @@ async fn report_inputs(
                 }),
         )
         .collect();
+    let copied = [&dirs.program_data, &dirs.config, &dirs.metadata];
     Ok(ReportInputs {
         database_bytes,
         backups,
         task_state,
         left_out,
+        leftovers: leftovers
+            .iter()
+            .filter(|path| copied.iter().any(|dir| path.starts_with(dir)))
+            .count(),
         ran_elsewhere: !ran_elsewhere(config, summary).is_empty(),
         metadata_missing: metadata_missing(config, dirs),
         container_files: summary.container_files.clone(),
@@ -721,9 +747,7 @@ fn loss_report(
     plugin_lines(&mut report, &inputs.plugins, inputs.layout);
 
     report.push_str("\nFiles and stored paths:\n");
-    for (dir, why) in &inputs.left_out {
-        let _ = writeln!(report, "  {}: left out of the copy; {why}.", dir.display());
-    }
+    left_out(&mut report, inputs);
     if inputs.metadata_missing {
         report.push_str(
             "  The metadata directory the server's settings name was not found where the export ran, so the output's metadata holds none of it: every image and folder Jellyfin looks for there through %MetadataPath% is missing. Export again where that directory is reachable at the path the settings give.\n",
@@ -744,6 +768,7 @@ fn loss_report(
     }
     container_files(&mut report, inputs);
     if inputs.left_out.is_empty()
+        && inputs.leftovers == 0
         && !inputs.metadata_missing
         && !inputs.ran_elsewhere
         && kept.is_empty()
@@ -770,6 +795,22 @@ fn loss_report(
         report.push_str("  None.\n");
     }
     report
+}
+
+/// The loss report's lines on what was left out of the copy.
+fn left_out(report: &mut String, inputs: &ReportInputs) {
+    use std::fmt::Write as _;
+
+    for (dir, why) in &inputs.left_out {
+        let _ = writeln!(report, "  {}: left out of the copy; {why}.", dir.display());
+    }
+    if inputs.leftovers > 0 {
+        let _ = writeln!(
+            report,
+            "  {} of unfinished backups, restores and saves: left out of the copy, because one can hold a copy of the database or of Ferrofin's settings.",
+            count(inputs.leftovers as u64, "leftover", "leftovers")
+        );
+    }
 }
 
 /// The loss report's lines on the playlists' and box sets' metadata files
@@ -1494,6 +1535,7 @@ mod tests {
                     "not the directory the server's settings name for it",
                 ),
             ],
+            leftovers: 2,
             ran_elsewhere: true,
             metadata_missing: true,
             container_files: vec![

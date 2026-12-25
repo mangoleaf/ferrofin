@@ -420,6 +420,33 @@ fn validate(
     })
 }
 
+/// What the name of a [`Staged`] file begins with.
+const STAGED: &str = ".ferrofin-settings-save.";
+
+/// The [`Staged`] files of saves of `path`: on the disk of a stopped server, what
+/// those that were killed left.
+pub(crate) fn leftovers(path: &Path) -> Vec<PathBuf> {
+    // A link that cannot be followed was never saved through.
+    let Ok(target) = write_target(path) else {
+        return Vec::new();
+    };
+    std::fs::read_dir(directory(&target))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(STAGED))
+        .map(|entry| entry.path())
+        .collect()
+}
+
+/// The directory `target` is in.
+fn directory(target: &Path) -> &Path {
+    target
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 /// The new `config.toml`, written beside the file it replaces and removed
 /// again unless [`commit`](Self::commit) renames it over that file.
 struct Staged {
@@ -437,14 +464,8 @@ impl Staged {
     fn write(target: &Path, shown: &Path, contents: &[u8]) -> Result<Self, ServiceError> {
         use std::io::Write as _;
 
-        let dir = target
-            .parent()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let path = dir.join(format!(
-            ".ferrofin-settings-save.{}.toml",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = directory(target);
+        let path = dir.join(format!("{STAGED}{}.toml", uuid::Uuid::new_v4()));
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]

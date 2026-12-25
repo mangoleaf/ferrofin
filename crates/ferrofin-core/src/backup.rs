@@ -39,6 +39,7 @@ use ferrofin_traits::backup::{BackupError, BackupService};
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::library::LibraryManager;
 use ferrofin_traits::system::{ServerApplicationPaths, SystemManager};
+use ferrofin_util::file_helper::is_unfinished_write;
 
 use crate::system_manager::LifecycleController;
 
@@ -637,6 +638,14 @@ impl Drop for ScratchFile {
 /// Only sound under [`BACKUP_IN_FLIGHT`], which no other create holds: a
 /// create keeps it until its job has run, even when its caller went away.
 fn sweep_scratch_files(dir: &Path) {
+    for file in scratch_files(dir) {
+        drop(ScratchFile(file));
+    }
+}
+
+/// The snapshots, and the archives still being written, in `dir`.
+fn scratch_files(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
@@ -648,16 +657,50 @@ fn sweep_scratch_files(dir: &Path) {
                 .is_some_and(|x| x.eq_ignore_ascii_case("db")))
             || (name.starts_with("ferrofin-backup-") && name.ends_with(PARTIAL_SUFFIX));
         if scratch && entry.file_type().is_ok_and(|t| t.is_file()) {
+            found.push(entry.path());
+        }
+    }
+    found
+}
+
+/// The files a server that was killed left on the disk while it made a backup,
+/// restored one or replaced a file. Such a file can be a copy of the database or of a
+/// settings file, so the export to Jellyfin leaves them out.
+#[must_use]
+pub fn leftovers(roots: &TreeRoots) -> Vec<PathBuf> {
+    fn find(dir: &Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let path = entry.path();
-            if let Err(error) = std::fs::remove_file(&path) {
-                tracing::warn!(
-                    path = %path.display(),
-                    %error,
-                    "could not remove a stale backup scratch file"
-                );
+            let name = path.as_os_str().as_encoded_bytes();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                find(&path, found);
+            } else if name.ends_with(RESTORE_STAGING_SUFFIX.as_bytes())
+                || is_unfinished_write(&path)
+            {
+                found.push(path);
             }
         }
     }
+    let mut found = Vec::new();
+    for (_, root) in roots.trees() {
+        find(root, &mut found);
+    }
+    for file in [&roots.task_results, &roots.database] {
+        let staged = staging_path(file);
+        found.extend(staged.symlink_metadata().is_ok().then_some(staged));
+    }
+    // Beside the trees, `atomic_write` writes the password resets and the WASM plugins.
+    for dir in [&roots.program_data, &roots.program_data.join("plugins")] {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        found.extend(
+            entries
+                .map(|entry| entry.path())
+                .filter(|path| is_unfinished_write(path)),
+        );
+    }
+    let backups = roots.program_data.join("data").join(BACKUPS_DIR);
+    found.extend(scratch_files(&backups));
+    found
 }
 
 /// Runs a blocking filesystem job on tokio's blocking pool, mapping a lost pool

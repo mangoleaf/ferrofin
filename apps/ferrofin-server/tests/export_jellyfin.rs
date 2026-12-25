@@ -1920,8 +1920,9 @@ async fn export_jellyfin_leaves_out_the_plugins_own_settings() {
 
 /// `config.toml`, which can hold passwords and keys, under any name `--config`
 /// gives it, and the copies of the database Ferrofin took before it changed it stay
-/// out of the directory made for Jellyfin. The administrator's own files are copied
-/// (gl-2301).
+/// out of the directory made for Jellyfin, and so does what a backup, a restore or a
+/// save of the settings that was killed left of either. The administrator's own files
+/// are copied (gl-2301).
 #[tokio::test]
 async fn export_jellyfin_leaves_out_config_toml_and_the_database_copies() {
     const SECRET: &str = "an-invented-secret";
@@ -1934,8 +1935,19 @@ async fn export_jellyfin_leaves_out_config_toml_and_the_database_copies() {
         ("ferrofin.db.pre-0044", SECRET),
         ("data/jellyfin.db.pre-ferrofin", SECRET),
         ("data/jellyfin.db.pre-0032.partial", SECRET),
+        (".ferrofin-settings-save.a-killed-one.toml", &toml),
+        ("config/.ferrofin-settings-save.another.toml", &toml),
+        ("config/plugins/x/.ferrofin-config-a-killed-one", SECRET),
+        (".ferrofin-config-a-password-reset", SECRET),
+        ("plugins/.ferrofin-config-a-plugin", SECRET),
+        ("data/backups/.snapshot-1700000000.db", SECRET),
+        ("data/backups/ferrofin-backup-1.zip.partial", SECRET),
+        ("data/jellyfin.db.restore-tmp", SECRET),
+        ("config/system.json.restore-tmp", SECRET),
         ("data/notes.db.pre-2025", "the administrator's own"),
+        ("data/.snapshot-of-mine.db", "the administrator's own"),
     ] {
+        std::fs::create_dir_all(source.join(path).parent().unwrap()).unwrap();
         std::fs::write(source.join(path), contents).unwrap();
     }
     let before = files(&source);
@@ -1960,11 +1972,14 @@ async fn export_jellyfin_leaves_out_config_toml_and_the_database_copies() {
         .map(|(path, _)| path)
         .collect();
     assert_eq!(holding, Vec::<PathBuf>::new());
-    assert!(out.join("data/notes.db.pre-2025").exists());
+    for path in ["data/notes.db.pre-2025", "data/.snapshot-of-mine.db"] {
+        assert!(out.join(path).exists(), "{path}");
+    }
     for line in [
         "Ferrofin's configuration file (config.toml) is left out of the copy.\n",
         "\n  data/jellyfin.db.pre-ferrofin: left out of the copy; a copy of the database from before Ferrofin changed it, which stays in Ferrofin's data directory.\n",
         "\n  ferrofin.db.pre-0044: left out of the copy; ",
+        "\n  9 leftovers of unfinished backups, restores and saves: left out of the copy, ",
     ] {
         assert!(report.contains(line), "{line}\nnot in:\n{report}");
     }
