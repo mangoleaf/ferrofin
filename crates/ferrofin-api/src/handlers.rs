@@ -3721,7 +3721,11 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              ParentIndexNumber, not the IndexNumber, so when only the probe or an NFO without \
              a number answered, its merge erases them. Jellyfin bug not ported (owner decision \
              2026-12-24, gl-2295). A season's IndexNumber, which upstream erases in the same \
-             way, stays by the same code.",
+             way, stays by the same code. The PremiereDate and ProductionYear of an episode \
+             named by its date, which FillMissingEpisodeNumbersFromPath fills before the \
+             providers run and upstream's merge then erases, come from the file name again \
+             when nothing answered with them, not from the stored row (owner decision \
+             2026-12-25, gl-2315).",
             "An NFO's ratings (<criticrating>, <rating>, <communityrating> and the values \
              of <ratings>) are trimmed before they are parsed, as BaseNfoParser's other texts \
              are (ReadNormalizedString), so one with a space or a line break around the \

@@ -9180,6 +9180,12 @@ impl LibraryScanner {
             metadata_stored,
             options.replace_all_metadata && video_info.is_none(),
         );
+        // The date a probed new episode has by now is its file name's.
+        // Upstream holds it on the item, behind what the readers and providers
+        // answer: [`fill_new_episode_from_path`] fills it in after them.
+        if metadata_stored.is_none() && video_info.is_some() {
+            entity.premiere_date = None;
+        }
         if let Some(title) = &embedded_title {
             entity.name = Some(title.clone());
         }
@@ -24363,22 +24369,13 @@ fn fill_episode_numbers_from_path(
     season_index: Option<i64>,
     naming: EpisodeNaming<'_>,
 ) {
-    use chrono::TimeZone as _;
     let Some(info) = resolve_episode_path(path, naming) else {
         return;
     };
     if info.is_by_date {
         row.index_number = None;
         set_index_number_end(row, None);
-        if row.premiere_date.is_none()
-            && let (Some(y), Some(m), Some(d)) = (info.year, info.month, info.day)
-            && let (Ok(m), Ok(d)) = (u32::try_from(m), u32::try_from(d))
-        {
-            row.premiere_date = Utc.with_ymd_and_hms(y, m, d, 0, 0, 0).single();
-        }
-        if row.production_year.is_none() {
-            row.production_year = info.year.map(i64::from);
-        }
+        fill_air_date(row, &info);
     } else {
         if row.index_number.is_none() || replace_all {
             row.index_number = info.episode_number.map(i64::from);
@@ -24392,6 +24389,21 @@ fn fill_episode_numbers_from_path(
     }
     if row.parent_index_number.is_none() {
         row.parent_index_number = season_index;
+    }
+}
+
+/// The premiere date (UTC midnight) and year of a by-date name, where `row`
+/// has none.
+fn fill_air_date(row: &mut BaseItemEntity, info: &ferrofin_naming::tv::EpisodeInfo) {
+    use chrono::TimeZone as _;
+    if row.premiere_date.is_none()
+        && let (Some(y), Some(m), Some(d)) = (info.year, info.month, info.day)
+        && let (Ok(m), Ok(d)) = (u32::try_from(m), u32::try_from(d))
+    {
+        row.premiere_date = Utc.with_ymd_and_hms(y, m, d, 0, 0, 0).single();
+    }
+    if row.production_year.is_none() {
+        row.production_year = info.year.map(i64::from);
     }
 }
 
@@ -24420,18 +24432,17 @@ fn resolve_episode_path(
     })
 }
 
-/// A NEW episode's range end from its path, where its providers (an NFO)
-/// gave none, on a pass that runs `BeforeMetadataRefresh` (as the stored
+/// A NEW episode's range end, or the air date and year of one named by its
+/// date ([`fill_air_date`]), from its path, where its providers (an NFO) gave
+/// none, on a pass that runs `BeforeMetadataRefresh` (as the stored
 /// row's [`before_metadata_refresh`]). Upstream's first refresh runs
 /// `FillMissingEpisodeNumbersFromPath` before the providers, whose answer
 /// then replaces the item's and is filled from it only where it has nothing
 /// (`MetadataService.cs:850, 905-917`), so an NFO's range wins and the
 /// path's fills in. The planned row cannot carry it: the providers start
 /// from that row, and `apply_nfo` only fills.
-fn fill_new_episode_range(row: &mut BaseItemEntity, naming: EpisodeNaming<'_>) {
-    if item_type_lookup::kind_from_type_name(&row.type_) != Some(BaseItemKind::Episode)
-        || index_number_end(row).is_some()
-    {
+fn fill_new_episode_from_path(row: &mut BaseItemEntity, naming: EpisodeNaming<'_>) {
+    if item_type_lookup::kind_from_type_name(&row.type_) != Some(BaseItemKind::Episode) {
         return;
     }
     let Some(info) = row
@@ -24442,7 +24453,9 @@ fn fill_new_episode_range(row: &mut BaseItemEntity, naming: EpisodeNaming<'_>) {
     else {
         return;
     };
-    if !info.is_by_date {
+    if info.is_by_date {
+        fill_air_date(row, &info);
+    } else if index_number_end(row).is_none() {
         set_index_number_end(row, info.ending_episode_number);
     }
 }
@@ -24763,7 +24776,7 @@ fn saved_row(
         let mut row = scanned.clone();
         guesses.fill(&mut row);
         if facts.before_refresh {
-            fill_new_episode_range(&mut row, facts.naming);
+            fill_new_episode_from_path(&mut row, facts.naming);
         }
         // `Folder.AddChild` stamps a new child's unset `DateModified` with
         // the `UtcNow` of its `DateCreated`. A path-less one (a season with
@@ -24927,6 +24940,7 @@ fn merge_onto_stored(
         probe_ran,
         locked_fields,
         merge,
+        naming,
         ..
     } = facts;
     let mut row = stored.clone();
@@ -24951,10 +24965,8 @@ fn merge_onto_stored(
             // ACCEPTED DIVERGENCE (owner decision 2026-12-24, gl-2295): it
             // keeps them too when only the probe or an NFO answered, where
             // upstream's merge erases what neither names.
-            if matches!(
-                item_type_lookup::kind_from_type_name(&stored.type_),
-                Some(BaseItemKind::Season | BaseItemKind::Episode)
-            ) {
+            let kind = item_type_lookup::kind_from_type_name(&stored.type_);
+            if matches!(kind, Some(BaseItemKind::Season | BaseItemKind::Episode)) {
                 if temp.item.index_number.is_none() {
                     temp.item.index_number = stored.index_number;
                 }
@@ -24963,6 +24975,17 @@ fn merge_onto_stored(
                 {
                     set_index_number_end(&mut temp.item, Some(end));
                 }
+            }
+            // ACCEPTED DIVERGENCE (owner decision 2026-12-25, gl-2315): an
+            // episode named by its date takes the air date and year nothing
+            // answered with from the name, where upstream's merge erases them.
+            // Not the stored ones: a provider or an edit may have given those.
+            if kind == Some(BaseItemKind::Episode)
+                && let Some(path) = stored.path.as_deref().filter(|path| !path.is_empty())
+                && let Some(info) = resolve_episode_path(path, naming)
+                && info.is_by_date
+            {
+                fill_air_date(&mut temp.item, &info);
             }
             for (value, kept) in [
                 (

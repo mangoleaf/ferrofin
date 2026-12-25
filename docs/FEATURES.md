@@ -470,14 +470,15 @@ everything under it.
   over what they have, except artwork stored next to the media.
 - **Replace all metadata**: as **Search for missing metadata**, but the NFO's and the
   providers' values replace the item's unlocked values, and an unlocked field none of them
-  supplies is cleared (an episode's and a season's number stay, see **Accepted divergences**
-  below). When a provider failed and none answered (none could be reached,
-  say), nothing is cleared: the NFO's values still replace, and the rest stays. With
-  **Replace existing images** ticked, the item's artwork is removed first, so the refresh
-  supplies it afresh: the copies in Ferrofin's metadata folder, and the artwork beside the
-  item where Ferrofin saves it (beside a box set, playlist, genre, person or studio, and in
-  the media folder of a library that saves artwork into media folders, except a home-video
-  library with photos). A file beside the item that it does not list stays.
+  supplies is cleared (except an episode's and a season's number, and the air date of an
+  episode named by its date, see **Accepted divergences** below). When a provider failed and
+  none answered (none could be reached, say), nothing is cleared: the NFO's values still
+  replace, and the rest stays. With **Replace existing images** ticked, the item's artwork
+  is removed first, so the refresh supplies it afresh: the copies in Ferrofin's metadata
+  folder, and the artwork beside the item where Ferrofin saves it (beside a box set,
+  playlist, genre, person or studio, and in the media folder of a library that saves artwork
+  into media folders, except a home-video library with photos). A file beside the item that
+  it does not list stays.
 
 Locks hold under all three choices. A field unticked under the metadata editor's **Enabled
 Fields** keeps its value. An item with **Lock this item to prevent future metadata
@@ -522,12 +523,14 @@ The season's own providers are not asked because of the new episode.
   say) into season 12 or 1. In Ferrofin that episode stays in the unnumbered season, and a
   video loose in a TV library's own folder whose name reads as no episode takes no numbers
   from that folder's path.
-- **"Replace all metadata" and Identify keep an episode's number.** When neither a provider
-  nor the NFO names one, the episode takes its number from the file name again (for a file
-  of several episodes, the first and the last), or keeps the one it had when the name does
-  not read as an episode. A season keeps its number too. Jellyfin leaves both without one.
-  "Replace all metadata" on the show also gives an episode back the number an earlier
-  version erased.
+- **"Replace all metadata" and Identify keep an episode's number, or the air date in its
+  name.** When neither a provider nor the NFO names one, the episode takes its number from
+  the file name again (for a file of several episodes, the first and the last), or keeps the
+  one it had when the name does not read as an episode. A season keeps its number too.
+  Jellyfin leaves both without one.
+  An episode named by its date (`Daily 2024-03-01.mkv`) takes its air date and year from the
+  file name again in the same way, where Jellyfin leaves it without them. "Replace all
+  metadata" on the show also gives an episode back what an earlier version erased.
 
 ### Known limits
 
