@@ -1076,7 +1076,8 @@ fn no_case_counted(statement: &mut Statement<'_>, folded: &mut Vec<usize>) {
 
 /// `ORDER BY`: a NULL is the lowest value in SQLite and the highest in
 /// PostgreSQL. An item query that can tie ends with the order its rows were
-/// inserted in, which SQLite's `rowid` gives.
+/// inserted in, which SQLite's `rowid` gives. A query of the activity log ends with
+/// the log's `"Id"` ([`log_tie_break`]).
 fn sort_keys(statement: &mut Statement<'_>, folded: &mut Vec<usize>) -> Result<(), Refusal> {
     const AFTER: [&str; 5] = ["LIMIT", "OFFSET", "UNION", "ON", "RETURNING"];
     for order in 0..statement.len() {
@@ -1088,7 +1089,8 @@ fn sort_keys(statement: &mut Statement<'_>, folded: &mut Vec<usize>) -> Result<(
             .find(|&at| statement.closes(at) || statement.any_word(at, &AFTER))
             .unwrap_or(statement.len());
         let keys = statement.split(order + 2..end);
-        let tie = tie_break(statement, order, &keys);
+        let tie =
+            tie_break(statement, order, &keys).or_else(|| log_tie_break(statement, order, &keys));
         for key in &keys {
             let find = |word| {
                 statement
@@ -1180,6 +1182,52 @@ fn tie_break(statement: &Statement<'_>, order: usize, keys: &[Range<usize>]) -> 
         plain && of_source && (statement.name(last) == Some("Id") || is_rowid(statement, last))
     });
     (!unique).then(|| format!(", \"{alias}\".\"FerrofinSeq\""))
+}
+
+/// The last sort key of a query that reads entries of the activity log, as its pages
+/// do: the log's own `"Id"`. SQLite gives entries that tie in the table's order, or
+/// backwards when it walks the index of the dates backwards, as it does for a first
+/// key of the date, descending; only a filter or a short page beside a second key
+/// can make it sort there instead.
+///
+/// `None` for a query that sorts by that `"Id"` already, and for one whose rows are
+/// no entries: another table's, `DISTINCT`, a group, a `UNION`, an aggregate.
+fn log_tie_break(statement: &Statement<'_>, order: usize, keys: &[Range<usize>]) -> Option<String> {
+    const LOG: &str = "ActivityLogs";
+    let scope = statement.parent(order);
+    let query = scope.map_or(0, |open| open + 1)..order;
+    let find = |words: &[&str]| {
+        let mut level = statement.level(query.clone());
+        level.find(|&at| statement.any_word(at, words))
+    };
+    let select = find(&["SELECT"])?;
+    let sources = statement.sources_around(order);
+    let log = sources
+        .iter()
+        .find(|source| source.parent == scope && source.at > select)
+        .filter(|first| first.table == Some(LOG))?;
+    if find(&["DISTINCT", "GROUP", "UNION"]).is_some()
+        || !aggregates(statement, select, scope).is_empty()
+    {
+        return None;
+    }
+    let sorts_by = |key: &Range<usize>, name| {
+        let mut level = statement.level(key.clone());
+        let end = level.find(|&at| statement.any_word(at, &["ASC", "DESC", "NULLS"]));
+        let mut value = statement.bare(key.start..end.unwrap_or(key.end));
+        is_column_of(statement, value.clone(), &[name])
+            && value.next_back().and_then(|at| statement.table_of(at)) == Some(LOG)
+    };
+    if keys.iter().any(|key| sorts_by(key, "Id")) {
+        return None;
+    }
+    let first = keys.first()?.clone();
+    let descends = statement
+        .level(first.clone())
+        .any(|at| statement.word(at, "DESC"));
+    let backwards = descends && sorts_by(&first, "DateCreated");
+    let direction = if backwards { " DESC" } else { "" };
+    Some(format!(", \"{}\".\"Id\"{direction}", log.alias?))
 }
 
 /// Where the select list of the query calls a function that makes one row of many.

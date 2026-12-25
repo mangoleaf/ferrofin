@@ -98,6 +98,10 @@ fn to_entry(row: ActivityLogEntity) -> ActivityLogEntry {
 
 /// Appends the `ORDER BY` clause for the query's sort keys, defaulting to
 /// `DateCreated DESC` (the C# `ApplyOrdering` fallback) when none are given.
+///
+/// No last key, like upstream: it would cost SQLite the index of the dates when
+/// the date comes first of several, and SQLite puts entries that tie in one order
+/// for every page. For PostgreSQL, which does not, the renderer adds the key.
 fn order_by_clause(order_by: &[(ActivityLogSortBy, SortOrder)]) -> String {
     if order_by.is_empty() {
         return r#" ORDER BY a."DateCreated" DESC"#.to_owned();
@@ -274,10 +278,14 @@ impl ActivityManager for FerrofinActivityManager {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
     use chrono::{TimeZone, Utc};
     use ferrofin_db::Database;
-    use ferrofin_db::test_support::test_db;
+    use ferrofin_db::test_support::{sqlite_test_db, test_db};
+
+    use crate::test_support::seed_named_user;
 
     /// Inserts a raw activity-log row for the tests.
     async fn insert_entry(
@@ -551,6 +559,66 @@ mod tests {
             .expect("query");
         assert_eq!(after.total_record_count, 1);
         assert_eq!(after.items[0].name, "no-user");
+    }
+
+    /// Entries that tie on every key asked for are on one page each, in the order
+    /// SQLite has them. Compared with SQLite, whatever database the tests run on.
+    #[tokio::test]
+    async fn equal_entries_are_on_the_pages_sqlite_has_them_on() {
+        use ActivityLogSortBy::{
+            DateCreated, LogSeverity, Name, Overview, ShortOverview, Type, Username,
+        };
+        use SortOrder::{Ascending, Descending};
+        let mut managers = Vec::new();
+        for db in [sqlite_test_db().await, test_db().await] {
+            let ann = seed_named_user(&db, Uuid::from_u128(1), "ann").await.id;
+            let bob = seed_named_user(&db, Uuid::from_u128(2), "bob").await.id;
+            // Enough for PostgreSQL to lose some between pages of 5 without a last key.
+            for i in 0..120 {
+                let date = format!("2024-01-0{} 00:00:00", 1 + i / 40);
+                let type_ = ["T1", "T2"][i % 2];
+                let user = [ann.as_str(), &bob, EMPTY_GUID][i % 3];
+                insert_entry(&db, "n", type_, user, [2, 4][i % 2], &date, None).await;
+            }
+            managers.push(FerrofinActivityManager::new(db));
+        }
+        let mut orders = vec![
+            vec![],
+            vec![(DateCreated, Descending), (Type, Ascending)],
+            vec![(DateCreated, Ascending), (Type, Descending)],
+            vec![(Type, Ascending), (DateCreated, Descending)],
+        ];
+        for key in [
+            Name,
+            Overview,
+            ShortOverview,
+            Type,
+            DateCreated,
+            Username,
+            LogSeverity,
+        ] {
+            orders.extend([vec![(key, Ascending)], vec![(key, Descending)]]);
+        }
+        for order_by in orders {
+            let mut answers = Vec::new();
+            for manager in &managers {
+                let mut entries = Vec::new();
+                for start in (0..120).step_by(5) {
+                    let query = ActivityLogQuery {
+                        order_by: order_by.clone(),
+                        start_index: Some(start),
+                        limit: Some(5),
+                        ..ActivityLogQuery::default()
+                    };
+                    let page = manager.get_paged_result(&query).await.expect("query");
+                    entries.extend(page.items);
+                }
+                let ids: BTreeSet<_> = entries.iter().map(|entry| entry.id).collect();
+                assert_eq!(ids.len(), 120, "{order_by:?}");
+                answers.push(entries);
+            }
+            assert_eq!(answers[0], answers[1], "{order_by:?}");
+        }
     }
 
     #[tokio::test]

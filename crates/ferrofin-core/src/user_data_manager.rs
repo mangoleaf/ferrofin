@@ -5819,6 +5819,24 @@ mod tests {
         }
     }
 
+    /// The number of the batch [`hold_window`] opens, which no other one gets.
+    const HELD: u64 = u64::MAX;
+
+    /// Opens a batch that [`close_window`] sends and not the clock, so that the saves
+    /// between the two are in one message per user, however slow the host is.
+    fn hold_window(mgr: &FerrofinUserDataManager) {
+        mgr.pending.lock().unwrap().batch = Some(HELD);
+    }
+
+    /// Sends the batch of [`hold_window`]. Returns every message sent so far.
+    async fn close_window(
+        mgr: &FerrofinUserDataManager,
+        sink: &RecordingSink,
+    ) -> Vec<(Uuid, serde_json::Value)> {
+        mgr.send_batch(Some(HELD)).await;
+        sink.0.lock().unwrap().clone()
+    }
+
     /// Whether nothing was sent through the window that would have sent it.
     async fn nothing_sent_after_window(sink: &RecordingSink) -> bool {
         tokio::time::sleep(USER_DATA_CHANGE_WINDOW + Duration::from_millis(250)).await;
@@ -6086,10 +6104,11 @@ mod tests {
         let mgr = FerrofinUserDataManager::new(db, config());
         let sink = Arc::new(RecordingSink::default());
         mgr.set_user_data_changed_sink(sink.clone());
+        hold_window(&mgr);
 
         mgr.mark_played(user, primary, None).await.unwrap();
 
-        let sent = sent_after_window(&sink, 1).await;
+        let sent = close_window(&mgr, &sink).await;
         assert_eq!(sent.len(), 1, "one message for the group");
         let (to, info) = &sent[0];
         assert_eq!(*to, user);
@@ -6119,8 +6138,9 @@ mod tests {
         // A video with no versions announces only itself.
         let solo = Uuid::from_u128(30);
         seed_item(&mgr.db, solo, BaseItemKind::Movie).await;
+        hold_window(&mgr);
         mgr.mark_played(user, solo, None).await.unwrap();
-        let sent = sent_after_window(&sink, 2).await;
+        let sent = close_window(&mgr, &sink).await;
         assert_eq!(sent.len(), 2);
         assert_eq!(listed(&sent[1].1), [solo.simple().to_string()]);
     }
@@ -6241,6 +6261,7 @@ mod tests {
         let mgr = FerrofinUserDataManager::new(db, config());
         let sink = Arc::new(RecordingSink::default());
         mgr.set_user_data_changed_sink(sink.clone());
+        hold_window(&mgr);
 
         mgr.mark_played(user, merged, None).await.unwrap();
         for version in [primary, alt1, alt2, merged_local] {
@@ -6259,14 +6280,25 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(rows, 5, "the primary and its four other versions");
-        // Both users' saves may share one window, whose users go out in no
-        // set order.
-        let sent = sent_after_window(&sink, 2).await;
-        let (_, theirs) = sent.iter().find(|(to, _)| *to == other).unwrap();
+        let sent = close_window(&mgr, &sink).await;
+        // Sorted, because the users of a batch go out in no set order.
+        let mut announced: Vec<_> = sent
+            .iter()
+            .map(|(to, info)| {
+                let mut ids = listed(info);
+                ids.sort();
+                (*to, ids)
+            })
+            .collect();
+        announced.sort();
+        let mut versions =
+            [primary, alt1, alt2, merged, merged_local].map(|id| id.simple().to_string());
+        versions.sort();
+        let versions = versions.to_vec();
         assert_eq!(
-            theirs["UserDataList"].as_array().map(Vec::len),
-            Some(5),
-            "the primary and its four other versions"
+            announced,
+            [(user, versions.clone()), (other, versions)],
+            "one message for each user, with each version once"
         );
     }
 
@@ -6401,6 +6433,7 @@ mod tests {
         let (mgr, _library) = container_manager(&db);
         let sink = Arc::new(RecordingSink::default());
         mgr.set_user_data_changed_sink(sink.clone());
+        hold_window(&mgr);
 
         let dto = mgr.mark_played(user, series, None).await.unwrap();
         assert!(data(&mgr, ep1, user).await.played);
@@ -6420,7 +6453,7 @@ mod tests {
             dto.key, "73739",
             "the series' first user-data key, as its item DTO derives it, not its guid"
         );
-        let sent = sent_after_window(&sink, 1).await;
+        let sent = close_window(&mgr, &sink).await;
         assert_eq!(sent.len(), 1, "one message for the episodes");
         assert_eq!(
             listed(&sent[0].1),
@@ -6732,6 +6765,7 @@ mod tests {
         let (mgr, _library) = container_manager(&db);
         let sink = Arc::new(RecordingSink::default());
         mgr.set_user_data_changed_sink(sink.clone());
+        hold_window(&mgr);
 
         let dto = mgr.mark_played(user, season, None).await.unwrap();
         assert!(dto.played);
@@ -6741,7 +6775,8 @@ mod tests {
             assert!(data.played, "{episode}");
             assert_eq!(data.play_count, 1, "{episode}");
         }
-        let sent = sent_after_window(&sink, 1).await;
+        let sent = close_window(&mgr, &sink).await;
+        assert_eq!(sent.len(), 1, "one message for the members");
         assert_eq!(
             listed(&sent[0].1).len(),
             episodes.len() + 1,
@@ -6792,6 +6827,7 @@ mod tests {
         resume_at(&mgr, copy, user, 5_000).await;
         let sink = Arc::new(RecordingSink::default());
         mgr.set_user_data_changed_sink(sink.clone());
+        hold_window(&mgr);
 
         mgr.mark_played(user, season, None).await.unwrap();
         for member in [ep1, ep2] {
@@ -6801,7 +6837,8 @@ mod tests {
         assert!(version.played, "the member's version is played");
         assert_eq!(version.playback_position_ticks, 0, "its resume point reset");
         assert_eq!(version.play_count, 3, "and its count kept");
-        let sent = sent_after_window(&sink, 1).await;
+        let sent = close_window(&mgr, &sink).await;
+        assert_eq!(sent.len(), 1, "one message for the members");
         assert_eq!(
             listed(&sent[0].1),
             [ep1, season, copy, ep2].map(|id| id.simple().to_string()),
