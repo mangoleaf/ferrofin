@@ -13,7 +13,10 @@ backups, the replication and the monitoring you have for it. It can also help wh
 is on storage that several machines mount, such as NFS or CephFS: two servers on different machines
 must never open one SQLite file, not even for the length of an upgrade.
 
-Stay on SQLite otherwise. It is one part less to run, and one less that can fail.
+Stay on SQLite otherwise. It is one part less to run, and one less that can fail. It is also faster
+on one machine: in our tests, the first scan of a library with 10,752 items took 53 seconds with
+SQLite and 71 to 96 seconds with PostgreSQL 17. A scan that found nothing new took 1 second with
+SQLite and 2 to 4 seconds with PostgreSQL.
 
 What PostgreSQL does not change:
 
@@ -37,7 +40,9 @@ What PostgreSQL does not change:
 - **No `PGHOST`, `PGPASSWORD` or other variables of PostgreSQL's own clients** where Ferrofin runs
   ([the list](CONFIG.md#database)). It does not start with them.
 - **A short way to the PostgreSQL server.** Every query crosses the network between the two, and a
-  library scan makes many of them. The same machine or the same local network is best.
+  library scan makes about 40 round trips for each new item. If a round trip takes one millisecond,
+  that is about 40 seconds more for 1,000 new items (calculated, not measured). The same machine or
+  the same local network is best.
 - **A server that is up before Ferrofin starts.** Ferrofin tries once and then exits with an error,
   so have it started again until PostgreSQL answers. The Debian package's unit and Kubernetes do
   that; for Docker, run the container with `--restart unless-stopped`.
