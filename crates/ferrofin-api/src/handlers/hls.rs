@@ -271,6 +271,23 @@ struct HlsQuery {
     /// Whether `-c:a copy` is permitted.
     #[serde(default)]
     allow_audio_stream_copy: Option<bool>,
+    /// Whether an audio stream that fits the request may be copied
+    /// (`enableAutoStreamCopy`, default `true`).
+    #[serde(default)]
+    enable_auto_stream_copy: Option<bool>,
+    /// Whether an H.264 video that is not in AVC form is re-encoded.
+    #[serde(default)]
+    require_avc: Option<bool>,
+    /// Whether an anamorphic video is re-encoded.
+    #[serde(default)]
+    require_non_anamorphic: Option<bool>,
+    /// Whether a progressive video keeps the source's timestamps.
+    #[serde(default)]
+    copy_timestamps: Option<bool>,
+    /// Whether a progressive MPEG-TS video is written with M2TS packets
+    /// (`enableMpegtsM2TsMode`).
+    #[serde(default, rename = "enableMpegtsM2TsMode")]
+    enable_mpegts_m2ts_mode: Option<bool>,
     /// Whether the audio may be encoded VBR (`enableAudioVbrEncoding`).
     #[serde(default)]
     enable_audio_vbr_encoding: Option<bool>,
@@ -459,6 +476,11 @@ fn build_request(
         max_framerate: query.max_framerate,
         allow_video_stream_copy: query.allow_video_stream_copy.unwrap_or(true),
         allow_audio_stream_copy: query.allow_audio_stream_copy.unwrap_or(true),
+        enable_auto_stream_copy: query.enable_auto_stream_copy.unwrap_or(true),
+        require_avc: query.require_avc.unwrap_or(false),
+        require_non_anamorphic: query.require_non_anamorphic.unwrap_or(false),
+        copy_timestamps: query.copy_timestamps.unwrap_or(false),
+        enable_mpegts_m2ts_mode: query.enable_mpegts_m2ts_mode.unwrap_or(false),
         enable_audio_vbr_encoding: query.enable_audio_vbr_encoding.unwrap_or(true),
         is_static: query.is_static.unwrap_or(false),
         start_time_ticks: query.start_time_ticks,
@@ -515,9 +537,8 @@ fn build_audio_request(
 /// codec, profile or level outside its [`StreamPattern`] is dropped, and a
 /// number that does not parse is a `400`.
 ///
-/// `CopyTimestamps` (24), `RequireAvc` (29) and `RequireNonAnamorphic` (31)
-/// have no field yet (gl-1040). Positions 0, 19, 21, 23 and 28 (the profile id,
-/// cabac, `api_key`, the item id and the tag) select nothing upstream either.
+/// Positions 0, 19, 21, 23 and 28 (the profile id, cabac, `api_key`, the item
+/// id and the tag) select nothing upstream either.
 pub(crate) fn apply_params(req: &mut HlsStreamRequest, is_audio: bool) -> Result<(), ApiError> {
     fn number<T>(value: &str, parse: fn(&str) -> Option<T>) -> Result<Option<T>, ApiError> {
         parse(value).map(Some).ok_or_else(|| {
@@ -556,6 +577,7 @@ pub(crate) fn apply_params(req: &mut HlsStreamRequest, is_audio: bool) -> Result
             18 if is_video && is_codec() => req.profile = text(),
             20 => req.play_session_id = text(),
             22 => req.live_stream_id = text(),
+            24 if is_video => req.copy_timestamps = is_true(),
             25 if is_video => {
                 if let Some(method) = subtitle_method_name(value) {
                     req.subtitle_method = Some(method.to_owned());
@@ -563,7 +585,9 @@ pub(crate) fn apply_params(req: &mut HlsStreamRequest, is_audio: bool) -> Result
             }
             26 => req.transcoding_max_audio_channels = number(value, parse_dotnet_int)?,
             27 if is_video => req.enable_subtitles_in_manifest = is_true(),
+            29 if is_video => req.require_avc = is_true(),
             30 if is_codec() => req.subtitle_codec = text(),
+            31 if is_video => req.require_non_anamorphic = is_true(),
             32 if is_video => req.deinterlace = is_true(),
             // Names alone: the master playlist writes them into a URL as they are.
             33 if value.chars().all(|c| c.is_ascii_alphanumeric() || c == ',') => {

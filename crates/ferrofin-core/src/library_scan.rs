@@ -92,6 +92,7 @@ use crate::refresh_plan::{
 use crate::shortcut;
 use music::{MusicKind, MusicRefresh};
 use provider_cache::ProviderCache;
+use uploads::{Uploads, claim};
 
 /// Per-scan artwork lookup state, so a series is matched against TMDB once and
 /// its seasons/episodes reuse that match (and its per-season episode stills).
@@ -145,6 +146,9 @@ struct ArtworkCache {
     /// Album or artist → what its walk just saved, for its
     /// [`MusicRefresh::nfo_image_types`].
     nfo_image_types: HashMap<Uuid, Vec<ImageType>>,
+    /// Album or artist → the images "Replace all images" may replace, for its
+    /// [`MusicRefresh::images_at_start`].
+    music_images_at_start: HashMap<Uuid, Vec<ItemImageInfo>>,
     /// The embedded cover the first track of an album and tag pair
     /// ([`AlbumCoverKey`]) extracted this scan (that track's own copy,
     /// measured), which its other tracks with a picture copy instead of
@@ -747,6 +751,9 @@ struct FetcherPolicy<'a> {
     /// (`ServerConfiguration.MetadataOptions`), the answer for a kind the
     /// library saved no `TypeOptions` entry for.
     global: Option<&'a [ferrofin_model::configuration::MetadataOptions]>,
+    /// The watch for images uploaded to the item being refreshed; `None` for
+    /// an item no upload can reach yet.
+    uploads: Option<&'a Uploads<'a>>,
 }
 
 impl<'a> FetcherPolicy<'a> {
@@ -8110,6 +8117,7 @@ impl LibraryScanner {
                         .nfo_image_types
                         .remove(&item.id)
                         .unwrap_or_default(),
+                    images_at_start: art_cache.music_images_at_start.remove(&item.id),
                 });
             }
             // After a stop, which may have cut its images short, it stays
@@ -9348,10 +9356,23 @@ impl LibraryScanner {
         // (`item.SetProviderIds`, the controller's half) with this item's
         // save, so a refresh that fails leaves no half-applied ids.
         let search = options.search_result.as_ref();
+        // The window's read failed: read this item's images again, or each
+        // would count as uploaded since.
+        let read_again = if links.is_none() && !matches!(stored, Stored::New) {
+            self.images_at_start(item.id).await
+        } else {
+            Vec::new()
+        };
+        let uploads = self.uploads(
+            item.id,
+            links.map_or(read_again.as_slice(), |links| links.images.as_slice()),
+        );
         // Its image providers run the chosen result's provider first
         // (`GetNonLocalImageProviders`, `MetadataService.cs:722-727`).
         let policy = FetcherPolicy {
             identified_by: search.and_then(|r| r.search_provider_name.as_deref()),
+            // No upload finds an item before its row is saved.
+            uploads: (!matches!(stored, Stored::New)).then_some(&uploads),
             ..policy
         };
         let series_child = matches!(
@@ -10119,7 +10140,7 @@ impl LibraryScanner {
                         // Out of the queue first: the holder's next waiter
                         // must not be this abandoned wait.
                         drop(lock);
-                        self.record_artwork(item.id, artwork.as_deref()).await;
+                        self.record_artwork(&uploads, artwork.as_deref()).await;
                         return Ok(ItemSaved::Cancelled);
                     }
                 }
@@ -10133,7 +10154,7 @@ impl LibraryScanner {
                 .is_some_and(|lane| lane.edited_since(item.id, edit_mark))
         {
             drop(metadata_lock);
-            self.record_artwork(item.id, artwork.as_deref()).await;
+            self.record_artwork(&uploads, artwork.as_deref()).await;
             tracing::debug!(item_id = %item.id, "item edited during its refresh: left as the edit wrote it");
             return Ok(ItemSaved::Edited);
         }
@@ -10307,7 +10328,7 @@ impl LibraryScanner {
             }
             _ => {}
         }
-        self.record_artwork(item.id, artwork.as_deref()).await;
+        self.record_artwork(&uploads, artwork.as_deref()).await;
         // A cancel may have cut the chapters, the subtitle downloads or the
         // trickplay short, so it leaves the row unstamped. Otherwise the
         // stamp this refresh earned is written, or the stored one is put
@@ -10651,17 +10672,6 @@ impl LibraryScanner {
         }
     }
 
-    /// Records `images`, the artwork an item's pass found or downloaded, as
-    /// its image rows: nothing when the set did not change. A failure is
-    /// logged, not fatal.
-    async fn record_artwork(&self, item_id: Uuid, images: Option<&[ItemImageInfo]>) {
-        if let Some(images) = images
-            && let Err(err) = self.persistence.save_item_images(item_id, images).await
-        {
-            tracing::warn!(%err, %item_id, "failed to persist discovered artwork");
-        }
-    }
-
     /// Persists the item's external provider ids (the remote match's
     /// Tmdb/Imdb/Tvdb plus the embedded MusicBrainz tag ids — they key the
     /// id-dependent providers and make re-scans stable; best-effort, a
@@ -10991,6 +11001,7 @@ impl LibraryScanner {
         entity: &BaseItemEntity,
         streams: &[MediaStreamInfoEntity],
         share: Option<AlbumCoverKey>,
+        uploads: Option<&Uploads<'_>>,
         cache: &mut ArtworkCache,
     ) -> Vec<ItemImageInfo> {
         if !matches!(
@@ -11044,6 +11055,15 @@ impl LibraryScanner {
                         return Vec::new();
                     }
                 },
+            };
+            let _held = match claim(uploads, ImageType::Primary, &[], 1).await {
+                Ok(held) => held,
+                Err(uploaded) => {
+                    if extracted {
+                        let _ = std::fs::remove_file(&source);
+                    }
+                    return uploaded;
+                }
             };
             // Into the item's own art folder, beside the artwork of movies
             // and TV, written whole (an interrupted copy would pass for the
@@ -14875,6 +14895,7 @@ impl LibraryScanner {
                     *image_type,
                     fetch == ImageFetch::All,
                     cache.probe_attachments.get(&item_id).map(Vec::as_slice),
+                    policy.uploads,
                 )
                 .await
             {
@@ -14888,6 +14909,8 @@ impl LibraryScanner {
     /// the item's other artwork. Best-effort like every extractor: no encoder,
     /// an ineligible item, no matching picture or a failed extraction yield
     /// nothing. A stored extraction is reused unless images are being replaced.
+    // One straight pick, extract and store.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn extract_video_embedded_image(
         &self,
         item_id: Uuid,
@@ -14896,6 +14919,7 @@ impl LibraryScanner {
         image_type: ImageType,
         replace: bool,
         probe_attachments: Option<&[ferrofin_db::entities::base_items::AttachmentStreamInfoEntity]>,
+        uploads: Option<&Uploads<'_>>,
     ) -> Option<ItemImageInfo> {
         let (encoder, meta_root, path) = (
             self.media_encoder.as_ref()?,
@@ -14976,6 +15000,13 @@ impl LibraryScanner {
                 return None;
             }
         };
+        let _held = match claim(uploads, image_type, &[], 1).await {
+            Ok(held) => held,
+            Err(uploaded) => {
+                let _ = std::fs::remove_file(&extracted);
+                return uploaded.into_iter().next();
+            }
+        };
         // A new extraction goes to the own folder, whatever an earlier build left.
         let dir = crate::dynamic_images::own_art_dir(&meta_root.resolve(), item_id);
         let stem = art_stem(entity, image_type);
@@ -15050,10 +15081,24 @@ impl LibraryScanner {
         } = art;
         let mut cut_short = false;
         let dirs = art_cache.dirs.clone();
-        let removed = remove_existing
-            && self
-                .remove_item_images(entity, stored, dirs.as_deref())
-                .await;
+        let removed = remove_existing && {
+            let held = match policy.uploads {
+                Some(uploads) => Some(uploads.hold().await),
+                None => None,
+            };
+            // An upload may have taken an old image's file.
+            let old = stored.zip(held.as_ref()).map(|(stored, held)| {
+                let taken =
+                    |image: &ItemImageInfo| held.uploaded.iter().any(|new| new.path == image.path);
+                stored
+                    .iter()
+                    .filter(|image| !taken(image))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            });
+            self.remove_item_images(entity, old.as_deref().or(stored), dirs.as_deref())
+                .await
+        };
         let remote = fetch != ImageFetch::None;
         let short = entity.type_.rsplit('.').next().unwrap_or(&entity.type_);
         // A photo's own file IS its Primary image (C# `PhotoProvider` sets it
@@ -15099,7 +15144,15 @@ impl LibraryScanner {
                 adopt_stored_image_metadata(std::slice::from_mut(image), &art_cache.stored_images);
             }
             cut_short |= self
-                .finish_artwork(item_id, entity, &mut images, stored, dirs.as_deref())
+                .finish_item_artwork(
+                    item_id,
+                    entity,
+                    &mut images,
+                    stored,
+                    policy,
+                    None,
+                    dirs.as_deref(),
+                )
                 .await;
             // Embedded images are a photo's or a book's, never a season's.
             return (Some(images), cut_short, false);
@@ -15151,7 +15204,13 @@ impl LibraryScanner {
         // `MusicAlbumImageProvider` does.
         let mut nfo_types = Vec::new();
         if !nfo_artwork.urls.is_empty() {
-            let saved = self.save_nfo_images(entity, nfo_artwork.urls, &mut images, &mut nfo_types);
+            let saved = self.save_nfo_images(
+                entity,
+                nfo_artwork.urls,
+                policy.uploads,
+                &mut images,
+                &mut nfo_types,
+            );
             cut_short |= cancel.unless_cancelled(Box::pin(saved)).await.is_none();
         }
         let replaceable = artwork::merge_nfo_files(
@@ -15180,10 +15239,20 @@ impl LibraryScanner {
             art_cache,
         );
         cut_short |= cancel.unless_cancelled(Box::pin(fetched)).await.is_none();
+        // From here to the save of what replaced the old images, uploads wait.
+        let held = match policy.uploads {
+            Some(uploads) if fetch == ImageFetch::All => Some(uploads.hold().await),
+            _ => None,
+        };
+        let uploaded = held.as_ref().map_or_default(|held| held.uploaded.clone());
         if fetch == ImageFetch::All
             && let Some(root) = &self.metadata_dir
         {
-            artwork::prune_replaced_in(&written_art_dirs(&root.resolve(), entity), &images);
+            artwork::prune_replaced_in(
+                &written_art_dirs(&root.resolve(), entity),
+                &images,
+                &uploaded,
+            );
         }
         let backdrops_replaced =
             fetch == ImageFetch::All && !backdrops_settled && has_backdrop(&images);
@@ -15212,8 +15281,25 @@ impl LibraryScanner {
         }
         adopt_stored_image_metadata(&mut images, &art_cache.stored_images);
         cut_short |= self
-            .finish_artwork(item_id, entity, &mut images, stored, dirs.as_deref())
+            .finish_item_artwork(
+                item_id,
+                entity,
+                &mut images,
+                stored,
+                policy,
+                held,
+                dirs.as_deref(),
+            )
             .await;
+        if fetch == ImageFetch::All && music::owns_providers(short) {
+            let replaceable = images
+                .iter()
+                .filter(|image| !uploaded.iter().any(|new| new.path == image.path))
+                .chain(stored.unwrap_or_default());
+            art_cache
+                .music_images_at_start
+                .insert(item_id, replaceable.cloned().collect());
+        }
         for image in &images {
             remember_settled_image(&mut art_cache.stored_images, image);
         }
@@ -15271,6 +15357,7 @@ impl LibraryScanner {
         &self,
         entity: &BaseItemEntity,
         urls: Vec<(String, ImageType)>,
+        uploads: Option<&Uploads<'_>>,
         images: &mut Vec<ItemImageInfo>,
         saved: &mut Vec<ImageType>,
     ) {
@@ -15296,6 +15383,13 @@ impl LibraryScanner {
                 bytes,
                 content_type,
                 content_length: None,
+            };
+            let _held = match claim(uploads, image_type, &[], 1).await {
+                Ok(held) => held,
+                Err(uploaded) => {
+                    images.extend(uploaded);
+                    continue;
+                }
             };
             match off_runtime(|| {
                 artwork::write_acquired_image(&item_dir, kind, image_type, &download)
@@ -15540,6 +15634,13 @@ impl LibraryScanner {
                 return None;
             }
         };
+        let _held = match claim(policy.uploads, ImageType::Primary, &[], 1).await {
+            Ok(held) => held,
+            Err(uploaded) => {
+                let _ = std::fs::remove_file(&frame);
+                return uploaded.into_iter().next();
+            }
+        };
         let dest = match store_extracted_art(
             &own_art_dir_of(&meta_root.resolve(), entity),
             &art_stem(entity, ImageType::Primary),
@@ -15644,7 +15745,7 @@ impl LibraryScanner {
             .track_albums
             .get(&item_id)
             .and_then(|&album| album_cover_key(album, entity));
-        self.extract_embedded_cover(item_id, entity, streams, share, art_cache)
+        self.extract_embedded_cover(item_id, entity, streams, share, policy.uploads, art_cache)
             .await
     }
 
@@ -15679,6 +15780,8 @@ impl LibraryScanner {
     /// [`art_stem`]). First provider to fill a slot wins; art already on
     /// disk (an earlier scan or a user upload) always wins. Best-effort per
     /// provider — one bad plugin never fails a scan.
+    // One straight pass over the providers.
+    #[allow(clippy::too_many_lines)]
     async fn apply_dynamic_images(
         &self,
         entity: &BaseItemEntity,
@@ -15770,6 +15873,14 @@ impl LibraryScanner {
                         "plugin artwork bytes are not a recognized image format; skipping"
                     );
                     continue;
+                };
+                let _held = match claim(policy.uploads, kind, &[], 1).await {
+                    Ok(held) => held,
+                    Err(uploaded) => {
+                        images.extend(uploaded);
+                        wanted.retain(|k| *k != kind);
+                        continue;
+                    }
                 };
                 let stem = art_stem(entity, kind);
                 let previous = existing_art_file(&item_dir, &stem);
@@ -16397,6 +16508,7 @@ impl LibraryScanner {
                     ),
                     current,
                     fetch == ImageFetch::All,
+                    policy.uploads,
                 )
                 .await
             }
@@ -16429,10 +16541,12 @@ impl LibraryScanner {
                     .image_enabled(short, fetcher_names::TVDB)
                     .then(|| cache.series_tvdb.get_at(&entity.id, now))
                     .flatten();
-                let mut sources = vec![(
-                    fetcher_names::TVDB,
-                    tvdb_art.map_or_default(ferrofin_providers::TvdbSeriesDetails::download_images),
-                )];
+                let images = match (&self.tvdb, tvdb_art) {
+                    (Some(client), Some(details)) => client.series_images(details).await,
+                    _ => Vec::new(),
+                };
+                let images = images.into_iter().map(RemoteImage::from).collect();
+                let mut sources = vec![(fetcher_names::TVDB, images)];
                 let images = if policy.image_enabled(short, fetcher_names::TMDB) {
                     Self::series_tmdb_images(tmdb, entity, cache, language).await
                 } else {
@@ -16464,6 +16578,7 @@ impl LibraryScanner {
                     ),
                     current,
                     fetch == ImageFetch::All,
+                    policy.uploads,
                 )
                 .await
             }
@@ -16835,6 +16950,7 @@ impl LibraryScanner {
             preferences,
             current,
             fetch == ImageFetch::All,
+            policy.uploads,
         )
         .await
     }
@@ -16901,6 +17017,7 @@ impl LibraryScanner {
             preferences,
             current,
             fetch == ImageFetch::All,
+            policy.uploads,
         )
         .await
     }
@@ -20400,7 +20517,10 @@ impl LibraryScanner {
             ferrofin_providers::image_policy::ImageAcquisitionPolicy::new(policy.options, "Book")
                 .limit(ImageType::Primary);
         if limit > 0 && !images.iter().any(|i| i.image_type == ImageType::Primary) {
-            images.extend(self.extract_book_cover(entity, provider).await);
+            images.extend(
+                self.extract_book_cover(entity, provider, policy.uploads)
+                    .await,
+            );
         }
     }
 
@@ -20415,6 +20535,7 @@ impl LibraryScanner {
         &self,
         entity: &BaseItemEntity,
         provider: &str,
+        uploads: Option<&Uploads<'_>>,
     ) -> Vec<ItemImageInfo> {
         let Some(path) = entity.path.as_deref().filter(|p| !p.is_empty()) else {
             return Vec::new();
@@ -20462,6 +20583,10 @@ impl LibraryScanner {
         if tokio::fs::create_dir_all(&dir).await.is_err() {
             return Vec::new();
         }
+        let _held = match claim(uploads, ImageType::Primary, &[], 1).await {
+            Ok(held) => held,
+            Err(uploaded) => return uploaded,
+        };
         let out = dir.join(format!("{stem}.{extension}"));
         if let Err(err) = tokio::fs::write(&out, &bytes).await {
             tracing::warn!(%err, item_id = %entity.id, "failed to write book cover");
@@ -27002,6 +27127,7 @@ mod playlists;
 mod provider_cache;
 mod series_children;
 mod trickplay;
+mod uploads;
 
 #[cfg(test)]
 mod art_dir_images_tests;
@@ -27025,6 +27151,8 @@ mod plan_paths_tests;
 mod tmdb_image_language_tests;
 #[cfg(test)]
 mod tvdb_own_id_tests;
+#[cfg(test)]
+mod tvdb_series_artwork_tests;
 #[cfg(test)]
 mod unread_series_tests;
 
@@ -40350,6 +40478,17 @@ mod tests {
                 log.lock().unwrap().push(line.clone());
                 let (status, payload) = if line.contains("/missing/") {
                     ("404 Not Found", "{}".to_owned())
+                } else if line.contains("/login") {
+                    ("200 OK", r#"{"data":{"token":"tok"}}"#.to_owned())
+                } else if line.contains("/artwork/types") {
+                    (
+                        "200 OK",
+                        r#"{"data":[{"id":1,"name":"Banner","recordType":"series"},
+                            {"id":2,"name":"Poster","recordType":"series"},
+                            {"id":3,"name":"Background","recordType":"series"},
+                            {"id":23,"name":"ClearLogo","recordType":"series"}]}"#
+                            .to_owned(),
+                    )
                 } else if line.contains("/img/") {
                     ("200 OK", "GIF89aimage".to_owned())
                 } else if line.contains("/movies/348") {
@@ -40445,27 +40584,35 @@ mod tests {
         let tmdb = ferrofin_providers::TmdbClient::new()
             .with_base_url(base)
             .with_image_root(&format!("{base}/img"));
-        let scanner = LibraryScanner::new(vf, Arc::new(FerrofinFileSystem::new()), persistence)
+        let mut scanner = LibraryScanner::new(vf, Arc::new(FerrofinFileSystem::new()), persistence)
             .with_metadata(Arc::new(tmdb), tmp.join("metadata"));
+        if !tvdb_art.is_empty() {
+            scanner = scanner.with_tvdb(Arc::new(
+                ferrofin_providers::TvdbClient::new().with_base_url(base),
+            ));
+        }
+        // The stand-in's `/artwork/types` ids.
+        let artwork = |image_type: &ferrofin_model::entities::ImageType| {
+            use ferrofin_model::entities::ImageType;
+            let id = match image_type {
+                ImageType::Banner => 1,
+                ImageType::Primary => 2,
+                ImageType::Backdrop => 3,
+                ImageType::Logo => 23,
+                other => panic!("no TheTVDB series artwork is a {other:?}"),
+            };
+            serde_json::from_value(serde_json::json!({
+                "type": id, "image": format!("{base}/img/tvdb-{image_type:?}.png")
+            }))
+            .unwrap()
+        };
         let mut cache = super::ArtworkCache::default();
         cache.series_tmdb.insert(SERIES.to_owned(), 1399);
         cache.series_tvdb.insert(
             SERIES.to_owned(),
             ferrofin_providers::TvdbSeriesDetails {
                 tvdb_id: 121_361,
-                images: tvdb_art
-                    .iter()
-                    .map(|image_type| ferrofin_providers::TmdbImage {
-                        thumbnail_url: None,
-                        image_type: *image_type,
-                        url: format!("{base}/img/tvdb-{image_type:?}.png"),
-                        width: None,
-                        height: None,
-                        community_rating: None,
-                        vote_count: None,
-                        language: None,
-                    })
-                    .collect(),
+                artworks: tvdb_art.iter().map(artwork).collect(),
                 ..Default::default()
             },
         );
@@ -41122,7 +41269,6 @@ mod tests {
             ferrofin_model::entities::ImageType::Primary,
             ferrofin_model::entities::ImageType::Backdrop,
             ferrofin_model::entities::ImageType::Logo,
-            ferrofin_model::entities::ImageType::Thumb,
         ];
         let (scanner, mut cache) = artwork_fixture(&base, tmp.path(), &all, false).await;
         scanner
@@ -41936,7 +42082,7 @@ mod tests {
         ];
         let mut cache = super::ArtworkCache::default();
         let images = scanner
-            .extract_embedded_cover(track_id, &track, &streams, None, &mut cache)
+            .extract_embedded_cover(track_id, &track, &streams, None, None, &mut cache)
             .await;
         assert_eq!(images.len(), 1);
         assert_eq!(
@@ -42012,7 +42158,7 @@ mod tests {
             ..track.clone()
         };
         let covers = scanner
-            .extract_embedded_cover(book_id, &book, &streams, None, &mut cache)
+            .extract_embedded_cover(book_id, &book, &streams, None, None, &mut cache)
             .await;
         assert_eq!(covers.len(), 1, "{covers:?}");
         assert!(
@@ -42023,7 +42169,7 @@ mod tests {
 
         // A track with no image stream extracts nothing.
         let none = scanner
-            .extract_embedded_cover(track_id, &track, &streams[..1], None, &mut cache)
+            .extract_embedded_cover(track_id, &track, &streams[..1], None, None, &mut cache)
             .await;
         assert!(none.is_empty(), "{none:?}");
     }
