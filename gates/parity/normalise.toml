@@ -158,6 +158,16 @@ kind = "opaque"
 requests = ["LogFile"]
 reason = "An uploaded log's name ends in a new random id on each server."
 
+[[rule]]
+paths = ["ProgramDataFolder.FreeSpace", "ProgramDataFolder.UsedSpace", "WebFolder.FreeSpace", "WebFolder.UsedSpace",
+         "ImageCacheFolder.FreeSpace", "ImageCacheFolder.UsedSpace", "CacheFolder.FreeSpace", "CacheFolder.UsedSpace",
+         "LogFolder.FreeSpace", "LogFolder.UsedSpace", "InternalMetadataFolder.FreeSpace", "InternalMetadataFolder.UsedSpace",
+         "TranscodingTempFolder.FreeSpace", "TranscodingTempFolder.UsedSpace",
+         "Libraries[].Folders[].FreeSpace", "Libraries[].Folders[].UsedSpace"]
+kind = "opaque"
+requests = ["GetSystemStorage"]
+reason = "The host's disks fill and empty between the two answers."
+
 # Where each container and image puts things.
 [[rule]]
 paths = ["LocalAddress", "WebPath", "WebFolder.Path"]

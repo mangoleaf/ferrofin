@@ -4,15 +4,20 @@
 # report. See gates/parity/README.md.
 #
 #   run.sh --oracle IMAGE --ferrofin IMAGE [--testdata DIR] [--requests FILE] [--out DIR] [--gate]
+#   run.sh --databases postgres:17|sqlite --ferrofin IMAGE [--testdata DIR] [--requests FILE] [--out DIR]
 #
 #   --oracle     the Jellyfin image (the pinned release image in gates/bench/testdata/jellyfin-image.txt)
 #   --ferrofin   the Ferrofin image under test
+#   --databases  compare Ferrofin's two databases instead of two servers: the image on SQLite, which takes the
+#                oracle's place, against the same image on this PostgreSQL image, its data put there by
+#                `database copy`. `sqlite` compares SQLite with itself, which must report nothing.
 #   --testdata   the benchmark corpus (config/, media/, ids.json, jellyfin/): default
 #                $FERROFIN_GATES_DIR/fixtures/bench-testdata
 #   --requests   a request file, or a directory of them (every *.jsonl in it); repeat it to send several
 #                sets as one (the sweep and the edge cases: --requests gates/parity/requests/sweep
 #                --requests gates/parity/requests/edge): default
-#                gates/parity/requests/tracer.jsonl; the full sweep is gates/parity/requests/sweep. Its writes each run
+#                gates/parity/requests/tracer.jsonl, and every set with --databases; the full sweep is
+#                gates/parity/requests/sweep. Its writes each run
 #                on a fresh database copy: gates/parity/reset.sh restores both servers to the snapshot taken at boot
 #   --out        the run directory: default $FERROFIN_GATES_DIR/runs/parity-<name>; never reused
 #                (the output root's layout is in gates/lib.sh)
@@ -55,14 +60,15 @@ PIN=${PARITY_PIN:-1}
 ORACLE_PORT=${PARITY_ORACLE_PORT:-18111}    # beside the benchmark's 18101 and 18103
 FERROFIN_PORT=${PARITY_FERROFIN_PORT:-18113}
 
-ORACLE_IMAGE=""; FERROFIN_IMAGE=""; GATE=false
+ORACLE_IMAGE=""; FERROFIN_IMAGE=""; DATABASES=""; GATE=false
 TESTDATA=""; REQUESTS=(); OUT=""
 die() { echo "parity: $*" >&2; exit 2; }
 while [ $# -gt 0 ]; do
-  case "$1" in --oracle|--ferrofin|--testdata|--requests|--out) [ $# -ge 2 ] || die "$1 needs a value";; esac
+  case "$1" in --oracle|--ferrofin|--databases|--testdata|--requests|--out) [ $# -ge 2 ] || die "$1 needs a value";; esac
   case "$1" in
     --oracle) ORACLE_IMAGE=$2; shift 2;;
     --ferrofin) FERROFIN_IMAGE=$2; shift 2;;
+    --databases) DATABASES=$2; shift 2;;
     --testdata) TESTDATA=$2; shift 2;;
     --requests) REQUESTS+=("$2"); shift 2;;
     --out) OUT=$2; shift 2;;
@@ -71,6 +77,10 @@ while [ $# -gt 0 ]; do
   esac
 done
 abs() { case "$1" in /*) echo "$1";; *) echo "$CALLER/$1";; esac; }   # user paths are relative to the caller's shell
+if [ -n "$DATABASES" ]; then
+  if [ -n "$ORACLE_IMAGE" ] || $GATE; then die "--databases compares one Ferrofin image with itself: it takes no --oracle and no --gate"; fi
+  ORACLE_IMAGE=$FERROFIN_IMAGE
+fi
 if [ -z "$ORACLE_IMAGE" ] || [ -z "$FERROFIN_IMAGE" ]; then die "--oracle IMAGE and --ferrofin IMAGE are required"; fi
 for setting in PARITY_CAP_S PARITY_REQUEST_TIMEOUT PARITY_CONCURRENCY READY_TIMEOUT_S DRAIN_TIMEOUT_S HTTP_TIMEOUT_S CLEANUP_TIMEOUT_S ORACLE_PORT FERROFIN_PORT; do
   [[ "${!setting}" =~ ^[1-9][0-9]*$ ]] || die "$setting must be a positive integer"
@@ -83,16 +93,22 @@ done
 ! $GATE || [ "$PIN" = 1 ] || die "a release-gate run is pinned: PARITY_PIN=0 is for ad-hoc runs and the harness's own tests"
 [ -n "$TESTDATA" ] || TESTDATA=$(gates_dir parity fixtures/bench-testdata) || exit 2
 TESTDATA=$(realpath -m "$(abs "$TESTDATA")")
-(( ${#REQUESTS[@]} )) || REQUESTS=("$PWD/gates/parity/requests/tracer.jsonl")
+REQUEST_SETS=$PWD/gates/parity/requests
+if (( ! ${#REQUESTS[@]} )); then
+  REQUESTS=("$REQUEST_SETS/tracer.jsonl")
+  [ -z "$DATABASES" ] || REQUESTS=("$REQUEST_SETS"/{sweep,edge,databases,writes.jsonl})
+fi
 request_args=()   # --requests once per set, in the order given: they are sent as one set
 for i in "${!REQUESTS[@]}"; do REQUESTS[i]=$(realpath -m "$(abs "${REQUESTS[i]}")"); request_args+=(--requests "${REQUESTS[i]}"); done
+# What two databases may differ in is a list of its own; the ledger and the filed issues are about Jellyfin.
+[ -z "$DATABASES" ] || request_args+=(--ledger "$PWD/gates/parity/databases.toml" --filed /dev/null)
 export READY_TIMEOUT_S HTTP_TIMEOUT_S CLEANUP_TIMEOUT_S   # gates/parity/reset.sh waits as the boot does
 DEADLINE=$((START_EPOCH + PARITY_CAP_S))
 
 SHA=$(git rev-parse --short HEAD 2>/dev/null || echo nogit)
 run_name() {
   local base n=1 candidate
-  base="parity-$(date +%Y%m%d-%H%M)-$SHA"
+  base="parity-${DATABASES:+databases-}$(date +%Y%m%d-%H%M)-$SHA"
   [ -z "$(git status --porcelain 2>/dev/null)" ] || base="$base-dirty"
   candidate=$base
   while [ -e "$RUNS_DIR/$candidate" ]; do n=$((n + 1)); candidate="$base-run$n"; done
@@ -111,23 +127,28 @@ for t in docker python3 jq curl timeout; do command -v "$t" >/dev/null || die "$
 IDS=$TESTDATA/ids.json
 [ -f "$IDS" ] || die "no $IDS: build the test data first (gates/bench/testdata/build.sh)"
 jq -e '.user and .user_name and .password' "$IDS" >/dev/null || die "$IDS lacks the browse user (user, user_name, password)"
-python3 gates/parity/diff.py check "${request_args[@]}" --ids "$IDS" >/dev/null || exit 2   # its message is on stderr
+python3 gates/parity/diff.py check "${request_args[@]}" ${DATABASES:+--requests "$REQUEST_SETS/edits.jsonl"} --ids "$IDS" >/dev/null || exit 2   # its message is on stderr
 for d in config media jellyfin/config; do [ -d "$TESTDATA/$d" ] || die "no $TESTDATA/$d: build and prepare the test data (gates/bench/testdata/build.sh --prepare-jellyfin)"; done
-PREP=$TESTDATA/jellyfin/preparation.json
-[ -f "$PREP" ] || die "prepare Jellyfin first: gates/bench/testdata/build.sh --prepare-jellyfin '$TESTDATA'"
-for image in "$ORACLE_IMAGE" "$FERROFIN_IMAGE"; do docker_cmd image inspect "$image" >/dev/null 2>&1 || die "image $image missing"; done
+images=("$ORACLE_IMAGE" "$FERROFIN_IMAGE")
+[[ "$DATABASES" =~ ^(sqlite)?$ ]] || images+=("$DATABASES")
+for image in "${images[@]}"; do docker_cmd image inspect "$image" >/dev/null 2>&1 || die "image $image missing"; done
 expected_image=$(docker_cmd image inspect -f '{{.Id}}' "$ORACLE_IMAGE")
-expected_source=$(sha256sum "$TESTDATA/config/data/jellyfin.db" | cut -d' ' -f1)
 expected_ids=$(sha256sum "$IDS" | cut -d' ' -f1)
-jq -e --arg image "$expected_image" --arg source "$expected_source" --arg ids "$expected_ids" \
-  '.image_id == $image and .source_db_sha256 == $source and .ids_sha256 == $ids' "$PREP" >/dev/null \
-  || die "the Jellyfin preparation does not match this oracle image and source fixture"
-# The oracle is the Jellyfin release this branch pins, UPSTREAM_TAG by digest (gates/bench/oracle.py): a
-# newer release is noted and recorded with it in run.json, never refused (owner decision 2026-10-25).
-ORACLE_PIN=$(python3 gates/bench/oracle.py check) || die "cannot read the oracle pin (see above)"
-if [ "$ORACLE_IMAGE" != "$(jq -r .image <<<"$ORACLE_PIN")" ]; then
-  $GATE && die "--oracle $ORACLE_IMAGE is not the pinned oracle $(jq -r .image <<<"$ORACLE_PIN")"
-  echo "parity: warning: --oracle $ORACLE_IMAGE is not the pinned oracle $(jq -r .image <<<"$ORACLE_PIN")" >&2
+PREP=$TESTDATA/jellyfin/preparation.json
+ORACLE_PIN='{}'
+if [ -z "$DATABASES" ]; then   # the oracle is a Jellyfin
+  [ -f "$PREP" ] || die "prepare Jellyfin first: gates/bench/testdata/build.sh --prepare-jellyfin '$TESTDATA'"
+  expected_source=$(sha256sum "$TESTDATA/config/data/jellyfin.db" | cut -d' ' -f1)
+  jq -e --arg image "$expected_image" --arg source "$expected_source" --arg ids "$expected_ids" \
+    '.image_id == $image and .source_db_sha256 == $source and .ids_sha256 == $ids' "$PREP" >/dev/null \
+    || die "the Jellyfin preparation does not match this oracle image and source fixture"
+  # The oracle is the Jellyfin release this branch pins, UPSTREAM_TAG by digest (gates/bench/oracle.py): a
+  # newer release is noted and recorded with it in run.json, never refused (owner decision 2026-10-25).
+  ORACLE_PIN=$(python3 gates/bench/oracle.py check) || die "cannot read the oracle pin (see above)"
+  if [ "$ORACLE_IMAGE" != "$(jq -r .image <<<"$ORACLE_PIN")" ]; then
+    $GATE && die "--oracle $ORACLE_IMAGE is not the pinned oracle $(jq -r .image <<<"$ORACLE_PIN")"
+    echo "parity: warning: --oracle $ORACLE_IMAGE is not the pinned oracle $(jq -r .image <<<"$ORACLE_PIN")" >&2
+  fi
 fi
 [ -z "$(docker_cmd ps -aq --filter name='^parity-')" ] || die "a parity-* container exists (docker rm -f it first)"
 if [ "$PIN" = 1 ]; then
@@ -159,14 +180,14 @@ cleanup() {   # the EXIT trap: stops what runs, removes the containers, and make
   # A reset in flight leads a session of its own (diff.py stops it on a signal; this is the backstop for a
   # diff.py killed outright): stop its whole session, the docker calls it is waiting on included.
   for pid in $(pgrep -f -- "gates/parity/reset.sh $OUT\$"); do pkill -KILL -s "$pid" 2>/dev/null; done
-  for name in oracle ferrofin; do
+  for name in oracle ferrofin copy database; do
     pkill -TERM -f -- "--name parity-$name " 2>/dev/null
     while pgrep -f -- "--name parity-$name " >/dev/null 2>&1 && (( SECONDS < give_up )); do sleep 0.1; done   # a short poll, bounded by give_up
   done
-  for name in oracle ferrofin; do
+  for name in oracle ferrofin copy database; do
     if [ -s "$OUT/$name/container.cid" ] || [ -d "$OUT/$name" ]; then
       timeout --kill-after="$KILL_GRACE_S" "$CLEANUP_TIMEOUT_S" docker logs "parity-$name" > "$OUT/$name/server.log" 2>&1
-      timeout --kill-after="$KILL_GRACE_S" "$CLEANUP_TIMEOUT_S" docker rm -f "parity-$name" >/dev/null 2>&1 || {
+      timeout --kill-after="$KILL_GRACE_S" "$CLEANUP_TIMEOUT_S" docker rm -fv "parity-$name" >/dev/null 2>&1 || {
         # docker rm of a container that never started is not a failure of the run
         timeout --kill-after="$KILL_GRACE_S" "$CLEANUP_TIMEOUT_S" docker inspect "parity-$name" >/dev/null 2>&1 && cleanup_rc=1
       }
@@ -200,11 +221,12 @@ jq -n --arg name "$(basename "$OUT")" --arg sha "$SHA" --argjson dirty "$DIRTY" 
   --arg ferrofin_image "$FERROFIN_IMAGE" --arg ferrofin_id "$(docker_cmd image inspect -f '{{.Id}}' "$FERROFIN_IMAGE")" \
   --arg host "$(uname -srm)" --arg cpu "$(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2 | xargs || true)" \
   --arg ids_sha "$expected_ids" --arg requests_sha "$(requests_digest)" --argjson gate "$GATE" --arg pin "$PIN" \
-  --arg server_cpus "${ORACLE_CPUS:-} ${FERROFIN_CPUS:-}" \
+  --arg server_cpus "${ORACLE_CPUS:-} ${FERROFIN_CPUS:-}" --arg databases "$DATABASES" \
   '{name:$name, sha:$sha, dirty:$dirty, started:$started, cap_s:$cap, request_timeout_s:$timeout, concurrency:$concurrency, gate:$gate, pinned:($pin == "1"),
     oracle:($oracle + {image:$oracle_image, image_id:$oracle_id}), ferrofin:{image:$ferrofin_image, image_id:$ferrofin_id},
-    host:$host, cpu:$cpu, ids_sha256:$ids_sha, requests_sha256:$requests_sha, server_cpus:$server_cpus}' > "$OUT/run.json"
-echo "parity: oracle $ORACLE_IMAGE, ferrofin $FERROFIN_IMAGE; cap ${PARITY_CAP_S}s; output $OUT"
+    host:$host, cpu:$cpu, ids_sha256:$ids_sha, requests_sha256:$requests_sha, server_cpus:$server_cpus}
+    + if $databases == "" then {} else {databases:$databases, sides:["SQLite", (if $databases == "sqlite" then "SQLite again" else "PostgreSQL" end)]} end' > "$OUT/run.json"
+echo "parity: oracle ${DATABASES:+SQLite, compared with $DATABASES: }$ORACLE_IMAGE, ferrofin $FERROFIN_IMAGE; cap ${PARITY_CAP_S}s; output $OUT"
 
 auth() { echo "MediaBrowser Client=\"parity\", Device=\"parity\", DeviceId=\"parity-run\", Version=\"1\", Token=\"$1\""; }
 reason() { echo "$*" > "$D/failed"; echo "parity: $NAME: $*" >&2; }   # inside a server's boot subshell
@@ -214,55 +236,108 @@ api_post() { curl -sf --connect-timeout "$HTTP_TIMEOUT_S" --max-time "$HTTP_TIME
 # that cannot be uninstalled (an in-tree one: TMDb, OMDb, …) stays as it is on both servers: Jellyfin cannot
 # disable it, and its state and settings pages are answers to compare, so parity passes ALL=0 for both servers
 # (gates/bench/run.sh disables every Ferrofin plugin, for load).
+snapshot() {   # what gates/parity/reset.sh restores before each write
+  mkdir -p "$D/pristine"
+  if ! cp -r --reflink=auto "$D/config" "$D/pristine/config" || ! cp -r --reflink=auto "$D/cache" "$D/pristine/cache"; then
+    reason "cannot snapshot the isolated configuration"; return 1
+  fi
+}
+isolate_server() {   # switches the server's plugins and tasks off, and restarts it from its snapshot
+  TOKEN=$(python3 gates/parity/diff.py login --url "$URL" --ids "$IDS" --timeout "$HTTP_TIMEOUT_S") || { reason "cannot sign in as the browse user"; return 1; }
+  { isolation_disable_plugins 0 && isolation_disable_triggers; } || { reason "could not disable plugins and automatic tasks: $FAIL_REASON"; return 1; }
+  if [ -n "$DATABASES" ]; then   # names and dates on which two databases may part, over HTTP
+    python3 gates/parity/diff.py send --url "$URL" --ids "$IDS" --requests gates/parity/requests/edits.jsonl 2> "$D/edits.err" || { reason "$(cat "$D/edits.err")"; return 1; }
+  fi
+  # Jellyfin unloads disabled plugin assemblies only on restart. While the server is stopped, its isolated
+  # configuration is the snapshot every write starts from.
+  stop_container "parity-$NAME" || { reason "isolation restart failed (stop)"; return 1; }
+  snapshot || return 1
+  docker_cmd start "parity-$NAME" >/dev/null || { reason "isolation restart failed (start)"; return 1; }
+  wait_ready || { reason "did not come back after the isolation restart"; return 1; }
+}
 boot_server() {   # boot_server NAME IMAGE CONFIG_SOURCE PORT CPUS: runs in a background subshell, never exits the run
   NAME=$1; local image=$2 source=$3 port=$4 cpus=$5 started=$SECONDS
   D=$OUT/$NAME; URL=http://127.0.0.1:$port; TOKEN=""
-  local cfg=$D/config cache=$D/cache env=() cpuset=()
+  local cfg=$D/config cache=$D/cache env=() cpuset=() isolated=false
   mkdir -p "$D" "$cache"
   echo "$URL" > "$D/url"   # for gates/parity/reset.sh
   cp -r --reflink=auto "$source" "$cfg" || { reason "cannot copy the configuration"; return 1; }
   isolation_no_wasm "$cfg" || { reason "$FAIL_REASON"; return 1; }
   isolation_realtime_monitor_off "$cfg" || { reason "$FAIL_REASON"; return 1; }
   # Ferrofin's compiled-in extensions (Intro Skipper, Merge Versions, …) are plugins Jellyfin does not have: off.
-  [ "$NAME" != ferrofin ] || env=(-e FERROFIN_DATA_DIR=/config -e FERROFIN_CACHE_DIR=/cache -e FERROFIN_DISABLE_EXTENSIONS=1)
+  [ "$image" != "$FERROFIN_IMAGE" ] || env=(-e FERROFIN_DATA_DIR=/config -e FERROFIN_CACHE_DIR=/cache -e FERROFIN_DISABLE_EXTENSIONS=1)
+  # Two databases are compared on what they hold: no request may ask the internet, whose answers change (as gates/adoption/run.sh).
+  [ -z "$DATABASES" ] || env+=(-e HTTP_PROXY=http://127.0.0.1:9 -e HTTPS_PROXY=http://127.0.0.1:9 -e ALL_PROXY=http://127.0.0.1:9 -e "NO_PROXY=127.0.0.1,localhost")
+  if [ "$NAME" = ferrofin ] && [ -n "$DATABASES" ]; then   # CONFIG_SOURCE is the first server's snapshot, so this one's too
+    isolated=true
+    if [ -d "$OUT/database" ]; then
+      env+=(-e FERROFIN_DATABASE_BACKEND=postgres -e "FERROFIN_DATABASE_HOST=$(cat "$OUT/database/host")" -e FERROFIN_DATABASE_USER=postgres
+            -e FERROFIN_DATABASE_NAME=ferrofin -e FERROFIN_DATABASE_PASSWORD=parity)
+      rm -f -- "$cfg"/data/jellyfin.db*   # a server that fell back to SQLite must not find the data there
+    fi
+    cp -r --reflink=auto "$source/../cache/." "$cache" || { reason "cannot copy the cache"; return 1; }
+    snapshot || return 1
+  fi
   [ "$PIN" = 0 ] || cpuset=(--cpuset-cpus "$cpus")
   timeout --kill-after="$KILL_GRACE_S" "$READY_TIMEOUT_S" docker run -d --cidfile "$D/container.cid" --name "parity-$NAME" --hostname parity-server --user "$(id -u):$(id -g)" "${cpuset[@]}" \
     --memory "$MEMORY" --memory-swap "$MEMORY" -p "127.0.0.1:$port:8096" "${env[@]}" \
     -v "$cfg:/config" -v "$cache:/cache" -v "$TESTDATA/media:/media:ro" "$image" >/dev/null || { reason "docker could not start $image"; return 1; }
   wait_ready || { reason "did not answer /System/Ping within ${READY_TIMEOUT_S}s"; return 1; }
   api_version=$(curl -sf --max-time "$HTTP_TIMEOUT_S" "$URL/System/Info/Public" | jq -r .Version) || { reason "cannot read its version"; return 1; }
-  if [ "$NAME" = oracle ]; then
+  if [ "$NAME" = oracle ] && [ -z "$DATABASES" ]; then
     [ "$api_version" = "$(jq -r '.validation.system_info.Version' "$PREP")" ] || { reason "expected Jellyfin $(jq -r '.validation.system_info.Version' "$PREP"), got $api_version"; return 1; }
     python3 gates/bench/oracle.py matches "$api_version" 2> "$D/oracle-matches.err" || { reason "$(cat "$D/oracle-matches.err")"; return 1; }
   fi
-  TOKEN=$(python3 gates/parity/diff.py login --url "$URL" --ids "$IDS" --timeout "$HTTP_TIMEOUT_S") || { reason "cannot sign in as the browse user"; return 1; }
-  { isolation_disable_plugins 0 && isolation_disable_triggers; } || { reason "could not disable plugins and automatic tasks: $FAIL_REASON"; return 1; }
-  # Jellyfin unloads disabled plugin assemblies only on restart. While the server is stopped, its isolated
-  # configuration is the snapshot every write starts from: gates/parity/reset.sh restores it before each one.
-  stop_container "parity-$NAME" || { reason "isolation restart failed (stop)"; return 1; }
-  mkdir -p "$D/pristine"
-  if ! cp -r --reflink=auto "$cfg" "$D/pristine/config" || ! cp -r --reflink=auto "$cache" "$D/pristine/cache"; then
-    reason "cannot snapshot the isolated configuration"; return 1
-  fi
-  docker_cmd start "parity-$NAME" >/dev/null || { reason "isolation restart failed (start)"; return 1; }
-  wait_ready || { reason "did not come back after the isolation restart"; return 1; }
+  $isolated || isolate_server || return 1
   TOKEN=$(python3 gates/parity/diff.py login --url "$URL" --ids "$IDS" --timeout "$HTTP_TIMEOUT_S") || { reason "cannot sign in after the restart"; return 1; }
   isolation_verify 0 || { reason "$FAIL_REASON"; return 1; }
   isolation_tasks_idle || { reason "$FAIL_REASON"; return 1; }
   jq -n --argjson boot_s "$((SECONDS - started))" --arg version "$api_version" '{boot_s:$boot_s, version:$version}' > "$D/boot.json"
 }
 
+start_database() {   # the PostgreSQL of --databases, filled by `database copy` from the first server's snapshot
+  local give_up=$((SECONDS + READY_TIMEOUT_S)) cpuset=()
+  NAME=database; D=$OUT/database
+  mkdir -p "$D" "$OUT/copy"
+  [ "$PIN" = 0 ] || cpuset=(--cpuset-cpus "$FERROFIN_CPUS")
+  timeout --kill-after="$KILL_GRACE_S" "$READY_TIMEOUT_S" docker run -d --name parity-database "${cpuset[@]}" --memory "$MEMORY" --memory-swap "$MEMORY" \
+    -e POSTGRES_PASSWORD=parity "$DATABASES" >/dev/null || { reason "docker could not start $DATABASES"; return 1; }
+  # over TCP: the image's first start answers on the socket alone while it sets the database up
+  until docker_cmd exec parity-database pg_isready -q -h 127.0.0.1 -U postgres; do
+    (( SECONDS < give_up )) || { reason "did not accept connections within ${READY_TIMEOUT_S}s"; return 1; }
+    sleep "$POLL_S"
+  done
+  database_exec createdb -U postgres ferrofin >&2 || { reason "cannot create the database"; return 1; }
+  docker_cmd inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' parity-database > "$D/host" || { reason "has no address"; return 1; }
+  timeout --kill-after="$KILL_GRACE_S" "$READY_TIMEOUT_S" docker run --name parity-copy --user "$(id -u):$(id -g)" -v "$OUT/oracle/pristine/config:/config" \
+    -e FERROFIN_DATA_DIR=/config -e FERROFIN_DATABASE_TO_PASSWORD=parity "$FERROFIN_IMAGE" \
+    database copy --to postgres --to-host "$(cat "$D/host")" --to-user postgres --to-name ferrofin > "$OUT/copy/copy.log" 2>&1 \
+    || { reason "database copy failed: $(tail -n1 "$OUT/copy/copy.log")"; return 1; }
+  database_exec createdb -U postgres -T ferrofin pristine >&2 || { reason "cannot snapshot the database"; return 1; }
+}
 
 # Both servers boot at once, each on half of the server cpuset, each on its own copy of the SAME
 # configuration: the one the pinned Jellyfin upgraded and scanned. (The benchmark boots Ferrofin on the
 # 10.11.8 source instead; a replay on that would compare two different scans, not two servers.)
-( boot_server oracle "$ORACLE_IMAGE" "$TESTDATA/jellyfin/config" "$ORACLE_PORT" "${ORACLE_CPUS:-}" ) & ORACLE_PID=$!
-( boot_server ferrofin "$FERROFIN_IMAGE" "$TESTDATA/jellyfin/config" "$FERROFIN_PORT" "${FERROFIN_CPUS:-}" ) & FERROFIN_PID=$!
 boot_failed=0
-wait "$ORACLE_PID" || boot_failed=1
-wait "$FERROFIN_PID" || boot_failed=1
+( boot_server oracle "$ORACLE_IMAGE" "$TESTDATA/jellyfin/config" "$ORACLE_PORT" "${ORACLE_CPUS:-}" ) & ORACLE_PID=$!
+if [ -z "$DATABASES" ]; then
+  ( boot_server ferrofin "$FERROFIN_IMAGE" "$TESTDATA/jellyfin/config" "$FERROFIN_PORT" "${FERROFIN_CPUS:-}" ) & FERROFIN_PID=$!
+  wait "$ORACLE_PID" || boot_failed=1
+  wait "$FERROFIN_PID" || boot_failed=1
+else   # the second server starts from the first one's snapshot, so that only the database can make them differ
+  wait "$ORACLE_PID" || boot_failed=1
+  if (( ! boot_failed )) && [ "$DATABASES" != sqlite ]; then
+    ( start_database ) & FERROFIN_PID=$!
+    wait "$FERROFIN_PID" || boot_failed=1
+  fi
+  if (( ! boot_failed )); then
+    ( boot_server ferrofin "$FERROFIN_IMAGE" "$OUT/oracle/pristine/config" "$FERROFIN_PORT" "${FERROFIN_CPUS:-}" ) & FERROFIN_PID=$!
+    wait "$FERROFIN_PID" || boot_failed=1
+  fi
+fi
 if (( boot_failed )); then
-  FAIL_REASON=$(for name in oracle ferrofin; do [ ! -s "$OUT/$name/failed" ] || echo "$name: $(cat "$OUT/$name/failed")"; done | paste -sd';' -)
+  FAIL_REASON=$(for name in oracle database ferrofin; do [ ! -s "$OUT/$name/failed" ] || echo "$name: $(cat "$OUT/$name/failed")"; done | paste -sd';' -)
   FAIL_REASON=${FAIL_REASON:-a server did not boot}
   exit 1
 fi
@@ -272,6 +347,7 @@ jq --slurpfile o "$OUT/oracle/boot.json" --slurpfile f "$OUT/ferrofin/boot.json"
 
 remaining=$((DEADLINE - $(date +%s)))
 if (( remaining <= 0 )); then CAP_EXCEEDED=true; FAIL_REASON="cap exceeded: the servers took the whole ${PARITY_CAP_S}s to boot"; exit 1; fi
+ties=(); [ -z "$DATABASES" ] || ties=(--ties "$OUT/oracle/pristine/config/data/jellyfin.db")
 pin_prefix=(); [ "$PIN" = 0 ] || pin_prefix=(taskset -c "$CLIENT_CPUS")
 # python stops itself at the deadline; the timeout is the backstop for anything that hangs it. It runs
 # as a job we wait on, so a signal to this script is handled at once (timeout leads its own process
@@ -279,7 +355,7 @@ pin_prefix=(); [ "$PIN" = 0 ] || pin_prefix=(taskset -c "$CLIENT_CPUS")
 rc=0
 timeout --kill-after="${CLEANUP_TIMEOUT_S}s" "$((remaining + CLEANUP_TIMEOUT_S))s" "${pin_prefix[@]}" python3 gates/parity/diff.py run \
   --oracle-url "http://127.0.0.1:$ORACLE_PORT" --ferrofin-url "http://127.0.0.1:$FERROFIN_PORT" --ids "$IDS" "${request_args[@]}" \
-  --out "$OUT" --request-timeout "$PARITY_REQUEST_TIMEOUT" --deadline "$DEADLINE" --concurrency "$PARITY_CONCURRENCY" \
+  --out "$OUT" --request-timeout "$PARITY_REQUEST_TIMEOUT" --deadline "$DEADLINE" --concurrency "$PARITY_CONCURRENCY" "${ties[@]}" \
   --reset-command "$(printf '%q ' bash gates/parity/reset.sh "$OUT")" 2> "$OUT/diff.err" & COMPARE_PID=$!
 wait "$COMPARE_PID" || rc=$?
 cat "$OUT/diff.err" >&2
