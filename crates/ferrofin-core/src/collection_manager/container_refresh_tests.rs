@@ -36,6 +36,7 @@ use futures_util::FutureExt as _;
 use rstest::rstest;
 use uuid::Uuid;
 
+use super::container_scan_tests::Stop;
 use super::{
     FerrofinCollectionManager, FerrofinPlaylistManager, LINKED_CHILD_MANUAL, item_data,
     read_entries,
@@ -103,6 +104,7 @@ pub(super) struct Lab {
     pub(super) persistence: Arc<FerrofinItemPersistenceService>,
     links: Arc<FerrofinLinkedChildrenService>,
     pub(super) providers: Arc<LocalProviderManager>,
+    pub(super) folders: Arc<dyn VirtualFolderManager>,
 }
 
 impl Lab {
@@ -148,7 +150,7 @@ impl Lab {
                 .with_container_xml(Arc::new(saver))
                 .with_image_store(persistence.clone(), root.path().join("metadata"))
                 .with_remote_images(Arc::new(TmdbClient::new()), items)
-                .with_virtual_folders(folders),
+                .with_virtual_folders(Arc::clone(&folders)),
         );
         super::tests::provision_root_folder(&db, &super::tests::test_paths_in(root.path())).await;
         for (id, name) in [(OWNER, "owner"), (FRIEND, "friend"), (GUEST, "guest")] {
@@ -169,6 +171,7 @@ impl Lab {
             persistence,
             links,
             providers,
+            folders,
         }
     }
 
@@ -441,15 +444,27 @@ async fn a_change_during_the_merge_of_the_file_stays(#[case] change: Change) {
 pub(super) struct RefreshBeforeSave {
     real: Arc<LocalProviderManager>,
     options: MetadataRefreshOptions,
+    /// Where a library scan or a change of the container stops; no refresh
+    /// runs then.
+    pub(super) stop: Option<Stop>,
     /// The refreshes that had to wait for the change.
     waiting: Mutex<Vec<tokio::task::JoinHandle<Result<(), ServiceError>>>>,
 }
 
 impl RefreshBeforeSave {
     fn new(lab: &Lab, options: MetadataRefreshOptions) -> Arc<Self> {
+        Self::with_stop(lab, options, None)
+    }
+
+    pub(super) fn with_stop(
+        lab: &Lab,
+        options: MetadataRefreshOptions,
+        stop: Option<Stop>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             real: Arc::clone(&lab.providers),
             options,
+            stop,
             waiting: Mutex::default(),
         })
     }
@@ -469,6 +484,10 @@ impl ProviderManager for RefreshBeforeSave {
         item_id: Uuid,
         update_type: ItemUpdateType,
     ) -> Result<(), ServiceError> {
+        if let Some(stop) = &self.stop {
+            stop.reached(item_id).await;
+            return self.real.update_to_repository(item_id, update_type).await;
+        }
         // While the change holds the item, the refresh waits to save.
         let held = self
             .real
@@ -487,6 +506,9 @@ impl ProviderManager for RefreshBeforeSave {
         self.real.update_to_repository(item_id, update_type).await
     }
     async fn lock_item_metadata(&self, item_id: Uuid) -> tokio::sync::OwnedMutexGuard<()> {
+        if let Some(stop) = &self.stop {
+            stop.reached(item_id).await;
+        }
         self.real.lock_item_metadata(item_id).await
     }
     /// Run at once: a queued refresh is over when the change returns.
