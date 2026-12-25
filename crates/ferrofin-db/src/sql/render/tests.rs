@@ -222,6 +222,27 @@ fn refused(sql: &str) -> String {
     r#"INSERT OR IGNORE INTO t (a) SELECT b."Name" FROM "BaseItems" b ORDER BY b."Name" RETURNING a"#,
     r#"INSERT INTO t (a) SELECT b."Name" FROM "BaseItems" b ORDER BY b."Name" NULLS FIRST, "b"."FerrofinSeq" ON CONFLICT DO NOTHING RETURNING a"#
 )]
+// The rows of a list are added in the list's order.
+#[case(
+    "INSERT INTO t (a, b) SELECT v.column1, 0 FROM (VALUES (?, ?), (?, ?)) AS v WHERE NOT EXISTS (SELECT 1 FROM t WHERE a = v.column2)",
+    r#"INSERT INTO t (a, b) SELECT v.column1, 0 FROM (VALUES ($1, $2, 0), ($3, $4, 1)) AS v WHERE NOT EXISTS (SELECT 1 FROM t WHERE a = v.column2) ORDER BY "v".column3"#
+)]
+#[case(
+    "INSERT OR IGNORE INTO t (a) SELECT v.column1 FROM (VALUES (?), (?)) AS v RETURNING a",
+    r#"INSERT INTO t (a) SELECT v.column1 FROM (VALUES ($1, 0), ($2, 1)) AS v ORDER BY "v".column2 ON CONFLICT DO NOTHING RETURNING a"#
+)]
+#[case(
+    "INSERT INTO t (a) SELECT v.column1 FROM (VALUES (?)) AS v",
+    "INSERT INTO t (a) SELECT v.column1 FROM (VALUES ($1)) AS v"
+)]
+#[case(
+    "INSERT INTO t (a) SELECT v.column1 FROM (VALUES (?), (?)) AS v ORDER BY v.column1",
+    "INSERT INTO t (a) SELECT v.column1 FROM (VALUES ($1), ($2)) AS v ORDER BY v.column1 NULLS FIRST"
+)]
+#[case(
+    "INSERT INTO t (a) SELECT v.column1 FROM (VALUES (?), (?)) AS v GROUP BY v.column1",
+    "INSERT INTO t (a) SELECT v.column1 FROM (VALUES ($1), ($2)) AS v GROUP BY v.column1"
+)]
 #[case(
     "INSERT INTO t (a) SELECT b FROM u ORDER BY b DESC ON CONFLICT(a) DO NOTHING",
     "INSERT INTO t (a) SELECT b FROM u ORDER BY b DESC NULLS LAST ON CONFLICT(a) DO NOTHING"
