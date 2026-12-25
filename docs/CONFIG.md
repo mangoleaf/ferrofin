@@ -325,7 +325,8 @@ proxy's `X-Forwarded-Proto` and `X-Forwarded-Host`.
 ## Database
 
 Ferrofin runs on a SQLite file in the data directory, and that needs no setting here. The settings
-below are for running it on a PostgreSQL server, version 17 or later. Name an empty database: the
+below are for running it on a PostgreSQL server, version 17 or later; [PostgreSQL](POSTGRESQL.md) has
+the steps, from creating the database to every start error. Name an empty database: the
 server creates its tables there and starts as a new server. One that has been set up before needs
 [its database copied there](#copying-the-database-to-postgresql-and-back) first: it does not start on
 a database without a user, and says what to do instead.
@@ -342,7 +343,7 @@ a restart.
 | Variable | Default | Purpose |
 |---|---|---|
 | `FERROFIN_DATABASE_BACKEND` | `sqlite` | The database to run on: `sqlite` or `postgres`. Also `--database-backend`. |
-| `FERROFIN_DATABASE_HOST` | none | Host name or address of the PostgreSQL server; `postgres` needs it. Also `--database-host`. |
+| `FERROFIN_DATABASE_HOST` | none | Host name or address of the PostgreSQL server, or the directory of its Unix socket; `postgres` needs it. Also `--database-host`. |
 | `FERROFIN_DATABASE_PORT` | `5432` | Port of the PostgreSQL server, `1` to `65535`. A value that starts with `tcp://` is ignored with a warning, since Kubernetes sets this variable to such a URL when a Service is named `ferrofin-database`; any other that is no port number stops the server. Also `--database-port`. |
 | `FERROFIN_DATABASE_USER` | none | The PostgreSQL user to connect as; `postgres` needs it. Also `--database-user`. |
 | `FERROFIN_DATABASE_NAME` | none | Name of the database on the PostgreSQL server; `postgres` needs it. Also `--database-name`. |

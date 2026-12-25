@@ -178,7 +178,8 @@ curl http://localhost:8096/System/Info/Public   # smoke test
 
 Configuration is via CLI flags, `FERROFIN_*` environment variables, or
 `{data_dir}/config.toml`, in that order of precedence. The full surface is in
-[`docs/CONFIG.md`](docs/CONFIG.md).
+[`docs/CONFIG.md`](docs/CONFIG.md). Ferrofin keeps its database in a SQLite file; it can also run on
+a PostgreSQL server ([`docs/POSTGRESQL.md`](docs/POSTGRESQL.md)).
 
 ## Migrating from Jellyfin
 

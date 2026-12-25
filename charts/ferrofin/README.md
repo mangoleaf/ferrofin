@@ -130,6 +130,9 @@ ferrofin:
   another namespace or outside the cluster needs a rule of its own in
   `networkPolicy.egress.customRules` or `networkPolicy.egress.restrictedEgress.allowedCIDRs`:
   `allowInCluster` covers the release's own namespace only.
+- **`backend: sqlite` is not the way back on its own.** An install that has run on PostgreSQL does not
+  start on SQLite, whose file holds nothing done since the move
+  ([Go back to SQLite](../../docs/POSTGRESQL.md#go-back-to-sqlite)).
 - **One pod.** Leave `replicaCount` at 1. PostgreSQL does not make Ferrofin highly available: it
   keeps state in memory that a second running server would not see.
 
