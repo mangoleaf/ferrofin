@@ -101,13 +101,16 @@ fn ticks_to_secs(ticks: i64) -> f64 {
 // ---------------------------------------------------------------------------
 
 /// A single skippable region, in seconds. Mirrors the plugin `Segment`; `Valid`
-/// is the computed `End > 0 && End > Start` flag it exposes.
+/// is the computed `End > 0 && End > Start` flag it exposes. A bound left out
+/// of a body is 0, the C# default.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct Segment {
     #[serde(default, with = "ferrofin_model::json::guid")]
     episode_id: Uuid,
+    #[serde(default)]
     start: f64,
+    #[serde(default)]
     end: f64,
     #[serde(default)]
     valid: bool,

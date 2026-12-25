@@ -2908,8 +2908,14 @@ async fn the_timestamps_post_replaces_each_slots_mode() {
             (MediaSegmentType::Commercial, 4_000_000_000),
         ]
     );
+    // `Segment.Start` and `Segment.End` are plain doubles: an absent one is 0.
+    let (status, body) = post(app.clone(), a, r#"{"Recap":{"End":30}}"#).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let recap = ("Recap".to_owned(), 0.0, 30.0, "User".to_owned());
+    assert!(tier(&app, a).await.contains(&recap));
     for body in [
         "{}",
+        r#"{"Recap":{"Start":30}}"#,
         r#"{"Recap":{"Start":30,"End":30},"Preview":{"Start":-1,"End":5}}"#,
     ] {
         let (status, _) = post(app.clone(), b, body).await;
