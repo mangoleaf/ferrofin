@@ -910,15 +910,15 @@ fn fetcher_policies<'a>(
         .collect()
 }
 
-/// The generation of the scanner's stored library layout, recorded per
-/// library at the end of each completed full scan of it
-/// ([`ItemPersistenceService::record_library_scanned`]). A delete removes an
-/// item's files only in a library whose recorded generation is this one: rows
-/// an older build left (1.3.x stored, for example, a music library's own
-/// folder as an album) are not trusted to name what a delete may remove
-/// until this scanner has gone over them. Bump it whenever the scan's stored
-/// shapes change in a way that would make an older row's path unsafe to
-/// delete by.
+/// The generation of the scanner's stored library layout, recorded per library
+/// at the end of each completed full scan of it that skipped no row stored
+/// before ([`ItemPersistenceService::record_library_scanned`]), and never
+/// taken back. A delete removes an item's files only in a library whose
+/// recorded generation is this one: rows an older build left (1.3.x stored,
+/// for example, a music library's own folder as an album) are not trusted to
+/// name what a delete may remove until this scanner has gone over them. Bump
+/// it whenever the scan's stored shapes change in a way that would make an
+/// older row's path unsafe to delete by.
 pub(crate) const LIBRARY_LAYOUT_GENERATION: &str = "1";
 
 /// The `MediaStreamInfos.StreamType` discriminant for an embedded image
@@ -6239,18 +6239,22 @@ impl LibraryScanner {
                 ..ScanOutcome::default()
             });
         };
-        let mut result = self.run_scan(&folders, &all_folders, plan, None, run).await;
+        let mut not_rewritten = std::collections::HashSet::new();
+        let mut result = self
+            .run_scan(&folders, &all_folders, plan, None, run, &mut not_rewritten)
+            .await;
         if let Ok(outcome) = &mut result {
             outcome.removed += orphaned.iter().map(|(_, ids)| ids.len()).sum::<usize>();
             // Each library this scan went over to its end now holds rows this
-            // scanner wrote: a delete may remove files there. A skipped item's
-            // row is one it did not write, so no library counts as gone over
-            // until a scan skips nothing.
+            // scanner wrote: a delete may remove files there. A stored row it
+            // skipped is one it did not write, so that row's library does not
+            // count as gone over. An item with no row holds nothing back: one
+            // the database never takes would do so forever.
             if !outcome.stopped && !run.cancel.is_cancelled() {
                 let libraries = folders
                     .iter()
                     .filter_map(collection_folder_id)
-                    .filter(|_| outcome.skipped == 0);
+                    .filter(|library| !not_rewritten.contains(library));
                 for library in libraries {
                     if let Err(err) = self
                         .persistence
@@ -6794,8 +6798,10 @@ impl LibraryScanner {
             refound_refresh,
             ..scope
         };
+        // It covers no library whole, so it records none.
+        let not_rewritten = &mut std::collections::HashSet::new();
         let result = self
-            .run_scan(&affected, &folders, plan, Some(scope), run)
+            .run_scan(&affected, &folders, plan, Some(scope), run, not_rewritten)
             .await;
         // Only a folder's validation (a pruning scope) refreshes the box sets
         // in it. An item's own refresh does not prune, and for a box set it is
@@ -7467,6 +7473,11 @@ impl LibraryScanner {
     /// folder still ends with that item's own failure, after the rest has
     /// run, so a caller awaiting it hears of it
     /// ([`PathScope::is_requested`]).
+    ///
+    /// `not_rewritten` takes the libraries of the skipped items that had a row
+    /// before; after a stopped or failed scan it is not whole. A playlist
+    /// skipped for its members alone holds none back: its own row is written,
+    /// and no library holds back a playlist's deletion.
     // The scan loop reads best as one straight line; serving the priority
     // lane between items and choosing the closing passes tipped it over the
     // line count.
@@ -7478,6 +7489,7 @@ impl LibraryScanner {
         plan: PlanOutput,
         scope: Option<PathScope<'_>>,
         run: ScanRun<'_>,
+        not_rewritten: &mut std::collections::HashSet<Uuid>,
     ) -> Result<ScanOutcome, ServiceError> {
         if run.cancel.is_cancelled() {
             return Ok(ScanOutcome {
@@ -7696,6 +7708,9 @@ impl LibraryScanner {
         // there, and upstream's refresh queue runs beside a validation, never
         // beside another refresh.
         let mut handed = HandedOver::default();
+        // The others that failed: an earlier scan stored their row, and this
+        // one did not write it.
+        let mut left_as_stored = std::collections::HashSet::new();
         let serves_folders = scope.is_none()
             && run.passes == ScanPasses::Library
             && *options == MetadataRefreshOptions::default();
@@ -7776,6 +7791,9 @@ impl LibraryScanner {
                 let err = ServiceError::backend("a parent of the item failed to save");
                 art_cache.skipped.note(item.id, &err);
                 outcome.skipped += 1;
+                if !matches!(stored_rows.get(item.id), Stored::New) {
+                    left_as_stored.insert(item.id);
+                }
                 if targeted(item) {
                     target_failure.get_or_insert(err);
                 }
@@ -7948,6 +7966,9 @@ impl LibraryScanner {
                 Err(err) => {
                     art_cache.skipped.note(item.id, &err);
                     outcome.skipped += 1;
+                    if !is_new {
+                        left_as_stored.insert(item.id);
+                    }
                     // A failed clear leaves a new item's row unknown, so it
                     // counts as unwritten: that store is failing anyway, and
                     // the next scan refreshes it either way.
@@ -8224,6 +8245,17 @@ impl LibraryScanner {
         ))
         .await;
         work.served(&touched);
+        // What an unfinished refresh left is not known, so all of its folder,
+        // though it may be a new item alone. The next scan goes over it. After
+        // one served just now, a row of a file that is gone may be left.
+        if handed.unfinished {
+            left_as_stored.extend(&handed.ids);
+        }
+        // Every copy of an item that lies in two libraries, not only the one
+        // refreshed: either library may be removed, and the other one's record
+        // alone then lets its files be deleted.
+        let left = planned.iter().filter(|p| left_as_stored.contains(&p.id));
+        not_rewritten.extend(left.filter_map(|p| p.ancestors.first()));
         // What this scan did not go over itself it does not judge: the
         // refresh of the folder removed what is gone there.
         unlisted.append(&mut handed.roots);

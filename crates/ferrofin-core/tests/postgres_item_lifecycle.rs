@@ -6,7 +6,7 @@
 //! server ([`TEST_DATABASE_URL`](ferrofin_db::test_support::postgres::TEST_DATABASE_URL));
 //! the others run on the database it names, or on SQLite.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,10 +20,10 @@ use ferrofin_core::{FerrofinItemPersistenceService, FerrofinVirtualFolderManager
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::{BaseItemEntity, item_values_of};
 use ferrofin_db::sql;
-use ferrofin_db::store::{datetime_to_db, guid_to_db};
+use ferrofin_db::store::guid_to_db;
 use ferrofin_db::test_support::postgres::TestServer;
-use ferrofin_db::test_support::rows::sorted_rows;
-use ferrofin_db::test_support::writes::{allow_writes, refuse_writes, tables};
+use ferrofin_db::test_support::rows::{Rows, differences, every_row, sorted_rows};
+use ferrofin_db::test_support::writes::{allow_writes, refuse_writes};
 use ferrofin_db::test_support::{sqlite_test_db, test_db};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
@@ -59,9 +59,6 @@ const PLAYLIST: u128 = 41;
 const BOX_SET: u128 = 42;
 
 const USERS: [u128; 2] = [100, 200];
-
-/// Every row of every table, by table.
-type Rows = BTreeMap<String, Vec<BTreeMap<String, String>>>;
 
 fn id(n: u128) -> Uuid {
     Uuid::from_u128(n)
@@ -685,104 +682,6 @@ async fn bring_back(db: &Database) {
     store.reattach_all_user_data().await.expect("reattach all");
 }
 
-/// The rows of every table, without the ids and times that differ from run to
-/// run: an id the server draws at random reads as what its row is, and a time
-/// after the first of `steps` as the step it falls in. Where rows are read in the order they were
-/// inserted, `Place` says it.
-async fn rows(db: &Database, steps: &[DateTime<Utc>]) -> Rows {
-    let steps: Vec<String> = steps
-        .iter()
-        .map(|start| format!("{:?}", datetime_to_db(*start)))
-        .collect();
-    let mut all = Rows::new();
-    for table in tables(db).await {
-        if table == "_sqlx_migrations" {
-            continue;
-        }
-        let place = match table.as_str() {
-            "BaseItems" | "BaseItemImageInfos" | "FerrofinPlaylistShares" => {
-                r#", ROW_NUMBER() OVER (ORDER BY rowid) AS "Place""#
-            }
-            _ => "",
-        };
-        // Leaked: `sorted_rows` takes a constant, and the test ends soon.
-        let select = format!(r#"SELECT *{place} FROM "{table}""#).leak();
-        let rows = sorted_rows(db, select).await;
-        all.insert(table, rows);
-    }
-    let drawn: BTreeMap<String, String> = all["ItemValues"]
-        .iter()
-        .map(|row| {
-            let label = format!("value {} {}", row["Type"], row["Value"]);
-            (row["ItemValueId"].clone(), label)
-        })
-        .chain(all["BaseItemImageInfos"].iter().map(|row| {
-            let label = format!("image {} {}", row["ItemId"], row["Path"]);
-            (row["Id"].clone(), label)
-        }))
-        .collect();
-    let snapshots: BTreeMap<String, String> = all["FerrofinUserDataRetentionSnapshots"]
-        .iter()
-        .map(|row| {
-            let label = format!(
-                "{} {} {}",
-                row["ItemId"], row["UserId"], row["CustomDataKey"]
-            );
-            (row["SnapshotId"].clone(), label)
-        })
-        .collect();
-    for rows in all.values_mut() {
-        for row in rows.iter_mut() {
-            for (column, value) in row {
-                if column == "SnapshotId" {
-                    value.clone_from(&snapshots[value.as_str()]);
-                } else if let Some(label) = drawn.get(value.as_str()) {
-                    value.clone_from(label);
-                } else if column.contains("Date") && *value != "NULL" {
-                    let step = steps.iter().filter(|start| *value >= **start).count();
-                    if step > 0 {
-                        *value = format!("in step {step}");
-                    }
-                }
-            }
-        }
-        rows.sort_unstable();
-    }
-    all
-}
-
-/// Every value that differs between `left` and `right`, one line each.
-fn differences(left: &Rows, right: &Rows) -> Vec<String> {
-    let mut found = Vec::new();
-    let mut tables: Vec<&String> = left.keys().chain(right.keys()).collect();
-    tables.sort_unstable();
-    tables.dedup();
-    let none = Vec::new();
-    for table in tables {
-        let (left, right) = (
-            left.get(table).unwrap_or(&none),
-            right.get(table).unwrap_or(&none),
-        );
-        if left.len() != right.len() {
-            found.push(format!("{table}: {left:#?}\n is not {right:#?}"));
-            continue;
-        }
-        for (left, right) in left.iter().zip(right) {
-            let id = left.get("Id").or_else(|| left.get("ItemId"));
-            let columns: BTreeSet<&String> = left.keys().chain(right.keys()).collect();
-            for column in columns {
-                let (left, right) = (left.get(column), right.get(column));
-                if left != right {
-                    found.push(format!(
-                        "{table} {id:?} {column}: {left:?} is not {right:?}"
-                    ));
-                }
-            }
-        }
-    }
-    found
-}
-
 /// Both databases hold the same rows `after` the last of `steps`, the first
 /// one's. Starts the next step.
 async fn assert_same_rows(
@@ -790,8 +689,8 @@ async fn assert_same_rows(
     steps: &mut Vec<DateTime<Utc>>,
     after: &str,
 ) -> Rows {
-    let sqlite = rows(&both[0], steps).await;
-    let postgres = rows(&both[1], steps).await;
+    let sqlite = every_row(&both[0], steps).await;
+    let postgres = every_row(&both[1], steps).await;
     steps.push(Utc::now());
     let differ = differences(&sqlite, &postgres);
     assert!(
@@ -914,16 +813,16 @@ async fn assert_all_or_nothing<T: Debug>(
     (event, when): (&str, &str),
     call: impl AsyncFn() -> Result<T, ServiceError>,
 ) {
-    let before = rows(db, &[]).await;
+    let before = every_row(db, &[]).await;
     refuse_writes(db, event, when).await;
     let result = call().await;
     allow_writes(db).await;
     let refused = result.expect_err(event).to_string();
     assert!(refused.contains("refused by the test"), "{refused}");
-    let left = differences(&before, &rows(db, &[]).await);
+    let left = differences(&before, &every_row(db, &[]).await);
     assert!(left.is_empty(), "{event} left:\n{}", left.join("\n"));
     call().await.expect("the same call, not refused");
-    assert_ne!(before, rows(db, &[]).await, "{event}: the call writes");
+    assert_ne!(before, every_row(db, &[]).await, "{event}: the call writes");
 }
 
 /// A write of an item's rows that fails after its first statements leaves none
@@ -1118,7 +1017,7 @@ async fn a_failed_re_key_leaves_the_rows_as_they_were() {
     let db = &test_db().await;
     save(db).await;
     let store = store(db);
-    let before = rows(db, &[]).await;
+    let before = every_row(db, &[]).await;
     // The last thing a merge does to the row it folds in.
     refuse_writes(
         db,
@@ -1129,7 +1028,7 @@ async fn a_failed_re_key_leaves_the_rows_as_they_were() {
     let refused = became_a_movie();
     let made = store.rekey_items(std::slice::from_ref(&refused)).await;
     assert_eq!(made.expect("the call itself succeeds").len(), 0);
-    let left = differences(&before, &rows(db, &[]).await);
+    let left = differences(&before, &every_row(db, &[]).await);
     assert!(left.is_empty(), "{}", left.join("\n"));
 
     let other = ItemRekey {

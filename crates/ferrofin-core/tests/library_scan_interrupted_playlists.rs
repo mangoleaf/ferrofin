@@ -320,7 +320,8 @@ async fn a_scan_that_ends_early_reads_each_playlist_whole_or_not_at_all(
 }
 
 /// A playlist whose members could not be written is read again by the next
-/// scan, though its row is saved.
+/// scan, though its row is saved. It keeps no file of its library from being
+/// deleted: that waits for rows, and its own is written.
 #[rstest::rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_playlist_whose_members_were_not_written_is_read_again(
@@ -336,10 +337,17 @@ async fn a_playlist_whose_members_were_not_written_is_read_again(
         std::fs::create_dir_all(library.media.join("Cat/Third")).expect("mkdir");
         std::fs::write(library.media.join(FOUR), b"").expect("track");
         write_playlists(&library.media, files, Duration::ZERO);
+        sql::query(r#"DELETE FROM "FerrofinMeta" WHERE "Key" LIKE 'library_scanned_by:%'"#)
+            .execute(library.db.writer())
+            .await
+            .expect("forget the scan");
     }
     refuse_writes(&library.db, r#"INSERT ON "LinkedChildren""#, "TRUE").await;
     let scan = library.scanner.scan_all().await.expect("scan");
     assert_eq!(scan.skipped, files.len(), "each failure is counted");
+    let recorded = r#"SELECT COUNT(*) FROM "FerrofinMeta" WHERE "Key" LIKE 'library_scanned_by:%'"#;
+    let recorded = sql::query_scalar::<i64>(recorded).fetch_one(library.db.pool());
+    assert_eq!(recorded.await.expect("count"), 1);
     allow_writes(&library.db).await;
 
     library.scanner.scan_all().await.expect("next scan");

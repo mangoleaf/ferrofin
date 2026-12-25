@@ -1007,6 +1007,47 @@ async fn files_go_only_in_a_library_this_scanner_has_scanned() {
     assert!(!g.folder.exists());
 }
 
+/// One library's folder may lie inside another's: a file in both goes only
+/// once both are scanned, whichever of them is not yet.
+#[rstest::rstest]
+#[case::the_outer_is_not(false, true)]
+#[case::the_inner_is_not(true, false)]
+#[tokio::test]
+async fn files_in_two_libraries_go_only_when_both_are_scanned(
+    #[case] outer_scanned: bool,
+    #[case] inner_scanned: bool,
+) {
+    let f = fixture().await;
+    let inner_folder = f.library.join("Kids");
+    let file = inner_folder.join("Film.mkv");
+    touch(&file);
+    let film = row(&f.db, BaseItemKind::Movie, Some(&file), |e| {
+        e.is_in_mixed_folder = true;
+    })
+    .await;
+    let outer = library(&f, &[&f.library], outer_scanned).await;
+    let inner = library(&f, &[&inner_folder], inner_scanned).await;
+    let err = f
+        .manager
+        .delete_item(film, &with_files())
+        .await
+        .expect_err("one of its two libraries is not scanned");
+    assert!(matches!(err, ServiceError::Conflict(_)), "{err}");
+    assert!(file.is_file() && exists(&f, film).await);
+
+    for id in [outer, inner] {
+        FerrofinItemPersistenceService::new(f.db.clone())
+            .record_library_scanned(id, crate::library_scan::LIBRARY_LAYOUT_GENERATION)
+            .await
+            .expect("record");
+    }
+    f.manager
+        .delete_item(film, &with_files())
+        .await
+        .expect("both scanned: deleted");
+    assert!(!file.exists());
+}
+
 /// 1.3.x's phantom album — a `MusicAlbum` row whose path is the music
 /// library's own folder — and a library location `Folder` can never be
 /// deleted, scanned library or not: no file and no row goes.

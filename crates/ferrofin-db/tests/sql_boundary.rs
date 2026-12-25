@@ -664,6 +664,11 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         "starts servers on PostgreSQL, and one on SQLite beside them",
     ),
     (
+        "apps/ferrofin-server/tests/postgres_library_scans.rs",
+        1,
+        COMPARES,
+    ),
+    (
         "apps/ferrofin-server/tests/postgres_playlists_collections.rs",
         1,
         COMPARES,

@@ -3079,14 +3079,15 @@ pub(crate) fn push_is_played_by(qb: &mut QueryBuilder<'_>, id: &str, user_id: &s
     ))
     .push_bind(user_id.to_owned())
     // `CROSS JOIN`: the item's few links stay the outer loop, never the
-    // user's played rows.
+    // user's played rows. The user is in the `ON` because PostgreSQL's text
+    // looks a row up by that alone.
+    .push(r#" AND ud."Played" = 1) OR EXISTS (SELECT 1 FROM "LinkedChildren" vl CROSS JOIN "UserData" vu ON vu."ItemId" = vl."ChildId" AND vu."UserId" = "#)
+    .push_bind(user_id.to_owned())
     .push(format!(
-        r#" AND ud."Played" = 1) OR EXISTS (SELECT 1 FROM "LinkedChildren" vl CROSS JOIN "UserData" vu ON vu."ItemId" = vl."ChildId" WHERE vl."ParentId" = {id} AND vl."ChildType" IN ({}, {}) AND vu."UserId" = "#,
+        r#" AND vu."Played" = 1 WHERE vl."ParentId" = {id} AND vl."ChildType" IN ({}, {})))"#,
         i32::from(LinkedChildType::LocalAlternateVersion),
         i32::from(LinkedChildType::LinkedAlternateVersion)
-    ))
-    .push_bind(user_id.to_owned())
-    .push(r#" AND vu."Played" = 1))"#);
+    ));
 }
 
 /// The ids [`push_leaf_is_played`] holds for, as one uncorrelated list: the

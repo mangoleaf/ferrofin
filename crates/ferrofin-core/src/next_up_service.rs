@@ -880,20 +880,21 @@ fn projection_query(
         // version probes from every Played row of the user's and filters by
         // `PrimaryVersionId`, costing each episode the whole watch history;
         // pinned, they seek the episode's versions and then each version's row.
+        // The user is in the `ON` because PostgreSQL's text looks a row up by
+        // that alone.
         qb.push(
             r#"
-            EXISTS (SELECT 1 FROM "BaseItems" v CROSS JOIN "UserData" r ON r."ItemId" = v."Id"
-                    WHERE v."PrimaryVersionId" = bi."Id" AND r."UserId" = "#,
+            EXISTS (SELECT 1 FROM "BaseItems" v
+                    CROSS JOIN "UserData" r ON r."ItemId" = v."Id" AND r."UserId" = "#,
         )
         .push_bind(user_id.to_owned())
         .push(
-            r#" AND r."Played" = 1),
+            r#" AND r."Played" = 1 WHERE v."PrimaryVersionId" = bi."Id"),
             (SELECT MAX(r."LastPlayedDate") FROM "BaseItems" v
-             CROSS JOIN "UserData" r ON r."ItemId" = v."Id"
-             WHERE v."PrimaryVersionId" = bi."Id" AND r."UserId" = "#,
+             CROSS JOIN "UserData" r ON r."ItemId" = v."Id" AND r."UserId" = "#,
         )
         .push_bind(user_id.to_owned())
-        .push(r#" AND r."Played" = 1)"#);
+        .push(r#" AND r."Played" = 1 WHERE v."PrimaryVersionId" = bi."Id")"#);
     } else {
         qb.push(" FALSE, NULL");
     }
