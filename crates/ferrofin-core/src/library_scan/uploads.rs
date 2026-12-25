@@ -156,26 +156,30 @@ impl Uploads<'_> {
     }
 
     /// Puts the uploaded images first in `images`, in place of what they
-    /// supersede, an acquired image whose file an upload was written over, and
-    /// the acquired Backdrops past `limit`; the files of those in `folders` go.
+    /// supersede and of the acquired Backdrops past `limit`, whose files in
+    /// `folders` go. So does an image gone since: one the item had that its
+    /// rows no longer list, and an acquired one whose file an upload removed.
     fn give_way(
         &self,
         images: &mut Vec<ItemImageInfo>,
-        uploaded: &[ItemImageInfo],
+        held: &Held,
         limit: usize,
         folders: &[PathBuf],
     ) {
-        if uploaded.is_empty() {
-            return;
-        }
+        let uploaded = held.uploaded.as_slice();
         let new_backdrop = |image: &ItemImageInfo| {
             image.image_type == ImageType::Backdrop && self.acquired(image, folders)
         };
-        let (mut kept, mut dropped): (Vec<_>, Vec<_>) =
-            std::mem::take(images).into_iter().partition(|image| {
-                !superseded(image, uploaded)
-                    && (Path::new(&image.path).exists() || !self.acquired(image, folders))
-            });
+        let gone = |image: &ItemImageInfo| {
+            if self.acquired(image, folders) {
+                !Path::new(&image.path).exists()
+            } else {
+                contains(self.baseline(), image) && !contains(&held.stored, image)
+            }
+        };
+        let (mut kept, mut dropped): (Vec<_>, Vec<_>) = std::mem::take(images)
+            .into_iter()
+            .partition(|image| !superseded(image, uploaded) && !gone(image));
         let mut backdrops = uploaded
             .iter()
             .chain(&kept)
@@ -309,7 +313,7 @@ impl LibraryScanner {
         };
         let limit =
             ImageAcquisitionPolicy::new(policy.options, short_type(row)).limit(ImageType::Backdrop);
-        uploads.give_way(images, &held.uploaded, limit, &folders);
+        uploads.give_way(images, &held, limit, &folders);
         // The saver deletes the previous image at a new one's index of its
         // type: the uploads come first in both lists, so never one of them.
         let mut previous = held.uploaded.clone();
@@ -426,7 +430,8 @@ mod tests {
         let uploads = uploads(&store, &[]);
 
         let mut images = vec![poster.clone(), gone, first.clone(), second.clone()];
-        uploads.give_way(&mut images, &uploaded, 2, &[folder.path().to_owned()]);
+        let held = uploads.hold().await;
+        uploads.give_way(&mut images, &held, 2, &[folder.path().to_owned()]);
 
         assert_eq!(
             images,

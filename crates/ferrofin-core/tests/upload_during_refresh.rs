@@ -429,22 +429,30 @@ impl Library {
         images
     }
 
-    /// Uploads an image of `image_type` when the stand-in is next asked for
-    /// `at`, before it answers.
-    fn upload_at(&self, at: &'static str, image_type: ImageType, mime: &'static str) {
+    /// Makes `change` when the stand-in is next asked for `at`, before it
+    /// answers.
+    fn change_at<F: Future<Output = Result<(), ServiceError>>>(
+        &self,
+        at: &'static str,
+        change: impl FnOnce(Arc<LocalProviderManager>, Uuid) -> F + Send + 'static,
+    ) {
         let runtime = tokio::runtime::Handle::current();
         let providers = Arc::clone(&self.providers);
         let item = self.item;
         let action: Action = Box::new(move || {
-            runtime.block_on(async move {
-                let (_, content) = uploaded(image_type);
-                providers
-                    .save_image(item, content.as_bytes(), mime, image_type, None)
-                    .await
-                    .expect("upload");
-            });
+            runtime.block_on(change(providers, item)).expect("change");
         });
         *self.tmdb.held.lock().expect("held") = Some((at, action));
+    }
+
+    /// Uploads an image of `image_type` at `at` ([`Self::change_at`]).
+    fn upload_at(&self, at: &'static str, image_type: ImageType, mime: &'static str) {
+        self.change_at(at, move |providers, item| async move {
+            let (_, content) = uploaded(image_type);
+            providers
+                .save_image(item, content.as_bytes(), mime, image_type, None)
+                .await
+        });
     }
 
     /// Refreshes the item's images: "Replace all images" or only the missing
@@ -652,9 +660,46 @@ async fn an_upload_stays_while_missing_images_are_filled(
     );
 }
 
-/// The same for an album, whose image providers run in the scan's music pass,
-/// after the walk read its images: an image uploaded before that pass, while
-/// it asks for metadata, or before or after its type's own provider ran.
+/// A Backdrop the user replaces or deletes while a refresh fills in the
+/// missing images does not come back, though the refresh read it before.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backdrop_replaced_or_deleted_meanwhile_stays_gone(
+    #[values(Route::Scan, Route::Provider)] route: Route,
+    #[values(false, true)] beside: bool,
+    #[values(false, true)] deleted: bool,
+) {
+    let library = Library::scanned(Media::Movie, beside).await;
+    library
+        .providers
+        .delete_image(library.item, ImageType::Logo, None)
+        .await
+        .expect("delete");
+    let backdrop = ImageType::Backdrop;
+    library.change_at("/img/logo.jpg", move |providers, item| async move {
+        if deleted {
+            return providers.delete_image(item, backdrop, Some(0)).await;
+        }
+        let (_, content) = uploaded(backdrop);
+        providers
+            .save_image(item, content.as_bytes(), "image/png", backdrop, Some(0))
+            .await
+    });
+    library.refresh(route, false, false).await;
+
+    let mut expected = Library::with(library.release(1), downloaded(ImageType::Logo, 2));
+    if deleted {
+        expected.remove(&downloaded(backdrop, 1));
+    } else {
+        expected = Library::with(expected, uploaded(backdrop));
+    }
+    assert_eq!(library.images().await, expected);
+}
+
+/// An upload stays for an album too, whose image providers run in the scan's
+/// music pass, after the walk read its images: an image uploaded before that
+/// pass, while it asks for metadata, or before or after its type's own provider
+/// ran.
 #[rstest]
 #[case::no_upload(None, true)]
 #[case::no_upload_images_only(None, false)]
