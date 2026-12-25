@@ -2,12 +2,6 @@
 - PostgreSQL: column "ChildType" is of type integer but expression is of type text
   INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType") SELECT ?1, ROW_NUMBER() OVER (ORDER BY "key") - 1, json_extract("value", '$[0]'), json_extract("value", '$[1]') FROM json_each(?2) WHERE EXISTS (SELECT 1 FROM "BaseItems" WHERE "Id" = json_extract("value", '$[0]'))
 
-# crates/ferrofin-core/src/item_persistence_service.rs
-- SQLite's own table sqlite_sequence
-  SELECT "seq" FROM "sqlite_sequence" WHERE "name" = 'FerrofinUserDataRetentionSnapshots'
-- SQLite's own table sqlite_master
-  SELECT m."name", p."from", upper(p."on_delete") = 'CASCADE' FROM "sqlite_master" m JOIN pragma_foreign_key_list(m."name") p WHERE m."type" = 'table' AND p."table" = 'BaseItems' COLLATE NOCASE AND (p."to" IS NULL OR p."to" = 'Id' COLLATE NOCASE)
-
 # crates/ferrofin-core/src/item_repository.rs
 - PostgreSQL: recursive query "chain" column 1 has collation "default" in non-recursive term but collation "C" overall
   WITH RECURSIVE chain(id, depth) AS ( SELECT ?1, 0 UNION ALL SELECT bi."ParentId", c.depth + 1 FROM chain c JOIN "BaseItems" bi ON bi."Id" = c.id WHERE bi."ParentId" IS NOT NULL AND bi."ParentId" <> ?2 AND c.depth < ?3 ) SELECT bi.* FROM chain c JOIN "BaseItems" bi ON bi."Id" = c.id WHERE c.depth > 0 ORDER BY c.depth ASC
@@ -23,11 +17,3 @@
 # crates/ferrofin-core/src/scheduled_tasks/maintenance.rs
 - a VACUUM statement
   VACUUM
-
-# crates/ferrofin-core/src/user_data_retention_repository.rs
-- PostgreSQL: operator does not exist: bigint = text
-  DELETE FROM "FerrofinUserDataRetentionSnapshots" WHERE "SnapshotId" IN (SELECT value FROM json_each(?1))
-- PostgreSQL: operator does not exist: bigint = text
-  DELETE FROM "UserData" AS ud WHERE ud."ItemId" = ?1 AND EXISTS (SELECT 1 FROM "FerrofinUserDataRetentionSnapshots" s JOIN "FerrofinUserDataRetentionKeys" k USING ("SnapshotId") WHERE k."Kind" = 'mirror' AND k."Key" = ud."CustomDataKey" AND s."UserId" = ud."UserId" AND s."SnapshotId" IN (SELECT value FROM json_each(?2))) AND NOT EXISTS (SELECT 1 FROM "FerrofinUserDataRetentionSnapshots" s JOIN "FerrofinUserDataRetentionKeys" k USING ("SnapshotId") WHERE k."Kind" = 'mirror' AND k."Key" = ud."CustomDataKey" AND s."UserId" = ud."UserId" AND s."SnapshotId" NOT IN (SELECT value FROM json_each(?2)))
-- PostgreSQL: operator does not exist: bigint = text
-  WITH ranked AS MATERIALIZED ( SELECT *, ROW_NUMBER() OVER (PARTITION BY "UserId" ORDER BY "RetentionDate" DESC, "LastPlayedDate" DESC, "PlayCount" DESC, "ItemId" ASC, "SnapshotId" DESC) AS priority FROM "FerrofinUserDataRetentionSnapshots" s WHERE "SnapshotId" IN (SELECT value FROM json_each(?1)) ) INSERT INTO "UserData" ( "ItemId", "UserId", "CustomDataKey", "AudioStreamIndex", "IsFavorite", "LastPlayedDate", "Likes", "PlayCount", "PlaybackPositionTicks", "Played", "Rating", "RetentionDate", "SubtitleStreamIndex") SELECT ?2, "UserId", keys.value, "AudioStreamIndex", "IsFavorite", "LastPlayedDate", "Likes", "PlayCount", "PlaybackPositionTicks", "Played", "Rating", NULL, "SubtitleStreamIndex" FROM ranked CROSS JOIN json_each(?3) keys WHERE priority = 1 ON CONFLICT("ItemId", "UserId", "CustomDataKey") DO NOTHING

@@ -79,7 +79,19 @@ const STARTS: [&str; 11] = [
 /// The statements that say PostgreSQL's text themselves (`on_postgres`) because no
 /// rule can make it, by file and SQLite text, each with the reason. A `…` stands
 /// for the rest of a long one.
-const BY_HAND: &[(&str, &str, &str)] = &[];
+const BY_HAND: &[(&str, &str, &str)] = &[
+    (
+        "crates/ferrofin-core/src/item_persistence_service.rs",
+        r#"SELECT "seq" FROM "sqlite_sequence" …"#,
+        "the number a purge does not turn back is in no table of both: PostgreSQL has a function \
+         for the column's sequence",
+    ),
+    (
+        "crates/ferrofin-core/src/item_persistence_service.rs",
+        r#"SELECT m."name", p."from", upper(p."on_delete") = 'CASCADE' …"#,
+        "each has its foreign keys in a catalog of its own, and only this statement reads them",
+    ),
+];
 
 /// Texts that start like a statement and that the reader finds no call for, by
 /// file, each with the reason. A `…` stands for the rest of a long one.

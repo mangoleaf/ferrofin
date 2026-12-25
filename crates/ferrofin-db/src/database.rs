@@ -1276,6 +1276,24 @@ impl Database {
         &self.writer
     }
 
+    /// Begins a read that never sees a number before the rows of the transaction
+    /// that took it: for what the database counts itself (`sqlite_sequence`, a
+    /// sequence).
+    ///
+    /// On SQLite any read is one, so this is the reader pool's and waits for no
+    /// write. PostgreSQL moves a sequence before the transaction that took the
+    /// number commits, so there the read holds the write lock: never begin one
+    /// inside a write.
+    ///
+    /// # Errors
+    /// As [`Pool::begin`] on SQLite, as [`Pool::begin_write`] on PostgreSQL.
+    pub async fn begin_sequence_read(&self) -> std::result::Result<sql::Tx<'static>, sqlx::Error> {
+        match self.pool() {
+            Pool::Sqlite(_) => self.pool().begin().await,
+            Pool::Postgres(_) | Pool::PostgresWriter(_) => self.writer().begin_write().await,
+        }
+    }
+
     /// Checks that a reader connection can be had and answers a query: the
     /// `/health` and `/health/ready` probe (upstream
     /// `DbContextFactoryHealthCheck`, which asks `CanConnectAsync`). It never
