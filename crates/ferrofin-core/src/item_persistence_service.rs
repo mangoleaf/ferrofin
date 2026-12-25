@@ -71,8 +71,8 @@ use crate::translate_query::PLACEHOLDER_ID;
 /// Rows per partition for the one-shot startup repairs — upstream's
 /// `const int Limit = 10000` in every 12.0 `Refresh*` migration routine
 /// (`RefreshCleanNamesAndValues`, `RefreshForcedSortNames`). Each partition is
-/// read with one keyset query and its rewrites committed in one write
-/// transaction, so that no save of another server lands between the two; the
+/// read under the write lock with one keyset query and its rewrites committed in
+/// that transaction, so that no save of another server lands between the two; the
 /// size bounds both the memory a pass holds and the length of any single write
 /// lock. `adoption_repairs::harmonize_conflicting_user_data` reuses it
 /// as its partition size in conflict groups (upstream batches 500).
@@ -8749,6 +8749,8 @@ async fn write_owned_relations(
 }
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
+
     use ferrofin_model::data::BaseItemKind;
     use ferrofin_traits::persistence::{ItemPersistenceService, LinkedChildrenService};
     use uuid::Uuid;
@@ -8759,6 +8761,70 @@ mod tests {
     use ferrofin_db::store::guid_to_db;
 
     use super::FerrofinItemPersistenceService;
+
+    /// A repair works its values out before it asks for the write lock, which another
+    /// server's saves need too: here that server holds it until they are worked out.
+    /// Under the lock, only a row that changed since the first read is worked out again.
+    #[tokio::test]
+    async fn derived_rows_derives_before_the_lock_all_but_the_changed_rows() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let url = format!("sqlite://{}", tmp.path().join("library.db").display());
+        let db = ferrofin_db::Database::connect(&url).await.expect("connect");
+        let other = ferrofin_db::Database::connect(&url).await.expect("connect");
+        sqlx::raw_sql(
+            "CREATE TABLE names (name TEXT);
+             INSERT INTO names VALUES ('deleted'), ('old'), ('same')",
+        )
+        .execute(db.writer())
+        .await
+        .expect("three names");
+        let mut save = other
+            .writer()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("the lock");
+        sqlx::raw_sql(
+            "DELETE FROM names WHERE name = 'deleted';
+             UPDATE names SET name = 'new' WHERE name = 'old'",
+        )
+        .execute(&mut *save)
+        .await
+        .expect("a save");
+
+        let (saved, derived) = (Cell::new(false), RefCell::new(Vec::new()));
+        let select = || sqlx::query_as::<_, (String,)>("SELECT name FROM names ORDER BY name");
+        let derive = |(name,): &(String,)| {
+            derived.borrow_mut().push((saved.get(), name.clone()));
+            name.to_uppercase()
+        };
+        let commit = async {
+            // A repair that takes the lock first derives nothing until this gives up,
+            // which is long before the 30 s after which that repair would fail.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while derived.borrow().is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+            saved.set(true);
+            save.commit().await.expect("committed");
+        };
+        let (read, ()) = tokio::join!(super::derived_rows(&db, select, derive), commit);
+
+        let (_tx, rows) = read.expect("read").expect("rows");
+        let row = |name: &str, key: &str| ((name.to_owned(),), key.to_owned());
+        assert_eq!(rows, [row("new", "NEW"), row("same", "SAME")]);
+        let expected = [
+            (false, "deleted"),
+            (false, "old"),
+            (false, "same"),
+            (true, "new"),
+        ];
+        assert_eq!(
+            derived.into_inner(),
+            expected.map(|(saved, name)| (saved, name.to_owned()))
+        );
+    }
 
     /// gl-608: an album's owed children-derived tags are recorded once and
     /// listed until cleared; an id with no row is quietly not recorded, since
