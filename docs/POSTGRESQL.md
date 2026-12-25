@@ -23,7 +23,7 @@ What PostgreSQL does not change:
   rolling update is fine.)
 - **The data directory stays.** Artwork, settings, playlists, trickplay images and backups are
   files in it, with either database.
-- **Clients see no difference.**
+- **The clients stay the same.** They use the same API, with either database.
 
 ## What it needs
 
@@ -36,6 +36,8 @@ What PostgreSQL does not change:
   100 connections in all by default (`max_connections`).
 - **No `PGHOST`, `PGPASSWORD` or other variables of PostgreSQL's own clients** where Ferrofin runs
   ([the list](CONFIG.md#database)). It does not start with them.
+- **A short way to the PostgreSQL server.** Every query crosses the network between the two, and a
+  library scan makes many of them. The same machine or the same local network is best.
 - **A server that is up before Ferrofin starts.** Ferrofin tries once and then exits with an error,
   so have it started again until PostgreSQL answers. The Debian package's unit and Kubernetes do
   that; for Docker, run the container with `--restart unless-stopped`.
