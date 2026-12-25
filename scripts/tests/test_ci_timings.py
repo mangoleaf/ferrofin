@@ -3,6 +3,7 @@ python3 -m unittest discover -s scripts/tests -p 'test_*.py'."""
 import importlib.util
 import json
 from pathlib import Path
+import re
 import unittest
 from unittest.mock import patch
 
@@ -208,6 +209,13 @@ class Collect(unittest.TestCase):
         self.assertEqual(samples["lint"], {"total": [6.0], "span": [847.0]})  # 10:00:03 -> 10:14:10
         self.assertEqual(samples["coverage"], {"total": [2.0], "span": [543.0]})  # 10:00:02 -> 10:09:05
         self.assertNotIn("span", samples["coverage-shard (core)"])  # only aggregate checks get one
+
+    def test_groups_are_the_jobs_ci_yml_gates(self):
+        workflow = (Path(__file__).parents[2] / ".github/workflows" / ci_timings.WORKFLOW).read_text()
+        for check, gated in ci_timings.GROUPS.items():
+            needs = re.search(rf"^  {check}:\n(?:    .*\n)*?    needs: \[?(.*?)\]?$", workflow, re.M)
+            self.assertIsNotNone(needs, f"{check} has no `needs:` on one line")
+            self.assertCountEqual(needs[1].split(", "), gated, check)
 
 
 class SuccessfulRuns(unittest.TestCase):
