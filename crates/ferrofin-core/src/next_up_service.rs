@@ -60,6 +60,7 @@
 //! [`get_preferred_versions`]: NextUpService::get_preferred_versions
 //! [`get_next_up_series_keys`]: NextUpService::get_next_up_series_keys
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
@@ -650,21 +651,24 @@ impl FerrofinNextUpService {
     /// here a special's row is read only when it is a pick on the requested
     /// page ([`NextUpService::get_next_up_episode_rows`]).
     ///
-    /// Each series' specials keep the statement's row order, which a tie in
-    /// the aired-order sort keeps too.
+    /// Each series' specials come by number, those with the same one in the order
+    /// they were added: a tie in the aired-order sort keeps it. They are sorted
+    /// here because an `ORDER BY` would change the statement's plan on SQLite when
+    /// `access` names several libraries.
     async fn fetch_specials(
         &self,
         episode_type: &'static str,
         series_keys: &[String],
         access: &Access<'_>,
     ) -> Result<HashMap<String, Vec<NextUpEpisode>>, ServiceError> {
-        let rows: Vec<SpecialRow> = specials_query(episode_type, series_keys, access)
+        let mut rows: Vec<SpecialRow> = specials_query(episode_type, series_keys, access)
             .build_query_as()
             .fetch_all(self.db.pool())
             .await
             .map_err(db_err)?;
+        rows.sort_unstable_by_key(|(_, _, _, episode, _, _, added)| (*episode, *added));
         let mut out: HashMap<String, Vec<NextUpEpisode>> = HashMap::new();
-        for (key, id, season, episode, premiere, data) in rows {
+        for (key, id, season, episode, premiere, data, _) in rows {
             let Some(key) = key else {
                 continue;
             };
@@ -698,6 +702,9 @@ impl FerrofinNextUpService {
     /// `playedByGroupPrimary` (`NextUpService.cs:134-150`); both read rows that
     /// may sit under another series key, so they are SQL, not a pass over the
     /// projection. The latter is read only for `rewatching`, as C# reads it.
+    ///
+    /// The statement names no order: what is picked from its rows decides a tie
+    /// itself, by the lowest id.
     async fn episode_projection(
         &self,
         episode_type: &'static str,
@@ -918,7 +925,7 @@ pub fn next_up_projection_sql(
 }
 
 /// A row of the specials statement: `(series key, id, season, episode,
-/// premiere date, Data)`.
+/// premiere date, Data, place in the order the items were added)`.
 type SpecialRow = (
     Option<String>,
     String,
@@ -926,6 +933,7 @@ type SpecialRow = (
     Option<i64>,
     DateTimeText,
     Option<String>,
+    i64,
 );
 
 /// The specials statement of [`FerrofinNextUpService`]'s batch (see
@@ -943,7 +951,7 @@ fn specials_query(
     let mut qb = QueryBuilder::new(
         r#"SELECT bi."SeriesPresentationUniqueKey", bi."Id",
                   bi."ParentIndexNumber", bi."IndexNumber", bi."PremiereDate",
-                  bi."Data"
+                  bi."Data", bi.rowid
            FROM "BaseItems" bi WHERE bi."Type" = "#,
     );
     qb.push_bind(episode_type)
@@ -1063,9 +1071,10 @@ fn merge_user_data(a: NextUpEpisodeUserData, b: NextUpEpisodeUserData) -> NextUp
 /// watched episode by whichever version was played last
 /// (`VersionPlaybackSelector.SelectMostRecentlyPlayed`: the first dated
 /// version wins a tie, and `GetAllVersions` lists the episode first; a tie
-/// between two of its other versions goes to the one the projection read
-/// first). That version is kept too when it is an alternate. `played` stays
-/// the episode's own row, as `GetUserData(user, episode)` reads it.
+/// between two of its other versions goes to the lower id here, to the one
+/// listed first there). That version is kept too when it is an alternate.
+/// `played` stays the episode's own row, as `GetUserData(user, episode)` reads
+/// it.
 fn merge_version_groups(projected: &[ProjectedEpisode]) -> HashMap<Uuid, NextUpEpisodeUserData> {
     type GroupFacts = (i64, Option<(DateTime<Utc>, Uuid)>);
     let mut group_max: HashMap<Uuid, GroupFacts> = HashMap::new();
@@ -1073,7 +1082,9 @@ fn merge_version_groups(projected: &[ProjectedEpisode]) -> HashMap<Uuid, NextUpE
         let entry = group_max.entry(ep.version_group).or_insert((0, None));
         entry.0 = entry.0.max(ep.user_data.playback_position_ticks);
         if let Some(date) = ep.user_data.last_played_date
-            && entry.1.is_none_or(|(latest, _)| date > latest)
+            && entry
+                .1
+                .is_none_or(|(latest, id)| (date, Reverse(ep.pos.id)) > (latest, Reverse(id)))
         {
             entry.1 = Some((date, ep.pos.id));
         }
@@ -1153,39 +1164,36 @@ fn sort_key(season: Option<i64>, episode: Option<i64>) -> (i64, i64) {
     (season.unwrap_or(i64::MIN), episode.unwrap_or(i64::MIN))
 }
 
+// Two episodes can share both numbers, and a season marked as watched gives its
+// episodes one date. Upstream then takes the row its statement reads first, and
+// that statement names no order (`NextUpService.cs:113-117,152-155,237-240,
+// 295-298`); a live v12.4 answers with the lowest id, so each pick below does too.
+
 /// The highest-numbered episode in a group (last watched).
 fn highest_position(positions: &[EpisodePos]) -> Option<EpisodePos> {
     positions
         .iter()
-        .max_by_key(|p| sort_key(p.season, p.episode))
+        .max_by_key(|p| (sort_key(p.season, p.episode), Reverse(p.id)))
         .copied()
 }
 
 /// The most recently played episode in a group (rewatching's "last watched by
 /// date"): C# `OrderByDescending(LastPlayedDate).DistinctBy(key)`, so a dated
-/// row beats an undated one and the first seen wins an exact tie.
+/// row beats an undated one.
 fn most_recently_played(positions: &[EpisodePos]) -> Option<EpisodePos> {
-    let mut winner: Option<EpisodePos> = None;
-    for pos in positions {
-        match winner {
-            Some(w) if pos.last_played <= w.last_played => {}
-            _ => winner = Some(*pos),
-        }
-    }
-    winner
+    positions
+        .iter()
+        .max_by_key(|p| (p.last_played, Reverse(p.id)))
+        .copied()
 }
 
 /// The first episode strictly after `after` (or the very first when `after` is
 /// `None`), in season/episode order.
 fn first_after(positions: &[EpisodePos], after: Option<(i64, i64)>) -> Option<EpisodePos> {
-    let mut sorted: Vec<&EpisodePos> = positions.iter().collect();
-    sorted.sort_by_key(|p| sort_key(p.season, p.episode));
-    sorted
-        .into_iter()
-        .find(|p| match after {
-            None => true,
-            Some(pos) => sort_key(p.season, p.episode) > pos,
-        })
+    positions
+        .iter()
+        .filter(|p| after.is_none_or(|pos| sort_key(p.season, p.episode) > pos))
+        .min_by_key(|p| (sort_key(p.season, p.episode), p.id))
         .copied()
 }
 
@@ -2396,6 +2404,95 @@ mod tests {
             Some(guid_to_db(e1))
         );
         assert_eq!(series.specials.len(), 1);
+    }
+
+    /// Two files can carry one season and episode number, and a season marked as
+    /// watched gives all its episodes one date. The picks are then the lowest ids,
+    /// whatever order the rows were added or edited in, for one series (its own
+    /// page) as for several (the home row).
+    #[rstest]
+    #[tokio::test]
+    async fn tied_episodes_are_picked_alike(
+        #[values(false, true)] reversed: bool,
+        #[values(&["a"], &["a", "b"])] keys: &[&str],
+    ) {
+        let db = test_db().await;
+        let top = Uuid::from_u128(0x700);
+        let user = seed_user(&db, Uuid::from_u128(0x800)).await;
+        let watched = Some(ts("2021-01-01T00:00:00Z"));
+        // (id, season, episode, play date): each number twice.
+        let mut episodes = [
+            (0x11, 1, 2, watched),
+            (0x12, 1, 2, watched),
+            (0x21, 1, 1, watched),
+            (0x22, 1, 1, watched),
+            (0x31, 1, 3, watched),
+            (0x32, 1, 3, watched),
+            (0x41, 1, 4, None),
+            (0x42, 1, 4, None),
+            (0x43, 1, 4, None),
+            (0x44, 1, 4, None),
+            (0x50, 0, 2, None),
+            (0x51, 0, 1, None),
+            (0x52, 0, 1, None),
+        ];
+        if reversed {
+            episodes.reverse();
+        }
+        for (id, season, episode, watched) in episodes {
+            let id = Uuid::from_u128(id);
+            seed_episode(&db, id, "a", season, episode, false, Some(top)).await;
+            if watched.is_some() {
+                seed_user_data(&db, Uuid::from_u128(0x800), id, true, watched).await;
+            }
+        }
+        seed_episode(&db, Uuid::from_u128(0x61), "b", 1, 1, false, Some(top)).await;
+        // Two versions of the next episode, both begun at one time.
+        for version in [0x44, 0x43].map(Uuid::from_u128) {
+            set_primary_version(&db, version, Uuid::from_u128(0x41)).await;
+            seed_user_data(&db, Uuid::from_u128(0x800), version, false, watched).await;
+        }
+        // PostgreSQL moves an edited row to the end of its table.
+        for (id, ..) in &episodes[..9] {
+            exec(
+                &db,
+                r#"UPDATE "BaseItems" SET "Overview" = 'edited' WHERE "Id" = ?1"#,
+                &[&guid_to_db(Uuid::from_u128(*id))],
+            )
+            .await;
+        }
+
+        let keys: Vec<String> = keys.iter().map(|key| (*key).to_owned()).collect();
+        let batch = FerrofinNextUpService::new(db)
+            .get_next_up_episodes_batch(&query_for(user, top), &keys, true, true)
+            .await
+            .expect("batch");
+        let series = &batch["a"];
+        let id = |pick: &Option<ferrofin_traits::persistence::NextUpEpisode>| {
+            pick.as_ref()
+                .map(|pick| Uuid::parse_str(&pick.id).expect("id").as_u128())
+        };
+        assert_eq!(id(&series.last_watched), Some(0x31), "last watched");
+        assert_eq!(id(&series.next_up), Some(0x41), "next up");
+        assert_eq!(
+            id(&series.last_watched_for_rewatching),
+            Some(0x11),
+            "by date"
+        );
+        assert_eq!(
+            id(&series.next_played_for_rewatching),
+            Some(0x31),
+            "rewatch"
+        );
+        let facts = &series.user_data[&guid_to_db(Uuid::from_u128(0x41))];
+        assert_eq!(facts.played_version, Some(Uuid::from_u128(0x43)), "version");
+        let specials: Vec<_> = series
+            .specials
+            .iter()
+            .map(|special| id(&Some(special.clone())).expect("id"))
+            .collect();
+        let added = if reversed { [0x52, 0x51] } else { [0x51, 0x52] };
+        assert_eq!(specials, [added[0], added[1], 0x50], "specials");
     }
 
     #[tokio::test]

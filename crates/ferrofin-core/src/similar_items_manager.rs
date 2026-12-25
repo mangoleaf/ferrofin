@@ -2321,6 +2321,63 @@ mod tests {
         );
     }
 
+    /// Remote matches with the same score come by id, whatever order their rows
+    /// were stored in.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn remote_matches_with_one_score_come_by_id(#[values(false, true)] reversed: bool) {
+        let db = test_db().await;
+        let library = Uuid::from_u128(0x9ab_cde);
+        let seed = Uuid::from_u128(0x921);
+        seed_movie_in(&db, seed, "Alien", "SciFi", Some(library)).await;
+        let mut matches = [0x922, 0x923, 0x924].map(Uuid::from_u128);
+        let references = matches
+            .iter()
+            .map(|id| SimilarItemReference {
+                provider_name: "Tmdb".to_owned(),
+                provider_id: id.simple().to_string(),
+                score: Some(0.5),
+            })
+            .collect();
+        if reversed {
+            matches.reverse();
+        }
+        for id in matches {
+            // No genre overlap, so only the remote provider can surface it.
+            seed_movie_in(&db, id, "Solaris", "Drama", Some(library)).await;
+            FerrofinItemPersistenceService::new(db.clone())
+                .save_provider_id(id, "Tmdb", &id.simple().to_string())
+                .await
+                .expect("save id");
+        }
+        let mgr = manager(&db).with_remote_providers(
+            vec![Arc::new(FakeRemote {
+                name: "TheMovieDb",
+                kind: BaseItemKind::Movie,
+                references,
+                cache: None,
+                calls: Arc::default(),
+            })],
+            Arc::new(FakeFolders {
+                library_id: library,
+                providers: vec!["TheMovieDb".to_owned()],
+            }),
+        );
+        let similar = mgr
+            .get_similar_items(seed, &[], None, &DtoOptions::default(), None)
+            .await
+            .expect("similar")
+            .expect("seed resolves");
+        matches.sort_unstable();
+        assert_eq!(
+            similar.iter().map(|row| &row.id).collect::<Vec<_>>(),
+            matches
+                .map(ferrofin_db::store::guid_to_db)
+                .iter()
+                .collect::<Vec<_>>()
+        );
+    }
+
     #[tokio::test]
     async fn a_failing_local_scorer_is_logged_and_the_remote_matches_still_answer() {
         // C# `GetSimilarItemsAsync` runs each provider inside a catch that logs

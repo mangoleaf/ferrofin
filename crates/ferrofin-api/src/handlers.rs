@@ -5312,8 +5312,15 @@ pub const VERIFIED: &[Verified] = &[
                DescendantQueryHelper's set, AddUserToQuery's scope_to_user_libraries; \
                merge_version_groups: GetMostRecentlyPlayedVersion's played version; \
                get_preferred_versions: the source names of video_versions.rs \
-               VersionRows::media_sources)",
-        date: "2026-11-26",
+               VersionRows::media_sources; highest_position, first_after and \
+               most_recently_played: the lowest id of two episodes with one number or one \
+               play date, a tie NextUpService.cs:113-117, 152-155, 237-240 and 295-298 leave \
+               to the row their statements read first. A live 12.4 answered the same on the home \
+               row and for one series: of two episodes with one number, the lower id is \
+               next up and dates the series once both are watched; after a five-episode \
+               season is marked as watched in one call, a rewatch continues after its \
+               lowest id, S1E5 where that is episode 4 and S1E3 where it is episode 2)",
+        date: "2026-12-24",
         divergences: &[
             "parentId naming a non-view item other than a box set or playlist: v12 routes it \
          to AncestorIds, which the keys statement ignores, so the answer is always empty; \
@@ -5330,6 +5337,10 @@ pub const VERIFIED: &[Verified] = &[
             "The 400 (an API key with no userId, or a nil parentId), 403 (another user's id \
              without the administrator role) and 404 (a userId naming no account) bodies are \
              Ferrofin's error shape, not upstream's. Fix path: gl-666.",
+            "Two alternate versions of the last watched episode played at one instant, later \
+             than the episode itself: SelectMostRecentlyPlayed takes the one GetAllVersions \
+             lists first, Ferrofin the one with the lowest id. It decides only which version \
+             of the next episode is offered.",
         ],
         refs: &["images", "access-filtering"],
     },

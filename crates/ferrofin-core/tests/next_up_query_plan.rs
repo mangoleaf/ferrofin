@@ -195,11 +195,11 @@ async fn the_projection_is_index_driven() {
 }
 
 /// gl-1065: the specials statement selects only what the specials merge reads,
-/// and keeps the plan of the full-row `SELECT bi.*` it replaced — the same
-/// index walk, so each series' specials come back in the order they did, which
-/// a tie in the aired-order sort keeps. It is index-driven with no table scan,
-/// with the access predicates and a parental limit in place, both with no
-/// library scope (what the manager's batch sends) and with two libraries.
+/// and keeps the plan of the full-row `SELECT bi.*` it replaced. It is
+/// index-driven with no table scan, with the access predicates and a parental
+/// limit in place, both with no library scope (what the manager's batch sends)
+/// and with two libraries. Their order does not come from this plan:
+/// `fetch_specials` sorts them.
 #[tokio::test]
 async fn the_specials_statement_keeps_the_full_row_plan() {
     // SQLite only: reads `EXPLAIN QUERY PLAN`.
