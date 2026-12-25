@@ -66,9 +66,9 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-/// How often each statement is run each way. The count varies a little with
-/// when the database's thread answers, so medians are compared; an odd number
-/// of runs has one.
+/// How often each statement is run each way. Waiting for the database's thread
+/// adds to a count, more often on a busy machine, and nothing takes from it, so
+/// the smallest counts are compared.
 const RUNS: usize = 101;
 
 /// The allocations `statement` makes on this thread.
@@ -180,9 +180,8 @@ async fn database() -> (SqlitePool, sql::Pool) {
     (raw, pool)
 }
 
-fn median(mut counts: Vec<usize>) -> usize {
-    counts.sort_unstable();
-    counts[counts.len() / 2]
+fn fewest(counts: impl IntoIterator<Item = usize>) -> usize {
+    counts.into_iter().min().expect("a run")
 }
 
 /// The first run of a statement on SQLite, when a debug build makes PostgreSQL's text
@@ -231,7 +230,7 @@ async fn a_release_build_renders_nothing_on_sqlite() {
             .await,
         );
     }
-    let (theirs, ours) = (median(through_sqlx), median(through_sql));
+    let (theirs, ours) = (fewest(through_sqlx), fewest(through_sql));
     assert!(ours <= theirs, "{ours} allocations, {theirs} through sqlx");
 }
 
@@ -247,9 +246,8 @@ async fn a_statement_allocates_no_more_than_through_sqlx() {
         through_sql.push(run_shapes!(sql, &pool));
     }
 
-    let of_shape = |runs: &[[usize; SHAPES.len()]], shape: usize| {
-        median(runs.iter().map(|run| run[shape]).collect())
-    };
+    let of_shape =
+        |runs: &[[usize; SHAPES.len()]], shape: usize| fewest(runs.iter().map(|run| run[shape]));
     for (index, shape) in SHAPES.into_iter().enumerate() {
         let theirs = of_shape(&through_sqlx, index);
         let ours = of_shape(&through_sql, index);
