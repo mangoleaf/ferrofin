@@ -561,21 +561,23 @@ pub(super) async fn export(
     Ok(export)
 }
 
-/// The settings files [`export`] writes as XML wherever one exists, so the
-/// copy leaves them out (gl-1949): the `config.json` of each registered
-/// plugin with a counterpart, in `config`'s plugin directory, and the one
-/// OpenSubtitles may still hold under its previous id, which a start would
-/// move over the XML. A later adoption by Ferrofin reads a plugin's XML only
-/// while that file is absent.
-pub(super) fn exported_sources(config: &Config) -> Vec<PathBuf> {
-    let (state, registered) = (config.config_dir.join("plugins"), registered());
-    counterparts()
-        .iter()
-        .filter(|counterpart| registered.iter().any(|(id, ..)| *id == counterpart.id))
-        .map(|counterpart| settings_file(&state, counterpart.id))
-        .chain([state
-            .join(ferrofin_providers::opensubtitles::LEGACY_PLUGIN_ID.to_string())
-            .join("config.json")])
+/// Every plugin's settings in `config`'s plugin directory, `config.json` and
+/// `private.json`, which the copy leaves out: Jellyfin reads neither, both can
+/// hold a secret (a client secret, a bind password), and a later adoption by
+/// Ferrofin reads a plugin's XML only while its `config.json` is absent
+/// (gl-1949).
+pub(super) fn settings_files(config: &Config) -> Vec<PathBuf> {
+    std::fs::read_dir(config.config_dir.join("plugins"))
+        // No plugin has settings; the copy reports a directory it cannot list.
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            name.to_str()
+                .is_some_and(|name| Uuid::parse_str(name).is_ok())
+        })
+        .flat_map(|entry| ["config.json", "private.json"].map(|file| entry.path().join(file)))
         .collect()
 }
 
@@ -1088,7 +1090,7 @@ mod tests {
             "{:?}",
             after.without_counterpart
         );
-        let skipped = exported_sources(&config);
+        let skipped = settings_files(&config);
         for id in [PLUGIN_ID, LEGACY_PLUGIN_ID] {
             let file = state.join(id.to_string()).join("config.json");
             assert!(skipped.contains(&file), "{}", file.display());
