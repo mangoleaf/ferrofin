@@ -947,11 +947,10 @@ fn binds(trees: &[TokenTree]) -> Vec<Option<&'static str>> {
         .collect()
 }
 
-/// The type of the value `source` binds, where it says so itself.
+/// The type of the value `source` binds, where it says so itself. Every integer
+/// is bound as a BIGINT.
 fn kind(source: &str) -> Option<&'static str> {
-    if source.starts_with("i32::from(") {
-        Some("integer")
-    } else if source.starts_with("i64::from(") {
+    if source.starts_with("i32::from(") || source.starts_with("i64::from(") {
         Some("bigint")
     } else if ["true", "false"].contains(&source) {
         Some("boolean")

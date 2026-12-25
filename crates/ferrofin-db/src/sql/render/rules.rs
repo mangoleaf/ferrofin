@@ -51,6 +51,8 @@ pub(super) fn apply(statement: &mut Statement<'_>) -> Result<(), Refusal> {
         json_ordered(statement, comparison)?;
     }
     sort_keys(statement, &mut folded)?;
+    // Before the next one: what a rule adds at the end goes after what is there.
+    list_order(statement);
     conflicts_ignored(statement)?;
     if (0..statement.len()).any(|at| statement.word(at, "COLLATE") && !folded.contains(&at)) {
         return Err("COLLATE outside a comparison, a sort key or a COUNT(DISTINCT …)".to_owned());
@@ -1125,6 +1127,43 @@ fn sort_keys(statement: &mut Statement<'_>, folded: &mut Vec<usize>) -> Result<(
         }
     }
     Ok(())
+}
+
+/// `INSERT … SELECT … FROM (VALUES …) AS v` with no order: SQLite adds the rows as
+/// the list has them, PostgreSQL as its plan finds them. So each row of the list
+/// gets its number as a last value, and the `SELECT` is ordered by that. One that
+/// reads more than the list has no order of the list's to keep.
+fn list_order(statement: &mut Statement<'_>) {
+    // With one of these SQLite's rows are not in the list's order either.
+    const OTHER_ORDER: [&str; 3] = ["ORDER", "GROUP", "UNION"];
+    let level: Vec<usize> = statement.level(0..statement.len()).collect();
+    let find = |words: &[&str]| {
+        let mut level = level.iter().copied();
+        level.find(|&at| statement.any_word(at, words))
+    };
+    let (Some(_), Some(select), None) = (find(&["INSERT"]), find(&["SELECT"]), find(&OTHER_ORDER))
+    else {
+        return;
+    };
+    let mut sources = statement.sources_around(select);
+    sources.retain(|source| source.at > select);
+    let [list] = sources.as_slice() else {
+        return;
+    };
+    let Some(alias) = list.alias.filter(|_| statement.word(list.at + 1, "VALUES")) else {
+        return;
+    };
+    let end = find(&["LIMIT", "OFFSET", "ON", "RETURNING"]).unwrap_or(statement.len());
+    let rows = statement.split(list.at + 2..statement.after(list.at) - 1);
+    let [first, _, ..] = rows.as_slice() else {
+        return;
+    };
+    let column = statement.split(first.start + 1..first.end - 1).len() + 1;
+    for (number, row) in rows.into_iter().enumerate() {
+        statement.wrap(row.end - 2..row.end - 1, "", &format!(", {number}"));
+    }
+    let order = format!(" ORDER BY \"{alias}\".column{column}");
+    statement.wrap(select..end, "", &order);
 }
 
 /// Refuses the sort key `+name` or `name COLLATE NOCASE` when the select list has
