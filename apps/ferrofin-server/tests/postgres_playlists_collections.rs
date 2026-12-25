@@ -755,3 +755,32 @@ async fn a_playlist_lets_in_who_it_is_shared_with() {
     assert_eq!(delete(&lab.admin).await, 204);
     assert_eq!(delete(&owner).await, 404);
 }
+
+/// Two collections of one name keep their places on the pages of a film's
+/// collections when the film leaves the first and comes back between the pages.
+#[tokio::test]
+async fn collections_of_one_name_keep_their_places() {
+    let lab = Lab::new().await;
+    let alpha = film(0).simple();
+    let mut made = Vec::new();
+    for _ in 0..2 {
+        let path = format!("/Collections?name=Set&ids={alpha}");
+        made.push(lab.ok(Method::POST, &path, Value::Null).await["Id"].clone());
+    }
+    lab.scanned().await;
+    let page = async |start: usize| {
+        let path = format!("/Items/{alpha}/Collections?startIndex={start}&limit=1");
+        lab.ok(Method::GET, &path, Value::Null).await["Items"][0]["Id"].clone()
+    };
+    let first = page(0).await;
+    let path = format!(
+        "/Collections/{}/Items?ids={alpha}",
+        first.as_str().expect("an id")
+    );
+    lab.ok(Method::DELETE, &path, Value::Null).await;
+    lab.ok(Method::POST, &path, Value::Null).await;
+    let mut pages = [first, page(1).await];
+    pages.sort_by_key(ToString::to_string);
+    made.sort_by_key(ToString::to_string);
+    assert_eq!(pages.as_slice(), made);
+}
