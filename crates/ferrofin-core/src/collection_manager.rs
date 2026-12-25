@@ -5882,14 +5882,19 @@ mod tests {
             vec![(guid_to_db(a), 0), (guid_to_db(b), 1), (guid_to_db(a), 2)]
         );
 
-        let plan =
-            crate::latest_tv_repository::explain_sql(&db, super::INSERT_ENTRIES_SQL, &["p", "[]"])
-                .await;
-        assert!(!plan.contains("SCAN BaseItems"), "{plan}");
-        assert!(
-            plan.contains("USING COVERING INDEX sqlite_autoindex_BaseItems_1 (Id=?)"),
-            "{plan}"
-        );
+        if ferrofin_db::test_support::is_sqlite(&db) {
+            let plan = crate::latest_tv_repository::explain_sql(
+                &db,
+                super::INSERT_ENTRIES_SQL,
+                &["p", "[]"],
+            )
+            .await;
+            assert!(!plan.contains("SCAN BaseItems"), "{plan}");
+            assert!(
+                plan.contains("USING COVERING INDEX sqlite_autoindex_BaseItems_1 (Id=?)"),
+                "{plan}"
+            );
+        }
     }
 
     /// C# `RemoveItemFromPlaylistAsync`: every occurrence of the item goes.

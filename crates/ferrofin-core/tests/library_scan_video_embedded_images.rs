@@ -201,8 +201,8 @@ async fn harness(options: LibraryOptions) -> Harness {
 }
 
 /// `(ImageType discriminant, file name, file content)` of the movie's images.
-async fn images(h: &Harness) -> Vec<(i64, String, String)> {
-    let rows: Vec<(i64, String)> = sql::query_as(
+async fn images(h: &Harness) -> Vec<(i32, String, String)> {
+    let rows: Vec<(i32, String)> = sql::query_as(
         r#"SELECT i."ImageType", i."Path" FROM "BaseItemImageInfos" i
            JOIN "BaseItems" b ON b."Id" = i."ItemId" WHERE b."Type" LIKE '%Movies.Movie'
            ORDER BY i."ImageType""#,

@@ -191,7 +191,7 @@ impl Fixture {
 }
 
 /// (item, key, play count, ticks, retention date).
-type UserDataRow = (String, String, i64, i64, Option<String>);
+type UserDataRow = (String, String, i32, i64, Option<String>);
 
 async fn seed_user(db: &Database) -> Uuid {
     let user = Uuid::new_v4();
@@ -438,18 +438,33 @@ async fn a_fold_leaves_the_kept_rows_lists_agreeing_with_its_dto() {
 }
 
 /// Every `UserData` row of `user`: its key and its nine user fields as one
-/// JSON array, sorted by item and key.
+/// text, sorted by item and key.
 async fn user_fields(db: &Database, user: Uuid) -> Vec<(String, String)> {
-    sql::query_as(
-        r#"SELECT "CustomDataKey", json_array("AudioStreamIndex", "IsFavorite",
-             "LastPlayedDate", "Likes", "PlaybackPositionTicks", "PlayCount", "Played",
-             "Rating", "SubtitleStreamIndex")
+    type Row = (
+        String,
+        Option<i32>,
+        bool,
+        Option<String>,
+        Option<bool>,
+        i64,
+        i32,
+        bool,
+        Option<f64>,
+        Option<i32>,
+    );
+    let rows: Vec<Row> = sql::query_as(
+        r#"SELECT "CustomDataKey", "AudioStreamIndex", "IsFavorite", "LastPlayedDate", "Likes",
+             "PlaybackPositionTicks", "PlayCount", "Played", "Rating", "SubtitleStreamIndex"
            FROM "UserData" WHERE "UserId" = ?1 ORDER BY "ItemId", "CustomDataKey""#,
     )
     .bind(guid_to_db(user))
     .fetch_all(db.pool())
     .await
-    .unwrap()
+    .unwrap();
+    // The key leaves the row first, so the text is the nine fields alone.
+    rows.into_iter()
+        .map(|mut row| (std::mem::take(&mut row.0), format!("{row:?}")))
+        .collect()
 }
 
 /// A row a rip swallows (a loose video beside its `VIDEO_TS`) is pruned
@@ -559,7 +574,7 @@ async fn a_released_version_keeps_its_history_attached() {
 }
 
 /// `user`'s history rows on item `id`: (key, play count), sorted.
-async fn history_on(f: &Fixture, id: &str, user: Uuid) -> Vec<(String, i64)> {
+async fn history_on(f: &Fixture, id: &str, user: Uuid) -> Vec<(String, i32)> {
     f.user_data(user)
         .await
         .into_iter()

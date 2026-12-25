@@ -14,6 +14,7 @@ use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_db::test_support::test_db;
+use ferrofin_db::test_support::writes::{allow_writes, copy_item, refuse_writes};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -238,13 +239,13 @@ async fn normal_scan_repairs_locked_unchanged_extra_relationships() {
         .bind(&id).execute(f.db.pool()).await.unwrap();
     f.scanner.scan_all().await.unwrap();
     f.assert_browse(1).await;
-    let history: (i64, i64) =
+    let history: (bool, i32) =
         sql::query_as(r#"SELECT "Played", "PlayCount" FROM "UserData" WHERE "ItemId"=?"#)
             .bind(&id)
             .fetch_one(f.db.pool())
             .await
             .unwrap();
-    assert_eq!(history, (1, 1));
+    assert_eq!(history, (true, 1));
     let image: String =
         sql::query_scalar(r#"SELECT "Path" FROM "BaseItemImageInfos" WHERE "ItemId"=?"#)
             .bind(&id)
@@ -1113,13 +1114,13 @@ async fn series_and_season_extras_are_owned_and_legacy_episodes_are_repaired() {
         assert_eq!(repaired.type_, "MediaBrowser.Controller.Entities.Video");
         assert!(repaired.series_presentation_unique_key.is_none());
         assert_eq!(repaired.index_number, Some(42)); // locked user metadata
-        let history: (i64, i64) =
+        let history: (bool, i32) =
             sql::query_as("SELECT Played, PlayCount FROM UserData WHERE ItemId=?")
                 .bind(&planned_id)
                 .fetch_one(f.db.pool())
                 .await
                 .unwrap();
-        assert_eq!(history, (1, 1));
+        assert_eq!(history, (true, 1));
         // An exact-file scan cannot prune the surrounding season; the next
         // full scan removes it after the extra has been reparented.
         f.scanner.scan_all().await.unwrap();
@@ -1184,7 +1185,7 @@ async fn musicvideo_library_owns_extras_and_moves_an_older_movie_row() {
     f.assert_browse(1).await;
     assert_eq!(f.scanner.scan_all().await.unwrap().removed, 0);
     assert_eq!(f.row(main).await.id, derived);
-    let history: Vec<(String, i64)> = sql::query_as("SELECT ItemId, PlayCount FROM UserData")
+    let history: Vec<(String, i32)> = sql::query_as("SELECT ItemId, PlayCount FROM UserData")
         .fetch_all(f.db.pool())
         .await
         .unwrap();
@@ -1319,9 +1320,13 @@ async fn duplicate_rows_both_played_fold_into_the_one_played_last() {
         (older, only, "2021-01-01 00:00:00", 4),
     ] {
         sql::query(
-            r#"INSERT OR REPLACE INTO "UserData" ("ItemId", "UserId", "CustomDataKey",
+            r#"INSERT INTO "UserData" ("ItemId", "UserId", "CustomDataKey",
                "IsFavorite", "LastPlayedDate", "PlayCount", "PlaybackPositionTicks", "Played")
-               VALUES (?1, ?2, ?3, 0, ?4, ?5, 0, 1)"#,
+               VALUES (?1, ?2, ?3, 0, ?4, ?5, 0, 1)
+               ON CONFLICT ("ItemId", "UserId", "CustomDataKey") DO UPDATE SET
+               "IsFavorite" = excluded."IsFavorite", "LastPlayedDate" = excluded."LastPlayedDate",
+               "PlayCount" = excluded."PlayCount", "Played" = excluded."Played",
+               "PlaybackPositionTicks" = excluded."PlaybackPositionTicks""#,
         )
         .bind(guid_to_db(item))
         .bind(guid_to_db(user))
@@ -1339,7 +1344,7 @@ async fn duplicate_rows_both_played_fold_into_the_one_played_last() {
         assert!(f.repo.retrieve_item(gone).await.unwrap().is_none());
     }
     let id = Uuid::parse_str(&derived).unwrap();
-    let mut kept: Vec<(String, String, String, i64)> =
+    let mut kept: Vec<(String, String, String, i32)> =
         sql::query_as(r#"SELECT "ItemId", "UserId", "CustomDataKey", "PlayCount" FROM "UserData""#)
             .fetch_all(f.db.pool())
             .await
@@ -1436,14 +1441,12 @@ async fn a_failed_extra_fold_keeps_the_other_row_until_it_folds() {
     let other = store_duplicate(&f, theme, BaseItemKind::Audio).await;
     let playlist = link_in_playlist(&f, other).await;
     // A fold re-points the other row's playlist entry: make that fail.
-    sql::query(sql::AssertSqlSafe(format!(
-        r#"CREATE TRIGGER "fail_fold" BEFORE UPDATE ON "LinkedChildren"
-           WHEN OLD."ChildId" = '{}' BEGIN SELECT RAISE(ABORT, 'injected'); END"#,
-        guid_to_db(other)
-    )))
-    .execute(f.db.writer())
-    .await
-    .unwrap();
+    refuse_writes(
+        &f.db,
+        r#"UPDATE ON "LinkedChildren""#,
+        &format!(r#"OLD."ChildId" = '{}'"#, guid_to_db(other)),
+    )
+    .await;
     for _ in 0..2 {
         f.scanner.scan_all().await.unwrap();
         assert!(f.repo.retrieve_item(watched).await.unwrap().is_some());
@@ -1452,10 +1455,7 @@ async fn a_failed_extra_fold_keeps_the_other_row_until_it_folds() {
             "an unfolded row is not pruned"
         );
     }
-    sql::query(r#"DROP TRIGGER "fail_fold""#)
-        .execute(f.db.writer())
-        .await
-        .unwrap();
+    allow_writes(&f.db).await;
     f.scanner.scan_all().await.unwrap();
     assert_eq!(rows_at(&f, theme).await, 1);
     assert!(f.repo.retrieve_item(other).await.unwrap().is_none());
@@ -2522,7 +2522,7 @@ async fn a_file_that_becomes_or_stops_being_an_extra_moves() {
 
 impl Fixture {
     /// The `(Type, ExtraType, OwnerId)` of every row stored at `relative`.
-    async fn kinds_at(&self, relative: &str) -> Vec<(String, Option<i64>, Option<String>)> {
+    async fn kinds_at(&self, relative: &str) -> Vec<(String, Option<i32>, Option<String>)> {
         sql::query_as(r#"SELECT "Type", "ExtraType", "OwnerId" FROM "BaseItems" WHERE "Path" = ?"#)
             .bind(self.media.join(relative).to_string_lossy().as_ref())
             .fetch_all(self.db.pool())
@@ -3275,20 +3275,12 @@ async fn an_items_refresh_reaches_an_extra_stored_under_another_id() {
     f.scanner.scan_all().await.unwrap();
     let derived = f.row(THEME).await.id;
     let legacy = guid_to_db(Uuid::from_u128(0x0607));
-    for sql in [
-        r#"CREATE TEMP TABLE "Copy" AS SELECT * FROM "BaseItems" WHERE "Id" = ?1"#,
-        r#"UPDATE "Copy" SET "Id" = ?2"#,
-        r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#,
-        r#"INSERT INTO "BaseItems" SELECT * FROM "Copy""#,
-        r#"DROP TABLE "Copy""#,
-    ] {
-        sql::query(sql)
-            .bind(&derived)
-            .bind(&legacy)
-            .execute(f.db.pool())
-            .await
-            .unwrap();
-    }
+    copy_item(&f.db, &derived, &legacy).await;
+    sql::query(r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#)
+        .bind(&derived)
+        .execute(f.db.writer())
+        .await
+        .unwrap();
     let stamp = f.row(THEME).await.date_last_refreshed;
 
     refresh_item(&f, BR).await;

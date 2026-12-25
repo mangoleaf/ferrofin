@@ -1122,9 +1122,12 @@ async fn an_external_user_asked_for_an_unusable_password_never_has_an_empty_one(
 #[tokio::test]
 async fn an_external_user_whose_password_write_fails_is_not_created() {
     let (mgr, _) = manager(true, false).await;
-    user_repository::refuse_password_writes(mgr.db.writer())
-        .await
-        .expect("trigger");
+    ferrofin_db::test_support::writes::refuse_writes(
+        &mgr.db,
+        r#"UPDATE OF "Password" ON "Users""#,
+        "TRUE",
+    )
+    .await;
 
     let refused = mgr.create_external_user("dana", &unusable()).await;
     assert!(refused.is_err(), "{refused:?}");

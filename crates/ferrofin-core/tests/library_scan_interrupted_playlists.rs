@@ -22,6 +22,7 @@ use ferrofin_core::{
 };
 use ferrofin_db::store::guid_to_db;
 use ferrofin_db::test_support::test_db;
+use ferrofin_db::test_support::writes::{allow_writes, refuse_writes};
 use ferrofin_db::{Database, sql};
 use ferrofin_drawing::{ImageCrateEncoder, ImageProcessor};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
@@ -147,7 +148,7 @@ impl Library {
     async fn members(&self, playlist: &str) -> Option<Vec<String>> {
         let path = self.media.join(playlist).to_string_lossy().into_owned();
         let id = guid_to_db(derive_item_id(BaseItemKind::Playlist, &path).expect("id"));
-        sql::query_scalar::<i64>(r#"SELECT 1 FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_scalar::<String>(r#"SELECT "Id" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(&id)
             .fetch_optional(self.db.pool())
             .await
@@ -336,19 +337,10 @@ async fn a_playlist_whose_members_were_not_written_is_read_again(
         std::fs::write(library.media.join(FOUR), b"").expect("track");
         write_playlists(&library.media, files, Duration::ZERO);
     }
-    sql::query(
-        r#"CREATE TRIGGER "NoMembers" BEFORE INSERT ON "LinkedChildren"
-           BEGIN SELECT RAISE(ABORT, 'no members'); END"#,
-    )
-    .execute(library.db.writer())
-    .await
-    .expect("trigger");
+    refuse_writes(&library.db, r#"INSERT ON "LinkedChildren""#, "TRUE").await;
     let scan = library.scanner.scan_all().await.expect("scan");
     assert_eq!(scan.skipped, files.len(), "each failure is counted");
-    sql::query(r#"DROP TRIGGER "NoMembers""#)
-        .execute(library.db.writer())
-        .await
-        .expect("drop");
+    allow_writes(&library.db).await;
 
     library.scanner.scan_all().await.expect("next scan");
     for (playlist, tracks) in files {
