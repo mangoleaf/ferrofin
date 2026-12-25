@@ -663,20 +663,26 @@ async fn an_upload_stays_while_missing_images_are_filled(
 /// A Backdrop the user replaces or deletes while a refresh fills in the
 /// missing images does not come back, though the refresh read it before.
 #[rstest]
+#[case::scan(Media::Movie, Route::Scan, ImageType::Logo, "/img/logo.jpg")]
+#[case::provider(Media::Movie, Route::Provider, ImageType::Logo, "/img/logo.jpg")]
+#[case::music_pass(Media::Album, Route::Scan, ImageType::Primary, "/img/poster.jpg")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_backdrop_replaced_or_deleted_meanwhile_stays_gone(
-    #[values(Route::Scan, Route::Provider)] route: Route,
+    #[case] media: Media,
+    #[case] route: Route,
+    #[case] missing: ImageType,
+    #[case] at: &'static str,
     #[values(false, true)] beside: bool,
     #[values(false, true)] deleted: bool,
 ) {
-    let library = Library::scanned(Media::Movie, beside).await;
+    let library = Library::scanned(media, beside).await;
     library
         .providers
-        .delete_image(library.item, ImageType::Logo, None)
+        .delete_image(library.item, missing, None)
         .await
         .expect("delete");
     let backdrop = ImageType::Backdrop;
-    library.change_at("/img/logo.jpg", move |providers, item| async move {
+    library.change_at(at, move |providers, item| async move {
         if deleted {
             return providers.delete_image(item, backdrop, Some(0)).await;
         }
@@ -687,7 +693,7 @@ async fn a_backdrop_replaced_or_deleted_meanwhile_stays_gone(
     });
     library.refresh(route, false, false).await;
 
-    let mut expected = Library::with(library.release(1), downloaded(ImageType::Logo, 2));
+    let mut expected = Library::with(library.release(1), downloaded(missing, 2));
     if deleted {
         expected.remove(&downloaded(backdrop, 1));
     } else {

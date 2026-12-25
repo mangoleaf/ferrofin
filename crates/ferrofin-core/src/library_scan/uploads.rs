@@ -156,9 +156,10 @@ impl Uploads<'_> {
     }
 
     /// Puts the uploaded images first in `images`, in place of what they
-    /// supersede and of the acquired Backdrops past `limit`, whose files in
-    /// `folders` go. So does an image gone since: one the item had that its
-    /// rows no longer list, and an acquired one whose file an upload removed.
+    /// supersede and of the acquired Backdrops past `limit`; the acquired ones
+    /// among these lose their files in `folders`. An image gone since leaves
+    /// the list too: one the item had that its rows no longer name, and an
+    /// acquired one whose file an upload removed.
     fn give_way(
         &self,
         images: &mut Vec<ItemImageInfo>,
@@ -172,7 +173,8 @@ impl Uploads<'_> {
         };
         let gone = |image: &ItemImageInfo| {
             if self.acquired(image, folders) {
-                !Path::new(&image.path).exists()
+                // A failed check is no missing file.
+                matches!(Path::new(&image.path).try_exists(), Ok(false))
             } else {
                 contains(self.baseline(), image) && !contains(&held.stored, image)
             }
