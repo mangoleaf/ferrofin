@@ -585,6 +585,7 @@ UPDATE "BaseItems" SET "PresentationUniqueKey" = $1 WHERE "Id" = $2
 
 # crates/ferrofin-livetv/src/dvr_repository.rs
 INSERT INTO "FerrofinLiveTvTimers" ("Id","ChannelId","ProgramId","SeriesTimerId","Name","StartDate","EndDate","Status", "PrePaddingSeconds","PostPaddingSeconds","Data","IsManual") VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT("Id") DO UPDATE SET "ChannelId"=excluded."ChannelId","ProgramId"=excluded."ProgramId", "SeriesTimerId"=excluded."SeriesTimerId","Name"=excluded."Name", "StartDate"=excluded."StartDate","EndDate"=excluded."EndDate", "Status"=excluded."Status","Data"=excluded."Data", "IsManual"=CASE WHEN ("FerrofinLiveTvTimers"."IsManual") IS NULL OR (excluded."IsManual") IS NULL THEN NULL ELSE GREATEST("FerrofinLiveTvTimers"."IsManual", excluded."IsManual") END
+UPDATE "FerrofinLiveTvTimers" SET "ChannelId"=$2,"ProgramId"=$3,"SeriesTimerId"=$4,"Name"=$5, "StartDate"=$6,"EndDate"=$7,"Status"=$8,"Data"=$9 WHERE "Id"=$1 AND "Status" <> 'Cancelled'
 SELECT "IsManual" FROM "FerrofinLiveTvTimers" WHERE "Id" = $1
 SELECT "Data","ExternalId","SeriesId" FROM "FerrofinLiveTvSeriesTimers" WHERE "Id" = $1
 SELECT "Id","Data","SeriesId" FROM "FerrofinLiveTvSeriesTimers" ORDER BY "FerrofinSeq" NULLS FIRST
@@ -630,3 +631,4 @@ SELECT "Data" FROM "FerrofinLiveTvSeriesTimers" WHERE "Id" = $1
 DELETE FROM "FerrofinLiveTvSeriesTimers" WHERE "Id" = $1
 SELECT "Id", "Data" FROM "FerrofinLiveTvTimers" ORDER BY "StartDate" NULLS FIRST, "FerrofinSeq" NULLS FIRST
 SELECT "Id", "Data" FROM "FerrofinLiveTvSeriesTimers" ORDER BY "FerrofinSeq" NULLS FIRST
+DELETE FROM "FerrofinLiveTvTimers" WHERE "Id" = $1 AND "Status" <> 'Cancelled'
