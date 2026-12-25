@@ -10,6 +10,8 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::future::poll_fn;
+use std::pin::pin;
 
 use ferrofin_db::sql;
 use sqlx::sqlite::{SqlitePool, SqlitePoolOptions};
@@ -66,16 +68,62 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-/// How often each statement is run each way. Waiting for the database's thread
-/// adds to a count, more often on a busy machine, and nothing takes from it, so
-/// the smallest counts are compared.
+/// How often each statement is run each way.
 const RUNS: usize = 101;
 
-/// The allocations `statement` makes on this thread.
-async fn allocations(statement: impl Future<Output = ()>) -> usize {
-    ALLOCATIONS.with(|count| count.set(Some(0)));
-    statement.await;
-    ALLOCATIONS.with(|count| count.replace(None)).unwrap_or(0)
+/// The fewest runs whose median is trusted: about one run in a hundred allocates
+/// one more than the others that waited as often.
+const ENOUGH: usize = 10;
+
+/// What one run of a statement did on this thread.
+#[derive(Clone, Copy)]
+struct Run {
+    /// How often it waited, for the pool or for the database's thread.
+    waits: usize,
+    allocations: usize,
+}
+
+/// Runs `statement`. What other tasks of this thread allocate while it waits, such
+/// as the pool's when it takes a connection back, is not counted.
+async fn counted(statement: impl Future<Output = ()>) -> Run {
+    let mut statement = pin!(statement);
+    let (mut waits, mut allocations) = (0, 0);
+    poll_fn(|context| {
+        ALLOCATIONS.with(|count| count.set(Some(0)));
+        let poll = statement.as_mut().poll(context);
+        allocations += ALLOCATIONS.with(|count| count.replace(None)).unwrap_or(0);
+        waits += usize::from(poll.is_pending());
+        poll
+    })
+    .await;
+    Run { waits, allocations }
+}
+
+/// The median allocations through sqlx and through the statement type, of the runs
+/// with the number of waits that both ways had most. A wait allocates too, and
+/// whether a run waits once or five times depends on how busy the machine is.
+fn usual(through_sqlx: &[Run], through_sql: &[Run]) -> (usize, usize) {
+    let with = |runs: &[Run], waits| {
+        let runs = runs.iter().filter(|run| run.waits == waits);
+        let mut counts: Vec<usize> = runs.map(|run| run.allocations).collect();
+        counts.sort_unstable();
+        counts
+    };
+    let pairs = through_sqlx.iter().map(|run| {
+        let waits = run.waits;
+        (with(through_sqlx, waits), with(through_sql, waits))
+    });
+    let (theirs, ours) = pairs
+        .max_by_key(|(theirs, ours)| theirs.len().min(ours.len()))
+        .expect("a run");
+    let fewest = theirs.len().min(ours.len());
+    assert!(
+        fewest >= ENOUGH,
+        "only {fewest} runs of each way have the same number of waits"
+    );
+    let (theirs, ours) = (theirs[theirs.len() / 2], ours[ours.len() / 2]);
+    assert!(theirs > 0, "nothing was counted");
+    (theirs, ours)
 }
 
 /// Puts together a lookup of `$ids` owned ids and runs it.
@@ -107,7 +155,7 @@ macro_rules! run_shapes {
         const RENAME: &str = r#"UPDATE "Things" SET "Name" = ?2 WHERE "Id" = ?1 AND ?3 AND ?4"#;
         let pool = $pool;
         [
-            allocations(async {
+            counted(async {
                 let name: Option<String> = $library::query_scalar(BY_ID)
                     .bind("id".to_owned())
                     .fetch_optional(pool)
@@ -116,7 +164,7 @@ macro_rules! run_shapes {
                 assert_eq!(name.as_deref(), Some("name"));
             })
             .await,
-            allocations(async {
+            counted(async {
                 let name: String = $library::query_scalar(BY_ID)
                     .bind("id")
                     .fetch_one(pool)
@@ -125,7 +173,7 @@ macro_rules! run_shapes {
                 assert_eq!(name, "name");
             })
             .await,
-            allocations(async {
+            counted(async {
                 let rows: Vec<(String, String)> = $library::query_as(BY_ID)
                     .bind("id".to_owned())
                     .fetch_all(pool)
@@ -134,7 +182,7 @@ macro_rules! run_shapes {
                 assert_eq!(rows.len(), 1);
             })
             .await,
-            allocations(async {
+            counted(async {
                 let done = $library::query(RENAME)
                     .bind("id".to_owned())
                     .bind(Some("name".to_owned()))
@@ -146,8 +194,8 @@ macro_rules! run_shapes {
                 assert_eq!(done.rows_affected(), 1);
             })
             .await,
-            allocations(built!($library, pool, 1)).await,
-            allocations(built!($library, pool, 15)).await,
+            counted(built!($library, pool, 1)).await,
+            counted(built!($library, pool, 15)).await,
         ]
     }};
 }
@@ -180,10 +228,6 @@ async fn database() -> (SqlitePool, sql::Pool) {
     (raw, pool)
 }
 
-fn fewest(counts: impl IntoIterator<Item = usize>) -> usize {
-    counts.into_iter().min().expect("a run")
-}
-
 /// The first run of a statement on SQLite, when a debug build makes PostgreSQL's text
 /// of the server's own to check it. A release build must not: it does not compile
 /// with `sql/run_time.rs`, and this finds a text made anywhere else. CI builds
@@ -208,7 +252,7 @@ async fn a_release_build_renders_nothing_on_sqlite() {
         };
         let (theirs, ours) = (text(1), text(2));
         through_sqlx.push(
-            allocations(async {
+            counted(async {
                 let name: String = sqlx::query_scalar(theirs)
                     .bind("id")
                     .fetch_one(&raw)
@@ -219,7 +263,7 @@ async fn a_release_build_renders_nothing_on_sqlite() {
             .await,
         );
         through_sql.push(
-            allocations(async {
+            counted(async {
                 let name: String = sql::query_scalar(ours)
                     .bind("id")
                     .fetch_one(&pool)
@@ -230,7 +274,7 @@ async fn a_release_build_renders_nothing_on_sqlite() {
             .await,
         );
     }
-    let (theirs, ours) = (fewest(through_sqlx), fewest(through_sql));
+    let (theirs, ours) = usual(&through_sqlx, &through_sql);
     assert!(ours <= theirs, "{ours} allocations, {theirs} through sqlx");
 }
 
@@ -246,12 +290,14 @@ async fn a_statement_allocates_no_more_than_through_sqlx() {
         through_sql.push(run_shapes!(sql, &pool));
     }
 
-    let of_shape =
-        |runs: &[[usize; SHAPES.len()]], shape: usize| fewest(runs.iter().map(|run| run[shape]));
+    let of_shape = |runs: &[[Run; SHAPES.len()]], shape: usize| -> Vec<Run> {
+        runs.iter().map(|run| run[shape]).collect()
+    };
     for (index, shape) in SHAPES.into_iter().enumerate() {
-        let theirs = of_shape(&through_sqlx, index);
-        let ours = of_shape(&through_sql, index);
-        assert!(theirs > 0, "{shape}: nothing was counted");
+        let (theirs, ours) = usual(
+            &of_shape(&through_sqlx, index),
+            &of_shape(&through_sql, index),
+        );
         assert!(
             ours <= theirs,
             "{shape}: {ours} allocations, {theirs} through sqlx"
