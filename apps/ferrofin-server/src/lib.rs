@@ -23,6 +23,7 @@ mod base_url;
 pub mod bootstrap;
 pub mod config;
 mod connection_limits;
+pub mod database_cmd;
 mod encoding_options;
 mod existing_database;
 pub mod export_cmd;
@@ -55,13 +56,14 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 use axum::serve::Listener as _;
+use ferrofin_db::sql::Backend;
 use tower::Layer as _;
 use tower_http::services::ServeDir;
 
 use crate::bootstrap::{
     FfmpegPaths, discover_ffmpeg, init_tracing, open_database, shutdown_tracing,
 };
-use crate::config::Config;
+use crate::config::{Config, DatabaseBackend};
 use crate::seed::{SeedOutcome, seed_default_admin, seed_library_roots};
 use crate::state::{WiredApp, build_app_state};
 
@@ -573,7 +575,12 @@ fn apply_scheduled_restore(
     {
         check_storage_capacity(config)?;
     }
-    Ok(match ferrofin_core::backup::apply_pending_restore(&roots) {
+    let backend = match config.database.backend {
+        DatabaseBackend::Sqlite => Backend::Sqlite,
+        DatabaseBackend::Postgres => Backend::Postgres,
+    };
+    let applied = ferrofin_core::backup::apply_pending_restore(&roots, backend);
+    Ok(match applied {
         Ok(Some(archive)) => {
             tracing::warn!(archive = %archive.display(), "restored backup");
             None
@@ -2261,6 +2268,23 @@ mod tests {
         assert_eq!(scans.load(Ordering::SeqCst), 1, "no change since");
         listener(&save(false));
         assert_eq!(scans.load(Ordering::SeqCst), 2, "cleared: one more scan");
+    }
+
+    /// A restore that is pending when a server on PostgreSQL starts is refused: the
+    /// configured backend is the one that decides.
+    #[test]
+    fn a_pending_restore_is_refused_on_postgres() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut config = crate::config::Config::test_stub(tmp.path());
+        config.database.backend = crate::config::DatabaseBackend::Postgres;
+        let backups = config.data_dir.join("data/backups");
+        std::fs::create_dir_all(&backups).expect("backups folder");
+        std::fs::write(backups.join("restore-pending"), "any.zip").expect("marker");
+
+        let refused = super::apply_scheduled_restore(&config)
+            .expect("the server starts all the same")
+            .expect("refused");
+        assert!(refused.to_string().contains("PostgreSQL"), "{refused}");
     }
 
     /// gl-1123: only an API restart that no signal raced restarts the host and

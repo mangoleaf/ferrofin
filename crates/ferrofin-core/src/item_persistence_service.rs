@@ -2259,7 +2259,11 @@ impl FerrofinItemPersistenceService {
         if self.repair_done(META_KEY).await? {
             return Ok(0);
         }
-        if self.db.jellyfin_migration_applied(JELLYFIN_ROUTINE).await? {
+        // PostgreSQL does not need it either: a new database has no score an
+        // earlier version wrote, and a copied one comes from a server that ran it.
+        if self.db.backend() == sql::Backend::Postgres
+            || self.db.jellyfin_migration_applied(JELLYFIN_ROUTINE).await?
+        {
             self.mark_repair_done(META_KEY).await?;
             return Ok(0);
         }
@@ -14901,13 +14905,14 @@ mod tests {
     /// every row's inherited rating columns are recomputed from its OWN
     /// `OfficialRating` through `GetRatingScore` — a bare age, a US table
     /// entry with a sub-score, a "Rated R" spelling — and cleared when the
-    /// rating is blank or resolves to nothing. It runs once per database.
+    /// rating is blank or resolves to nothing. It runs once per database, and
+    /// only on SQLite.
     #[tokio::test]
     async fn repair_rating_levels_writes_scores_from_each_rows_own_rating() {
         use crate::test_support::{fetch_item, save_item, seed_named_item};
         // (item id, OfficialRating, expected Score, expected SubScore)
         type RatingCase = (u128, Option<&'static str>, Option<i64>, Option<i64>);
-        let db = test_db().await;
+        let db = ferrofin_db::test_support::sqlite_test_db().await;
         let service = FerrofinItemPersistenceService::new(db.clone());
         let localization = crate::localization_manager::LocalizationManager::new("US");
         let cases: [RatingCase; 7] = [
@@ -14997,7 +15002,7 @@ mod tests {
     #[tokio::test]
     async fn repair_rating_levels_reruns_on_a_database_marked_by_the_all_countries_pass() {
         use crate::test_support::fetch_item;
-        let db = test_db().await;
+        let db = ferrofin_db::test_support::sqlite_test_db().await;
         let service = FerrofinItemPersistenceService::new(db.clone());
         let localization = crate::localization_manager::LocalizationManager::new("US");
         service
@@ -15038,7 +15043,7 @@ mod tests {
     #[tokio::test]
     async fn adopted_jellyfin_12_2_rating_scores_survive_the_repair() {
         use crate::test_support::fetch_item;
-        let db = test_db().await;
+        let db = ferrofin_db::test_support::sqlite_test_db().await;
         let service = FerrofinItemPersistenceService::new(db.clone());
         let localization = crate::localization_manager::LocalizationManager::new("US");
         let stored: [(&str, Option<i64>, Option<i64>); 6] = [
@@ -15083,7 +15088,7 @@ mod tests {
         #[case] expected_score: Option<i64>,
     ) {
         use crate::test_support::{fetch_item, save_item, seed_named_item};
-        let db = test_db().await;
+        let db = ferrofin_db::test_support::sqlite_test_db().await;
         let service = FerrofinItemPersistenceService::new(db.clone());
         let localization = crate::localization_manager::LocalizationManager::new("US");
         sql::query(

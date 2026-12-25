@@ -5,6 +5,7 @@
 use std::time::{Duration, Instant};
 
 use ferrofin_db::test_support::postgres::{TestDatabase, TestServer};
+use ferrofin_db::test_support::sqlite_test_db;
 use ferrofin_db::{Database, DbError, sql};
 use futures_util::TryStreamExt as _;
 
@@ -506,24 +507,51 @@ async fn values_round_trip() {
     assert!(row.try_get::<i64, _>("e").is_err(), "text is no number");
 }
 
-/// PostgreSQL's text holds no NUL. A value with one is stored without it, and
-/// found by the value with it.
+/// PostgreSQL's text holds no NUL, and U+FFFD stands for it. As on SQLite, a value
+/// with one finds itself, as text and in a JSON list, and never the one without it.
 #[tokio::test]
-async fn a_nul_character_is_left_out_of_text() {
-    let Some((_database, db, _)) = two_servers(&["CREATE TABLE names (name TEXT)"]).await else {
+async fn a_nul_character_makes_another_value() {
+    let Some(server) = TestServer::from_env() else {
         return;
     };
-    query("INSERT INTO names VALUES ($1)")
-        .bind("Channel\0 5\0")
-        .execute(db.writer())
-        .await
-        .expect("stored");
-    let found: String = query_scalar("SELECT name FROM names WHERE name = $1")
-        .bind("Channel\0 5\0".to_owned())
-        .fetch_one(db.pool())
-        .await
-        .expect("found");
-    assert_eq!(found, "Channel 5");
+    let database = server.migrated().await;
+    for (db, stands_for_nul) in [
+        (sqlite_test_db().await, "\0"),
+        (database.open().await, "\u{FFFD}"),
+    ] {
+        let keys = ["a-b", "\0a-b", "a\0-b", "a-b\0"];
+        for key in keys {
+            sql::query(r#"INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, ?2)"#)
+                .bind(key)
+                .bind(key.to_owned())
+                .execute(db.writer())
+                .await
+                .expect("stored");
+        }
+        for key in keys {
+            let as_text: Vec<(String, String)> =
+                sql::query_as(r#"SELECT "Key", "Value" FROM "FerrofinMeta" WHERE "Key" = ?1"#)
+                    .bind(key)
+                    .fetch_all(db.pool())
+                    .await
+                    .expect("as text");
+            let in_a_list: Vec<(String, String)> = sql::query_as(
+                r#"SELECT "Key", "Value" FROM "FerrofinMeta"
+                   WHERE "Key" IN (SELECT value FROM json_each(?1))"#,
+            )
+            .bind(serde_json::to_string(&[key]).expect("list"))
+            .fetch_all(db.pool())
+            .await
+            .expect("in a list");
+            let stored = key.replace('\0', stands_for_nul);
+            let itself = vec![(stored.clone(), stored)];
+            assert_eq!(
+                (as_text, in_a_list),
+                (itself.clone(), itself),
+                "{key:?}, stored with {stands_for_nul:?}"
+            );
+        }
+    }
 }
 
 /// What the metrics sampler and the health check ask of the handle, and what
@@ -534,6 +562,11 @@ async fn the_handle_answers_on_postgresql() {
         return;
     };
     db.can_connect().await.expect("answers");
+    assert_eq!(db.backend(), sql::Backend::Postgres);
+    // Jellyfin has no PostgreSQL database to adopt.
+    assert_eq!(db.adoption_state().await.expect("answers"), None);
+    let applied = db.jellyfin_migration_applied("20260915120000_MigrateRatingLevels");
+    assert!(!applied.await.expect("answers"));
     let held = db.pool().acquire().await.expect("connection");
     let size = db.pool().size();
     assert!(size >= 1);

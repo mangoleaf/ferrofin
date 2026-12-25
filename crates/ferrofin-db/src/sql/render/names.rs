@@ -116,11 +116,13 @@ const VALUES_IN_POSTGRES: &[&str] = &[
 /// The functions a statement may call, and their names on PostgreSQL. Those
 /// that are PostgreSQL's own answer as SQLite's do for every argument, or a
 /// rule says for which (`rules.rs`). The `ferrofin_` ones are created with the
-/// schema.
+/// schema, but for the one that says otherwise.
 const FUNCTIONS: &[(&str, &str)] = &[
     ("abs", "abs"),
     ("coalesce", "coalesce"),
     ("count", "count"),
+    // PostgreSQL has none: `stored_clean_value` reads what it made, or refuses it.
+    ("ferrofin_clean_value", "ferrofin_clean_value"),
     ("ferrofin_lower_invariant", "ferrofin_lower_invariant"),
     ("ferrofin_random", "ferrofin_random"),
     ("ferrofin_upper_invariant", "ferrofin_upper_invariant"),

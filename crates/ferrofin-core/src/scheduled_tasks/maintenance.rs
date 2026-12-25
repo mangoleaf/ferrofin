@@ -480,6 +480,9 @@ impl ScheduledTask for DeleteTranscodeFileTask {
 /// vacuum the task also prunes Ferrofin's own `FerrofinPlaybackSessions` rows
 /// (no upstream equivalent) older than `ActivityLogRetentionDays`.
 ///
+/// [`Database::optimize`] does the work, and says what it is on PostgreSQL.
+/// The rest of this text is about SQLite.
+///
 /// Upstream sets `temp_store=1` around its vacuum to undo its connections'
 /// in-memory default. Ferrofin's bundled SQLite keeps temporary files on disk
 /// already, so its vacuum copy goes to SQLite's temporary directory as
@@ -568,6 +571,9 @@ impl ScheduledTask for OptimizeDatabaseTask {
         vec![interval_hours(6)]
     }
     async fn execute(&self, progress: &TaskProgress) -> Result<(), ServiceError> {
+        // The three guards below give SQLite's reasons. PostgreSQL needs none of
+        // them; they stay so that the task behaves the same there.
+        //
         // `OptimizeDatabaseTask.ExecuteAsync`: the vacuum and the truncating
         // checkpoint hold the only writer a library scan writes through, and
         // can stall it, so the run waits for the next trigger.
@@ -625,20 +631,7 @@ impl ScheduledTask for OptimizeDatabaseTask {
         tracing::info!("optimizing and vacuuming the database");
         // Unlike upstream's `ExecuteAsync`, a failure below is returned, so
         // the run is recorded `Failed`: see the type's doc.
-        // `OptimizeAsync` empties the log before the vacuum, which then
-        // writes its copy of the database into it.
-        self.db.truncate_wal().await.map_err(ServiceError::from)?;
-        // Unlike upstream, no `ANALYZE`, and no `PRAGMA optimize` either:
-        // see the type's doc.
-        sql::query("VACUUM")
-            .execute(self.db.writer())
-            .await
-            .map_err(db_err)?;
-        progress.report(75.0);
-        // `PRAGMA wal_checkpoint(TRUNCATE)`, in turn with the background
-        // checkpoints: the vacuum's commit has just started one, which the
-        // truncation would otherwise answer busy against.
-        self.db.truncate_wal().await.map_err(ServiceError::from)?;
+        self.db.optimize(|percent| progress.report(percent)).await?;
         progress.report(100.0);
         Ok(())
     }
@@ -1387,7 +1380,7 @@ mod tests {
     /// full `ANALYZE` here).
     #[tokio::test]
     async fn optimize_database_leaves_no_planner_statistics() {
-        let db = test_db().await;
+        let db = ferrofin_db::test_support::sqlite_test_db().await;
         // The placeholder `BaseItems` row is there too.
         seed_old_session(&db).await;
         test_rows::insert(&db, "recent", Utc::now()).await;
@@ -1403,10 +1396,7 @@ mod tests {
             ["recent"],
             "the run went through"
         );
-        // SQLite only: `sqlite_stat1` would change the plans its pins rely on.
-        if ferrofin_db::test_support::is_sqlite(&db) {
-            assert_eq!(test_rows::stat_tables(&db).await, Vec::<String>::new());
-        }
+        assert_eq!(test_rows::stat_tables(&db).await, Vec::<String>::new());
     }
 
     #[tokio::test]

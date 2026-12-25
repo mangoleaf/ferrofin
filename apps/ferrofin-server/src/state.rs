@@ -3696,6 +3696,7 @@ pub async fn build_app_state(
             Arc::clone(&state.library),
             Arc::clone(&state.system),
             Arc::clone(&lifecycle),
+            db.backend(),
             ferrofin_health::RELEASE_VERSION,
         ));
     let state = state

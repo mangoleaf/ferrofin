@@ -25,11 +25,11 @@ use crate::error::{DbError, Result};
 const MIN_VERSION_NUM: i32 = 170_000;
 
 /// PostgreSQL's port when `database.port` is unset.
-const DEFAULT_PORT: u16 = 5432;
+pub const DEFAULT_PORT: u16 = 5432;
 
 /// What the server calls itself on its connections (`application_name`), and how
 /// anything else tells that one is running on the database.
-const SERVER_NAME: &str = "Ferrofin";
+pub(crate) const SERVER_NAME: &str = "Ferrofin";
 
 /// How long a statement on the writer waits for a lock before it fails: as
 /// long as SQLite's writer waits for one (its busy timeout). Without a limit, a
@@ -186,8 +186,44 @@ pub(crate) async fn connect_one(
     Ok(conn)
 }
 
+/// Whether the database `settings` name holds a user: `false` for one that
+/// Ferrofin never migrated, for one that holds only what the migrations insert,
+/// and for one that a failed copy left without its users. It changes nothing.
+///
+/// A copy that is filling the database shows its rows only once it is done, and
+/// holds the migrations' lock until then. So "no user" is the answer only when the
+/// database still has none with that lock held.
+///
+/// # Errors
+/// As [`PostgresPools::connect`] and, when the lock stays taken, as
+/// [`schema::migrate`]; [`DbError::Sqlx`] when a query fails.
+pub async fn has_users(settings: &PostgresSettings) -> Result<bool> {
+    let mut conn = connect_one(settings, SERVER_NAME).await?;
+    let mut held = any_user(&mut conn).await?;
+    conn.close().await?;
+    if !held {
+        let options = connect_options(settings, SERVER_NAME)?;
+        let mut conn = schema::lock(&options, schema::LOCK_TIMEOUT, schema::LOCK_PAUSE).await?;
+        held = any_user(&mut conn).await?;
+        // This frees the lock.
+        conn.close().await?;
+    }
+    Ok(held)
+}
+
+/// Whether the database has the `Users` table and a row in it.
+async fn any_user(conn: &mut PgConnection) -> Result<bool> {
+    let migrated: bool = sqlx::query_scalar(r#"SELECT to_regclass('"Users"') IS NOT NULL"#)
+        .fetch_one(&mut *conn)
+        .await?;
+    Ok(migrated
+        && sqlx::query_scalar(r#"SELECT EXISTS (SELECT 1 FROM "Users")"#)
+            .fetch_one(conn)
+            .await?)
+}
+
 /// Connects with `options`, for no longer than a pool would wait.
-async fn open(options: &PgConnectOptions) -> Result<PgConnection> {
+pub(crate) async fn open(options: &PgConnectOptions) -> Result<PgConnection> {
     let limit = PgPoolOptions::new().get_acquire_timeout();
     tokio::time::timeout(limit, options.connect())
         .await

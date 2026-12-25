@@ -111,6 +111,32 @@ pub enum DbError {
         changed: Vec<String>,
     },
 
+    /// A database copy (`ferrofin-server database copy`) refused to run; the
+    /// reason names why. The target is as it was.
+    #[error("the copy is refused: {reason}")]
+    CopyRefused {
+        /// What would have made the copy unsafe, incomplete or wrong.
+        reason: String,
+    },
+
+    /// A database copy could not write its target, which is as it was.
+    #[error("the copy failed at {place}: {source}")]
+    CopyFailed {
+        /// The table, column and row being written, as far as they are known,
+        /// or the step.
+        place: String,
+        /// What the database said.
+        source: sqlx::Error,
+    },
+
+    /// A database copy read back other rows than it had read from its source,
+    /// so it kept nothing of the target.
+    #[error("the copy does not equal its source and was not kept: {}", .tables.join("; "))]
+    CopyDiffers {
+        /// Each table that differs, with its row counts.
+        tables: Vec<String>,
+    },
+
     /// An export (`ferrofin-server export-jellyfin`) refused to run, because
     /// completing it would be unsafe or meaningless; the reason names why.
     #[error("the export is refused: {reason}")]
@@ -120,5 +146,61 @@ pub enum DbError {
     },
 }
 
+impl DbError {
+    /// Whether PostgreSQL refused a row because a text of it is too long for one of
+    /// its indexes (over about 2,700 bytes after compression). SQLite takes any.
+    #[must_use]
+    pub fn is_too_long_for_an_index(&self) -> bool {
+        // `program_limit_exceeded`
+        matches!(self, Self::Sqlx(sqlx::Error::Database(cause)) if cause.code().as_deref() == Some("54000"))
+    }
+}
+
 /// Convenient result alias for fallible `ferrofin-db` operations.
 pub type Result<T> = std::result::Result<T, DbError>;
+
+#[cfg(test)]
+mod tests {
+    use super::DbError;
+
+    /// An error the server answered with this SQLSTATE.
+    #[derive(Debug, thiserror::Error)]
+    #[error("SQLSTATE {0}")]
+    struct Answered(&'static str);
+
+    impl sqlx::error::DatabaseError for Answered {
+        fn message(&self) -> &str {
+            self.0
+        }
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some(self.0.into())
+        }
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    #[test]
+    fn only_one_code_says_that_a_text_is_too_long_for_an_index() {
+        let refused = |code| {
+            DbError::from(sqlx::Error::Database(Box::new(Answered(code))))
+                .is_too_long_for_an_index()
+        };
+        assert!(refused("54000"));
+        // The rest of its class, and a key that is stored already.
+        assert!(
+            !["54001", "54011", "54023", "23505"]
+                .into_iter()
+                .any(refused)
+        );
+    }
+}

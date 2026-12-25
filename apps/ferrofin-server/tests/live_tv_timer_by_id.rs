@@ -252,10 +252,11 @@ async fn an_unknown_timer_is_200_null_to_get_and_404_to_delete_with_no_push() {
     // A recording that finished: only the capture marks a timer Completed.
     let done = f.create(json!({ "Name": "done" })).await;
     sql::query(
-        r#"UPDATE "FerrofinLiveTvTimers" SET "Status" = 'Completed',
-           "Data" = json_set("Data", '$.Status', CAST('Completed' AS TEXT)) WHERE "Id" = ?1"#,
+        r#"UPDATE "FerrofinLiveTvTimers" SET "Status" = ?2,
+           "Data" = json_set("Data", '$.Status', ?2) WHERE "Id" = ?1"#,
     )
     .bind(&done)
+    .bind("Completed")
     .execute(f.db.pool())
     .await
     .expect("complete the timer");

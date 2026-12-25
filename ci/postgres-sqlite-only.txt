@@ -113,14 +113,10 @@ ferrofin-core item_count_service::tests::the_presentation_key_groups_seek_by_key
 ferrofin-core item_count_service::tests::the_tagged_series_roll_up_seeks_from_the_values  # query plan
 ferrofin-core item_count_service::tests::whole_server_leaf_counts_seek_from_the_roots  # query plan
 ferrofin-core item_count_service::tests::whole_server_leaf_counts_seek_from_the_user  # query plan
-ferrofin-core item_persistence_service::tests::adopted_jellyfin_12_2_rating_scores_survive_the_repair  # start-up repair; PostgreSQL skips it (gl-641)
 ferrofin-core item_persistence_service::tests::folder_aggregates_seek_from_the_ancestor_closure  # query plan
 ferrofin-core item_persistence_service::tests::item_value_writes_seek_their_indexes  # query plan
 ferrofin-core item_persistence_service::tests::owned_extra_pruning_seeks_only_its_scope  # query plan
 ferrofin-core item_persistence_service::tests::pathless_seasons_seek_by_parent  # query plan
-ferrofin-core item_persistence_service::tests::repair_rating_levels_reruns_on_a_database_marked_by_the_all_countries_pass  # start-up repair; PostgreSQL skips it (gl-641)
-ferrofin-core item_persistence_service::tests::repair_rating_levels_skips_a_routine_jellyfin_already_ran::*  # a repair of an adopted SQLite file
-ferrofin-core item_persistence_service::tests::repair_rating_levels_writes_scores_from_each_rows_own_rating  # start-up repair; PostgreSQL skips it (gl-641)
 ferrofin-core item_persistence_service::tests::the_clean_value_repair_rewrites_10_11_8_columns_once  # a repair of an adopted SQLite file
 ferrofin-core item_persistence_service::tests::the_clean_value_repair_skips_a_database_jellyfin_already_ran_it_on  # a repair of an adopted SQLite file
 ferrofin-core item_persistence_service::tests::the_closing_pass_selections_seek_by_type  # query plan

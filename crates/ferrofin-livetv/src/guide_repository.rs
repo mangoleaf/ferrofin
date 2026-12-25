@@ -860,25 +860,23 @@ pub async fn channel_stream_source(
 pub mod test_support {
     use super::{ChannelUserDataRow, Database, PROGRAM_SELECT, ProgramRow, db_err};
     use ferrofin_db::sql;
+    use ferrofin_db::test_support::rows::sorted_rows;
     use ferrofin_db::test_support::writes::{record_writes, take_writes};
     use ferrofin_traits::error::ServiceError;
-
-    /// A programme row inserted, or updated by an upsert.
-    const PROGRAM_WRITES: [&str; 2] = [r#"INSERT ON "BaseItems""#, r#"UPDATE ON "BaseItems""#];
+    use std::collections::BTreeMap;
 
     /// From now on, counts each programme row written to `BaseItems` (an
     /// insert, or an upsert that updates the stored row) and each
     /// `ItemValuesMap` link written or removed. Call it once per database.
     pub async fn count_program_writes(db: &Database) {
         let program = r#"NEW."Type" = 'MediaBrowser.Controller.LiveTv.LiveTvProgram'"#;
-        for event in PROGRAM_WRITES {
-            record_writes(db, event, program, "NULL").await;
-        }
-        for event in [
-            r#"INSERT ON "ItemValuesMap""#,
-            r#"DELETE ON "ItemValuesMap""#,
+        for (event, when) in [
+            (r#"INSERT ON "BaseItems""#, program),
+            (r#"UPDATE ON "BaseItems""#, program),
+            (r#"INSERT ON "ItemValuesMap""#, "TRUE"),
+            (r#"DELETE ON "ItemValuesMap""#, "TRUE"),
         ] {
-            record_writes(db, event, "TRUE", "NULL").await;
+            record_writes(db, event, when, "NULL").await;
         }
     }
 
@@ -886,10 +884,11 @@ pub mod test_support {
     /// since the last call: `(programme rows, value links)`.
     pub async fn take_program_writes(db: &Database) -> (usize, usize) {
         let writes = take_writes(db).await;
-        let (rows, links): (Vec<_>, Vec<_>) = writes
-            .into_iter()
-            .partition(|(event, _)| PROGRAM_WRITES.contains(&event.as_str()));
-        (rows.len(), links.len())
+        let links = writes
+            .iter()
+            .filter(|(event, _)| event.ends_with(r#""ItemValuesMap""#))
+            .count();
+        (writes.len() - links, links)
     }
 
     /// Every stored guide programme, channel-joined, in one read.
@@ -1050,6 +1049,15 @@ pub mod test_support {
             .map_err(db_err)
     }
 
+    /// The names of the stored items of the type `kind`, ordered.
+    pub async fn item_names(db: &Database, kind: &str) -> Result<Vec<String>, ServiceError> {
+        sql::query_scalar(r#"SELECT "Name" FROM "BaseItems" WHERE "Type" = ?1 ORDER BY "Name""#)
+            .bind(kind)
+            .fetch_all(db.pool())
+            .await
+            .map_err(db_err)
+    }
+
     /// Every programme item's genre links as `(Id, genre)`, ordered — the
     /// `ItemValues` the guide refresh's mirror wrote for its airings.
     pub async fn program_genre_links(db: &Database) -> Result<Vec<(String, String)>, ServiceError> {
@@ -1169,6 +1177,37 @@ pub mod test_support {
         .fetch_all(db.pool())
         .await
         .map_err(db_err)
+    }
+
+    /// Every column of every channel and of every airing.
+    pub async fn stored_rows(db: &Database) -> [Vec<BTreeMap<String, String>>; 2] {
+        [
+            sorted_rows(db, r#"SELECT * FROM "FerrofinLiveTvChannels""#).await,
+            sorted_rows(db, r#"SELECT * FROM "FerrofinLiveTvPrograms""#).await,
+        ]
+    }
+
+    /// Every airing's `(Title, Genres, CleanTitle, CleanGenres)`, on PostgreSQL.
+    pub async fn clean_columns(
+        db: &Database,
+    ) -> Result<Vec<(String, Option<String>, String, Option<String>)>, ServiceError> {
+        sql::query_as(
+            r#"SELECT "Title","Genres","CleanTitle","CleanGenres" FROM "FerrofinLiveTvPrograms""#,
+        )
+        .fetch_all(db.pool())
+        .await
+        .map_err(db_err)
+    }
+
+    /// Stores wrong values in every airing's clean columns, on PostgreSQL.
+    pub async fn spoil_clean_columns(db: &Database) -> Result<(), ServiceError> {
+        sql::query(
+            r#"UPDATE "FerrofinLiveTvPrograms" SET "CleanTitle" = 'x', "CleanGenres" = '["x"]'"#,
+        )
+        .execute(db.writer())
+        .await
+        .map_err(db_err)?;
+        Ok(())
     }
 
     /// Every channel's stored `DateCreated`.
