@@ -12,8 +12,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use ferrofin_core::adoption_repairs;
 use ferrofin_core::file_system::FerrofinFileSystem;
 use ferrofin_core::item_type_lookup::{ByNameIdentity, IdDerivation, stored_type_name};
+use ferrofin_core::virtual_paths::VirtualPathExpander;
 use ferrofin_core::{FerrofinItemPersistenceService, FerrofinVirtualFolderManager, LibraryScanner};
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::{BaseItemEntity, item_values_of};
@@ -821,6 +823,10 @@ async fn a_librarys_life_leaves_the_same_rows() {
     let mut steps = vec![Utc::now()];
 
     for db in &both {
+        // As a server starts: it marks its one-shot repairs as done on both.
+        adoption_repairs::run_all(db, &VirtualPathExpander::identity())
+            .await
+            .expect("the start-up repairs");
         save(db).await;
     }
     let saved = assert_same_rows(&both, &mut steps, "the first save").await;
