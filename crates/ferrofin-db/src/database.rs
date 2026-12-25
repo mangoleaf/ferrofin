@@ -1416,6 +1416,13 @@ impl Database {
     /// because the one writer would keep every write waiting. That connection waits
     /// for a lock as long as the writer does.
     ///
+    /// It does nothing there before the library holds an item (folders and the
+    /// placeholder do not count), the condition that Jellyfin 12.4's `OptimizeAsync`
+    /// has for its `ANALYZE`. PostgreSQL would take every table for empty and keep the
+    /// plans it makes for that while the first scan fills them. With autovacuum off a
+    /// scan of 50 s then took 97 to 234 s after a `VACUUM`, and 336 s after a
+    /// `VACUUM (ANALYZE)`.
+    ///
     /// # Errors
     /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) at the first step that fails,
     /// and [`DbError::Postgres`](crate::DbError::Postgres) when the server refuses
@@ -1436,6 +1443,16 @@ impl Database {
             Pool::Postgres(writer) | Pool::PostgresWriter(writer) => writer.connect_options(),
         };
         let mut conn = crate::postgres::open(&options).await?;
+        let has_items: bool = sqlx::query_scalar(
+            r#"SELECT EXISTS (SELECT 1 FROM "BaseItems" WHERE NOT "IsFolder" AND "Type" <> 'PLACEHOLDER')"#,
+        )
+        .fetch_one(&mut conn)
+        .await?;
+        if !has_items {
+            tracing::info!("the library holds no items yet, so no table is vacuumed");
+            sqlx::Connection::close(conn).await?;
+            return Ok(());
+        }
         let tables: Vec<String> = sqlx::query_scalar(
             "SELECT format('%I.%I', schemaname, tablename) FROM pg_tables
              WHERE schemaname = current_schema() ORDER BY 1",

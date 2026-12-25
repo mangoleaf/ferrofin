@@ -268,7 +268,9 @@ async fn gathering_statistics_waits_for_nobody() {
 /// The maintenance task's work: every table of Ferrofin's own is vacuumed and
 /// analyzed, one after the other, and a table that something else keeps in the
 /// database is left alone. It does not wait for the one writer. A table that
-/// cannot be done fails it.
+/// cannot be done fails it. Before the library holds an item that is no folder,
+/// nothing is done: the plans PostgreSQL makes for empty tables slow the first scan
+/// down.
 #[tokio::test]
 async fn optimize_vacuums_ferrofins_tables_and_no_other() {
     let Some(server) = TestServer::from_env() else {
@@ -281,6 +283,23 @@ async fn optimize_vacuums_ferrofins_tables_and_no_other() {
         .execute(&pools.write)
         .await
         .expect("another program's table");
+    let add = async |id: &str, folder: bool| {
+        sqlx::query(
+            r#"INSERT INTO "BaseItems" ("Id", "Type", "IsFolder", "IsInMixedFolder", "IsLocked",
+                   "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem")
+               VALUES ($1, 'A type', $2, false, false, false, false, false, false)"#,
+        )
+        .bind(id)
+        .bind(folder)
+        .execute(&pools.write)
+        .await
+        .expect("an item");
+    };
+    add("a folder", true).await;
+    db.optimize(|_| panic!("a table was vacuumed"))
+        .await
+        .expect("nothing to do");
+    add("a film", false).await;
     let writing = db.writer().begin_write().await.expect("a write");
 
     let seen = std::sync::Mutex::new(Vec::new());

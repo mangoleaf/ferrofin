@@ -497,7 +497,8 @@ impl ScheduledTask for DeleteTranscodeFileTask {
 /// either: it analyses every populated, indexed table that has none.
 /// Statistics an earlier version left behind are dropped at boot
 /// (`ferrofin-db`'s `Database::connect_tuned`). On PostgreSQL a scan that
-/// fills a library gathers them ([`Database::gather_statistics`]).
+/// fills a library gathers them ([`Database::gather_statistics`]), and this task
+/// does nothing before the library holds an item ([`Database::optimize`]).
 ///
 /// Accepted divergence (owner decision, 2026-11-19): upstream's
 /// `ExecuteAsync` catches whatever `RunScheduledOptimisation` throws and only
