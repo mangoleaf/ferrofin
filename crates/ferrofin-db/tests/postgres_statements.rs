@@ -534,6 +534,11 @@ async fn the_handle_answers_on_postgresql() {
         return;
     };
     db.can_connect().await.expect("answers");
+    assert_eq!(db.backend(), sql::Backend::Postgres);
+    // Jellyfin has no PostgreSQL database to adopt.
+    assert_eq!(db.adoption_state().await.expect("answers"), None);
+    let applied = db.jellyfin_migration_applied("20260915120000_MigrateRatingLevels");
+    assert!(!applied.await.expect("answers"));
     let held = db.pool().acquire().await.expect("connection");
     let size = db.pool().size();
     assert!(size >= 1);

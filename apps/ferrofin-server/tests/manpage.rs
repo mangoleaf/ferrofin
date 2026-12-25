@@ -56,6 +56,20 @@ fn render() -> String {
             ),
             italic("/usr/share/doc/ferrofin/EXPORT.md"),
             roman("."),
+        ])
+        .control("PP", [])
+        .text([
+            bold("ferrofin-server database copy --to"),
+            roman(" "),
+            italic("BACKEND"),
+            roman(
+                ", run while the server is stopped, copies its database to an empty \
+                 PostgreSQL database (postgres) or back into a new file in the data \
+                 directory (sqlite), and checks that both hold the same rows. The options \
+                 and limits are in ",
+            ),
+            italic("/usr/share/doc/ferrofin/CONFIG.md"),
+            roman("."),
         ]);
     description.to_writer(&mut out).expect("render description");
 

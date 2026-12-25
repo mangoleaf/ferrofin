@@ -18,6 +18,7 @@ use std::path::Path;
 
 use chrono::{DateTime, Utc};
 use ferrofin_db::Database;
+use ferrofin_db::sql::Backend;
 use ferrofin_model::dto::DayOfWeek;
 use ferrofin_model::live_tv::{
     BaseTimerInfoDto, KeepUntil, RecordingStatus, SeriesTimerInfoDto, TimerInfoDto,
@@ -277,8 +278,9 @@ async fn read_entries<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>, Servic
 ///
 /// On a database a Ferrofin booted before, the files are what Jellyfin left
 /// at its adoption and the schedule since is Ferrofin's, so the import only
-/// marks itself done. A file that is missing or does not parse imports
-/// nothing, and the import is still done.
+/// marks itself done. So it does on PostgreSQL, where nothing is adopted, and a
+/// copied database comes from a server that ran this import. A file that is
+/// missing or does not parse imports nothing, and the import is still done.
 ///
 /// # Errors
 ///
@@ -294,7 +296,9 @@ pub async fn import_jellyfin_timers(
     match db.meta_get(META_KEY).await?.as_deref() {
         Some("1") => return Ok(imported),
         Some(_) => {}
-        None if db.meta_get(CONFIG_IMPORTED_KEY).await?.is_some() => {
+        None if db.backend() == Backend::Postgres
+            || db.meta_get(CONFIG_IMPORTED_KEY).await?.is_some() =>
+        {
             db.meta_set(META_KEY, "1").await?;
             return Ok(imported);
         }

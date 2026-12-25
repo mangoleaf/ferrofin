@@ -46,6 +46,10 @@ mod run_time;
 /// The files whose statements only SQLite ever runs. Beside them, the calls made
 /// with sqlx itself (`sqlx::query…`) belong to the one backend whose types they
 /// name, and only `ferrofin-db` makes them.
+///
+/// One part of `adoption_repairs.rs` runs on PostgreSQL too, the rewrite of paths
+/// after a moved data directory. Its tests (`program_data_tests`,
+/// `program_data_move.rs`) run those statements there instead.
 const SQLITE_ONLY: &[&str] = &["crates/ferrofin-core/src/adoption_repairs.rs"];
 
 /// PostgreSQL's text of every statement, by file.
@@ -82,7 +86,19 @@ const STARTS: [&str; 11] = [
 /// The statements that say PostgreSQL's text themselves (`on_postgres`) because no
 /// rule can make it, by file and SQLite text, each with the reason. A `…` stands
 /// for the rest of a long one.
-const BY_HAND: &[(&str, &str, &str)] = &[];
+const BY_HAND: &[(&str, &str, &str)] = &[
+    (
+        "crates/ferrofin-core/src/item_persistence_service.rs",
+        r#"SELECT "seq" FROM "sqlite_sequence" …"#,
+        "the number a purge does not turn back is in no table of both: PostgreSQL has a function \
+         for the column's sequence",
+    ),
+    (
+        "crates/ferrofin-core/src/item_persistence_service.rs",
+        r#"SELECT m."name", p."from", upper(p."on_delete") = 'CASCADE' …"#,
+        "each has its foreign keys in a catalog of its own, and only this statement reads them",
+    ),
+];
 
 /// Texts that start like a statement and that the reader finds no call for, by
 /// file, each with the reason. A `…` stands for the rest of a long one.
@@ -160,6 +176,16 @@ const NO_CALL_FOUND: &[(&str, &str, &str)] = &[
         PIECE,
     ),
     (
+        "crates/ferrofin-db/src/copy/side.rs",
+        "SELECT t.name, c.name FROM sqlite_master AS t …",
+        SQLX,
+    ),
+    (
+        "crates/ferrofin-db/src/copy/side.rs",
+        "SELECT t.relname::text, a.attname::text FROM pg_class AS t …",
+        SQLX,
+    ),
+    (
         "crates/ferrofin-db/src/database.rs",
         r#"SELECT COUNT(*) FROM "_sqlx_migrations""#,
         SQLX,
@@ -173,6 +199,26 @@ const NO_CALL_FOUND: &[(&str, &str, &str)] = &[
         "crates/ferrofin-db/src/export/counts.rs",
         r#"SELECT COALESCE(SUM("n" - 1), 0) FROM (SELECT COUNT(*) AS "n" FROM "BaseItems" …"#,
         SQLX,
+    ),
+    (
+        "crates/ferrofin-db/src/export/refusal.rs",
+        "SELECT COALESCE(MAX(version), 0) FROM _sqlx_migrations",
+        BOTH,
+    ),
+    (
+        "crates/ferrofin-db/src/export/refusal.rs",
+        r#"SELECT "Key", "Value" FROM "FerrofinMeta""#,
+        BOTH,
+    ),
+    (
+        "crates/ferrofin-db/src/export/refusal.rs",
+        r#"SELECT "Generation", CAST("MembershipImportDone" AS TEXT) …"#,
+        BOTH,
+    ),
+    (
+        "crates/ferrofin-db/src/export/refusal.rs",
+        r#"SELECT "MigrationId", "ProductVersion" FROM "__EFMigrationsHistory" …"#,
+        BOTH,
     ),
     (
         "crates/ferrofin-db/src/postgres/schema.rs",
@@ -195,6 +241,10 @@ const WHOLE: &str = "a whole statement its call takes by AssertSqlSafe";
 
 /// A statement made with sqlx itself, for the one backend whose types it names.
 const SQLX: &str = "sqlx itself runs it";
+
+/// A statement made with sqlx itself that both databases take as it is. The tests
+/// of the copy (`src/copy/tests/postgres.rs`) run it on each.
+const BOTH: &str = "sqlx itself runs it, on both databases";
 
 /// The start of a text that a builder puts together.
 const PIECE: &str = "the start of a text a QueryBuilder puts together";

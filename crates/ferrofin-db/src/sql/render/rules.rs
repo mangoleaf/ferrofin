@@ -9,6 +9,7 @@ use std::ops::Range;
 use super::names;
 use super::statement::{Comparison, Operator, Source, Statement};
 use super::token::Kind;
+use super::update_or_ignore::update_or_ignore;
 
 type Refusal = String;
 
@@ -26,7 +27,7 @@ pub(super) fn apply(statement: &mut Statement<'_>) -> Result<(), Refusal> {
         .try_for_each(|comparison| booleans_compared(statement, comparison))?;
     booleans_chosen(statement)?;
     conditions(statement, &comparisons);
-    updates(statement)?;
+    update_or_ignore(statement)?;
     for comparison in &comparisons {
         match comparison.operator {
             Operator::Is { not } => null_safe(statement, comparison, not),
@@ -850,19 +851,6 @@ fn conflicts_ignored(statement: &mut Statement<'_>) -> Result<(), Refusal> {
     }
     statement.wrap(at..end, "", " ON CONFLICT DO NOTHING");
     Ok(())
-}
-
-/// `UPDATE OR …` has no rule.
-fn updates(statement: &Statement<'_>) -> Result<(), Refusal> {
-    match (0..statement.len())
-        .find(|&at| statement.word(at, "UPDATE") && statement.word(at + 1, "OR"))
-    {
-        Some(at) => Err(format!(
-            "UPDATE OR {}",
-            statement.text(at + 2).to_uppercase()
-        )),
-        None => Ok(()),
-    }
 }
 
 /// `a IS b` is `a IS NOT DISTINCT FROM b`, unless `b` is `NULL` or a truth

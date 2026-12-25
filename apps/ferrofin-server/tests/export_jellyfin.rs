@@ -1191,7 +1191,7 @@ async fn export_jellyfin_refuses_a_database_it_cannot_vouch_for() {
     .await;
     expect(
         &source,
-        "lacks the proof of that work for: MigrateRatingLevels (rating_levels_v122)",
+        "lacks the proof that it did: MigrateRatingLevels (rating_levels_v122)",
     );
 }
 

@@ -251,6 +251,11 @@ migration lock is a no-op. Only SQLite's own file locks apply. Write for that:
 - **Never answer this with a refusal or a process-long lock.** With `maxUnavailable: 0` the old
   pod stays until the new one is ready, so a new pod that waits for the old one to leave never
   starts. Boot-time safety checks need a fallback that cannot wedge a rollout, plus a warning.
+- **A repair works on both databases**, or the pull request says why its data cannot exist on
+  PostgreSQL. In `adoption_repairs.rs` that is `once` for one that runs on both, and
+  `once_on_sqlite` for one that only leaves its marker on PostgreSQL. When one of those fails or
+  stops short, it ends the start or clears `converted` in `state.rs`: `database copy` takes a
+  database only once a start of the same release has got through them all.
 - **Say so in the pull request's [upgrade note](#upgrade-notes)** when a migration or repair is
   heavy, or when rows written during the overlap stay wrong, so Kubernetes users know to
   [stop the old pod first](docs/UPGRADING.md#kubernetes-stop-the-old-pod-first-for-heavy-migrations).
