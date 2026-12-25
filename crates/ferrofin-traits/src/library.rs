@@ -1402,11 +1402,13 @@ pub trait LibraryManager: Send + Sync {
     /// [`queue_refresh_scan`](Self::queue_refresh_scan), returning only once
     /// the refresh has run — the refresh `POST /Items/RemoteSearch/Apply/{id}`
     /// awaits (`ProviderManager.RefreshFullItem`). It goes into the scan
-    /// queue's priority lane: ahead of every queued scan, and — while a scan
-    /// runs — served inside that scan between two of its items, so it waits
-    /// about one item (or a folder's refresh being served), never a whole
-    /// library scan. Returns `Ok(false)` when
-    /// it was stopped before it finished (the server is shutting down).
+    /// queue's priority lane, ahead of every queued scan. While a scan runs,
+    /// a file item's refresh and an Identify are served inside it between two
+    /// of its items, so they wait about one item (or a folder's refresh being
+    /// served), never a whole library scan. Any other folder's refresh waits
+    /// for that scan to end, unless it goes as far as the scan does. Returns
+    /// `Ok(false)` when it was stopped before it finished (the server is
+    /// shutting down).
     ///
     /// With `options.search_result` set, the items the scan covers are looked
     /// up by that chosen result (`MetadataService.ApplySearchResult`): their

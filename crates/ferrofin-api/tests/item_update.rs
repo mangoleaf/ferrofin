@@ -1827,6 +1827,17 @@ async fn an_edit_writes_each_kinds_editor_fields() {
     .await;
     assert_eq!(data_of(&movie)["Video3DFormat"], "HalfSideBySide");
     assert_eq!(data_of(&movie)["VideoType"], "VideoFile");
+    // The editor's blank "3D format" option is an empty string, which
+    // `JsonNullableStructConverter` binds as null: the stored format is cleared.
+    let movie = edit_kind(
+        "Entities.Movies.Movie",
+        Some(r#"{"VideoType":"VideoFile","Video3DFormat":"HalfSideBySide"}"#),
+        r#","Video3DFormat":"""#,
+    )
+    .await;
+    let data = data_of(&movie);
+    assert!(data.get("Video3DFormat").is_none(), "{data}");
+    assert_eq!(data["VideoType"], "VideoFile");
 
     let channel = edit_kind("LiveTv.LiveTvChannel", None, r#","Height":"1080""#).await;
     assert_eq!(channel.height, Some(1080));
