@@ -733,6 +733,9 @@ CREATE TABLE "FerrofinLiveTvPrograms" (
     "IsHD" BOOLEAN,
     "OriginalAirDate" TEXT COLLATE "C",
     "SeriesZap2It" TEXT COLLATE "C",
+    -- Not on SQLite, which cleans while it reads: every writer computes them (src/live_tv_clean.rs).
+    "CleanTitle" TEXT COLLATE "C" NOT NULL,
+    "CleanGenres" TEXT COLLATE "C",
     FOREIGN KEY ("ChannelId") REFERENCES "FerrofinLiveTvChannels" ("Id") ON DELETE CASCADE DEFERRABLE
 );
 

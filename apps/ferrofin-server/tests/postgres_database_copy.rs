@@ -46,21 +46,27 @@ fn to_postgres(data_dir: &Path, target: &PostgresSettings) -> Command {
     command
 }
 
-/// `database copy --to sqlite` into `data_dir`, from the database `source`
-/// names.
-fn to_sqlite(data_dir: &Path, source: &PostgresSettings) -> Command {
+/// The binary on `data_dir` and the PostgreSQL database `database` names.
+fn on_postgres(data_dir: &Path, database: &PostgresSettings) -> Command {
     let mut command = ferrofin(data_dir);
     command
         .args(["--database-backend", "postgres"])
-        .args(["--database-host", &source.host])
-        .args(["--database-port", &source.port.expect("set").to_string()])
-        .args(["--database-user", &source.user])
-        .args(["--database-name", &source.name])
-        .args(["database", "copy", "--to", "sqlite"])
+        .args(["--database-host", &database.host])
+        .args(["--database-port", &database.port.expect("set").to_string()])
+        .args(["--database-user", &database.user])
+        .args(["--database-name", &database.name])
         .env(
             "FERROFIN_DATABASE_PASSWORD",
-            source.password.as_ref().expect("a password").expose(),
+            database.password.as_ref().expect("a password").expose(),
         );
+    command
+}
+
+/// `database copy --to sqlite` into `data_dir`, from the database `source`
+/// names.
+fn to_sqlite(data_dir: &Path, source: &PostgresSettings) -> Command {
+    let mut command = on_postgres(data_dir, source);
+    command.args(["database", "copy", "--to", "sqlite"]);
     command
 }
 
@@ -107,13 +113,13 @@ impl Drop for Child {
 
 /// A server on `data_dir`, once it answers.
 fn start(data_dir: &Path) -> Child {
-    start_on(data_dir, free_port())
+    start_on(ferrofin(data_dir), free_port())
 }
 
-/// A server on `data_dir` that listens on `port`, once it answers.
-fn start_on(data_dir: &Path, port: u16) -> Child {
+/// The server `command` starts, listening on `port`, once it answers.
+fn start_on(mut command: Command, port: u16) -> Child {
     let mut server = Child(
-        ferrofin(data_dir)
+        command
             .args(["--bind", "127.0.0.1"])
             .env(PORT, port.to_string())
             .stdout(Stdio::null())
@@ -289,7 +295,7 @@ async fn until(conn: &mut PgConnection, query: &'static str, expected: i64) {
 /// How many tables there are.
 const TABLES: &str = "SELECT COUNT(*) FROM pg_tables WHERE schemaname = 'public'";
 
-/// To PostgreSQL and back over the command line, and a server on the result: it
+/// To PostgreSQL and back over the command line, with a server on each copy: it
 /// starts, and changes nothing in the library.
 #[tokio::test]
 async fn an_install_moves_to_postgresql_and_back() {
@@ -314,6 +320,11 @@ async fn an_install_moves_to_postgresql_and_back() {
     assert!(text.contains("there is already a database at"), "{text}");
 
     let before = move_away(&data_dir);
+    stop(start_on(
+        on_postgres(&data_dir, &target.settings),
+        free_port(),
+    ));
+    assert!(!database.exists(), "it ran on PostgreSQL alone");
     // What a killed copy left is replaced, not taken for a database.
     std::fs::write(data_dir.join("ferrofin.db.partial"), "half").expect("write");
     let text = succeed(&mut to_sqlite(&data_dir, &target.settings));
@@ -322,7 +333,11 @@ async fn an_install_moves_to_postgresql_and_back() {
         "{text}"
     );
     assert!(!data_dir.join("ferrofin.db.partial").exists());
-    assert_eq!(differing(&before, &database).await, Vec::<String>::new());
+    assert_eq!(
+        differing(&before, &database).await,
+        Vec::<String>::new(),
+        "neither the copies nor the start on PostgreSQL changed a row"
+    );
 
     stop(start(&data_dir));
     assert_eq!(
@@ -440,7 +455,7 @@ async fn a_running_server_stops_the_copy() {
     let data_dir = install(dir.path()).await;
     let target = server.create("").await;
     let port = free_port();
-    let running = start_on(&data_dir, port);
+    let running = start_on(ferrofin(&data_dir), port);
     // Where it is told to listen, it is asked; elsewhere, its lock says so.
     for command in [
         &mut to_postgres(&data_dir, &target.settings),

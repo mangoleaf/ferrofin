@@ -544,6 +544,15 @@ impl Database {
         Ok(())
     }
 
+    /// Which database is open.
+    #[must_use]
+    pub fn backend(&self) -> sql::Backend {
+        match self.backend {
+            BackendParts::Sqlite(_) => sql::Backend::Sqlite,
+            BackendParts::Postgres => sql::Backend::Postgres,
+        }
+    }
+
     /// The **reader** pool, for `SELECT`-shaped queries (`fetch_*`).
     ///
     /// Writes routed here still work (WAL + busy timeout), but belong on
@@ -1199,12 +1208,15 @@ impl Database {
     }
 
     /// The adoption record, if this database was adopted from a Jellyfin
-    /// generation by a Ferrofin that wrote one (see [`AdoptionState`]).
+    /// generation by a Ferrofin that wrote one (see [`AdoptionState`]). `None` on
+    /// PostgreSQL, where nothing is adopted.
     ///
     /// # Errors
     /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the query fails.
     pub async fn adoption_state(&self) -> Result<Option<AdoptionState>> {
-        let pool = self.sqlite_pool()?;
+        let Pool::Sqlite(pool) = &self.pool else {
+            return Ok(None);
+        };
         let exists: Option<i64> = sqlx::query_scalar(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'FerrofinAdoption'",
         )
@@ -1227,12 +1239,15 @@ impl Database {
     /// Whether Jellyfin's `__EFMigrationsHistory` records `migration_id`, i.e.
     /// Jellyfin already ran that routine here before Ferrofin adopted the
     /// database. Always `false` on a Ferrofin-native database, which has no
-    /// such table (adoption keeps it untouched).
+    /// such table (adoption keeps it untouched), and on PostgreSQL.
     ///
     /// # Errors
     /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the query fails.
     pub async fn jellyfin_migration_applied(&self, migration_id: &str) -> Result<bool> {
-        jellyfin_migration_applied(&mut *self.sqlite_pool()?.acquire().await?, migration_id).await
+        let Pool::Sqlite(pool) = &self.pool else {
+            return Ok(false);
+        };
+        jellyfin_migration_applied(&mut *pool.acquire().await?, migration_id).await
     }
 
     /// Plants an adoption record as the gate would — for tests of the boot
@@ -1360,6 +1375,59 @@ impl Database {
                 "the write-ahead log was still in use, so it was not emptied"
             );
         }
+        Ok(())
+    }
+
+    /// Gives the space of deleted and changed rows back, and tells `progress` how
+    /// many percent are done. The caller keeps it from running beside a playback or
+    /// a scan, and beside a snapshot with [`Database::try_maintenance_turn`].
+    ///
+    /// On SQLite that is a `VACUUM`, with the write-ahead log emptied before it
+    /// (the vacuum writes its copy of the database into it) and after it. There is
+    /// no `ANALYZE` there, and no `PRAGMA optimize`: Ferrofin's query plans count on
+    /// SQLite having no statistics.
+    ///
+    /// On PostgreSQL it is a `VACUUM (ANALYZE)` of each table in Ferrofin's schema,
+    /// one after the other: the rest of the database is not Ferrofin's. Autovacuum
+    /// does the same work as rows change; this is for a server where it is off or
+    /// behind. It blocks neither reads nor writes, and has a connection of its own,
+    /// because the one writer would keep every write waiting. That connection waits
+    /// for a lock as long as the writer does.
+    ///
+    /// # Errors
+    /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) at the first step that fails,
+    /// and [`DbError::Postgres`](crate::DbError::Postgres) when the server refuses
+    /// the connection.
+    pub async fn optimize(&self, progress: impl Fn(f64)) -> Result<()> {
+        let options = match &self.writer {
+            Pool::Sqlite(writer) => {
+                self.truncate_wal().await?;
+                sqlx::query("VACUUM").execute(writer).await?;
+                progress(75.0);
+                // In turn with the background checkpoints: the vacuum's commit has
+                // just started one, which the truncation would answer busy against.
+                return self.truncate_wal().await;
+            }
+            Pool::Postgres(writer) | Pool::PostgresWriter(writer) if writer.is_closed() => {
+                return Err(sqlx::Error::PoolClosed.into());
+            }
+            Pool::Postgres(writer) | Pool::PostgresWriter(writer) => writer.connect_options(),
+        };
+        let mut conn = crate::postgres::open(&options).await?;
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT format('%I.%I', schemaname, tablename) FROM pg_tables
+             WHERE schemaname = current_schema() ORDER BY 1",
+        )
+        .fetch_all(&mut conn)
+        .await?;
+        let total = f64::from(u32::try_from(tables.len()).unwrap_or(u32::MAX));
+        for (done, table) in (1_u32..).zip(&tables) {
+            sqlx::query(sqlx::AssertSqlSafe(format!("VACUUM (ANALYZE) {table}")))
+                .execute(&mut conn)
+                .await?;
+            progress(100.0 * f64::from(done) / total);
+        }
+        sqlx::Connection::close(conn).await?;
         Ok(())
     }
 

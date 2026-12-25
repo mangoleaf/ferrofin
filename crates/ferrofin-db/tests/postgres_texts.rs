@@ -20,8 +20,9 @@
 //! shorter. A statement that does not pass and is on neither fails the test, and so
 //! does one that is on a list and is gone from the sources, or passes now.
 //!
-//! Text put together at run time (`format!`, a `QueryBuilder`) is not here. A
-//! whole statement behind an `AssertSqlSafe` is, once [`NO_CALL_FOUND`] lists it.
+//! Text put together at run time (`format!`, a `QueryBuilder`) is in no source: a
+//! third test (`run_time`) checks what the suites ran. A whole statement behind an
+//! `AssertSqlSafe` is here, once [`NO_CALL_FOUND`] lists it.
 //!
 //! After a change of a statement or a rule, write the snapshot again and read what
 //! changed in it. That also takes what is done off the lists, those of the second
@@ -39,10 +40,16 @@ use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
 
 #[path = "postgres_texts/prepare.rs"]
 mod prepare;
+#[path = "postgres_texts/run_time.rs"]
+mod run_time;
 
 /// The files whose statements only SQLite ever runs. Beside them, the calls made
 /// with sqlx itself (`sqlx::query…`) belong to the one backend whose types they
 /// name, and only `ferrofin-db` makes them.
+///
+/// One part of `adoption_repairs.rs` runs on PostgreSQL too, the rewrite of paths
+/// after a moved data directory. Its tests (`program_data_tests`,
+/// `program_data_move.rs`) run those statements there instead.
 const SQLITE_ONLY: &[&str] = &["crates/ferrofin-core/src/adoption_repairs.rs"];
 
 /// PostgreSQL's text of every statement, by file.

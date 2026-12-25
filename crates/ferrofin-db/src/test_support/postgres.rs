@@ -30,6 +30,7 @@
 //! let pools = db.connect().await;
 //! ```
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::str::FromStr as _;
 
@@ -276,6 +277,23 @@ impl TestDatabase {
     /// When it cannot be opened.
     pub async fn open(&self) -> Database {
         Database::on_postgres(self.connect().await)
+    }
+
+    /// Every table with a hash of its rows, to see what a server wrote.
+    ///
+    /// # Panics
+    /// When the tables cannot be read.
+    pub async fn table_hashes(&self) -> BTreeMap<String, String> {
+        let hashes: Vec<(String, String)> = sqlx::query_as(
+            "SELECT table_name::text,
+                    md5(query_to_xml(format('SELECT t.* FROM %I t ORDER BY t::text', table_name),
+                                     true, false, '')::text)
+             FROM information_schema.tables WHERE table_schema = 'public'",
+        )
+        .fetch_all(&self.connect().await.read)
+        .await
+        .expect("hash the tables");
+        hashes.into_iter().collect()
     }
 }
 

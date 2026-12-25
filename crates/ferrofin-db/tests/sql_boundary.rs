@@ -103,7 +103,7 @@ const CEILINGS: &[(&str, usize)] = &[
     ("crates/ferrofin-core/src/next_up_service.rs", 3),
     ("crates/ferrofin-core/src/playback_metrics.rs", 4),
     ("crates/ferrofin-core/src/scheduled_tasks/library.rs", 15),
-    ("crates/ferrofin-core/src/scheduled_tasks/maintenance.rs", 4),
+    ("crates/ferrofin-core/src/scheduled_tasks/maintenance.rs", 3),
     ("crates/ferrofin-core/src/session_manager.rs", 1),
     ("crates/ferrofin-core/src/session_manager/tests.rs", 5),
     ("crates/ferrofin-core/src/subtitle_manager.rs", 1),
@@ -663,6 +663,11 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         "a repair of an adopted SQLite file",
     ),
     (
+        "apps/ferrofin-server/tests/postgres_boot.rs",
+        2,
+        "starts servers on PostgreSQL, and one on SQLite beside them",
+    ),
+    (
         "apps/ferrofin-server/tests/postgres_database_copy.rs",
         1,
         "runs `database copy`, from a SQLite file and back",
@@ -725,13 +730,13 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
     ),
     (
         "crates/ferrofin-core/src/item_persistence_service.rs",
-        1,
-        COMPARES,
+        5,
+        "one compares the two databases, the others repair ratings, which only SQLite needs",
     ),
     (
         "crates/ferrofin-core/src/scheduled_tasks/maintenance.rs",
-        1,
-        "makes SQLite's VACUUM fail",
+        2,
+        "makes SQLite's VACUUM fail, and reads its planner's statistics",
     ),
     (
         "crates/ferrofin-core/src/similar_items_repository.rs",
@@ -830,6 +835,16 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         "crates/ferrofin-livetv/src/manager/tests/guide_mirror.rs",
         1,
         "reads EXPLAIN QUERY PLAN",
+    ),
+    (
+        "crates/ferrofin-livetv/src/manager/tests/postgres.rs",
+        1,
+        COMPARES,
+    ),
+    (
+        "crates/ferrofin-livetv/src/manager/tests/jellyfin_timers.rs",
+        2,
+        "the import of an adopted Jellyfin's timers, which only SQLite needs",
     ),
 ];
 

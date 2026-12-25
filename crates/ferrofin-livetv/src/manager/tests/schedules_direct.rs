@@ -904,7 +904,8 @@ async fn a_refusal_in_a_200_keeps_the_stored_airings_and_their_timers(
 
     // The day that did come is read next to the cached copy of the refused one.
     let added = usize::from(cached && refusal.contains("{later}"));
-    let refusal = refusal.replace("{later}", &airing_at(24 * 60));
+    // 24 hours after the stored airing (`one_airing`, in 60 minutes): always another UTC day.
+    let refusal = refusal.replace("{later}", &airing_at(25 * 60));
     upstream.answer(method, path, 200, &refusal);
     mgr.refresh_guide().await.expect("refused refresh");
 

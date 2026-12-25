@@ -14,7 +14,7 @@ use super::tables::{Column, SEQ, Table};
 use super::value::{Row, size};
 use crate::export::drop_objects::quoted;
 use crate::sql::{BindKind, BindValue};
-use crate::{BATCH_BIND_CHUNK, DbError, Result, values_rows};
+use crate::{BATCH_BIND_CHUNK, DbError, Result, live_tv_clean, values_rows};
 
 /// How many bytes of rows go to PostgreSQL at a time. It bounds the memory a
 /// copy takes, however long the rows are; a row longer than it goes alone. For
@@ -23,7 +23,8 @@ use crate::{BATCH_BIND_CHUNK, DbError, Result, values_rows};
 const BATCH_BYTES: usize = 1024 * 1024;
 
 /// The columns of each table, by name, without `_sqlx_migrations` (each
-/// database keeps its own) and without [`SEQ`], which only PostgreSQL has.
+/// database keeps its own) and without those only PostgreSQL has: [`SEQ`] and
+/// [`live_tv_clean::COLUMNS`].
 pub(super) type Shape = BTreeMap<String, Vec<String>>;
 
 /// What a statement gives.
@@ -102,7 +103,7 @@ impl Side<'_> {
                  JOIN pg_namespace AS n ON n.oid = t.relnamespace AND n.nspname = current_schema()
                  JOIN pg_attribute AS a ON a.attrelid = t.oid AND a.attnum > 0 AND NOT a.attisdropped
                  WHERE t.relkind IN ('r', 'p') AND t.relname <> '_sqlx_migrations'
-                   AND a.attname <> 'FerrofinSeq'
+                   AND a.attname NOT IN ('FerrofinSeq', 'CleanTitle', 'CleanGenres')
                  ORDER BY t.relname, a.attnum"
             }
         };
@@ -159,11 +160,13 @@ impl Side<'_> {
 
     /// Adds the rows of `batch` to `table`.
     pub(super) async fn insert(&mut self, table: &Table, batch: &Batch) -> Result<()> {
-        let into = format!(
-            "{} ({})",
-            quoted(&table.name),
-            table.list(|column| self.column(column))
-        );
+        let mut columns = table.list(|column| self.column(column));
+        if table.has_clean_columns() && matches!(self, Self::Postgres(_)) {
+            for column in live_tv_clean::COLUMNS {
+                columns = format!("{columns}, {}", quoted(column));
+            }
+        }
+        let into = format!("{} ({columns})", quoted(&table.name));
         let inserted = match self {
             Self::Sqlite(conn) => insert_sqlite(conn, &into, table, batch).await,
             Self::Postgres(conn) => insert_postgres(conn, &into, batch).await,

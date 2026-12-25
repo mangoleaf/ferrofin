@@ -45,6 +45,8 @@ mod postgres;
 mod query_builder;
 mod render;
 mod rendered;
+#[cfg(debug_assertions)]
+mod run_time;
 
 pub use postgres::On;
 pub use query_builder::{QueryBuilder, Separated};
@@ -69,7 +71,7 @@ const INLINE_BINDS: usize = 4;
 
 /// The type of a bound value. A NULL carries it too ([`BindValue::Null`]):
 /// PostgreSQL needs the type of a null, SQLite ignores it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BindKind {
     /// A boolean (`0`/`1` in SQLite).
     Bool,
@@ -603,6 +605,8 @@ pub struct Query<'q> {
     /// PostgreSQL's text, for a statement that has its own there.
     on_postgres: Option<&'static str>,
     binds: Binds<'q>,
+    #[cfg(debug_assertions)]
+    origin: run_time::Origin,
 }
 
 /// A statement whose rows are read as `T`s, made by [`query_as`].
@@ -623,24 +627,26 @@ pub struct QueryScalar<'q, T> {
 ///
 /// The SQL is a `&'static str`; SQL built at run time says so with
 /// [`AssertSqlSafe`].
+#[cfg_attr(debug_assertions, track_caller)]
 pub fn query<'q>(sql: impl SqlSafeStr) -> Query<'q> {
     Query {
         sql: sql.into_sql_str(),
         on_postgres: None,
         binds: Binds::default(),
+        #[cfg(debug_assertions)]
+        origin: run_time::Origin::here(),
     }
 }
 
 /// A statement whose rows are read as `T`s: a struct that derives
 /// `sqlx::FromRow`, or a tuple of the columns.
+#[cfg_attr(debug_assertions, track_caller)]
 pub fn query_as<'q, T>(sql: impl SqlSafeStr) -> QueryAs<'q, T> {
-    QueryAs {
-        inner: query(sql),
-        output: PhantomData,
-    }
+    query(sql).read_as()
 }
 
 /// A statement whose rows are read as their first column.
+#[cfg_attr(debug_assertions, track_caller)]
 pub fn query_scalar<'q, T>(sql: impl SqlSafeStr) -> QueryScalar<'q, T> {
     QueryScalar {
         inner: query_as(sql),
@@ -659,6 +665,8 @@ impl<'q> Execute<'q, Sqlite> for Query<'q> {
     }
 
     fn take_arguments(&mut self) -> Result<Option<SqliteArguments>, BoxDynError> {
+        #[cfg(debug_assertions)]
+        run_time::check(self);
         std::mem::take(&mut self.binds).into_sqlite().map(Some)
     }
 
@@ -678,6 +686,20 @@ impl<'q> Query<'q> {
     pub fn on_postgres(mut self, sql: &'static str) -> Self {
         self.on_postgres = Some(sql);
         self
+    }
+
+    /// The statement with its rows read as `T`s.
+    fn read_as<T>(self) -> QueryAs<'q, T> {
+        QueryAs {
+            #[cfg(debug_assertions)]
+            inner: Query {
+                origin: self.origin.read_as::<T>(),
+                ..self
+            },
+            #[cfg(not(debug_assertions))]
+            inner: self,
+            output: PhantomData,
+        }
     }
 
     /// Binds the next value.

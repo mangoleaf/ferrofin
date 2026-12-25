@@ -1,7 +1,6 @@
 //! SQL put together at run time ([`QueryBuilder`]).
 
 use std::fmt::{Display, Write as _};
-use std::marker::PhantomData;
 
 use super::{AssertSqlSafe, Backend, Bind, Binds, Query, QueryAs, QueryScalar, SqlSafeStr as _};
 
@@ -93,24 +92,26 @@ impl<'q> QueryBuilder<'q> {
     }
 
     /// The statement, its rows, if any, read as [`Row`](super::Row)s.
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn build(self) -> Query<'q> {
         Query {
             sql: AssertSqlSafe(self.sql).into_sql_str(),
             on_postgres: None,
             binds: self.binds,
+            #[cfg(debug_assertions)]
+            origin: super::run_time::Origin::here(),
         }
     }
 
     /// The statement, its rows read as `T`s ([`query_as`](super::query_as)).
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn build_query_as<T>(self) -> QueryAs<'q, T> {
-        QueryAs {
-            inner: self.build(),
-            output: PhantomData,
-        }
+        self.build().read_as()
     }
 
     /// The statement, its rows read as their first column
     /// ([`query_scalar`](super::query_scalar)).
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn build_query_scalar<T>(self) -> QueryScalar<'q, T> {
         QueryScalar {
             inner: self.build_query_as(),

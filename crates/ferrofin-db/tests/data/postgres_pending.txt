@@ -1,3 +1,0 @@
-# crates/ferrofin-core/src/scheduled_tasks/maintenance.rs
-- a VACUUM statement
-  VACUUM

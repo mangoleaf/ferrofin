@@ -371,6 +371,7 @@ lint:
     # Build+run the real WASM example guest (ferrofin-wasm's end-to-end test)
     # so the WIT contract can't drift silently.
     FERROFIN_WASM_GUEST_TESTS: "1"
+    FERROFIN_STATEMENT_LOG: $CI_PROJECT_DIR/statements   # for postgres-run-time
   before_script:
     - !reference [.sccache-setup, script]
     # No-op once the ci-image bakes it (ci/Dockerfile); covers the window where
@@ -384,6 +385,13 @@ lint:
     - cargo clippy --locked --all-targets --all-features -- -D warnings
     - cargo nextest run --locked --workspace
     - cargo test --locked --workspace --doc   # nextest can't run doctests
+    # What a release build does on SQLite: no statement is rendered or logged there.
+    - cargo nextest run --locked -p ferrofin-db --test sql_statement_allocations
+      a_release_build_renders_nothing_on_sqlite
+      --config profile.dev.package.ferrofin-db.debug-assertions=false
+  artifacts:
+    paths: [statements/]
+    expire_in: 1 day
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
       interruptible: true
@@ -416,6 +424,45 @@ postgres:
   script:
     - scripts/libjpeg-turbo.sh   # the libjpeg-turbo ferrofin-server links (see lint)
     - scripts/postgres-tests.sh
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      interruptible: true
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+(-rc\.\d+)?$/'
+
+# The SQL that is put together at run time, which `postgres` cannot read in the sources: every
+# statement the tests of `lint` ran on SQLite, prepared with the types it bound and read
+# (crates/ferrofin-db/tests/postgres_texts/run_time.rs).
+postgres-run-time:
+  stage: test
+  image: $CI_REGISTRY_IMAGE/ci:rust-1.100.1   # toolchain + nextest/llvm-cov baked in
+  extends: .sccache
+  needs:
+    - job: sccache-creds   # as in .sccache
+      optional: true
+    - job: ci-image
+      optional: true
+    - lint   # the log
+  parallel:
+    matrix:
+      - POSTGRES: ["17", "19"]   # move the second to each new major once it is released
+  services:
+    - name: postgres:$POSTGRES-alpine
+      alias: postgres
+  variables:
+    CARGO_HOME: $CI_PROJECT_DIR/.cargo
+    CARGO_PROFILE_DEV_DEBUG: "0"   # as in lint
+    CARGO_BUILD_JOBS: "4"
+    POSTGRES_PASSWORD: ferrofin-test   # a throwaway server only this job reaches
+    # Without the first it trusts the pod's own loopback, password or not. fsync=off is for a test server
+    # alone: a crash can lose the database.
+    POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --set fsync=off --set max_connections=300
+    FERROFIN_TEST_DATABASE_URL: postgres://postgres:ferrofin-test@postgres:5432/postgres
+    FERROFIN_STATEMENT_LOG: $CI_PROJECT_DIR/statements
+  before_script:
+    - !reference [.sccache-setup, script]
+  script:
+    - cargo nextest run --locked -p ferrofin-db --test postgres_texts --run-ignored only
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
       interruptible: true

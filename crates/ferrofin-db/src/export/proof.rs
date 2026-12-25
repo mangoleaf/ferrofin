@@ -10,12 +10,19 @@
 //! routine nothing did: start this release on the data directory once, stop it
 //! and export again. `ferrofin-server database copy` refuses it too: copied,
 //! it would never get that work on PostgreSQL.
+//!
+//! A SQLite file that `database copy` made from a PostgreSQL database has the
+//! markers too, though the repairs do not run on PostgreSQL. They are true there
+//! as well: its data was either created by a release that needs none of the
+//! repairs, or copied from a SQLite database on which a full start had run them
+//! ([`repair_markers`]).
 
 use super::classify::{Disposition, JELLYFIN_MIGRATIONS};
 use super::refusal::{Records, START_FIRST};
 use crate::repair_markers;
 
-/// A marker of a one-shot repair, which each repair leaves only where it runs.
+/// A marker of a one-shot repair, which each repair leaves where it ran, and on
+/// PostgreSQL, where its data cannot exist ([`repair_markers`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Marker {
     /// A `FerrofinMeta` key the repair writes once it is done; it runs on every
