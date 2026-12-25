@@ -1678,9 +1678,10 @@ impl FerrofinStreamStatePlanner {
     ///
     /// Both spellings need it, for the same reason by two routes: the plain one
     /// runs on decoder frames that restart at zero, and the `alpha`/`sub2video`
-    /// one runs on an `alphasrc` source that is likewise started at zero,
-    /// because a source started at the seek position would sit in a time range
-    /// the video never reaches.
+    /// one runs on an `alphasrc` source started to match: at zero for a seeked
+    /// segment without `-copyts`, and at the seek when the job copies timestamps
+    /// and the decoded frames keep absolute PTS. A source in a time range the
+    /// video never reaches would draw nothing.
     fn text_subtitle_filter(
         state: &EncodingJobInfo,
         sub: &MediaStream,
