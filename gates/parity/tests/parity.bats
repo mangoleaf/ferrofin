@@ -29,6 +29,7 @@ print(*[s.getsockname()[1] for s in sockets])")
 teardown() {
   # nothing a failed test started may outlive it
   [ ! -f "$TMP/leader" ] || kill -TERM -- "-$(cat "$TMP/leader")" 2>/dev/null || true
+  [ -z "${outsider:-}" ] || kill "$outsider" 2>/dev/null || true
   pkill -f "fake_server.py $PARITY_ORACLE_PORT " 2>/dev/null || true
   pkill -f "fake_server.py $PARITY_FERROFIN_PORT " 2>/dev/null || true
 }
@@ -447,8 +448,17 @@ containers_gone() { # no container left in the fake docker, no server process le
 }
 
 # ── teardown ──────────────────────────────────────────────────────────────────────────────────
+@test "run.sh: the teardown leaves a process outside the run alone, whatever its command line says" {
+  setsid bash -c 'exec -a "docker run --name parity-oracle image" sleep 60' &
+  outsider=$!
+  FAKE_JQ_FAIL=3 run parity
+  [ "$status" -eq 1 ]
+  kill "$outsider"   # still there
+  containers_gone
+}
+
 @test "run.sh: a termination while a container is still being created leaves no container behind" {
-  FAKE_RUN_DELAY=8 setsid "$PARITY/run.sh" --testdata td --out out --oracle "$PIN" --ferrofin ferrofin:ok &
+  FAKE_RUN_DELAY=$((READY_TIMEOUT_S - 2)) setsid "$PARITY/run.sh" --testdata td --out out --oracle "$PIN" --ferrofin ferrofin:ok &
   leader=$!
   echo "$leader" > "$TMP/leader"
   for _ in $(seq 1 40); do [ -f "$FAKE_STATE/calls" ] && grep -q '^run ' "$FAKE_STATE/calls" && break; sleep 0.25; done
@@ -456,7 +466,7 @@ containers_gone() { # no container left in the fake docker, no server process le
   asked=$SECONDS
   kill -TERM -- "-$leader"
   wait "$leader" || true
-  [ $((SECONDS - asked)) -lt 5 ]        # the create is stopped, not waited out (it would take 8 s)
+  [ $((SECONDS - asked)) -lt 5 ]        # the create is stopped, not waited out (it would take 6 s, and end by itself after READY_TIMEOUT_S)
   sleep 9                               # longer than the delay: a leaked create would have registered by now
   [ -f out/report.html ]
   containers_gone
