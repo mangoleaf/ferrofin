@@ -8006,9 +8006,10 @@ impl LibraryScanner {
                         || playlist_xml.as_ref().is_some_and(|xml| xml.locked),
                     xml: playlist_xml,
                     stamp: playlist_stamp,
+                    edit_mark: stored_rows.edit_mark,
                 };
                 // Unstamped, so the next scan reads it again.
-                if let Err(err) = Box::pin(self.read_playlist(due, key_folders)).await {
+                if let Err(err) = Box::pin(self.read_playlist(due, key_folders, run.edits)).await {
                     art_cache.skipped.note(item.id, &err);
                     outcome.skipped += 1;
                     if targeted(item) {

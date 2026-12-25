@@ -9,12 +9,13 @@ use std::time::Duration;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::library::{LibraryManager as _, ScanTrigger};
 use ferrofin_traits::providers::ProviderManager;
+use futures_util::FutureExt as _;
 use rstest::rstest;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
 use super::container_refresh_tests::{
-    Change, FRIEND, Lab, RefreshBeforeSave, bounded, default_refresh, media_library,
+    Change, FRIEND, Lab, RefreshBeforeSave, UNHINDERED, bounded, default_refresh, media_library,
 };
 use super::item_data;
 use crate::file_system::FerrofinFileSystem;
@@ -155,11 +156,14 @@ fn scan_beside(library: &Arc<FerrofinLibraryManager>) -> tokio::task::JoinHandle
 }
 
 /// A playlist renamed, or a share taken away, while a library scan reads the
-/// playlist, before the scan saves the row it read.
+/// playlist: before the scan saves the row it read, or after that and before
+/// it merges what `playlist.xml` says.
 #[rstest]
 #[case::renamed_before_the_save(Change::Rename, 1, true)]
 #[case::revoked_before_the_save(Change::Revoke, 1, true)]
+#[case::revoked_before_the_merge(Change::Revoke, 2, true)]
 #[case::revoked_before_the_save_file_kept(Change::Revoke, 1, false)]
+#[case::revoked_before_the_merge_file_kept(Change::Revoke, 2, false)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_while_a_scan_reads_the_playlist_stays(
     #[case] change: Change,
@@ -216,4 +220,40 @@ async fn a_change_stays_when_a_scan_reads_the_file_before_it_is_written(
 
     scan(&library).await;
     mix.is(change).await;
+}
+
+/// The scan is in the middle of merging the file's shares: the entry lock,
+/// which it takes for that, holds it there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_share_taken_away_while_a_scan_merges_the_file_stays_away() {
+    let mix = ScannedMix::new(true).await;
+    let (lab, id) = (&mix.lab, mix.id);
+    let providers = RefreshBeforeSave::stopping(lab, id, 2);
+    let library = lab.scanning(providers.clone());
+    let edits = lab.persistence.playlist_entry_edits();
+    let held = edits.lock().await;
+    let scanning = scan_beside(&library);
+    providers.stopped().await;
+    providers.go_on();
+    bounded(async {
+        let free = || lab.providers.lock_item_metadata(id).now_or_never();
+        while free().is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+
+    let manager = lab.playlists_over(library.clone(), lab.providers.clone());
+    let changed = Change::Revoke.make(&manager, id);
+    tokio::pin!(changed);
+    let early = tokio::time::timeout(UNHINDERED, &mut changed).await;
+    drop(held);
+    match early {
+        Ok(changed) => changed,
+        Err(_) => bounded(changed).await,
+    }
+    .expect("change");
+    bounded(scanning).await.expect("scan");
+
+    mix.is(Change::Revoke).await;
 }
