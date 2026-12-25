@@ -16,8 +16,8 @@
 //! (MusicBrainz's server, Studio Images' repository). Otherwise a file the
 //! source still holds (Jellyfin's, from before adoption, which Ferrofin could
 //! not import) is kept as it is, and none is written: Ferrofin ran on the
-//! plugin's defaults, which are the counterpart's too. A plugin with settings and no
-//! counterpart (Single Sign-On, Ferrofin Settings, a WASM plugin) is reported.
+//! plugin's defaults, which are the counterpart's too. A plugin with settings or
+//! stored data and no counterpart (Single Sign-On, Ferrofin Settings, a WASM plugin) is reported.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
