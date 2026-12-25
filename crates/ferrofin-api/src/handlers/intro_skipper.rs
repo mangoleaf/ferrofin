@@ -761,7 +761,8 @@ struct CreateSegmentRequest {
 }
 
 /// Request body of `PUT /Episode/{itemId}/Segments/{segmentId}` (12.0's
-/// `UpdateSegmentRequest`, `b8908d5`): an omitted `Type` keeps the segment's.
+/// `UpdateSegmentRequest`, `b8908d5`): an omitted, null or empty `Type` keeps
+/// the segment's.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct UpdateSegmentRequest {
@@ -769,7 +770,11 @@ struct UpdateSegmentRequest {
     start: f64,
     #[serde(default)]
     end: f64,
-    #[serde(default, rename = "Type")]
+    #[serde(
+        default,
+        rename = "Type",
+        deserialize_with = "ferrofin_model::json::value::nullable"
+    )]
     type_: Option<AnalysisMode>,
 }
 
@@ -2068,20 +2073,20 @@ struct UpdateAnalysisOverridesRequest {
     #[serde(default, with = "ferrofin_model::json::guid")]
     id: Uuid,
     /// `AnalysisPercent`, or `null` to inherit the setting.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "ferrofin_model::json::value::nullable")]
     analysis_percent: Option<i32>,
     /// `AnalysisLengthLimit` (minutes), or `null` to inherit the setting.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "ferrofin_model::json::value::nullable")]
     analysis_length_limit: Option<i32>,
     /// Whether to derive previews from the credits end; `null` keeps the
     /// stored choice (clients of the earlier nullable contract).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "ferrofin_model::json::value::nullable")]
     preview_from_credits_end: Option<bool>,
     /// `EnableSubtitleRecapDetection`, or `null` to inherit the setting.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "ferrofin_model::json::value::nullable")]
     subtitle_recap_detection: Option<bool>,
     /// `EnableSubtitlePreviewDetection`, or `null` to inherit the setting.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "ferrofin_model::json::value::nullable")]
     subtitle_preview_detection: Option<bool>,
 }
 
