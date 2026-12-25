@@ -1494,14 +1494,17 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    shares), and writes the providers in that order: bind_guide_channels leaves \
                    out a channel an earlier provider filled, so insert_programs and \
                    insert_schedules_direct_programs neither write nor clean it, and \
-                   GuideWrite::finish records the channels each provider wrote an airing on; \
+                   GuideWrite::finish records the channels each provider wrote an airing on. \
+                   fetch_schedules_direct_guide asks for no station whose every channel an \
+                   earlier provider will fill (bind_lineups, GuideSource::has_airings), as \
+                   GetProgramsAsync returns before it asks the next provider; \
                    add_provider_metadata lets each later provider's logo replace an earlier \
                    one's. Compared with ListingsManager.GetProgramsAsync, AddProviderMetadata, \
                    GetListingProviders and SaveListingProvider, TunerHostManager.SaveTunerHost, \
                    BaseTunerHost.GetChannels and DefaultLiveTvService.GetChannelsAsync at the \
                    pinned v12.4 tag, and live against a Jellyfin 12.4 server holding three \
                    tuners and three XMLTV guides (gl-762).",
-        date: "2026-11-26",
+        date: "2026-12-23",
         divergences: &[
             "A listings provider that cannot be read (no copy of its guide cached), or a \
              Schedules Direct station it cannot read, writes nothing, and the next provider \
@@ -1510,9 +1513,11 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              keeps the airings it had until the provider can be read again (a first provider \
              enabled for every tuner that cannot be read stops the whole guide updating). \
              Jellyfin quirk not ported.",
-            "Schedules Direct is asked for every station a tuner channel binds, a channel an \
-             earlier provider fills included; upstream asks it only for a channel no earlier \
-             provider filled. The guide shows the same airings. Fix path: gl-1999.",
+            "A tuner that cannot be read keeps its channels and their airings. Upstream's \
+             refresh leaves its channels out and deletes them with their airings, a Jellyfin bug \
+             not ported. While one is missing, Schedules Direct is asked for every station the \
+             other tuners' channels bind, a filled channel's included, because a kept channel may \
+             share it.",
             "A refusal Schedules Direct sends inside an HTTP 200 keeps the stored airings and \
              the timers on them: a code or a null for the lineup fails the provider, and for \
              the schedules, one day of them or a programme, the station. v12.4 reads a \
