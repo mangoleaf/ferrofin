@@ -120,7 +120,7 @@ ferrofin_stage() {
       python3 "$HERE/usage.py" --base-url "$url" --data-dir "$dst/ferrofin" --oracle-out "$dst/oracle.txt"
     [ -s "$dst/oracle.txt" ] || [ "$mark_from" != "${#why[@]}" ] || why+=("the usage stage wrote no answers")
     mark Ferrofin "usage stage, then Ferrofin's answers"
-    [ -z "$database" ] || connected_to_postgres
+    [ -z "$database" ] || { connected_to_postgres; as_on_sqlite; }
   fi
   ferrofin_stop ferrofin.log
   [ -z "$database" ] || [ "${#why[@]}" != 0 ] || after_postgres

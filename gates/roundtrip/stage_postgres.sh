@@ -6,8 +6,8 @@
 # directory: the export must not take it for the server's database, and the gate's own requests read their
 # credentials there (api.py). That the server used PostgreSQL is taken from the databases, never from the server's
 # word: its connections as PostgreSQL lists them, and SQLite files that are byte for byte what they were. It uses
-# run.sh's state: route, database, dst, SERVER_DIRS, DATABASE_ENV, RT_NETWORK, source_db, the settings, TAG, MADE,
-# and why[] through check, mark and one_shot.
+# run.sh's state: WORK, route, database, dst, SERVER_DIRS, DATABASE_ENV, RT_NETWORK, source_db, the settings, TAG,
+# MADE, and why[] through check, mark and one_shot.
 # shellcheck disable=SC2034,SC2154  # run.sh sets what this reads, and reads what this sets
 
 # postgres_start: start the route's PostgreSQL server, and put the settings that name it in POSTGRES (for a server, as
@@ -45,6 +45,16 @@ connected_to_postgres() {
     "SELECT count(*) FROM pg_stat_activity WHERE datname = 'ferrofin' AND application_name = 'Ferrofin'" 2>&1)
   [[ $held =~ ^[1-9][0-9]*$ ]] || why+=("PostgreSQL lists no connection of the server's (${held:0:300})")
   mark Ferrofin "PostgreSQL lists the server's connections"
+}
+
+# as_on_sqlite: a check: Ferrofin's answers equal those of the same route on SQLite, when this run had it before. The
+# later checks compare Jellyfin with Ferrofin, and pass on what both have lost.
+as_on_sqlite() {
+  local other=$WORK/${route%%-postgres*}/oracle.txt
+  [ -s "$other" ] && [ -s "$dst/oracle.txt" ] || return 0
+  diff <(adoption_normalise "$other") <(adoption_normalise "$dst/oracle.txt") >/dev/null ||
+    why+=("Ferrofin answers otherwise than on SQLite (diff $other $dst/oracle.txt)")
+  mark Ferrofin "its answers equal the same route's on SQLite"
 }
 
 # no_sqlite_written: a check, once the server on PostgreSQL has stopped: no SQLite file appeared or changed.

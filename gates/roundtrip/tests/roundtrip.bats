@@ -364,7 +364,7 @@ EOS
 
 @test "run.sh: a route through PostgreSQL uses and exports the database there, and one in steps the copy of it back in SQLite" {
   fake_fixture jellyfin-10.11.11 10.11.11 oracle/first-start-12.4/jellyfin-10.11.11
-  run run_gate "$TMP/w" --run-id pg --only 10.11.11-postgres,10.11.11-postgres-steps
+  run run_gate "$TMP/w" --run-id pg --only 10.11.11,10.11.11-postgres,10.11.11-postgres-steps
   [ "$status" -eq 0 ]
   [[ "$output" == *"PASS  10.11.11-postgres "* ]]
   [[ "$output" == *"PASS  10.11.11-postgres-steps "* ]]
@@ -395,6 +395,7 @@ EOS
       passed "$TMP/w" "$through" "$check"
     done
     passed "$TMP/w" "$through" "the library scan completes" 2   # on SQLite, then on PostgreSQL
+    passed "$TMP/w" "$through" "its answers equal the same route's on SQLite" 1
   done
   passed "$TMP/w" 10.11.11-postgres "boot log (generation, migrations, no ERROR)" 2
   passed "$TMP/w" 10.11.11-postgres-steps "boot log (generation, migrations, no ERROR)" 3
@@ -463,6 +464,25 @@ EOS
   [ "$(readlink "$dst/ferrofin/data/jellyfin.db")" = ../ferrofin.db ]
   [ "$(cat "$dst/before/jellyfin.db")" = seeded ]
   [ "${#why[@]}" = 0 ]
+}
+
+@test "stage_postgres: answers that differ from the same route's on SQLite are named; ids may, and a run without that route compares nothing" {
+  # shellcheck source=gates/roundtrip/stage_postgres.sh
+  . "$ROUNDTRIP/stage_postgres.sh"
+  mark() { recorded+="$2;"; }
+  # shellcheck disable=SC2030,SC2034  # this test's own, which the stage reads
+  local WORK=$TMP/w route=native-postgres dst=$TMP/w/native-postgres recorded=''
+  mkdir -p "$dst" "$WORK/native"
+  printf 'item 0123456789abcdef0123456789abcdef Twin Horizon\nvideo Twin Horizon sources=2\n' > "$dst/oracle.txt"
+  why=(); as_on_sqlite; [ "${#why[@]}$recorded" = 0 ]
+  sed 's/0123/4567/' "$dst/oracle.txt" > "$WORK/native/oracle.txt"
+  why=(); as_on_sqlite; [ "${#why[@]}$recorded" = "0its answers equal the same route's on SQLite;" ]
+  sed -i 's/sources=2/sources=1/' "$dst/oracle.txt"
+  why=(); as_on_sqlite
+  [ "${why[*]}" = "Ferrofin answers otherwise than on SQLite (diff $WORK/native/oracle.txt $dst/oracle.txt)" ]
+  route=10.11.11-postgres-steps dst=$WORK/10.11.11-postgres-steps
+  mkdir "$dst" "$WORK/10.11.11"; echo one > "$WORK/10.11.11/oracle.txt"; echo other > "$dst/oracle.txt"
+  why=(); as_on_sqlite; [ "${#why[@]}" = 1 ]
 }
 
 @test "postgres image: pinned by digest, of the oldest version Ferrofin runs on" {
