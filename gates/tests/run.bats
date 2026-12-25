@@ -56,9 +56,10 @@ EOS
   chmod +x bin/*
   PATH="$TMP/bin:$PATH"
   ORACLE=$(cat repo/gates/bench/testdata/jellyfin-image.txt)
+  POSTGRES=$(bash -c '. "$1"; echo "$RT_POSTGRES_IMAGE"' _ repo/gates/roundtrip/lib.sh)
   local released=ghcr.io/mangoleaf/ferrofin   # the releases the A/B baseline tests name
   export FAKE_CALLS="$TMP/calls" FAKE_REVISION=$COMMIT \
-    FAKE_IMAGES="ferrofin:test ferrofin:old $ORACLE jellyfin/jellyfin:12.2 $released:v1.3.2 $released:v1.3.2@sha256:abc $released:v1.4.0 ferrofin:v1.4.2"
+    FAKE_IMAGES="ferrofin:test ferrofin:old $ORACLE $POSTGRES jellyfin/jellyfin:12.2 $released:v1.3.2 $released:v1.3.2@sha256:abc $released:v1.4.0 ferrofin:v1.4.2"
   export FAKE_LATEST_TAG=v12.2   # the pin is the latest Jellyfin release unless a test says otherwise
   export FERROFIN_GATES_DIR="$TMP/root"
   ROOT=$FERROFIN_GATES_DIR
@@ -324,6 +325,7 @@ session() { # the one session directory made under the root
   FAKE_IMAGES=ferrofin:test run repo/gates/run roundtrip --image ferrofin:test --dry-run
   [ "$status" -eq 2 ]
   [[ "$output" == *"the Jellyfin image the round trip returns to is missing: docker pull jellyfin/jellyfin:12.2"* ]]
+  [[ "$output" == *"the PostgreSQL image of the round trip's routes is missing: docker pull $POSTGRES"* ]]
   rm -r "${fixtures:?}/media"
   run repo/gates/run roundtrip --image ferrofin:test --dry-run
   [[ "$output" == *"the adoption fixtures the round trip runs on are not built in $fixtures (no media)"* ]]

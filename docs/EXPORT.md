@@ -38,6 +38,12 @@ two differences the project accepted: the blurred image placeholder (BlurHash) J
 when it measures an image again, which can differ from Ferrofin's, and a trickplay bandwidth
 within 5 %.
 
+Two of these libraries also go this way with the database on a PostgreSQL 17 server, and pass the
+same checks. One is adopted from Jellyfin 10.11.11, moved to PostgreSQL with `database copy` once
+Ferrofin has scanned it, and used there. The export then reads PostgreSQL, and in a second run
+the database is copied back to SQLite and started once before the export. The other is created by
+Ferrofin on PostgreSQL.
+
 Not tested, so take each as a limit:
 
 - A real library. Every test library is synthetic and small; the largest, 40,000 cloned
@@ -46,6 +52,10 @@ Not tested, so take each as a limit:
   the release under test, so rows written by an older release's code, which keep their shape,
   are not covered.
 - Any Jellyfin release but 12.4.
+- A PostgreSQL server of another version than 17 or reached over TLS, and a database on PostgreSQL
+  that came from another Jellyfin release than 10.11.11.
+- A value the way out of PostgreSQL would change without Jellyfin's answers showing it: the
+  comparison of the rows reads PostgreSQL through the same conversion as the export.
 - An image refresh, a refresh that replaces metadata, or one that fetches remote metadata:
   the gate runs offline, and its refresh reads metadata only and replaces nothing.
 - An HDHomeRun tuner or a Schedules Direct guide.
