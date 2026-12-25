@@ -44,7 +44,7 @@ Plugins:
   LDAP-Auth's LdapRootCaPath names a file on Ferrofin's server, written as it is: Jellyfin's container must reach it at that path.
   Intro Skipper's IntroStartOffset held a fraction, which Jellyfin's plugin reads only as a whole number: written rounded to the nearest one.
   Kept as Jellyfin left them before adoption, as Ferrofin never held settings for them: the settings of Merge Versions.
-  No Jellyfin counterpart, so nothing in Jellyfin would read their settings, which can hold passwords and keys, and they are left out of the copy: Single Sign-On, a WASM plugin (5f0e8d1c-0000-4000-8000-000000000001).
+  No Jellyfin counterpart, so nothing in Jellyfin would read their settings or the data they stored, which can hold passwords and keys, and both are left out of the copy: Single Sign-On, a WASM plugin (5f0e8d1c-0000-4000-8000-000000000001).
 
 Files and stored paths:
   cache: left out of the copy; the server's cache, log or web client, which Jellyfin does not read.
@@ -60,5 +60,5 @@ Files and stored paths:
   1 playlist or collection in media libraries not found where the export ran (the first: /media/music/Gone [playlist]/playlist.xml): whether each has a metadata file that Jellyfin's metadata refresh may merge back is not known. Export where the media is mounted at the paths Ferrofin used, so each can be checked.
 
 Backups and scheduled tasks:
-  2 backup archives in data/backups made by Ferrofin: left out of the copy; those Jellyfin made are copied. Jellyfin cannot restore Ferrofin's backups, and each holds a whole database and Ferrofin's settings, with password hashes, tokens and passwords. They stay in Ferrofin's data directory: whoever deletes that directory deletes them.
+  2 backup archives in data/backups made by Ferrofin: left out of the copy; those Jellyfin made are copied. Jellyfin cannot restore Ferrofin's backups, and they can hold a whole database and Ferrofin's settings, with password hashes, tokens and passwords. They stay in Ferrofin's data directory: whoever deletes that directory deletes them.
   Scheduled tasks: Ferrofin keeps their triggers in task_triggers.json and their last results in task_results.json, which Jellyfin does not read. Its tasks keep what its own files held before adoption, or its defaults.

@@ -950,9 +950,9 @@ async fn update_user_password(
         }
         state.users.reset_password(user_id).await?;
     } else {
-        // A non-admin caller (or one changing their own explicit-userId account)
-        // must prove the current password.
-        let updating_self = query.user_id.is_some_and(|id| id == auth.user_id());
+        // Upstream tests the query's `userId`, so it skips the check when that
+        // is absent. An API key has no user id, so it never counts as self.
+        let updating_self = user_id == auth.user_id();
         if !caller_is_admin || updating_self {
             let ok = state
                 .users

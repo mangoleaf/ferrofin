@@ -326,6 +326,7 @@ ferrofin-server::playlist_items a_start_expands_the_containers_an_older_ferrofin
 ferrofin-server::playlist_xml the_first_boot_restores_an_emptied_10_11_playlist_before_rewriting_its_file  # a repair of an adopted SQLite file
 ferrofin-server::playlist_xml the_first_boot_writes_the_playlists_folders_files_from_the_database  # start-up repair; PostgreSQL skips it (gl-2287)
 ferrofin-server::request_statements *  # matches the text of SQLite's statements; gl-1534 compares what requests do on PostgreSQL
+ferrofin-server::restart a_set_up_server_refuses_a_missing_database_until_a_restore_brings_it_back  # deletes the SQLite file a start looks for; postgres_backup::an_archive_restores_into_an_empty_database_and_into_sqlite has the same on PostgreSQL
 ferrofin-server::scan_item_data_cleanup boot_repairs_delete_the_folders_of_the_rows_they_delete  # start-up repairs (cleanup_orphaned_extras, fix_owner_id_relationships); PostgreSQL skips them, and no database that needs them gets there (gl-641)
 ferrofin-server::scan_item_data_cleanup the_first_boot_sweeps_extracted_data_no_item_owns  # start-up repair (cleanup_orphaned_external_data); PostgreSQL skips it (gl-641)
 ferrofin-server::scan_statements *  # matches the text of SQLite's statements; gl-2284 compares what scans do on PostgreSQL

@@ -64,7 +64,7 @@ chromaprint      health       │          ├─ drawing
 | `ferrofin-networking` | bind / published-URL resolution |
 | `ferrofin-health` | liveness/readiness router |
 | `ferrofin-metrics` | Prometheus `/metrics` with Jellyfin-parity names (see `docs/conventions/METRICS.md`) |
-| `ferrofin-db` | **sqlx + SQLite** — entity `FromRow` structs, the migration chain, `Database` handle (schema pinned to Jellyfin 12.2, 14 listed tables aside; adopts 10.11.8–10.11.11, 12.0, 12.1, 12.2, 12.3 and 12.4 databases in place) |
+| `ferrofin-db` | **sqlx + SQLite** — entity `FromRow` structs, the migration chain, `Database` handle (schema pinned to Jellyfin 12.2, but for 14 tables of a database Ferrofin made, listed in `schema_conformance`; adopts 10.11.8–10.11.11, 12.0, 12.1, 12.2, 12.3 and 12.4 databases in place) |
 | `ferrofin-traits` | the manager/service **traits** — the dependency-injection seam (see below) |
 | `ferrofin-mediaencoding` | ffmpeg/ffprobe: probing, transcode arg-building, the live transcode runtime |
 | `ferrofin-hls` | HLS playlist generation + the stream manager |
@@ -135,16 +135,16 @@ its `sql_boundary` test refuses any sqlx name but `sqlx::Error` and `sqlx::FromR
 its tests included, except the SQLite-only ones it lists. **Do not use the compile-time
 `query!`/`query_as!` macros** — they require a live `DATABASE_URL` at build/CI time, which we deliberately avoid.
 The schema is an ordered migration chain (`crates/ferrofin-db/migrations/`) whose
-Jellyfin-owned shape is **pinned to a real Jellyfin 12.2 database**: an adopted database has its
-tables exactly, and in one Ferrofin made, 14 tables keep another column order or have no
-`AUTOINCREMENT`; `schema_conformance` lists them (`0032` converges the
+Jellyfin-owned shape is **pinned to a real Jellyfin 12.2 database** (`0032` converges the
 10.11.8 shape the chain carried through `0029`; the gate adopts the exact
 `__EFMigrationsHistory` sets for 10.11.8–10.11.11, 12.0.0, 12.1.0 and 12.2.0, including both
 12.1 and both 12.2 upgrade routes in the [support matrix](gates/adoption/README.md#supported-and-tested-versions);
 12.3.0 and 12.4.0 record 12.2.0's set and adopt as that generation) — that is
 what makes drop-in adoption of an existing Jellyfin DB possible (point Ferrofin at it and it
 migrates in place). Ferrofin-own tables/indexes live in a collision-proof
-`Ferrofin*`/`FerrofinIX_*` namespace. The `schema_conformance` test guards the pin.
+`Ferrofin*`/`FerrofinIX_*` namespace. The `schema_conformance` test guards the pin: an adopted
+database has Jellyfin's tables exactly, and in one Ferrofin made, the 14 tables the test lists keep
+another column order or have no `AUTOINCREMENT`.
 
 **Adoption migrates in place; the way back is the export, and the docs claim only what the
 round-trip gate proves.** The migration chain rebuilds several Jellyfin-owned tables (0007,
@@ -251,7 +251,7 @@ request via `Authorization: MediaBrowser Token="…", Client="…", Device="…"
 cargo fmt --all --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo nextest run --workspace          # + `cargo test --workspace --doc` for doctests
-scripts/postgres-suite.py --workspace  # the same tests on PostgreSQL 17 and 19; needs a server in FERROFIN_TEST_DATABASE_URL (CONTRIBUTING.md)
+scripts/postgres-suite.py --workspace  # the same tests on the PostgreSQL server in FERROFIN_TEST_DATABASE_URL (CI: 17 and 19; CONTRIBUTING.md)
 cargo deny --locked check              # advisories, licenses, bans, sources (deny.toml)
 cargo deny --manifest-path examples/wasm-hello/Cargo.toml --locked check   # the same for the WASM guest
 cargo machete apps crates              # declared but unused dependencies

@@ -27,6 +27,7 @@ use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::MediaSourceInfo;
 use ferrofin_model::entities::{CollectionTypeOptions, Video3DFormat};
 use ferrofin_model::entities_media::MediaStream;
+use ferrofin_model::providers::RemoteSearchResult;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::library::{ScanTarget, VirtualFolderManager};
 use ferrofin_traits::media_encoding::{MediaEncoder, MediaInfoRequest};
@@ -181,10 +182,25 @@ async fn libraries(root: &Path) -> (Database, LibraryScanner) {
     (db, scanner)
 }
 
+/// What is [`stored_in_part`] once both libraries were scanned, which must have
+/// linked a playlist's members and a video's versions: a scan only logs a link
+/// it could not write, so two scans that both failed to would compare as equal.
+async fn stored(db: &Database) -> Vec<String> {
+    let rows = stored_in_part(db).await;
+    for (kind, what) in [(0, "playlist's members"), (2, "video's versions")] {
+        assert!(
+            rows.iter()
+                .any(|row| row.starts_with("link ") && row.ends_with(&format!(" {kind}"))),
+            "no {what} are linked"
+        );
+    }
+    rows
+}
+
 /// Every stored item with what ties it to the others, and every link. A
 /// local version whose file is gone is left out: no scan removes its row, so
 /// it stands wherever the walk stored it first.
-async fn stored(db: &Database) -> Vec<String> {
+async fn stored_in_part(db: &Database) -> Vec<String> {
     let rows: Vec<(String, Option<String>, bool)> = sql::query_as(
         r#"SELECT "Type" || ' ' || COALESCE("Path", '-') || ' ' || COALESCE("Name", '-')
                   || ' id=' || "Id" || ' parent=' || COALESCE("ParentId", '-')
@@ -214,14 +230,6 @@ async fn stored(db: &Database) -> Vec<String> {
     .fetch_all(db.pool())
     .await
     .expect("links");
-    // A scan only logs a link it could not write, so two scans that both failed
-    // to would compare as equal.
-    for (kind, what) in [(0, "playlist's members"), (2, "video's versions")] {
-        assert!(
-            links.iter().any(|link| link.ends_with(&format!(" {kind}"))),
-            "no {what} are linked"
-        );
-    }
     rows.extend(links);
     rows
 }
@@ -245,6 +253,21 @@ fn folder_refresh(target: ScanTarget) -> LaneRefresh {
     }
 }
 
+/// An Identify → Apply on a folder, which refreshes it in full.
+fn identify(target: ScanTarget) -> LaneRefresh {
+    LaneRefresh {
+        options: MetadataRefreshOptions {
+            metadata_refresh_mode: MetadataRefreshMode::FullRefresh,
+            image_refresh_mode: MetadataRefreshMode::FullRefresh,
+            replace_all_metadata: true,
+            search_result: Some(RemoteSearchResult::default()),
+            is_automated: false,
+            ..MetadataRefreshOptions::default()
+        },
+        ..folder_refresh(target)
+    }
+}
+
 /// A lane that hands out the refreshes of `folders` one after another, the
 /// first the `at`-th time the scan asks for one, after making `change`.
 struct FolderAt<'a> {
@@ -252,7 +275,11 @@ struct FolderAt<'a> {
     asked: AtomicUsize,
     change: Box<dyn Fn() + Send + Sync + 'a>,
     folders: Mutex<VecDeque<LaneRefresh>>,
-    /// An item refresh that arrives as the first folder's is handed out.
+    /// Whether it hands the folders out with the item refreshes, as an
+    /// Identify's folder is: wherever a scan asks at all.
+    identify: bool,
+    /// An item refresh, or an Identify, that arrives as the first folder's is
+    /// handed out.
     item: Mutex<Option<LaneRefresh>>,
     /// An item edited over the API then.
     edited: Mutex<Option<Uuid>>,
@@ -267,10 +294,38 @@ impl<'a> FolderAt<'a> {
             asked: AtomicUsize::new(0),
             change: Box::new(change),
             folders: Mutex::new(refreshes.collect()),
+            identify: false,
             item: Mutex::new(None),
             edited: Mutex::new(None),
             served: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The same for an Identify of `folder`.
+    fn identify(
+        at: usize,
+        root: &Path,
+        folder: &str,
+        change: impl Fn() + Send + Sync + 'a,
+    ) -> Self {
+        Self {
+            identify: true,
+            folders: Mutex::new([identify(target(root, folder))].into()),
+            ..Self::new(at, root, &[], change)
+        }
+    }
+
+    /// The first folder's refresh the `at`-th time it is called, the next one
+    /// each time after.
+    fn hand_out(&self) -> Option<LaneRefresh> {
+        let asked = self.asked.fetch_add(1, Ordering::SeqCst);
+        if asked < self.at {
+            return None;
+        }
+        if asked == self.at {
+            (self.change)();
+        }
+        self.folders.lock().expect("folders").pop_front()
     }
 
     fn served(&self) -> Vec<(u64, Result<ScanOutcome, String>)> {
@@ -285,20 +340,21 @@ impl<'a> FolderAt<'a> {
 
 impl PriorityLane for FolderAt<'_> {
     fn next(&self) -> Option<LaneRefresh> {
+        if self.identify {
+            return self.hand_out();
+        }
         self.handed_out()
             .then(|| self.item.lock().expect("item").take())
             .flatten()
     }
 
+    fn next_item(&self) -> Option<LaneRefresh> {
+        let mut item = self.item.lock().expect("item");
+        item.take_if(|refresh| self.handed_out() && matches!(refresh.target, ScanTarget::Items(_)))
+    }
+
     fn next_folder(&self, _: &MetadataRefreshOptions) -> Option<LaneRefresh> {
-        let asked = self.asked.fetch_add(1, Ordering::SeqCst);
-        if asked < self.at {
-            return None;
-        }
-        if asked == self.at {
-            (self.change)();
-        }
-        self.folders.lock().expect("folders").pop_front()
+        (!self.identify).then(|| self.hand_out()).flatten()
     }
 
     fn edited(&self) -> Vec<Uuid> {
@@ -411,6 +467,128 @@ async fn a_folder_refreshed_anywhere_in_a_scan_ends_as_a_plain_scan_leaves_it(
             (0, 0, 0),
             "at {at}: {quiet:?}"
         );
+        assert_rows(at, &expected, &stored(&db).await);
+    }
+}
+
+/// The scan an Identify is served in.
+#[derive(Debug, Clone, Copy)]
+enum Serving {
+    /// A library validation, which plans two libraries.
+    Validation,
+    /// "Search for missing metadata" on every library.
+    FullRefresh,
+    /// The refresh of the folder the identified one is in.
+    ParentFolder,
+}
+
+/// Wherever in a scan a folder's Identify is served, while the scan lists the
+/// libraries and right before it removes what is gone too, the rows end as
+/// the same scan of the final files leaves them, and the next scan has
+/// nothing to do. The scan may be a library validation, a full refresh or
+/// the refresh of a folder.
+#[rstest::rstest]
+#[case::show("tv/Bravo", IN_THE_SHOW)]
+#[case::season("tv/Bravo/Season 01", IN_THE_SEASON)]
+#[case::artist("music/Artist", IN_THE_ALBUM)]
+#[case::album("music/Artist/Album", IN_THE_ALBUM)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_identified_anywhere_in_a_scan_ends_as_the_scan_alone_leaves_it(
+    #[case] folder: &str,
+    #[case] change: Change,
+    #[values(Serving::Validation, Serving::FullRefresh, Serving::ParentFolder)] serving: Serving,
+    #[values(false, true)] scanned_before: bool,
+) {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let root: PathBuf = tmp.path().canonicalize().expect("root");
+    let start = async || {
+        lay_out(&root);
+        let (db, scanner) = libraries(&root).await;
+        if scanned_before {
+            scanner.scan_all().await.expect("first scan");
+        }
+        (db, scanner)
+    };
+    let plain = MetadataRefreshOptions::default();
+    let full = MetadataRefreshOptions {
+        metadata_refresh_mode: MetadataRefreshMode::FullRefresh,
+        image_refresh_mode: MetadataRefreshMode::FullRefresh,
+        ..MetadataRefreshOptions::default()
+    };
+    let (options, scanned) = match serving {
+        Serving::Validation => (&plain, ScanTarget::All),
+        Serving::FullRefresh => (&full, ScanTarget::All),
+        Serving::ParentFolder => {
+            let parent = root.join(folder).parent().expect("parent").to_owned();
+            let parent = parent.to_string_lossy().into_owned();
+            (&plain, ScanTarget::Paths(vec![parent]))
+        }
+    };
+
+    let (db, scanner) = start().await;
+    change.make(&root);
+    let cancel = ScanCancel::new();
+    let run = ScanRun::new(options, options, &cancel);
+    scanner.scan_target(&scanned, run).await.expect("alone");
+    // One folder of a library never scanned holds no playlist, or no versions.
+    let expected = if scanned_before || matches!(scanned, ScanTarget::All) {
+        stored(&db).await
+    } else {
+        stored_in_part(&db).await
+    };
+    scanner.scan_all().await.expect("next scan");
+    let settled = stored(&db).await;
+
+    for at in 0.. {
+        let (db, scanner) = start().await;
+        let lane = FolderAt::identify(at, &root, folder, || change.make(&root));
+        scanner
+            .scan_target(&scanned, run.with_lane(&lane))
+            .await
+            .expect("scan");
+        let served = lane.served();
+        if served.is_empty() {
+            assert!(at > 3, "asked only {at} times");
+            break;
+        }
+        assert!(served[0].1.is_ok(), "at {at}: {served:?}");
+        assert_rows(at, &expected, &stored_in_part(&db).await);
+
+        scanner.scan_all().await.expect("next scan");
+        assert_rows(at, &settled, &stored(&db).await);
+    }
+}
+
+/// An Identify that arrives while another folder's refresh runs inside a scan
+/// waits for that refresh, so that the scan can leave its folder to it too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_identified_while_another_is_refreshed_inside_a_scan_ends_as_a_plain_scan_leaves_it()
+ {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let root: PathBuf = tmp.path().canonicalize().expect("root");
+    let options = MetadataRefreshOptions::default();
+    lay_out(&root);
+    IN_THE_SHOW.make(&root);
+    let (db, scanner) = libraries(&root).await;
+    scanner.scan_all().await.expect("plain scan");
+    let expected = stored(&db).await;
+
+    for at in 0.. {
+        lay_out(&root);
+        let (db, scanner) = libraries(&root).await;
+        scanner.scan_all().await.expect("first scan");
+        let lane = FolderAt::new(at, &root, &["tv/Alpha"], || IN_THE_SHOW.make(&root));
+        *lane.item.lock().expect("item") = Some(LaneRefresh {
+            key: 2,
+            ..identify(target(&root, "tv/Bravo"))
+        });
+        scan_with(&scanner, &options, &lane).await;
+        let served = lane.served();
+        if served.is_empty() {
+            assert!(at > BEFORE.len(), "asked only {at} times");
+            break;
+        }
+        assert_eq!(served.len(), 2, "at {at}: {served:?}");
         assert_rows(at, &expected, &stored(&db).await);
     }
 }
@@ -570,6 +748,9 @@ struct StopsRefresh<'a> {
 
 impl PriorityLane for StopsRefresh<'_> {
     fn next(&self) -> Option<LaneRefresh> {
+        None
+    }
+    fn next_item(&self) -> Option<LaneRefresh> {
         if self.lane.handed_out() && self.lane.served().is_empty() {
             let left = self.left.load(Ordering::SeqCst);
             self.left.store(left.saturating_sub(1), Ordering::SeqCst);

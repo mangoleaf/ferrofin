@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # The Ferrofin stage of a round-trip route, sourced by run.sh: adopt a fresh copy of the fixture, scan it,
 # set up Live TV on the tuner and guide livetv.py writes into the route (mounted at /livetv, as for Jellyfin),
-# run the usage stage (usage.py, which captures Ferrofin's answers as the route's oracle) and stop. The scale
-# route only adopts it, waits for its startup tasks and stops: its 40,000 clones' files are hard links to their
-# templates' (scale.py), so a scan re-identifies and re-extracts every clone, which measures the fixture, not the
-# way back (the adoption gate scans it neither). The native route has no fixture: its source is Ferrofin's first
+# run the usage stage (usage.py, which captures Ferrofin's answers as the route's oracle), make a backup beside one of
+# Jellyfin's (backups.py create) and stop. The scale route only adopts it, waits for its startup tasks and stops: its
+# 40,000 clones' files are hard links to their templates' (scale.py), so a scan re-identifies and re-extracts every
+# clone, which measures the fixture, not the way back (the adoption gate scans it neither). The native route has no fixture: its source is Ferrofin's first
 # start on an empty directory, seeded as each fixture's Jellyfin is and given the traps of native.py, with
 # native.py's decoy written once it stops; its database is Ferrofin's own ferrofin.db, which data/jellyfin.db links
 # to for the checks, written for the layout every other copy has. A route that goes through PostgreSQL moves its
@@ -120,6 +120,8 @@ ferrofin_stage() {
       python3 "$HERE/usage.py" --base-url "$url" --data-dir "$dst/ferrofin" --oracle-out "$dst/oracle.txt"
     [ -s "$dst/oracle.txt" ] || [ "$mark_from" != "${#why[@]}" ] || why+=("the usage stage wrote no answers")
     mark Ferrofin "usage stage, then Ferrofin's answers"
+    check reasons python3 "$HERE/backups.py" create --base-url "$url" --data-dir "$dst/ferrofin"
+    mark Ferrofin "a backup of its own beside one shaped as Jellyfin's"
     [ -z "$database" ] || { connected_to_postgres; as_on_sqlite; }
   fi
   ferrofin_stop ferrofin.log

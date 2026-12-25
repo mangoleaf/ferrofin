@@ -1607,7 +1607,7 @@ async fn export_jellyfin_reports_every_ferrofin_table_and_leaves_jellyfins_schem
     );
     assert!(
         report.contains(
-            "Backups and scheduled tasks:\n  1 backup archive in data/backups made by Ferrofin: left out of the copy; those Jellyfin made are copied. Jellyfin cannot restore Ferrofin's backups, and each holds a whole database and Ferrofin's settings, with password hashes, tokens and passwords. They stay in Ferrofin's data directory: whoever deletes that directory deletes them.\n  Scheduled tasks: "
+            "Backups and scheduled tasks:\n  1 backup archive in data/backups made by Ferrofin: left out of the copy; those Jellyfin made are copied. Jellyfin cannot restore Ferrofin's backups, and they can hold a whole database and Ferrofin's settings, with password hashes, tokens and passwords. They stay in Ferrofin's data directory: whoever deletes that directory deletes them.\n  Scheduled tasks: "
         ),
         "{report}"
     );
@@ -1844,7 +1844,7 @@ async fn export_jellyfin_writes_live_tv_and_plugin_settings() {
         "  Settings written for Jellyfin in plugins/configurations: TMDb, LDAP-Auth.\n",
         "  LDAP-Auth: 1 link from directory uids to users in its settings;",
         "  Kept as Jellyfin left them before adoption, as Ferrofin never held settings for them: the settings of Intro Skipper.\n",
-        "  No Jellyfin counterpart, so nothing in Jellyfin would read their settings, which can hold passwords and keys, and they are left out of the copy: a WASM plugin (5f0e8d1c-0000-4000-8000-000000000001).\n",
+        "  No Jellyfin counterpart, so nothing in Jellyfin would read their settings or the data they stored, which can hold passwords and keys, and both are left out of the copy: a WASM plugin (5f0e8d1c-0000-4000-8000-000000000001).\n",
     ] {
         assert!(report.contains(line), "{line}\nnot in:\n{report}");
     }
@@ -1856,10 +1856,10 @@ async fn export_jellyfin_writes_live_tv_and_plugin_settings() {
     );
 }
 
-/// Each plugin's own settings, those of a plugin with no counterpart too
-/// (gl-2301), and the task results are left out of the copy: Jellyfin reads none
-/// of them, they can hold a secret, and a later adoption by Ferrofin would read
-/// them over what Jellyfin kept (gl-1949). The task triggers are copied.
+/// Each plugin's own settings, those of a plugin with no counterpart and what it
+/// stored too (gl-2301), and the task results are left out of the copy: Jellyfin
+/// reads none of them, they can hold a secret, and a later adoption by Ferrofin
+/// would read them over what Jellyfin kept (gl-1949). The task triggers are copied.
 #[tokio::test]
 async fn export_jellyfin_leaves_out_the_plugins_own_settings() {
     let scratch = tempfile::tempdir().unwrap();
@@ -1869,6 +1869,15 @@ async fn export_jellyfin_leaves_out_the_plugins_own_settings() {
     for file in ["config.json", "private.json"] {
         let secret = format!(r#"{{"ClientSecret":"{BIND_PASSWORD}"}}"#);
         std::fs::write(sso.join(file), secret).unwrap();
+    }
+    // The first has settings too, the second has none.
+    let stores = [
+        "plugins/5f0e8d1c-0000-4000-8000-000000000001.state.json",
+        "plugins/5f0e8d1c-0000-4000-8000-000000000002.state.json",
+    ];
+    std::fs::create_dir_all(source.join("plugins")).unwrap();
+    for store in stores {
+        std::fs::write(source.join(store), BIND_PASSWORD).unwrap();
     }
     let out = scratch.path().join("out");
 
@@ -1896,6 +1905,8 @@ async fn export_jellyfin_leaves_out_the_plugins_own_settings() {
             "config/plugins/67a29a1d-e02b-4aaa-bba0-4b2275e765d0/private.json",
             false,
         ),
+        (stores[0], false),
+        (stores[1], false),
         ("task_results.json", false),
         ("config/task_triggers.json", true),
     ] {
@@ -1916,6 +1927,13 @@ async fn export_jellyfin_leaves_out_the_plugins_own_settings() {
         holding,
         [Path::new("plugins/configurations/LDAP-Auth.xml")],
         "the bind password is only in the settings written for Jellyfin"
+    );
+    let report = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        report.contains(
+            ": Single Sign-On, a WASM plugin (5f0e8d1c-0000-4000-8000-000000000001), a WASM plugin (5f0e8d1c-0000-4000-8000-000000000002).\n"
+        ),
+        "{report}"
     );
 }
 

@@ -6,9 +6,10 @@
 #   Ferrofin   IMAGE (default ferrofin:bench) adopts the copy and scans it, the usage stage runs (usage.py:
 #              watch state, accounts, a device, an API key, display preferences, playlists, collections,
 #              libraries, a metadata edit, an image, settings, deletes and a removed share; README.md) and captures
-#              Ferrofin's answers (answers.py) once its closing library scan has completed, and Ferrofin
-#              is stopped. Checks: ready; boot log (generation, migrations, no ERROR); the scan completes;
-#              the usage stage; a clean stop. A route that goes through PostgreSQL (routes.sh) copies an adopted
+#              Ferrofin's answers (answers.py) once its closing library scan has completed, it makes a backup
+#              beside one shaped as Jellyfin's (backups.py), and Ferrofin is stopped. Checks: ready; boot log
+#              (generation, migrations, no ERROR); the scan completes; the usage stage; the backup; a clean
+#              stop. A route that goes through PostgreSQL (routes.sh) copies an adopted
 #              database there after the first scan, with `ferrofin-server database copy`, or creates its own
 #              there, and does the rest there (stage_postgres.sh).
 #   Export     `ferrofin-server export-jellyfin` from IMAGE, in a container of its own, writes what
@@ -17,7 +18,8 @@
 #              completes; every path the exported database stores resolves in it, in that layout, and
 #              none lies under the directory Ferrofin ran at (checks_paths.py stored); its database has
 #              Jellyfin's schema and nothing of Ferrofin's, and its loss report names every table of
-#              Ferrofin's that held rows, with its count (checks_db.py export).
+#              Ferrofin's that held rows, with its count (checks_db.py export); it holds the backup shaped as
+#              Jellyfin's and not Ferrofin's own (backups.py exported).
 #   Jellyfin   the Jellyfin release UPSTREAM_TAG names (jellyfin/jellyfin:<minor>, or --jellyfin-image)
 #              boots on the export, in the layout the route returns to (stage_jellyfin.sh). Checks: ready within
 #              ROUNDTRIP_READY_TIMEOUT; every migration it began finished (a failure names the migration and its
@@ -29,8 +31,8 @@
 #              back: users and their logins, watch state, devices, API keys, settings, libraries, playlists
 #              and collections, a direct play, and more; it serves every image, chapter and profile image,
 #              trickplay tile, external subtitle and attachment its database lists (probes.py, which writes
-#              probes.txt); its library scan completes; it kept every item and the counts by type
-#              (checks_db.py counts), and its answers after the scan equal Ferrofin's too; it stops cleanly,
+#              probes.txt); it lists the backup shaped as its own (backups.py listed); its library scan completes;
+#              it kept every item and the counts by type (checks_db.py counts), and its answers after the scan equal Ferrofin's too; it stops cleanly,
 #              with no unexpected error in the rest of its log; integrity_check and foreign_key_check clean;
 #              every library folder row Ferrofin stopped with is still there after that scan, with its
 #              DateCreated (checks_paths.py libraries). Then it starts again on the same file: ready, no
