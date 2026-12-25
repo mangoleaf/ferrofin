@@ -13,6 +13,8 @@ use crate::sql::{BindKind, BindValue};
 use crate::test_support::postgres::{TestDatabase, TestServer};
 use crate::{Database, JELLYFIN_GENERATIONS, repair_markers};
 
+mod archive;
+
 const BUILD: &str = "v0.0.0-test";
 
 /// How many rows [`fill`] adds to each table.
@@ -1015,7 +1017,7 @@ async fn a_write_to_the_source_during_the_copy_is_noticed() {
     assert_eq!(
         message(copied),
         "the copy is refused: another program wrote to the source while it was copied; stop it, \
-         then run the command again"
+         then try again"
     );
     assert_eq!(
         number(&target.settings, r#"SELECT COUNT(*) FROM "Users""#).await,

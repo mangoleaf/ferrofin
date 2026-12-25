@@ -56,7 +56,6 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 use axum::serve::Listener as _;
-use ferrofin_db::sql::Backend;
 use tower::Layer as _;
 use tower_http::services::ServeDir;
 
@@ -550,9 +549,34 @@ async fn apply_scheduled_restore_off_runtime(
     config: &Config,
 ) -> anyhow::Result<Option<ferrofin_core::backup::RestoreFailure>> {
     let config = config.clone();
-    tokio::task::spawn_blocking(move || apply_scheduled_restore(&config))
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || apply_scheduled_restore(&config, &runtime))
         .await
         .context("the scheduled restore task failed")?
+}
+
+/// Answers on the HTTP port, as a starting server does, while a scheduled restore
+/// fills a PostgreSQL database: for a large library that takes minutes, after
+/// which Kubernetes would have killed a server that answers no liveness probe.
+/// `None` on SQLite, where a restore only moves files, and when the port cannot be
+/// bound, which the bind after the restore reports.
+async fn answer_during_restore(config: &Config) -> Option<Serving> {
+    if config.database.backend == DatabaseBackend::Sqlite {
+        return None;
+    }
+    match bind_http_listeners(config).await {
+        Ok((listeners, addresses, _)) => {
+            tracing::info!(addresses = ?addresses, "answering probes while the backup is restored");
+            Some(Serving::start(
+                listeners.into_iter().map(listen::ServedListener::Plain),
+                &startup::dispatcher(startup::Ready::default()),
+            ))
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "no probe is answered while the backup is restored");
+            None
+        }
+    }
 }
 
 /// Applies a restore scheduled by `POST /Backup/Restore`, before the database
@@ -564,8 +588,12 @@ async fn apply_scheduled_restore_off_runtime(
 /// Jellyfin does: once per process (`Program.cs:138`), and again when a restore
 /// is pending (`BackupService.RestoreBackupAsync`). An API restart with nothing
 /// to restore is not re-checked, as Jellyfin's restart loop is not.
+///
+/// On PostgreSQL the archive's rows go into the database on `runtime`, so the
+/// caller must not be one of its workers.
 fn apply_scheduled_restore(
     config: &Config,
+    runtime: &tokio::runtime::Handle,
 ) -> anyhow::Result<Option<ferrofin_core::backup::RestoreFailure>> {
     static STORAGE_CHECKED: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
@@ -575,11 +603,24 @@ fn apply_scheduled_restore(
     {
         check_storage_capacity(config)?;
     }
-    let backend = match config.database.backend {
-        DatabaseBackend::Sqlite => Backend::Sqlite,
-        DatabaseBackend::Postgres => Backend::Postgres,
+    let applied = match config.database.backend {
+        DatabaseBackend::Sqlite => ferrofin_core::backup::apply_pending_restore(&roots, None),
+        DatabaseBackend::Postgres => {
+            let settings = config.database.postgres()?;
+            let load = |file: &std::path::Path| {
+                tracing::info!("restoring the backup into PostgreSQL: minutes for a large library");
+                let report = runtime.block_on(ferrofin_db::copy::archive::restore(
+                    file,
+                    &settings,
+                    ferrofin_db::copy::Existing::Replace,
+                    ferrofin_health::build_version(),
+                ))?;
+                tracing::info!(rows = report.rows(), "the database is restored");
+                Ok(report)
+            };
+            ferrofin_core::backup::apply_pending_restore(&roots, Some(&load))
+        }
     };
-    let applied = ferrofin_core::backup::apply_pending_restore(&roots, backend);
     Ok(match applied {
         Ok(Some(archive)) => {
             tracing::warn!(archive = %archive.display(), "restored backup");
@@ -609,10 +650,12 @@ fn apply_scheduled_restore(
 }
 
 /// Records a restore that replaced nothing in the activity log: the only durable,
-/// administrator-visible trace of it.
+/// administrator-visible trace of it. Until it is there, the next start on
+/// PostgreSQL finds the restore again.
 async fn record_restore_failure(
     activity: &dyn ferrofin_traits::activity::ActivityManager,
     failure: &ferrofin_core::backup::RestoreFailure,
+    config: &Config,
 ) {
     let entry = ferrofin_traits::activity::ActivityLogCreate {
         name: "Restoring the backup failed".to_owned(),
@@ -621,8 +664,11 @@ async fn record_restore_failure(
         severity: ferrofin_model::activity::LogLevel::Error,
         ..Default::default()
     };
-    if let Err(error) = activity.create_entry(entry).await {
-        tracing::warn!(%error, "could not record the failed restore in the activity log");
+    match activity.create_entry(entry).await {
+        Ok(()) => ferrofin_core::backup::forget_failed_restore(&boot_tree_roots(config)),
+        Err(error) => {
+            tracing::warn!(%error, "could not record the failed restore in the activity log");
+        }
     }
 }
 
@@ -652,7 +698,12 @@ async fn serve_once(
     // after it.
     let restore_pending = ferrofin_core::backup::restore_pending(&boot_tree_roots(config));
     let early_restore = if restore_pending {
-        Some(apply_scheduled_restore_off_runtime(config).await?)
+        let answering = answer_during_restore(config).await;
+        let failure = apply_scheduled_restore_off_runtime(config).await?;
+        if let Some(answering) = answering {
+            answering.close().await;
+        }
+        Some(failure)
     } else {
         None
     };
@@ -730,7 +781,7 @@ async fn serve_once(
         .context("failed to assemble application state")?;
     boot_stage(started, "app state wired");
     if let Some(failure) = &restore_failure {
-        record_restore_failure(wired.state.activity.as_ref(), failure).await;
+        record_restore_failure(wired.state.activity.as_ref(), failure, config).await;
     }
 
     // Fresh-install seeding: on a database with no users, create the configured
@@ -1336,6 +1387,12 @@ impl Serving {
                     .await
             });
         }
+    }
+
+    /// Closes the listeners, so that their addresses can be bound again, and each
+    /// connection after the request it is on.
+    async fn close(mut self) {
+        self.servers.shutdown().await;
     }
 
     /// Serves until the shutdown trigger fires and the drain completes — or
@@ -2268,23 +2325,6 @@ mod tests {
         assert_eq!(scans.load(Ordering::SeqCst), 1, "no change since");
         listener(&save(false));
         assert_eq!(scans.load(Ordering::SeqCst), 2, "cleared: one more scan");
-    }
-
-    /// A restore that is pending when a server on PostgreSQL starts is refused: the
-    /// configured backend is the one that decides.
-    #[test]
-    fn a_pending_restore_is_refused_on_postgres() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let mut config = crate::config::Config::test_stub(tmp.path());
-        config.database.backend = crate::config::DatabaseBackend::Postgres;
-        let backups = config.data_dir.join("data/backups");
-        std::fs::create_dir_all(&backups).expect("backups folder");
-        std::fs::write(backups.join("restore-pending"), "any.zip").expect("marker");
-
-        let refused = super::apply_scheduled_restore(&config)
-            .expect("the server starts all the same")
-            .expect("refused");
-        assert!(refused.to_string().contains("PostgreSQL"), "{refused}");
     }
 
     /// gl-1123: only an API restart that no signal raced restarts the host and

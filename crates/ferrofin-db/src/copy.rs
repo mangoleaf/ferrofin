@@ -1,5 +1,6 @@
 //! `ferrofin-server database copy`: every row of an install's database, from
-//! the SQLite file to a PostgreSQL database or back.
+//! the SQLite file to a PostgreSQL database or back. A backup of a server on
+//! PostgreSQL and its restore copy the same way ([`archive`]).
 //!
 //! The source is only read. The target gets everything or nothing: PostgreSQL
 //! in one transaction, SQLite as a file of another name that gets the
@@ -35,6 +36,7 @@ use side::{Batch, Shape};
 use tables::Table;
 use value::Digest;
 
+pub mod archive;
 mod side;
 mod tables;
 mod value;
@@ -51,6 +53,17 @@ const APPLICATION: &str = "Ferrofin database copy";
 /// harmless holder is autovacuum, which gives way after PostgreSQL's
 /// `deadlock_timeout`, one second.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
+
+/// How long a restore waits for the connections of a server to its database to
+/// end before it gives up. Those of the server that restarted for the restore
+/// end within moments; those of another server do not end at all.
+const SERVERS_END: Duration = Duration::from_secs(5);
+
+/// Takes the limits off that a provider or an administrator may have set for
+/// short requests: a copy is one long transaction, which waits for the other
+/// database in between.
+const NO_LIMITS: &str = "SET statement_timeout = 0; SET transaction_timeout = 0;
+     SET idle_in_transaction_session_timeout = 0";
 
 /// How long an index entry can be: a third of an 8 KiB page, `BTMaxItemSize` in
 /// PostgreSQL. A longer value fits only if it compresses to less.
@@ -76,6 +89,17 @@ const JELLYFIN_TABLES: [(&str, &str); 2] = [
 /// The table that records an adoption from Jellyfin. On SQLite only an adopted
 /// database has it; on PostgreSQL every one does.
 const ADOPTION: &str = "FerrofinAdoption";
+
+/// What becomes of the rows a PostgreSQL database holds before it is filled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Existing {
+    /// The database has to be empty: without tables, or with none but the rows
+    /// the migrations insert. Any other is refused.
+    Refuse,
+    /// The new rows take the place of all those in Ferrofin's tables. Other
+    /// tables in the schema are left alone.
+    Replace,
+}
 
 /// What a copy did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -109,8 +133,8 @@ impl CopyReport {
 /// [`DbError::CopyRefused`] with the reason, [`DbError::CopyFailed`] with the
 /// row, [`DbError::CopyDiffers`] with the tables, [`DbError::Postgres`] when
 /// `target` cannot be connected to, or a database error. The target is then as
-/// it was, unless the error names the final commit: when the connection is lost
-/// there, nothing says whether it was done.
+/// it was. Only after a [`DbError::CopyUnconfirmed`] nothing says whether it
+/// holds the copy.
 pub async fn sqlite_to_postgres(
     source: &Path,
     target: &PostgresSettings,
@@ -119,18 +143,43 @@ pub async fn sqlite_to_postgres(
     // Before anything opens the file, which would drop this process's locks.
     refusal::not_in_use(source).map_err(refused_too)?;
     refusal::wal(&with_suffix(source, "-wal")).map_err(refused_too)?;
+    fill(source, target, Existing::Refuse, |records| {
+        refusal::judge(records, build).map(drop)
+    })
+    .await
+}
+
+/// Copies the database file `source` into the PostgreSQL database `target`
+/// names, in one transaction, once `judge` has accepted what the file records.
+///
+/// # Errors
+/// As [`sqlite_to_postgres`].
+async fn fill(
+    source: &Path,
+    target: &PostgresSettings,
+    existing: Existing,
+    judge: impl FnOnce(&Records) -> std::result::Result<(), String>,
+) -> Result<CopyReport> {
     let mut watch = open(source).await?;
     let before = data_version(&mut watch).await?;
     let mut file = open(source).await?;
     let mut reading = file.begin_with("BEGIN").await?;
-    refusal::database(&mut reading, build)
+    refusal::consistent(&mut reading)
         .await
         .map_err(refused_too)?;
-
-    let mut conn = connect(target).await?;
-    let mut writing = conn.begin_with("BEGIN").await?;
-    prepare(&mut writing).await.map_err(waited)?;
+    let records = Records::read(&mut Side::Sqlite(&mut reading)).await?;
+    judge(&records).map_err(|reason| refused_too(DbError::ExportRefused { reason }))?;
     let from = Side::Sqlite(&mut reading).shape().await?;
+
+    let servers_end = match existing {
+        Existing::Refuse => Duration::ZERO,
+        Existing::Replace => SERVERS_END,
+    };
+    let mut conn = connect(target, servers_end).await?;
+    let mut writing = conn.begin_with("BEGIN").await?;
+    prepare(&mut writing, &from, existing)
+        .await
+        .map_err(waited)?;
     for (name, create) in JELLYFIN_TABLES {
         if from.contains_key(name) {
             Side::Postgres(&mut writing)
@@ -138,7 +187,10 @@ pub async fn sqlite_to_postgres(
                 .await?;
         }
     }
-    let to = Side::Postgres(&mut writing).shape().await?;
+    let mut to = Side::Postgres(&mut writing).shape().await?;
+    if existing == Existing::Replace {
+        to.retain(|table, _| is_own(table, &from));
+    }
     let tables = tables::read(&mut writing, &shared(&from, &to)).await?;
     let (mut source_side, mut target_side) =
         (Side::Sqlite(&mut reading), Side::Postgres(&mut writing));
@@ -147,21 +199,18 @@ pub async fn sqlite_to_postgres(
     prove(&mut target_side, &tables, &survey.digests).await?;
     if data_version(&mut watch).await? != before {
         return Err(refused(
-            "another program wrote to the source while it was copied; stop it, then run the \
-             command again"
+            "another program wrote to the source while it was copied; stop it, then try again"
                 .to_owned(),
         ));
     }
-    writing
-        .commit()
-        .await
-        .map_err(|source| DbError::CopyFailed {
-            place:
-                "the final commit, so the target holds the whole copy or none of it; the command, \
-                run again, says which"
-                    .to_owned(),
+    writing.commit().await.map_err(|source| match source {
+        // The server's own answer: it did not commit.
+        sqlx::Error::Database(_) => DbError::CopyFailed {
+            place: "the final commit".to_owned(),
             source,
-        })?;
+        },
+        source => DbError::CopyUnconfirmed { source },
+    })?;
     // The copy is done, whatever becomes of the connection.
     let _ = conn.close().await;
     Ok(survey.report(&tables, left_out))
@@ -179,7 +228,7 @@ pub async fn postgres_to_sqlite(
     build: &str,
 ) -> Result<CopyReport> {
     refuse_file(target)?;
-    let mut conn = connect(source).await?;
+    let mut conn = connect(source, Duration::ZERO).await?;
     // The locks come before the first query, which is when the transaction
     // starts to see one state of the database.
     let names = Side::Postgres(&mut conn).shape().await?;
@@ -187,7 +236,7 @@ pub async fn postgres_to_sqlite(
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await?;
     lock(&mut reading, &names, "SHARE").await.map_err(waited)?;
-    refuse_servers(&mut reading).await?;
+    refuse_servers(&mut reading, Duration::ZERO).await?;
     let records = Records::read(&mut Side::Postgres(&mut reading)).await?;
     refusal::judge(&records, build).map_err(refused)?;
     let from = Side::Postgres(&mut reading).shape().await?;
@@ -278,7 +327,7 @@ fn waited(error: DbError) -> DbError {
     }
     refused(format!(
         "another program is using the PostgreSQL database, and did not let go of it within {} \
-         seconds; stop it, then run the command again",
+         seconds; stop it, then try again",
         LOCK_WAIT.as_secs()
     ))
 }
@@ -315,8 +364,7 @@ fn refuse_file(target: &Path) -> Result<()> {
         if there || path.is_symlink() {
             return Err(refused(format!(
                 "there is already a database at {} (the file {}); the copy never replaces one. \
-                 Move it away, with its `-wal` and `-shm` files if it has any, then run the \
-                 command again",
+                 Move it away, with its `-wal` and `-shm` files if it has any, then try again",
                 target.display(),
                 path.display()
             )));
@@ -356,16 +404,12 @@ async fn create(path: &Path, source: &Shape, adopted: bool) -> Result<SqliteConn
 
 /// Connects to the PostgreSQL database of a copy and claims it, until the
 /// connection closes: no other copy may use it, no server may start on it, and
-/// none may be running.
-async fn connect(settings: &PostgresSettings) -> Result<PgConnection> {
+/// none may be running, once those that are have had `servers_end` to stop.
+async fn connect(settings: &PostgresSettings, servers_end: Duration) -> Result<PgConnection> {
     let mut conn = crate::postgres::connect_one(settings, APPLICATION).await?;
     let mut side = Side::Postgres(&mut conn);
-    // The other limits are off by default, but a provider or an administrator
-    // may have set them for short requests. The copy is one long transaction,
-    // which waits for the other database in between.
     side.execute(format!(
-        "SET lock_timeout = {}; SET statement_timeout = 0; SET transaction_timeout = 0;
-         SET idle_in_transaction_session_timeout = 0",
+        "SET lock_timeout = {}; {NO_LIMITS}",
         LOCK_WAIT.as_millis()
     ))
     .await?;
@@ -386,27 +430,34 @@ async fn connect(settings: &PostgresSettings) -> Result<PgConnection> {
     conn.lock()
         .await
         .map_err(|error| waited(DbError::Migrate(error)))?;
-    refuse_servers(&mut conn).await?;
+    refuse_servers(&mut conn, servers_end).await?;
     Ok(conn)
 }
 
-/// Refuses a PostgreSQL database that a server is connected to.
-async fn refuse_servers(conn: &mut PgConnection) -> Result<()> {
-    let servers = Side::Postgres(conn)
-        .number(format!(
-            "SELECT COUNT(*) FROM pg_stat_activity
-             WHERE datname = current_database() AND application_name = {}",
-            side::literal(SERVER_NAME)
-        ))
-        .await?;
-    if servers == 0 {
-        return Ok(());
+/// Refuses a PostgreSQL database that a server is still connected to after
+/// `wait`.
+async fn refuse_servers(conn: &mut PgConnection, wait: Duration) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let servers = Side::Postgres(conn)
+            .number(format!(
+                "SELECT COUNT(*) FROM pg_stat_activity
+                 WHERE datname = current_database() AND application_name = {}",
+                side::literal(SERVER_NAME)
+            ))
+            .await?;
+        if servers == 0 {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(refused(
+                "a Ferrofin server is running on the PostgreSQL database; stop it, then try again"
+                    .to_owned(),
+            ));
+        }
+        // Often enough that a server that ends is not waited for much longer.
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    Err(refused(
-        "a Ferrofin server is running on the PostgreSQL database; stop it, then run the command \
-         again"
-            .to_owned(),
-    ))
 }
 
 /// Takes `mode` on every table of `shape`, which holds until the transaction
@@ -421,10 +472,19 @@ async fn lock(conn: &mut PgConnection, shape: &Shape, mode: &str) -> Result<()> 
         .await
 }
 
-/// Brings the empty PostgreSQL database behind `conn` to this build's schema,
-/// in the transaction that also holds the rows, and takes its tables. Refuses
-/// one that holds anything.
-async fn prepare(conn: &mut PgConnection) -> Result<()> {
+/// Whether the PostgreSQL table `table` is Ferrofin's: one that `from`, a SQLite
+/// database at this build's last migration, has, or one that only some have.
+fn is_own(table: &str, from: &Shape) -> bool {
+    from.contains_key(table)
+        || table == ADOPTION
+        || JELLYFIN_TABLES.iter().any(|(name, _)| *name == table)
+}
+
+/// Brings the PostgreSQL database behind `conn` to this build's schema, in the
+/// transaction that also holds the rows, and takes its tables. `existing` says
+/// whether it may hold rows; those of the tables that `from`, the source, may
+/// lack go here.
+async fn prepare(conn: &mut PgConnection, from: &Shape, existing: Existing) -> Result<()> {
     // The server commits without waiting for the disk. The copy must not: its
     // only commit is what the user is told about.
     Side::Postgres(conn)
@@ -432,10 +492,24 @@ async fn prepare(conn: &mut PgConnection) -> Result<()> {
         .await?;
     schema::refuse_foreign_tables(conn).await?;
     schema::MIGRATOR.run(&mut *conn).await?;
-    let shape = Side::Postgres(&mut *conn).shape().await?;
+    let mut shape = Side::Postgres(&mut *conn).shape().await?;
+    if existing == Existing::Replace {
+        shape.retain(|table, _| is_own(table, from));
+    }
     lock(conn, &shape, "ACCESS EXCLUSIVE").await?;
     // One can have started before the lock.
-    refuse_servers(conn).await?;
+    refuse_servers(conn, Duration::ZERO).await?;
+    if existing == Existing::Replace {
+        let [(history, _), (locked, _)] = JELLYFIN_TABLES;
+        return Side::Postgres(conn)
+            .execute(format!(
+                "TRUNCATE {}; DROP TABLE IF EXISTS {}, {}",
+                quoted(ADOPTION),
+                quoted(history),
+                quoted(locked)
+            ))
+            .await;
+    }
     let mut side = Side::Postgres(conn);
     for table in shape.keys() {
         let seeds: Vec<String> = schema::SEEDED_ROWS
@@ -512,8 +586,8 @@ async fn compare_shapes(source: &mut Side<'_>, from: &Shape, to: &Shape) -> Resu
         return Err(refused(format!(
             "the source holds data that is not Ferrofin's and that the copy would lose: {}. A \
              Jellyfin plugin can have made it; Ferrofin does not read it. Back the database up, \
-             remove what is listed with `DROP TABLE` or `ALTER TABLE … DROP COLUMN`, then run the \
-             command again",
+             remove what is listed with `DROP TABLE` or `ALTER TABLE … DROP COLUMN`, then try \
+             again",
             lost.join(", ")
         )));
     }
@@ -634,7 +708,7 @@ async fn survey(source: &mut Side<'_>, tables: &[Table]) -> Result<Survey> {
         .collect();
     Err(refused(format!(
         "the source holds values that the target cannot store. {}. Correct them in the source, then \
-         run the command again",
+         try again",
         found.join("; ")
     )))
 }
@@ -685,11 +759,7 @@ async fn transfer(
     tables: &[Table],
 ) -> Result<Survey> {
     let survey = survey(source, tables).await?;
-    for table in tables.iter().rev() {
-        target
-            .execute(format!("DELETE FROM {}", quoted(&table.name)))
-            .await?;
-    }
+    target.empty(tables).await?;
     for table in tables {
         load(source, target, table).await?;
         let last = source.last_ids(table).await?;

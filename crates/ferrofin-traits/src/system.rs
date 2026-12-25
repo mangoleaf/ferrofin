@@ -58,10 +58,18 @@ pub trait SystemManager: Send + Sync {
     ///
     /// The default writes nothing, for implementations without a database, so
     /// a backup that selects the database fails on them; the server's
-    /// implementation snapshots the live SQLite file.
+    /// implementation snapshots the live database into a SQLite file.
     async fn snapshot_database(&self, dest: &std::path::Path) -> Result<(), ServiceError> {
         let _ = dest;
         Ok(())
+    }
+
+    /// The bytes the database's tables and indexes take on a PostgreSQL server,
+    /// which the backup's free-space check reads, and 0 on SQLite.
+    ///
+    /// The default is 0, for implementations without a database.
+    async fn postgres_table_bytes(&self) -> Result<i64, ServiceError> {
+        Ok(0)
     }
 
     /// The free space, in bytes, of the filesystem holding `path`:

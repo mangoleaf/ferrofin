@@ -7,6 +7,9 @@ use std::time::Duration;
 
 use ferrofin_server::config::{Cli, Config, OFFLINE_PROVIDER_URL, ProviderEndpoints};
 
+#[cfg(unix)]
+#[path = "support/binary.rs"]
+mod binary;
 #[path = "support/boot.rs"]
 mod boot;
 
@@ -825,25 +828,17 @@ async fn start_binary(
     client: &reqwest::Client,
     data_dir: &std::path::Path,
     log: &std::path::Path,
-) -> (KillOnDrop, String) {
+) -> (binary::Child, String) {
     let (port, name) = (free_port(), unique_name("ferrofin-killed-restore"));
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ferrofin-server"));
-    for (key, _) in std::env::vars_os() {
-        if key.to_string_lossy().starts_with("FERROFIN_") {
-            command.env_remove(key);
-        }
-    }
-    // It would decide what is logged.
-    command.env_remove("RUST_LOG");
     let output = std::fs::File::create(log).expect("log");
-    let mut server = KillOnDrop(
-        command
-            .arg("--data-dir")
-            .arg(data_dir)
+    let mut server = binary::Child(
+        binary::ferrofin(data_dir)
             .args(["--bind", "127.0.0.1", "--port", &port.to_string()])
             .env("FERROFIN_SERVER_NAME", &name)
             .env("FERROFIN_ADMIN_USER", ADMIN_USER)
             .env("FERROFIN_ADMIN_PASSWORD", ADMIN_PASSWORD)
+            // It would decide what is logged.
+            .env_remove("RUST_LOG")
             .stderr(output.try_clone().expect("log"))
             .stdout(output)
             .spawn()
@@ -861,18 +856,6 @@ async fn start_binary(
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     (server, base)
-}
-
-/// A process that gets a `SIGKILL` when this is dropped.
-#[cfg(unix)]
-struct KillOnDrop(std::process::Child);
-
-#[cfg(unix)]
-impl Drop for KillOnDrop {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
 }
 
 /// A restore that is killed while it extracts the archive has replaced nothing. The

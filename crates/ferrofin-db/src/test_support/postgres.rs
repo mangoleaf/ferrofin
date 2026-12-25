@@ -280,15 +280,16 @@ impl TestDatabase {
         Database::on_postgres(self.connect().await)
     }
 
-    /// Every table with a hash of its rows, to see what a server wrote.
+    /// Every table with a hash of its rows, to see what a server wrote. Two
+    /// databases with the same rows have the same hashes.
     ///
     /// # Panics
     /// When the tables cannot be read.
     pub async fn table_hashes(&self) -> BTreeMap<String, String> {
         let hashes: Vec<(String, String)> = sqlx::query_as(
             "SELECT table_name::text,
-                    md5(query_to_xml(format('SELECT t.* FROM %I t ORDER BY t::text', table_name),
-                                     true, false, '')::text)
+                    md5(query_to_xml(format('SELECT t.* FROM %I t ORDER BY t::text COLLATE \"C\"',
+                                            table_name), true, false, '')::text)
              FROM information_schema.tables WHERE table_schema = 'public'",
         )
         .fetch_all(&self.connect().await.read)

@@ -111,8 +111,9 @@ pub enum DbError {
         changed: Vec<String>,
     },
 
-    /// A database copy (`ferrofin-server database copy`) refused to run; the
-    /// reason names why. The target is as it was.
+    /// A database copy (`ferrofin-server database copy`, or a backup or its
+    /// restore on PostgreSQL) refused to run; the reason names why. The target is
+    /// as it was.
     #[error("the copy is refused: {reason}")]
     CopyRefused {
         /// What would have made the copy unsafe, incomplete or wrong.
@@ -126,6 +127,16 @@ pub enum DbError {
         /// or the step.
         place: String,
         /// What the database said.
+        source: sqlx::Error,
+    },
+
+    /// The connection was lost while a database copy was being committed.
+    #[error(
+        "the connection was lost at the final commit, so the target holds everything or nothing of \
+         the copy, and doing it again settles which: {source}"
+    )]
+    CopyUnconfirmed {
+        /// How the connection was lost.
         source: sqlx::Error,
     },
 
