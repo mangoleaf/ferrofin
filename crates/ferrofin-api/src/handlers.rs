@@ -9057,6 +9057,10 @@ pub const VERIFIED: &[Verified] = &[
             "Moving down past a member hidden from the caller lands at the index asked for; \
          upstream anchors on the list before the entry is taken out \
          (DetermineAdjustedIndex) and lands one place short. Jellyfin bug not ported.",
+            "An entry moved behind another entry of the same item lands at the index asked \
+         for; upstream looks the entry to put it behind up by its item id (children.FindIndex) \
+         and finds the first of that item. So in [A, B, A, C, D] the first A moved to 3 gives \
+         [B, A, A, C, D] there and [B, A, C, A, D] here. Jellyfin bug not ported.",
             "A negative index moves the entry to the start; upstream anchors on the caller's \
          first member (Math.Max(newIndex - 1, 0)) and, with every member visible, inserts the \
          entry at 1 (DetermineAdjustedIndex(0, -1)) once it is out of the list. So in \

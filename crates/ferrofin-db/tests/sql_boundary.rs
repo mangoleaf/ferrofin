@@ -673,6 +673,11 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         "runs `database copy`, from a SQLite file and back",
     ),
     (
+        "apps/ferrofin-server/tests/postgres_playlists_collections.rs",
+        1,
+        COMPARES,
+    ),
+    (
         "apps/ferrofin-server/tests/request_statements.rs",
         1,
         "matches the text of the statements SQLite runs",
