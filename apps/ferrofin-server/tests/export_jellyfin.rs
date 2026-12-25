@@ -1844,7 +1844,7 @@ async fn export_jellyfin_writes_live_tv_and_plugin_settings() {
         "  Settings written for Jellyfin in plugins/configurations: TMDb, LDAP-Auth.\n",
         "  LDAP-Auth: 1 link from directory uids to users in its settings;",
         "  Kept as Jellyfin left them before adoption, as Ferrofin never held settings for them: the settings of Intro Skipper.\n",
-        "  No Jellyfin counterpart, so their settings are not carried: a WASM plugin (5f0e8d1c-0000-4000-8000-000000000001).\n",
+        "  No Jellyfin counterpart, so nothing in Jellyfin would read their settings, which can hold passwords and keys, and they are left out of the copy: a WASM plugin (5f0e8d1c-0000-4000-8000-000000000001).\n",
     ] {
         assert!(report.contains(line), "{line}\nnot in:\n{report}");
     }
