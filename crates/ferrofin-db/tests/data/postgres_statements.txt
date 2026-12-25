@@ -200,7 +200,7 @@ UPDATE "BaseItems" SET "ParentId" = $2, "TopParentId" = $1 WHERE "Id" = $1 AND (
 UPDATE "BaseItems" SET "Type" = $3 WHERE "Id" = $1 AND "Type" = $2
 UPDATE "BaseItems" SET "Path" = $2, "ParentId" = $3, "TopParentId" = $1, "DateCreated" = $4, "DateModified" = $5, "DateLastSaved" = $6, "DateLastRefreshed" = NULL WHERE "Id" = $1
 UPDATE "BaseItems" SET "Path" = $2, "TopParentId" = $1 WHERE "Id" = $1
-SELECT "Id" FROM "BaseItems" WHERE "Type" = $1 AND "CleanName" = $2 LIMIT 1
+SELECT "Id" FROM "BaseItems" WHERE "Type" = $1 AND "CleanName" = $2 ORDER BY CASE WHEN "Type" = 'MediaBrowser.Controller.Entities.Audio.MusicArtist' THEN "ParentId" IS NULL END NULLS FIRST, CASE WHEN "Type" = 'MediaBrowser.Controller.Entities.Audio.MusicArtist' THEN "SortName" END NULLS FIRST, "FerrofinSeq" NULLS FIRST LIMIT 1
 UPDATE "BaseItems" SET "ParentId" = $2, "TopParentId" = $2 WHERE "Type" = $1 AND "ParentId" IS NULL AND "TopParentId" IS NULL AND "Id" <> $2
 WITH RECURSIVE "chain"("ItemId", "ParentItemId") AS ( SELECT "Id", "ParentId" FROM "BaseItems" WHERE ("Id" = $1 OR ("ParentId" = $1 AND "Type" = $2)) AND "ParentId" IS NOT NULL UNION SELECT c."ItemId", p."ParentId" FROM "chain" c JOIN "BaseItems" p ON p."Id" = c."ParentItemId" WHERE p."ParentId" IS NOT NULL) INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") SELECT "ItemId", "ParentItemId" FROM "chain" WHERE "ParentItemId" IN (SELECT "Id" FROM "BaseItems") ON CONFLICT DO NOTHING
 SELECT "Id", "Name", "CleanName" FROM "BaseItems" WHERE "Name" IS NOT NULL AND "Name" <> '' AND "Id" > $1 AND NOT ($3 AND "Id" = $4) ORDER BY "Id" NULLS FIRST LIMIT $2
@@ -317,7 +317,7 @@ UPDATE "BaseItems" SET "PrimaryVersionId" = $2, "PresentationUniqueKey" = $3 WHE
 SELECT "ChildId", "ChildType" FROM "LinkedChildren" WHERE "ParentId" = $1 ORDER BY "SortOrder" NULLS FIRST
 DELETE FROM "LinkedChildren" WHERE "ParentId" = $1
 INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType") VALUES ($1, $2, $3, $4)
-SELECT "Id" FROM "BaseItems" WHERE "Path" IN ($1, $2) ORDER BY "DateCreated" DESC NULLS LAST, "BaseItems"."FerrofinSeq" LIMIT 1
+SELECT "Id" FROM "BaseItems" WHERE "Path" IN ($1, $2) ORDER BY "DateCreated" DESC NULLS LAST, "SortName" NULLS FIRST, "FerrofinSeq" NULLS FIRST LIMIT 1
 DELETE FROM "LinkedChildren" WHERE "ParentId" = $1 AND "ChildType" IN (2, 3)
 INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType") VALUES ($1, $2, $3, $4)
 DELETE FROM "LinkedChildren" WHERE "ParentId" = $1 AND "ChildId" = $2 AND "ChildType" IN (2, 3)
@@ -325,7 +325,7 @@ SELECT 1 FROM "BaseItems" WHERE "Id" = $1 AND "OwnerId" = $2 AND "ExtraType" IS 
 SELECT "Id", "Name", "ForcedSortName", "Type", "IndexNumber", "ParentIndexNumber" FROM "BaseItems" WHERE "SortName" IS NULL AND "Name" IS NOT NULL AND "Name" <> '' AND "Type" <> 'PLACEHOLDER'
 UPDATE "BaseItems" SET "SortName" = $1 WHERE "Id" = $2
 SELECT "Id", coalesce("Overview", '') <> '', EXISTS (SELECT 1 FROM "BaseItemImageInfos" i WHERE i."ItemId" = b."Id" AND i."ImageType" = 0) FROM "BaseItems" b WHERE "Type" = $1 AND ("DateLastRefreshed" IS NULL OR "DateLastRefreshed" < $2) AND (("Overview" IS NULL OR "Overview" = '') OR NOT EXISTS (SELECT 1 FROM "BaseItemImageInfos" i WHERE i."ItemId" = b."Id" AND i."ImageType" = 0)) ORDER BY "Id" NULLS FIRST
-SELECT * FROM "BaseItemImageInfos" WHERE "ItemId" = $1
+SELECT * FROM "BaseItemImageInfos" WHERE "ItemId" = $1 ORDER BY "ImageType" NULLS FIRST, "FerrofinSeq" NULLS FIRST
 INSERT INTO "BaseItemImageInfos" ("Id", "ItemId", "ImageType", "Path", "Width", "Height", "Blurhash", "DateModified") VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT("Id") DO UPDATE SET "Width" = excluded."Width", "Height" = excluded."Height", "Blurhash" = excluded."Blurhash", "DateModified" = excluded."DateModified"
 UPDATE "BaseItems" SET "Overview" = $2, "ProductionYear" = $3, "PremiereDate" = $4, "CommunityRating" = $5, "OfficialRating" = $6, "Genres" = coalesce($7, ''), "InheritedParentalRatingValue" = $8, "InheritedParentalRatingSubValue" = $9, "DateLastSaved" = $10 WHERE "Id" = $1
 UPDATE "BaseItems" SET "Genres" = coalesce($2, ''), "Studios" = coalesce($3, ''), "ProductionLocations" = coalesce($4, ''), "CommunityRating" = $5, "CriticRating" = $6, "Overview" = $7, "OfficialRating" = $8, "CustomRating" = $9, "ProductionYear" = $10, "PremiereDate" = $11, "InheritedParentalRatingValue" = $12, "InheritedParentalRatingSubValue" = $13, "DateLastSaved" = $14 WHERE "Id" = $1

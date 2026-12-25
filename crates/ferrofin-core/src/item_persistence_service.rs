@@ -1226,22 +1226,34 @@ async fn set_container_path<'e>(
     Ok(())
 }
 
-/// The stored id of the `type_name` by-name row whose `CleanName` is `clean`.
-/// An existing row wins, whatever id it carries: Jellyfin's own on an adopted
-/// database, or the one a scan materialized (gl-1597, gl-1624).
+/// The id of the `BaseItems` row of the type bound as `?1` whose `CleanName` is
+/// `?2`. Of several artists, the one `CreateItemByName<MusicArtist>` takes
+/// (`LibraryManager.cs:1351-1361`, v12.4): one with a parent folder before one
+/// accessed by name alone (no `ParentId`), then by `SortName`. Upstream looks
+/// up the other kinds by id, so it has no order for them: the oldest row wins.
+/// `EXPLAIN QUERY PLAN` pinned by `the_closing_pass_selections_seek_by_type`.
+const BY_NAME_ID_SQL: &str = r#"SELECT "Id" FROM "BaseItems" WHERE "Type" = ?1 AND "CleanName" = ?2
+   ORDER BY CASE WHEN "Type" = 'MediaBrowser.Controller.Entities.Audio.MusicArtist'
+                 THEN "ParentId" IS NULL END,
+            CASE WHEN "Type" = 'MediaBrowser.Controller.Entities.Audio.MusicArtist'
+                 THEN "SortName" END,
+            rowid LIMIT 1"#;
+
+/// The stored id of the `type_name` by-name row whose `CleanName` is `clean`
+/// ([`BY_NAME_ID_SQL`]). An existing row wins, whatever id it carries:
+/// Jellyfin's own on an adopted database, or the one a scan materialized
+/// (gl-1597, gl-1624).
 async fn existing_by_name_id<'e>(
     conn: impl sql::Executor<'e>,
     type_name: &str,
     clean: &str,
 ) -> Result<Option<String>, ServiceError> {
-    sql::query_scalar(
-        r#"SELECT "Id" FROM "BaseItems" WHERE "Type" = ?1 AND "CleanName" = ?2 LIMIT 1"#,
-    )
-    .bind(type_name)
-    .bind(clean)
-    .fetch_optional(conn)
-    .await
-    .map_err(db_err)
+    sql::query_scalar(BY_NAME_ID_SQL)
+        .bind(type_name)
+        .bind(clean)
+        .fetch_optional(conn)
+        .await
+        .map_err(db_err)
 }
 
 /// Puts the orphans an older Ferrofin created into `container`.
@@ -6525,9 +6537,10 @@ async fn write_scanned_members(
 }
 
 /// The stored item a playlist entry names: the item at its path —
-/// `LibraryManager.FindByPath`, the newest `DateCreated` first — else its id
-/// when that is stored (`ItemPersistenceService` resolves a `LinkedChild` by
-/// `Path` before its `LibraryItemId`).
+/// `LibraryManager.FindByPath`, the newest `DateCreated` first, then by
+/// `SortName` (`BaseItemRepository.ApplyOrder`'s last key), then the oldest
+/// row — else its id when that is stored (`ItemPersistenceService` resolves a
+/// `LinkedChild` by `Path` before its `LibraryItemId`).
 async fn resolve_playlist_member(
     conn: &mut sql::Conn<'_>,
     member: &PlaylistMember,
@@ -6538,7 +6551,7 @@ async fn resolve_playlist_member(
         // one an earlier build stored (gl-1581)
         let id: Option<String> = sql::query_scalar(
             r#"SELECT "Id" FROM "BaseItems" WHERE "Path" IN (?1, ?2)
-               ORDER BY "DateCreated" DESC LIMIT 1"#,
+               ORDER BY "DateCreated" DESC, "SortName", rowid LIMIT 1"#,
         )
         .bind(virtual_paths.reverse(path))
         .bind(path)
@@ -7934,7 +7947,7 @@ async fn write_item_images(
     use ferrofin_db::entities::base_items::BaseItemImageInfoEntity;
     let item = guid_to_db(item_id);
     let mut stored = sql::query_as::<BaseItemImageInfoEntity>(
-        r#"SELECT * FROM "BaseItemImageInfos" WHERE "ItemId" = ?1"#,
+        r#"SELECT * FROM "BaseItemImageInfos" WHERE "ItemId" = ?1 ORDER BY "ImageType", rowid"#,
     )
     .bind(&item)
     .fetch_all(&mut *tx)
@@ -11972,21 +11985,14 @@ mod tests {
             .map(|(name, _)| name)
             .filter(|name| *name != "Id")
             .collect();
-        let snapshot_sql = format!(
-            r#"SELECT {} FROM "BaseItems" WHERE "Id" = ?1"#,
-            columns
-                .iter()
-                .filter(|c| **c != "DateLastSaved")
-                .map(|c| format!(r#"quote("{c}")"#))
-                .collect::<Vec<_>>()
-                .join(" || '|' || ")
-        );
         let snapshot = || async {
-            sql::query_scalar::<String>(sql::AssertSqlSafe(snapshot_sql.as_str()))
-                .bind(guid_to_db(id))
-                .fetch_one(db.pool())
-                .await
-                .expect("snapshot")
+            let mut rows =
+                ferrofin_db::test_support::rows::sorted_rows(&db, r#"SELECT * FROM "BaseItems""#)
+                    .await;
+            for row in &mut rows {
+                row.remove("DateLastSaved");
+            }
+            rows
         };
         let other = guid_to_db(other);
         let (mut checked, mut changed_cases) = (0, 0);
@@ -15865,7 +15871,8 @@ mod tests {
 
     /// The selections every library validation's closing passes run
     /// (never-refreshed by-name artists and studios, superseded by-name
-    /// artists) seek `BaseItems` by `Type` — never a scan of the table,
+    /// artists), and the lookup of a by-name row, seek `BaseItems` by `Type`
+    /// — never a scan of the table,
     /// which on an unchanged rescan of a large library would be the pass's
     /// whole cost.
     #[tokio::test]
@@ -15875,6 +15882,7 @@ mod tests {
             (super::never_refreshed_ids_sql(true), 1),
             (super::never_refreshed_ids_sql(false), 1),
             (super::SUPERSEDED_BY_NAME_ARTISTS_SQL, 1),
+            (super::BY_NAME_ID_SQL, 2),
         ] {
             let plan = query_plan(&db, sql, binds).await;
             assert!(
@@ -15888,6 +15896,12 @@ mod tests {
                 "every read sought by Type, got: {plan:?}"
             );
         }
+        let plan = query_plan(&db, super::BY_NAME_ID_SQL, 2).await;
+        assert!(
+            plan.iter()
+                .any(|s| s.contains("IX_BaseItems_Type_CleanName (Type=? AND CleanName=?)")),
+            "the by-name row by Type and CleanName, got: {plan:?}"
+        );
         let plan = query_plan(&db, super::SUPERSEDED_BY_NAME_ARTISTS_SQL, 1).await;
         assert!(
             // SQLite 3.50+ words a correlated subquery's seek `SEARCH f EXISTS
