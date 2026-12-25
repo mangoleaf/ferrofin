@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
 use ferrofin_traits::system::ServerApplicationPaths;
+use ferrofin_util::directory_path::is_directory_marker;
 
 /// The concrete server application paths, derived from a fixed set of roots.
 ///
@@ -244,8 +245,9 @@ impl FerrofinServerApplicationPaths {
     ///
     /// Returns an I/O error creating either, naming its path, or
     /// `CheckOrCreateMarker`'s error when `path` already holds a marker file of
-    /// another kind (the marker name compares case-insensitively). A directory
-    /// that cannot be listed counts as having no markers, as upstream assumes.
+    /// another kind (the marker name compares case-insensitively;
+    /// [`is_directory_marker`] says what counts as one). A directory that cannot be
+    /// listed counts as having no markers, as upstream assumes.
     pub fn create_and_check_marker(path: &Path, marker: &str) -> std::io::Result<()> {
         std::fs::create_dir_all(path).map_err(|e| with_path("creating", path, &e))?;
         let marker_name = format!(".jellyfin-{marker}");
@@ -271,12 +273,13 @@ impl FerrofinServerApplicationPaths {
 /// `CheckOrCreateMarker`'s search: the first `.jellyfin-*` file directly in
 /// `path` other than `marker_name`. Files are what `Directory.EnumerateFiles`
 /// lists: every entry that is not a directory, a symlink judged by its target
-/// (a dangling one counts). An error listing the directory finds none.
+/// (a dangling one counts). An error listing the directory finds none, and what a
+/// killed restore left of a marker is none ([`is_directory_marker`]).
 fn other_marker(path: &Path, marker_name: &str) -> Option<PathBuf> {
     std::fs::read_dir(path).ok()?.flatten().find_map(|entry| {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if !name.starts_with(".jellyfin-") || name.eq_ignore_ascii_case(marker_name) {
+        if !is_directory_marker(&name) || name.eq_ignore_ascii_case(marker_name) {
             return None;
         }
         let child = entry.path();
@@ -580,6 +583,35 @@ mod tests {
                 .starts_with(&format!("creating {}: ", blocked.display())),
             "{error}"
         );
+    }
+
+    /// What a killed restore left is no marker, so a directory that holds it can be
+    /// used. Every other name of the kind is one, also beside such a file.
+    #[rstest::rstest]
+    #[case::nothing_else(None)]
+    #[case::the_leftover_of_another_marker(Some((".jellyfin-data.restore-tmp", true)))]
+    #[case::another_marker(Some((".jellyfin-data", false)))]
+    #[case::another_ending(Some((".jellyfin-data.old", false)))]
+    #[case::the_ending_not_last(Some((".jellyfin-data.restore-tmp.old", false)))]
+    fn create_and_check_marker_passes_over_only_what_a_killed_restore_left(
+        #[case] beside: Option<(&str, bool)>,
+    ) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path();
+        std::fs::write(dir.join(".jellyfin-config.restore-tmp"), "").expect("leftover");
+        if let Some((name, _)) = beside {
+            std::fs::write(dir.join(name), "").expect("file");
+        }
+
+        let checked = FerrofinServerApplicationPaths::create_and_check_marker(dir, "config");
+
+        match beside {
+            Some((name, false)) => {
+                let error = checked.expect_err("refused").to_string();
+                assert!(error.ends_with(&format!("{name}.")), "{error}");
+            }
+            _ => checked.expect("accepted"),
+        }
     }
 
     #[test]
