@@ -340,7 +340,8 @@ impl<'de> Deserialize<'de> for ProviderIdPairs {
 
 /// One `BaseItemPerson` of the request: what `UpdateItem` keeps of it
 /// (`new PersonInfo { Name, Role, Type }`). An absent `Type` is
-/// `PersonKind.Unknown`, the C# default.
+/// `PersonKind.Unknown`, the C# default; a null one is a 400, as the enum is
+/// not nullable.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub(crate) struct PersonRequest {
@@ -348,7 +349,11 @@ pub(crate) struct PersonRequest {
     name: Option<String>,
     #[serde(default)]
     role: Option<String>,
-    #[serde(default, rename = "Type")]
+    #[serde(
+        default,
+        rename = "Type",
+        deserialize_with = "ferrofin_model::json::value::non_nullable"
+    )]
     kind: Option<PersonKind>,
 }
 
@@ -1504,6 +1509,34 @@ mod tests {
                 one(body).is_err(),
                 "{body} must not bind: .NET throws and the binder answers 400"
             );
+        }
+    }
+
+    /// `""` and null bind to a nullable enum member as no value
+    /// (`JsonNullableStructConverter`). `BaseItemPerson.Type` is a non-nullable
+    /// `PersonKind`, so neither binds there. An unknown name binds to neither.
+    #[test]
+    fn an_enum_that_does_not_bind_is_refused() {
+        let binds = |body: &str| {
+            crate::extract::deserialize_mvc::<UpdateItemRequest>(&format!("{{{body}}}")).is_ok()
+        };
+        for body in [
+            r#""Video3DFormat":"mvc""#,
+            r#""Video3DFormat":"""#,
+            r#""Video3DFormat":null"#,
+            r#""People":[{"Name":"n","Type":"Actor"}]"#,
+            r#""People":[{"Name":"n"}]"#,
+        ] {
+            assert!(binds(body), "{body} must bind");
+        }
+        for body in [
+            r#""Video3DFormat":"nope""#,
+            r#""Video3DFormat":" ""#,
+            r#""People":[{"Name":"n","Type":"nope"}]"#,
+            r#""People":[{"Name":"n","Type":""}]"#,
+            r#""People":[{"Name":"n","Type":null}]"#,
+        ] {
+            assert!(!binds(body), "{body} must not bind");
         }
     }
 
