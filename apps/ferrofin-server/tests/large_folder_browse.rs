@@ -43,19 +43,19 @@ async fn call(router: &axum::Router, token: &str, path: &str, body: Option<Value
 /// Inserts the photos `from..=to` into [`FOLDER`] in one statement, stored
 /// backwards so the listing has to sort them.
 async fn add_photos(db: &Database, from: i64, to: i64) {
+    // Five digits, which make a GUID's first group with the zeros below.
+    let numbers: Vec<String> = (from..=to).rev().map(|n| format!("{n:05}")).collect();
     sql::query(
-        r#"WITH RECURSIVE n(i) AS (SELECT ?2 UNION ALL SELECT i - 1 FROM n WHERE i > ?1)
-           INSERT INTO "BaseItems"
+        r#"INSERT INTO "BaseItems"
            ("Id", "Type", "Name", "SortName", "CleanName", "MediaType", "ParentId", "TopParentId",
             "PresentationUniqueKey", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie",
             "IsRepeat", "IsSeries", "IsVirtualItem")
-           SELECT printf('%08X-2142-4000-8000-000000000001', i),
-                  'MediaBrowser.Controller.Entities.Photo', printf('Photo %05d', i),
-                  printf('photo %05d', i), printf('photo %05d', i), 'Photo', ?3, ?3,
-                  printf('photo-%d', i), 0, 0, 0, 0, 0, 0, 0 FROM n"#,
+           SELECT '000' || value || '-2142-4000-8000-000000000001',
+                  'MediaBrowser.Controller.Entities.Photo', 'Photo ' || value, 'photo ' || value,
+                  'photo ' || value, 'Photo', ?2, ?2, 'photo-' || value, 0, 0, 0, 0, 0, 0, 0
+           FROM json_each(?1)"#,
     )
-    .bind(from)
-    .bind(to)
+    .bind(json!(numbers).to_string())
     .bind(FOLDER)
     .execute(db.writer())
     .await
