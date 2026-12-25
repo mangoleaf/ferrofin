@@ -4700,9 +4700,9 @@ pub struct LibraryScanner {
     /// pass.
     item_repository: Option<Arc<dyn ItemRepository>>,
     /// The `Genre`/`MusicGenre`/`Studio`/`MusicArtist` by-name provisioner. The
-    /// scan uses it only to backfill the metadata `Path` of the by-name rows it
-    /// materialized itself — Jellyfin's carry one and the DTO emits it
-    /// unconditionally. Absent → those rows keep a `NULL` `Path`.
+    /// scan uses it only to backfill the metadata `Path` of the by-name rows an
+    /// older version wrote without one, and of a database whose ids are not
+    /// Jellyfin's. Absent → those rows keep a `NULL` `Path`.
     by_name: Option<crate::by_name_store::ByNameStore>,
     /// The files being recorded ([`with_recording_paths`](Self::with_recording_paths)).
     recording_paths: Option<Arc<dyn Fn() -> Vec<String> + Send + Sync>>,
@@ -11024,10 +11024,9 @@ impl LibraryScanner {
         if !self.between_passes(run, &mut done).await {
             return false;
         }
-        // The metadata `Path` of the by-name rows the item-values step wrote
-        // (`{metadata}/Genre/Action`, …). Jellyfin's `CreateItemByName` sets it
-        // at insert time; here the row is a by-product of `save_item_values`,
-        // which has no notion of the metadata root, so it is filled here.
+        // The metadata `Path` (`{metadata}/Genre/Action`, …) of the by-name
+        // rows written without one: an older version's, and those of a
+        // database whose ids are not Jellyfin's.
         timings.by_name_paths = post_scan_pass(by_name_paths, done + 1, run.cancel, async {
             let mut succeeded = true;
             if let Some(store) = &self.by_name

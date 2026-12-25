@@ -272,13 +272,14 @@ fn by_name_type_name(value_type: i32) -> Option<&'static str> {
 const ITEM_VALUE_COLUMNS: &str = r#""ItemValueId","CleanValue","Type","Value""#;
 
 /// One by-name `BaseItems` row as [`by_name_insert_sql`] binds it: `Id`,
-/// `Type`, `Name`, `CleanName`, `SortName`, `PresentationUniqueKey`.
+/// `Type`, `Name`, `CleanName`, `SortName`, `PresentationUniqueKey`, `Path`.
 type ByNameRow<'a> = (
     String,
     &'static str,
     &'a str,
     &'a str,
     String,
+    Option<String>,
     Option<String>,
 );
 
@@ -330,10 +331,10 @@ fn by_name_insert_sql(count: usize) -> String {
     format!(
         r#"INSERT INTO "BaseItems"
            ("Id","Type","Name","CleanName","SortName","PresentationUniqueKey","UnratedType",
-            "DateCreated","IsFolder","IsInMixedFolder",
+            "DateCreated","Path","IsFolder","IsInMixedFolder",
             "IsLocked","IsMovie","IsRepeat","IsSeries","IsVirtualItem",{columns})
            SELECT v.column1, v.column2, v.column3, v.column4, v.column5, v.column6, v.column7,
-                  v.column8, 0, 0, 0, 0, 0, 0, 0, {values}
+                  v.column8, v.column9, 0, 0, 0, 0, 0, 0, 0, {values}
            FROM (VALUES {rows}) AS v
            WHERE NOT EXISTS (
                SELECT 1 FROM "BaseItems" b
@@ -346,7 +347,7 @@ fn by_name_insert_sql(count: usize) -> String {
 }
 
 /// The values each row of [`by_name_insert_sql`] binds.
-const BY_NAME_INSERT_BINDS: usize = 8;
+const BY_NAME_INSERT_BINDS: usize = 9;
 
 /// The `ItemValueId` of each of `values` (`(Type, Value, CleanValue)`, distinct
 /// by type and value), keyed by type and value, creating the rows not stored
@@ -437,6 +438,7 @@ async fn write_item_values(
     item_id: Uuid,
     values: &[(i32, String)],
     identity: Option<&crate::item_type_lookup::ByNameIdentity>,
+    virtual_paths: &crate::virtual_paths::VirtualPathExpander,
 ) -> Result<(), ServiceError> {
     let id = guid_to_db(item_id);
     // Whether this item's genres are *music* genres, which get their own
@@ -490,7 +492,7 @@ async fn write_item_values(
         // phantom entry on the Genres tab.
         let row = if owner_is_music && *type_ == i32::from(ferrofin_db::enums::ItemValueType::Genre)
         {
-            music_genre_row(value, clean, identity)
+            music_genre_row(value, clean, identity, virtual_paths)
         } else {
             by_name_type_name(*type_).map(|type_name| {
                 let row_id = by_name_kind(*type_)
@@ -513,6 +515,8 @@ async fn write_item_values(
                     clean.as_str(),
                     ferrofin_util::sort_name::create_sort_name(value),
                     key,
+                    by_name_kind(*type_)
+                        .and_then(|kind| stored_by_name_path(kind, value, identity, virtual_paths)),
                 )
             })
         };
@@ -541,7 +545,7 @@ async fn write_item_values(
         ferrofin_db::BATCH_BIND_CHUNK / BY_NAME_INSERT_BINDS,
     ) {
         let mut query = sql::query(sql::AssertSqlSafe(by_name_insert_sql(chunk.len())));
-        for (row_id, type_name, name, clean, sort_name, key) in chunk {
+        for (row_id, type_name, name, clean, sort_name, key, path) in chunk {
             let kind = crate::item_type_lookup::kind_from_type_name(type_name)
                 .unwrap_or(BaseItemKind::Folder);
             query = query
@@ -552,7 +556,8 @@ async fn write_item_values(
                 .bind(sort_name)
                 .bind(key)
                 .bind(unrated_type_name(kind))
-                .bind(&now);
+                .bind(&now)
+                .bind(path);
         }
         query.execute(&mut **tx).await.map_err(db_err)?;
     }
@@ -578,6 +583,7 @@ fn music_genre_row<'a>(
     value: &'a str,
     clean: &'a str,
     identity: Option<&crate::item_type_lookup::ByNameIdentity>,
+    virtual_paths: &crate::virtual_paths::VirtualPathExpander,
 ) -> Option<ByNameRow<'a>> {
     let type_name = stored_type_name(BaseItemKind::MusicGenre)?;
     let id = identity
@@ -597,7 +603,18 @@ fn music_genre_row<'a>(
             None,
             None,
         )),
+        stored_by_name_path(BaseItemKind::MusicGenre, value, identity, virtual_paths),
     ))
+}
+
+/// The `Path` a by-name row is stored with, or none where the ids are not Jellyfin's.
+fn stored_by_name_path(
+    kind: BaseItemKind,
+    name: &str,
+    identity: Option<&crate::item_type_lookup::ByNameIdentity>,
+    virtual_paths: &crate::virtual_paths::VirtualPathExpander,
+) -> Option<String> {
+    Some(virtual_paths.reverse(&identity?.path(kind, name)?))
 }
 
 /// Inserts a minimal `BaseItems` row of the given folder-ish kind and returns
@@ -3771,7 +3788,8 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
     ) -> Result<(), ServiceError> {
         // Reads before it writes: lock first (see `Database::writer`).
         let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
-        write_item_values(&mut tx, item_id, values, self.by_name_identity.as_ref()).await?;
+        let identity = self.by_name_identity.as_ref();
+        write_item_values(&mut tx, item_id, values, identity, &self.virtual_paths).await?;
         tx.commit().await.map_err(db_err)
     }
 
@@ -3781,8 +3799,9 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
     ) -> Result<(), ServiceError> {
         // Reads before it writes: lock first (see `Database::writer`).
         let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
+        let identity = self.by_name_identity.as_ref();
         for (item_id, values) in items {
-            write_item_values(&mut tx, *item_id, values, self.by_name_identity.as_ref()).await?;
+            write_item_values(&mut tx, *item_id, values, identity, &self.virtual_paths).await?;
         }
         tx.commit().await.map_err(db_err)
     }
@@ -11048,11 +11067,53 @@ mod tests {
         svc.save_item_values(song, &[(2, "Ambient".to_owned())])
             .await
             .expect("song values");
+        // Each has its path from the start, as `CreateItemByName` sets it: an
+        // edit adds a genre with no scan after it.
+        let paths: Vec<Option<String>> = sql::query_scalar(
+            r#"SELECT "Path" FROM "BaseItems" WHERE "Name" IN ('Adventure', 'Pixar', 'Ambient')
+               ORDER BY "Name""#,
+        )
+        .fetch_all(db.pool())
+        .await
+        .expect("paths");
+        assert_eq!(
+            paths.iter().map(Option::as_deref).collect::<Vec<_>>(),
+            [
+                Some("/config/metadata/Genre/Adventure"),
+                Some("/config/metadata/MusicGenre/Ambient"),
+                Some("/config/metadata/Studio/Pixar"),
+            ]
+        );
         let derived = |kind, name| identity.id(kind, name).map(guid_to_db);
         assert_eq!(
             by_name_row_id(&db, "Genre", "Adventure").await,
             Some("51CEC964-5B89-6084-D12B-259ACD05CCB1".to_owned())
         );
+        // The name in another case, and the name of a row renamed since, make no
+        // second row at the path.
+        let later = Uuid::new_v4();
+        seed_item(&db, later, BaseItemKind::Movie).await;
+        let named = |name: &str| [(2, name.to_owned())];
+        svc.save_item_values(later, &named("ADVENTURE"))
+            .await
+            .expect("another case");
+        sql::query(
+            r#"UPDATE "BaseItems" SET "Name" = 'Quest', "CleanName" = 'quest'
+               WHERE "Name" = 'Adventure'"#,
+        )
+        .execute(db.writer())
+        .await
+        .expect("rename");
+        svc.save_item_values(later, &named("Adventure"))
+            .await
+            .expect("after the rename");
+        let rows: Vec<(String, String)> =
+            sql::query_as(r#"SELECT "Id", "Name" FROM "BaseItems" WHERE "Type" LIKE '%.Genre'"#)
+                .fetch_all(db.pool())
+                .await
+                .expect("genres");
+        let id = "51CEC964-5B89-6084-D12B-259ACD05CCB1".to_owned();
+        assert_eq!(rows, [(id, "Quest".to_owned())]);
         // Jellyfin 12.4's ids for the same names.
         assert_eq!(
             by_name_row_id(&db, "Studio", "Pixar").await.as_deref(),
