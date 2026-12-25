@@ -3402,6 +3402,30 @@ impl LibraryManager for FerrofinLibraryManager {
         self.edited([item_id]);
     }
 
+    fn texts_too_long(
+        &self,
+        item: &BaseItemEntity,
+        people: &[PeopleEntity],
+        provider_ids: &[(String, String)],
+    ) -> Vec<&'static str> {
+        use ferrofin_providers::long_text::{FileNames, leave_out, leave_out_ids};
+        let Some(limit) = self.persistence.indexed_text_limit() else {
+            return Vec::new();
+        };
+        let (mut item, mut people) = (item.clone(), people.to_vec());
+        settle_saved_sort_name(&mut item);
+        // The cast of a kind that has none is not stored.
+        let kind = crate::item_type_lookup::kind_from_type_name(&item.type_);
+        let people = kind
+            .is_some_and(crate::kinds::supports_people)
+            .then_some(&mut people);
+        let mut fields = leave_out(limit, &mut item, people, FileNames::default());
+        if leave_out_ids(limit, &mut provider_ids.to_vec()) {
+            fields.push("ProviderIds");
+        }
+        fields
+    }
+
     async fn update_item_provider_ids(
         &self,
         item_id: Uuid,

@@ -819,6 +819,24 @@ pub trait LibraryManager: Send + Sync {
         let _ = item_id;
     }
 
+    /// The fields of an edit whose text the database cannot store
+    /// ([`ItemPersistenceService::indexed_text_limit`]): `item` as the edit
+    /// leaves it, its new credits and its new external ids. An edit with any is
+    /// refused before the first of its writes.
+    ///
+    /// The default finds none: SQLite stores a text of any length.
+    ///
+    /// [`ItemPersistenceService::indexed_text_limit`]: crate::persistence::ItemPersistenceService::indexed_text_limit
+    fn texts_too_long(
+        &self,
+        item: &BaseItemEntity,
+        people: &[ferrofin_db::entities::base_items::PeopleEntity],
+        provider_ids: &[(String, String)],
+    ) -> Vec<&'static str> {
+        let _ = (item, people, provider_ids);
+        Vec::new()
+    }
+
     /// The locked metadata fields (upstream's `BaseItem.LockedFields`) of
     /// each of `item_ids`; an item with none is absent.
     ///

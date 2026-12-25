@@ -171,11 +171,24 @@ impl DbError {
     /// its indexes (over about 2,700 bytes after compression). SQLite takes any.
     #[must_use]
     pub fn is_too_long_for_an_index(&self) -> bool {
-        let (Self::Sqlx(cause) | Self::ItemNotSaved { source: cause, .. }) = self else {
-            return false;
-        };
         // `program_limit_exceeded`
-        matches!(cause, sqlx::Error::Database(cause) if cause.code().as_deref() == Some("54000"))
+        self.answered()
+            .is_some_and(|cause| cause.code().as_deref() == Some("54000"))
+    }
+
+    /// The index or the constraint that refused a row, if the database names it: for a
+    /// text over about 8,000 bytes PostgreSQL does not.
+    #[must_use]
+    pub fn constraint(&self) -> Option<&str> {
+        self.answered()?.constraint()
+    }
+
+    /// The database's own answer, if the error is one.
+    fn answered(&self) -> Option<&dyn sqlx::error::DatabaseError> {
+        let (Self::Sqlx(cause) | Self::ItemNotSaved { source: cause, .. }) = self else {
+            return None;
+        };
+        cause.as_database_error()
     }
 }
 
