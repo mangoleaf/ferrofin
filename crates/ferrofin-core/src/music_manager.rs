@@ -873,10 +873,13 @@ mod tests {
     /// with one (and what it links) feeds a genre. What another path reaches
     /// still counts: a song the seed links itself, and, below a folder rated
     /// above the limit, an album with its own rating that the seed links (its
-    /// song, and what a playlist file in it links) or that a box set the seed
-    /// links does (what a playlist file in it links). Those playlist files
-    /// are found below the hidden folder before the album that reaches them
-    /// is a root, and found again through it a level later.
+    /// song, and what a playlist file in it links). That playlist file is
+    /// found below the hidden folder before the album that reaches it is a
+    /// root, and found again through it a level later. An album only a box
+    /// set links passes the box set's `GetLinkedChildren(user)` only if it
+    /// passes `IsVisibleStandalone(user)` when it has no path, as here, so
+    /// below the hidden folder it adds nothing (what a playlist file in it
+    /// links).
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn a_folder_seed_stops_at_the_physical_folders_the_user_cannot_see() {
@@ -1004,10 +1007,7 @@ mod tests {
                     "Soul A",
                 ],
             ),
-            (
-                &limited,
-                vec!["Blues A", "Country A", "Folk A", "Jazz A", "Soul A"],
-            ),
+            (&limited, vec!["Blues A", "Country A", "Folk A", "Jazz A"]),
         ] {
             let mix = mgr
                 .mix_from_folder(&folder, seed, Some(Arc::new(user.clone())))
@@ -1117,6 +1117,116 @@ mod tests {
                 "for {}",
                 user.id
             );
+        }
+    }
+
+    /// A box set's `GetLinkedChildren(user)` drops a linked folder from a
+    /// library the user cannot open before the walk descends into it
+    /// (`FilterLinkedChildrenPerUser`): a folder from another library, linked
+    /// from a box set seed, adds nothing, not even what a playlist file inside
+    /// it links from the library the user can open. A plain folder's links
+    /// are not filtered, so the same folder linked from one is walked: at the
+    /// same level as the box set's link, or a level after it drops the folder.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn a_folder_seed_skips_a_folder_a_box_set_links_from_a_library_the_user_cannot_open() {
+        let db = test_db().await;
+        let [first, second] = [0x501, 0x502].map(Uuid::from_u128);
+        seed_named_item(&db, first, BaseItemKind::CollectionFolder, "First").await;
+        seed_named_item(&db, second, BaseItemKind::CollectionFolder, "Second").await;
+        let [set, mixes, list, shelf, crate_folder, long_shelf, outer] =
+            [0x201, 0x202, 0x203, 0x204, 0x205, 0x206, 0x207].map(Uuid::from_u128);
+        seed_folder_item(&db, set, BaseItemKind::BoxSet, "Set", None).await;
+        seed_folder_item(&db, shelf, BaseItemKind::Folder, "Shelf", None).await;
+        for (id, name) in [
+            (crate_folder, "Crate"),
+            (long_shelf, "Long Shelf"),
+            (outer, "Outer"),
+        ] {
+            seed_folder_item(&db, id, BaseItemKind::Folder, name, None).await;
+        }
+        seed_folder_item(&db, mixes, BaseItemKind::Folder, "Mixes", Some(second)).await;
+        set_ancestors(&db, mixes, &[second]).await;
+        seed_folder_item(&db, list, BaseItemKind::Playlist, "List", Some(mixes)).await;
+        set_ancestors(&db, list, &[mixes, second]).await;
+        for (id, path) in [
+            (mixes, "/music/second/Mixes"),
+            (list, "/music/second/Mixes/list.m3u"),
+        ] {
+            edit_row(&db, id, |row| row.path = Some(path.to_owned())).await;
+        }
+        let [jazz, pop, rock] = [0x101, 0x102, 0x103].map(Uuid::from_u128);
+        for (id, name, genre, library, ancestors) in [
+            (jazz, "Jazz A", "Jazz", first, &[first][..]),
+            (pop, "Pop A", "Pop", first, &[first]),
+            (rock, "Rock B", "Rock", second, &[mixes, second]),
+        ] {
+            seed_library_song(&db, id, name, genre, library).await;
+            edit_row(&db, id, |row| {
+                row.parent_id = Some(guid_to_db(ancestors[0]));
+            })
+            .await;
+            set_ancestors(&db, id, ancestors).await;
+        }
+        for (parent, child) in [
+            (set, jazz),
+            (set, mixes),
+            (list, pop),
+            (shelf, set),
+            (shelf, crate_folder),
+            (crate_folder, mixes),
+            (long_shelf, set),
+            (long_shelf, outer),
+            (outer, crate_folder),
+        ] {
+            link(&db, parent, child).await;
+        }
+        let mut users = Vec::new();
+        for (id, name) in [(0x601, "everything"), (0x602, "first only")] {
+            let id = Uuid::from_u128(id);
+            users.push(crate::test_support::seed_named_user(&db, id, name).await);
+            crate::test_support::grant_default_permissions(&db, id).await;
+        }
+        let [everything, first_only] = <[UserEntity; 2]>::try_from(users).expect("two users");
+        crate::user_entity_ext::set_permission(
+            &db,
+            &first_only.id,
+            ferrofin_db::enums::PermissionKind::EnableAllFolders,
+            false,
+        )
+        .await
+        .expect("permission");
+        crate::user_entity_ext::set_preference(
+            &db,
+            &first_only.id,
+            ferrofin_db::enums::PreferenceKind::EnabledFolders,
+            &[first.to_string()],
+        )
+        .await
+        .expect("enabled folders");
+        let mgr =
+            manager(&db).with_visibility(Arc::new(crate::item_visibility::ItemVisibility::new(
+                db.clone(),
+                crate::test_support::item_repository_over(db.clone()),
+                Arc::new(crate::localization_manager::LocalizationManager::new("US")),
+                "/server/data".to_owned(),
+            )));
+
+        for (seed_id, user, expected) in [
+            (set, &everything, vec!["Jazz A", "Pop A", "Rock B"]),
+            (set, &first_only, vec!["Jazz A"]),
+            (shelf, &everything, vec!["Jazz A", "Pop A", "Rock B"]),
+            (shelf, &first_only, vec!["Jazz A", "Pop A"]),
+            (long_shelf, &first_only, vec!["Jazz A", "Pop A"]),
+        ] {
+            let seed = crate::test_support::fetch_item(&db, seed_id).await;
+            let mix = mgr
+                .mix_from_folder(&seed, seed_id, Some(Arc::new(user.clone())))
+                .await
+                .expect("mix");
+            let mut names: Vec<&str> = mix.iter().filter_map(|r| r.name.as_deref()).collect();
+            names.sort_unstable();
+            assert_eq!(names, expected, "{} for {}", seed.type_, user.id);
         }
     }
 
