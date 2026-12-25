@@ -165,7 +165,8 @@ pub enum QueryShape {
 }
 
 /// [`push_group_head`]'s representative of a group, for statements built
-/// with `concat!`.
+/// with `concat!`. PostgreSQL's text knows a list of them by the name `"rep"`
+/// (`listed_groups` in `ferrofin_db::sql::render`).
 macro_rules! group_representative {
     () => {
         r#"SELECT COALESCE(MIN(CASE WHEN bi."PrimaryVersionId" IS NULL THEN bi."Id" END), MIN(bi."Id")) AS "rep""#
@@ -5807,6 +5808,37 @@ mod tests {
                         "{kind:?}, {limit:?}, {shape:?}: {sql}"
                     );
                 }
+            }
+        }
+    }
+
+    /// Every shape of a grouped list, collapsed into box sets or not, is one whose
+    /// groups PostgreSQL's text lists once.
+    #[tokio::test]
+    async fn every_shape_of_a_grouped_list_is_made_once_on_postgresql() {
+        let db = crate::test_support::test_db().await;
+        let user = crate::test_support::seed_user(&db, uuid::Uuid::from_u128(0x8712)).await;
+        for collapse in [None, Some(true)] {
+            let filter = InternalItemsQuery {
+                user: Some(std::sync::Arc::new(user.clone())),
+                collapse_box_set_items: collapse,
+                limit: Some(10),
+                ..InternalItemsQuery::default()
+            };
+            for shape in [
+                QueryShape::FullRows,
+                QueryShape::CountedRows,
+                QueryShape::IdsOnly,
+                QueryShape::IdAndCleanName,
+                QueryShape::EpisodeOrder,
+                QueryShape::GroupedCount,
+            ] {
+                let sql = ferrofin_db::sql::render(build_query(&filter, shape).sql());
+                let sql = sql.expect("PostgreSQL's text");
+                assert!(
+                    sql.contains(r#""Id" = ANY (ARRAY(SELECT "rep""#),
+                    "{collapse:?}, {shape:?}: {sql}"
+                );
             }
         }
     }

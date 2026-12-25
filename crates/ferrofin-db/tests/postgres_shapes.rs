@@ -1,6 +1,6 @@
 //! The queries that PostgreSQL's text turns around find SQLite's rows: a recursive
-//! query with several parts that read it, the columns beside a `MIN`, and a page
-//! that gives a join its order.
+//! query with several parts that read it, the columns beside a `MIN`, a page of
+//! groups, and a page that gives a join its order.
 
 use std::fmt::Write as _;
 
@@ -235,6 +235,81 @@ async fn recursive_queries_and_groups_find_the_same_rows() {
     );
 }
 
+/// The page of the items that stand for their groups (`translate_query.rs`,
+/// `push_group_head`), and the same page with its total.
+const GROUPS_PAGES: [&str; 2] = [
+    r#"SELECT bi.* FROM "BaseItems" AS bi WHERE bi."Id" IN (SELECT "rep" FROM (
+        SELECT COALESCE(MIN(CASE WHEN bi."PrimaryVersionId" IS NULL THEN bi."Id" END), MIN(bi."Id")) AS "rep"
+        FROM "BaseItems" AS bi WHERE bi."Type" = 'grouped' GROUP BY bi."PresentationUniqueKey"))
+    ORDER BY bi."SortName", bi."Id" LIMIT 20"#,
+    r#"WITH page_reps AS MATERIALIZED (
+        SELECT COALESCE(MIN(CASE WHEN bi."PrimaryVersionId" IS NULL THEN bi."Id" END), MIN(bi."Id")) AS "rep"
+        FROM "BaseItems" AS bi WHERE bi."Type" = 'grouped' GROUP BY bi."PresentationUniqueKey")
+    SELECT bi.*, (SELECT COUNT(*) FROM page_reps) AS "Total" FROM "BaseItems" AS bi
+    WHERE bi."Id" IN (SELECT "rep" FROM page_reps) ORDER BY bi."SortName", bi."Id" LIMIT 20"#,
+];
+
+/// Whether PostgreSQL has statistics of the items.
+async fn has_statistics(tx: &mut sqlx::PgConnection) -> bool {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stats WHERE tablename = 'BaseItems')")
+        .fetch_one(tx)
+        .await
+        .expect("statistics")
+}
+
+/// A page of groups finds its items by their ids, with statistics of the table or
+/// without: it does not read all others to look each up among the groups.
+#[tokio::test]
+async fn a_page_of_groups_reads_the_items_it_names() {
+    let Some(both) = Both::open().await else {
+        return;
+    };
+    let run = async |sql: &'static str| {
+        let write = &both.postgres.write;
+        sqlx::raw_sql(sql).execute(write).await.expect(sql);
+    };
+    // Autovacuum would gather statistics whenever it comes to the table.
+    run(r#"ALTER TABLE "BaseItems" SET (autovacuum_enabled = false)"#).await;
+    // Two items to a group, one of them a version of the other.
+    let items: Vec<[String; 5]> = (0..6_000)
+        .map(|n| {
+            let primary = if n % 2 == 0 {
+                "NULL".to_owned()
+            } else {
+                format!("'P{:05}'", n - 1)
+            };
+            [
+                format!("'P{n:05}'"),
+                format!("'{:05}'", n * 7_919 % 6_000),
+                format!("'{}'", n / 2),
+                "NULL".to_owned(),
+                primary,
+            ]
+        })
+        .collect();
+    both.add_items("grouped", &items).await;
+    for with_statistics in [false, true] {
+        if with_statistics {
+            run(r#"ANALYZE "BaseItems""#).await;
+        }
+        let mut read = both.postgres.read.acquire().await.expect("connection");
+        assert_eq!(has_statistics(&mut read).await, with_statistics);
+        for page in GROUPS_PAGES {
+            assert_eq!(both.ids(page, &[]).await.len(), 20);
+            let explain = format!("EXPLAIN (COSTS OFF) {}", render(page).expect("renders"));
+            let plan: Vec<String> = sqlx::query_scalar(AssertSqlSafe(explain))
+                .fetch_all(&mut *read)
+                .await
+                .expect("plan");
+            let by_id = |line: &String| line.contains(r#"Index Cond: ("Id" = ANY ("#);
+            assert!(
+                plan.iter().any(by_id),
+                "statistics: {with_statistics} {plan:#?}"
+            );
+        }
+    }
+}
+
 /// How many items the page is read from.
 const LIBRARY: usize = 21_000;
 
@@ -317,19 +392,13 @@ async fn a_large_joined_page_keeps_its_order() {
             "Merge Join",
         ),
     ];
-    for has_statistics in [false, true] {
-        if has_statistics {
+    for with_statistics in [false, true] {
+        if with_statistics {
             run(r#"ANALYZE "BaseItems""#).await;
         }
         for (settings, holds) in &plans {
             let mut tx = both.postgres.read.begin().await.expect("begin");
-            let gathered: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM pg_stats WHERE tablename = 'BaseItems')",
-            )
-            .fetch_one(&mut *tx)
-            .await
-            .expect("statistics");
-            assert_eq!(gathered, has_statistics);
+            assert_eq!(has_statistics(&mut tx).await, with_statistics);
             sqlx::raw_sql(AssertSqlSafe(settings.as_str()))
                 .execute(&mut *tx)
                 .await
@@ -353,7 +422,7 @@ async fn a_large_joined_page_keeps_its_order() {
             // choose no parallel plan. With them it has to, or this shows nothing.
             let is_parallel = below.next() == Some("Gather Merge");
             assert!(
-                !has_statistics
+                !with_statistics
                     || plan.iter().any(|line| line.contains(holds))
                         && (settings.is_empty() || is_parallel),
                 "{settings} {plan:#?}"

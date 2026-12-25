@@ -7,7 +7,7 @@
 use std::ops::Range;
 
 use super::names;
-use super::pages::{columns_beside_min, joined_pages};
+use super::pages::{columns_beside_min, joined_pages, listed_groups};
 use super::recursive::recursive_queries;
 use super::statement::{Comparison, Operator, Source, Statement};
 use super::token::Kind;
@@ -34,7 +34,10 @@ pub(super) fn apply(statement: &mut Statement<'_>) -> Result<(), Refusal> {
         match comparison.operator {
             Operator::Is { not } => null_safe(statement, comparison, not),
             Operator::Like => like(statement, comparison),
-            Operator::In => empty_list(statement, comparison),
+            Operator::In => {
+                empty_list(statement, comparison);
+                listed_groups(statement, comparison);
+            }
             Operator::InTable => {
                 statement.wrap(comparison.right.clone(), "(SELECT * FROM ", ")");
             }
