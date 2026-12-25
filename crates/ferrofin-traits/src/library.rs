@@ -3037,7 +3037,11 @@ pub trait MediaSourceManager: Send + Sync {
             .await
     }
 
-    /// Opens a live stream and returns its media source.
+    /// Opens a live stream and returns its media source. The caller owes one
+    /// [`Self::close_live_stream`], which [`HeldLiveStream`] makes when nobody
+    /// takes the answer. A call dropped before it answers leaves nothing open.
+    ///
+    /// [`HeldLiveStream`]: crate::held_live_stream::HeldLiveStream
     async fn open_live_stream(
         &self,
         request: &LiveStreamRequest,
