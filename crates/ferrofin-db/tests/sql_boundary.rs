@@ -618,7 +618,7 @@ const THE_BINARY: &str = "`#[ignore]`d, and starts the server's binary on SQLite
 const OPENS_SQLITE: &[(&str, usize, &str)] = &[
     (
         "apps/ferrofin-server/src/bootstrap.rs",
-        5,
+        4,
         "the server\'s own `open_database`, and its tests",
     ),
     (
