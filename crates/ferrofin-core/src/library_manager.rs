@@ -2684,6 +2684,44 @@ impl FerrofinLibraryManager {
         saved
     }
 
+    /// The video `version` is a version of, when that video heads its group
+    /// (no version itself) in `version`'s library: the library holding both
+    /// by [`owning_library`](ferrofin_model::entities_media::owning_library),
+    /// else, with neither in one, the same `TopParentId`.
+    async fn version_head_in_library(
+        &self,
+        version: &BaseItemEntity,
+    ) -> Result<Option<String>, ServiceError> {
+        let Some(head) = version.primary_version_id.as_deref() else {
+            return Ok(None);
+        };
+        let head = match Uuid::parse_str(head) {
+            Ok(id) => self.items.retrieve_item(id).await?,
+            Err(_) => None,
+        };
+        let Some(head) = head.filter(|head| {
+            head.primary_version_id.is_none()
+                && crate::item_type_lookup::kind_from_type_name(&head.type_)
+                    .is_some_and(crate::kinds::is_video)
+        }) else {
+            return Ok(None);
+        };
+        let folders = self.configured_libraries().await?;
+        let library = |item: &BaseItemEntity| {
+            ferrofin_model::entities_media::owning_library(
+                &folders,
+                item.top_parent_id.as_deref(),
+                item.path.as_deref(),
+            )
+        };
+        let same = match (library(&head), library(version)) {
+            (Some(a), Some(b)) => std::ptr::eq(a, b),
+            (None, None) => head.top_parent_id == version.top_parent_id,
+            _ => false,
+        };
+        Ok(same.then_some(head.id))
+    }
+
     /// [`containing_folder_path`] of `item`, its stored path expanded; `None`
     /// for an item without a path.
     async fn item_containing_folder(&self, item: &BaseItemEntity) -> Option<String> {
@@ -3563,7 +3601,13 @@ impl LibraryManager for FerrofinLibraryManager {
             .iter()
             .position(|item| item.primary_version_id.is_none() && has_versions(item))
             .unwrap_or_else(|| crate::video_versions::preferred_primary_version(&items));
-        let primary_id = items[primary_index].id.clone();
+        // A version picked gives way to its group's head in its library, so
+        // the others join that group; upstream hangs them under the version,
+        // out of every listing (owner decision 2026-12-25, gl-2245).
+        let primary_id = match self.version_head_in_library(&items[primary_index]).await? {
+            Some(head) => head,
+            None => items[primary_index].id.clone(),
+        };
 
         // Link every non-primary item to the primary by pointer, and ensure the
         // primary itself is a standalone (its own pointer cleared). Targeted

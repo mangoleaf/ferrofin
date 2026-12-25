@@ -11,6 +11,8 @@ use std::sync::Arc;
 use tracing::debug;
 use uuid::Uuid;
 
+use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::entities::users::UserEntity;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::media_segments::{MediaSegmentDto, MediaSegmentType};
 use ferrofin_providers::destination::{
@@ -67,14 +69,15 @@ fn block_on_until<T>(
 pub struct Collaborators {
     /// Runtime handle for blocking on the async manager traits.
     pub handle: tokio::runtime::Handle,
-    /// Read-only item queries.
+    /// Read-only item queries, and which items a user may open.
     pub library: Arc<dyn LibraryManager>,
     /// Media-segment persistence.
     pub media_segments: Arc<dyn MediaSegmentManager>,
     /// Enabled-flag reads for the dynamic-metadata adapter (and any future
     /// host path that must self-gate outside a task run).
     pub plugins: Arc<dyn PluginManager>,
-    /// User lookups, so a user-scoped query applies parental limits.
+    /// User lookups, so a user-scoped query applies the user's library access
+    /// and parental limits.
     pub users: Arc<dyn ferrofin_traits::library::UserManager>,
     /// Per-user item data (played/favorite/resume) for enriched summaries.
     pub user_data: Arc<dyn ferrofin_traits::library::UserDataManager>,
@@ -474,11 +477,15 @@ pub fn download_image(
 /// Executes `query-items` for a guest: filters → `InternalItemsQuery`,
 /// entities → the small stable [`ItemSummary`] projection.
 ///
+/// With a `user-id` it answers only what that user may open, whatever the other
+/// filters are; a parent they may not open answers nothing, as a missing one
+/// does. Without one it is the server's own view.
+///
 /// The reads are held to `deadline`, the guest call's.
 ///
 /// # Errors
-/// Unknown kind names, an unparsable parent id, a repository failure, or
-/// [`OUT_OF_TIME`] — as the guest-visible error string.
+/// Unknown kind names, an unparsable id (an empty `user-id` among them), a
+/// repository failure, or [`OUT_OF_TIME`] — as the guest-visible error string.
 pub fn query_items(
     cx: &Collaborators,
     deadline: std::time::Instant,
@@ -517,24 +524,23 @@ pub fn query_items(
         };
         internal.order_by = vec![(key, order)];
     }
-    // A user-scoped query applies the user's parental limits and unlocks
-    // the per-user summary fields below.
-    let user_id: Option<Uuid> = match query.user_id.as_deref().filter(|u| !u.is_empty()) {
-        Some(raw) => {
-            let uid: Uuid = raw
-                .parse()
-                .map_err(|_| format!("user-id `{raw}` is not a valid UUID"))?;
+    // A user-scoped query applies the user's library access and parental
+    // limits and unlocks the per-user summary fields below.
+    let user_id = query
+        .user_id
+        .as_deref()
+        .map(|raw| parse_uuid("user-id", raw))
+        .transpose()?;
+    let entities = match user_id {
+        Some(uid) => {
             let user = block_on_until(cx, deadline, cx.users.get_user_by_id(uid))?
                 .map_err(|e| format!("user lookup failed: {e}"))?
                 .ok_or_else(|| format!("no such user {uid}"))?;
-            internal.set_user(Arc::new(user));
-            Some(uid)
+            visible_items(cx, deadline, internal, &Arc::new(user))?
         }
-        None => None,
+        None => block_on_until(cx, deadline, cx.library.get_item_list(&internal))?
+            .map_err(|e| format!("item query failed: {e}"))?,
     };
-
-    let entities = block_on_until(cx, deadline, cx.library.get_item_list(&internal))?
-        .map_err(|e| format!("item query failed: {e}"))?;
 
     // Per-user enrichment: one batch read for all returned items.
     let user_data = match user_id {
@@ -556,6 +562,51 @@ pub fn query_items(
             summarize(&e, ud)
         })
         .collect())
+}
+
+/// The rows of `query` that `user` may open, up to its limit. The repository
+/// keeps to the user's libraries only while neither ids nor a parent narrow the
+/// query, and a container's members may be in any library, so each row is
+/// checked. A page that held one the user may not open is asked for again
+/// without it: it may have taken a place under the limit, or stood for another
+/// copy of its title.
+fn visible_items(
+    cx: &Collaborators,
+    deadline: std::time::Instant,
+    mut query: InternalItemsQuery,
+    user: &Arc<UserEntity>,
+) -> Result<Vec<BaseItemEntity>, String> {
+    let failed = |e| format!("item query failed: {e}");
+    let id_of = |row: &BaseItemEntity| Uuid::parse_str(&row.id).ok();
+    query.set_user(Arc::clone(user));
+    if !query.parent_id.is_nil() {
+        let parent = cx
+            .library
+            .get_item_by_id_for_user(query.parent_id, Some(user));
+        let parent = block_on_until(cx, deadline, parent)?.map_err(failed)?;
+        if parent.is_none() {
+            return Ok(Vec::new());
+        }
+    }
+    let limit = query
+        .limit
+        .map_or(usize::MAX, |limit| usize::try_from(limit).unwrap_or(0));
+    loop {
+        let rows =
+            block_on_until(cx, deadline, cx.library.get_item_list(&query))?.map_err(failed)?;
+        let mut hidden: std::collections::HashSet<Uuid> = rows.iter().filter_map(id_of).collect();
+        let visible = cx.library.filter_visible_items_standalone(rows, user);
+        let mut visible = block_on_until(cx, deadline, visible)?.map_err(failed)?;
+        for id in visible.iter().filter_map(id_of) {
+            hidden.remove(&id);
+        }
+        if hidden.is_empty() {
+            visible.truncate(limit);
+            return Ok(visible);
+        }
+        query.exclude_item_ids.extend(hidden);
+        query.limit = i32::try_from(MAX_QUERY_ROWS).ok();
+    }
 }
 
 /// Maps a WIT `sort-by` string onto the repository sort key.

@@ -1,5 +1,5 @@
-//! An episode's range end (`IndexNumberEnd`, kept in the `Data` blob) through
-//! a scan, as v12.2 sets it: from a multi-episode file name
+//! An episode's number (`IndexNumber`) and range end (`IndexNumberEnd`, kept
+//! in the `Data` blob) through a scan, as v12.2 sets them: from the file name
 //! (`FillMissingEpisodeNumbersFromPath`), from a multi-episode NFO, whose
 //! `<episodedetails>` blocks are sorted by episode number first (PR 17805),
 //! and never ending before the episode starts
@@ -21,8 +21,19 @@ use ferrofin_traits::persistence::ItemRepository;
 use ferrofin_traits::providers::{MetadataRefreshMode, MetadataRefreshOptions};
 
 /// A one-episode show library holding `file`, with `nfo` beside it when
-/// given, and a scanner over it.
+/// given, and a scanner over it. The Nfo saver is on, which only "Replace all
+/// metadata" asks.
 async fn episode_library(root: &Path, file: &str, nfo: Option<&str>) -> (LibraryScanner, Database) {
+    episode_library_saving(root, file, nfo, &["Nfo"]).await
+}
+
+/// [`episode_library`] with the metadata savers `savers`.
+async fn episode_library_saving(
+    root: &Path,
+    file: &str,
+    nfo: Option<&str>,
+    savers: &[&str],
+) -> (LibraryScanner, Database) {
     let media = root.join("tv");
     let season = media.join("Show").join("Season 1");
     std::fs::create_dir_all(&season).expect("fixture dirs");
@@ -45,8 +56,7 @@ async fn episode_library(root: &Path, file: &str, nfo: Option<&str>) -> (Library
             path_infos: vec![MediaPathInfo {
                 path: media.to_string_lossy().into_owned(),
             }],
-            // The Nfo saver is on, which only "Replace all metadata" asks.
-            metadata_savers: Some(vec!["Nfo".into()]),
+            metadata_savers: Some(savers.iter().map(|&saver| saver.into()).collect()),
             ..LibraryOptions::default()
         },
     )
@@ -63,6 +73,35 @@ async fn episode_library(root: &Path, file: &str, nfo: Option<&str>) -> (Library
     )
     .with_items(items);
     (scanner, db)
+}
+
+/// The item refresh route's "Replace all metadata" over the library.
+async fn replace_all(scanner: &LibraryScanner) {
+    scanner
+        .scan_with(
+            None,
+            &MetadataRefreshOptions::for_item_refresh(
+                MetadataRefreshMode::FullRefresh,
+                MetadataRefreshMode::FullRefresh,
+                true,
+                false,
+                false,
+            ),
+        )
+        .await
+        .expect("replace all");
+}
+
+/// Leaves the scanned episode as a replacing refresh once did: without its
+/// number and range end.
+async fn erase_numbers(db: &Database) {
+    sqlx::query(
+        r#"UPDATE "BaseItems" SET "IndexNumber" = NULL, "Data" = json_remove("Data", '$.IndexNumberEnd')
+           WHERE "Type" LIKE '%.Episode'"#,
+    )
+    .execute(db.writer())
+    .await
+    .expect("erase the numbers");
 }
 
 /// The scanned episode's name, `IndexNumber` and `Data.IndexNumberEnd`.
@@ -199,20 +238,116 @@ async fn replace_all_takes_the_names_range_not_the_stored_or_the_nfos() {
     .await
     .expect("plant a stored range");
 
-    scanner
-        .scan_with(
-            None,
-            &MetadataRefreshOptions::for_item_refresh(
-                MetadataRefreshMode::FullRefresh,
-                MetadataRefreshMode::FullRefresh,
-                true,
-                false,
-                false,
-            ),
-        )
-        .await
-        .expect("replace all");
+    replace_all(&scanner).await;
 
     let (_, index, end) = episode(&db).await;
     assert_eq!((index, end), (Some(3), None));
+}
+
+/// An NFO that names no episode number.
+const NUMBERLESS_NFO: &str = "<episodedetails><title>T</title></episodedetails>";
+
+/// "Replace all metadata" answered by an NFO without a number (as by the
+/// probe alone) leaves an episode the number and range end its first scan
+/// gave it, where Jellyfin's merge erases both. One an earlier refresh erased
+/// comes back with it. An NFO's own number still wins.
+#[rstest::rstest]
+#[case::numbered("Show S01E03.mkv", NUMBERLESS_NFO, (Some(3), None))]
+#[case::range("Show S01E01-E02.mkv", NUMBERLESS_NFO, (Some(1), Some(2)))]
+#[case::nfo_number(
+    "Show S01E03.mkv",
+    "<episodedetails><title>T</title><episode>7</episode></episodedetails>",
+    (Some(7), None)
+)]
+#[case::nfo_number_past_the_files_range(
+    "Show S01E01-E02.mkv",
+    "<episodedetails><title>T</title><episode>7</episode></episodedetails>",
+    (Some(7), None)
+)]
+#[case::nfo_range(
+    "Show S01E01-E02.mkv",
+    "<episodedetails><title>T</title><episode>1</episode><episodenumberend>3</episodenumberend></episodedetails>",
+    (Some(1), Some(3))
+)]
+#[case::by_date("Show 2024-03-01.mkv", NUMBERLESS_NFO, (None, None))]
+#[case::unnumbered("Pilot.mkv", NUMBERLESS_NFO, (None, None))]
+#[tokio::test]
+async fn replace_all_keeps_the_number_a_first_scan_gives(
+    #[case] file: &str,
+    #[case] nfo: &str,
+    #[case] expected: (Option<i64>, Option<i64>),
+) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (scanner, db) = episode_library_saving(tmp.path(), file, Some(nfo), &[]).await;
+    let numbers = async || {
+        let (_, index, end) = episode(&db).await;
+        (index, end)
+    };
+    scanner.scan_all().await.expect("first scan");
+    assert_eq!(numbers().await, expected, "the first scan");
+
+    replace_all(&scanner).await;
+    assert_eq!(numbers().await, expected, "replaced");
+
+    erase_numbers(&db).await;
+    replace_all(&scanner).await;
+    assert_eq!(numbers().await, expected, "replaced again");
+}
+
+/// A number given to an episode whose name has none stays: nothing names
+/// another one.
+#[tokio::test]
+async fn replace_all_keeps_a_number_the_file_name_cannot_give() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (scanner, db) =
+        episode_library_saving(tmp.path(), "Pilot.mkv", Some(NUMBERLESS_NFO), &[]).await;
+    scanner.scan_all().await.expect("first scan");
+    sqlx::query(r#"UPDATE "BaseItems" SET "IndexNumber" = 4 WHERE "Type" LIKE '%.Episode'"#)
+        .execute(db.writer())
+        .await
+        .expect("edit the number");
+
+    replace_all(&scanner).await;
+    assert_eq!(episode(&db).await.1, Some(4));
+}
+
+/// In a series numbered `absolute`, "Replace all metadata" keeps the number
+/// of an episode too, and gives back one an earlier refresh erased; a locked
+/// episode stays as it is.
+#[rstest::rstest]
+#[case::absolute_name("Show - 012.mkv")]
+#[case::season_and_episode_name("Show S01E12.mkv")]
+#[tokio::test]
+async fn replace_all_keeps_an_absolute_series_episode_number(#[case] file: &str) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (scanner, db) = episode_library_saving(tmp.path(), file, Some(NUMBERLESS_NFO), &[]).await;
+    std::fs::write(
+        tmp.path().join("tv/Show/tvshow.nfo"),
+        "<tvshow><title>Show</title><displayorder>absolute</displayorder></tvshow>",
+    )
+    .expect("series nfo");
+    scanner.scan_all().await.expect("first scan");
+    assert_eq!(episode(&db).await.1, Some(12), "the first scan");
+
+    replace_all(&scanner).await;
+    assert_eq!(episode(&db).await.1, Some(12), "replaced");
+
+    erase_numbers(&db).await;
+    sqlx::query(r#"UPDATE "BaseItems" SET "IsLocked" = 1 WHERE "Type" LIKE '%.Episode'"#)
+        .execute(db.writer())
+        .await
+        .expect("lock the episode");
+    replace_all(&scanner).await;
+    assert_eq!(
+        episode(&db).await.1,
+        None,
+        "a locked episode stays as it is"
+    );
+
+    sqlx::query(r#"UPDATE "BaseItems" SET "IsLocked" = 0 WHERE "Type" LIKE '%.Episode'"#)
+        .execute(db.writer())
+        .await
+        .expect("unlock the episode");
+    replace_all(&scanner).await;
+    assert_eq!(episode(&db).await.1, Some(12), "replaced again");
 }
