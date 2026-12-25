@@ -389,6 +389,10 @@ const SQLITE_ONLY: &[(&str, &str)] = &[
         "watches PostgreSQL's sessions for those two",
     ),
     (
+        "apps/ferrofin-server/tests/postgres_database_copy/export.rs",
+        "digests the PostgreSQL tables an export into a SQLite file only reads",
+    ),
+    (
         "apps/ferrofin-server/tests/export_jellyfin.rs",
         "makes the SQLite files the export reads and opens the ones it writes",
     ),

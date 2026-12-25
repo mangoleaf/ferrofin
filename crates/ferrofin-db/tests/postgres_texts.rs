@@ -181,6 +181,11 @@ const NO_CALL_FOUND: &[(&str, &str, &str)] = &[
         SQLX,
     ),
     (
+        "crates/ferrofin-db/src/copy/check.rs",
+        "SELECT pg_database_size(current_database())",
+        SQLX,
+    ),
+    (
         "crates/ferrofin-db/src/copy/side.rs",
         "SELECT t.name, c.name FROM sqlite_master AS t …",
         SQLX,

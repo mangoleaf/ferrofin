@@ -28,9 +28,11 @@ test_usage.py serves a Stub in process. roundtrip.bats's fake docker starts one 
     fake_server.py export OUT                             what the export does to the copy it wrote to OUT: drops the
                                                           tables of Ferrofin's from OUT/data/jellyfin.db and lists each
                                                           in OUT's loss report. FAKE_EXPORT=unreported leaves them out
-                                                          of the report, =extra-table keeps them in the database, and
-                                                          =drops-config loses the settings the copy's state holds, as
-                                                          an export that wrote no configuration document would
+                                                          of the report, =extra-table keeps them in the database,
+                                                          =keeps-backups leaves the backups Ferrofin made, which it
+                                                          removes otherwise, and =drops-config loses the settings the
+                                                          copy's state holds, as an export that wrote no configuration
+                                                          document would
 
 The copy holds SHARED, a playlist of synthetic-adult's (answers.SHARE_OWNER) shared with synthetic-child, with a
 playlist.xml listing the share, as the fixtures' Synthetic mixed order is, and PRIVATE, a playlist of synthetic-adult's
@@ -45,6 +47,8 @@ libraries', and /Library/VirtualFolders reports it Active until a moment after t
 children after its folder; a library the stage adds gets its folder row, as Jellyfin's does.
 Live TV answers as livetv.py asks it: a tuner and a guide, whose guide refresh (the RefreshGuide task) gives two
 channels and their programmes, timers, series timers and favourite channels.
+A backup it makes is an empty file in its data directory's data/backups (FAKE_DATA_DIR's when that is not CONFIG, as on
+PostgreSQL). It lists the archives there but not that file, as Jellyfin lists none of Ferrofin's.
 """
 
 import base64
@@ -61,6 +65,7 @@ import threading
 import time
 from urllib.parse import parse_qs, urlsplit
 import uuid
+import zipfile
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 import answers  # noqa: E402
@@ -131,9 +136,10 @@ class Stub:
     """fail: a path prefix answered 500. drop: a path prefix (or, ending in $, a whole path; after "POST " or
     "DELETE ", that method's only) answered 200 but not kept (a write that was lost)."""
 
-    def __init__(self, fail="", drop="", state=None, product="Jellyfin Server", behaviour="ok", db=None):
+    def __init__(self, fail="", drop="", state=None, product="Jellyfin Server", behaviour="ok", db=None, backups=None):
         self.fail, self.drop, self.state, self.product, self.behaviour = fail, drop, state, product, behaviour
         self.db = db or (state.parent / "data" / "jellyfin.db" if state else None)
+        self.backups = backups   # the directory of its backups
         self.calls, self.lock = [], threading.Lock()
         self.active = {}   # library id: when its full refresh ends (time.monotonic)
         self.setup_until = time.monotonic() + SETUP_SECONDS
@@ -234,6 +240,9 @@ class Stub:
             return 200, {"Version": "12.4.0", "ProductName": self.product}
         if path == "/System/Ping":
             return 200, self.product
+        if path == "/Backup":
+            return 200, [{"Path": f"/config/data/backups/{archive.name}"} for archive in self.backups.glob("*.zip")
+                         if zipfile.is_zipfile(archive)]
         if path == "/Users":
             return 200, [self.user(key) for key in self.users.values()]
         if parts[0] == "Users" and len(parts) == 2 and parts[1] in self.users.values():
@@ -314,6 +323,8 @@ class Stub:
             self.data[parts[1]]["Likes"] = query["likes"] == ["true"]
         elif parts[0] == "UserItems":
             self.data[parts[1]]["PlaybackPositionTicks"] = body["PlaybackPositionTicks"]
+        elif path == "/Backup/Create":
+            (self.backups / "ferrofin-backup-1.zip").touch()
         elif path == "/Playlists":
             return 200, {"Id": self.create("Playlist", body["Name"], body["Ids"])}
         elif parts[0] == "Playlists" and len(parts) == 2:
@@ -561,6 +572,9 @@ def export(out, knob=""):
     lines = [f"  {name} ({rows} {'row' if rows == 1 else 'rows'}): a table of Ferrofin's." for name, rows in held]
     (out / LOSS_REPORT).write_text("What the export to Jellyfin left behind\n\n"
                                    + "".join(f"{line}\n" for line in lines if knob != "unreported"), encoding="utf-8")
+    if knob != "keeps-backups":
+        for archive in (out / "data" / "backups").glob("ferrofin-backup-*"):
+            archive.unlink()
     state = out / STATE
     if knob == "drops-config" and state.exists():
         saved = json.loads(state.read_text())
@@ -578,7 +592,8 @@ def main(argv):
     if len(argv) == 5 and argv[0] == "serve":
         port_file, role, config, behaviour = argv[1:]
         product = "Jellyfin Server" if role == "jellyfin" else "Ferrofin"
-        httpd = server(Stub(state=Path(config) / STATE, product=product, behaviour=behaviour))
+        httpd = server(Stub(state=Path(config) / STATE, product=product, behaviour=behaviour,
+                            backups=Path(os.environ.get("FAKE_DATA_DIR") or config) / "data" / "backups"))
         partial = Path(f"{port_file}.partial")
         partial.write_text(str(httpd.server_port))
         partial.replace(port_file)

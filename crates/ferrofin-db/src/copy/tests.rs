@@ -80,3 +80,40 @@ async fn the_documented_statement_replaces_nul_characters() {
     let expected = [Some("a \"b\" \\ é\u{fffd}c\u{fffd}"), Some("d"), None];
     assert_eq!(overviews, expected.map(|text| text.map(str::to_owned)));
 }
+
+/// The copy holds password hashes and tokens: whatever the umask lets a program
+/// create, nobody but the owner can read the file, nor what SQLite puts beside it.
+#[cfg(unix)]
+#[rstest::rstest]
+#[case::the_usual_umask(0o022)]
+#[case::no_umask(0o000)]
+#[tokio::test]
+async fn the_new_file_is_its_owners_alone(#[case] umask: libc::mode_t) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::side::Shape;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    // SAFETY: it sets a number of this process and cannot fail.
+    let before = unsafe { libc::umask(umask) };
+    let created = super::create(&dir.path().join("new.db"), &Shape::new(), false).await;
+    // SAFETY: as above.
+    unsafe { libc::umask(before) };
+    let mut conn = created.expect("create");
+    sqlx::raw_sql("PRAGMA journal_mode = DELETE; BEGIN; CREATE TABLE t (a)")
+        .execute(&mut conn)
+        .await
+        .expect("a transaction with a journal");
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir.path()).expect("list") {
+        let entry = entry.expect("entry");
+        let mode = entry.metadata().expect("metadata").permissions().mode();
+        found.push(format!(
+            "{} {:o}",
+            entry.file_name().display(),
+            mode & 0o777
+        ));
+    }
+    found.sort();
+    assert_eq!(found, ["new.db 600", "new.db-journal 600"]);
+}

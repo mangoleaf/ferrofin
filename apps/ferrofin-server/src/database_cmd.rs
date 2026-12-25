@@ -19,6 +19,7 @@ use ferrofin_db::copy::{CopyReport, Existing};
 use ferrofin_db::postgres::setting;
 
 use crate::config::{Config, DatabaseBackend, DatabaseFlags, DatabaseSettings, Env, EnvProvider};
+use crate::last_backend;
 
 /// The `database` subcommand's arguments.
 #[derive(Debug, Clone, clap::Args)]
@@ -171,6 +172,7 @@ async fn copy(config: &Config, args: &CopyArgs) -> anyhow::Result<()> {
     let (file, server) = (path.display().to_string(), "the PostgreSQL database");
     match args.to {
         CopyTarget::Postgres => {
+            last_backend::refuse_sqlite(config)?;
             anyhow::ensure!(path.is_file(), "there is no database at {file}");
             let target = target.postgres().map_err(|error| in_target_names(&error))?;
             crate::export_cmd::refuse_running(config).await?;
@@ -201,6 +203,7 @@ async fn copy(config: &Config, args: &CopyArgs) -> anyhow::Result<()> {
                 .await
                 .with_context(|| format!("could not copy {server} to {file}"))?;
             print!("{}", summary(&report, server, &file));
+            last_backend::forget(config)?;
             println!("To run on the copy, remove the [database] settings, then start the server.");
         }
     }
