@@ -1,0 +1,225 @@
+WEBVTT - every property libse reads from a STYLE block, and blocks it cannot read
+
+NOTE
+style
+::cue(.fromnote) { color: red }
+
+STYLE
+::cue(.named) { color: papayawhip }
+::cue(.hex3) { color: #0f8; }
+::cue(.hex6) { color:#EAC118 }
+::cue(.hex8) { color: #11223380; }
+::cue(.hex8space) { color: #112233 f; }
+::cue(.rgb) { color: RGB( 1, 2, 3 ); }
+::cue(.rgba) { color: rgba(235,235,235,0.5); }
+::cue(.rgbaopaque) { color: rgba(1,2,3,1.000000); }
+::cue(.system) { color: buttonface; }
+::cue(.number) { color: 255; }
+::cue(.twice) { color: red; color: nope; color: lime; color: rgb(256,0,0) }
+::cue(.badcolor) { color: notacolor; font-weight: bold; }
+::cue(.rgbshort) { color: rgb(1,2); font-style: italic; }
+::cue(.bg) { background-color: blue; }
+::cue(.bghalf) { background-color: rgba(10,20,30,0.25); }
+::cue(.bgclear) { background-color: rgba(10,20,30,0.0); }
+::cue(.family) { font-family: Courier New; }
+::cue(.families) { font-family: Arial, sans-serif; color: red; }
+::cue(.italic) { font-style: italic; }
+::cue(.oblique) { font-style: oblique; }
+::cue(.upright) { font-style: normal; }
+::cue(.capital) { font-style: Italic; FONT-WEIGHT: bold; }
+::cue(.bold) { font-weight: bold; }
+::cue(.bolder) { font-weight: bolder; }
+::cue(.regular) { font-weight: normal; }
+::cue(.heavy) { font-weight: 700; }
+::cue(.shadow) { text-shadow: #101010 3px; }
+::cue(.shadownegative) { text-shadow: red -4px; }
+::cue(.shadowunit) { text-shadow: rgba(1,2,3,0.5) px5px; }
+::cue(.shadowfour) { text-shadow: 0 0 2px black; }
+::cue(.shadowgap) { text-shadow: red  2px; }
+::cue(.shadowword) { text-shadow: red wide; }
+::cue(.shadowbad) { text-shadow: nope 2px; }
+::cue(.under) { text-decoration: underline; }
+::cue(.strike) { text-decoration: line-through; }
+::cue(.underblink) { text-decoration: underline blink; }
+::cue(.size) { font-size: 30px; line-height: 2; }
+::cue(.every) {
+	color: rgb(10,20,30);
+  background-color: #40506070;
+
+STYLE
+(.ghost) { color: aqua }
+::cue(.multi) {
+	color: rgb(10,20,30);
+  background-color: #40506070;
+  font-family: Noto Sans;
+  font-style: italic;
+  font-weight: bold;
+  text-decoration: underline;
+  text-shadow: silver 2px
+}
+::cue(b) { color: peachpuff; }
+::cue(.Case) { color: red; }
+::cue(.case) { color: lime; }
+::cue(default) { color: blue; }
+::cue(.a.b) { color: fuchsia; }
+::cue(.under_score-dash#hash) { color: teal; }
+::cue(.digit٣) { font-weight: bold; }
+::cue(.nbsp) { color: olive ; }
+::cue(.separator) { color: navy }
+
+STYLE
+::cue(.first), ::cue(.second) { color: red; }
+::cue(.left) { color: red; } ::cue(.right) { color: lime; }
+::cue(.appended)
+::cue { color: lime; }
+::cue(.blank) { }
+::cue(.empty) {}
+::cue(.semicolons) { ;;; }
+::cue(.colons) { color: red: blue; font-weight: bold; }
+::cue(.novalue) { color: ; font-weight: bold; }
+::cue(.nested) { color: { red } }
+::cue(.quoted) { font-family: "Comic Sans MS"; color: red; }
+::cue(.comment) { /* red */ color: red; }
+::cue(.important) { color: red !important; }
+::cue(.percent) { font-size: 120%; color: red; }
+::cue() { color: rgb(1); }
+::cue(.two words) { color: rgb(9); }
+::cue(.accenté) { color: red; }
+::cue(.emoji) { color: 😀; }
+::cue(.math𝟎) { color: red; }
+::cue(.noproperties)
+::cue(.unclosed) { color: red;
+::cue(.brace { color: red; }
+::cue(.last) { color: maroon
+
+STYLE extra
+::cue(.ignored) { color: red; }
+
+REGION
+id:r1 width:40%
+
+00:00:01.000 --> 00:00:02.000
+<c.fromnote>fromnote</c>
+
+00:00:03.000 --> 00:00:04.000
+<c.hex8>hex8</c>
+
+00:00:05.000 --> 00:00:06.000
+<c.families>families</c>
+
+00:00:07.000 --> 00:00:08.000
+<c.ghost>ghost</c>
+
+00:00:09.000 --> 00:00:10.000
+<c.multi>multi</c>
+
+00:00:11.000 --> 00:00:12.000
+<c.Case>Case</c>
+
+00:00:13.000 --> 00:00:14.000
+<c.case>case</c>
+
+00:00:15.000 --> 00:00:16.000
+<c.a.b>a.b</c>
+
+00:00:17.000 --> 00:00:18.000
+<c.under_score-dash#hash>under_score-dash#hash</c>
+
+00:00:19.000 --> 00:00:20.000
+<c.digit٣>digit٣</c>
+
+00:00:21.000 --> 00:00:22.000
+<c.first>first</c>
+
+00:00:23.000 --> 00:00:24.000
+<c.second>second</c>
+
+00:00:25.000 --> 00:00:26.000
+<c.blank>blank</c>
+
+00:00:27.000 --> 00:00:28.000
+<c.quoted>quoted</c>
+
+00:00:29.000 --> 00:00:30.000
+<c.unclosed>unclosed</c>
+
+00:00:31.000 --> 00:00:32.000
+<c.strike>strike</c>
+
+00:00:33.000 --> 00:00:34.000
+<c.shadownegative>shadownegative</c>
+
+00:00:35.000 --> 00:00:36.000
+<c.b>bold, or the b rule</c>
+
+00:00:37.000 --> 00:00:38.000
+In: <c.named>named</c>
+
+00:00:39.000 --> 00:00:40.000
+In: <c.hex8>hex8</c>
+
+00:00:41.000 --> 00:00:42.000
+In: <c.rgba>rgba</c>
+
+00:00:43.000 --> 00:00:44.000
+In: <c.number>number</c>
+
+00:00:45.000 --> 00:00:46.000
+In: <c.twice>twice</c>
+
+00:00:47.000 --> 00:00:48.000
+In: <c.badcolor>badcolor</c>
+
+00:00:49.000 --> 00:00:50.000
+In: <c.bg>bg</c>
+
+00:00:51.000 --> 00:00:52.000
+In: <c.bghalf>bghalf</c>
+
+00:00:53.000 --> 00:00:54.000
+In: <c.bgclear>bgclear</c>
+
+00:00:55.000 --> 00:00:56.000
+In: <c.families>families</c>
+
+00:00:57.000 --> 00:00:58.000
+In: <c.upright>upright</c>
+
+00:00:59.000 --> 00:01:00.000
+In: <c.regular>regular</c>
+
+00:01:01.000 --> 00:01:02.000
+In: <c.shadow>shadow</c>
+
+00:01:03.000 --> 00:01:04.000
+In: <c.shadownegative>shadownegative</c>
+
+00:01:05.000 --> 00:01:06.000
+In: <c.shadowunit>shadowunit</c>
+
+00:01:07.000 --> 00:01:08.000
+In: <c.shadowfour>shadowfour</c>
+
+00:01:09.000 --> 00:01:10.000
+In: <c.under>under</c>
+
+00:01:11.000 --> 00:01:12.000
+In: <c.strike>strike</c>
+
+00:01:13.000 --> 00:01:14.000
+In: <c.size>size</c>
+
+00:01:15.000 --> 00:01:16.000
+In: <c.multi>multi</c>
+
+00:01:17.000 --> 00:01:18.000
+In: <c.case>case</c>
+
+00:01:19.000 --> 00:01:20.000
+In: <c.blank>blank</c>
+
+00:01:21.000 --> 00:01:22.000
+In: <c.quoted>quoted</c>
+
+00:01:23.000 --> 00:01:24.000
+In: <c.nbsp>nbsp</c>

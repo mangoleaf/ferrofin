@@ -39,7 +39,7 @@ const CUE_SETTINGS: [(&str, &str); 9] = [
 ];
 
 /// `WebVTT.DefaultColorClasses`, in libse's order (the first close match wins).
-const COLOR_CLASSES: [(&str, (u8, u8, u8)); 8] = [
+pub(super) const COLOR_CLASSES: [(&str, (u8, u8, u8)); 8] = [
     ("white", (255, 255, 255)),
     ("lime", (0, 255, 0)),
     ("cyan", (0, 255, 255)),

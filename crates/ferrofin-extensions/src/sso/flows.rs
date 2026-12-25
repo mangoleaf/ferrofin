@@ -10,10 +10,10 @@ use std::net::IpAddr;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use ferrofin_util::address_key::address_key;
 use openidconnect::{Nonce, PkceCodeVerifier};
 use uuid::Uuid;
 
-use super::pacing::address_key;
 use super::sign_in::VerifiedIdentity;
 
 /// How long a sign-in may take, from its start to its callback: 10 minutes.

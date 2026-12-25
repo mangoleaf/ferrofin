@@ -11,6 +11,8 @@ use std::sync::Arc;
 use tracing::debug;
 use uuid::Uuid;
 
+use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::entities::users::UserEntity;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::media_segments::{MediaSegmentDto, MediaSegmentType};
 use ferrofin_providers::destination::{
@@ -19,6 +21,7 @@ use ferrofin_providers::destination::{
 use ferrofin_traits::library::LibraryManager;
 use ferrofin_traits::media_segments::MediaSegmentManager;
 use ferrofin_traits::options::InternalItemsQuery;
+use ferrofin_traits::plugins::{PluginFilesHold, PluginManager};
 use ferrofin_util::file_helper::FileStamp;
 use ferrofin_util::ticks::TICKS_PER_SECOND_F64;
 
@@ -66,14 +69,15 @@ fn block_on_until<T>(
 pub struct Collaborators {
     /// Runtime handle for blocking on the async manager traits.
     pub handle: tokio::runtime::Handle,
-    /// Read-only item queries.
+    /// Read-only item queries, and which items a user may open.
     pub library: Arc<dyn LibraryManager>,
     /// Media-segment persistence.
     pub media_segments: Arc<dyn MediaSegmentManager>,
     /// Enabled-flag reads for the dynamic-metadata adapter (and any future
     /// host path that must self-gate outside a task run).
-    pub plugins: Arc<dyn ferrofin_traits::plugins::PluginManager>,
-    /// User lookups, so a user-scoped query applies parental limits.
+    pub plugins: Arc<dyn PluginManager>,
+    /// User lookups, so a user-scoped query applies the user's library access
+    /// and parental limits.
     pub users: Arc<dyn ferrofin_traits::library::UserManager>,
     /// Per-user item data (played/favorite/resume) for enriched summaries.
     pub user_data: Arc<dyn ferrofin_traits::library::UserDataManager>,
@@ -473,11 +477,15 @@ pub fn download_image(
 /// Executes `query-items` for a guest: filters → `InternalItemsQuery`,
 /// entities → the small stable [`ItemSummary`] projection.
 ///
+/// With a `user-id` it answers only what that user may open, whatever the other
+/// filters are; a parent they may not open answers nothing, as a missing one
+/// does. Without one it is the server's own view.
+///
 /// The reads are held to `deadline`, the guest call's.
 ///
 /// # Errors
-/// Unknown kind names, an unparsable parent id, a repository failure, or
-/// [`OUT_OF_TIME`] — as the guest-visible error string.
+/// Unknown kind names, an unparsable id (an empty `user-id` among them), a
+/// repository failure, or [`OUT_OF_TIME`] — as the guest-visible error string.
 pub fn query_items(
     cx: &Collaborators,
     deadline: std::time::Instant,
@@ -516,24 +524,23 @@ pub fn query_items(
         };
         internal.order_by = vec![(key, order)];
     }
-    // A user-scoped query applies the user's parental limits and unlocks
-    // the per-user summary fields below.
-    let user_id: Option<Uuid> = match query.user_id.as_deref().filter(|u| !u.is_empty()) {
-        Some(raw) => {
-            let uid: Uuid = raw
-                .parse()
-                .map_err(|_| format!("user-id `{raw}` is not a valid UUID"))?;
+    // A user-scoped query applies the user's library access and parental
+    // limits and unlocks the per-user summary fields below.
+    let user_id = query
+        .user_id
+        .as_deref()
+        .map(|raw| parse_uuid("user-id", raw))
+        .transpose()?;
+    let entities = match user_id {
+        Some(uid) => {
             let user = block_on_until(cx, deadline, cx.users.get_user_by_id(uid))?
                 .map_err(|e| format!("user lookup failed: {e}"))?
                 .ok_or_else(|| format!("no such user {uid}"))?;
-            internal.set_user(Arc::new(user));
-            Some(uid)
+            visible_items(cx, deadline, internal, &Arc::new(user))?
         }
-        None => None,
+        None => block_on_until(cx, deadline, cx.library.get_item_list(&internal))?
+            .map_err(|e| format!("item query failed: {e}"))?,
     };
-
-    let entities = block_on_until(cx, deadline, cx.library.get_item_list(&internal))?
-        .map_err(|e| format!("item query failed: {e}"))?;
 
     // Per-user enrichment: one batch read for all returned items.
     let user_data = match user_id {
@@ -555,6 +562,51 @@ pub fn query_items(
             summarize(&e, ud)
         })
         .collect())
+}
+
+/// The rows of `query` that `user` may open, up to its limit. The repository
+/// keeps to the user's libraries only while neither ids nor a parent narrow the
+/// query, and a container's members may be in any library, so each row is
+/// checked. A page that held one the user may not open is asked for again
+/// without it: it may have taken a place under the limit, or stood for another
+/// copy of its title.
+fn visible_items(
+    cx: &Collaborators,
+    deadline: std::time::Instant,
+    mut query: InternalItemsQuery,
+    user: &Arc<UserEntity>,
+) -> Result<Vec<BaseItemEntity>, String> {
+    let failed = |e| format!("item query failed: {e}");
+    let id_of = |row: &BaseItemEntity| Uuid::parse_str(&row.id).ok();
+    query.set_user(Arc::clone(user));
+    if !query.parent_id.is_nil() {
+        let parent = cx
+            .library
+            .get_item_by_id_for_user(query.parent_id, Some(user));
+        let parent = block_on_until(cx, deadline, parent)?.map_err(failed)?;
+        if parent.is_none() {
+            return Ok(Vec::new());
+        }
+    }
+    let limit = query
+        .limit
+        .map_or(usize::MAX, |limit| usize::try_from(limit).unwrap_or(0));
+    loop {
+        let rows =
+            block_on_until(cx, deadline, cx.library.get_item_list(&query))?.map_err(failed)?;
+        let mut hidden: std::collections::HashSet<Uuid> = rows.iter().filter_map(id_of).collect();
+        let visible = cx.library.filter_visible_items_standalone(rows, user);
+        let mut visible = block_on_until(cx, deadline, visible)?.map_err(failed)?;
+        for id in visible.iter().filter_map(id_of) {
+            hidden.remove(&id);
+        }
+        if hidden.is_empty() {
+            visible.truncate(limit);
+            return Ok(visible);
+        }
+        query.exclude_item_ids.extend(hidden);
+        query.limit = i32::try_from(MAX_QUERY_ROWS).ok();
+    }
 }
 
 /// Maps a WIT `sort-by` string onto the repository sort key.
@@ -1194,8 +1246,24 @@ fn state_slot(path: &Path) -> StateSlot {
     slot
 }
 
+/// The hold a write to the state file of the plugin `plugin_id` needs
+/// ([`PluginManager::hold_plugin_files`]).
+///
+/// # Errors
+/// The plugin was uninstalled, as the guest-visible string: a write would put
+/// back the file the uninstall removes.
+pub(crate) fn hold_files<'a>(
+    plugins: &'a dyn PluginManager,
+    plugin_id: &str,
+) -> Result<PluginFilesHold<'a>, String> {
+    plugins
+        .hold_plugin_files(parse_uuid("plugin id", plugin_id)?)
+        .ok_or_else(|| "the plugin was uninstalled".to_owned())
+}
+
 /// [`set_state`] with an explicit total cap (the host passes the
-/// operator-configured limit; the default wrapper serves tests/tools).
+/// operator-configured limit; the default wrapper serves tests/tools). A
+/// caller that can run once the plugins are loaded takes `hold_files` first.
 ///
 /// # Errors
 /// Cap violations or I/O failures, as the guest-visible string.
@@ -1442,9 +1510,10 @@ fn owned_collections(state_path: Option<&std::path::Path>) -> Vec<String> {
 /// Executes `create-collection` (plugin-owned; recorded in the ledger).
 ///
 /// # Errors
-/// Cap violations, missing state, or a manager failure.
+/// Cap violations, missing state, an uninstalled plugin, or a manager failure.
 pub fn create_collection(
     cx: &Collaborators,
+    plugin_id: &str,
     state_path: Option<&std::path::Path>,
     total_cap: usize,
     name: &str,
@@ -1464,8 +1533,10 @@ pub fn create_collection(
         .collect::<Result<_, _>>()?;
     // Pre-flight the ledger append with a same-size placeholder (every
     // canonical UUID renders to 36 chars), so a refusal — no state in this
-    // context, or the state cap — happens BEFORE the collection exists.
+    // context, an uninstalled plugin, or the state cap — happens BEFORE the
+    // collection exists.
     let p = state_path.ok_or("state is not available in this context")?;
+    drop(hold_files(cx.plugins.as_ref(), plugin_id)?);
     let mut prospective = owned_collections(state_path);
     prospective.push(Uuid::nil().to_string());
     let bytes = serde_json::to_vec(&prospective).map_err(|e| format!("ledger: {e}"))?;
@@ -1487,6 +1558,10 @@ pub fn create_collection(
     let mut owned = owned_collections(state_path);
     owned.push(id.clone());
     let bytes = serde_json::to_vec(&owned).map_err(|e| format!("ledger: {e}"))?;
+    // Not held while the collection is made, which waits on the database: an
+    // uninstall in between leaves the collection to the library, as one made
+    // before the uninstall is.
+    let _hold = hold_files(cx.plugins.as_ref(), plugin_id)?;
     set_state_capped(state_path, OWNED_COLLECTIONS_KEY, Some(bytes), total_cap)?;
     Ok(id)
 }

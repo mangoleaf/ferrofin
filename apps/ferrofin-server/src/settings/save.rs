@@ -86,23 +86,22 @@ pub(super) fn split(
     Ok((stored, filed))
 }
 
-/// `current` with `changes` applied, and the keys whose value changed, in key
+/// Applies `changes` to `configuration`; the keys whose value changed, in key
 /// order. `None` puts back a new server's value.
 pub(super) fn configure(
-    current: &ServerConfiguration,
+    configuration: &mut ServerConfiguration,
     changes: &[StoredChange],
-) -> (ServerConfiguration, Vec<String>) {
+) -> Vec<String> {
     let stock = ServerConfiguration::default();
-    let mut next = current.clone();
     let mut keys = Vec::new();
     for (spec, field, value) in changes {
         let value = value.clone().unwrap_or_else(|| (field.read)(&stock));
-        if (field.read)(&next) != value {
-            (field.write)(&mut next, &value);
+        if (field.read)(configuration) != value {
+            (field.write)(configuration, &value);
             keys.push(spec.key.to_owned());
         }
     }
-    (next, keys)
+    keys
 }
 
 /// A `config.toml` checked, written beside the file it replaces and loaded, to

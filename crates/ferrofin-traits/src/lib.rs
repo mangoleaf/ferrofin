@@ -14,10 +14,11 @@
 //! the no-op defaults `AppState` starts with (see its module docs).
 //!
 //! **Coverage:** this is a definitions crate (trait bodies live in `ferrofin-core`),
-//! so it is exempt from the 80% line-coverage gate; the `options` module (real
-//! logic) carries its own tests, and the task contract's run handles
-//! ([`tasks::TaskProgress`], [`tasks::ScanCancel`]) are exercised by the
-//! `ferrofin-core` registry's tests. Filled by the Wave 4 PortJob.
+//! so it is exempt from the 80% line-coverage gate; the `options` and
+//! [`held_live_stream`] modules (real logic) carry their own tests, and the
+//! task contract's run handles ([`tasks::TaskProgress`],
+//! [`tasks::ScanCancel`]) are exercised by the `ferrofin-core` registry's
+//! tests. Filled by the Wave 4 PortJob.
 
 pub mod activity;
 pub mod backup;
@@ -31,6 +32,7 @@ pub mod error;
 pub mod events;
 pub mod external_identities;
 pub mod filesystem;
+pub mod held_live_stream;
 pub mod intro_skipper;
 pub mod javascript_injector;
 pub mod ldap;

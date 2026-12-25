@@ -86,6 +86,44 @@ pub async fn upsert_timer(
     Ok(id)
 }
 
+/// Writes `timer` over its stored row unless that row is gone or `Cancelled`,
+/// and says whether it did. `IsManual` stays as it is.
+///
+/// A capture's writes go through this: a cancel that lands while the capture
+/// starts or settles deletes the row or marks it `Cancelled`, and
+/// [`upsert_timer`] would bring the timer back.
+///
+/// # Errors
+///
+/// Fails when the write fails, or when the DTO cannot be serialized.
+pub async fn update_uncancelled_timer(
+    db: &Database,
+    timer: &TimerInfoDto,
+) -> Result<bool, ServiceError> {
+    let data = serde_json::to_string(timer).map_err(|e| {
+        ServiceError::from(crate::error::LiveTvError::serialize("serialize timer", e))
+    })?;
+    let updated = sqlx::query(
+        r#"UPDATE "FerrofinLiveTvTimers" SET
+             "ChannelId"=?2,"ProgramId"=?3,"SeriesTimerId"=?4,"Name"=?5,
+             "StartDate"=?6,"EndDate"=?7,"Status"=?8,"Data"=?9
+           WHERE "Id"=?1 AND "Status" <> 'Cancelled'"#,
+    )
+    .bind(timer.base.id.clone().unwrap_or_default())
+    .bind(guid_to_db(timer.base.channel_id))
+    .bind(&timer.base.program_id)
+    .bind(&timer.series_timer_id)
+    .bind(timer.base.name.clone().unwrap_or_default())
+    .bind(datetime_to_db(timer.base.start_date))
+    .bind(datetime_to_db(timer.base.end_date))
+    .bind(status_name(timer.status))
+    .bind(&data)
+    .execute(db.writer())
+    .await
+    .map_err(db_err)?;
+    Ok(updated.rows_affected() > 0)
+}
+
 /// Whether the timer with this id was created by hand (`TimerInfo.IsManual`).
 ///
 /// A timer that is not there is not manual — upstream reads the flag off a
