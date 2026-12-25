@@ -12,7 +12,8 @@
 //! A subcommand runs instead of the server: `export-jellyfin`
 //! ([`ferrofin_server::export_cmd`]) exports a stopped data directory, and
 //! `database copy` ([`ferrofin_server::database_cmd`]) copies a stopped
-//! server's database to PostgreSQL or back.
+//! server's database to PostgreSQL or back, and `database restore` fills an
+//! empty PostgreSQL database from a backup.
 
 // glibc malloc arena contention convoyed 64 threads (32 tokio + 32 sqlx-sqlite)
 // into 2200% kernel-mode CPU at moderate request rates; jemalloc eliminates it.

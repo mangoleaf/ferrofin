@@ -177,6 +177,20 @@ impl Side<'_> {
         })
     }
 
+    /// Removes every row of `tables`, each of which comes after the ones it
+    /// references. On PostgreSQL that gives the space back once it is
+    /// committed, and a rollback brings the rows back.
+    pub(super) async fn empty(&mut self, tables: &[Table]) -> Result<()> {
+        let names: Vec<String> = tables.iter().map(|table| quoted(&table.name)).collect();
+        if matches!(self, Self::Postgres(_)) {
+            return self.execute(format!("TRUNCATE {}", names.join(", "))).await;
+        }
+        for name in names.iter().rev() {
+            self.execute(format!("DELETE FROM {name}")).await?;
+        }
+        Ok(())
+    }
+
     /// The highest number each identity column of `table` was ever given: that
     /// of its rows, or of the counter that remembers deleted ones.
     pub(super) async fn last_ids(&mut self, table: &Table) -> Result<Vec<(Column, i64)>> {
@@ -209,7 +223,8 @@ impl Side<'_> {
         Ok(last)
     }
 
-    /// Has `table` number its next row in each column after the number given.
+    /// Has `table` number its next row in each column after the number given. A
+    /// rollback undoes it, which it would not with PostgreSQL's `setval`.
     pub(super) async fn continue_ids(
         &mut self,
         table: &Table,

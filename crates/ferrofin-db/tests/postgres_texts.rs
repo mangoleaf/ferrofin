@@ -176,13 +176,13 @@ const NO_CALL_FOUND: &[(&str, &str, &str)] = &[
         PIECE,
     ),
     (
-        "crates/ferrofin-db/src/copy/check.rs",
-        "SELECT pg_database_size(current_database())",
+        "crates/ferrofin-db/src/copy.rs",
+        "SELECT pg_advisory_unlock_all()",
         SQLX,
     ),
     (
         "crates/ferrofin-db/src/copy/check.rs",
-        "SELECT pg_advisory_unlock_all()",
+        "SELECT pg_database_size(current_database())",
         SQLX,
     ),
     (

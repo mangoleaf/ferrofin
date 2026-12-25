@@ -203,7 +203,7 @@ readinessProbe:
   failureThreshold: 6
 
 # -- Startup probe. Ferrofin binds its port before it adopts or migrates the database
-# (a scheduled backup restore runs first), and answers while it does (/health/live 200, /health/ready 503, other
+# (a scheduled backup restore runs first, and on PostgreSQL the port closes for a moment after it), and answers while it does (/health/live 200, /health/ready 503, other
 # requests 503 with Retry-After), so this passes as soon as the process is up and a
 # long migration is never restarted by the liveness probe.
 startupProbe:

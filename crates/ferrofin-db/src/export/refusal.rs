@@ -513,6 +513,13 @@ pub(crate) async fn database(
     conn: &mut sqlx::SqliteConnection,
     build: &str,
 ) -> Result<Option<SourceHistory>> {
+    consistent(conn).await?;
+    let records = Records::read(&mut Side::Sqlite(conn)).await?;
+    judge(&records, build).map_err(refused)
+}
+
+/// Refuses a database that fails `integrity_check` or `foreign_key_check`.
+pub(crate) async fn consistent(conn: &mut sqlx::SqliteConnection) -> Result<()> {
     let integrity: Vec<String> = sqlx::query_scalar("PRAGMA integrity_check")
         .fetch_all(&mut *conn)
         .await
@@ -539,8 +546,7 @@ pub(crate) async fn database(
             tables.join(", ")
         )));
     }
-    let records = Records::read(&mut Side::Sqlite(conn)).await?;
-    judge(&records, build).map_err(refused)
+    Ok(())
 }
 
 /// What a database records of the starts, the adoption and the one-shot
@@ -617,6 +623,12 @@ pub(crate) fn judge(
         return Err(NOT_FERROFINS.to_owned());
     };
     started(head, records.meta.get(crate::STARTED_KEY), build)?;
+    history(records)
+}
+
+/// The part of [`judge`] about the release an adopted database came from and the
+/// repairs that ran on it.
+pub(crate) fn history(records: &Records) -> std::result::Result<Option<SourceHistory>, String> {
     let Some(ids) = &records.jellyfin else {
         return Ok(None);
     };
@@ -656,13 +668,8 @@ pub const START_FIRST: &str = "start this release on the data directory once, st
 /// exported before the new version started would carry the older rows, and a
 /// newer version's database could hold rows this build does not know.
 fn started(head: i64, recorded: Option<&String>, build: &str) -> std::result::Result<(), String> {
+    not_newer(head)?;
     let last = crate::schema_head();
-    if head > last {
-        return Err(format!(
-            "the database was migrated by a newer Ferrofin release (migration {head}, past this \
-             release's last, {last}): use that release"
-        ));
-    }
     if head < last {
         return Err(format!(
             "an earlier Ferrofin release last started on the database (migration {head} of this \
@@ -681,6 +688,18 @@ fn started(head: i64, recorded: Option<&String>, build: &str) -> std::result::Re
              {START_FIRST}"
         )),
     }
+}
+
+/// Refuses a database whose last migration, `head`, this build does not know.
+pub(crate) fn not_newer(head: i64) -> std::result::Result<(), String> {
+    let last = crate::schema_head();
+    if head > last {
+        return Err(format!(
+            "the database was migrated by a newer Ferrofin release (migration {head}, past this \
+             release's last, {last}): use that release"
+        ));
+    }
+    Ok(())
 }
 
 /// Refuses a write-ahead log the snapshot would not fold in whole.

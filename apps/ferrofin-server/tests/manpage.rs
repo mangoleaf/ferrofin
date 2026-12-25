@@ -65,9 +65,12 @@ fn render() -> String {
             roman(
                 ", run while the server is stopped, copies its database to an empty \
                  PostgreSQL database (postgres) or back into a new file in the data \
-                 directory (sqlite), and checks that both hold the same rows. The options \
-                 and limits are in ",
+                 directory (sqlite), and checks that both hold the same rows. ",
             ),
+            bold("ferrofin-server database restore"),
+            roman(" "),
+            italic("ARCHIVE"),
+            roman(" fills an empty PostgreSQL database from a backup. The limits are in "),
             italic("/usr/share/doc/ferrofin/CONFIG.md"),
             roman("."),
         ]);

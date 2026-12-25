@@ -65,7 +65,9 @@ impl Api {
     }
 
     /// The item once a refresh has written these tags, and `album_id` as its
-    /// `MusicBrainzAlbum`: the ids are saved after the row that holds the tags.
+    /// `MusicBrainzAlbum`. One answer comes from several reads, the ids before
+    /// the artists, so during a refresh it can hold the new artists and the
+    /// old ids.
     async fn await_tags(
         &self,
         id: &str,

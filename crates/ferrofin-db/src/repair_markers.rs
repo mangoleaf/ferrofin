@@ -8,12 +8,16 @@
 //!
 //! On PostgreSQL the repairs do not run, yet a new database gets the markers there
 //! that a new SQLite one gets. They are true, because no data the repairs are for
-//! gets into a PostgreSQL database. There are two ways in, and either is enough:
+//! gets into a PostgreSQL database. There are three ways in, and each is enough:
 //!
 //! - the data was created there, by a release that needs none of the repairs;
 //! - `database copy` took it from a SQLite database that this release had fully
 //!   started on, which it checks by [`STARTED_KEY`](crate::STARTED_KEY) and by
-//!   these markers.
+//!   these markers;
+//! - a restore took it from a backup of a database that a release which runs on
+//!   PostgreSQL had fully started on, checked in the same way
+//!   ([`copy::archive`](crate::copy::archive)). So a repair that is added after the
+//!   first such release has to run on both databases.
 //!
 //! Without them, the first start on SQLite after a copy back would run every repair
 //! on a full library. That is not harmless: the one of [`RATING_LEVELS`] clears the

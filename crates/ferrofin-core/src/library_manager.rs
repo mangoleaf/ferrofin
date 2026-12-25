@@ -3397,6 +3397,10 @@ impl LibraryManager for FerrofinLibraryManager {
         Ok(())
     }
 
+    fn item_edited(&self, item_id: Uuid) {
+        self.edited([item_id]);
+    }
+
     async fn update_item_provider_ids(
         &self,
         item_id: Uuid,

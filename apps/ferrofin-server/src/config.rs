@@ -136,7 +136,8 @@ pub enum Command {
     /// new directory, with its configuration as the XML Jellyfin reads,
     /// leaving the source untouched.
     ExportJellyfin(crate::export_cmd::ExportJellyfinArgs),
-    /// Move a stopped server's database between SQLite and PostgreSQL.
+    /// Move a stopped server's database between SQLite and PostgreSQL, or fill an
+    /// empty PostgreSQL one from a backup.
     Database(crate::database_cmd::DatabaseArgs),
 }
 

@@ -128,6 +128,8 @@ async fn metrics_enabled_serves_exposition() {
             "missing `{name}` in exposition:\n{body}"
         );
     }
+    // The gauge above, for each of the two pools.
+    assert!(body.contains(r#"pool="read""#) && body.contains(r#"pool="write""#));
     // gl-903: Startup's response-time and CORS middleware run above
     // `MapMetrics`, and mounting `/metrics` keeps the API router's layered
     // fallback, so both answers carry the headers.
