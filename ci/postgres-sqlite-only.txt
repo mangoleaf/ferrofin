@@ -134,6 +134,7 @@ ferrofin-core item_repository::tests::media_stream_languages_plan_seeks_the_stre
 ferrofin-core item_repository::tests::page_image_read_needs_no_sort  # query plan
 ferrofin-core item_repository::tests::resumable_played_arm_drives_from_the_played_leaf_list  # query plan
 ferrofin-core item_repository::tests::tag_query_keeps_tag_value_map_and_ancestor_index_seeks  # query plan
+ferrofin-core item_repository::tests::the_linked_root_statement_reads_each_links_parent_by_key  # query plan
 ferrofin-core item_repository::tests::years_and_ratings_statement_reads_items_once_like_the_year_statement  # query plan
 ferrofin-core item_visibility_repository::tests::the_playlist_candidates_seek_their_type  # query plan
 ferrofin-core latest_tv_repository::tests::child_counts_seek_the_parent_id_index  # query plan

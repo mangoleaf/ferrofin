@@ -933,6 +933,42 @@ async fn a_restore_killed_while_it_extracts_does_not_stop_the_next_start() {
     assert!(warned.contains("ferrofin.db.restore-tmp"), "{warned}");
 }
 
+/// A restore killed under an earlier version left an unfinished copy of the
+/// directories' own markers, and no later start got past it. One killed today still
+/// leaves those of a cache kept inside the configuration directory.
+#[cfg(unix)]
+#[rstest::rstest]
+#[case::by_an_earlier_version(["config/.jellyfin-config", "root/.jellyfin-root"])]
+#[case::in_a_cache_inside_the_configuration([
+    "config/cache/.jellyfin-cache",
+    "config/cache/transcodes/.jellyfin-transcode",
+])]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unfinished_marker_does_not_stop_the_start(#[case] markers: [&str; 2]) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (data_dir, log) = (tmp.path().join("data"), tmp.path().join("log"));
+    for marker in markers {
+        let left = data_dir.join(format!("{marker}.restore-tmp"));
+        std::fs::create_dir_all(left.parent().expect("a folder")).expect("mkdir");
+        std::fs::write(left, "").expect("write");
+    }
+    let cache = data_dir.join("config/cache");
+    let cache = cache.to_str().expect("a path");
+    let config = format!("cache_dir = {cache:?}\n");
+    std::fs::write(data_dir.join("config.toml"), config).expect("config.toml");
+    let client = reqwest::Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .expect("client");
+
+    let (_server, base) = start_binary(&client, &data_dir, &log).await;
+
+    let tok = token(&client, &base).await;
+    // `cache_dir` was not ignored: the second case's leftovers are in the cache it names.
+    let info = get_json(&client, &base, "/System/Info", &tok).await;
+    assert_eq!(info["TranscodingTempPath"], format!("{cache}/transcodes"));
+}
+
 /// `Program.StartApp` checks the server's directories first (Ferrofin, once
 /// logging has started): a layout that points two of them at one directory stops the
 /// boot before a scheduled restore is applied or a database is opened.

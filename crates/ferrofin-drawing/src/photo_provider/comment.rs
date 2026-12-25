@@ -799,7 +799,9 @@ const XMP_ITXT: &[u8] = b"XML:com.adobe.xmp\0\0\0\0\0";
 
 /// The most bytes of a PNG text chunk, of a zTXt chunk's inflated text, or of
 /// an XMP packet, that the comment is read from; a longer one is not read
-/// (a JPEG's XMP packet fits in a segment well under it). Upstream has none.
+/// (a JPEG's XMP packet fits in a segment well under it). It bounds the texts of
+/// an EXIF block together, and the block of a PNG, a WebP or an AVIF too.
+/// Upstream has none.
 // TODO(owner, gl-1974): a candidate setting; this value is provisional.
 pub(super) const TEXT_LIMIT: usize = 16 * 1024 * 1024;
 
