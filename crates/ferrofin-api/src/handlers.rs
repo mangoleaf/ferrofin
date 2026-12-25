@@ -5310,7 +5310,8 @@ pub const VERIFIED: &[Verified] = &[
                (NextUpService, top_parent_ids → item_repository.rs view_top_parent_ids; \
                linked_container_scope: SetTopParentIdsOrAncestors' LinkedChildren test, \
                DescendantQueryHelper's set, AddUserToQuery's scope_to_user_libraries; \
-               merge_version_groups: GetMostRecentlyPlayedVersion's played version; \
+               merge_version_groups: GetMostRecentlyPlayedVersion's played version, a tie \
+               settled in get_preferred_versions by the order of GetAllVersions; \
                get_preferred_versions: the source names of video_versions.rs \
                VersionRows::media_sources; highest_position, first_after and \
                most_recently_played: the lowest id of two episodes with one number or one \
@@ -5337,10 +5338,6 @@ pub const VERIFIED: &[Verified] = &[
             "The 400 (an API key with no userId, or a nil parentId), 403 (another user's id \
              without the administrator role) and 404 (a userId naming no account) bodies are \
              Ferrofin's error shape, not upstream's. Fix path: gl-666.",
-            "Two alternate versions of the last watched episode played at one instant, later \
-             than the episode itself: SelectMostRecentlyPlayed takes the one GetAllVersions \
-             lists first, Ferrofin the one with the lowest id. It decides only which version \
-             of the next episode is offered.",
         ],
         refs: &["images", "access-filtering"],
     },

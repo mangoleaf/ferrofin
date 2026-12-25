@@ -61,7 +61,7 @@
 //! [`get_next_up_series_keys`]: NextUpService::get_next_up_series_keys
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -578,7 +578,7 @@ impl NextUpService for FerrofinNextUpService {
 
     async fn get_preferred_versions(
         &self,
-        picks: &[(Uuid, Uuid, Uuid)],
+        picks: &[(Uuid, Uuid, &[Uuid])],
     ) -> Result<Vec<Option<Uuid>>, ServiceError> {
         if picks.is_empty() {
             return Ok(Vec::new());
@@ -595,7 +595,13 @@ impl NextUpService for FerrofinNextUpService {
         Ok(picks
             .iter()
             .map(|(next, last, played)| {
-                preferred_version(&versions, rows.get(next)?, rows.get(last)?, *played)
+                let last = rows.get(last)?;
+                // `SelectMostRecentlyPlayed`: the first listed wins a tie.
+                let played = versions
+                    .all_version_ids(last)
+                    .into_iter()
+                    .find(|version| played.contains(version))?;
+                preferred_version(&versions, rows.get(next)?, last, played)
             })
             .collect())
     }
@@ -704,7 +710,7 @@ impl FerrofinNextUpService {
     /// projection. The latter is read only for `rewatching`, as C# reads it.
     ///
     /// The statement names no order: what is picked from its rows decides a tie
-    /// itself, by the lowest id.
+    /// itself.
     async fn episode_projection(
         &self,
         episode_type: &'static str,
@@ -749,7 +755,7 @@ impl FerrofinNextUpService {
                 playback_position_ticks: ticks.unwrap_or(0),
                 last_played_date: last_played,
                 // Named over the version group (`merge_version_groups`).
-                played_version: None,
+                played_versions: Vec::new(),
             };
             // `PrimaryVersionId ?? Id`: the row's own Played rows are credited
             // to it only when it is no version.
@@ -758,7 +764,7 @@ impl FerrofinNextUpService {
             if let Some(&slot) = slot_of.get(&id) {
                 // Another user-data key of the same episode: merge the facts.
                 let ep = &mut out[slot];
-                ep.user_data = merge_user_data(ep.user_data, user_data);
+                ep.user_data = merge_user_data(&ep.user_data, &user_data);
                 ep.played_by |= user_data.played;
                 ep.rewatch_played |= own_played;
                 ep.pos.last_played = ep.pos.last_played.max(own_date);
@@ -1055,12 +1061,12 @@ fn last_played_per_series(projected: &[ProjectedEpisode]) -> HashMap<&str, Episo
 
 /// Merges two user-data readings of the same episode: played if any key says
 /// so, the furthest resume position, the most recent play date.
-fn merge_user_data(a: NextUpEpisodeUserData, b: NextUpEpisodeUserData) -> NextUpEpisodeUserData {
+fn merge_user_data(a: &NextUpEpisodeUserData, b: &NextUpEpisodeUserData) -> NextUpEpisodeUserData {
     NextUpEpisodeUserData {
         played: a.played || b.played,
         playback_position_ticks: a.playback_position_ticks.max(b.playback_position_ticks),
         last_played_date: a.last_played_date.max(b.last_played_date),
-        played_version: a.played_version.or(b.played_version),
+        played_versions: Vec::new(),
     }
 }
 
@@ -1069,54 +1075,50 @@ fn merge_user_data(a: NextUpEpisodeUserData, b: NextUpEpisodeUserData) -> NextUp
 /// `DetermineNextEpisode` drops a pick whose resume progress lives on an
 /// alternate version, and `GetMostRecentlyPlayedVersion` dates the last
 /// watched episode by whichever version was played last
-/// (`VersionPlaybackSelector.SelectMostRecentlyPlayed`: the first dated
-/// version wins a tie, and `GetAllVersions` lists the episode first; a tie
-/// between two of its other versions goes to the lower id here, to the one
-/// listed first there). That version is kept too when it is an alternate.
-/// `played` stays the episode's own row, as `GetUserData(user, episode)` reads
-/// it.
+/// (`VersionPlaybackSelector.SelectMostRecentlyPlayed`). The first that
+/// `GetAllVersions` lists wins a tie: the episode itself, then its primary, then
+/// the other alternates. When one of those two has the latest date, no other
+/// alternate is kept; else every one with that date is, since only
+/// [`VersionRows`] knows their order. `played` stays the episode's own row, as
+/// `GetUserData(user, episode)` reads it.
 fn merge_version_groups(projected: &[ProjectedEpisode]) -> HashMap<Uuid, NextUpEpisodeUserData> {
-    type GroupFacts = (i64, Option<(DateTime<Utc>, Uuid)>);
-    let mut group_max: HashMap<Uuid, GroupFacts> = HashMap::new();
+    // Of each group: the furthest position, the latest date, whether the primary
+    // has that date, and the alternates that have it.
+    type GroupFacts = (i64, Option<DateTime<Utc>>, bool, Vec<Uuid>);
+    let mut groups: HashMap<Uuid, GroupFacts> = HashMap::new();
     for ep in projected {
-        let entry = group_max.entry(ep.version_group).or_insert((0, None));
-        entry.0 = entry.0.max(ep.user_data.playback_position_ticks);
-        if let Some(date) = ep.user_data.last_played_date
-            && entry
-                .1
-                .is_none_or(|(latest, id)| (date, Reverse(ep.pos.id)) > (latest, Reverse(id)))
-        {
-            entry.1 = Some((date, ep.pos.id));
+        let (ticks, latest, primary, versions) = groups.entry(ep.version_group).or_default();
+        let date = ep.user_data.last_played_date;
+        *ticks = (*ticks).max(ep.user_data.playback_position_ticks);
+        if date > *latest {
+            *latest = date;
+            *primary = false;
+            versions.clear();
+        }
+        if date.is_some() && date == *latest {
+            if ep.is_version {
+                versions.push(ep.pos.id);
+            } else {
+                *primary = true;
+            }
         }
     }
-    let versions: HashSet<Uuid> = projected
-        .iter()
-        .filter(|ep| ep.is_version)
-        .map(|ep| ep.pos.id)
-        .collect();
     projected
         .iter()
-        .map(|ep| {
-            let (ticks, latest) = group_max
-                .get(&ep.version_group)
-                .copied()
-                .unwrap_or((0, None));
-            let played_version = latest.map(|(date, id)| {
-                if ep.user_data.last_played_date == Some(date) {
-                    ep.pos.id
-                } else {
-                    id
-                }
-            });
-            (
-                ep.pos.id,
-                NextUpEpisodeUserData {
-                    played: ep.user_data.played,
-                    playback_position_ticks: ticks,
-                    last_played_date: latest.map(|(date, _)| date),
-                    played_version: played_version.filter(|id| versions.contains(id)),
-                },
-            )
+        .filter_map(|ep| {
+            let (ticks, latest, primary, versions) = groups.get(&ep.version_group)?;
+            let first = *primary || ep.user_data.last_played_date == *latest;
+            let facts = NextUpEpisodeUserData {
+                played: ep.user_data.played,
+                playback_position_ticks: *ticks,
+                last_played_date: *latest,
+                played_versions: versions
+                    .iter()
+                    .copied()
+                    .filter(|id| !first || *id == ep.pos.id)
+                    .collect(),
+            };
+            Some((ep.pos.id, facts))
         })
         .collect()
 }
@@ -1139,7 +1141,7 @@ fn attach_user_data(
     .map(|episode| &episode.id);
     for id in ids {
         if let Some(facts) = Uuid::parse_str(id).ok().and_then(|id| user_data.get(&id)) {
-            batch.user_data.insert(id.clone(), *facts);
+            batch.user_data.insert(id.clone(), facts.clone());
         }
     }
 }
@@ -1265,12 +1267,12 @@ pub fn next_up_series_keys_sql(parents: usize, descendants: bool, limited: bool)
 
 #[cfg(test)]
 mod tests {
-    use super::FerrofinNextUpService;
+    use super::{EpisodePos, FerrofinNextUpService, ProjectedEpisode, merge_version_groups};
     use crate::test_support::{
         clear_index_number, corrupt_last_played_date, seed_episode, seed_folder_item,
         seed_item_with_data, seed_user, seed_user_data, seed_user_with_defaults, test_db,
     };
-    use chrono::{DateTime, Utc};
+    use chrono::{DateTime, TimeDelta, Utc};
     use ferrofin_db::Database;
     use ferrofin_db::entities::users::UserEntity;
     use ferrofin_db::enums::PreferenceKind;
@@ -1278,7 +1280,7 @@ mod tests {
     use ferrofin_db::store::{datetime_to_db, guid_to_db};
     use ferrofin_model::data::BaseItemKind;
     use ferrofin_traits::options::InternalItemsQuery;
-    use ferrofin_traits::persistence::{NextUpEpisode, NextUpService};
+    use ferrofin_traits::persistence::{NextUpEpisode, NextUpEpisodeUserData, NextUpService};
     use rstest::rstest;
     use uuid::Uuid;
 
@@ -1745,11 +1747,11 @@ mod tests {
             .user_data
             .get(&guid_to_db(e1))
             .expect("last watched facts");
-        assert_eq!(last.played_version, Some(e1_uhd));
+        assert_eq!(last.played_versions, [e1_uhd]);
         assert_eq!(last.last_played_date, Some(ts("2021-01-02T00:00:00Z")));
 
         let preferred = svc
-            .get_preferred_versions(&[(e2, e1, e1_uhd), (e2, e1, e1), (e3, e1, e1_uhd)])
+            .get_preferred_versions(&[(e2, e1, &[e1_uhd]), (e2, e1, &[e1]), (e3, e1, &[e1_uhd])])
             .await
             .expect("preferred versions");
         assert_eq!(preferred, vec![Some(e2_uhd), None, None]);
@@ -1766,7 +1768,7 @@ mod tests {
             .as_ref()
             .and_then(|e| series.user_data.get(&e.id))
             .expect("last watched for rewatching facts");
-        assert_eq!(last.played_version, Some(e1_uhd));
+        assert_eq!(last.played_versions, [e1_uhd]);
 
         // The primary played at the same moment: the episode itself wins the
         // tie, so there is no alternate to continue in.
@@ -1781,7 +1783,7 @@ mod tests {
             .user_data
             .get(&guid_to_db(e1))
             .expect("last watched facts");
-        assert_eq!(last.played_version, None);
+        assert!(last.played_versions.is_empty(), "{last:?}");
     }
 
     /// `DetermineNextEpisode` walks `nextEpisode.GetAllVersions()` for resume
@@ -2151,7 +2153,7 @@ mod tests {
         let series = batch.get("series-a").expect("series present");
         assert_eq!(series.specials.len(), 2);
         // The specials merge filters played specials through user data too.
-        let facts = |id: Uuid| series.user_data.get(&guid_to_db(id)).copied();
+        let facts = |id: Uuid| series.user_data.get(&guid_to_db(id)).cloned();
         assert_eq!(facts(special).map(|f| f.played), Some(false));
         assert_eq!(facts(played_special).map(|f| f.played), Some(true));
     }
@@ -2406,6 +2408,55 @@ mod tests {
         assert_eq!(series.specials.len(), 1);
     }
 
+    /// The versions an episode was played last in, by the days its primary and two
+    /// alternates were played on: `expected` are those facts of each of the three.
+    #[rstest]
+    #[case::alternates_tie([None, Some(1), Some(1)], [vec![2, 3], vec![2], vec![3]])]
+    #[case::a_later_date_wins([Some(1), Some(1), Some(2)], [vec![3], vec![3], vec![3]])]
+    #[case::later_than_the_primary([Some(1), Some(2), Some(2)], [vec![2, 3], vec![2], vec![3]])]
+    #[case::the_primary_ties([Some(2), Some(2), Some(1)], [vec![], vec![2], vec![]])]
+    #[case::never_dated([None; 3], [vec![], vec![], vec![]])]
+    fn versions_played_last_are_kept_when_they_tie(
+        #[case] days: [Option<i64>; 3],
+        #[case] expected: [Vec<u128>; 3],
+        #[values(false, true)] reversed: bool,
+    ) {
+        let mut projected: Vec<ProjectedEpisode> = (1..)
+            .zip(days)
+            .map(|(id, day)| ProjectedEpisode {
+                key: "a".to_owned(),
+                pos: EpisodePos {
+                    id: Uuid::from_u128(id),
+                    season: Some(1),
+                    episode: Some(1),
+                    premiere: None,
+                    is_real: true,
+                    last_played: None,
+                },
+                version_group: Uuid::from_u128(1),
+                is_version: id > 1,
+                is_candidate: id == 1,
+                played_by: false,
+                rewatch_played: false,
+                user_data: NextUpEpisodeUserData {
+                    last_played_date: day
+                        .map(|day| ts("2024-01-01T00:00:00Z") + TimeDelta::days(day)),
+                    ..NextUpEpisodeUserData::default()
+                },
+            })
+            .collect();
+        if reversed {
+            projected.reverse();
+        }
+        let facts = merge_version_groups(&projected);
+        for (id, expected) in (1..).zip(expected) {
+            let mut versions = facts[&Uuid::from_u128(id)].played_versions.clone();
+            versions.sort_unstable();
+            let expected: Vec<Uuid> = expected.into_iter().map(Uuid::from_u128).collect();
+            assert_eq!(versions, expected, "episode {id}");
+        }
+    }
+
     /// Two files can carry one season and episode number, and a season marked as
     /// watched gives all its episodes one date. The picks are then the lowest ids,
     /// whatever order the rows were added or edited in, for one series (its own
@@ -2430,8 +2481,6 @@ mod tests {
             (0x32, 1, 3, watched),
             (0x41, 1, 4, None),
             (0x42, 1, 4, None),
-            (0x43, 1, 4, None),
-            (0x44, 1, 4, None),
             (0x50, 0, 2, None),
             (0x51, 0, 1, None),
             (0x52, 0, 1, None),
@@ -2447,13 +2496,8 @@ mod tests {
             }
         }
         seed_episode(&db, Uuid::from_u128(0x61), "b", 1, 1, false, Some(top)).await;
-        // Two versions of the next episode, both begun at one time.
-        for version in [0x44, 0x43].map(Uuid::from_u128) {
-            set_primary_version(&db, version, Uuid::from_u128(0x41)).await;
-            seed_user_data(&db, Uuid::from_u128(0x800), version, false, watched).await;
-        }
         // PostgreSQL moves an edited row to the end of its table.
-        for (id, ..) in &episodes[..9] {
+        for (id, ..) in &episodes[..7] {
             exec(
                 &db,
                 r#"UPDATE "BaseItems" SET "Overview" = 'edited' WHERE "Id" = ?1"#,
@@ -2484,8 +2528,6 @@ mod tests {
             Some(0x31),
             "rewatch"
         );
-        let facts = &series.user_data[&guid_to_db(Uuid::from_u128(0x41))];
-        assert_eq!(facts.played_version, Some(Uuid::from_u128(0x43)), "version");
         let specials: Vec<_> = series
             .specials
             .iter()
