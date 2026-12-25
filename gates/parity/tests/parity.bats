@@ -550,7 +550,7 @@ EOS
   grep -q "^$PARITY_ORACLE_PORT POST /Items/m0$" "$FAKE_STATE/requests.log"
   ! grep -q "^$PARITY_FERROFIN_PORT POST /Items/" "$FAKE_STATE/requests.log" || false
   [ -f out/ferrofin/config/data/jellyfin.db ]
-  ! grep -q "postgres" "$FAKE_STATE/calls" || false
+  ! grep -q -e "--name parity-database " -e "FERROFIN_DATABASE" "$FAKE_STATE/calls" || false   # no server of its own
   containers_gone
 }
 
