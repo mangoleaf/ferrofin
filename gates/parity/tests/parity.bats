@@ -574,8 +574,8 @@ EOS
   [ "$(grep "^run .*--name parity-\(oracle\|ferrofin\) " "$FAKE_STATE/calls" | grep -c "HTTPS_PROXY=http://127.0.0.1:9 ")" = 2 ]   # neither asks the internet
   [ -f out/oracle/config/data/jellyfin.db ]
   [ ! -e out/ferrofin/config/data/jellyfin.db ]
-  # the snapshot is taken once, with the planner's statistics in it, and every write starts from it
-  [ "$(grep -A1 "^exec parity-database psql -U postgres -d ferrofin -qc ANALYZE$" "$FAKE_STATE/calls" | tail -n1)" = "exec parity-database createdb -U postgres -T ferrofin pristine" ]
+  # the snapshot is taken once, right after the copy, and every write starts from it
+  [ "$(grep -A1 "^run .*--name parity-copy " "$FAKE_STATE/calls" | tail -n1)" = "exec parity-database createdb -U postgres -T ferrofin pristine" ]
   [ "$(grep -c "^exec parity-database createdb -U postgres -T ferrofin pristine$" "$FAKE_STATE/calls")" = 1 ]
   [ "$(grep -c "^exec parity-database dropdb -U postgres --force ferrofin$" "$FAKE_STATE/calls")" = 1 ]
   [ "$(grep -c "^exec parity-database createdb -U postgres -T pristine ferrofin$" "$FAKE_STATE/calls")" = 1 ]
