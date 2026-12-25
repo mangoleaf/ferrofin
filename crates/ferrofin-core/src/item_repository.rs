@@ -351,9 +351,10 @@ pub(crate) async fn resolve_descendant_query(
 /// read. With `visible_to`, a folder found that the user cannot see
 /// (`IsVisible(user)`), one only a box set or playlist links from outside the
 /// user's root children (`GetLinkedChildren(user)`), or a link owner
-/// found below a physical folder the user cannot see, is neither a root nor
-/// walked on, as `Folder.AddChildrenFromCollection` keeps and descends into
-/// only the visible children; one batched visibility check per level. A
+/// found below a physical folder the user cannot see or below a music album
+/// (whose walk takes only its tracks), is neither a root nor walked on, as
+/// `Folder.AddChildrenFromCollection` keeps and descends into only the
+/// visible children; one batched visibility check per level. A
 /// dropped one may be found again through a root a later level adds.
 pub(crate) async fn descendant_roots(
     db: &Database,
@@ -382,7 +383,7 @@ pub(crate) async fn descendant_roots(
         if let Some((visibility, user)) = visible_to {
             let walked_from = roots.link_roots.iter().copied().collect();
             let reached = visibility
-                .reached_ids(&found, user, &walked_from, &per_user)
+                .reached_ids(&found, user, &walked_from, &per_user, true)
                 .await?;
             found.retain(|(id, _)| {
                 let kept = reached.get(id) == Some(&true);
