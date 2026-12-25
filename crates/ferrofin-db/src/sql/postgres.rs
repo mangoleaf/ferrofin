@@ -235,10 +235,13 @@ impl Binds<'_> {
                 // SQLite stores NaN as NULL. PostgreSQL would keep it, above
                 // every number.
                 BindValue::F64(value) => arguments.add((!value.is_nan()).then_some(value)),
-                // PostgreSQL's text holds no NUL, which SQLite stores. Left out of
-                // every bind, a value is still found by what it was stored from.
+                // PostgreSQL's text holds no NUL, which SQLite stores: U+FFFD stands for
+                // it. Never leave it out: a token or a name with a NUL must not find the
+                // row of the one without. Every bind does this, and `ferrofin_json_text`
+                // for a JSON list, so a value finds the row stored from it. A NUL and a
+                // U+FFFD in the same place find each other.
                 BindValue::Text(value) if value.contains('\0') => {
-                    arguments.add(value.replace('\0', ""))
+                    arguments.add(value.replace('\0', "\u{FFFD}"))
                 }
                 BindValue::Text(value) => arguments.add(value),
                 BindValue::Bytes(value) => arguments.add(&*value),

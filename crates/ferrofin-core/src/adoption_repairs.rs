@@ -10,6 +10,12 @@
 //! and are written so a database that is already in the 12.0 state is left
 //! alone (an adopted 12.0 database went through the real routines in Jellyfin).
 //!
+//! On PostgreSQL only [`rebase_program_data_paths`] does anything: the others repair
+//! what Jellyfin or an earlier Ferrofin left in a SQLite file, and none of that
+//! reaches a PostgreSQL database ([`ferrofin_db::repair_markers`] says why). Their
+//! markers are written there all the same ([`once_on_sqlite`]), so that nothing is
+//! repaired either once the database is copied back to SQLite.
+//!
 //! A repair runs while the previous version can still be writing: the chart's
 //! default rolling update keeps the old pod up until this boot is ready. A row
 //! saved after a repair ran stays as it was, so read "Migrations and one-shot
@@ -20,7 +26,7 @@ use std::path::{Path, PathBuf};
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::entities::playback::UserDataEntity;
-use ferrofin_db::sql;
+use ferrofin_db::sql::{self, Backend};
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::collections::PlaylistManager;
@@ -67,6 +73,9 @@ const PLACEHOLDER_ID: &str = "00000000-0000-0000-0000-000000000001";
 /// # Errors
 /// Returns [`ServiceError`] if a repair's queries fail.
 pub async fn run_all(db: &Database, paths: &VirtualPathExpander) -> Result<(), ServiceError> {
+    // This repair is a step of the SQLite migrations, which leaves its marker.
+    // PostgreSQL's migrations have no such step, so the marker is written here.
+    once_on_sqlite(db, ferrofin_db::repair_markers::NORMALIZED_USERNAMES).await?;
     let imported = import_membership_once(db, paths).await?;
     if imported > 0 {
         tracing::info!(
@@ -162,7 +171,7 @@ pub async fn run_all(db: &Database, paths: &VirtualPathExpander) -> Result<(), S
 /// Returns [`ServiceError`] if an update fails.
 pub async fn sync_child_parent_names(db: &Database) -> Result<u64, ServiceError> {
     const KEY: &str = "child_parent_names_synced_v140";
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok(0);
     }
     let now = ferrofin_db::store::datetime_to_db(chrono::Utc::now());
@@ -191,6 +200,24 @@ pub async fn sync_child_parent_names(db: &Database) -> Result<u64, ServiceError>
 /// Whether `key` still has to run.
 async fn once(db: &Database, key: &str) -> Result<bool, ServiceError> {
     Ok(db.meta_get(key).await?.is_none())
+}
+
+/// [`once`], for a repair of what only a SQLite database can hold. On PostgreSQL
+/// it leaves the marker, as the repair does where it finds nothing, and answers
+/// that nothing has to run. A new repair takes [`once`] and works on both, unless
+/// its data cannot exist on PostgreSQL ("Migrations and one-shot repairs" in
+/// `CONTRIBUTING.md`).
+///
+/// A repair that fails or stops short, and so leaves no marker, has to end the
+/// start or say so to it. The start is then not recorded, and `database copy`
+/// refuses the database, which would never be repaired on PostgreSQL.
+async fn once_on_sqlite(db: &Database, key: &str) -> Result<bool, ServiceError> {
+    let owed = once(db, key).await?;
+    if owed && db.backend() == Backend::Postgres {
+        done(db, key).await?;
+        return Ok(false);
+    }
+    Ok(owed)
 }
 
 async fn done(db: &Database, key: &str) -> Result<(), ServiceError> {
@@ -669,7 +696,7 @@ async fn append_link(
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub async fn cleanup_orphaned_extras(db: &Database) -> Result<usize, ServiceError> {
     const KEY: &str = "cleanup_orphaned_extras_v12";
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok(0);
     }
     let ids: Vec<String> =
@@ -713,7 +740,7 @@ pub async fn cleanup_orphaned_extras(db: &Database) -> Result<usize, ServiceErro
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub async fn fix_owner_id_relationships(db: &Database) -> Result<usize, ServiceError> {
     const KEY: &str = ferrofin_db::repair_markers::OWNER_ID_RELATIONSHIPS;
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok(0);
     }
     let video = stored_type_name(BaseItemKind::Video).unwrap_or_default();
@@ -1159,7 +1186,7 @@ pub async fn run_cleanup_deleted_item_data(db: &Database, cleanup: &ItemDataClea
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub async fn reunite_split_versions(db: &Database) -> Result<usize, ServiceError> {
     const KEY: &str = "split_versions_v1";
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok(0);
     }
     let video = stored_type_name(BaseItemKind::Video).unwrap_or_default();
@@ -1247,7 +1274,7 @@ pub async fn reunite_split_versions(db: &Database) -> Result<usize, ServiceError
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub async fn backfill_alternate_version_links(db: &Database) -> Result<usize, ServiceError> {
     const KEY: &str = "alternate_version_links_v12";
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok(0);
     }
     let pairs: Vec<(String, String)> = sql::query_as(
@@ -1297,7 +1324,7 @@ pub async fn backfill_alternate_version_links(db: &Database) -> Result<usize, Se
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub async fn repair_alternate_version_links(db: &Database) -> Result<(usize, usize), ServiceError> {
     const KEY: &str = "alternate_version_links_repaired_v121";
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok((0, 0));
     }
     let links: Vec<(String, String, i64)> = sql::query_as(
@@ -1486,7 +1513,7 @@ fn dotnet_guid_cmp(a: Uuid, b: Uuid) -> std::cmp::Ordering {
 /// Returns [`ServiceError`] if the update fails.
 pub async fn strip_embedded_linked_children(db: &Database) -> Result<u64, ServiceError> {
     const KEY: &str = "strip_embedded_linked_children_v121";
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok(0);
     }
     let updated = sql::query(
@@ -1526,7 +1553,7 @@ pub async fn strip_embedded_linked_children(db: &Database) -> Result<u64, Servic
 /// Returns [`ServiceError`] if the update fails.
 pub async fn retype_merged_version_links(db: &Database) -> Result<u64, ServiceError> {
     const KEY: &str = "merged_version_links_linked_v121";
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok(0);
     }
     let retyped = sql::query(
@@ -1669,7 +1696,7 @@ pub async fn rehome_local_versions(
     persistence: &dyn ItemPersistenceService,
 ) -> Result<RehomedVersions, ServiceError> {
     const KEY: &str = ferrofin_db::repair_markers::REHOME_LOCAL_VERSIONS;
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok(RehomedVersions::default());
     }
     // Primaries an earlier boot moved or linked versions of without copying
@@ -1877,8 +1904,11 @@ pub async fn rederive_adopted_versions(db: &Database) -> Result<u64, ServiceErro
 /// versions re-created) never ran on it: its adoption record names a 10.11
 /// release, or, adopted by a Ferrofin before 1.2 that wrote no record, its
 /// Jellyfin history, which adoption leaves untouched, lacks the routine. A
-/// Ferrofin-native database has neither.
+/// Ferrofin-native database has neither, nor has one on PostgreSQL.
 async fn adopted_from_10_11(db: &Database) -> Result<bool, ServiceError> {
+    if db.backend() == Backend::Postgres {
+        return Ok(false);
+    }
     if let Some(adoption) = db.adoption_state().await? {
         return Ok(adoption.generation.starts_with("10.11."));
     }
@@ -1966,7 +1996,7 @@ pub async fn rekey_virtual_seasons(
     path_manager: Option<&dyn PathManager>,
 ) -> Result<usize, ServiceError> {
     const KEY: &str = VIRTUAL_SEASON_IDS_KEY;
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok(0);
     }
     let season_type = stored_type_name(BaseItemKind::Season).unwrap_or_default();
@@ -2114,7 +2144,7 @@ pub async fn rekey_pathless_playlists(
     path_manager: Option<&dyn PathManager>,
 ) -> Result<usize, ServiceError> {
     const KEY: &str = PLAYLIST_FOLDERS_KEY;
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok(0);
     }
     let playlist_type = stored_type_name(BaseItemKind::Playlist).unwrap_or_default();
@@ -2419,7 +2449,7 @@ pub async fn rekey_by_name_rows(
 
 /// [`rekey_by_name_rows`] and its log line, for the composition root: a
 /// failure is logged and the next boot retries, never stopping this one.
-/// Returns whether it succeeded (or had nothing to do).
+/// Returns whether it succeeded (or had nothing to do, as always on PostgreSQL).
 pub async fn run_rekey_by_name_rows(
     db: &Database,
     identity: Option<&ByNameIdentity>,
@@ -2427,7 +2457,7 @@ pub async fn run_rekey_by_name_rows(
     art_root: Option<&Path>,
     path_manager: Option<&dyn PathManager>,
 ) -> bool {
-    let Some(identity) = identity else {
+    let Some(identity) = identity.filter(|_| db.backend() == Backend::Sqlite) else {
         return true;
     };
     let result = rekey_by_name_rows(db, identity, virtual_paths, art_root, path_manager).await;
@@ -2491,7 +2521,7 @@ pub async fn expand_saved_playlist_containers(
 ) -> Result<ExpandedPlaylists, ServiceError> {
     const KEY: &str = "playlist_containers_expanded_v1";
     let mut result = ExpandedPlaylists::default();
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok(result);
     }
     let rows: Vec<(String, Option<String>, Option<String>)> = sql::query_as(
@@ -2643,7 +2673,7 @@ pub async fn save_playlist_xml_once(
 ) -> Result<SavedPlaylistXml, ServiceError> {
     const KEY: &str = "playlist_xml_saved_v1";
     let mut result = SavedPlaylistXml::default();
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok(result);
     }
     let rows: Vec<(String, Option<String>)> =
@@ -2762,7 +2792,8 @@ pub struct MergedCollectionsLibrary {
 /// name; that library's `Folder`; and every box set under it.
 ///
 /// Decided from the rows alone, so it needs no marker and runs again after any
-/// step that failed. The order keeps each stop usable:
+/// step that failed (never on PostgreSQL, which holds no such row). The order
+/// keeps each stop usable:
 ///
 /// 1. The database file goes aside once, as before a table-rebuilding migration.
 /// 2. The library and its `Folder` are made. The old row still stands, and
@@ -2786,6 +2817,9 @@ pub async fn merge_legacy_collections_library(
 ) -> Result<Option<MergedCollectionsLibrary>, ServiceError> {
     use crate::collections_library::{CollectionsLibrary, parse_id};
     use crate::library_structure_repository::{LocationTarget, merge_into_location};
+    if db.backend() == Backend::Postgres {
+        return Ok(None);
+    }
     let library = CollectionsLibrary::new(
         db.clone(),
         derivation.clone(),
@@ -2904,7 +2938,7 @@ pub async fn rekey_pathless_box_sets(
     path_manager: Option<&dyn PathManager>,
 ) -> Result<usize, ServiceError> {
     const KEY: &str = BOX_SET_FOLDERS_KEY;
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok(0);
     }
     let box_set_type = stored_type_name(BaseItemKind::BoxSet).unwrap_or_default();
@@ -3246,7 +3280,7 @@ pub async fn remove_orphaned_playlists(
     playlists: &dyn PlaylistManager,
 ) -> Result<usize, ServiceError> {
     const KEY: &str = ORPHANED_PLAYLIST_OWNERS_KEY;
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok(0);
     }
     // Owners before users: a user the previous version adds meanwhile is
@@ -3429,7 +3463,7 @@ pub async fn cleanup_orphaned_external_data(
     db: &Database,
     roots: &ExtractedDataRoots,
 ) -> Result<usize, ServiceError> {
-    if !once(db, ORPHANED_EXTERNAL_DATA_KEY).await? {
+    if !once_on_sqlite(db, ORPHANED_EXTERNAL_DATA_KEY).await? {
         return Ok(0);
     }
     let known = std::sync::Arc::new(stored_item_ids(db).await?);
@@ -4603,7 +4637,7 @@ async fn link_local_version(
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub async fn merge_duplicate_music_artists(db: &Database) -> Result<usize, ServiceError> {
     const KEY: &str = "merge_duplicate_music_artists_v12";
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok(0);
     }
     let type_name = stored_type_name(BaseItemKind::MusicArtist).unwrap_or_default();
@@ -4622,7 +4656,7 @@ pub async fn merge_duplicate_music_artists(db: &Database) -> Result<usize, Servi
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub async fn merge_duplicate_people(db: &Database) -> Result<usize, ServiceError> {
     const KEY: &str = "merge_duplicate_people_v12";
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok(0);
     }
     let type_name = stored_type_name(BaseItemKind::Person).unwrap_or_default();
@@ -4933,7 +4967,7 @@ pub async fn harmonize_conflicting_user_data(db: &Database) -> Result<usize, Ser
 /// [`harmonize_conflicting_user_data`] with `partition` groups per
 /// transaction.
 async fn harmonize_in_partitions(db: &Database, partition: i64) -> Result<usize, ServiceError> {
-    if !once(db, HARMONIZE_KEY).await? {
+    if !once_on_sqlite(db, HARMONIZE_KEY).await? {
         return Ok(0);
     }
     let mut groups = conflicting_groups(db, ("", ""), partition).await?;
@@ -9406,8 +9440,8 @@ pub struct Rebased {
 /// `{config}/users/<name>/<file>`, but only when that file exists: a file that
 /// did not move keeps its row. A path that already works under one of `dirs`
 /// is left alone, which settles a move into or out of a subdirectory of the
-/// old directory. The rewrite takes a database snapshot first and commits
-/// whole.
+/// old directory. The rewrite takes a database snapshot first (not on
+/// PostgreSQL, which has no file to copy) and commits whole.
 ///
 /// Returns `None` when nothing was rewritten. A server that did not move only
 /// reads its root and library rows. A library row whose own folder was not
@@ -9436,7 +9470,8 @@ pub async fn rebase_program_data_paths(
 struct RebasePlan {
     /// The previous program-data directories.
     from: Vec<String>,
-    /// `(index into PATH_COLUMNS, rowid, stored path, new path)`.
+    /// `(index into PATH_COLUMNS, rowid, stored path, new path)`; on PostgreSQL a
+    /// running number takes the place of the rowid ([`rows_to_check`]).
     rewrites: Vec<(usize, i64, String, String)>,
 }
 
@@ -9485,18 +9520,24 @@ async fn plan_rebase(
     }))
 }
 
-/// Writes `plan` after a database snapshot, in one transaction; a row saved
-/// since the plan was read keeps its value. `None` when no row was rewritten.
+/// Writes `plan` in one transaction, on SQLite after a snapshot of the file; a
+/// row saved since the plan was read keeps its value. `None` when no row was rewritten.
 async fn apply_rebase(db: &Database, plan: &RebasePlan) -> Result<Option<Rebased>, ServiceError> {
-    // It rewrites paths users' artwork hangs on: the file as it was goes aside
-    // first, as before the other row-rewriting repairs.
-    if let Some(backup) = db.snapshot_once(PROGRAM_DATA_SNAPSHOT_EXTENSION).await? {
-        tracing::info!(
-            backup = %backup.display(),
-            "database snapshot taken before rewriting paths under a previous program-data directory"
-        );
-    }
-    let rows = rewrite_paths(db, &PATH_COLUMNS, &plan.rewrites).await?;
+    let rows = match db.backend() {
+        Backend::Sqlite => {
+            // It rewrites paths users' artwork hangs on: the file as it was goes
+            // aside first, as before the other row-rewriting repairs.
+            if let Some(backup) = db.snapshot_once(PROGRAM_DATA_SNAPSHOT_EXTENSION).await? {
+                tracing::info!(
+                    backup = %backup.display(),
+                    "database snapshot taken before rewriting paths under a previous program-data \
+                     directory"
+                );
+            }
+            rewrite_paths(db, &PATH_COLUMNS, &plan.rewrites).await?
+        }
+        Backend::Postgres => rewrite_paths_by_value(db, &plan.rewrites).await?,
+    };
     Ok((rows > 0).then(|| Rebased {
         from: plan.from.clone(),
         rows,
@@ -9563,6 +9604,40 @@ async fn rewrite_paths(
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+    tx.commit().await.map_err(db_err)?;
+    Ok(rows)
+}
+
+/// [`rewrite_paths`] of [`PATH_COLUMNS`] on PostgreSQL, which has no rowid: each
+/// row that holds a stored path gets its new one.
+async fn rewrite_paths_by_value(
+    db: &Database,
+    rewrites: &[(usize, i64, String, String)],
+) -> Result<u64, ServiceError> {
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
+    let mut rows = 0;
+    for (column, (table, name)) in PATH_COLUMNS.into_iter().enumerate() {
+        let moves: Vec<(&str, &str)> = rewrites
+            .iter()
+            .filter(|(of, ..)| *of == column)
+            .map(|(_, _, from, to)| (from.as_str(), to.as_str()))
+            .collect();
+        if moves.is_empty() {
+            continue;
+        }
+        let moves =
+            serde_json::to_string(&moves).map_err(|e| ServiceError::Backend(e.to_string()))?;
+        // Table and column names come from `PATH_COLUMNS`.
+        rows += sql::query(sql::AssertSqlSafe(format!(
+            r#"UPDATE "{table}" SET "{name}" = json_extract(r.value, '$[1]')
+               FROM json_each(?1) r WHERE "{table}"."{name}" = json_extract(r.value, '$[0]')"#
+        )))
+        .bind(moves)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?
+        .rows_affected();
+    }
     tx.commit().await.map_err(db_err)?;
     Ok(rows)
 }
@@ -9647,29 +9722,37 @@ async fn previous_program_data_dirs(
 /// The `(rowid, path)` rows of `table.column` that may move: those under a
 /// `previous` directory, and every profile image (its old configuration
 /// directory need not have been under program data, as Debian's
-/// `/etc/jellyfin` is not).
+/// `/etc/jellyfin` is not). On PostgreSQL, which has no rowid, each path once,
+/// with a number of its own.
 async fn rows_to_check(
     db: &Database,
     table: &str,
     column: &str,
     previous: &[String],
 ) -> Result<Vec<(i64, String)>, ServiceError> {
+    let rowid = match db.backend() {
+        Backend::Sqlite => "rowid",
+        Backend::Postgres => "CAST(0 AS BIGINT)",
+    };
     // Table and column names come from `PATH_COLUMNS`; the directory is bound.
-    if table == PROFILE_IMAGE_TABLE {
-        return sql::query_as(sql::AssertSqlSafe(format!(
-            r#"SELECT rowid, "{column}" FROM "{table}" WHERE "{column}" IS NOT NULL"#
+    let mut found: Vec<(i64, String)> = Vec::new();
+    let previous = if table == PROFILE_IMAGE_TABLE {
+        found = sql::query_as(sql::AssertSqlSafe(format!(
+            r#"SELECT {rowid}, "{column}" FROM "{table}" WHERE "{column}" IS NOT NULL"#
         )))
         .fetch_all(db.pool())
         .await
-        .map_err(db_err);
-    }
-    let mut found = Vec::new();
+        .map_err(db_err)?;
+        &[]
+    } else {
+        previous
+    };
     for old in previous {
         // Paths below the directory (never the directory itself, which names
         // none of its subdirectories): `/var/lib/jellyfin/`, or `/` for the root.
         let below = format!("{}/", old.trim_end_matches('/'));
         let rows: Vec<(i64, String)> = sql::query_as(sql::AssertSqlSafe(format!(
-            r#"SELECT rowid, "{column}" FROM "{table}"
+            r#"SELECT {rowid}, "{column}" FROM "{table}"
                WHERE substr("{column}", 1, length(?1)) = ?1"#
         )))
         .bind(below)
@@ -9677,6 +9760,10 @@ async fn rows_to_check(
         .await
         .map_err(db_err)?;
         found.extend(rows);
+    }
+    if db.backend() == Backend::Postgres {
+        let paths: BTreeSet<String> = found.into_iter().map(|(_, path)| path).collect();
+        return Ok((0..).zip(paths).collect());
     }
     Ok(found)
 }
@@ -9824,7 +9911,7 @@ async fn reverse_virtual_paths_in_partitions(
     let (Some(data), Some(metadata)) = (paths.data_path(), paths.internal_metadata_path()) else {
         return Ok(0);
     };
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok(0);
     }
     tracing::info!(
@@ -9969,7 +10056,7 @@ async fn store_has_subtitles_in_partitions(
     db: &Database,
     partition: i64,
 ) -> Result<u64, ServiceError> {
-    if !once(db, HAS_SUBTITLES_STORED).await? {
+    if !once_on_sqlite(db, HAS_SUBTITLES_STORED).await? {
         return Ok(0);
     }
     let (first, last): (Option<i64>, Option<i64>) = sql::query_as(

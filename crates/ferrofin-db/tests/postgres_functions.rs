@@ -162,10 +162,10 @@ async fn a_path_finds_the_same_value() {
     }
 }
 
-/// PostgreSQL text cannot hold U+0000, so a string that has it is an error where
-/// SQLite returns it. It does not spoil the rest of its document.
+/// PostgreSQL text cannot hold U+0000, so a string that has it reads with U+FFFD in
+/// its place. A list or an object read as JSON text keeps the escape.
 #[tokio::test]
-async fn an_escaped_nul_stays_where_it_is() {
+async fn an_escaped_nul_reads_as_the_replacement_character() {
     let Some(both) = Both::open().await else {
         return;
     };
@@ -178,8 +178,31 @@ async fn an_escaped_nul_stays_where_it_is() {
         )
         .await;
     }
-    both.answers(&Err(()), "ferrofin_json_extract($1, '$.b')", &[doc])
-        .await;
+    // One to five backslashes: an odd number ends in the escape of the NUL.
+    let list = r#"["a","a\u0000","\u0000a","\u0000\u0000","a\\u0000","a\\\u0000","a\\\\u0000","a\\\\\u0000",["\u0000"]]"#;
+    for (sqlite, postgres, doc) in [
+        (
+            "json_extract(?1, '$.b')",
+            "ferrofin_json_extract($1, '$.b')",
+            doc,
+        ),
+        (
+            "(SELECT group_concat(value, '|') FROM json_each(?1))",
+            "SELECT string_agg(value, '|' ORDER BY key) FROM ferrofin_json_each($1::text)",
+            list,
+        ),
+    ] {
+        let answer = both.sqlite(sqlite, &[doc]).await.expect("SQLite reads it");
+        let expected = answer.map(|text| text.replace('\0', "\u{FFFD}"));
+        both.answers(&Ok(expected), postgres, &[doc]).await;
+    }
+    // Taken apart, an object with one is refused.
+    both.answers(
+        &Err(()),
+        "SELECT count(*) FROM ferrofin_json_each($1::text)",
+        &[doc],
+    )
+    .await;
     both.agree(
         "json_patch(?1, ?2)",
         "ferrofin_json_patch($1, $2::json)",

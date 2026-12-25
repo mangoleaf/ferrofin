@@ -8,6 +8,7 @@
 //! The first five tests transliterate upstream's
 //! `ItemPersistenceAlternateVersionTests`.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -24,7 +25,8 @@ use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
-use ferrofin_db::test_support::test_db;
+use ferrofin_db::test_support::rows::sorted_rows;
+use ferrofin_db::test_support::{test_db, writes};
 use ferrofin_drawing::{ImageCrateEncoder, ImageProcessor};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
@@ -125,8 +127,8 @@ async fn owner_of(db: &Database, id: Uuid) -> Option<Uuid> {
 
 /// The `LinkedChildren` rows under `parent`: `(ChildId, ChildType,
 /// SortOrder)`.
-async fn links_under(db: &Database, parent: Uuid) -> Vec<(Uuid, i64, i64)> {
-    let rows: Vec<(String, i64, i64)> = sql::query_as(
+async fn links_under(db: &Database, parent: Uuid) -> Vec<(Uuid, i32, i64)> {
+    let rows: Vec<(String, i32, i64)> = sql::query_as(
         r#"SELECT "ChildId", "ChildType", "SortOrder" FROM "LinkedChildren"
            WHERE "ParentId" = ?1 ORDER BY "SortOrder""#,
     )
@@ -629,53 +631,28 @@ async fn saved(db: &Database, id: Uuid) -> bool {
 
 /// Logs each later save of a `DateLastSaved`, for [`saves`].
 async fn log_saves(db: &Database) {
-    for sql in [
-        r#"CREATE TABLE "Saves" ("Id" TEXT NOT NULL)"#,
-        r#"CREATE TRIGGER "log_saves" AFTER UPDATE OF "DateLastSaved" ON "BaseItems"
-           BEGIN INSERT INTO "Saves" VALUES (new."Id"); END"#,
-    ] {
-        sql::query(sql)
-            .execute(db.writer())
-            .await
-            .expect("log saves");
-    }
+    let saves = r#"UPDATE OF "DateLastSaved" ON "BaseItems""#;
+    writes::record_writes(db, saves, "TRUE", r#"NEW."Id""#).await;
 }
 
 /// The videos saved since the last call, in order, one entry per save.
 async fn saves(db: &Database) -> Vec<Uuid> {
-    let ids: Vec<String> = sql::query_scalar(r#"SELECT "Id" FROM "Saves" ORDER BY rowid"#)
-        .fetch_all(db.pool())
-        .await
-        .expect("saves");
-    sql::query(r#"DELETE FROM "Saves""#)
-        .execute(db.writer())
-        .await
-        .expect("clear");
-    ids.iter()
-        .map(|id| Uuid::parse_str(id).expect("guid"))
+    let saves = writes::take_writes(db).await;
+    saves
+        .into_iter()
+        .map(|(_, id)| Uuid::parse_str(&id.expect("an id")).expect("guid"))
         .collect()
 }
 
 /// Makes every write of `column` in `id`'s row fail, any row's without an
-/// `id`, until [`accept_writes`].
+/// `id`, until [`writes::allow_writes`].
 async fn refuse_writes(db: &Database, column: &str, id: Option<Uuid>) {
-    let when = id.map_or_else(String::new, |id| {
-        format!(r#"WHEN old."Id" = '{}'"#, guid_to_db(id))
-    });
-    sql::query(sql::AssertSqlSafe(format!(
-        r#"CREATE TRIGGER "refused" BEFORE UPDATE OF "{column}" ON "BaseItems" {when}
-           BEGIN SELECT RAISE(ABORT, 'disk full'); END"#
-    )))
-    .execute(db.writer())
-    .await
-    .expect("refuse");
-}
-
-async fn accept_writes(db: &Database) {
-    sql::query(r#"DROP TRIGGER "refused""#)
-        .execute(db.writer())
-        .await
-        .expect("accept");
+    let when = id.map_or_else(
+        || "TRUE".to_owned(),
+        |id| format!(r#"OLD."Id" = '{}'"#, guid_to_db(id)),
+    );
+    let event = format!(r#"UPDATE OF "{column}" ON "BaseItems""#);
+    writes::refuse_writes(db, &event, &when).await;
 }
 
 /// `DeleteAlternateSources` saves each version, then the primary
@@ -891,7 +868,7 @@ async fn a_merge_whose_saves_failed_saves_every_video_when_asked_again() {
     assert_eq!(saves(&db).await, Vec::<Uuid>::new());
     assert_eq!(announcing.updated().await, Vec::<String>::new());
 
-    accept_writes(&db).await;
+    writes::allow_writes(&db).await;
     announcing
         .library
         .merge_versions(&[a, b, primary])
@@ -929,7 +906,7 @@ async fn a_moved_version_whose_save_failed_is_saved_when_asked_again() {
     assert!(merged.is_err(), "{merged:?}");
     assert_eq!(version_of(&db, v).await.0, Some(p));
 
-    accept_writes(&db).await;
+    writes::allow_writes(&db).await;
     announcing
         .library
         .merge_versions(&[m, p])
@@ -967,7 +944,7 @@ async fn a_merge_that_fails_part_way_saves_what_it_linked() {
     assert_eq!(version_of(&db, refused).await.0, None);
     assert_eq!(saves(&db).await, vec![linked, primary]);
 
-    accept_writes(&db).await;
+    writes::allow_writes(&db).await;
     announcing
         .library
         .merge_versions(&ids)
@@ -1012,7 +989,7 @@ async fn a_split_unlinks_every_version_before_it_saves() {
             assert_eq!(version_of(&db, version).await.0, None, "{refused}");
         }
         if refused {
-            accept_writes(&db).await;
+            writes::allow_writes(&db).await;
         }
     }
     let mut saved = saves(&db).await;
@@ -1394,4 +1371,72 @@ async fn merge_versions_moves_linked_versions_and_reroutes_memberships() {
     );
     assert_eq!(links_under(&db, only_merged).await, vec![(primary, 0, 0)]);
     assert_eq!(links_under(&db, both).await, vec![(primary, 0, 1)]);
+}
+
+/// A table's rows, as [`sorted_rows`] reads them.
+type Rows = Vec<BTreeMap<String, String>>;
+
+/// Every item and link that a merge leaves, then the split of it. The merged videos
+/// have versions of their own, and a collection lists two of the four.
+async fn merge_then_split(db: &Database) -> [[Rows; 2]; 2] {
+    let library = library_manager(db)
+        .with_linked_children(Arc::new(FerrofinLinkedChildrenService::new(db.clone())));
+    let persistence = FerrofinItemPersistenceService::new(db.clone());
+    let [primary, merged, its_version, local, collection] =
+        [0x71, 0x72, 0x73, 0x74, 0x75].map(Uuid::from_u128);
+    movie(db, primary, PRIMARY_PATH, None, None).await;
+    movie(db, local, VERSION_PATH, Some(primary), None).await;
+    movie(db, merged, "/movies/B/Movie.mkv", None, None).await;
+    movie(db, its_version, "/movies/C/Movie.mkv", None, None).await;
+    movie(db, collection, "/collections/Collection", None, None).await;
+    sync(db, primary, &[local], &[]).await;
+    persistence
+        .set_primary_version_id(its_version, Some(merged))
+        .await
+        .expect("earlier merge");
+    link(db, collection, merged, 0, 0).await;
+    link(db, collection, its_version, 0, 1).await;
+
+    library
+        .merge_versions(&[merged, primary])
+        .await
+        .expect("merge");
+    let after_merge = all_rows(db).await;
+    library
+        .remove_alternate_sources(primary)
+        .await
+        .expect("split");
+    let after_split = all_rows(db).await;
+
+    assert_ne!(after_merge, after_split);
+    [after_merge, after_split]
+}
+
+/// Every item and link. Of `DateLastSaved` only whether the item was saved: the time differs.
+async fn all_rows(db: &Database) -> [Rows; 2] {
+    let mut items = sorted_rows(db, r#"SELECT * FROM "BaseItems""#).await;
+    for item in &mut items {
+        let saved = item.get_mut("DateLastSaved").expect("the column");
+        if saved != "NULL" {
+            "set".clone_into(saved);
+        }
+    }
+    items.sort_unstable();
+    let links = sorted_rows(db, r#"SELECT * FROM "LinkedChildren""#).await;
+    [items, links]
+}
+
+mod postgres {
+    use ferrofin_db::test_support::postgres::TestServer;
+    use ferrofin_db::test_support::sqlite_test_db;
+
+    #[tokio::test]
+    async fn a_merge_and_a_split_leave_the_same_rows_as_on_sqlite() {
+        let Some(server) = TestServer::from_env() else {
+            return;
+        };
+        let sqlite = super::merge_then_split(&sqlite_test_db().await).await;
+        let postgres = super::merge_then_split(&server.migrated().await.open().await).await;
+        assert_eq!(postgres, sqlite);
+    }
 }

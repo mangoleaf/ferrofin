@@ -9821,7 +9821,7 @@ mod tests {
         let id = Uuid::new_v4();
         seed_named_item(&db, id, BaseItemKind::Movie, "Inception").await;
         sql::query(
-            r#"UPDATE "BaseItems" SET "ProductionYear" = 2010, "RunTimeTicks" = 88_000_000,
+            r#"UPDATE "BaseItems" SET "ProductionYear" = 2010, "RunTimeTicks" = 88000000,
                "Overview" = 'A thief', "OfficialRating" = 'PG-13' WHERE "Id" = ?1"#,
         )
         .bind(guid_to_db(id))

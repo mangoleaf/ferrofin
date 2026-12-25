@@ -129,20 +129,7 @@ pub async fn run(config: &Config, args: &ExportJellyfinArgs) -> anyhow::Result<(
         .await
         .with_context(nothing_written)?;
     let target = preflight.target.clone();
-    // Where the server would listen and mount: the Networking page's saved
-    // port and base URL outrank `config.toml`'s, and a flag or variable
-    // outranks both.
-    let saved =
-        crate::state::load_network_configuration(&crate::bootstrap::application_paths(config))
-            .await;
-    let port = crate::listen::ports(config, &saved).0;
-    let base_url = crate::base_url::resolve(&config.base_url, config.base_url_from_env, &saved);
-    let probed = config.clone();
-    tokio::task::spawn_blocking(move || refuse_running_server(&probed, port, &base_url))
-        .await
-        .context("the check for a running server did not finish")
-        .and_then(|refused| refused)
-        .with_context(nothing_written)?;
+    refuse_running(config).await.with_context(nothing_written)?;
     let (mut configuration, libraries) = read_configuration(config)
         .await
         .with_context(nothing_written)?;
@@ -1067,12 +1054,12 @@ fn refuse_postgres(backend: DatabaseBackend) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Sends warnings to stderr. The export runs without the server's logging,
+/// Sends warnings to stderr. A subcommand runs without the server's logging,
 /// which would create `{data}/log` in the source, so the warnings the
 /// configuration reads give (a document that does not parse exports its
 /// defaults) go there. sqlx is left out: it warns about any statement over a
 /// second, which the snapshot's `VACUUM INTO` of a real library always is.
-fn log_warnings_to_stderr() {
+pub(crate) fn log_warnings_to_stderr() {
     let _ = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(tracing_subscriber::EnvFilter::new("warn,sqlx=off"))
@@ -1171,6 +1158,23 @@ fn make_writable(dir: &Path) -> std::io::Result<()> {
 #[cfg(not(unix))]
 fn make_writable(_dir: &Path) -> std::io::Result<()> {
     Ok(())
+}
+
+/// Refuses to work on `config`'s data directory while its server answers where
+/// it would listen ([`refuse_running_server`]).
+pub(crate) async fn refuse_running(config: &Config) -> anyhow::Result<()> {
+    // The Networking page's saved port and base URL outrank `config.toml`'s,
+    // and a flag or variable outranks both.
+    let saved =
+        crate::state::load_network_configuration(&crate::bootstrap::application_paths(config))
+            .await;
+    let port = crate::listen::ports(config, &saved).0;
+    let base_url = crate::base_url::resolve(&config.base_url, config.base_url_from_env, &saved);
+    let probed = config.clone();
+    tokio::task::spawn_blocking(move || refuse_running_server(&probed, port, &base_url))
+        .await
+        .context("the check for a running server did not finish")
+        .and_then(|refused| refused)
 }
 
 /// Refuses an export while this data directory's server answers on `port`,

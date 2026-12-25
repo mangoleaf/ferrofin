@@ -20,7 +20,7 @@ use super::{
 const UNDECODED: &str = "postgres_undecoded.txt";
 
 /// A `struct` that sqlx reads a row into, or a `type` that may stand for one.
-struct RowType {
+pub(super) struct RowType {
     file: String,
     line: usize,
     name: String,
@@ -168,7 +168,7 @@ fn columns(row_types: &[RowType], fields: &[Field]) -> Vec<Wanted> {
 
 /// Adds the `FromRow` structs and the `type`s among `trees`, those inside a block
 /// included.
-fn add_row_types(file: &str, trees: &[TokenTree], found: &mut Vec<RowType>) {
+pub(super) fn add_row_types(file: &str, trees: &[TokenTree], found: &mut Vec<RowType>) {
     let mut derived = Vec::new();
     let mut by_sqlx = Vec::new();
     for (at, tree) in trees.iter().enumerate() {
@@ -364,7 +364,7 @@ fn misread(wanted: &[Wanted], columns: &[PgColumn]) -> Option<String> {
 
 /// Whether PostgreSQL runs `postgres` for the call: its error, or else what sqlx
 /// would not decode of the rows.
-async fn check(
+pub(super) async fn check(
     connection: &mut PgConnection,
     row_types: &[RowType],
     call: &Call,
@@ -379,10 +379,8 @@ async fn check(
     }
     let Call { file, line, .. } = call;
     let Some(wanted) = wanted(row_types, &call.result, (file, *line)) else {
-        panic!(
-            "{file}:{line}: this test does not know the row type {}",
-            call.result
-        );
+        let unknown = format!("this test does not know the row type {}", call.result);
+        return Ok(Some(unknown));
     };
     Ok(misread(&wanted, &columns))
 }
