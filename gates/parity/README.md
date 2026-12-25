@@ -167,6 +167,7 @@ isolation snapshots): remove the directory when you are done with the run.
 | `reset.sh` | puts both servers back on the boot snapshot before a write (`diff.py` runs it) |
 | `lib.sh` | what `run.sh` and `reset.sh` share: the wait bounds, and through `gates/isolation.sh` the readiness check |
 | `../isolation.sh` | the readiness check and the isolation steps (no WASM plugin, real-time monitoring off, plugins and task triggers off, the check that they stay off, the wait for idle tasks), shared with `gates/bench/run.sh` |
+| `../postgres.sh` | the PostgreSQL container of `--databases` and the copy into it, shared with `gates/bench/` |
 | `diff.py` | the requests, the comparison, the ledger, the report (`diff.py --help`) |
 | `requests/*.jsonl`, `requests/sweep/`, `requests/edge/` | the request sets; `--requests` takes a file or a directory (every `*.jsonl` in it, in name order), and repeats to send several as one set |
 | `generate.py`, `sweep.toml` | build `requests/sweep/contract.jsonl`, `combos.jsonl` and `requests/databases/lists.jsonl` from the vendored contract (see below) |
@@ -378,7 +379,7 @@ resets (`results.json`: `timing.files`), so the edge cases read apart from the s
 ```bash
 python3 -m unittest discover -s gates/parity/tests     # the comparison, the ledger, the cap, the report, the sweep's coverage
 bats gates/parity/tests                                # the runner: refusals, the cap and its backstop, teardown, failure reports
-shellcheck -x gates/isolation.sh gates/parity/lib.sh gates/parity/run.sh gates/parity/reset.sh && shellcheck -x -s bash gates/parity/tests/parity.bats
+shellcheck -x gates/isolation.sh gates/postgres.sh gates/parity/lib.sh gates/parity/run.sh gates/parity/reset.sh && shellcheck -x -s bash gates/parity/tests/parity.bats
 ```
 
 CI runs all three. The runner's pinned-cpuset path needs the benchmark's core layout, so only a live run covers it.
