@@ -2600,7 +2600,10 @@ mod tests {
                 }),
                 cache_dir: cache.path().join("introskipper").into(),
                 runtime: Arc::clone(&runtime),
-                virtual_folders: Arc::new(MediaLibrary(media.to_string_lossy().into_owned())),
+                virtual_folders: Arc::new(MediaLibrary {
+                    media: media.to_string_lossy().into_owned(),
+                    stops: None,
+                }),
                 chapters: Arc::new(crate::tests::NoChapters),
                 localization: Arc::new(ferrofin_core::LocalizationManager::default()),
                 server_config: Arc::new(crate::tests::SpecialsWithinSeasons(true)),
@@ -2616,17 +2619,24 @@ mod tests {
         }
     }
 
-    /// One library holding everything under `/media`.
-    struct MediaLibrary(String);
+    /// One library holding everything under `media`, whose read stops the run
+    /// in `stops`.
+    struct MediaLibrary {
+        media: String,
+        stops: Option<TaskProgress>,
+    }
 
     #[async_trait]
     impl VirtualFolderManager for MediaLibrary {
         async fn get_virtual_folders(
             &self,
         ) -> Result<Vec<ferrofin_model::entities_media::VirtualFolderInfo>, ServiceError> {
+            if let Some(run) = &self.stops {
+                run.cancel_token().cancel();
+            }
             Ok(vec![ferrofin_model::entities_media::VirtualFolderInfo {
                 name: Some("TV".to_owned()),
-                locations: vec![self.0.clone()],
+                locations: vec![self.media.clone()],
                 ..Default::default()
             }])
         }
@@ -7377,6 +7387,67 @@ mod tests {
         assert!(progress.was_stopped());
         assert!(!h.task.runtime.scheduler.status().library_pending);
         assert_eq!(h.calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// gl-2005: a library pass stopped while it analyses a season ends there,
+    /// and a run started at once analyses what the stopped one did not.
+    #[tokio::test]
+    async fn a_run_started_after_a_stop_analyses_what_it_left() {
+        let h = harness(&TWO_EPISODES, true, "{}", true).await;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let mut held = h.task.clone();
+        held.fingerprinter = Some(Arc::new(HoldFirst {
+            inner: held.fingerprinter.clone().expect("fingerprinter"),
+            hold: std::sync::Mutex::new(Some((Arc::clone(&entered), Arc::default()))),
+        }));
+        let progress = TaskProgress::default();
+        let run = {
+            let progress = progress.clone();
+            tokio::spawn(async move { held.execute(&progress).await })
+        };
+        entered.notified().await;
+        progress.cancel_token().cancel();
+        run.await.expect("join").expect("stopped");
+        assert!(progress.was_stopped());
+        assert!(!h.task.is_running(), "the queue is free");
+        assert_eq!(recorded(&h, WireMode::Introduction), HashSet::new());
+
+        h.task.execute(&TaskProgress::default()).await.expect("run");
+        assert_eq!(
+            recorded(&h, WireMode::Introduction),
+            HashSet::from([EP_A, EP_B])
+        );
+        assert_eq!(intros_of(&h.segments, EP_A).await.len(), 1);
+    }
+
+    /// gl-2005: a cache clean stops when its task is, and the next one cleans.
+    #[tokio::test]
+    async fn a_stopped_cache_clean_leaves_the_rest_to_the_next() {
+        use ferrofin_model::intro_skipper::{AnalysisMode, AnalyzerAction};
+        let h = harness(&TWO_EPISODES, true, "{}", true).await;
+        let gone = Uuid::from_u128(0x5ea5_0002);
+        h.actions
+            .set_analyzer_actions(gone, &[(AnalysisMode::Credits, AnalyzerAction::None)])
+            .await
+            .expect("store");
+        let clean = |detect: &DetectSegmentsTask| CleanCacheTask {
+            detect: Arc::new(detect.clone()),
+        };
+        let progress = TaskProgress::default();
+        let mut stopping = h.task.clone();
+        stopping.virtual_folders = Arc::new(MediaLibrary {
+            media: h.cache.path().join("media").to_string_lossy().into_owned(),
+            stops: Some(progress.clone()),
+        });
+        clean(&stopping).execute(&progress).await.expect("stopped");
+        assert!(progress.was_stopped());
+        let kept = h.actions.analyzer_actions(gone).await.expect("read");
+        assert!(!kept.is_empty(), "the clean went on after its stop");
+
+        let next = TaskProgress::default();
+        clean(&h.task).execute(&next).await.expect("clean");
+        let left = h.actions.analyzer_actions(gone).await.expect("read");
+        assert!(left.is_empty(), "{left:?}");
     }
 
     #[tokio::test]

@@ -1934,6 +1934,7 @@ dependencies = [
  "ferrofin-keyframes",
  "ferrofin-model",
  "ferrofin-util",
+ "futures-util",
  "rstest",
  "serde",
  "serde_json",
@@ -1948,6 +1949,7 @@ dependencies = [
 name = "ferrofin-util"
 version = "0.4.1"
 dependencies = [
+ "chrono",
  "encoding_rs",
  "icu_casemap",
  "icu_collator",

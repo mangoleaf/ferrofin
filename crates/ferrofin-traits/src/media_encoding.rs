@@ -88,7 +88,9 @@ pub struct TranscodingJobHandle {
     pub job_type: TranscodingJobType,
     /// The id of the device the job is streaming to, if known.
     pub device_id: Option<String>,
-    /// The live stream the job reads, if any (C# `TranscodingJob.LiveStreamId`).
+    /// The live stream the job's client opened and named, if any (C#
+    /// `TranscodingJob.LiveStreamId`). `None` for one the server opened for the
+    /// job, which the job closes itself.
     ///
     /// Teardown closes it when no session still needs it, so a client that
     /// vanishes without a `PlaybackStopped` does not hold a tuner open.
@@ -685,6 +687,11 @@ pub struct HlsStreamRequest {
     /// buffered copy the tuner is filling — not the tuner URL, which would open
     /// a second connection to it.
     pub live_stream_id: Option<String>,
+    /// The live stream the server opened for this start, whose source it reads
+    /// (`TranscodeManager.AcquireResources`). Never the client's: upstream puts
+    /// it on `StreamState.MediaSource` and leaves `Request.LiveStreamId` blank,
+    /// so neither the output's name nor the copy decision goes by it.
+    pub opened_live_stream_id: Option<String>,
     /// The playback-session id this stream belongs to (`playSessionId`).
     pub play_session_id: Option<String>,
     /// The requesting device id (`deviceId`) — the kill/keep-alive scope.
@@ -861,6 +868,7 @@ impl Default for HlsStreamRequest {
             user_id: None,
             media_source_id: None,
             live_stream_id: None,
+            opened_live_stream_id: None,
             play_session_id: None,
             device_id: None,
             segment_container: None,

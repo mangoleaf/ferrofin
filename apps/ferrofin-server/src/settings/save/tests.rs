@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use ferrofin_core::system_manager::LifecycleController as _;
 use ferrofin_model::server_settings::{ServerSettingsUpdateDto, ServerSettingsUpdateResultDto};
+use ferrofin_traits::configuration::ServerConfigurationManager;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::server_settings::ServerSettingsManager;
 use serde_json::{Value, json};
@@ -671,6 +672,11 @@ fn a_value_outside_a_settings_range_is_refused_naming_it() {
     let env = FakeEnv::new();
     for (key, value, range) in [
         ("quick_connect_pending_per_ip", json!(0), "from 1 to 1000"),
+        (
+            "quick_connect_pending_total",
+            json!(99),
+            "from 100 to 10000",
+        ),
         ("metrics_sample_interval", json!(0), "from 1 to 300"),
         ("wasm_call_timeout_secs", json!(0), "from 1 to 600"),
         ("wasm_call_grace_secs", json!(1), "from 2 to 600"),
@@ -906,7 +912,7 @@ fn manager(
 /// A manager over `data` and `configuration`.
 fn stored_manager(
     data: &DataDir,
-    configuration: Arc<FakeConfiguration>,
+    configuration: Arc<impl ServerConfigurationManager + 'static>,
 ) -> (
     FerrofinServerSettings,
     Arc<crate::state::FerrofinLifecycleController>,
@@ -1339,9 +1345,24 @@ async fn a_stored_row_saves_over_a_broken_config_toml() {
     assert!(!lifecycle.has_pending_restart());
 }
 
-/// The server configuration is read only once `config.toml` is staged, just
-/// before it is written, so a Dashboard save made meanwhile is not written
-/// over: a save whose `config.toml` part is refused never reads it.
+/// The page's save changes its own rows of the server configuration: a
+/// Dashboard save that lands while it runs is kept.
+#[tokio::test]
+async fn a_dashboard_save_that_races_the_pages_save_is_kept() {
+    let data = DataDir::new(&[]);
+    let configuration = Arc::new(ferrofin_api::test_support::RacedConfig::default());
+    let (manager, _lifecycle) = stored_manager(&data, Arc::clone(&configuration));
+
+    let result = manager
+        .update(update(&[(STORED, json!("quality"))]))
+        .await
+        .expect("saved");
+    assert_eq!(result.applied_now, [STORED]);
+    assert_eq!(configuration.stored().trickplay_options.qscale, 2);
+}
+
+/// The server configuration is edited only once `config.toml` is staged: a
+/// save whose `config.toml` part is refused never reads it.
 #[tokio::test]
 async fn the_server_configuration_is_read_only_once_config_toml_is_staged() {
     let data = DataDir::new(&[]);

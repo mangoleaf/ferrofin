@@ -802,6 +802,23 @@ pub trait LibraryManager: Send + Sync {
         Ok(())
     }
 
+    /// Tells the running library scan, if any, that `item_id` was just
+    /// changed, so the scan keeps the change instead of saving over it what
+    /// it read before. For a write that did not go through this manager (a
+    /// playlist's), and for any change once the item's file (`playlist.xml`,
+    /// an `.nfo`) is written: a scan that read the old file until then read
+    /// it too early. Call it while the change still holds the item's metadata
+    /// lock ([`ProviderManager::lock_item_metadata`]), under which the scan
+    /// asks.
+    ///
+    /// The default is a no-op so the API-layer test doubles keep compiling;
+    /// the real manager holds the scan's record of edits.
+    ///
+    /// [`ProviderManager::lock_item_metadata`]: crate::providers::ProviderManager::lock_item_metadata
+    fn item_edited(&self, item_id: Uuid) {
+        let _ = item_id;
+    }
+
     /// The locked metadata fields (upstream's `BaseItem.LockedFields`) of
     /// each of `item_ids`; an item with none is absent.
     ///
@@ -855,7 +872,9 @@ pub trait LibraryManager: Send + Sync {
     ///
     /// Port of `VideosController.MergeVersions`: picks a primary version among
     /// `ids` (preferring one that already owns multiple sources, else the best by
-    /// video type / resolution) and links every other supplied id to it by
+    /// video type / resolution; one so picked that is a version of a video
+    /// heading its group in the same library gives way to that video, a
+    /// Ferrofin rule) and links every other supplied id to it by
     /// setting its `PrimaryVersionId`, which also writes its link row. Their
     /// playlist and collection entries move to the primary, and so do their own
     /// versions. Once every link is written, each video that changed, then the
@@ -1374,6 +1393,12 @@ pub trait LibraryManager: Send + Sync {
     /// refreshes a folder's ancestors. The other scan entry points refresh
     /// with the `MetadataRefreshOptions` constructor defaults.
     ///
+    /// An item's, an artist's or a folder's refresh goes into the scan
+    /// queue's priority lane: ahead of every queued scan, one after another,
+    /// and — while a scan runs — inside that scan, a folder's only where the
+    /// scan can leave the folder to it. A whole library's or every library's
+    /// queues like a scan.
+    ///
     /// The default refuses: a manager without a scanner cannot honour the
     /// options, and widening the request into a default full scan would
     /// silently do something else.
@@ -1396,10 +1421,13 @@ pub trait LibraryManager: Send + Sync {
     /// [`queue_refresh_scan`](Self::queue_refresh_scan), returning only once
     /// the refresh has run — the refresh `POST /Items/RemoteSearch/Apply/{id}`
     /// awaits (`ProviderManager.RefreshFullItem`). It goes into the scan
-    /// queue's priority lane: ahead of every queued scan, and — while a scan
-    /// runs — served inside that scan between two of its items, so it waits
-    /// about one item, never a whole library scan. Returns `Ok(false)` when
-    /// it was stopped before it finished (the server is shutting down).
+    /// queue's priority lane, ahead of every queued scan. While a scan runs,
+    /// a file item's refresh and an Identify are served inside it between two
+    /// of its items, so they wait about one item (or a folder's refresh being
+    /// served), never a whole library scan. Any other folder's refresh waits
+    /// for that scan to end, unless it goes as far as the scan does. Returns
+    /// `Ok(false)` when it was stopped before it finished (the server is
+    /// shutting down).
     ///
     /// With `options.search_result` set, the items the scan covers are looked
     /// up by that chosen result (`MetadataService.ApplySearchResult`): their
@@ -3030,7 +3058,11 @@ pub trait MediaSourceManager: Send + Sync {
             .await
     }
 
-    /// Opens a live stream and returns its media source.
+    /// Opens a live stream and returns its media source. The caller owes one
+    /// [`Self::close_live_stream`], which [`HeldLiveStream`] makes when nobody
+    /// takes the answer. A call dropped before it answers leaves nothing open.
+    ///
+    /// [`HeldLiveStream`]: crate::held_live_stream::HeldLiveStream
     async fn open_live_stream(
         &self,
         request: &LiveStreamRequest,

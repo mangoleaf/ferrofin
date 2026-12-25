@@ -305,6 +305,18 @@ pub enum Command {
     },
 }
 
+impl Command {
+    /// Whether this is a scheduled task's call whose run was stopped while it
+    /// was queued: nobody awaits the answer, so the guest is not called.
+    fn is_abandoned(&self) -> bool {
+        match self {
+            Self::RunTask { reply, .. } => reply.is_closed(),
+            Self::ScanMedia { reply, .. } => reply.is_closed(),
+            _ => false,
+        }
+    }
+}
+
 /// Everything needed to (re)build a plugin's store + instance from scratch.
 pub struct InstanceSpec {
     /// The shared engine (cheap to clone; one per host).
@@ -718,6 +730,9 @@ fn run_loop(
         let Some(command) = receiver.blocking_recv() else {
             break;
         };
+        if command.is_abandoned() {
+            continue;
+        }
         if dead.load(Ordering::Relaxed) {
             refuse(command, &spec.plugin_name);
             continue;

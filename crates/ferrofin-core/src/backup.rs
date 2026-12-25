@@ -39,6 +39,7 @@ use ferrofin_traits::backup::{BackupError, BackupService};
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::library::LibraryManager;
 use ferrofin_traits::system::{ServerApplicationPaths, SystemManager};
+use ferrofin_util::directory_path::RESTORE_STAGING_SUFFIX;
 
 use crate::system_manager::LifecycleController;
 
@@ -841,7 +842,9 @@ pub fn restore_pending(roots: &TreeRoots) -> bool {
 /// included, is never retried by every boot. One deliberate difference from
 /// Jellyfin, whose pending path is in-memory and dies with the process: the
 /// marker is durable, so a restore scheduled right before a crash still
-/// applies on the next boot (logged).
+/// applies on the next boot (logged). A restore that was killed while it extracted
+/// the archive leaves its `.restore-tmp` files, and with nothing pending a boot
+/// only warns of them.
 ///
 /// # Errors
 ///
@@ -854,6 +857,13 @@ pub fn apply_pending_restore(roots: &TreeRoots) -> Result<Option<PathBuf>, Resto
     let dir = roots.program_data.join("data").join(BACKUPS_DIR);
     let marker = dir.join(RESTORE_PENDING_FILE);
     let Ok(name) = std::fs::read_to_string(&marker) else {
+        if let Some(left) = left_by_killed_restore(roots) {
+            tracing::warn!(
+                path = %left.display(),
+                "a restore was stopped before it was done: restore the backup again, or remove \
+                 the `.restore-tmp` files it left"
+            );
+        }
         return Ok(None);
     };
     let untouched = |archive: Option<PathBuf>, error: std::io::Error| RestoreFailure {
@@ -896,16 +906,24 @@ pub fn apply_pending_restore(roots: &TreeRoots) -> Result<Option<PathBuf>, Resto
     Ok(Some(archive))
 }
 
-/// The name suffix of a restored file not moved into place yet. It sits
-/// beside its destination, so the move is a rename within one directory.
-const RESTORE_STAGING_SUFFIX: &str = ".restore-tmp";
-
 /// A restore's extracted files, each named after the path it replaces plus
 /// [`RESTORE_STAGING_SUFFIX`]. Dropping it removes every one not moved into
 /// place.
 type StagedRestore = Vec<ScratchFile>;
 
-/// Where `dest` is extracted before the move.
+/// Finds what a restore extracted and did not move into place, because the process
+/// was killed. It looks only for the two files that say so in nearly every case:
+/// the database, which goes first, and `system.json`. A restore killed in the
+/// moment in which it moves the files can leave others.
+fn left_by_killed_restore(roots: &TreeRoots) -> Option<PathBuf> {
+    [roots.database.clone(), roots.config.join("system.json")]
+        .iter()
+        .map(|file| staging_path(file))
+        .find(|staged| staged.exists())
+}
+
+/// Where `dest` is extracted before the move: beside it, so the move is a rename
+/// within one directory.
 fn staging_path(dest: &Path) -> PathBuf {
     let mut name = dest.as_os_str().to_owned();
     name.push(RESTORE_STAGING_SUFFIX);
@@ -935,7 +953,8 @@ fn restore_archive(archive_path: &Path, roots: &TreeRoots) -> std::io::Result<()
 /// within 12 bytes of the filesystem's limit fails the restore. The list of
 /// staged paths stays in memory until the move, one path per restored file. A
 /// process killed during a restore leaves its staged files behind; restoring
-/// the same archive again overwrites and moves them.
+/// the same archive again overwrites and moves them, and until then a start warns
+/// of them ([`left_by_killed_restore`]).
 fn stage_archive(archive_path: &Path, roots: &TreeRoots) -> std::io::Result<StagedRestore> {
     let file = std::fs::File::open(archive_path)?;
     let mut zip = zip::ZipArchive::new(file).map_err(std::io::Error::other)?;
@@ -983,6 +1002,14 @@ fn stage_archive(archive_path: &Path, roots: &TreeRoots) -> std::io::Result<Stag
                     .filter(|rest| !rest.as_os_str().is_empty()) // a file named as the tree
                     .map(|rest| (prefix, root, rest))
             }) {
+                // Every start puts an empty file such as `.jellyfin-config` directly
+                // into the directories it checks. A restore has no use for it. Left
+                // under its staged name by a killed one, it does no harm here, but an
+                // earlier version takes it for a marker and does not start.
+                let directly = rest.components().count() == 1;
+                if directly && rest.to_string_lossy().starts_with(".jellyfin-") {
+                    continue;
+                }
                 (root.join(rest), prefix == "config")
             } else {
                 continue;
@@ -1237,6 +1264,52 @@ mod tests {
         assert!(!nameless.partially_applied);
         assert!(nameless.archive.is_none());
         assert!(nameless.to_string().starts_with("restoring a backup:"));
+    }
+
+    /// A start warns of a killed restore by the first file that tells of it.
+    #[test]
+    fn a_killed_restore_is_known_by_the_configuration_it_left() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config");
+        let roots = TreeRoots::defaults(tmp.path(), &config, &tmp.path().join("ferrofin.db"));
+        assert_eq!(super::left_by_killed_restore(&roots), None);
+        let staged = config.join("system.json.restore-tmp");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(&staged, b"{}").unwrap();
+        assert_eq!(super::left_by_killed_restore(&roots), Some(staged));
+    }
+
+    /// The files that mark the server's directories are not extracted: one left
+    /// beside the real one by a killed restore would stop every start of an earlier
+    /// version. A shortcut to a media folder whose name begins like theirs is.
+    #[test]
+    fn a_restore_extracts_no_directory_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let at = |file: &str| tmp.path().join(file);
+        let roots = TreeRoots::defaults(tmp.path(), &at("config"), &at("ferrofin.db"));
+        let shortcut = at("root/default/Movies/.jellyfin-old.mblink");
+        for file in [
+            at("config/.jellyfin-config"),
+            at("root/.jellyfin-root"),
+            shortcut.clone(),
+        ] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"").unwrap();
+        }
+        let options = BackupOptions {
+            database: false,
+            ..BackupOptions::default()
+        };
+        let now = chrono::Utc::now();
+        let manifest =
+            super::write_backup(&at("backups"), &roots, options, now, None, TEST_VERSION).unwrap();
+
+        let staged = super::stage_archive(Path::new(&manifest.path), &roots).unwrap();
+        assert_eq!(
+            staged_leftovers(tmp.path()),
+            [super::staging_path(&shortcut)]
+        );
+        drop(staged);
     }
 
     /// The staged files ([`super::RESTORE_STAGING_SUFFIX`]) anywhere under `dir`.

@@ -2794,7 +2794,9 @@ async fn changing_password_preserves_the_requesting_session() {
                 .method("POST")
                 .uri("/Users/Password")
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"NewPw":"replacement"}"#))
+                .body(Body::from(
+                    r#"{"CurrentPw":"current","NewPw":"replacement"}"#,
+                ))
                 .unwrap(),
         )
         .await
@@ -2817,6 +2819,7 @@ async fn account_updates_respect_preferences_and_api_key_elevation() {
     for (path, body) in [
         ("/Users", r#"{"Name":"new-name","Policy":null}"#),
         ("/Users/Password", r#"{"NewPw":"replacement"}"#),
+        ("/Users/Password", r#"{"ResetPassword":true}"#),
         (
             "/Users/Configuration",
             r#"{"AudioLanguagePreference":"fr"}"#,

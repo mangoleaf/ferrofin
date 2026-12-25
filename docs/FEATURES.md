@@ -1,7 +1,7 @@
 # Feature status
 
-**Parity: 233 / 412 operations deep-verified against Jellyfin v12.4** (`83d0d0e7f7`), plus
-2 compared against an earlier release and owed a re-check, 36 subsystem rows (as of 2026-12-24;
+**Parity: 236 / 412 operations deep-verified against Jellyfin v12.4** (`83d0d0e7f7`), plus
+2 compared against an earlier release and owed a re-check, 39 subsystem rows (as of 2026-12-24;
 the `contract_superset` test prints the current line).
 **Live parity:** the latest release's overview, how many of the requests jellyfin-web makes
 Ferrofin answers the way Jellyfin does (identical, in another order, a known difference, filed, new), is in
@@ -130,11 +130,12 @@ Checked against a real Jellyfin server by the retired v2 runtime diff:
   channels/programs, DB-backed DVR timers & recordings, with each recording folder a library of
   its own: a recording is the library item of its file, which `/LiveTv/Recordings` lists. A
   recording in progress joins its library as it starts, playable while it grows, and is probed
-  when it ends. The first tune of a channel's stream after the server starts waits about 3
-  seconds for the stream to fill, then probes it for its video and audio, as Jellyfin does. Later
-  tunes of that stream (each of an HDHomeRun channel's profiles is a stream of its own) reuse
-  what the probe found for up to 30 days; the result is kept in memory, where Jellyfin keeps it
-  on disk, so a restart probes each stream again. The Schedules Direct provider is a
+  when it ends. The first tune of a channel's stream waits about 3 seconds for the stream to
+  fill, then probes it for its video and audio, as Jellyfin does. Later tunes of that stream
+  (each of an HDHomeRun channel's profiles is a stream of its own) reuse what the probe found for
+  up to 30 days, also after a restart: it is kept in `mediainfo/` in the cache directory, where
+  Jellyfin keeps it too. Delete that directory to have a channel whose format changed probed
+  again. The Schedules Direct provider is a
   port of Jellyfin 12.2's `SchedulesDirect` (login, lineups, the station map, schedules,
   program details and artwork, SD's error codes and daily limits), with what Jellyfin added after
   12.4: the pauses when SD is offline or refuses a login, the image rules (image downloads
@@ -329,10 +330,24 @@ Wired and working, with a documented limitation or lighter verification:
 - **Photo keywords** — a photo's comment (its `Overview`) is the first of its XMP packet's
   (`dc:description`, else `exif:UserComment`), its IPTC caption's, its EXIF comment's, then a JPEG's
   COM segment's or a PNG's `Description` or `Comment` text, as Jellyfin's is. Its other fields come
-  from the EXIF alone, where Jellyfin takes an XMP or IPTC value first, and `Genres` and `Tags` are
-  not set: Jellyfin empties a photo's genres and makes its XMP or IPTC keywords its tags. A photo
-  whose XMP packet, IPTC caption or PNG text chunk Jellyfin's tag library cannot read is left
-  alone there, its EXIF fields too; Ferrofin reads the rest of such a photo.
+  from the EXIF alone (a PNG's software from its text too), where Jellyfin takes an XMP or IPTC
+  value first, and `Genres` and `Tags` are not set: Jellyfin empties a photo's genres and
+  makes its XMP or IPTC keywords its tags. A photo whose XMP packet, IPTC caption or PNG text
+  chunk Jellyfin's tag library cannot read is left alone there, its EXIF fields too; Ferrofin
+  reads the rest of such a photo.
+- **Photo tags removed from the file** — when a photo is read again (its file changed, or a
+  metadata refresh), its stored position, camera, software, orientation, exposure time, focal
+  length, ISO, comment and rating go if the file no longer holds them, as in Jellyfin. The
+  aperture, shutter speed, title and dates stay, as they do there. A camera, software,
+  orientation, exposure, focal length, ISO or rating the file's XMP packet still names stays as
+  well, as Ferrofin does not read it there yet. **Accepted divergence:** an overview the user
+  locked stays too; Jellyfin overwrites it.
+- **Damaged photo EXIF** — of a JPEG, TIFF or CR2 whose EXIF is damaged, the fields Jellyfin
+  reads are stored: those in the IFDs and values that are whole. **Accepted divergences:** a
+  number cut short by the end of the EXIF is none, where Jellyfin makes one up, and a text
+  stops there, where Jellyfin adds what follows it in a JPEG; a photo with an EXIF field of a
+  kind Jellyfin's tag library does not implement (a double-precision number, say), and a PNG
+  cut short after its EXIF, are read, where Jellyfin leaves them alone.
 - **Photo comment character sets** — **Accepted divergence:** a photo's EXIF comment
   (its `Overview`) reads as Jellyfin reads it where Jellyfin's text is readable, and as the
   text where it is not. Jellyfin 12.4 reads a comment under the `ASCII` or the all-zero code
@@ -350,7 +365,8 @@ Wired and working, with a documented limitation or lighter verification:
   WebP, an AVIF or a PNG's `eXIf` chunk holds (date taken, title, caption, rating, camera,
   GPS, exposure). Jellyfin 12.4 lists these formats as photos, but its tag library cannot
   open a WebP or an AVIF, so it keeps none of those fields for them, and never reads a PNG's
-  `eXIf` chunk, so a PNG keeps only what its text chunks or XMP hold.
+  `eXIf` chunk, so a PNG keeps only what its text chunks or XMP hold. The camera, GPS and
+  exposure go again once the file has lost them.
 - **Playlist files are read, never written** — a library scan makes a playlist of each
   `.m3u`/`.m3u8`/`.pls`/`.wpl`/`.zpl` file in a music or untyped library and of each folder
   named `… [playlist]` or holding a `playlist.xml` (members from the file, or from the
@@ -454,7 +470,8 @@ everything under it.
   over what they have, except artwork stored next to the media.
 - **Replace all metadata**: as **Search for missing metadata**, but the NFO's and the
   providers' values replace the item's unlocked values, and an unlocked field none of them
-  supplies is cleared. When a provider failed and none answered (none could be reached,
+  supplies is cleared (an episode's and a season's number stay, see **Accepted divergences**
+  below). When a provider failed and none answered (none could be reached,
   say), nothing is cleared: the NFO's values still replace, and the rest stays. With
   **Replace existing images** ticked, the item's artwork is removed first, so the refresh
   supplies it afresh: the copies in Ferrofin's metadata folder, and the artwork beside the
@@ -505,6 +522,12 @@ The season's own providers are not asked because of the new episode.
   say) into season 12 or 1. In Ferrofin that episode stays in the unnumbered season, and a
   video loose in a TV library's own folder whose name reads as no episode takes no numbers
   from that folder's path.
+- **"Replace all metadata" and Identify keep an episode's number.** When neither a provider
+  nor the NFO names one, the episode takes its number from the file name again (for a file
+  of several episodes, the first and the last), or keeps the one it had when the name does
+  not read as an episode. A season keeps its number too. Jellyfin leaves both without one.
+  "Replace all metadata" on the show also gives an episode back the number an earlier
+  version erased.
 
 ### Known limits
 

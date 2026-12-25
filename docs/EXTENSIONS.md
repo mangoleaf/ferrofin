@@ -393,6 +393,13 @@ An uninstall that cannot delete the plugin's file (a read-only `{data_dir}/plugi
 still succeeds, as on Jellyfin: the file is marked in `{config_dir}/plugins/state.json`, and
 each start deletes it before loading the directory and does not load it while it cannot.
 
+An uninstall takes effect at once, also while the plugin runs. A guest call in progress goes on,
+but the plugin's own storage takes nothing more from it (`set-state` and `create-collection`
+return an error), and the "Plugin media analysis" task offers the plugin no more than the page
+of items it is on. The plugin installed again starts clean after the restart. A second server on
+the same data directory (the old one during a rolling update) does not know of the uninstall:
+what its copy of the plugin stores until it stops can stay behind.
+
 **The plugin's image.** A package whose repository entry has an `imageUrl` gets that image
 as its dashboard icon, as on Jellyfin: the install downloads it into the plugin's directory
 (`{config_dir}/plugins/{id}/`), and a catalog fetch downloads it for an installed plugin
@@ -443,12 +450,22 @@ surface is: `log`, `get-config` (its own config only), `http-fetch` (host-execut
 the destination logged, the response capped at the plugin's memory limit, and —
 crucially — **gated by the plugin's own declared egress allowlist**, below), `query-items`
 (a read-only item projection — filterable by kind/genre/user state, sortable, user-scopable
-so parental limits apply and per-user played/favorite/resume fields populate; max 1000 rows
-per call), `next-up` (the user's next-episodes queue), `get-state`/`set-state` (a small
-per-plugin key/value store — 256 B keys, 1 MiB values, 8 MiB total by default
-(`FERROFIN_WASM_STATE_LIMIT_MB`) — for per-user settings and cursors; the admin never
-sees it), and `write-media-segments` (scoped to the plugin's
+so the user's library access and parental limits apply and per-user played/favorite/resume
+fields populate; max 1000 rows per call), `next-up` (the user's next-episodes queue),
+`get-state`/`set-state` (a small per-plugin key/value store — 256 B keys, 1 MiB values,
+8 MiB total by default (`FERROFIN_WASM_STATE_LIMIT_MB`) — for per-user settings and
+cursors; the admin never sees it), and `write-media-segments` (scoped to the plugin's
 own provider id — it can never touch another provider's or a user's segments).
+
+**Querying for a user (`query-items`)** — with a `user-id` the answer holds only items
+that user may open, by library access and parental limits, whichever other filter asks
+for them: an id or a parent in a library they cannot open answers nothing, and a
+collection answers only the members they can open. An empty or malformed `user-id` is an
+error. Without one (`none`) the query is the server's own view of every library, which is
+for the plugin's own work. A `plugin-request`'s `user-id` is `none` for an anonymous
+caller, so a page that forwards it as it is answers that caller with the whole catalog:
+refuse them first (`is-authenticated`). It is `none` for an API key as well, which acts as
+an administrator.
 
 **Declared egress (`declared-egress`)** — every plugin ships its own public-network
 allowlist inside the artifact (and, for template-built plugins, in plain sight in the
@@ -481,8 +498,10 @@ or a photo with an old EXIF date is offered like any other. An item is left for 
 pass while its library turns the plugin's segments off (Media segment providers in the
 library's settings), or when the server refused the plugin's segment write for it. When
 the plugin's circuit breaker or a lost call stops a pass, the items it did not reach are
-offered after the restart. Offers are recorded a page of items at a time, so a server that stops
+offered after the restart. Offers are recorded a page of items at a time, so a server that is killed
 partway through a page offers that page's items again: analysis must be idempotent.
+Stopping the task ends its pass at the item it is on, which the next run offers again with
+the ones after it.
 Uninstalling a plugin forgets what it was offered, so installed again it is offered the
 whole library. Servers before this record kept a watermark instead, the newest creation
 time offered; on upgrade, each plugin's first pass counts every item at or before its
@@ -539,10 +558,10 @@ after the local readers. What the local readers found comes first, and a remote 
 built-in or plugin, only fills what they left: an NFO (`movie.nfo`, `tvshow.nfo`, a
 season's or episode's, `album.nfo`, `artist.nfo`) and a book's embedded metadata, as in
 Jellyfin, where they are local providers merged in before the remote ones. Ferrofin also
-puts a photo's EXIF and an audio track's tags first, where Jellyfin does not: it writes a
-track's tags onto the item before the refresh, so a remote answer for the track (only a
-plugin can give one) replaces them there, and its photo reader writes the EXIF fields
-onto the item after the providers' result merged. Both are open parity items. The order is:
+puts an audio track's tags first, where Jellyfin does not: it writes a track's tags onto
+the item before the refresh, so a remote answer for the track (only a plugin can give one)
+replaces them there. That is an open parity item. In both servers a photo's own tags are
+written last, over a provider's answer. The order is:
 
 1. the library's saved *Metadata downloaders* order for the kind (else the server-wide one);
 2. each provider's own default order: TheMovieDb 1 for movies, series and episodes, OMDb 2
@@ -560,7 +579,7 @@ MusicBrainz and TheAudioDB, but before TheTVDB and TheMovieDb's season provider 
 order leaves them out too: **for seasons, a plugin nothing ranks runs first and wins every
 season field it supplies.** That includes a named plugin that does not list seasons among
 its supported kinds — in a library with no saved season settings it is still asked about
-seasons, because the supported kinds are not enforced yet (an open item) — and a plugin
+seasons, because the scan does not enforce the supported kinds yet (an open item) — and a plugin
 without `provider-info`, which is never ranked. A season with no saved order asks TheTVDB
 before TheMovieDb.
 
@@ -593,16 +612,29 @@ refresh is not recorded as complete, so the next scan asks again. Albums and art
 their providers in the music pass, after their tracks, plugins included; an `album.nfo` /
 `artist.nfo` comes first there too.
 
+**Items the scan does not read from a file** (box sets, people, genres, studios, playlists, the
+seasons and episodes a library lists but does not have, and an item whose path is a web
+address) ask plugins too, when they are refreshed, by the same order and the same fold. Two
+things differ there:
+
+- A person, a genre or a studio belongs to no library, so no library's checkbox covers it.
+  As in Jellyfin, the server-wide metadata options decide, and a plugin runs unless they
+  turn it off. A box set follows the options of the library it is in.
+- A named plugin is asked only about the kinds in its `supported-kinds`. A plugin without
+  `provider-info` is asked about box sets, people, seasons and episodes, and about no other
+  such item (a user's playlists are not offered to it). It should check the `kind` it is given.
+
 A plugin that declares `provider-info` becomes a **named provider**: while the plugin is
 enabled, its name appears in each library's *Metadata downloaders* / *Image fetchers* lists
 for the kinds it supports, where the admin ticks it per library and moves it to its rank; a
 fetcher a library unchecked never runs for its items. A plugin without `provider-info`
-appears in no list: it is asked about every item, ranked like a provider the admin left out
-of the order. A declared provider name that collides with a built-in fetcher or another loaded
-plugin (case-insensitively) is refused at load — it would ride that fetcher's
-checkbox/order and be impossible to toggle apart. "Screen Grabber", the built-in frame
-grab, is one of those names; it is also on Jellyfin's new-library image allowlist, so a
-plugin by that name would start ticked where every other plugin starts unticked.
+appears in no list: it is asked about every item the scan reads from a file (and the few
+other kinds named above), ranked like a provider the admin left out of the order. A declared
+provider name that collides with a built-in fetcher or another loaded plugin
+(case-insensitively) is refused at load — it would ride that fetcher's checkbox/order and be
+impossible to toggle apart. "Screen Grabber", the built-in frame grab, is one of those
+names; it is also on Jellyfin's new-library image allowlist, so a plugin by that name would
+start ticked where every other plugin starts unticked.
 
 The rank changes what a plugin's answer can do to the data, not what the plugin can do:
 the sandbox is the same (no filesystem, network only through `http-fetch` and the
@@ -673,7 +705,9 @@ has left. So do `http-fetch`, the extraction functions and the library reads: on
 waiting when the call's time is up is cut there, and the call fails as an overrun. A trap or
 overrun fails that one call
 and the instance is rebuilt; three consecutive failures trip a circuit breaker that
-sidelines the plugin until restart. A call still stuck in a host function
+sidelines the plugin until restart. A guest is not told that its task was stopped: a
+`run-task` or `scan-media` call in progress goes on to its end or its deadline, and one
+still queued is not made. A call still stuck in a host function
 `FERROFIN_WASM_CALL_GRACE_SECS` (default 10 s) past its deadline disables the plugin until
 restart at once, and its thread is abandoned; the same watch skips a plugin stuck while
 loading at startup and refuses one stuck during install validation. The server never goes
@@ -754,7 +788,9 @@ than slowing the server; the database, not the event stream, is the source of tr
 `LibraryChanged` carries each batch of library changes the server announces (scans, metadata
 edits, deletions, playlists and collections), unfiltered by user, `LibraryUpdateDuration`
 seconds after the batch's first change, as Jellyfin's `LibraryChangedNotifier` sends its
-batches; a batch holds at most 2000 items.
+batches; a batch holds at most 2000 items. `PlaybackProgress` comes with each report of a
+client, and once a second in between for every session that plays, with `IsAutomated` true
+and an estimated position: a plugin that counts or records reports skips those.
 
 Authoring: any language that targets the WASM component model. **Start from the
 template**: [`ferrofin-plugin-template`](https://github.com/mangoleaf/ferrofin-plugin-template)

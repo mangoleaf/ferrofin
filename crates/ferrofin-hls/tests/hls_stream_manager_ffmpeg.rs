@@ -28,7 +28,8 @@ use ferrofin_hls::{
     TranscodePlan,
 };
 use ferrofin_mediaencoding::transcoding::{
-    NoopSessionReporter, SegmentTranscoder, SpawnRequest, TokioSegmentTranscoder, TranscodeChild,
+    HeldLiveStream, NoopSessionReporter, SegmentTranscoder, SpawnRequest, TokioSegmentTranscoder,
+    TranscodeChild,
 };
 use ferrofin_mediaencoding::{
     BaseEncodingJobOptions, EncodingJobInfo, TranscodeDisplayNames, TranscodeManagerImpl,
@@ -244,6 +245,13 @@ impl FfmpegPlanner {
 
 #[async_trait]
 impl StreamStatePlanner for FfmpegPlanner {
+    async fn open_live_stream(
+        &self,
+        _open_token: Option<&str>,
+    ) -> Result<HeldLiveStream, ServiceError> {
+        unreachable!("the clip needs no opening")
+    }
+
     async fn plan(
         &self,
         _request: &HlsStreamRequest,

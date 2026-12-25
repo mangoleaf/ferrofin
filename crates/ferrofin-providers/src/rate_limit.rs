@@ -12,7 +12,9 @@ use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
+
+use ferrofin_util::file_helper;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
@@ -478,7 +480,7 @@ impl RateLimiter {
         cache: Option<(&Path, Duration)>,
     ) -> Option<T> {
         if let Some((path, max_age)) = cache
-            && let Some(body) = fresh_cache_file(path, max_age).await
+            && let Some(body) = file_helper::read_cache_file(path, max_age).await
             && let Ok(answer) = serde_json::from_slice(&body)
         {
             return Some(answer);
@@ -489,7 +491,7 @@ impl RateLimiter {
         match body.and_then(|body| Ok((counted_decode(&body)?, body))) {
             Ok((answer, body)) => {
                 if let Some((path, _)) = cache {
-                    self.write_cache_file(path, &body).await;
+                    self.write_cache_file(path, body).await;
                 }
                 Some(answer)
             }
@@ -508,27 +510,11 @@ impl RateLimiter {
 
     /// Writes an answer to its cache file. Best-effort: a failed write only
     /// means the next lookup asks the provider again.
-    async fn write_cache_file(&self, path: &Path, body: &[u8]) {
-        if let Some(dir) = path.parent() {
-            let _ = tokio::fs::create_dir_all(dir).await;
-        }
-        if let Err(error) = tokio::fs::write(path, body).await {
+    async fn write_cache_file(&self, path: &Path, body: Vec<u8>) {
+        if let Err(error) = file_helper::write_cache_file(path, body).await {
             tracing::debug!(provider = %self.provider, item_id = request_item(), %error, path = %path.display(), "Metadata provider response not cached");
         }
     }
-}
-
-/// The cache file at `path` while it was written within `max_age` (a write
-/// time in the future counts as fresh, as C#'s negative age does).
-async fn fresh_cache_file(path: &Path, max_age: Duration) -> Option<Vec<u8>> {
-    let written = tokio::fs::metadata(path).await.ok()?.modified().ok()?;
-    let age = SystemTime::now()
-        .duration_since(written)
-        .unwrap_or_default();
-    if age > max_age {
-        return None;
-    }
-    tokio::fs::read(path).await.ok()
 }
 
 /// The `result` label of one logical request ([`crate::metrics`]): `skipped`
