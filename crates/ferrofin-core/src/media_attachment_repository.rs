@@ -185,6 +185,32 @@ mod tests {
         assert!(all.is_empty(), "{all:?}");
     }
 
+    /// Two attachments of one index are refused, and the stored ones stay.
+    #[tokio::test]
+    async fn a_failed_save_keeps_the_stored_attachments() {
+        let db = test_db().await;
+        let item = Uuid::new_v4();
+        seed_item(&db, item, BaseItemKind::Movie).await;
+        let repo = FerrofinMediaAttachmentRepository::new(db);
+        repo.save_media_attachments(item, &[attachment(0, "ttf")])
+            .await
+            .expect("save");
+
+        repo.save_media_attachments(item, &[attachment(1, "otf"), attachment(1, "otf")])
+            .await
+            .expect_err("one index twice");
+
+        let kept = repo
+            .get_media_attachments(&MediaAttachmentQuery {
+                item_id: item,
+                index: None,
+            })
+            .await
+            .expect("read");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].codec.as_deref(), Some("ttf"));
+    }
+
     #[tokio::test]
     async fn batch_read_groups_rows_per_item_in_index_order_and_omits_bare_items() {
         let db = test_db().await;
