@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use ferrofin_db::postgres::PostgresPools;
 use ferrofin_db::sql::render;
 use ferrofin_db::test_support::postgres::{TestDatabase, TestServer};
-use ferrofin_db::test_support::sqlite_test_db;
+use ferrofin_db::test_support::{incompressible, sqlite_test_db};
 use sqlx::{AssertSqlSafe, Row as _, SqlitePool};
 
 /// The same rows on SQLite and on PostgreSQL.
@@ -311,12 +311,6 @@ async fn a_page_of_groups_reads_the_items_it_names() {
     }
 }
 
-/// `count` random letters, which PostgreSQL cannot compress.
-fn letters(numbers: &mut Numbers, count: usize) -> String {
-    let letter = |_| char::from(b'a' + u8::try_from(numbers.below(26)).expect("a letter"));
-    (0..count).map(letter).collect()
-}
-
 /// The longest path Linux has is stored, and found by the index on paths. A list of
 /// paths and the range of those under a folder use it too.
 #[tokio::test]
@@ -324,7 +318,6 @@ async fn a_path_of_any_length_is_found_by_its_index() {
     let Some(both) = Both::open().await else {
         return;
     };
-    let mut numbers = Numbers(0x2289);
     let null = || "NULL".to_owned();
     let items: Vec<[String; 5]> = (0..2_000)
         .map(|n| [format!("'P{n:05}'"), null(), null(), null(), null()])
@@ -337,7 +330,7 @@ async fn a_path_of_any_length_is_found_by_its_index() {
     .await;
     let folder = "/shows";
     let (under, end) = (format!("{folder}/"), format!("{folder}0"));
-    let long = format!("{under}{}", letters(&mut numbers, 4_095 - under.len()));
+    let long = format!("{under}{}", incompressible(4_095 - under.len()));
     both.write(
         r#"UPDATE "BaseItems" SET "Path" = ?1 WHERE "Id" = 'P00007'"#,
         &[&long],

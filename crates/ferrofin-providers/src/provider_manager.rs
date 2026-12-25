@@ -116,6 +116,7 @@ use crate::image_download::ImageFetchError;
 use crate::library_options::{
     channel_fetcher_override, fetcher_names, image_fetcher_enabled, metadata_fetcher_enabled,
 };
+use crate::long_text::{self, FileNames};
 use crate::metadata_merge::MetadataResult;
 use crate::refresh_plan::{
     FileFacts, ImageFetch, ItemRefreshPlan, LocalMetadataFile, LocalMetadataFormat, PassOutcome,
@@ -3322,7 +3323,7 @@ impl LocalProviderManager {
         // keeps the stored ones. A locked item and a `Cast` lock keep them
         // too (`MetadataService.cs:1235`), and a kind without people never
         // saves any (`SaveItemAsync`, `:320`): a `playlist.xml`'s are dropped.
-        let credits = if stored.is_locked
+        let mut credits = if stored.is_locked
             || locked_fields.contains(&MetadataField::Cast)
             || !supports_people(BaseItemKind::from_stored_type_name(&stored.type_))
         {
@@ -3330,7 +3331,7 @@ impl LocalProviderManager {
         } else {
             crate::metadata_merge::pass_credits(local_people, &fetched.credits, merge.keep_existing)
         };
-        let merged = match (local, fetched.item) {
+        let mut merged = match (local, fetched.item) {
             // `RefreshWithProviders` with a local result: `temp` starts with
             // the item's path, ids, `ParentIndexNumber` and preferred
             // language and country (`MetadataService.cs:790-795`), takes the
@@ -3416,6 +3417,18 @@ impl LocalProviderManager {
         }
         crate::season::apply_zero_display_name(&mut row, &locked_fields, library.as_ref());
         crate::metadata_merge::settle_sort_name(&mut row);
+        let mut left_out = Vec::new();
+        let store = self.image_store.as_ref();
+        if let Some(limit) = store.and_then(|store| store.indexed_text_limit()) {
+            let file = FileNames {
+                title: stored.name.as_deref(),
+                album: stored.album.as_deref(),
+            };
+            left_out = long_text::leave_out(limit, &mut row, credits.as_mut(), file);
+            if long_text::leave_out_ids(limit, &mut merged.provider_ids) {
+                left_out.push("ProviderIds");
+            }
+        }
         // `RefreshWithProviders`' custom providers, after the merge
         // (`MetadataService.cs:922-925`): a genre's, music genre's or
         // playlist's generated Primary (`BaseDynamicImageProvider`). As an
@@ -3540,6 +3553,10 @@ impl LocalProviderManager {
                 row.date_last_refreshed = Some(Utc::now());
             }
             restat_directory(&mut row).await;
+            if !left_out.is_empty() {
+                let (path, fields) = (row.path.as_deref(), left_out.join(", "));
+                tracing::warn!(%item_id, path, fields, "texts too long for PostgreSQL were left out");
+            }
             store.save_items(std::slice::from_ref(&row)).await?;
             // Re-derive the by-name index from the row that was just written:
             // C# `BaseItemRepository.SaveItems` saves the row and then

@@ -3177,6 +3177,10 @@ async fn reattach_user_data_keys(
 
 #[async_trait]
 impl ItemPersistenceService for FerrofinItemPersistenceService {
+    fn indexed_text_limit(&self) -> Option<usize> {
+        self.db.backend().indexed_text_limit()
+    }
+
     async fn delete_items(&self, ids: &[Uuid]) -> Result<Vec<Uuid>, ServiceError> {
         // Upstream's `ItemPersistenceService.DeleteItem`
         // (`ItemPersistenceService.cs:51-157`): the whole closure — the

@@ -24,7 +24,7 @@ use ferrofin_db::store::{datetime_to_db, guid_to_db};
 use ferrofin_db::test_support::postgres::TestServer;
 use ferrofin_db::test_support::rows::sorted_rows;
 use ferrofin_db::test_support::writes::{allow_writes, refuse_writes, tables};
-use ferrofin_db::test_support::{sqlite_test_db, test_db};
+use ferrofin_db::test_support::{incompressible, sqlite_test_db, test_db};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::{CollectionTypeOptions, ImageType};
@@ -1299,28 +1299,16 @@ async fn a_path_of_4000_bytes_is_scanned() {
     };
     let tmp = tempfile::tempdir().expect("a directory");
     let films = tmp.path().join("films");
-    // Names that do not compress, some 4,000 bytes in all; Linux takes 4,095.
-    let mut state = 1_u64;
-    let mut name = |length: usize| -> String {
-        (0..length)
-            .map(|_| {
-                // Knuth's MMIX generator.
-                state = state
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1_442_695_040_888_963_407);
-                char::from(
-                    b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
-                        [usize::try_from(state >> 33).expect("31 bits") % 62],
-                )
-            })
-            .collect()
-    };
+    // Some 4,000 bytes in all; Linux takes 4,095.
+    let names = incompressible(4_000);
     let mut long = PathBuf::from(&films);
+    let mut at = 0;
     while long.as_os_str().len() < 3_700 {
-        long.push(name(200));
+        long.push(&names[at..at + 200]);
+        at += 200;
     }
     let rest = 4_000 - long.as_os_str().len() - "/.mkv".len();
-    let long = long.join(format!("{}.mkv", name(rest.min(250))));
+    let long = long.join(format!("{}.mkv", &names[at..at + rest.min(250)]));
     let ordinary = films.join("Film (1999)").join("Film (1999).mkv");
     for file in [&long, &ordinary] {
         std::fs::create_dir_all(file.parent().expect("a parent")).expect("directories");

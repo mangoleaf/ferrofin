@@ -14,6 +14,8 @@ use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::ImageType;
+use ferrofin_providers::long_text::{FileNames, leave_out};
+use ferrofin_providers::metadata_merge::settle_sort_name;
 use ferrofin_providers::tmdb::{EpisodeDetails, MissingEpisodeSettings, SeasonDetails};
 use ferrofin_traits::ServiceError;
 use ferrofin_traits::options::InternalItemsQuery;
@@ -22,7 +24,9 @@ use ferrofin_traits::providers::MetadataRefreshOptions;
 use ferrofin_util::directory_path::DirectoryPath;
 use uuid::Uuid;
 
-use super::{ArtworkCache, LibraryScanner, ScanRun, SeasonLookup, item_type_lookup, parse_ymd};
+use super::{
+    ArtworkCache, LibraryScanner, ScanRun, SeasonLookup, SkippedItems, item_type_lookup, parse_ymd,
+};
 
 /// The provider name upstream's TMDb ids are stored under.
 const TMDB: &str = "Tmdb";
@@ -231,6 +235,8 @@ struct Changes {
     added: Vec<Uuid>,
     removed: Vec<Uuid>,
     updated: Vec<Uuid>,
+    /// Holds the rows saved without a text that is too long for the database.
+    skipped: SkippedItems,
 }
 
 /// A series' facts every row the provider creates copies.
@@ -290,6 +296,7 @@ impl LibraryScanner {
                 );
             }
         }
+        changes.skipped.report("missing episodes");
         if !changes.added.is_empty() || !changes.removed.is_empty() {
             tracing::info!(
                 added = changes.added.len(),
@@ -590,9 +597,7 @@ impl LibraryScanner {
                         continue;
                     };
                     if edited {
-                        self.persistence
-                            .save_items(std::slice::from_ref(&row))
-                            .await?;
+                        self.save_virtual_row(&mut row, changes).await?;
                         if reparented {
                             self.persistence
                                 .set_ancestors(id, &episode_ancestors(&series, season.id))
@@ -624,7 +629,7 @@ impl LibraryScanner {
                     .season_for_episode(&series, season_number, &details, &mut seasons, changes)
                     .await?;
                 let Some(id) = self
-                    .add_virtual_episode(&series, &season, tmdb_episode, premiere)
+                    .add_virtual_episode(&series, &season, tmdb_episode, premiere, changes)
                     .await?
                 else {
                     continue;
@@ -692,7 +697,7 @@ impl LibraryScanner {
             season_number = number,
             "creating a virtual season"
         );
-        let row = BaseItemEntity {
+        let mut row = BaseItemEntity {
             id: guid_to_db(id),
             type_: item_type_lookup::stored_type_name(BaseItemKind::Season)
                 .unwrap_or_default()
@@ -709,9 +714,7 @@ impl LibraryScanner {
             date_created: Some(Utc::now()),
             ..BaseItemEntity::default()
         };
-        self.persistence
-            .save_items(std::slice::from_ref(&row))
-            .await?;
+        self.save_virtual_row(&mut row, changes).await?;
         let mut ancestors = series.ancestors.clone();
         ancestors.push(series.id);
         self.persistence.set_ancestors(id, &ancestors).await?;
@@ -742,6 +745,23 @@ impl LibraryScanner {
         Ok(season)
     }
 
+    /// Saves a season or an episode that has no file, without a name that is too long
+    /// for the database.
+    async fn save_virtual_row(
+        &self,
+        row: &mut BaseItemEntity,
+        changes: &mut Changes,
+    ) -> Result<(), ServiceError> {
+        if let Some(limit) = self.persistence.indexed_text_limit()
+            && let Ok(id) = Uuid::parse_str(&row.id)
+        {
+            settle_sort_name(row);
+            let left_out = leave_out(limit, row, None, FileNames::default());
+            changes.skipped.note_shortened(id, None, &left_out);
+        }
+        self.persistence.save_items(std::slice::from_ref(row)).await
+    }
+
     /// `AddVirtualEpisode`: a path-less episode of `season`, keyed by series,
     /// season and episode number as upstream keys it, with TMDb's id.
     async fn add_virtual_episode(
@@ -750,6 +770,7 @@ impl LibraryScanner {
         season: &StoredSeason,
         tmdb: &EpisodeDetails,
         premiere: Option<DateTime<Utc>>,
+        changes: &mut Changes,
     ) -> Result<Option<Uuid>, ServiceError> {
         let season_number = season.row.index_number.unwrap_or_default();
         let episode_number = i64::from(tmdb.episode_number);
@@ -769,7 +790,7 @@ impl LibraryScanner {
             episode_number,
             "creating a virtual episode"
         );
-        let row = BaseItemEntity {
+        let mut row = BaseItemEntity {
             id: guid_to_db(id),
             type_: item_type_lookup::stored_type_name(BaseItemKind::Episode)
                 .unwrap_or_default()
@@ -792,9 +813,7 @@ impl LibraryScanner {
             date_created: Some(Utc::now()),
             ..BaseItemEntity::default()
         };
-        self.persistence
-            .save_items(std::slice::from_ref(&row))
-            .await?;
+        self.save_virtual_row(&mut row, changes).await?;
         self.persistence
             .set_ancestors(id, &episode_ancestors(series, season.id))
             .await?;

@@ -901,6 +901,12 @@ fn _assert_object_safe_parental_restrictions(_: &dyn ParentalRestrictions) {}
 /// [`BaseItemEntity`] rows; every method is `async` since it touches storage.
 #[async_trait]
 pub trait ItemPersistenceService: Send + Sync {
+    /// How many bytes of text an index of the database can hold in one entry; an item
+    /// with more in one is not saved. `None`, the default, where any length fits.
+    fn indexed_text_limit(&self) -> Option<usize> {
+        None
+    }
+
     /// Deletes the items with the given ids and everything under them —
     /// their `ParentId` descendants and the extras they own (`OwnerId`),
     /// recursively — in one transaction, first clearing every

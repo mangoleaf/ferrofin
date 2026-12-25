@@ -175,6 +175,12 @@ pub(crate) async fn load_identities(
     ids: &[String],
 ) -> Result<Vec<StoredIdentity>, ServiceError> {
     let rows = key_rows(conn, ids).await?;
+    // A key an index cannot hold is none: the item's id, always a key, serves.
+    let limit = conn.backend().indexed_text_limit();
+    let stored = |mut keys: Vec<String>| {
+        keys.retain(|key| limit.is_none_or(|limit| key.len() <= limit));
+        keys
+    };
     Ok(ids
         .iter()
         .filter_map(|id| {
@@ -183,8 +189,8 @@ pub(crate) async fn load_identities(
             let series_source = series.map(KeyRow::as_source);
             Some(StoredIdentity {
                 id: id.clone(),
-                keys: user_data_keys(&row.as_source(), series_source.as_ref()),
-                retention_keys: retention_keys(&row.as_source(), series_source.as_ref()),
+                keys: stored(user_data_keys(&row.as_source(), series_source.as_ref())),
+                retention_keys: stored(retention_keys(&row.as_source(), series_source.as_ref())),
             })
         })
         .collect())
