@@ -255,6 +255,7 @@ fn functions(statement: &mut Statement<'_>) -> Result<(), Refusal> {
                 [_, _] => {}
                 _ => return Err("GROUP_CONCAT with these arguments".to_owned()),
             },
+            "ferrofin_clean_value" => stored_clean_value(statement, whole, &arguments)?,
             "json_object" | "json_array" => {
                 refuse_as_json(statement, arguments, &name)?;
                 if !is_read_as_json(statement, at) {
@@ -303,6 +304,63 @@ fn functions(statement: &mut Statement<'_>) -> Result<(), Refusal> {
         }
     }
     Ok(())
+}
+
+/// `ferrofin_clean_value` of a guide airing's title, or of the values of its genre
+/// list: PostgreSQL stores what it makes of them in columns of their own
+/// (`live_tv_clean`), which are read instead. Of anything else it is refused.
+fn stored_clean_value(
+    statement: &mut Statement<'_>,
+    call: Range<usize>,
+    arguments: &[Range<usize>],
+) -> Result<(), Refusal> {
+    let of_airing = |argument: &Range<usize>, name: &str| {
+        let argument = statement.bare(argument.clone());
+        let column = argument.end.checked_sub(1)?;
+        let is_airings = statement.table_of(column) == Some("FerrofinLiveTvPrograms");
+        (is_airings && is_column_of(statement, argument, &[name])).then_some(column)
+    };
+    let stored = match arguments {
+        [text] => of_airing(text, "Title")
+            .map(|title| (title, "\"CleanTitle\""))
+            .or_else(|| {
+                let genres = list_read_once(statement, text)?;
+                Some((of_airing(&genres, "Genres")?, "\"CleanGenres\""))
+            }),
+        _ => None,
+    };
+    let (column, clean) = stored.ok_or("ferrofin_clean_value of what is not stored clean")?;
+    statement.replace(column, clean);
+    statement.drop(call.start..call.start + 2);
+    statement.drop(call.end - 1..call.end);
+    Ok(())
+}
+
+/// The list `value` is one of, when the query reads `json_each(list)` alone, and
+/// neither `value` a second time nor `*`.
+fn list_read_once(statement: &Statement<'_>, value: &Range<usize>) -> Option<Range<usize>> {
+    let is_value = |at| {
+        let name = statement.name(at);
+        name.is_some_and(|name| name.eq_ignore_ascii_case("value"))
+    };
+    let sources = statement.sources_around(value.start);
+    let [list] = sources.as_slice() else {
+        return None;
+    };
+    let query = list
+        .parent
+        .map_or(0..statement.len(), |open| open..statement.after(open));
+    let reads = query.filter(|&at| is_value(at) || statement.symbol(at, "*"));
+    match statement.arguments(list.at).as_slice() {
+        [of] if value.len() == 1
+            && is_value(value.start)
+            && statement.is_call(list.at, "json_each")
+            && reads.count() == 1 =>
+        {
+            Some(of.clone())
+        }
+        _ => None,
+    }
 }
 
 /// Whether something in `range` is JSON to SQLite.

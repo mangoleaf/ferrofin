@@ -146,5 +146,61 @@ pub enum DbError {
     },
 }
 
+impl DbError {
+    /// Whether PostgreSQL refused a row because a text of it is too long for one of
+    /// its indexes (over about 2,700 bytes after compression). SQLite takes any.
+    #[must_use]
+    pub fn is_too_long_for_an_index(&self) -> bool {
+        // `program_limit_exceeded`
+        matches!(self, Self::Sqlx(sqlx::Error::Database(cause)) if cause.code().as_deref() == Some("54000"))
+    }
+}
+
 /// Convenient result alias for fallible `ferrofin-db` operations.
 pub type Result<T> = std::result::Result<T, DbError>;
+
+#[cfg(test)]
+mod tests {
+    use super::DbError;
+
+    /// An error the server answered with this SQLSTATE.
+    #[derive(Debug, thiserror::Error)]
+    #[error("SQLSTATE {0}")]
+    struct Answered(&'static str);
+
+    impl sqlx::error::DatabaseError for Answered {
+        fn message(&self) -> &str {
+            self.0
+        }
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some(self.0.into())
+        }
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    #[test]
+    fn only_one_code_says_that_a_text_is_too_long_for_an_index() {
+        let refused = |code| {
+            DbError::from(sqlx::Error::Database(Box::new(Answered(code))))
+                .is_too_long_for_an_index()
+        };
+        assert!(refused("54000"));
+        // The rest of its class, and a key that is stored already.
+        assert!(
+            !["54001", "54011", "54023", "23505"]
+                .into_iter()
+                .any(refused)
+        );
+    }
+}

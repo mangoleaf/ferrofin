@@ -102,8 +102,11 @@ impl ChapterRepository for FerrofinChapterRepository {
     }
 
     async fn get_chapters(&self, item_id: Uuid) -> Result<Vec<ChapterEntity>, ServiceError> {
+        // PostgreSQL returns chapters that start together in any order. Their
+        // index keeps the order of the file.
         let rows = sql::query_as::<ChapterEntity>(
-            r#"SELECT * FROM "Chapters" WHERE "ItemId" = ?1 ORDER BY "StartPositionTicks""#,
+            r#"SELECT * FROM "Chapters" WHERE "ItemId" = ?1
+               ORDER BY "StartPositionTicks", "ChapterIndex""#,
         )
         .bind(guid_to_db(item_id))
         .fetch_all(self.db.pool())
@@ -125,7 +128,7 @@ impl ChapterRepository for FerrofinChapterRepository {
             let ph = ferrofin_db::numbered_placeholders(1..=chunk.len());
             let sql = format!(
                 r#"SELECT * FROM "Chapters" WHERE "ItemId" IN ({ph})
-                   ORDER BY "ItemId", "StartPositionTicks""#,
+                   ORDER BY "ItemId", "StartPositionTicks", "ChapterIndex""#,
             );
             let mut query = sql::query_as::<ChapterEntity>(sql::AssertSqlSafe(sql));
             for id in chunk {

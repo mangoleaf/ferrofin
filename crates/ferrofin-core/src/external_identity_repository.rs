@@ -401,6 +401,23 @@ mod tests {
             .expect("count")
     }
 
+    /// A subject with a NUL character is not the one without it: it never finds
+    /// that account, and its own link takes nothing from it.
+    #[tokio::test]
+    async fn a_nul_character_makes_another_identity() {
+        let (store, _users, ids) = fixture(&["alice", "bob"]).await;
+        let alice = store.link(ids[0], ldap("a-b"), None).await.expect("link");
+        for subject in ["\0a-b", "a\0-b", "a-b\0"] {
+            let found = store.find(ldap(subject)).await.expect("find");
+            assert_eq!(found, None, "{subject:?}");
+            store.link(ids[1], ldap(subject), None).await.expect("link");
+            let own = store.find(ldap(subject)).await.expect("find");
+            assert_eq!(own.map(|link| link.user_id), Some(ids[1]), "{subject:?}");
+            let found = store.find(ldap("a-b")).await.expect("find");
+            assert_eq!(found.as_ref(), Some(&alice), "{subject:?}");
+        }
+    }
+
     #[tokio::test]
     async fn a_link_is_found_by_its_identity_and_listed_by_its_provider() {
         let (store, _users, ids) = fixture(&["alice", "bob"]).await;

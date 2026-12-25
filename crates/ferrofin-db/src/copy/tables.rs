@@ -6,9 +6,9 @@ use std::collections::BTreeSet;
 use sqlx::PgConnection;
 
 use super::refused;
-use crate::Result;
 use crate::export::drop_objects::quoted;
 use crate::sql::{BindKind, BindValue};
+use crate::{Result, live_tv_clean};
 
 /// PostgreSQL's insertion order of a table whose rows are read in that order.
 /// On SQLite it is the table's `rowid`.
@@ -45,6 +45,30 @@ impl Table {
     /// Whether the order of its rows matters.
     pub(super) fn ordered(&self) -> bool {
         self.columns.iter().any(|column| column.name == SEQ)
+    }
+
+    /// Whether PostgreSQL's table has [`live_tv_clean::COLUMNS`] too. They are not
+    /// in `columns`: what goes there computes them, and SQLite has none.
+    pub(super) fn has_clean_columns(&self) -> bool {
+        self.name == "FerrofinLiveTvPrograms"
+    }
+
+    /// The values of [`live_tv_clean::COLUMNS`] for `row`.
+    pub(super) fn clean(&self, row: &[BindValue<'_>]) -> [BindValue<'static>; 2] {
+        let text = |name: &str| {
+            let at = self.columns.iter().position(|column| column.name == name)?;
+            match &row[at] {
+                BindValue::Text(text) => Some(&**text),
+                _ => None,
+            }
+        };
+        let title = text("Title").unwrap_or_default();
+        let (title, genres) = live_tv_clean::clean_program(title, text("Genres"));
+        let null = BindValue::Null(BindKind::Text);
+        [
+            BindValue::Text(title.into()),
+            genres.map_or(null, |genres| BindValue::Text(genres.into())),
+        ]
     }
 
     /// Its columns, as `name` spells each.
@@ -152,7 +176,9 @@ pub(super) async fn read(conn: &mut PgConnection, names: &BTreeSet<String>) -> R
                 .map(|(_, _, constraint)| constraint.clone())
                 .collect(),
         };
-        for (_, column, type_name, identity) in columns.iter().filter(|(table, ..)| table == name) {
+        for (_, column, type_name, identity) in columns.iter().filter(|(table, column, ..)| {
+            table == name && !live_tv_clean::COLUMNS.contains(&column.as_str())
+        }) {
             table.columns.push(Column {
                 name: column.clone(),
                 kind: kind(type_name).ok_or_else(|| {

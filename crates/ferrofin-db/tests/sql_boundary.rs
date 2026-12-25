@@ -794,6 +794,11 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         "reads EXPLAIN QUERY PLAN",
     ),
     (
+        "crates/ferrofin-core/tests/postgres_accounts.rs",
+        1,
+        COMPARES,
+    ),
+    (
         "crates/ferrofin-core/tests/postgres_item_writes.rs",
         1,
         COMPARES,
@@ -817,6 +822,11 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
     ("crates/ferrofin-db/tests/postgres_schema.rs", 2, COMPARES),
     ("crates/ferrofin-db/tests/postgres_shapes.rs", 1, COMPARES),
     (
+        "crates/ferrofin-db/tests/postgres_statements.rs",
+        1,
+        COMPARES,
+    ),
+    (
         "crates/ferrofin-livetv/src/manager/tests/channel_list.rs",
         2,
         "reads EXPLAIN QUERY PLAN",
@@ -825,6 +835,11 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         "crates/ferrofin-livetv/src/manager/tests/guide_mirror.rs",
         1,
         "reads EXPLAIN QUERY PLAN",
+    ),
+    (
+        "crates/ferrofin-livetv/src/manager/tests/postgres.rs",
+        1,
+        COMPARES,
     ),
     (
         "crates/ferrofin-livetv/src/manager/tests/jellyfin_timers.rs",

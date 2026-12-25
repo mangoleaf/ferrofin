@@ -282,6 +282,9 @@ creates what the SQLite chain up to `0064` leaves. From there on:
     row does (`tests/postgres_entities.rs`);
   - an index column is `NULLS FIRST`, or `DESC NULLS LAST`, and a foreign key is `DEFERRABLE`;
   - a table whose rows are read in `rowid` order gets a `"FerrofinSeq"` column;
+  - a value that SQLite computes with a Rust function while it reads is stored in a column of its
+    own, which every writer fills: `"CleanTitle"` and `"CleanGenres"` of the guide
+    (`src/live_tv_clean.rs`);
   - no name is longer than 63 bytes: a longer index name is shortened.
 - **A row that a migration inserts is also listed in `postgres::schema::SEEDED_ROWS`.** A database
   with any other row in it does not count as new.

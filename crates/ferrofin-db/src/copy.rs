@@ -9,7 +9,8 @@
 //! What a table is comes from the PostgreSQL side's catalog ([`tables`]), so a
 //! table or column that a migration adds is copied without a change here.
 //! `_sqlx_migrations` alone is not copied: each database keeps the record of
-//! its own migrations, and both have to be at this build's last one.
+//! its own migrations, and both have to be at this build's last one. The guide's
+//! clean columns, which SQLite does not have, are computed (`live_tv_clean`).
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -710,15 +711,19 @@ async fn load(source: &mut Side<'_>, target: &mut Side<'_>, table: &Table) -> Re
             .execute(format!("SET CONSTRAINTS {} DEFERRED", late.join(", ")))
             .await?;
     }
+    let computes_clean = matches!(target, Side::Postgres(_)) && table.has_clean_columns();
     let mut batch = Batch::default();
     let mut rows = source.rows(table);
     while let Some(row) = rows.try_next().await? {
-        let fitted = row
+        let mut fitted = row
             .into_iter()
             .zip(&table.columns)
             .map(|(value, column)| value::fit(value, column))
-            .collect::<std::result::Result<_, _>>()
+            .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|reason| refused(format!("table {}: {reason}", table.name)))?;
+        if computes_clean {
+            fitted.extend(table.clean(&fitted));
+        }
         batch.push(fitted);
         if target.is_full(table, &batch) {
             target.insert(table, &batch).await?;
