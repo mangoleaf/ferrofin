@@ -214,6 +214,14 @@ async fn stored(db: &Database) -> Vec<String> {
     .fetch_all(db.pool())
     .await
     .expect("links");
+    // A scan only logs a link it could not write, so two scans that both failed
+    // to would compare as equal.
+    for (kind, what) in [(0, "playlist's members"), (2, "video's versions")] {
+        assert!(
+            links.iter().any(|link| link.ends_with(&format!(" {kind}"))),
+            "no {what} are linked"
+        );
+    }
     rows.extend(links);
     rows
 }
