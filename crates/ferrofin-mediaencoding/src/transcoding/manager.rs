@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use ferrofin_traits::error::ServiceError;
+use ferrofin_traits::held_live_stream::HeldLiveStream;
 use ferrofin_traits::media_encoding::{
     TranscodeManager, TranscodingJobHandle, TranscodingJobType, TranscodingProgress,
 };
@@ -19,7 +20,6 @@ use crate::encoding_helper::helper::segment_file_extension;
 
 use super::ffmpeg_log::shown_arguments;
 use super::fs_wait::FsWaiter;
-use super::held_live_stream::HeldLiveStream;
 use super::limits::{StartFfmpegError, TranscodeLimits, TranscodeRefused};
 use super::segment_transcoder::{SegmentTranscoder, SpawnRequest, TranscodeChild};
 

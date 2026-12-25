@@ -1067,7 +1067,8 @@ pub const VERIFIED_SUBSYSTEMS_AGAINST_EARLIER_PIN: &[(&str, &str)] = &[];
 /// URL and how that copy's end settles the timer (completed, or failed and
 /// retried), which no HTTP response describes either. `live-stream-probe` is
 /// what an opened Live TV stream's probe writes onto its media source and how
-/// long it is kept, which the operations that open one share and whose rows do
+/// long it is kept, and what closes a stream whose open no client saw through,
+/// which the operations that open one share and whose rows do
 /// not exist yet. `outbound-http` is what the requests Ferrofin sends where
 /// upstream sends them through `NamedClient.Default` carry (their headers) and
 /// which redirects they follow, which shows only where a response carries what
@@ -1799,7 +1800,11 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    the probe fails (OpenLiveStreamInternal's catch). Checked live against a stock \
                    12.4 container on one synthetic M3U tuner: the same file name for the same \
                    channel, each server reading the other's file, and the tune after a restart \
-                   without the wait on both.",
+                   without the wait on both. The open around the probe \
+                   (Jellyfin.Api/Helpers/MediaInfoHelper.cs \
+                   OpenMediaSource) is compared for what closes a stream nobody took: \
+                   open_live_stream and handlers/media_info.rs open_media_source hold it in a \
+                   ferrofin-traits HeldLiveStream until hold_until_sent's body is read.",
         date: "2026-12-24",
         divergences: &[
             "The file holds the nine members that are read back (Bitrate, Container, Formats, \
@@ -1817,6 +1822,12 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
             "When the file cannot be written, the open keeps what the probe found and logs a \
              warning. Upstream's write throws, and the open falls back to the tuner's own info. \
              Jellyfin bug not ported.",
+            "An open whose client hangs up closes the stream, in the connect, the wait or the \
+             probe (open_live_stream) and up to the answer being sent (handlers/media_info.rs \
+             hold_until_sent), and so does one that fails once the tuner has answered. \
+             Upstream's MediaInfoHelper.OpenMediaSource opens with CancellationToken.None and \
+             closes neither: nobody has the stream's id, so the tuner stays taken until the \
+             server stops. Jellyfin bug not ported.",
         ],
     },
     VerifiedSubsystem {
@@ -2942,8 +2953,8 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    (AttachMediaSourceInfo and TryStreamCopy) and waits out BufferMs, which an \
                    opened Live TV source has only when its tuner gives one \
                    (GetMediaSourcesInternal's 1500 ms default is for listed sources); \
-                   the job (ferrofin-mediaencoding transcoding/manager.rs and \
-                   held_live_stream.rs) closes the stream once its ffmpeg has exited \
+                   the job (ferrofin-mediaencoding transcoding/manager.rs, holding a \
+                   ferrofin-traits HeldLiveStream) closes the stream once its ffmpeg has exited \
                    (StreamState.Dispose). Checked live with a synthetic M3U \
                    tuner.",
         date: "2026-12-24",
@@ -8072,15 +8083,18 @@ pub const VERIFIED: &[Verified] = &[
                GetUserById's 400 for a nil id, an API key's userId ?? User.GetUserId() \
                included; assert_can_update_user: RequestHelpers.AssertCanUpdateUser with \
                restrictUserPreferences; CurrentPw asked of a non-administrator and of an \
-               administrator naming their own userId) → ferrofin-core user_manager.rs \
+               administrator changing their own password) → ferrofin-core user_manager.rs \
                authenticate_user (AuthenticateUser, compared in the \
                /Users/AuthenticateByName row), reset_password and change_password \
                (UserManager.ResetPassword and ChangePassword: the user lock, the 400 for an \
                administrator's blank password, the account's provider, an empty password \
                stored as null, the UserPasswordChanged activity entry) → session_manager.rs \
                revoke_user_tokens (RevokeUserTokens: every device but the caller's token)",
-        date: "2026-12-23",
+        date: "2026-12-24",
         divergences: &[
+            "An administrator changing their own password gives the current one whether or not \
+         the request names their userId; upstream asks only when it does. Jellyfin bug not \
+         ported (gl-2292).",
             "ResetPassword from a caller who is not an administrator answers 403; upstream \
          accepts it. The user can still remove the password with CurrentPw \
          and an empty NewPw. jellyfin-web offers its Reset Password button to these users \
@@ -8151,6 +8165,31 @@ pub const VERIFIED: &[Verified] = &[
                repeated app values, and an undeclared parameter ignored",
         date: "2026-11-26",
         divergences: &[
+            "The 401 (no or bad token) and 403 (not an administrator) bodies are Ferrofin's error \
+             shape, not upstream's. Fix path: gl-666.",
+        ],
+        refs: &[],
+    },
+    Verified {
+        method: "delete",
+        path: "/Auth/Keys/{key}",
+        upstream_file: "Jellyfin.Api/Controllers/ApiKeyController.cs",
+        upstream_method: "RevokeKey",
+        ferrofin: "handlers/api_key.rs revoke_key (RequireAdmin, Policies.RequiresElevation; \
+               RequiredRouteString for [FromRoute, Required]) → ferrofin-core \
+               api_key_manager.rs delete_api_key (AuthenticationManager.DeleteApiKey: the rows \
+               with exactly that AccessToken, none being no error; the auth cache forgets the \
+               token, where upstream reads the table on each request), then \
+               handlers/websocket.rs close_deleted_api_key_sockets, both finished for a client \
+               that hung up (run_detached: upstream reads no RequestAborted). Compared live with 12.4: \
+               the 204, the 401 for the deleted key, and its open WebSocket",
+        date: "2026-12-24",
+        divergences: &[
+            "The WebSockets opened with the deleted key are closed (api_key_deleted: with the \
+             frame a signed-out device's get, also one whose upgrade was under way or whose \
+             key cannot be looked up), and the session, which keys of one name share, ends \
+             with its last socket. Upstream leaves them open and sending. Jellyfin bug not \
+             ported (gl-2293).",
             "The 401 (no or bad token) and 403 (not an administrator) bodies are Ferrofin's error \
              shape, not upstream's. Fix path: gl-666.",
         ],
@@ -10363,7 +10402,10 @@ pub const VERIFIED: &[Verified] = &[
                library_manager/item_refresh.rs identify_target: an item with a path \
                through run_refresh_scan of scan_target in the scan queue's priority lane \
                (RefreshItem: the item, then ValidateChildren with the same options, so a \
-               folder's children refresh under the chosen result too; nothing is refused: \
+               folder's children refresh under the chosen result too; a scan running then \
+               leaves the folder to it, library_scan.rs hand_over, or, while it still lists \
+               the libraries, lists the folder's library again, plan_libraries, as \
+               upstream's validation lists each folder when it comes to it; nothing is refused: \
                an item whose path no library location covers is planned outside every \
                library, library_scan.rs libraries_outside and outside_library, under the \
                folder below the AggregateFolder its parents lead to, which \
@@ -10382,12 +10424,10 @@ pub const VERIFIED: &[Verified] = &[
                down answers 503.",
         date: "2026-11-27",
         divergences: &[
-            "A folder's refresh served while a running scan still lists the libraries, or \
-         inside a scan that is not a plain library validation, leaves that scan's older \
-         listing of the folder in force (as the scheduled series refresh does in any scan), \
-         so a file deleted in between is stored again, and a new season with no folder \
-         refreshed right before the scan's removal pass is removed again, until \
-         the next scan; upstream lists and saves one folder at a time. Fix path: gl-2267.",
+            "A folder's Identify that does not replace the images or regenerate the trickplay \
+         tiles, served inside a scan that does once that scan has listed the libraries, \
+         leaves the scan's older listing of the folder in force, so a file deleted in \
+         between is stored again until the next scan; upstream lists and saves one folder at a time. Fix path: gl-2294.",
             "A media file with no TopParentId refreshes through the provider manager, \
          without the probe and local readers upstream's metadata service runs, and an \
          item outside every library location is not refreshed when its stored parents \

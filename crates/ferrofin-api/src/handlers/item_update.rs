@@ -300,8 +300,13 @@ pub(crate) struct UpdateItemRequest {
     /// `Episode.AirsBeforeEpisodeNumber`.
     #[serde(default, deserialize_with = "ferrofin_model::json::value::nullable")]
     airs_before_episode_number: Option<i32>,
-    /// `Video.Video3DFormat`, a null clearing it.
-    #[serde(default, rename = "Video3DFormat")]
+    /// `Video.Video3DFormat`, a null or the editor's blank option (`""`)
+    /// clearing it.
+    #[serde(
+        default,
+        rename = "Video3DFormat",
+        deserialize_with = "ferrofin_model::json::value::nullable"
+    )]
     video3d_format: Option<Video3DFormat>,
     /// A Live TV channel's `Height`, written only when present.
     #[serde(default, deserialize_with = "ferrofin_model::json::value::nullable")]
