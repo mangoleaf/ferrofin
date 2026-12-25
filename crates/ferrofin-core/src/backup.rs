@@ -39,6 +39,7 @@ use ferrofin_traits::backup::{BackupError, BackupService};
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::library::LibraryManager;
 use ferrofin_traits::system::{ServerApplicationPaths, SystemManager};
+use ferrofin_util::directory_path::RESTORE_STAGING_SUFFIX;
 
 use crate::system_manager::LifecycleController;
 
@@ -905,10 +906,6 @@ pub fn apply_pending_restore(roots: &TreeRoots) -> Result<Option<PathBuf>, Resto
     Ok(Some(archive))
 }
 
-/// The name suffix of a restored file not moved into place yet. It sits
-/// beside its destination, so the move is a rename within one directory.
-const RESTORE_STAGING_SUFFIX: &str = ".restore-tmp";
-
 /// A restore's extracted files, each named after the path it replaces plus
 /// [`RESTORE_STAGING_SUFFIX`]. Dropping it removes every one not moved into
 /// place.
@@ -925,7 +922,8 @@ fn left_by_killed_restore(roots: &TreeRoots) -> Option<PathBuf> {
         .find(|staged| staged.exists())
 }
 
-/// Where `dest` is extracted before the move.
+/// Where `dest` is extracted before the move: beside it, so the move is a rename
+/// within one directory.
 fn staging_path(dest: &Path) -> PathBuf {
     let mut name = dest.as_os_str().to_owned();
     name.push(RESTORE_STAGING_SUFFIX);
@@ -1005,9 +1003,9 @@ fn stage_archive(archive_path: &Path, roots: &TreeRoots) -> std::io::Result<Stag
                     .map(|rest| (prefix, root, rest))
             }) {
                 // Every start puts an empty file such as `.jellyfin-config` directly
-                // into the directories it checks, and refuses one with a file of
-                // another such name: left under its staged name by a killed
-                // restore, it would stop them all.
+                // into the directories it checks. A restore has no use for it. Left
+                // under its staged name by a killed one, it does no harm here, but an
+                // earlier version takes it for a marker and does not start.
                 let directly = rest.components().count() == 1;
                 if directly && rest.to_string_lossy().starts_with(".jellyfin-") {
                     continue;
@@ -1282,8 +1280,8 @@ mod tests {
     }
 
     /// The files that mark the server's directories are not extracted: one left
-    /// beside the real one by a killed restore would stop every start. A shortcut
-    /// to a media folder whose name begins like theirs is.
+    /// beside the real one by a killed restore would stop every start of an earlier
+    /// version. A shortcut to a media folder whose name begins like theirs is.
     #[test]
     fn a_restore_extracts_no_directory_marker() {
         let tmp = tempfile::tempdir().unwrap();
