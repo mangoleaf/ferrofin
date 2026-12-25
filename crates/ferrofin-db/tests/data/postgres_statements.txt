@@ -348,7 +348,7 @@ SELECT * FROM "BaseItems" WHERE "Id" = $1 AND "Id" <> $2
 SELECT "Id" FROM "BaseItems" WHERE "IsLocked" = TRUE
 WITH RECURSIVE chain(id, depth) AS ( SELECT $1 COLLATE "C", 0 UNION ALL SELECT bi."ParentId", c.depth + 1 FROM chain c JOIN "BaseItems" bi ON bi."Id" = c.id WHERE bi."ParentId" IS NOT NULL AND bi."ParentId" <> $2 AND c.depth < $3) SELECT bi.* FROM chain c JOIN "BaseItems" bi ON bi."Id" = c.id WHERE c.depth > 0 ORDER BY c.depth ASC NULLS FIRST, "bi"."FerrofinSeq"
 SELECT 1 FROM "BaseItems" WHERE "Id" = $1
-SELECT * FROM "BaseItems" WHERE "PrimaryVersionId" = $1 AND "Id" <> $2
+SELECT * FROM "BaseItems" WHERE "PrimaryVersionId" = $1 AND "Id" <> $2 ORDER BY "FerrofinSeq" NULLS FIRST
 SELECT "ChildId" FROM "LinkedChildren" WHERE "ParentId" = $1 AND "ChildType" = 3 UNION SELECT b."Id" FROM "BaseItems" b WHERE b."PrimaryVersionId" = $1 AND b."Id" <> $2 AND NOT (b."OwnerId" IS NOT NULL AND b."OwnerId" = $1 AND b."ExtraType" IS NULL) AND NOT EXISTS (SELECT 1 FROM "LinkedChildren" l WHERE l."ParentId" = $1 AND l."ChildId" = b."Id" AND l."ChildType" = 2)
 SELECT "ItemId", "ProviderValue" FROM "BaseItemProviders" WHERE lower("ProviderId" COLLATE "C") = lower($1 COLLATE "C")
 SELECT * FROM "BaseItemImageInfos" WHERE "ItemId" = $1 ORDER BY "ImageType" NULLS FIRST, "FerrofinSeq" NULLS FIRST
