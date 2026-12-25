@@ -5145,9 +5145,17 @@ macro_rules! instant_mix_tail {
          the folders the user can see, AddChildrenFromCollection's visibleChildren: \
          item_visibility.rs descendant_roots takes each level's newly found folders through \
          reached_ids, a linked folder by IsVisible(user) with Playlist's owner, shares or open \
-         access and a box set's rating, tag and library rules, a link owner found in a root's \
-         physical tree by that and Context::reached, every folder above it up to the nearest \
-         root passing IsVisible(user) too (a library's physical folder, which a \
+         access and a box set's rating, tag and library rules, and first, when only box sets \
+         and playlists link it (discover_linked_roots reads each link's parent kind, so one \
+         other link reaches it unfiltered), by their GetLinkedChildren(user) \
+         (FilterLinkedChildrenPerUser, Context::linked_allowed as folder_children applies it: \
+         an item by name passes; for a file path the owner's top folder or one of its \
+         libraries must be a root child UserRootFolder.GetChildren(user, true) lists, the \
+         libraries and the playlists folder that pass IsVisible(user), as \
+         GetCollectionFoldersInternal matches every root child; else the owner's \
+         IsVisibleStandalone), a link owner found in a root's physical tree by \
+         IsVisible(user) and Context::reached, every folder above it up to the nearest root \
+         passing IsVisible(user) too (a library's physical folder, which a \
          CollectionFolder's children skip, ends the walk), one batch of reads per level, so a \
          hidden one adds neither its members nor what it links, and a dropped one is found \
          again through a root a later level adds. Then walked keeps the songs whose parent \
@@ -5187,16 +5195,14 @@ const INSTANT_MIX_FOLDER_WITHOUT_USER: &str = "A folder seed other than a playli
      its songs' genres; upstream's Folder.GetRecursiveChildren throws ArgumentNullException for \
      the null user, a 400 (measured on 12.4 for a series, a season and a library). Jellyfin bug \
      not ported.";
-/// InstantMix walks a linked folder from a library the user cannot open.
-const INSTANT_MIX_FOLDER_LINKED_LIBRARIES: &str = "A folder seed's walk tests a folder that a \
-     box set or playlist links with IsVisible(user) only, which checks no library for an album \
-     or plain folder: an album from a library the user cannot open, linked from a box set the \
-     user can see, is still walked, so a playlist file or box set inside it that links songs \
-     from a library the user can open feeds their genres into the mix (the album's own songs \
-     are still left out by the song query's library scope); upstream's GetLinkedChildren(user) \
-     for a box set or playlist (FilterLinkedChildrenPerUser) drops a linked child outside the \
-     user's collection folders, or whose owner fails IsVisibleStandalone, before recursing. \
-     Fix path: gl-2247.";
+/// InstantMix walks a link owner inside a music album.
+const INSTANT_MIX_FOLDER_ALBUM_LINK_OWNERS: &str = "A folder seed's walk follows a link owner \
+     (a playlist file, a box set) inside a music album's folder, so the genres of what it links \
+     feed the mix; upstream's MusicAlbum.GetEligibleChildrenForRecursiveChildren returns only \
+     Tracks, the album's physical Audio through AddChildrenToList, which follows no link below \
+     the album, so nothing inside an album is walked as a folder (measured on 12.4: a box set \
+     linking an album whose folder holds an .m3u adds none of the playlist's genres, while one \
+     linking a plain folder holding it does). Fix path: gl-2316.";
 /// The error bodies of the InstantMix rows.
 const INSTANT_MIX_ERROR_BODIES: &str = "The 400 for a nil seed id (upstream's \
      ExceptionMiddleware text/plain \"Error processing request.\") or, on the {itemId} routes, a \
@@ -5208,7 +5214,7 @@ const INSTANT_MIX_ERROR_BODIES: &str = "The 400 for a nil seed id (upstream's \
 /// The divergences of the six InstantMix rows whose seed may be any item.
 const INSTANT_MIX_DIVERGENCES: &[&str] = &[
     INSTANT_MIX_FOLDER_WITHOUT_USER,
-    INSTANT_MIX_FOLDER_LINKED_LIBRARIES,
+    INSTANT_MIX_FOLDER_ALBUM_LINK_OWNERS,
     INSTANT_MIX_ERROR_BODIES,
 ];
 
@@ -12306,7 +12312,7 @@ pub const VERIFIED: &[Verified] = &[
              every member the action declares) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-23",
+        date: "2026-12-25",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
@@ -12321,7 +12327,7 @@ pub const VERIFIED: &[Verified] = &[
              every member the action declares) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-23",
+        date: "2026-12-25",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
@@ -12353,7 +12359,7 @@ pub const VERIFIED: &[Verified] = &[
              it) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-23",
+        date: "2026-12-25",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
@@ -12368,7 +12374,7 @@ pub const VERIFIED: &[Verified] = &[
              every member the action declares) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-23",
+        date: "2026-12-25",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
@@ -12383,7 +12389,7 @@ pub const VERIFIED: &[Verified] = &[
             "; GetInstantMixFromArtists2 hands id to GetInstantMixFromArtists) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-23",
+        date: "2026-12-25",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
@@ -12398,7 +12404,7 @@ pub const VERIFIED: &[Verified] = &[
             "; a MusicGenre seed filters on its own id, as the tail says) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-23",
+        date: "2026-12-25",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
