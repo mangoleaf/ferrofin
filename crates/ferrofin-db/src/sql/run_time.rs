@@ -61,11 +61,8 @@ impl Origin {
 /// log cannot be written.
 pub(super) fn check(statement: &Query<'_>) {
     static SEEN: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Mutex::default);
-    static LOG: LazyLock<Option<PathBuf>> =
-        LazyLock::new(|| std::env::var_os("FERROFIN_STATEMENT_LOG").map(PathBuf::from));
 
-    let Origin { file, line, .. } = statement.origin;
-    if !is_the_servers(file) {
+    if !is_the_servers(statement.origin.file) {
         return;
     }
     let key = key(statement);
@@ -75,18 +72,33 @@ pub(super) fn check(statement: &Query<'_>) {
     if !is_new {
         return;
     }
+    // On a thread of its own: some tests count what theirs allocates, and only the
+    // first to run a statement would pay for this.
+    let checked = std::thread::scope(|scope| scope.spawn(|| check_new(key, statement)).join());
+    if let Err(error) = checked.expect("the check of a statement") {
+        panic!("{error}");
+    }
+}
+
+/// Logs a statement that has not run before in this process, then has it rendered.
+fn check_new(key: u64, statement: &Query<'_>) -> Result<(), String> {
+    static LOG: LazyLock<Option<PathBuf>> =
+        LazyLock::new(|| std::env::var_os("FERROFIN_STATEMENT_LOG").map(PathBuf::from));
+
+    let Origin { file, line, .. } = statement.origin;
     if let Some(dir) = &*LOG {
-        log(dir, key, statement).expect("write to FERROFIN_STATEMENT_LOG");
+        log(dir, key, statement).map_err(|error| format!("FERROFIN_STATEMENT_LOG: {error}"))?;
     }
     if statement.on_postgres.is_none()
         && let Some(error) = refused(file, statement.sql.as_str())
         && !source(file).is_ok_and(|source| is_in_tests(&source, line))
     {
-        panic!(
+        return Err(format!(
             "{file}:{line}: {error}\nWrite the statement another way, or add a rule to \
              crates/ferrofin-db/src/sql/render/rules.rs."
-        );
+        ));
     }
+    Ok(())
 }
 
 /// Whether the code of `file` runs on PostgreSQL too: not that of a test, which the
