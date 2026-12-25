@@ -186,10 +186,11 @@ held for the life of the process, so they need the process itself to restart:
 - `metrics_scan_duration_buckets` (the metrics pipeline is set up once per process).
 
 When one of them has changed, the in-process restart keeps its current value and logs a warning
-naming it. When `config.toml` no longer loads (a syntax error, an invalid value), the in-process
-restart logs an error naming the file and comes back on the configuration it was running; at a
-process start the same file stops the server. Environment variables and flags are read from the
-process, so a change to one applies only when the process restarts.
+naming it. When `config.toml` no longer loads (a syntax error, an invalid value), or would take a
+server that ran on PostgreSQL [back to SQLite](#copying-the-database-to-postgresql-and-back), the
+in-process restart logs an error naming the file and comes back on the configuration it was
+running; at a process start the same file stops the server. Environment variables and flags are
+read from the process, so a change to one applies only when the process restarts.
 
 ### Saving from the web
 
@@ -408,6 +409,12 @@ them.
   the new database first: that adds an administrator. It never replaces a SQLite file. After a copy
   to PostgreSQL the old file is still in the data directory, and reading it can leave a `-wal` and a
   `-shm` file beside it; move all of them away before you copy back.
+- **A server that ran on PostgreSQL does not start on SQLite by mistake.** It leaves the file
+  `ferrofin-on-postgresql` in the data directory. While that file is there, a server without the
+  `[database]` settings, which would use the old SQLite database or make a new one, does not start
+  and says why, and the command does not copy the old database to PostgreSQL again. A finished copy
+  back to SQLite removes the file. Delete it yourself only to use the old SQLite database as it is,
+  without anything that was done on PostgreSQL.
 - **It refuses what the target cannot hold** before it copies anything, and names the table, the
   column and the first row: text with a NUL character for PostgreSQL, a `NaN` for SQLite, a value of
   the wrong type. Of a reference to a row that does not exist it names the table, and SQLite's
@@ -432,10 +439,18 @@ them.
   so does a restore of a backup. Without them a list of a large library can take longer than a
   minute. If that fails the command says so; the copy is good all the same, and PostgreSQL collects
   them by itself within minutes.
-- Run it as the user the server runs as, who then owns the new SQLite file.
+- Run it as the user the server runs as, who then owns the new SQLite file. Only the owner can
+  read or write that file, since it holds password hashes and tokens. After a copy as another user
+  (with `sudo`, say, or in a container that runs as root), give the file to the server's user with
+  `chown` before you start the server.
 
 Only the database is copied. Everything else, such as artwork and settings files, stays in the data
 directory, which the server needs with either database.
+
+To go back to Jellyfin you need no copy: [`export-jellyfin`](EXPORT.md#with-the-database-on-postgresql)
+reads a database on PostgreSQL itself. On either database it leaves `config.toml` out of the
+directory it makes for Jellyfin, and the settings of the plugins that Jellyfin has no version of
+(Single Sign-On, WASM plugins): Jellyfin could not read them, and they can hold passwords and keys.
 
 ### Backups on PostgreSQL
 

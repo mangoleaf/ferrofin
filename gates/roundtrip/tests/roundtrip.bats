@@ -28,7 +28,7 @@ setup() {
   } > fixtures/jellyfin-12.4-from-10.server.log
   head -n 1 "$BATS_TEST_DIRNAME/jellyfin-ok.log" > fixtures/jellyfin-12.4-from-123.server.log
   unset FERROFIN_ADOPTION_FIXTURES FERROFIN_GATES_DIR ADOPTION_USER ROUNDTRIP_READY_TIMEOUT FAKE_RUN_DELAY FAKE_EXIT_CODE \
-    FAKE_JELLYFIN FAKE_EXPORT
+    FAKE_JELLYFIN FAKE_EXPORT FAKE_COPY FAKE_POSTGRES
 }
 
 # The code migrations Jellyfin's own first start runs on a 10.11.8 source: the first one the export records as
@@ -70,6 +70,10 @@ run_gate() { # run_gate <work> [args…]: run.sh on the fake fixtures and the fa
     --work "$work" "$@"
 }
 
+passed() { # passed <work> <route> <check> [times]: the check ran on the route (that many times), and passed each time
+  jq -se --arg r "$2" --arg c "$3" --argjson n "${4:-0}" 'map(select(.event == "check" and .fixture == $r and .check == $c) | .verdict)
+    | unique == ["PASS"] and ($n == 0 or length == $n)' "$1/results.jsonl" >/dev/null
+}
 started() { grep '^run ' "$TMP/state/calls" | grep -o -- "--name ${1:-}[^ ]*" | sed 's/--name //' | sort; }
 removed() { [ ! -f "$TMP/state/removed" ] || grep "^${1:-}" "$TMP/state/removed" | sort -u; }   # by name: the fake's log
 
@@ -259,7 +263,7 @@ EOS
   gates=$(cd "$ROUNDTRIP/.." && pwd)
   scratch_repo "$gates"
   for record in 'x|f|g|s|data|-|path|docker' 'x|f|g|s|/data|etc|path|docker' 'x|f|g|s|/data|-|odd|docker' \
-      'x|f|g|s|/data|-|path|windows' 'x|f|g|s|/data|-|path'; do
+      'x|f|g|s|/data|-|path|windows' 'x|f|g|s|/data|-|path' 'x|f|g|s|/data|-|path|docker|mysql'; do
     echo "ROUNDTRIP_ROUTES=('$record')" > repo/gates/roundtrip/routes.sh
     run --separate-stderr repo/gates/roundtrip/run.sh --image ferrofin:test --jellyfin-image jellyfin/jellyfin:test \
       --fixtures "$TMP/fixtures" --work "$TMP/w"
@@ -356,6 +360,196 @@ EOS
   [ "$(jq -r 'select(.event == "row") | "\(.kind) \(.expected) \(.verdict)"' "$TMP/w/results.jsonl")" = "native - FAIL" ]
   [ "$(jq -r '"\(.verdict) \(.counts.fail) \(.counts.incomplete) \(.detail.rows[0].kind)"' "$TMP/w/result.json")" = \
     "failed 1 0 native" ]
+}
+
+@test "run.sh: a route through PostgreSQL uses and exports the database there, and one in steps the copy of it back in SQLite" {
+  fake_fixture jellyfin-10.11.11 10.11.11 oracle/first-start-12.4/jellyfin-10.11.11
+  run run_gate "$TMP/w" --run-id pg --only 10.11.11,10.11.11-postgres,10.11.11-postgres-steps
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"PASS  10.11.11-postgres "* ]]
+  [[ "$output" == *"PASS  10.11.11-postgres-steps "* ]]
+  for through in 10.11.11-postgres 10.11.11-postgres-steps; do
+    name=rt-pg-$through
+    grep -qF -- "run -d --pull never --cidfile $TMP/w/$through/postgres.cid --name $name-postgres -e POSTGRES_USER=ferrofin -e POSTGRES_PASSWORD=ferrofin $RT_POSTGRES_IMAGE " state/calls
+    on=$(printf -- '-e FERROFIN_DATABASE_%s ' BACKEND=postgres "HOST=database-of-$name-postgres" USER=ferrofin NAME=ferrofin PASSWORD=ferrofin)
+    dirs="-e FERROFIN_DATA_DIR=/data -v $TMP/w/$through/ferrofin:/data"
+    # adopted and scanned on SQLite, copied, then served from PostgreSQL, where the usage stage ran
+    grep -E -- "^run .*--name $name-ferrofin " state/calls | grep -vq FERROFIN_DATABASE_
+    grep -E -- "^run .*--name $name-ferrofin-postgres " state/calls | grep -qF -- " $dirs $on"
+    grep -qF -- "--name $name-to-postgres --user $(id -u):$(id -g) --network bridge $dirs -e FERROFIN_DATABASE_TO_HOST=database-of-$name-postgres " state/calls
+    jq -e --arg r "$through" 'select(.event == "check" and .fixture == $r and .check == "its database copied to PostgreSQL" and .verdict == "PASS")' \
+      "$TMP/w/results.jsonl" >/dev/null
+  done
+  # the one command reads PostgreSQL, and the checks a SQLite copy of it; the steps copy it back and start on it once
+  through=10.11.11-postgres name=rt-pg-$through
+  on=$(printf -- '-e FERROFIN_DATABASE_%s ' BACKEND=postgres "HOST=database-of-$name-postgres" USER=ferrofin NAME=ferrofin PASSWORD=ferrofin)
+  grep -qF -- "--name $name-export --user $(id -u):$(id -g) --network bridge -e FERROFIN_DATA_DIR=/data -v $TMP/w/$through/ferrofin:/data $on-v $TMP/w/$through:/route " state/calls
+  grep -qF -- "--name $name-to-stopped --user $(id -u):$(id -g) --network bridge $on-e FERROFIN_DATA_DIR=/copy -v $TMP/w/$through/stopped:/copy " state/calls
+  through=10.11.11-postgres-steps name=rt-pg-$through
+  grep -qF -- "--name $name-export --user $(id -u):$(id -g) --network none -e FERROFIN_DATA_DIR=/data -v $TMP/w/$through/ferrofin:/data -v $TMP/w/$through:/route " state/calls
+  grep -E -- "^run .*--name $name-ferrofin-again " state/calls | grep -vq FERROFIN_DATABASE_
+  # a passed route keeps no copy, and each proved from the databases that the server used PostgreSQL
+  for through in 10.11.11-postgres 10.11.11-postgres-steps; do
+    for left in ferrofin stopped before; do [ ! -e "$TMP/w/$through/$left" ]; done
+    for check in "PostgreSQL lists the server's connections" "no SQLite file written while it ran on PostgreSQL"; do
+      passed "$TMP/w" "$through" "$check"
+    done
+    passed "$TMP/w" "$through" "the library scan completes" 2   # on SQLite, then on PostgreSQL
+    passed "$TMP/w" "$through" "its answers equal the same route's on SQLite" 1
+  done
+  passed "$TMP/w" 10.11.11-postgres "boot log (generation, migrations, no ERROR)" 2
+  passed "$TMP/w" 10.11.11-postgres-steps "boot log (generation, migrations, no ERROR)" 3
+  jq -e 'select(.event == "check" and .fixture == "10.11.11-postgres" and .verdict == "FAIL")' "$TMP/w/results.jsonl" && return 1
+  [ "$(started rt-pg-)" = "$(removed rt-pg-)" ]
+}
+
+@test "run.sh: a route through PostgreSQL fails when its server ran on the SQLite file instead" {
+  fake_fixture jellyfin-10.11.11 10.11.11 oracle/first-start-12.4/jellyfin-10.11.11
+  mkdir -p repo/gates && scratch_repo "$ROUNDTRIP/.."
+  # the server is started without the database's settings
+  # shellcheck disable=SC2016  # the stage expands them
+  sed -i 's/^on_postgres() {.*/on_postgres() { DATABASE_ENV=() RT_NETWORK=bridge sqlite_before=$(sqlite_files); }/' \
+    repo/gates/roundtrip/stage_postgres.sh
+  ROUNDTRIP=$TMP/repo/gates/roundtrip run run_gate "$TMP/w" --run-id lite --only 10.11.11-postgres
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"PostgreSQL lists no connection of the server's (0)"* ]]
+  run ! passed "$TMP/w" 10.11.11-postgres "PostgreSQL lists the server's connections"
+}
+
+@test "stage_postgres: a SQLite file that changed, appeared or has a log is named; an untouched one with an empty log is not" {
+  # shellcheck source=gates/roundtrip/stage_postgres.sh
+  . "$ROUNDTRIP/stage_postgres.sh"
+  mark() { :; }
+  # shellcheck disable=SC2030  # this test's own
+  local dst=$TMP/route POSTGRES=(); mkdir -p "$dst/ferrofin/data"
+  echo old > "$dst/ferrofin/data/jellyfin.db"
+  on_postgres
+  : > "$dst/ferrofin/data/jellyfin.db-wal"; echo other > "$dst/ferrofin/library.db.old"
+  why=(); no_sqlite_written; [ "${#why[@]}" = 0 ]
+  echo new > "$dst/ferrofin/ferrofin.db"
+  why=(); no_sqlite_written; [ "${why[*]}" = "the server on PostgreSQL wrote a SQLite file: $dst/ferrofin/ferrofin.db" ]
+  rm "$dst/ferrofin/ferrofin.db"; echo changed > "$dst/ferrofin/data/jellyfin.db"
+  why=(); no_sqlite_written; [[ "${why[*]}" == *": $dst/ferrofin/data/jellyfin.db" ]]
+  echo old > "$dst/ferrofin/data/jellyfin.db"; echo frame > "$dst/ferrofin/data/jellyfin.db-wal"
+  why=(); no_sqlite_written; [[ "${why[*]}" == *": $dst/ferrofin/data/jellyfin.db-wal" ]]
+  why=(); without_sqlite; [ "${#why[@]}" = 0 ]; [ ! -e "$dst/ferrofin/data/jellyfin.db" ]
+  echo new > "$dst/ferrofin/ferrofin.db"
+  why=(); without_sqlite; [[ "${why[*]}" == "the data directory holds a SQLite database: "*"$dst/ferrofin/ferrofin.db" ]]
+}
+
+@test "stage_postgres: every start is checked, the steps' last one before data/jellyfin.db is linked, and the source is what PostgreSQL held" {
+  # shellcheck source=gates/roundtrip/stage_postgres.sh
+  . "$ROUNDTRIP/stage_postgres.sh"
+  # shellcheck disable=SC2030,SC2034  # this test's own, which the stage reads
+  local dst=$TMP/route calls=() why=() database=direct source_db=stale POSTGRES=() SERVER_DIRS=()
+  mkdir -p "$dst/ferrofin/data"; echo old > "$dst/ferrofin/data/jellyfin.db"
+  # shellcheck disable=SC2317,SC2329  # the stage calls them
+  {
+    connected_to_postgres() { calls+=(connected); }
+    no_sqlite_written() { calls+=(unwritten); }
+    copy_database() { calls+=("$1"); [ "$1" != to-seeded ] || echo seeded > "$dst/seeded/ferrofin.db"; }
+    ferrofin_start() { calls+=("start$([ ! -L "$dst/ferrofin/data/jellyfin.db" ] || echo ' beside the link')"); }
+    ferrofin_settle() { calls+=(settle); }
+    ferrofin_boot_log() { calls+=(boot-log); }
+    ferrofin_stop() { calls+=(stop); }
+  }
+  native_on_postgres
+  [ "${calls[*]}" = "connected boot-log stop unwritten to-seeded start" ]
+  [ "$(cat "$dst/ferrofin/data/jellyfin.db")" = seeded ]
+  calls=(); after_postgres
+  [ "${calls[*]}" = "unwritten to-stopped" ]
+  [ "$source_db" = "$dst/stopped/ferrofin.db" ]
+  calls=() database=steps; after_postgres
+  [ "${calls[*]}" = "unwritten to-sqlite start settle boot-log stop" ]
+  [ "$(readlink "$dst/ferrofin/data/jellyfin.db")" = ../ferrofin.db ]
+  [ "$(cat "$dst/before/jellyfin.db")" = seeded ]
+  [ "${#why[@]}" = 0 ]
+}
+
+@test "stage_postgres: answers that differ from the same route's on SQLite are named; ids may, and a run without that route compares nothing" {
+  # shellcheck source=gates/roundtrip/stage_postgres.sh
+  . "$ROUNDTRIP/stage_postgres.sh"
+  mark() { recorded+="$2;"; }
+  # shellcheck disable=SC2030,SC2034  # this test's own, which the stage reads
+  local WORK=$TMP/w route=native-postgres dst=$TMP/w/native-postgres recorded=''
+  mkdir -p "$dst" "$WORK/native"
+  printf 'item 0123456789abcdef0123456789abcdef Twin Horizon\nvideo Twin Horizon sources=2\n' > "$dst/oracle.txt"
+  why=(); as_on_sqlite; [ "${#why[@]}$recorded" = 0 ]
+  sed 's/0123/4567/' "$dst/oracle.txt" > "$WORK/native/oracle.txt"
+  why=(); as_on_sqlite; [ "${#why[@]}$recorded" = "0its answers equal the same route's on SQLite;" ]
+  sed -i 's/sources=2/sources=1/' "$dst/oracle.txt"
+  why=(); as_on_sqlite
+  [ "${why[*]}" = "Ferrofin answers otherwise than on SQLite (diff $WORK/native/oracle.txt $dst/oracle.txt)" ]
+  route=10.11.11-postgres-steps dst=$WORK/10.11.11-postgres-steps
+  mkdir "$dst" "$WORK/10.11.11"; echo one > "$WORK/10.11.11/oracle.txt"; echo other > "$dst/oracle.txt"
+  why=(); as_on_sqlite; [ "${#why[@]}" = 1 ]
+}
+
+@test "postgres image: pinned by digest, of the oldest version Ferrofin runs on" {
+  [[ "$RT_POSTGRES_IMAGE" =~ ^postgres:17@sha256:[0-9a-f]{64}$ ]]
+}
+
+@test "run.sh: a route through PostgreSQL fails when the export takes the SQLite file beside it, a copy fails or no server answers" {
+  fake_fixture jellyfin-10.11.11 10.11.11 oracle/first-start-12.4/jellyfin-10.11.11
+  FAKE_EXPORT=stale-database run run_gate "$TMP/w1" --run-id one --only 10.11.11-postgres
+  [ "$status" -eq 1 ]
+  jq -e 'select(.event == "check" and .check == "answers equal Ferrofin'"'"'s before the stop" and .verdict == "FAIL")' \
+    "$TMP/w1/results.jsonl" >/dev/null
+  for copy in to-postgres to-stopped to-sqlite; do
+    through=10.11.11-postgres; [ "$copy" != to-sqlite ] || through+=-steps
+    FAKE_COPY=$copy run run_gate "$TMP/w-$copy" --run-id "two-$copy" --only "$through"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"the copy failed with status 1: Error: could not copy the database"* ]]
+    run ! grep -q -- "--name rt-two-$copy-$through-export" state/calls
+  done
+  FAKE_POSTGRES=silent ROUNDTRIP_READY_TIMEOUT=1 run run_gate "$TMP/w3" --run-id three --only 10.11.11-postgres
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"PostgreSQL did not start: it did not answer within 1 s"* ]]
+  run ! grep -q -- '--name rt-three-10.11.11-postgres-ferrofin' state/calls
+  [ -f "$TMP/w3/10.11.11-postgres/postgres.log" ]
+  FAKE_POSTGRES=exits run run_gate "$TMP/w4" --run-id four --only 10.11.11-postgres
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"PostgreSQL did not start: it exited"* ]]
+  for id in one two-to-postgres two-to-stopped two-to-sqlite three four; do [ "$(started "rt-$id-")" = "$(removed "rt-$id-")" ]; done
+}
+
+@test "run.sh: the native route on PostgreSQL starts Ferrofin there at once" {
+  head -n 1 "$BATS_TEST_DIRNAME/jellyfin-ok.log" > fixtures/jellyfin-12.4-fresh.server.log
+  mkdir -p state/database-of-rt-nat-native-postgres-postgres
+  # as on the native route, the fake server plays none of the API the seeding drives
+  run run_gate "$TMP/w" --run-id nat --only native-postgres
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"FAIL  native-postgres "*"seed: "* ]]
+  grep -E -- "^run .*--name rt-nat-native-postgres-ferrofin " state/calls | grep -qF -- "-e FERROFIN_DATABASE_BACKEND=postgres "
+  [ "$(started rt-nat-)" = "$(removed rt-nat-)" ]
+}
+
+@test "run.sh: the native route on PostgreSQL exports a data directory without a SQLite file" {
+  head -n 1 "$BATS_TEST_DIRNAME/jellyfin-ok.log" > fixtures/jellyfin-12.4-fresh.server.log
+  mkdir -p repo/gates && scratch_repo "$ROUNDTRIP/.."
+  # the seeding, which the fake server does not play, writes a fixture: its rows into the fake PostgreSQL, its files
+  # into the data directory
+  mv repo/gates/roundtrip/native.py repo/gates/roundtrip/native_real.py
+  cat > repo/gates/roundtrip/native.py <<PY
+import os, runpy, subprocess, sys
+if sys.argv[1] == "seed":
+    for into in "$TMP/state/database-of-rt-nat-native-postgres-postgres", "$TMP/w/native-postgres/ferrofin":
+        subprocess.run([sys.executable, "$BATS_TEST_DIRNAME/fake_server.py", "copy", into], check=True)
+    os.remove("$TMP/w/native-postgres/ferrofin/data/jellyfin.db")
+else:
+    sys.argv[0] = "$TMP/repo/gates/roundtrip/native_real.py"
+    runpy.run_path(sys.argv[0], run_name="__main__")
+PY
+  mkdir -p state/database-of-rt-nat-native-postgres-postgres
+  ROUNDTRIP=$TMP/repo/gates/roundtrip run run_gate "$TMP/w" --run-id nat --only native-postgres
+  for check in "no SQLite database in its data directory" "the export completes"; do passed "$TMP/w" native-postgres "$check"; done
+  # its first server, seeded, and the one started again on what it left
+  for check in "no SQLite file written while it ran on PostgreSQL" "PostgreSQL lists the server's connections"; do
+    passed "$TMP/w" native-postgres "$check" 2
+  done
+  grep -E -- "^run .*--name rt-nat-native-postgres-ferrofin-again " state/calls | grep -qF -- "-e FERROFIN_DATABASE_BACKEND=postgres "
+  [ ! -e "$TMP/w/native-postgres/ferrofin/data/jellyfin.db" ]
+  [ "$(started rt-nat-)" = "$(removed rt-nat-)" ]
 }
 
 @test "drift guard: a fresh install's history equal to the export's passes; an id it records that the export lacks fails, named" {

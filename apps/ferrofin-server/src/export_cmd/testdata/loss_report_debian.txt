@@ -24,8 +24,8 @@ What Jellyfin does not run, as Ferrofin already did it (its history marks it don
 
 Settings Jellyfin is not given:
   CertificatePath in config/network.xml: a path in Ferrofin's filesystem.
-  Settings given to Ferrofin in config.toml, FERROFIN_* environment variables or command-line flags are not exported, but for the MusicBrainz server and the Studio Images repository, which outrank those plugins' own settings and are written into them.
-  Ferrofin's own files for the documents and plugin settings written as XML (system.json, the named documents beside it, a written plugin's config.json) are left out of the copy, so the settings listed above from those documents and plugins are not in the output in any form.
+  Settings given to Ferrofin in config.toml, FERROFIN_* environment variables or command-line flags are not exported, but for the MusicBrainz server and the Studio Images repository, which outrank those plugins' own settings and are written into them. Ferrofin's configuration file (config.toml) is left out of the copy.
+  Ferrofin's own files for the documents written as XML (system.json and the named documents beside it) and for every plugin's settings (config.json and private.json) are left out of the copy, so the settings listed above from those documents and plugins are not in the output in any form.
 
 Live TV:
   Written for Jellyfin: 2 tuners and 1 guide provider in config/livetv.xml, 3 timers (1 completed recording among them) in data/livetv/timers.json, 1 series timer in data/livetv/seriestimers.json.
@@ -44,11 +44,12 @@ Plugins:
   LDAP-Auth's LdapRootCaPath names a file on Ferrofin's server, written as it is: the Jellyfin server must reach it at that path.
   Intro Skipper's IntroStartOffset held a fraction, which Jellyfin's plugin reads only as a whole number: written rounded to the nearest one.
   Kept as Jellyfin left them before adoption, as Ferrofin never held settings for them: the settings of Merge Versions.
-  No Jellyfin counterpart, so their settings are not carried: Single Sign-On, a WASM plugin (5f0e8d1c-0000-4000-8000-000000000001).
+  No Jellyfin counterpart, so nothing in Jellyfin would read their settings, which can hold passwords and keys, and they are left out of the copy: Single Sign-On, a WASM plugin (5f0e8d1c-0000-4000-8000-000000000001).
 
 Files and stored paths:
   cache: left out of the copy; the server's cache, log or web client, which Jellyfin does not read.
   metadata: left out of the copy; not the directory the server's settings name for it.
+  2 leftovers of unfinished backups, restores and saves: left out of the copy, because one can hold a copy of the database or of Ferrofin's settings.
   The metadata directory the server's settings name was not found where the export ran, so the output's metadata holds none of it: every image and folder Jellyfin looks for there through %MetadataPath% is missing. Export again where that directory is reachable at the path the settings give.
   The database's root and library rows name another data directory than the one exported: the server ran at another path, or the directory moved since. The stored paths under it were rewritten for Jellyfin too; the export printed both directories.
   2 images that earlier Ferrofin builds saved in an item's {ID} or {id} folder stayed there (the first: /var/lib/jellyfin/metadata/library/CCCCCCCC-0000-4000-8000-000000000003/primary.jpg): the name Jellyfin gives each in the item's own folder is another stored image's. Jellyfin serves each, but does not count it as the item's own art: a collage or a library tile there is never drawn again, and the folder is left behind when the item is deleted.
@@ -59,5 +60,5 @@ Files and stored paths:
   1 playlist or collection in media libraries not found where the export ran (the first: /media/music/Gone [playlist]/playlist.xml): whether each has a metadata file that Jellyfin's metadata refresh may merge back is not known. Export where the media is mounted at the paths Ferrofin used, so each can be checked.
 
 Backups and scheduled tasks:
-  2 backup archives in data/backups made by Ferrofin, which Jellyfin cannot restore.
+  2 backup archives in data/backups made by Ferrofin: left out of the copy; those Jellyfin made are copied. Jellyfin cannot restore Ferrofin's backups, and each holds a whole database and Ferrofin's settings, with password hashes, tokens and passwords. They stay in Ferrofin's data directory: whoever deletes that directory deletes them.
   Scheduled tasks: Ferrofin keeps their triggers in task_triggers.json and their last results in task_results.json, which Jellyfin does not read. Its tasks keep what its own files held before adoption, or its defaults.

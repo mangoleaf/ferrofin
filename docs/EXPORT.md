@@ -38,6 +38,12 @@ two differences the project accepted: the blurred image placeholder (BlurHash) J
 when it measures an image again, which can differ from Ferrofin's, and a trickplay bandwidth
 within 5 %.
 
+Two of these libraries also go this way with the database on a PostgreSQL 17 server, and pass the
+same checks. One is adopted from Jellyfin 10.11.11, moved to PostgreSQL with `database copy` once
+Ferrofin has scanned it, and used there. The export then reads PostgreSQL, and in a second run
+the database is copied back to SQLite and started once before the export. The other is created by
+Ferrofin on PostgreSQL.
+
 Not tested, so take each as a limit:
 
 - A real library. Every test library is synthetic and small; the largest, 40,000 cloned
@@ -46,6 +52,10 @@ Not tested, so take each as a limit:
   the release under test, so rows written by an older release's code, which keep their shape,
   are not covered.
 - Any Jellyfin release but 12.4.
+- A PostgreSQL server of another version than 17 or reached over TLS, and a database on PostgreSQL
+  that came from another Jellyfin release than 10.11.11.
+- A value the way out of PostgreSQL would change without Jellyfin's answers showing it: the
+  comparison of the rows reads PostgreSQL through the same conversion as the export.
 - An image refresh, a refresh that replaces metadata, or one that fetches remote metadata:
   the gate runs offline, and its refresh reads metadata only and replaces nothing.
 - An HDHomeRun tuner or a Schedules Direct guide.
@@ -113,6 +123,35 @@ The export finds the data directory as the server does (`--data-dir`, `FERROFIN_
 paths are kept as they are. Other layouts, such as the Debian package's or directories you
 name, are not written yet.
 
+### With the database on PostgreSQL
+
+The same command exports an install that [runs on PostgreSQL](CONFIG.md#database): the database
+from the PostgreSQL server, the rest from the data directory. Give it the server's own
+`FERROFIN_DATABASE_*` settings, the password among them, and with Docker the network the server's
+container reaches PostgreSQL on.
+
+- **Without those settings it refuses.** A server on PostgreSQL leaves the file
+  `ferrofin-on-postgresql` in the data directory, and while it is there the command does not
+  export a SQLite database, which could be the old one from before the move.
+  [`database copy --to sqlite`](CONFIG.md#copying-the-database-to-postgresql-and-back) removes the
+  file. With the settings, the export leaves out an old SQLite database in the data
+  directory, and `config.toml` and the password file, which can hold the database's password.
+  Before it copies anything, it prints which database it reads.
+- **PostgreSQL is only read.** The export refuses while a Ferrofin server runs on that database,
+  and a database that this build has not started on.
+- **Room:** it copies the database into a temporary SQLite file inside `<out>.partial` and works on
+  that, so it needs twice the size PostgreSQL reports for the database, besides the other files.
+  The temporary file is removed when the export is done and when it fails. An export that was
+  killed leaves `<out>.partial`; the next one names it, and you delete it.
+- **The exported database belongs to the user who ran the command**, and nobody else can read or
+  write it. Run Jellyfin as that user, or give the output to Jellyfin's user with `chown -R`.
+- What PostgreSQL holds and SQLite cannot (a `NaN`) stops the export, which names the row, as
+  [the copy](CONFIG.md#copying-the-database-to-postgresql-and-back) does.
+
+You can also go back to SQLite first: move the old SQLite file out of the data directory, run
+[`database copy --to sqlite`](CONFIG.md#copying-the-database-to-postgresql-and-back), start Ferrofin
+once without the database settings, stop it, and export without them too.
+
 ## Read the loss report
 
 The export prints what it wrote and a loss report, which it also saves as
@@ -128,7 +167,8 @@ was left behind and what to do about it:
   Ferrofin already did that work.
 - **Settings Jellyfin is not given**: Ferrofin's own settings, and every setting given in
   `config.toml`, a `FERROFIN_*` variable or a flag (except the MusicBrainz server and the
-  Studio Images repository, which are written into those plugins' settings).
+  Studio Images repository, which are written into those plugins' settings). Ferrofin's
+  configuration file, which can hold passwords and keys, is left out of the copy.
 - **Live TV**: the tuners, guide providers, timers and series timers written for Jellyfin,
   and every file and address Jellyfin's container must reach before its first guide refresh.
   A guide refresh that cannot read a tuner's channels deletes them, with their favourites,
@@ -139,14 +179,21 @@ was left behind and what to do about it:
   extensions registered are not written), where the plugin reads them; those not built into
   Jellyfin read them only once installed, from Jellyfin's catalogue or, for a third-party
   plugin, the repository its author publishes. Ferrofin's own plugins (Single Sign-On, WASM
-  plugins) have no counterpart, and their settings are not carried. Ferrofin never ran
-  Jellyfin's .NET plugins: install the ones you use again. A whole-number setting that holds a
-  fraction (an Intro Skipper offset saved by v1.6.0 or v1.6.1) is written rounded to the
-  nearest whole number and named here.
-- **Files and stored paths**: what was left out of the copy (Ferrofin's cache, logs and web
-  client) and why.
-- **Backups and scheduled tasks**: Ferrofin's backup archives, which Jellyfin cannot restore,
-  and the scheduled tasks, which keep the triggers Jellyfin had before adoption, or its defaults.
+  plugins) have no counterpart, so nothing in Jellyfin would read their settings, which can hold
+  passwords and keys: they are left out of the copy, and the report names each such plugin.
+  Ferrofin never ran Jellyfin's .NET plugins: install the ones you use again. A whole-number
+  setting that holds a fraction (an Intro Skipper offset saved by v1.6.0 or v1.6.1) is written
+  rounded to the nearest whole number and named here.
+- **Files and stored paths**: what was left out of the copy and why: Ferrofin's cache, logs and
+  web client, and the copies of the database it took before it changed it
+  (`jellyfin.db.pre-ferrofin` among them), which stay in Ferrofin's data directory. So do the
+  leftovers of unfinished backups, restores and saves, which the report counts.
+- **Backups and scheduled tasks**: how many backups Ferrofin made in `data/backups`. They are left
+  out of the copy: Jellyfin cannot restore them, and each holds a whole database and Ferrofin's
+  settings, with password hashes, tokens and passwords. They stay in Ferrofin's data directory,
+  and whoever deletes that directory deletes them. Backups that Jellyfin made before adoption are
+  copied. And the scheduled tasks, which keep the triggers Jellyfin had before adoption, or its
+  defaults.
 
 ## Start Jellyfin
 

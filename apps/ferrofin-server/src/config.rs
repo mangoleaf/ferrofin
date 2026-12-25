@@ -67,11 +67,11 @@ pub const DEFAULT_ADMIN_USER: &str = "admin";
 const SYSTEM_DATA_DIR: &str = "/var/lib/ferrofin";
 
 /// The file stem of the SQLite database inside the data directory.
-const DATABASE_FILE_NAME: &str = "ferrofin.db";
+pub(crate) const DATABASE_FILE_NAME: &str = "ferrofin.db";
 
 /// The bootstrap file's name inside the data directory, where it is read
 /// from unless `--config` or `FERROFIN_CONFIG_FILE` names another.
-const CONFIG_FILE_NAME: &str = "config.toml";
+pub(crate) const CONFIG_FILE_NAME: &str = "config.toml";
 
 /// ASP.NET's `HostOptions.ShutdownTimeout` default, which Jellyfin runs with.
 const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u32 = 30;

@@ -23,19 +23,22 @@ are compared with Ferrofin's.
 | `native` | none: Ferrofin's own first start on an empty directory, which never came from Jellyfin, seeded through the API as each fixture's Jellyfin is (`gates/adoption/synthetic_fixture.py`), with a non-default HTTP port, throttling on and a custom cast receiver, and a decoy `data/library.db.old` written once it stops; its database is `ferrofin.db` | `/data` | runs no migration: a database with no Jellyfin history is exported with exactly the history a fresh install records (105 ids, the code migrations as applied), so the settings and rows Jellyfin's code migrations would reset or import stay as Ferrofin left them; Jellyfin serves on the exported port. Before Jellyfin starts on it, the version-drift guard (`stage_drift.sh`) starts the same release on an empty directory and fails when the history that fresh install records is not the one the export wrote: a release that adds a migration the exporter does not classify fails there, by name |
 | `10.11.11-messy`, `12.4-messy` | `messy.py`'s copies of `jellyfin-10.11.11` and `jellyfin-12.4-from-123`, with the rows of shapes no API makes (10.11.11, 12.2.0), on `media-messy/` | `/data` | as on its source's route |
 | `10.11.11-scale` | `scale.py`'s copy of `jellyfin-10.11.11`, cloned up to 40,000 items (10.11.11), on `media-scale/` | `/data` | as on the `10.11.11` route; the time each stage took and the export's size are on its line, recorded, not gated. Ferrofin adopts it and stops with no scan and no usage stage, and Jellyfin starts, stops and starts again with no playlist refresh, answers, Live TV check, probes, scan or full refresh ([Stages and checks](#stages-and-checks) lists what runs): the clones' files are hard links to their templates', so a scan re-identifies and re-extracts every clone, which measures the fixture rather than the way back (the adoption gate scans it neither). Jellyfin's time on its line covers both starts and the copies and row diffs of its windows. It needs a few GB free under the run directory (the export alone came to 1.6 GB on the development host, and a failed route keeps four copies of its database, about 270 MB each) and, unlike the adoption gate's scale row, checks no free space first |
+| `10.11.11-postgres`, `10.11.11-postgres-steps` | `jellyfin-10.11.11` (10.11.11), copied to a PostgreSQL server of the route's own after its first scan (`database copy --to postgres`), scanned again and used there | `/data` | as on the `10.11.11` route. The first exports the PostgreSQL database with the one command, the SQLite file from before the copy still in the data directory; the second copies it back (`database copy --to sqlite`), starts Ferrofin on it once and exports that file |
+| `native-postgres` | as `native`, but Ferrofin's first start is on an empty PostgreSQL database; once seeded, it is started a second time | `/data` | as on the `native` route, the drift guard included; the one command exports the PostgreSQL database, with no SQLite database in the data directory |
 
 The routes are in [`routes.sh`](routes.sh): one record per route, every fixture `build-fixtures.sh` builds, with
 everything that makes a route differ in its own fields (its fixture, the generation Ferrofin adopts it as, the
 log of Jellyfin's own first start on its source, the data directory Ferrofin runs at, its configuration directory
-when apart, its kind, which names its media tree, and the layout Jellyfin returns to). `run.sh` needs no change
+when apart, its kind, which names its media tree, the layout Jellyfin returns to, and how it goes through
+PostgreSQL when it does). `run.sh` needs no change
 for a new route: a fixture added later gets a record, and [`tests/test_routes.py`](tests/test_routes.py) fails
 until it has one.
 The native route has no fixture of its own: its record names `-` for the fixture and the generation. It still needs
 the fixtures' `media/` and the `jellyfin-12.4-fresh` build log its record names, and its seeding needs Pillow, as
 the fixtures' build does. Open work: no route starts from a database an earlier Ferrofin release wrote,
 whose rows keep the forms of the writers of their day, so a green run does not cover every supported source.
-Every route returns Jellyfin to its image's layout, at `/config` (`docker`, the record's last field). A route whose
-last field is `debian` returns it to the Debian package's directories instead, as the adoption gate models them
+Every route returns Jellyfin to its image's layout, at `/config` (`docker`, the record's eighth field). A route whose
+eighth field is `debian` returns it to the Debian package's directories instead, as the adoption gate models them
 (`/var/lib/jellyfin`, `/etc/jellyfin`, `/var/cache/jellyfin` and `/var/log/jellyfin`; `RT_DEBIAN_*` in
 [`lib.sh`](lib.sh)): the export stage runs `export-jellyfin --layout debian`, moves the export's `config/` out to
 `jellyfin-config/`, as an operator moves it to `/etc/jellyfin`, and checks the stored paths in that layout; Jellyfin
@@ -87,6 +90,7 @@ export FERROFIN_GATES_DIR=/srv/gates          # the gates' output root (../READM
 gates/adoption/build-fixtures.sh              # the fixtures, once (the adoption gate's own)
 docker build --build-arg SOURCE_COMMIT="$(git rev-parse HEAD)" -t ferrofin:bench .
 docker pull jellyfin/jellyfin:12.4            # the release UPSTREAM_TAG names
+docker pull "$(. gates/roundtrip/lib.sh; echo "$RT_POSTGRES_IMAGE")"   # for the routes through PostgreSQL
 gates/roundtrip/run.sh                        # every route; --only 10.11.8,12.0 for some
 ```
 
@@ -109,11 +113,14 @@ events, the adoption report's format). Each route also has a folder with:
 | `probes.txt` | how many of each kind of file Jellyfin served with 200, of those its database lists |
 | `rows-<window>.txt`, `rows-<window>.txt.jsonl.gz` | what each window changed in Jellyfin's database ([below](#the-row-diff-and-the-allowlist)): the summary and every unexplained row, then every change with its values and the entries that explained it |
 | `ferrofin-boot.log`, `ferrofin.log` | Ferrofin's log after the scan, and its whole log |
+| `ferrofin-sqlite.log`, `ferrofin-postgres-boot.log`, `ferrofin-again-boot.log`, `ferrofin-again.log`, `ferrofin-seeded-boot.log`, `ferrofin-seeded.log` | on the routes through PostgreSQL: Ferrofin's log on SQLite before the copy, on PostgreSQL up to its scan, on the copy back (the steps) up to its check and whole, and of the native route's seeding, the same two |
+| `postgres.log` | the PostgreSQL server's log, when it did not start |
+| `to-postgres.log`, `to-stopped.log`, `to-seeded.log`, `to-sqlite.log` | what each `database copy` printed |
 | `jellyfin-boot.log`, `jellyfin.log` | Jellyfin's log up to its startup tasks, and its whole log |
 | `jellyfin-again-boot.log`, `jellyfin-again.log` | the same of its second start |
 | `fresh.log`, `fresh/` | the native route's drift guard: the fresh install's log, whenever its container started, and its directory, kept only when the guard failed |
-| `ferrofin/`, `ferrofin-config/`, `jellyfin/`, `jellyfin-config/`, `jellyfin-log/`, `db/` | the copy Ferrofin ran on (its configuration apart on the Debian-layout route), the export Jellyfin ran on (on a route returning to the Debian layout, its configuration moved out, and Jellyfin's log directory), and the copies of Jellyfin's database at the end of each window, kept only when the route failed |
-| `ferrofin.cid`, `export.cid`, `jellyfin.cid`, `jellyfin-again.cid`, `fresh.cid` | while a container runs, the id docker gave it |
+| `ferrofin/`, `ferrofin-config/`, `jellyfin/`, `jellyfin-config/`, `jellyfin-log/`, `db/`, `stopped/`, `seeded/`, `before/` | the copy Ferrofin ran on (its configuration apart on the Debian-layout route), the export Jellyfin ran on (on a route returning to the Debian layout, its configuration moved out, and Jellyfin's log directory), the copies of Jellyfin's database at the end of each window, and on a route through PostgreSQL the SQLite copies of its database and the file from before it, kept only when the route failed |
+| `ferrofin.cid`, `export.cid`, `jellyfin.cid`, `jellyfin-again.cid`, `fresh.cid`, `postgres.cid` and the like | while a container runs, the id docker gave it |
 
 Options: `--image IMAGE` (default `ferrofin:bench`), `--jellyfin-image IMAGE` (default
 `jellyfin/jellyfin:<minor of UPSTREAM_TAG>`), `--fixtures DIR` (default the adoption fixtures under the
@@ -137,18 +144,24 @@ Settings (environment), each a whole number of seconds:
 | Stage | Check | Fails when |
 |---|---|---|
 | Ferrofin | ready | the server never answers `/System/Ping` and `/System/Info/Public` (it exited, named with its status, or the deadline passed) |
-| | its first start, seeded as the fixtures' Jellyfin are, with a port, throttling and a cast receiver of its own | the native route only: [`native.py`](native.py) `seed` (`gates/adoption/synthetic_fixture.py`'s seeding, then `InternalHttpPort` 8097 and throttling on, each read back) fails, or Ferrofin created no `ferrofin.db` |
-| | the library scan completes | `POST /Library/Refresh` does not end `Completed` |
-| | its startup tasks finish | the scale route only, in place of the scan and the usage stage: no scheduled task runs on two polls in a row within `ROUNDTRIP_SCAN_TIMEOUT` |
+| | its first start, seeded as the fixtures' Jellyfin are, with a port, throttling and a cast receiver of its own | the native routes only: [`native.py`](native.py) `seed` (`gates/adoption/synthetic_fixture.py`'s seeding, then `InternalHttpPort` 8097 and throttling on, each read back) fails, or Ferrofin on SQLite created no `ferrofin.db` |
+| | a PostgreSQL server for the route | the routes through PostgreSQL only ([`stage_postgres.sh`](stage_postgres.sh)): its container does not start or exits, or it does not answer within `ROUNDTRIP_READY_TIMEOUT` |
+| | its database copied to PostgreSQL; its PostgreSQL database copied back to SQLite; its PostgreSQL database copied to a SQLite file, for the checks | the routes through PostgreSQL only: `database copy`, which reads the copy back and compares it with its source, exits non-zero or runs past `ROUNDTRIP_SCAN_TIMEOUT`. The checks below that read the database Ferrofin stopped with read that last copy, or on the steps route the file copied back |
+| | PostgreSQL lists the server's connections | the routes through PostgreSQL only, while the server there runs (after the native route's seeding, and after the usage stage): `pg_stat_activity` of the route's PostgreSQL names no connection of Ferrofin's |
+| | its answers equal the same route's on SQLite | the routes through PostgreSQL only, when the run had the route of that name on SQLite before: what Ferrofin answers after the usage stage differs from there, through `adoption_normalise`. The Jellyfin stage compares with Ferrofin, so it passes on what both have lost |
+| | no SQLite file written while it ran on PostgreSQL | the routes through PostgreSQL only, once that server has stopped: a `*.db` file, or a write-ahead log that holds something, appeared in the data directory or is not byte for byte what it was |
+| | no SQLite database in its data directory | the native route on PostgreSQL only, before its export: the gate removes the SQLite copy it read its credentials in, and another `*.db` file is still there for the export to find |
+| | the library scan completes | `POST /Library/Refresh` does not end `Completed`; an adopted route through PostgreSQL scans on SQLite and again after the copy |
+| | its startup tasks finish | the scale route, in place of the scan and the usage stage, and an adopted route through PostgreSQL, before each stop on SQLite: no scheduled task runs on two polls in a row within `ROUNDTRIP_SCAN_TIMEOUT` |
 | | boot log (generation, migrations, no ERROR) | as in the adoption gate (`adoption_check_boot_log`) |
 | | Live TV: a tuner, a guide, a timer, a series timer and a favourite channel | adding the M3U tuner and the XMLTV guide [`livetv.py`](livetv.py) writes into the route (mounted at `/livetv` in both servers, so the tuner's path, which every channel's and programme's id is derived from, is the same), its guide refresh, a timer on the film, a series timer on the series or the favourite on a channel is refused, or the refresh stores no such programme or channel; before the usage stage, so the answers hold the channels |
 | | usage stage, then Ferrofin's answers | an action fails (named), an action does not show in the answers, or no answers were written |
 | | clean stop | the server does not exit 0 on TERM (judged only when every check before it passed) |
-| | a legacy library.db.old beside its database, which only Jellyfin's code migrations would read | the native route only: `native.py decoy` cannot write `data/library.db.old` (a movie marked a folder, a user-data row of no item) |
+| | a legacy library.db.old beside its database, which only Jellyfin's code migrations would read | the native routes only: `native.py decoy` cannot write `data/library.db.old` (a movie marked a folder, a user-data row of no item) |
 | Export | the export completes | `export-jellyfin`, run from the image under test in a container of its own on the stopped server's data directory (with `--layout` on a route returning to another layout than the image's), exits non-zero (its last line is the reason) or runs past `ROUNDTRIP_SCAN_TIMEOUT`; or, on a route returning to the Debian layout, its `config/` cannot be moved out (`mv`'s reason: none written, say) |
 | | every stored path is in the export, none under the directory Ferrofin ran at | a path in `BaseItems.Path`, `BaseItemImageInfos.Path`, `Chapters.ImagePath`, `MediaStreamInfos.Path` or `ImageInfos.Path` of the exported database does not resolve as Jellyfin reads it in the layout the route returns to (`/config/…` in the export in its image's; `/var/lib/jellyfin/…` in the export and `/etc/jellyfin/…` in its configuration moved out in the Debian package's, where nothing under the export's `config/` resolves; `%AppDataPath%` and `%MetadataPath%` under its `data` and `metadata`, `/media/…` in the route's media tree), or lies under a directory Ferrofin ran at (`/data`, and its configuration directory where it is apart) or the copy's own path; and no string value of an item's `BaseItems.Data` (a library's `PhysicalLocationsList`, a video's `SubtitleFiles`, ...) may lie under one either, though those are not checked for resolving ([`checks_paths.py`](checks_paths.py) `stored`). A path the same column of the database Ferrofin stopped with already stored without a file where it points, in the copy or the media (a person whose folder Jellyfin never made, a file gone from the media), is not the export's to resolve and is left out of that half of the check; an absolute path outside both never is. Checked before Jellyfin opens the file |
 | | its database has Jellyfin's schema, and its loss report every table of Ferrofin's that held rows | the exported database's tables (each column's name, type, `NOT NULL`, default and key, in order, and whether the key is `AUTOINCREMENT`) and indexes (columns and uniqueness; a partial index's `WHERE` aside) differ from Jellyfin's pinned schema (`RT_SCHEMA`, the 12.2 dump: 12.3 and 12.4 add no schema migration), as the export's own test compares them (`AUTOINCREMENT` aside, which only the gate compares), so a table or index of Ferrofin's left behind fails; or a table of Ferrofin's (`Ferrofin*`, `_sqlx_migrations`) that held rows in the database the export read has no `  <table> (<n> rows): ` line in the export's `ferrofin-export-report.txt`; or that database holds no table of Ferrofin's (nothing to find in the report) ([`checks_db.py`](checks_db.py) `export`) |
-| | a fresh Jellyfin records the history the export wrote, no id more or less (the drift guard) | the native route only ([`stage_drift.sh`](stage_drift.sh)): the Jellyfin image the gate runs, started on an empty directory, never answers, or the history it records differs from the export's: an id it records that the export lacks (one the exporter does not classify, or retires), one the export records that it does not, or another `ProductVersion` ([`native.py`](native.py) `drift`). Before Jellyfin opens the export |
+| | a fresh Jellyfin records the history the export wrote, no id more or less (the drift guard) | the native routes only ([`stage_drift.sh`](stage_drift.sh)): the Jellyfin image the gate runs, started on an empty directory, never answers, or the history it records differs from the export's: an id it records that the export lacks (one the exporter does not classify, or retires), one the export records that it does not, or another `ProductVersion` ([`native.py`](native.py) `drift`). Before Jellyfin opens the export |
 | Jellyfin | ready | its start failed (`Main: Error while starting server`; it keeps answering 503, so the wait stops at that line), it exited (named with its status), or it is not ready within `ROUNDTRIP_READY_TIMEOUT`. Ready is `/System/Ping` and then `/System/Info/Public` answering: Jellyfin's setup server answers `/System/Info/Public` while Jellyfin still runs its last migrations and optimises the database, and 503 to everything else; the real server then answers only `/System/Ping` until its core startup completes |
 | | its startup tasks finish | no scheduled task runs on two polls in a row, within `ROUNDTRIP_SCAN_TIMEOUT` |
 | | every migration it began finished | a `Perform migration` with no `was successfully applied`, named with its SQLite error ([`checks_boot.py`](checks_boot.py)); a log with no entry at all fails too |
@@ -189,7 +202,20 @@ and its counts, the library rows and the full refresh with its row diff do not r
 What a pass covers: after its first start, its playlists' full refresh and its first library scan, and after a
 second start on the same file, the Jellyfin release under test answers as Ferrofin did before its stop, serves the
 files its database lists, keeps every item and library, and changes no row the allowlist does not explain; and a full
-metadata refresh of every library after that changes no row the allowlist does not explain either.
+metadata refresh of every library after that changes no row the allowlist does not explain either. On the routes
+through PostgreSQL it covers the same for a database that Ferrofin adopted, moved to PostgreSQL 17 and used there,
+exported in one step and in steps, and for one it created there. It does not cover another PostgreSQL version, a
+connection over TLS, or a database moved from another Jellyfin release.
+
+Two things to know when reading those routes:
+
+- **What the rows are compared with.** The checks that read the database Ferrofin stopped with read a SQLite copy of
+  it that `database copy` made, and the export reads PostgreSQL through the same code. A value that code changed on
+  the way would be in both. What is independent of it are the answers: Ferrofin's, read from the server on
+  PostgreSQL, against Jellyfin's on the export; and the copy's own tests in `crates/ferrofin-db`.
+- **Where the gate's requests get their credentials.** `api.py`, `usage.py` and `smoke.sh` read an API key and the
+  sessions from `data/jellyfin.db`: the file from before the copy, or on the native route a copy made once it is
+  seeded. The server on PostgreSQL holds the same rows, and never opens that file.
 
 ### The row diff and the allowlist
 
@@ -285,7 +311,7 @@ is part of a run; they are done by hand when the history rule, the checks above 
 
 - **The history left as the source had it:** run the gate with `--image` of a build whose export does not
   rewrite the history, or, in a scratch copy of `gates/`, have `export_stage` copy the history of
-  `$dst/ferrofin/data/jellyfin.db` over the export's after the export. Jellyfin's start fails on the four 10.11
+  `$source_db` over the export's after the export. Jellyfin's start fails on the four 10.11
   routes, naming `20260113102337_AddLinkedChildrenTable` (`table "LinkedChildren" already exists`); on the
   `12.0` and both `12.1` routes it starts, and "it ran the code migrations it runs on the source, and no schema
   migration" fails, naming `20261002210711_MakeOwnerIdIndexesPartial`; the 12.2 and later routes pass.
@@ -345,7 +371,8 @@ is part of a run; they are done by hand when the history rule, the checks above 
 Runs do not share anything:
 
 - Every run has an id, by default `<date>-<time>-<pid>` and always unique on the host while it runs.
-- Its containers are `rt-<id>-<route>-ferrofin|export|jellyfin|jellyfin-again|fresh`.
+- Its containers are `rt-<id>-<route>-ferrofin|export|jellyfin|jellyfin-again|fresh`, and on a route through
+  PostgreSQL also `-postgres`, `-ferrofin-postgres|ferrofin-again` and one for each `database copy` (`-to-…`).
 - The image under test runs as the tag `ferrofin-roundtrip:<id>`, so a rebuild of `ferrofin:bench`
   mid-run changes nothing the run starts.
 - Its run directory is `runs/roundtrip-<id>/`, claimed with a plain `mkdir`, so one that exists is
@@ -511,6 +538,7 @@ One file per stage and per check family, so later work adds files instead of gro
 |---|---|
 | [`run.sh`](run.sh) | the run: its settings, names, cleanup and report, route by route |
 | [`stage_ferrofin.sh`](stage_ferrofin.sh) | the Ferrofin stage |
+| [`stage_postgres.sh`](stage_postgres.sh) | what the Ferrofin stage does more on a route through PostgreSQL |
 | [`stage_export.sh`](stage_export.sh) | the export |
 | [`stage_jellyfin.sh`](stage_jellyfin.sh) | the Jellyfin stage |
 | [`routes.sh`](routes.sh) | the routes |
@@ -560,12 +588,18 @@ The gate reuses the adoption gate's parts: its fixtures, `smoke.sh`, `lib.sh` (`
     its time and size on its line; and `result.json`, the round trip's in the gates' envelope;
   - a route returning to the Debian layout, in a scratch `routes.sh`: its export run with `--layout debian`, the
     export's `config/` moved out, not copied, and both of Jellyfin's starts given the package's four directories,
-    each in its `JELLYFIN_*_DIR` variable, and the port the moved `network.xml` names.
+    each in its `JELLYFIN_*_DIR` variable, and the port the moved `network.xml` names;
+  - the adopted routes through PostgreSQL, each start, copy and export given the settings of the database it uses,
+    and the failures: a server that is not given them (PostgreSQL lists no connection), an export that takes the
+    SQLite file beside it (every comparison fails), each copy that fails, and a PostgreSQL that never answers or
+    exits; and the native one with its seeding, which the fake server does not play, stood in for by a fixture's
+    rows, up to the export.
 - [`tests/test_routes.py`](tests/test_routes.py) checks `routes.sh` against the fixtures `build-fixtures.sh`
   builds: every fixture has a route, and each route its fixture, the generation Ferrofin adopts it as, the
   first-start log it returns to, a configuration directory exactly where the fixture was written in another
   layout, its kind (a messy or the scale copy, or a path) and the layout Jellyfin returns to, which a route's name
-  carries when it is not the image's, so a fixture can have a second route; and that the Debian layout is the
+  carries when it is not the image's, so a fixture can have a second route; how a route goes through PostgreSQL,
+  which its name carries too; and that the Debian layout is the
   adoption gate's (`gates/adoption/synthetic.py` `DEBIAN`).
 - Canned Jellyfin logs exercise `checks_boot.py`, the second start's and the rest of the log's checks included.
 - Databases shaped as Jellyfin's tables exercise `checks_paths.py` and what `probes.py` probes; databases with

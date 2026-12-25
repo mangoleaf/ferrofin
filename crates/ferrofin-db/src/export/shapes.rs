@@ -1,9 +1,15 @@
-//! A Ferrofin-native database's Jellyfin tables, rebuilt in the shape
+//! The Jellyfin tables Ferrofin's migrations made, rebuilt in the shape
 //! Jellyfin's own have (gl-1969). `0001` created several with Jellyfin's
 //! columns in another order, and with an integer key that is not
 //! `AUTOINCREMENT`, so they have no `sqlite_sequence` row. Both Jellyfin and
 //! Ferrofin read them by column name, but a Jellyfin database has neither
 //! difference.
+//!
+//! The tables themselves say whether they need it, not the history: one Ferrofin
+//! created has them, and so has an adopted one that went to PostgreSQL and back,
+//! since `database copy` writes its rows into tables Ferrofin's migrations made. A
+//! database adopted in place keeps the tables Jellyfin made, and none is rebuilt
+//! (`schema_conformance` pins that for every release Ferrofin adopts).
 //!
 //! The step rebuilds each table of Jellyfin's schema that holds the same
 //! columns in another order, or lacks its `AUTOINCREMENT`. It follows SQLite's
@@ -12,8 +18,7 @@
 //! renamed, and then Jellyfin's indexes created on it. SQLite sets the new
 //! table's `sqlite_sequence` to the highest id copied. It needs foreign keys
 //! off: dropping a table that others reference (`ItemValues`) would otherwise
-//! delete their rows. An adopted database keeps the tables Jellyfin made, so
-//! the step runs only on a native one.
+//! delete their rows.
 
 use sqlx::ConnectOptions as _;
 use sqlx::SqliteConnection;
@@ -31,12 +36,17 @@ const JELLYFIN_SCHEMA: &str = include_str!("../../tests/data/jellyfin-12.2-schem
 /// and whether its key is `AUTOINCREMENT`.
 type Shape = (Vec<(String, String, i64, Option<String>, i64)>, bool);
 
-/// Rebuilds each table of the staged database that holds Jellyfin's columns
-/// in another order or without Jellyfin's `AUTOINCREMENT`, and returns their
-/// names in name order. A table the database lacks, or one with other
-/// columns, is left as it is: the step converges shapes, it never adds or
-/// drops a column. Call it with foreign keys off.
-pub(super) async fn rebuild(conn: &mut SqliteConnection) -> Result<Vec<String>> {
+/// A table to rebuild, with the statements that do it, in order.
+pub(super) struct Rebuild {
+    table: String,
+    statements: Vec<String>,
+}
+
+/// What [`rebuild`] has to do on the staged database, in name order: each table
+/// that holds Jellyfin's columns in another order or without Jellyfin's
+/// `AUTOINCREMENT`. A table the database lacks, or one with other columns, is
+/// left as it is: the step converges shapes, it never adds or drops a column.
+pub(super) async fn misshapen(conn: &mut SqliteConnection) -> Result<Vec<Rebuild>> {
     let mut jellyfin = SqliteConnectOptions::new()
         .in_memory(true)
         .connect()
@@ -50,7 +60,7 @@ pub(super) async fn rebuild(conn: &mut SqliteConnection) -> Result<Vec<String>> 
     )
     .fetch_all(&mut jellyfin)
     .await?;
-    let mut rebuilt = Vec::new();
+    let mut misshapen = Vec::new();
     for (name, create) in tables {
         let Some(ours) = shape(conn, &name).await? else {
             continue;
@@ -78,7 +88,7 @@ pub(super) async fn rebuild(conn: &mut SqliteConnection) -> Result<Vec<String>> 
         .bind(&name)
         .fetch_all(&mut jellyfin)
         .await?;
-        for statement in [
+        let statements = [
             create.replacen(&table, &new, 1),
             format!("INSERT INTO {new} ({columns}) SELECT {columns} FROM {table}"),
             format!("DROP TABLE {table}"),
@@ -86,14 +96,31 @@ pub(super) async fn rebuild(conn: &mut SqliteConnection) -> Result<Vec<String>> 
         ]
         .into_iter()
         .chain(indexes)
-        {
+        .collect();
+        misshapen.push(Rebuild {
+            table: name,
+            statements,
+        });
+    }
+    sqlx::Connection::close(jellyfin).await?;
+    Ok(misshapen)
+}
+
+/// Rebuilds the tables [`misshapen`] found and returns their names. Call it with
+/// foreign keys off.
+pub(super) async fn rebuild(
+    conn: &mut SqliteConnection,
+    misshapen: Vec<Rebuild>,
+) -> Result<Vec<String>> {
+    let mut rebuilt = Vec::with_capacity(misshapen.len());
+    for Rebuild { table, statements } in misshapen {
+        for statement in statements {
             sqlx::query(sqlx::AssertSqlSafe(statement))
                 .execute(&mut *conn)
                 .await?;
         }
-        rebuilt.push(name);
+        rebuilt.push(table);
     }
-    sqlx::Connection::close(jellyfin).await?;
     Ok(rebuilt)
 }
 

@@ -94,15 +94,17 @@ jobs:
       - name: synthetic preservation matrix
         if: ${{ !cancelled() && steps.run-sh.conclusion != 'skipped' }}
         run: python3 gates/adoption/synthetic.py run --fixtures "$RUNNER_TEMP/adoption" --image ferrofin:adoption-ci
-      # Every route of gates/roundtrip/routes.sh, back to the Jellyfin release UPSTREAM_TAG names, which no
-      # step pulls on a cache hit (the gate never pulls). Runs even when an adoption step failed, so one run
-      # reports all three; it exits 1 when a route failed (a missing fixture fails its route, never skips it).
+      # Every route of gates/roundtrip/routes.sh, back to the Jellyfin release UPSTREAM_TAG names. The gate never
+      # pulls, so this step pulls that image, which no other does on a cache hit, and the PostgreSQL image the
+      # gate pins. Runs even when an adoption step failed, so one run reports all three; it exits 1 when a route
+      # failed (a missing fixture fails its route, never skips it).
       - name: round-trip gate
         if: ${{ !cancelled() && steps.run-sh.conclusion != 'skipped' }}
         run: |
           set -euo pipefail
           jellyfin=$(bash -c '. gates/roundtrip/lib.sh && rt_jellyfin_image crates/ferrofin-api/src/handlers.rs')
           docker pull -q "$jellyfin"
+          docker pull -q "$(bash -c '. gates/roundtrip/lib.sh && echo "$RT_POSTGRES_IMAGE"')"
           gates/roundtrip/run.sh --fixtures "$RUNNER_TEMP/adoption" --image ferrofin:adoption-ci --run-id ci \
             --work "$RUNNER_TEMP/adoption/work/roundtrip"
       # The report of each run (gates/adoption/adoption_report.py): one self-contained page, whatever the

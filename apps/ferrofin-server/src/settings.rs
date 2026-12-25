@@ -2461,7 +2461,7 @@ fn report(
     }
 }
 
-mod save;
+pub(crate) mod save;
 
 #[cfg(test)]
 mod tests;

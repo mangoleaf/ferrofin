@@ -8,7 +8,9 @@
 #              libraries, a metadata edit, an image, settings, deletes and a removed share; README.md) and captures
 #              Ferrofin's answers (answers.py) once its closing library scan has completed, and Ferrofin
 #              is stopped. Checks: ready; boot log (generation, migrations, no ERROR); the scan completes;
-#              the usage stage; a clean stop.
+#              the usage stage; a clean stop. A route that goes through PostgreSQL (routes.sh) copies an adopted
+#              database there after the first scan, with `ferrofin-server database copy`, or creates its own
+#              there, and does the rest there (stage_postgres.sh).
 #   Export     `ferrofin-server export-jellyfin` from IMAGE, in a container of its own, writes what
 #              Ferrofin left into the copy Jellyfin boots on (stage_export.sh), for the layout the route returns
 #              to (routes.sh), and its configuration moves out of it where that layout keeps it apart. Checks: it
@@ -44,15 +46,16 @@
 # verdict goes to WORK/results.jsonl as it runs, and WORK/report.html and WORK/result.json (the gates' envelope,
 # gates/result.py, which a gates/run session reads) are built from it however the run ends (report.py). A failed route keeps its
 # copies and its database snapshots under WORK; a passed one keeps only its logs, answers and row diffs. The
-# stages are stage_ferrofin.sh, stage_export.sh and stage_jellyfin.sh.
+# stages are stage_ferrofin.sh (with stage_postgres.sh), stage_export.sh and stage_jellyfin.sh.
 #
 # Several runs can share one host: a run has an id (--run-id, default <time>-<pid>), and its containers
 # (rt-<id>-<route>-<server>), the tag it runs IMAGE as (ferrofin-roundtrip:<id>) and its work directory
 # are named for it, and an id another run holds is refused. Ports are the ones docker picks; there is no
 # lock, and a run removes only what it made (its containers by the ids in its own cidfiles).
-# It never builds or pulls an image. Fixtures are synthetic: never point it at a real library or a
-# network share (refused). DIR defaults to the one build-fixtures.sh builds under $FERROFIN_GATES_DIR; the
-# work directory to $FERROFIN_GATES_DIR/runs/roundtrip-<id>, never reused.
+# It never builds or pulls an image; a route through PostgreSQL needs lib.sh's RT_POSTGRES_IMAGE. Fixtures are
+# synthetic: never point it at a real library or a network share (refused). DIR defaults to the one
+# build-fixtures.sh builds under $FERROFIN_GATES_DIR; the work directory to
+# $FERROFIN_GATES_DIR/runs/roundtrip-<id>, never reused.
 # Settings (environment): ROUNDTRIP_READY_TIMEOUT, the seconds a server may take to answer after its
 # start (default 300); ROUNDTRIP_SCAN_TIMEOUT, the seconds a library scan, a settle, the export, the
 # playlists' or the libraries' refresh may take (default 600, as the adoption gate's); ROUNDTRIP_STOP_TIMEOUT,
@@ -104,14 +107,18 @@ IFS=, read -ra WANTED <<<"$ONLY"
 for want in "${WANTED[@]}"; do
   printf '%s\n' "${ROUNDTRIP_ROUTES[@]}" | cut -d'|' -f1 | grep -qxF -- "$want" || die "no route $want in routes.sh"
 done
-SELECTED=()
+SELECTED=() POSTGRES_IMAGE=''   # the PostgreSQL image, once a selected route needs it
 for spec in "${ROUNDTRIP_ROUTES[@]}"; do   # the fields routes.sh describes
-  IFS='|' read -r route _ _ _ ran_at config_at kind returns <<<"$spec"
+  IFS='|' read -r route _ _ _ ran_at config_at kind returns database <<<"$spec"
   [[ $ran_at == /?* ]] || die "route $route in routes.sh names no absolute data directory for Ferrofin"
   [[ $config_at == - || $config_at == /?* ]] || die "route $route in routes.sh names a configuration directory that is neither - nor absolute"
   [[ $kind =~ ^(path|messy|scale|native)$ ]] || die "route $route in routes.sh is of kind '$kind', not path, messy, scale or native"
   [[ $returns =~ ^(docker|debian)$ ]] || die "route $route in routes.sh returns Jellyfin to '$returns', not docker or debian"
-  [ -z "$ONLY" ] || [[ ",$ONLY," == *",$route,"* ]] && SELECTED+=("$spec")
+  [[ $database =~ ^(|direct|steps)$ ]] || die "route $route in routes.sh goes through PostgreSQL as '$database', not direct or steps"
+  if [ -z "$ONLY" ] || [[ ",$ONLY," == *",$route,"* ]]; then
+    SELECTED+=("$spec")
+    [ -z "$database" ] || POSTGRES_IMAGE=$RT_POSTGRES_IMAGE
+  fi
 done
 (( ${#SELECTED[@]} )) || die "no route to run: routes.sh lists none"
 [ -n "$FIXTURES" ] || FIXTURES=$(adoption_fixtures_dir roundtrip) || exit 2
@@ -122,6 +129,7 @@ gates_require_local "$FIXTURES" && gates_require_local "$WORK" || exit 2
 [ -n "$JELLYFIN_IMAGE" ] || JELLYFIN_IMAGE=$(rt_jellyfin_image crates/ferrofin-api/src/handlers.rs) || exit 2
 rt_docker image inspect "$IMAGE" >/dev/null 2>&1 || die "image $IMAGE missing (docker build -t $IMAGE .)"
 rt_docker image inspect "$JELLYFIN_IMAGE" >/dev/null 2>&1 || die "image $JELLYFIN_IMAGE missing (docker pull $JELLYFIN_IMAGE)"
+[ -z "$POSTGRES_IMAGE" ] || rt_docker image inspect "$POSTGRES_IMAGE" >/dev/null 2>&1 || die "image $POSTGRES_IMAGE missing (docker pull $POSTGRES_IMAGE)"
 IMAGE_ID=$(rt_docker image inspect -f '{{.Id}}' "$IMAGE")
 COMMIT=$(rt_docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE")
 JELLYFIN_ID=$(rt_docker image inspect -f '{{.Id}}' "$JELLYFIN_IMAGE")   # run by id: a pull mid-run changes nothing
@@ -178,6 +186,28 @@ check() { mapfile -t -O "${#why[@]}" why < <("$@"); }
 # reasons <command…>: the command's output as reasons when it fails, nothing when it succeeds.
 # shellcheck disable=SC2317,SC2329  # called through check (SC2317 is the code before shellcheck 0.11)
 reasons() { local out; out=$("$@" 2>&1) || printf '%s\n' "${out:-$1 failed}"; }
+# one_shot <role> <what> <docker run arguments…> -- <command arguments…>: a command of the image under test in a
+# container of its own (rt_run_once), its output in <role>.log; a reason naming <what> when it failed or had no result
+# within SCAN_TIMEOUT. Waited for in the background: bash runs a trap only once a foreground command ends, and a run
+# stopped meanwhile must stop at once (its cleanup removes the container).
+# shellcheck disable=SC2317,SC2329  # called by the stages (SC2317 before shellcheck 0.11)
+one_shot() {
+  local role=$1 what=$2 cid=$dst/$1.cid rc=0 start=$SECONDS last; shift 2
+  MADE+=("$cid")
+  rt_run_once "$SCAN_TIMEOUT" "$(rt_name "$RUN_ID" "$route" "$role")" "$cid" "$TAG" "$@" > "$dst/$role.log" 2>&1 &
+  wait "$!" || rc=$?
+  last=$(grep -v '^[[:space:]]*$' "$dst/$role.log" | tail -n 1 | sed 's/^[[:space:]]*//')
+  # Past the deadline: timeout's 124, or its 137 once it killed a docker client still waiting on a container
+  # that ignored the TERM (the command is process 1, with no handler for it).
+  if [ "$rc" = 124 ] || { [ "$rc" = 137 ] && [ $((SECONDS - start)) -ge "$SCAN_TIMEOUT" ]; }; then
+    why+=("$what had no result within $SCAN_TIMEOUT s")
+  elif [ "$rc" != 0 ]; then
+    why+=("$what failed with status $rc${last:+: $last}")
+  fi
+  rt_remove "$cid"
+}
+# shellcheck source=gates/roundtrip/stage_postgres.sh
+. "$HERE/stage_postgres.sh"   # postgres_start and the database's copies, for ferrofin_stage
 # shellcheck source=gates/roundtrip/stage_ferrofin.sh
 . "$HERE/stage_ferrofin.sh"   # ferrofin_stage
 # shellcheck source=gates/roundtrip/stage_export.sh
@@ -192,8 +222,11 @@ reasons() { local out; out=$("$@" 2>&1) || printf '%s\n' "${out:-$1 failed}"; }
 timed() { local from=$SECONDS rc=0; "$@" || rc=$?; took+=("$((SECONDS - from)) s"); return "$rc"; }
 failed=0 passed=0
 for spec in "${SELECTED[@]}"; do
-  IFS='|' read -r route fixture generation first_start ran_at config_at kind returns <<<"$spec"
+  IFS='|' read -r route fixture generation first_start ran_at config_at kind returns database <<<"$spec"
   dst=$WORK/$route
+  # the database file the checks read as the source's, once Ferrofin has stopped; and, while the route's server runs on
+  # PostgreSQL, the settings that name it and the network it is on (stage_postgres.sh)
+  source_db=$dst/ferrofin/data/jellyfin.db DATABASE_ENV=() RT_NETWORK=none
   case $kind in path|native) media=media;; *) media=media-$kind;; esac
   MEDIA=(-v "$FIXTURES/$media:/media:ro")
   # where Ferrofin runs, for its server and its export: the data directory, and the configuration apart from it
@@ -228,6 +261,7 @@ for spec in "${SELECTED[@]}"; do
     # Jellyfin serves on the port the export carried over from Ferrofin's settings
     RT_HTTP_PORT=$(rt_http_port "$jellyfin_config/network.xml") timed jellyfin_stage
   fi
+  rt_remove "$dst/postgres.cid"
   verdict=PASS; [ "${#why[@]}" = 0 ] || { verdict=FAIL; failed=1; }
   detail=$(printf '%s; ' "${why[@]}"); detail=${detail%; }
   if [ "$kind" = scale ]; then   # recorded, not gated
@@ -239,7 +273,8 @@ for spec in "${SELECTED[@]}"; do
   # a passed route keeps its logs, answers and row diffs; its copies and snapshots go (a failed one keeps them to
   # look into, and to run checks_db.py rows on again with another allowlist)
   [ "$verdict" = FAIL ] || rm -rf -- "${dst:?}/ferrofin" "${dst:?}/ferrofin-config" "${dst:?}/ferrofin-cache" "${dst:?}/jellyfin" \
-    "${dst:?}/jellyfin-config" "${dst:?}/jellyfin-cache" "${dst:?}/jellyfin-log" "${dst:?}/db"
+    "${dst:?}/jellyfin-config" "${dst:?}/jellyfin-cache" "${dst:?}/jellyfin-log" "${dst:?}/db" \
+    "${dst:?}/seeded" "${dst:?}/stopped" "${dst:?}/before"
 done
 echo "roundtrip: $passed of ${#SELECTED[@]} route(s) passed"
 exit "$failed"

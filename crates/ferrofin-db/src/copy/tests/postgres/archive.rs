@@ -9,6 +9,12 @@ async fn back_up(database: &TestDatabase, dir: &Path) -> PathBuf {
     let db = database.open().await;
     db.backup_to(&file, BUILD).await.expect("back up");
     db.close().await;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = file.metadata().expect("metadata").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "it holds password hashes and tokens");
+    }
     file
 }
 
