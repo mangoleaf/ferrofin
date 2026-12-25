@@ -278,8 +278,8 @@ async fn library_options(
 /// and web client directories, which hold nothing Jellyfin reads, and its own
 /// files Jellyfin does not read: the configuration the export writes as
 /// Jellyfin's XML, which a later adoption by Ferrofin would read over the XML
-/// Jellyfin kept, the scheduled tasks' last results, the bootstrap file, which
-/// can hold passwords, and the copies of the database.
+/// Jellyfin kept, every plugin's settings, the scheduled tasks' last results,
+/// the bootstrap file, which can hold passwords, and the copies of the database.
 fn source_dirs(config: &Config) -> SourceDirs {
     SourceDirs {
         program_data: config.data_dir.clone(),
@@ -293,7 +293,7 @@ fn source_dirs(config: &Config) -> SourceDirs {
         ],
         not_needed_files: config_export::exported_sources(&config.config_dir)
             .into_iter()
-            .chain(plugins::exported_sources(config))
+            .chain(plugins::settings_files(config))
             .chain([
                 config.data_dir.join(TASK_RESULTS),
                 config.data_dir.join(crate::config::CONFIG_FILE_NAME),
@@ -708,7 +708,7 @@ fn loss_report(
         "  Settings given to Ferrofin in config.toml, FERROFIN_* environment variables or command-line flags are not exported, but for the MusicBrainz server and the Studio Images repository, which outrank those plugins' own settings and are written into them. Ferrofin's configuration file (config.toml) is left out of the copy.\n",
     );
     report.push_str(
-        "  Ferrofin's own files for the documents and plugin settings written as XML (system.json, the named documents beside it, a written plugin's config.json) are left out of the copy",
+        "  Ferrofin's own files for the documents written as XML (system.json and the named documents beside it) and for every plugin's settings (config.json and private.json) are left out of the copy",
     );
     // Only a list above can be pointed at (gl-2052).
     report.push_str(if configuration.not_exported.is_empty() {
@@ -1008,7 +1008,7 @@ fn plugin_lines(report: &mut String, plugins: &plugins::PluginsExport, layout: E
     if !plugins.without_counterpart.is_empty() {
         let _ = writeln!(
             report,
-            "  No Jellyfin counterpart, so their settings are not carried: {}. Ferrofin's own files of them (config.json and private.json in config/plugins) are in the output as they were, with any secret they hold.",
+            "  No Jellyfin counterpart, so their settings are not carried: {}.",
             plugins.without_counterpart.join(", ")
         );
     }
@@ -1566,7 +1566,7 @@ mod tests {
         assert!(!report.contains("indexes"), "{report}");
         // No setting is listed, so the report points at none (gl-2052).
         assert!(
-            report.contains("a written plugin's config.json) are left out of the copy.\n"),
+            report.contains("settings (config.json and private.json) are left out of the copy.\n"),
             "{report}"
         );
         assert!(!report.contains("listed above"), "{report}");

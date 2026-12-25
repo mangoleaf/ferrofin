@@ -25,7 +25,7 @@ What Jellyfin does not run, as Ferrofin already did it (its history marks it don
 Settings Jellyfin is not given:
   CertificatePath in config/network.xml: a path in Ferrofin's filesystem.
   Settings given to Ferrofin in config.toml, FERROFIN_* environment variables or command-line flags are not exported, but for the MusicBrainz server and the Studio Images repository, which outrank those plugins' own settings and are written into them. Ferrofin's configuration file (config.toml) is left out of the copy.
-  Ferrofin's own files for the documents and plugin settings written as XML (system.json, the named documents beside it, a written plugin's config.json) are left out of the copy, so the settings listed above from those documents and plugins are not in the output in any form.
+  Ferrofin's own files for the documents written as XML (system.json and the named documents beside it) and for every plugin's settings (config.json and private.json) are left out of the copy, so the settings listed above from those documents and plugins are not in the output in any form.
 
 Live TV:
   Written for Jellyfin: 2 tuners and 1 guide provider in config/livetv.xml, 3 timers (1 completed recording among them) in data/livetv/timers.json, 1 series timer in data/livetv/seriestimers.json.
@@ -44,7 +44,7 @@ Plugins:
   LDAP-Auth's LdapRootCaPath names a file on Ferrofin's server, written as it is: Jellyfin's container must reach it at that path.
   Intro Skipper's IntroStartOffset held a fraction, which Jellyfin's plugin reads only as a whole number: written rounded to the nearest one.
   Kept as Jellyfin left them before adoption, as Ferrofin never held settings for them: the settings of Merge Versions.
-  No Jellyfin counterpart, so their settings are not carried: Single Sign-On, a WASM plugin (5f0e8d1c-0000-4000-8000-000000000001). Ferrofin's own files of them (config.json and private.json in config/plugins) are in the output as they were, with any secret they hold.
+  No Jellyfin counterpart, so their settings are not carried: Single Sign-On, a WASM plugin (5f0e8d1c-0000-4000-8000-000000000001).
 
 Files and stored paths:
   cache: left out of the copy; the server's cache, log or web client, which Jellyfin does not read.

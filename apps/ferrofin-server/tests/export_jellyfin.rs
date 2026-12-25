@@ -1843,7 +1843,7 @@ async fn export_jellyfin_writes_live_tv_and_plugin_settings() {
         "  Settings written for Jellyfin in plugins/configurations: TMDb, LDAP-Auth.\n",
         "  LDAP-Auth: 1 link from directory uids to users in its settings;",
         "  Kept as Jellyfin left them before adoption, as Ferrofin never held settings for them: the settings of Intro Skipper.\n",
-        "  No Jellyfin counterpart, so their settings are not carried: a WASM plugin (5f0e8d1c-0000-4000-8000-000000000001). Ferrofin's own files of them (config.json and private.json in config/plugins) are in the output as they were, with any secret they hold.\n",
+        "  No Jellyfin counterpart, so their settings are not carried: a WASM plugin (5f0e8d1c-0000-4000-8000-000000000001).\n",
     ] {
         assert!(report.contains(line), "{line}\nnot in:\n{report}");
     }
@@ -1855,14 +1855,20 @@ async fn export_jellyfin_writes_live_tv_and_plugin_settings() {
     );
 }
 
-/// The settings each plugin's XML is written from, and the task results, are
-/// left out of the copy, as a later adoption by Ferrofin would read them over
-/// what Jellyfin kept; a plugin's with no counterpart, and the task triggers,
-/// which nothing written replaces, are copied (gl-1949).
+/// Each plugin's own settings, those of a plugin with no counterpart too
+/// (gl-2301), and the task results are left out of the copy: Jellyfin reads none
+/// of them, they can hold a secret, and a later adoption by Ferrofin would read
+/// them over what Jellyfin kept (gl-1949). The task triggers are copied.
 #[tokio::test]
-async fn export_jellyfin_leaves_out_the_plugin_settings_its_xml_is_written_from() {
+async fn export_jellyfin_leaves_out_the_plugins_own_settings() {
     let scratch = tempfile::tempdir().unwrap();
     let source = live_tv_source(scratch.path()).await;
+    let sso = source.join("config/plugins/67a29a1d-e02b-4aaa-bba0-4b2275e765d0");
+    std::fs::create_dir_all(&sso).unwrap();
+    for file in ["config.json", "private.json"] {
+        let secret = format!(r#"{{"ClientSecret":"{BIND_PASSWORD}"}}"#);
+        std::fs::write(sso.join(file), secret).unwrap();
+    }
     let out = scratch.path().join("out");
 
     let run = export(&source, &out);
@@ -1883,7 +1889,11 @@ async fn export_jellyfin_leaves_out_the_plugin_settings_its_xml_is_written_from(
         ),
         (
             "config/plugins/5f0e8d1c-0000-4000-8000-000000000001/config.json",
-            true,
+            false,
+        ),
+        (
+            "config/plugins/67a29a1d-e02b-4aaa-bba0-4b2275e765d0/private.json",
+            false,
         ),
         ("task_results.json", false),
         ("config/task_triggers.json", true),
