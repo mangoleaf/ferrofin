@@ -7342,7 +7342,10 @@ pub const VERIFIED: &[Verified] = &[
         upstream_method: "UpdateItem",
         ferrofin: "handlers/item_update.rs update_item (RequireAdmin for the controller's \
                RequiresElevation; JsonBody for the [FromBody, Required] BaseItemDto into \
-               UpdateItemRequest, the members UpdateItem reads; a 400 for a nil id, as \
+               UpdateItemRequest, the members UpdateItem reads, an empty string for a nullable \
+               value type (the numbers, the dates, LockData and Video3DFormat) read as null, as \
+               JsonNullableStructConverter reads it, and a People entry's Type refused when null \
+               or empty, PersonKind not being nullable; a 400 for a nil id, as \
                GetItemById(Guid.Empty) throws; the item by GetItemById(itemId, \
                User.GetUserId()), a 404 when it is missing or the caller cannot see it; the \
                item read and written under ProviderManager::lock_item_metadata, where upstream \
@@ -7388,7 +7391,7 @@ pub const VERIFIED: &[Verified] = &[
                whose display order changed queues a FullRefresh of metadata and images with \
                ReplaceAllMetadata through LibraryManager::queue_item_refresh, routed as the \
                POST /Items/{itemId}/Refresh row routes a series → 204",
-        date: "2026-11-27",
+        date: "2026-12-25",
         divergences: &[
             "A series' Status that does not parse is a 400 before anything is written; \
          upstream's Enum.Parse throws ArgumentException (also a 400) only after UpdatePeople \

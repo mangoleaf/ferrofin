@@ -1832,12 +1832,21 @@ async fn an_edit_writes_each_kinds_editor_fields() {
     let movie = edit_kind(
         "Entities.Movies.Movie",
         Some(r#"{"VideoType":"VideoFile","Video3DFormat":"HalfSideBySide"}"#),
-        r#","Video3DFormat":"""#,
+        r#","Overview":"New","Video3DFormat":"""#,
     )
     .await;
     let data = data_of(&movie);
     assert!(data.get("Video3DFormat").is_none(), "{data}");
     assert_eq!(data["VideoType"], "VideoFile");
+    assert_eq!(movie.overview.as_deref(), Some("New"));
+    // The editor sends it for every kind, videos or not.
+    let series = edit_kind(
+        "Entities.TV.Series",
+        None,
+        r#","Overview":"New","Video3DFormat":"""#,
+    )
+    .await;
+    assert_eq!(series.overview.as_deref(), Some("New"));
 
     let channel = edit_kind("LiveTv.LiveTvChannel", None, r#","Height":"1080""#).await;
     assert_eq!(channel.height, Some(1080));
