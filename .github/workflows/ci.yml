@@ -77,8 +77,8 @@ jobs:
       # release it pins, checks it and builds it with cmake; nasm assembles the x86-64 SIMD,
       # which the script makes a hard requirement. It installs beside the script, not under
       # target/: rust-cache deletes every loose file under target/ when it restores another
-      # commit's cache, a PR's among them. lint-tests and coverage-shard reuse this step
-      # (*build-libjpeg-turbo).
+      # commit's cache, a PR's among them. lint-tests, postgres and coverage-shard reuse this
+      # step (*build-libjpeg-turbo).
       - &build-libjpeg-turbo
         name: build libjpeg-turbo (cmake, nasm)
         run: |
@@ -195,8 +195,8 @@ jobs:
           df -h /
           du -sh target || true # absent when the job failed before building
 
-  # ferrofin-db's PostgreSQL tests, which return early in lint-tests for want of a server, on the
-  # oldest supported major and the newest released one.
+  # The PostgreSQL tests, which return early in lint-tests for want of a server, on the oldest
+  # supported major and the newest released one.
   postgres:
     if: *not-release-pr
     runs-on: ubuntu-latest
@@ -240,6 +240,7 @@ jobs:
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: nextest
+      - *build-libjpeg-turbo # the libjpeg-turbo ferrofin-server links (see clippy)
       - env:
           FERROFIN_TEST_DATABASE_URL: postgres://postgres:ferrofin-test@127.0.0.1:5432/postgres
         run: scripts/postgres-tests.sh

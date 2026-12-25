@@ -377,6 +377,10 @@ const HANDED_OUT: &[&str] = &[
 /// SQLite is what each one tests.
 const SQLITE_ONLY: &[(&str, &str)] = &[
     (
+        "apps/ferrofin-server/tests/postgres_database_copy.rs",
+        "compares SQLite files row by row and holds up a copy from another session",
+    ),
+    (
         "apps/ferrofin-server/tests/export_jellyfin.rs",
         "makes the SQLite files the export reads and opens the ones it writes",
     ),
@@ -657,6 +661,11 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         "apps/ferrofin-server/tests/playlist_xml.rs",
         2,
         "a repair of an adopted SQLite file",
+    ),
+    (
+        "apps/ferrofin-server/tests/postgres_database_copy.rs",
+        1,
+        "runs `database copy`, from a SQLite file and back",
     ),
     (
         "apps/ferrofin-server/tests/request_statements.rs",
