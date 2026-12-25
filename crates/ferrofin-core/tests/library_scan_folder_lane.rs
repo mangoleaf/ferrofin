@@ -449,20 +449,33 @@ async fn an_item_refresh_is_served_inside_a_folder_refresh() {
 }
 
 /// A folder refresh that stops half-way leaves its folder gone over by
-/// nobody: the scan says it skipped something, so the library does not count
-/// as scanned to its end.
+/// nobody: the scan says it skipped something, and that library alone does not
+/// count as scanned to its end.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_folder_refresh_that_did_not_finish_counts_as_skipped() {
     let tmp = tempfile::tempdir().expect("tmp");
     let root = tmp.path().canonicalize().expect("root");
     lay_out(&root);
-    let (_db, scanner) = libraries(&root).await;
+    let (db, scanner) = libraries(&root).await;
     scanner.scan_all().await.expect("first scan");
+    let recorded = || async {
+        let names = sql::query_scalar::<String>(
+            r#"SELECT b."Name" FROM "BaseItems" b JOIN "FerrofinMeta" m
+                 ON m."Key" = 'library_scanned_by:' || b."Id" ORDER BY b."Name""#,
+        );
+        names.fetch_all(db.pool()).await.expect("recorded")
+    };
+    assert_eq!(recorded().await, ["Music", "Shows"]);
+    sql::query(r#"DELETE FROM "FerrofinMeta" WHERE "Key" LIKE 'library_scanned_by:%'"#)
+        .execute(db.writer())
+        .await
+        .expect("forget the scans");
     let lane = FolderAt::new(1, &root, &["tv/Bravo"], || {});
     lane.folders.lock().expect("folders")[0].cancel.cancel();
     let outcome = scan_with(&scanner, &MetadataRefreshOptions::default(), &lane).await;
     assert_eq!(outcome.skipped, 1, "{outcome:?}");
     assert!(!outcome.stopped, "the scan itself went on");
+    assert_eq!(recorded().await, ["Music"]);
 }
 
 /// A scan stopped while it serves a folder's refresh lets that refresh end,

@@ -2303,8 +2303,8 @@ impl FerrofinLibraryManager {
     ///   folder above one, the collections or playlists folder — is never
     ///   deleted (`401`, as a refused `CanDelete`; a divergence from
     ///   upstream, [`crate::item_deletion::ProtectedPaths`]);
-    /// - with `delete_file_location`, an item in a library whose last
-    ///   completed full scan was not this scanner's
+    /// - with `delete_file_location`, an item in a library of which no full
+    ///   scan by this scanner has gone over every stored row yet
     ///   ([`crate::library_scan::LIBRARY_LAYOUT_GENERATION`]): its row may be
     ///   one an older build stored in a shape that names more than the item
     ///   (1.3.x kept a music library's own folder as an album), so its files
