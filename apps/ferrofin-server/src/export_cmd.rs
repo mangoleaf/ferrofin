@@ -904,7 +904,7 @@ fn loss_report(
     if inputs.backups > 0 {
         let _ = writeln!(
             report,
-            "  {} in {BACKUPS} made by Ferrofin: left out of the copy; those Jellyfin made are copied. Jellyfin cannot restore Ferrofin's backups, and each holds a whole database and Ferrofin's settings, with password hashes, tokens and passwords. They stay in Ferrofin's data directory: whoever deletes that directory deletes them.",
+            "  {} in {BACKUPS} made by Ferrofin: left out of the copy; those Jellyfin made are copied. Jellyfin cannot restore Ferrofin's backups, and they can hold a whole database and Ferrofin's settings, with password hashes, tokens and passwords. They stay in Ferrofin's data directory: whoever deletes that directory deletes them.",
             count(inputs.backups as u64, "backup archive", "backup archives")
         );
     }
