@@ -189,11 +189,10 @@ FERROFIN_TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:15432/postgres \
 
 With the variable set, `test_db()`, `file_db()` and the tests' servers open PostgreSQL, so
 set it for one command and do not export it: a plain `cargo nextest run` would fail in the
-tests of SQLite. The script fails for a test that fails and is not in
-`ci/postgres-known-failures.txt`, and for a listed one that passes: take that off the list
-(`--write` does). Never add one: fix the test or what it found. Only a test of SQLite itself
-that the variable still moves to PostgreSQL (a query plan, a start-up repair that PostgreSQL
-skips) goes on `ci/postgres-sqlite-only.txt`, with its reason.
+tests of SQLite. The script ignores the result of those, which `ci/postgres-sqlite-only.txt`
+names, and fails for any other test that fails. Only a test of SQLite itself that the variable
+still moves to PostgreSQL (a query plan, a start-up repair that PostgreSQL skips) goes on that
+list, with its reason.
 
 A test that cannot run without a server lives in a test binary named `postgres*` or in a
 module named `postgres`: by that name the script counts them, and the coverage run picks
