@@ -19,8 +19,8 @@
 //! - `proof`: what proves Ferrofin did the work of a code migration the history
 //!   records as applied;
 //! - `drop_objects`: removing Ferrofin's own tables and indexes from the copy;
-//! - `shapes`: a native database's Jellyfin tables, rebuilt in the shape of
-//!   Jellyfin's (column order, `AUTOINCREMENT`);
+//! - `shapes`: the Jellyfin tables Ferrofin's migrations made, rebuilt in the
+//!   shape of Jellyfin's (column order, `AUTOINCREMENT`);
 //! - `paths`: the stored paths, rewritten onto the output's layout;
 //! - `earlier_art`: the art earlier builds saved in an item's `{ID}` folder,
 //!   moved into the item's own folder in the output, its rows with it;
@@ -193,9 +193,10 @@ pub struct DatabaseEdits {
     pub history: HistoryRewrite,
     /// Ferrofin's own tables and indexes, removed.
     pub dropped: DroppedObjects,
-    /// The Jellyfin tables of a Ferrofin-native database rebuilt in the shape
-    /// of Jellyfin's (its columns in Jellyfin's order, its `AUTOINCREMENT`
-    /// key), rows and all, in name order; none for an adopted database.
+    /// The Jellyfin tables Ferrofin's migrations made, rebuilt in the shape of
+    /// Jellyfin's (its columns in Jellyfin's order, its `AUTOINCREMENT` key),
+    /// rows and all, in name order: those of a Ferrofin-native database, and of
+    /// an adopted one copied back from PostgreSQL; none for one adopted in place.
     pub rebuilt: Vec<String>,
     /// The stored paths, rewritten onto the output's layout.
     pub paths: PathRewrite,
@@ -229,8 +230,9 @@ async fn edit_staged(
     out: &Path,
     (dirs, layout): (&SourceDirs, &Layout),
 ) -> Result<DatabaseEdits> {
-    let native = history.is_none();
-    if native {
+    // No step before the rebuild changes the shape of a Jellyfin table.
+    let misshapen = shapes::misshapen(conn).await?;
+    if !misshapen.is_empty() {
         // Outside the transaction, where SQLite ignores it: the shapes'
         // rebuild drops tables that others reference, which would delete
         // their rows.
@@ -246,11 +248,7 @@ async fn edit_staged(
         history,
         dropped: drop_objects::remove(&mut tx).await?,
         // After the drop, which counts the indexes of Ferrofin's on them.
-        rebuilt: if native {
-            shapes::rebuild(&mut tx).await?
-        } else {
-            Vec::new()
-        },
+        rebuilt: shapes::rebuild(&mut tx, misshapen).await?,
         paths: paths::rewrite(&mut tx, dirs, layout).await?,
         carried,
         counts: counts::read(&mut tx).await?,
@@ -296,9 +294,9 @@ async fn edit_staged(
 /// The snapshot's `__EFMigrationsHistory` is rewritten ([`HistoryRewrite`]),
 /// what Ferrofin's own tables hold that Jellyfin keeps in files is read
 /// ([`CarriedRows`]) before those tables and Ferrofin's indexes are removed
-/// from it ([`DroppedObjects`]). In a database Ferrofin created itself, the
-/// Jellyfin tables `0001` made in another shape are then rebuilt in
-/// Jellyfin's ([`DatabaseEdits::rebuilt`]), and its stored paths are
+/// from it ([`DroppedObjects`]). The Jellyfin tables that Ferrofin's own `0001`
+/// made in another shape are then rebuilt in Jellyfin's
+/// ([`DatabaseEdits::rebuilt`]), and the stored paths are
 /// rewritten onto the layout ([`PathRewrite`]). The art earlier builds saved
 /// in an item's `{ID}` or `{id}` folder is then moved in the output into the
 /// item's own folder, where Jellyfin keeps it, and its rows follow
