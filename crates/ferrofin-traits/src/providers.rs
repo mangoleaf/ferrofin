@@ -283,8 +283,13 @@ pub trait ProviderManager: Send + Sync {
     /// around its own load and save and then around each child row its
     /// cascade rewrites, one at a time, and the library scan around its check
     /// for an edit and the save that follows (`scan_item`), so none saves
-    /// over another with the row it loaded first. No holder waits for a
-    /// second item's lock while it holds one.
+    /// over another with the row it loaded first. An upload
+    /// ([`save_image`](Self::save_image)) holds it from its read of the item's
+    /// images to its save, and a refresh of either kind around each image file
+    /// it writes over or deletes and the save that follows, so neither removes
+    /// a file of the other's (not yet around a drawn image, a studio's first
+    /// thumb or a person's photo: gl-2317). No holder waits for a second item's
+    /// lock while it holds one.
     ///
     /// Upstream needs no lock: the edit and the refresh both change the cached
     /// `BaseItem` that `LibraryManager.GetItemById` hands out, so the

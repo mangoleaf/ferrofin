@@ -9,6 +9,7 @@
 use std::path::{Path, PathBuf};
 
 pub use ferrofin_db::art::{earlier_art_dir, internal_image_stem, legacy_art_dir, own_art_dir};
+use ferrofin_db::store::datetime_to_db;
 use ferrofin_model::entities::ImageType;
 use ferrofin_traits::options::{ItemImageInfo, file_date_modified};
 use uuid::Uuid;
@@ -138,6 +139,17 @@ pub fn internal_metadata_dirs(root: &Path, item_id: Uuid) -> [PathBuf; 3] {
         earlier_art_dir(root, item_id),
         legacy_art_dir(root, item_id),
     ]
+}
+
+/// Whether `a` and `b` are the same image of an item: the same type and file,
+/// with the same content, which the file's date stands for at the database's
+/// 100 ns precision (a folder listing reads nanoseconds). The size and
+/// blurhash do not count: they are measured later.
+#[must_use]
+pub fn same_image(a: &ItemImageInfo, b: &ItemImageInfo) -> bool {
+    a.image_type == b.image_type
+        && a.path == b.path
+        && datetime_to_db(a.date_modified) == datetime_to_db(b.date_modified)
 }
 
 /// Port of `ItemImageProvider.RemoveImages` (`ItemImageProvider.cs:74-103`,

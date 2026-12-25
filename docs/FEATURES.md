@@ -515,6 +515,11 @@ The season's own providers are not asked because of the new episode.
 
 ### Accepted divergences (fixes, not gaps)
 
+- **An image uploaded while its item is being refreshed stays**, also under "Replace all
+  images", which replaces the images the item had when the refresh started. Jellyfin replaces
+  an upload that lands before the refresh downloads an image of the same type. Still open: an
+  upload made while a scan draws a collage or library tile, or fetches a studio's first thumb
+  or a person's photo, for that same item (gl-2317).
 - **An episode's season and episode numbers are read only from its path below the library
   folder.** Jellyfin reads the whole path, so a folder above the library named like
   `media-v12-2` or `disk1-2` puts an episode whose own name has no numbers (a bonus video,
