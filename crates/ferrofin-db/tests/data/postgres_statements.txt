@@ -78,9 +78,10 @@ INSERT INTO "FerrofinIntroSkipperSeasonOverrides" ("SeasonId", "AnalysisPercent"
 INSERT INTO "FerrofinIntroSkipperSeasonOverrides" ("SeasonId", "PreviewFromCreditsEndRecommended") VALUES ($1, $2) ON CONFLICT ("SeasonId") DO UPDATE SET "PreviewFromCreditsEndRecommended" = excluded."PreviewFromCreditsEndRecommended"
 SELECT EXISTS (SELECT 1 FROM "FerrofinMeta" WHERE "Key" = $1)
 INSERT INTO "FerrofinIntroSkipperSeasonOverrides" ("SeasonId", "PreviewFromCreditsEnd") SELECT DISTINCT value, TRUE FROM ferrofin_json_each($1) WHERE true ON CONFLICT ("SeasonId") DO UPDATE SET "PreviewFromCreditsEnd" = TRUE WHERE "FerrofinIntroSkipperSeasonOverrides"."PreviewFromCreditsEnd" IS NULL
+INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES ($1, '1') ON CONFLICT ("Key") DO UPDATE SET "Value" = excluded."Value"
 INSERT INTO "FerrofinIntroSkipperProjectionOperations" ("ItemId", "SegmentId", "Type", "StartTicks", "EndTicks") SELECT $1, $2, $3, $4, $5 WHERE NOT EXISTS ( SELECT 1 FROM "FerrofinIntroSkipperProjectionOperations" WHERE "ItemId" = $1 AND "SegmentId" = $2 AND "Type" = $3 AND "StartTicks" = $4 AND "EndTicks" = $5)
 SELECT "Version", "AttemptCount", "NextAttemptAt", "Failure" FROM "FerrofinIntroSkipperProjectionQueue" WHERE "ItemId" = $1
-DELETE FROM "FerrofinIntroSkipperProjectionOperations" WHERE "ItemId" = $1 AND "Id" IN (SELECT value FROM ferrofin_json_each($2))
+DELETE FROM "FerrofinIntroSkipperProjectionOperations" WHERE "ItemId" = $1 AND "Id" IN (SELECT CAST(value AS BIGINT) FROM ferrofin_json_each($2))
 DELETE FROM "FerrofinIntroSkipperProjectionQueue" WHERE "ItemId" = $1 AND "Version" = $2
 UPDATE "FerrofinIntroSkipperProjectionQueue" SET "AttemptCount" = "AttemptCount" + 1, "NextAttemptAt" = $3, "Failure" = $4 WHERE "ItemId" = $1 AND "Version" = $2
 SELECT "ItemId" FROM "FerrofinIntroSkipperProjectionQueue" WHERE $1 IS NULL OR "NextAttemptAt" IS NULL OR "NextAttemptAt" <= $1 ORDER BY "ItemId" NULLS FIRST
@@ -99,16 +100,16 @@ DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "EpisodeId" = $1
 SELECT "ItemId" FROM "FerrofinIntroSkipperSegments" UNION SELECT "ItemId" FROM "FerrofinIntroSkipperTombstones" UNION SELECT "ItemId" FROM "FerrofinIntroSkipperAnalyzedItems"
 SELECT "Type", "Action", "SettledReanalysisEpisodeIds" FROM "FerrofinIntroSkipperSeasonStates" WHERE "SeasonId" = $1
 SELECT "ItemId", "Type", "ConfigHash", "FileVersion", "KeepHash" FROM "FerrofinIntroSkipperAnalyzedItems" WHERE "ItemId" IN (SELECT value FROM ferrofin_json_each($1))
-INSERT INTO "FerrofinIntroSkipperAnalyzedItems" ("ItemId", "Type", "ConfigHash", "FileVersion", "KeepHash") SELECT ferrofin_json_extract(value, '$[0]'), $2, $3, ferrofin_json_extract(value, '$[1]'), $4 FROM ferrofin_json_each($1) WHERE true ON CONFLICT ("ItemId", "Type") DO UPDATE SET "ConfigHash" = excluded."ConfigHash", "FileVersion" = excluded."FileVersion", "KeepHash" = excluded."KeepHash"
-UPDATE "FerrofinIntroSkipperAnalyzedItems" SET "FileVersion" = ferrofin_json_extract($1, '$."' || "ItemId" || '"') WHERE "FileVersion" IS NULL AND "ItemId" IN (SELECT key FROM ferrofin_json_each($1))
+INSERT INTO "FerrofinIntroSkipperAnalyzedItems" ("ItemId", "Type", "ConfigHash", "FileVersion", "KeepHash") SELECT ferrofin_json_extract(value, '$[0]'), $2, $3, CAST(ferrofin_json_extract(value, '$[1]') AS BIGINT), $4 FROM ferrofin_json_each($1) WHERE true ON CONFLICT ("ItemId", "Type") DO UPDATE SET "ConfigHash" = excluded."ConfigHash", "FileVersion" = excluded."FileVersion", "KeepHash" = excluded."KeepHash"
+UPDATE "FerrofinIntroSkipperAnalyzedItems" SET "FileVersion" = CAST(ferrofin_json_extract($1, '$."' || "ItemId" || '"') AS BIGINT) WHERE "FileVersion" IS NULL AND "ItemId" IN (SELECT key FROM ferrofin_json_each($1))
 UPDATE "FerrofinIntroSkipperAnalyzedItems" SET "KeepHash" = $4 WHERE "Type" = $1 AND "ConfigHash" = $2 AND "ItemId" IN (SELECT value FROM ferrofin_json_each($3))
 INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES ($1, $2) ON CONFLICT ("Key") DO UPDATE SET "Value" = excluded."Value"
 UPDATE "FerrofinIntroSkipperAnalyzedItems" SET "KeepHash" = '' WHERE "KeepHash" IS NULL
 INSERT INTO "FerrofinIntroSkipperAnalyzedItems" ("ItemId", "Type", "ConfigHash") VALUES ($1, $2, $3) ON CONFLICT DO NOTHING
 DELETE FROM "FerrofinIntroSkipperSegments" WHERE "ItemId" IN (SELECT value FROM ferrofin_json_each($1)) AND "Type" = $2 AND "IsUserProvided" = FALSE AND "Source" = $3 RETURNING "ItemId"
 INSERT INTO "FerrofinIntroSkipperSeasonStates" ("SeasonId", "Type", "SettledReanalysisEpisodeIds") VALUES ($1, $2, $3) ON CONFLICT ("SeasonId", "Type") DO UPDATE SET "SettledReanalysisEpisodeIds" = excluded."SettledReanalysisEpisodeIds"
-DELETE FROM "FerrofinIntroSkipperSegments" AS s WHERE "ItemId" IN (SELECT value FROM ferrofin_json_each($1)) AND "Type" IN (SELECT value FROM ferrofin_json_each($2)) AND "IsUserProvided" = FALSE AND NOT ("Source" = $4 AND "Type" IN (SELECT value FROM ferrofin_json_each($3))) AND "Type" NOT IN (SELECT value FROM ferrofin_json_each($5)) AND NOT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSegments" AS u WHERE u."ItemId" = s."ItemId" AND u."Type" = s."Type" AND u."IsUserProvided" = TRUE) RETURNING "ItemId"
-DELETE FROM "FerrofinIntroSkipperAnalyzedItems" WHERE "ItemId" IN (SELECT value FROM ferrofin_json_each($1)) AND "Type" IN (SELECT value FROM ferrofin_json_each($2))
+DELETE FROM "FerrofinIntroSkipperSegments" AS s WHERE "ItemId" IN (SELECT value FROM ferrofin_json_each($1)) AND "Type" IN (SELECT CAST(value AS BIGINT) FROM ferrofin_json_each($2)) AND "IsUserProvided" = FALSE AND NOT ("Source" = $4 AND "Type" IN (SELECT CAST(value AS BIGINT) FROM ferrofin_json_each($3))) AND "Type" NOT IN (SELECT CAST(value AS BIGINT) FROM ferrofin_json_each($5)) AND NOT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSegments" AS u WHERE u."ItemId" = s."ItemId" AND u."Type" = s."Type" AND u."IsUserProvided" = TRUE) RETURNING "ItemId"
+DELETE FROM "FerrofinIntroSkipperAnalyzedItems" WHERE "ItemId" IN (SELECT value FROM ferrofin_json_each($1)) AND "Type" IN (SELECT CAST(value AS BIGINT) FROM ferrofin_json_each($2))
 SELECT ferrofin_json_group_array(DISTINCT "ItemId") FROM "FerrofinIntroSkipperSegments" WHERE "ItemId" IN (SELECT value FROM ferrofin_json_each($1))
 DELETE FROM "FerrofinIntroSkipperSegments" WHERE "ItemId" IN (SELECT value FROM ferrofin_json_each($1)) AND "IsUserProvided" = FALSE
 DELETE FROM "FerrofinIntroSkipperTombstones" WHERE "ItemId" IN (SELECT value FROM ferrofin_json_each($1))
@@ -121,21 +122,22 @@ DELETE FROM "FerrofinIntroSkipperSeasonOverrides" WHERE "SeasonId" IN ($1, $2)
 DELETE FROM "FerrofinIntroSkipperSegments" AS k WHERE k."ItemId" IN ($3, $4) AND k."IsUserProvided" = FALSE AND EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSegments" AS l WHERE l."ItemId" IN ($1, $2) AND l."Type" = k."Type" AND l."IsUserProvided" <> FALSE) AND NOT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSegments" AS u WHERE u."ItemId" IN ($3, $4) AND u."Type" = k."Type" AND u."IsUserProvided" <> FALSE)
 DELETE FROM "FerrofinIntroSkipperSegments" AS l WHERE l."ItemId" IN ($1, $2) AND EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSegments" AS k WHERE k."ItemId" IN ($3, $4) AND k."Type" = l."Type")
 DELETE FROM "FerrofinIntroSkipperAnalyzedItems" AS l WHERE l."ItemId" IN ($1, $2) AND EXISTS (SELECT 1 FROM "FerrofinIntroSkipperAnalyzedItems" AS k WHERE k."ItemId" IN ($3, $4) AND k."Type" = l."Type")
-UPDATE "FerrofinIntroSkipperSeasonStates" AS k SET "Action" = (SELECT l."Action" FROM "FerrofinIntroSkipperSeasonStates" AS l WHERE l."SeasonId" IN ($1, $2) AND l."Type" = k."Type" AND l."Action" <> 0 LIMIT 1) WHERE k."SeasonId" IN ($3, $4) AND k."Action" = 0 AND EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSeasonStates" AS l WHERE l."SeasonId" IN ($1, $2) AND l."Type" = k."Type" AND l."Action" <> 0)
+UPDATE "FerrofinIntroSkipperSeasonStates" AS k SET "Action" = (SELECT l."Action" FROM "FerrofinIntroSkipperSeasonStates" AS l WHERE l."SeasonId" IN ($1, $2) AND l."Type" = k."Type" AND l."Action" <> 0 ORDER BY l."SeasonId" DESC NULLS LAST LIMIT 1) WHERE k."SeasonId" IN ($3, $4) AND k."Action" = 0 AND EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSeasonStates" AS l WHERE l."SeasonId" IN ($1, $2) AND l."Type" = k."Type" AND l."Action" <> 0)
 DELETE FROM "FerrofinIntroSkipperSeasonStates" AS l WHERE l."SeasonId" IN ($1, $2) AND EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSeasonStates" AS k WHERE k."SeasonId" IN ($3, $4) AND k."Type" = l."Type")
 DELETE FROM "FerrofinIntroSkipperSeasonOverrides" WHERE "SeasonId" IN ($1, $2) AND EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSeasonOverrides" WHERE "SeasonId" IN ($3, $4))
 DELETE FROM "FerrofinIntroSkipperSegments" AS u WHERE u."ItemId" = $2 AND EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSegments" AS l WHERE l."ItemId" = $1 AND l."Type" = u."Type")
 UPDATE "FerrofinIntroSkipperSegments" SET "ItemId" = $1 WHERE "ItemId" = $2
 UPDATE "FerrofinIntroSkipperTombstones" SET "ItemId" = $1 WHERE "ItemId" = $2
+UPDATE "FerrofinIntroSkipperAnalyzedItems" SET "ItemId" = $1 WHERE "ItemId" = $2 AND CAST($1 AS TEXT) IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperAnalyzedItems" AS other WHERE other."ItemId" = $1 AND other."ItemId" <> "FerrofinIntroSkipperAnalyzedItems"."ItemId" AND other."Type" = "FerrofinIntroSkipperAnalyzedItems"."Type")
 DELETE FROM "FerrofinIntroSkipperAnalyzedItems" WHERE "ItemId" = $2
+UPDATE "FerrofinIntroSkipperDisabledEpisodes" SET "EpisodeId" = $1 WHERE "EpisodeId" = $2 AND CAST($1 AS TEXT) IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperDisabledEpisodes" AS other WHERE other."EpisodeId" = $1 AND other."EpisodeId" <> "FerrofinIntroSkipperDisabledEpisodes"."EpisodeId" AND other."SeasonId" = "FerrofinIntroSkipperDisabledEpisodes"."SeasonId")
 DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "EpisodeId" = $2
+UPDATE "FerrofinIntroSkipperDisabledEpisodes" SET "SeasonId" = $1 WHERE "SeasonId" = $2 AND CAST($1 AS TEXT) IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperDisabledEpisodes" AS other WHERE other."SeasonId" = $1 AND other."SeasonId" <> "FerrofinIntroSkipperDisabledEpisodes"."SeasonId" AND other."EpisodeId" = "FerrofinIntroSkipperDisabledEpisodes"."EpisodeId")
 DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "SeasonId" = $2
+UPDATE "FerrofinIntroSkipperSeasonStates" SET "SeasonId" = $1 WHERE "SeasonId" = $2 AND CAST($1 AS TEXT) IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSeasonStates" AS other WHERE other."SeasonId" = $1 AND other."SeasonId" <> "FerrofinIntroSkipperSeasonStates"."SeasonId" AND other."Type" = "FerrofinIntroSkipperSeasonStates"."Type")
 DELETE FROM "FerrofinIntroSkipperSeasonStates" WHERE "SeasonId" = $2
+UPDATE "FerrofinIntroSkipperSeasonOverrides" SET "SeasonId" = $1 WHERE "SeasonId" = $2 AND CAST($1 AS TEXT) IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSeasonOverrides" AS other WHERE other."SeasonId" = $1 AND other."SeasonId" <> "FerrofinIntroSkipperSeasonOverrides"."SeasonId")
 DELETE FROM "FerrofinIntroSkipperSeasonOverrides" WHERE "SeasonId" = $2
-UPDATE "FerrofinIntroSkipperSegments" SET "ItemId" = $3 WHERE "ItemId" IN ($1, $2)
-UPDATE "FerrofinIntroSkipperTombstones" SET "ItemId" = $3 WHERE "ItemId" IN ($1, $2)
-DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "EpisodeId" IN ($1, $2)
-DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "SeasonId" IN ($1, $2)
 INSERT INTO "FerrofinIntroSkipperProjectionQueue" ("ItemId", "Version") SELECT $3, 1 FROM "FerrofinIntroSkipperProjectionQueue" WHERE "ItemId" IN ($1, $2) LIMIT 1 ON CONFLICT ("ItemId") DO UPDATE SET "Version" = "FerrofinIntroSkipperProjectionQueue"."Version" + 1, "NextAttemptAt" = NULL
 DELETE FROM "FerrofinIntroSkipperProjectionQueue" WHERE "ItemId" IN ($1, $2)
 UPDATE "FerrofinIntroSkipperProjectionOperations" SET "ItemId" = $3 WHERE "ItemId" IN ($1, $2)
@@ -174,6 +176,7 @@ INSERT INTO "FerrofinPlaylists" ("PlaylistId", "OwnerUserId", "OpenAccess") VALU
 
 # crates/ferrofin-core/src/item_persistence_service.rs
 DELETE FROM "BaseItemProviders" WHERE "ItemId" = $1
+INSERT INTO "BaseItemProviders" ("ItemId", "ProviderId", "ProviderValue") VALUES ($1, $2, $3) ON CONFLICT ("ItemId", "ProviderId") DO UPDATE SET "ProviderValue" = excluded."ProviderValue"
 SELECT "Type" FROM "BaseItems" WHERE "Id" = $1
 DELETE FROM "ItemValuesMap" WHERE "ItemId" = $1
 INSERT INTO "BaseItems" ("Id", "Type", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem", "Name", "SortName", "PresentationUniqueKey", "ParentId", "TopParentId", "CleanName", "DateCreated", "DateModified", "DateLastSaved", "UnratedType", "ChannelId","Genres","Studios","Tags","ProductionLocations","Width","Height","MediaType") VALUES ($1, $2, $3, FALSE, $10, FALSE, FALSE, FALSE, FALSE, $4, $5, $7, $6, $6, $8, $9, CASE WHEN $3 THEN NULL ELSE $9 END, $9, $11, '00000000-0000-0000-0000-000000000000','','','','',0,0,'Unknown')
@@ -190,6 +193,8 @@ UPDATE "BaseItems" SET "Data" = $2 WHERE "Id" = $1 AND "Data" IS NULL
 INSERT INTO "BaseItems" ("Id", "Type", "Name", "SortName", "CleanName", "Path", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem", "ParentId", "TopParentId", "PresentationUniqueKey", "DateCreated", "UnratedType", "ChannelId","Genres","Studios","Tags","ProductionLocations","Width","Height","MediaType") SELECT $2, $3, "Name", "SortName", "CleanName", "Path", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem", "ParentId", $2, $4, "DateCreated", $5, coalesce(nullif("ChannelId",''),'00000000-0000-0000-0000-000000000000'), coalesce("Genres",''),coalesce("Studios",''),coalesce("Tags",''), coalesce("ProductionLocations",''),coalesce("Width",0),coalesce("Height",0), coalesce(nullif("MediaType",''),'Unknown') FROM "BaseItems" WHERE "Id" = $1
 UPDATE "BaseItems" SET "ParentId" = $2 WHERE "ParentId" = $1
 UPDATE "BaseItems" SET "TopParentId" = $2 WHERE "TopParentId" = $1
+UPDATE "AncestorIds" SET "ParentItemId" = $2 WHERE "ParentItemId" = $1 AND CAST($2 AS TEXT) IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "AncestorIds" AS other WHERE other."ParentItemId" = $2 AND other."ParentItemId" <> "AncestorIds"."ParentItemId" AND other."ItemId" = "AncestorIds"."ItemId")
+UPDATE "AncestorIds" SET "ItemId" = $2 WHERE "ItemId" = $1 AND CAST($2 AS TEXT) IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "AncestorIds" AS other WHERE other."ItemId" = $2 AND other."ItemId" <> "AncestorIds"."ItemId" AND other."ParentItemId" = "AncestorIds"."ParentItemId")
 DELETE FROM "BaseItems" WHERE "Id" = $1
 UPDATE "BaseItems" SET "ParentId" = $2, "TopParentId" = $1 WHERE "Id" = $1 AND ("ParentId" IS NULL OR "ParentId" = $3)
 UPDATE "BaseItems" SET "Type" = $3 WHERE "Id" = $1 AND "Type" = $2
@@ -419,6 +424,8 @@ SELECT "Id", "Name", "CleanName", "IsLocked" FROM "BaseItems" WHERE "Type" = $1 
 SELECT DISTINCT "Name" FROM "Peoples" ORDER BY "Name" NULLS FIRST
 INSERT INTO "BaseItems" ("Id","Type","Name","CleanName","SortName","PresentationUniqueKey","Path", "DateCreated","DateModified","DateLastSaved", "IsFolder","IsInMixedFolder", "IsLocked","IsMovie","IsRepeat","IsSeries","IsVirtualItem","UnratedType","ChannelId","Genres","Studios","Tags","ProductionLocations","Width","Height","MediaType") VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8,$8,FALSE,FALSE,FALSE,FALSE,FALSE,FALSE,FALSE,'Other','00000000-0000-0000-0000-000000000000','','','','',0,0,'Unknown') ON CONFLICT DO NOTHING
 UPDATE "BaseItems" SET "Overview" = COALESCE("Overview", (SELECT "Overview" FROM "BaseItems" WHERE "Id" = $1)), "PremiereDate" = COALESCE("PremiereDate", (SELECT "PremiereDate" FROM "BaseItems" WHERE "Id" = $1)), "EndDate" = COALESCE("EndDate", (SELECT "EndDate" FROM "BaseItems" WHERE "Id" = $1)), "ProductionLocations" = COALESCE(NULLIF("ProductionLocations", ''), (SELECT NULLIF("ProductionLocations", '') FROM "BaseItems" WHERE "Id" = $1), '') WHERE "Id" = $2
+UPDATE "UserData" SET "ItemId" = $2 WHERE "ItemId" = $1 AND CAST($2 AS TEXT) IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "UserData" AS other WHERE other."ItemId" = $2 AND other."ItemId" <> "UserData"."ItemId" AND other."UserId" = "UserData"."UserId" AND other."CustomDataKey" = "UserData"."CustomDataKey")
+UPDATE "BaseItemImageInfos" SET "ItemId" = $2 WHERE "ItemId" = $1 AND CAST($2 AS TEXT) IS NOT NULL
 DELETE FROM "UserData" WHERE "ItemId" = $1
 DELETE FROM "BaseItemImageInfos" WHERE "ItemId" = $1
 DELETE FROM "BaseItems" WHERE "Id" = $1
@@ -449,6 +456,7 @@ DELETE FROM "FerrofinPluginOfferedItems" WHERE "PluginId" = $1
 # crates/ferrofin-core/src/scheduled_tasks/library.rs
 UPDATE "BaseItems" SET "LUFS" = $1 WHERE "Id" = $2
 SELECT string_agg("Id", ',') FROM "Peoples" GROUP BY "Name", "PersonType" HAVING COUNT(*) > 1
+UPDATE "PeopleBaseItemMap" SET "PeopleId" = $1 WHERE "PeopleId" = $2 AND CAST($1 AS TEXT) IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "PeopleBaseItemMap" AS other WHERE other."PeopleId" = $1 AND other."PeopleId" <> "PeopleBaseItemMap"."PeopleId" AND other."ItemId" = "PeopleBaseItemMap"."ItemId" AND other."Role" = "PeopleBaseItemMap"."Role")
 DELETE FROM "PeopleBaseItemMap" WHERE "PeopleId" = $1
 DELETE FROM "Peoples" WHERE "Id" = $1
 DELETE FROM "Peoples" WHERE "Id" NOT IN (SELECT DISTINCT "PeopleId" FROM "PeopleBaseItemMap")
