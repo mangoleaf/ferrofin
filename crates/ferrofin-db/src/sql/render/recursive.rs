@@ -2,10 +2,11 @@
 
 use std::ops::Range;
 
+use super::rules::{join_condition, joined_row_by_row};
 use super::statement::{Source, Statement};
 use super::token::Kind;
 
-/// Runs both rules on every query that reads itself.
+/// Runs the rules on every query that reads itself.
 pub(super) fn recursive_queries(statement: &mut Statement<'_>) -> Result<(), String> {
     for open in 0..statement.len() {
         let Some(name) = with_name(statement, open) else {
@@ -24,6 +25,8 @@ pub(super) fn recursive_queries(statement: &mut Statement<'_>) -> Result<(), Str
         }
         if parts.len() - first > 1 {
             one_part(statement, name, open, &parts[first..], &reads[first..])?;
+        } else if let [read] = reads[first].as_slice() {
+            first_join(statement, read);
         }
     }
     Ok(())
@@ -81,6 +84,29 @@ fn bound_starts(statement: &mut Statement<'_>, part: Range<usize>) {
         .collect();
     for bind in binds {
         statement.wrap(bind, "", " COLLATE \"C\"");
+    }
+}
+
+/// Makes PostgreSQL read `t` once for each row of the recursion `x` in
+/// `FROM x JOIN t y ON c`, as SQLite does. An index of `t` has to answer `c`.
+///
+/// PostgreSQL has no statistics of `x`. It expects ten times as many rows as the
+/// recursion starts from, and it takes any list of ids for 200. So it read all of
+/// `"BaseItems"` to find the few rows above one item. Any other join stays as it is.
+fn first_join(statement: &mut Statement<'_>, read: &Source<'_>) {
+    let mut join = read.at + 1;
+    if statement.word(join, "AS") {
+        join += 1;
+    }
+    if statement.name(join).is_some() {
+        join += 1;
+    }
+    if statement.word(read.at.wrapping_sub(1), "FROM")
+        && statement.word(join, "JOIN")
+        && let Some(on) = join_condition(statement, join)
+        && joined_row_by_row(statement, join, on)
+    {
+        statement.replace(join, "CROSS JOIN");
     }
 }
 
@@ -152,7 +178,41 @@ mod tests {
     #[rstest]
     #[case(
         r#"WITH RECURSIVE chain(id, depth) AS (SELECT ?1, 0 UNION ALL SELECT bi."ParentId", c.depth + 1 FROM chain c JOIN "BaseItems" bi ON bi."Id" = c.id) SELECT id FROM chain"#,
-        r#"WITH RECURSIVE chain(id, depth) AS (SELECT $1 COLLATE "C", 0 UNION ALL SELECT bi."ParentId", c.depth + 1 FROM chain c JOIN "BaseItems" bi ON bi."Id" = c.id) SELECT id FROM chain"#
+        r#"WITH RECURSIVE chain(id, depth) AS (SELECT $1 COLLATE "C", 0 UNION ALL SELECT bi."ParentId", c.depth + 1 FROM chain c CROSS JOIN LATERAL (SELECT * FROM "BaseItems" bi WHERE bi."Id" = c.id OFFSET 0) AS bi) SELECT id FROM chain"#
+    )]
+    // Only the first join, and the condition ends where the next part begins.
+    #[case(
+        "WITH RECURSIVE x(a) AS (SELECT b FROM s UNION SELECT u.a FROM x JOIN t AS y ON y.b = x.a JOIN u ON u.b = y.a WHERE u.c = ?) SELECT a FROM x",
+        "WITH RECURSIVE x(a) AS (SELECT b FROM s UNION SELECT u.a FROM x CROSS JOIN LATERAL (SELECT * FROM t AS y WHERE y.b = x.a OFFSET 0) AS y JOIN u ON u.b = y.a WHERE u.c = $1) SELECT a FROM x"
+    )]
+    #[case(
+        "WITH RECURSIVE x(a) AS (SELECT b FROM s UNION SELECT y.a FROM x AS c JOIN t y ON y.b = c.a) SELECT a FROM x",
+        "WITH RECURSIVE x(a) AS (SELECT b FROM s UNION SELECT y.a FROM x AS c CROSS JOIN LATERAL (SELECT * FROM t y WHERE y.b = c.a OFFSET 0) AS y) SELECT a FROM x"
+    )]
+    // Any other keeps its text: another table first, another join, no `ON`, no alias.
+    #[case(
+        "WITH RECURSIVE x(a) AS (SELECT b FROM s UNION SELECT y.a FROM t AS y JOIN x ON y.b = x.a) SELECT a FROM x",
+        "WITH RECURSIVE x(a) AS (SELECT b FROM s UNION SELECT y.a FROM t AS y JOIN x ON y.b = x.a) SELECT a FROM x"
+    )]
+    #[case(
+        "WITH RECURSIVE x(a) AS (SELECT b FROM s UNION SELECT y.a FROM x LEFT JOIN t AS y ON y.b = x.a) SELECT a FROM x",
+        "WITH RECURSIVE x(a) AS (SELECT b FROM s UNION SELECT y.a FROM x LEFT JOIN t AS y ON y.b = x.a) SELECT a FROM x"
+    )]
+    #[case(
+        "WITH RECURSIVE x(a) AS (SELECT b FROM s UNION SELECT y.a FROM x INNER JOIN t AS y ON y.b = x.a) SELECT a FROM x",
+        "WITH RECURSIVE x(a) AS (SELECT b FROM s UNION SELECT y.a FROM x INNER JOIN t AS y ON y.b = x.a) SELECT a FROM x"
+    )]
+    #[case(
+        "WITH RECURSIVE x(a) AS (SELECT b FROM s UNION SELECT y.a FROM x, t AS y WHERE y.b = x.a) SELECT a FROM x",
+        "WITH RECURSIVE x(a) AS (SELECT b FROM s UNION SELECT y.a FROM x, t AS y WHERE y.b = x.a) SELECT a FROM x"
+    )]
+    #[case(
+        "WITH RECURSIVE x(a) AS (SELECT b FROM s UNION SELECT t.a FROM x JOIN t ON t.b = x.a) SELECT a FROM x",
+        "WITH RECURSIVE x(a) AS (SELECT b FROM s UNION SELECT t.a FROM x JOIN t ON t.b = x.a) SELECT a FROM x"
+    )]
+    #[case(
+        "WITH RECURSIVE x(a) AS (SELECT b FROM s UNION SELECT t.a FROM x JOIN t WHERE t.b = x.a) SELECT a FROM x",
+        "WITH RECURSIVE x(a) AS (SELECT b FROM s UNION SELECT t.a FROM x JOIN t WHERE t.b = x.a) SELECT a FROM x"
     )]
     // Not a bind that starts no recursion, nor one inside an expression.
     #[case(
