@@ -1948,6 +1948,82 @@ async fn paging_limits_and_reports_total() {
     assert_eq!(result.total_record_count, 5);
 }
 
+/// Rows that tie on every sort key come in an order of the database's own, so
+/// a page has to cut the same order as the page before it: every row comes
+/// once, in a plain list as in a grouped one. PostgreSQL also sorts
+/// and joins a large table with other plans than a handful of rows.
+#[tokio::test]
+async fn pages_of_tied_rows_hold_every_row_once() {
+    const ROWS: usize = 20_001;
+    // The last page holds one row.
+    const PAGE: usize = 4_000;
+    let db = test_db().await;
+    let mut library = item(
+        Uuid::from_u128(0xA01),
+        BaseItemKind::CollectionFolder,
+        "Films",
+    );
+    library.id = library.id.to_uppercase();
+    let persist = FerrofinItemPersistenceService::new(db.clone());
+    persist
+        .save_items(std::slice::from_ref(&library))
+        .await
+        .expect("library");
+    let ids: Vec<String> = (0..ROWS)
+        .map(|n| ferrofin_db::store::guid_to_db(Uuid::from_u128(0xA_0000 + n as u128)))
+        .collect();
+    // Every row has the same `SortName`, and one in sixteen no rating.
+    sql::query(
+        r#"INSERT INTO "BaseItems" ("Id", "Type", "Name", "SortName", "CommunityRating",
+             "PresentationUniqueKey", "TopParentId", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie",
+             "IsRepeat", "IsSeries", "IsVirtualItem")
+           SELECT value, ?2, 'Same', 'same', CASE WHEN value LIKE '%3' THEN NULL ELSE 5.0 END,
+             value, ?3, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE
+           FROM json_each(?1)"#,
+    )
+    .bind(serde_json::to_string(&ids).expect("ids"))
+    .bind(type_name(BaseItemKind::Movie))
+    .bind(&library.id)
+    .execute(db.writer())
+    .await
+    .expect("seed");
+    // Only a user's list is grouped.
+    let user = seed_user_who_sees_everything(&db, Uuid::from_u128(0xA00)).await;
+    let user = Some(Arc::new(user));
+    let repository = repo(&db);
+    let by_name = vec![(ItemSortBy::SortName, SortOrder::Ascending)];
+    let by_rating = vec![(ItemSortBy::CommunityRating, SortOrder::Descending)];
+    for (user, order_by) in [
+        (None, by_name.clone()),
+        (None, by_rating.clone()),
+        (user.clone(), by_name),
+        (user, by_rating),
+    ] {
+        let mut seen = std::collections::HashSet::new();
+        for start in (0..ROWS).step_by(PAGE) {
+            let page = repository
+                .get_items(&InternalItemsQuery {
+                    user: user.clone(),
+                    recursive: true,
+                    include_item_types: vec![BaseItemKind::Movie],
+                    order_by: order_by.clone(),
+                    start_index: i32::try_from(start).ok(),
+                    limit: i32::try_from(PAGE).ok(),
+                    enable_total_record_count: true,
+                    ..Default::default()
+                })
+                .await
+                .expect("page");
+            assert_eq!(page.total_record_count, 20_001);
+            assert_eq!(page.items.len(), PAGE.min(ROWS - start), "{order_by:?}");
+            for row in page.items {
+                assert!(seen.insert(row.id.clone()), "{} came twice", row.id);
+            }
+        }
+        assert_eq!(seen.len(), ROWS, "{order_by:?}");
+    }
+}
+
 /// The versions of a film are its version menu, in the order their rows were
 /// added. An edit of one must not move it to the end, as it does on PostgreSQL
 /// for a statement that names no order.
