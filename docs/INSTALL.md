@@ -10,7 +10,7 @@ Jellyfin's own apt repository.
 | `/usr/bin/ferrofin-server` | the binary (the `.deb` puts it here) |
 | `/etc/ferrofin/config.toml` | configuration ([`docs/CONFIG.md`](CONFIG.md)); a conffile, never overwritten on upgrade |
 | `/lib/systemd/system/ferrofin.service` | the unit ([`contrib/systemd/ferrofin.service`](../contrib/systemd/ferrofin.service)) |
-| `/var/lib/ferrofin` | `jellyfin.db`, `cache/` (transcodes), `log/`, `plugins/`, `config/` |
+| `/var/lib/ferrofin` | the database (`ferrofin.db`, or the `jellyfin.db` you brought from Jellyfin), `cache/` (transcodes), `log/`, `plugins/`, `config/` |
 | `/usr/lib/jellyfin-ffmpeg/` | jellyfin-ffmpeg (`ffmpeg`, `ffprobe`), from the `jellyfin-ffmpeg8` package |
 | `/usr/share/jellyfin/web/` | jellyfin-web's built client, from the `jellyfin-web` package, served at `/web` |
 
@@ -276,6 +276,12 @@ the adopted database: Jellyfin is not guaranteed to open it. To take what you di
 Ferrofin back to Jellyfin, export it ([Export to Jellyfin](EXPORT.md)).
 See [`docs/UPGRADING.md`](UPGRADING.md).
 
+## PostgreSQL instead of SQLite
+
+Ferrofin keeps its database in a SQLite file in `/var/lib/ferrofin`, which needs no setup. To use a
+PostgreSQL server of your own instead, for a new install or one you already have, follow
+[Running on PostgreSQL](POSTGRESQL.md).
+
 ## Upgrading
 
 Install the new `.deb` the same way; a running server is restarted by the package, and
@@ -283,7 +289,8 @@ Install the new `.deb` the same way; a running server is restarted by the packag
 replace the binary in `/usr/local/bin` and `systemctl restart ferrofin`.
 
 Ferrofin's own migrations run on start. A database that a newer version has migrated may
-not open under an older one, so back up `jellyfin.db` before a major upgrade. `apt-get
+not open under an older one, so back up the database before a major upgrade; on PostgreSQL, make a
+[dump](POSTGRESQL.md#backups) before every upgrade. `apt-get
 remove` keeps `/etc/ferrofin` and `/var/lib/ferrofin`; `apt-get purge` removes the
 configuration and still leaves `/var/lib/ferrofin` (the database and the pre-adoption
 Jellyfin backup) for you to delete by hand.

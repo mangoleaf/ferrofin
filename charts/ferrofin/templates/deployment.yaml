@@ -72,9 +72,15 @@ spec:
               containerPort: 7359
               protocol: UDP
             {{- end }}
-          {{- with .Values.ferrofin.env }}
+          {{- $database := include "ferrofin.databaseEnv" . }}
+          {{- if or $database .Values.ferrofin.env }}
           env:
+            {{- with $database }}
+            {{- . | nindent 12 }}
+            {{- end }}
+            {{- with .Values.ferrofin.env }}
             {{- toYaml . | nindent 12 }}
+            {{- end }}
           {{- end }}
           {{- if or .Values.ferrofin.config .Values.ferrofin.envFrom }}
           envFrom:
@@ -107,6 +113,9 @@ spec:
             - name: config
               mountPath: {{ .Values.persistence.config.mountPath }}
             {{- end }}
+            {{- with include "ferrofin.databaseVolumeMounts" . | trim }}
+            {{- . | nindent 12 }}
+            {{- end }}
             {{- with .Values.volumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -118,6 +127,9 @@ spec:
         {{- else }}
         - name: config
           emptyDir: {}
+        {{- end }}
+        {{- with include "ferrofin.databaseVolumes" . | trim }}
+        {{- . | nindent 8 }}
         {{- end }}
         {{- with .Values.volumes }}
         {{- toYaml . | nindent 8 }}

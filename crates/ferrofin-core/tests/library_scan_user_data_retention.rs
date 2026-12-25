@@ -12,16 +12,18 @@
 //!   its history; the file coming back at its path recovers it.
 //! - A part or version released from a pruned owner keeps its row, and so
 //!   its history in place; only the pruned owner's history is detached.
+//! - A deletion while a scan runs detaches history the next scan gives back.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use ferrofin_core::file_system::FerrofinFileSystem;
 use ferrofin_core::item_type_lookup::{ItemTypeLookup, derive_item_id, stored_type_name};
 use ferrofin_core::{
     FerrofinItemPersistenceService, FerrofinItemRepository, FerrofinServerApplicationPaths,
     FerrofinServerConfigurationManager, FerrofinUserDataManager, FerrofinVirtualFolderManager,
-    LibraryScanner,
+    LibraryScanner, ScanCancel, ScanRun,
 };
 use ferrofin_db::Database;
 use ferrofin_db::PLACEHOLDER_ITEM_ID;
@@ -34,9 +36,11 @@ use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
 use ferrofin_traits::configuration::ServerConfigurationManager;
-use ferrofin_traits::library::{UserDataManager as _, VirtualFolderManager};
+use ferrofin_traits::library::{ScanTarget, UserDataManager as _, VirtualFolderManager};
 use ferrofin_traits::options::InternalItemsQuery;
 use ferrofin_traits::persistence::{ItemPersistenceService as _, ItemRepository as _};
+use ferrofin_traits::providers::MetadataRefreshOptions;
+use rstest::rstest;
 use uuid::Uuid;
 
 /// One movie library over a temporary media folder, scanned by a real
@@ -697,4 +701,79 @@ async fn the_first_touched_scan_after_a_restart_sweeps() {
         !recovered.is_empty() && recovered.iter().all(|(_, count)| *count == 3),
         "{recovered:?}"
     );
+}
+
+/// Two films are deleted when a running scan reports `percent`: Alpha with its file,
+/// and Gamma, whose file stays. The scan waits there until both are gone, or goes on
+/// beside the deletion. After one more scan, of Gamma's folder, Alpha's history is on
+/// Beta, which has the same TMDB id, and Gamma's is on Gamma again. The first scan
+/// runs its closing passes from 96 on. At 100 it has one step left: to give detached
+/// history back.
+#[rstest]
+#[case::while_it_walks(1.0)]
+#[case::while_it_closes(97.0)]
+#[case::while_it_gives_back(100.0)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deletion_beside_a_running_scan_loses_no_history(
+    #[case] percent: f64,
+    #[values(true, false)] the_scan_waits: bool,
+) {
+    let f = Fixture::movies(&["A/Alpha.mkv", "B/Beta.mkv", "C/Gamma.mkv"]).await;
+    f.scanner.scan_all().await.unwrap();
+    let [alpha, beta, gamma] = [
+        f.row("A/Alpha.mkv").await.id,
+        f.row("B/Beta.mkv").await.id,
+        f.row("C/Gamma.mkv").await.id,
+    ];
+    let [alpha_id, beta_id, gamma_id] =
+        [&alpha, &beta, &gamma].map(|id| Uuid::parse_str(id).unwrap());
+    for id in [alpha_id, beta_id] {
+        f.store.save_provider_id(id, "Tmdb", "603").await.unwrap();
+    }
+    let user = seed_user(&f.db).await;
+    play(&f.db, alpha_id, user, 3, 33, "2026-03-01").await;
+    play(&f.db, gamma_id, user, 5, 55, "2026-03-02").await;
+
+    let deletion = Arc::new(Mutex::new(None));
+    let report = {
+        let (deletion, store) = (deletion.clone(), f.store.clone());
+        let (file, runtime) = (f.path("A/Alpha.mkv"), tokio::runtime::Handle::current());
+        move |at: f64| {
+            let mut deletion = deletion.lock().unwrap();
+            if at < percent || deletion.is_some() {
+                return;
+            }
+            std::fs::remove_file(&file).unwrap();
+            let store = store.clone();
+            let delete = async move { store.delete_items(&[alpha_id, gamma_id]).await };
+            let delete = runtime.spawn(delete);
+            let end = Instant::now() + Duration::from_secs(30);
+            tokio::task::block_in_place(|| {
+                while the_scan_waits && !delete.is_finished() {
+                    assert!(Instant::now() < end, "the deletion waits for the scan");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            *deletion = Some(delete);
+        }
+    };
+    let options = MetadataRefreshOptions::default();
+    let cancel = ScanCancel::new();
+    let run = ScanRun::new(&options, &options, &cancel).with_progress(&report);
+    f.scanner.scan_target(&ScanTarget::All, run).await.unwrap();
+    let deletion = deletion.lock().unwrap().take();
+    let deleted = deletion.expect("the scan got there").await.unwrap();
+    assert_eq!(deleted.unwrap().len(), 2);
+
+    f.scanner.scan_paths(&[f.path("C")]).await.unwrap();
+    for (id, count) in [(&beta, 3), (&gamma, 5)] {
+        let history = history_on(&f, id, user).await;
+        assert!(
+            !history.is_empty() && history.iter().all(|(_, played)| *played == count),
+            "{id}: {history:?}"
+        );
+    }
+    assert_eq!(f.all_snapshots().await, 0, "every snapshot is consumed");
+    let detached = history_on(&f, PLACEHOLDER_ITEM_ID, user).await;
+    assert_eq!(detached, Vec::new(), "no history is left behind");
 }

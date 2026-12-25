@@ -88,8 +88,12 @@ async fn run(pool: &PgPool, migrator: &Migrator, timeout: Duration, pause: Durat
     let options = with_lock_timeout(&pool.connect_options(), timeout).disable_statement_logging();
     for attempt in 1.. {
         let mut conn = options.connect().await?;
-        refuse_foreign_tables(&mut conn).await?;
-        let result = migrator.run(&mut conn).await;
+        let result = match refuse_foreign_tables(&mut conn).await {
+            Ok(()) => migrator.run(&mut conn).await,
+            // It reads sqlx's own table, whose lock is waited for like the others.
+            Err(DbError::Sqlx(error)) => Err(MigrateError::Execute(error)),
+            Err(refused) => return Err(refused),
+        };
         // The server ends the session either way.
         conn.close().await.ok();
         let Err(error) = result else {
@@ -259,6 +263,35 @@ mod tests {
             .fetch_one(pool)
             .await
             .expect("applied migrations")
+    }
+
+    /// Another session holds sqlx's own table, which is read before the
+    /// migrations start, for longer than one try.
+    #[tokio::test]
+    async fn a_lock_on_the_migrations_table_is_waited_for_too() {
+        const WAIT: Duration = Duration::from_millis(100);
+        let Some(server) = TestServer::from_env() else {
+            return;
+        };
+        let database = server.migrated().await;
+        let pools = database.connect().await;
+        let mut holder = pools.write.acquire().await.expect("connection");
+        sqlx::raw_sql("BEGIN; LOCK TABLE _sqlx_migrations")
+            .execute(&mut *holder)
+            .await
+            .expect("lock");
+
+        let migrator = later("SELECT 1");
+        let ending = async {
+            tokio::time::sleep(WAIT * 3).await;
+            sqlx::query("ROLLBACK")
+                .execute(&mut *holder)
+                .await
+                .expect("free the lock");
+        };
+        let (result, ()) = tokio::join!(run(&pools.write, &migrator, WAIT, WAIT), ending);
+        result.expect("applied on a later try");
+        assert!(applied(&pools.read).await);
     }
 
     /// The previous version reads a table in a transaction for longer than one

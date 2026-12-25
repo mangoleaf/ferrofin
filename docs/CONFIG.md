@@ -43,8 +43,7 @@ told the key to use (`tvdb_subscriber_pin`). A number or on/off variable whose v
 parse (`FERROFIN_PORT=80g`) is ignored with a warning naming it, so what it would outrank
 applies, and a blank one counts as unset; the rows that say so (`FERROFIN_DB_POOL`,
 `FERROFIN_DB_STATEMENT_CACHE`, the cache lifetimes, `FERROFIN_TRICKPLAY_CONCURRENCY`, the login
-backoff's numbers, the [database](#database) settings but the port) stop the server on a bad value
-instead.
+backoff's numbers, the [database](#database) settings) stop the server on a bad value instead.
 
 The file is `--config`, else `FERROFIN_CONFIG_FILE` (blank counts as unset), else `config.toml` in the data directory
 that `--data-dir`, `FERROFIN_DATA_DIR` or the default location names, in that order. A
@@ -187,10 +186,11 @@ held for the life of the process, so they need the process itself to restart:
 - `metrics_scan_duration_buckets` (the metrics pipeline is set up once per process).
 
 When one of them has changed, the in-process restart keeps its current value and logs a warning
-naming it. When `config.toml` no longer loads (a syntax error, an invalid value), the in-process
-restart logs an error naming the file and comes back on the configuration it was running; at a
-process start the same file stops the server. Environment variables and flags are read from the
-process, so a change to one applies only when the process restarts.
+naming it. When `config.toml` no longer loads (a syntax error, an invalid value), or would take a
+server that ran on PostgreSQL [back to SQLite](#copying-the-database-to-postgresql-and-back), the
+in-process restart logs an error naming the file and comes back on the configuration it was
+running; at a process start the same file stops the server. Environment variables and flags are
+read from the process, so a change to one applies only when the process restarts.
 
 ### Saving from the web
 
@@ -372,7 +372,8 @@ This is for accounts whose password Ferrofin keeps. One that signs in through
 ## Database
 
 Ferrofin runs on a SQLite file in the data directory, and that needs no setting here. The settings
-below are for running it on a PostgreSQL server, version 17 or later. Name an empty database: the
+below are for running it on a PostgreSQL server, version 17 or later; [PostgreSQL](POSTGRESQL.md) has
+the steps, from creating the database to every start error. Name an empty database: the
 server creates its tables there and starts as a new server. One that has been set up before needs
 [its database copied there](#copying-the-database-to-postgresql-and-back) first: it does not start on
 a database without a user, and says what to do instead.
@@ -389,8 +390,8 @@ a restart.
 | Variable | Default | Purpose |
 |---|---|---|
 | `FERROFIN_DATABASE_BACKEND` | `sqlite` | The database to run on: `sqlite` or `postgres`. Also `--database-backend`. |
-| `FERROFIN_DATABASE_HOST` | none | Host name or address of the PostgreSQL server; `postgres` needs it. Also `--database-host`. |
-| `FERROFIN_DATABASE_PORT` | `5432` | Port of the PostgreSQL server. A value that is no port is ignored with a warning: Kubernetes sets this variable to a URL when a Service is named `ferrofin-database`. Also `--database-port`. |
+| `FERROFIN_DATABASE_HOST` | none | Host name or address of the PostgreSQL server, or the directory of its Unix socket; `postgres` needs it. Also `--database-host`. |
+| `FERROFIN_DATABASE_PORT` | `5432` | Port of the PostgreSQL server, `1` to `65535`. A value that starts with `tcp://` is ignored with a warning, since Kubernetes sets this variable to such a URL when a Service is named `ferrofin-database`; any other that is no port number stops the server. Also `--database-port`. |
 | `FERROFIN_DATABASE_USER` | none | The PostgreSQL user to connect as; `postgres` needs it. Also `--database-user`. |
 | `FERROFIN_DATABASE_NAME` | none | Name of the database on the PostgreSQL server; `postgres` needs it. Also `--database-name`. |
 | `FERROFIN_DATABASE_PASSWORD` | none | The PostgreSQL user's password, taken exactly as written. It has no flag, since every user of the host can read a command line, and it is never logged or reported. |
@@ -399,11 +400,12 @@ a restart.
 | `FERROFIN_DATABASE_SSL_ROOT_CERT` | none | A PEM file with a certificate authority to trust for the PostgreSQL server's certificate, besides those of the operating system (libpq's `sslrootcert` trusts only the file's). `disable` and `prefer` check no certificate, so the server logs a warning when it is set with one of them. Also `--database-ssl-root-cert`. |
 
 A blank value counts as unset. The server stops, naming the setting, on an unknown backend or TLS
-mode, on any other of these settings while the backend is `sqlite`, on a missing host, user or
-name while it is `postgres`, and on a password and a password file both set. With `postgres` it also
-stops while one of these variables of PostgreSQL's own clients is in its environment (`PGHOST`,
-`PGHOSTADDR`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`, `PGSSLROOTCERT`,
-`PGSSLCERT`, `PGSSLKEY`, `PGAPPNAME`, `PGOPTIONS`): they would change the connection unseen.
+mode, on a port that is no number from `1` to `65535`, on any other of these settings while the
+backend is `sqlite`, on a missing host, user or name while it is `postgres`, and on a password and a
+password file both set. With `postgres` it also stops while one of these variables of PostgreSQL's
+own clients is in its environment (`PGHOST`, `PGHOSTADDR`, `PGPORT`, `PGUSER`, `PGPASSWORD`,
+`PGDATABASE`, `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT`, `PGSSLKEY`, `PGAPPNAME`, `PGOPTIONS`): they
+would change the connection unseen.
 
 The user needs the right to create tables in the database, whose encoding has to be `UTF8`.
 The PostgreSQL server has to be up first: when it does not answer at the start, Ferrofin exits with an
@@ -455,6 +457,12 @@ them.
   the new database first: that adds an administrator. It never replaces a SQLite file. After a copy
   to PostgreSQL the old file is still in the data directory, and reading it can leave a `-wal` and a
   `-shm` file beside it; move all of them away before you copy back.
+- **A server that ran on PostgreSQL does not start on SQLite by mistake.** It leaves the file
+  `ferrofin-on-postgresql` in the data directory. While that file is there, a server without the
+  `[database]` settings, which would use the old SQLite database or make a new one, does not start
+  and says why, and the command does not copy the old database to PostgreSQL again. A finished copy
+  back to SQLite removes the file. Delete it yourself only to use the old SQLite database as it is,
+  without anything that was done on PostgreSQL.
 - **It refuses what the target cannot hold** before it copies anything, and names the table, the
   column and the first row: text with a NUL character for PostgreSQL, a `NaN` for SQLite, a value of
   the wrong type. Of a reference to a row that does not exist it names the table, and SQLite's
@@ -479,10 +487,19 @@ them.
   so does a restore of a backup. Without them a list of a large library can take longer than a
   minute. If that fails the command says so; the copy is good all the same, and PostgreSQL collects
   them by itself within minutes.
-- Run it as the user the server runs as, who then owns the new SQLite file.
+- Run it as the user the server runs as, who then owns the new SQLite file. Only the owner can
+  read or write that file, since it holds password hashes and tokens. After a copy as another user
+  (with `sudo`, say, or in a container that runs as root), give the file to the server's user with
+  `chown` before you start the server.
 
 Only the database is copied. Everything else, such as artwork and settings files, stays in the data
 directory, which the server needs with either database.
+
+To go back to Jellyfin you need no copy: [`export-jellyfin`](EXPORT.md#with-the-database-on-postgresql)
+reads a database on PostgreSQL itself. On either database it leaves `config.toml` out of the
+directory it makes for Jellyfin, and the settings and stored data of the plugins that Jellyfin has no
+version of (Single Sign-On, WASM plugins): Jellyfin could not read them, and they can hold passwords
+and keys.
 
 ### Backups on PostgreSQL
 

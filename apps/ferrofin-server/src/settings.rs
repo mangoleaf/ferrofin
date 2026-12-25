@@ -1674,7 +1674,10 @@ pub static SETTINGS: &[SettingSpec] = &[
         env_read: EnvRead::Parsed(parses::<u16>),
         flag: Some("--database-port"),
         label: "PostgreSQL port",
-        kind: PORT,
+        kind: SettingKind::Integer {
+            min: 1,
+            max: 65_535,
+        },
         default: "5432",
         description: "Port of the PostgreSQL server.",
         running: |c| json!(c.database.port),
@@ -2458,7 +2461,7 @@ fn report(
     }
 }
 
-mod save;
+pub(crate) mod save;
 
 #[cfg(test)]
 mod tests;

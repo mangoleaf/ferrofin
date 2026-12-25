@@ -18,7 +18,10 @@ use ferrofin_db::DbError;
 use ferrofin_db::copy::{CopyReport, Existing};
 use ferrofin_db::postgres::setting;
 
-use crate::config::{Config, DatabaseBackend, DatabaseFlags, DatabaseSettings, Env, EnvProvider};
+use crate::config::{
+    Config, DatabaseBackend, DatabaseFlags, DatabaseSettings, Env, EnvProvider, invalid_port,
+};
+use crate::last_backend;
 
 /// The `database` subcommand's arguments.
 #[derive(Debug, Clone, clap::Args)]
@@ -171,6 +174,7 @@ async fn copy(config: &Config, args: &CopyArgs) -> anyhow::Result<()> {
     let (file, server) = (path.display().to_string(), "the PostgreSQL database");
     match args.to {
         CopyTarget::Postgres => {
+            last_backend::refuse_sqlite(config)?;
             anyhow::ensure!(path.is_file(), "there is no database at {file}");
             let target = target.postgres().map_err(|error| in_target_names(&error))?;
             crate::export_cmd::refuse_running(config).await?;
@@ -201,6 +205,7 @@ async fn copy(config: &Config, args: &CopyArgs) -> anyhow::Result<()> {
                 .await
                 .with_context(|| format!("could not copy {server} to {file}"))?;
             print!("{}", summary(&report, server, &file));
+            last_backend::forget(config)?;
             println!("To run on the copy, remove the [database] settings, then start the server.");
         }
     }
@@ -262,13 +267,10 @@ fn target(args: &CopyArgs, env: &dyn Env) -> anyhow::Result<DatabaseSettings> {
     if args.to_password_file.is_some() {
         target.password_file = args.to_password_file;
     }
-    // The server ignores it with a warning, since Kubernetes sets its variable;
-    // nothing sets this one, and a copy to another server's port is no default.
-    anyhow::ensure!(
-        !env.invalid.get(),
-        "invalid {}: expected a port number",
-        target_name("port")
-    );
+    // The server ignores Kubernetes' `tcp://…` in its port variable with a
+    // warning. Kubernetes does not set this one, and the port to fall back to
+    // could be another server's.
+    anyhow::ensure!(!env.invalid.get(), in_target_names(&invalid_port()));
     target.check().map_err(|error| in_target_names(&error))?;
     Ok(target)
 }
@@ -418,10 +420,13 @@ mod tests {
             "FERROFIN_DATABASE_TO_PASSWORD and --to-password-file \
              (FERROFIN_DATABASE_TO_PASSWORD_FILE) are both set: set only one"
         );
-        assert_eq!(
-            refusal(&complete, &[("FERROFIN_DATABASE_TO_PORT", "u:hunter2@db")]),
-            "invalid --to-port (FERROFIN_DATABASE_TO_PORT): expected a port number"
-        );
+        for port in ["u:hunter2@db", "tcp://10.0.0.5:5432", "0"] {
+            assert_eq!(
+                refusal(&complete, &[("FERROFIN_DATABASE_TO_PORT", port)]),
+                "invalid --to-port (FERROFIN_DATABASE_TO_PORT): expected a port number from 1 to \
+                 65535"
+            );
+        }
         assert!(
             refusal(&with(&["--to-ssl-mode", "maybe"]), &[]).starts_with(
                 "invalid --to-ssl-mode (FERROFIN_DATABASE_TO_SSL_MODE): expected one of disable"

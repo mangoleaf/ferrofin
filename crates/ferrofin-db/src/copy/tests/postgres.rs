@@ -15,6 +15,7 @@ use crate::test_support::postgres::{TestDatabase, TestServer};
 use crate::{Database, JELLYFIN_GENERATIONS, repair_markers};
 
 mod archive;
+mod export;
 
 const BUILD: &str = "v0.0.0-test";
 

@@ -27,6 +27,7 @@ pub mod database_cmd;
 mod encoding_options;
 mod existing_database;
 pub mod export_cmd;
+mod last_backend;
 pub mod listen;
 mod log_file;
 mod log_lines;
@@ -322,9 +323,10 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
 /// filter and format, the scan-duration histogram buckets) keeps its running
 /// value, with a warning naming each such setting that changed
 /// ([`Config::for_restart`]). A reload that fails (a `config.toml` that no
-/// longer parses or validates) is logged as an error naming the file, and the
-/// next lifetime runs on the configuration this one ran on: a server with no
-/// supervisor must not stop over an edit. A cold boot still fails fast, in
+/// longer parses or validates, or one that takes a server on PostgreSQL back to
+/// SQLite) is logged as an error naming the file, and the next lifetime runs on
+/// the configuration this one ran on: a server with no supervisor must not stop
+/// over an edit. A cold boot still fails fast, in
 /// `main`, before this is called.
 ///
 /// # Errors
@@ -394,11 +396,16 @@ async fn run_lifetimes(
 
 /// The configuration the next in-process lifetime runs on: `reloaded`, with
 /// what the process holds for its life kept at its running value
-/// ([`Config::for_restart`]); or `running` again when the reload failed.
+/// ([`Config::for_restart`]); or `running` again when the reload failed, or would
+/// take a server off PostgreSQL that [`last_backend`] keeps there.
 fn next_lifetime_config(running: &Config, reloaded: anyhow::Result<Config>) -> Config {
-    match reloaded {
-        Ok(reloaded) => {
-            let (next, kept) = running.for_restart(reloaded);
+    let usable = reloaded.and_then(|reloaded| {
+        let (next, kept) = running.for_restart(reloaded);
+        last_backend::refuse_sqlite(&next)?;
+        Ok((next, kept))
+    });
+    match usable {
+        Ok((next, kept)) => {
             tracing::info!(
                 path = %next.config_file.display(),
                 config_file_found = next.config_file_found,
@@ -418,7 +425,7 @@ fn next_lifetime_config(running: &Config, reloaded: anyhow::Result<Config>) -> C
             tracing::error!(
                 path = %running.config_file.display(),
                 error = format!("{error:#}"),
-                "the configuration could not be loaded again; restarting on the one already running"
+                "the new configuration cannot be used; restarting on the one already running"
             );
             running.clone()
         }
@@ -685,6 +692,8 @@ async fn serve_once(
     metrics: &mut Option<ProcessMetrics>,
     signals: &Signals,
 ) -> anyhow::Result<bool> {
+    // Before anything is changed: a scheduled restore would replace the SQLite database.
+    last_backend::refuse_sqlite(config)?;
     // Process-wide SQLite setup must precede every open, the restore and the
     // existing-database check below included.
     ferrofin_db::init_sqlite();

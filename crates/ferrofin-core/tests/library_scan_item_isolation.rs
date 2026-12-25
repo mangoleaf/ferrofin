@@ -44,6 +44,7 @@ struct Fixture {
     db: Database,
     shows: PathBuf,
     movies: PathBuf,
+    libraries: Arc<dyn VirtualFolderManager>,
     scanner: LibraryScanner,
     notifier: Arc<LibraryChangedNotifier>,
     changes: Arc<Mutex<Vec<serde_json::Value>>>,
@@ -67,23 +68,8 @@ impl Fixture {
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
                 .with_item_store(persistence.clone()),
         );
-        for (name, kind, path) in [
-            ("Shows", CollectionTypeOptions::tvshows, &shows),
-            ("Movies", CollectionTypeOptions::movies, &movies),
-        ] {
-            vf.add_virtual_folder(
-                name,
-                Some(kind),
-                &LibraryOptions {
-                    path_infos: vec![MediaPathInfo {
-                        path: path.to_string_lossy().into_owned(),
-                    }],
-                    ..LibraryOptions::default()
-                },
-            )
-            .await
-            .expect("add library");
-        }
+        add_library(&vf, "Shows", CollectionTypeOptions::tvshows, &shows).await;
+        add_library(&vf, "Movies", CollectionTypeOptions::movies, &movies).await;
         let items: Arc<dyn ItemRepository> = Arc::new(FerrofinItemRepository::new(
             db.clone(),
             Arc::new(ItemTypeLookup::new()),
@@ -111,7 +97,8 @@ impl Fixture {
             Arc::clone(&events) as Arc<dyn EventManager>,
             std::time::Duration::from_secs(3600),
         ));
-        let scanner = LibraryScanner::new(vf, Arc::new(FerrofinFileSystem::new()), persistence)
+        let files = Arc::new(FerrofinFileSystem::new());
+        let scanner = LibraryScanner::new(Arc::clone(&vf), files, persistence)
             .with_items(items)
             .with_localization(Arc::new(LocalizationManager::new("US")))
             .with_rating_resolver(visibility)
@@ -123,6 +110,7 @@ impl Fixture {
             db,
             shows,
             movies,
+            libraries: vf,
             scanner,
             notifier,
             changes,
@@ -172,6 +160,33 @@ impl Fixture {
             .unwrap_or_else(|err| panic!("{sql}: {err}"));
     }
 
+    /// The libraries recorded as gone over by this build.
+    async fn recorded(&self) -> Vec<String> {
+        sql::query_scalar(
+            r#"SELECT b."Name" FROM "BaseItems" b JOIN "FerrofinMeta" m
+                 ON m."Key" = 'library_scanned_by:' || b."Id" ORDER BY b."Name""#,
+        )
+        .fetch_all(self.db.pool())
+        .await
+        .expect("recorded")
+    }
+
+    /// Leaves the rows as an older build does, which recorded no scan.
+    async fn forget_the_scans(&self) {
+        self.run(r#"DELETE FROM "FerrofinMeta" WHERE "Key" LIKE 'library_scanned_by:%'"#)
+            .await;
+    }
+
+    /// Makes the next scans refresh the row named `name`, and fail to.
+    async fn refuse_to_save(&self, name: &str) {
+        self.run(&format!(
+            r#"UPDATE "BaseItems" SET "DateLastRefreshed" = NULL WHERE "Name" = '{name}'"#
+        ))
+        .await;
+        let stored = format!(r#"OLD."Name" = '{name}'"#);
+        refuse_writes(&self.db, r#"UPDATE ON "BaseItems""#, &stored).await;
+    }
+
     /// A stored value the row decoder rejects, on the `kind` row of the
     /// series `show`. The scan upsert keeps a stored `DateCreated`, so it
     /// stays so.
@@ -217,6 +232,24 @@ impl Fixture {
         .await
         .expect("names")
     }
+}
+
+async fn add_library(
+    libraries: &Arc<dyn VirtualFolderManager>,
+    name: &str,
+    kind: CollectionTypeOptions,
+    path: &Path,
+) {
+    let options = LibraryOptions {
+        path_infos: vec![MediaPathInfo {
+            path: path.to_string_lossy().into_owned(),
+        }],
+        ..LibraryOptions::default()
+    };
+    libraries
+        .add_virtual_folder(name, Some(kind), &options)
+        .await
+        .expect("add library");
 }
 
 fn movie_id(path: &Path) -> String {
@@ -828,10 +861,12 @@ async fn a_save_that_fails_after_writing_the_row_leaves_it_to_retry() {
     assert!(fx.refreshed(&series).await.is_some(), "stamped now");
 }
 
-// A scan that skipped an item did not write its row, so no library counts as
-// gone over by this build, which is what lets a delete remove files there.
+// A library counts as gone over by this build, which is what lets a delete
+// remove files there, unless the scan skipped a row of it that was stored
+// before: an older build may have written that one. An item the database never
+// takes has no row and holds nothing back, nor does one of another library.
 #[tokio::test]
-async fn a_scan_that_skipped_an_item_does_not_record_the_library() {
+async fn only_a_skipped_row_keeps_its_library_from_being_recorded() {
     let fx = Fixture::new().await;
     refuse_writes(
         &fx.db,
@@ -840,23 +875,79 @@ async fn a_scan_that_skipped_an_item_does_not_record_the_library() {
     )
     .await;
     fx.movie("Broken");
-    let recorded = || async {
-        sql::query_scalar::<i64>(
-            r#"SELECT COUNT(*) FROM "FerrofinMeta" WHERE "Key" LIKE 'library_scanned_by:%'"#,
-        )
-        .fetch_one(fx.db.pool())
-        .await
-        .expect("recorded")
-    };
+    fx.movie("Stored");
+    fx.episode("Broken", 1);
 
-    let scan = fx.scanner.scan_all().await.expect("scan");
+    for scan in ["first", "second"] {
+        let outcome = fx.scanner.scan_all().await.expect(scan);
+        assert_eq!(outcome.skipped, 4, "a movie, a series and its children");
+        assert_eq!(fx.recorded().await, ["Movies", "Shows"], "{scan}");
+    }
 
-    assert_eq!(scan.skipped, 1);
-    assert_eq!(recorded().await, 0);
+    // A stored row the scan cannot write now, in a library recorded before: the
+    // record stays, and on purpose. It says that a scan of this layout
+    // generation wrote every row of the library once, this one too.
+    fx.refuse_to_save("Stored").await;
+    let outcome = fx.scanner.scan_all().await.expect("a scan of its own rows");
+    assert_eq!(outcome.skipped, 5);
+    assert_eq!(fx.recorded().await, ["Movies", "Shows"]);
+
+    fx.forget_the_scans().await;
+    let outcome = fx.scanner.scan_all().await.expect("a scan of old rows");
+    assert_eq!(outcome.skipped, 5);
+    assert_eq!(fx.recorded().await, ["Shows"]);
 
     allow_writes(&fx.db).await;
     fx.scanner.scan_all().await.expect("retry");
-    assert_eq!(recorded().await, 2, "both libraries");
+    assert_eq!(fx.recorded().await, ["Movies", "Shows"]);
+}
+
+// One library's folder may lie inside another's, and the scan refreshes an item
+// in both once. Either library may be removed later, so a row it skipped keeps
+// both from being recorded.
+#[tokio::test]
+async fn a_skipped_row_in_two_libraries_keeps_both_from_being_recorded() {
+    let fx = Fixture::new().await;
+    let kids = fx.movies.join("Kids");
+    let film = kids.join("Film (2001)").join("Film (2001).mkv");
+    Fixture::write(&film, "");
+    add_library(&fx.libraries, "Kids", CollectionTypeOptions::movies, &kids).await;
+    fx.scanner.scan_all().await.expect("first scan");
+    assert_eq!(fx.recorded().await, ["Kids", "Movies", "Shows"]);
+
+    fx.forget_the_scans().await;
+    let (name, ..) = fx.names(&film).await.expect("stored");
+    fx.refuse_to_save(&name).await;
+    let outcome = fx.scanner.scan_all().await.expect("a scan of old rows");
+    assert_eq!(outcome.skipped, 1);
+    assert_eq!(fx.recorded().await, ["Shows"]);
+}
+
+// A stored episode is skipped with the new season it belongs to, and it is what
+// keeps its library from being recorded: the season has no row.
+#[tokio::test]
+async fn a_row_skipped_with_its_new_parent_keeps_its_library_from_being_recorded() {
+    let fx = Fixture::new().await;
+    fx.episode("Show", 1);
+    fx.scanner.scan_all().await.expect("first scan");
+    fx.forget_the_scans().await;
+    for change in [
+        r#"UPDATE "BaseItems" SET "ParentId" = "SeriesId", "SeasonId" = NULL
+           WHERE "Type" LIKE '%.Episode'"#,
+        r#"DELETE FROM "BaseItems" WHERE "Type" LIKE '%.Season'"#,
+    ] {
+        fx.run(change).await;
+    }
+    refuse_writes(
+        &fx.db,
+        r#"INSERT ON "BaseItems""#,
+        r#"NEW."Type" LIKE '%.Season'"#,
+    )
+    .await;
+
+    let outcome = fx.scanner.scan_all().await.expect("a scan of old rows");
+    assert_eq!(outcome.skipped, 2, "the season and its episode");
+    assert_eq!(fx.recorded().await, ["Movies"]);
 }
 
 // A new series that cannot be saved leaves nothing for its seasons and episodes
