@@ -1289,19 +1289,17 @@ async fn a_failed_save_names_its_item() {
     }
 }
 
-/// PostgreSQL stores no path of more than about 2,700 bytes that does not
-/// compress: its index takes none. The scan leaves that item out, stores the one
-/// beside it, and the next scan does the same. Only on Linux: other systems take
-/// no path that long.
+/// A path almost as long as Linux takes is stored on both databases by the first scan
+/// and by the second. Only on Linux: other systems take no path that long.
 #[tokio::test]
-async fn a_path_too_long_for_postgres() {
+async fn a_path_of_4000_bytes_is_scanned() {
     let server = TestServer::from_env().filter(|_| cfg!(target_os = "linux"));
     let Some(server) = server else {
         return;
     };
     let tmp = tempfile::tempdir().expect("a directory");
     let films = tmp.path().join("films");
-    // Names that do not compress, some 4,000 bytes in all; Linux takes 4,096.
+    // Names that do not compress, some 4,000 bytes in all; Linux takes 4,095.
     let mut state = 1_u64;
     let mut name = |length: usize| -> String {
         (0..length)
@@ -1329,13 +1327,13 @@ async fn a_path_too_long_for_postgres() {
         std::fs::write(file, "").expect("a file");
     }
 
-    for (db, stores_it) in [
-        (sqlite_test_db().await, true),
-        (server.migrated().await.open().await, false),
+    for (name, db) in [
+        ("sqlite", sqlite_test_db().await),
+        ("postgres", server.migrated().await.open().await),
     ] {
         let persistence = Arc::new(store(&db));
         let folders: Arc<dyn VirtualFolderManager> = Arc::new(
-            FerrofinVirtualFolderManager::new(tmp.path().join(format!("root-{stores_it}")))
+            FerrofinVirtualFolderManager::new(tmp.path().join(name))
                 .with_item_store(persistence.clone()),
         );
         folders
@@ -1364,25 +1362,17 @@ async fn a_path_too_long_for_postgres() {
             .fetch_all(db.pool())
             .await
             .expect("the videos");
-            let mut stored = vec![ordinary.to_string_lossy().into_owned()];
-            if stores_it {
-                stored.push(long.to_string_lossy().into_owned());
-            }
+            let mut stored = [&ordinary, &long].map(|path| path.to_string_lossy().into_owned());
             stored.sort_unstable();
-            assert_eq!(paths, stored, "the {scan} scan, stores it: {stores_it}");
+            assert_eq!(paths, stored, "the {scan} scan on {name}");
         }
-        // The error behind that: it names the item and not its whole path.
-        let film = item(
-            MOVIE,
-            BaseItemKind::Movie,
-            "Long",
-            &long.to_string_lossy(),
-            None,
-        );
+        // A name that long is refused on PostgreSQL. The error names the item and
+        // not its whole text, and by its kind a guide refresh leaves out that row alone.
+        let long = long.to_string_lossy();
+        let film = item(MOVIE, BaseItemKind::Movie, &long, "/media/Long.mkv", None);
         let saved = persistence.save_items(std::slice::from_ref(&film)).await;
-        assert_eq!(saved.is_ok(), stores_it, "{saved:?}");
+        assert_eq!(saved.is_ok(), name == "sqlite", "{saved:?}");
         if let Err(err) = saved {
-            // By this a guide refresh leaves out that row alone.
             let too_long =
                 matches!(&err, ServiceError::Db(cause) if cause.is_too_long_for_an_index());
             assert!(too_long, "{err:?}");

@@ -425,9 +425,9 @@ them.
   SQLite cannot store `-0.0` either; it becomes `0.0`, and the command says how many there were.
 - **Tables or columns that are not Ferrofin's**, such as one a Jellyfin plugin made, are left out and
   named when they are empty. With rows in them the command refuses, and says how to go on.
-- A text longer than about 2,700 bytes may not fit one of PostgreSQL's indexes. On the way to
-  PostgreSQL the command warns about each such column and tries; if PostgreSQL refuses the row, the
-  copy stops and names it.
+- A text longer than about 2,700 bytes, other than an item's path, may not fit one of PostgreSQL's
+  indexes. On the way to PostgreSQL the command warns about each such column and tries; if
+  PostgreSQL refuses the row, the copy stops and names it.
 - **After the rows are in PostgreSQL the command has it collect statistics on them** (`ANALYZE`), and
   so does a restore of a backup. Without them a list of a large library can take longer than a
   minute. If that fails the command says so; the copy is good all the same, and PostgreSQL collects

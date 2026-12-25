@@ -1,6 +1,7 @@
 //! The queries that PostgreSQL's text turns around find SQLite's rows: a recursive
 //! query with several parts that read it, the columns beside a `MIN`, a page of
-//! groups, and a page that gives a join its order.
+//! groups, and a page that gives a join its order. A path of any length is found by
+//! its index.
 
 use std::fmt::Write as _;
 
@@ -307,6 +308,73 @@ async fn a_page_of_groups_reads_the_items_it_names() {
                 "statistics: {with_statistics} {plan:#?}"
             );
         }
+    }
+}
+
+/// `count` random letters, which PostgreSQL cannot compress.
+fn letters(numbers: &mut Numbers, count: usize) -> String {
+    let letter = |_| char::from(b'a' + u8::try_from(numbers.below(26)).expect("a letter"));
+    (0..count).map(letter).collect()
+}
+
+/// The longest path Linux has is stored, and found by the index on paths. A list of
+/// paths and the range of those under a folder use it too.
+#[tokio::test]
+async fn a_path_of_any_length_is_found_by_its_index() {
+    let Some(both) = Both::open().await else {
+        return;
+    };
+    let mut numbers = Numbers(0x2289);
+    let null = || "NULL".to_owned();
+    let items: Vec<[String; 5]> = (0..2_000)
+        .map(|n| [format!("'P{n:05}'"), null(), null(), null(), null()])
+        .collect();
+    both.add_items("paths", &items).await;
+    both.write(
+        r#"UPDATE "BaseItems" SET "Path" = '/media/' || "Id", "TopParentId" = 'library'"#,
+        &[],
+    )
+    .await;
+    let folder = "/shows";
+    let (under, end) = (format!("{folder}/"), format!("{folder}0"));
+    let long = format!("{under}{}", letters(&mut numbers, 4_095 - under.len()));
+    both.write(
+        r#"UPDATE "BaseItems" SET "Path" = ?1 WHERE "Id" = 'P00007'"#,
+        &[&long],
+    )
+    .await;
+    sqlx::raw_sql(r#"ANALYZE "BaseItems""#)
+        .execute(&both.postgres.write)
+        .await
+        .expect("statistics");
+    for (sql, args) in [
+        (
+            r#"SELECT "Id" FROM "BaseItems" WHERE "Path" = ?1 ORDER BY rowid LIMIT 1"#,
+            vec![long.as_str()],
+        ),
+        (
+            r#"SELECT "Id" FROM "BaseItems" WHERE "Path" IN (?1, ?2) ORDER BY "Id" LIMIT 1"#,
+            vec![long.as_str(), "/none"],
+        ),
+        // The items under a folder (`item_persistence_service.rs`, `items_under_roots_sql`).
+        (
+            r#"SELECT "Id" FROM "BaseItems" WHERE +"TopParentId" IN (?1)
+               AND ("Path" = ?2 OR ("Path" >= ?3 AND "Path" < ?4))"#,
+            vec!["library", folder, under.as_str(), end.as_str()],
+        ),
+    ] {
+        assert_eq!(both.ids(sql, &args).await, ["P00007"]);
+        let explain = format!("EXPLAIN (COSTS OFF) {}", render(sql).expect("renders"));
+        let mut query = sqlx::query_scalar(AssertSqlSafe(explain));
+        for arg in args {
+            query = query.bind(arg);
+        }
+        let plan: Vec<String> = query.fetch_all(&both.postgres.read).await.expect("plan");
+        assert!(
+            plan.iter().any(|line| line.contains("IX_BaseItems_Path"))
+                && !plan.concat().contains("TopParentId_"),
+            "{plan:#?}"
+        );
     }
 }
 
