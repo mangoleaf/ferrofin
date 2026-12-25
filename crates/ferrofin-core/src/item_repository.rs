@@ -4666,7 +4666,10 @@ impl ItemRepository for FerrofinItemRepository {
             return Ok(Vec::new());
         }
         let rows = sql::query_as::<BaseItemEntity>(
-            r#"SELECT * FROM "BaseItems" WHERE "PrimaryVersionId" = ?1 AND "Id" <> ?2"#,
+            // SQLite's index gives the rows in the order they were added
+            // unasked; on PostgreSQL an edited one would move to the end.
+            r#"SELECT * FROM "BaseItems" WHERE "PrimaryVersionId" = ?1 AND "Id" <> ?2
+               ORDER BY rowid"#,
         )
         .bind(guid_to_db(primary_id))
         .bind(PLACEHOLDER_ID)
@@ -4695,10 +4698,13 @@ impl ItemRepository for FerrofinItemRepository {
         .fetch_all(self.db.pool())
         .await
         .map_err(db_err)?;
-        Ok(ids
+        let mut ids: Vec<Uuid> = ids
             .iter()
             .filter_map(|id| Uuid::parse_str(id).ok())
-            .collect())
+            .collect();
+        // As SQLite's `UNION` returns them; PostgreSQL's gives no order.
+        ids.sort_unstable();
+        Ok(ids)
     }
 
     async fn get_items_by_primary_version_batch(
@@ -4709,7 +4715,8 @@ impl ItemRepository for FerrofinItemRepository {
         for chunk in ferrofin_db::padded_in_chunks(primary_ids) {
             let sql = format!(
                 r#"SELECT * FROM "BaseItems"
-                   WHERE "PrimaryVersionId" IN ({}) AND "Id" <> ?{}"#,
+                   WHERE "PrimaryVersionId" IN ({}) AND "Id" <> ?{}
+                   ORDER BY "PrimaryVersionId", rowid"#,
                 placeholders(chunk.len()),
                 chunk.len() + 1
             );
@@ -5590,7 +5597,11 @@ pub(crate) async fn select_item_rows_on(
     let mut rows = Vec::new();
     for chunk in ferrofin_db::padded_in_chunks(ids) {
         let marks = ferrofin_db::numbered_placeholders(1..=chunk.len());
-        let sql = format!(r#"SELECT * FROM "BaseItems" WHERE {column} IN ({marks})"#);
+        // The rows of one value in the order they were added, as the column's
+        // index yields them.
+        let sql = format!(
+            r#"SELECT * FROM "BaseItems" WHERE {column} IN ({marks}) ORDER BY {column}, rowid"#
+        );
         let mut query = sql::query_as::<BaseItemEntity>(sql::AssertSqlSafe(sql));
         for id in chunk {
             query = query.bind(guid_to_db(*id));
@@ -5612,14 +5623,16 @@ struct FlaggedRow {
 /// The statement [`rows_by_primary_flagged`] runs over `n` primary ids: the
 /// rows pointing at them (never the placeholder row, never one pointing at
 /// itself), each with whether a row points at IT — an `EXISTS` the partial
-/// `IX_BaseItems_PrimaryVersionId` answers by one seek per row.
+/// `IX_BaseItems_PrimaryVersionId` answers by one seek per row. A primary's
+/// rows come in the order they were added, which that index yields too.
 pub(crate) fn rows_by_primary_flagged_sql(n: usize) -> String {
     format!(
         r#"SELECT b.*, EXISTS (SELECT 1 FROM "BaseItems" x
                                WHERE x."PrimaryVersionId" = b."Id" AND x."Id" <> b."Id")
                    AS "HasVersions"
            FROM "BaseItems" b
-           WHERE b."PrimaryVersionId" IN ({}) AND b."Id" <> ?{} AND b."Id" <> b."PrimaryVersionId""#,
+           WHERE b."PrimaryVersionId" IN ({}) AND b."Id" <> ?{} AND b."Id" <> b."PrimaryVersionId"
+           ORDER BY b."PrimaryVersionId", b.rowid"#,
         placeholders(n),
         n + 1
     )
@@ -7023,6 +7036,140 @@ mod tests {
             .unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].id, guid_to_db(id));
+    }
+
+    /// Names whose characters mean something to `LIKE` or fold differently from
+    /// one language to the next.
+    const AWKWARD_NAMES: [&str; 20] = [
+        r"Back\slash",
+        "Backslash",
+        r"Ends with \",
+        "Ends with %",
+        "100% Wolf",
+        "100 Wolf",
+        "Under_score",
+        "Under-score",
+        "Amélie",
+        "AMÉLIE",
+        "Amelie",
+        "İstanbul",
+        "istanbul",
+        "ISTANBUL",
+        "ıstanbul",
+        "Straße",
+        "STRASSE",
+        "Ünder",
+        "Zoo",
+        "apple",
+    ];
+
+    /// The names of the films `query` lists, by sort name.
+    async fn film_names(
+        repository: &FerrofinItemRepository,
+        query: InternalItemsQuery,
+    ) -> Vec<String> {
+        let query = InternalItemsQuery {
+            include_item_types: vec![BaseItemKind::Movie],
+            order_by: vec![(
+                ferrofin_model::live_tv::ItemSortBy::SortName,
+                ferrofin_model::dto::SortOrder::Ascending,
+            )],
+            ..query
+        };
+        let rows = repository.get_item_list(&query).await.expect("list");
+        rows.into_iter().filter_map(|row| row.name).collect()
+    }
+
+    /// A search of `OriginalTitle` and the letter filters on `SortName`, over
+    /// [`AWKWARD_NAMES`]. PostgreSQL has a `LIKE` escape SQLite has not (`\`),
+    /// and folds and sorts by the database's own language unless told.
+    #[tokio::test]
+    async fn awkward_names_are_found_and_sorted_as_text() {
+        let db = test_db().await;
+        let repository = repo(&db);
+        for (n, name) in (1_u128..).zip(AWKWARD_NAMES) {
+            let id = Uuid::from_u128(0xE100 + n);
+            seed_named_item(&db, id, BaseItemKind::Movie, "Movie").await;
+            sql::query(
+                r#"UPDATE "BaseItems" SET "Name" = ?1, "SortName" = ?1, "OriginalTitle" = ?1
+                   WHERE "Id" = ?2"#,
+            )
+            .bind(name)
+            .bind(guid_to_db(id))
+            .execute(db.writer())
+            .await
+            .expect("name it");
+        }
+        let sorted = |matches: &dyn Fn(&str) -> bool| -> Vec<String> {
+            let mut kept = AWKWARD_NAMES.map(str::to_owned).to_vec();
+            kept.retain(|name| matches(name));
+            kept.sort_unstable(); // by bytes
+            kept
+        };
+        assert_eq!(
+            film_names(&repository, InternalItemsQuery::default()).await,
+            sorted(&|_| true)
+        );
+        for (term, expected) in [
+            (r"back\slash", &[r"Back\slash"][..]),
+            (r"with \", &[r"Ends with \"]),
+            ("AMÉL", &["AMÉLIE", "Amélie"]),
+            ("amel", &["Amelie"]),
+            ("strass", &["STRASSE"]),
+            ("STRAß", &["Straße"]),
+            ("ünd", &["Ünder"]),
+            ("istan", &["ISTANBUL", "istanbul"]),
+            ("İstan", &["İstanbul"]),
+            ("ıstan", &["ıstanbul"]),
+            // A `LIKE` wildcard in the term stays one (`push_search_term`).
+            ("100% w", &["100 Wolf", "100% Wolf"]),
+            ("r_s", &["STRASSE", "Under-score", "Under_score"]),
+        ] {
+            let query = InternalItemsQuery {
+                search_term: Some(term.to_owned()),
+                ..Default::default()
+            };
+            assert_eq!(
+                film_names(&repository, query).await,
+                expected,
+                "searchTerm={term}"
+            );
+        }
+        // The row is folded as SQLite's `lower` does, `A` to `Z` alone, and the
+        // request's text as .NET does.
+        for term in [
+            r"BACK\", "100%", "under_", "amé", "AMÉ", "İ", "I", "ı", "STRAß", "%", "_", r"\", "z",
+        ] {
+            let bound = lower_invariant(term);
+            let folded = |name: &str| name.to_ascii_lowercase();
+            let starts_with = InternalItemsQuery {
+                name_starts_with: Some(term.to_owned()),
+                ..Default::default()
+            };
+            assert_eq!(
+                film_names(&repository, starts_with).await,
+                sorted(&|name| folded(name).starts_with(&bound)),
+                "nameStartsWith={term}"
+            );
+            let less_than = InternalItemsQuery {
+                name_less_than: Some(term.to_owned()),
+                ..Default::default()
+            };
+            assert_eq!(
+                film_names(&repository, less_than).await,
+                sorted(&|name| folded(name) < bound),
+                "nameLessThan={term}"
+            );
+            let or_greater = InternalItemsQuery {
+                name_starts_with_or_greater: Some(term.to_owned()),
+                ..Default::default()
+            };
+            assert_eq!(
+                film_names(&repository, or_greater).await,
+                sorted(&|name| folded(name) >= bound),
+                "nameStartsWithOrGreater={term}"
+            );
+        }
     }
 
     /// Fixtures persist the actual folder flag and ancestor rows. Raw ParentId
@@ -12691,6 +12838,53 @@ mod tests {
             .await
             .expect("latest tvshows, none");
         assert!(none.is_empty(), "{none:?}");
+    }
+
+    /// Series whose newest episodes were added at the same instant come by name,
+    /// last first, on both of the statements that pick them: the one a request
+    /// for the whole server sends, and the one per library.
+    #[tokio::test]
+    async fn latest_tv_series_that_tie_are_picked_by_name() {
+        let db = test_db().await;
+        let repository = repo(&db);
+        let library = Uuid::from_u128(0xD300);
+        // The card of a show whose episodes are all new is the show.
+        let show = |n: u128| Uuid::from_u128(0xD400 + n * 0x10);
+        // Added in an order that is neither the names' nor its reverse.
+        for n in (0..30_u128).map(|n| (n * 7) % 30) {
+            seed_latest_show(
+                &db,
+                show(n),
+                &format!("Show {n:02}"),
+                &[(
+                    Uuid::from_u128(0xD400 + n * 0x10 + 1),
+                    &[(Uuid::from_u128(0xD400 + n * 0x10 + 2), day(5))],
+                )],
+            )
+            .await;
+        }
+        sql::query(r#"UPDATE "BaseItems" SET "TopParentId" = ?1 WHERE "SeriesName" IS NOT NULL"#)
+            .bind(guid_to_db(library))
+            .execute(db.writer())
+            .await
+            .expect("library");
+        for top_parent_ids in [vec![], vec![library]] {
+            let rows = repository
+                .get_latest_item_list(
+                    &InternalItemsQuery {
+                        top_parent_ids: top_parent_ids.clone(),
+                        ..latest_tv_filter(4)
+                    },
+                    CollectionType::tvshows,
+                )
+                .await
+                .expect("latest tvshows");
+            let ids: Vec<Uuid> = rows
+                .iter()
+                .map(|row| Uuid::parse_str(&row.id).unwrap())
+                .collect();
+            assert_eq!(ids, [29, 28, 27, 26].map(show), "in {top_parent_ids:?}");
+        }
     }
 
     /// A Season card the user's parental limit hides is replaced by the

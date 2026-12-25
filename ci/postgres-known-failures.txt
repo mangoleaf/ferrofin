@@ -2,8 +2,6 @@
 # scripts/postgres-suite.py compares a run with this list. It only gets shorter: a test that fails
 # and is not on it fails the run, and so does one on it that passes or is gone. `--write` takes those
 # off after a run of any part of the tests, and never adds one.
-ferrofin-core latest_tv_repository::tests::the_newest_series_stream_reads_what_the_grouped_statement_reads  # the newest series read differs (gl-644)
-ferrofin-core::item_repository movie_page_hydration_preserves_versions_filters_ties_and_totals  # the grouped page differs (gl-644)
 ferrofin-core::library_scan_folder_lane a_folder_refresh_stopped_anywhere_loses_no_member::case_1_the_playlists_own  # two integer types bound to one text (gl-642)
 ferrofin-core::library_scan_folder_lane a_folder_refresh_stopped_anywhere_loses_no_member::case_2_the_other  # two integer types bound to one text (gl-642)
 ferrofin-core::library_scan_folder_lane a_folder_refreshed_anywhere_in_a_scan_ends_as_a_plain_scan_leaves_it::case_1_show_on_a_rescan  # two integer types bound to one text (gl-642)

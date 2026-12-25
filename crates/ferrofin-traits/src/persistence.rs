@@ -559,6 +559,8 @@ pub trait ItemRepository: Send + Sync {
     /// The alternate versions of a version group point at the group's primary via
     /// this column; used to enumerate a group (e.g. to clear its links). The
     /// primary row itself is *not* included (its own `PrimaryVersionId` is null).
+    /// The rows come in the order they were added, which the version menu keeps
+    /// for versions that sort alike.
     async fn get_items_by_primary_version(
         &self,
         primary_id: Uuid,
