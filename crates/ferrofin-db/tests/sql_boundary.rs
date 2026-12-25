@@ -679,8 +679,8 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
     ),
     (
         "apps/ferrofin-server/tests/restart.rs",
-        2,
-        "refuses to start: a clashing layout, and a missing SQLite file",
+        3,
+        "refuses to start: a clashing layout, and a missing SQLite file; kills a restore on SQLite",
     ),
     (
         "apps/ferrofin-server/tests/scan_bench.rs",
