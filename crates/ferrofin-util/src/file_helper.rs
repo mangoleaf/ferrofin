@@ -4,7 +4,8 @@
 //! backup files go through, and the [`FileStamp`] a cache of a file's parsed
 //! contents is checked against, and [`link_target`], what a symbolic link in a
 //! folder's listing stands for. With the `tokio` feature, `read_head` reads a
-//! file's first bytes.
+//! file's first bytes, and `read_cache_file` and `write_cache_file` keep a
+//! file that ages out.
 
 use std::io;
 use std::path::Path;
@@ -285,10 +286,63 @@ pub async fn read_head<const N: usize>(path: &str) -> io::Result<[u8; N]> {
     Ok(head)
 }
 
+/// The contents of the cache file at `path` while it was written within
+/// `max_age` (a write time in the future counts as fresh, as C#'s negative age
+/// does). `None` for a file that is older, missing or unreadable.
+#[cfg(feature = "tokio")]
+pub async fn read_cache_file(path: &Path, max_age: std::time::Duration) -> Option<Vec<u8>> {
+    let written = tokio::fs::metadata(path).await.ok()?.modified().ok()?;
+    let age = std::time::SystemTime::now()
+        .duration_since(written)
+        .unwrap_or_default();
+    if age > max_age {
+        return None;
+    }
+    tokio::fs::read(path).await.ok()
+}
+
+/// Replaces a cache file, creating its directory when missing, as
+/// [`atomic_write_media`] does: ordinary permissions, and never half a file
+/// under its name. Runs on the blocking pool.
+///
+/// # Errors
+///
+/// Returns the error from writing the file.
+#[cfg(feature = "tokio")]
+pub async fn write_cache_file(path: &Path, contents: Vec<u8>) -> io::Result<()> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || atomic_write_media(&path, &contents)).await?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::env::temp_dir;
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn a_cache_file_is_read_until_it_ages_out() {
+        let max_age = std::time::Duration::from_mins(60);
+        let dir = temp_dir().join(format!("ferrofin-cache-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("answers").join("one.json");
+        assert_eq!(read_cache_file(&path, max_age).await, None, "missing");
+        for body in [b"first".to_vec(), b"2nd".to_vec()] {
+            write_cache_file(&path, body.clone()).await.unwrap();
+            assert_eq!(read_cache_file(&path, max_age).await, Some(body));
+        }
+        let now = std::time::SystemTime::now();
+        let second = std::time::Duration::from_secs(1);
+        for (written, read) in [(now + max_age, true), (now - max_age - second, false)] {
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(written)
+                .unwrap();
+            assert_eq!(read_cache_file(&path, max_age).await.is_some(), read);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]

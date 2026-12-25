@@ -86,7 +86,7 @@ page says so beside its name, and a save fails with a message naming it.
 Each setting is edited on one line: its name and description, with its field, its unit and
 **Reset to default** beside them (below them on a narrow screen). The field shows the value
 `config.toml` holds. When it holds none, the field shows the default, muted: as a number box's or
-a text box's placeholder (a described default such as "8, capped at the cores" too), or as a
+a text box's placeholder (a described default such as "the number of cores" too), or as a
 checkbox or an option set the way the default sets it. The field is the one for the setting's
 kind: a checkbox for on or off, a number box with the setting's limits, an **Auto** checkbox with
 a number box for a count that can be `auto`, a list of named options for a choice, a text box for
@@ -245,7 +245,8 @@ Jellyfin `jellyfin.db` (root or `data/jellyfin.db`) found in the data dir — se
 | `FERROFIN_SERVER_NAME` | machine name | Server name reported to clients when none is saved under Dashboard → General → Server name, which wins over it. The default is the machine name, as Jellyfin's: the host name up to its first dot (`media` for `media.example.lan`), or on Windows the computer name; `ferrofin` when it cannot be read. In a container that is the container's host name. The machine name is read when the server starts or restarts. Jellyfin has no such setting. The `config.toml` key is `server_name`. |
 | `FERROFIN_LOG` | `info` | Log filter, `RUST_LOG`/`EnvFilter` syntax; `RUST_LOG` wins when set. The `config.toml` key is `log_level`. |
 | `FERROFIN_LOG_FORMAT` | `json` | Stdout log lines: `json` (one JSON object per line, with the request's `trace_id`, for a log pipeline) or `text` (human-readable, for running the server by hand). Any other value logs a warning and is `json`. The log file under `{data_dir}/log` is always plain text. The `config.toml` key is `log_format`. |
-| `FERROFIN_QUICK_CONNECT_PENDING_PER_IP` | `10` | How many unauthorized Quick Connect requests one client IP may hold at once. `POST /QuickConnect/Initiate` needs no sign-in, so past this cap the IP's oldest pending request is dropped and its code stops working. Jellyfin has no cap. Behind a reverse proxy that is not in **Known proxies**, every client shares the proxy's IP, so the cap then counts all clients together. The cap is per address, so an IPv6 client can spread requests across its prefix. `1` to `1000` (a value outside logs a warning and is clamped); `0` means the default. The `config.toml` key is `quick_connect_pending_per_ip`. |
+| `FERROFIN_QUICK_CONNECT_PENDING_PER_IP` | `10` | How many unauthorized Quick Connect requests one client IP may hold at once. `POST /QuickConnect/Initiate` needs no sign-in, so past this cap the IP's oldest pending request is dropped and its code stops working. Jellyfin has no cap. Behind a reverse proxy that is not in **Known proxies**, every client shares the proxy's IP, so the cap then counts all clients together. An IPv6 address counts by its /64, which one host usually holds whole. `1` to `1000` (a value outside logs a warning and is clamped); `0` means the default. The `config.toml` key is `quick_connect_pending_per_ip`. |
+| `FERROFIN_QUICK_CONNECT_PENDING_TOTAL` | `128` | How many unauthorized Quick Connect requests the server holds at once, from every address together. Past this limit the oldest one is dropped, whichever address it came from, and its code stops working; the device can ask for a new one. An approved request does not count and is never dropped by this limit. A code waits up to 10 minutes for approval; raise the limit if more devices than this wait at the same time. The limit per address above applies too. Jellyfin has no limit. `100` to `10000` (a value outside logs a warning and is clamped); `0` means the default. The `config.toml` key is `quick_connect_pending_total`. |
 | `FERROFIN_DETECT_NETWORK_CHANGE` | `true` | Listen for the operating system's network changes (an address added or removed, a link or a route changed) and read the network interfaces again 2 seconds after each one, as Jellyfin's `DetectNetworkChange` does. The interfaces decide the server's own local URL (Live TV's stream URLs use it) and the addresses it advertises; a burst of changes is read once. Ferrofin keeps listening on the addresses it bound at startup, as Jellyfin does. On Linux this is a netlink socket, which needs no privileges and works in a container's own network namespace; on macOS a routing socket and on Windows an IP Helper notification. `false` reads the interfaces only at startup and at a network settings save, as Jellyfin does with the setting off: the URLs the server advertises then follow an interface change only after one of those. Accepts `1`/`0`, `true`/`false`, `yes`/`no`, `on`/`off`. The `config.toml` key is `detect_network_change`. |
 | `FERROFIN_LOGIN_BACKOFF` | `true` | Ferrofin's login backoff (Jellyfin has none): repeated failed logins make an account's and a client address's next attempts wait, as the four settings below describe. `false` turns it off. The `config.toml` key is `login_backoff`. |
 | `FERROFIN_LOGIN_BACKOFF_ATTEMPTS` | `5` | Failed logins an account, or a client address, may make before its next attempts are made to wait. The first wait is 1 s, and each further failure doubles it up to `FERROFIN_LOGIN_BACKOFF_MAX_DELAY_SECS`. The backoff never disables the account. A successful login clears the account's count, not the address's. It covers `POST /Users/AuthenticateByName`, `POST /Users/{userId}/Authenticate` and the current password when a user changes theirs. Behind a reverse proxy that is not in **Known proxies**, every client shares the proxy's address, so one guesser's failures make every login through it wait, and can get them refused as wrong passwords. Add the proxy to Known proxies. The count is per address, so an IPv6 client can spread attempts across its prefix. An account is only made to wait, never refused, so the guesses one account can take grow with the number of addresses guessing it: about two a minute each at the defaults. 3 to 20; any other value stops the server. The `config.toml` key is `login_backoff_attempts`. |
@@ -294,6 +295,53 @@ proxy's `X-Forwarded-Proto` and `X-Forwarded-Host`.
 | `FERROFIN_ADMIN_USER` | `admin` | Username of the admin seeded on first boot. |
 | `FERROFIN_ADMIN_PASSWORD` | none (passwordless) | Admin password. Set it for a headless install. Unset, the admin is seeded **without a password** (as in Jellyfin) and signs in with an empty one until the setup wizard at `/web` sets it — finish the wizard before exposing the server. |
 
+## Lost administrator password
+
+Changing your own password takes the current one, for administrators too. If you have lost it,
+there are three ways back in:
+
+- **Another administrator** sets a new one: **Dashboard → Users**, the account, **Password**,
+  with **Current password** left empty.
+- **An API key** you already have sets it (`GET /Users`, with the same `Authorization` header,
+  lists the ids):
+
+  ```sh
+  curl -X POST http://localhost:8096/Users/<user id>/Password \
+    -H 'Authorization: MediaBrowser Token="<api key>"' \
+    -H 'Content-Type: application/json' -d '{"NewPw":"<new password>"}'
+  ```
+
+- **Forgot Password** on the sign-in page needs a device in the server's local network and access
+  to the server's files:
+  1. On that device, choose **Forgot Password** and enter the user name. The server writes a PIN,
+     valid for 30 minutes, to a `passwordreset….json` file at the top of its data directory. The
+     page names the file even when none was written, which is what happens to an unknown name or
+     a request from outside the local network.
+  2. Read the `Pin` in that file on the server:
+
+     ```sh
+     sudo sh -c 'cat /var/lib/ferrofin/passwordreset*.json'                                       # the .deb
+     docker exec ferrofin sh -c 'cat /data/passwordreset*.json'                                   # Docker
+     kubectl exec -n ferrofin deploy/ferrofin -- sh -c 'cat /data/passwordreset*.json'            # Helm
+     ```
+
+  3. Enter the PIN on the page. It is now the password, exactly as you typed it: sign in with it,
+     then set a new password in your profile, where the PIN is the current one.
+
+If the account's profile sets **Failed login tries before user is locked out** (off by default),
+reaching that number disables the account, and a new password does not enable it again:
+
+- another administrator clears **Disable this user** in the account's profile, or
+- an API key does: take `Policy` from `GET /Users/<user id>`, set its `IsDisabled` to `false` and
+  send the whole object to `POST /Users/<user id>/Policy`. A field left out goes back to its
+  default, administrator rights included.
+
+Without either there is no way to enable it, so have a second administrator or an API key before
+you set that limit on the only administrator.
+
+This is for accounts whose password Ferrofin keeps. One that signs in through
+[LDAP](EXTENSIONS.md#ldap-auth) or [Single Sign-On](SINGLE_SIGN_ON.md) follows that page.
+
 ## ffmpeg
 
 | Variable | Default | Purpose |
@@ -316,7 +364,7 @@ proxy's `X-Forwarded-Proto` and `X-Forwarded-Host`.
 | `FERROFIN_ITEM_VALUES_WRITE_CHUNK` | `500` | How many items' genre, studio, tag and artist links one database transaction rewrites when a metadata edit saves many items at once: a lock set on a folder reaches every item under it, and a series', season's or album's tags and ratings reach its seasons, episodes or tracks. The server has one database writer, so a smaller value holds it for shorter stretches (other writes, such as playback progress, wait behind it) and a larger one finishes a big edit in fewer transactions. `1` writes each item's links in its own transaction, as Jellyfin's per-item saves of such an edit do. `1` to `5000` (a value outside logs a warning and is clamped). The `config.toml` key is `item_values_write_chunk`. |
 | `FERROFIN_SCAN_PROGRESS_EVERY` | built-in | Items between scan-progress log lines, `0` to `100000` (a value outside logs a warning and is clamped); `0` turns them off. |
 | `FERROFIN_PLAYBACK_METRICS_QUEUE` | `1024` | Depth of the playback-metrics write queue, in events. Each PlaybackInfo decision and playstate start/stop is handed to this queue and written by one background task, so a SQLite WAL checkpoint can never stall a playback request. A full queue drops the event with a warning rather than blocking — raise it if `playback-metrics queue full` appears in the log under a load spike. `64` to `65536` (a value outside logs a warning and is clamped); `0` means the default. Whatever this is set to, the rows the queue writes (one per decision, with its user and device) expire with the activity log: the "Optimize database" task deletes those older than the server configuration's `ActivityLogRetentionDays` (30 days by default; unset keeps them). |
-| `FERROFIN_SCAN_PROBE_CONCURRENCY` | `8` (capped at cores) | ffprobe processes a library scan keeps in flight. The probe is the bulk of scan time, so this is the scan's main throughput knob: measured ~3.7× at `4` and ~10× at `16` over serial probing on a local SSD. Keep it low on a spinning disk or a network mount, where a wide window turns sequential reads into seek thrash. `1` to `64` (a value outside logs a warning and is clamped); `0` means the default. |
+| `FERROFIN_SCAN_PROBE_CONCURRENCY` | the number of cores | The most ffprobe processes a library scan runs at once. The dashboard's "Parallel library scan tasks limit" (**Dashboard → General**) applies too, and the smaller of the two wins: left empty, that limit is the core count minus 3 (at least 1), as in Jellyfin, so by default a scan runs at most 1 probe at once on 4 cores, 5 on 8, 13 on 16 and 29 on 32. The dashboard's limit also covers the scan's folder reads and applies without a restart; this setting covers the probes alone and can only lower their number. The probe is the bulk of scan time: 16 at once was measured at ~10× the speed of one on a local SSD. Lower either limit for a library on a spinning disk or a network mount, where many probes at once can turn sequential reads into seeks. `1` to `64` (a value outside logs a warning and is clamped); `0` means the default. The `config.toml` key is `scan_probe_concurrency`. |
 | `FERROFIN_SCAN_DIRECTORY_CACHE_RECORDS` | `100000` | How many directory-listing records one library scan keeps (a folder counts each entry plus one). A scan lists each folder once and every item in it reads that listing; once the scan holds this many records it drops them all and lists folders again as it reaches them. This bounds the memory a huge library's scan spends on listings. The default is Jellyfin's (`DirectoryService.MaxCachedRecords`). `1000` to `10000000` (a value outside, `0` included, logs a warning and is clamped). The `config.toml` key is `scan_directory_cache_records`. |
 | `FERROFIN_AUTH_CACHE_TTL_SECS` | `30` | Seconds a resolved access token (its device, user and policy, or an API key's name, or the rejection of a token that matched nothing) is served from memory before the database is read again. Every change made through the server applies at once; this only bounds how long a change made outside it, in the database itself, goes unseen. `5` to `300`. The `config.toml` key is `auth_cache_ttl_secs`. |
 | `FERROFIN_ROW_CACHE_TTL_SECS` | `30` | Seconds the per-user access check serves a user's permissions and preferences, the libraries' rows and options, and the views' and the playlists folder's rows, from memory. Queries scoped to the user's libraries, the home screen's views and every lookup of a library's physical folders read the same cached rows and options. Whether a Live TV tuner is configured, which decides whether Live TV is offered, is cached the same way. As for the auth cache, every change made through the server applies at once, and this only bounds changes made outside it (the database, a library's `options.json`). `5` to `300`. The `config.toml` key is `row_cache_ttl_secs`. |

@@ -48,7 +48,7 @@ use ferrofin_traits::events::{EventSubscriber, ITEMS_CHANGED, consumer_done};
 use ferrofin_traits::plugins::{
     PluginConfigPage, PluginDescriptor, PluginManager, PluginOfferedItemStore, RegisteredPlugin,
 };
-use ferrofin_traits::tasks::{ScheduledTask, TaskProgress};
+use ferrofin_traits::tasks::{ScanCancel, ScheduledTask, TaskProgress};
 
 use crate::bindings::HostState;
 use crate::runtime::{EPOCH_TICK, InstanceSpec, RuntimeHandle};
@@ -1964,9 +1964,12 @@ const ANALYSIS_PAGE_SIZE: usize = 100;
 /// not orderly errors — count toward the plugin's breaker, like every other
 /// guest call. Once the runtime refuses a call (breaker open, runtime gone),
 /// the pass offers nothing more; the plugin is skipped until the restart,
-/// whose first pass offers the items this one did not reach. A server that
-/// stops partway through a page offers that page's items again. The task
-/// itself never fails on a plugin's behavior.
+/// whose first pass offers the items this one did not reach. A stopped run
+/// ends at the item it is on, without waiting for the guest's call, which goes
+/// on to its own end: the items offered before it are recorded, it and the
+/// later ones are offered on the next run. A server killed partway through a
+/// page offers that page's items again. The task itself never fails on a
+/// plugin's behavior.
 struct WasmMediaAnalysisTask {
     plugins: Vec<Arc<LoadedPlugin>>,
     plugin_manager: Arc<dyn PluginManager>,
@@ -1990,7 +1993,8 @@ impl WasmMediaAnalysisTask {
     ///
     /// `false` when the switch cannot be noted in the plugin's state (full or
     /// unwritable): the pass then offers the plugin nothing, as an item it left
-    /// unrecorded on purpose would be recorded by the repeat.
+    /// unrecorded on purpose would be recorded by the repeat. `false` too once
+    /// the plugin was uninstalled.
     async fn switch_from_watermark(
         &self,
         plugin: &LoadedPlugin,
@@ -2039,18 +2043,28 @@ impl WasmMediaAnalysisTask {
                 &put_aside,
             )
             .await?;
+        if self.forget_if_uninstalled(plugin.descriptor.id).await? {
+            return Ok(false);
+        }
         info!(
             plugin = plugin.descriptor.name,
             recorded,
             put_aside = put_aside.len(),
             "analysis offers are now recorded per item: the items up to the old watermark count as offered"
         );
-        if let Err(error) = capabilities::set_state_capped(
-            Some(&plugin.state_path),
-            SWITCHED_WATERMARK_KEY,
-            Some(watermark.to_string().into_bytes()),
-            self.state_total_cap,
-        ) {
+        let noted = capabilities::hold_files(
+            self.plugin_manager.as_ref(),
+            &plugin.descriptor.id.to_string(),
+        )
+        .and_then(|_hold| {
+            capabilities::set_state_capped(
+                Some(&plugin.state_path),
+                SWITCHED_WATERMARK_KEY,
+                Some(watermark.to_string().into_bytes()),
+                self.state_total_cap,
+            )
+        });
+        if let Err(error) = noted {
             warn!(
                 plugin = plugin.descriptor.name,
                 %error,
@@ -2078,13 +2092,16 @@ impl ScheduledTask for WasmMediaAnalysisTask {
         "Library"
     }
 
-    async fn execute(&self, _progress: &TaskProgress) -> Result<(), ServiceError> {
+    async fn execute(&self, progress: &TaskProgress) -> Result<(), ServiceError> {
         let Some(cx) = self.collaborators.get() else {
             return Err(ServiceError::backend(
                 "analysis collaborators are not armed",
             ));
         };
         for plugin in &self.plugins {
+            if progress.stop_requested() {
+                return Ok(());
+            }
             // A dead plugin refuses every offer until the restart: its pass
             // would only re-read the library.
             if plugin.runtime.is_dead() {
@@ -2114,7 +2131,7 @@ impl ScheduledTask for WasmMediaAnalysisTask {
                 .get_item_ids(&query)
                 .await
                 .map_err(|e| ServiceError::backend(format!("analysis item query: {e}")))?;
-            let outcome = self.offer(cx, plugin, &config, &ids).await?;
+            let outcome = self.offer(cx, plugin, &config, &ids, progress).await?;
             if let Some(error) = &outcome.refused {
                 warn!(
                     plugin = plugin.descriptor.name,
@@ -2158,27 +2175,50 @@ struct OfferOutcome {
 }
 
 impl WasmMediaAnalysisTask {
+    /// Whether the plugin was uninstalled during its pass. The uninstall forgot
+    /// the plugin's offers, so the ones the pass has recorded since are
+    /// forgotten here: call it after recording.
+    async fn forget_if_uninstalled(&self, plugin_id: Uuid) -> Result<bool, ServiceError> {
+        if self.plugin_manager.get_plugin(plugin_id).await?.is_some() {
+            return Ok(false);
+        }
+        self.offered_items.forget_plugin(plugin_id).await?;
+        Ok(true)
+    }
+
     /// Offers `ids` to `plugin` a page at a time and records the ones it
-    /// offered, each page once it is done (or fails partway).
+    /// offered, each page once it is done (or fails partway). Ends with the
+    /// page during which the plugin was uninstalled or the run was stopped.
     async fn offer(
         &self,
         cx: &capabilities::Collaborators,
         plugin: &LoadedPlugin,
         config: &str,
         ids: &[Uuid],
+        progress: &TaskProgress,
     ) -> Result<OfferOutcome, ServiceError> {
         let mut outcome = OfferOutcome::default();
         for page_ids in ids.chunks(ANALYSIS_PAGE_SIZE) {
             let mut offered = Vec::with_capacity(page_ids.len());
-            let page =
-                Self::offer_page(cx, plugin, config, page_ids, &mut outcome, &mut offered).await;
-            // Recorded even when the page failed partway: those items were
-            // offered.
+            let stop = progress.cancel_token();
+            let page = Self::offer_page(
+                cx,
+                plugin,
+                config,
+                page_ids,
+                &mut outcome,
+                &mut offered,
+                stop,
+            )
+            .await;
+            // Recorded even when the page failed or was stopped partway: those
+            // items were offered.
             self.offered_items
                 .mark_offered(plugin.descriptor.id, &offered)
                 .await?;
+            let uninstalled = self.forget_if_uninstalled(plugin.descriptor.id).await?;
             page?;
-            if outcome.refused.is_some() {
+            if progress.stop_requested() || uninstalled || outcome.refused.is_some() {
                 break;
             }
         }
@@ -2186,7 +2226,8 @@ impl WasmMediaAnalysisTask {
     }
 
     /// Offers one page of `ids`, oldest first, pushing each item to record
-    /// onto `offered`. Stops at the first call the runtime refuses.
+    /// onto `offered`. Stops at the first call the runtime refuses, and once
+    /// `stop` is cancelled.
     async fn offer_page(
         cx: &capabilities::Collaborators,
         plugin: &LoadedPlugin,
@@ -2194,6 +2235,7 @@ impl WasmMediaAnalysisTask {
         page_ids: &[Uuid],
         outcome: &mut OfferOutcome,
         offered: &mut Vec<Uuid>,
+        stop: &ScanCancel,
     ) -> Result<(), ServiceError> {
         let mut page = cx
             .library
@@ -2221,7 +2263,11 @@ impl WasmMediaAnalysisTask {
                 continue;
             }
             let item = capabilities::summarize(&entity, None);
-            match plugin.runtime.scan_media(item, config.to_owned()).await {
+            let call = plugin.runtime.scan_media(item, config.to_owned());
+            let Some(answer) = stop.unless_cancelled(call).await else {
+                break;
+            };
+            match answer {
                 Ok(answer) => {
                     // A segment write the host refused leaves the item
                     // unrecorded, to be offered again.
@@ -2402,7 +2448,7 @@ impl ScheduledTask for WasmTask {
         &self.task.category
     }
 
-    async fn execute(&self, _progress: &TaskProgress) -> Result<(), ServiceError> {
+    async fn execute(&self, progress: &TaskProgress) -> Result<(), ServiceError> {
         // Self-gate on the enabled flag, like every Tier-1a extension task.
         let enabled = self
             .plugin_manager
@@ -2426,11 +2472,14 @@ impl ScheduledTask for WasmTask {
                 |bytes| String::from_utf8_lossy(&bytes).into_owned(),
             );
 
-        self.plugin
-            .runtime
-            .run_task(self.task.id.clone(), config)
-            .await
-            .map_err(ServiceError::backend)
+        // The run's one guest call. A stop ends the wait for it: one still
+        // queued is then not made, one in progress goes on to its end.
+        let call = self.plugin.runtime.run_task(self.task.id.clone(), config);
+        let Some(answer) = progress.cancel_token().unless_cancelled(call).await else {
+            progress.stopped();
+            return Ok(());
+        };
+        answer.map_err(ServiceError::backend)
     }
 }
 
