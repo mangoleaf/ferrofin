@@ -61,9 +61,14 @@ case "\$1" in
         -v) case "\${args[i+1]}" in *:/config) config=\${args[i+1]%:/config};; esac;; esac
     done
     case "\$image" in *wontstart*) echo "fake docker: cannot start" >&2; exit 125;; esac
+    if [ -z "\$port" ]; then   # the database of --databases, or the copy into it: no fake server
+      echo "\$name" > "\$state/\$name.name"
+      case "\$*" in *"\${FAKE_COPY_FAIL:-no copy fails}"*) echo "the copy blew up"; exit 1;; esac
+      exit 0
+    fi
     sleep "\${FAKE_RUN_DELAY:-0}"   # a slow create: the container exists only once this returns
     behaviour=same
-    case "\$image" in *nulled*) behaviour=nulled;; *slow*) behaviour=slow;; *quiet*) behaviour=quiet;; *leaky*) behaviour=leaky;; esac
+    case "\$image" in *nulled*) behaviour=nulled;; *slow*) behaviour=slow;; *quiet*) behaviour=quiet;; *leaky*) behaviour=leaky;; *emptied*) behaviour=emptied;; esac
     echo "\$name" > "\$state/\$name.name"; echo "\$port" > "\$state/\$name.port"; echo "\$behaviour" > "\$state/\$name.behaviour"
     echo "\$config" > "\$state/\$name.config"; echo "\$image" > "\$state/\$name.image"
     echo "\$name" > "\$cid"; start_server "\$name"; echo "\$name"; exit 0;;
@@ -71,7 +76,9 @@ case "\$1" in
   start)   # a *brittle* image starts once more (the isolation restart), never again (a reset)
     if grep -q brittle "\$state/\$2.image" && [ -f "\$state/\$2.started" ]; then echo "fake docker: cannot start" >&2; exit 1; fi
     touch "\$state/\$2.started"; start_server "\$2"; exit 0;;
-  inspect) [ -f "\$state/\${@: -1}.name" ] && exit 0; exit 1;;
+  exec) exit 0;;
+  inspect) [[ "\$*" != *IPAddress* ]] || echo 172.17.0.9
+    [ -f "\$state/\${@: -1}.name" ] && exit 0; exit 1;;
   logs) echo "fake server log"; exit 0;;
   rm) name=\${@: -1}; stop_server "\$name"; rm -f "\$state/\$name".*; exit 0;;
 esac
@@ -267,8 +274,8 @@ containers_gone() { # no container left in the fake docker, no server process le
   [ "$(jq -r .cap_s out/run.json)" = 7200 ]
   [ "$(jq -r .ferrofin.image out/run.json)" = ferrofin:ok ]
   [ "$(jq -r .oracle.version out/run.json)" = "$FAKE_VERSION" ]
-  grep -q '^rm -f parity-oracle' "$FAKE_STATE/calls"
-  grep -q '^rm -f parity-ferrofin' "$FAKE_STATE/calls"
+  grep -q '^rm -fv parity-oracle' "$FAKE_STATE/calls"
+  grep -q '^rm -fv parity-ferrofin' "$FAKE_STATE/calls"
   [ -f out/oracle/server.log ]
   containers_gone
 }
@@ -307,7 +314,7 @@ containers_gone() { # no container left in the fake docker, no server process le
   grep -q "RUN FAILED" out/report.html
   grep -q "docker could not start" out/report.html
   [ "$(jq -r .verdict out/results.json)" = "run failed" ]
-  grep -q '^rm -f parity-oracle' "$FAKE_STATE/calls"
+  grep -q '^rm -fv parity-oracle' "$FAKE_STATE/calls"
   containers_gone
 }
 
@@ -480,8 +487,8 @@ containers_gone() { # no container left in the fake docker, no server process le
   wait "$leader" || true
   [ -f out/report.html ]
   grep -q "RUN FAILED" out/report.html
-  grep -q '^rm -f parity-oracle' "$FAKE_STATE/calls"
-  grep -q '^rm -f parity-ferrofin' "$FAKE_STATE/calls"
+  grep -q '^rm -fv parity-oracle' "$FAKE_STATE/calls"
+  grep -q '^rm -fv parity-ferrofin' "$FAKE_STATE/calls"
   containers_gone
 }
 
@@ -500,4 +507,83 @@ containers_gone() { # no container left in the fake docker, no server process le
   grep -q "RUN FAILED" out/report.html
   containers_gone
   [ -z "$(pgrep -s "$worker")" ]
+}
+
+# ── two databases ───────────────────────────────────────────────────────────────────────────────
+databases() { # databases DATABASE ARGS...: the fake Ferrofin on SQLite against itself on DATABASE
+  rm -f td/jellyfin/preparation.json   # no Jellyfin takes part: its preparation is not asked for
+  mkdir -p td/jellyfin/config/data
+  python3 - "$PARITY" td <<'EOS'
+import json, sqlite3, sys
+from pathlib import Path
+sys.path[:0] = [sys.argv[1], sys.argv[1] + "/tests"]
+import test_diff
+ids = Path(sys.argv[2], "ids.json")
+ids.write_text(json.dumps({**json.loads(ids.read_text()), "pools": {"movies": [f"m{n}" for n in range(500)]}}))
+database = Path(sys.argv[2], "jellyfin/config/data/jellyfin.db")
+if not database.exists():
+    with sqlite3.connect(database) as db:
+        test_diff.create_tables(db)
+        db.execute('INSERT INTO "Users" VALUES (?)', ("U1",))
+EOS
+  "$PARITY/run.sh" --testdata td --out out --ferrofin "${FERROFIN_IMAGE:-ferrofin:ok}" --requests "$PARITY/requests/tracer.jsonl" --databases "$@"
+}
+
+@test "run.sh --databases: one image, no oracle and no gate run" {
+  run databases sqlite --oracle "$PIN"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"it takes no --oracle and no --gate"* ]]
+  run databases sqlite --gate
+  [ "$status" -eq 2 ]
+  run databases postgres:missing
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"image postgres:missing missing"* ]]
+  [ ! -e out ]
+}
+
+@test "run.sh --databases sqlite: the second server starts from the first one's edited snapshot, and nothing differs" {
+  run databases sqlite
+  [ "$status" -eq 0 ]
+  grep -q "PASS" out/report.html
+  [ "$(jq -r '.sides | join(" ")' out/run.json)" = "SQLite SQLite again" ]
+  # the edits go to the first server alone; the second one takes them over with the snapshot
+  grep -q "^$PARITY_ORACLE_PORT POST /Items/m0$" "$FAKE_STATE/requests.log"
+  ! grep -q "^$PARITY_FERROFIN_PORT POST /Items/" "$FAKE_STATE/requests.log" || false
+  [ -f out/ferrofin/config/data/jellyfin.db ]
+  ! grep -q "postgres" "$FAKE_STATE/calls" || false
+  containers_gone
+}
+
+@test "run.sh --databases postgres: the copy fills the database, the second server finds no SQLite file, a reset restores both" {
+  run databases postgres:17 --requests "$PARITY/tests/favourite.jsonl"
+  [ "$status" -eq 0 ]
+  grep -q "^run .*--name parity-database .* postgres:17$" "$FAKE_STATE/calls"
+  grep -q "^run .*--name parity-copy .*/oracle/pristine/config:/config .* ferrofin:ok database copy --to postgres --to-host 172.17.0.9 " "$FAKE_STATE/calls"
+  grep -q "^run .*--name parity-ferrofin .*FERROFIN_DATABASE_BACKEND=postgres .*FERROFIN_DATABASE_HOST=172.17.0.9 " "$FAKE_STATE/calls"
+  ! grep "^run .*--name parity-oracle " "$FAKE_STATE/calls" | grep -q FERROFIN_DATABASE || false
+  [ "$(grep "^run .*--name parity-\(oracle\|ferrofin\) " "$FAKE_STATE/calls" | grep -c "HTTPS_PROXY=http://127.0.0.1:9 ")" = 2 ]   # neither asks the internet
+  [ -f out/oracle/config/data/jellyfin.db ]
+  [ ! -e out/ferrofin/config/data/jellyfin.db ]
+  # the snapshot is taken once, with the planner's statistics in it, and every write starts from it
+  [ "$(grep -A1 "^exec parity-database psql -U postgres -d ferrofin -qc ANALYZE$" "$FAKE_STATE/calls" | tail -n1)" = "exec parity-database createdb -U postgres -T ferrofin pristine" ]
+  [ "$(grep -c "^exec parity-database createdb -U postgres -T ferrofin pristine$" "$FAKE_STATE/calls")" = 1 ]
+  [ "$(grep -c "^exec parity-database dropdb -U postgres --force ferrofin$" "$FAKE_STATE/calls")" = 1 ]
+  [ "$(grep -c "^exec parity-database createdb -U postgres -T pristine ferrofin$" "$FAKE_STATE/calls")" = 1 ]
+  [ -s out/database/server.log ]
+  grep -q "^rm -fv parity-database$" "$FAKE_STATE/calls"
+  containers_gone
+}
+
+@test "run.sh --databases postgres: an answer that only PostgreSQL gives fails the run, and the report names the database" {
+  FERROFIN_IMAGE=ferrofin:emptied run databases postgres:17
+  [ "$status" -eq 1 ]
+  grep -q "PostgreSQL response" out/report.html
+  ! grep -q "Jellyfin response" out/report.html || false
+}
+
+@test "run.sh --databases postgres: a copy that fails ends the run with its message" {
+  FAKE_COPY_FAIL="database copy" run databases postgres:17
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"database copy failed: the copy blew up"* ]]
+  containers_gone
 }

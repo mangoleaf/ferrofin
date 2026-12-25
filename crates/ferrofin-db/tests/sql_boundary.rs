@@ -692,6 +692,7 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         THE_BINARY,
     ),
     ("apps/ferrofin-server/tests/support/boot.rs", 2, THE_SERVER),
+    ("crates/ferrofin-core/src/activity_manager.rs", 1, COMPARES),
     (
         "crates/ferrofin-core/src/adoption_repairs.rs",
         2,
