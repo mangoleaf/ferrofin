@@ -19,6 +19,7 @@
 //! plugin's defaults, which are the counterpart's too. A plugin with settings and no
 //! counterpart (Single Sign-On, Ferrofin Settings, a WASM plugin) is reported.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
@@ -457,7 +458,7 @@ pub(super) struct PluginsExport {
     pub(super) ldap_users: usize,
     /// The plugins whose file from before adoption was kept, by name.
     pub(super) kept: Vec<String>,
-    /// Plugins with settings and no Jellyfin counterpart, by name.
+    /// Plugins with settings or stored data and no Jellyfin counterpart, by name.
     pub(super) without_counterpart: Vec<String>,
     /// LDAP-Auth's settings that name a file outside every directory the
     /// export moves, written as they are.
@@ -557,15 +558,15 @@ pub(super) async fn export(
             export.kept.push(name.clone());
         }
     }
-    export.without_counterpart = without_counterpart(&state, &registered).await?;
+    export.without_counterpart = without_counterpart(config, &registered).await?;
     Ok(export)
 }
 
 /// Every plugin's settings in `config`'s plugin directory, `config.json` and
-/// `private.json`, which the copy leaves out: Jellyfin reads neither, both can
-/// hold a secret (a client secret, a bind password), and a later adoption by
-/// Ferrofin reads a plugin's XML only while its `config.json` is absent
-/// (gl-1949).
+/// `private.json`, and what the WASM plugins stored, which the copy leaves out:
+/// Jellyfin reads none of them, each can hold a secret (a client secret, a bind
+/// password), and a later adoption by Ferrofin reads a plugin's XML only while its
+/// `config.json` is absent (gl-1949).
 pub(super) fn settings_files(config: &Config) -> Vec<PathBuf> {
     std::fs::read_dir(config.config_dir.join("plugins"))
         // No plugin has settings; the copy reports a directory it cannot list.
@@ -578,6 +579,27 @@ pub(super) fn settings_files(config: &Config) -> Vec<PathBuf> {
                 .is_some_and(|name| Uuid::parse_str(name).is_ok())
         })
         .flat_map(|entry| ["config.json", "private.json"].map(|file| entry.path().join(file)))
+        .chain(
+            stored_by_wasm_plugins(config)
+                .into_iter()
+                .map(|(_, file)| file),
+        )
+        .collect()
+}
+
+/// The file each WASM plugin keeps its own data in (`set-state`: per-user settings,
+/// cursors, caches), `{id}.state.json` beside the plugins of `config`, with its id.
+fn stored_by_wasm_plugins(config: &Config) -> Vec<(Uuid, PathBuf)> {
+    std::fs::read_dir(config.data_dir.join("plugins"))
+        // As in `settings_files`.
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let id = name.to_str()?.strip_suffix(".state.json")?;
+            Some((Uuid::parse_str(id).ok()?, entry.path()))
+        })
         .collect()
 }
 
@@ -635,55 +657,61 @@ fn ldap_users(links: &[IdentityLink], settings: &mut Map<String, Value>) -> usiz
     count
 }
 
-/// The plugins in `state` (the plugin manager's directory) with saved
-/// settings and no counterpart, by name; an id no plugin registers is a WASM
-/// plugin's. Sorted.
+/// The plugins of `config` with saved settings or stored data and no counterpart,
+/// by name; an id no plugin registers is a WASM plugin's. Sorted.
 async fn without_counterpart(
-    state: &Path,
+    config: &Config,
     registered: &[(Uuid, String, Vec<u8>)],
 ) -> anyhow::Result<Vec<String>> {
-    let counterparts: Vec<Uuid> = counterparts().iter().map(|c| c.id).collect();
-    let mut found = Vec::new();
-    let mut entries = match tokio::fs::read_dir(state).await {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(found),
-        Err(e) => return Err(e).with_context(|| format!("could not list {}", state.display())),
-    };
-    while let Some(entry) = entries
-        .next_entry()
-        .await
-        .with_context(|| format!("could not list {}", state.display()))?
-    {
-        let Some(id) = entry
-            .file_name()
-            .to_str()
-            .and_then(|n| Uuid::parse_str(n).ok())
-        else {
-            continue;
-        };
-        let mut saved = false;
-        for file in ["config.json", "private.json"] {
-            let file = entry.path().join(file);
-            saved |= tokio::fs::try_exists(&file)
+    let state = config.config_dir.join("plugins");
+    let mut ids: BTreeSet<Uuid> = stored_by_wasm_plugins(config)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    match tokio::fs::read_dir(&state).await {
+        Ok(mut entries) => {
+            while let Some(entry) = entries
+                .next_entry()
                 .await
-                .with_context(|| format!("could not check {}", file.display()))?;
+                .with_context(|| format!("could not list {}", state.display()))?
+            {
+                let Some(id) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|n| Uuid::parse_str(n).ok())
+                else {
+                    continue;
+                };
+                for file in ["config.json", "private.json"] {
+                    let file = entry.path().join(file);
+                    if tokio::fs::try_exists(&file)
+                        .await
+                        .with_context(|| format!("could not check {}", file.display()))?
+                    {
+                        ids.insert(id);
+                    }
+                }
+            }
         }
-        if !saved
-            || counterparts.contains(&id)
-            || id == ferrofin_providers::opensubtitles::LEGACY_PLUGIN_ID
-        {
-            continue;
-        }
-        found.push(
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("could not list {}", state.display())),
+    }
+    ids.remove(&ferrofin_providers::opensubtitles::LEGACY_PLUGIN_ID);
+    for counterpart in counterparts() {
+        ids.remove(&counterpart.id);
+    }
+    let mut found: Vec<String> = ids
+        .into_iter()
+        .map(|id| {
             registered
                 .iter()
                 .find(|(known, ..)| *known == id)
                 .map_or_else(
                     || format!("a WASM plugin ({id})"),
                     |(_, name, _)| name.clone(),
-                ),
-        );
-    }
+                )
+        })
+        .collect();
     found.sort();
     Ok(found)
 }

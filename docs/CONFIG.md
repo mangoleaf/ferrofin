@@ -449,8 +449,9 @@ directory, which the server needs with either database.
 
 To go back to Jellyfin you need no copy: [`export-jellyfin`](EXPORT.md#with-the-database-on-postgresql)
 reads a database on PostgreSQL itself. On either database it leaves `config.toml` out of the
-directory it makes for Jellyfin, and the settings of the plugins that Jellyfin has no version of
-(Single Sign-On, WASM plugins): Jellyfin could not read them, and they can hold passwords and keys.
+directory it makes for Jellyfin, and the settings and stored data of the plugins that Jellyfin has no
+version of (Single Sign-On, WASM plugins): Jellyfin could not read them, and they can hold passwords
+and keys.
 
 ### Backups on PostgreSQL
 

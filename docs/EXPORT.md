@@ -179,8 +179,9 @@ was left behind and what to do about it:
   extensions registered are not written), where the plugin reads them; those not built into
   Jellyfin read them only once installed, from Jellyfin's catalogue or, for a third-party
   plugin, the repository its author publishes. Ferrofin's own plugins (Single Sign-On, WASM
-  plugins) have no counterpart, so nothing in Jellyfin would read their settings, which can hold
-  passwords and keys: they are left out of the copy, and the report names each such plugin.
+  plugins) have no counterpart, so nothing in Jellyfin would read their settings or the data they
+  stored, which can hold passwords and keys: both are left out of the copy, and the report names
+  each such plugin.
   Ferrofin never ran Jellyfin's .NET plugins: install the ones you use again. A whole-number
   setting that holds a fraction (an Intro Skipper offset saved by v1.6.0 or v1.6.1) is written
   rounded to the nearest whole number and named here.
