@@ -956,8 +956,8 @@ pub fn restore_pending(roots: &TreeRoots) -> bool {
 ///
 /// # Errors
 ///
-/// A [`RestoreFailure`]. The marker is removed before anything else; one that
-/// cannot be removed refuses the restore. Only a failure while the extracted
+/// A [`RestoreFailure`]. The marker is removed, or renamed, before anything else;
+/// one that cannot be refuses the restore. Only a failure while the extracted
 /// files are moved into place leaves the trees partly replaced
 /// ([`RestoreFailure::partially_applied`]); any earlier one leaves them as
 /// they were.

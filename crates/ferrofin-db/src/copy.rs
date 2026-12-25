@@ -463,8 +463,14 @@ async fn claim(conn: &mut PgConnection, servers_end: Duration) -> Result<()> {
 async fn release(mut conn: PgConnection) {
     let mut side = Side::Postgres(&mut conn);
     let freed = side.execute("SELECT pg_advisory_unlock_all()".to_owned());
-    if !matches!(tokio::time::timeout(LOCK_WAIT, freed).await, Ok(Ok(()))) {
-        tracing::debug!("PostgreSQL frees the copy's database when it ends the session");
+    let freed = tokio::time::timeout(LOCK_WAIT, freed)
+        .await
+        .unwrap_or_else(|late| Err(sqlx::Error::Io(late.into()).into()));
+    if let Err(error) = freed {
+        tracing::debug!(
+            %error,
+            "the next copy may be refused until PostgreSQL has ended this one's session"
+        );
     }
     let _ = conn.close().await;
 }
