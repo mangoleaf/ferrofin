@@ -12655,7 +12655,10 @@ pub const VERIFIED: &[Verified] = &[
                get_items_by_primary_version_batch finds the rows naming it, else \
                item_data::preferred_primary_version: plain files before 3D and disc videos, then \
                the widest by the Width column, which the probe writes from the first video \
-               stream as FFProbeVideoInfo does, the first of equals; each other video through \
+               stream as FFProbeVideoInfo does, the first of equals; a primary so picked that \
+               is a version of a video heading its group in the same library, by owning_library \
+               or, with neither in a configured library, TopParentId, gives way to that video \
+               (version_head_in_library); each other video through \
                item_persistence_service.rs set_primary_version_id(primary): SetPrimaryVersionId's \
                PresentationUniqueKey and its LinkedAlternateVersion row under the primary; \
                reroute_linked_children for RerouteLinkedChildReferencesAsync; its own versions' \
@@ -12673,9 +12676,15 @@ pub const VERIFIED: &[Verified] = &[
          announces no version that moves (owner decision 2026-12-23).",
             "A malformed id is a 400; upstream's CommaDelimitedCollectionModelBinder drops it. \
          Fix path: gl-884.",
-            "A primary that is itself a version of another video leaves that group: its \
-         PrimaryVersionId is cleared. Upstream leaves it, so the videos merged into it hang off \
-         a version whose own primary does not list them. Jellyfin bug not ported.",
+            "A primary picked by width that is itself a version of another video gives way to \
+         that video when it heads its group in the same library: the merged videos join that \
+         group, and it is saved last as the primary. Otherwise (the head in another library, \
+         by owning_library or, with neither in a configured library, by TopParentId; a head \
+         that is missing, no video or a version itself), the version leaves the head's group \
+         (its PrimaryVersionId cleared) and heads the merged videos. Upstream keeps the \
+         version's PrimaryVersionId and links the merged videos under it, so they hang off a \
+         version: they drop out of every listing and out of the head's versions (owner \
+         decision 2026-12-25, gl-2245).",
             "The versions a merged video had take the new primary as their PrimaryVersionId and \
          PresentationUniqueKey. Upstream moves their link rows under the primary but leaves both \
          naming the video they were merged into, so they count as a title of their own in Next \
