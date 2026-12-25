@@ -1251,6 +1251,44 @@ async fn a_lookup_that_finds_several_rows() {
     assert_eq!(children[0]["ChildId"], format!("{:?}", guid_to_db(id(63))));
 }
 
+/// The error of a save that fails says which item it was, and no address that
+/// may hold a token.
+#[tokio::test]
+async fn a_failed_save_names_its_item() {
+    let db = &test_db().await;
+    let store = store(db);
+    refuse_writes(db, r#"INSERT ON "BaseItems""#, "TRUE").await;
+    let long = format!("/media/{}/films/Film.mkv", "x".repeat(200));
+    let film = item(101, BaseItemKind::Movie, "Film", &long, None);
+    let channel = item(
+        102,
+        BaseItemKind::LiveTvChannel,
+        "Channel 1",
+        "http://tuner/stream?token=secret",
+        None,
+    );
+    let list = item(
+        103,
+        BaseItemKind::Playlist,
+        "List",
+        "/data/playlists/List",
+        None,
+    );
+    for (item, named) in [
+        (film, "(films/Film.mkv)"),
+        (channel, "(Channel 1)"),
+        (list, "(playlists/List)"),
+    ] {
+        let err = store
+            .save_items(std::slice::from_ref(&item))
+            .await
+            .expect_err("refused")
+            .to_string();
+        assert!(err.contains(&item.id) && err.contains(named), "{err}");
+        assert!(!err.contains("secret") && !err.contains("xxx"), "{err}");
+    }
+}
+
 /// PostgreSQL stores no path of more than about 2,700 bytes that does not
 /// compress: its index takes none. The scan leaves that item out, stores the one
 /// beside it, and the next scan does the same. Only on Linux: other systems take
@@ -1332,6 +1370,24 @@ async fn a_path_too_long_for_postgres() {
             }
             stored.sort_unstable();
             assert_eq!(paths, stored, "the {scan} scan, stores it: {stores_it}");
+        }
+        // The error behind that: it names the item and not its whole path.
+        let film = item(
+            MOVIE,
+            BaseItemKind::Movie,
+            "Long",
+            &long.to_string_lossy(),
+            None,
+        );
+        let saved = persistence.save_items(std::slice::from_ref(&film)).await;
+        assert_eq!(saved.is_ok(), stores_it, "{saved:?}");
+        if let Err(err) = saved {
+            // By this a guide refresh leaves out that row alone.
+            let too_long =
+                matches!(&err, ServiceError::Db(cause) if cause.is_too_long_for_an_index());
+            assert!(too_long, "{err:?}");
+            let err = err.to_string();
+            assert!(err.contains(&film.id) && err.len() < 1_000, "{err}");
         }
     }
 }

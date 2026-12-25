@@ -2587,7 +2587,10 @@ impl FerrofinItemPersistenceService {
         });
         if let Some(playlist) = playlist {
             let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
-            query.execute(&mut *tx).await.map_err(db_err)?;
+            query
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| not_saved(item, e))?;
             if scan {
                 // `PlaylistResolver`'s playlist is saved with its owner and
                 // open access, so a scanned one is never without the row
@@ -2598,7 +2601,10 @@ impl FerrofinItemPersistenceService {
             crate::item_data::sync_saved_playlist_in(&mut tx, playlist).await?;
             tx.commit().await.map_err(db_err)?;
         } else {
-            query.execute(self.db.writer()).await.map_err(db_err)?;
+            query
+                .execute(self.db.writer())
+                .await
+                .map_err(|e| not_saved(item, e))?;
         }
         note_written(
             &self.db,
@@ -2635,6 +2641,28 @@ impl FerrofinItemPersistenceService {
             .map_err(db_err)?;
         Ok(())
     }
+}
+
+/// The failed save of `item`, by its id and, as a new item has no row to look
+/// that up in, by the last two names of its path (a whole path can be 4 kB
+/// long). By its name where it has no path or a URL, which can carry a token.
+fn not_saved(item: &BaseItemEntity, source: sqlx::Error) -> ServiceError {
+    use std::path::{Path, PathBuf};
+    let file = item
+        .path
+        .as_deref()
+        .filter(|path| !path.is_empty() && crate::media_info_resolver::is_file_protocol(path))
+        .map(|path| {
+            let names: Vec<_> = Path::new(path).components().rev().take(2).collect();
+            names.iter().rev().collect::<PathBuf>()
+        });
+    let named = file
+        .as_deref()
+        .map(Path::to_string_lossy)
+        .or_else(|| item.name.as_deref().map(Into::into))
+        .unwrap_or_default();
+    let item = format!("{} ({named})", item.id);
+    ferrofin_db::DbError::ItemNotSaved { item, source }.into()
 }
 
 /// [`FerrofinItemPersistenceService::push_name_to_children`] for a series:
