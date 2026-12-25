@@ -3711,6 +3711,15 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              (isSavingMetadata) for an existing NFO, and always for a box set or a \
              playlist, so it skips the file and rewrites it, where Ferrofin reads it and \
              never rewrites it (owner decision 2026-11-19).",
+            "Under ReplaceAllMetadata with RemoveOldMetadata (Identify, the item refresh \
+             route's \"Replace all metadata\"), an episode's IndexNumber and IndexNumberEnd \
+             that nothing answered with stay as BeforeMetadataRefresh left them: read again \
+             from its file name, or the stored ones where the name reads as no episode \
+             (library_scan.rs merge_onto_stored). Upstream's temp starts with the \
+             ParentIndexNumber, not the IndexNumber, so when only the probe or an NFO without \
+             a number answered, its merge erases them. Jellyfin bug not ported (owner decision \
+             2026-12-24, gl-2295). A season's IndexNumber, which upstream erases in the same \
+             way, stays by the same code.",
             "An NFO's ratings (<criticrating>, <rating>, <communityrating> and the values \
              of <ratings>) are trimmed before they are parsed, as BaseNfoParser's other texts \
              are (ReadNormalizedString), so one with a space or a line break around the \
