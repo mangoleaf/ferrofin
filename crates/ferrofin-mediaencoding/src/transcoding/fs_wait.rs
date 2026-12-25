@@ -108,11 +108,16 @@ impl FsWaiter {
     /// ([`SEGMENT_READY_POLL_INTERVAL_MS`]) elapses — the tick is what still
     /// observes a process exit that produced no filesystem event.
     pub async fn wait(&self) {
-        let _ = tokio::time::timeout(
-            Duration::from_millis(SEGMENT_READY_POLL_INTERVAL_MS),
-            self.notify.notified(),
-        )
-        .await;
+        self.changed_within(Duration::from_millis(SEGMENT_READY_POLL_INTERVAL_MS))
+            .await;
+    }
+
+    /// Parks until the directory changes or `tick` elapses, and says whether it
+    /// was a change, one since the last wait included.
+    async fn changed_within(&self, tick: Duration) -> bool {
+        tokio::time::timeout(tick, self.notify.notified())
+            .await
+            .is_ok()
     }
 }
 
@@ -121,25 +126,23 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
+    /// Longer than a change takes to arrive on a busy host: only a missing watch
+    /// lets it run out.
+    const LONG_TICK: Duration = Duration::from_secs(30);
+
     #[tokio::test]
-    async fn wakes_on_file_creation_well_before_the_fallback_tick() {
+    async fn the_file_ends_the_wait_and_not_the_tick() {
         let tmp = tempfile::tempdir().unwrap();
         let target = tmp.path().join("out0.ts");
         let waiter = FsWaiter::new(&target).await;
-        let t0 = Instant::now();
-        let write_to = target.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
-            std::fs::write(write_to, b"seg").unwrap();
-        });
-        while !target.exists() {
-            waiter.wait().await;
-        }
-        let took = t0.elapsed();
-        assert!(
-            took < Duration::from_millis(SEGMENT_READY_POLL_INTERVAL_MS),
-            "event wake took {took:?}, i.e. the fallback tick, not inotify"
+        // The wait is parked when the file is written.
+        let (changed, written) = tokio::join!(
+            biased;
+            waiter.changed_within(LONG_TICK),
+            async { std::fs::write(&target, b"seg") },
         );
+        written.unwrap();
+        assert!(changed, "the tick ended it");
     }
 
     #[tokio::test]
@@ -148,12 +151,10 @@ mod tests {
         let target = tmp.path().join("out0.ts");
         let waiter = FsWaiter::new(&target).await;
         std::fs::write(&target, b"seg").unwrap();
-        // Give the watcher thread a moment to deliver, then the permit must
-        // already be stored: wait() returns without burning a tick.
+        // Give the watcher thread a moment to deliver: the permit is stored by
+        // then, and without one the wait would end by the tick.
         std::thread::sleep(Duration::from_millis(20));
-        let t0 = Instant::now();
-        waiter.wait().await;
-        assert!(t0.elapsed() < Duration::from_millis(SEGMENT_READY_POLL_INTERVAL_MS));
+        assert!(waiter.changed_within(LONG_TICK).await, "the tick ended it");
     }
 
     /// Arming the watch (a thread spawn, an inotify instance and a cross-thread
