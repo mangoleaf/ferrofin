@@ -2,13 +2,14 @@
 //! page reads the DTO service and the image walk lean on instead of a full row
 //! per item.
 //!
-//! Every lookup binds its ids in padded `IN (…)` chunks of [`PADDED_LIST_MAX`], keys
-//! its result by the stored (uppercase, hyphenated) GUID, and silently omits
-//! ids that have nothing to report — the caller joins the result back onto its
-//! page, so a missing key must mean "nothing here", never an error.
+//! Every lookup binds its ids in padded `IN (…)` chunks of
+//! [`list_max`](sql::Backend::list_max), keys its result by the stored
+//! (uppercase, hyphenated) GUID, and silently omits ids that have nothing to
+//! report — the caller joins the result back onto its page, so a missing key
+//! must mean "nothing here", never an error.
 
 use ferrofin_db::test_support::test_db;
-use ferrofin_db::{Database, ImageParentRow, PADDED_LIST_MAX, PLACEHOLDER_ITEM_ID, sql};
+use ferrofin_db::{Database, ImageParentRow, PLACEHOLDER_ITEM_ID, sql};
 
 /// A stored GUID with the given low byte, in Jellyfin's uppercase hyphenated
 /// form.
@@ -95,11 +96,12 @@ async fn provider_ids_come_back_per_item_and_skip_items_without_any() {
 async fn a_page_wider_than_one_bind_chunk_is_read_in_full() {
     let db = test_db().await;
     // One past the chunk (after the seeded placeholder id drops out).
-    let ids: Vec<String> = (0..=u16::try_from(PADDED_LIST_MAX + 1).expect("small chunk"))
+    let chunk = db.backend().list_max();
+    let ids: Vec<String> = (0..=u16::try_from(chunk + 1).expect("small chunk"))
         .map(|n| format!("00000000-0000-0000-0000-00000000{n:04X}"))
         .filter(|id| id != PLACEHOLDER_ITEM_ID)
         .collect();
-    assert!(ids.len() > PADDED_LIST_MAX, "the page must span two chunks");
+    assert!(ids.len() > chunk, "the page must span two chunks");
 
     let mut tx = db.writer().begin_write().await.expect("begin");
     for id in &ids {

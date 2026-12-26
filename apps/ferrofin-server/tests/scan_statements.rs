@@ -408,7 +408,7 @@ async fn an_episode_reads_neither_the_library_listing_nor_its_row_twice() {
     // An episode's cast is written a few statements at a time, not one or
     // more per guest (gl-1181): each read (the name match, the person items
     // by derived id, then, for the guests with none, the same person under
-    // another id, and the biographies) is one statement up to 256 binds,
+    // another id, and the biographies) is one statement for a chunk of binds,
     // and each insert (the new `Peoples` rows, the new `Person` items, the
     // credits) one per power-of-two run of its rows. With two new guests,
     // each step is one.
@@ -495,7 +495,7 @@ const SAME_PERSON_MATCH: &str = r#"SELECT "CleanName", "Name", "Id" FROM "BaseIt
 /// A re-scan finds every episode's cast unchanged (gl-443) and writes none of
 /// it. The people it hands the biography fetch are read a few statements at a
 /// time too (gl-1194), not two per guest: their items by derived id and the
-/// biographies, each one statement up to 256 binds; every guest has an item
+/// biographies, each one statement for a chunk of binds; every guest has an item
 /// at its id by then, so the same-person match is never read.
 fn a_rescanned_episode_reads_its_cast_in_batches(rescans: &PerEpisode) {
     let relisting = rescans.listing();

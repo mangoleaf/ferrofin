@@ -38,7 +38,8 @@ pub(crate) async fn get_extra_owner_ids_batch(
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
-    for chunk in ferrofin_db::padded_in_chunks(&videos) {
+    // Rows of `VALUES`: PostgreSQL gets no array.
+    for chunk in ferrofin_db::padded_in_chunks(&videos, ferrofin_db::PADDED_LIST_MAX) {
         let sql = video_owners_sql(chunk.len());
         let mut query = sql::query_as::<(String, String)>(sql::AssertSqlSafe(sql));
         for id in chunk {
@@ -64,7 +65,7 @@ pub(crate) async fn get_extra_owner_ids_batch(
         }
     }
     let keys: Vec<&str> = series_by_key.keys().copied().collect();
-    for chunk in ferrofin_db::padded_in_chunks(&keys) {
+    for chunk in ferrofin_db::padded_in_chunks(&keys, db.backend().list_max()) {
         let sql = format!(
             "SELECT PresentationUniqueKey, Id FROM BaseItems WHERE PresentationUniqueKey IN ({}) AND Type='MediaBrowser.Controller.Entities.TV.Series'",
             vec!["?"; chunk.len()].join(",")

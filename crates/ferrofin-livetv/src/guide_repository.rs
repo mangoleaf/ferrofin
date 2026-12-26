@@ -269,10 +269,10 @@ pub async fn channel_rows_by_ids(
     ids: &[Uuid],
 ) -> Result<std::collections::HashMap<Uuid, ChannelRow>, ServiceError> {
     let mut out = std::collections::HashMap::new();
-    // One bind per id, so the page has to be chunked: a recursive `/Items` page
+    // One bind per id on SQLite, so the page has to be chunked: a recursive `/Items` page
     // can name thousands of items and a channel only has to be one of them for
     // this lookup to run.
-    for chunk in ferrofin_db::padded_in_chunks(ids) {
+    for chunk in ferrofin_db::padded_in_chunks(ids, db.backend().list_max()) {
         let mut qb = sql::QueryBuilder::new(
             r#"SELECT "Id","TvgId","ExternalId","Name","Number","ChannelType","DateCreated"
            FROM "FerrofinLiveTvChannels" WHERE "Id" IN ("#,
@@ -344,7 +344,7 @@ pub async fn program_rows_by_ids(
     ids: &[Uuid],
 ) -> Result<std::collections::HashMap<Uuid, ProgramRow>, ServiceError> {
     let mut out = std::collections::HashMap::new();
-    for chunk in ferrofin_db::padded_in_chunks(ids) {
+    for chunk in ferrofin_db::padded_in_chunks(ids, db.backend().list_max()) {
         let mut qb = sql::QueryBuilder::new(PROGRAM_SELECT);
         qb.push(r#" WHERE p."Id" IN ("#);
         let mut separated = qb.separated(", ");
@@ -564,7 +564,7 @@ pub(crate) async fn programs_with_tag_values(
     ids: &[Uuid],
 ) -> Result<std::collections::HashSet<Uuid>, ServiceError> {
     let mut out = std::collections::HashSet::new();
-    for chunk in ferrofin_db::padded_in_chunks(ids) {
+    for chunk in ferrofin_db::padded_in_chunks(ids, db.backend().list_max()) {
         let mut qb = sql::QueryBuilder::new(
             r#"SELECT DISTINCT m."ItemId" FROM "ItemValuesMap" m
                JOIN "ItemValues" v ON v."ItemValueId" = m."ItemValueId"

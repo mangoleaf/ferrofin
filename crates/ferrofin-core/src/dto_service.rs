@@ -1463,7 +1463,7 @@ impl FerrofinDtoService {
         item_ids: &[Uuid],
     ) -> Result<HashMap<Uuid, Vec<ItemImageInfo>>, ServiceError> {
         let mut map: HashMap<Uuid, Vec<ItemImageInfo>> = HashMap::with_capacity(item_ids.len());
-        for chunk in ferrofin_db::padded_in_chunks(item_ids) {
+        for chunk in ferrofin_db::padded_in_chunks(item_ids, self.db.backend().list_max()) {
             let placeholders = ferrofin_db::numbered_placeholders(1..=chunk.len());
             let mut query = sql::query_as::<BaseItemImageInfoEntity>(sql::AssertSqlSafe(
                 crate::item_repository::images_of_items_sql(&placeholders),
@@ -3461,7 +3461,7 @@ impl FerrofinDtoService {
         if item_ids.is_empty() {
             return Ok(map);
         }
-        for chunk in ferrofin_db::padded_in_chunks(item_ids) {
+        for chunk in ferrofin_db::padded_in_chunks(item_ids, self.db.backend().list_max()) {
             let ph = ferrofin_db::numbered_placeholders(1..=chunk.len());
             let sql = format!(
                 r#"SELECT "ItemId", "ProviderId", "ProviderValue" FROM "BaseItemProviders"
@@ -9305,7 +9305,7 @@ mod tests {
         let db = test_db().await;
         let (episode, _season_id, series_id) = seed_episode_tree(&db).await;
         let mut page = vec![fetch_item(&db, series_id).await, episode.clone()];
-        for _ in 0..ferrofin_db::PADDED_LIST_MAX {
+        for _ in 0..db.backend().list_max() {
             let mut other = episode.clone();
             other.id = guid_to_db(Uuid::new_v4());
             page.push(other);

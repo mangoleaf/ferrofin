@@ -74,7 +74,7 @@ impl DeviceRepository {
         device_ids: &[&str],
     ) -> Result<HashMap<String, DeviceOptionsEntity>, ServiceError> {
         let mut out: HashMap<String, DeviceOptionsEntity> = HashMap::new();
-        for chunk in ferrofin_db::padded_in_chunks(device_ids) {
+        for chunk in ferrofin_db::padded_in_chunks(device_ids, self.db.backend().list_max()) {
             let mut sql = String::from(r#"SELECT * FROM "DeviceOptions" WHERE "DeviceId" IN ("#);
             push_placeholders(&mut sql, chunk.len());
             sql.push(')');
@@ -100,7 +100,7 @@ impl DeviceRepository {
         user_ids: &[&str],
     ) -> Result<HashMap<String, String>, ServiceError> {
         let mut out: HashMap<String, String> = HashMap::new();
-        for chunk in ferrofin_db::padded_in_chunks(user_ids) {
+        for chunk in ferrofin_db::padded_in_chunks(user_ids, self.db.backend().list_max()) {
             let mut sql = String::from(r#"SELECT "Id", "Username" FROM "Users" WHERE "Id" IN ("#);
             push_placeholders(&mut sql, chunk.len());
             sql.push(')');

@@ -235,7 +235,7 @@ impl Binds<'_> {
                 Param::Values(list) => {
                     let mut end = list.end;
                     self.get(end - 1)?;
-                    // `padded_in_list` repeats the last value.
+                    // `padded_in_list` and `padded_in_chunks` repeat the last value.
                     while end - 1 > list.start && self.get(end - 1) == self.get(end - 2) {
                         end -= 1;
                     }

@@ -124,7 +124,7 @@ impl ChapterRepository for FerrofinChapterRepository {
         if item_ids.is_empty() {
             return Ok(map);
         }
-        for chunk in ferrofin_db::padded_in_chunks(item_ids) {
+        for chunk in ferrofin_db::padded_in_chunks(item_ids, self.db.backend().list_max()) {
             let ph = ferrofin_db::numbered_placeholders(1..=chunk.len());
             let sql = format!(
                 r#"SELECT * FROM "Chapters" WHERE "ItemId" IN ({ph})
