@@ -945,6 +945,8 @@ async fn a_counted_grouped_page_keeps_the_page_plan_and_groups_once() {
         let lines_of = |line: &str| details.iter().filter(|d| **d == line).count();
         let (grouped, read) = if filter.collapse_box_set_items == Some(true) {
             assert_eq!(lines_of("MATERIALIZE candidate_ids"), 1, "{details:#?}");
+            let by_child = "SEARCH link USING INDEX IX_LinkedChildren_ChildId_ChildType (ChildId=? AND ChildType=?) LEFT-JOIN";
+            assert_eq!(lines_of(by_child), 1, "{details:#?}");
             ("MATERIALIZE collapsed_ids", "SCAN collapsed_ids")
         } else {
             ("MATERIALIZE page_reps", "SCAN page_reps")
