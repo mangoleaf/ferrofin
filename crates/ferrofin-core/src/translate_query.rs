@@ -454,6 +454,11 @@ pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuild
         | QueryShape::IdAndCleanName
         | QueryShape::EpisodeOrder => {
             append_order_by(&mut qb, filter);
+            if filter.drive_from_parent_subtree && filter.order_by.is_empty() {
+                // Driven by ids, rows that tie on the sort name would come by
+                // id. An album's or an artist folder's tracks came as stored.
+                qb.push(", bi.rowid");
+            }
             if groups {
                 // Rows that tie on every key come by id in every shape, so a
                 // list's page, its ids and its unpaged rows agree. SQLite
@@ -1425,9 +1430,10 @@ pub(crate) fn append_predicates(qb: &mut QueryBuilder<'_>, filter: &InternalItem
         // does. Left to itself SQLite seeds from `IX_BaseItems_IsFolder_…`
         // (`IsFolder=?`), every non-folder row in the library, and probes the
         // set per row: ~10 ms per leaf count of one series on the bench
-        // library against ~0.05 ms driven by the set. Other shapes keep the
-        // plain term, which their own plans may use.
-        if filter.descendant_of_id.is_some() {
+        // library against ~0.05 ms driven by the set. The music pass's
+        // `drive_from_parent_subtree` set is the same case (gl-2343). Other
+        // shapes keep the plain term, which their own plans may use.
+        if filter.descendant_of_id.is_some() || filter.drive_from_parent_subtree {
             qb.push(r#" AND +bi."IsFolder" = "#).push_bind(is_folder);
         } else {
             qb.push(r#" AND bi."IsFolder" = "#).push_bind(is_folder);
@@ -2042,15 +2048,17 @@ fn append_resolution_predicate(qb: &mut QueryBuilder<'_>, filter: &InternalItems
 /// ([`append_people_predicates`]) are the same kind of list: unpinned, one
 /// type in one library walks a `Type`-led index for the order it gives for
 /// free (`…_PresentationUniqueKey` for the grouping, `…_SortName` for a
-/// `SortName` page) and tests every row against the list.
+/// `SortName` page) and tests every row against the list. The set that
+/// [`InternalItemsQuery::drive_from_parent_subtree`] asks for is one more.
 fn append_type_filters(qb: &mut QueryBuilder<'_>, filter: &InternalItemsQuery) {
     let credits_listed =
         non_blank(filter.person.as_ref()).is_some() || !filter.person_ids.is_empty();
-    let column = if filter.item_ids.is_empty() && !credits_listed {
-        r#"bi."Type""#
-    } else {
-        r#"+bi."Type""#
-    };
+    let column =
+        if filter.item_ids.is_empty() && !credits_listed && !filter.drive_from_parent_subtree {
+            r#"bi."Type""#
+        } else {
+            r#"+bi."Type""#
+        };
     if filter.include_item_types.is_empty() {
         let excludes: Vec<String> = filter
             .exclude_item_types
@@ -3560,12 +3568,18 @@ fn append_item_value_predicates(
         push_referenced_item(qb, &[ItemValueType::Studios], &filter.studio_ids, false);
     }
     if !filter.artist_ids.is_empty() {
-        push_referenced_item(
-            qb,
-            &[ItemValueType::Artist, ItemValueType::AlbumArtist],
-            &filter.artist_ids,
-            false,
-        );
+        let types = [ItemValueType::Artist, ItemValueType::AlbumArtist];
+        if filter.drive_from_parent_subtree {
+            // The same items as below, as a set the statement is driven by:
+            // `IX_ItemValues_Type_CleanValue`, the value's items, then
+            // `BaseItems` by id.
+            qb.push(
+                r#" AND bi."Id" IN (SELECT ivm."ItemId" FROM "ItemValuesMap" ivm JOIN "ItemValues" iv ON iv."ItemValueId" = ivm."ItemValueId" WHERE "#,
+            );
+            push_named_as(qb, &types, &filter.artist_ids);
+        } else {
+            push_referenced_item(qb, &types, &filter.artist_ids, false);
+        }
     }
     if !filter.album_artist_ids.is_empty() {
         push_referenced_item(
@@ -3655,6 +3669,12 @@ fn push_referenced_item(
     qb.push(
         r#"(SELECT 1 FROM "ItemValuesMap" ivm JOIN "ItemValues" iv ON iv."ItemValueId" = ivm."ItemValueId" WHERE ivm."ItemId" = bi."Id" AND "#,
     );
+    push_named_as(qb, types, ids);
+}
+
+/// Appends that an item value `iv` of the given types is the clean name of one
+/// of the items `ids`, and closes the sub-select that reads `iv`.
+fn push_named_as(qb: &mut QueryBuilder<'_>, types: &[ItemValueType], ids: &[Uuid]) {
     push_in_list(qb, r#"iv."Type""#, &item_value_type_ints(types));
     qb.push(r#" AND iv."CleanValue" IN (SELECT ref."CleanName" FROM "BaseItems" ref WHERE "#);
     push_in_list(qb, r#"ref."Id""#, &to_guid_strings(ids));

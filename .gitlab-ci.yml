@@ -361,6 +361,7 @@ benchmark-report:
 
 lint:
   stage: test
+  timeout: 90 minutes   # lint ran into the project's 60, and postgres took 53 on the slowest machine
   image: $CI_REGISTRY_IMAGE/ci:rust-1.100.1   # toolchain + nextest/llvm-cov baked in
   extends: .sccache
   variables:
@@ -409,6 +410,7 @@ lint:
 # lists in ci/ of the tests that fail there for now and of those about SQLite alone.
 postgres:
   stage: test
+  timeout: 90 minutes   # as in lint
   image: $CI_REGISTRY_IMAGE/ci:rust-1.100.1   # toolchain + nextest/llvm-cov baked in
   extends: .sccache
   parallel:
