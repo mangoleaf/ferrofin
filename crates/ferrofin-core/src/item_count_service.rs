@@ -1013,9 +1013,9 @@ impl ItemCountService for FerrofinItemCountService {
         // (media) descendants — a series' unplayed count is its unplayed episodes,
         // not its seasons — so we constrain to non-folder items.
         //
-        // Two grouped joins over the `AncestorIds` and `LinkedChildren` branches
-        // resolve the whole page in one pass each: total leaf descendants per
-        // folder, then the played subset.
+        // One grouped read over the `AncestorIds` and `LinkedChildren` branches
+        // resolves the whole page: per folder its leaf descendants, and how many
+        // of them the user has played.
         // The prior path looped a per-folder descendant count, and each call
         // re-scanned every leaf in the library (a folder-independent id set) before
         // intersecting via a thousand-parameter `IN` — O(folders × library) with no
@@ -1031,45 +1031,29 @@ impl ItemCountService for FerrofinItemCountService {
         let ids: Vec<String> = members.iter().copied().map(guid_to_db).collect();
         let page = serde_json::to_string(&ids).map_err(ServiceError::backend_source)?;
 
-        let total_sql = folder_leaf_count_sql();
-        let total_q = sql::query(sql::AssertSqlSafe(total_sql)).bind(page.as_str());
         let mut access_filter = InternalItemsQuery::default();
         access_filter.set_user(Arc::new(user.clone()));
         let preferences = crate::query_restrictions::resolve(&self.db, &access_filter).await?;
         let access_filter = preferences.unwrap_or(access_filter);
-        let total_q = restrict_count_query(total_q, &access_filter, Some(r#"a."ItemId""#))?;
-        let totals = total_q
-            .build_query_as::<(String, i64)>()
-            .fetch_all(self.db.pool())
-            .await
-            .map_err(db_err)?;
-
-        // Played subset: the same branches, each leaf tested as played
-        // (`folder_played_count_query`).
-        let played_builder = folder_played_count_query(&page, &user.id)?;
-        let played_q = restrict_count_query(
-            played_builder.build(),
+        let counts = restrict_count_query(
+            folder_leaf_counts_query(page, &user.id).build(),
             &access_filter,
             Some(r#"a."ItemId""#),
-        )?;
-        let played_rows = played_q
-            .build_query_as::<(String, i64)>()
-            .fetch_all(self.db.pool())
-            .await
-            .map_err(db_err)?;
-        let played_by_parent: HashMap<String, i64> = played_rows.into_iter().collect();
-
-        let mut by_parent: HashMap<String, PlayedAndTotal> = HashMap::with_capacity(totals.len());
-        for (parent, total) in totals {
-            let played = played_by_parent.get(&parent).copied().unwrap_or(0);
-            by_parent.insert(
-                parent,
-                PlayedAndTotal {
+        )?
+        .build_query_as::<(String, i64, i64)>()
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(db_err)?;
+        let by_parent: HashMap<String, PlayedAndTotal> = counts
+            .into_iter()
+            .map(|(parent, total, played)| {
+                let counts = PlayedAndTotal {
                     played: i32::try_from(played).unwrap_or(i32::MAX),
                     total: i32::try_from(total).unwrap_or(i32::MAX),
-                },
-            );
-        }
+                };
+                (parent, counts)
+            })
+            .collect();
         // Folders with no countable leaf in any branch are absent from the
         // grouped rows ⇒ 0/0: e.g. an empty folder, a season whose episodes are
         // all virtual (missing or unaired), a folder whose leaves the access
@@ -1488,10 +1472,12 @@ fn presentation_key_groups_sql() -> &'static str {
        WHERE r."PresentationUniqueKey" <> '' AND +m."IsFolder""#
 }
 
-/// The grouped leaf-descendant count for a page of folders, the total arm of
-/// the batch. Its one bind is the page's folder ids as one JSON array (`page`,
-/// read through `json_each`); [`folder_played_count_query`] adds the played
-/// test before its `GROUP BY`.
+/// The grouped leaf-descendant counts for a page of folders: a row `(folder,
+/// total, played by user_id)` for each folder with a leaf. `page` is the
+/// page's folder ids as one JSON array, read through `json_each`. Both numbers
+/// come from one pass over the closures, as v12.4 projects `Played` beside
+/// each leaf (`ItemCountService.cs:619-620`), so a primary counts as played
+/// when one of its versions is.
 ///
 /// A folder's leaves come from three branches, v12.2
 /// `GetPlayedAndTotalCountBatch` (`ItemCountService.cs:597-690`): its
@@ -1528,13 +1514,13 @@ fn presentation_key_groups_sql() -> &'static str {
 /// 24-series page `/Items?includeItemTypes=Series`, alternating legs in
 /// process: 23.5 ms → 1.96 ms p50, rows identical.
 ///
-/// The played arm tests each leaf with a correlated `EXISTS`
+/// The played count tests each leaf with a correlated `EXISTS`
 /// ([`push_is_played_by`]), for the same reason: it cannot drive, so the
 /// page's branches stay the outer loop and `UserData` is probed by `ItemId`.
-/// Until gl-441 the arm joined the user's `UserData` rows instead, and that
-/// join had to be a `CROSS JOIN` (SQLite's join-order pin): as a plain `JOIN`,
-/// `ud."UserId" = ? AND ud."Played" = 1` drove the statement from
-/// `IX_UserData_UserId_Played_ItemId (UserId=? AND Played=?)`, every
+/// Until gl-441 a statement of its own joined the user's `UserData` rows
+/// instead, and that join had to be a `CROSS JOIN` (SQLite's join-order pin):
+/// as a plain `JOIN`, `ud."UserId" = ? AND ud."Played" = 1` drove the statement
+/// from `IX_UserData_UserId_Played_ItemId (UserId=? AND Played=?)`, every
 /// played row the user owns, probing the closure per row per parent. On the
 /// adopted bench database (93,818 ancestor edges, 4,886 played rows) that
 /// cost, alone, one season 1.05 ms against 0.01 driven from the page, the
@@ -1559,10 +1545,10 @@ fn presentation_key_groups_sql() -> &'static str {
 /// only the folders whose `UserData` reads the counts (v12.2
 /// `DtoService.cs:207-209`), which drops `CollectionFolder`, `UserView`, the
 /// by-name kinds, and an album or artist page without `RecursiveItemCount`,
-/// but a plain `Folder` passes. What bounds the loss is the `total` arm: it
-/// reads the same closure the same way, and on that page it cost 20.36 ms,
-/// already the same order. These figures were measured before the linked
-/// branches and before the version arm.
+/// but a plain `Folder` passes. What bounds the loss is the total: it
+/// needs the whole closure in any case, and on that page it alone cost 20.36
+/// ms, already the same order. These figures were measured before the linked
+/// branches, before the version arm and with a statement for each count.
 ///
 /// The leaves are v12.4's `IsCountableLeaf` through `ApplyAccessFiltering`
 /// (`GetPlayedAndTotalCountBatch`, `ItemCountService.cs:615-617`). A merged
@@ -1581,10 +1567,15 @@ fn presentation_key_groups_sql() -> &'static str {
 /// (`whole_server_leaf_counts`, the `AggregateFolder`'s counts) carried it,
 /// which meant a page holding both an ordinary folder and the aggregate counted
 /// them by two different rules.
-fn folder_leaf_count_sql() -> String {
-    format!(
-        r#"WITH page("Id") AS (SELECT value FROM json_each(?))
-           SELECT a."ParentItemId", COUNT(DISTINCT a."ItemId")
+fn folder_leaf_counts_query(page: String, user_id: &str) -> QueryBuilder<'static> {
+    let mut qb = QueryBuilder::new(r#"WITH page("Id") AS (SELECT value FROM json_each("#);
+    qb.push_bind(page).push(
+        r#"))
+           SELECT a."ParentItemId", COUNT(DISTINCT a."ItemId"), COUNT(DISTINCT CASE WHEN "#,
+    );
+    push_is_played_by(&mut qb, r#"a."ItemId""#, user_id);
+    qb.push(format!(
+        r#" THEN a."ItemId" END)
            FROM (SELECT anc."ParentItemId", anc."ItemId" FROM "AncestorIds" anc
                   WHERE anc."ParentItemId" IN (SELECT "Id" FROM page)
                  UNION ALL
@@ -1602,24 +1593,8 @@ fn folder_leaf_count_sql() -> String {
                            AND bi."IsVirtualItem" = 0{ALTERNATE_VERSION_HIDDEN}
                            AND (bi."OwnerId" IS NULL OR bi."ExtraType" IS NOT NULL))
            GROUP BY a."ParentItemId""#
-    )
-}
-
-/// The played arm of the batch: [`folder_leaf_count_sql`]'s leaves of the
-/// page folders in `page` (a JSON array) that `user_id` has played, v12.4's
-/// `PlayedStateBy` (`ItemCountService.cs:619-620`), so a primary counts as
-/// played when one of its versions is ([`push_is_played_by`]).
-fn folder_played_count_query(
-    page: &str,
-    user_id: &str,
-) -> Result<QueryBuilder<'static>, ServiceError> {
-    before_group_by(
-        sql::query(sql::AssertSqlSafe(folder_leaf_count_sql())).bind(page.to_owned()),
-        |qb| {
-            qb.push(" AND ");
-            push_is_played_by(qb, r#"a."ItemId""#, user_id);
-        },
-    )
+    ));
+    qb
 }
 
 /// The folders whose closures hold the `AggregateFolder`'s leaves, bound as
@@ -1638,7 +1613,7 @@ macro_rules! whole_server_roots {
 }
 
 /// The whole-server played-leaf count — the `AggregateFolder`'s played arm,
-/// bound to one `UserId`. The sibling of [`folder_leaf_count_sql`] for the one
+/// bound to one `UserId`. The sibling of [`folder_leaf_counts_query`] for the one
 /// parent whose closure is every library, so it drives from the played rows
 /// rather than from a closure.
 ///
@@ -1663,7 +1638,7 @@ macro_rules! whole_server_roots {
 /// a caller a negative `total - played`.
 ///
 /// `DISTINCT` and not `EXISTS`, which is the opposite of the choice
-/// [`folder_leaf_count_sql`] makes for its leaf test — because the driving side
+/// [`folder_leaf_counts_query`] makes for its leaf test — because the driving side
 /// is the opposite too. There the closure is small and `BaseItems` is the
 /// library, so an `EXISTS` is what STOPS `IsFolder` from driving. Here no
 /// closure drives: an `EXISTS` leaf test makes `bi."IsFolder" = 0` the only
@@ -1712,10 +1687,10 @@ const WHOLE_SERVER_PLAYED_COUNT_SQL: &str = concat!(
 
 /// The whole-server leaf count, the `AggregateFolder`'s total arm: the
 /// distinct countable leaves in the closures of the `whole_server_roots!`,
-/// alternate versions hidden as in [`folder_leaf_count_sql`]. It
+/// alternate versions hidden as in [`folder_leaf_counts_query`]. It
 /// seeds `AncestorIds` by `ParentItemId` per root and tests each row as a
 /// leaf by primary key, the `EXISTS` keeping `BaseItems."IsFolder"` from
-/// driving, as in [`folder_leaf_count_sql`]; `whole_server_leaf_counts_seek_from_the_roots`
+/// driving, as in [`folder_leaf_counts_query`]; `whole_server_leaf_counts_seek_from_the_roots`
 /// pins it.
 const WHOLE_SERVER_TOTAL_COUNT_SQL: &str = concat!(
     whole_server_roots!(),
@@ -4786,7 +4761,7 @@ mod tests {
     /// `BaseItems` is reached by id. Nothing is scanned but the page's own
     /// `json_each` and the branches' output (`a`).
     ///
-    /// The `played` arm must keep the branches the OUTERMOST loop: each leaf's
+    /// The played test must keep the branches the OUTERMOST loop: each leaf's
     /// `UserData` is probed by `ItemId`, and its version links by `ParentId`
     /// with each linked version's rows by `ItemId`. Driven from
     /// `IX_UserData_UserId_Played_ItemId (UserId=? AND Played=?)`,
@@ -4796,63 +4771,55 @@ mod tests {
     async fn folder_leaf_counts_seek_from_the_page_folders() {
         let db = test_db().await;
 
-        for label in ["total", "played"] {
-            let plan = if label == "total" {
-                query_plan(&db, &folder_leaf_count_sql(), 1).await
-            } else {
-                built_plan(&db, folder_played_count_query("[]", "x").unwrap()).await
-            };
-            let seeds = |table: &str, column: &str| {
-                plan.iter()
-                    .filter(|s| s.starts_with(&format!("SEARCH {table} ")) && s.contains(column))
-                    .count()
-            };
-            assert!(
-                !plan.iter().any(|s| s.contains("IsFolder=?")),
-                "{label} count must not be driven by the IsFolder index, got: {plan:?}"
-            );
-            assert_eq!(
-                (
-                    seeds("anc", "(ParentItemId=?)"),
-                    seeds("lc", "(ParentId=?)"),
-                    seeds("linked", "(ParentItemId=?)"),
-                ),
-                (1, 2, 1),
-                "{label} count must seed every branch by its parent index, got: {plan:?}"
-            );
-            assert!(
-                plan.iter()
-                    .any(|s| s.starts_with("SEARCH bi") && s.contains("Id=?")),
-                "{label} count must reach BaseItems by id, got: {plan:?}"
-            );
-            assert!(
-                plan.iter()
-                    .any(|s| s.starts_with("SEARCH p ") && s.ends_with("(Id=?)")),
-                "{label} count must read an alternate's primary by id, got: {plan:?}"
-            );
-            assert!(
-                plan.iter()
-                    .filter(|s| s.starts_with("SCAN "))
-                    .all(|s| s == "SCAN a" || s.starts_with("SCAN json_each ")),
-                "{label} count must scan nothing but the page and the branches, got: {plan:?}"
-            );
-            if label == "played" {
-                let branches = plan.iter().position(|s| s == "SCAN a");
-                let after_branches = |table: &str, column: &str| {
-                    let probe = plan.iter().position(|s| {
-                        s.starts_with(&format!("SEARCH {table} ")) && s.contains(column)
-                    });
-                    matches!((branches, probe), (Some(b), Some(p)) if b < p)
-                };
-                assert!(
-                    after_branches("ud", "ItemId=?")
-                        && after_branches("vl", "ParentId=?")
-                        && after_branches("vu", "ItemId=?"),
-                    "played count must scan the branches first, then probe UserData by ItemId \
-                     and the version links by ParentId, got: {plan:?}"
-                );
-            }
-        }
+        let plan = built_plan(&db, folder_leaf_counts_query("[]".to_owned(), "x")).await;
+        let seeds = |table: &str, column: &str| {
+            plan.iter()
+                .filter(|s| s.starts_with(&format!("SEARCH {table} ")) && s.contains(column))
+                .count()
+        };
+        assert!(
+            !plan.iter().any(|s| s.contains("IsFolder=?")),
+            "the counts must not be driven by the IsFolder index, got: {plan:?}"
+        );
+        assert_eq!(
+            (
+                seeds("anc", "(ParentItemId=?)"),
+                seeds("lc", "(ParentId=?)"),
+                seeds("linked", "(ParentItemId=?)"),
+            ),
+            (1, 2, 1),
+            "the counts must seed every branch by its parent index, got: {plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .any(|s| s.starts_with("SEARCH bi") && s.contains("Id=?")),
+            "the counts must reach BaseItems by id, got: {plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .any(|s| s.starts_with("SEARCH p ") && s.ends_with("(Id=?)")),
+            "the counts must read an alternate's primary by id, got: {plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .filter(|s| s.starts_with("SCAN "))
+                .all(|s| s == "SCAN a" || s.starts_with("SCAN json_each ")),
+            "the counts must scan nothing but the page and the branches, got: {plan:?}"
+        );
+        let branches = plan.iter().position(|s| s == "SCAN a");
+        let after_branches = |table: &str, column: &str| {
+            let probe = plan
+                .iter()
+                .position(|s| s.starts_with(&format!("SEARCH {table} ")) && s.contains(column));
+            matches!((branches, probe), (Some(b), Some(p)) if b < p)
+        };
+        assert!(
+            after_branches("ud", "ItemId=?")
+                && after_branches("vl", "ParentId=?")
+                && after_branches("vu", "ItemId=?"),
+            "the counts must scan the branches first, then probe UserData by ItemId \
+             and the version links by ParentId, got: {plan:?}"
+        );
     }
 
     /// `EXPLAIN QUERY PLAN` of a built statement, its binds included, as the

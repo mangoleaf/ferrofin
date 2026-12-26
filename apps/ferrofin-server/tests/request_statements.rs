@@ -1978,9 +1978,10 @@ async fn many_pages(harness: &Harness, router: &axum::Router) -> Vec<(String, St
 }
 
 /// A page makes each of its reads once (gl-2331): the numbers are those of the
-/// code before its reads were made into chains. This is SQLite, where most of
-/// the chains follow one another. A change that saves or adds a statement
-/// changes its number here.
+/// code before its reads were made into chains, but one lower for a user's
+/// lists, whose folders' total and watched counts became one statement
+/// (gl-2330). This is SQLite, where most of the chains follow one another. A
+/// change that saves or adds a statement changes its number here.
 #[tokio::test]
 async fn a_page_makes_each_of_its_reads_once() {
     record_statements();
@@ -2010,15 +2011,15 @@ async fn a_page_makes_each_of_its_reads_once() {
         ("administrator: Heat", 18),
         ("administrator: Ronin (1998)", 19),
         ("administrator: Show", 16),
-        ("administrator: many fields", 35),
-        ("administrator: no field", 14),
+        ("administrator: many fields", 34),
+        ("administrator: no field", 13),
         ("limited: Season 1", 20),
         ("limited: Show S01E01", 19),
         ("limited: Heat", 19),
         ("limited: Ronin (1998)", 19),
         ("limited: Show", 16),
-        ("limited: many fields", 36),
-        ("limited: no field", 14),
+        ("limited: many fields", 35),
+        ("limited: no field", 13),
         ("API key: many fields", 19),
         ("API key: no field", 5),
     ];
