@@ -797,7 +797,7 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
     ),
     (
         "crates/ferrofin-core/tests/postgres_home_rows.rs",
-        1,
+        2,
         COMPARES,
     ),
     (

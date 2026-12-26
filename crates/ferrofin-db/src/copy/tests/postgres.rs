@@ -385,6 +385,7 @@ async fn a_round_trip_gives_back_every_row(
         i64::from(lower_case_ids),
         "the source's version of a seeded row wins"
     );
+    make_search_index(&target).await;
     let empty: Vec<&String> = there
         .tables
         .iter()
@@ -815,9 +816,11 @@ async fn a_migrated_database_is_a_target_once() {
     };
     let source = native(dir.path(), &tables).await;
     let target = server.migrated().await;
+    make_search_index(&target).await;
     sqlite_to_postgres(&source, &target.settings, BUILD)
         .await
         .expect("to PostgreSQL");
+    assert_search_index(&target.settings).await;
     let error = message(sqlite_to_postgres(&source, &target.settings, BUILD).await);
     assert!(
         error.contains("the target database is not empty"),
@@ -868,6 +871,22 @@ async fn stop(server: PostgresPools, settings: &PostgresSettings) {
     while number(settings, &sessions).await > 0 {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+}
+
+/// Makes the index that no migration makes and a server's start does.
+async fn make_search_index(database: &TestDatabase) {
+    let server = database.connect().await;
+    crate::postgres::search_index::build(&server.read.connect_options())
+        .await
+        .expect("the index");
+    stop(server, &database.settings).await;
+    assert_search_index(&database.settings).await;
+}
+
+async fn assert_search_index(settings: &PostgresSettings) {
+    let whole = "SELECT COUNT(*) FROM pg_index AS i JOIN pg_opclass AS o ON o.oid = i.indclass[0]
+                 WHERE i.indisvalid AND o.opcname = 'gin_trgm_ops'";
+    assert_eq!(number(settings, whole).await, 1, "the index of a search");
 }
 
 /// A server on the PostgreSQL database, either side of the copy, or any program

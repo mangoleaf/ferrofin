@@ -44,11 +44,20 @@ an item, person, genre or studio, because each is stored twice, once for sorting
 - **PostgreSQL 17 or later.**
 - **A database of its own**, empty, with the encoding `UTF8`.
 - **A user that owns that database.** Ferrofin creates and changes its tables itself.
+- **The extension `pg_trgm`, for a quicker search.** It is part of PostgreSQL; some Linux
+  distributions have it in a package of its own, `postgresql-contrib`. Ferrofin creates it, and the
+  index that a search reads, in the background when it starts. A search finds the same without them,
+  but reads every title. When Ferrofin cannot create one of them, the log has a line that says
+  "search works without its index" and names the statement. If that is `CREATE EXTENSION`, install
+  the package if it is missing, run `CREATE EXTENSION pg_trgm;` in Ferrofin's database as a
+  superuser, and start Ferrofin again. In a database with a Turkish or Azerbaijani locale `pg_trgm`
+  may take `I` and `i` for two letters, and the index would miss titles: Ferrofin then makes none,
+  removes one that a dump brought, and says so in the log.
 - **Enough connections.** Ferrofin opens up to `FERROFIN_DB_POOL` connections to read (one per CPU
   core by default) and one to write. A backup and the "Optimize database" task open one more each
-  while they run, as does a library scan for a moment, when it has added many items. During a
-  Kubernetes rolling update there are two servers. PostgreSQL allows 100 connections in all by
-  default (`max_connections`).
+  while they run. A library scan does so for a moment when it has added many items, and a start until
+  the index of the search is there. During a Kubernetes rolling update there are two servers.
+  PostgreSQL allows 100 connections in all by default (`max_connections`).
 - **No `PGHOST`, `PGPASSWORD` or other variables of PostgreSQL's own clients** where Ferrofin runs
   ([the list](CONFIG.md#database)). It does not start with them.
 - **A short way to the PostgreSQL server.** Every query crosses the network between the two, and a
@@ -432,6 +441,14 @@ vacuumdb --host db.example --username ferrofin --analyze-only --schema public fe
 
 The last command has PostgreSQL collect the statistics it needs to answer quickly; a dump does not
 bring them all. Then set `name = "ferrofin_restored"` and start the server.
+
+A dump of a database with the index of the search also holds the extension
+[`pg_trgm`](#what-it-needs). When the user may not create it, or the server does not have it,
+`pg_restore` reports errors about it and the index `FerrofinIX_BaseItems_Search_Trigram`, and
+restores everything else. The server starts without the index. To have it too, install the
+extension's package if it is missing, and run `CREATE EXTENSION pg_trgm;` in the new database as a
+superuser before `pg_restore`, which then reports one error, about the extension's comment, which
+changes nothing.
 
 ### Restore a backup from the dashboard
 

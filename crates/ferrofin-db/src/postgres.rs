@@ -8,6 +8,7 @@
 //! been read.)
 
 pub mod schema;
+pub(crate) mod search_index;
 
 use std::path::PathBuf;
 use std::str::FromStr as _;

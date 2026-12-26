@@ -1,5 +1,5 @@
-//! People, Next Up, Latest and similar items come in the same order from
-//! PostgreSQL as from SQLite.
+//! People, Next Up, Latest, similar items and what a search finds come in the same
+//! order from PostgreSQL as from SQLite.
 //!
 //! Each test stores the same rows in a database of each kind, edits some of them
 //! (PostgreSQL moves an edited row to the end of its table) and compares the
@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use ferrofin_core::item_type_lookup::{IdDerivation, person_item_id, stored_type_name};
+use ferrofin_core::kinds::sort_name_for;
 use ferrofin_core::{
     FerrofinItemPersistenceService, FerrofinItemRepository, FerrofinNextUpService,
     FerrofinPeopleRepository, FerrofinSimilarItemsManager, FerrofinUserManager, ItemTypeLookup,
@@ -27,8 +28,10 @@ use ferrofin_db::test_support::rows::sorted_rows;
 use ferrofin_db::test_support::sqlite_test_db;
 use ferrofin_db::{Database, sql};
 use ferrofin_model::data::{BaseItemKind, CollectionType, MediaType};
+use ferrofin_model::dto::SortOrder;
 use ferrofin_model::entities::ImageType;
-use ferrofin_traits::library::{SimilarItemsManager as _, UserManager as _};
+use ferrofin_model::live_tv::ItemSortBy;
+use ferrofin_traits::library::{SearchProviderQuery, SimilarItemsManager as _, UserManager as _};
 use ferrofin_traits::options::{
     DtoOptions, InternalItemsQuery, InternalPeopleQuery, ItemImageInfo,
 };
@@ -36,6 +39,8 @@ use ferrofin_traits::persistence::{
     ItemPersistenceService as _, ItemRepository as _, NextUpEpisode, NextUpEpisodeBatchResult,
     NextUpService as _, PeopleRepository as _,
 };
+use ferrofin_util::string_extensions::get_clean_value;
+use rstest::rstest;
 use uuid::Uuid;
 
 /// `calls` returns the same from a new database of each kind.
@@ -489,4 +494,181 @@ async fn similar_items_with_one_score_come_in_one_order() {
         answers
     })
     .await;
+}
+
+/// What the searches of [`a_search_finds_the_same_in_one_order`] find in `db`: the
+/// candidates of a client's search, best first, and a browse by the same term.
+async fn searches(db: &Database) -> Vec<(&'static str, Vec<Uuid>, Vec<Uuid>)> {
+    let repository = repository(db);
+    let mut found = Vec::new();
+    for term in [
+        "a",
+        "Z",
+        "é",
+        "%",
+        "_",
+        r"\",
+        "zo",
+        "l'",
+        "東京",
+        "東京物",
+        "кино",
+        "élodie",
+        "ELODIE",
+        "istan",
+        "İstan",
+        "ISTANBUL",
+        "ıst",
+        "straß",
+        "strass",
+        "100%",
+        "0% w",
+        "r_s",
+        r"k\sl",
+        "spiderman",
+        "spider-man",
+        "the ab",
+        "a b",
+        "ab c",
+        "ann lee",
+        "filler 12",
+        "!!",
+        "is in no title",
+    ] {
+        let candidates = repository
+            .search_provider_candidates(
+                &SearchProviderQuery {
+                    search_term: term.to_owned(),
+                    ..SearchProviderQuery::default()
+                },
+                None,
+            )
+            .await
+            .expect("candidates");
+        let browsed = repository
+            .get_item_list(&InternalItemsQuery {
+                search_term: Some(term.to_owned()),
+                order_by: vec![(ItemSortBy::SortName, SortOrder::Descending)],
+                ..InternalItemsQuery::default()
+            })
+            .await
+            .expect("items");
+        found.push((
+            term,
+            candidates.iter().map(|found| found.item_id).collect(),
+            browsed
+                .iter()
+                .map(|item| Uuid::parse_str(&item.id).expect("an id"))
+                .collect(),
+        ));
+    }
+    found
+}
+
+/// With the index that PostgreSQL finds a term by, and without it, whatever the term:
+/// short, with accents, in another script, with a `LIKE` wildcard or in no title. In a
+/// Turkish database the index would miss some, and there is none where it does.
+#[rstest]
+#[case::english("en-US")]
+#[case::turkish("tr-TR")]
+#[tokio::test]
+async fn a_search_finds_the_same_in_one_order(#[case] locale: &str) {
+    let Some(server) = TestServer::from_env() else {
+        return;
+    };
+    let names = [
+        "Zoë Ash",
+        "Amélie",
+        "Élodie",
+        "Elodie",
+        "İstanbul",
+        "Istanbul",
+        "BAD ISTANBUL",
+        "ıstanbul",
+        "Straße",
+        "STRASSE",
+        "100% Wolf",
+        "100 Wolf",
+        "Under_score",
+        "Under-score",
+        r"Back\slash",
+        "Spider-Man: Brand New Day",
+        "L'Île aux chiens",
+        "The Ab",
+        "A B C",
+        "ANN LEE",
+        "東京物語",
+        "Кино",
+    ];
+    let mut items = Vec::new();
+    for (n, name) in (1..).zip(names) {
+        // A person's sort name keeps its capitals.
+        for (kind, n) in [(BaseItemKind::Movie, n), (BaseItemKind::Person, 1000 + n)] {
+            items.push(BaseItemEntity {
+                clean_name: Some(get_clean_value(name)),
+                sort_name: Some(sort_name_for(kind, name)),
+                ..item(n, kind, name, library(1), 0)
+            });
+        }
+        items.push(BaseItemEntity {
+            original_title: Some(name.to_owned()),
+            ..item(2000 + n, BaseItemKind::Movie, "Translated", library(1), 0)
+        });
+    }
+    for n in 0..600 {
+        let name = format!("Filler {n}");
+        items.push(BaseItemEntity {
+            clean_name: Some(get_clean_value(&name)),
+            ..item(3000 + n, BaseItemKind::Movie, &name, library(1), 0)
+        });
+    }
+
+    let sqlite = sqlite_test_db().await;
+    save(&sqlite, &items).await;
+    let expected = searches(&sqlite).await;
+    let database = server
+        .create(&format!(
+            "TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C' LOCALE_PROVIDER icu ICU_LOCALE '{locale}'"
+        ))
+        .await;
+    let db = database.open().await;
+    db.run_migrations().await.expect("migrate");
+    save(&db, &items).await;
+    assert_eq!(searches(&db).await, expected, "without the index");
+
+    db.build_search_index().await.expect("the index");
+    db.close().await;
+    database
+        .execute(
+            "ANALYZE;
+             DO $$ BEGIN
+                 EXECUTE format('ALTER DATABASE %I SET enable_seqscan = off', current_database());
+                 EXECUTE format('ALTER DATABASE %I SET enable_indexscan = off', current_database());
+             END $$",
+        )
+        .await;
+    let db = database.open().await;
+    assert_eq!(searches(&db).await, expected, "with the index");
+    db.close().await;
+    if locale == "tr-TR" {
+        return;
+    }
+    // Fifteen is far fewer than all terms with three letters in a row need: it says that the
+    // index was read at all, and the plan test in `translate_query.rs` says for which. The
+    // sessions count their scans when they end.
+    database
+        .execute(
+            "DO $$ BEGIN
+                 FOR try IN 1..100 LOOP
+                     PERFORM pg_stat_clear_snapshot();
+                     IF (SELECT idx_scan >= 15 FROM pg_stat_user_indexes
+                         WHERE indexrelname = 'FerrofinIX_BaseItems_Search_Trigram') THEN
+                         RETURN;
+                     END IF;
+                     PERFORM pg_sleep(0.1);
+                 END LOOP;
+                 RAISE 'the searches did not read the index';
+             END $$",
+        )
+        .await;
 }
