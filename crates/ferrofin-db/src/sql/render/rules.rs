@@ -6,8 +6,9 @@
 
 use std::ops::Range;
 
+use super::arrays::{Param, arrays, listed_ids, to_any};
 use super::names;
-use super::pages::{columns_beside_min, joined_pages, listed_groups};
+use super::pages::{array_of_ids, columns_beside_min, first_of_each_arm, joined_pages};
 use super::recursive::recursive_queries;
 use super::statement::{Comparison, Operator, Source, Statement};
 use super::token::Kind;
@@ -15,11 +16,24 @@ use super::update_or_ignore::update_or_ignore;
 
 type Refusal = String;
 
-/// Runs every rule, one that edits inside an operand before one that wraps it.
-pub(super) fn apply(statement: &mut Statement<'_>) -> Result<(), Refusal> {
+/// Runs every rule, one that edits inside an operand before one that wraps it. With
+/// `as_arrays` its lists are bound as arrays, and it returns what [`arrays`] does.
+pub(super) fn apply(statement: &mut Statement<'_>, as_arrays: bool) -> Result<Vec<Param>, Refusal> {
     let comparisons = statement.comparisons()?;
     words(statement)?;
-    placeholders(statement)?;
+    let numbers = placeholders(statement)?;
+    let params = if as_arrays {
+        arrays(statement, &comparisons, &numbers)
+    } else {
+        Vec::new()
+    };
+    if params.is_empty() {
+        for (at, number) in numbers {
+            statement.replace(at, &format!("${number}"));
+        }
+    }
+    // In either text: it binds nothing.
+    listed_ids(statement);
     inserts(statement)?;
     symbols(statement)?;
     functions(statement)?;
@@ -36,7 +50,7 @@ pub(super) fn apply(statement: &mut Statement<'_>) -> Result<(), Refusal> {
             Operator::Like => like(statement, comparison),
             Operator::In => {
                 empty_list(statement, comparison);
-                listed_groups(statement, comparison);
+                array_of_ids(statement, comparison);
             }
             Operator::InTable => {
                 statement.wrap(comparison.right.clone(), "(SELECT * FROM ", ")");
@@ -55,7 +69,7 @@ pub(super) fn apply(statement: &mut Statement<'_>) -> Result<(), Refusal> {
     }
     sort_keys(statement, &mut folded)?;
     // Before the next two: what a rule adds at the end goes after what is there.
-    planner_pins(statement);
+    planner_pins(statement)?;
     list_order(statement);
     conflicts_ignored(statement)?;
     if (0..statement.len()).any(|at| statement.word(at, "COLLATE") && !folded.contains(&at)) {
@@ -65,7 +79,9 @@ pub(super) fn apply(statement: &mut Statement<'_>) -> Result<(), Refusal> {
     // Last, because these copy, replace or add to what the other rules have written.
     recursive_queries(statement)?;
     columns_beside_min(statement)?;
-    joined_pages(statement)
+    joined_pages(statement)?;
+    first_of_each_arm(statement);
+    Ok(params)
 }
 
 /// Function names, the words nothing here may hold, and the names PostgreSQL
@@ -117,14 +133,16 @@ fn words(statement: &mut Statement<'_>) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// `?` and `?5` become `$N`, a bare `?` one above the highest number before it.
+/// Where each placeholder is, with its number: that of `?5`, and for a bare `?` one above
+/// the highest before it.
 ///
 /// That is SQLite's number for it, but sqlx's SQLite driver binds by another: it
 /// counts the parameters that have none of their own. The two agree while every
 /// bare `?` comes below the numbered ones (`?, ?, ?3`). Where they do not
 /// (`?5, ?2, ?`), SQLite runs with another value than `$6` would have, so the
 /// statement is refused.
-fn placeholders(statement: &mut Statement<'_>) -> Result<(), Refusal> {
+fn placeholders(statement: &Statement<'_>) -> Result<Vec<(usize, usize)>, Refusal> {
+    let mut numbers = Vec::new();
     let (mut highest, mut bare) = (0_usize, 0);
     for at in 0..statement.len() {
         if !statement.is(at, Kind::Placeholder) {
@@ -144,9 +162,9 @@ fn placeholders(statement: &mut Statement<'_>) -> Result<(), Refusal> {
             number.ok_or_else(|| format!("the placeholder ?{digits}"))?
         };
         highest = highest.max(number);
-        statement.replace(at, &format!("${number}"));
+        numbers.push((at, number));
     }
-    Ok(())
+    Ok(numbers)
 }
 
 /// The operators that mean the same on both, and `||` only where it binds the
@@ -951,12 +969,7 @@ fn empty_list(statement: &mut Statement<'_>, comparison: &Comparison) {
     if comparison.right.len() > 2 {
         return;
     }
-    if comparison.left.end < comparison.at {
-        statement.replace(comparison.at - 1, "<>");
-        statement.replace(comparison.at, "ALL");
-    } else {
-        statement.replace(comparison.at, "= ANY");
-    }
+    to_any(statement, comparison);
     statement.replace(comparison.right.start, "('{}'");
 }
 
@@ -1344,19 +1357,35 @@ fn carries_items(statement: &Statement<'_>, source: Source<'_>, depth: usize) ->
     })
 }
 
-/// What only steers SQLite's planner: a unary `+`, `INDEXED BY`, `NOT INDEXED`,
-/// and the `CROSS` of a join that has an `ON`, which PostgreSQL takes none with.
+/// What steers SQLite's planner: a unary `+`, `INDEXED BY`, `NOT INDEXED`, and the
+/// `CROSS` of a join that has an `ON`, which PostgreSQL takes none with. All of it goes,
+/// but for what is below.
 ///
-/// Two kinds of `CROSS JOIN` keep their order ([`joined_row_by_row`]). One to
-/// `"UserData"`: for each item, such a statement reads the user's rows of that item's
-/// few versions. PostgreSQL joins by its statistics, and has none of a table that has
-/// just been filled. It then reads all of the user's rows for each item. And one in a
-/// subquery that runs for each row around it ([`refers_outward`]): it starts from that
-/// row's few rows, where PostgreSQL starts from every value of a type or every item.
-fn planner_pins(statement: &mut Statement<'_>) {
+/// The `+` of `+a LIKE ?` becomes `(a || '')`, which no index of `a` serves; what `||`
+/// refuses is refused here too. Without it PostgreSQL could take a trigram index of `a`
+/// for any pattern, and for one without three letters or digits in a row it then reads
+/// the whole index and the table. `NOT LIKE` needs no pin, as no index serves it.
+///
+/// Three kinds of `CROSS JOIN` keep their order ([`joined_row_by_row`]):
+/// - One to `"UserData"`: for each item, such a statement reads the user's rows of that
+///   item's few versions. PostgreSQL joins by its statistics, and has none of a table that
+///   has just been filled. It then reads all of the user's rows for each item.
+/// - One in a subquery that runs for each row around it ([`refers_outward`]): it starts
+///   from that row's few rows, where PostgreSQL starts from every value of a type or every
+///   item.
+/// - One to a table `INDEXED BY` an index: for each row before it, the index finds the few
+///   rows that go with it. For a user who has played much, PostgreSQL reads and hashes
+///   every item of the libraries instead.
+fn planner_pins(statement: &mut Statement<'_>) -> Result<(), Refusal> {
     for at in 0..statement.len() {
         if statement.symbol(at, "+") && is_unary(statement, at) {
             statement.drop(at..at + 1);
+            let operand = statement.operand_from(at + 1);
+            if statement.word(operand.end, "LIKE") {
+                refuse_boolean(statement, operand.clone(), "+ before LIKE")?;
+                refuse_fraction(statement, operand.clone(), "+ before LIKE")?;
+                statement.wrap(operand, "(", " || '')");
+            }
         } else if statement.word(at, "INDEXED") {
             if statement.word(at + 1, "BY") {
                 statement.drop(at..at + 3);
@@ -1367,13 +1396,20 @@ fn planner_pins(statement: &mut Statement<'_>) {
             && let Some(on) = join_condition(statement, at + 1)
         {
             let looked_up = (statement.name(at + 2) == Some("UserData")
-                || refers_outward(statement, on.end))
+                || refers_outward(statement, on.end)
+                || is_indexed_by(statement, on.start))
                 && joined_row_by_row(statement, at + 1, on);
             if !looked_up {
                 statement.drop(at..at + 1);
             }
         }
     }
+    Ok(())
+}
+
+/// Whether `INDEXED BY …` stands before the `ON` at `on`.
+fn is_indexed_by(statement: &Statement<'_>, on: usize) -> bool {
+    on > 3 && statement.word(on - 3, "INDEXED") && statement.word(on - 2, "BY")
 }
 
 /// Whether a query names a source of a query around it, from its `WHERE` on, where `from`
@@ -1392,19 +1428,24 @@ fn refers_outward(statement: &Statement<'_>, from: usize) -> bool {
         })
 }
 
-/// Rewrites `t [AS] x ON c` after the `JOIN` at `join` as `LATERAL (SELECT * FROM t x
+/// Rewrites `t [AS] x [INDEXED BY i] ON c` after the `JOIN` at `join` as `LATERAL (SELECT * FROM t x
 /// WHERE c OFFSET 0) AS x`. PostgreSQL then reads `t` once for each row before it,
 /// whatever its planner expects. `on` is what [`join_condition`] found.
 ///
 /// `OFFSET 0` stops PostgreSQL from folding the subquery into the query around it. It
 /// also keeps the `WHERE` after the join out of it, so what limits the rows belongs in
-/// `c`. Returns `false`, with nothing changed, when `t` has no alias, or an index hint.
+/// `c`. Returns `false`, with nothing changed, when `t` has no alias.
 pub(super) fn joined_row_by_row(
     statement: &mut Statement<'_>,
     join: usize,
     on: Range<usize>,
 ) -> bool {
-    let (table, alias) = (join + 1, on.start - 1);
+    let hint = if is_indexed_by(statement, on.start) {
+        3
+    } else {
+        0
+    };
+    let (table, alias) = (join + 1, on.start - 1 - hint);
     let has_as = alias == table + 2 && statement.word(table + 1, "AS");
     if alias != table + 1 && !has_as {
         return false;

@@ -2414,6 +2414,41 @@ impl FerrofinItemRepository {
         Ok(episode_counts)
     }
 
+    /// Which of [`ScopedLibraries`] a by-name request counts the items of: `parents` are the
+    /// ids it names, none for all its user may see, and `top_parents` what they came to.
+    async fn scoped_libraries(
+        &self,
+        parents: &[String],
+        top_parents: &[String],
+    ) -> Result<ScopedLibraries, ServiceError> {
+        if top_parents.is_empty() {
+            return Ok(ScopedLibraries::Other);
+        }
+        if !parents.is_empty() {
+            // A library is among its own top parents. A grouped view is not: it stands for
+            // the libraries its user put in it.
+            let is_library = parents.iter().all(|id| top_parents.contains(id));
+            return Ok(if is_library {
+                ScopedLibraries::Named
+            } else {
+                ScopedLibraries::Other
+            });
+        }
+        let set = crate::item_visibility::library_set(&self.db, &self.virtual_paths).await?;
+        let is_whole = set.rows.iter().all(|library| {
+            top_parents.contains(&library.id) || {
+                // One that only links to items is left out of the scope while it is empty.
+                let kind = crate::item_data::stored_collection_type(library.data.as_deref());
+                crate::item_visibility::linked_kind(kind.as_deref()).is_some()
+            }
+        });
+        Ok(if is_whole {
+            ScopedLibraries::All
+        } else {
+            ScopedLibraries::Other
+        })
+    }
+
     /// Resolves the by-name items of `kind` to [`ItemWithCounts`], counting the
     /// content items that reference each via `ItemValues` of the given types
     /// (port of C# `GetItemValues`).
@@ -2432,6 +2467,7 @@ impl FerrofinItemRepository {
         return_type: BaseItemKind,
         filter: &InternalItemsQuery,
     ) -> Result<QueryResult<ItemWithCounts>, ServiceError> {
+        let parents = to_guid_strings(&filter.ancestor_ids);
         let rewritten = self.top_parent_or_ancestor_scope(filter).await?;
         let filter = rewritten.as_ref().unwrap_or(filter);
         // Every kind the six callers pass (`Genre`, `MusicGenre`, `Studio`,
@@ -2495,23 +2531,13 @@ impl FerrofinItemRepository {
         .await?;
         let filter = scoped.as_ref().unwrap_or(filter);
         let top_parents = to_guid_strings(&filter.top_parent_ids);
+        let libraries = self.scoped_libraries(&parents, &top_parents).await?;
 
         // v12 assigns `TotalRecordCount = representativeIds.Count` whenever
         // `EnableTotalRecordCount` (`ByName.cs:227-230`), with or without a
         // `Limit`; 10.11.8's "no limit → no total" rule
         // (`BaseItemRepository.cs:1255-1258` there) is gone.
         let want_total = filter.enable_total_record_count;
-        // Two levels, because the representative collapse sits BETWEEN the
-        // filtered row set and the ordering/paging (see `push_representative_rank`).
-        // The outer level is where `COUNT(*) OVER()` belongs: run in the inner
-        // one it would count the rows BEFORE the collapse, i.e. report a total
-        // larger than the number of rows any amount of paging could ever return.
-        let mut select = String::from(r"SELECT bi.*");
-        if want_total {
-            select.push_str(r#", COUNT(*) OVER() AS "total_count""#);
-        }
-        select.push_str(r" FROM (SELECT bi.*");
-        let mut qb = QueryBuilder::new(select);
         let scope = ByNameScope {
             filter,
             type_ints: &type_ints,
@@ -2520,62 +2546,10 @@ impl FerrofinItemRepository {
             media_types: &media_types,
             ancestors: &ancestors,
             top_parents: &top_parents,
+            libraries,
         };
         let outer = by_name_outer_filter(filter);
-        push_representative_rank(&mut qb, return_type, &top_parents);
-        // The C# outer filter is **two** clauses — `.Where(e => e.Type ==
-        // returnType)` and the `ItemValuesMap … .Any()` semijoin
-        // (`ByName.cs:166-175`). Both are load-bearing: `CleanName` is the
-        // only link on an adopted database (where `ItemValues.ItemValueId` is
-        // a synthetic guid matching no item), and `Type` is what keeps the
-        // answer to *this* browse — without it a Movie named "Drama" is
-        // returned by `/Genres` beside the real genre, and `/Genres` and
-        // `/MusicGenres`, which query the same `ItemValueType`, stop being
-        // distinguishable. It is also the leading column of
-        // `IX_BaseItems_Type_CleanName`, so constraining it keeps this
-        // an index seek instead of a scan of every item.
-        qb.push(r#" FROM "BaseItems" AS bi WHERE bi."Type" = "#)
-            .push_bind(return_type.to_owned());
-        push_value_exists(&mut qb, &scope, InnerScope::Page);
-        append_by_name_filters(&mut qb, filter, &outer);
-        qb.push(r#") AS bi WHERE bi."rep_rank" = 1"#);
-        // C# `GetItemValues` runs the same `ApplyOrder(query, filter, context)`
-        // the main browse does, so the caller's `sortBy`/`sortOrder` apply and
-        // the no-`sortBy` default is `OrderBy(e => e.SortName)` — not `Name` —
-        // or, with a `searchTerm`, the relevance rank alone.
-        // It runs on the COLLAPSED set (`ApplyOrder` is applied to the query
-        // over `representativeIds`, ByName.cs:232-236), which is why it is
-        // pushed at this level and not inside the derived table. Every
-        // expression `append_order_by` emits is `bi."<column>"`, and the
-        // derived table is aliased `bi` and carries `bi.*`, so they still
-        // resolve.
-        crate::translate_query::append_order_by(&mut qb, filter);
-        // Then `Id`, last. `GetItemValues` loads the page through
-        // `ApplyNavigations` over `AsSingleQuery()` (`ByName.cs:269-283`), and
-        // EF Core orders single-query collection includes by the principal key
-        // after the caller's ordering. Jellyfin 12.4's statement for
-        // `/Artists?searchTerm=…` ends `ORDER BY "b1"."c", "b1"."Id", …`, and
-        // with no search `ORDER BY "b1"."SortName", "b1"."Id", …`. So rows
-        // that tie on every key come back by `Id`, never in the order the
-        // representative window yields them. Upstream picks a full page's
-        // rows by the caller's keys alone, so which tied rows reach a page cut
-        // is engine-defined there; taking them by `Id` too is one valid
-        // instance of that. No index can serve this `ORDER BY` (it sorts a
-        // derived table that holds a window function), so the extra key
-        // changes no plan.
-        qb.push(r#", bi."Id" ASC"#);
-        if let Some(limit) = filter.limit {
-            // A literal, as in `translate_query`'s `append_paging`.
-            qb.push(" LIMIT ").push(limit);
-            let offset = filter.start_index.unwrap_or(0);
-            if offset > 0 {
-                qb.push(" OFFSET ").push_bind(i64::from(offset));
-            }
-        } else if let Some(offset) = filter.start_index.filter(|o| *o > 0) {
-            qb.push(" LIMIT -1 OFFSET ").push_bind(i64::from(offset));
-        }
-
-        let rows = qb
+        let rows = by_name_page_statement(&scope, return_type, &outer)
             .build_query_as::<ByNameRow>()
             .fetch_all(self.db.pool())
             .await
@@ -2667,6 +2641,81 @@ struct ByNameRow {
     total_count: i64,
 }
 
+/// The statement behind a page of [`FerrofinItemRepository::item_values_with_counts`]: the
+/// by-name rows of `return_type` that `outer` matches ([`by_name_outer_filter`]) and that an
+/// item of `scope` carries, each with the count of all of them when that is asked for.
+fn by_name_page_statement(
+    scope: &ByNameScope<'_>,
+    return_type: &str,
+    outer: &InternalItemsQuery,
+) -> QueryBuilder<'static> {
+    let filter = scope.filter;
+    // Two levels, because the representative collapse sits BETWEEN the
+    // filtered row set and the ordering/paging (see `push_representative_rank`).
+    // The outer level is where `COUNT(*) OVER()` belongs: run in the inner
+    // one it would count the rows BEFORE the collapse, i.e. report a total
+    // larger than the number of rows any amount of paging could ever return.
+    let mut select = String::from(r"SELECT bi.*");
+    if filter.enable_total_record_count {
+        select.push_str(r#", COUNT(*) OVER() AS "total_count""#);
+    }
+    select.push_str(r" FROM (SELECT bi.*");
+    let mut qb = QueryBuilder::new(select);
+    push_representative_rank(&mut qb, return_type, scope.top_parents);
+    // The C# outer filter is **two** clauses — `.Where(e => e.Type ==
+    // returnType)` and the `ItemValuesMap … .Any()` semijoin
+    // (`ByName.cs:166-175`). Both are load-bearing: `CleanName` is the
+    // only link on an adopted database (where `ItemValues.ItemValueId` is
+    // a synthetic guid matching no item), and `Type` is what keeps the
+    // answer to *this* browse — without it a Movie named "Drama" is
+    // returned by `/Genres` beside the real genre, and `/Genres` and
+    // `/MusicGenres`, which query the same `ItemValueType`, stop being
+    // distinguishable. It is also the leading column of
+    // `IX_BaseItems_Type_CleanName`, so constraining it keeps this
+    // an index seek instead of a scan of every item.
+    qb.push(r#" FROM "BaseItems" AS bi WHERE bi."Type" = "#)
+        .push_bind(return_type.to_owned());
+    push_value_exists(&mut qb, scope, InnerScope::Page);
+    append_by_name_filters(&mut qb, filter, outer);
+    qb.push(r#") AS bi WHERE bi."rep_rank" = 1"#);
+    // C# `GetItemValues` runs the same `ApplyOrder(query, filter, context)`
+    // the main browse does, so the caller's `sortBy`/`sortOrder` apply and
+    // the no-`sortBy` default is `OrderBy(e => e.SortName)` — not `Name` —
+    // or, with a `searchTerm`, the relevance rank alone.
+    // It runs on the COLLAPSED set (`ApplyOrder` is applied to the query
+    // over `representativeIds`, ByName.cs:232-236), which is why it is
+    // pushed at this level and not inside the derived table. Every
+    // expression `append_order_by` emits is `bi."<column>"`, and the
+    // derived table is aliased `bi` and carries `bi.*`, so they still
+    // resolve.
+    crate::translate_query::append_order_by(&mut qb, filter);
+    // Then `Id`, last. `GetItemValues` loads the page through
+    // `ApplyNavigations` over `AsSingleQuery()` (`ByName.cs:269-283`), and
+    // EF Core orders single-query collection includes by the principal key
+    // after the caller's ordering. Jellyfin 12.4's statement for
+    // `/Artists?searchTerm=…` ends `ORDER BY "b1"."c", "b1"."Id", …`, and
+    // with no search `ORDER BY "b1"."SortName", "b1"."Id", …`. So rows
+    // that tie on every key come back by `Id`, never in the order the
+    // representative window yields them. Upstream picks a full page's
+    // rows by the caller's keys alone, so which tied rows reach a page cut
+    // is engine-defined there; taking them by `Id` too is one valid
+    // instance of that. No index can serve this `ORDER BY` (it sorts a
+    // derived table that holds a window function), so the extra key
+    // changes no plan.
+    qb.push(r#", bi."Id" ASC"#);
+    if let Some(limit) = filter.limit {
+        // A literal, as in `translate_query`'s `append_paging`.
+        qb.push(" LIMIT ").push(limit);
+        let offset = filter.start_index.unwrap_or(0);
+        if offset > 0 {
+            qb.push(" OFFSET ").push_bind(i64::from(offset));
+        }
+    } else if let Some(offset) = filter.start_index.filter(|o| *o > 0) {
+        qb.push(" LIMIT -1 OFFSET ").push_bind(i64::from(offset));
+    }
+    qb
+}
+
 /// Narrows one aggregate count to the `i32` the DTO field is.
 fn clamp_count(n: i64) -> i32 {
     i32::try_from(n).unwrap_or(i32::MAX)
@@ -2694,7 +2743,21 @@ fn push_value_exists(qb: &mut QueryBuilder<'_>, scope: &ByNameScope<'_>, inner: 
     );
     push_in_list(qb, r#"iv."Type""#, scope.type_ints);
     push_content_scope(qb, scope, inner);
-    qb.push(")");
+    // On the whole server nearly every name has an item, found at once when each name is
+    // tested by itself. SQLite always does that. PostgreSQL turns the `EXISTS` into a join
+    // that reads the items of every name first, unless it has an `OFFSET`. SQLite takes one
+    // only after a `LIMIT`; together they change nothing.
+    //
+    // For a part of the server's items the choice stays PostgreSQL's: a name without such an
+    // item costs all its other items.
+    let is_unfiltered = scope.content_type_names.is_none()
+        && scope.exclude_type_names.is_empty()
+        && scope.media_types.is_empty()
+        && !crate::translate_query::has_parental_restrictions(scope.filter);
+    qb.push(match scope.libraries {
+        ScopedLibraries::All if is_unfiltered => " LIMIT -1 OFFSET 0)",
+        _ => ")",
+    });
 }
 
 /// Pushes the `FROM` of a value-links statement (v12 `valueLinks`,
@@ -2790,6 +2853,7 @@ fn push_content_scope(qb: &mut QueryBuilder<'_>, scope: &ByNameScope<'_>, inner:
         media_types,
         ancestors,
         top_parents,
+        libraries,
         ..
     } = scope;
     // The kinds, as `TranslateQuery` filters them (v12.2
@@ -2937,9 +3001,20 @@ fn push_content_scope(qb: &mut QueryBuilder<'_>, scope: &ByNameScope<'_>, inner:
     // `IX_BaseItems_TopParentId_Id` as a cheap seek and drives the join from
     // `ci`, walking the whole library per value (the 927 ms above). Pinned,
     // the predicate is a filter on the row the primary key already fetched.
+    //
+    // The libraries a request names stand in the text. PostgreSQL can plan a statement once for
+    // all its binds, and only a plan for these libraries can tell whether to start from
+    // their few items or from the names. The ids are UUIDs, so nothing in them ends the
+    // literal.
     if !top_parents.is_empty() {
+        let is_named = matches!(libraries, ScopedLibraries::Named);
         qb.push(" AND ");
-        push_in_list(qb, r#"+ci."TopParentId""#, top_parents);
+        if is_named && top_parents.iter().all(|id| Uuid::parse_str(id).is_ok()) {
+            let ids = top_parents.join("', '");
+            qb.push(format!(r#"+ci."TopParentId" IN ('{ids}')"#));
+        } else {
+            push_in_list(qb, r#"+ci."TopParentId""#, top_parents);
+        }
     }
 }
 
@@ -2969,6 +3044,20 @@ struct ByNameScope<'a> {
     ancestors: &'a [String],
     /// The user's libraries (`AddUserToQuery`), empty when unconfined.
     top_parents: &'a [String],
+    /// Which libraries those are.
+    libraries: ScopedLibraries,
+}
+
+/// Which libraries a by-name query counts the items of. Its answer is the same with any of
+/// these; PostgreSQL's plan is not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScopedLibraries {
+    /// Those the request names, and no user's choice of them.
+    Named,
+    /// All of the server's.
+    All,
+    /// Some that the request does not name, or no libraries at all.
+    Other,
 }
 
 /// The representative-selection window — the port of `GetItemValues`'s
@@ -11701,7 +11790,8 @@ mod tests {
     /// under a folder): each of the value's map rows reaches its item by the
     /// item's primary key, with or without a kind filter. Driven from the
     /// parent's children instead (`IX_BaseItems_ParentId`), every candidate
-    /// value walked the folder's whole child list.
+    /// value walked the folder's whole child list. It does so for each of
+    /// [`ScopedLibraries`] alike: only PostgreSQL's plan depends on them.
     #[tokio::test]
     async fn by_name_semijoin_under_a_parent_probes_items_by_id() {
         let db = test_db().await;
@@ -11713,7 +11803,15 @@ mod tests {
         let movie = [stored_type_name(BaseItemKind::Movie)
             .expect("stored")
             .to_owned()];
-        for content_type_names in [Some(&movie[..]), None] {
+        let two = to_guid_strings(&[Uuid::from_u128(0xA2D1), Uuid::from_u128(0xA2D2)]);
+        let mut plans = Vec::new();
+        for (content_type_names, top_parents, libraries) in [
+            (Some(&movie[..]), &[][..], ScopedLibraries::Other),
+            (None, &[][..], ScopedLibraries::Other),
+            (None, &two[..], ScopedLibraries::Other),
+            (None, &two[..], ScopedLibraries::Named),
+            (None, &two[..], ScopedLibraries::All),
+        ] {
             let scope = ByNameScope {
                 filter: &filter,
                 type_ints: &type_ints,
@@ -11721,7 +11819,8 @@ mod tests {
                 exclude_type_names: &[],
                 media_types: &[],
                 ancestors: &[],
-                top_parents: &[],
+                top_parents,
+                libraries,
             };
             let mut qb =
                 QueryBuilder::new(r#"SELECT bi."Id" FROM "BaseItems" AS bi WHERE bi."Type" = "#);
@@ -11746,7 +11845,12 @@ mod tests {
                 !plan.iter().any(|d| d.contains("IX_BaseItems_ParentId")),
                 "{plan:#?}"
             );
+            plans.push(plan);
         }
+        assert!(
+            plans[2..].iter().all(|plan| *plan == plans[2]),
+            "{plans:#?}"
+        );
     }
 
     /// Plan pin for the by-name semijoin under a media-type filter
@@ -11770,6 +11874,7 @@ mod tests {
                 media_types: &media_types,
                 ancestors: &[],
                 top_parents,
+                libraries: ScopedLibraries::Other,
             };
             let mut qb =
                 QueryBuilder::new(r#"SELECT bi."Id" FROM "BaseItems" AS bi WHERE bi."Type" = "#);
@@ -15654,6 +15759,50 @@ mod tests {
         );
     }
 
+    /// Which libraries a by-name request stands for: its own library, a view of its user's
+    /// choice, what the user may see, and the whole server.
+    #[tokio::test]
+    async fn a_by_name_request_names_its_library_or_asks_for_the_whole_server() {
+        let db = test_db().await;
+        let repository = repo(&db);
+        let (first, second, user_id, user) = two_libraries(&db).await;
+        let view = Uuid::from_u128(0x9F85);
+        seed_item_with_data(&db, view, BaseItemKind::UserView, "Media", "{}").await;
+        let box_sets = Uuid::from_u128(0x9F86);
+        seed_named_item(&db, box_sets, BaseItemKind::CollectionFolder, "Collections").await;
+        set_collection_type(&db, box_sets, "boxsets").await;
+        let grouped = [first, second];
+        set_folder_preference(&db, user_id, PreferenceKind::GroupedFolders, &grouped).await;
+
+        let user = Arc::new(user);
+        let which = async |parents: &[Uuid]| {
+            let filter = InternalItemsQuery {
+                ancestor_ids: parents.to_vec(),
+                user: Some(Arc::clone(&user)),
+                ..InternalItemsQuery::default()
+            };
+            let scope = match repository.top_parent_or_ancestor_scope(&filter).await {
+                Ok(None) => {
+                    let (paths, views) = (&repository.virtual_paths, &repository.user_views);
+                    scope_to_user_libraries(&db, paths, None, views, &filter).await
+                }
+                scope => scope,
+            };
+            let mut scope = scope.expect("a scope").expect("top parents").top_parent_ids;
+            // As the visibility check does, not set up here, for one without a box set.
+            scope.retain(|id| *id != box_sets);
+            let (parents, scope) = (to_guid_strings(parents), to_guid_strings(&scope));
+            let which = repository.scoped_libraries(&parents, &scope).await;
+            which.expect("which")
+        };
+        assert_eq!(which(&[first]).await, ScopedLibraries::Named);
+        assert_eq!(which(&[view]).await, ScopedLibraries::Other);
+        assert_eq!(which(&[first, view]).await, ScopedLibraries::Other);
+        assert_eq!(which(&[]).await, ScopedLibraries::All);
+        set_folder_preference(&db, user_id, PreferenceKind::BlockedMediaFolders, &[first]).await;
+        assert_eq!(which(&[]).await, ScopedLibraries::Other);
+    }
+
     /// `BlockedMediaFolders` hides exactly the libraries it names.
     #[tokio::test]
     async fn a_blocked_library_is_hidden_even_from_a_user_who_may_see_everything() {
@@ -19367,6 +19516,10 @@ mod unknown_type_tests;
 #[cfg(test)]
 #[path = "item_repository/by_name_count_tests.rs"]
 mod by_name_count_tests;
+
+#[cfg(test)]
+#[path = "item_repository/postgres_plan_tests.rs"]
+mod postgres;
 
 #[cfg(test)]
 #[path = "item_repository/query_filter_facet_tests.rs"]

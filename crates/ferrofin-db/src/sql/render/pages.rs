@@ -1,5 +1,6 @@
-//! Three forms the item queries take that need another text on PostgreSQL: a column
-//! beside a `MIN`, a list of groups, and a `CROSS JOIN` that keeps a page's order.
+//! Four forms the item queries take that need another text on PostgreSQL: a column beside
+//! a `MIN`, a list of ids, the first rows of several lists, and a `CROSS JOIN` that keeps
+//! a page's order.
 
 use std::ops::Range;
 
@@ -29,6 +30,90 @@ fn is_combined(statement: &Statement<'_>, select: usize) -> bool {
     statement.word(select + 1, "DISTINCT")
         || statement.word(end_of(statement, select), "UNION")
         || statement.any_word(select.wrapping_sub(1), &["UNION", "ALL"])
+}
+
+/// `a UNION ALL b ORDER BY k LIMIT ?`: each arm gets the order and the limit too. SQLite
+/// reads each arm in that order off an index, merges them, and stops at the limit.
+/// PostgreSQL plans an arm without what is around it: it reads and sorts all its rows.
+///
+/// A name in the order of the whole means one column of the result by its place, in an arm
+/// the arm's own column of that name. So each arm has to have the name, spelled the same,
+/// once and in the same place.
+pub(super) fn first_of_each_arm(statement: &mut Statement<'_>) {
+    const CLAUSES: [&str; 6] = ["SELECT", "UNION", "INTERSECT", "EXCEPT", "ORDER", "LIMIT"];
+    let clauses = statement.level(0..statement.len());
+    let clauses: Vec<_> = clauses
+        .filter(|&at| statement.any_word(at, &CLAUSES))
+        .collect();
+    let [arms @ .., order, limit] = clauses.as_slice() else {
+        return;
+    };
+    let is_arm = |(n, &at): (usize, &usize)| {
+        if n % 2 == 0 {
+            statement.word(at, "SELECT")
+        } else {
+            statement.word(at, "UNION") && statement.word(at + 1, "ALL")
+        }
+    };
+    let is_number =
+        statement.is(limit + 1, Kind::Placeholder) || statement.is(limit + 1, Kind::Number);
+    let is_the_form = arms.len() > 2
+        && arms.len() % 2 == 1
+        && arms[0] == 0
+        && arms.iter().enumerate().all(is_arm)
+        && statement.word(*order, "ORDER")
+        && statement.word(*limit, "LIMIT")
+        && is_number
+        && limit + 2 == statement.len();
+    if !is_the_form {
+        return;
+    }
+    let columns = arms
+        .iter()
+        .step_by(2)
+        .map(|&select| named_columns(statement, select));
+    let Some(columns) = columns.collect::<Option<Vec<_>>>() else {
+        return;
+    };
+    let is_one_column = |key: Range<usize>| {
+        let is_name = key.len() == 1
+            || (key.len() == 2 && statement.any_word(key.start + 1, &["ASC", "DESC"]));
+        let place = |arm: &Vec<_>| {
+            let mut places = (0..arm.len()).filter(|&at| arm[at] == statement.text(key.start));
+            places.next().filter(|_| places.next().is_none())
+        };
+        let first = place(&columns[0]).filter(|_| is_name);
+        first.is_some() && columns.iter().all(|arm| place(arm) == first)
+    };
+    if !statement
+        .split(order + 2..*limit)
+        .into_iter()
+        .all(is_one_column)
+    {
+        return;
+    }
+    let first = format!(" {})", statement.written(*order..statement.len()));
+    for arm in 0..=arms.len() / 2 {
+        let end = arms.get(2 * arm + 1).unwrap_or(order);
+        statement.wrap(arms[2 * arm]..*end, "(", &first);
+    }
+}
+
+/// The names of the columns the `SELECT` at `select` gives, in order and as written, so
+/// with their quotes. `None` when one is an expression without a name, which PostgreSQL
+/// may name after a column in it, or a `*`.
+fn named_columns<'a>(statement: &Statement<'a>, select: usize) -> Option<Vec<&'a str>> {
+    let from = clause(statement, select, &["FROM"])?;
+    let items = statement.split(select + 1..from).into_iter();
+    items
+        .map(|item| {
+            let last = item.end - 1;
+            let has_as = item.len() > 2 && statement.word(last - 1, "AS");
+            let is_named =
+                column(statement, &item).is_some() || (has_as && statement.name(last).is_some());
+            is_named.then(|| statement.text(last))
+        })
+        .collect()
 }
 
 /// `SELECT a, MIN(e) FROM t GROUP BY k`: SQLite takes `a` from the row that has
@@ -150,17 +235,25 @@ fn is_own(statement: &Statement<'_>, range: Range<usize>) -> bool {
 /// in the list. It builds an array once, and finds the items by the index on their
 /// ids.
 ///
+/// So too `… OR "Id" IN (SELECT "ChildId" FROM …)`, the items a folder links to beside
+/// those in it. PostgreSQL finds the rows of an `OR` by index only when each side has
+/// values to look up. An array is that. With the query it reads every item.
+///
 /// Only speed is at stake, so any other `IN` stays one: without an index on the
 /// column, each row would read the whole array.
-pub(super) fn listed_groups(statement: &mut Statement<'_>, comparison: &Comparison) {
+pub(super) fn array_of_ids(statement: &mut Statement<'_>, comparison: &Comparison) {
     let list = &comparison.right;
     let select = list.start + 1;
-    let gives_groups = statement.word(select, "SELECT")
-        && matches!(
-            statement.select_list(select).as_slice(),
-            [only] if column(statement, only) == Some("rep")
-        );
-    if gives_groups
+    let gives = |name| {
+        statement.word(select, "SELECT")
+            && matches!(
+                statement.select_list(select).as_slice(),
+                [only] if column(statement, only) == Some(name)
+            )
+    };
+    let before = comparison.left.start.wrapping_sub(1);
+    let is_in_or = statement.word(before, "OR") || statement.word(list.end, "OR");
+    if (gives("rep") || (is_in_or && gives("ChildId")))
         && comparison.left.end == comparison.at
         && column(statement, &comparison.left) == Some("Id")
     {
@@ -255,6 +348,41 @@ mod tests {
     use rstest::rstest;
 
     use super::super::render;
+
+    /// Each arm finds no more rows than the whole can need, a number or a bind.
+    #[rstest]
+    #[case("60", "60")]
+    #[case("?", "$2")]
+    fn each_arm_gets_the_limit(#[case] limit: &str, #[case] first: &str) {
+        let sqlite = format!(
+            r#"SELECT a.x AS "K", n FROM a WHERE a.y = ? UNION ALL SELECT "K", n FROM b UNION ALL SELECT "K", n FROM c ORDER BY "K" DESC, n LIMIT {limit}"#
+        );
+        let first = format!(r#"ORDER BY "K" DESC NULLS LAST, n NULLS FIRST LIMIT {first}"#);
+        let postgres = format!(
+            r#"(SELECT a.x AS "K", n FROM a WHERE a.y = $1 {first}) UNION ALL (SELECT "K", n FROM b {first}) UNION ALL (SELECT "K", n FROM c {first}) {first}"#
+        );
+        assert_eq!(render(&sqlite), Ok(postgres));
+    }
+
+    /// Where an arm could lose a row the whole needs, or has no such column.
+    #[rstest]
+    #[case("SELECT k FROM a UNION SELECT k FROM b ORDER BY k LIMIT 5")]
+    #[case("SELECT k FROM a UNION ALL SELECT k FROM b ORDER BY k")]
+    #[case("SELECT k FROM a UNION ALL SELECT k FROM b LIMIT 5")]
+    #[case("SELECT k FROM a UNION ALL SELECT k FROM b ORDER BY k LIMIT 5 OFFSET 5")]
+    #[case("SELECT k FROM a UNION ALL SELECT j FROM b ORDER BY k LIMIT 5")]
+    #[case("SELECT k FROM a UNION ALL SELECT k FROM b ORDER BY 1 LIMIT 5")]
+    #[case("SELECT 1 FROM (SELECT k FROM a UNION ALL SELECT k FROM b ORDER BY k LIMIT 5) x")]
+    #[case("SELECT j AS k, n FROM a UNION ALL SELECT n, j AS k FROM b ORDER BY k LIMIT 5")]
+    #[case("SELECT k, n FROM a UNION ALL SELECT k, 1 - n FROM b ORDER BY n LIMIT 5")]
+    #[case("SELECT k, n FROM a UNION ALL SELECT n AS k, k FROM b ORDER BY k LIMIT 5")]
+    #[case(r#"SELECT k AS "K" FROM a UNION ALL SELECT K FROM b ORDER BY "K" LIMIT 5"#)]
+    #[case("SELECT * FROM a UNION ALL SELECT * FROM b ORDER BY k LIMIT 5")]
+    fn no_other_union_does(#[case] sqlite: &str) {
+        let text = render(sqlite).expect("rendered");
+        let count = |of| text.matches(of).count();
+        assert!(count("ORDER BY") < 2 && count("LIMIT") < 2, "{text}");
+    }
 
     #[rstest]
     #[case(
