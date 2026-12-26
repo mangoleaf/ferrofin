@@ -84,11 +84,11 @@ The root [`Makefile`](../Makefile) offers the same as targets: `make run-gates` 
 `make run-verify`, `make run-adoption`, `make run-roundtrip`, `make run-parity` or `make run-bench` for one, with `IMAGE=`,
 `PREVIOUS=` and `RELEASE=` passed through from the command line (`make run-gates IMAGE=ferrofin:v1.4.0-rc
 PREVIOUS=ghcr.io/mangoleaf/ferrofin:v1.3.2`); a bare `make` only lists them. `make test-gates-offline`
-runs the gates' own tests, which need no docker, server or fixtures, as CI's shell-tests job does:
-shellcheck, the bats tests and every gate's Python tests. They need `bats`, `shellcheck`, `sqlite3`,
-`jq`, `curl` and Python 3.11 or newer with Pillow, PyICU and PyYAML (on Debian or Ubuntu:
-`bats shellcheck sqlite3 jq curl python3-pil python3-icu python3-yaml`). There is no `make test`: it
-would read as the cargo tests.
+runs the gates' own tests, which need no docker, server or fixtures: shellcheck, the bats tests and
+every gate's Python tests. They need `bats`, `shellcheck`, `sqlite3`, `jq`, `curl` and Python 3.11 or
+newer with Pillow, PyICU and PyYAML (on Debian or Ubuntu: `bats shellcheck sqlite3 jq curl python3-pil
+python3-icu python3-yaml`). GitHub's CI runs them in two jobs, shell-tests and shell-tests-roundtrip.
+There is no `make test`: it would read as the cargo tests.
 
 ## The session report
 

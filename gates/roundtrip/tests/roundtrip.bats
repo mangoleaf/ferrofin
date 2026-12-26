@@ -13,7 +13,7 @@ setup() {
   cd "$TMP" || exit 1   # the files a test writes stay in its own directory
   mkdir -p bin state fixtures/media
   ln -s "$BATS_TEST_DIRNAME/fake_docker" bin/docker
-  export FAKE_STATE=$TMP/state PATH=$TMP/bin:$PATH
+  export FAKE_STATE=$TMP/state PATH=$TMP/bin:$PATH ROUNDTRIP_POLL_SECONDS=0.1   # 2 s on a real server
   for spec in jellyfin-10.11.8:10.11.8 jellyfin-12.4-from-123:12.2.0; do
     python3 "$BATS_TEST_DIRNAME/fake_server.py" copy "fixtures/${spec%%:*}"
     echo "${spec#*:}" > "fixtures/${spec%%:*}/fake-generation"

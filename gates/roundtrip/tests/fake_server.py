@@ -85,8 +85,8 @@ LISTED = [*MOVIES[:6], *VERSIONS, MOVIES[6]]
 PRIVATE, PRIVATE_NAME = "9" * 32, "Synthetic private playlist"
 STATE = "fake-state.json"
 #: How long a "setup" server answers as Jellyfin's setup server does, and then as its starting real server does:
-#: each longer than the harness's poll interval.
-SETUP_SECONDS = 3
+#: each longer than the poll interval roundtrip.bats sets, so that a poll falls into it.
+SETUP_SECONDS = 1
 #: How long after its request a queued refresh lands.
 REFRESH_SECONDS = 0.2
 #: What the stub keeps, and saves to CONFIG/fake-state.json.

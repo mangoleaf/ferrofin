@@ -12,7 +12,7 @@
 cli = $(if $(filter command line,$(origin $(1))),$($(1)))
 GATES_RUN = $(strip gates/run $(if $(call cli,IMAGE),--image '$(IMAGE)') $(if $(call cli,PREVIOUS),--previous '$(PREVIOUS)') $(if $(call cli,RELEASE),--release '$(RELEASE)'))
 
-.PHONY: help run-gates run-verify run-adoption run-roundtrip run-parity run-bench test-gates-offline publish-results
+.PHONY: help run-gates run-verify run-adoption run-roundtrip run-parity run-bench test-gates-offline test-gates-offline-rest test-gates-offline-roundtrip publish-results
 
 help:
 	@echo "make run-gates                 every gate against one image, as one session (gates/run all)"
@@ -52,7 +52,9 @@ publish-results:
 	python3 gates/publish.py readme
 
 # The gates' own tests, which need no docker, server or fixtures: shellcheck, the bats tests and the
-# standard-library Python tests of every gate. CI's shell-tests job runs this target.
+# standard-library Python tests of every gate. GitHub's CI runs the two parts in a job each. On one machine
+# they run one after the other, even under make -j: parity's tests pick free ports before their servers bind
+# them, and the round trip's many connections could take one.
 GATE_SCRIPTS = gates/lib.sh gates/isolation.sh gates/postgres.sh gates/run gates/verify/run.sh gates/verify/lib.sh gates/verify/scan-behaviour.sh gates/bench/run.sh \
 	gates/adoption/lib.sh gates/adoption/run.sh gates/adoption/smoke.sh gates/adoption/build-fixtures.sh \
 	gates/parity/lib.sh gates/parity/run.sh gates/parity/reset.sh gates/bench/testdata/build.sh \
@@ -63,12 +65,19 @@ GATE_SCRIPTS = gates/lib.sh gates/isolation.sh gates/postgres.sh gates/run gates
 GATE_TESTS = gates/tests gates/verify/tests gates/adoption/tests gates/parity/tests gates/roundtrip/tests
 
 test-gates-offline:
+	$(MAKE) test-gates-offline-rest
+	$(MAKE) test-gates-offline-roundtrip
+
+test-gates-offline-rest:
 	shellcheck -x $(GATE_SCRIPTS)
 	shellcheck -x -s bash $(wildcard $(addsuffix /*.bats,$(GATE_TESTS)))
-	bats $(GATE_TESTS)
+	bats $(filter-out gates/roundtrip/tests,$(GATE_TESTS))
 	python3 -m unittest discover -s gates/tests
 	python3 -m unittest discover -s gates/verify/tests
 	python3 -m unittest discover -s gates/adoption/tests
 	python3 -m unittest discover -s gates/parity/tests
-	python3 -m unittest discover -s gates/roundtrip/tests
 	python3 -m unittest discover -s gates/bench -p 'test_*.py'
+
+test-gates-offline-roundtrip:
+	bats gates/roundtrip/tests
+	python3 -m unittest discover -s gates/roundtrip/tests

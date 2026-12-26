@@ -565,7 +565,8 @@ The gate reuses the adoption gate's parts: its fixtures, `smoke.sh`, `lib.sh` (`
 
 ## Tests
 
-`make test-gates-offline` runs [`tests/`](tests) with no docker, image or fixture.
+`make test-gates-offline` runs [`tests/`](tests) with no docker, image or fixture. `roundtrip.bats` shortens the
+harness's polls with `ROUNDTRIP_POLL_SECONDS`, which is for these tests only and not a setting of a real run.
 
 - [`tests/fake_docker`](tests/fake_docker) plays each container with
   [`tests/fake_server.py`](tests/fake_server.py), and the export with a copy, so whole routes run:
