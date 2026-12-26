@@ -14,8 +14,18 @@
 # Live TV check, probe, backup, scan or full refresh (stage_ferrofin.sh says why): its starts, logs, windows, stops and
 # file are checked. Jellyfin runs in the layout the route returns to (routes.sh): JELLYFIN_DIRS, its image's /config or
 # the Debian package's four directories (run.sh). It uses run.sh's state: route, kind, returns, dst, source_db, first_start,
-# the settings, FIXTURES, JELLYFIN_ID, JELLYFIN_DIRS, MEDIA, MADE, and why[] through check and mark.
+# jellyfin_config, the settings, FIXTURES, JELLYFIN_ID, JELLYFIN_DIRS, MEDIA, MADE, and why[] through check and mark.
 # shellcheck disable=SC2154  # run.sh sets what this reads
+
+# Jellyfin's tasks that start at a time of day, each named as its file under ScheduledTasks/ of the configuration
+# directory (the MD5 of the task's type name): ChapterImagesTask (02:00) and TrickplayImagesTask (03:00).
+RT_JELLYFIN_DAILY_TASKS=(4e6637c8-32ed-644d-1af3-370a2506e80a 64f5f44c-d30d-c273-cb98-90205473bbcc)
+# jellyfin_no_daily_tasks: give them no trigger, as adoption_no_daily_tasks does Ferrofin's.
+jellyfin_no_daily_tasks() {
+  local task
+  mkdir -p "$jellyfin_config/ScheduledTasks" || return
+  for task in "${RT_JELLYFIN_DAILY_TASKS[@]}"; do echo '[]' > "$jellyfin_config/ScheduledTasks/$task.js"; done
+}
 
 # jellyfin_start <stage> <role>: start Jellyfin on the export as the container <role> and wait until it answers and
 # its startup tasks have finished, each a check of <stage>. Sets name and cid, and url once it answered.
@@ -90,6 +100,7 @@ jellyfin_stage() {
   if ! out=$(python3 "$HERE/checks_db.py" snapshot --db "$dst/jellyfin/data/jellyfin.db" --to "$dst/db/export.db" 2>&1); then
     why+=("cannot copy the export's database: $out"); mark Jellyfin ready; return
   fi
+  jellyfin_no_daily_tasks
   jellyfin_start Jellyfin jellyfin
   if [ -s "$cid" ]; then
     rt_docker logs "$name" > "$dst/jellyfin-boot.log" 2>&1
