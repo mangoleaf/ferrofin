@@ -450,7 +450,9 @@ containers_gone() { # no container left in the fake docker, no server process le
 
 # ── teardown ──────────────────────────────────────────────────────────────────────────────────
 @test "run.sh: the teardown leaves a process outside the run alone, whatever its command line says" {
-  setsid bash -c 'exec -a "docker run --name parity-oracle image" sleep 60' &
+  # bash waits on a pipe that never ends. Not sleep: Alpine's coreutils is one program that picks its command by the
+  # name it is started under. Not python3: here that is a script (fake_binaries), and a script loses the name.
+  setsid bash -c 'exec -a "docker run --name parity-oracle image" bash -c "read -rt 60 <> <(:)"' &
   outsider=$!
   FAKE_JQ_FAIL=3 run parity
   [ "$status" -eq 1 ]
