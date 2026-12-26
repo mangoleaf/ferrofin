@@ -1828,18 +1828,25 @@ fn append_predicates_with(
 /// closure roots (two `AncestorIds` levels) and the link roots' linked
 /// children. The browse ([`append_linked_descendant_predicate`]) and the Next
 /// Up keys statement (`next_up_service::next_up_series_keys_sql`) share it.
+///
+/// `CROSS JOIN … INDEXED BY` is a plan pin, and both parts of it are needed: on
+/// PostgreSQL it becomes one lookup for each folder. As a plain join, a plan made
+/// for no particular folders reads all of `AncestorIds`. SQLite looks each folder
+/// up either way.
 pub(crate) const LINKED_DESCENDANT_IDS: [&str; 3] = [
     r#"WITH
         closure_roots("Id") AS (SELECT value FROM json_each("#,
     r#")), link_roots("Id") AS (SELECT value FROM json_each("#,
     r#")), closure_direct("Id") AS (
-            SELECT a."ItemId" FROM "AncestorIds" a
-            JOIN closure_roots root ON root."Id" = a."ParentItemId"
+            SELECT a."ItemId" FROM closure_roots root
+            CROSS JOIN "AncestorIds" a INDEXED BY "IX_AncestorIds_ParentItemId"
+            ON a."ParentItemId" = root."Id"
         ), all_descendants("Id") AS (
             SELECT "Id" FROM closure_direct
             UNION
-            SELECT a."ItemId" FROM "AncestorIds" a
-            JOIN closure_direct d ON d."Id" = a."ParentItemId"
+            SELECT a."ItemId" FROM closure_direct d
+            CROSS JOIN "AncestorIds" a INDEXED BY "IX_AncestorIds_ParentItemId"
+            ON a."ParentItemId" = d."Id"
             UNION
             SELECT link."ChildId" FROM "LinkedChildren" link
             JOIN link_roots root ON root."Id" = link."ParentId"
