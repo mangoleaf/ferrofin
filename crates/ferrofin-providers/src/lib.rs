@@ -92,7 +92,7 @@ pub use tmdb::{
     TmdbDetails, TmdbImage, TmdbKind, TmdbPerson, TmdbPersonHit, TmdbSearchHit, TmdbTrailer,
 };
 pub use tvdb::{
-    TvdbClient, TvdbEpisodeDetails, TvdbPerson, TvdbPersonDetails, TvdbSearchHit,
+    TvdbArtwork, TvdbClient, TvdbEpisodeDetails, TvdbPerson, TvdbPersonDetails, TvdbSearchHit,
     TvdbSeasonDetails, TvdbSeriesDetails, TvdbTranslation,
 };
 

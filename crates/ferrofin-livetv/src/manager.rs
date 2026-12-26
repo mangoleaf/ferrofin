@@ -279,12 +279,7 @@ fn add_provider_metadata(
     guides: &[(ListingsProviderInfo, GuideSource)],
 ) {
     for (provider, source) in guides {
-        let epg = match source {
-            GuideSource::XmlTv { channels, .. } => {
-                EpgChannelData::new(&channels.iter().map(epg_channel).collect::<Vec<_>>())
-            }
-            GuideSource::SchedulesDirect { channels, .. } => EpgChannelData::new(channels),
-        };
+        let epg = source.epg();
         for (host_id, lineup) in lineups.iter_mut() {
             if !is_listing_provider_enabled_for_tuner(provider, host_id) {
                 continue;
@@ -330,6 +325,39 @@ fn new_channels(
             .map(|ch| ordinal_ignore_case_key(&ch.external_id)),
     );
     new
+}
+
+/// The guide channel each tuner channel of `lineups` takes its listings from,
+/// keyed by the id the tuner channel is stored under: what
+/// [`FerrofinLiveTvManager::bind_guide_channels`] will answer for these channels
+/// once they are stored. A channel a playlist lists twice is therefore bound as
+/// its last entry, the one the store keeps.
+fn bind_lineups(
+    provider: &ListingsProviderInfo,
+    lineups: &[(String, Vec<crate::tuner_host::TunerChannel>)],
+    epg: &EpgChannelData,
+) -> HashMap<Uuid, String> {
+    let mut bound = HashMap::new();
+    for (host_id, lineup) in lineups {
+        if !is_listing_provider_enabled_for_tuner(provider, host_id) {
+            continue;
+        }
+        for channel in lineup {
+            let stored_id = internal_channel_id(&channel.external_id);
+            let tuner_channel = matcher_channel(
+                channel.external_id.clone(),
+                host_id,
+                channel.guide_key.clone(),
+                channel.number.clone().unwrap_or_default(),
+                channel.name.clone(),
+            );
+            match epg_channel_for_tuner_channel(&provider.channel_mappings, &tuner_channel, epg) {
+                Some(matched) => bound.insert(stored_id, matched.id.clone()),
+                None => bound.remove(&stored_id),
+            };
+        }
+    }
+    bound
 }
 
 /// Says once per guide refresh how many of a playlist's or guide's artwork
@@ -717,13 +745,38 @@ enum GuideSource {
     XmlTv {
         document: XmlTvDocument,
         channels: Vec<XmltvChannel>,
+        /// The guide channels with an airing the write half will keep.
+        on_air: HashSet<String>,
     },
     /// Schedules Direct: the lineup's stations and the airings of each station
-    /// a tuner channel binds to.
+    /// it was asked for.
     SchedulesDirect {
         channels: Vec<EpgChannel>,
         programs: HashMap<String, Vec<SdProgram>>,
     },
+}
+
+impl GuideSource {
+    /// The provider's channel list, as the match ladder looks it up.
+    fn epg(&self) -> EpgChannelData {
+        match self {
+            Self::XmlTv { channels, .. } => {
+                EpgChannelData::new(&channels.iter().map(epg_channel).collect::<Vec<_>>())
+            }
+            Self::SchedulesDirect { channels, .. } => EpgChannelData::new(channels),
+        }
+    }
+
+    /// Whether the write half will put an airing of `guide_channel` on a tuner
+    /// channel bound to it (`programs.Count > 0`).
+    fn has_airings(&self, guide_channel: &str) -> bool {
+        match self {
+            Self::XmlTv { on_air, .. } => on_air.contains(guide_channel),
+            Self::SchedulesDirect { programs, .. } => programs
+                .get(guide_channel)
+                .is_some_and(|airings| !airings.is_empty()),
+        }
+    }
 }
 
 /// The programme columns a listings provider supplies as they are, borrowed
@@ -1156,7 +1209,8 @@ impl Drop for FiringClaim {
 
 /// Reads an XMLTV document's channels, and whether it is readable, from its
 /// file on the blocking pool, and hands the document back with the result.
-/// Every programme's children are read past, unbuilt.
+/// Every programme's children are read past, unbuilt; of the airings only the
+/// guide channels with one that `airs` accepts are kept.
 ///
 /// A large IPTV guide is hundreds of megabytes and takes seconds to parse, and
 /// a guide refresh reads each document twice (channels here, then the bound
@@ -1167,10 +1221,18 @@ impl Drop for FiringClaim {
 async fn parse_guide(
     document: XmlTvDocument,
     language: Option<String>,
-) -> Result<(XmlTvDocument, Xmltv), ServiceError> {
+    airs: impl Fn(&XmltvProgramme) -> bool + Send + 'static,
+) -> Result<(XmlTvDocument, Xmltv, HashSet<String>), ServiceError> {
     tokio::task::spawn_blocking(move || {
-        let guide = read_document(&document, language.as_deref(), |_| false, |_| {});
-        (document, guide)
+        let mut on_air = HashSet::new();
+        let note = |prog: &XmltvProgramme| {
+            if !on_air.contains(&prog.channel_id) && airs(prog) {
+                on_air.insert(prog.channel_id.clone());
+            }
+            false
+        };
+        let guide = read_document(&document, language.as_deref(), note, |_| {});
+        (document, guide, on_air)
     })
     .await
     .map_err(|e| ServiceError::Backend(format!("XMLTV parse task failed: {e}")))
@@ -2430,7 +2492,8 @@ impl FerrofinLiveTvManager {
     ///
     /// - one that has ended and is not recording is deleted;
     /// - one that names no programme or no channel is left as it is;
-    /// - one whose programme has left the guide is deleted;
+    /// - one whose programme has left the guide is deleted, but not while its
+    ///   capture starts or runs (upstream deletes it then too);
     /// - the rest take the refreshed programme's facts
     ///   (`CopyProgramInfoToTimerInfo`), are saved and re-armed
     ///   (`TimerManager.Update`).
@@ -2468,7 +2531,7 @@ impl FerrofinLiveTvManager {
         if timer.status == RecordingStatus::Completed {
             return Ok(());
         }
-        if Utc::now() > timer.base.end_date && !self.active_recordings_lock().contains_key(id) {
+        if Utc::now() > timer.base.end_date && !self.is_capturing(id) {
             tracing::info!(
                 timer_id = id,
                 reason = "ended",
@@ -2484,6 +2547,12 @@ impl FerrofinLiveTvManager {
             return Ok(());
         }
         let Some(program) = self.program_row_for_timer(&timer.base).await? else {
+            // A capture keeps its timer: with the row gone it would neither
+            // start nor retry, as after a cancel. Upstream deletes the row and
+            // the capture's next `AddOrUpdate` brings it back.
+            if self.is_capturing(id) {
+                return Ok(());
+            }
             tracing::info!(
                 timer_id = id,
                 reason = "programme left the guide",
@@ -2687,7 +2756,7 @@ impl FerrofinLiveTvManager {
             }
         })?;
         // The channels only: every airing's children are read past, unbuilt.
-        let (_, guide) = parse_guide(document, self.guide_language(info)).await?;
+        let (_, guide, _) = parse_guide(document, self.guide_language(info), |_| false).await?;
         // Upstream's `GetChannels` throws on a bad document, so the mapping
         // dialog shows an error instead of "no channels".
         if let Some(e) = guide.error {
@@ -3136,12 +3205,15 @@ impl FerrofinLiveTvManager {
     /// Jellyfin 12.1's `hasErrors` (`cleanDatabase &= !hasErrors`): a provider
     /// that could not be read, in full or in part, keeps the refresh from
     /// dropping the stored guide it did not re-emit.
+    ///
+    /// `earlier` is what the providers added before this one supplied.
     async fn fetch_guide_source(
         &self,
         provider: &ListingsProviderInfo,
         tuner_lineups: &[(String, Vec<crate::tuner_host::TunerChannel>)],
         window: (DateTime<Utc>, DateTime<Utc>),
         generation: u64,
+        earlier: &[(ListingsProviderInfo, GuideSource)],
     ) -> Result<(Option<GuideSource>, bool), ServiceError> {
         // `ListingsManager.GetListingProviders` leaves out a provider whose type
         // has no registered backend: it supplies nothing and is no error.
@@ -3151,7 +3223,13 @@ impl FerrofinLiveTvManager {
         if backend == ListingsBackend::SchedulesDirect {
             return Ok(
                 match self
-                    .fetch_schedules_direct_guide(provider, tuner_lineups, window, generation)
+                    .fetch_schedules_direct_guide(
+                        provider,
+                        tuner_lineups,
+                        window,
+                        generation,
+                        earlier,
+                    )
                     .await
                 {
                     Ok(Some((source, complete))) => (Some(source), complete),
@@ -3180,10 +3258,13 @@ impl FerrofinLiveTvManager {
             // download and answers with the cached copy, if there is one, or the
             // `Err` below.
             Ok(document) => {
-                // The channels and whether the document is readable; every
-                // airing's children are read past, unbuilt.
-                let (document, probe) =
-                    parse_guide(document, self.guide_language(provider)).await?;
+                // The channels, whether the document is readable, and which
+                // channels have an airing, by the write half's own test.
+                let (document, probe, on_air) =
+                    parse_guide(document, self.guide_language(provider), move |prog| {
+                        Self::in_guide_window(prog, window.0, window.1)
+                    })
+                    .await?;
                 if let Some(e) = &probe.error {
                     tracing::warn!(
                         listings_provider = provider.id.as_deref().unwrap_or_default(),
@@ -3197,6 +3278,7 @@ impl FerrofinLiveTvManager {
                         Some(GuideSource::XmlTv {
                             document,
                             channels: probe.channels,
+                            on_air,
                         }),
                         true,
                     ))
@@ -3220,19 +3302,25 @@ impl FerrofinLiveTvManager {
     /// The binding is computed here from the tuner lineups this refresh just
     /// read, by the same ladder the write half applies to the stored lineup,
     /// so SD is asked only for the stations the guide will show (upstream
-    /// asks per tuner channel).
+    /// asks per tuner channel). A station whose every channel an `earlier`
+    /// provider fills is not one: `ListingsManager.GetProgramsAsync` returns
+    /// the first provider's airings and asks no other. This only saves the
+    /// requests. Which provider fills a channel is the write half's to say, from
+    /// the same documents, window, mappings and lineups.
     ///
     /// `Ok(None)` is "SD is unavailable" (an account error, a back-off, the
     /// metadata daily limit): the caller keeps the stored guide.
     /// v12.4 reads that as stations without airings and drains them, a
-    /// Jellyfin bug not ported. The `bool` is whether every bound station
-    /// was read.
+    /// Jellyfin bug not ported. The `bool` is whether every station asked for
+    /// was read. When none was, a lineup with a channel already filled is still
+    /// answered, for its logos.
     async fn fetch_schedules_direct_guide(
         &self,
         provider: &ListingsProviderInfo,
         tuner_lineups: &[(String, Vec<crate::tuner_host::TunerChannel>)],
         window: (DateTime<Utc>, DateTime<Utc>),
         generation: u64,
+        earlier: &[(ListingsProviderInfo, GuideSource)],
     ) -> Result<Option<(GuideSource, bool)>, ServiceError> {
         // `get_programs` would refuse every station: a restart on such a day
         // must not cost a login.
@@ -3245,35 +3333,28 @@ impl FerrofinLiveTvManager {
         let channels: Vec<EpgChannel> = stations.into_iter().map(sd_epg_channel).collect();
         let epg = EpgChannelData::new(&channels);
 
-        let mut bound = std::collections::BTreeSet::new();
-        for (host_id, lineup) in tuner_lineups {
-            if !is_listing_provider_enabled_for_tuner(provider, host_id) {
-                continue;
-            }
-            for channel in lineup {
-                let tuner_channel = matcher_channel(
-                    channel.external_id.clone(),
-                    host_id,
-                    channel.guide_key.clone(),
-                    channel.number.clone().unwrap_or_default(),
-                    channel.name.clone(),
-                );
-                // A station without an id has no schedule to ask for
-                // (upstream's lookup throws on its null key).
-                if let Some(matched) =
-                    epg_channel_for_tuner_channel(&provider.channel_mappings, &tuner_channel, &epg)
-                    && !matched.id.is_empty()
-                {
-                    bound.insert(matched.id.clone());
-                }
-            }
+        let mut filled = HashSet::new();
+        for (other, source) in earlier {
+            let bound = bind_lineups(other, tuner_lineups, &source.epg());
+            let with_airings = bound.into_iter().filter(|(_, id)| source.has_airings(id));
+            filled.extend(with_airings.map(|(channel, _)| channel));
         }
+        let mut bound = bind_lineups(provider, tuner_lineups, &epg);
+        let channels_bound = bound.len();
+        bound.retain(|channel, _| !filled.contains(channel));
+        let some_filled = bound.len() < channels_bound;
+        // A station without an id has no schedule to ask for (upstream's
+        // lookup throws on its null key).
+        let stations: std::collections::BTreeSet<String> = bound
+            .into_values()
+            .filter(|station| !station.is_empty())
+            .collect();
 
         let mut programs = HashMap::new();
         let mut complete = true;
         let mut failed = 0_usize;
         let mut first_error = None;
-        for station in bound {
+        for station in stations {
             if self.superseded(generation) {
                 complete = false;
                 break;
@@ -3309,7 +3390,9 @@ impl FerrofinLiveTvManager {
                 "live tv: some Schedules Direct stations could not be read; they keep their stored guide"
             );
         }
-        if programs.is_empty() && !complete {
+        // With a filled channel this is not all SD had to give: the lineup still
+        // lends that channel its logo (`add_provider_metadata`).
+        if programs.is_empty() && !complete && !some_filled {
             return Ok(None);
         }
         Ok(Some((
@@ -4315,10 +4398,17 @@ impl LiveTvManager for FerrofinLiveTvManager {
         // are read in the write half, once the lineup they bind to is stored
         // (`insert_programs`).
         let mut guides: Vec<(ListingsProviderInfo, GuideSource)> = Vec::new();
+        // The channels of a tuner that could not be read stay stored but are
+        // not in `tuner_lineups`, and one of them may share a station whose
+        // other channels are filled. So while one is missing, Schedules Direct
+        // is asked for every station it binds.
+        let every_tuner_read = clean_database;
         for provider in self.get_listing_providers().await? {
+            let earlier = if every_tuner_read { &guides[..] } else { &[] };
             // As for a tuner: the listings fetches take the token upstream
             // (`AddProviderMetadata`, `GetProgramsAsync`).
-            let fetch = self.fetch_guide_source(&provider, &tuner_lineups, window, generation);
+            let fetch =
+                self.fetch_guide_source(&provider, &tuner_lineups, window, generation, earlier);
             let Some(fetched) = stop.unless_cancelled(fetch).await else {
                 return Ok(false);
             };
@@ -4373,7 +4463,9 @@ impl LiveTvManager for FerrofinLiveTvManager {
                 return Ok(false);
             }
             let written = match source {
-                GuideSource::XmlTv { document, channels } => {
+                GuideSource::XmlTv {
+                    document, channels, ..
+                } => {
                     self.insert_programs(document, &channels, &provider, window, &mut filled)
                         .await?
                 }
@@ -6756,12 +6848,7 @@ impl FerrofinLiveTvManager {
         let Some((old_id, mut child)) = found else {
             return Ok(None);
         };
-        let capturing = self.active_recordings_lock().contains_key(&old_id)
-            || self
-                .firing
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains(&old_id);
+        let capturing = self.is_capturing(&old_id);
         if capturing {
             update_existing_timer_with_new_metadata(&mut child, timer);
             self.persist_timer(&child).await?;
@@ -6944,6 +7031,17 @@ impl FerrofinLiveTvManager {
         for (_, cancelled) in self.armed_timers_lock().drain() {
             cancelled.store(true, Ordering::SeqCst);
         }
+    }
+
+    /// Whether timer `id` is being captured, from the claim its fire takes
+    /// ([`FiringClaim`]) until it has settled.
+    fn is_capturing(&self, id: &str) -> bool {
+        self.active_recordings_lock().contains_key(id)
+            || self
+                .firing
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(id)
     }
 
     /// Stops a capture in flight (C# `RecordingsManager.CancelRecording`).
@@ -7258,6 +7356,10 @@ impl FerrofinLiveTvManager {
             .start_capture(timer, info, target, &opened, sidecars)
             .await;
         let (recording_id, outcome) = match started {
+            // Cancelled before the first byte: there is nothing to record.
+            Ok((recording_id, cancel)) if cancel.load(Ordering::SeqCst) => {
+                (Some(recording_id), Ok(()))
+            }
             Ok((recording_id, cancel)) => {
                 let outcome = self
                     .run_recorder(info, target, &opened, &cancel, live_stream_id.as_deref())
@@ -7274,6 +7376,10 @@ impl FerrofinLiveTvManager {
     /// C# `OnStarted`: the timer's record of its file, the active-recording
     /// registry and the timer's status all move together, before the first
     /// byte is written.
+    ///
+    /// A timer cancelled since it fired is not started: the capture answered
+    /// is cancelled already. Upstream's `AddOrUpdate` puts that timer back and
+    /// records it (Jellyfin bug not ported, gl-2319).
     async fn start_capture(
         &self,
         timer: &mut TimerInfoDto,
@@ -7298,7 +7404,16 @@ impl FerrofinLiveTvManager {
         self.active_recordings_lock()
             .insert(info.id.clone(), recording);
         timer.status = RecordingStatus::InProgress;
-        self.persist_timer(timer).await?;
+        // After the registration, so no cancel is missed: one before this
+        // write leaves it nothing to update, one after it finds the capture.
+        if !crate::dvr_repository::update_uncancelled_timer(&self.db, timer).await? {
+            tracing::info!(
+                timer_id = info.id,
+                "live tv: the timer was cancelled or removed while its recording started; not recording it"
+            );
+            cancel.store(true, Ordering::SeqCst);
+            return Ok((recording_id, cancel));
+        }
         // The recorder makes the directory upstream before `OnStarted` runs,
         // so it is made here first; failing to make it is the recorder's to
         // report.
@@ -7559,7 +7674,9 @@ impl FerrofinLiveTvManager {
     /// Decides what a finished capture leaves behind: a retry, a completed
     /// recording, or nothing.
     ///
-    /// Port of the tail of `RecordingsManager.RecordStream`.
+    /// Port of the tail of `RecordingsManager.RecordStream`, but a cancelled
+    /// timer is never scheduled again and its `Cancelled` row stays, where
+    /// upstream's retry and delete ignore a cancel that beat them (gl-2319).
     async fn settle_timer(
         &self,
         mut timer: TimerInfoDto,
@@ -7583,24 +7700,28 @@ impl FerrofinLiveTvManager {
         };
         if failed && Utc::now() < info.end_date && retries < crate::dvr::MAX_RETRY_COUNT {
             // Try again shortly, without the pre-padding that has already
-            // elapsed (C# `RetryIntervalSeconds`). The failed attempt's row
-            // goes with it: upstream has no row at all until the recording is
-            // in the library, and a fileless "recording" per retry would fill
-            // the client's list with ten ghosts.
-            if let Some(recording_id) = recording_id {
-                crate::dvr_repository::delete_recording(&self.db, recording_id).await?;
-            }
-            self.retry_counts
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(info.id.clone(), retries + 1);
-            timer.status = RecordingStatus::New;
-            timer.base.pre_padding_seconds = 0;
-            timer.base.start_date =
+            // elapsed (C# `RetryIntervalSeconds`).
+            let mut retry = timer.clone();
+            retry.status = RecordingStatus::New;
+            retry.base.pre_padding_seconds = 0;
+            retry.base.start_date =
                 Utc::now() + chrono::Duration::seconds(crate::dvr::RETRY_INTERVAL_SECONDS);
-            self.persist_timer(&timer).await?;
-            self.arm_timer(&timer);
-            return Ok(());
+            if crate::dvr_repository::update_uncancelled_timer(&self.db, &retry).await? {
+                // The failed attempt's row goes: upstream has no row at all
+                // until the recording is in the library, and a fileless
+                // "recording" per retry would fill the client's list with ten
+                // ghosts.
+                if let Some(recording_id) = recording_id {
+                    crate::dvr_repository::delete_recording(&self.db, recording_id).await?;
+                }
+                self.retry_counts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(info.id.clone(), retries + 1);
+                self.arm_timer(&retry);
+                return Ok(());
+            }
+            // Cancelled meanwhile: it settles as a capture that was stopped.
         }
 
         self.retry_counts
@@ -7617,6 +7738,8 @@ impl FerrofinLiveTvManager {
                 )
                 .await?;
                 timer.status = RecordingStatus::Completed;
+                // Written over a cancel too, as upstream: a capture that was
+                // stopped is a finished recording, and arms nothing.
                 self.persist_timer(&timer).await?;
                 tracing::info!(timer_id = info.id, path = %target.display(), "live tv: recording completed");
                 // Jellyfin v12.4 RecordingsManager.RecordStream calls
@@ -7642,12 +7765,15 @@ impl FerrofinLiveTvManager {
                 }
             }
             // Nothing was captured: the row and the timer both go, as upstream
-            // deletes a timer whose file never appeared.
+            // deletes a timer whose file never appeared. A `Cancelled` one
+            // stays: without its mark the next guide refresh would schedule
+            // that showing again.
             (_, recording_id) => {
                 if let Some(recording_id) = recording_id {
                     crate::dvr_repository::delete_recording(&self.db, recording_id).await?;
                 }
-                self.delete_by_id(DELETE_TIMER_SQL, &info.id).await?;
+                self.delete_by_id(DELETE_UNCANCELLED_TIMER_SQL, &info.id)
+                    .await?;
             }
         }
         Ok(())
@@ -8651,6 +8777,10 @@ fn parse_dt(s: &str) -> Option<DateTime<Utc>> {
 /// consistency with the repository layer's error text.
 /// The `DELETE` that removes one timer row.
 const DELETE_TIMER_SQL: &str = r#"DELETE FROM "FerrofinLiveTvTimers" WHERE "Id" = ?1"#;
+
+/// [`DELETE_TIMER_SQL`], which leaves a cancelled timer.
+const DELETE_UNCANCELLED_TIMER_SQL: &str =
+    r#"DELETE FROM "FerrofinLiveTvTimers" WHERE "Id" = ?1 AND "Status" <> 'Cancelled'"#;
 
 /// Reads one timer's stored `Data` by id.
 const SELECT_TIMER_SQL: &str = r#"SELECT "Data" FROM "FerrofinLiveTvTimers" WHERE "Id" = ?1"#;
@@ -12605,6 +12735,7 @@ mod tests {
         let xmltv = |channel: XmltvChannel| GuideSource::XmlTv {
             document: crate::xmltv_cache::XmlTvDocument::empty_for_test(),
             channels: vec![channel],
+            on_air: std::collections::HashSet::new(),
         };
         // A provider for another tuner, and one whose channel has no logo.
         super::add_provider_metadata(
@@ -13016,15 +13147,26 @@ mod tests {
     /// A manager over the relative guide whose tuner is an in-memory endless
     /// broadcast and whose DVR writes under `root`.
     async fn manager_with_dvr(root: &std::path::Path) -> FerrofinLiveTvManager {
-        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let tuner = crate::stream::tests::LoopingTuner {
+        manager_with_dvr_on(root, Arc::new(looping_tuner())).await
+    }
+
+    /// An in-memory endless broadcast.
+    fn looping_tuner() -> crate::stream::tests::LoopingTuner {
+        crate::stream::tests::LoopingTuner {
             chunk: vec![0x47; 188],
-            opens,
+            opens: Arc::default(),
             content_type: Some("video/MP2T".to_owned()),
-        };
+        }
+    }
+
+    /// [`manager_with_dvr`], recording from `tuner`.
+    async fn manager_with_dvr_on(
+        root: &std::path::Path,
+        tuner: Arc<dyn crate::stream::TunerStreamSource>,
+    ) -> FerrofinLiveTvManager {
         let mgr = manager_with_relative_guide()
             .await
-            .with_tuner_source(Arc::new(tuner))
+            .with_tuner_source(tuner)
             .with_paths(LiveTvPaths {
                 transcode_dir: root.join("transcodes").into(),
                 data_dir: root.join("data"),
@@ -13434,16 +13576,10 @@ mod tests {
     async fn a_second_timer_for_the_same_programme_is_a_conflict_until_the_first_is_cancelled() {
         let dir = tempfile::tempdir().expect("temp dir");
         let mgr = manager_with_dvr(dir.path()).await;
-        let program = now_playing(&mgr).await;
-        let program_id = Uuid::parse_str(&program.id).expect("guid");
-        // A timer far enough out that it never fires during the test.
-        let mut defaults = mgr
-            .get_new_timer_defaults(Some(program_id))
-            .await
-            .expect("defaults");
-        defaults.base.start_date = chrono::Utc::now() + chrono::Duration::hours(6);
-        defaults.base.end_date = chrono::Utc::now() + chrono::Duration::hours(7);
-        let timer = timer_from_defaults(&defaults);
+        // A programme far enough out that its timer never fires during the
+        // test: a timer takes its programme's start, whatever the body says.
+        let later = airings_of(&mgr, "Later").await.remove(0);
+        let timer = timer_from_defaults(&defaults_for(&mgr, &later).await);
 
         let id = mgr.create_timer(timer.clone()).await.expect("create");
         assert_ne!(id, "");
@@ -13591,6 +13727,161 @@ mod tests {
             assert!(!mgr.is_active_recording(blank).await.expect("no lookup"));
         }
     }
+
+    /// A [`looping_tuner`] that answers an open only once the test lets it, so
+    /// the test can act between a timer's fire and its capture.
+    struct GatedTuner {
+        broadcast: crate::stream::tests::LoopingTuner,
+        /// Told when an open has begun.
+        opening: tokio::sync::Notify,
+        /// Lets that open answer.
+        answer: tokio::sync::Notify,
+        /// The answer is an error.
+        fails: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::stream::TunerStreamSource for GatedTuner {
+        async fn open(
+            &self,
+            url: &str,
+            headers: &HashMap<String, String>,
+        ) -> Result<Box<dyn crate::stream::TunerStreamBody>, ServiceError> {
+            self.opening.notify_one();
+            self.answer.notified().await;
+            if self.fails {
+                return Err(ServiceError::backend("the tuner is busy".to_owned()));
+            }
+            self.broadcast.open(url, headers).await
+        }
+
+        async fn content_type(
+            &self,
+            url: &str,
+            headers: &HashMap<String, String>,
+        ) -> Option<String> {
+            self.broadcast.content_type(url, headers).await
+        }
+    }
+
+    /// A timer cancelled after it has fired and before its capture is
+    /// registered (the tuner is still opening) stays cancelled: a manual one is
+    /// gone, one showing of a series keeps its `Cancelled` row. Nothing is
+    /// recorded, the tuner is closed again, and a tuner that fails then brings
+    /// no retry (gl-2319).
+    #[rstest::rstest]
+    #[case::manual(false, false)]
+    #[case::series_showing(true, false)]
+    #[case::manual_and_the_tuner_fails(false, true)]
+    #[case::series_showing_and_the_tuner_fails(true, true)]
+    #[tokio::test]
+    async fn a_timer_cancelled_while_its_capture_starts_is_not_recorded(
+        #[case] of_series: bool,
+        #[case] fails: bool,
+    ) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let tuner = Arc::new(GatedTuner {
+            broadcast: looping_tuner(),
+            opening: tokio::sync::Notify::new(),
+            answer: tokio::sync::Notify::new(),
+            fails,
+        });
+        let mgr = manager_with_dvr_on(dir.path(), tuner.clone()).await;
+        // On now, so its timer fires at once.
+        let defaults = defaults_for(&mgr, &now_playing(&mgr).await).await;
+        let timer_id = if of_series {
+            mgr.create_series_timer(defaults).await.expect("series");
+            let mut showings = mgr.get_timers().await.expect("timers");
+            assert_eq!(showings.len(), 1, "{showings:?}");
+            showings.remove(0).base.id.expect("id")
+        } else {
+            mgr.create_timer(timer_from_defaults(&defaults))
+                .await
+                .expect("create")
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), tuner.opening.notified())
+            .await
+            .expect("the timer must fire and open the tuner");
+        assert!(mgr.active_recordings_lock().is_empty(), "not started yet");
+
+        mgr.cancel_timer(&timer_id).await.expect("cancel");
+        tuner.answer.notify_one();
+
+        // The fire holds its claim until it has settled its timer.
+        let settled =
+            wait_for(|| async { mgr.firing.lock().unwrap().is_empty().then_some(()) }).await;
+        let timers: Vec<_> = mgr
+            .all_timers()
+            .await
+            .expect("timers")
+            .into_iter()
+            .map(|timer| timer.status)
+            .collect();
+        let expected: &[RecordingStatus] = if of_series {
+            &[RecordingStatus::Cancelled]
+        } else {
+            &[]
+        };
+        assert_eq!(timers, expected, "the cancel must stand");
+        assert!(settled.is_some(), "the capture must stop itself");
+        assert!(mgr.active_recordings_lock().is_empty());
+        assert!(mgr.armed_timers_lock().is_empty(), "no retry is armed");
+        assert!(mgr.live_streams_lock().is_empty(), "the tuner is closed");
+        let recordings = recording_rows(&mgr, None).await;
+        assert!(recordings.is_empty(), "{recordings:?}");
+        assert!(
+            !crate::dvr::default_recording_path(
+                &ferrofin_model::live_tv::LiveTvOptions::default(),
+                &dir.path().join("data"),
+            )
+            .exists(),
+            "no file, nor a folder for one"
+        );
+    }
+
+    /// A capture that fails as its timer is cancelled settles as one the cancel
+    /// stopped: what it recorded is kept, a showing of which nothing was
+    /// recorded stays `Cancelled`, and neither is tried again (gl-2319).
+    #[rstest::rstest]
+    #[case::partly_recorded(true, RecordingStatus::Completed)]
+    #[case::nothing_recorded(false, RecordingStatus::Cancelled)]
+    #[tokio::test]
+    async fn a_capture_that_fails_as_it_is_cancelled_is_not_retried(
+        #[case] recorded: bool,
+        #[case] settles_as: RecordingStatus,
+    ) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mgr = manager_with_dvr(dir.path()).await;
+        let (id, mut timer) = stored_fire_test_timer(&mgr).await;
+        timer.series_timer_id = Some("a series".to_owned());
+        timer.status = RecordingStatus::InProgress;
+        mgr.persist_timer(&timer).await.expect("started");
+        let info = crate::dvr::TimerRecordingInfo::from_timer(&timer);
+        let target = dir.path().join("partial.ts");
+        let recording = Uuid::new_v4();
+        crate::dvr_repository::insert_recording(&mgr.db, recording, &info, &target, Utc::now())
+            .await
+            .expect("recording");
+        mgr.cancel_timer(&id).await.expect("cancel");
+
+        let failure = Err(ServiceError::backend("the tuner hung up".to_owned()));
+        mgr.settle_timer(timer, &info, Some(recording), &target, recorded, failure)
+            .await
+            .expect("settle");
+
+        let timer = mgr.get_timer(&id).await.expect("read").expect("row");
+        assert_eq!(timer.status, settles_as);
+        assert!(!mgr.armed_timers_lock().contains_key(&id), "no retry");
+        assert_eq!(capture_retries_of(&mgr, &id), None);
+        let kept: Vec<_> = recording_rows(&mgr, None)
+            .await
+            .into_iter()
+            .map(|row| row.status)
+            .collect();
+        let expected: &[&str] = if recorded { &["Completed"] } else { &[] };
+        assert_eq!(kept, expected);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn cancelling_a_timer_mid_capture_releases_it_on_a_real_runtime() {
         // On a multi-thread runtime the firing task and the cancel really do
@@ -14441,8 +14732,10 @@ mod tests {
             base: BaseTimerInfoDto {
                 channel_id: ch,
                 name: Some("Record the news".to_owned()),
-                start_date: parse_dt("2026-07-25T06:00:00Z").unwrap(),
-                end_date: parse_dt("2026-07-25T07:00:00Z").unwrap(),
+                // Not yet due: a timer whose programme has ended fires at once
+                // and is deleted.
+                start_date: Utc::now() + chrono::Duration::hours(6),
+                end_date: Utc::now() + chrono::Duration::hours(7),
                 ..BaseTimerInfoDto::default()
             },
             ..TimerInfoDto::default()
@@ -15045,7 +15338,8 @@ mod tests {
 
     /// What `RefreshTimers` must leave alone: `Completed` rows (recordings
     /// reference them; `GetTimersAsync` excludes them), an ended timer whose
-    /// capture is still running (`GetActiveRecordingPath`), and a showing
+    /// capture is still running (`GetActiveRecordingPath`), one whose programme
+    /// left the guide while its capture starts or runs, and a showing
     /// cancelled by hand, which stays cancelled and unarmed.
     #[tokio::test]
     async fn a_guide_refresh_keeps_completed_recording_and_cancelled_timers() {
@@ -15076,19 +15370,34 @@ mod tests {
             Some(airing.id.clone()),
             future,
         );
+        let gone = || Some(Uuid::new_v4().to_string());
+        let (starting, starting_dto) =
+            refresh_test_timer(&airing, "starting", RecordingStatus::New, gone(), future);
+        let (recording_gone, recording_gone_dto) = refresh_test_timer(
+            &airing,
+            "recording, programme gone",
+            RecordingStatus::InProgress,
+            gone(),
+            future,
+        );
         for dto in [
             &completed_dto,
             &completed_gone_dto,
             &recording_dto,
             &cancelled_dto,
+            &starting_dto,
+            &recording_gone_dto,
         ] {
             mgr.persist_timer(dto).await.expect("seed timer");
         }
         let dir = tempfile::tempdir().expect("tmp");
-        mgr.active_recordings_lock().insert(
-            recording.clone(),
-            crate::dvr::ActiveRecording::new(recording.clone(), dir.path().join("recording.ts")),
-        );
+        for id in [&recording, &recording_gone] {
+            mgr.active_recordings_lock().insert(
+                id.clone(),
+                crate::dvr::ActiveRecording::new(id.clone(), dir.path().join(format!("{id}.ts"))),
+            );
+        }
+        let _fired = super::FiringClaim::take(&mgr.firing, &starting).expect("claim");
 
         mgr.refresh_guide().await.expect("refresh");
 
@@ -15102,6 +15411,12 @@ mod tests {
             after.contains_key(&recording),
             "an ended timer that is still recording is kept"
         );
+        for id in [&starting, &recording_gone] {
+            assert!(
+                after.contains_key(id),
+                "a capture keeps its timer when the programme leaves the guide"
+            );
+        }
         assert_eq!(after[&cancelled].status, RecordingStatus::Cancelled);
         assert!(
             !mgr.armed_timers_lock().contains_key(&cancelled),

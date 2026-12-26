@@ -1494,14 +1494,17 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    shares), and writes the providers in that order: bind_guide_channels leaves \
                    out a channel an earlier provider filled, so insert_programs and \
                    insert_schedules_direct_programs neither write nor clean it, and \
-                   GuideWrite::finish records the channels each provider wrote an airing on; \
+                   GuideWrite::finish records the channels each provider wrote an airing on. \
+                   fetch_schedules_direct_guide asks for no station whose every channel an \
+                   earlier provider will fill (bind_lineups, GuideSource::has_airings), as \
+                   GetProgramsAsync returns before it asks the next provider; \
                    add_provider_metadata lets each later provider's logo replace an earlier \
                    one's. Compared with ListingsManager.GetProgramsAsync, AddProviderMetadata, \
                    GetListingProviders and SaveListingProvider, TunerHostManager.SaveTunerHost, \
                    BaseTunerHost.GetChannels and DefaultLiveTvService.GetChannelsAsync at the \
                    pinned v12.4 tag, and live against a Jellyfin 12.4 server holding three \
                    tuners and three XMLTV guides (gl-762).",
-        date: "2026-11-26",
+        date: "2026-12-23",
         divergences: &[
             "A listings provider that cannot be read (no copy of its guide cached), or a \
              Schedules Direct station it cannot read, writes nothing, and the next provider \
@@ -1510,9 +1513,11 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              keeps the airings it had until the provider can be read again (a first provider \
              enabled for every tuner that cannot be read stops the whole guide updating). \
              Jellyfin quirk not ported.",
-            "Schedules Direct is asked for every station a tuner channel binds, a channel an \
-             earlier provider fills included; upstream asks it only for a channel no earlier \
-             provider filled. The guide shows the same airings. Fix path: gl-1999.",
+            "A tuner that cannot be read keeps its channels and their airings. Upstream's \
+             refresh leaves its channels out and deletes them with their airings, a Jellyfin bug \
+             not ported. While one is missing, Schedules Direct is asked for every station the \
+             other tuners' channels bind, a filled channel's included, because a kept channel may \
+             share it.",
             "A refusal Schedules Direct sends inside an HTTP 200 keeps the stored airings and \
              the timers on them: a code or a null for the lineup fails the provider, and for \
              the schedules, one day of them or a programme, the station. v12.4 reads a \
@@ -1765,7 +1770,8 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    record_stream and settle_timer \
                    (RecordingsManager.RecordStream: a stop settles Completed; any other failure \
                    retries in RETRY_INTERVAL_SECONDS while UtcNow < EndDate and RetryCount < \
-                   MAX_RETRY_COUNT, and a non-empty partial file stays). Compared with \
+                   MAX_RETRY_COUNT, unless the timer was cancelled meanwhile (the divergence on \
+                   DELETE /LiveTv/Timers/{timerId}), and a non-empty partial file stays). Compared with \
                    RecordFromMediaSource, CopyUntilCancelled and RecordStream at the pinned v12.4 \
                    tag.",
         date: "2026-11-11",
@@ -2335,7 +2341,7 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    GetStandardSavePath's name for a save that is not local (ferrofin-db \
                    art.rs own_art_dir and internal_image_stem, re-exported by \
                    ferrofin-providers local_images/merge.rs; used by \
-                   provider_manager.rs write_image_file and write_automatic_image for an \
+                   provider_manager.rs write_image_file and write_acquired_image for an \
                    upload, a chosen remote image, a refresh's downloads and a plugin's \
                    images; ferrofin-core dynamic_images.rs refresh_item for a collage or a \
                    copy, and library_scan.rs refresh_library_image, art_dir_for, \
@@ -2403,6 +2409,15 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              served (cached_remote_image). Upstream's rows of that kind are a Live TV \
              channel's logo, which gl-1560 proposes as an accepted divergence (its P8), \
              pending the owner's decision.",
+            "An image uploaded while the item is refreshed stays (owner decision \
+             2026-12-24, gl-2277): \"Replace all images\" replaces the images the item had when \
+             its refresh started, told by the stored rows (local_images/merge.rs same_image), and \
+             a downloaded image that meets an uploaded one of its type is dropped. Upstream's \
+             RefreshImages does the same while it fills missing images, as SaveImage sets each on \
+             the one item, but under ReplaceAllImages replaces an upload that lands before its \
+             type's download. library_scan/uploads.rs for an item with a file, \
+             provider_manager.rs persist_acquired_images for one without. Not yet for a drawn \
+             collage or library tile, a studio's first thumb or a person's photo (gl-2317).",
             "Ahead of the pin (gl-2135): a Schedules Direct image is asked for only while \
              Schedules Direct allows it, as jellyfin/jellyfin#18048 does (85fa90cb75, merged \
              after v12.4 and in no release yet). cached_remote_image asks ferrofin-livetv \
@@ -3097,9 +3112,10 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    pinned v12.4 tag and against a stock 12.4 container (2026-12-24), by the ffmpeg \
                    command lines of the same request made with params and with the named \
                    parameters. Positions 0, 19, 21, 23 and 28 (DeviceProfileId, cabac, api_key, the \
-                   item id, Tag) change nothing on either side. Not part of this row: \
-                   CopyTimestamps (24), RequireAvc (29) and RequireNonAnamorphic (31), whose own \
-                   parameters are not bound either (gl-1040)",
+                   item id, Tag) change nothing on either side. CopyTimestamps (24), \
+                   RequireAvc (29) and RequireNonAnamorphic (31) apply to a video request \
+                   alone, as ParseParams applies them, and their parameters are bound now \
+                   (gl-1040)",
         date: "2026-12-24",
         divergences: &[
             "A number that does not parse answers 400 with nothing looked up or started. \
@@ -3183,8 +3199,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    hardware device and decoder arguments (GetInputVideoHwaccelArgs, \
                    GetHardwareVideoDecoder) and the video filter graph, gl-1766; the video \
                    encoder and its arguments, gl-1765; the audio arguments, gl-1767; and the \
-                   output and HLS muxer arguments, the -copyts of upstream's HLS command line \
-                   among them, gl-1768",
+                   output and HLS muxer arguments, gl-1768 — of which gl-1040 ports the \
+                   progressive output's -copyts, -start_at_zero and -mpegts_m2ts_mode, the \
+                   HLS command line's -copyts still gl-1768's",
         date: "2026-11-17",
         divergences: &[
             "The -f input format reads IsVideoRequest as is_input_video, the item's media \
@@ -3201,10 +3218,15 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              start at the seek target while the copied video starts at the keyframe before \
              it, measured 3 s apart (gl-406). Deliberate divergence; the timing model it \
              rests on is to be recorded by gl-1768.",
-            "Each external input is synced to the media file's clock with -isync 0 from \
-             ffmpeg 5.1, which upstream does not pass: without -copyts each input's timeline \
-             would start at its own first packet. Deliberate divergence; the timing model it \
-             rests on is to be recorded by gl-1768.",
+            "Each external input of a job that counts from the media file's start is synced \
+             to its clock with -isync 0 from ffmpeg 5.1, which upstream does not pass: \
+             without -copyts each input's timeline would start at its own first packet. A \
+             progressive job that copies timestamps keeps the file's absolute clock instead \
+             (-copyts without -start_at_zero), so -isync, -seek_timestamp and -itsoffset are \
+             dropped and a trimmed bitmap copy takes -itsoffset <ss>; a copied video that \
+             embeds a bitmap sidecar then keeps absolute timestamps on an ffmpeg without \
+             -isync (before 5.1), as upstream's does on every version (gl-1040). Deliberate \
+             divergence; the timing model it rests on is to be recorded by gl-1768.",
             "A bitmap sidecar (.sup, VobSub), embedded or burned in, is read from its start \
              rather than seeked like the media file (gl-1200), and on an ffmpeg before 5.1 \
              (or of a version that cannot be read) with -seek_timestamp 1 and -itsoffset \
@@ -3426,7 +3448,8 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
         ferrofin: "What a refresh reads off a photo's file onto the item, and which stored \
                    values it clears. ferrofin-drawing photo_provider.rs fetch, read_exif, \
                    primary_tiff (TagLibSharp 2.3.0 IFDReader, which reads on past a damaged \
-                   IFD or entry) and apply_exif (the image.ImageTag reads) and \
+                   IFD or entry, for the EXIF block of every format; container.rs finds a \
+                   WebP's and an AVIF's) and apply_exif (the image.ImageTag reads) and \
                    ferrofin-core library_scan.rs enrich_photo, photo_exif_written and \
                    overlay_photo: a custom provider runs after the merge, straight on the item, \
                    so the camera, software, orientation, exposure time, focal length, ISO, \
@@ -3673,8 +3696,8 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              checks PriorityLane::edited_since before the row's save, under \
              ProviderManager::lock_item_metadata, which the port of \
              ItemUpdateController.UpdateItem holds too, so neither saves over the other (a \
-             collection's member edits take no lock and get the check alone); an item \
-             refresh the scan serves checks the same. It saves only the artwork its pass \
+             change of a playlist or collection holds it as well); an item refresh the scan \
+             serves checks the same. It saves only the artwork its pass \
              changed on disk and keeps the stored DateLastRefreshed, so the providers' \
              answers wait for the item's next due refresh (an album's or artist's music \
              pass still refreshes and stamps it, from its own read). Upstream's edit and \
@@ -3684,7 +3707,7 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              the providers answer can replace it. Fix path: gl-1968.",
             "A refresh the provider manager runs (provider_manager.rs refresh_item) takes \
              ProviderManager::lock_item_metadata only after its metadata and image \
-             providers, reads the row, its LockedFields and its ids again, and when an \
+             providers (and before that while it removes or saves images), reads the row, its LockedFields and its ids again, and when an \
              edit, an edit's cascade (item_update.rs rewrite_child, under each child's \
              lock) or any other writer changed them since its first read, merges again \
              onto them with the answers it has (RefreshReplay), fetching nothing; a row \
@@ -3695,6 +3718,15 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              providers run is saved as the edit wrote it there, and merged by the \
              refresh's rule here, where an unlocked field the providers answer can \
              replace it under a replacing mode.",
+            "An edit, and a change of a playlist's or collection's name, shares, access or \
+             members, holds that lock until the item's playlist.xml or collection.xml is \
+             written, so no refresh or scan merges a file from before the change over it. \
+             Upstream's \
+             refresh reads the file, runs its other providers and then assigns the file's \
+             Shares to the cached playlist, or joins them when it does not replace \
+             (PlaylistMetadataService.MergeData), so a share taken away in between comes back \
+             and, when it replaces, one granted is lost, in the database and in the file. \
+             Jellyfin bug not ported.",
             "In a library with no metadata saver list and SaveLocalMetadata off, \
              ReplaceAllMetadata reads an item's existing NFO, a box set's existing \
              collection.xml or a playlist folder's existing playlist.xml; upstream's \
@@ -3702,6 +3734,19 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              (isSavingMetadata) for an existing NFO, and always for a box set or a \
              playlist, so it skips the file and rewrites it, where Ferrofin reads it and \
              never rewrites it (owner decision 2026-11-19).",
+            "Under ReplaceAllMetadata with RemoveOldMetadata (Identify, the item refresh \
+             route's \"Replace all metadata\"), an episode's IndexNumber and IndexNumberEnd \
+             that nothing answered with stay as BeforeMetadataRefresh left them: read again \
+             from its file name, or the stored ones where the name reads as no episode \
+             (library_scan.rs merge_onto_stored). Upstream's temp starts with the \
+             ParentIndexNumber, not the IndexNumber, so when only the probe or an NFO without \
+             a number answered, its merge erases them. Jellyfin bug not ported (owner decision \
+             2026-12-24, gl-2295). A season's IndexNumber, which upstream erases in the same \
+             way, stays by the same code. The PremiereDate and ProductionYear of an episode \
+             named by its date, which FillMissingEpisodeNumbersFromPath fills before the \
+             providers run and upstream's merge then erases, come from the file name again \
+             when nothing answered with them, not from the stored row (owner decision \
+             2026-12-25, gl-2315).",
             "An NFO's ratings (<criticrating>, <rating>, <communityrating> and the values \
              of <ratings>) are trimmed before they are parsed, as BaseNfoParser's other texts \
              are (ReadNormalizedString), so one with a space or a line break around the \
@@ -4908,10 +4953,6 @@ const REMOTE_IMAGES_DIVERGENCES: &[&str] = remote_image_provider_divergences!(
      jellyfin/jellyfin#18072, merged after v12.4 and in no release yet); v12.4 labels each \
      with its own country (es-MX, es-AR, de-DE), leaves it out unless includeAllLanguages is \
      set, and takes the English one.",
-    "TheTVDB's series artwork maps artwork types 22 and 23 through a fixed table (22 a logo, \
-     23 clear art, which TheTVDB's own Kodi scraper numbers the other way round; not yet \
-     confirmed against /artwork/types), where the plugin maps each by its name through \
-     /artwork/types. Fix path: gl-1856.",
     "TheTVDB's lookups differ from plugin v24 where a request fails or TheTVDB's data is \
      unusual: a series' artwork comes from /series/{id}/extended rather than \
      /series/{id}/artworks; a season whose request fails (by its own Tvdb id or not), or a \
@@ -5126,13 +5167,25 @@ macro_rules! instant_mix_tail {
          the folders the user can see, AddChildrenFromCollection's visibleChildren: \
          item_visibility.rs descendant_roots takes each level's newly found folders through \
          reached_ids, a linked folder by IsVisible(user) with Playlist's owner, shares or open \
-         access and a box set's rating, tag and library rules, a link owner found in a root's \
-         physical tree by that and Context::reached, every folder above it up to the nearest \
-         root passing IsVisible(user) too (a library's physical folder, which a \
-         CollectionFolder's children skip, ends the walk), one batch of reads per level, so a \
+         access and a box set's rating, tag and library rules, and first, when only box sets \
+         and playlists link it (discover_linked_roots reads each link's parent kind, so one \
+         other link reaches it unfiltered), by their GetLinkedChildren(user) \
+         (FilterLinkedChildrenPerUser, Context::linked_allowed as folder_children applies it: \
+         an item by name passes; for a file path the owner's top folder or one of its \
+         libraries must be a root child UserRootFolder.GetChildren(user, true) lists, the \
+         libraries and the playlists folder that pass IsVisible(user), as \
+         GetCollectionFoldersInternal matches every root child; else the owner's \
+         IsVisibleStandalone), a link owner found in a root's physical tree by \
+         IsVisible(user) and Context::reached, every folder above it up to the nearest root \
+         passing IsVisible(user) too (a library's physical folder, which a \
+         CollectionFolder's children skip, ends the walk) and no music album among them, that \
+         root included (MusicAlbum.GetEligibleChildrenForRecursiveChildren returns Tracks, which \
+         AddChildrenToList collects following no link below the album, so a playlist file in an \
+         album is never walked), one batch of reads per level, so a \
          hidden one adds neither its members nor what it links, and a dropped one is found \
          again through a root a later level adds. Then walked keeps the songs whose parent \
-         passes Context::reached or that a root links, read only for a user whose rating, \
+         passes Context::reached (the folders below a music album above it go untested, as the \
+         album's Tracks take its songs) or that a root links, read only for a user whose rating, \
          unrated or tag rules can hide a folder (parental_can_reject; IsVisible's library, \
          channel, playlist and box set rules apply to no row that holds a song physically), \
          one hierarchy read for the songs' parents and one LinkedChildren read when a song is \
@@ -5168,16 +5221,6 @@ const INSTANT_MIX_FOLDER_WITHOUT_USER: &str = "A folder seed other than a playli
      its songs' genres; upstream's Folder.GetRecursiveChildren throws ArgumentNullException for \
      the null user, a 400 (measured on 12.4 for a series, a season and a library). Jellyfin bug \
      not ported.";
-/// InstantMix walks a linked folder from a library the user cannot open.
-const INSTANT_MIX_FOLDER_LINKED_LIBRARIES: &str = "A folder seed's walk tests a folder that a \
-     box set or playlist links with IsVisible(user) only, which checks no library for an album \
-     or plain folder: an album from a library the user cannot open, linked from a box set the \
-     user can see, is still walked, so a playlist file or box set inside it that links songs \
-     from a library the user can open feeds their genres into the mix (the album's own songs \
-     are still left out by the song query's library scope); upstream's GetLinkedChildren(user) \
-     for a box set or playlist (FilterLinkedChildrenPerUser) drops a linked child outside the \
-     user's collection folders, or whose owner fails IsVisibleStandalone, before recursing. \
-     Fix path: gl-2247.";
 /// The error bodies of the InstantMix rows.
 const INSTANT_MIX_ERROR_BODIES: &str = "The 400 for a nil seed id (upstream's \
      ExceptionMiddleware text/plain \"Error processing request.\") or, on the {itemId} routes, a \
@@ -5187,11 +5230,8 @@ const INSTANT_MIX_ERROR_BODIES: &str = "The 400 for a nil seed id (upstream's \
      (NotFound()'s ProblemDetails) carry Ferrofin's error shape. Fix path: gl-666.";
 
 /// The divergences of the six InstantMix rows whose seed may be any item.
-const INSTANT_MIX_DIVERGENCES: &[&str] = &[
-    INSTANT_MIX_FOLDER_WITHOUT_USER,
-    INSTANT_MIX_FOLDER_LINKED_LIBRARIES,
-    INSTANT_MIX_ERROR_BODIES,
-];
+const INSTANT_MIX_DIVERGENCES: &[&str] =
+    &[INSTANT_MIX_FOLDER_WITHOUT_USER, INSTANT_MIX_ERROR_BODIES];
 
 /// The code path the two item image upload rows share after their binding.
 macro_rules! item_image_upload_tail {
@@ -7348,8 +7388,9 @@ pub const VERIFIED: &[Verified] = &[
                or empty, PersonKind not being nullable; a 400 for a nil id, as \
                GetItemById(Guid.Empty) throws; the item by GetItemById(itemId, \
                User.GetUserId()), a 404 when it is missing or the caller cannot see it; the \
-               item read and written under ProviderManager::lock_item_metadata, where upstream \
-               edits the cached instance a refresh of it holds). isLockedChanged and \
+               item read and written, its files by the savers included, under \
+               ProviderManager::lock_item_metadata, where upstream edits the cached instance a \
+               refresh of it holds). isLockedChanged and \
                displayOrderChanged (a series only, OrdinalIgnoreCase, null as empty) from the \
                stored row; a series' Status checked by parse_series_status (GetSeriesStatus) \
                before any write; the cast first through LibraryManager::update_people \
@@ -7379,13 +7420,14 @@ pub const VERIFIED: &[Verified] = &[
                is sent (SetProviderIds: the set replaced, its pairs in document order through \
                ferrofin-providers metadata_merge.rs set_provider_ids, TrySetProviderId's trim, \
                validity check and canonical names) and update_item_locked_fields when \
-               LockedFields is; cascade_to_children for the series, season and album walks \
+               LockedFields is; UpdateToRepositoryAsync(MetadataEdit) through \
+               ProviderManager::update_to_repository (the metadata savers, DateLastSaved, \
+               UpdateImagesAsync, the local versions); cascade_to_children for the series, \
+               season and album walks \
                (rewrite_child reads and saves each child under its own metadata lock; \
                GetPropagatedRating, the child's LockedFields guarding OfficialRating and Tags, \
                the tag edit as Concat, Except and Distinct(OrdinalIgnoreCase), SeriesName and \
-               SeasonName); UpdateToRepositoryAsync(MetadataEdit) through \
-               ProviderManager::update_to_repository (the metadata savers, DateLastSaved, \
-               UpdateImagesAsync, the local versions); a changed LockData onto every \
+               SeasonName); a changed LockData onto every \
                descendant of a folder (recursive_children for GetRecursiveChildren, a box set's \
                or playlist's linked members included) through rewrite_child; last, a series \
                whose display order changed queues a FullRefresh of metadata and images with \
@@ -7393,6 +7435,10 @@ pub const VERIFIED: &[Verified] = &[
                POST /Items/{itemId}/Refresh row routes a series → 204",
         date: "2026-12-25",
         divergences: &[
+            "The item's own UpdateToRepositoryAsync runs before the cascade to its children, \
+         under the item's metadata lock; upstream's UpdateItem cascades first. A failed one \
+         still cascades and then answers its error, as upstream's order does. The rows \
+         end the same, unless the cascade fails: the item's own row is stored by then.",
             "A series' Status that does not parse is a 400 before anything is written; \
          upstream's Enum.Parse throws ArgumentException (also a 400) only after UpdatePeople \
          wrote the cast and the series' cascade saved its seasons and episodes. Jellyfin bug \
@@ -7777,8 +7823,14 @@ pub const VERIFIED: &[Verified] = &[
                cancel_recording for RecordingsManager.CancelRecording) → relay_timer_events, to \
                the sessions of the users holding EnableLiveTvAccess (RecordingNotifier.SendMessage: \
                ferrofin-core session_manager.rs send_message_to_sessions_with_permission)",
-        date: "2026-12-24",
+        date: "2026-12-25",
         divergences: &[
+            "A timer cancelled between its fire and the start of its capture, or as a failed \
+         capture is about to retry, stays cancelled and is not recorded (update_uncancelled_timer \
+         in start_capture and settle_timer); a showing of a series timer keeps its Cancelled \
+         entry when nothing was recorded. Upstream's RecordStream puts the timer back \
+         (OnStarted's and the retry's AddOrUpdate) and records it, and its Delete drops that \
+         entry, so the next guide refresh schedules the showing again. Jellyfin bug not ported.",
             "TimerCancelled carries the timer's own Id, as Ferrofin's TimerCreated does. \
          Upstream's default service relays its external id for both \
          (OnEmbyTvTimerCancelled, OnEmbyTvTimerCreated), so jellyfin-web's onTimerCancelled \
@@ -7811,6 +7863,10 @@ pub const VERIFIED: &[Verified] = &[
                the stored listing id, as stored without one)",
         date: "2026-11-26",
         divergences: &[
+            "A guide refresh keeps a timer whose programme left the guide while its capture starts \
+         or runs, and one that is over while its capture starts (refresh_timer). Upstream's \
+         RefreshTimers deletes both, and they are gone from the list until the capture's next \
+         AddOrUpdate. Jellyfin bug not ported.",
             "A channelId or seriesTimerId that is no GUID matches no timer; upstream's new Guid \
          throws a FormatException, a 500. Jellyfin bug not ported.",
             "A seriesTimerId naming the id an empty series timer id hashes to (the new-timer \
@@ -8991,7 +9047,9 @@ pub const VERIFIED: &[Verified] = &[
                every entry whose item id is requested in its N form goes, all occurrences, as \
                the compare with ItemId.ToString(\"N\") does, so any other GUID spelling \
                removes nothing; update_rating_to_items, whose rating save stamps DateLastSaved \
-               and announces ItemUpdated whatever was removed, for UpdatePlaylistInternal's \
+               and announces ItemUpdated whatever was removed, and announce_entries, which \
+               writes the playlist.xml from which a refresh takes the entries, for \
+               UpdatePlaylistInternal's \
                UpdateToRepositoryAsync(MetadataEdit); queue_refresh with ForceSave, as \
                QueueRefresh does)",
         date: "2026-12-23",
@@ -9018,9 +9076,10 @@ pub const VERIFIED: &[Verified] = &[
          new Guid (an API key) throw FormatException, which ExceptionMiddleware answers with \
          a 500. Jellyfin bug not ported.",
             "The members are re-rated before the refresh is queued; upstream re-rates them in \
-         that refresh (MetadataService's UpdateRatingToItems). The ratings end the same. A \
-         playlist folder's playlist.xml is written by the refresh's save alone, where \
-         upstream's UpdateToRepositoryAsync runs the savers once before it.",
+         that refresh (MetadataService's UpdateRatingToItems). The ratings end the same. The \
+         playlist.xml of a playlist in the data directory, whose entries no refresh reads, is \
+         written by the refresh's save alone, where upstream's UpdateToRepositoryAsync runs \
+         the savers once before it.",
             "An API key removing entries from a playlist the scan read from a file (.m3u, .m3u8, \
          .pls, .wpl, .zpl) changes its stored entries alone, where UpdatePlaylistInternal's \
          SavePlaylistFile writes the file again with the entries left, whatever the library's \
@@ -10857,7 +10916,9 @@ pub const VERIFIED: &[Verified] = &[
                Score), tvdb_images and tvdb.rs (jellyfin-plugin-tvdb v24 \
                TvdbSeriesImageProvider, TvdbSeasonImageProvider and TvdbEpisodeImageProvider, \
                a season or an episode by its own Tvdb id, else by its numbers in the series' \
-               display order, a season's art else the aired season's; no IHasOrder so 50; \
+               display order, a season's art else the aired season's; a series' and a \
+               season's artwork typed by the name /artwork/types lists its type id under, \
+               GetImageType; no IHasOrder so 50; \
                tvdb_image_language, NormalizeToJellyfin's culture match and its zhtw, pt and \
                por overrides), fanart_images and fanart_season_images through fanart.rs \
                (jellyfin-plugin-fanart 15, the release Jellyfin 12.4's plugin catalogue \
@@ -12281,7 +12342,7 @@ pub const VERIFIED: &[Verified] = &[
              every member the action declares) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-23",
+        date: "2026-12-25",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
@@ -12296,7 +12357,7 @@ pub const VERIFIED: &[Verified] = &[
              every member the action declares) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-23",
+        date: "2026-12-25",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
@@ -12328,7 +12389,7 @@ pub const VERIFIED: &[Verified] = &[
              it) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-23",
+        date: "2026-12-25",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
@@ -12343,7 +12404,7 @@ pub const VERIFIED: &[Verified] = &[
              every member the action declares) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-23",
+        date: "2026-12-25",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
@@ -12358,7 +12419,7 @@ pub const VERIFIED: &[Verified] = &[
             "; GetInstantMixFromArtists2 hands id to GetInstantMixFromArtists) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-23",
+        date: "2026-12-25",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
@@ -12373,7 +12434,7 @@ pub const VERIFIED: &[Verified] = &[
             "; a MusicGenre seed filters on its own id, as the tail says) → ",
             instant_mix_tail!()
         ),
-        date: "2026-12-23",
+        date: "2026-12-25",
         divergences: INSTANT_MIX_DIVERGENCES,
         refs: &["access-filtering", "images", "query-binding"],
     },
@@ -12624,7 +12685,10 @@ pub const VERIFIED: &[Verified] = &[
                get_items_by_primary_version_batch finds the rows naming it, else \
                item_data::preferred_primary_version: plain files before 3D and disc videos, then \
                the widest by the Width column, which the probe writes from the first video \
-               stream as FFProbeVideoInfo does, the first of equals; each other video through \
+               stream as FFProbeVideoInfo does, the first of equals; a primary so picked that \
+               is a version of a video heading its group in the same library, by owning_library \
+               or, with neither in a configured library, TopParentId, gives way to that video \
+               (version_head_in_library); each other video through \
                item_persistence_service.rs set_primary_version_id(primary): SetPrimaryVersionId's \
                PresentationUniqueKey and its LinkedAlternateVersion row under the primary; \
                reroute_linked_children for RerouteLinkedChildReferencesAsync; its own versions' \
@@ -12642,9 +12706,15 @@ pub const VERIFIED: &[Verified] = &[
          announces no version that moves (owner decision 2026-12-23).",
             "A malformed id is a 400; upstream's CommaDelimitedCollectionModelBinder drops it. \
          Fix path: gl-884.",
-            "A primary that is itself a version of another video leaves that group: its \
-         PrimaryVersionId is cleared. Upstream leaves it, so the videos merged into it hang off \
-         a version whose own primary does not list them. Jellyfin bug not ported.",
+            "A primary picked by width that is itself a version of another video gives way to \
+         that video when it heads its group in the same library: the merged videos join that \
+         group, and it is saved last as the primary. Otherwise (the head in another library, \
+         by owning_library or, with neither in a configured library, by TopParentId; a head \
+         that is missing, no video or a version itself), the version leaves the head's group \
+         (its PrimaryVersionId cleared) and heads the merged videos. Upstream keeps the \
+         version's PrimaryVersionId and links the merged videos under it, so they hang off a \
+         version: they drop out of every listing and out of the head's versions (owner \
+         decision 2026-12-25, gl-2245).",
             "The versions a merged video had take the new primary as their PrimaryVersionId and \
          PresentationUniqueKey. Upstream moves their link rows under the primary but leaves both \
          naming the video they were merged into, so they count as a title of their own in Next \

@@ -6,7 +6,8 @@ written anywhere, as for gates/adoption/smoke.sh. The client is gates/adoption/m
 already waits for a library scan the way the adoption gate does; this adds requests with a body.
 
     api.py scan   --base-url URL --data-dir DIR [--timeout S]   POST /Library/Refresh, wait until it completed
-    api.py settle --base-url URL --data-dir DIR [--timeout S]   wait until no scheduled task is running
+    api.py settle --base-url URL --data-dir DIR [--timeout S]   wait until no scheduled task is running;
+                                                               one that starts at a time of day is a reason
     api.py refresh-playlists --base-url URL --data-dir DIR [--timeout S]
                                                                a full metadata refresh of every playlist, waited for
     api.py refresh-libraries --base-url URL --data-dir DIR [--timeout S]
@@ -87,7 +88,8 @@ class Server(metadata.Api):
 
     def settle(self, timeout, interval=POLL_SECONDS):
         """Wait until no scheduled task is running (a library scan, a startup task): idle on two polls
-        `interval` apart, since a startup task can begin a moment after the server first answers."""
+        `interval` apart, since a startup task can begin a moment after the server first answers. A task that
+        starts at a time of day is a reason (metadata.require_no_daily_tasks): both stages turn theirs off."""
         deadline, idle = time.monotonic() + timeout, 0
         while True:
             tasks = self.request("/ScheduledTasks")
@@ -95,7 +97,7 @@ class Server(metadata.Api):
                 raise CheckError("the scheduled task list is not a list")
             idle = idle + 1 if all(isinstance(t, dict) and t.get("State") == "Idle" for t in tasks) else 0
             if idle == 2:
-                return
+                return metadata.require_no_daily_tasks(tasks)
             if time.monotonic() >= deadline:
                 raise CheckError(f"a scheduled task was still running after {timeout:.0f} s")
             time.sleep(interval)

@@ -3,11 +3,24 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// The name suffix of a file that a backup restore has extracted and not moved into
+/// place yet.
+pub const RESTORE_STAGING_SUFFIX: &str = ".restore-tmp";
+
+/// Whether a file of this name is a `.jellyfin-<kind>` marker, which reserves its
+/// directory for that kind. What a killed restore left of one is not
+/// ([`RESTORE_STAGING_SUFFIX`]): counted, it would stop every later start.
+#[must_use]
+pub fn is_directory_marker(name: &str) -> bool {
+    name.starts_with(".jellyfin-") && !name.ends_with(RESTORE_STAGING_SUFFIX)
+}
+
 /// Creates and checks a transcode directory's Jellyfin ownership marker.
 ///
 /// Matches `GetTranscodePath` / `CreateAndCheckMarker`: conflicting marker
-/// files anywhere below the directory reject its use; marker enumeration
-/// failures are ignored, and creating the directory or marker may still fail.
+/// files ([`is_directory_marker`]) anywhere below the directory reject its use;
+/// marker enumeration failures are ignored, and creating the directory or marker
+/// may still fail.
 ///
 /// # Errors
 /// Returns a filesystem error or a conflicting directory marker.
@@ -66,7 +79,7 @@ fn conflicting_transcode_marker(path: &Path) -> std::io::Result<Option<PathBuf>>
             // a dangling symlink whose target does not satisfy is_file().
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if name.starts_with(".jellyfin-") && !name.eq_ignore_ascii_case(".jellyfin-transcode") {
+            if is_directory_marker(&name) && !name.eq_ignore_ascii_case(".jellyfin-transcode") {
                 return Ok(Some(entry.path()));
             }
         }
@@ -168,6 +181,30 @@ mod tests {
             assert!(marker.is_file());
             std::fs::remove_dir_all(root).expect("cleanup");
         }
+    }
+
+    /// What a killed restore left is no marker, at any depth. A real one beside it
+    /// still counts.
+    #[test]
+    fn transcode_directory_passes_over_only_what_a_killed_restore_left() {
+        let root =
+            std::env::temp_dir().join(format!("ferrofin-transcode-{}", uuid::Uuid::new_v4()));
+        let nested = root.join("a/b");
+        std::fs::create_dir_all(&nested).expect("nested directory");
+        for dir in [&root, &nested] {
+            std::fs::write(dir.join(".jellyfin-transcode.restore-tmp"), b"").expect("leftover");
+        }
+        prepare_transcode_directory(&root).expect("nothing conflicts");
+        let marker = nested.join(".jellyfin-data");
+        std::fs::write(&marker, b"").expect("conflicting marker");
+        let error = prepare_transcode_directory(&root).expect_err("conflicting owner");
+        assert!(
+            error
+                .to_string()
+                .ends_with(&format!("{}.", marker.display())),
+            "{error}"
+        );
+        std::fs::remove_dir_all(root).expect("cleanup");
     }
 
     #[cfg(unix)]

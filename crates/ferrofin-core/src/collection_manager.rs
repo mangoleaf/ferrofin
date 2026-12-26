@@ -51,6 +51,7 @@ use ferrofin_model::playlists::{
 };
 use uuid::Uuid;
 
+use ferrofin_providers::container_xml::takes_members_from_file;
 use ferrofin_traits::collections::{
     CollectionCreationOptions, CollectionManager, PlaylistAccess, PlaylistAccessLevel,
     PlaylistManager,
@@ -174,6 +175,25 @@ async fn queue_refresh(
                 .await
         }
         None => Ok(()),
+    }
+}
+
+/// Holds a box set's or playlist's metadata from before a change to it is
+/// committed until its `collection.xml` or `playlist.xml` is written
+/// ([`ProviderManager::lock_item_metadata`]). A refresh merges what that file
+/// says over the stored name, shares and members: one that merged in between
+/// would undo the change with what the file said before it, and give a user
+/// whose share was taken away their access back. Taken before the entry lock
+/// and the writer, as a refresh, a scan's save and a delete take them, and
+/// never held over a delete, which takes it too. `None` without a provider
+/// manager (unit tests), which has no refresh.
+async fn hold_metadata(
+    providers: Option<&dyn ProviderManager>,
+    container: Uuid,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    match providers {
+        Some(providers) => Some(providers.lock_item_metadata(container).await),
+        None => None,
     }
 }
 
@@ -936,6 +956,7 @@ impl CollectionManager for FerrofinCollectionManager {
         // `AddToCollectionAsync` appends the items not yet listed and saves the
         // whole list, which rewrites the box set's rows from 0 (gl-1637). It
         // reads before it writes, so it takes the lock first (CONTRIBUTING.md).
+        let held = hold_metadata(self.providers.as_deref(), collection_id).await;
         let parent = guid_to_db(collection_id);
         let mut tx = self
             .db
@@ -965,6 +986,7 @@ impl CollectionManager for FerrofinCollectionManager {
             self.update_rating_to_items(collection_id, Rerate::Direct)
                 .await?;
             self.save_membership(collection_id).await?;
+            drop(held);
             queue_refresh(
                 self.providers.as_deref(),
                 collection_id,
@@ -988,6 +1010,7 @@ impl CollectionManager for FerrofinCollectionManager {
         }
         // `collection.LinkedChildren = ….Except(list)` and the save, which
         // rewrites the box set's rows from 0 whatever it removed (gl-1637).
+        let held = hold_metadata(self.providers.as_deref(), collection_id).await;
         let parent = guid_to_db(collection_id);
         let mut tx = self
             .db
@@ -1004,6 +1027,7 @@ impl CollectionManager for FerrofinCollectionManager {
         // `RemoveFromCollectionAsync` saves and queues its refresh whatever it
         // removed.
         self.save_membership(collection_id).await?;
+        drop(held);
         queue_refresh(
             self.providers.as_deref(),
             collection_id,
@@ -1262,7 +1286,8 @@ pub struct FerrofinPlaylistManager {
         Arc<dyn UserManager>,
     )>,
     /// Held across the read-modify-write of an add, remove, move or update
-    /// (the refresh they queue runs after it is released): each reads the
+    /// (the refresh they queue runs after it is released), and taken after
+    /// the playlist's metadata lock ([`hold_metadata`]): each reads the
     /// entries and writes them back, so two overlapping edits would both
     /// start from the same state and lose one of the changes (parallel
     /// per-track adds do exactly that). Share writes made outside an update
@@ -1368,8 +1393,11 @@ impl FerrofinPlaylistManager {
     /// runs the metadata savers (`PlaylistXmlSaver` writes the folder's
     /// `playlist.xml`), stamps the playlist's `DateLastSaved` (its Etag
     /// moves) and announces `ItemUpdated`. The change is committed by now, so
-    /// a failure is logged, not returned.
+    /// a failure is logged, not returned. A running scan is told, for it to
+    /// keep the change ([`LibraryManager::item_edited`]): first for what it
+    /// has read already, and again for a file it read before it was written.
     async fn announce_updated(&self, playlist_id: Uuid) {
+        self.library_manager.item_edited(playlist_id);
         if let Some(providers) = &self.providers {
             if let Err(err) = providers
                 .update_to_repository(playlist_id, ItemUpdateType::MetadataEdit)
@@ -1377,6 +1405,7 @@ impl FerrofinPlaylistManager {
             {
                 tracing::warn!(item_id = %playlist_id, %err, "could not save a playlist change");
             }
+            self.library_manager.item_edited(playlist_id);
             return;
         }
         let Some(persistence) = &self.persistence else {
@@ -1384,6 +1413,20 @@ impl FerrofinPlaylistManager {
         };
         if let Err(err) = persistence.touch_item_updated(playlist_id).await {
             tracing::warn!(item_id = %playlist_id, %err, "could not announce a playlist change");
+        }
+    }
+
+    /// [`Self::announce_updated`] after entries of the playlist `row` were
+    /// added or removed, for one outside the data directory. A refresh takes
+    /// the entries from its `playlist.xml`, so the one that the change queues
+    /// would put the old entries back from a file not written yet. In the data
+    /// directory no refresh reads the entries from the file: that refresh
+    /// writes it, and a long playlist's file is written once, not twice.
+    async fn announce_entries(&self, playlist_id: Uuid, row: &BaseItemEntity) {
+        if row.path.as_deref().is_some_and(|path| {
+            takes_members_from_file(&self.paths.data_path(), std::path::Path::new(path))
+        }) {
+            self.announce_updated(playlist_id).await;
         }
     }
 
@@ -1757,12 +1800,15 @@ impl FerrofinPlaylistManager {
     /// playlist's. The controllers' `GetPlaylistForUser` gate answers `404`
     /// before that, except for an API key's remove, which skips the gate and
     /// turns the exception into the same `404`.
-    async fn require_playlist_argument(&self, id: &str) -> Result<Uuid, ServiceError> {
+    async fn require_playlist_argument(
+        &self,
+        id: &str,
+    ) -> Result<(Uuid, BaseItemEntity), ServiceError> {
         let no_playlist =
             || ServiceError::invalid_input(format!("no playlist exists with id {id}"));
         let uuid = Uuid::parse_str(id).map_err(|_| no_playlist())?;
         match self.require_playlist(uuid).await {
-            Ok(_) => Ok(uuid),
+            Ok(row) => Ok((uuid, row)),
             Err(ServiceError::NotFound(_)) => Err(no_playlist()),
             Err(error) => Err(error),
         }
@@ -1960,6 +2006,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
             ),
             None => None,
         };
+        let held = hold_metadata(self.providers.as_deref(), request.id).await;
         let edit = self.entry_edits.lock().await;
         // C# `UpdatePlaylist` saves the name, shares and open access together
         // (the last `UpdatePlaylistInternal`). Every change here commits with
@@ -2032,11 +2079,13 @@ impl PlaylistManager for FerrofinPlaylistManager {
         } else {
             Ok(())
         };
-        // The save, its savers' file write included, and the queued refresh
-        // run after the edit guard is released, so neither holds it; the
-        // committed change is saved even when the re-rate failed.
+        // The save, its savers' file write included, runs after the edit
+        // guard is released and still under the metadata lock, the queued
+        // refresh after both; the committed change is saved even when the
+        // re-rate failed.
         drop(edit);
         self.announce_updated(request.id).await;
+        drop(held);
         rated?;
         if refreshes {
             // `AddToPlaylistInternal`'s refresh, reached from `UpdatePlaylist`.
@@ -2104,6 +2153,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
         // `GetPlaylistForUser(request.Id, userId)` looks the target user up
         // first, and `GetUserById(Guid.Empty)` throws.
         require_user(request.user_id)?;
+        let _held = hold_metadata(self.providers.as_deref(), request.id).await;
         // The share row, committed with its `Data` sync, so `Data` stays an
         // exact copy of the tables.
         // Reads before it writes: lock first (see `Database::writer`).
@@ -2133,6 +2183,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
         user_id: Uuid,
         _share: &PlaylistUserPermissions,
     ) -> Result<(), ServiceError> {
+        let _held = hold_metadata(self.providers.as_deref(), playlist_id).await;
         // Reads before it writes: lock first (see `Database::writer`).
         let mut tx = self
             .db
@@ -2191,7 +2242,8 @@ impl PlaylistManager for FerrofinPlaylistManager {
         // check — an item already in the playlist gets a second entry — and
         // the new block goes at `position` (≤ 0 prepends, ≥ length appends,
         // otherwise a splice), else at the end.
-        self.require_playlist_argument(&playlist_id.to_string())
+        let (_, row) = self
+            .require_playlist_argument(&playlist_id.to_string())
             .await?;
         let added: Vec<Entry> = self
             .playlist_items(item_ids, user_id)
@@ -2203,6 +2255,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
         if added.is_empty() {
             return Ok(());
         }
+        let held = hold_metadata(self.providers.as_deref(), playlist_id).await;
         let edit = self.entry_edits.lock().await;
         let pid = guid_to_db(playlist_id);
         let mut entries = read_entries(self.db.pool(), &pid).await?;
@@ -2222,8 +2275,11 @@ impl PlaylistManager for FerrofinPlaylistManager {
         )
         .await?;
         tx.commit().await.map_err(db_err)?;
-        self.update_rating_to_items(playlist_id).await?;
+        let rated = self.update_rating_to_items(playlist_id).await;
         drop(edit);
+        self.announce_entries(playlist_id, &row).await;
+        drop(held);
+        rated?;
         // "Refresh playlist metadata" (`AddToPlaylistInternal`).
         queue_refresh(self.providers.as_deref(), playlist_id, force_save_refresh()).await
     }
@@ -2243,7 +2299,8 @@ impl PlaylistManager for FerrofinPlaylistManager {
         // ignores case; here both ignore case (Jellyfin bug not ported).
         // `ChildId` is stored in the canonical dashed uppercase form, so each
         // id is normalised to it.
-        let playlist = self.require_playlist_argument(playlist_id).await?;
+        let (playlist, row) = self.require_playlist_argument(playlist_id).await?;
+        let held = hold_metadata(self.providers.as_deref(), playlist).await;
         let edit = self.entry_edits.lock().await;
         let pid = guid_to_db(playlist);
         let removals: Vec<String> = entry_ids
@@ -2257,8 +2314,11 @@ impl PlaylistManager for FerrofinPlaylistManager {
         if entries.len() != before {
             write_entries(self.db.writer(), &pid, &entries).await?;
         }
-        self.update_rating_to_items(playlist).await?;
+        let rated = self.update_rating_to_items(playlist).await;
         drop(edit);
+        self.announce_entries(playlist, &row).await;
+        drop(held);
+        rated?;
         // `RemoveItemFromPlaylistAsync` queues its refresh whatever it removed.
         queue_refresh(self.providers.as_deref(), playlist, force_save_refresh()).await
     }
@@ -2275,7 +2335,8 @@ impl PlaylistManager for FerrofinPlaylistManager {
         // `remove_item_from_playlist` treats it).
         // Same ordering the read path uses (`get_linked_children_ids`), so the
         // relocation matches what the client sees.
-        let playlist = self.require_playlist_argument(playlist_id).await?;
+        let (playlist, _) = self.require_playlist_argument(playlist_id).await?;
+        let held = hold_metadata(self.providers.as_deref(), playlist).await;
         let edit = self.entry_edits.lock().await;
         let pid = guid_to_db(playlist);
         let mut entries = read_entries(self.db.pool(), &pid).await?;
@@ -2318,6 +2379,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
         // The save and its savers' file write run after the edit guard.
         drop(edit);
         self.announce_updated(playlist).await;
+        drop(held);
         Ok(())
     }
 
@@ -2337,6 +2399,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
         let mut first_error = None;
         for playlist in item_data::playlists_owned_by(&self.db, user_id).await? {
             let outcome = async {
+                let held = hold_metadata(self.providers.as_deref(), playlist).await;
                 // A hand-over commits with its `Data` sync, so `Data` stays an
                 // exact copy of the owner and the shares. It reads before it
                 // writes, so it takes the lock first: the boot repair of
@@ -2372,6 +2435,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
                 if heir.is_some() {
                     self.announce_updated(playlist).await;
                 }
+                drop(held);
                 if heir.is_none() && !permissions.open_access {
                     // `DeleteItem` with `DeleteFileLocation = false`.
                     let options = ferrofin_traits::options::DeleteOptions {
@@ -2399,6 +2463,10 @@ impl PlaylistManager for FerrofinPlaylistManager {
     }
 }
 
+#[cfg(test)]
+mod container_refresh_tests;
+#[cfg(test)]
+mod container_scan_tests;
 #[cfg(test)]
 mod data_directory_tests;
 #[cfg(test)]

@@ -773,6 +773,347 @@ async fn user_scoped_query_applies_user_and_enriches_summaries() {
     assert!(err.contains("sort-by"), "{err}");
 }
 
+/// A server with the libraries `Shown` and `Hidden`, each holding movies, and
+/// a user who may open only the first and nothing rated R. `Restricted` is an
+/// R-rated movie in `Shown`; the box set `Mixed` holds the hidden movies, then
+/// the shown ones, and `Secret` only a hidden one; the playlist `Own` is the
+/// user's and `Private` another user's. The twins are two versions of one title,
+/// which a user's query that reaches both lists once, as the hidden one.
+struct TwoLibraries {
+    cx: Arc<Collaborators>,
+    user: String,
+    ids: std::collections::HashMap<&'static str, String>,
+}
+
+impl TwoLibraries {
+    #[allow(clippy::too_many_lines)] // the whole server, in one place
+    async fn new() -> Self {
+        use ferrofin_db::entities::base_items::BaseItemEntity;
+        use ferrofin_db::store::guid_to_db;
+        use ferrofin_model::data::BaseItemKind;
+        use ferrofin_traits::library::UserManager;
+        use ferrofin_traits::persistence::{
+            ItemPersistenceService, ItemRepository, LinkedChildrenService,
+        };
+
+        let db = ferrofin_db::Database::connect_in_memory().await.unwrap();
+        db.run_migrations().await.unwrap();
+        let names = [
+            "root",
+            "Media Folders",
+            "Shown",
+            "Hidden",
+            "A hidden movie",
+            "B hidden movie",
+            "Restricted",
+            "Visible",
+            "Hidden twin",
+            "Shown twin",
+            "Mixed",
+            "Secret",
+            "Own",
+            "Private",
+        ];
+        let ids: std::collections::HashMap<&str, Uuid> = names
+            .into_iter()
+            .map(|name| (name, Uuid::new_v4()))
+            .collect();
+        let users = Arc::new(ferrofin_core::FerrofinUserManager::new(db.clone()));
+        let mut user = users.create_user("viewer").await.unwrap();
+        user.max_parental_rating_score = Some(10);
+        users.update_user(&user).await.unwrap();
+        ferrofin_core::user_entity_ext::set_preference(
+            &db,
+            &user.id,
+            ferrofin_db::enums::PreferenceKind::BlockedMediaFolders,
+            &[guid_to_db(ids["Hidden"])],
+        )
+        .await
+        .unwrap();
+
+        let row = |name: &str, kind, parent: Option<&str>| BaseItemEntity {
+            id: guid_to_db(ids[name]),
+            type_: ferrofin_core::item_type_lookup::stored_type_name(kind)
+                .unwrap()
+                .to_owned(),
+            name: Some(name.to_owned()),
+            sort_name: Some(name.to_lowercase()),
+            is_folder: kind != BaseItemKind::Movie,
+            parent_id: parent.map(|parent| guid_to_db(ids[parent])),
+            ..Default::default()
+        };
+        let movie = |name: &str, library: &str| BaseItemEntity {
+            top_parent_id: Some(guid_to_db(ids[library])),
+            path: Some(format!("/media/{library}/{name}.mkv")),
+            official_rating: Some(if name == "Restricted" { "R" } else { "G" }.to_owned()),
+            inherited_parental_rating_value: Some(if name == "Restricted" { 17 } else { 0 }),
+            ..row(name, BaseItemKind::Movie, Some(library))
+        };
+        let playlist = |name: &str, owner: &str| BaseItemEntity {
+            path: Some(format!("/data/playlists/{name}")),
+            data: Some(format!(r#"{{"OwnerUserId":"{owner}"}}"#)),
+            ..row(name, BaseItemKind::Playlist, Some("Media Folders"))
+        };
+        let persistence = Arc::new(ferrofin_core::FerrofinItemPersistenceService::new(
+            db.clone(),
+        ));
+        persistence
+            .save_items(&vec![
+                row("root", BaseItemKind::AggregateFolder, None),
+                row("Media Folders", BaseItemKind::UserRootFolder, None),
+                row(
+                    "Shown",
+                    BaseItemKind::CollectionFolder,
+                    Some("Media Folders"),
+                ),
+                row(
+                    "Hidden",
+                    BaseItemKind::CollectionFolder,
+                    Some("Media Folders"),
+                ),
+                movie("A hidden movie", "Hidden"),
+                movie("B hidden movie", "Hidden"),
+                movie("Restricted", "Shown"),
+                movie("Visible", "Shown"),
+                movie("Hidden twin", "Hidden"),
+                movie("Shown twin", "Shown"),
+                row("Mixed", BaseItemKind::BoxSet, Some("Media Folders")),
+                row("Secret", BaseItemKind::BoxSet, Some("Media Folders")),
+                playlist("Own", &user.id),
+                playlist("Private", &Uuid::new_v4().to_string()),
+            ])
+            .await
+            .unwrap();
+        persistence
+            .set_primary_version_id(ids["Shown twin"], Some(ids["Hidden twin"]))
+            .await
+            .unwrap();
+        let links = ferrofin_core::FerrofinLinkedChildrenService::new(db.clone());
+        for (container, member) in [
+            ("Mixed", "A hidden movie"),
+            ("Mixed", "B hidden movie"),
+            ("Mixed", "Restricted"),
+            ("Mixed", "Visible"),
+            ("Secret", "A hidden movie"),
+            ("Own", "A hidden movie"),
+            ("Own", "Visible"),
+            ("Private", "Visible"),
+        ] {
+            links
+                .upsert_linked_child(ids[container], ids[member], 0)
+                .await
+                .unwrap();
+        }
+
+        let items: Arc<dyn ItemRepository> = Arc::new(
+            ferrofin_core::FerrofinItemRepository::new(
+                db.clone(),
+                Arc::new(ferrofin_core::ItemTypeLookup::new()),
+            )
+            .with_root_ids(ferrofin_core::RootFolderIds {
+                user_root: ids["Media Folders"],
+                aggregate: ids["root"],
+            }),
+        );
+        let visibility = Arc::new(ferrofin_core::item_visibility::ItemVisibility::new(
+            db.clone(),
+            items.clone(),
+            Arc::new(ferrofin_core::LocalizationManager::new("US")),
+            "/data".to_owned(),
+        ));
+        let library = ferrofin_core::FerrofinLibraryManager::new(
+            items,
+            Arc::new(ferrofin_core::FerrofinItemCountService::new(db.clone())),
+            persistence,
+            Arc::new(ferrofin_core::FerrofinPeopleRepository::new(db)),
+        )
+        .with_visibility(visibility);
+        let mut cx = collaborators(Arc::new(library), Arc::new(RecordingSegments::default()));
+        cx.users = users;
+        Self {
+            cx: Arc::new(cx),
+            user: user.id,
+            ids: ids
+                .into_iter()
+                .map(|(name, id)| (name, id.to_string()))
+                .collect(),
+        }
+    }
+
+    /// The names `query` answers, in order.
+    async fn names(&self, query: ItemQuery) -> Result<Vec<String>, String> {
+        let cx = Arc::clone(&self.cx);
+        tokio::task::spawn_blocking(move || query_items(&cx, far_deadline(), &query))
+            .await
+            .unwrap()
+            .map(|items| items.into_iter().map(|item| item.name).collect())
+    }
+
+    /// `ids` and `parent-id` by name, sorted by name.
+    fn query(&self, ids: &[&str], parent: Option<&str>) -> ItemQuery {
+        ItemQuery {
+            ids: ids.iter().map(|name| self.ids[name].clone()).collect(),
+            parent_id: parent.map(|name| self.ids[name].clone()),
+            sort_by: Some("SortName".to_owned()),
+            ..base_item_query()
+        }
+    }
+}
+
+/// `user-id` keeps an answer to what the user may open, whatever else filters
+/// it: the ids asked for, the parent, both, the kinds, or a container whose
+/// members are in another library.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_scoped_query_answers_only_what_the_user_may_open() {
+    let server = TwoLibraries::new().await;
+    let movies = ["A hidden movie", "B hidden movie", "Restricted", "Visible"];
+    let twins = ["Hidden twin", "Shown twin"];
+    let every_movie = ItemQuery {
+        kinds: vec!["Movie".to_owned()],
+        ..server.query(&[], None)
+    };
+    for (query, everyone, user) in [
+        (server.query(&movies, None), &movies[..], &["Visible"][..]),
+        (server.query(&movies[..3], None), &movies[..3], &[]),
+        (server.query(&twins, None), &twins, &["Shown twin"]),
+        (
+            server.query(&["Hidden", "Secret", "Private"], None),
+            &["Hidden", "Private", "Secret"],
+            &[],
+        ),
+        (
+            server.query(&[], Some("Hidden")),
+            &["A hidden movie", "B hidden movie", "Hidden twin"],
+            &[],
+        ),
+        (
+            server.query(&[], Some("Shown")),
+            &["Restricted", "Shown twin", "Visible"],
+            &["Shown twin", "Visible"],
+        ),
+        (server.query(&[], Some("Mixed")), &movies, &["Visible"]),
+        (server.query(&[], Some("Secret")), &movies[..1], &[]),
+        (
+            server.query(&[], Some("Own")),
+            &["A hidden movie", "Visible"],
+            &["Visible"],
+        ),
+        (server.query(&[], Some("Private")), &["Visible"], &[]),
+        (
+            server.query(&[], Some("Media Folders")),
+            &["Hidden", "Mixed", "Own", "Private", "Secret", "Shown"],
+            &["Mixed", "Own", "Shown"],
+        ),
+        (server.query(&movies, Some("Mixed")), &movies, &["Visible"]),
+        (server.query(&movies[..2], Some("Mixed")), &movies[..2], &[]),
+        (
+            server.query(&movies[..1], Some("Hidden")),
+            &movies[..1],
+            &[],
+        ),
+        (
+            every_movie,
+            &[
+                "A hidden movie",
+                "B hidden movie",
+                "Hidden twin",
+                "Restricted",
+                "Shown twin",
+                "Visible",
+            ],
+            &["Shown twin", "Visible"],
+        ),
+    ] {
+        let scoped = ItemQuery {
+            user_id: Some(server.user.clone()),
+            ..query.clone()
+        };
+        let asked = format!("{query:?}");
+        assert_eq!(
+            server.names(query).await.unwrap(),
+            everyone,
+            "no user, {asked}"
+        );
+        assert_eq!(
+            server.names(scoped).await.unwrap(),
+            user,
+            "the user, {asked}"
+        );
+    }
+}
+
+/// Rows left out take no place under `limit`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_limit_of_a_user_scoped_query_counts_what_the_user_may_open() {
+    let server = TwoLibraries::new().await;
+    for (limit, expected) in [(0, &[][..]), (1, &["Visible"]), (2, &["Visible"])] {
+        let query = ItemQuery {
+            user_id: Some(server.user.clone()),
+            limit: Some(limit),
+            ..server.query(&[], Some("Mixed"))
+        };
+        assert_eq!(
+            server.names(query).await.unwrap(),
+            expected,
+            "limit {limit}"
+        );
+    }
+}
+
+/// Only `none` is the server's own view: an empty `user-id` is no user's.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_user_id_is_refused() {
+    let server = TwoLibraries::new().await;
+    let query = ItemQuery {
+        user_id: Some(String::new()),
+        ..server.query(&[], None)
+    };
+    let err = server.names(query).await.unwrap_err();
+    assert_eq!(err, "user-id `` is not a valid UUID");
+
+    let cx = Arc::clone(&server.cx);
+    let item = server.ids["Visible"].clone();
+    tokio::task::spawn_blocking(move || {
+        use ferrofin_wasm::capabilities::{next_up, set_user_data};
+        let err = next_up(&cx, far_deadline(), "", 5).unwrap_err();
+        assert_eq!(err, "user-id `` is not a valid UUID");
+        let update = ferrofin_wasm::bindings::types::UserDataUpdate {
+            played: Some(true),
+            favorite: None,
+            playback_position_ticks: None,
+        };
+        let err = set_user_data(&cx, "test-plugin", "", &item, &update).unwrap_err();
+        assert_eq!(err, "user-id `` is not a valid UUID");
+    })
+    .await
+    .unwrap();
+}
+
+/// Both checks of what the user may open, the parent's and the rows', get only
+/// the time left in the guest call.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_visibility_check_is_held_to_the_time_left_in_the_call() {
+    let movie = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeff01".to_owned();
+    for parent_id in [None, Some(movie)] {
+        let (cx, library) = recorded_query_rig();
+        let query = ItemQuery {
+            user_id: Some(common::STALLED_USER.to_string()),
+            parent_id: parent_id.clone(),
+            ..base_item_query()
+        };
+        let err = tokio::task::spawn_blocking(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+            query_items(&cx, deadline, &query)
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(err, ferrofin_wasm::capabilities::OUT_OF_TIME);
+        let queried = library.seen.lock().unwrap().is_some();
+        assert_eq!(queried, parent_id.is_none(), "a parent is checked first");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn next_up_projects_through_the_entity_path() {
     let (cx, _library) = recorded_query_rig();

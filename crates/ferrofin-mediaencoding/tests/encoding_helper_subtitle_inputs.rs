@@ -539,6 +539,60 @@ fn a_trimmed_copy_of_a_text_sidecar_is_read_unseeked(#[case] version: Option<Ffm
     assert_eq!(inputs, expected);
 }
 
+/// The clock options beside copied timestamps (`-copyts`), of the subtitle
+/// input and of the external audio track after it. With `-start_at_zero` each
+/// input is synced as without `-copyts`; a bitmap file next to a re-encoded
+/// video, or before `-isync`, leaves every file on its absolute timestamps,
+/// where ffmpeg refuses `-isync`. The copy the server cut starts at 0, so it is
+/// moved to the start.
+#[rstest]
+#[case::text((8, 1), "srt", "h264", false, &["-ss", "9", "-isync", "0"], &["-isync", "0"])]
+#[case::text_5_0((5, 0), "srt", "h264", false, &["-ss", "9"], &[])]
+#[case::cut_text_5_0((5, 0), "srt", "h264", true, &["-itsoffset", "9"], &[])]
+#[case::bitmap((8, 1), "PGSSUB", "h264", false, &[], &[])]
+#[case::bitmap_5_0((5, 0), "PGSSUB", "h264", false, &[], &[])]
+#[case::copied_video((8, 1), "PGSSUB", "copy", false, &["-isync", "0"], &["-isync", "0"])]
+#[case::copied_video_5_0((5, 0), "PGSSUB", "copy", false, &[], &[])]
+fn copied_timestamps_put_the_external_inputs_on_one_clock(
+    #[case] version: (i32, i32),
+    #[case] codec: &str,
+    #[case] video: &str,
+    #[case] cut: bool,
+    #[case] subtitle_clock: &[&str],
+    #[case] audio_clock: &[&str],
+) {
+    let audio = MediaStream {
+        is_external: true,
+        path: Some("/media/movie.commentary.mka".to_owned()),
+        ..stream(3, MediaStreamType::Audio, "aac")
+    };
+    let sub = external_subtitle(2, codec, "/media/movie.en.sub");
+    let mut state = build_state(
+        Some(sub.clone()),
+        Some(SubtitleDeliveryMethod::Embed),
+        Some(vec![audio.clone(), sub]),
+    );
+    state.audio_stream = Some(audio);
+    state.output_video_codec = Some(video.to_owned());
+    state.base_request.copy_timestamps = true;
+    state.run_time_ticks = Some(6_000_000_000);
+    state.trimmed_subtitle_path = cut.then(|| "/media/movie.en.sub".into());
+
+    let inputs = external_stream_input_arguments(
+        &state,
+        Some("9"),
+        Some(FfmpegVersion::new(version.0, version.1)),
+        &InputAnalysis::default(),
+    );
+
+    let mut expected = vec!["-analyzeduration", "200M", "-probesize", "1G"];
+    expected.extend(subtitle_clock);
+    expected.extend(["-i", "file:/media/movie.en.sub", "-ss", "9"]);
+    expected.extend(audio_clock);
+    expected.extend(["-i", "/media/movie.commentary.mka"]);
+    assert_eq!(inputs, expected);
+}
+
 /// The copy holds the one track, so it is mapped as the first stream of
 /// input 1 even when it came out of a Matroska subtitle file's second.
 #[test]

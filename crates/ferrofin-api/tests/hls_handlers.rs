@@ -2577,7 +2577,7 @@ async fn the_stream_route_literal_matches_in_any_case(
 /// that set a field: the position, the parameter naming that field, a value the
 /// parameter carries, the value `params` carries, and whether only a video
 /// request takes it. `Static` (3) is apart: it also picks who answers.
-const LEGACY_PARAMS: [(usize, &str, &str, &str, bool); 23] = [
+const LEGACY_PARAMS: [(usize, &str, &str, &str, bool); 26] = [
     (1, "deviceId", "old", "new device/1", false),
     (2, "mediaSourceId", "old", "new", false),
     (4, "videoCodec", "h264", "hevc,av1", true),
@@ -2597,8 +2597,11 @@ const LEGACY_PARAMS: [(usize, &str, &str, &str, bool); 23] = [
     (18, "profile", "main", "high", true),
     (20, "playSessionId", "old", "new", false),
     (22, "liveStreamId", "old", "new", false),
+    (24, "copyTimestamps", "false", "TRUE", true),
     (25, "subtitleMethod", "Encode", "Hls", true),
     (26, "transcodingMaxAudioChannels", "2", "6", false),
+    (29, "requireAvc", "false", "True", true),
+    (31, "requireNonAnamorphic", "false", "true", true),
     (32, "deInterlace", "false", "TRUE", true),
     (
         33,
@@ -2706,6 +2709,36 @@ async fn params_positions_overwrite_the_named_parameters_on_every_stream_route()
         // A blank position, and a key of nothing else, leaves the field alone.
         let blank = format!("{wanted}{}", legacy_params(&[(4, " "), (33, "")]));
         assert_eq!(dispatched(&blank).await.2, want, "{route}");
+    }
+}
+
+/// The copy vetoes and timestamp switches a PlaybackInfo URL carries
+/// (`StreamInfo.ToUrl` writes `True`, `false`) bind on every stream route, and
+/// a URL without them asks for upstream's defaults.
+#[tokio::test]
+async fn the_copy_vetoes_and_timestamp_switches_bind_on_every_stream_route() {
+    let switches = |request: &HlsStreamRequest| {
+        [
+            request.copy_timestamps,
+            request.enable_mpegts_m2ts_mode,
+            request.require_avc,
+            request.require_non_anamorphic,
+            request.enable_auto_stream_copy,
+        ]
+    };
+    for (route, _) in legacy_params_routes() {
+        let request = dispatched(&route).await.2.unwrap();
+        assert_eq!(
+            switches(&request),
+            [false, false, false, false, true],
+            "{route}"
+        );
+        let uri = format!(
+            "{route}&CopyTimestamps=True&EnableMpegtsM2TsMode=True&RequireAvc=true\
+             &RequireNonAnamorphic=True&EnableAutoStreamCopy=false"
+        );
+        let request = dispatched(&uri).await.2.unwrap();
+        assert_eq!(switches(&request), [true, true, true, true, false], "{uri}");
     }
 }
 

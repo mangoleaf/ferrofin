@@ -29,7 +29,8 @@
 //! C# reads the tags through TagLib#. This port walks a JPEG's segments
 //! (`jpeg_header`), a PNG's chunks (`comment::png_text`) and the IFDs of their
 //! EXIF block, or of a TIFF (`primary_tiff`), as TagLib# does, and parses the
-//! entries found with `kamadak-exif`, which reads a WebP or an AVIF by itself.
+//! entries found with `kamadak-exif`. The EXIF block of a WebP or an AVIF, which
+//! TagLib# cannot open (`container`), is read the same way.
 //! TagLib#'s combined tag takes every field from the first of its tags that has
 //! it, the XMP tag before the IFD one (`CombinedImageTag.AllTags`). This port
 //! reads the XMP, IPTC-IIM and PNG text tags for the comment and a PNG's
@@ -52,6 +53,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 mod comment;
+mod container;
 
 /// The provider's display name. Port of the C# `Name => "Embedded Information"`.
 const PROVIDER_NAME: &str = "Embedded Information";
@@ -711,22 +713,31 @@ fn png_size(reader: &mut impl Read) -> (Option<i32>, Option<i32>) {
 }
 
 /// [`read_exif`] for a `.tiff`, a `.cr2`, a `.webp` or an `.avif` of `len`
-/// bytes, told apart by their content. kamadak-exif reads the last two, and
-/// refuses one that is damaged, which TagLib# never opens.
+/// bytes. The last two are told apart by their content, so a JPEG or a PNG
+/// under their names is read too. A file without an EXIF block gives the
+/// defaults, and one that is none of these or whose container is broken `None`.
 fn exif_tags<R: Read + Seek>(reader: &mut BufReader<R>, len: u64) -> Option<ExifTags> {
     // A peek leaves the reader at the start.
-    if reader.fill_buf().is_ok_and(tiff_header) {
+    let head = reader.fill_buf().ok()?;
+    let block = if tiff_header(head) {
         return tiff_tags(reader, len);
-    }
-    match exif::Reader::new().read_from_container(reader) {
-        Ok(exif) => Some(tags_from(&exif)),
-        Err(exif::Error::NotFound(_)) => Some(ExifTags::default()),
-        Err(_) => None,
+    } else if head.starts_with(b"\xff\xd8") {
+        jpeg_header(reader, len)?.exif
+    } else if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        comment::png_text(reader, len)?.exif
+    } else if head.starts_with(b"RIFF") {
+        container::webp(reader, len)?.exif
+    } else {
+        container::avif(reader, len)?.exif
+    };
+    match block {
+        Some(block) => block_tags(block),
+        None => Some(ExifTags::default()),
     }
 }
 
-/// The tags of the EXIF block a JPEG segment or a PNG chunk holds
-/// ([`tiff_tags`]).
+/// The tags of the EXIF block a JPEG segment, a PNG or a WebP chunk or an AVIF
+/// item holds ([`tiff_tags`]).
 fn block_tags(block: Vec<u8>) -> Option<ExifTags> {
     let len = u64::try_from(block.len()).ok()?;
     tiff_tags(&mut BufReader::new(Cursor::new(block)), len)
@@ -1101,7 +1112,7 @@ const PRIMARY_TAGS: [exif::Tag; 26] = [
 
 /// The primary image's `tag`. Every lookup [`tags_from`] makes goes through
 /// here, so a tag read without being listed in [`PRIMARY_TAGS`] (and so
-/// missing from every photo but a WebP or an AVIF) fails the tests.
+/// missing from every photo) fails the tests.
 fn primary(exif: &exif::Exif, tag: exif::Tag) -> Option<&exif::Field> {
     debug_assert!(
         PRIMARY_TAGS.contains(&tag),
@@ -2174,7 +2185,7 @@ mod tests {
     }
 
     /// [`exif_tags`] over `file`, with the number of bytes it read.
-    fn streamed_tags(file: &[u8]) -> (Option<ExifTags>, usize) {
+    pub(super) fn streamed_tags(file: &[u8]) -> (Option<ExifTags>, usize) {
         let mut reader = Metered::over(file);
         let tags = exif_tags(&mut reader, u64::try_from(file.len()).unwrap());
         (tags, reader.get_ref().read)
@@ -2328,8 +2339,8 @@ mod tests {
     }
 
     /// gl-1950: the camera make and the ISO read off a damaged EXIF block, in
-    /// a TIFF, a JPEG and a PNG alike: what a stock Jellyfin 12.4 stored for a
-    /// JPEG or TIFF of the shape, but for the values marked. Kept bounded, an
+    /// every container alike: what a stock Jellyfin 12.4 stored for a JPEG or
+    /// TIFF of the shape, but for the values marked. Kept bounded, an
     /// IFD reached twice is read once (GHSA-53gf-vqf6-qvp8).
     #[rstest::rstest]
     #[case::undamaged(raw_tiff(&[AB, exif_at(38)], 0, ISO_IFD), Some("AB"), Some(400))]
@@ -2375,7 +2386,16 @@ mod tests {
         ]
         .concat();
         let jpeg = jpeg_tags(&mut BufReader::new(Cursor::new(&jpeg)), jpeg.len() as u64);
-        for tags in [streamed_tags(&tiff).0, block_tags(tiff), jpeg] {
+        let [webp, avif, png] = [webp_with_exif, avif_with_exif, png_with_exif]
+            .map(|container| streamed_tags(&container(&tiff)).0);
+        for tags in [
+            streamed_tags(&tiff).0,
+            webp,
+            avif,
+            png,
+            block_tags(tiff),
+            jpeg,
+        ] {
             let exif = tags.expect("opened").exif;
             assert_eq!(
                 (exif.camera_make.as_deref(), exif.iso_speed_rating),
@@ -2970,7 +2990,7 @@ mod tests {
     }
 
     /// An EXIF block with a camera make and a comment.
-    fn camera_exif() -> Vec<u8> {
+    pub(super) fn camera_exif() -> Vec<u8> {
         let comment = b"ASCII\0\0\0caption".to_vec();
         let count = u32::try_from(comment.len()).unwrap();
         tiff_file(
@@ -2981,22 +3001,6 @@ mod tests {
             &[],
             &[],
         )
-    }
-
-    /// A WebP holding `exif` in its `EXIF` chunk.
-    fn webp_with_exif(exif: &[u8]) -> Vec<u8> {
-        let mut chunk = Vec::from(b"EXIF".as_slice());
-        chunk.extend_from_slice(&u32::try_from(exif.len()).unwrap().to_le_bytes());
-        chunk.extend_from_slice(exif);
-        if exif.len() % 2 == 1 {
-            chunk.push(0); // RIFF pads a chunk to an even size
-        }
-        let mut webp = Vec::from(b"RIFF".as_slice());
-        // The RIFF size counts the "WEBP" form type and the chunks.
-        webp.extend_from_slice(&u32::try_from(4 + chunk.len()).unwrap().to_le_bytes());
-        webp.extend_from_slice(b"WEBP");
-        webp.extend_from_slice(&chunk);
-        webp
     }
 
     /// [`png_without_exif`] with `exif` in an `eXIf` chunk before its IEND.
@@ -3014,13 +3018,17 @@ mod tests {
         out
     }
 
-    /// gl-1614: Ferrofin reads the EXIF a WebP or a PNG's `eXIf` chunk holds,
+    /// gl-1614: Ferrofin reads the EXIF a WebP, an AVIF or a PNG's `eXIf` chunk holds,
     /// which Jellyfin 12.4's TagLib# never reads (an accepted divergence).
     #[rstest::rstest]
     #[case::webp("photo.webp", webp_with_exif(&camera_exif()))]
+    #[case::avif("photo.avif", avif_with_exif(&camera_exif()))]
     #[case::png("photo.png", png_with_exif(&camera_exif()))]
     #[tokio::test]
-    async fn a_webp_or_png_keeps_the_exif_it_holds(#[case] name: &str, #[case] bytes: Vec<u8>) {
+    async fn a_webp_avif_or_png_keeps_the_exif_it_holds(
+        #[case] name: &str,
+        #[case] bytes: Vec<u8>,
+    ) {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = write_temp(&dir, name, &bytes);
         let provider = PhotoProvider::new(Arc::new(FakeProcessor::reporting(0, 0)));
@@ -3037,6 +3045,7 @@ mod tests {
     }
 
     use super::comment::tests::{chunk, raw_profile, zlib};
+    use super::container::tests::{avif_with_exif, webp_with_exif};
 
     /// A JPEG segment of `marker` holding `data`.
     fn segment(marker: u8, data: &[u8]) -> Vec<u8> {

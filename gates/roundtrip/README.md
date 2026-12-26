@@ -179,6 +179,12 @@ Settings (environment), each a whole number of seconds:
 | | no ERR or FTL outside the allowlist | an error entry outside `ALLOWED` in its whole log |
 | | integrity_check and foreign_key_check | as for its first start |
 
+Neither server starts a task at a time of day ([why](../adoption/README.md#no-task-starts-by-the-clock)). Ferrofin's
+copy gets the adoption gate's `task_triggers.json`; the export copies that file, as it does a user's own, and Jellyfin
+does not read it. Once the export's checks are done, each of Jellyfin's two daily tasks (`RT_JELLYFIN_DAILY_TASKS` in
+`stage_jellyfin.sh`) gets an empty trigger list in it. Each time a stage waits for the tasks to finish, a daily or
+weekly trigger that is left fails it, naming the task.
+
 Jellyfin is booted only on an export of a copy Ferrofin finished with: when a Ferrofin or export check
 fails, the route stops there, and only a Jellyfin that answered is started again. On the scale route there are no
 answers of Ferrofin's to compare, and no scan (the scale route's line in the routes table says why), so Jellyfin's

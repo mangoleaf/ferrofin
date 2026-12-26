@@ -307,6 +307,10 @@ struct Tree {
     /// Every row as last saved (`update_items`, or a test's stand-in for a
     /// refresh), which `get_item_by_id` reads before the rows above.
     rows: Mutex<std::collections::HashMap<Uuid, BaseItemEntity>>,
+    /// [`MetadataLock::held_by_saves`], where a test compares the order.
+    file_saves: Arc<Mutex<Vec<bool>>>,
+    /// How many files were written before each `item_edited` call.
+    scan_told_after: Mutex<Vec<usize>>,
 }
 
 /// The refreshes the library was asked to queue: the item and the options.
@@ -314,6 +318,12 @@ type RecordedRefreshes = Arc<Mutex<Vec<(Uuid, MetadataRefreshOptions)>>>;
 
 #[async_trait]
 impl LibraryManager for OkLibrary {
+    fn item_edited(&self, _item_id: Uuid) {
+        self.assert_metadata_locked();
+        let written = self.tree.file_saves.lock().unwrap().len();
+        self.tree.scan_told_after.lock().unwrap().push(written);
+    }
+
     async fn update_people(
         &self,
         item: &BaseItemEntity,
@@ -632,6 +642,11 @@ struct RecordingProviders {
 struct MetadataLock {
     lock: Arc<tokio::sync::Mutex<()>>,
     asked: Arc<Mutex<Vec<Uuid>>>,
+    /// Whether `lock` was held each time an item's file was written
+    /// (`update_to_repository`).
+    held_by_saves: Arc<Mutex<Vec<bool>>>,
+    /// The item whose save (`update_to_repository`) fails.
+    failing_save: Option<Uuid>,
     /// Items with a lock of their own instead of `lock`: a test holds one to
     /// stand in for a refresh of that item alone.
     own: Arc<Mutex<std::collections::HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>>,
@@ -741,6 +756,14 @@ impl ProviderManager for RecordingProviders {
             self.library_refreshes.lock().unwrap().is_empty(),
             "the edit saved an item after queuing its refresh"
         );
+        self.metadata_lock
+            .held_by_saves
+            .lock()
+            .unwrap()
+            .push(self.metadata_lock.lock.try_lock().is_err());
+        if self.metadata_lock.failing_save == Some(item_id) {
+            return Err(ServiceError::backend("no space left on the device"));
+        }
         Ok(())
     }
     async fn get_all_metadata_plugins(
@@ -1024,8 +1047,11 @@ async fn an_edit_waits_for_the_items_metadata_lock() {
     let item_id = Uuid::from_u128(0x59);
     let updated: Arc<Mutex<Vec<BaseItemEntity>>> = Arc::default();
     let provider_ids = RecordedProviderIds::default();
-    let tree = Arc::new(Tree::default());
     let lock = MetadataLock::default();
+    let tree = Arc::new(Tree {
+        file_saves: Arc::clone(&lock.held_by_saves),
+        ..Tree::default()
+    });
     let refresh = Arc::clone(&lock.lock).lock_owned().await;
     let router = create_router(build_state(
         Arc::new(OkLibrary {
@@ -1076,6 +1102,11 @@ async fn an_edit_waits_for_the_items_metadata_lock() {
         [item_id],
         "the edit locked its own item"
     );
+    // Its file too: a refresh in between would read the one from before the
+    // edit and merge it over the edit (gl-2287).
+    assert_eq!(*lock.held_by_saves.lock().unwrap(), [true]);
+    // And a scan that read that file is told once it is written.
+    assert_eq!(*tree.scan_told_after.lock().unwrap(), [1]);
     let written = updated.lock().unwrap();
     assert_eq!(
         written.first().and_then(|row| row.overview.as_deref()),
@@ -1418,6 +1449,42 @@ async fn a_changed_series_rating_reaches_only_the_children_following_it() {
             Some(expected),
             "{id:#x}"
         );
+    }
+}
+
+/// The series' row is stored before its images are measured, so a failure
+/// there answers 500 but still passes the new rating on: the same edit again
+/// would find the rating unchanged and leave the children at the old one.
+#[tokio::test]
+async fn a_changed_series_rating_reaches_the_children_though_the_save_after_it_fails() {
+    let series = Uuid::from_u128(0x5E);
+    let library = tree_library(series, rated_series("TV-PG", &[Some("TV-PG")]));
+    let router = create_router(build_state(
+        Arc::clone(&library),
+        Arc::default(),
+        RecordedOptions::default(),
+        Arc::new(FakeConfig),
+        MetadataLock {
+            failing_save: Some(series),
+            ..MetadataLock::default()
+        },
+    ));
+    let response = router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/Items/{series}"))
+                .header("X-Emby-Token", "valid")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"OfficialRating":"TV-MA"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    for id in [0x51, 0xE0] {
+        let child = written(&library, id);
+        assert_eq!(child.official_rating.as_deref(), Some("TV-MA"), "{id:#x}");
     }
 }
 

@@ -3,6 +3,8 @@
 # come from `git-cliff --current`; it must see only final vX.Y.Z tags and skip noise commits.
 # Each test builds a throwaway git repo so the output is asserted against a known history.
 
+bats_require_minimum_version 1.5.0   # run --separate-stderr
+
 setup() {
   CONFIG="$BATS_TEST_DIRNAME/../../cliff.toml"
   REPO="$BATS_TEST_TMPDIR/repo"
@@ -29,7 +31,8 @@ setup() {
   git commit -q --allow-empty -m "docs: before the tag"
   git tag v1.1.0
 
-  run git-cliff --config "$CONFIG" --current --strip header
+  # stderr names cliff.toml's path, which may hold one of the words below
+  run --separate-stderr git-cliff --config "$CONFIG" --current --strip header
   [ "$status" -eq 0 ]
   [ "$(grep -c '^## \[' <<< "$output")" -eq 1 ]
   grep -q '^## \[1\.1\.0\]' <<< "$output"
