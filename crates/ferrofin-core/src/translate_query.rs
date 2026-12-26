@@ -967,7 +967,7 @@ pub(crate) fn build_newest_series_rows_query(
 /// DateCreated)`. The caller reads it as a stream and stops at `limit`
 /// distinct keys, keeping the first row of each.
 ///
-/// No grouping by presentation key and no `LIMIT`: v12's `GetLatestItemList`
+/// No grouping by presentation key and no `LIMIT` here: v12's `GetLatestItemList`
 /// builds its base query with `TranslateQuery` alone, and the de-duplication
 /// is what the limit counts. The caller's `order_by` and `start_index` play no
 /// part, as upstream.
@@ -3054,17 +3054,19 @@ fn push_played_groups(qb: &mut QueryBuilder<'_>, user_id: &str) {
     qb.push(
         r#"(SELECT v."PrimaryVersionId" FROM "BaseItems" v WHERE v."PrimaryVersionId" IS NOT NULL AND "#,
     );
-    push_version_group_played(qb, user_id);
+    push_version_group_played(qb, user_id, r#"v."PrimaryVersionId""#);
     qb.push(")");
 }
 
 /// The test `playedGroupIds` puts on each version `v` of v12
 /// `BuildLeafIsPlayedFilter`: the user has a played row on the version or on
-/// its primary.
-fn push_version_group_played(qb: &mut QueryBuilder<'_>, user_id: &str) {
+/// its primary, whose id is `primary`.
+fn push_version_group_played(qb: &mut QueryBuilder<'_>, user_id: &str, primary: &str) {
     qb.push(r#"EXISTS (SELECT 1 FROM "UserData" ud WHERE ud."UserId" = "#)
         .push_bind(user_id.to_owned())
-        .push(r#" AND ud."Played" = 1 AND (ud."ItemId" = v."Id" OR ud."ItemId" = v."PrimaryVersionId"))"#);
+        .push(format!(
+            r#" AND ud."Played" = 1 AND (ud."ItemId" = v."Id" OR ud."ItemId" = {primary}))"#
+        ));
 }
 
 /// [`push_leaf_is_played`]'s rule (v12 `BuildLeafIsPlayedFilter`: a played
@@ -3099,11 +3101,14 @@ fn push_leaf_is_played_per_row(qb: &mut QueryBuilder<'_>, alias: &str, user_id: 
     .push(format!(
         r#" AND ud."Played" = 1) OR EXISTS (SELECT 1 FROM "BaseItems" v WHERE v."PrimaryVersionId" = {alias}."Id" AND "#
     ));
-    push_version_group_played(qb, user_id);
+    // The primary is named by the outer row's column, which the condition on `v` just before it
+    // makes the same value, for any outer row. Naming that row twice keeps PostgreSQL from
+    // testing every version on the server once instead.
+    push_version_group_played(qb, user_id, &format!(r#"{alias}."Id""#));
     qb.push(format!(
         r#") OR ({alias}."PrimaryVersionId" IS NOT NULL AND EXISTS (SELECT 1 FROM "BaseItems" v WHERE v."PrimaryVersionId" = {alias}."PrimaryVersionId" AND "#
     ));
-    push_version_group_played(qb, user_id);
+    push_version_group_played(qb, user_id, &format!(r#"{alias}."PrimaryVersionId""#));
     qb.push(")))");
 }
 
@@ -6620,6 +6625,20 @@ mod tests {
         .sql()
         .to_owned();
         assert_eq!(sql.matches(r#"bi."DateLastSaved" >= "#).count(), 2, "{sql}");
+    }
+
+    /// Whether another version was played names the tested row a second time. With `v."…"` there,
+    /// PostgreSQL may test every version on the server once instead, which a few rows never earn
+    /// back. The planner's choice needs a library larger than a test can fill, so the text is
+    /// pinned.
+    #[test]
+    fn a_rows_version_test_names_the_row_twice() {
+        let mut qb = QueryBuilder::new("");
+        super::push_leaf_is_played_per_row(&mut qb, "bi", "user");
+        for primary in [r#"bi."Id""#, r#"bi."PrimaryVersionId""#] {
+            let test = format!(r#"(ud."ItemId" = v."Id" OR ud."ItemId" = {primary})"#);
+            assert_eq!(qb.sql().matches(&test).count(), 1, "{}", qb.sql());
+        }
     }
 
     /// `ImageTypes` is an `EXISTS` over the item's image rows (C#
