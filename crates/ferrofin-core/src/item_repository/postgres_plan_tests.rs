@@ -128,7 +128,7 @@ async fn a_folders_children_and_a_users_rows_are_looked_up() {
     for plan in plans(&db, || build_query(&children, QueryShape::FullRows)).await {
         assert!(plan.contains("BitmapOr"), "{plan}");
     }
-    // Each row of the user's, then its item.
+    // Each item the user has started, from the statement's list of them, then its row.
     let resume = InternalItemsQuery {
         user: Some(Arc::new(user)),
         is_resumable: Some(true),
@@ -140,7 +140,7 @@ async fn a_folders_children_and_a_users_rows_are_looked_up() {
     };
     for plan in plans(&db, || build_query(&resume, QueryShape::FullRows)).await {
         assert!(
-            plan.contains(r#"Index Cond: ("Id" = ud."ItemId")"#),
+            plan.contains(r#"Index Cond: ("Id" = progress."ItemId")"#),
             "{plan}"
         );
     }

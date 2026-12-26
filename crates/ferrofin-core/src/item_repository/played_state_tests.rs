@@ -8,15 +8,17 @@
 //! `ItemRepository::get_is_played`. The last group covers
 //! what Ferrofin's data adds: a folder's own played row, a series reached
 //! through a box set, versions whose primary is in another library, the
-//! access-filtered leaf set, `get_is_played`'s item set, and the by-name
-//! counts scope.
+//! access-filtered leaf set, `get_is_played`'s item set, the by-name counts
+//! scope, and the lists of the history that a statement can start with.
 
 use super::*;
 use crate::test_support::{
     fetch_item, item_repository_over, link_alternate_version, save_item, seed_folder_item,
-    seed_item_genre, seed_item_value, seed_library_over, seed_named_item, seed_top_parented_item,
-    seed_user_data, seed_user_with_defaults, test_db,
+    seed_item_genre, seed_item_value, seed_library_over, seed_named_item, seed_named_user,
+    seed_top_parented_item, seed_user_data, seed_user_with_defaults, test_db,
 };
+use crate::translate_query::build_query;
+use ferrofin_db::sql::Backend;
 use ferrofin_model::dto::SortOrder;
 use ferrofin_model::live_tv::ItemSortBy;
 use std::collections::HashSet;
@@ -788,4 +790,244 @@ async fn a_by_name_artist_reads_its_own_played_state() {
     let found = artists(false).await;
     assert!(found.is_empty(), "{found:?}");
     assert_eq!(artists(true).await, unplayed, "its own played row decides");
+}
+
+/// The user's history, listed once at the start of a statement, finds what it finds by a
+/// subquery at each place that asks, whichever database runs it: a page by `IsPlayed` as
+/// SQLite reads it, with the same order, and the count of every filter as
+/// `append_predicates` makes it. For a user with a history, a restricted one and one
+/// without any, for leaves, folders and all kinds, and in every kind of page (one that
+/// starts with a list of its own takes the history's before it).
+#[tokio::test]
+#[allow(clippy::too_many_lines, clippy::large_stack_arrays)] // one library, every question about it
+async fn a_listed_history_finds_what_the_subqueries_find() {
+    let (db, repository, user, user_id) = library().await;
+    let mut seed = Seed::default();
+    let half = seed.series(&db, "Half", 1, 1).await;
+    let whole = seed.series(&db, "Whole", 2, 0).await;
+    seed.series(&db, "Unseen", 0, 2).await;
+    let rated = seed.series(&db, "Rated", 1, 1).await;
+    let adult = seed.items.last().copied().expect("an episode");
+    edit(&db, adult, |row| {
+        row.inherited_parental_rating_value = Some(18);
+    })
+    .await;
+    let by_version = seed.leaf(&db, BaseItemKind::Movie, "By version").await;
+    let started_version = seed.leaf(&db, BaseItemKind::Movie, "Started version").await;
+    let watched = seed.leaf(&db, BaseItemKind::Movie, "Watched").await;
+    let unwatched = seed.leaf(&db, BaseItemKind::Movie, "Unwatched").await;
+    for (film, played) in [
+        (by_version, false),
+        (by_version, true),
+        (started_version, false),
+        (started_version, false),
+        (watched, false),
+    ] {
+        seed.version(&db, film, BaseItemKind::Movie, played).await;
+    }
+    let started = seed.versions[2].0;
+    seed.played.push(watched);
+    let half_set = seed.folder(&db, BaseItemKind::BoxSet, "Half set").await;
+    let seen_set = seed.folder(&db, BaseItemKind::BoxSet, "Seen set").await;
+    seed.links.extend([
+        (half_set, by_version),
+        (half_set, unwatched),
+        (seen_set, by_version),
+        (seen_set, whole),
+    ]);
+    seed.write(&db, user_id).await;
+    for item in [started, unwatched] {
+        super::tests::set_playback_position(&db, item, &guid_to_db(user_id), 42).await;
+    }
+
+    let of = |is_played, is_resumable, kinds: &[BaseItemKind]| InternalItemsQuery {
+        is_played,
+        is_resumable,
+        include_item_types: kinds.to_vec(),
+        order_by: vec![(ItemSortBy::SortName, SortOrder::Ascending)],
+        ..query(&user, BaseItemKind::Movie)
+    };
+    let (films, folders) = (
+        [BaseItemKind::Movie],
+        [BaseItemKind::Series, BaseItemKind::BoxSet],
+    );
+    for (filter, expected) in [
+        (of(Some(true), None, &films), vec![by_version, watched]),
+        (
+            of(Some(false), None, &films),
+            vec![started_version, unwatched],
+        ),
+        (of(Some(true), None, &folders), vec![seen_set, whole]),
+        (of(None, Some(true), &films), vec![unwatched, started]),
+        (of(None, Some(true), &folders), vec![half, rated]),
+        (
+            of(Some(false), Some(true), &films),
+            vec![unwatched, started],
+        ),
+        (of(Some(true), Some(true), &films), vec![]),
+        (of(Some(false), Some(true), &folders), vec![half, rated]),
+        (
+            InternalItemsQuery {
+                item_ids: vec![started, unwatched, watched, half],
+                ..of(Some(false), Some(true), &[])
+            },
+            vec![half, unwatched, started],
+        ),
+    ] {
+        assert_eq!(
+            ids(&repository, &filter).await,
+            expected,
+            "{:?}, {:?}, {:?}",
+            filter.is_played,
+            filter.is_resumable,
+            filter.include_item_types
+        );
+    }
+
+    let mut restricted = user.clone();
+    restricted.max_parental_rating_score = Some(12);
+    let new = seed_named_user(&db, Uuid::new_v4(), "new").await;
+    let any = [None, Some(true), Some(false)];
+    for viewer in [&user, &restricted, &new] {
+        for (is_played, is_resumable) in any
+            .iter()
+            .flat_map(|played| any.map(|resumable| (*played, resumable)))
+        {
+            for kinds in [
+                &films[..],
+                &folders,
+                &[BaseItemKind::BoxSet],
+                &[BaseItemKind::Episode],
+                &[],
+            ] {
+                let filter = InternalItemsQuery {
+                    user: Some(Arc::new(viewer.clone())),
+                    ..of(is_played, is_resumable, kinds)
+                };
+                let case = format!(
+                    "{}, {is_played:?}, {is_resumable:?}, {kinds:?}",
+                    viewer.username
+                );
+                for (shape, limit, collapse_box_set_items) in [
+                    (QueryShape::IdsOnly, None, None),
+                    (QueryShape::CountedRows, Some(3), None),
+                    (QueryShape::FullRows, Some(3), None),
+                    (QueryShape::FullRows, Some(3), Some(true)),
+                ] {
+                    let page = InternalItemsQuery {
+                        limit,
+                        collapse_box_set_items,
+                        ..filter.clone()
+                    };
+                    let rows = async |query: QueryBuilder<'static>| {
+                        let rows = query.build().fetch_all(db.pool()).await.expect("rows");
+                        let id = |row: &sql::Row| row.get::<String, _>("Id");
+                        rows.iter().map(id).collect::<Vec<_>>()
+                    };
+                    let listed = build_query_on(Backend::Postgres, &page, shape);
+                    let subqueries = build_query(&page, shape);
+                    assert_eq!(
+                        rows(listed).await,
+                        rows(subqueries).await,
+                        "{case}, {shape:?}"
+                    );
+                }
+                let mut subqueries = QueryBuilder::new(
+                    r#"SELECT COUNT(*) FROM "BaseItems" AS bi WHERE bi."Id" <> "#,
+                );
+                subqueries.push_bind(PLACEHOLDER_ID);
+                append_predicates(&mut subqueries, &filter);
+                let count = async |query: QueryBuilder<'static>| {
+                    let count = query.build_query_scalar::<i64>().fetch_one(db.pool());
+                    count.await.expect("a count")
+                };
+                let listed = build_query_on(Backend::Postgres, &filter, QueryShape::Count);
+                assert_eq!(count(listed).await, count(subqueries).await, "{case}");
+            }
+        }
+    }
+}
+
+mod postgres {
+    use ferrofin_db::test_support::postgres::{TestServer, generic_plan, plan};
+
+    use super::*;
+
+    /// PostgreSQL makes each list of the user's history once for a statement, however
+    /// often it asks for it, and the `IsPlayed` filter reads the alternate versions for
+    /// nothing else. A resume query finds the other versions of an item by its key. Both
+    /// hold in the plan for the statement's own binds and in the one for any.
+    #[tokio::test]
+    async fn a_statement_lists_the_history_once() {
+        let Some(server) = TestServer::from_env() else {
+            return;
+        };
+        let database = server.migrated().await;
+        let db = database.open().await;
+        let user = seed_user_with_defaults(&db, Uuid::new_v4()).await;
+        database
+            .execute(
+                r#"INSERT INTO "BaseItems" ("Id", "Type", "Name", "SortName", "IsFolder", "IsInMixedFolder",
+                       "IsLocked", "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem")
+                   SELECT gen_random_uuid()::text, 'MediaBrowser.Controller.Entities.Movies.Movie',
+                       'Film ' || n, 'film ' || n, false, false, false, true, false, false, false
+                   FROM generate_series(1, 5000) AS n;
+                   INSERT INTO "UserData" ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
+                       "PlaybackPositionTicks", "Played")
+                   SELECT "Id", (SELECT "Id" FROM "Users"), "Id", false, 1, 0, true
+                   FROM "BaseItems" WHERE "Name" LIKE 'Film %5%';
+                   ANALYZE"#,
+            )
+            .await;
+        for (is_played, is_resumable) in [
+            (Some(true), None),
+            (Some(false), None),
+            (None, Some(true)),
+            (Some(false), Some(true)),
+        ] {
+            for kinds in [
+                vec![],
+                vec![BaseItemKind::Movie],
+                vec![BaseItemKind::Series],
+            ] {
+                for shape in [
+                    QueryShape::FullRows,
+                    QueryShape::CountedRows,
+                    QueryShape::Count,
+                ] {
+                    let filter = InternalItemsQuery {
+                        is_played,
+                        is_resumable,
+                        include_item_types: kinds.clone(),
+                        limit: Some(50),
+                        ..query(&user, BaseItemKind::Movie)
+                    };
+                    let statement = || build_query_on(db.backend(), &filter, shape).build();
+                    let of_these = plan(db.pool(), statement()).await;
+                    let of_any = generic_plan(db.pool(), statement()).await;
+                    for plan in [of_these, of_any] {
+                        let case = format!(
+                            "{is_played:?}, {is_resumable:?}, {kinds:?}, {shape:?}: {plan:#?}"
+                        );
+                        let lines =
+                            |end: &str| plan.iter().filter(|line| line.ends_with(end)).count();
+                        assert_eq!(lines("CTE played_groups"), 1, "{case}");
+                        assert_eq!(
+                            lines("CTE progress"),
+                            usize::from(is_resumable.is_some()),
+                            "{case}"
+                        );
+                        let versions = if is_resumable.is_some() {
+                            r#"Index Cond: ("PrimaryVersionId" = COALESCE(bi."PrimaryVersionId", bi."Id"))"#
+                        } else {
+                            r#" on "BaseItems" v"#
+                        };
+                        let versions = plan.iter().filter(|line| line.contains(versions));
+                        assert_eq!(versions.count(), 1, "{case}");
+                    }
+                }
+            }
+        }
+        db.close().await;
+    }
 }

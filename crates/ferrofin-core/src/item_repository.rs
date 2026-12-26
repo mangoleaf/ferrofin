@@ -48,8 +48,8 @@ use crate::item_visibility::ItemVisibility;
 use crate::kinds::is_video;
 use crate::translate_query::{
     PAGE_TOTAL, PLACEHOLDER_ID, QueryShape, append_name_ranges, append_predicates,
-    build_latest_music_albums_query, build_query, media_type_name, non_blank, page_carries_total,
-    pages_movie_keys, push_in_list, to_guid_strings,
+    build_latest_music_albums_query, build_query_on, media_type_name, non_blank,
+    page_carries_total, pages_movie_keys, push_in_list, to_guid_strings,
 };
 use crate::user_entity_ext::{cached_guid_preference, cached_permission, live_tv_enabled_for};
 use crate::virtual_paths::VirtualPathExpander;
@@ -945,7 +945,7 @@ impl FerrofinItemRepository {
         filter: &InternalItemsQuery,
     ) -> Result<Vec<BaseItemEntity>, ServiceError> {
         let matching = folder_sql_order_query(&rows, filter);
-        let order: Vec<String> = build_query(&matching, QueryShape::IdsOnly)
+        let order: Vec<String> = build_query_on(self.db.backend(), &matching, QueryShape::IdsOnly)
             .build_query_scalar::<String>()
             .fetch_all(self.db.pool())
             .await
@@ -1974,7 +1974,7 @@ impl FerrofinItemRepository {
             limit: None,
             ..filter.clone()
         };
-        let qb = build_query(&unpaged, QueryShape::IdsOnly);
+        let qb = build_query_on(self.db.backend(), &unpaged, QueryShape::IdsOnly);
         let ids: Vec<Uuid> = qb
             .build_query_scalar::<String>()
             .fetch_all(self.db.pool())
@@ -2031,7 +2031,7 @@ impl FerrofinItemRepository {
         filter: &InternalItemsQuery,
         shape: QueryShape,
     ) -> Result<Vec<BaseItemEntity>, ServiceError> {
-        let qb = build_query(filter, shape);
+        let qb = build_query_on(self.db.backend(), filter, shape);
         let rows = if shape == QueryShape::EpisodeOrder {
             qb.build_query_as::<EpisodeOrderRow>()
                 .fetch_all(self.db.pool())
@@ -2066,7 +2066,7 @@ impl FerrofinItemRepository {
                 .await?;
             return Ok((rows, None));
         }
-        let qb = build_query(filter, QueryShape::CountedRows);
+        let qb = build_query_on(self.db.backend(), filter, QueryShape::CountedRows);
         let rows = qb.build().fetch_all(self.db.pool()).await.map_err(db_err)?;
         let total = rows
             .first()
@@ -2116,7 +2116,7 @@ impl FerrofinItemRepository {
                 filter,
             )));
         }
-        let qb = build_query(filter, QueryShape::IdAndCleanName);
+        let qb = build_query_on(self.db.backend(), filter, QueryShape::IdAndCleanName);
         qb.build_query_as::<(String, Option<String>)>()
             .fetch_all(self.db.pool())
             .await
@@ -2139,7 +2139,7 @@ impl FerrofinItemRepository {
         if let Some(window) = window {
             return Ok(sql_page(window, filter));
         }
-        let qb = build_query(filter, QueryShape::IdsOnly);
+        let qb = build_query_on(self.db.backend(), filter, QueryShape::IdsOnly);
         let ids: Vec<String> = qb
             .build_query_scalar::<String>()
             .fetch_all(self.db.pool())
@@ -2154,7 +2154,7 @@ impl FerrofinItemRepository {
     /// Its one caller — `get_items` — resolves once for both the page and the
     /// count, so there is no resolving wrapper here to tempt a second lookup.
     async fn fetch_count_resolved(&self, filter: &InternalItemsQuery) -> Result<i32, ServiceError> {
-        let qb = build_query(filter, QueryShape::GroupedCount);
+        let qb = build_query_on(self.db.backend(), filter, QueryShape::GroupedCount);
         let count: i64 = qb
             .build_query_scalar::<i64>()
             .fetch_one(self.db.pool())
@@ -5786,6 +5786,7 @@ mod tests {
         seed_top_parented_item, seed_user, seed_user_data, seed_user_with_defaults, set_clean_name,
         test_db,
     };
+    use crate::translate_query::build_query;
     use ferrofin_db::Database;
     use ferrofin_model::data::BaseItemKind;
     use ferrofin_model::entities::ExtraType;
@@ -6325,6 +6326,83 @@ mod tests {
         );
     }
 
+    /// SQLite refuses a statement that has opened 1,000 tables, and writes a list
+    /// out again wherever it is read. A collapse of the favourites that a user under
+    /// every parental restriction has played and can resume stays below that
+    /// (gl-2342).
+    #[tokio::test]
+    async fn a_restricted_users_collapse_opens_few_enough_tables() {
+        let db = test_db().await;
+        let (library, movie, set) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let kind = BaseItemKind::CollectionFolder;
+        seed_folder_item(&db, library, kind, "Library", None).await;
+        seed_top_parented_item(&db, movie, BaseItemKind::Movie, "Movie", library).await;
+        seed_folder_item(&db, set, BaseItemKind::BoxSet, "Set", None).await;
+        sql::query(r#"INSERT INTO "LinkedChildren" ("ParentId", "ChildId", "ChildType", "SortOrder") VALUES (?, ?, 0, 0)"#)
+            .bind(guid_to_db(set))
+            .bind(guid_to_db(movie))
+            .execute(db.writer())
+            .await
+            .expect("link");
+        seed_item_value(&db, movie, ItemValueType::Tags, "allowed").await;
+        let mut user = seed_user(&db, Uuid::new_v4()).await;
+        user.max_parental_rating_score = Some(10);
+        let user_id = Uuid::parse_str(&user.id).expect("user id");
+        seed_user_data(&db, user_id, movie, true, None).await;
+        sql::query(r#"UPDATE "UserData" SET "PlaybackPositionTicks" = 1, "IsFavorite" = 1"#)
+            .execute(db.writer())
+            .await
+            .expect("progress");
+        let query = InternalItemsQuery {
+            user: Some(Arc::new(user)),
+            user_has_content_restrictions: true,
+            exclude_inherited_tags: vec!["blocked".to_owned()],
+            include_inherited_tags: vec!["allowed".to_owned()],
+            top_parent_ids: vec![library, Uuid::new_v4()],
+            is_played: Some(true),
+            is_resumable: Some(true),
+            is_favorite: Some(true),
+            collapse_box_set_items: Some(true),
+            limit: Some(25),
+            ..Default::default()
+        };
+        for types in [Vec::new(), vec![BaseItemKind::Movie]] {
+            for (is_played, expected) in [(true, vec![guid_to_db(set)]), (false, Vec::new())] {
+                let page = repo(&db)
+                    .get_items(&InternalItemsQuery {
+                        is_played: Some(is_played),
+                        collapse_box_set_item_types: types.clone(),
+                        ..query.clone()
+                    })
+                    .await
+                    .expect("few enough tables");
+                let ids: Vec<String> = page.items.into_iter().map(|item| item.id).collect();
+                assert_eq!(ids, expected, "{types:?}, played {is_played}");
+            }
+        }
+        // With the other boxes for films in the web client's filter dialog ticked as well.
+        let page = repo(&db)
+            .get_items(&InternalItemsQuery {
+                has_subtitles: Some(true),
+                has_trailer: Some(true),
+                has_special_feature: Some(true),
+                has_theme_song: Some(true),
+                has_theme_video: Some(true),
+                is_hd: Some(true),
+                is_4k: Some(true),
+                is_3d: Some(true),
+                video_types: vec![ferrofin_model::entities::VideoType::BluRay],
+                genres: vec!["Drama".to_owned()],
+                official_ratings: vec!["PG".to_owned()],
+                tags: vec!["allowed".to_owned()],
+                years: vec![2001],
+                ..query
+            })
+            .await
+            .expect("few enough tables");
+        assert!(page.items.is_empty(), "{:?}", page.items);
+    }
+
     #[rstest::rstest]
     #[case("own")]
     #[case("series")]
@@ -6450,6 +6528,9 @@ mod tests {
     /// closure by `ItemId` — never a scan of every leaf or every closure row.
     /// The same list, each leaf's closure read by its key, also feeds the
     /// statement's candidates (`push_resume_candidates`).
+    ///
+    /// Changed for gl-2337: the played version groups and the started items are
+    /// lists the statement makes once (`push_history_lists`) and then scans.
     #[tokio::test]
     async fn resumable_played_arm_drives_from_the_played_leaf_list() {
         let db = test_db().await;
@@ -6492,9 +6573,18 @@ mod tests {
         );
         assert!(
             plan.iter().all(|d| !d.starts_with("SCAN")
-                || matches!(d.as_str(), "SCAN pl" | "SCAN listed" | "SCAN resumed")),
+                || matches!(d.as_str(), "SCAN pl" | "SCAN listed" | "SCAN resumed")
+                || matches!(d.as_str(), "SCAN played_groups" | "SCAN progress")),
             "{plan:#?}"
         );
+        for list in ["played_groups", "progress"] {
+            let made = format!("MATERIALIZE {list}");
+            assert_eq!(
+                plan.iter().filter(|d| **d == made).count(),
+                1,
+                "{list} is made once: {plan:#?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -13982,7 +14072,12 @@ mod tests {
 
     /// Gives `user` a playback position on `item`, which is what makes a row
     /// resumable.
-    async fn set_playback_position(db: &Database, item: Uuid, user_id: &str, ticks: i64) {
+    pub(super) async fn set_playback_position(
+        db: &Database,
+        item: Uuid,
+        user_id: &str,
+        ticks: i64,
+    ) {
         sql::query(
             r#"INSERT INTO "UserData"
                ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",

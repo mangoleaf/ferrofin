@@ -39,7 +39,7 @@ use ferrofin_util::sort_name::create_sort_name;
 use ferrofin_util::string_extensions::{lower_invariant, remove_diacritics};
 
 use ferrofin_db::enums::{ItemValueType, LinkedChildType, MediaStreamTypeEntity};
-use ferrofin_db::sql::{Bind, QueryBuilder};
+use ferrofin_db::sql::{Backend, Bind, QueryBuilder};
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::SortOrder;
@@ -289,6 +289,12 @@ pub(crate) fn build_folder_children_query(
     qb
 }
 
+/// [`build_query_on`] for SQLite. For tests: the server passes the database it runs on.
+#[must_use]
+pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuilder<'static> {
+    build_query_on(Backend::Sqlite, filter, shape)
+}
+
 /// Builds the full translated statement for `filter` in the requested shape.
 ///
 /// The returned [`QueryBuilder`] is ready to `.build_query_as()` /
@@ -297,13 +303,20 @@ pub(crate) fn build_folder_children_query(
 /// [`QueryShape::IdsOnly`], [`QueryShape::IdAndCleanName`] and
 /// [`QueryShape::EpisodeOrder`]; the count shapes stop after the `WHERE`
 /// clause.
+///
+/// `backend` is the database the statement runs on. Only the text of the `IsPlayed`
+/// filter depends on it ([`start_statement`]).
 #[must_use]
 #[allow(clippy::too_many_lines)] // every shape's statement, in the statement's order
-pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuilder<'static> {
+pub fn build_query_on(
+    backend: Backend,
+    filter: &InternalItemsQuery,
+    shape: QueryShape,
+) -> QueryBuilder<'static> {
     if filter.collapse_box_set_items == Some(true)
         && !matches!(shape, QueryShape::Count | QueryShape::TypeCounts)
     {
-        return build_box_set_query(filter, shape);
+        return build_box_set_query(backend, filter, shape);
     }
     let page_movie_keys =
         matches!(shape, QueryShape::FullRows | QueryShape::CountedRows) && pages_movie_keys(filter);
@@ -352,7 +365,7 @@ pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuild
         QueryShape::TypeCounts => r#"SELECT bi."Type", COUNT(*)"#,
         QueryShape::EpisodeOrder => EPISODE_ORDER_SELECT,
     };
-    let mut qb = QueryBuilder::new(select);
+    let (mut qb, history) = start_statement(backend, filter, select);
     if keys_page {
         // As wide as `bi.*`: see [`BASE_ITEMS_COLUMNS`].
         for _ in 1..BASE_ITEMS_COLUMNS {
@@ -386,7 +399,7 @@ pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuild
         qb.push(r#" FROM (SELECT 1 FROM "BaseItems" m WHERE "#);
         push_in_list(&mut qb, r#"m."MediaType""#, &media_type_names(filter));
         qb.push(r#" LIMIT 1) AS has_media CROSS JOIN (SELECT DISTINCT "ItemId" FROM "#);
-        push_in_progress_ids(&mut qb, &uid);
+        push_in_progress_ids(&mut qb, &uid, history);
         qb.push(
             r#") AS resumed
             CROSS JOIN "BaseItems" AS bi INDEXED BY "sqlite_autoindex_BaseItems_1"
@@ -399,7 +412,7 @@ pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuild
         // which of them match. Left to itself the planner walks every item of
         // the libraries (the same `OR`), and a counted page walks them twice.
         qb.push(" FROM ");
-        push_resume_candidates(&mut qb, uid);
+        push_resume_candidates(&mut qb, uid, history);
         qb.push(
             r#" AS resumed
             CROSS JOIN "BaseItems" AS bi INDEXED BY "sqlite_autoindex_BaseItems_1"
@@ -412,7 +425,7 @@ pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuild
     if page_movie_keys {
         // The grouping itself, not [`push_group_head`]'s `Id IN (…)` of it.
         qb.push(r#"bi."Id" <> "#).push_bind(PLACEHOLDER_ID);
-        append_predicates(&mut qb, filter);
+        append_predicates_with(&mut qb, filter, history);
         // `AS bi`: the names [`append_order_by`] sorts by, over a subquery
         // the planner flattens away, so that `SCAN bi` in a plan still means
         // a scan of `BaseItems` (what the plan tests refuse).
@@ -429,17 +442,17 @@ pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuild
         // representative is one existing row of its own, so the groups number
         // what [`QueryShape::GroupedCount`] counts.
         qb.push(r#"bi."Id" <> "#).push_bind(PLACEHOLDER_ID);
-        append_predicates(&mut qb, filter);
+        append_predicates_with(&mut qb, filter, history);
         qb.push(r#" GROUP BY bi."PresentationUniqueKey") SELECT bi.*, (SELECT COUNT(*) FROM page_reps) AS ""#)
             .push(PAGE_TOTAL)
             .push(r#"" FROM "BaseItems" AS bi WHERE bi."Id" IN (SELECT "rep" FROM page_reps)"#);
     } else if groups {
         push_group_head(&mut qb);
-        append_predicates(&mut qb, filter);
+        append_predicates_with(&mut qb, filter, history);
         push_group_tail(&mut qb);
     } else {
         qb.push(r#"bi."Id" <> "#).push_bind(PLACEHOLDER_ID);
-        append_predicates(&mut qb, filter);
+        append_predicates_with(&mut qb, filter, history);
     }
 
     match shape {
@@ -927,6 +940,7 @@ fn append_predicates_played_per_row(qb: &mut QueryBuilder<'_>, filter: &Internal
             filter,
             want,
             push_leaf_is_played_per_row,
+            History::Subqueries,
         );
     }
 }
@@ -1342,12 +1356,22 @@ fn push_rating_limit(qb: &mut QueryBuilder<'_>, alias: &str, score: i64, subscor
         .push_bind(subscore).push("))");
 }
 
+/// Appends every `AND <predicate>` clause derived from the filter, for a statement that
+/// has no lists of the user's history.
+pub(crate) fn append_predicates(qb: &mut QueryBuilder<'_>, filter: &InternalItemsQuery) {
+    append_predicates_with(qb, filter, History::Subqueries);
+}
+
 /// Appends every `AND <predicate>` clause derived from the filter.
 ///
 /// Each block mirrors one C# `if (filter.X …) baseQuery = baseQuery.Where(…)`.
 /// Split out so [`build_query`] and the count path share the exact same WHERE.
 #[allow(clippy::too_many_lines)]
-pub(crate) fn append_predicates(qb: &mut QueryBuilder<'_>, filter: &InternalItemsQuery) {
+fn append_predicates_with(
+    qb: &mut QueryBuilder<'_>,
+    filter: &InternalItemsQuery,
+    history: History,
+) {
     // Divergence (owner decision 2026-10-31, gl-954): upstream's
     // `HasParentalRating == true` arm (`TranslateQuery.cs:709-720`) skips
     // `BlockUnratedItems`, so one request parameter switched a user's unrated
@@ -1595,7 +1619,7 @@ pub(crate) fn append_predicates(qb: &mut QueryBuilder<'_>, filter: &InternalItem
 
     append_name_predicates(qb, filter, &tags, &exclude_tags);
 
-    append_user_data_predicates(qb, filter);
+    append_user_data_predicates(qb, filter, history);
     append_media_attribute_predicates(qb, filter);
     append_stream_language_predicates(qb, filter);
     append_item_value_predicates(qb, filter, &tags, &exclude_tags);
@@ -2422,68 +2446,58 @@ pub(crate) fn push_name_starts_with(qb: &mut QueryBuilder<'_>, prefix: &str) {
 
 /// Keep substitution inside SQL: collapsing precedes sorting, counting and
 /// paging, and can return a collection stored outside the queried library.
-fn build_box_set_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuilder<'static> {
-    let mut qb = QueryBuilder::new(
+fn build_box_set_query(
+    backend: Backend,
+    filter: &InternalItemsQuery,
+    shape: QueryShape,
+) -> QueryBuilder<'static> {
+    let (mut qb, history) = start_statement(
+        backend,
+        filter,
         r#"WITH candidate_ids AS MATERIALIZED (
         SELECT bi."Id" FROM "BaseItems" bi WHERE "#,
     );
     if group_by_presentation_unique_key(filter) {
         push_group_head(&mut qb);
-        append_predicates(&mut qb, filter);
+        append_predicates_with(&mut qb, filter, history);
         push_group_tail(&mut qb);
     } else {
         qb.push(r#"bi."Id" <> "#).push_bind(PLACEHOLDER_ID);
-        append_predicates(&mut qb, filter);
+        append_predicates_with(&mut qb, filter, history);
     }
+    let box_set = stored_type_name(BaseItemKind::BoxSet).expect("box set type");
+    // The candidates are read once: SQLite writes a list out again wherever it is
+    // read, and refuses a statement that has opened 1,000 tables (gl-2342).
+    // `collapsed_ids` names a set once for each of its members, so it is only read
+    // with `IN`.
     qb.push(
-        r#"), collapsible_ids AS MATERIALIZED (
-        SELECT bi."Id" FROM "BaseItems" bi JOIN candidate_ids c ON c."Id" = bi."Id" WHERE "#,
-    );
-    let all_types = filter.collapse_box_set_item_types.is_empty();
-    if all_types {
-        qb.push("1 = 1");
-    } else {
-        let types: Vec<_> = filter
-            .collapse_box_set_item_types
-            .iter()
-            .filter_map(|kind| stored_type_name(*kind))
-            .collect();
-        if types.is_empty() {
-            qb.push("0 = 1");
-        } else {
-            qb.push(r#"bi."Type" IN ("#);
-            let mut separated = qb.separated(", ");
-            for kind in types {
-                separated.push_bind(kind);
-            }
-            qb.push(")");
-        }
-    }
-    qb.push(
-        r#"), box_set_links AS MATERIALIZED (
-        SELECT DISTINCT lc."ChildId", lc."ParentId" FROM "LinkedChildren" lc
-        JOIN "BaseItems" parent ON parent."Id" = lc."ParentId"
-        JOIN candidate_ids c ON c."Id" = lc."ChildId"
-        WHERE lc."ChildType" = 0 AND parent."Type" = "#,
+        r#"), collapsed_ids AS MATERIALIZED (
+        SELECT COALESCE(link."ParentId", bi."Id") AS "Id" FROM candidate_ids c
+        JOIN "BaseItems" bi ON bi."Id" = c."Id"
+        LEFT JOIN "LinkedChildren" link ON link."ChildId" = bi."Id" AND link."ChildType" = 0
+            AND EXISTS (SELECT 1 FROM "BaseItems" parent
+                WHERE parent."Id" = link."ParentId" AND parent."Type" = "#,
     )
-    .push_bind(stored_type_name(BaseItemKind::BoxSet).expect("box set type"));
-    qb.push(
-        r#"), collapsed_ids AS (
-        SELECT bi."Id" FROM "BaseItems" bi JOIN candidate_ids c ON c."Id" = bi."Id" WHERE "#,
-    );
+    .push_bind(box_set)
+    .push(")");
+    let types: Vec<_> = filter
+        .collapse_box_set_item_types
+        .iter()
+        .filter_map(|kind| stored_type_name(*kind))
+        .collect();
+    let all_types = filter.collapse_box_set_item_types.is_empty();
     if !all_types {
-        qb.push(r#"bi."Id" NOT IN (SELECT "Id" FROM collapsible_ids) OR ("#);
+        qb.push(" AND ");
+        push_in_list(&mut qb, r#"bi."Type""#, &types);
     }
-    qb.push(r#"bi."Type" <> "#)
-        .push_bind(stored_type_name(BaseItemKind::BoxSet).expect("box set type"))
-        .push(r#" AND bi."Id" NOT IN (SELECT "ChildId" FROM box_set_links)"#);
+    qb.push(r#" WHERE link."ParentId" IS NOT NULL OR bi."Type" <> "#)
+        .push_bind(box_set);
     if !all_types {
+        qb.push(" OR NOT (");
+        push_in_list(&mut qb, r#"bi."Type""#, &types);
         qb.push(")");
     }
-    qb.push(
-        r#" UNION SELECT links."ParentId" FROM box_set_links links
-        JOIN collapsible_ids c ON c."Id" = links."ChildId") "#,
-    );
+    qb.push(") ");
     qb.push(match shape {
         QueryShape::FullRows | QueryShape::CountedRows => "SELECT bi.*",
         QueryShape::IdsOnly => r#"SELECT bi."Id""#,
@@ -2934,7 +2948,11 @@ fn push_primary_versions_matching(
 /// `IsPlayed` is [`push_is_played`]: a leaf's own state, a folder's roll-up.
 /// A query for listed ids tests each leaf by itself
 /// ([`push_leaf_is_played_per_row`]).
-fn append_user_data_predicates(qb: &mut QueryBuilder<'_>, filter: &InternalItemsQuery) {
+fn append_user_data_predicates(
+    qb: &mut QueryBuilder<'_>,
+    filter: &InternalItemsQuery,
+    history: History,
+) {
     let Some(user_id) = filter.user_id() else {
         return;
     };
@@ -2952,16 +2970,68 @@ fn append_user_data_predicates(qb: &mut QueryBuilder<'_>, filter: &InternalItems
         push_user_data_exists(qb, &uid, r#"ud."Rating" >= 6.5"#, want);
     }
     if let Some(want) = filter.is_played {
-        let leaf = if filter.item_ids.is_empty() {
-            push_leaf_is_played
-        } else {
-            push_leaf_is_played_per_row
+        let leaf = |qb: &mut QueryBuilder<'_>, alias: &str, uid: &str| {
+            if filter.item_ids.is_empty() {
+                push_leaf_is_played(qb, alias, uid, history);
+            } else {
+                push_leaf_is_played_per_row(qb, alias, uid);
+            }
         };
-        push_is_played_filter(qb, &uid, filter, want, leaf);
+        push_is_played_filter(qb, &uid, filter, want, leaf, history);
     }
     if let Some(want) = filter.is_resumable {
-        push_resumable_predicate(qb, &uid, want, filter);
+        push_resumable_predicate(qb, &uid, want, filter, history);
     }
+}
+
+/// How a statement reads what the user's history says about versions and started items.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum History {
+    /// By a subquery at each place that asks for it.
+    Subqueries,
+    /// From the lists it starts with ([`push_history_lists`]).
+    Lists,
+}
+
+/// `select` as the start of a statement, after the lists of the user's history where
+/// `filter` asks for it more than once: `IsResumable` true, and on PostgreSQL `IsPlayed`
+/// too, which asks up to eight times. SQLite's `IsPlayed` keeps its subqueries (owner
+/// decision 2026-12-26). A query for listed ids tests each item's played state by itself
+/// ([`push_leaf_is_played_per_row`]).
+fn start_statement(
+    backend: Backend,
+    filter: &InternalItemsQuery,
+    select: &str,
+) -> (QueryBuilder<'static>, History) {
+    let lists_played =
+        backend == Backend::Postgres && filter.is_played.is_some() && filter.item_ids.is_empty();
+    let user_id = filter
+        .user_id()
+        .filter(|_| lists_played || filter.is_resumable == Some(true));
+    let Some(user_id) = user_id else {
+        return (QueryBuilder::new(select), History::Subqueries);
+    };
+    let mut qb = QueryBuilder::new("WITH ");
+    push_history_lists(&mut qb, &guid_to_db(user_id));
+    match select.strip_prefix("WITH ") {
+        Some(own_lists) => qb.push(", ").push(own_lists),
+        None => qb.push(" ").push(select),
+    };
+    (qb, History::Lists)
+}
+
+/// The lists a statement asks for again and again, each made once: the ids of
+/// [`push_played_groups`] (`played_groups`) and of [`push_in_progress_ids`]
+/// (`progress`). Neither holds a NULL: `NOT IN` a list with one is true of no row.
+///
+/// The user's own played rows are not a third one. They are read from an index, and
+/// PostgreSQL knows their number but not a list's: with 7,700 of them, 16 clients wait
+/// 29 ms instead of 22 for the films they can resume.
+fn push_history_lists(qb: &mut QueryBuilder<'_>, uid: &str) {
+    qb.push(r#""played_groups"("PrimaryVersionId") AS MATERIALIZED "#);
+    push_played_groups(qb, uid, History::Subqueries);
+    qb.push(r#", "progress"("ItemId") AS MATERIALIZED "#);
+    push_in_progress_ids(qb, uid, History::Subqueries);
 }
 
 /// v12.2 `BuildIsPlayedFilter` (`TranslateQuery.cs:38-48`) on the row
@@ -2982,7 +3052,14 @@ pub(crate) fn push_is_played(
     user_id: &str,
     filter: &InternalItemsQuery,
 ) {
-    push_is_played_with(qb, alias, user_id, filter, push_leaf_is_played);
+    push_is_played_with(
+        qb,
+        alias,
+        user_id,
+        filter,
+        |qb, alias, uid| push_leaf_is_played(qb, alias, uid, History::Subqueries),
+        History::Subqueries,
+    );
 }
 
 /// The `IsPlayed` filter on `bi`: [`push_is_played_with`], or its negation.
@@ -2998,27 +3075,29 @@ fn push_is_played_filter(
     user_id: &str,
     filter: &InternalItemsQuery,
     want: bool,
-    leaf: fn(&mut QueryBuilder<'_>, &str, &str),
+    leaf: impl Fn(&mut QueryBuilder<'_>, &str, &str),
+    history: History,
 ) {
     qb.push(if want { " AND " } else { " AND NOT " });
     if !want && filter.is_folder == Some(false) {
         leaf(qb, "bi", user_id);
     } else {
-        push_is_played_with(qb, "bi", user_id, filter, leaf);
+        push_is_played_with(qb, "bi", user_id, filter, leaf, history);
     }
 }
 
-/// [`push_is_played`] with `leaf` testing a leaf's own state:
-/// [`push_leaf_is_played`] or [`push_leaf_is_played_per_row`], the same rule.
+/// [`push_is_played`] with `leaf` testing a leaf's own state, and `history` the
+/// leaves below a folder.
 fn push_is_played_with(
     qb: &mut QueryBuilder<'_>,
     alias: &str,
     user_id: &str,
     filter: &InternalItemsQuery,
-    leaf: fn(&mut QueryBuilder<'_>, &str, &str),
+    leaf: impl Fn(&mut QueryBuilder<'_>, &str, &str),
+    history: History,
 ) {
     qb.push(format!(r#"((+{alias}."IsFolder" = 1 AND NOT "#));
-    push_has_unplayed_leaf(qb, alias, user_id, filter);
+    push_has_unplayed_leaf(qb, alias, user_id, filter, history);
     qb.push(format!(r#") OR (+{alias}."IsFolder" = 0 AND "#));
     leaf(qb, alias, user_id);
     qb.push("))");
@@ -3033,24 +3112,28 @@ fn push_is_played_with(
 /// [`push_user_data_exists`]: each list is materialized once per statement.
 /// [`push_leaf_is_played_per_row`] tests the same rule one row at a time; a
 /// change to the rule changes both.
-fn push_leaf_is_played(qb: &mut QueryBuilder<'_>, alias: &str, user_id: &str) {
+fn push_leaf_is_played(qb: &mut QueryBuilder<'_>, alias: &str, user_id: &str, history: History) {
     qb.push(format!(
         r#"({alias}."Id" IN (SELECT ud."ItemId" FROM "UserData" ud WHERE ud."UserId" = "#
     ))
     .push_bind(user_id.to_owned())
     .push(format!(r#" AND ud."Played" = 1) OR {alias}."Id" IN "#));
-    push_played_groups(qb, user_id);
+    push_played_groups(qb, user_id, history);
     qb.push(format!(
         r#" OR ({alias}."PrimaryVersionId" IS NOT NULL AND {alias}."PrimaryVersionId" IN "#
     ));
-    push_played_groups(qb, user_id);
+    push_played_groups(qb, user_id, history);
     qb.push("))");
 }
 
 /// `playedGroupIds` of v12 `BuildLeafIsPlayedFilter`: the primaries of every
 /// version group holding a played row of the user's, whichever version
-/// carries it.
-fn push_played_groups(qb: &mut QueryBuilder<'_>, user_id: &str) {
+/// carries it. From the statement's list where it has one.
+fn push_played_groups(qb: &mut QueryBuilder<'_>, user_id: &str, history: History) {
+    if history == History::Lists {
+        qb.push(r#"(SELECT "PrimaryVersionId" FROM "played_groups")"#);
+        return;
+    }
     qb.push(
         r#"(SELECT v."PrimaryVersionId" FROM "BaseItems" v WHERE v."PrimaryVersionId" IS NOT NULL AND "#,
     );
@@ -3144,13 +3227,13 @@ pub(crate) fn push_is_played_by(qb: &mut QueryBuilder<'_>, id: &str, user_id: &s
 /// The ids [`push_leaf_is_played`] holds for, as one uncorrelated list: the
 /// user's own played rows, the played groups' primaries, and every version of
 /// those primaries.
-fn push_played_leaf_ids(qb: &mut QueryBuilder<'_>, user_id: &str) {
+fn push_played_leaf_ids(qb: &mut QueryBuilder<'_>, user_id: &str, history: History) {
     qb.push(r#"(SELECT ud."ItemId" FROM "UserData" ud WHERE ud."UserId" = "#)
         .push_bind(user_id.to_owned())
         .push(r#" AND ud."Played" = 1 UNION SELECT g."PrimaryVersionId" FROM "#);
-    push_played_groups(qb, user_id);
+    push_played_groups(qb, user_id, history);
     qb.push(r#" g UNION SELECT v2."Id" FROM "BaseItems" v2 WHERE v2."PrimaryVersionId" IN "#);
-    push_played_groups(qb, user_id);
+    push_played_groups(qb, user_id, history);
     qb.push(")");
 }
 
@@ -3172,12 +3255,13 @@ fn push_has_unplayed_leaf(
     alias: &str,
     user_id: &str,
     filter: &InternalItemsQuery,
+    history: History,
 ) {
     let unplayed_leaf = |qb: &mut QueryBuilder<'_>| {
         qb.push(ACCESSIBLE_LEAF);
         append_parental_restrictions(qb, filter, "l");
         qb.push(" AND NOT ");
-        push_leaf_is_played(qb, "l", user_id);
+        push_leaf_is_played(qb, "l", user_id, history);
     };
     qb.push(format!(
         r#"(EXISTS (SELECT 1 FROM "AncestorIds" a
@@ -3202,11 +3286,16 @@ fn push_has_unplayed_leaf(
 }
 
 /// The in-progress `UserData` rows of the user: `PlaybackPositionTicks > 0`
-/// (v12 `TranslateQuery.cs:558-559`, `inProgress`). Emitted as an
+/// (v12 `TranslateQuery.cs:558-559`, `inProgress`). Read from the statement's
+/// list where it has one ([`push_history_lists`]), otherwise emitted as an
 /// uncorrelated `SELECT` so SQLite materializes the user's list once and
 /// drives the outer query through the `BaseItems` primary key — the IN form
 /// [`push_user_data_exists`] measures at 105× the correlated `EXISTS`.
-fn push_in_progress_ids(qb: &mut QueryBuilder<'_>, uid: &str) {
+fn push_in_progress_ids(qb: &mut QueryBuilder<'_>, uid: &str, history: History) {
+    if history == History::Lists {
+        qb.push(r#"(SELECT "ItemId" FROM "progress")"#);
+        return;
+    }
     qb.push(r#"(SELECT ud."ItemId" FROM "UserData" ud WHERE ud."UserId" = "#)
         .push_bind(uid.to_owned())
         .push(r#" AND ud."PlaybackPositionTicks" > 0)"#);
@@ -3226,13 +3315,13 @@ fn push_in_progress_ids(qb: &mut QueryBuilder<'_>, uid: &str) {
 /// parent of every leaf, where `DISTINCT` drops a duplicate as it is read
 /// (for a 4,889-row history the statement takes 2.6 ms with `UNION`, 2.2 with
 /// `DISTINCT`).
-fn push_resume_candidates(qb: &mut QueryBuilder<'_>, uid: &str) {
+fn push_resume_candidates(qb: &mut QueryBuilder<'_>, uid: &str, history: History) {
     qb.push(r#"(SELECT DISTINCT "ItemId" FROM (SELECT ip."ItemId" FROM "#);
-    push_in_progress_ids(qb, uid);
+    push_in_progress_ids(qb, uid, history);
     qb.push(r#" ip UNION ALL SELECT a."ParentItemId" FROM "#);
-    push_in_progress_ids(qb, uid);
+    push_in_progress_ids(qb, uid, history);
     qb.push(r#" ip CROSS JOIN "AncestorIds" a ON a."ItemId" = ip."ItemId" UNION ALL SELECT a."ParentItemId" FROM "#);
-    push_played_leaf_ids(qb, uid);
+    push_played_leaf_ids(qb, uid, history);
     qb.push(r#" pl CROSS JOIN "AncestorIds" a ON a."ItemId" = pl."ItemId") listed)"#);
 }
 
@@ -3296,7 +3385,12 @@ fn push_folders_with_leaf(
 /// in-progress check ([`COUNTABLE_LEAF`], `includeOwnedItems: true`); towards
 /// the played/unplayed one ([`ACCESSIBLE_LEAF`]) only a version whose primary
 /// is not in its library does.
-fn push_folder_is_resumable(qb: &mut QueryBuilder<'_>, uid: &str, filter: &InternalItemsQuery) {
+fn push_folder_is_resumable(
+    qb: &mut QueryBuilder<'_>,
+    uid: &str,
+    filter: &InternalItemsQuery,
+    history: History,
+) {
     // `_resumableFolderKinds` (v12 `BaseItemRepository.cs:66-72`): "the only
     // folder kinds whose children form a single viewing sequence, so playback
     // progress on a child rolls up to them".
@@ -3322,7 +3416,7 @@ fn push_folder_is_resumable(qb: &mut QueryBuilder<'_>, uid: &str, filter: &Inter
     // through the leaf's primary key, then its closure; as an `IN` test the
     // planner walks every leaf in the library (`IsFolder=?`) instead.
     qb.push(r#"bi."Id" IN (SELECT a."ParentItemId" FROM "#);
-    push_played_leaf_ids(qb, uid);
+    push_played_leaf_ids(qb, uid, history);
     qb.push(
         r#" pl CROSS JOIN "BaseItems" l ON l."Id" = pl."ItemId"
             CROSS JOIN "AncestorIds" a ON a."ItemId" = l."Id"
@@ -3348,7 +3442,7 @@ fn push_folder_is_resumable(qb: &mut QueryBuilder<'_>, uid: &str, filter: &Inter
     .push(ACCESSIBLE_LEAF);
     append_parental_restrictions(qb, filter, "l");
     qb.push(" AND NOT ");
-    push_leaf_is_played(qb, "l", uid);
+    push_leaf_is_played(qb, "l", uid, history);
     qb.push("))))");
 }
 
@@ -3373,19 +3467,21 @@ fn push_folder_is_resumable(qb: &mut QueryBuilder<'_>, uid: &str, filter: &Inter
 /// every library in scope. ([`build_query`] reads a `want == true` page with
 /// a user from its candidates instead, so the pin on that arm serves the
 /// statements built elsewhere from [`append_predicates`].) The `want == true`
-/// dedupe term needs none: its other disjuncts are not indexable, so it can
-/// never become an index OR.
+/// dedupe term needs none: its other disjuncts on `bi` are not indexable, so
+/// it can never become an index OR. (The one inside it, over the versions `s`,
+/// is meant to be.)
 fn push_resumable_predicate(
     qb: &mut QueryBuilder<'_>,
     uid: &str,
     want: bool,
     filter: &InternalItemsQuery,
+    history: History,
 ) {
     if want {
         qb.push(r#" AND ((+bi."IsFolder" = 0 AND bi."Id" IN "#);
-        push_in_progress_ids(qb, uid);
+        push_in_progress_ids(qb, uid, history);
         qb.push(r#") OR (+bi."IsFolder" = 1 AND "#);
-        push_folder_is_resumable(qb, uid, filter);
+        push_folder_is_resumable(qb, uid, filter, history);
         qb.push("))");
         // "When several versions of the same item are in progress, keep only
         // the most recently played one, use id as tiebreaker. Only in-progress
@@ -3397,9 +3493,14 @@ fn push_resumable_predicate(
         // in no version group at all have no sibling that could eliminate
         // them, so short-circuit the scan for those." (`:586-602`)
         //
-        // The short-circuit is `IX_BaseItems_PrimaryVersionId`'s one
-        // job — partial on `PrimaryVersionId IS NOT NULL`, exactly as v12's
-        // (`BaseItemConfiguration.cs:64-68`), so it can serve nothing else.
+        // The siblings are found by their primary and by their own key, two
+        // seeks in place of upstream's `COALESCE(…) = COALESCE(…)`, which reads
+        // every started item for each version: with 787 started versions the
+        // statement takes 4 ms instead of 76 on SQLite.
+        //
+        // The short-circuit and the first of the two seeks read
+        // `IX_BaseItems_PrimaryVersionId`, partial on `PrimaryVersionId IS NOT
+        // NULL`, exactly as v12's (`BaseItemConfiguration.cs:64-68`).
         // `IS` is EF's `==` on two nullable dates (both NULL ties); `>` is
         // plain (NULL never greater). `s."Id" < bi."Id"` is `Guid.CompareTo`:
         // .NET compares the fields as unsigned in declaration order, which is
@@ -3407,8 +3508,8 @@ fn push_resumable_predicate(
         qb.push(r#" AND (bi."IsFolder" = 1"#)
             .push(r#" OR (bi."PrimaryVersionId" IS NULL AND NOT EXISTS (SELECT 1 FROM "BaseItems" x WHERE x."PrimaryVersionId" = bi."Id"))"#)
             .push(r#" OR NOT EXISTS (SELECT 1 FROM "BaseItems" s WHERE s."Id" <> bi."Id" AND s."Id" IN "#);
-        push_in_progress_ids(qb, uid);
-        qb.push(r#" AND COALESCE(s."PrimaryVersionId", s."Id") = COALESCE(bi."PrimaryVersionId", bi."Id")"#);
+        push_in_progress_ids(qb, uid, history);
+        qb.push(r#" AND (s."PrimaryVersionId" = COALESCE(bi."PrimaryVersionId", bi."Id") OR (s."PrimaryVersionId" IS NULL AND s."Id" = COALESCE(bi."PrimaryVersionId", bi."Id")))"#);
         // `inProgress.Where(u => u.ItemId == <alias>.Id).Max(u => u.LastPlayedDate)`.
         let push_max_played = |qb: &mut QueryBuilder<'_>, alias: &str| {
             qb.push(format!(
@@ -3438,7 +3539,7 @@ fn push_resumable_predicate(
         // an in-progress alternate must not resurface as its group's last
         // representative.
         qb.push(r#" AND ((+bi."IsFolder" = 1 AND NOT "#);
-        push_folder_is_resumable(qb, uid, filter);
+        push_folder_is_resumable(qb, uid, filter, history);
         qb.push(
             r#") OR (+bi."IsFolder" = 0 AND COALESCE(bi."PrimaryVersionId", bi."Id") NOT IN (SELECT COALESCE(x."PrimaryVersionId", x."Id") FROM "UserData" ud JOIN "BaseItems" x ON x."Id" = ud."ItemId" WHERE ud."UserId" = "#,
         )
@@ -5612,6 +5713,11 @@ mod tests {
     /// kinds turn the disjuncts into a `MULTI-INDEX OR` over
     /// `IX_BaseItems_TopParentId_IsFolder_…`, whose two halves are every row
     /// of every library in scope.
+    ///
+    /// Changed for gl-2337, which adds two things to a resume statement: it scans
+    /// its lists of the user's history (`push_history_lists`), and it finds the
+    /// other started versions `s` of a leaf by a `MULTI-INDEX OR` of two seeks,
+    /// where it read every started item.
     #[tokio::test]
     async fn the_resumable_filter_keeps_the_type_seek_over_three_kinds() {
         let db = crate::test_support::test_db().await;
@@ -5663,13 +5769,39 @@ mod tests {
                 }),
                 "IsResumable={want}, elsewhere={elsewhere}: {plan:#?}"
             );
+            let version_seeks = [
+                "MULTI-INDEX OR",
+                "INDEX 1",
+                "SEARCH s USING INDEX IX_BaseItems_PrimaryVersionId (PrimaryVersionId=?)",
+                "INDEX 2",
+                "SEARCH s USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)",
+            ];
+            let seeks = plan.windows(version_seeks.len());
+            let seeks = seeks.filter(|w| *w == version_seeks).count();
+            let or_plans = plan.iter().filter(|d| d.contains("MULTI-INDEX OR"));
+            assert_eq!(
+                or_plans.count(),
+                seeks,
+                "IsResumable={want}, elsewhere={elsewhere}: {plan:#?}"
+            );
+            assert_eq!(
+                seeks > 0,
+                want,
+                "IsResumable={want}, elsewhere={elsewhere}: {plan:#?}"
+            );
+            let lists = [
+                "SCAN resumed",
+                "SCAN listed",
+                "SCAN played_groups",
+                "SCAN progress",
+            ];
             assert!(
-                plan.iter().all(|d| !d.contains("MULTI-INDEX OR")
-                    && !d.contains("IX_BaseItems_TopParentId_IsFolder_")
-                    && (!d.starts_with("SCAN")
-                        || d.starts_with("SCAN (subquery-")
-                        || d == "SCAN pl"
-                        || (candidates && (d == "SCAN resumed" || d == "SCAN listed")))),
+                plan.iter()
+                    .all(|d| !d.contains("IX_BaseItems_TopParentId_IsFolder_")
+                        && (!d.starts_with("SCAN")
+                            || d.starts_with("SCAN (subquery-")
+                            || d == "SCAN pl"
+                            || (candidates && lists.contains(&d.as_str())))),
                 "IsResumable={want}, elsewhere={elsewhere}: {plan:#?}"
             );
         }
@@ -6234,6 +6366,107 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Which statements start with the lists of the user's history: a resume query on
+    /// both databases, the `IsPlayed` filter on PostgreSQL alone, and none that has no
+    /// user or, for its played state, names its items (`start_statement`). Every one
+    /// with lists asks for the played version groups and the started items there and
+    /// nowhere else, and has a text for PostgreSQL. SQLite's `IsPlayed` filter is the
+    /// one of `append_predicates`.
+    #[tokio::test]
+    #[allow(clippy::large_stack_arrays)] // ten filters, once
+    async fn the_history_is_listed_where_a_statement_asks_for_it_again() {
+        use ferrofin_db::sql::Backend;
+        let db = crate::test_support::test_db().await;
+        let user = crate::test_support::seed_user(&db, uuid::Uuid::from_u128(0x2337)).await;
+        let user = Some(std::sync::Arc::new(user));
+        let filter = |is_played, is_resumable| InternalItemsQuery {
+            user: user.clone(),
+            is_played,
+            is_resumable,
+            limit: Some(10),
+            ..InternalItemsQuery::default()
+        };
+        let named = InternalItemsQuery {
+            item_ids: vec![uuid::Uuid::from_u128(1)],
+            ..filter(Some(true), None)
+        };
+        // Its page starts with a list of its own.
+        let films = InternalItemsQuery {
+            include_item_types: vec![BaseItemKind::Movie],
+            order_by: vec![(ItemSortBy::SortName, SortOrder::Ascending)],
+            ..filter(Some(true), None)
+        };
+        // Its page is ungrouped, of keys alone.
+        let box_sets = InternalItemsQuery {
+            include_item_types: vec![BaseItemKind::BoxSet],
+            ..filter(Some(true), None)
+        };
+        let nobodys = InternalItemsQuery {
+            user: None,
+            ..filter(Some(true), Some(true))
+        };
+        for (why, filter, on_sqlite, on_postgres) in [
+            ("neither", filter(None, None), false, false),
+            ("played", filter(Some(true), None), false, true),
+            ("unplayed", filter(Some(false), None), false, true),
+            ("films by name", films, false, true),
+            ("box sets", box_sets, false, true),
+            ("resumable", filter(None, Some(true)), true, true),
+            ("not resumable", filter(None, Some(false)), false, false),
+            ("both", filter(Some(false), Some(true)), true, true),
+            ("listed ids", named, false, false),
+            ("no user", nobodys, false, false),
+        ] {
+            for (backend, listed) in [
+                (Backend::Sqlite, on_sqlite),
+                (Backend::Postgres, on_postgres),
+            ] {
+                for shape in [
+                    QueryShape::FullRows,
+                    QueryShape::CountedRows,
+                    QueryShape::IdsOnly,
+                    QueryShape::IdAndCleanName,
+                    QueryShape::EpisodeOrder,
+                    QueryShape::GroupedCount,
+                    QueryShape::Count,
+                    QueryShape::TypeCounts,
+                ] {
+                    for collapse_box_set_items in [None, Some(true)] {
+                        let filter = InternalItemsQuery {
+                            collapse_box_set_items,
+                            ..filter.clone()
+                        };
+                        let query = super::build_query_on(backend, &filter, shape);
+                        let sql = query.sql();
+                        let case = format!(
+                            "{why}, {backend:?}, {shape:?}, {collapse_box_set_items:?}: {sql}"
+                        );
+                        assert_eq!(sql.starts_with(r#"WITH "played_groups""#), listed, "{case}");
+                        if listed {
+                            for asked in [
+                                r#"ud."ItemId" = v."PrimaryVersionId""#,
+                                r#"(SELECT ud."ItemId" FROM "UserData" ud WHERE ud."UserId" = ? AND ud."PlaybackPositionTicks" > 0)"#,
+                            ] {
+                                assert_eq!(sql.matches(asked).count(), 1, "{asked} in {case}");
+                            }
+                        }
+                        ferrofin_db::sql::render(sql).expect("PostgreSQL's text");
+                    }
+                }
+            }
+        }
+
+        let played = filter(Some(true), None);
+        let mut subqueries =
+            QueryBuilder::new(r#"SELECT COUNT(*) FROM "BaseItems" AS bi WHERE bi."Id" <> "#);
+        subqueries.push_bind(super::PLACEHOLDER_ID);
+        super::append_predicates(&mut subqueries, &played);
+        assert_eq!(
+            build_query(&played, QueryShape::Count).sql(),
+            subqueries.sql()
+        );
     }
 
     /// An `Ids` list tests each listed leaf's played state by itself, a seek

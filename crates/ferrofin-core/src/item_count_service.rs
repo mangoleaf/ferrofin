@@ -34,7 +34,7 @@ use crate::db_error::db_err;
 use crate::item_type_lookup::stored_type_name;
 use crate::translate_query::{
     ALTERNATE_VERSION_HIDDEN, QueryShape, TopParentTerm, alternate_version_hidden,
-    append_parental_restrictions, build_leaf_played_and_total_query, build_query,
+    append_parental_restrictions, build_leaf_played_and_total_query, build_query_on,
     push_access_filter, push_is_played_by,
 };
 
@@ -712,7 +712,7 @@ impl ItemCountService for FerrofinItemCountService {
         let descendants =
             crate::item_repository::resolve_descendant_query(&self.db, filter).await?;
         let filter = descendants.as_ref().unwrap_or(filter);
-        let qb = build_query(filter, QueryShape::Count);
+        let qb = build_query_on(self.db.backend(), filter, QueryShape::Count);
         let count: i64 = qb
             .build_query_scalar::<i64>()
             .fetch_one(self.db.pool())
@@ -734,7 +734,7 @@ impl ItemCountService for FerrofinItemCountService {
         let descendants =
             crate::item_repository::resolve_descendant_query(&self.db, filter).await?;
         let filter = descendants.as_ref().unwrap_or(filter);
-        let qb = build_query(filter, QueryShape::TypeCounts);
+        let qb = build_query_on(self.db.backend(), filter, QueryShape::TypeCounts);
         let rows = qb
             .build_query_as::<(String, i64)>()
             .fetch_all(self.db.pool())
@@ -1862,6 +1862,7 @@ mod tests {
         fetch_item, seed_child_item, seed_folder_item, seed_item, seed_item_genre, seed_item_value,
         seed_item_with_data, seed_named_item, seed_user, seed_user_data, set_clean_name, test_db,
     };
+    use crate::translate_query::build_query;
     use ferrofin_db::Database;
     use ferrofin_db::entities::base_items::BaseItemEntity;
     use rstest::rstest;
