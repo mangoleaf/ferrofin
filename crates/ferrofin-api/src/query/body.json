@@ -155,6 +155,12 @@
   "updatePlaylistUserRequest",
   "The updatePlaylistUserRequest field is required."
  ],
+ "POST /Plugins/SmartLists": [],
+ "POST /Plugins/SmartLists/User": [],
+ "POST /Plugins/SmartLists/User/Playlists": [
+  "request",
+  "The request field is required."
+ ],
  "POST /Repositories": [
   "repositoryInfos",
   "The repositoryInfos field is required."
@@ -350,5 +356,13 @@
  "PUT /MediaSegmentsApi/{itemId}": [
   "segments",
   "The segments field is required."
+ ],
+ "PUT /Plugins/SmartLists/User/{id}": [
+  "list",
+  "The list field is required."
+ ],
+ "PUT /Plugins/SmartLists/{id}": [
+  "list",
+  "The list field is required."
  ]
 }

@@ -175,8 +175,10 @@ was left behind and what to do about it:
   their guide and every timer on them, as Jellyfin does on any refresh.
 - **Plugins**: the settings written for each plugin with a Jellyfin counterpart (the metadata
   plugins Jellyfin builds in, LDAP-Auth, Intro Skipper, Merge Versions, File Transformation,
-  OpenSubtitles and JavaScript Injector, the administrator's scripts only: those Ferrofin's
-  extensions registered are not written), where the plugin reads them; those not built into
+  OpenSubtitles, JavaScript Injector, the administrator's scripts only: those Ferrofin's
+  extensions registered are not written, and SmartLists, its schedule times as the
+  durations Jellyfin's settings file holds), where the plugin reads them; SmartLists' lists
+  (`data/smartlists/`) are copied with the rest of `data/`; those not built into
   Jellyfin read them only once installed, from Jellyfin's catalogue or, for a third-party
   plugin, the repository its author publishes. Ferrofin's own plugins (Single Sign-On, WASM
   plugins) have no counterpart, so nothing in Jellyfin would read their settings or the data they

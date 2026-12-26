@@ -239,9 +239,51 @@ const LISTENBRAINZ_ALGORITHMS: &[&str] = &[
 /// `ProfileImageFormat` of LDAP-Auth `v24`.
 const LDAP_IMAGE_FORMATS: &[&str] = &["Default", "Binary", "Base64", "Url"];
 
+/// The members of SmartLists' `PluginConfiguration` (`v12.3.1.0`), in
+/// declaration order.
+const SMART_LISTS: &[&str] = &[
+    "DefaultSortBy",
+    "DefaultSortOrder",
+    "DefaultListType",
+    "DefaultMediaTypes",
+    "DefaultMakePublic",
+    "DefaultMinItems",
+    "DefaultHideWhenEmpty",
+    "ShowSmartListBadge",
+    "DefaultMaxItems",
+    "DefaultMaxPlayTimeMinutes",
+    "PlaylistNamePrefix",
+    "PlaylistNameSuffix",
+    "DefaultAutoRefresh",
+    "DefaultScheduleTrigger",
+    "DefaultScheduleTime",
+    "DefaultScheduleDayOfWeek",
+    "DefaultScheduleDayOfMonth",
+    "DefaultScheduleMonth",
+    "DefaultScheduleInterval",
+    "ProcessingBatchSize",
+    "EnableUserPage",
+    "AllowedUserPageUsers",
+    "MdbListApiKey",
+    "TraktClientId",
+    "TmdbApiKey",
+    "ListenBrainzUserToken",
+    "ScrobServerUrl",
+    "ScrobApiKey",
+    "UserAgentMode",
+    "CustomUserAgent",
+    "ClonedUserAgent",
+    "BackupEnabled",
+    "BackupRetentionCount",
+    "BackupCustomPath",
+];
+
+/// SmartLists' `TimeSpan` members.
+const SMART_LISTS_DURATIONS: &[&str] = &["DefaultScheduleTime", "DefaultScheduleInterval"];
+
 /// Every plugin with a Jellyfin counterpart.
 #[allow(clippy::too_many_lines)] // one entry per plugin
-fn counterparts() -> [Counterpart; 12] {
+fn counterparts() -> [Counterpart; 13] {
     use ferrofin_providers::builtin_plugins as builtin;
     let document = |file, members, entries, derived| PluginDocument {
         file,
@@ -249,6 +291,7 @@ fn counterparts() -> [Counterpart; 12] {
         entries,
         derived,
         enums: &[],
+        durations: &[],
     };
     [
         Counterpart {
@@ -390,6 +433,45 @@ fn counterparts() -> [Counterpart; 12] {
                 &["CredentialsInvalid"],
             ),
         },
+        Counterpart {
+            id: ferrofin_extensions::smart_lists::EXTENSION_ID,
+            document: PluginDocument {
+                enums: &[
+                    ("DefaultListType", &["Playlist", "Collection"]),
+                    (
+                        "DefaultAutoRefresh",
+                        &["Never", "OnLibraryChanges", "OnAllChanges"],
+                    ),
+                    (
+                        "DefaultScheduleTrigger",
+                        &["None", "Daily", "Weekly", "Monthly", "Interval", "Yearly"],
+                    ),
+                    (
+                        "DefaultScheduleDayOfWeek",
+                        &[
+                            "Sunday",
+                            "Monday",
+                            "Tuesday",
+                            "Wednesday",
+                            "Thursday",
+                            "Friday",
+                            "Saturday",
+                        ],
+                    ),
+                    (
+                        "UserAgentMode",
+                        &["Default", "AutoClone", "Clone", "Custom"],
+                    ),
+                ],
+                durations: SMART_LISTS_DURATIONS,
+                ..document(
+                    ferrofin_extensions::smart_lists::CONFIGURATION_FILE_NAME,
+                    SMART_LISTS,
+                    &[],
+                    &[],
+                )
+            },
+        },
     ]
 }
 
@@ -420,6 +502,7 @@ pub fn adopted_documents() -> Vec<AdoptedDocument> {
             if c.id == ferrofin_providers::opensubtitles::PLUGIN_ID {
                 document.skipped = &["CredentialsInvalid"];
             }
+            document.durations = c.document.durations;
             document
         })
         .collect()
@@ -813,6 +896,74 @@ mod tests {
             assert_eq!(order(&export.files[0].contents), order(theirs));
             assert!(export.not_exported.is_empty(), "{:?}", export.not_exported);
         }
+    }
+
+    /// SmartLists' settings are written in its class's order, enums by name
+    /// however they were stored (the page posts the day of the week as a
+    /// number), each `TimeSpan` as the `xs:duration` `XmlSerializer` reads,
+    /// and a list as `<string>` entries; nulls are left out, which
+    /// `XmlSerializer` reads back as null.
+    #[test]
+    fn smart_lists_settings_have_the_shape_xml_serializer_reads() {
+        use ferrofin_extensions::smart_lists::EXTENSION_ID;
+
+        let saved = r#"{"DefaultSortBy":"Name","DefaultScheduleTrigger":"weekly","DefaultScheduleTime":"06:30:00",
+            "DefaultScheduleDayOfWeek":5,"DefaultScheduleInterval":"1.00:00:00","DefaultMediaTypes":["Movie","Episode"],
+            "UserAgentMode":"Custom","CustomUserAgent":"Agent/1.0"}"#;
+        let export = export_defaults(EXTENSION_ID, saved);
+        let [file] = export.files.as_slice() else {
+            panic!("{:?}", export.files);
+        };
+        assert_eq!(
+            file.path,
+            "plugins/configurations/Jellyfin.Plugin.SmartLists.xml"
+        );
+        let written = members(&file.contents);
+        for (member, value) in [
+            ("DefaultSortBy", "Name"),
+            ("DefaultListType", "Playlist"),
+            ("DefaultAutoRefresh", "OnLibraryChanges"),
+            ("DefaultScheduleTrigger", "Weekly"),
+            ("DefaultScheduleTime", "PT6H30M"),
+            ("DefaultScheduleDayOfWeek", "Friday"),
+            ("DefaultScheduleInterval", "P1D"),
+            ("UserAgentMode", "Custom"),
+            ("CustomUserAgent", "Agent/1.0"),
+            ("ProcessingBatchSize", "300"),
+        ] {
+            assert_eq!(
+                written.get(member).map(String::as_str),
+                Some(value),
+                "{member}"
+            );
+        }
+        assert!(
+            file.contents.contains(
+                "<DefaultMediaTypes>\n    <string>Movie</string>\n    <string>Episode</string>\n  </DefaultMediaTypes>"
+            ),
+            "{}",
+            file.contents
+        );
+        for null in [
+            "DefaultHideWhenEmpty",
+            "AllowedUserPageUsers",
+            "MdbListApiKey",
+        ] {
+            assert!(!file.contents.contains(null), "{null}: {}", file.contents);
+        }
+        let order: Vec<String> = ferrofin_common::config_import::parse(&file.contents)
+            .expect("parses")
+            .children
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        let expected: Vec<&str> = SMART_LISTS
+            .iter()
+            .copied()
+            .filter(|m| order.iter().any(|o| o == m))
+            .collect();
+        assert_eq!(order, expected);
+        assert!(export.not_exported.is_empty(), "{:?}", export.not_exported);
     }
 
     /// The export of the plugin `id`'s settings `saved`, over its registered

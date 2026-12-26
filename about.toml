@@ -40,6 +40,9 @@ targets = [
 ignore-build-dependencies = true
 ignore-dev-dependencies = true
 # Ferrofin's own crates (publish = false) are GPL-3.0-only, in the copyright file and LICENSE.
+# The exception is the SmartLists extension's code inside ferrofin-extensions, ported from an
+# AGPL-3.0 plugin: as part of a private crate it is not harvested, so about.hbs carries its notice and
+# license text, and contrib/debian/copyright its stanza.
 private = { ignore = true }
 
 # Clarifications. A crate listed here takes its license and texts from these files only, and each file

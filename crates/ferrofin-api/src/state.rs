@@ -308,6 +308,12 @@ pub struct Inner {
     /// Jellyfin server without the plugin's controller).
     pub ldap: Option<Arc<dyn ferrofin_traits::ldap::LdapManager>>,
 
+    /// The SmartLists extension's service backing the `/Plugins/SmartLists`
+    /// routes. `None` until the composition root wires it via
+    /// [`AppState::with_smart_lists`]; while unset those routes answer `404`,
+    /// like a Jellyfin server without the plugin's controller.
+    pub smart_lists: Option<Arc<dyn ferrofin_traits::smart_lists_api::SmartListsApi>>,
+
     /// The JavaScript Injector extension's service backing the
     /// `/JavaScriptInjector/*` routes. `None` until the composition root wires
     /// it via [`AppState::with_javascript_injector`]; while unset those routes
@@ -492,6 +498,7 @@ impl AppState {
             playback_metrics: None,
             merge_versions: None,
             ldap: None,
+            smart_lists: None,
             javascript_injector: None,
             sso: None,
             backup: None,
@@ -1106,6 +1113,27 @@ impl AppState {
         let inner = Arc::get_mut(&mut self.inner)
             .expect("with_ldap must be called before the state is shared");
         inner.ldap = Some(ldap);
+        self
+    }
+
+    /// Wires the SmartLists extension's service behind the
+    /// `/Plugins/SmartLists` routes.
+    ///
+    /// [`new`](Self::new) leaves it unset (the routes answer `404`); the
+    /// composition root calls this with the `ferrofin-extensions`
+    /// implementation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the inner state is already shared (cloned).
+    #[must_use]
+    pub fn with_smart_lists(
+        mut self,
+        smart_lists: Arc<dyn ferrofin_traits::smart_lists_api::SmartListsApi>,
+    ) -> Self {
+        let inner = Arc::get_mut(&mut self.inner)
+            .expect("with_smart_lists must be called before the state is shared");
+        inner.smart_lists = Some(smart_lists);
         self
     }
 

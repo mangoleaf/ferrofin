@@ -712,6 +712,57 @@ pub fn lower_invariant(text: &str) -> String {
         .collect()
 }
 
+/// `char.IsLetterOrDigit`: a letter (`Lu`, `Ll`, `Lt`, `Lm`, `Lo`) or a
+/// decimal digit (`Nd`). .NET tests one UTF-16 unit, and half a surrogate
+/// pair is neither, so a character beyond the BMP never is.
+#[must_use]
+pub fn is_letter_or_digit(c: char) -> bool {
+    use icu_properties::CodePointMapData;
+    use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
+    if u32::from(c) > 0xFFFF {
+        return false;
+    }
+    let category = CodePointMapData::<GeneralCategory>::new().get(c);
+    GeneralCategoryGroup::Letter.contains(category) || category == GeneralCategory::DecimalNumber
+}
+
+/// A character's general category, or `None` beyond the BMP, where .NET's
+/// one-unit tests see half a surrogate pair.
+fn bmp_category(c: char) -> Option<icu_properties::props::GeneralCategory> {
+    use icu_properties::CodePointMapData;
+    use icu_properties::props::GeneralCategory;
+    (u32::from(c) <= 0xFFFF).then(|| CodePointMapData::<GeneralCategory>::new().get(c))
+}
+
+/// `char.IsDigit`: a decimal digit (`Nd`) in the BMP.
+#[must_use]
+pub fn is_decimal_digit(c: char) -> bool {
+    bmp_category(c) == Some(icu_properties::props::GeneralCategory::DecimalNumber)
+}
+
+/// `char.IsLetter`: a letter (`Lu`, `Ll`, `Lt`, `Lm`, `Lo`) in the BMP.
+#[must_use]
+pub fn is_letter(c: char) -> bool {
+    bmp_category(c).is_some_and(|category| {
+        icu_properties::props::GeneralCategoryGroup::Letter.contains(category)
+    })
+}
+
+/// `CharUnicodeInfo.GetDecimalDigitValue` for a BMP decimal digit; `None`
+/// for anything else. Unicode keeps every script's decimal digits in one
+/// ascending run from zero to nine, so a digit's value is the count of the
+/// digits before it in its run, modulo ten.
+#[must_use]
+pub fn decimal_digit_value(c: char) -> Option<u32> {
+    if !is_decimal_digit(c) {
+        return None;
+    }
+    let preceding = (1..=u32::from(c))
+        .map_while(|back| char::from_u32(u32::from(c) - back).filter(|p| is_decimal_digit(*p)))
+        .count();
+    u32::try_from(preceding % 10).ok()
+}
+
 /// One character as `OrdinalIgnoreCase` folds it: the invariant simple
 /// uppercase, except the long s `ſ` (U+017F), which the runtime's ordinal
 /// casing table keeps as itself (measured on .NET 10: the only character where
@@ -1311,5 +1362,49 @@ mod tests {
         assert_eq!(upper_invariant(input), expected);
         // Idempotent, like the C#: normalising a stored key changes nothing.
         assert_eq!(upper_invariant(expected), expected);
+    }
+
+    #[test]
+    fn is_digit_and_is_letter_are_dotnets() {
+        for c in ['0', '9', '٣', '५', '\u{FF15}'] {
+            assert!(is_decimal_digit(c), "{c}");
+            assert!(!is_letter(c), "{c}");
+        }
+        for c in ['a', 'Z', 'é', 'ǅ', 'ʰ', '中'] {
+            assert!(is_letter(c), "{c}");
+            assert!(!is_decimal_digit(c), "{c}");
+        }
+        // A letter number, other numbers, a mark, punctuation, and a digit
+        // and a letter beyond the BMP.
+        for c in ['Ⅷ', '½', '²', '\u{301}', '-', '\u{1D7D0}', '\u{1D400}'] {
+            assert!(!is_decimal_digit(c), "{c:?}");
+            assert!(!is_letter(c), "{c:?}");
+        }
+    }
+
+    #[rstest]
+    #[case('0', Some(0))]
+    #[case('7', Some(7))]
+    #[case('\u{660}', Some(0))] // Arabic-Indic zero
+    #[case('\u{669}', Some(9))]
+    #[case('\u{96B}', Some(5))] // Devanagari five
+    #[case('\u{FF13}', Some(3))] // fullwidth three
+    #[case('a', None)]
+    #[case('²', None)]
+    #[case('\u{1D7D0}', None)] // mathematical bold two, beyond the BMP
+    fn decimal_digit_value_is_dotnets(#[case] c: char, #[case] expected: Option<u32>) {
+        assert_eq!(decimal_digit_value(c), expected);
+    }
+
+    #[test]
+    fn is_letter_or_digit_is_dotnets() {
+        for c in ['a', 'Z', 'é', 'ß', 'ǅ', 'ʰ', '中', '0', '٣'] {
+            assert!(is_letter_or_digit(c), "{c}");
+        }
+        // Not a letter or a decimal digit: a mark, a letter number, other
+        // numbers, punctuation, and a letter beyond the BMP.
+        for c in [' ', '-', '\u{301}', 'Ⅷ', '½', '²', '_', '\u{1D400}'] {
+            assert!(!is_letter_or_digit(c), "{c:?}");
+        }
     }
 }

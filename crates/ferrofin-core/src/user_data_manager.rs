@@ -174,6 +174,9 @@ pub struct FerrofinUserDataManager {
     db: Database,
     config: Arc<dyn ServerConfigurationManager>,
     save_listener: Arc<OnceLock<Weak<dyn UserDataSaveListener>>>,
+    /// Listeners subscribed after the NFO consumer
+    /// ([`Self::add_save_listener`]), notified after it, in order.
+    more_save_listeners: Arc<std::sync::RwLock<Vec<Weak<dyn UserDataSaveListener>>>>,
     /// Where saves are announced, set by the composition root once the
     /// session manager exists ([`Self::set_user_data_changed_sink`]). Unset
     /// (unit tests), they are announced nowhere.
@@ -211,6 +214,7 @@ impl FerrofinUserDataManager {
             db,
             config,
             save_listener: Arc::new(OnceLock::new()),
+            more_save_listeners: Arc::default(),
             changed: Arc::new(std::sync::OnceLock::new()),
             pending: Arc::new(Mutex::new(PendingChanges::default())),
             members: Arc::new(OnceLock::new()),
@@ -253,17 +257,49 @@ impl FerrofinUserDataManager {
             .map_err(|_| ServiceError::backend("user-data save listener already attached"))
     }
 
+    /// Subscribes another listener (an extension's `UserDataSaved` handler)
+    /// without retaining it; it is notified after the NFO consumer and the
+    /// listeners added before it.
+    pub fn add_save_listener(&self, listener: Weak<dyn UserDataSaveListener>) {
+        self.more_save_listeners
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(listener);
+    }
+
     async fn notify_saved(&self, user_id: Uuid, item_id: Uuid, reason: UserDataSaveReason) {
         self.record_change(user_id, item_id, reason);
-        let Some(listener) = self.save_listener.get().and_then(Weak::upgrade) else {
-            return;
+        let listeners: Vec<Arc<dyn UserDataSaveListener>> = {
+            let more = self
+                .more_save_listeners
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.save_listener
+                .get()
+                .into_iter()
+                .chain(more.iter())
+                .filter_map(Weak::upgrade)
+                .collect()
         };
+        // `UserDataSaved` runs its handlers in subscription order.
+        for listener in listeners {
+            Self::notify_listener(listener, user_id, item_id, reason).await;
+        }
+    }
+
+    /// One handler of `UserDataSaved`.
+    async fn notify_listener(
+        listener: Arc<dyn UserDataSaveListener>,
+        user_id: Uuid,
+        item_id: Uuid,
+        reason: UserDataSaveReason,
+    ) {
         let mut notification = Box::pin(ferrofin_util::current_culture::scope(
             ferrofin_util::current_culture::capture(),
             async move {
                 if let Err(error) = listener.user_data_saved(user_id, item_id, reason).await {
                     // Source NfoUserDataSaver catches export errors after commit.
-                    tracing::warn!(%user_id, %item_id, %error, "user-data NFO saver failed");
+                    tracing::warn!(%user_id, %item_id, %error, "a user-data save listener failed");
                 }
             },
         ));
@@ -4994,6 +5030,80 @@ mod tests {
             self.finished.notify_one();
             Err(ServiceError::backend("held NFO destination failed"))
         }
+    }
+
+    /// Records the order the listeners saw a save in.
+    struct OrderListener {
+        name: &'static str,
+        order: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    }
+
+    #[async_trait]
+    impl UserDataSaveListener for OrderListener {
+        async fn user_data_saved(
+            &self,
+            _user: Uuid,
+            _item: Uuid,
+            _reason: UserDataSaveReason,
+        ) -> Result<(), ServiceError> {
+            self.order.lock().unwrap().push(self.name);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn added_listeners_hear_every_save_after_the_nfo_listener_in_order() {
+        let db = test_db().await;
+        let user = Uuid::from_u128(1);
+        let item = Uuid::from_u128(0xF00D);
+        seed_user(&db, user).await;
+        seed_item(&db, item, BaseItemKind::Movie).await;
+        let manager = Arc::new(FerrofinUserDataManager::new(db, config()));
+        // A held NFO listener does not keep the others from running.
+        let held = Arc::new(HeldNfoObserver {
+            manager: Arc::clone(&manager),
+            entered: std::sync::atomic::AtomicBool::new(false),
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            finished: tokio::sync::Notify::new(),
+        });
+        let held_listener: Arc<dyn UserDataSaveListener> = held.clone();
+        manager
+            .set_save_listener(Arc::downgrade(&held_listener))
+            .unwrap();
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let first: Arc<dyn UserDataSaveListener> = Arc::new(OrderListener {
+            name: "first",
+            order: Arc::clone(&order),
+        });
+        let second: Arc<dyn UserDataSaveListener> = Arc::new(OrderListener {
+            name: "second",
+            order: Arc::clone(&order),
+        });
+        manager.add_save_listener(Arc::downgrade(&first));
+        manager.add_save_listener(Arc::downgrade(&second));
+        // A dropped listener is skipped.
+        let dropped: Arc<dyn UserDataSaveListener> = Arc::new(OrderListener {
+            name: "dropped",
+            order: Arc::clone(&order),
+        });
+        manager.add_save_listener(Arc::downgrade(&dropped));
+        drop(dropped);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            manager.save_user_data_with_reason(
+                user,
+                item,
+                &favorite_dto(),
+                UserDataSaveReason::UpdateUserRating,
+            ),
+        )
+        .await
+        .expect("a held listener does not hold the write")
+        .unwrap();
+        assert!(held.entered.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(*order.lock().unwrap(), vec!["first", "second"]);
+        held.release.notify_one();
     }
 
     #[tokio::test]

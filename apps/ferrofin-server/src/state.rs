@@ -2119,7 +2119,7 @@ pub async fn build_app_state(
     user_data_impl.set_container_members(Arc::downgrade(&library), Arc::clone(&item_count_service));
     let collection_paths: Arc<dyn ferrofin_traits::system::ServerApplicationPaths> =
         Arc::clone(&paths) as Arc<_>;
-    let collections: Arc<dyn ferrofin_traits::collections::CollectionManager> = Arc::new(
+    let collections_impl = Arc::new(
         FerrofinCollectionManager::new(
             db.clone(),
             Arc::clone(&library),
@@ -2136,8 +2136,14 @@ pub async fn build_app_state(
         .with_localization(Arc::clone(&localization))
         // …which the first box set makes, like any library.
         .with_virtual_folders(Arc::clone(&virtual_folders))
-        .with_virtual_paths(virtual_paths.clone()),
+        .with_virtual_paths(virtual_paths.clone())
+        // …and re-indexes the genres, studios and tags a SmartLists save sets.
+        .with_item_persistence(Arc::clone(&item_persistence_service)),
     );
+    // SmartLists writes its collections through the same manager.
+    let smart_collections: Arc<dyn ferrofin_traits::smart_lists::SmartCollectionStore> =
+        Arc::clone(&collections_impl) as _;
+    let collections: Arc<dyn ferrofin_traits::collections::CollectionManager> = collections_impl;
     library_impl.attach_collections(&collections);
     library_scanner.attach_collections(&collections);
     // The library monitor drives refreshes from two change sources: the
@@ -2590,6 +2596,57 @@ pub async fn build_app_state(
             Arc::new(ffmpeg.capabilities.clone()),
         ),
     );
+    let playlists = Arc::new(
+        FerrofinPlaylistManager::new(
+            db.clone(),
+            Arc::clone(&library),
+            Arc::clone(&item_repository),
+            Arc::clone(&collection_paths),
+        )
+        // `Playlist.IsVisible`'s parental half, beside the owner/shares.
+        .with_visibility(Arc::clone(&item_visibility), Arc::clone(&users))
+        // The refresh an entry change queues (collage, rating).
+        .with_providers(Arc::clone(&providers))
+        .with_self_writes(Arc::clone(&self_writes_guard))
+        // Each playlist change announced as `ItemAdded`/`ItemUpdated`.
+        .with_item_persistence(Arc::clone(&item_persistence_service))
+        // The scan's playlist sync and re-keys, deletion and version reroutes
+        // wait for an entry edit.
+        .with_entry_edits(item_persistence_impl.playlist_entry_edits())
+        // A new playlist's folder stored as `%AppDataPath%/playlists/<name>`.
+        .with_virtual_paths(virtual_paths.clone()),
+    );
+    // A playlist an older Ferrofin saved with a container as one entry, or
+    // with no media type, takes what a create or add stores today. It needs
+    // the playlist manager's expansion, so it runs here, before the scheduler
+    // can start a scan.
+    converted &=
+        ferrofin_core::adoption_repairs::run_expand_saved_playlist_containers(db, &playlists).await;
+    // The playlists folder's playlist.xml files, which no earlier Ferrofin
+    // wrote, written from the database before a refresh reads one (gl-341).
+    // Boxed: inlined, its future puts startup's over `large_futures`.
+    converted &= Box::pin(ferrofin_core::adoption_repairs::run_save_playlist_xml_once(
+        db,
+        &playlists,
+        &container_xml,
+        item_persistence_service.as_ref(),
+    ))
+    .await;
+    // SmartLists writes its playlists through the same manager (the entry
+    // lock, the savers and the announcements are its).
+    let smart_playlists: Arc<dyn ferrofin_traits::smart_lists::SmartPlaylistStore> =
+        Arc::clone(&playlists) as _;
+    let playlists: Arc<dyn ferrofin_traits::collections::PlaylistManager> = playlists;
+    // The batch reads SmartLists builds its rule operands from.
+    let smart_list_catalog: Arc<dyn ferrofin_traits::smart_lists::SmartListCatalog> = Arc::new(
+        ferrofin_core::smart_list_catalog::FerrofinSmartListCatalog::new(
+            db.clone(),
+            Arc::clone(&item_repository),
+            Arc::clone(&people_repository),
+            Arc::clone(&media_stream_repository),
+        )
+        .with_localization(Arc::clone(&localization)),
+    );
     let extension_cx = ferrofin_extensions::ExtensionContext {
         library: Arc::clone(&library),
         media_segments: Arc::clone(&media_segments),
@@ -2622,7 +2679,18 @@ pub async fn build_app_state(
         remote_images: Arc::new(ferrofin_providers::remote_images::LimitedImageFetcher),
         media_segment_scan: Arc::clone(&media_segment_scan),
         javascript_injector: Arc::clone(&javascript_injector),
+        playlists: Arc::clone(&playlists),
+        smart_playlists,
+        smart_collections,
+        user_data: Arc::clone(&user_data),
+        smart_list_catalog,
+        item_repository: Some(Arc::clone(&item_repository)),
+        media_streams: Some(Arc::clone(&media_stream_repository)),
+        data_dir: std::path::PathBuf::from(paths.data_path()),
     };
+    // SmartLists' lists into the newest storage layout, once, while the
+    // extension is on (upstream's `StartAsync`).
+    ferrofin_extensions::smart_lists::start(&extension_cx).await;
     // The user manager was built long before the extensions: their
     // authentication and password-reset providers fill its late slots now,
     // before the server takes a request. Every clone of the manager shares them.
@@ -2688,43 +2756,6 @@ pub async fn build_app_state(
         task_manager.register(task);
     }
     wasm_host.subscribe_events(&event_bus, &plugins);
-    let playlists = Arc::new(
-        FerrofinPlaylistManager::new(
-            db.clone(),
-            Arc::clone(&library),
-            Arc::clone(&item_repository),
-            Arc::clone(&collection_paths),
-        )
-        // `Playlist.IsVisible`'s parental half, beside the owner/shares.
-        .with_visibility(Arc::clone(&item_visibility), Arc::clone(&users))
-        // The refresh an entry change queues (collage, rating).
-        .with_providers(Arc::clone(&providers))
-        .with_self_writes(Arc::clone(&self_writes_guard))
-        // Each playlist change announced as `ItemAdded`/`ItemUpdated`.
-        .with_item_persistence(Arc::clone(&item_persistence_service))
-        // The scan's playlist sync and re-keys, deletion and version reroutes
-        // wait for an entry edit.
-        .with_entry_edits(item_persistence_impl.playlist_entry_edits())
-        // A new playlist's folder stored as `%AppDataPath%/playlists/<name>`.
-        .with_virtual_paths(virtual_paths.clone()),
-    );
-    // A playlist an older Ferrofin saved with a container as one entry, or
-    // with no media type, takes what a create or add stores today. It needs
-    // the playlist manager's expansion, so it runs here, before the scheduler
-    // can start a scan.
-    converted &=
-        ferrofin_core::adoption_repairs::run_expand_saved_playlist_containers(db, &playlists).await;
-    // The playlists folder's playlist.xml files, which no earlier Ferrofin
-    // wrote, written from the database before a refresh reads one (gl-341).
-    // Boxed: inlined, its future puts startup's over `large_futures`.
-    converted &= Box::pin(ferrofin_core::adoption_repairs::run_save_playlist_xml_once(
-        db,
-        &playlists,
-        &container_xml,
-        item_persistence_service.as_ref(),
-    ))
-    .await;
-    let playlists: Arc<dyn ferrofin_traits::collections::PlaylistManager> = playlists;
 
     // The full Jellyfin dashboard task set (Library + Maintenance categories),
     // now that every backing manager exists. Once registered, the scheduler
@@ -3691,6 +3722,73 @@ pub async fn build_app_state(
             Arc::clone(&plugins),
             Arc::new(ferrofin_extensions::ldap_auth::directory::Ldap3Directory::default()),
         ));
+    // The SmartLists extension's service behind the `/Plugins/SmartLists`
+    // routes. It reads the plugin's enabled flag through the plugin manager,
+    // so the routes answer 404 while the plugin is disabled or unregistered.
+    // Every refresh runs on the refresh queue, one list at a time; the list
+    // store serializes its writes through one lock. Auto-refresh hears the
+    // library's changes on the event bus and the user-data saves as a
+    // listener of the user-data manager, and gates itself on the plugin's
+    // enabled flag.
+    let smart_list_store = Arc::new(
+        ferrofin_extensions::smart_lists::store::SmartListStore::new(
+            ferrofin_extensions::smart_lists::store::SmartListFileSystem::new(
+                &extension_cx.data_dir,
+            )
+            .context("creating the SmartLists folders")?,
+        ),
+    );
+    let smart_list_refresher = Arc::new(
+        ferrofin_extensions::smart_lists::playlists::PlaylistRefresher::from_context(
+            &extension_cx,
+            Arc::clone(&smart_list_store),
+        ),
+    );
+    let smart_collection_refresher = Arc::new(
+        ferrofin_extensions::smart_lists::collections::CollectionRefresher::from_context(
+            &extension_cx,
+            Arc::clone(&smart_list_store),
+        ),
+    );
+    let smart_list_refresh = Arc::new(
+        ferrofin_extensions::smart_lists::refresh::RefreshRuntime::from_context(
+            &extension_cx,
+            &smart_list_store,
+            &smart_list_refresher,
+            &smart_collection_refresher,
+        ),
+    );
+    smart_list_refresh
+        .start()
+        .context("starting the SmartLists refresh queue")?;
+    let smart_list_user_data_listener: Arc<dyn ferrofin_traits::library::UserDataSaveListener> =
+        smart_list_refresh.user_data_listener.clone();
+    user_data_impl.add_save_listener(Arc::downgrade(&smart_list_user_data_listener));
+    subscribe_smart_lists(&event_bus, &smart_list_refresh.auto);
+    let smart_list_writer: Arc<dyn ferrofin_extensions::smart_lists::service::PlaylistWriter> =
+        Arc::new(
+            ferrofin_extensions::smart_lists::playlists::SmartPlaylistWriter::new(
+                smart_list_refresher,
+                Arc::clone(&smart_list_refresh.queue),
+            ),
+        );
+    let smart_collection_writer: Arc<
+        dyn ferrofin_extensions::smart_lists::service::CollectionWriter,
+    > = Arc::new(
+        ferrofin_extensions::smart_lists::collections::SmartCollectionWriter::new(
+            smart_collection_refresher,
+            Arc::clone(&smart_list_refresh.queue),
+        ),
+    );
+    let smart_lists: Arc<dyn ferrofin_traits::smart_lists_api::SmartListsApi> = Arc::new(
+        ferrofin_extensions::smart_lists::service::SmartListsService::from_context(
+            &extension_cx,
+            Arc::clone(&smart_list_store),
+            smart_list_writer,
+            smart_collection_writer,
+            smart_list_refresh,
+        ),
+    );
     // The Single Sign-On extension's service behind the `/sso` routes, gated
     // the same way. Its callback URLs fall back to the published URL, never
     // to a request's Host header. It finds or creates the account a sign-in
@@ -3736,6 +3834,7 @@ pub async fn build_app_state(
         .with_file_transformations(Arc::clone(&file_transformations))
         .with_merge_versions(merge_versions)
         .with_ldap(ldap)
+        .with_smart_lists(smart_lists)
         .with_javascript_injector(javascript_injector)
         .with_sso(sso)
         .with_backup(backup)
@@ -4005,6 +4104,50 @@ fn subscribe_transcode_keep_alive(
     );
 }
 
+/// Hands the library's changes to SmartLists' auto-refresh
+/// (`AutoRefreshService`'s `ItemAdded`, `ItemRemoved` and `ItemUpdated`
+/// handlers), with the folders that gained or lost children.
+fn subscribe_smart_lists(
+    bus: &FerrofinEventManager,
+    auto: &Arc<ferrofin_extensions::smart_lists::refresh::auto::AutoRefreshService>,
+) {
+    let ids = |list: &[String]| -> Vec<uuid::Uuid> {
+        list.iter()
+            .filter_map(|id| uuid::Uuid::parse_str(id).ok())
+            .collect()
+    };
+    let auto = Arc::clone(auto);
+    bus.subscribe(
+        ferrofin_core::library_changed_notifier::ITEMS_CHANGED,
+        Arc::new(move |payload: &str| {
+            let info =
+                serde_json::from_str::<ferrofin_model::entities_media::LibraryUpdateInfo>(payload);
+            if let Err(err) = &info {
+                tracing::debug!(%err, "SmartLists: unreadable ItemsChanged payload");
+            }
+            if let Ok(info) = info {
+                let auto = Arc::clone(&auto);
+                let (added, updated, removed) = (
+                    ids(&info.items_added),
+                    ids(&info.items_updated),
+                    ids(&info.items_removed),
+                );
+                let mut folders = ids(&info.folders_added_to);
+                for folder in ids(&info.folders_removed_from) {
+                    if !folders.contains(&folder) {
+                        folders.push(folder);
+                    }
+                }
+                tokio::spawn(tracing::Instrument::in_current_span(async move {
+                    auto.items_changed(&added, &updated, &removed, &folders)
+                        .await;
+                }));
+            }
+            ferrofin_core::event_manager::consumer_done()
+        }),
+    );
+}
+
 /// The play session a `PlaybackProgress` payload names, when the progress is
 /// automated.
 fn automated_play_session(payload: &str) -> Option<String> {
@@ -4206,9 +4349,23 @@ mod tests {
     /// Each compiled-in plugin's number members as `(doubles, ints)`, from its
     /// `PluginConfiguration.cs`: Jellyfin v12.4's
     /// `MediaBrowser.Providers/Plugins/*/Configuration`, intro-skipper 12.0 at
-    /// `e29a760` and jellyfin-plugin-ldapauth at `d11c86a`.
+    /// `e29a760`, jellyfin-plugin-ldapauth at `d11c86a` and
+    /// jellyfin-smartlists-plugin at `v12.3.1.0`.
     const NUMBER_MEMBERS: &[(&str, &[&str], &[&str])] = &[
         ("LDAP-Auth", &[], &["LdapPort"]),
+        (
+            "SmartLists",
+            &[],
+            &[
+                "BackupRetentionCount",
+                "DefaultMaxItems",
+                "DefaultMaxPlayTimeMinutes",
+                "DefaultMinItems",
+                "DefaultScheduleDayOfMonth",
+                "DefaultScheduleMonth",
+                "ProcessingBatchSize",
+            ],
+        ),
         (
             "TMDb",
             &[],

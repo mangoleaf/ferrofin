@@ -909,7 +909,8 @@ pub(crate) mod tests {
         // (LDAP-Auth's) take a body, but Intro Skipper's `DisabledItems`
         // writes, its segment delete and restore, whose actions bind only the
         // route, and its settings reset and analysis re-check, whose actions
-        // bind nothing; a GET (JavaScript Injector's) takes none. Single
+        // bind nothing; SmartLists' (and its user page's) delete, enable and disable bind only the route
+        // and the query; a GET (JavaScript Injector's) takes none. Single
         // Sign-On is Ferrofin's own: it has no ASP.NET binder to copy, so its
         // body files no parameter entry.
         for (method, path, _) in
@@ -924,9 +925,24 @@ pub(crate) mod tests {
                                 | "/IntroSkipper/Configuration/Reset"
                                 | "/Intros/RecheckAnalysis"
                                 | "/Episode/{itemId}/Segments/{segmentId}/Restore"
+                                | "/Plugins/SmartLists/{id}/enable"
+                                | "/Plugins/SmartLists/{id}/disable"
+                                | "/Plugins/SmartLists/{id}/refresh"
+                                | "/Plugins/SmartLists/refresh"
+                                | "/Plugins/SmartLists/refresh-direct"
+                                | "/Plugins/SmartLists/Timer/Restart"
+                                | "/Plugins/SmartLists/User/{id}/enable"
+                                | "/Plugins/SmartLists/User/{id}/disable"
+                                | "/Plugins/SmartLists/User/{id}/refresh"
+                                | "/Plugins/SmartLists/User/refresh-direct"
                         )
                         && !(*method == "delete"
                             && *path == "/Episode/{itemId}/Segments/{segmentId}")
+                        && !(*method == "delete"
+                            && matches!(
+                                *path,
+                                "/Plugins/SmartLists/{id}" | "/Plugins/SmartLists/User/{id}"
+                            ))
                 })
         {
             let operation = format!("{} {path}", method.to_ascii_uppercase());

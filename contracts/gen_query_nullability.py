@@ -77,6 +77,9 @@ PLUGINS = [
      "src/Jellyfin.Plugin.FileTransformation/Controller",
      "src/Jellyfin.Plugin.FileTransformation/Jellyfin.Plugin.FileTransformation.csproj"),
     ("jellyfin-plugin-ldapauth", [pin("LDAP_AUTH")], "LDAP-Auth/Api", "LDAP-Auth/LDAP-Auth.csproj"),
+    ("jellyfin-smartlists-plugin", [pin("SMART_LISTS")],
+     "Jellyfin.Plugin.SmartLists/Api/Controllers",
+     "Jellyfin.Plugin.SmartLists/Jellyfin.Plugin.SmartLists.csproj"),
     ("jellyfin-plugin-opensubtitles", ["v25"], "Jellyfin.Plugin.OpenSubtitles/API",
      "Jellyfin.Plugin.OpenSubtitles/Jellyfin.Plugin.OpenSubtitles.csproj"),
 ]

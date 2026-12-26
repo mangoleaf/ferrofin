@@ -89,6 +89,7 @@ async fn create_collection(
         is_locked: query.is_locked,
         item_id_list,
         user_ids,
+        provider_ids: Vec::new(),
     };
     let item = state.collections.create_collection(&options).await?;
     let id = Uuid::parse_str(&item.id)

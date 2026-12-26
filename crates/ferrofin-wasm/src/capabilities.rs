@@ -1547,6 +1547,7 @@ pub fn create_collection(
         is_locked: false,
         item_id_list: ids,
         user_ids: Vec::new(),
+        provider_ids: Vec::new(),
     };
     let entity = cx
         .handle

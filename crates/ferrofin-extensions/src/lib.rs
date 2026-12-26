@@ -41,6 +41,7 @@ pub mod ldap_auth;
 mod library_pages;
 pub mod merge_versions;
 mod profile_images;
+pub mod smart_lists;
 pub mod sso;
 
 /// The collaborators an extension's tasks are allowed to touch (trait objects
@@ -110,6 +111,29 @@ pub struct ExtensionContext {
     /// the web client through it, listed under "Plugin Scripts" on its page.
     pub javascript_injector:
         Arc<dyn ferrofin_traits::javascript_injector::JavaScriptInjectorManager>,
+    /// The playlists: SmartLists writes the playlists its lists produce
+    /// through them.
+    pub playlists: Arc<dyn ferrofin_traits::collections::PlaylistManager>,
+    /// The playlist writes SmartLists makes the way upstream mutates a
+    /// `Playlist` entity (entries, owner, tether, metadata).
+    pub smart_playlists: Arc<dyn ferrofin_traits::smart_lists::SmartPlaylistStore>,
+    /// The box set writes of the SmartLists extension (its collections).
+    pub smart_collections: Arc<dyn ferrofin_traits::smart_lists::SmartCollectionStore>,
+    /// Per-user item data (played, favorites, ratings): what SmartLists'
+    /// rules read and its writer marks.
+    pub user_data: Arc<dyn ferrofin_traits::library::UserDataManager>,
+    /// The item repository: SmartLists' prefilters read its name dumps
+    /// (`ItemRepository` upstream). `None` where none is wired (tests), so
+    /// those rules are checked item by item.
+    pub item_repository: Option<Arc<dyn ferrofin_traits::persistence::ItemRepository>>,
+    /// The media streams: SmartLists' stream-language prefilter reads their
+    /// language dump. `None` where none is wired (tests).
+    pub media_streams: Option<Arc<dyn ferrofin_traits::persistence::MediaStreamRepository>>,
+    /// The batch reads SmartLists builds its rule operands from.
+    pub smart_list_catalog: Arc<dyn ferrofin_traits::smart_lists::SmartListCatalog>,
+    /// The server's data directory (`{data}`): SmartLists keeps its lists in
+    /// `{data}/smartlists/`, as upstream keeps them in Jellyfin's data path.
+    pub data_dir: std::path::PathBuf,
 }
 
 /// A curated, compiled-in capability that surfaces as a Jellyfin plugin.
@@ -183,6 +207,7 @@ pub fn builtin_extensions() -> Vec<Arc<dyn Extension>> {
         Arc::new(ldap_auth::LdapAuthExtension),
         Arc::new(sso::SsoExtension),
         Arc::new(javascript_injector::JavaScriptInjectorExtension),
+        Arc::new(smart_lists::SmartListsExtension),
     ]
 }
 
@@ -343,6 +368,76 @@ mod tests {
         }
     }
 
+    /// The playlists, SmartLists' playlist and collection writes, user data
+    /// and catalog of a test context.
+    pub(crate) type SmartListSeams = (
+        Arc<dyn ferrofin_traits::collections::PlaylistManager>,
+        Arc<dyn ferrofin_traits::smart_lists::SmartPlaylistStore>,
+        Arc<dyn ferrofin_traits::smart_lists::SmartCollectionStore>,
+        Arc<dyn ferrofin_traits::library::UserDataManager>,
+        Arc<dyn ferrofin_traits::smart_lists::SmartListCatalog>,
+    );
+
+    /// The context's SmartLists seams over `db`: the real playlist manager
+    /// (its folders under a path nothing writes to), user data and catalog.
+    pub(crate) fn smart_list_seams(
+        db: &ferrofin_db::Database,
+        library: Arc<dyn LibraryManager>,
+    ) -> SmartListSeams {
+        let items: Arc<dyn ferrofin_traits::persistence::ItemRepository> =
+            Arc::new(ferrofin_core::FerrofinItemRepository::new(
+                db.clone(),
+                Arc::new(ferrofin_core::item_type_lookup::ItemTypeLookup::new()),
+            ));
+        let root = std::path::Path::new("/tmp/ferrofin-extensions-test-paths");
+        let paths = Arc::new(
+            ferrofin_core::app_paths::FerrofinServerApplicationPaths::new(
+                root.join("program"),
+                root.join("log"),
+                root.join("config"),
+                root.join("cache"),
+                root.join("web"),
+            ),
+        );
+        let playlists = Arc::new(ferrofin_core::FerrofinPlaylistManager::new(
+            db.clone(),
+            Arc::clone(&library),
+            Arc::clone(&items),
+            Arc::clone(&paths) as _,
+        ));
+        let collections = Arc::new(ferrofin_core::FerrofinCollectionManager::new(
+            db.clone(),
+            library,
+            Arc::new(
+                ferrofin_core::linked_children_service::FerrofinLinkedChildrenService::new(
+                    db.clone(),
+                ),
+            ),
+            paths,
+        ));
+        let user_data = Arc::new(ferrofin_core::FerrofinUserDataManager::new(
+            db.clone(),
+            Arc::new(SpecialsWithinSeasons(false)),
+        ));
+        let catalog = Arc::new(
+            ferrofin_core::smart_list_catalog::FerrofinSmartListCatalog::new(
+                db.clone(),
+                items,
+                Arc::new(ferrofin_core::FerrofinPeopleRepository::new(db.clone())),
+                Arc::new(ferrofin_core::FerrofinMediaStreamRepository::new(
+                    db.clone(),
+                )),
+            ),
+        );
+        (
+            Arc::clone(&playlists) as _,
+            playlists,
+            collections,
+            user_data,
+            catalog,
+        )
+    }
+
     /// A server configuration that is the defaults but for
     /// `DisplaySpecialsWithinSeasons` (its field); nothing else is read.
     pub(crate) struct SpecialsWithinSeasons(pub bool);
@@ -472,6 +567,8 @@ mod tests {
                 )),
                 Arc::new(ferrofin_core::FerrofinPeopleRepository::new(db.clone())),
             ));
+        let (playlists, smart_playlists, smart_collections, user_data, smart_list_catalog) =
+            crate::tests::smart_list_seams(&db, Arc::clone(&library));
         let cx = ExtensionContext {
             media_segments: Arc::new(ferrofin_core::FerrofinMediaSegmentManager::new(
                 db.clone(),
@@ -509,6 +606,14 @@ mod tests {
                     DisabledPluginManager,
                 )),
             ),
+            playlists,
+            smart_playlists,
+            smart_collections,
+            user_data,
+            smart_list_catalog,
+            item_repository: None,
+            media_streams: None,
+            data_dir: std::path::PathBuf::from("/tmp/ferrofin-extensions-test-data"),
         };
         (cx, users)
     }
@@ -731,7 +836,7 @@ mod tests {
     #[test]
     fn registered_plugins_carry_each_extensions_seed_config_and_pages() {
         let extensions = builtin_extensions();
-        assert_eq!(extensions.len(), 7);
+        assert_eq!(extensions.len(), 8);
         let plugins = registered_plugins(&extensions);
         assert_eq!(plugins.len(), extensions.len());
         for (plugin, ext) in plugins.iter().zip(&extensions) {
@@ -751,7 +856,7 @@ mod tests {
     fn extension_ids_are_unique() {
         let ids: std::collections::HashSet<Uuid> =
             builtin_extensions().iter().map(|e| e.id()).collect();
-        assert_eq!(ids.len(), 7, "plugin ids double as /Plugins keys");
+        assert_eq!(ids.len(), 8, "plugin ids double as /Plugins keys");
     }
 
     #[tokio::test]

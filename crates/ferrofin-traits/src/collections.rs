@@ -40,8 +40,7 @@ use crate::persistence::PlaylistMembers;
 ///
 /// Port of `MediaBrowser.Controller.Collections.CollectionCreationOptions`; the
 /// nullable `Guid ParentId` becomes `Option<Uuid>` and the item/user id lists
-/// become `Vec<Uuid>`. `ProviderIds` is left out: `CreateCollectionAsync` copies
-/// it onto the box set, but no caller sets it, upstream or here.
+/// become `Vec<Uuid>`, and `ProviderIds` a list of `(provider, id)` pairs.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CollectionCreationOptions {
     /// The display name of the new collection.
@@ -57,6 +56,10 @@ pub struct CollectionCreationOptions {
     /// The creating user, as `CollectionController` passes it. Unread:
     /// upstream's `CreateCollectionAsync` ignores `UserIds` too.
     pub user_ids: Vec<Uuid>,
+    /// The external ids the new box set starts with (`ProviderIds`, which
+    /// `CreateCollectionAsync` assigns to it). The SmartLists extension
+    /// tethers its collections this way.
+    pub provider_ids: Vec<(String, String)>,
 }
 
 /// Creates and mutates collections (box sets).

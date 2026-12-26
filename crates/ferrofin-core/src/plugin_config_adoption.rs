@@ -51,6 +51,10 @@ pub struct AdoptedDocument {
     /// Members never imported: they keep the plugin's default whatever the
     /// document holds.
     pub skipped: &'static [&'static str],
+    /// The `TimeSpan` members, which the document holds as `xs:duration`
+    /// (`PT15M`) and the plugin keeps in .NET's constant format
+    /// (`00:15:00`); one that is no duration keeps the plugin's default.
+    pub durations: &'static [&'static str],
 }
 
 impl AdoptedDocument {
@@ -63,6 +67,7 @@ impl AdoptedDocument {
             file,
             entries: Vec::new(),
             skipped: &[],
+            durations: &[],
         }
     }
 }
@@ -141,6 +146,15 @@ async fn import(
     let mut imported = config_import::import_over(&shape, &xml, ROOT_ELEMENT, document.skipped)
         .map_err(unreadable)?;
     empty_untouched_lists(&default, &mut imported);
+    for setting in durations_read(&default, &mut imported, document.durations) {
+        tracing::warn!(
+            path = %xml_path.display(),
+            plugin_id = %id,
+            setting,
+            "the adopted plugin configuration holds a duration XmlSerializer cannot read; \
+             it keeps the plugin's default"
+        );
+    }
     // Only a Ferrofin export of a fraction v1.6.0 or v1.6.1 saved holds one
     // for an `int` (Jellyfin resets such a file): it is read as the plugin
     // manager reads the saved fraction, rounded, rather than refused (gl-2163).
@@ -213,6 +227,37 @@ fn list_shapes(
         }
     }
     shape
+}
+
+/// Turns each of `durations` in `imported` from the document's
+/// `xs:duration` into the constant format the plugin keeps; one that is no
+/// duration takes its value in `default`, and is returned.
+fn durations_read(
+    default: &serde_json::Value,
+    imported: &mut serde_json::Value,
+    durations: &[&'static str],
+) -> Vec<&'static str> {
+    let mut unreadable = Vec::new();
+    if let serde_json::Value::Object(members) = imported {
+        for name in durations {
+            let Some(value) = members.get_mut(*name) else {
+                continue;
+            };
+            if value == default.get(*name).unwrap_or(&serde_json::Value::Null) {
+                continue;
+            }
+            if let Some(constant) = value
+                .as_str()
+                .and_then(ferrofin_common::xsd_duration::from_xsd)
+            {
+                *value = serde_json::Value::String(constant);
+            } else {
+                *value = default.get(*name).cloned().unwrap_or_default();
+                unreadable.push(*name);
+            }
+        }
+    }
+    unreadable
 }
 
 /// Puts back empty each list [`list_shapes`] gave an entry that the document

@@ -78,6 +78,37 @@ const JAVASCRIPT_INJECTOR_ASSETS: &[&str] = &[
     "jshint.min.js",
 ];
 
+/// The SmartLists plugin repository.
+const SMART_LISTS_REPO: &str = "https://github.com/jyourstone/jellyfin-smartlists-plugin.git";
+/// The pinned revision its vendored settings page is copied from (tag
+/// v12.3.1.0, `docs/PLUGINS_UPSTREAM.md`).
+const SMART_LISTS_REV: &str = "157205362688658d14e765d797eac25d87dee36a";
+/// Its dashboard assets, no web build step: the admin page and every script
+/// and stylesheet its `GetPages` registers (`Plugin.cs`), and the user page
+/// `UserPagesController` serves (`user-playlists.html`), all in
+/// `Configuration/`.
+const SMART_LISTS_ASSETS: &[&str] = &[
+    "config.html",
+    "user-playlists.html",
+    "config-core.js",
+    "config-formatters.js",
+    "config-schedules.js",
+    "config-images.js",
+    "config-sorts.js",
+    "config-multi-select.js",
+    "config-multi-select.css",
+    "config-searchable-select.js",
+    "config-user-select.js",
+    "config-rules.js",
+    "config-lists.js",
+    "config-templates.js",
+    "config-filters.js",
+    "config-bulk-actions.js",
+    "config-status.js",
+    "config-api.js",
+    "config-init.js",
+];
+
 /// Ferrofin's "Use Ferrofin branding" checkbox for that page: a fragment of
 /// its own beside the vendored files, which a refresh does not overwrite.
 const JAVASCRIPT_INJECTOR_LOGO_SETTING: &str = "ferrofin-logo-setting.html";
@@ -132,6 +163,14 @@ fn main() {
         "javascriptinjector",
         JAVASCRIPT_INJECTOR_ASSETS,
         build_javascript_injector_assets,
+    );
+    vendor_plugin_assets(
+        &manifest,
+        &out_dir,
+        refresh,
+        "smartlists",
+        SMART_LISTS_ASSETS,
+        build_smart_lists_assets,
     );
     insert_javascript_injector_logo_setting(&manifest, &out_dir);
 }
@@ -407,6 +446,45 @@ fn build_javascript_injector_assets(out_dir: &Path, staged: &Path, vendored: &Pa
         } else {
             page_dir.join("vendor").join("codemirror").join(asset)
         };
+        assert!(src.is_file(), "plugin repo is missing {}", src.display());
+        fs::copy(&src, staged.join(asset))
+            .unwrap_or_else(|e| panic!("stage plugin asset {asset}: {e}"));
+        fs::copy(&src, vendored.join(asset))
+            .unwrap_or_else(|e| panic!("vendor plugin asset {asset}: {e}"));
+    }
+}
+
+/// Clones the SmartLists repo at the pinned rev and installs its static admin
+/// page, scripts and stylesheet into the staged (`OUT_DIR`) and vendored
+/// (`assets/`) dirs — a fetch + copy, since the page has no web build step.
+fn build_smart_lists_assets(out_dir: &Path, staged: &Path, vendored: &Path) {
+    let clone = out_dir.join("smart-lists-src");
+    if clone.exists() {
+        fs::remove_dir_all(&clone).expect("clear stale plugin clone");
+    }
+    fs::create_dir_all(&clone).expect("create plugin clone dir");
+
+    run("git", &["init", "-q"], &clone);
+    run(
+        "git",
+        &[
+            "fetch",
+            "-q",
+            "--depth",
+            "1",
+            SMART_LISTS_REPO,
+            SMART_LISTS_REV,
+        ],
+        &clone,
+    );
+    run("git", &["checkout", "-q", "FETCH_HEAD"], &clone);
+
+    let page_dir = clone
+        .join("Jellyfin.Plugin.SmartLists")
+        .join("Configuration");
+    fs::create_dir_all(vendored).expect("create vendored asset dir");
+    for asset in SMART_LISTS_ASSETS {
+        let src = page_dir.join(asset);
         assert!(src.is_file(), "plugin repo is missing {}", src.display());
         fs::copy(&src, staged.join(asset))
             .unwrap_or_else(|e| panic!("stage plugin asset {asset}: {e}"));

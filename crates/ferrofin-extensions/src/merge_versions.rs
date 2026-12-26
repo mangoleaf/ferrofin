@@ -2727,6 +2727,19 @@ mod tests {
             enabled: false,
             config: b"{}".to_vec(),
         });
+        let (playlists, smart_playlists, smart_collections, user_data, smart_list_catalog) =
+            crate::tests::smart_list_seams(
+                &db,
+                Arc::new(FerrofinLibraryManager::new(
+                    Arc::new(FerrofinItemRepository::new(
+                        db.clone(),
+                        Arc::new(ferrofin_core::item_type_lookup::ItemTypeLookup::new()),
+                    )),
+                    Arc::new(FerrofinItemCountService::new(db.clone())),
+                    Arc::new(FerrofinItemPersistenceService::new(db.clone())),
+                    Arc::new(FerrofinPeopleRepository::new(db.clone())),
+                )),
+            );
         let cx = ExtensionContext {
             library: Arc::new(FerrofinLibraryManager::new(
                 Arc::new(FerrofinItemRepository::new(
@@ -2778,6 +2791,14 @@ mod tests {
             javascript_injector: Arc::new(
                 crate::javascript_injector::JavaScriptInjectorService::new(FakePlugins::disabled()),
             ),
+            playlists,
+            smart_playlists,
+            smart_collections,
+            user_data,
+            smart_list_catalog,
+            item_repository: None,
+            media_streams: None,
+            data_dir: std::path::PathBuf::from("/tmp/ferrofin-extensions-test-data"),
         };
 
         let tasks = MergeVersionsExtension.tasks(&cx);

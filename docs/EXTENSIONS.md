@@ -120,11 +120,12 @@ no discovery, no filesystem scan, no dynamic loading. Consequences:
 
 ## The ported plugins
 
-Five third-party Jellyfin plugins ship as extensions today. Each is a faithful port of a
+Six third-party Jellyfin plugins ship as extensions today. Each is a faithful port of a
 pinned upstream revision; the pins and the full delta live in
 [`PLUGINS_UPSTREAM.md`](PLUGINS_UPSTREAM.md). LDAP-Auth, the one that changes how users sign
-in, is described in [LDAP-Auth](#ldap-auth) below, and JavaScript Injector, whose scripts run in
-every user's browser, in [JavaScript Injector](#javascript-injector).
+in, is described in [LDAP-Auth](#ldap-auth) below, JavaScript Injector, whose scripts run in
+every user's browser, in [JavaScript Injector](#javascript-injector), and SmartLists, the one
+whose code is under another license, in [SmartLists](#smartlists).
 
 | Extension | Upstream | Ported rev | What it does |
 |---|---|---|---|
@@ -133,6 +134,7 @@ every user's browser, in [JavaScript Injector](#javascript-injector).
 | **Merge Versions** | [danieladov/jellyfin-plugin-mergeversions](https://github.com/danieladov/jellyfin-plugin-mergeversions) | `49ae79e` | Bulk-merge duplicate movie/episode versions into one item, two 24h tasks |
 | **LDAP-Auth** | [jellyfin/jellyfin-plugin-ldapauth](https://github.com/jellyfin/jellyfin-plugin-ldapauth) | `d11c86a` | Sign users in against an LDAP directory: accounts created on first sign-in, the admin filter, password changes and reset links, profile pictures, referrals, and an adopted Jellyfin's settings imported |
 | **JavaScript Injector** | [n00bcodr/Jellyfin-JavaScript-Injector](https://github.com/n00bcodr/Jellyfin-JavaScript-Injector) | `1bfbce1` | Run administrator-written JavaScript in the web client, managed on a settings page with a code editor; Ferrofin also shows its own logo, name and version in place of Jellyfin's |
+| **SmartLists** | [jyourstone/jellyfin-smartlists-plugin](https://github.com/jyourstone/jellyfin-smartlists-plugin) | `1572053` (v12.3.1.0) | Rule-based playlists and collections that keep themselves up to date, refreshed by hand, on a schedule and when the library or a user's play state changes, managed on upstream's settings page, and by each user on upstream's user page; an adopted Jellyfin's lists and settings come across. Four sort orders, external lists, images and backups are open items, listed in [SmartLists](#smartlists). Its code is AGPL-3.0 |
 
 **Accepted divergences** (not bugs — do not "fix" them during an upstream sync): Ferrofin
 models version groups solely through the `PrimaryVersionId` pointer rather than Jellyfin's
@@ -270,6 +272,50 @@ Compiled-in extensions can hand the plugin scripts of their own through
 under **Plugin Scripts** on the page, where an administrator can switch each off. No extension
 registers one yet. The divergences from upstream are listed in
 [`PLUGINS_UPSTREAM.md`](PLUGINS_UPSTREAM.md#javascript-injector).
+
+### SmartLists
+
+SmartLists makes playlists from rules (genre, year, play state, people, …) and keeps them up to
+date as the library changes, on a schedule or when asked. It is a port of the community
+[SmartLists plugin](https://github.com/jyourstone/jellyfin-smartlists-plugin), under the
+plugin's own id (`a0a2a7b2-747a-4113-8b39-757a9d267c79`), so an adopted Jellyfin's lists, kept
+as `{data}/smartlists/{id}/config.json`, load as they are. It is **off by default**: an
+administrator enables it from Dashboard → Plugins, and its page (upstream's) is then in the
+dashboard's menu as **SmartLists**. Users manage their own lists on upstream's user page, at
+`/Plugins/SmartLists/Pages/UserPlaylists` (upstream adds it to the sidebar through the Plugin
+Pages plugin, which Ferrofin does not have, so it is reached at its address, as upstream's is
+without that plugin), while the settings allow it.
+
+What is in: the plugin in `/Plugins` with its settings and their defaults, its settings page
+with every script it loads, the list files (read and written as the plugin reads and writes
+them, the plugin's older layouts and their migration), the rule engine over every field the
+plugin offers but similarity and external lists, sorting (every order but round robin,
+similarity, rule blocks and external-list order) and the count and runtime limits, the
+playlists it writes for each user (owner, public flag, name prefix and suffix), the
+server-wide collections (one locked box set per list, built from its owner's library, with
+the conversions between the two kinds), the
+`/Plugins/SmartLists` routes the page calls, the user page and its `/Plugins/SmartLists/User`
+routes (each user's own playlists, and collections for those allowed to manage collections), refreshing by hand, on each list's schedules and
+automatically when items are added or changed or a user's play state or favourites change,
+its refresh status and history, and the weekly cleanup task. An adopted Jellyfin's
+`data/smartlists/` and `Jellyfin.Plugin.SmartLists.xml` come across on the first start, and the
+export writes both back. Open, in order (the pin and each step are in
+[`PLUGINS_UPSTREAM.md`](PLUGINS_UPSTREAM.md#smartlists)): the round-robin,
+similarity, rule-block and external-list orders, external lists, images and backups.
+
+**License.** Unlike the rest of Ferrofin (GPL-3.0-only), the SmartLists code is under the
+plugin's license, the **GNU Affero General Public License version 3**: every file ported from
+the plugin (`crates/ferrofin-extensions/src/smart_lists.rs`, `src/smart_lists/`, and the routes'
+handlers and their tests, `crates/ferrofin-api/src/handlers/smart_lists.rs` and
+`crates/ferrofin-api/tests/smart_lists_handlers.rs`) says so in its header, and the vendored page (`assets/smartlists/`) carries the plugin's `LICENSE`. Section 13
+of the GPL-3.0 and of the AGPL-3.0 each allow combining a work under one with a work under the
+other into one program; the combined `ferrofin-server` binary is distributed under the GPL-3.0,
+and the SmartLists part of it keeps the AGPL-3.0's terms, including its section 13: whoever runs
+a modified version for users over a network must offer those users the modified source of that
+part. Ferrofin's source is public, so an unmodified build meets it. The notices are in
+`THIRD-PARTY-NOTICES.txt` (from `about.hbs`) and in the Debian `copyright` file
+(`contrib/debian/copyright`). Code added to the extension that is not ported from the plugin
+may be GPL-3.0-only; a file that mixes both is AGPL-3.0.
 
 ### Single Sign-On
 

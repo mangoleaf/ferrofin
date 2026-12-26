@@ -255,6 +255,8 @@ pub mod session_manager;
 mod shortcut;
 pub mod similar_items_manager;
 mod similar_items_repository;
+pub mod smart_list_catalog;
+pub(crate) mod smart_list_repository;
 pub mod subtitle_downloader;
 pub mod subtitle_manager;
 pub mod sync_play_manager;

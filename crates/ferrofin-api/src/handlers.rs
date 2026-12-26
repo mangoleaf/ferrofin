@@ -165,6 +165,7 @@ pub mod search;
 pub mod session;
 pub(crate) mod session_ctx;
 pub mod similar;
+pub mod smart_lists;
 pub mod sso;
 pub mod startup;
 pub(crate) mod streaming;
@@ -807,6 +808,66 @@ pub const PLUGIN_ROUTES: &[(&str, &str, &str)] = &[
         "get",
         "/JavaScriptInjector/private.js",
         "javascript-injector",
+    ),
+    // SmartLists plugin (see handlers::smart_lists): the admin routes of
+    // `SmartListController`.
+    ("get", "/Plugins/SmartLists", "smart-lists"),
+    ("post", "/Plugins/SmartLists", "smart-lists"),
+    ("get", "/Plugins/SmartLists/{id}", "smart-lists"),
+    ("put", "/Plugins/SmartLists/{id}", "smart-lists"),
+    ("delete", "/Plugins/SmartLists/{id}", "smart-lists"),
+    ("get", "/Plugins/SmartLists/fields", "smart-lists"),
+    ("get", "/Plugins/SmartLists/users", "smart-lists"),
+    ("get", "/Plugins/SmartLists/currentuser", "smart-lists"),
+    ("get", "/Plugins/SmartLists/libraries", "smart-lists"),
+    ("post", "/Plugins/SmartLists/{id}/enable", "smart-lists"),
+    ("post", "/Plugins/SmartLists/{id}/disable", "smart-lists"),
+    ("post", "/Plugins/SmartLists/{id}/refresh", "smart-lists"),
+    ("post", "/Plugins/SmartLists/refresh", "smart-lists"),
+    ("post", "/Plugins/SmartLists/refresh-direct", "smart-lists"),
+    ("get", "/Plugins/SmartLists/Status", "smart-lists"),
+    ("get", "/Plugins/SmartLists/Status/History", "smart-lists"),
+    ("get", "/Plugins/SmartLists/Status/Ongoing", "smart-lists"),
+    ("get", "/Plugins/SmartLists/Timer/Status", "smart-lists"),
+    ("post", "/Plugins/SmartLists/Timer/Restart", "smart-lists"),
+    // `UserPagesController` and `UserSmartListController`: the user page.
+    (
+        "get",
+        "/Plugins/SmartLists/Pages/UserPlaylists",
+        "smart-lists",
+    ),
+    ("get", "/Plugins/SmartLists/User", "smart-lists"),
+    ("post", "/Plugins/SmartLists/User", "smart-lists"),
+    ("get", "/Plugins/SmartLists/User/Playlists", "smart-lists"),
+    ("post", "/Plugins/SmartLists/User/Playlists", "smart-lists"),
+    ("get", "/Plugins/SmartLists/User/Fields", "smart-lists"),
+    (
+        "get",
+        "/Plugins/SmartLists/User/Capabilities",
+        "smart-lists",
+    ),
+    (
+        "post",
+        "/Plugins/SmartLists/User/refresh-direct",
+        "smart-lists",
+    ),
+    ("get", "/Plugins/SmartLists/User/{id}", "smart-lists"),
+    ("put", "/Plugins/SmartLists/User/{id}", "smart-lists"),
+    ("delete", "/Plugins/SmartLists/User/{id}", "smart-lists"),
+    (
+        "post",
+        "/Plugins/SmartLists/User/{id}/enable",
+        "smart-lists",
+    ),
+    (
+        "post",
+        "/Plugins/SmartLists/User/{id}/disable",
+        "smart-lists",
+    ),
+    (
+        "post",
+        "/Plugins/SmartLists/User/{id}/refresh",
+        "smart-lists",
     ),
     // Intro Skipper 12.0's routes outside the contract (see
     // handlers::intro_skipper). Upstream's `DisabledItems` GET names the
@@ -2630,7 +2691,10 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    reset_playback_stream_selections (ResetPlaybackStreamSelections), \
                    record_playback_start, set_likes, mark_item_played, mark_item_unplayed, \
                    mark_container with mutate_rows (a container's members, a chunk per write \
-                   transaction), clear_own_play_state and propagate_played_state. Compared with \
+                   transaction), clear_own_play_state and propagate_played_state, each \
+                   ending in notify_saved (UserDataSaved?.Invoke: the NFO consumer, then every \
+                   add_save_listener handler, SmartLists' auto-refresh among them, in \
+                   subscription order). Compared with \
                    Emby.Server.Implementations/Session/SessionManager.cs (OnPlaybackStart, \
                    OnPlaybackProgress, UpdatePlaybackSettings, OnPlaybackStopped), \
                    MediaBrowser.Controller/Entities/BaseItem.cs (MarkPlayed, MarkUnplayed), \
@@ -2688,7 +2752,7 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    (ResolveUserDataRow) and with what a running 12.4 shows; the row a folder \
                    listing's user-data filters read (item_repository.rs folder_own_user_data, \
                    MediaBrowser.Controller/Entities/UserViewBuilder.cs Filter) is the same one",
-        date: "2026-12-24",
+        date: "2026-12-27",
         divergences: &[
             "After a scan or boot-repair fold, which upstream does not have (it deletes the \
              duplicate, and ReconcileUserDataAsync gives the user's rows the most recent play when \
@@ -8100,6 +8164,9 @@ pub const VERIFIED: &[Verified] = &[
                GetPathToSave → ReverseVirtualPath), the folder claimed and the row stored \
                under box_set_folders, which a Collections scan storing the box sets of \
                the folders it found (resolve_box_set_folders, BoxSetResolver) holds too, \
+               ProviderIds = options.ProviderIds saved with the row in the create's \
+               transaction (item_persistence_service.rs set_provider_ids_in; the controller \
+               passes none, as upstream's, and only SmartLists' create_box_set names any), \
                AddToCollectionAsync's refusal of an id naming no item after the box set \
                is stored, then its UpdateToRepositoryAsync(MetadataEdit) through \
                save_membership → ProviderManager::update_to_repository, whose \
@@ -8113,7 +8180,7 @@ pub const VERIFIED: &[Verified] = &[
                LibraryOptions, ensure_folder for the Folder row ValidateTopLibraryFolders \
                makes, and the new library's scan, AddVirtualFolder's StartScanInBackground, \
                queue_library_scan's RefreshLibrary task run)",
-        date: "2026-11-20",
+        date: "2026-12-27",
         divergences: &[
             "A missing name makes a box set with an empty name, where upstream's \
          GetValidFilename dereferences the null and answers 500. Jellyfin bug not ported.",
@@ -12737,6 +12804,9 @@ pub fn register(router: Router<AppState>) -> Router<AppState> {
     // The JavaScript Injector plugin's own controller — not a contract
     // operation, so listed in PLUGIN_ROUTES.
     let router = javascript_injector::register(router);
+    // The SmartLists plugin's own controller — not a contract operation, so
+    // listed in PLUGIN_ROUTES.
+    let router = smart_lists::register(router);
     // The Single Sign-On plugin's own routes — not contract operations, so
     // listed in PLUGIN_ROUTES.
     let router = sso::register(router);

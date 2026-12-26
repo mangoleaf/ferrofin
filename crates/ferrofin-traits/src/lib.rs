@@ -53,6 +53,8 @@ pub mod security;
 pub mod server_settings;
 pub mod session;
 pub mod session_bus;
+pub mod smart_lists;
+pub mod smart_lists_api;
 pub mod sso;
 pub mod stubs;
 pub mod subtitles;

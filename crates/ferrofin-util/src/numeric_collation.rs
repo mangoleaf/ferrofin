@@ -35,9 +35,27 @@ pub fn invariant_numeric_cmp(a: &str, b: &str) -> Ordering {
         .map_or_else(|| a.cmp(b), |collator| collator.compare(a, b))
 }
 
+/// Compares like `StringComparer.InvariantCulture` (`Comparer<string>.Default`
+/// under the invariant culture Jellyfin's container runs in): CLDR root
+/// collation at tertiary strength, digits compared one by one.
+#[must_use]
+pub fn invariant_cmp(a: &str, b: &str) -> Ordering {
+    static COLLATOR: OnceLock<Option<icu_collator::CollatorBorrowed<'static>>> = OnceLock::new();
+    COLLATOR
+        .get_or_init(|| {
+            icu_collator::Collator::try_new(
+                icu_collator::CollatorPreferences::default(),
+                icu_collator::options::CollatorOptions::default(),
+            )
+            .ok()
+        })
+        .as_ref()
+        .map_or_else(|| a.cmp(b), |collator| collator.compare(a, b))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::invariant_numeric_cmp;
+    use super::{invariant_cmp, invariant_numeric_cmp};
     use rstest::rstest;
     use std::cmp::Ordering::{self, Equal, Greater, Less};
 
@@ -96,5 +114,23 @@ mod tests {
                 "Zed",
             ]
         );
+    }
+
+    #[rstest]
+    #[case("a", "B", Less)]
+    #[case("a", "A", Less)]
+    #[case("Show 10", "Show 2", Less)]
+    #[case("Show 007", "Show 7", Less)]
+    #[case("_x", "A", Less)]
+    #[case("", "a", Less)]
+    #[case("Café", "Cafe", Greater)]
+    #[case("same", "same", Equal)]
+    fn compares_as_the_invariant_culture(
+        #[case] a: &str,
+        #[case] b: &str,
+        #[case] expected: Ordering,
+    ) {
+        assert_eq!(invariant_cmp(a, b), expected, "{a:?} vs {b:?}");
+        assert_eq!(invariant_cmp(b, a), expected.reverse(), "{b:?} vs {a:?}");
     }
 }

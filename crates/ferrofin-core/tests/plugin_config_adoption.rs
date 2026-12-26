@@ -582,3 +582,43 @@ async fn a_fraction_for_an_int_is_imported_rounded() {
         json!({"IntroStartOffset": 2, "IntroEndOffset": 1, "Ratio": 0.5, "MaximumIntroDuration": 90})
     );
 }
+
+/// A `TimeSpan` member comes across from the `xs:duration` `XmlSerializer`
+/// writes into the constant format the plugin keeps (SmartLists' schedule
+/// time and interval); one that is no duration keeps the default, and one
+/// the document leaves out stays at it.
+#[tokio::test]
+async fn a_duration_comes_across_in_the_constant_format() {
+    let id = uuid::Uuid::from_u128(0x5a47);
+    let xml = "<PluginConfiguration><Time>PT6H30M</Time><Interval>P1DT2H</Interval>\
+               <Broken>06:00:00</Broken></PluginConfiguration>";
+    let adopted = Adopted::new(&[("Example.xml", xml)]);
+    let plugins = manager_of(
+        &adopted.state(),
+        id,
+        r#"{"Time":"00:00:00","Interval":"00:15:00","Broken":"00:05:00","Absent":"00:01:00"}"#,
+    );
+
+    import_adopted_plugin_configs(
+        &adopted.configurations(),
+        &adopted.state(),
+        &plugins,
+        &[AdoptedDocument {
+            durations: &["Time", "Interval", "Broken", "Absent"],
+            ..AdoptedDocument::new(id, "Example.xml")
+        }],
+    )
+    .await;
+
+    let stored: Value =
+        serde_json::from_slice(&plugins.get_plugin_configuration(id).await.unwrap()).unwrap();
+    assert_eq!(
+        stored,
+        json!({
+            "Time": "06:30:00",
+            "Interval": "1.02:00:00",
+            "Broken": "00:05:00",
+            "Absent": "00:01:00",
+        })
+    );
+}
