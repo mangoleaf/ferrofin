@@ -22,10 +22,11 @@ use axum::{Json, Router};
 use ferrofin_model::dto::{DeviceInfoDto, DeviceOptionsDto};
 use ferrofin_model::querying::QueryResult;
 use ferrofin_traits::devices::DeviceQuery;
+use ferrofin_traits::error::ServiceError;
 use uuid::Uuid;
 
 use crate::auth::RequireAdmin;
-use crate::error::ApiError;
+use crate::error::{ApiError, ProblemStatus};
 use crate::extract::{JsonBody, Query};
 use crate::handlers::items::effective_user_id;
 use crate::query::collection_values;
@@ -108,7 +109,7 @@ async fn get_device_info(
     let id = require_id(query.id.as_deref())?;
     match state.devices.get_device(id).await? {
         Some(info) => Ok(Json(info)),
-        None => Err(ApiError::NotFound(format!("device {id}"))),
+        None => Err(ApiError::Problem(ProblemStatus::NotFound)),
     }
 }
 
@@ -140,7 +141,7 @@ async fn get_device_options(
             device_id: Some(options.device_id),
             custom_name: options.custom_name,
         })),
-        None => Err(ApiError::NotFound(format!("device options {id}"))),
+        None => Err(ApiError::Problem(ProblemStatus::NotFound)),
     }
 }
 
@@ -207,7 +208,7 @@ async fn delete_devices(
         .into_iter()
         .map(|id| id.filter(|id| !id.trim().is_empty()))
         .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| ApiError::BadRequest("a device id is empty".to_owned()))?;
+        .ok_or_else(|| ServiceError::invalid_input("a device id is empty"))?;
 
     // Resolve every id first; a single unknown device fails the whole request
     // (C# returns `BadRequest` when `devices.Any(f => f is null)`).
@@ -215,7 +216,7 @@ async fn delete_devices(
     for id in ids {
         match state.devices.get_device(id).await? {
             Some(info) => resolved.push(info),
-            None => return Err(ApiError::BadRequest(format!("unknown device {id}"))),
+            None => return Err(ApiError::Problem(ProblemStatus::BadRequest)),
         }
     }
 
@@ -241,7 +242,7 @@ async fn delete_devices(
 fn require_id(id: Option<&str>) -> Result<&str, ApiError> {
     match id {
         Some(id) if !id.is_empty() => Ok(id),
-        _ => Err(ApiError::BadRequest("missing required 'id'".to_owned())),
+        _ => Err(crate::query::missing_value("id").into()),
     }
 }
 

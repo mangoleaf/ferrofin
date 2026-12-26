@@ -40,6 +40,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use ferrofin_model::secret::Secret;
 use ferrofin_traits::activity::ActivityManager;
+use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::options::AuthorizationInfo;
 use ferrofin_traits::security::ApiKeyManager;
 use ferrofin_traits::session::{SessionEvent, SessionManager};
@@ -157,7 +158,8 @@ async fn websocket_upgrade(
     let info = match identity {
         Ok(AuthenticatedIdentity(info)) => info,
         Err(e) if e.status() == axum::http::StatusCode::UNAUTHORIZED => {
-            return ApiError::Forbidden("Token is required".to_owned()).into_response();
+            return ApiError::from(ServiceError::Forbidden("Token is required".to_owned()))
+                .into_response();
         }
         Err(e) => return e.into_response(),
     };

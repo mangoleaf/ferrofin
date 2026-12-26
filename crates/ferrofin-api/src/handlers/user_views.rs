@@ -30,7 +30,7 @@ use uuid::Uuid;
 use crate::auth::RequireAuth;
 use crate::error::ApiError;
 use crate::extract::{DotnetGuid, Query};
-use crate::handlers::items::{resolve_user, user_uuid};
+use crate::handlers::items::{resolve_user, unknown_user_throws, user_uuid};
 use crate::state::AppState;
 
 /// The collection type of every configured library, keyed by its folder item id
@@ -116,7 +116,9 @@ async fn get_user_views(
     RequireAuth(auth): RequireAuth,
     Query(query): Query<GetUserViewsQuery>,
 ) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
-    let user = resolve_user(&state, &auth, query.user_id).await?;
+    let user = resolve_user(&state, &auth, query.user_id)
+        .await
+        .map_err(unknown_user_throws)?;
     let user_id = user_uuid(&user)?;
     let view_query = UserViewQuery {
         include_external_content: query.include_external_content.unwrap_or(true),
@@ -211,7 +213,7 @@ async fn get_grouping_options(
 async fn get_user_views_for_user(
     state: State<AppState>,
     auth: RequireAuth,
-    axum::extract::Path(DotnetGuid(user_id)): axum::extract::Path<DotnetGuid>,
+    crate::extract::Path(DotnetGuid(user_id)): crate::extract::Path<DotnetGuid>,
     Query(mut query): Query<GetUserViewsQuery>,
 ) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
     query.user_id = Some(user_id);
@@ -223,7 +225,7 @@ async fn get_user_views_for_user(
 async fn get_grouping_options_for_user(
     state: State<AppState>,
     auth: RequireAuth,
-    axum::extract::Path(DotnetGuid(user_id)): axum::extract::Path<DotnetGuid>,
+    crate::extract::Path(DotnetGuid(user_id)): crate::extract::Path<DotnetGuid>,
 ) -> Result<Json<Vec<SpecialViewOptionDto>>, ApiError> {
     let query = GroupingOptionsQuery {
         user_id: Some(user_id),

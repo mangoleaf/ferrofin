@@ -25,6 +25,7 @@ use ferrofin_model::data::{BaseItemKind, MediaType};
 use ferrofin_model::dto::{NameGuidPair, NameValuePair};
 use ferrofin_model::entities::MediaStreamType;
 use ferrofin_model::querying::{QueryFilters, QueryFiltersLegacy};
+use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::localization::LocalizationManager;
 use ferrofin_traits::options::{DtoOptions, InternalItemsQuery};
 use uuid::Uuid;
@@ -323,7 +324,7 @@ async fn get_query_filters(
     let (ancestor_ids, parent_id) = match query.parent_id {
         Some(id) if !is_trailer_or_program(&include_item_types) => {
             if id.is_nil() {
-                return Err(ApiError::BadRequest("Guid can't be empty".to_owned()));
+                return Err(ServiceError::invalid_input("Guid can't be empty").into());
             }
             let parent = state.library.get_item_by_id(id).await?;
             if let Some(parent) = &parent {

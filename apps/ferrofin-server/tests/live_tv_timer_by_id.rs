@@ -825,5 +825,5 @@ async fn a_series_timer_is_cancelled_whatever_the_case_of_its_id() {
 
     let (status, body) = f.call("DELETE", &uri, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert!(body.contains(&upper), "the 404 names the id: {body}");
+    assert_eq!(body, "Error processing request.");
 }

@@ -895,7 +895,7 @@ async fn a_refused_transcode_answers_503_with_retry_after() {
         );
         assert_eq!(response.headers()["retry-after"], "10", "{route}");
         let body = body_string(response).await;
-        assert_eq!(body, r#"{"error":"at the limit"}"#, "{route}");
+        assert_eq!(body, r#""at the limit""#, "{route}");
     }
     for level in ["INFO", "WARN", "ERROR"] {
         assert_eq!(captured.lines(level), Vec::<String>::new(), "{level}");
@@ -1660,6 +1660,47 @@ async fn legacy_serves_release_the_keep_alive_with_the_body(#[case] template: &s
             drop(resp);
         }
         assert_eq!(rec.stream_completed.load(SeqCst), completed + 1, "{uri}");
+    }
+}
+
+/// What each legacy action answers for a name it refuses (`BadRequest("Invalid
+/// segment.")`) and for a file that is not there: the video segment looks its
+/// playlist up first and has a message for that.
+#[rstest]
+#[case::video_segment("/Videos/{id}/hls/pl7/9.ts", r#""Hls segment not found.""#)]
+#[case::playlist("/Videos/{id}/hls/pl7/stream.m3u8", "Error processing request.")]
+#[case::audio_mp3("/Audio/{id}/hls/seg2/stream.mp3", "Error processing request.")]
+#[tokio::test]
+async fn legacy_serves_refuse_with_jellyfins_bodies(#[case] template: &str, #[case] missing: &str) {
+    let uri = template.replace("{id}", &ITEM_ID.to_string());
+    for (fail, status, body) in [
+        (
+            ServiceError::invalid_input("invalid segment"),
+            StatusCode::BAD_REQUEST,
+            r#""Invalid segment.""#,
+        ),
+        (
+            ServiceError::not_found("segment"),
+            StatusCode::NOT_FOUND,
+            missing,
+        ),
+    ] {
+        let router = router_with(
+            Arc::new(FakeHls {
+                served_path: String::new(),
+                rec: Arc::default(),
+                fail: Some(fail),
+                running: None,
+            }),
+            Arc::new(FakeAttachments {
+                mime: None,
+                data: vec![],
+            }),
+            Arc::new(ItemLibrary { present: true }),
+        );
+        let resp = router.oneshot(authed("GET", &uri)).await.unwrap();
+        assert_eq!(resp.status(), status, "{uri}");
+        assert_eq!(body_string(resp).await, body, "{uri}");
     }
 }
 

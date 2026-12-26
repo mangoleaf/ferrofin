@@ -245,7 +245,7 @@ async fn get_log_file(
     let name = query
         .name
         .filter(|n| !n.trim().is_empty())
-        .ok_or_else(|| ApiError::BadRequest("missing required 'name'".to_owned()))?;
+        .ok_or_else(|| crate::query::missing_value("name"))?;
     let dir = state.config.application_paths().log_directory_path();
     let file = state
         .blocking_file_system(move |file_system| {

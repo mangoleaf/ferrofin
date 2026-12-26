@@ -29,7 +29,7 @@
 
 use std::fmt::Write as _;
 
-use axum::extract::{Path, Request, State};
+use axum::extract::{Request, State};
 use axum::handler::Handler;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -40,6 +40,7 @@ use ferrofin_model::entities_media::MediaStream;
 use ferrofin_model::providers::RemoteSubtitleInfo;
 use ferrofin_model::secret::Secret;
 use ferrofin_model::subtitles::FontFile;
+use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::subtitles::{SubtitleResponse, SubtitleSearchRequest};
 use ferrofin_util::string_extensions::equals_ordinal_ignore_case;
 use ferrofin_util::ticks::TICKS_PER_SECOND;
@@ -48,7 +49,7 @@ use uuid::Uuid;
 use crate::auth::{RequireAdmin, RequireAuth, RequireSubtitleManagement};
 use crate::error::{ApiError, ProblemStatus};
 use crate::extract::{
-    DotnetGuid, JsonBody, Query, RequiredRouteString, RouteParameter, blank_route_values,
+    DotnetGuid, JsonBody, Path, Query, RequiredRouteString, RouteParameter, blank_route_values,
     upload_body_limit,
 };
 use crate::handlers::image_upload::decode_base64;
@@ -107,7 +108,7 @@ async fn require_video(
         .await?
         .is_some_and(|item| super::videos::is_video(&item));
     if !is_video {
-        return Err(ApiError::NotFound(format!("item {item_id}")));
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
     }
     Ok(())
 }
@@ -144,32 +145,19 @@ async fn delete_subtitle(
     State(state): State<AppState>,
     RequireAdmin(auth): RequireAdmin,
     Path((DotnetGuid(item_id), index)): Path<(DotnetGuid, String)>,
-) -> Response {
-    let index: i32 = match crate::query::bind_route_number(&index, "index") {
-        Ok(index) => index,
-        Err(err) => return err.into_response(),
-    };
-    let deleted = async move {
-        if item_id.is_nil() {
-            return Err(ApiError::BadRequest("Guid can't be empty".to_owned()));
-        }
-        require_item(&state, item_id, &auth).await?;
-        // Upstream finishes the delete and its refresh for a client that hangs up.
-        run_detached(async move {
-            state.subtitles.delete_subtitles(item_id, index).await?;
-            run_item_refresh(&state, item_id).await?;
-            // After the refresh, which rewrites the rows only when it probes.
-            Ok::<(), ApiError>(state.subtitles.drop_missing_subtitle_rows(item_id).await?)
-        })
-        .await
-    }
-    .await;
-    match deleted {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        // `NotFound()` is an action result, not a throw.
-        Err(error @ ApiError::Problem(_)) => error.into_response(),
-        Err(error) => error.into_exception_response(),
-    }
+) -> Result<StatusCode, ApiError> {
+    let index: i32 = crate::query::bind_route_number(&index, "index")?;
+    super::user_library::reject_nil_item_id(item_id)?;
+    require_item(&state, item_id, &auth).await?;
+    // Upstream finishes the delete and its refresh for a client that hangs up.
+    run_detached(async move {
+        state.subtitles.delete_subtitles(item_id, index).await?;
+        run_item_refresh(&state, item_id).await?;
+        // After the refresh, which rewrites the rows only when it probes.
+        Ok::<(), ApiError>(state.subtitles.drop_missing_subtitle_rows(item_id).await?)
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// The `POST /Videos/{itemId}/Subtitles` request body — a base64-encoded subtitle
@@ -219,7 +207,7 @@ async fn upload_subtitle(
 ) -> Result<StatusCode, ApiError> {
     require_video(&state, item_id, &auth).await?;
     let content = decode_base64(&body.data)
-        .ok_or_else(|| ApiError::BadRequest("subtitle data is not valid base64".to_owned()))?;
+        .ok_or_else(|| ServiceError::invalid_input("subtitle data is not valid base64"))?;
     let response = SubtitleResponse {
         language: body.language,
         format: body.format,
@@ -744,7 +732,8 @@ async fn get_subtitle_playlist(
         item_id,
         Some(&media_source_id),
     )
-    .await?;
+    .await
+    .map_err(ApiError::with_problem)?;
     require_video(&state, item_id, &auth).await?;
 
     let user = resolve_user_opt(&state, &auth, None).await?;
@@ -760,21 +749,17 @@ async fn get_subtitle_playlist(
     let media_source = sources
         .into_iter()
         .find(|s| s.id_matches(&media_source_id))
-        .ok_or_else(|| ApiError::NotFound(format!("media source {media_source_id}")))?;
+        // As a version the guard above hides, so the two cannot be told apart.
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
 
     let runtime = media_source.run_time_ticks.unwrap_or(-1);
     if runtime <= 0 {
-        return Err(ApiError::BadRequest(
-            "HLS Subtitles are not supported for this media.".to_owned(),
-        ));
+        return Err(ServiceError::invalid_input("the media source has no runtime").into());
     }
 
     let segment_length_ticks = i64::from(query.segment_length) * TICKS_PER_SECOND;
     if segment_length_ticks <= 0 {
-        return Err(ApiError::BadRequest(
-            "segmentLength was not given, or it was given incorrectly. (It should be bigger than 0)"
-                .to_owned(),
-        ));
+        return Err(ServiceError::invalid_input("segmentLength is not bigger than 0").into());
     }
 
     let playlist = build_subtitle_playlist(
@@ -959,7 +944,7 @@ async fn get_fallback_font(
     response.headers_mut().insert(
         header::LAST_MODIFIED,
         HeaderValue::from_str(&last_modified)
-            .map_err(|error| ApiError::BadRequest(error.to_string()))?,
+            .map_err(|error| ServiceError::invalid_input(error.to_string()))?,
     );
     Ok(response)
 }
@@ -1024,8 +1009,8 @@ async fn validate_open_subtitles_login(
     State(state): State<AppState>,
     JsonBody(body): JsonBody<LoginInfoBody>,
 ) -> Result<Response, ApiError> {
-    let canonical =
-        serde_json::to_vec(&body).map_err(|e| ApiError::BadRequest(format!("login info: {e}")))?;
+    let canonical = serde_json::to_vec(&body)
+        .map_err(|e| ServiceError::invalid_input(format!("login info: {e}")))?;
     match state
         .subtitles
         .validate_provider_login("Open Subtitles", &canonical)

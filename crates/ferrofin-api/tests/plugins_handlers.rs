@@ -1521,7 +1521,7 @@ async fn install_binds_the_assembly_guid_the_same_way() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let body = body_string(resp).await;
     assert!(
-        body.contains("is not a valid GUID"),
+        body.contains(r#""errors":{"assemblyGuid":["The value \u0027urn:uuid:"#),
         "the URN spelling must be refused by binding, before the manager: {body}"
     );
 }

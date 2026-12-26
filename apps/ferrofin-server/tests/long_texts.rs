@@ -1,6 +1,8 @@
 //! A client that sends a text too long for PostgreSQL's indexes is told so, and nothing of
 //! its request is stored; SQLite stores the text.
 
+use std::path::Path;
+
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use ferrofin_db::entities::base_items::BaseItemEntity;
@@ -40,8 +42,35 @@ async fn call(
     (status, String::from_utf8_lossy(&body).into_owned())
 }
 
+/// Writes what this thread logs to `file`, as long as the guard lives.
+fn log_to(file: &Path) -> tracing::subscriber::DefaultGuard {
+    let file = std::fs::File::create(file).expect("a log");
+    let log = tracing_subscriber::fmt()
+        .with_writer(std::sync::Arc::new(file))
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false);
+    tracing::subscriber::set_default(log.finish())
+}
+
+/// One line of `log` has the refused request and the index, which PostgreSQL names for a
+/// text up to about 8,000 bytes.
+fn assert_index_logged(log: &Path) {
+    let parts = [
+        "http.request.method=POST",
+        "url.path=/Devices/Options",
+        "request refused",
+        "IX_DeviceOptions_",
+    ];
+    let log = std::fs::read_to_string(log).expect("the log");
+    let mut lines = log.lines();
+    assert!(
+        lines.any(|line| parts.iter().all(|part| line.contains(part))),
+        "{log}"
+    );
+}
+
 #[tokio::test]
-async fn a_client_is_told_which_text_is_too_long() {
+async fn a_client_is_told_that_a_text_is_too_long() {
     let temp = tempfile::tempdir().expect("a directory");
     let config = Config {
         admin_user: "admin".to_owned(),
@@ -67,6 +96,8 @@ async fn a_client_is_told_which_text_is_too_long() {
         .await
         .expect("an administrator");
     let router = ferrofin_api::create_router(wired.state.clone());
+    let log_file = temp.path().join("requests.log");
+    let _logging = log_to(&log_file);
     let any_length = db.backend() == Backend::Sqlite;
 
     let credentials = json!({ "Username": "admin", "Pw": "long-pw" });
@@ -76,8 +107,7 @@ async fn a_client_is_told_which_text_is_too_long() {
     let session: Value = serde_json::from_str(&body).expect("a session");
     let admin = ("tv", session["AccessToken"].as_str().expect("a token"));
 
-    // PostgreSQL names the index of a text up to about 8,000 bytes.
-    for (length, named) in [(5_000, "IX_DeviceOptions_"), (20_000, "an index")] {
+    for length in [5_000, 20_000] {
         let uri = format!("/Devices/Options?id={}", incompressible(length));
         let name = json!({ "CustomName": "TV" });
         let (status, body) = call(&router, admin, ("POST", &uri), &name).await;
@@ -85,8 +115,9 @@ async fn a_client_is_told_which_text_is_too_long() {
             assert_eq!(status, StatusCode::NO_CONTENT, "{length}: {body}");
         } else {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{length}: {body}");
-            assert!(body.contains("too long") && body.contains(named), "{body}");
-            assert!(body.len() < 200, "{body}");
+            // No index and nothing else of the database's error.
+            assert_eq!(body, r#""a text is too long for the database to store""#);
+            assert_index_logged(&log_file);
         }
     }
 
@@ -135,7 +166,8 @@ async fn a_client_is_told_which_text_is_too_long() {
             assert_eq!(status, StatusCode::NO_CONTENT, "{fields}: {answer}");
         } else {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{fields}: {answer}");
-            assert!(answer.contains(&format!("store: {fields}\"")), "{answer}");
+            let refusal = format!(r#""too long for the database to store: {fields}""#);
+            assert_eq!(answer, refusal);
             assert_eq!(stored().await, (0, 0), "{fields}: nothing is stored");
         }
     }

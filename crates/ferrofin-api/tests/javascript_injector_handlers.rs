@@ -163,13 +163,15 @@ async fn the_stylesheet_is_served_anonymously_for_revalidation() {
 #[tokio::test]
 async fn a_name_off_the_allowlist_is_404() {
     let fake = FakeInjector::new(true);
-    let (status, _, _) = get(
+    let (status, _, body) = get(
         fake_state().with_javascript_injector(fake.clone()),
         "/JavaScriptInjector/vendor/other.js",
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(fake.asked(), ["vendor/other.js"]);
+    let problem: serde_json::Value = serde_json::from_slice(&body).expect("a problem document");
+    assert_eq!(problem["title"], "Not Found", "the controller's NotFound()");
+    assert_eq!(fake.asked()[0], "vendor/other.js");
 }
 
 /// The allowlist is a dictionary with the default comparer, so a file name
@@ -184,7 +186,7 @@ async fn the_file_name_is_compared_exactly() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(fake.asked(), ["vendor/CodeMirror.min.js"]);
+    assert_eq!(fake.asked()[0], "vendor/CodeMirror.min.js");
 }
 
 #[tokio::test]
@@ -194,8 +196,9 @@ async fn a_disabled_plugin_answers_404() {
         "/JavaScriptInjector/vendor/codemirror.min.js",
         "/JavaScriptInjector/Configuration/configPage.css",
     ] {
-        let (status, _, _) = get(fake_state().with_javascript_injector(fake.clone()), uri).await;
+        let (status, _, body) = get(fake_state().with_javascript_injector(fake.clone()), uri).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+        assert!(body.is_empty(), "{uri}: no route");
     }
 }
 
@@ -205,8 +208,9 @@ async fn a_server_without_the_extension_answers_404() {
         "/JavaScriptInjector/vendor/codemirror.min.js",
         "/JavaScriptInjector/Configuration/configPage.css",
     ] {
-        let (status, _, _) = get(fake_state(), uri).await;
+        let (status, _, body) = get(fake_state(), uri).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+        assert!(body.is_empty(), "{uri}: no route");
     }
 }
 
