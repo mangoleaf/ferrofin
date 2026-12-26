@@ -3328,6 +3328,10 @@ fn push_in_progress_ids(qb: &mut QueryBuilder<'_>, uid: &str, history: History) 
 /// parent of every leaf, where `DISTINCT` drops a duplicate as it is read
 /// (for a 4,889-row history the statement takes 2.6 ms with `UNION`, 2.2 with
 /// `DISTINCT`).
+///
+/// `INDEXED BY` on the played leaves is a plan pin: with the `CROSS JOIN` it becomes one
+/// lookup for each leaf on PostgreSQL, which otherwise reads all of `AncestorIds` for a
+/// long history. The leaves in progress are few, and it looks those up by itself.
 fn push_resume_candidates(qb: &mut QueryBuilder<'_>, uid: &str, history: History) {
     qb.push(r#"(SELECT DISTINCT "ItemId" FROM (SELECT ip."ItemId" FROM "#);
     push_in_progress_ids(qb, uid, history);
@@ -3335,7 +3339,10 @@ fn push_resume_candidates(qb: &mut QueryBuilder<'_>, uid: &str, history: History
     push_in_progress_ids(qb, uid, history);
     qb.push(r#" ip CROSS JOIN "AncestorIds" a ON a."ItemId" = ip."ItemId" UNION ALL SELECT a."ParentItemId" FROM "#);
     push_played_leaf_ids(qb, uid, history);
-    qb.push(r#" pl CROSS JOIN "AncestorIds" a ON a."ItemId" = pl."ItemId") listed)"#);
+    qb.push(
+        r#" pl CROSS JOIN "AncestorIds" a INDEXED BY "sqlite_autoindex_AncestorIds_1"
+        ON a."ItemId" = pl."ItemId") listed)"#,
+    );
 }
 
 /// `DescendantQueryHelper.IsCountableLeaf` (v12 `DescendantQueryHelper.cs:21-22`):
