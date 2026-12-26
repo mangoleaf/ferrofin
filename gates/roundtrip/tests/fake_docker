@@ -56,7 +56,7 @@ case "$1" in
         --cidfile) cid=${args[i+1]};;
         -e) case ${args[i+1]} in
               FERROFIN_DATA_DIR=*|JELLYFIN_DATA_DIR=*) data=${args[i+1]#*=};;
-              FERROFIN_CONFIG_DIR=*) at=${args[i+1]#*=};;
+              FERROFIN_CONFIG_DIR=*|JELLYFIN_CONFIG_DIR=*) at=${args[i+1]#*=};;
               FERROFIN_DATABASE_HOST=*|FERROFIN_DATABASE_TO_HOST=*) pg=$state/${args[i+1]#*=};;
             esac;;
         -v) mounts+=("${args[i+1]}");;
@@ -66,7 +66,7 @@ case "$1" in
       esac
     done
     # the data directory: the mount at FERROFIN_DATA_DIR (JELLYFIN_DATA_DIR), Jellyfin's /config by default; and the
-    # one at FERROFIN_CONFIG_DIR, a configuration kept apart
+    # one at FERROFIN_CONFIG_DIR (JELLYFIN_CONFIG_DIR), a configuration kept apart
     for mount in "${mounts[@]}"; do
       case $mount in *:"$data") config=${mount%:"$data"};; esac
       [ -z "$at" ] || case $mount in *:"$at") apart=${mount%:"$at"};; esac
@@ -128,7 +128,8 @@ case "$1" in
     files=$config   # the data directory, also of a server whose database is elsewhere
     if [ -n "$pg" ]; then config=$pg log=on-postgres; fi
     echo "$role $log $config" > "$state/$name.role"
-    FAKE_DATA_DIR=$files setsid python3 "$here/fake_server.py" serve "$state/$name.port" "$role" "$config" "$behaviour" >/dev/null 2>&1 &
+    FAKE_DATA_DIR=$files setsid python3 "$here/fake_server.py" serve "$state/$name.port" "$role" "$config" "$behaviour" \
+      "${apart:-$files/config}" >/dev/null 2>&1 &
     echo $! > "$state/$name.pid"
     for _ in $(seq 50); do [ -f "$state/$name.port" ] && exit 0; sleep 0.1; done
     echo "fake docker: the server for $name never listened" >&2; exit 1;;

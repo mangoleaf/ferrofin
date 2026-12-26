@@ -428,6 +428,19 @@ library. Run it before
 any change to `crates/ferrofin-db/migrations/`, the adoption gate in
 `database.rs`, or the boot repairs in `adoption_repairs.rs`, and before a release.
 
+### No task starts by the clock
+
+Every comparison takes its baseline before a server starts and expects the stages alone to change the
+data. A task that starts at a time of day breaks that for a run that crosses its hour: on 2026-12-26 a scan
+stage of `synthetic.py run` was still up when Intro Skipper's daily analysis started at 00:00:06 UTC, and the
+seeded credits marker it replaced failed the run as a loss (gl-2325). So each Ferrofin gets
+[`task_triggers.json`](task_triggers.json) in its configuration directory before its first start, which
+leaves its three daily tasks (Intro Skipper's analysis at 00:00, chapter images at 02:00, trickplay images at
+03:00) with no trigger; every task that starts on an interval or at the server's start keeps its own. Once the
+server has settled, `run.sh`, `synthetic.py run` and `synthetic.py upgrade` check that no task has a daily or
+weekly trigger left, so a task added later fails every run, by name, until it is added to that file. The
+[round trip](../roundtrip/README.md) does the same for both of its servers.
+
 ## The report
 
 `gates/adoption/run.sh` and `python3 gates/adoption/synthetic.py run` each write a self-contained

@@ -425,7 +425,7 @@ async fn replace_all_takes_the_air_date_from_the_file_name(
 /// A locked episode keeps the air date it has, also none.
 #[rstest::rstest]
 #[case::none(None)]
-#[case::another(Some("2020-05-05"))]
+#[case::another(Some("2020-05-05 00:00:00"))]
 #[tokio::test]
 async fn replace_all_leaves_a_locked_episodes_air_date(#[case] stored: Option<&str>) {
     let tmp = tempfile::tempdir().expect("tempdir");
