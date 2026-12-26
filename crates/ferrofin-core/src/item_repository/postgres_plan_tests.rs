@@ -131,6 +131,12 @@ async fn a_folders_children_and_a_users_rows_are_looked_up() {
     for plan in plans(&db, || build_query(&children, QueryShape::FullRows)).await {
         assert!(plan.contains("BitmapOr"), "{plan}");
     }
+    // The same for a listing that is not recursive: whole rows, which Ferrofin sorts itself.
+    let children = || crate::translate_query::build_folder_children_query(FILMS, &[], true);
+    for plan in plans(&db, children).await {
+        assert!(plan.contains(r#""IX_BaseItems_ParentId""#), "{plan}");
+        assert!(!plan.contains("Sort Key"), "{plan}");
+    }
     // Each item the user has started, from the statement's list of them, then its row.
     let resume = InternalItemsQuery {
         user: Some(Arc::new(user)),

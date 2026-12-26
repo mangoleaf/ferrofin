@@ -457,14 +457,15 @@ async fn refuse_while(db: &Database, event: &str, on: bool) {
     }
 }
 
-/// Test-only: a `LinkedChildren` row, `parent` holding `child`.
+/// Test-only: a `LinkedChildren` row, `parent` holding `child` at `place`.
 #[cfg(test)]
-pub(crate) async fn link_child(db: &Database, parent: Uuid, child: Uuid) {
+pub(crate) async fn link_child(db: &Database, parent: Uuid, place: i64, child: Uuid) {
     sql::query(
         r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
-           VALUES (?1, 0, ?2, 0)"#,
+           VALUES (?1, ?2, ?3, 0)"#,
     )
     .bind(guid_to_db(parent))
+    .bind(place)
     .bind(guid_to_db(child))
     .execute(db.writer())
     .await

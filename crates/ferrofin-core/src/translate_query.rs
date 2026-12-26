@@ -237,9 +237,12 @@ pub(crate) fn group_by_presentation_unique_key(filter: &InternalItemsQuery) -> b
 /// saved order. Membership is deduplicated before visibility/filtering; no
 /// request predicates, grouping, count or paging belong to this loader.
 ///
+/// The rows come in no order, because the databases sort a few thousand whole
+/// rows through a temporary file (gl-2340). `get_folder_children` sorts them by
+/// the places of their folder, their link and their storage beside each row.
+///
 /// The outer `BaseItems` is sought by the two sets' ids; without that id list
-/// it was scanned whole (gl-2149). Ties keep `rowid` order, the order that
-/// scan handed to the sort.
+/// it was scanned whole (gl-2149).
 pub(crate) fn build_folder_children_query(
     parent: Uuid,
     physical_folders: &[Uuid],
@@ -275,17 +278,14 @@ pub(crate) fn build_folder_children_query(
     }
     qb.push(
         r#" GROUP BY "ChildId")
-        SELECT bi.*, (p."Id" IS NULL) AS "_FolderLinked"
+        SELECT bi.*, (p."Id" IS NULL) AS "_FolderLinked", p.bucket AS "_FolderBucket",
+        l.position AS "_FolderPosition", bi.rowid AS "_FolderStored"
         FROM "BaseItems" bi LEFT JOIN physical p ON p."Id" = bi."Id"
         LEFT JOIN linked l ON l."ChildId" = bi."Id"
         WHERE bi."Id" <> "#,
     )
     .push_bind(PLACEHOLDER_ID)
-    .push(
-        r#" AND bi."Id" IN (SELECT "Id" FROM physical UNION ALL SELECT "ChildId" FROM linked)
-        ORDER BY (p."Id" IS NULL), p.bucket,
-        CASE WHEN p."Id" IS NOT NULL THEN +bi."SortName" END ASC, l.position ASC, bi.rowid"#,
-    );
+    .push(r#" AND bi."Id" IN (SELECT "Id" FROM physical UNION ALL SELECT "ChildId" FROM linked)"#);
     qb
 }
 
