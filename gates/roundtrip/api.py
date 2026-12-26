@@ -19,6 +19,7 @@ import argparse
 from contextlib import closing
 import http.client
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -37,8 +38,9 @@ LIBRARY = "MediaBrowser.Controller.Entities.CollectionFolder"
 FOLDERS = (LIBRARY, "MediaBrowser.Controller.Entities.Folder")
 #: How long one request may take, in seconds, before the server counts as not answering it.
 REQUEST_SECONDS = 30
-#: How often a wait polls the scheduled tasks, or the playlists' or the libraries' refresh, in seconds.
-POLL_SECONDS = 2
+#: How often a wait polls the scheduled tasks, or the playlists' or the libraries' refresh, in seconds. The gate's own
+#: tests set ROUNDTRIP_POLL_SECONDS short: their fake server is idle at once, and these waits still sleep between polls.
+POLL_SECONDS = float(os.environ.get("ROUNDTRIP_POLL_SECONDS") or 2)
 
 
 def database(data_dir):
