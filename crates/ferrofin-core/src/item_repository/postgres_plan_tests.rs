@@ -1,6 +1,6 @@
 //! What PostgreSQL reads for the statements whose text tells it how: lists of names beside
-//! 20,000 artists, a folder's children, and what a user can resume. Without that text each
-//! of these plans is another one, with the statement's binds or with any.
+//! 20,000 artists, a folder's children, what a user can resume, and a library's newest rows.
+//! Without that text each of these plans is another one, with the statement's binds or with any.
 //!
 //! Needs the server that `FERROFIN_TEST_DATABASE_URL` names, and returns early without it.
 
@@ -14,16 +14,18 @@ use crate::translate_query::build_query;
 const MUSIC: Uuid = Uuid::from_u128(0x2332_0001);
 const VINYL: Uuid = Uuid::from_u128(0x2332_0002);
 const FILMS: Uuid = Uuid::from_u128(0x2332_0003);
-const USER: Uuid = Uuid::from_u128(0x2332_0004);
+const MORE_FILMS: Uuid = Uuid::from_u128(0x2332_0004);
+const USER: Uuid = Uuid::from_u128(0x2332_0009);
 
 /// 20,000 tracks in one library and 20 in another, each with an artist of its own, one of
-/// 40 genres and one of 300 studios. And 5,000 films, all watched, half of them not to the
-/// end.
+/// 40 genres and one of 300 studios. And 5,000 films in each of two libraries, all watched in
+/// the first, half of them not to the end. Each item has a date of its own and is of one of
+/// 256 shows.
 const FILL: &str = r#"
    WITH items (id, type, name, top, media) AS (
-     SELECT '00000000-0000-0000-0000-00002332000' || n, 'Folder', 'library' || n, NULL, NULL FROM generate_series(1, 3) AS n
+     SELECT '00000000-0000-0000-0000-00002332000' || n, 'Folder', 'library' || n, NULL, NULL FROM generate_series(1, 4) AS n
      UNION ALL SELECT upper(md5(kind || n)::uuid::text), type, kind || n, '00000000-0000-0000-0000-00002332000' || top, media
-     FROM (VALUES ('track', 'Audio.Audio', 1, 'Audio', 20000), ('vinyl', 'Audio.Audio', 2, 'Audio', 20), ('film', 'Movies.Movie', 3, 'Video', 5000),
+     FROM (VALUES ('track', 'Audio.Audio', 1, 'Audio', 20000), ('vinyl', 'Audio.Audio', 2, 'Audio', 20), ('film', 'Movies.Movie', 3, 'Video', 5000), ('movie', 'Movies.Movie', 4, 'Video', 5000),
        ('artist', 'Audio.MusicArtist', NULL, NULL, 20020), ('genre', 'Audio.MusicGenre', NULL, NULL, 40), ('studio', 'Studio', NULL, NULL, 300)
      ) AS kinds (kind, type, top, media, many), generate_series(1, many) AS n)
    INSERT INTO "BaseItems" ("Id", "Type", "CleanName", "SortName", "PresentationUniqueKey", "TopParentId", "ParentId", "MediaType",
@@ -37,8 +39,9 @@ const FILL: &str = r#"
    FROM (VALUES ('track', 0, 20000), ('vinyl', 20000, 20)) AS items (item, before, many), generate_series(1, many) AS n,
      LATERAL (VALUES ('artist', before + n), ('genre', 1 + n % 40), ('studio', 1 + n % 300)) AS names (kind, place);
    INSERT INTO "UserData" ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount", "PlaybackPositionTicks", "Played")
-   SELECT upper(md5('film' || n)::uuid::text), '00000000-0000-0000-0000-000023320004', 'film' || n, false, 1, n % 2, n % 2 = 0
+   SELECT upper(md5('film' || n)::uuid::text), '00000000-0000-0000-0000-000023320009', 'film' || n, false, 1, n % 2, n % 2 = 0
    FROM generate_series(1, 5000) AS n;
+   UPDATE "BaseItems" SET "DateCreated" = "Id", "SeriesName" = substr("Id", 1, 2);
    ANALYZE"#;
 
 /// `None` when there is no PostgreSQL server to test on.
@@ -143,5 +146,38 @@ async fn a_folders_children_and_a_users_rows_are_looked_up() {
             plan.contains(r#"Index Cond: ("Id" = ud."ItemId")"#),
             "{plan}"
         );
+    }
+}
+
+#[tokio::test]
+async fn the_newest_rows_are_read_in_order() {
+    let Some((db, user, _held)) = filled().await else {
+        return;
+    };
+    let filter = InternalItemsQuery {
+        user: Some(Arc::new(user)),
+        is_played: Some(false),
+        is_virtual_item: Some(false),
+        media_types: vec![MediaType::Video],
+        top_parent_ids: vec![FILMS, MORE_FILMS],
+        limit: Some(16),
+        ..InternalItemsQuery::default()
+    };
+    let films = || crate::translate_query::build_latest_movies_query(&filter, false);
+    let shows = || crate::translate_query::build_newest_series_rows_query(&filter).expect("a few");
+    let first = |mut statement: QueryBuilder<'static>| {
+        statement.push(" LIMIT (SELECT 1024)");
+        statement
+    };
+    let films = plans(&db, || first(films())).await;
+    for plan in films.iter().chain(&plans(&db, || first(shows())).await) {
+        // The rows of one date are sorted by the second key (`Incremental Sort`), no others.
+        let step = |line: &str| line.trim_start_matches([' ', '-', '>']).to_owned();
+        assert!(!plan.lines().any(|line| step(line) == "Sort"), "{plan}");
+        let walks = plan.lines().filter(|line| {
+            step(line).starts_with("Index Scan Backward using")
+                && line.contains("_IsVirtualItem_DateCreated")
+        });
+        assert_eq!(walks.count(), 2, "one a library: {plan}");
     }
 }

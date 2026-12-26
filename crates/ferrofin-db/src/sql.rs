@@ -214,7 +214,7 @@ where
 }
 
 /// A statement's binds in order, taken out of one by [`Query::into_parts`].
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Binds<'q> {
     /// The first [`INLINE_BINDS`].
     inline: [Option<BindValue<'q>>; INLINE_BINDS],

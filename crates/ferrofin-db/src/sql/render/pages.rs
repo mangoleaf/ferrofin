@@ -32,9 +32,10 @@ fn is_combined(statement: &Statement<'_>, select: usize) -> bool {
         || statement.any_word(select.wrapping_sub(1), &["UNION", "ALL"])
 }
 
-/// `a UNION ALL b ORDER BY k LIMIT ?`: each arm gets the order and the limit too. SQLite
-/// reads each arm in that order off an index, merges them, and stops at the limit.
-/// PostgreSQL plans an arm without what is around it: it reads and sorts all its rows.
+/// `a UNION ALL b ORDER BY k LIMIT ?`: each arm gets the order and the limit too, which
+/// can be a `(SELECT ?)`. SQLite reads each arm in that order off an index, merges them,
+/// and stops at the limit. PostgreSQL plans an arm without what is around it: it reads and
+/// sorts all its rows.
 ///
 /// A name in the order of the whole means one column of the result by its place, in an arm
 /// the arm's own column of that name. So each arm has to have the name, spelled the same,
@@ -55,16 +56,17 @@ pub(super) fn first_of_each_arm(statement: &mut Statement<'_>) {
             statement.word(at, "UNION") && statement.word(at + 1, "ALL")
         }
     };
-    let is_number =
-        statement.is(limit + 1, Kind::Placeholder) || statement.is(limit + 1, Kind::Number);
+    let is_number = |at| statement.is(at, Kind::Placeholder) || statement.is(at, Kind::Number);
+    let is_queried = statement.word(limit + 2, "SELECT") && is_number(limit + 3);
+    let last = if is_queried { limit + 4 } else { limit + 1 };
     let is_the_form = arms.len() > 2
         && arms.len() % 2 == 1
         && arms[0] == 0
         && arms.iter().enumerate().all(is_arm)
         && statement.word(*order, "ORDER")
         && statement.word(*limit, "LIMIT")
-        && is_number
-        && limit + 2 == statement.len();
+        && (is_queried || is_number(last))
+        && last + 1 == statement.len();
     if !is_the_form {
         return;
     }
@@ -353,6 +355,8 @@ mod tests {
     #[rstest]
     #[case("60", "60")]
     #[case("?", "$2")]
+    #[case("(SELECT 60)", "(SELECT 60)")]
+    #[case("(SELECT ?)", "(SELECT $2)")]
     fn each_arm_gets_the_limit(#[case] limit: &str, #[case] first: &str) {
         let sqlite = format!(
             r#"SELECT a.x AS "K", n FROM a WHERE a.y = ? UNION ALL SELECT "K", n FROM b UNION ALL SELECT "K", n FROM c ORDER BY "K" DESC, n LIMIT {limit}"#
@@ -370,6 +374,7 @@ mod tests {
     #[case("SELECT k FROM a UNION ALL SELECT k FROM b ORDER BY k")]
     #[case("SELECT k FROM a UNION ALL SELECT k FROM b LIMIT 5")]
     #[case("SELECT k FROM a UNION ALL SELECT k FROM b ORDER BY k LIMIT 5 OFFSET 5")]
+    #[case("SELECT k FROM a UNION ALL SELECT k FROM b ORDER BY k LIMIT (SELECT 5) OFFSET 5")]
     #[case("SELECT k FROM a UNION ALL SELECT j FROM b ORDER BY k LIMIT 5")]
     #[case("SELECT k FROM a UNION ALL SELECT k FROM b ORDER BY 1 LIMIT 5")]
     #[case("SELECT 1 FROM (SELECT k FROM a UNION ALL SELECT k FROM b ORDER BY k LIMIT 5) x")]

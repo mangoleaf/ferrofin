@@ -46,6 +46,7 @@ use crate::db_error::{db_err, media_stream_type_disc};
 use crate::item_type_lookup::stored_type_name;
 use crate::item_visibility::ItemVisibility;
 use crate::kinds::is_video;
+use crate::latest_tv_repository::read_until;
 use crate::translate_query::{
     PAGE_TOTAL, PLACEHOLDER_ID, QueryShape, append_name_ranges, append_predicates,
     build_latest_music_albums_query, build_query, media_type_name, non_blank, page_carries_total,
@@ -519,7 +520,8 @@ impl FerrofinItemRepository {
     /// stops there), then load those rows newest first (`LoadLatestByIds`,
     /// `DateCreated DESC, Id DESC`). The read is a `fetch` stream, so stopping
     /// early saves reading and decoding the rest; dropping it mid-way resets
-    /// the statement. Over a few libraries it saves the sort too: each
+    /// the statement. PostgreSQL is asked for a few rows at a time instead
+    /// ([`read_until`]). Over a few libraries it saves the sort too: each
     /// library's rows come newest first off an index and are merged
     /// (`build_latest_movies_query`). Over more, or past the bind limit, no
     /// index orders the rows by date, and SQLite sorts every matching `(Id,
@@ -538,26 +540,19 @@ impl FerrofinItemRepository {
         filter: &InternalItemsQuery,
         without_series: bool,
     ) -> Result<Vec<BaseItemEntity>, ServiceError> {
-        use futures_util::TryStreamExt;
         let limit = filter
             .limit
             .map_or(usize::MAX, |limit| usize::try_from(limit).unwrap_or(0));
         let mut ids: Vec<String> = Vec::new();
-        if limit > 0 {
-            let mut keys: std::collections::HashSet<String> = std::collections::HashSet::new();
-            let qb = crate::translate_query::build_latest_movies_query(filter, without_series);
-            let mut rows = qb
-                .build_query_as::<(String, String)>()
-                .fetch(self.db.pool());
-            while let Some((id, key)) = rows.try_next().await.map_err(db_err)? {
-                if keys.insert(key) {
-                    ids.push(id);
-                    if ids.len() >= limit {
-                        break;
-                    }
-                }
+        let mut keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let qb = crate::translate_query::build_latest_movies_query(filter, without_series);
+        let take = |(id, key): (String, String)| {
+            if keys.insert(key) {
+                ids.push(id);
             }
-        }
+            ids.len() >= limit
+        };
+        read_until(&self.db, qb, limit, take).await?;
         if ids.is_empty() {
             return Ok(Vec::new());
         }
