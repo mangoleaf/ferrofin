@@ -52,7 +52,7 @@ pub(crate) struct Statement {
     pub(crate) sql: SqlStr,
     /// The binds as that text has them.
     pub(crate) arguments: PgArguments,
-    /// As the [`Query`]'s.
+    /// The [`Query`]'s. It ends when the driver takes `arguments`.
     waiting: Option<request_time::Waiting>,
 }
 
