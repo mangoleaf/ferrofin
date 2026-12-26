@@ -31,7 +31,7 @@ use crate::state::AppState;
 /// Content`; `HEAD` returns headers only.
 async fn get_video_stream(
     State(state): State<AppState>,
-    axum::Extension(auth): axum::Extension<ferrofin_traits::options::AuthorizationInfo>,
+    RequireAuth(auth): RequireAuth,
     Path(DotnetGuid(item_id)): Path<DotnetGuid>,
     Query(query): Query<crate::handlers::hls::HlsQueryPub>,
     request: Request,
@@ -58,7 +58,7 @@ async fn get_video_stream(
 /// The extension route has the same Static=false default as the bare route.
 async fn get_video_stream_by_container(
     State(state): State<AppState>,
-    axum::Extension(auth): axum::Extension<ferrofin_traits::options::AuthorizationInfo>,
+    RequireAuth(auth): RequireAuth,
     Path((DotnetGuid(item_id), container)): Path<(DotnetGuid, String)>,
     Query(query): Query<crate::handlers::hls::HlsQueryPub>,
     request: Request,

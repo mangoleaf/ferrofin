@@ -50,7 +50,9 @@ use ferrofin_traits::options::{DeleteOptions, DtoOptions, InternalItemsQuery};
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::stubs::LiveTvChannelQuery;
 
-use crate::auth::{RequireAdmin, RequireLiveTvAccess, RequireLiveTvManagement};
+use crate::auth::{
+    RequireAdmin, RequireAuthOrLoopback, RequireLiveTvAccess, RequireLiveTvManagement,
+};
 use crate::error::ApiError;
 use crate::extract::{
     DotnetGuid, JsonBody, ProblemDetails, Query, RequiredRouteString, RouteParameter,
@@ -1404,6 +1406,7 @@ impl RouteParameter for RecordingId {
 /// recording readable without a token.
 async fn get_live_recording_stream(
     State(state): State<AppState>,
+    _auth: RequireAuthOrLoopback,
     RequiredRouteString(recording_id, _): RequiredRouteString<RecordingId>,
 ) -> Result<Response, ApiError> {
     let Some(live_tv) = state.live_tv.as_ref() else {
@@ -1570,6 +1573,7 @@ pub(crate) fn progressive_response(
 /// route, a `404`.
 async fn get_live_stream_file(
     State(state): State<AppState>,
+    _auth: RequireAuthOrLoopback,
     Path((stream_id, segment)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
     let container = stream_route_container(&segment)
@@ -2650,6 +2654,7 @@ mod tests {
         // anonymous and reports only "no such stream".
         let file = get_live_stream_file(
             State(fake_state()),
+            RequireAuthOrLoopback(None),
             Path(("s1".into(), "stream.mp4".into())),
         )
         .await
@@ -2657,9 +2662,13 @@ mod tests {
         assert_eq!(file.status(), axum::http::StatusCode::NOT_FOUND);
         // A manager with nothing open says the same.
         let state = fake_state().with_live_tv(std::sync::Arc::new(FakeLiveTv::default()));
-        let file = get_live_stream_file(State(state), Path(("s1".into(), "stream.ts".into())))
-            .await
-            .unwrap_err();
+        let file = get_live_stream_file(
+            State(state),
+            RequireAuthOrLoopback(None),
+            Path(("s1".into(), "stream.ts".into())),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(file.status(), axum::http::StatusCode::NOT_FOUND);
     }
 
@@ -2695,6 +2704,7 @@ mod tests {
 
         let response = get_live_stream_file(
             State(state),
+            RequireAuthOrLoopback(None),
             Path(("uid-1".to_owned(), "stream.ts".to_owned())),
         )
         .await
@@ -2740,6 +2750,7 @@ mod tests {
 
         let response = get_live_stream_file(
             State(state),
+            RequireAuthOrLoopback(None),
             Path(("uid-1".to_owned(), "stream.ts".to_owned())),
         )
         .await
@@ -2819,6 +2830,7 @@ mod tests {
         // "no such recording" — never 501, whatever is wired.
         let rec = get_live_recording_stream(
             State(state.clone()),
+            RequireAuthOrLoopback(None),
             RequiredRouteString(Uuid::nil().to_string(), std::marker::PhantomData),
         )
         .await
@@ -3860,6 +3872,7 @@ mod tests {
         // readable without a token.
         let err = get_live_recording_stream(
             State(state),
+            RequireAuthOrLoopback(None),
             RequiredRouteString(Uuid::new_v4().to_string(), std::marker::PhantomData),
         )
         .await

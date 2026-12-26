@@ -30,6 +30,20 @@ const SKIPPED: &[(&str, &str, &str)] = &[
 /// controller's `[Authorize]` and which the contract's `security` does not show.
 const ALLOW_ANONYMOUS: &[&str] = &["GetPluginImage"];
 
+/// Operations hardened in Ferrofin to require authentication even though the
+/// upstream OpenAPI contract omits `security` (jellyfin#13984 / #16664).
+const HARDENED_AUTHENTICATED: &[&str] = &[
+    "GetAudioStreamByContainer",
+    "HeadAudioStreamByContainer",
+    "GetVideoStreamByContainer",
+    "HeadVideoStreamByContainer",
+    "GetHlsAudioSegmentLegacyAac",
+    "GetHlsAudioSegmentLegacyMp3",
+    "GetHlsVideoSegmentLegacy",
+    "GetLiveRecordingFile",
+    "GetLiveStreamFile",
+];
+
 /// The parameters the sweep checked when it last grew (2026-11-15, with the
 /// route containers and the plugin versions). A lower count means parameters
 /// stopped reaching the check; raise it when the contract or the handlers grow.
@@ -160,10 +174,11 @@ async fn every_contract_route_string_refuses_a_blank_value_after_authorization()
             let method = method.to_uppercase();
             let operation_id = operation["operationId"].as_str().unwrap_or_default();
             let secured = !ALLOW_ANONYMOUS.contains(&operation_id)
-                && operation
-                    .get("security")
-                    .and_then(Value::as_array)
-                    .is_some_and(|s| !s.is_empty());
+                && (HARDENED_AUTHENTICATED.contains(&operation_id)
+                    || operation
+                        .get("security")
+                        .and_then(Value::as_array)
+                        .is_some_and(|s| !s.is_empty()));
             for param in operation["parameters"].as_array().into_iter().flatten() {
                 let name = param["name"].as_str().expect("name");
                 if param["in"].as_str() != Some("path")
