@@ -20,7 +20,10 @@
 //!
 //! Kept and reported: a `collection.xml` in the collections folder whose
 //! folder's name lacks `[boxset]`, which alone makes the folder a box set
-//! (`BoxSetResolver.cs`).
+//! (`BoxSetResolver.cs`). One Ferrofin still had to write (gl-2318: a write
+//! failed, or the server stopped before it) is emptied in the copy: Jellyfin's
+//! refresh then fills each field from the stored collection
+//! (`MetadataService.RefreshWithProviders`), and its next save writes the file.
 //!
 //! Listed: the playlists and box sets in media libraries, which the export
 //! never writes, so they keep their files.
@@ -71,6 +74,82 @@ pub enum ContainerFile {
     /// lacks `[boxset]`: copied, since Jellyfin resolves the folder as a box
     /// set by that file alone, though it may hold what Jellyfin last wrote.
     Kept,
+    /// One like [`Kept`](Self::Kept) that is known to be older than the
+    /// database: copied without what it says.
+    Emptied,
+}
+
+/// The document of an [`Emptied`](ContainerFile::Emptied) file.
+const EMPTY_XML: &[u8] =
+    b"<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"yes\"?>\n<Item />\n";
+
+/// The items whose file Ferrofin still had to write, from its own table, which
+/// the export drops. A database from before that table has none.
+pub(super) async fn stale_items(conn: &mut SqliteConnection) -> Result<Vec<String>> {
+    const TABLE: &str = "FerrofinStaleContainerFiles";
+    if !super::paths::has_table(conn, TABLE).await? {
+        return Ok(Vec::new());
+    }
+    Ok(
+        sqlx::query_scalar(r#"SELECT "ItemId" FROM "FerrofinStaleContainerFiles""#)
+            .fetch_all(&mut *conn)
+            .await?,
+    )
+}
+
+/// Where the rows of `items` ([`stale_items`]) lie in `layout`, once the
+/// stored paths are rewritten onto it.
+pub(super) async fn stale_paths(
+    conn: &mut SqliteConnection,
+    layout: &Layout,
+    items: Vec<String>,
+) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::with_capacity(items.len());
+    for item in items {
+        let path: Option<Option<String>> =
+            sqlx::query_scalar(r#"SELECT "Path" FROM "BaseItems" WHERE "Id" = ?1"#)
+                .bind(item)
+                .fetch_optional(&mut *conn)
+                .await?;
+        paths.extend(
+            path.flatten()
+                .map(|path| PathBuf::from(path.replacen("%AppDataPath%", &layout.data(), 1))),
+        );
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+/// Empties each [`Kept`](ContainerFile::Kept) file of `files` in the output
+/// `out` whose folder is one of `stale` ([`stale_paths`]). It keeps its date:
+/// a newer one would have Jellyfin's next scan read it.
+pub(super) fn empty_stale(
+    files: &mut [(PathBuf, ContainerFile)],
+    out: &Path,
+    layout: &Layout,
+    stale: &[PathBuf],
+) -> Result<()> {
+    for (relative, what) in files {
+        let folder = relative
+            .parent()
+            .map(|folder| Path::new(layout.program_data).join(folder));
+        if *what != ContainerFile::Kept || !folder.is_some_and(|folder| stale.contains(&folder)) {
+            continue;
+        }
+        let file = out.join(&relative);
+        let emptied = std::fs::metadata(&file)
+            .and_then(|metadata| metadata.modified())
+            .and_then(|written| {
+                ferrofin_util::file_helper::atomic_write_media(&file, EMPTY_XML)?;
+                std::fs::File::options()
+                    .write(true)
+                    .open(&file)?
+                    .set_modified(written)
+            });
+        emptied.map_err(super::failed(&file))?;
+        *what = ContainerFile::Emptied;
+    }
+    Ok(())
 }
 
 /// What the export does with the file at `relative`, a path relative to the
@@ -113,14 +192,18 @@ pub struct LibraryContainer {
     /// Whether the file is there where the export ran. `false`: the
     /// container's own path is not, so whether it holds one is not known.
     pub found: bool,
+    /// Whether Ferrofin still had to write the file: it lacks the last change
+    /// made there.
+    pub stale: bool,
 }
 
 /// The playlists and box sets the staged database stores outside `layout`'s
 /// program data, once its paths are rewritten onto it (so outside the
 /// export: in a media library), whose metadata file is there where the export
 /// runs or whose path is not, sorted by file, each once. A container whose
-/// path is there without a file is left out. The database has no `BaseItems`
-/// table: none.
+/// path is there without a file is left out. `stale` are the paths of those
+/// whose file Ferrofin still had to write ([`stale_paths`]). The database has
+/// no `BaseItems` table: none.
 ///
 /// shortcut: a container stored inside the program data directory but outside
 /// Jellyfin's playlists and collections folders (a media folder kept in the
@@ -129,6 +212,7 @@ pub struct LibraryContainer {
 pub(super) async fn in_libraries(
     conn: &mut SqliteConnection,
     layout: &Layout,
+    stale: &[PathBuf],
 ) -> Result<Vec<LibraryContainer>> {
     if !super::paths::has_table(conn, "BaseItems").await? {
         return Ok(Vec::new());
@@ -153,14 +237,15 @@ pub(super) async fn in_libraries(
             (path.is_absolute() && !path.starts_with(program_data)).then_some((kind, path))
         })
         .collect();
-    super::blocking(move || Ok(look_for_files(rows))).await
+    let stale = stale.to_vec();
+    super::blocking(move || Ok(look_for_files(rows, &stale))).await
 }
 
 /// [`in_libraries`]' look at the files, off the async runtime: a media
 /// library may be on a slow mount. A path that cannot be looked at (no
 /// permission) counts as not there: whether it holds a file is not known
 /// either way, and the media are no reason to fail the export.
-fn look_for_files(rows: Vec<(&'static str, PathBuf)>) -> Vec<LibraryContainer> {
+fn look_for_files(rows: Vec<(&'static str, PathBuf)>, stale: &[PathBuf]) -> Vec<LibraryContainer> {
     let mut found: Vec<LibraryContainer> = rows
         .into_iter()
         .filter_map(|(kind, path)| {
@@ -177,12 +262,14 @@ fn look_for_files(rows: Vec<(&'static str, PathBuf)>) -> Vec<LibraryContainer> {
                     kind,
                     file,
                     found: true,
+                    stale: stale.contains(&path),
                 })
             } else {
                 (!path.exists()).then_some(LibraryContainer {
                     kind,
                     file,
                     found: false,
+                    stale: stale.contains(&path),
                 })
             }
         })
@@ -255,7 +342,7 @@ mod tests {
         std::fs::write(root.join("Road.xml"), b"<Item/>").unwrap();
         std::fs::write(root.join("Plain.m3u"), b"#EXTM3U").unwrap();
 
-        let found = look_for_files(vec![
+        let rows = vec![
             ("collection", root.join("Saga [boxset]")),
             ("collection", root.join("Saga [boxset]")),
             ("collection", root.join("Bare [boxset]")),
@@ -264,7 +351,8 @@ mod tests {
             ("playlist", root.join("Mix [playlist]")),
             ("playlist", root.join("Road.m3u")),
             ("playlist", root.join("Plain.m3u")),
-        ]);
+        ];
+        let found = look_for_files(rows, &[root.join("Mix [playlist]")]);
 
         let listed: Vec<(&str, String, bool)> = found
             .iter()
@@ -273,6 +361,8 @@ mod tests {
                 (c.kind, file, c.found)
             })
             .collect();
+        let stale: Vec<&str> = found.iter().filter(|c| c.stale).map(|c| c.kind).collect();
+        assert_eq!(stale, ["playlist"], "the one Ferrofin still had to write");
         assert_eq!(
             listed,
             [

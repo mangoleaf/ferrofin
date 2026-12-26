@@ -8,8 +8,8 @@
 //! for each file; no provider is asked.
 //!
 //! What may differ is named: [`every_row`] reads the ids drawn at random (of a
-//! person, a genre or other value, an image and a snapshot) as what they stand
-//! for, and a time of this run as the step it falls in; [`Server::keep`] does it
+//! person, a genre or other value, an image, a snapshot and a change) as what they
+//! stand for, and a time of this run as the step it falls in; [`Server::keep`] does it
 //! for the account and its token. [`Server::start`] takes out the row
 //! `normalized_usernames_icu_v1` of `"FerrofinMeta"`, the mark of a repair that only
 //! SQLite needs. Texts are compared byte for byte, JSON too.

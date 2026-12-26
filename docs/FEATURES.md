@@ -394,6 +394,10 @@ Wired and working, with a documented limitation or lighter verification:
   The first start of a version with this writes the file of every playlist in `{data}/playlists`
   from the database, so a file Jellyfin wrote before the database was adopted cannot bring back
   a share, name or lock changed in Ferrofin since.
+  A file that a failed write or a killed server left older than the database is written again by
+  the next refresh, scan or start, not read, as is a box set's `collection.xml`; an edit made in
+  such a file by hand meanwhile is written over. That holds where Ferrofin may write the file: in
+  a library that does not opt in, an old file stays and is read.
   A collection made in Ferrofin gets
   Jellyfin's `{data}/collections/<name> [boxset]` folder (ones made before 1.4.0 get it, and the
   id it derives, at the first boot of 1.5.2 or later), and its membership lives in the

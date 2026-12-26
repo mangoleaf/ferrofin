@@ -2509,6 +2509,22 @@ impl FerrofinLibraryManager {
         Ok(())
     }
 
+    /// Marks the file of each playlist and box set among `items` as out of date
+    /// until the save that ends their edit has written it (gl-2318). Before
+    /// the edit's first write, as an edit is stored in several transactions; one
+    /// that then fails costs one more write of the file.
+    async fn mark_container_files(&self, items: &[BaseItemEntity]) -> Result<(), ServiceError> {
+        for item in items {
+            if let Some(BaseItemKind::Playlist | BaseItemKind::BoxSet) =
+                BaseItemKind::from_stored_type_name(&item.type_)
+                && let Ok(id) = Uuid::parse_str(&item.id)
+            {
+                self.persistence.mark_container_file_stale(id).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// `DeleteItem` of an alternate version (`LibraryManager.cs:539-552`):
     /// its playlist and collection entries move to its primary
     /// (`RerouteLinkedChildReferencesAsync`), and the primary no longer
@@ -3387,6 +3403,7 @@ impl LibraryManager for FerrofinLibraryManager {
             visibility.update_rating_scores(&mut rated).await?;
         }
         let items = rated.as_slice();
+        self.mark_container_files(items).await?;
         self.persistence.save_items(items).await?;
         self.edited(
             items
@@ -3826,6 +3843,8 @@ impl LibraryManager for FerrofinLibraryManager {
         let Ok(item_id) = Uuid::parse_str(&item.id) else {
             return Ok(());
         };
+        self.mark_container_files(std::slice::from_ref(item))
+            .await?;
         self.people.update_people(item_id, people).await?;
         self.edited([item_id]);
         Ok(())

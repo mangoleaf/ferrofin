@@ -150,7 +150,8 @@ async fn vacuum(
             .map_err(super::refusal::damaged_or)?;
         let history = super::refusal::database(&mut conn, build).await?;
         let edits = super::edit_staged(&mut conn, history.as_ref(), out, layout).await?;
-        let in_libraries = containers::in_libraries(&mut conn, layout.1).await?;
+        let in_libraries =
+            containers::in_libraries(&mut conn, layout.1, &edits.stale_containers).await?;
         sqlx::query(sqlx::AssertSqlSafe(vacuum_into(&partial)))
             .execute(&mut conn)
             .await

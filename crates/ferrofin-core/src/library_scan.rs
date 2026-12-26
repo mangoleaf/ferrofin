@@ -3140,6 +3140,9 @@ struct ItemPass<'a> {
     /// writes the stamp once its members are written, not the draw. The
     /// collage is drawn from them, and tried again by every scan until it is.
     reads_playlist: bool,
+    /// It is a playlist whose `playlist.xml` is older than the database: the
+    /// file is written whether or not the refresh saves the playlist.
+    xml_stale: bool,
     /// The edits recorded before its stored row was read
     /// ([`StoredRows::edit_mark`]).
     edit_mark: u64,
@@ -5042,6 +5045,24 @@ impl LibraryScanner {
                 false
             }
         }
+    }
+
+    /// [`ProviderManager::container_file_stale`] for the playlist `row`. A
+    /// failed look is logged and the file read: the merge of its members and
+    /// shares looks again.
+    ///
+    /// [`ProviderManager::container_file_stale`]: ferrofin_traits::providers::ProviderManager::container_file_stale
+    async fn playlist_xml_stale(&self, row: &BaseItemEntity) -> bool {
+        let Some(providers) = &self.metadata_savers else {
+            return false;
+        };
+        providers
+            .container_file_stale(row)
+            .await
+            .unwrap_or_else(|err| {
+                tracing::warn!(item_id = %row.id, %err, "could not tell whether the playlist's local XML metadata is out of date");
+                false
+            })
     }
 
     async fn save_metadata_sidecars(
@@ -7879,7 +7900,7 @@ impl LibraryScanner {
             if is_new && announce {
                 items_added.push(item);
             }
-            let plan = stored_rows.plan(scanned).unwrap_or_else(|| {
+            let mut plan = stored_rows.plan(scanned).unwrap_or_else(|| {
                 off_runtime(|| self.plan_item(&refresh, None, !is_new, item, &entity, None))
             });
             // A folder a path-scoped scan carries for context only — one
@@ -7955,6 +7976,10 @@ impl LibraryScanner {
                 && crate::dynamic_images::DynamicImageKind::for_entity(&entity).is_some_and(
                     |kind| kind != crate::dynamic_images::DynamicImageKind::MusicArtist,
                 );
+            // A `playlist.xml` the server still has to write is not read: it is
+            // written below (gl-2318).
+            let xml_stale = !is_new && is_playlist(item) && self.playlist_xml_stale(&entity).await;
+            plan.local_metadata &= !xml_stale;
             // `RefreshWithProviders` runs a playlist's local readers with the
             // rest of its refresh, skipped for a locked item.
             let reads_playlist = !locked && plan.local_metadata && is_playlist(item);
@@ -7989,6 +8014,7 @@ impl LibraryScanner {
                 music_pending,
                 draw_pending,
                 reads_playlist,
+                xml_stale,
                 edit_mark: stored_rows.edit_mark,
             };
             let mut state = ItemState {
@@ -8082,6 +8108,10 @@ impl LibraryScanner {
                     continue;
                 }
             };
+            if xml_stale && matches!(saved, ItemSaved::Unchanged) {
+                self.save_metadata_sidecars(item.id, ItemUpdateType::MetadataEdit)
+                    .await;
+            }
             if scope.is_some() && !matches!(saved, ItemSaved::Cancelled) {
                 let reason = if refresh.is_context(item, !is_new) {
                     "context"
@@ -9118,6 +9148,7 @@ impl LibraryScanner {
             music_pending,
             draw_pending,
             reads_playlist,
+            xml_stale,
             edit_mark,
         } = pass;
         if matches!(stored, Stored::Undecodable) {
@@ -10360,7 +10391,10 @@ impl LibraryScanner {
         if state.playlist_xml.is_none() {
             self.save_metadata_sidecars(
                 item.id,
-                if has_remote_metadata || request.force_save || options.replace_all_metadata {
+                if xml_stale {
+                    ItemUpdateType::MetadataEdit
+                } else if has_remote_metadata || request.force_save || options.replace_all_metadata
+                {
                     ItemUpdateType::MetadataDownload
                 } else if images_changed {
                     ItemUpdateType::ImageUpdate

@@ -157,6 +157,8 @@ SELECT "Data" FROM "BaseItems" WHERE "Id" = $1 AND "Type" = $2 AND NOT EXISTS (S
 SELECT bi."Id", p."PlaylistId" IS NOT NULL, CASE WHEN p."PlaylistId" IS NULL THEN bi."Data" END FROM "BaseItems" bi LEFT JOIN "FerrofinPlaylists" p ON p."PlaylistId" = bi."Id" WHERE bi."Type" = $1 AND (p."OwnerUserId" = $2 OR p."PlaylistId" IS NULL)
 SELECT p."OwnerUserId", p."OpenAccess" FROM "FerrofinPlaylists" p JOIN "BaseItems" bi ON bi."Id" = p."PlaylistId" WHERE p."PlaylistId" = $1
 SELECT s."UserId", s."CanEdit" FROM "FerrofinPlaylistShares" s WHERE s."PlaylistId" = $1 AND EXISTS (SELECT 1 FROM "Users" u WHERE u."Id" = s."UserId") ORDER BY s."FerrofinSeq" NULLS FIRST
+INSERT INTO "FerrofinStaleContainerFiles" ("ItemId", "Change") SELECT $1, $2 WHERE EXISTS (SELECT 1 FROM "BaseItems" WHERE "Id" = $1) ON CONFLICT ("ItemId") DO UPDATE SET "Change" = excluded."Change"
+SELECT "Change" FROM "FerrofinStaleContainerFiles" WHERE "ItemId" = $1
 UPDATE "FerrofinPlaylists" SET "OwnerUserId" = $2 WHERE "PlaylistId" = $1
 DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = $1 AND "UserId" = $2
 SELECT "UserId", "CanEdit" FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = $1 ORDER BY "FerrofinSeq" NULLS FIRST
@@ -283,6 +285,8 @@ UPDATE "BaseItems" SET "DateLastRefreshed" = $2 WHERE "Id" = $1
 INSERT INTO "FerrofinPendingChildMetadata" ("ItemId") SELECT $1 WHERE EXISTS (SELECT 1 FROM "BaseItems" WHERE "Id" = $1) ON CONFLICT DO NOTHING
 SELECT "ItemId" FROM "FerrofinPendingChildMetadata"
 DELETE FROM "FerrofinPendingChildMetadata" WHERE "ItemId" = $1
+SELECT "ItemId" FROM "FerrofinStaleContainerFiles"
+DELETE FROM "FerrofinStaleContainerFiles" WHERE "ItemId" = $1 AND "Change" = $2
 SELECT "PresentationUniqueKey" FROM "BaseItems" WHERE "Id" = $1
 SELECT "InheritedParentalRatingValue", "InheritedParentalRatingSubValue" FROM "BaseItems" WHERE "Id" = $1
 DELETE FROM "BaseItemMetadataFields" WHERE "ItemId" = $1
