@@ -141,6 +141,7 @@ ferrofin-core latest_tv_repository::tests::child_counts_seek_the_parent_id_index
 ferrofin-core latest_tv_repository::tests::latest_tv_statements_seek_the_library  # query plan
 ferrofin-core latest_tv_repository::tests::step_two_tests_played_per_row  # query plan
 ferrofin-core latest_tv_repository::tests::the_newest_series_stream_walks_each_library_by_date  # query plan
+ferrofin-core library_scan::music::tests::the_music_reads_start_from_the_items_own_tracks  # query plan
 ferrofin-core media_segment_repository::tests::per_item_statements_seek_the_item_index  # query plan
 ferrofin-core media_stream_repository::tests::subtitle_probe_uses_the_item_id_index  # query plan
 ferrofin-core people_repository::tests::appears_in_item_is_driven_by_the_items_credits  # query plan

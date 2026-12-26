@@ -1094,7 +1094,9 @@ impl LibraryScanner {
             MusicKind::ByNameArtist => work.aggregate,
         };
         let mut children = if children_needed {
-            items.get_item_list(&Self::music_children(work)).await?
+            items
+                .get_item_list(&Self::music_children(work.kind, work.id))
+                .await?
         } else {
             Vec::new()
         };
@@ -1439,29 +1441,27 @@ impl LibraryScanner {
             .unwrap_or_default())
     }
 
-    /// The query for `work`'s children: an album's tracks (recursive, so a
-    /// multi-disc album aggregates; the caller puts them in upstream's walk
-    /// order, [`album_walk_order`]), a folder artist's tracks, a by-name
-    /// artist's tagged items.
-    fn music_children(work: &MusicRefresh<'_>) -> InternalItemsQuery {
-        match work.kind {
-            MusicKind::Album => InternalItemsQuery {
-                parent_id: work.id,
+    /// The query for the children of the item `id`: an album's tracks
+    /// (recursive, so a multi-disc album aggregates; the caller puts them in
+    /// upstream's walk order, [`album_walk_order`]), a folder artist's tracks,
+    /// a by-name artist's tagged items. The pass runs it once for every album and artist,
+    /// so it reads their own rows, not the library's.
+    fn music_children(kind: MusicKind, id: Uuid) -> InternalItemsQuery {
+        let own = InternalItemsQuery {
+            recursive: true,
+            drive_from_parent_subtree: true,
+            ..InternalItemsQuery::default()
+        };
+        match kind {
+            MusicKind::Album | MusicKind::Artist => InternalItemsQuery {
+                parent_id: id,
                 include_item_types: vec![BaseItemKind::Audio],
-                recursive: true,
-                ..InternalItemsQuery::default()
-            },
-            MusicKind::Artist => InternalItemsQuery {
-                ancestor_ids: vec![work.id],
-                include_item_types: vec![BaseItemKind::Audio],
-                recursive: true,
-                ..InternalItemsQuery::default()
+                ..own
             },
             MusicKind::ByNameArtist => InternalItemsQuery {
-                artist_ids: vec![work.id],
+                artist_ids: vec![id],
                 is_folder: Some(false),
-                recursive: true,
-                ..InternalItemsQuery::default()
+                ..own
             },
         }
     }
@@ -2229,7 +2229,10 @@ impl LibraryScanner {
 
 #[cfg(test)]
 mod tests {
-    use super::{MusicKind, heals_from_children, ids_from_songs, restore_from_children, same_ids};
+    use super::{
+        LibraryScanner, MusicKind, heals_from_children, ids_from_songs, restore_from_children,
+        same_ids,
+    };
 
     use ferrofin_db::entities::base_items::BaseItemEntity;
     use ferrofin_model::entities::MetadataField;
@@ -2560,5 +2563,122 @@ mod tests {
         assert_eq!(credits(None, None), None);
         assert_eq!(credits(Some(""), Some("||")), None);
         assert_eq!(credits(Some(" "), None), owned(&[]));
+    }
+
+    /// Each read of [`LibraryScanner::music_children`] returns the item's own
+    /// tracks, by sort name and, where that ties, as they were stored: the
+    /// first track with an id names a folder artist's MusicBrainz artist.
+    #[tokio::test]
+    async fn the_music_reads_return_only_the_items_own_tracks() {
+        use crate::item_type_lookup::stored_type_name;
+        use crate::test_support::{item_repository_over, seed_item_value, seed_music_artist_item};
+        use ferrofin_db::enums::ItemValueType;
+        use ferrofin_db::store::guid_to_db;
+        use ferrofin_model::data::BaseItemKind;
+        use ferrofin_traits::persistence::ItemPersistenceService as _;
+
+        let db = crate::test_support::test_db().await;
+        let persistence =
+            crate::item_persistence_service::FerrofinItemPersistenceService::new(db.clone());
+        let id = Uuid::from_u128;
+        let (band, other_band, guest) = (id(1), id(2), id(3));
+        let (first, second, others) = (id(11), id(12), id(13));
+        // The ids run against the order the tracks are stored in.
+        let (intro, outro, same_name, elsewhere) = (id(29), id(28), id(27), id(26));
+        for (item, kind, name, above) in [
+            (band, BaseItemKind::MusicArtist, "Band", vec![]),
+            (other_band, BaseItemKind::MusicArtist, "Other", vec![]),
+            (first, BaseItemKind::MusicAlbum, "First", vec![band]),
+            (second, BaseItemKind::MusicAlbum, "Second", vec![band]),
+            (others, BaseItemKind::MusicAlbum, "Others", vec![other_band]),
+            (
+                intro,
+                BaseItemKind::Audio,
+                "0001 - Intro",
+                vec![first, band],
+            ),
+            (
+                outro,
+                BaseItemKind::Audio,
+                "0002 - Outro",
+                vec![first, band],
+            ),
+            (
+                same_name,
+                BaseItemKind::Audio,
+                "0001 - Intro",
+                vec![second, band],
+            ),
+            (
+                elsewhere,
+                BaseItemKind::Audio,
+                "0001 - Intro",
+                vec![others, other_band],
+            ),
+        ] {
+            let row = BaseItemEntity {
+                id: guid_to_db(item),
+                type_: stored_type_name(kind).expect("type name").to_owned(),
+                name: Some(name.to_owned()),
+                sort_name: Some(name.to_owned()),
+                parent_id: above.first().copied().map(guid_to_db),
+                is_folder: kind != BaseItemKind::Audio,
+                ..BaseItemEntity::default()
+            };
+            persistence.save_items(&[row]).await.expect("save");
+            persistence.set_ancestors(item, &above).await.expect("tree");
+        }
+        // Credited on one track of each band, one of them twice, and on an
+        // album, a folder.
+        seed_music_artist_item(&db, guest, "Guest").await;
+        for item in [same_name, elsewhere, second] {
+            seed_item_value(&db, item, ItemValueType::Artist, "Guest").await;
+        }
+        seed_item_value(&db, same_name, ItemValueType::AlbumArtist, "Guest").await;
+        seed_item_value(&db, intro, ItemValueType::Artist, "Someone Else").await;
+
+        let items = item_repository_over(db);
+        for (kind, of, want) in [
+            (MusicKind::Album, first, vec![intro, outro]),
+            (MusicKind::Artist, band, vec![intro, same_name, outro]),
+            (MusicKind::ByNameArtist, guest, vec![same_name, elsewhere]),
+        ] {
+            let rows = items
+                .get_item_list(&LibraryScanner::music_children(kind, of))
+                .await
+                .expect("read");
+            let got: Vec<String> = rows.into_iter().map(|row| row.id).collect();
+            let want: Vec<String> = want.into_iter().map(guid_to_db).collect();
+            assert_eq!(got, want, "{kind:?}");
+        }
+    }
+
+    /// gl-2343: each read starts from the item's own tracks and reaches them
+    /// by id. Started from a `Type` or `IsFolder` index, the read of every
+    /// album and every artist walked all tracks, or all items, of the
+    /// database, so a first scan's time grew with the square of the library.
+    #[tokio::test]
+    async fn the_music_reads_start_from_the_items_own_tracks() {
+        use crate::latest_tv_repository::explain;
+        use crate::translate_query::{QueryShape, build_query};
+
+        let db = crate::test_support::test_db().await;
+        let below = "SEARCH a USING INDEX IX_AncestorIds_ParentItemId (ParentItemId=?)";
+        let credited =
+            "SEARCH iv USING INDEX IX_ItemValues_Type_CleanValue (Type=? AND CleanValue=?)";
+        for (kind, set) in [
+            (MusicKind::Album, below),
+            (MusicKind::Artist, below),
+            (MusicKind::ByNameArtist, credited),
+        ] {
+            let query = LibraryScanner::music_children(kind, Uuid::from_u128(1));
+            let plan = explain(&db, build_query(&query, QueryShape::FullRows)).await;
+            assert!(
+                plan.starts_with("SEARCH bi USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)")
+                    && plan.contains(set)
+                    && !plan.contains("SCAN"),
+                "{kind:?}: {plan}"
+            );
+        }
     }
 }

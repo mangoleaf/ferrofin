@@ -355,12 +355,16 @@ pub struct InternalItemsQuery {
     /// Derived dispatch context, never a client option.
     pub folder_query_recursive: bool,
     /// Drive a [`recursive`](Self::recursive) [`parent_id`](Self::parent_id)
-    /// scope from the parent's own `AncestorIds` rows, reaching `BaseItems`
-    /// by id, instead of probing them from every `BaseItems` row. The rows are
-    /// the same; only the plan differs, and with it the order of rows the
-    /// `ORDER BY` ties. For a caller whose parent holds a small part of the
-    /// library (a folder's image source), where the probe reads the whole
-    /// table per call. Internal, never a client option.
+    /// scope from the parent's own `AncestorIds` rows, or an
+    /// [`artist_ids`](Self::artist_ids) one from the items that credit the
+    /// artist, reaching `BaseItems` by id, instead of probing them from every
+    /// `BaseItems` row or from an index of `Type` or `IsFolder`. The rows are
+    /// the same; only the plan differs, and with it the order of rows an
+    /// [`order_by`](Self::order_by) ties. Without one, rows with the same sort
+    /// name keep the order they were stored in. For a caller that reads a small
+    /// part of the library (a folder's image source, an album's or an artist's
+    /// tracks), where the probe reads the whole table per call. Internal, never
+    /// a client option.
     pub drive_from_parent_subtree: bool,
     /// The parent item kind, if known.
     pub parent_type: Option<BaseItemKind>,
