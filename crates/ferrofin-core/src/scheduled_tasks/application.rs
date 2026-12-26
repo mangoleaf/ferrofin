@@ -123,6 +123,9 @@ impl ScheduledTask for PluginUpdateTask {
                     to = update.version,
                     "plugin update installed; restart required to activate"
                 ),
+                // That install alone was cancelled, not the run (upstream's
+                // `catch (OperationCanceledException)`).
+                Err(ServiceError::Cancelled(_)) => {}
                 // Upstream swallows download/IO/data errors per package and
                 // moves on, so one bad repository cannot block the rest.
                 Err(e) => {
@@ -245,7 +248,9 @@ mod tests {
                 version: version.map(ToOwned::to_owned),
                 repository: repository_url.map(ToOwned::to_owned),
             });
-            if self.fail {
+            if name == "Cancelled" {
+                Err(ServiceError::Cancelled("boom".to_owned()))
+            } else if self.fail {
                 Err(ServiceError::backend("boom"))
             } else {
                 Ok(())
@@ -372,5 +377,31 @@ mod tests {
         task.execute(&progress).await.expect("run survives");
         // Both were attempted — one bad package must not skip the rest.
         assert_eq!(plugins.installed.lock().expect("lock").len(), 2);
+    }
+
+    /// gl-844: cancelling one package's install is no failed update, and the
+    /// next package is installed (`catch (OperationCanceledException)`).
+    #[tokio::test]
+    async fn a_cancelled_install_is_not_a_failed_update() {
+        let (task, plugins) = task(
+            vec![
+                update("Cancelled", Uuid::new_v4(), "2.0.0"),
+                update("Two", Uuid::new_v4(), "2.0.0"),
+            ],
+            false,
+        );
+        let logs = crate::test_support::CapturedLogs::default();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        task.execute(&TaskProgress::default()).await.expect("run");
+        assert_eq!(plugins.installed.lock().expect("lock").len(), 2);
+        let logs = logs.text();
+        assert_eq!(logs.lines().count(), 1, "{logs}");
+        assert!(logs.contains("plugin update installed"), "{logs}");
+        assert!(logs.contains("Two"), "{logs}");
     }
 }

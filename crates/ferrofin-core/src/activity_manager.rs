@@ -25,6 +25,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use ferrofin_db::Database;
 use ferrofin_db::entities::activity::ActivityLogEntity;
+use ferrofin_db::sql;
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
 use ferrofin_model::activity::{ActivityLogEntry, LogLevel};
 use ferrofin_model::querying::QueryResult;
@@ -97,6 +98,10 @@ fn to_entry(row: ActivityLogEntity) -> ActivityLogEntry {
 
 /// Appends the `ORDER BY` clause for the query's sort keys, defaulting to
 /// `DateCreated DESC` (the C# `ApplyOrdering` fallback) when none are given.
+///
+/// No last key, like upstream: it would cost SQLite the index of the dates when
+/// the date comes first of several, and SQLite puts entries that tie in one order
+/// for every page. For PostgreSQL, which does not, the renderer adds the key.
 fn order_by_clause(order_by: &[(ActivityLogSortBy, SortOrder)]) -> String {
     if order_by.is_empty() {
         return r#" ORDER BY a."DateCreated" DESC"#.to_owned();
@@ -167,9 +172,10 @@ impl ActivityManager for FerrofinActivityManager {
             wheres.push(r#"a."ItemId" = ?"#.to_owned());
             binds.push(item_id.simple().to_string());
         }
-        if let Some(severity) = query.severity {
+        // The only number, so it is the last condition and binds after `binds`.
+        let severity = query.severity.map(LogLevel::json_value);
+        if severity.is_some() {
             wheres.push(r#"a."LogSeverity" = ?"#.to_owned());
-            binds.push(severity.json_value().to_string());
         }
 
         let where_sql = if wheres.is_empty() {
@@ -181,9 +187,12 @@ impl ActivityManager for FerrofinActivityManager {
         let count_sql = format!(
             r#"SELECT COUNT(*) FROM "ActivityLogs" a LEFT JOIN "Users" u ON a."UserId" = u."Id"{where_sql}"#
         );
-        let mut count_q = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(count_sql));
+        let mut count_q = sql::query_scalar::<i64>(sql::AssertSqlSafe(count_sql));
         for b in &binds {
             count_q = count_q.bind(b);
+        }
+        if let Some(severity) = severity {
+            count_q = count_q.bind(severity);
         }
         let total: i64 = count_q.fetch_one(self.db.pool()).await.map_err(db_err)?;
 
@@ -195,9 +204,12 @@ impl ActivityManager for FerrofinActivityManager {
                LIMIT {limit} OFFSET ?"#,
             order = order_by_clause(&query.order_by)
         );
-        let mut select_q = sqlx::query_as::<_, ActivityLogEntity>(sqlx::AssertSqlSafe(select_sql));
+        let mut select_q = sql::query_as::<ActivityLogEntity>(sql::AssertSqlSafe(select_sql));
         for b in &binds {
             select_q = select_q.bind(b);
+        }
+        if let Some(severity) = severity {
+            select_q = select_q.bind(severity);
         }
         select_q = select_q.bind(i64::from(skip));
         let rows: Vec<ActivityLogEntity> =
@@ -220,7 +232,7 @@ impl ActivityManager for FerrofinActivityManager {
             .user_id
             .map_or_else(|| EMPTY_GUID.to_owned(), guid_to_db);
         let item_id = entry.item_id.map(|i| i.simple().to_string());
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "ActivityLogs"
                ("Name", "Type", "UserId", "Overview", "ShortOverview",
                 "ItemId", "LogSeverity", "DateCreated", "RowVersion")
@@ -255,7 +267,7 @@ impl ActivityManager for FerrofinActivityManager {
         // exact for rows in that form. A row an older build wrote padded
         // (`….0000000`) sorts after the same instant's trimmed cutoff and
         // waits for the next run.
-        let result = sqlx::query(r#"DELETE FROM "ActivityLogs" WHERE "DateCreated" <= ?1"#)
+        let result = sql::query(r#"DELETE FROM "ActivityLogs" WHERE "DateCreated" <= ?1"#)
             .bind(datetime_to_db(before))
             .execute(self.db.writer())
             .await
@@ -266,9 +278,14 @@ impl ActivityManager for FerrofinActivityManager {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
     use chrono::{TimeZone, Utc};
     use ferrofin_db::Database;
+    use ferrofin_db::test_support::{sqlite_test_db, test_db};
+
+    use crate::test_support::seed_named_user;
 
     /// Inserts a raw activity-log row for the tests.
     async fn insert_entry(
@@ -280,7 +297,7 @@ mod tests {
         date: &str,
         item_id: Option<&str>,
     ) {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "ActivityLogs"
                ("DateCreated", "ItemId", "LogSeverity", "Name", "Overview",
                 "RowVersion", "ShortOverview", "Type", "UserId")
@@ -297,19 +314,11 @@ mod tests {
         .expect("insert entry");
     }
 
-    async fn memory_db() -> Database {
-        let db = Database::connect_in_memory()
-            .await
-            .expect("open in-memory db");
-        db.run_migrations().await.expect("run migrations");
-        db
-    }
-
     /// C# `CleanAsync` deletes `DateCreated <= startDate`: an entry dated at
     /// the cutoff goes with the older ones.
     #[tokio::test]
     async fn clean_deletes_the_entries_up_to_and_at_the_cutoff() {
-        let db = memory_db().await;
+        let db = test_db().await;
         let cutoff = Utc.with_ymd_and_hms(2024, 1, 2, 3, 4, 5).unwrap()
             + chrono::Duration::microseconds(123_456);
         let user = "11111111-1111-1111-1111-111111111111";
@@ -333,7 +342,7 @@ mod tests {
 
     #[tokio::test]
     async fn orders_by_every_upstream_key_and_keeps_undefined_severities() {
-        let db = memory_db().await;
+        let db = test_db().await;
         let user = "11111111-1111-1111-1111-111111111111";
         insert_entry(
             &db,
@@ -389,11 +398,20 @@ mod tests {
         let page = manager.get_paged_result(&query).await.expect("query");
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].severity, LogLevel::Unrecognized(99));
+        // With another filter, each value goes to its own condition.
+        let query = ActivityLogQuery {
+            type_: Some("T2".to_owned()),
+            severity: Some(LogLevel::from_json_value(1)),
+            ..ActivityLogQuery::default()
+        };
+        let page = manager.get_paged_result(&query).await.expect("query");
+        assert_eq!(page.total_record_count, 1);
+        assert_eq!(page.items[0].name, "a");
     }
 
     #[tokio::test]
     async fn returns_entries_ordered_newest_first() {
-        let db = memory_db().await;
+        let db = test_db().await;
         insert_entry(
             &db,
             "old",
@@ -428,7 +446,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_entry_persists_and_reads_back() {
-        let db = memory_db().await;
+        let db = test_db().await;
         let mgr = FerrofinActivityManager::new(db);
         let user = Uuid::from_u128(0x42);
         let item = Uuid::from_u128(0x99);
@@ -470,7 +488,7 @@ mod tests {
     }
 
     /// `CreateAsync` raises `EntryCreated` once per saved entry, after the
-    /// save: an insert that fails (here, no `ActivityLogs` table) raises
+    /// save: an insert that fails (here, on a closed database) raises
     /// nothing.
     #[tokio::test]
     async fn create_entry_raises_entry_created_only_once_saved() {
@@ -479,14 +497,15 @@ mod tests {
             type_: "T".to_owned(),
             ..Default::default()
         };
-        let mgr = FerrofinActivityManager::new(memory_db().await);
+        let mgr = FerrofinActivityManager::new(test_db().await);
         let mut created = mgr.subscribe_entry_created().expect("raises events");
         mgr.create_entry(entry()).await.expect("create");
         assert_eq!(created.try_recv(), Ok(()));
         assert!(created.try_recv().is_err(), "raised once");
 
-        let unmigrated = Database::connect_in_memory().await.expect("open db");
-        let mgr = FerrofinActivityManager::new(unmigrated);
+        let closed = test_db().await;
+        closed.close().await;
+        let mgr = FerrofinActivityManager::new(closed);
         let mut created = mgr.subscribe_entry_created().expect("raises events");
         mgr.create_entry(entry()).await.unwrap_err();
         assert!(
@@ -497,7 +516,7 @@ mod tests {
 
     #[tokio::test]
     async fn filters_by_has_user_id_and_min_date() {
-        let db = memory_db().await;
+        let db = test_db().await;
         insert_entry(
             &db,
             "with-user",
@@ -542,9 +561,69 @@ mod tests {
         assert_eq!(after.items[0].name, "no-user");
     }
 
+    /// Entries that tie on every key asked for are on one page each, in the order
+    /// SQLite has them. Compared with SQLite, whatever database the tests run on.
+    #[tokio::test]
+    async fn equal_entries_are_on_the_pages_sqlite_has_them_on() {
+        use ActivityLogSortBy::{
+            DateCreated, LogSeverity, Name, Overview, ShortOverview, Type, Username,
+        };
+        use SortOrder::{Ascending, Descending};
+        let mut managers = Vec::new();
+        for db in [sqlite_test_db().await, test_db().await] {
+            let ann = seed_named_user(&db, Uuid::from_u128(1), "ann").await.id;
+            let bob = seed_named_user(&db, Uuid::from_u128(2), "bob").await.id;
+            // Enough for PostgreSQL to lose some between pages of 5 without a last key.
+            for i in 0..120 {
+                let date = format!("2024-01-0{} 00:00:00", 1 + i / 40);
+                let type_ = ["T1", "T2"][i % 2];
+                let user = [ann.as_str(), &bob, EMPTY_GUID][i % 3];
+                insert_entry(&db, "n", type_, user, [2, 4][i % 2], &date, None).await;
+            }
+            managers.push(FerrofinActivityManager::new(db));
+        }
+        let mut orders = vec![
+            vec![],
+            vec![(DateCreated, Descending), (Type, Ascending)],
+            vec![(DateCreated, Ascending), (Type, Descending)],
+            vec![(Type, Ascending), (DateCreated, Descending)],
+        ];
+        for key in [
+            Name,
+            Overview,
+            ShortOverview,
+            Type,
+            DateCreated,
+            Username,
+            LogSeverity,
+        ] {
+            orders.extend([vec![(key, Ascending)], vec![(key, Descending)]]);
+        }
+        for order_by in orders {
+            let mut answers = Vec::new();
+            for manager in &managers {
+                let mut entries = Vec::new();
+                for start in (0..120).step_by(5) {
+                    let query = ActivityLogQuery {
+                        order_by: order_by.clone(),
+                        start_index: Some(start),
+                        limit: Some(5),
+                        ..ActivityLogQuery::default()
+                    };
+                    let page = manager.get_paged_result(&query).await.expect("query");
+                    entries.extend(page.items);
+                }
+                let ids: BTreeSet<_> = entries.iter().map(|entry| entry.id).collect();
+                assert_eq!(ids.len(), 120, "{order_by:?}");
+                answers.push(entries);
+            }
+            assert_eq!(answers[0], answers[1], "{order_by:?}");
+        }
+    }
+
     #[tokio::test]
     async fn name_like_and_paging() {
-        let db = memory_db().await;
+        let db = test_db().await;
         for i in 0..5 {
             insert_entry(
                 &db,

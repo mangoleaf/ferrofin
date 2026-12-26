@@ -8,11 +8,12 @@ are set where the server is started.
 
 Ferrofin is configured three ways, **highest precedence first**:
 
-1. **CLI flags** — `--data-dir`, `--bind`, `--port`, `--published-url`, `--ffmpeg`, `--config`.
+1. **CLI flags** — `--data-dir`, `--bind`, `--port`, `--published-url`, `--ffmpeg`, `--config`, and
+   the [database](#database) flags, `--database-backend` to `--database-ssl-root-cert`.
 2. **`FERROFIN_*` environment variables** — the full surface, below.
 3. **`config.toml`** — an optional file at `{data_dir}/config.toml` (or `--config`/
    `FERROFIN_CONFIG_FILE`). Each key is its variable's stem, lower-cased and prefix-stripped
-   (`FERROFIN_BIND_ADDR` → `bind_addr`), except the six in the table below. The whole file is
+   (`FERROFIN_BIND_ADDR` → `bind_addr`), except those in the table below. The whole file is
    optional; a missing one is not an error. It is TOML and must be named `*.toml`: any other
    name (`config.json`, `config.yaml`, …) is refused.
 
@@ -24,15 +25,25 @@ Ferrofin is configured three ways, **highest precedence first**:
 | `FERROFIN_TVDB_PIN` | `tvdb_subscriber_pin` |
 | `FERROFIN_FANART_KEY` | `fanart_personal_api_key` |
 | `FERROFIN_MUSICBRAINZ_URL` | `musicbrainz_base_url` |
+| `FERROFIN_DATABASE_BACKEND` | `database.backend` |
+| `FERROFIN_DATABASE_HOST` | `database.host` |
+| `FERROFIN_DATABASE_PORT` | `database.port` |
+| `FERROFIN_DATABASE_USER` | `database.user` |
+| `FERROFIN_DATABASE_NAME` | `database.name` |
+| `FERROFIN_DATABASE_PASSWORD` | `database.password` |
+| `FERROFIN_DATABASE_PASSWORD_FILE` | `database.password_file` |
+| `FERROFIN_DATABASE_SSL_MODE` | `database.ssl_mode` |
+| `FERROFIN_DATABASE_SSL_ROOT_CERT` | `database.ssl_root_cert` |
 
-Each setting has exactly one key; the variable's stem is not accepted for these six.
+Each setting has exactly one key; the variable's stem is not accepted for these. The `database.*`
+keys go in a `[database]` section, which comes after every other key ([Database](#database)).
 `FERROFIN_CONFIG_FILE` has no key: it names the file. A key the file cannot hold is ignored with
 a warning at startup that names it, and a key spelled as its variable's stem (`tvdb_pin`) is
 told the key to use (`tvdb_subscriber_pin`). A number or on/off variable whose value does not
 parse (`FERROFIN_PORT=80g`) is ignored with a warning naming it, so what it would outrank
 applies, and a blank one counts as unset; the rows that say so (`FERROFIN_DB_POOL`,
 `FERROFIN_DB_STATEMENT_CACHE`, the cache lifetimes, `FERROFIN_TRICKPLAY_CONCURRENCY`, the login
-backoff's numbers) stop the server on a bad value instead.
+backoff's numbers, the [database](#database) settings) stop the server on a bad value instead.
 
 The file is `--config`, else `FERROFIN_CONFIG_FILE` (blank counts as unset), else `config.toml` in the data directory
 that `--data-dir`, `FERROFIN_DATA_DIR` or the default location names, in that order. A
@@ -61,16 +72,17 @@ whether the Ferrofin settings page may change it, and when it may not, why: a fl
 sets it (change those where the server is started), or it is one the web never changes (the
 directories, the ffmpeg and ffprobe executables, the first-boot seed settings,
 `disable_extensions`, `wasm_private_http_allow`, `image_private_http_allow`,
-`subtitle_private_http_allow`), or one
+`subtitle_private_http_allow`, the [database](#database) settings), or one
 jellyfin-web's own Networking and General pages cover. Secrets (the provider keys, the TheTVDB
 PIN, the seed admin password) are reported in plain text, as Jellyfin's plugin settings are, and
-never logged. The route belongs
+never logged. The database password is the exception: it and `database.password_file` are only
+ever reported as `set, not shown`. The route belongs
 to the **Ferrofin Settings** plugin under Dashboard → Plugins and answers `404` while that plugin is
 disabled.
 
 That plugin's settings page shows the report: open it from the plugin's Settings link or the
-dashboard menu's **Ferrofin Settings** entry. It lists the settings in nine tabs (Network, Library,
-Trickplay, Images, Providers, Performance, Logging, Plugins, System), the first open, in a pane
+dashboard menu's **Ferrofin Settings** entry. It lists the settings in ten tabs (Network, Library,
+Trickplay, Images, Providers, Performance, Logging, Plugins, System, Database), the first open, in a pane
 on the left (a row above the settings on a narrow screen). Each setting
 is headed by a readable name, with its `config.toml` key, variable, flag and default on a small
 line below, then its description. A badge beside the name says what sets it, when anything does
@@ -86,7 +98,7 @@ page says so beside its name, and a save fails with a message naming it.
 Each setting is edited on one line: its name and description, with its field, its unit and
 **Reset to default** beside them (below them on a narrow screen). The field shows the value
 `config.toml` holds. When it holds none, the field shows the default, muted: as a number box's or
-a text box's placeholder (a described default such as "8, capped at the cores" too), or as a
+a text box's placeholder (a described default such as "the number of cores" too), or as a
 checkbox or an option set the way the default sets it. The field is the one for the setting's
 kind: a checkbox for on or off, a number box with the setting's limits, an **Auto** checkbox with
 a number box for a count that can be `auto`, a list of named options for a choice, a text box for
@@ -143,6 +155,8 @@ changed. These have no field whatever sets them, each with its reason on the pag
   is set the same way, for the same reason;
 - `subtitle_private_http_allow`: it lets OpenSubtitles download links reach the private addresses
   it lists, so it is set the same way, for the same reason;
+- the [database](#database) settings: changing one from the web could move the server to another
+  database;
 - the settings jellyfin-web's own pages cover: `bind_addr`, `published_url`, `port`, `https_port`
   and `base_url` under Dashboard → Networking, `server_name` and `enable_metrics` under
   Dashboard → General;
@@ -172,10 +186,11 @@ held for the life of the process, so they need the process itself to restart:
 - `metrics_scan_duration_buckets` (the metrics pipeline is set up once per process).
 
 When one of them has changed, the in-process restart keeps its current value and logs a warning
-naming it. When `config.toml` no longer loads (a syntax error, an invalid value), the in-process
-restart logs an error naming the file and comes back on the configuration it was running; at a
-process start the same file stops the server. Environment variables and flags are read from the
-process, so a change to one applies only when the process restarts.
+naming it. When `config.toml` no longer loads (a syntax error, an invalid value), or would take a
+server that ran on PostgreSQL [back to SQLite](#copying-the-database-to-postgresql-and-back), the
+in-process restart logs an error naming the file and comes back on the configuration it was
+running; at a process start the same file stops the server. Environment variables and flags are
+read from the process, so a change to one applies only when the process restarts.
 
 ### Saving from the web
 
@@ -245,7 +260,8 @@ Jellyfin `jellyfin.db` (root or `data/jellyfin.db`) found in the data dir — se
 | `FERROFIN_SERVER_NAME` | machine name | Server name reported to clients when none is saved under Dashboard → General → Server name, which wins over it. The default is the machine name, as Jellyfin's: the host name up to its first dot (`media` for `media.example.lan`), or on Windows the computer name; `ferrofin` when it cannot be read. In a container that is the container's host name. The machine name is read when the server starts or restarts. Jellyfin has no such setting. The `config.toml` key is `server_name`. |
 | `FERROFIN_LOG` | `info` | Log filter, `RUST_LOG`/`EnvFilter` syntax; `RUST_LOG` wins when set. The `config.toml` key is `log_level`. |
 | `FERROFIN_LOG_FORMAT` | `json` | Stdout log lines: `json` (one JSON object per line, with the request's `trace_id`, for a log pipeline) or `text` (human-readable, for running the server by hand). Any other value logs a warning and is `json`. The log file under `{data_dir}/log` is always plain text. The `config.toml` key is `log_format`. |
-| `FERROFIN_QUICK_CONNECT_PENDING_PER_IP` | `10` | How many unauthorized Quick Connect requests one client IP may hold at once. `POST /QuickConnect/Initiate` needs no sign-in, so past this cap the IP's oldest pending request is dropped and its code stops working. Jellyfin has no cap. Behind a reverse proxy that is not in **Known proxies**, every client shares the proxy's IP, so the cap then counts all clients together. The cap is per address, so an IPv6 client can spread requests across its prefix. `1` to `1000` (a value outside logs a warning and is clamped); `0` means the default. The `config.toml` key is `quick_connect_pending_per_ip`. |
+| `FERROFIN_QUICK_CONNECT_PENDING_PER_IP` | `10` | How many unauthorized Quick Connect requests one client IP may hold at once. `POST /QuickConnect/Initiate` needs no sign-in, so past this cap the IP's oldest pending request is dropped and its code stops working. Jellyfin has no cap. Behind a reverse proxy that is not in **Known proxies**, every client shares the proxy's IP, so the cap then counts all clients together. An IPv6 address counts by its /64, which one host usually holds whole. `1` to `1000` (a value outside logs a warning and is clamped); `0` means the default. The `config.toml` key is `quick_connect_pending_per_ip`. |
+| `FERROFIN_QUICK_CONNECT_PENDING_TOTAL` | `128` | How many unauthorized Quick Connect requests the server holds at once, from every address together. Past this limit the oldest one is dropped, whichever address it came from, and its code stops working; the device can ask for a new one. An approved request does not count and is never dropped by this limit. A code waits up to 10 minutes for approval; raise the limit if more devices than this wait at the same time. The limit per address above applies too. Jellyfin has no limit. `100` to `10000` (a value outside logs a warning and is clamped); `0` means the default. The `config.toml` key is `quick_connect_pending_total`. |
 | `FERROFIN_DETECT_NETWORK_CHANGE` | `true` | Listen for the operating system's network changes (an address added or removed, a link or a route changed) and read the network interfaces again 2 seconds after each one, as Jellyfin's `DetectNetworkChange` does. The interfaces decide the server's own local URL (Live TV's stream URLs use it) and the addresses it advertises; a burst of changes is read once. Ferrofin keeps listening on the addresses it bound at startup, as Jellyfin does. On Linux this is a netlink socket, which needs no privileges and works in a container's own network namespace; on macOS a routing socket and on Windows an IP Helper notification. `false` reads the interfaces only at startup and at a network settings save, as Jellyfin does with the setting off: the URLs the server advertises then follow an interface change only after one of those. Accepts `1`/`0`, `true`/`false`, `yes`/`no`, `on`/`off`. The `config.toml` key is `detect_network_change`. |
 | `FERROFIN_LOGIN_BACKOFF` | `true` | Ferrofin's login backoff (Jellyfin has none): repeated failed logins make an account's and a client address's next attempts wait, as the four settings below describe. `false` turns it off. The `config.toml` key is `login_backoff`. |
 | `FERROFIN_LOGIN_BACKOFF_ATTEMPTS` | `5` | Failed logins an account, or a client address, may make before its next attempts are made to wait. The first wait is 1 s, and each further failure doubles it up to `FERROFIN_LOGIN_BACKOFF_MAX_DELAY_SECS`. The backoff never disables the account. A successful login clears the account's count, not the address's. It covers `POST /Users/AuthenticateByName`, `POST /Users/{userId}/Authenticate` and the current password when a user changes theirs. Behind a reverse proxy that is not in **Known proxies**, every client shares the proxy's address, so one guesser's failures make every login through it wait, and can get them refused as wrong passwords. Add the proxy to Known proxies. The count is per address, so an IPv6 client can spread attempts across its prefix. An account is only made to wait, never refused, so the guesses one account can take grow with the number of addresses guessing it: about two a minute each at the defaults. 3 to 20; any other value stops the server. The `config.toml` key is `login_backoff_attempts`. |
@@ -294,6 +310,53 @@ proxy's `X-Forwarded-Proto` and `X-Forwarded-Host`.
 | `FERROFIN_ADMIN_USER` | `admin` | Username of the admin seeded on first boot. |
 | `FERROFIN_ADMIN_PASSWORD` | none (passwordless) | Admin password. Set it for a headless install. Unset, the admin is seeded **without a password** (as in Jellyfin) and signs in with an empty one until the setup wizard at `/web` sets it — finish the wizard before exposing the server. |
 
+## Lost administrator password
+
+Changing your own password takes the current one, for administrators too. If you have lost it,
+there are three ways back in:
+
+- **Another administrator** sets a new one: **Dashboard → Users**, the account, **Password**,
+  with **Current password** left empty.
+- **An API key** you already have sets it (`GET /Users`, with the same `Authorization` header,
+  lists the ids):
+
+  ```sh
+  curl -X POST http://localhost:8096/Users/<user id>/Password \
+    -H 'Authorization: MediaBrowser Token="<api key>"' \
+    -H 'Content-Type: application/json' -d '{"NewPw":"<new password>"}'
+  ```
+
+- **Forgot Password** on the sign-in page needs a device in the server's local network and access
+  to the server's files:
+  1. On that device, choose **Forgot Password** and enter the user name. The server writes a PIN,
+     valid for 30 minutes, to a `passwordreset….json` file at the top of its data directory. The
+     page names the file even when none was written, which is what happens to an unknown name or
+     a request from outside the local network.
+  2. Read the `Pin` in that file on the server:
+
+     ```sh
+     sudo sh -c 'cat /var/lib/ferrofin/passwordreset*.json'                                       # the .deb
+     docker exec ferrofin sh -c 'cat /data/passwordreset*.json'                                   # Docker
+     kubectl exec -n ferrofin deploy/ferrofin -- sh -c 'cat /data/passwordreset*.json'            # Helm
+     ```
+
+  3. Enter the PIN on the page. It is now the password, exactly as you typed it: sign in with it,
+     then set a new password in your profile, where the PIN is the current one.
+
+If the account's profile sets **Failed login tries before user is locked out** (off by default),
+reaching that number disables the account, and a new password does not enable it again:
+
+- another administrator clears **Disable this user** in the account's profile, or
+- an API key does: take `Policy` from `GET /Users/<user id>`, set its `IsDisabled` to `false` and
+  send the whole object to `POST /Users/<user id>/Policy`. A field left out goes back to its
+  default, administrator rights included.
+
+Without either there is no way to enable it, so have a second administrator or an API key before
+you set that limit on the only administrator.
+
+This is for accounts whose password Ferrofin keeps. One that signs in through
+[LDAP](EXTENSIONS.md#ldap-auth) or [Single Sign-On](SINGLE_SIGN_ON.md) follows that page.
+
 ## ffmpeg
 
 | Variable | Default | Purpose |
@@ -306,17 +369,186 @@ proxy's `X-Forwarded-Proto` and `X-Forwarded-Host`.
 | `FERROFIN_MAX_TRANSCODES` | `0` | The most streaming jobs that re-encode the whole server runs at once, `0` to `1024` (a value outside logs a warning and is clamped). `0` means no cap. A job counts when it re-encodes any stream, video or audio, so a copied video with re-encoded audio counts and so does a music transcode; only a job copying every stream, a direct stream or remux, is free. It counts until its ffmpeg exits. Trickplay, chapter images, recordings and library analysis are other work and are not counted. Past the cap, a new job of a signed-in user first ends an idle job of that user on the same device (see `FERROFIN_MAX_TRANSCODES_PER_USER`). If that makes no room the request is refused with `503` and `Retry-After: 10`, before anything is started, and the stream can play once a job ends. Refusals log at `debug`. A job started with an API key counts here, and has no user whose jobs could be ended. Jellyfin has no such cap. The `config.toml` key is `max_transcodes`. |
 | `FERROFIN_MAX_TRANSCODES_PER_USER` | `0` | The most streaming jobs that re-encode one signed-in user runs at once, `0` to `1024`, counted as for `FERROFIN_MAX_TRANSCODES`. `0` means no cap. The user comes from the sign-in, never the request's `userId`, so accounts shared between devices share this cap. An API key has no user and is outside it. Past the cap, the user's idle jobs on the same device are ended first, longest idle first and no more than needed, so "next episode" works while the last episode's job waits to be reaped; if none is idle the request is refused with `503` and `Retry-After: 10`. Idle means no request is reading from the job at that moment. The device is the request's `DeviceId`, which the stream URL from playback info carries from the client's sign-in; a request without one ends nothing. Another device's job is never ended, since a player between two segment requests is idle too: with a cap below the number of devices playing on one account, the next device is refused until a stream ends (a stopped one at once, an abandoned one when it is reaped, about a minute for HLS). Players that share one `DeviceId`, such as two tabs of one browser, count as one device and can still end each other's idle job. Jellyfin has no such cap. The `config.toml` key is `max_transcodes_per_user`. |
 
+## Database
+
+Ferrofin runs on a SQLite file in the data directory, and that needs no setting here. The settings
+below are for running it on a PostgreSQL server, version 17 or later; [PostgreSQL](POSTGRESQL.md) has
+the steps, from creating the database to every start error. Name an empty database: the
+server creates its tables there and starts as a new server. One that has been set up before needs
+[its database copied there](#copying-the-database-to-postgresql-and-back) first: it does not start on
+a database without a user, and says what to do instead.
+
+```toml
+[database]
+backend = "sqlite"
+```
+
+In `config.toml` the section comes after every other key: TOML puts a key below a `[section]`
+line in that section. The settings are read-only on the settings page, and a change applies after
+a restart.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `FERROFIN_DATABASE_BACKEND` | `sqlite` | The database to run on: `sqlite` or `postgres`. Also `--database-backend`. |
+| `FERROFIN_DATABASE_HOST` | none | Host name or address of the PostgreSQL server, or the directory of its Unix socket; `postgres` needs it. Also `--database-host`. |
+| `FERROFIN_DATABASE_PORT` | `5432` | Port of the PostgreSQL server, `1` to `65535`. A value that starts with `tcp://` is ignored with a warning, since Kubernetes sets this variable to such a URL when a Service is named `ferrofin-database`; any other that is no port number stops the server. Also `--database-port`. |
+| `FERROFIN_DATABASE_USER` | none | The PostgreSQL user to connect as; `postgres` needs it. Also `--database-user`. |
+| `FERROFIN_DATABASE_NAME` | none | Name of the database on the PostgreSQL server; `postgres` needs it. Also `--database-name`. |
+| `FERROFIN_DATABASE_PASSWORD` | none | The PostgreSQL user's password, taken exactly as written. It has no flag, since every user of the host can read a command line, and it is never logged or reported. |
+| `FERROFIN_DATABASE_PASSWORD_FILE` | none | A file that holds the password instead, such as a mounted secret. It is read on every start, and one line end at its end is dropped. It has no flag; its path is never reported. |
+| `FERROFIN_DATABASE_SSL_MODE` | `prefer` | TLS to the PostgreSQL server, by libpq's names: `disable`, `prefer` (when the server offers it), `require`, `verify-ca` (and the certificate is signed by a trusted authority) or `verify-full` (and it names the host). With a root certificate, `require` checks the authority too, as `verify-ca`. Also `--database-ssl-mode`. |
+| `FERROFIN_DATABASE_SSL_ROOT_CERT` | none | A PEM file with a certificate authority to trust for the PostgreSQL server's certificate, besides those of the operating system (libpq's `sslrootcert` trusts only the file's). `disable` and `prefer` check no certificate, so the server logs a warning when it is set with one of them. Also `--database-ssl-root-cert`. |
+
+A blank value counts as unset. The server stops, naming the setting, on an unknown backend or TLS
+mode, on a port that is no number from `1` to `65535`, on any other of these settings while the
+backend is `sqlite`, on a missing host, user or name while it is `postgres`, and on a password and a
+password file both set. With `postgres` it also stops while one of these variables of PostgreSQL's
+own clients is in its environment (`PGHOST`, `PGHOSTADDR`, `PGPORT`, `PGUSER`, `PGPASSWORD`,
+`PGDATABASE`, `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT`, `PGSSLKEY`, `PGAPPNAME`, `PGOPTIONS`): they
+would change the connection unseen.
+
+The user needs the right to create tables in the database, whose encoding has to be `UTF8`.
+The PostgreSQL server has to be up first: when it does not answer at the start, Ferrofin exits with an
+error and does not try again, so have systemd, Docker or Kubernetes start it again.
+`FERROFIN_DB_POOL` and `FERROFIN_DB_STATEMENT_CACHE`, [below](#library--database), size the
+connection pool, which has one connection more, for writes. The "Optimize database" task opens
+another one while it runs, and so does a library scan for a moment, when it has added many items.
+
+### Copying the database to PostgreSQL and back
+
+`ferrofin-server database copy` copies every row of a stopped install's database to the other kind
+of database. The source is the database the server would run on, so give the command the server's
+own settings; `--to` says what to copy it to:
+
+```bash
+# From the SQLite file in the data directory to an empty PostgreSQL database.
+FERROFIN_DATABASE_TO_PASSWORD=… ferrofin-server --data-dir /var/lib/ferrofin \
+  database copy --to postgres --to-host db.example --to-user ferrofin --to-name ferrofin
+
+# From the PostgreSQL database the [database] settings name to a new file in the data directory.
+ferrofin-server --data-dir /var/lib/ferrofin database copy --to sqlite
+```
+
+| Option | Variable | The target's |
+|---|---|---|
+| `--to-host` | `FERROFIN_DATABASE_TO_HOST` | host name or address |
+| `--to-port` | `FERROFIN_DATABASE_TO_PORT` | port, `5432` when unset |
+| `--to-user` | `FERROFIN_DATABASE_TO_USER` | user, who has to be allowed to create tables |
+| `--to-name` | `FERROFIN_DATABASE_TO_NAME` | database, which has to exist and to be empty |
+| none | `FERROFIN_DATABASE_TO_PASSWORD` | password; it has no option, since every user of the host can read a command line |
+| `--to-password-file` | `FERROFIN_DATABASE_TO_PASSWORD_FILE` | file that holds the password instead |
+| `--to-ssl-mode` | `FERROFIN_DATABASE_TO_SSL_MODE` | TLS mode, as `FERROFIN_DATABASE_SSL_MODE` |
+| `--to-ssl-root-cert` | `FERROFIN_DATABASE_TO_SSL_ROOT_CERT` | root certificate, as `FERROFIN_DATABASE_SSL_ROOT_CERT` |
+
+They belong to this command alone: `config.toml` has no keys for them, and the server does not read
+them.
+
+- **The source is never changed, and the target gets everything or nothing.** PostgreSQL gets the
+  rows in one transaction; a new SQLite file has another name until it is whole. Before the copy is
+  kept, every table is read back and compared with the source, and any difference stops it. A copy
+  that stops exits with an error and leaves the target as it was.
+- **Stop the server first.** The command refuses a database that a server is using, on either side,
+  and a server that is started on the PostgreSQL database during the copy waits for it. It does not
+  wait without end: during a long copy it gives up with an error about the lock, and you start it
+  again.
+- **Start this release on the source once before you copy.** The command refuses a database that
+  this exact build has not started on, because that start is what brings the rows up to date.
+- **The target has to be empty.** The command creates the tables itself, so do not start a server on
+  the new database first: that adds an administrator. It never replaces a SQLite file. After a copy
+  to PostgreSQL the old file is still in the data directory, and reading it can leave a `-wal` and a
+  `-shm` file beside it; move all of them away before you copy back.
+- **A server that ran on PostgreSQL does not start on SQLite by mistake.** It leaves the file
+  `ferrofin-on-postgresql` in the data directory. While that file is there, a server without the
+  `[database]` settings, which would use the old SQLite database or make a new one, does not start
+  and says why, and the command does not copy the old database to PostgreSQL again. A finished copy
+  back to SQLite removes the file. Delete it yourself only to use the old SQLite database as it is,
+  without anything that was done on PostgreSQL.
+- **It refuses what the target cannot hold** before it copies anything, and names the table, the
+  column and the first row: text with a NUL character for PostgreSQL, a `NaN` for SQLite, a value of
+  the wrong type. Of a reference to a row that does not exist it names the table, and SQLite's
+  `PRAGMA foreign_key_check` lists the rows. Correct them in the source, with the server stopped and
+  the file backed up, then copy again. This statement replaces the NUL characters in one
+  column by `U+FFFD`, the character that stands for an unreadable one (and, in the same rows, the
+  six characters `\u0000`, should they be written out in a text):
+
+  ```sql
+  UPDATE "BaseItems"
+  SET "Overview" = json_extract(replace(json_quote("Overview"), '\u0000', '\ufffd'), '$')
+  WHERE instr("Overview", char(0)) > 0;
+  ```
+
+  SQLite cannot store `-0.0` either; it becomes `0.0`, and the command says how many there were.
+- **Tables or columns that are not Ferrofin's**, such as one a Jellyfin plugin made, are left out and
+  named when they are empty. With rows in them the command refuses, and says how to go on.
+- A text longer than about 2,700 bytes, other than an item's path, may not fit one of PostgreSQL's
+  indexes. On the way to PostgreSQL the command warns about each such column and tries; if
+  PostgreSQL refuses the row, the copy stops and names it.
+- **After the rows are in PostgreSQL the command has it collect statistics on them** (`ANALYZE`), and
+  so does a restore of a backup. Without them a list of a large library can take longer than a
+  minute. If that fails the command says so; the copy is good all the same, and PostgreSQL collects
+  them by itself within minutes.
+- Run it as the user the server runs as, who then owns the new SQLite file. Only the owner can
+  read or write that file, since it holds password hashes and tokens. After a copy as another user
+  (with `sudo`, say, or in a container that runs as root), give the file to the server's user with
+  `chown` before you start the server.
+
+Only the database is copied. Everything else, such as artwork and settings files, stays in the data
+directory, which the server needs with either database.
+
+To go back to Jellyfin you need no copy: [`export-jellyfin`](EXPORT.md#with-the-database-on-postgresql)
+reads a database on PostgreSQL itself. On either database it leaves `config.toml` out of the
+directory it makes for Jellyfin, and the settings and stored data of the plugins that Jellyfin has no
+version of (Single Sign-On, WASM plugins): Jellyfin could not read them, and they can hold passwords
+and keys.
+
+### Backups on PostgreSQL
+
+**Dashboard → Backups** works on PostgreSQL as it does on SQLite. The archive holds the database as a
+SQLite file either way, so one made on PostgreSQL restores on a server that runs on SQLite, and the
+other way round.
+
+- **A backup holds one moment of the database**, and the server goes on reading and writing
+  meanwhile. It needs free space in the data directory: twice what the tables and indexes take on
+  the PostgreSQL server, and at least 5 GiB.
+- **A restore replaces the rows of Ferrofin's tables in one transaction**, then the settings and
+  other files. If it fails or is killed while the rows go in, the database and the files stay as
+  they were, the server starts on them, and the activity log (**Dashboard → Activity**) says so. If
+  it is killed or loses PostgreSQL at the commit or after it, the server can have the backup's rows
+  and only some of its files. The activity log says so there too, and restoring the backup again
+  completes it. Until the rows are in, the PostgreSQL server holds the old and the new ones, so it
+  needs room for both.
+- **No other server may use the database during a restore**, such as the old one in a rolling update.
+  The restore waits 5 seconds for another server's connections to end, and as long for another
+  program that holds a lock on a table. Then it gives up and changes nothing.
+- **PostgreSQL takes a backup that version 1.7.0 or a later one made**, but none whose database is
+  newer than the server knows. Restore an older one on a server that runs on SQLite, start this
+  release there once, then [copy the database](#copying-the-database-to-postgresql-and-back).
+
+When the PostgreSQL database itself is lost, the server does not start on the empty one that takes
+its place, so there is no dashboard to restore from. `ferrofin-server database restore` fills that
+database from a backup. Run it with the server's own settings, and with the server stopped:
+
+```bash
+ferrofin-server --data-dir /var/lib/ferrofin database restore \
+  /var/lib/ferrofin/data/backups/ferrofin-backup-20260101-000000.zip
+```
+
+The database has to exist and to be empty; the command creates the tables. It restores the database
+alone, not the settings and other files in the backup. To bring those back as well, start the server
+afterwards and restore the same backup from the dashboard.
+
 ## Library & database
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `FERROFIN_LIBRARY_ROOTS` | none | Folders a fresh install starts with as libraries, separated by the OS path-list separator (`:` on Linux); in `config.toml`, `library_roots` is an array of paths. On the boot that creates the database's administrator, each folder becomes a library named after it (`/media/Movies` → `Movies`; a name already taken gets a number, `Movies2`), with no content type (mixed content) and Jellyfin's default library options (real-time monitoring off), both changeable in the dashboard; then one library scan starts in the background. A folder that does not exist, is not a directory or is already a library's location is skipped with a warning. Every later boot, and an adopted Jellyfin database, ignores the setting, so a library removed in the dashboard does not come back. |
-| `FERROFIN_DB_POOL` | `auto` | SQLite connection count, or `auto` (sizes to cores — the measured optimum). |
-| `FERROFIN_DB_STATEMENT_CACHE` | `150` | How many prepared statements each SQLite connection keeps, in the reader and writer pools alike. A statement the cache no longer holds is prepared again the next time it runs. Every connection keeps its own statements, so a larger cache costs memory on each connection of the pool. The `IN (…)` lists are padded to a few lengths, so a browse of a library of 3,000 movies, 250 series and 800 albums runs 146 distinct read statements: on an 8-core server, 150 holds them all, so a repeat browse prepares none again, for 6 to 13 MiB more than 100. That count was taken while a list was one statement whatever its page size; the size is now part of the statement, so each further page size a list is asked for adds one. `100` to `1024`. The `config.toml` key is `db_statement_cache`. |
+| `FERROFIN_DB_POOL` | `auto` | How many connections read the database, or `auto` (sizes to cores — the measured optimum on SQLite). |
+| `FERROFIN_DB_STATEMENT_CACHE` | `150` | How many prepared statements each database connection keeps, in the reader and writer pools alike. A statement the cache no longer holds is prepared again the next time it runs. Every connection keeps its own statements, so a larger cache costs memory on each connection of the pool. The `IN (…)` lists are padded to a few lengths, so a browse of a library of 3,000 movies, 250 series and 800 albums runs 146 distinct read statements: on an 8-core server, 150 holds them all, so a repeat browse prepares none again, for 6 to 13 MiB more than 100. That count was taken while a list was one statement whatever its page size; the size is now part of the statement, so each further page size a list is asked for adds one. `100` to `1024`. The `config.toml` key is `db_statement_cache`. |
+| `FERROFIN_DB_STATISTICS_AFTER_ITEMS` | `500` | On PostgreSQL only: once a library scan has added this many items to a library, it has PostgreSQL gather statistics about all of Ferrofin's tables (`ANALYZE`), once per scan and library. The scan waits for that, about a second on a library of 38,000 items; nothing else does. Until PostgreSQL knows a library's items, the lists of artists, genres and studios can take several seconds, and other lists, item pages and home rows are slower too; its own autovacuum gets there later, a minute or more after the items came. A library that gets fewer items in a scan is left to autovacuum. `100` to `2000` (a value outside logs a warning and is clamped). SQLite ignores the setting. The `config.toml` key is `db_statistics_after_items`. |
 | `FERROFIN_ITEM_VALUES_WRITE_CHUNK` | `500` | How many items' genre, studio, tag and artist links one database transaction rewrites when a metadata edit saves many items at once: a lock set on a folder reaches every item under it, and a series', season's or album's tags and ratings reach its seasons, episodes or tracks. The server has one database writer, so a smaller value holds it for shorter stretches (other writes, such as playback progress, wait behind it) and a larger one finishes a big edit in fewer transactions. `1` writes each item's links in its own transaction, as Jellyfin's per-item saves of such an edit do. `1` to `5000` (a value outside logs a warning and is clamped). The `config.toml` key is `item_values_write_chunk`. |
 | `FERROFIN_SCAN_PROGRESS_EVERY` | built-in | Items between scan-progress log lines, `0` to `100000` (a value outside logs a warning and is clamped); `0` turns them off. |
 | `FERROFIN_PLAYBACK_METRICS_QUEUE` | `1024` | Depth of the playback-metrics write queue, in events. Each PlaybackInfo decision and playstate start/stop is handed to this queue and written by one background task, so a SQLite WAL checkpoint can never stall a playback request. A full queue drops the event with a warning rather than blocking — raise it if `playback-metrics queue full` appears in the log under a load spike. `64` to `65536` (a value outside logs a warning and is clamped); `0` means the default. Whatever this is set to, the rows the queue writes (one per decision, with its user and device) expire with the activity log: the "Optimize database" task deletes those older than the server configuration's `ActivityLogRetentionDays` (30 days by default; unset keeps them). |
-| `FERROFIN_SCAN_PROBE_CONCURRENCY` | `8` (capped at cores) | ffprobe processes a library scan keeps in flight. The probe is the bulk of scan time, so this is the scan's main throughput knob: measured ~3.7× at `4` and ~10× at `16` over serial probing on a local SSD. Keep it low on a spinning disk or a network mount, where a wide window turns sequential reads into seek thrash. `1` to `64` (a value outside logs a warning and is clamped); `0` means the default. |
+| `FERROFIN_SCAN_PROBE_CONCURRENCY` | the number of cores | The most ffprobe processes a library scan runs at once. The dashboard's "Parallel library scan tasks limit" (**Dashboard → General**) applies too, and the smaller of the two wins: left empty, that limit is the core count minus 3 (at least 1), as in Jellyfin, so by default a scan runs at most 1 probe at once on 4 cores, 5 on 8, 13 on 16 and 29 on 32. The dashboard's limit also covers the scan's folder reads and applies without a restart; this setting covers the probes alone and can only lower their number. The probe is the bulk of scan time: 16 at once was measured at ~10× the speed of one on a local SSD. Lower either limit for a library on a spinning disk or a network mount, where many probes at once can turn sequential reads into seeks. `1` to `64` (a value outside logs a warning and is clamped); `0` means the default. The `config.toml` key is `scan_probe_concurrency`. |
 | `FERROFIN_SCAN_DIRECTORY_CACHE_RECORDS` | `100000` | How many directory-listing records one library scan keeps (a folder counts each entry plus one). A scan lists each folder once and every item in it reads that listing; once the scan holds this many records it drops them all and lists folders again as it reaches them. This bounds the memory a huge library's scan spends on listings. The default is Jellyfin's (`DirectoryService.MaxCachedRecords`). `1000` to `10000000` (a value outside, `0` included, logs a warning and is clamped). The `config.toml` key is `scan_directory_cache_records`. |
 | `FERROFIN_AUTH_CACHE_TTL_SECS` | `30` | Seconds a resolved access token (its device, user and policy, or an API key's name, or the rejection of a token that matched nothing) is served from memory before the database is read again. Every change made through the server applies at once; this only bounds how long a change made outside it, in the database itself, goes unseen. `5` to `300`. The `config.toml` key is `auth_cache_ttl_secs`. |
 | `FERROFIN_ROW_CACHE_TTL_SECS` | `30` | Seconds the per-user access check serves a user's permissions and preferences, the libraries' rows and options, and the views' and the playlists folder's rows, from memory. Queries scoped to the user's libraries, the home screen's views and every lookup of a library's physical folders read the same cached rows and options. Whether a Live TV tuner is configured, which decides whether Live TV is offered, is cached the same way. As for the auth cache, every change made through the server applies at once, and this only bounds changes made outside it (the database, a library's `options.json`). `5` to `300`. The `config.toml` key is `row_cache_ttl_secs`. |
@@ -458,7 +690,7 @@ at most 10 redirects, where Jellyfin follows 50.
 |---|---|---|
 | `FERROFIN_IMAGE_DOWNLOAD_MAX_MB` | `64` | The largest remote image Ferrofin downloads, in MiB, clamped to `16`–`256` (a value outside logs a warning). A response that declares more is refused unread, and a read stops at the limit whatever the response declared. The limit covers everything downloaded from a metadata provider: channel logos, scan artwork, the **Download** button in the image editor, an LDAP user's picture given as a URL, a Single Sign-On user's picture from the `picture` claim, and every provider's answer (TMDb, TheTVDB, OMDb, fanart.tv, TheAudioDB, MusicBrainz, ListenBrainz, LRCLIB, OpenSubtitles and the Studio Images list). For those answers this setting is only the size limit: the private-address rule of `FERROFIN_IMAGE_PRIVATE_HTTP_ALLOW` applies to image downloads alone, and an OpenSubtitles download link follows its own, `FERROFIN_SUBTITLE_PRIVATE_HTTP_ALLOW`. The scan moves on to the provider's next image, saying so at log level `debug`. Each request of a download, each redirect it follows counting as one, also has to finish within `FERROFIN_PROVIDER_TIMEOUT_SECONDS`, so raising the limit may need that raised too. A subtitle read from a URL (the external subtitle of a remote media source), which Jellyfin reads whole, is held to the limit too, counted as it is decoded, so a compressed body cannot pass it, and under neither the private-address rule nor the provider timeout: past the limit, that subtitle request fails with a `500`. As in Jellyfin, whose `HttpClient.Timeout` it follows, the subtitle host has 100 seconds to start its answer, and the body that follows has no time limit. The `config.toml` key is `image_download_max_mb`. |
 | `FERROFIN_IMAGE_PRIVATE_HTTP_ALLOW` | none | The private hosts and networks image downloads may reach, comma-separated: host names (`nas.lan`), addresses (`192.168.1.20`, `fd00::5`) and networks in CIDR form (`192.168.1.0/24`). Every image download (channel and programme artwork, scan artwork, studio thumbs, the **Download** button in the image editor, an LDAP user's picture given as a URL, a Single Sign-On user's picture from the `picture` claim) refuses loopback, private, link-local (cloud metadata services among them), CGNAT and reserved addresses, on its first request and on every redirect, unless this lists the host or its address, or the host is a configured Live TV tuner's, so tvheadend's `/imagecache/` logos and an HDHomeRun's keep working without it. A tuner's host is allowed by its name, on every port and path, whatever led there and at whatever address the name resolves to: a service on the same machine as a tuner is reachable too, and so is any address a tuner whose name's DNS someone else controls (a remote IPTV playlist, say) points that name at. A host name allows that host at any address; a network allows every address in it, and `0.0.0.0/0, ::/0` every address there is. An entry that is none of these logs a warning and allows nothing. The first refused download logs a warning naming this setting, and later ones log at `debug`. A guide's (XMLTV) host is not a tuner's: list it here when its artwork is on your network; list a host serving LDAP users' pictures here too (LDAP-Auth's `Url` profile image format, which Jellyfin fetches from anywhere), and the host a Single Sign-On provider's `picture` claim names, when the provider's **Sync profile pictures** is on and that host is on your network. Behind an HTTP proxy (`HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`), the server checks a host on its own DNS answer before the request, so it must be able to resolve it, and the proxy, which resolves the host again, is trusted to reach the same address. After a redirect, a response that names no image type is refused, where the URL's file extension names it otherwise (a tvheadend `/imagecache/` URL still counts as PNG, as without a redirect). Jellyfin checks none of this. The settings page shows it but does not change it: set it in `config.toml` or the variable. The `config.toml` key is `image_private_http_allow`. |
-| `FERROFIN_IMAGE_NEGATIVE_CACHE_TTL_SECS` | `3600` | How long a logo URL that gave no image is left alone before it is tried again, in seconds, clamped to `300`–`86400` (a value outside logs a warning). That is a `404` or `403`, a response that is not an image, an empty one included, one over the limit, or one on a private address image downloads may not reach (`FERROFIN_IMAGE_PRIVATE_HTTP_ALLOW`), which stays refused until the time is up even if a tuner on that host is added meanwhile. A connection failure, a timeout, another status or a provider cooldown is not remembered, so it cannot hide a good image. Until the time is up the client gets a `404`, and Ferrofin keeps the image's row, where Jellyfin removes it. The memory is held per process and a restart clears it. The `config.toml` key is `image_negative_cache_ttl_secs`. |
+| `FERROFIN_IMAGE_NEGATIVE_CACHE_TTL_SECS` | `3600` | How long a logo URL that gave no image is left alone before it is tried again, in seconds, clamped to `300`–`86400` (a value outside logs a warning). That is a `404` or `403`, a response that is not an image, an empty one included, one over the limit, or one on a private address image downloads may not reach (`FERROFIN_IMAGE_PRIVATE_HTTP_ALLOW`), which stays refused until the time is up even if a tuner on that host is added meanwhile. A connection failure, a timeout, another status or a provider cooldown is not remembered, so it cannot hide a good image. A Schedules Direct image is the exception: any status it refuses one with is remembered, because asking again counts against the account. Until the time is up the client gets a `404`, and Ferrofin keeps the image's row, where Jellyfin removes it; only the guide refresh takes an image off its programmes, when Schedules Direct must not be asked for it again. The memory is held per process and a restart clears it. The `config.toml` key is `image_negative_cache_ttl_secs`. |
 
 An image must look like one, whatever the response declares: JPEG, PNG, GIF, WebP, BMP, TIFF, ICO,
 AVIF, HEIC, JPEG XL, JPEG 2000 or uncompressed SVG. Anything else is refused and never stored. A

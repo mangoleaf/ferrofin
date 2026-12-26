@@ -141,7 +141,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use crate::Database;
+    use crate::{Database, sql};
 
     /// The checkpoint sequence number in the WAL file's header (offset 12,
     /// big-endian, SQLite's documented WAL format). It goes up each time the
@@ -161,7 +161,7 @@ mod tests {
         let db = Database::connect_sized(&url, Some(1))
             .await
             .expect("file connect");
-        sqlx::query("CREATE TABLE filler (data BLOB)")
+        sql::query("CREATE TABLE filler (data BLOB)")
             .execute(db.writer())
             .await
             .expect("create");
@@ -171,7 +171,7 @@ mod tests {
     /// Commits about `frames` log frames through the writer, in 1 MiB rows.
     async fn write_frames(db: &Database, frames: usize) {
         for _ in 0..frames.div_ceil(256) {
-            sqlx::query("INSERT INTO filler VALUES (randomblob(1048576))")
+            sql::query("INSERT INTO filler VALUES (randomblob(1048576))")
                 .execute(db.writer())
                 .await
                 .expect("insert");
@@ -179,7 +179,7 @@ mod tests {
     }
 
     async fn writer_threshold(db: &Database) -> i32 {
-        let (threshold,): (i32,) = sqlx::query_as("PRAGMA wal_autocheckpoint")
+        let (threshold,): (i32,) = sql::query_as("PRAGMA wal_autocheckpoint")
             .fetch_one(db.writer())
             .await
             .expect("pragma");
@@ -194,7 +194,8 @@ mod tests {
     async fn the_writer_never_checkpoints_inside_a_commit() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = file_db(dir.path()).await;
-        let held = db
+        let parts = db.backend.sqlite().expect("SQLite");
+        let held = parts
             .checkpointer
             .acquire()
             .await
@@ -220,14 +221,15 @@ mod tests {
     async fn a_reopened_writer_connection_hands_its_checkpoints_over_too() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = file_db(dir.path()).await;
-        let mut first = db.writer().acquire().await.expect("the writer");
+        let writer = db.sqlite_writer().expect("SQLite");
+        let mut first = writer.acquire().await.expect("the writer");
         sqlx::query("CREATE TEMP TABLE first_connection (x)")
             .execute(&mut *first)
             .await
             .expect("mark the connection");
         first.close().await.expect("close it");
 
-        let mut second = db.writer().acquire().await.expect("a new writer");
+        let mut second = writer.acquire().await.expect("a new writer");
         let (marks,): (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM temp.sqlite_master WHERE name = 'first_connection'",
         )
@@ -245,6 +247,7 @@ mod tests {
     async fn the_task_checkpoints_once_the_log_passes_the_threshold() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = file_db(dir.path()).await;
+        let parts = db.backend.sqlite().expect("SQLite");
         let before = log_restarts(dir.path());
         write_frames(&db, 1_500).await;
         let restarted = tokio::time::timeout(Duration::from_secs(10), async {
@@ -252,8 +255,8 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 // Between checkpoints, so the commit can find the whole log
                 // folded back, which is when it restarts the log.
-                let _between = db.checkpoints.turn.lock().await;
-                sqlx::query("INSERT INTO filler VALUES (1)")
+                let _between = parts.checkpoints.turn.lock().await;
+                sql::query("INSERT INTO filler VALUES (1)")
                     .execute(db.writer())
                     .await
                     .expect("insert");
@@ -272,7 +275,8 @@ mod tests {
         let db = file_db(dir.path()).await;
         write_frames(&db, 300).await;
 
-        let running = db.checkpoints.turn.lock().await;
+        let parts = db.backend.sqlite().expect("SQLite");
+        let running = parts.checkpoints.turn.lock().await;
         let mut truncate = tokio::spawn({
             let db = db.clone();
             async move { db.truncate_wal().await }
@@ -322,12 +326,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = file_db(dir.path()).await;
         write_frames(&db, 1_500).await;
-        let holders = Arc::strong_count(&db.checkpoints);
+        let parts = db.backend.sqlite().expect("SQLite");
+        let holders = Arc::strong_count(&parts.checkpoints);
         db.close().await;
-        assert!(db.checkpointer.is_closed());
+        assert!(parts.checkpointer.is_closed());
         // The task's own reference is the one that goes.
         let ended = tokio::time::timeout(Duration::from_secs(5), async {
-            while Arc::strong_count(&db.checkpoints) == holders {
+            while Arc::strong_count(&parts.checkpoints) == holders {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })

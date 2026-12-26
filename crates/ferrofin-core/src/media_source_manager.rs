@@ -30,6 +30,7 @@ use ferrofin_model::media_info::{LiveStreamRequest, MediaProtocol, TransportStre
 use uuid::Uuid;
 
 use ferrofin_traits::error::ServiceError;
+use ferrofin_traits::held_live_stream::HeldLiveStream;
 use ferrofin_traits::library::{LibraryManager, MediaSourceManager, ScanTarget};
 use ferrofin_traits::media_encoding::MediaEncoder;
 use ferrofin_traits::persistence::{
@@ -37,6 +38,7 @@ use ferrofin_traits::persistence::{
     MediaStreamRepository,
 };
 use ferrofin_traits::providers::{MetadataRefreshMode, MetadataRefreshOptions};
+use ferrofin_util::directory_path::DirectoryPath;
 
 use crate::db_error::media_stream_type_from_disc;
 use crate::scheduled_tasks::maintenance::CACHE_FILE_MAX_AGE;
@@ -87,20 +89,16 @@ pub struct FerrofinMediaSourceManager {
     /// Refreshes an item's file with the remote content probe on
     /// (`GetPlaybackMediaSources`' forced `FullRefresh`), awaiting the result.
     remote_probe: Option<RemoteProbe>,
-    /// What a live stream's probe found and when, keyed by the open token that
-    /// names it.
+    /// Where what a live stream's probe found is kept, one file per open
+    /// token: `LiveStreamHelper`'s `{cache}/mediainfo/{md5(cacheKey)}.json`.
     ///
-    /// Port of `LiveStreamHelper`'s `{cache}/mediainfo/{md5(cacheKey)}.json`
-    /// cache: probing costs a 3 s wait plus an ffprobe against a live stream,
-    /// and without the cache every channel change and every extra viewer pays
-    /// it again. Upstream writes the file once and the daily "Clean Cache
-    /// Directory" deletes it once it is more than [`CACHE_FILE_MAX_AGE`] old,
-    /// so an entry here is as good as gone past that age, and storing a probe
-    /// drops every entry past it. Ferrofin keeps it in memory rather than on
-    /// disk, so a restart re-probes once per channel, and an entry ages out at
-    /// exactly that age, not at the next sweep (nor never, with that task
-    /// disabled).
-    probe_cache: Arc<Mutex<HashMap<String, (tokio::time::Instant, MediaSourceInfo)>>>,
+    /// Probing costs a 3 s wait plus an ffprobe against a live stream, and
+    /// without the cache every channel change, every extra viewer and every
+    /// restart pays it again. The daily "Clean Cache Directory" deletes a file
+    /// once it is more than [`CACHE_FILE_MAX_AGE`] old; one past that age is
+    /// not read either, with that task late or disabled. `None` (unit tests)
+    /// keeps nothing.
+    probe_cache_dir: Option<DirectoryPath>,
 }
 
 impl std::fmt::Debug for FerrofinMediaSourceManager {
@@ -132,7 +130,7 @@ impl FerrofinMediaSourceManager {
             localization: None,
             configuration: None,
             open_streams: Arc::new(Mutex::new(HashMap::new())),
-            probe_cache: Arc::new(Mutex::new(HashMap::new())),
+            probe_cache_dir: None,
             remote_probe: None,
         }
     }
@@ -190,6 +188,14 @@ impl FerrofinMediaSourceManager {
     #[must_use]
     pub fn with_remote_probe(mut self, probe: RemoteProbe) -> Self {
         self.remote_probe = Some(probe);
+        self
+    }
+
+    /// Sets the directory the live-stream probes are kept in
+    /// (`{cache}/mediainfo`), so a stream is probed once and not on each open.
+    #[must_use]
+    pub fn with_probe_cache_dir(mut self, dir: DirectoryPath) -> Self {
+        self.probe_cache_dir = Some(dir);
         self
     }
 
@@ -629,14 +635,6 @@ impl FerrofinMediaSourceManager {
         Ok(None)
     }
 
-    /// The stream-selection half of [`Self::get_static_media_sources`]'s
-    /// per-user tail, over this manager's localization.
-    pub(crate) fn stream_defaults(&self) -> StreamDefaults<'_> {
-        StreamDefaults {
-            localization: self.localization.as_deref(),
-        }
-    }
-
     /// Port of `MediaSourceManager.SetDefaultAudioAndSubtitleStreamIndices`,
     /// over each of the item's `sources`.
     ///
@@ -678,7 +676,7 @@ impl FerrofinMediaSourceManager {
 
             let original_language = self.inherited_original_language(item).await?;
             for source in sources {
-                self.stream_defaults().apply(
+                StreamDefaults::apply(
                     Some(media_type),
                     source,
                     user,
@@ -816,7 +814,7 @@ impl FerrofinMediaSourceManager {
     /// Probes an opened live stream for its real container/streams, reporting
     /// whether the probe produced anything.
     ///
-    /// Port of `LiveStreamHelper.AddMediaInfoWithProbe`: a cached result for
+    /// Port of `LiveStreamHelper.AddMediaInfoWithProbe`: a result kept for
     /// this `cache_key` short-circuits everything; otherwise wait for the tuner
     /// to produce something worth probing (`add_probe_delay`), probe with a
     /// bounded analyze duration, and — when the call has a cache key, which the
@@ -829,15 +827,14 @@ impl FerrofinMediaSourceManager {
         cache_key: Option<&str>,
         add_probe_delay: bool,
     ) -> bool {
-        if let Some(cached) = cache_key.and_then(|key| {
-            self.probe_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(key)
-                .filter(|(probed_at, _)| probed_at.elapsed() <= CACHE_FILE_MAX_AGE)
-                .map(|(_, probed)| probed.clone())
-        }) {
-            apply_probed_media_info(source, &cached, cache_key.is_some());
+        let cache_file = cache_key.and_then(|key| {
+            let name = ferrofin_common::extensions::get_md5(key).simple();
+            Some(self.probe_cache_dir.as_ref()?.join(format!("{name}.json")))
+        });
+        if let Some(path) = &cache_file
+            && let Some(kept) = kept_probe(path).await
+        {
+            apply_probed_media_info(source, &kept, cache_key.is_some());
             return true;
         }
 
@@ -867,16 +864,14 @@ impl FerrofinMediaSourceManager {
                 return false;
             }
         };
-        if let Some(key) = cache_key {
-            let mut cache = self
-                .probe_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // What "Clean Cache Directory" would have deleted by now goes.
-            cache.retain(|_, (probed_at, _)| probed_at.elapsed() <= CACHE_FILE_MAX_AGE);
-            cache.insert(
-                key.to_owned(),
-                (tokio::time::Instant::now(), probed.clone()),
+        if let Some(path) = &cache_file
+            && found_streams(&probed)
+            && let Err(error) = keep_probe(path, &probed).await
+        {
+            tracing::warn!(
+                %error,
+                path = %path.display(),
+                "live tv: the stream's probe could not be kept; its next open probes it again"
             );
         }
         apply_probed_media_info(source, &probed, cache_key.is_some());
@@ -944,7 +939,10 @@ impl FerrofinMediaSourceManager {
                 }
                 None => crate::video_versions::media_source_name(None, item, None),
             }),
-            container: container_of(item),
+            // `item.Container`, the extension only when no probe stored one
+            // (`BaseItem.cs:1237`, `:1283-1295`).
+            container: crate::item_data::stored_container(item.data.as_deref())
+                .or_else(|| container_of(item)),
             size: item.size,
             run_time_ticks: item.run_time_ticks,
             media_streams: streams,
@@ -985,9 +983,9 @@ impl FerrofinMediaSourceManager {
 
 /// `BaseItem.GetVersionInfo`'s shortcut arm: a video `.strm` whose
 /// `ShortcutPath` names a remote target is served from that target (remote,
-/// over its own protocol, with the container the remote probe found). A target
-/// on the local file protocol is never followed — a `.strm` could otherwise
-/// name any file the server can read — so the source keeps the `.strm` path.
+/// over its own protocol). A target on the local file protocol is never
+/// followed — a `.strm` could otherwise name any file the server can read — so
+/// the source keeps the `.strm` path.
 fn apply_remote_shortcut(source: &mut MediaSourceInfo, item: &BaseItemEntity) {
     let Some(remote) = remote_shortcut(item) else {
         return;
@@ -995,9 +993,6 @@ fn apply_remote_shortcut(source: &mut MediaSourceInfo, item: &BaseItemEntity) {
     source.is_remote = true;
     source.path = Some(remote.target);
     source.protocol = remote.protocol;
-    if let Some(container) = remote.container {
-        source.container = Some(container);
-    }
 }
 
 /// The `VideoType`, `IsoType` and `Video3DFormat` `item`'s media source
@@ -1019,8 +1014,6 @@ pub(crate) fn is_remote_shortcut(item: &BaseItemEntity) -> bool {
 struct RemoteShortcut {
     target: String,
     protocol: MediaProtocol,
-    /// The container the remote probe stored, if any.
-    container: Option<String>,
 }
 
 /// `item`'s [`RemoteShortcut`], when it is a video `.strm` naming a target
@@ -1044,13 +1037,7 @@ fn remote_shortcut(item: &BaseItemEntity) -> Option<RemoteShortcut> {
     if protocol == MediaProtocol::File {
         return None;
     }
-    let container =
-        crate::item_data::read_data_string(&data, "Container").filter(|c| !c.is_empty());
-    Some(RemoteShortcut {
-        target,
-        protocol,
-        container,
-    })
+    Some(RemoteShortcut { target, protocol })
 }
 
 /// Refreshes the item at a path with the remote content probe enabled.
@@ -1209,8 +1196,9 @@ fn parse_live_tv_open_token(token: &str) -> Option<(Uuid, Option<String>)> {
 ///
 /// Upstream's dictionary is `StringComparer.OrdinalIgnoreCase`; the ids are
 /// generated hex, so lower-casing is the whole of that comparison and a client
-/// that echoes the id back in another case still resolves its stream.
-fn stream_key(id: &str) -> String {
+/// that echoes the id back in another case still resolves its stream. The
+/// session manager keys the streams' holders by it too.
+pub(crate) fn stream_key(id: &str) -> String {
     id.to_ascii_lowercase()
 }
 
@@ -1220,6 +1208,50 @@ fn strip_provider_key(id: &str) -> &str {
     id.strip_prefix(live_tv_provider_key())
         .and_then(|rest| rest.strip_prefix(LIVE_STREAM_ID_DELIMITER))
         .unwrap_or(id)
+}
+
+/// Whether a live stream's probe found something to play. One that names a
+/// container and no video or audio (a tuner sending no programme yet) is not
+/// kept: upstream keeps it, and plays the channel by it until the file ages out.
+fn found_streams(probe: &MediaSourceInfo) -> bool {
+    probe.media_streams.iter().any(|s| {
+        matches!(
+            s.stream_type,
+            MediaStreamType::Video | MediaStreamType::Audio
+        )
+    })
+}
+
+/// The probe kept in the file at `path`, Ferrofin's or one Jellyfin wrote.
+/// `None`, a miss, for a file that is missing, past [`CACHE_FILE_MAX_AGE`] or
+/// not such a probe.
+async fn kept_probe(path: &std::path::Path) -> Option<MediaSourceInfo> {
+    let body = ferrofin_util::file_helper::read_cache_file(path, CACHE_FILE_MAX_AGE).await?;
+    let kept = serde_json::from_slice(&body).ok().filter(found_streams);
+    if kept.is_none() {
+        tracing::debug!(path = %path.display(), "the kept live stream probe is not one; probing again");
+    }
+    kept
+}
+
+/// Keeps in the file at `path` what [`apply_probed_media_info`] reads of a
+/// probe, and nothing else. Upstream writes the whole probe, whose `Path` is
+/// the tuner's URL, and so often the provider's credentials, when the stream
+/// is not shared.
+async fn keep_probe(path: &std::path::Path, probe: &MediaSourceInfo) -> std::io::Result<()> {
+    let kept = MediaSourceInfo {
+        bitrate: probe.bitrate,
+        container: probe.container.clone(),
+        formats: probe.formats.clone(),
+        media_streams: probe.media_streams.clone(),
+        run_time_ticks: probe.run_time_ticks,
+        size: probe.size,
+        timestamp: probe.timestamp,
+        video3d_format: probe.video3d_format,
+        video_type: probe.video_type,
+        ..MediaSourceInfo::default()
+    };
+    ferrofin_util::file_helper::write_cache_file(path, serde_json::to_vec(&kept)?).await
 }
 
 /// Folds a probe result into the live source it was taken for.
@@ -1471,13 +1503,10 @@ async fn read_source_timestamps(
         }) {
             continue;
         }
-        let container = row
-            .and_then(|row| crate::item_data::stored_container(row.data.as_deref()))
-            .or_else(|| source.container.clone());
         if TransportStreamTimestamp::applies_to(
             source.video_type,
             source.protocol,
-            container.as_deref(),
+            source.container.as_deref(),
         ) && let Some(path) = source.path.as_deref()
         {
             source.timestamp = read_mpeg_timestamp(item_id, path).await;
@@ -1500,14 +1529,17 @@ async fn read_mpeg_timestamp(item_id: Uuid, path: &str) -> Option<TransportStrea
     }
 }
 
-/// The container of an item, derived from its stored path extension when present.
+/// The container of an item no probe answered for: its path's extension as
+/// written, empty for a path without one
+/// (`Path.GetExtension(item.Path).TrimStart('.')`).
 fn container_of(item: &BaseItemEntity) -> Option<String> {
-    item.path
-        .as_deref()
-        .and_then(|p| std::path::Path::new(p).extension())
-        .and_then(|ext| ext.to_str())
-        .map(str::to_lowercase)
-        .filter(|ext| !ext.is_empty())
+    let extension = std::path::Path::new(item.path.as_deref()?).extension();
+    Some(
+        extension
+            .and_then(|ext| ext.to_str())
+            .unwrap_or_default()
+            .to_owned(),
+    )
 }
 
 /// The `ETag` of a static (file) media source.
@@ -1753,22 +1785,16 @@ fn attachment_to_dto(row: &AttachmentStreamInfoEntity) -> MediaAttachment {
 /// indices of the item's user data and the item's inherited original
 /// language, so a caller that read those for a whole page at once (the item
 /// DTO's `MediaSources`, `DtoService.cs:410`) selects exactly as
-/// `PlaybackInfo` does without a per-item read. `localization` is the
-/// manager's (`NormalizeLanguage`); `None` leaves every language as given.
-#[derive(Clone, Copy)]
-pub(crate) struct StreamDefaults<'a> {
-    /// The localization `NormalizeLanguage` resolves a language through.
-    pub(crate) localization: Option<&'a dyn ferrofin_traits::localization::LocalizationManager>,
-}
+/// `PlaybackInfo` does without a per-item read.
+pub(crate) struct StreamDefaults;
 
-impl StreamDefaults<'_> {
+impl StreamDefaults {
     /// Port of `SetDefaultAudioAndSubtitleStreamIndices`' body for an item of
     /// `media_type` (`item?.MediaType ?? MediaType.Video`).
     ///
     /// `remembered` is the item's `UserData.AudioStreamIndex` and
     /// `SubtitleStreamIndex`, `(None, None)` when the user has no row.
     pub(crate) fn apply(
-        &self,
         media_type: Option<&str>,
         source: &mut MediaSourceInfo,
         user: &ferrofin_db::entities::users::UserEntity,
@@ -1777,8 +1803,8 @@ impl StreamDefaults<'_> {
     ) {
         match media_type.unwrap_or("Video") {
             "Video" => {
-                self.set_default_audio_stream_index(source, remembered.0, user, original_language);
-                self.set_default_subtitle_stream_index(source, remembered.1, user);
+                Self::set_default_audio_stream_index(source, remembered.0, user, original_language);
+                Self::set_default_subtitle_stream_index(source, remembered.1, user);
             }
             "Audio" => Self::set_first_audio_default(source),
             _ => {}
@@ -1796,29 +1822,17 @@ impl StreamDefaults<'_> {
         }
     }
 
-    /// Port of `MediaSourceManager.NormalizeLanguage`.
-    ///
-    /// Returns a list of name/three-letter-code forms the localization manager
-    /// resolves for `language`, or a singleton `[language]` when unknown.
-    fn normalize_language(&self, language: &str) -> Vec<String> {
+    /// Port of `MediaSourceManager.NormalizeLanguage`: the codes a stream in
+    /// `language` can be tagged with; none for no preference.
+    fn normalize_language(language: &str) -> Vec<String> {
         if language.is_empty() {
             return Vec::new();
         }
-        if let Some(loc) = self.localization
-            && let Some(culture) = loc.find_language_info(language)
-        {
-            return if culture.name.contains('-') {
-                vec![culture.name]
-            } else {
-                culture.three_letter_iso_language_names
-            };
-        }
-        vec![language.to_owned()]
+        crate::localization_manager::media_stream_language_codes(language)
     }
 
     /// Port of `MediaSourceManager.SetDefaultAudioStreamIndex`.
     fn set_default_audio_stream_index(
-        &self,
         source: &mut MediaSourceInfo,
         saved_audio: Option<i32>,
         user: &ferrofin_db::entities::users::UserEntity,
@@ -1847,7 +1861,7 @@ impl StreamDefaults<'_> {
                 source.default_audio_stream_index =
                     crate::media_stream_selector::get_default_audio_stream_index(
                         &source.media_streams,
-                        &self.normalize_language(lang),
+                        &Self::normalize_language(lang),
                         user.play_default_audio_track,
                     );
                 return;
@@ -1862,8 +1876,8 @@ impl StreamDefaults<'_> {
                 let orig_stream = &source.media_streams[orig_idx];
                 if let Some(orig_lang) = original_language.filter(|l| !l.is_empty()) {
                     let media_language = orig_stream.language.as_deref().unwrap_or("");
-                    let normalized_media = self.normalize_language(media_language);
-                    let normalized_orig = self.normalize_language(orig_lang);
+                    let normalized_media = Self::normalize_language(media_language);
+                    let normalized_orig = Self::normalize_language(orig_lang);
                     if normalized_orig.first().is_some_and(|first| {
                         normalized_media
                             .iter()
@@ -1881,9 +1895,9 @@ impl StreamDefaults<'_> {
 
         let preferred_audio =
             if is_original_language && original_language.is_some_and(|l| !l.is_empty()) {
-                self.normalize_language(original_language.unwrap_or(""))
+                Self::normalize_language(original_language.unwrap_or(""))
             } else {
-                self.normalize_language(audio_pref)
+                Self::normalize_language(audio_pref)
             };
 
         source.default_audio_stream_index =
@@ -1904,7 +1918,6 @@ impl StreamDefaults<'_> {
     ///
     /// Includes the v12.2 forced-only override fix (`e17ff69`).
     fn set_default_subtitle_stream_index(
-        &self,
         source: &mut MediaSourceInfo,
         saved_subtitle: Option<i32>,
         user: &ferrofin_db::entities::users::UserEntity,
@@ -1935,7 +1948,7 @@ impl StreamDefaults<'_> {
         }
 
         let preferred_subs =
-            self.normalize_language(user.subtitle_language_preference.as_deref().unwrap_or(""));
+            Self::normalize_language(user.subtitle_language_preference.as_deref().unwrap_or(""));
 
         let audio_language = source
             .default_audio_stream_index
@@ -2144,16 +2157,44 @@ impl MediaSourceManager for FerrofinMediaSourceManager {
         if let (Some(live_tv), Some(token)) = (self.live_tv.as_ref(), token)
             && let Some((channel_id, media_source_id)) = parse_live_tv_open_token(token)
         {
-            let mut source = live_tv
-                .open_channel_stream(channel_id, media_source_id.as_deref())
-                .await?;
+            // On a task of its own: a connect dropped halfway would leave the
+            // tuner to nobody. The hold closes the stream for a caller that
+            // stops waiting, now or during the probe; upstream registers it
+            // before the probe too.
+            let (this, live_tv) = (self.clone(), Arc::clone(live_tv));
+            let opening = async move {
+                let mut source = live_tv
+                    .open_channel_stream(channel_id, media_source_id.as_deref())
+                    .await?;
+                set_live_tv_key_properties(&mut source);
+                let live_id = source.live_stream_id.clone().ok_or_else(|| {
+                    ServiceError::backend("the opened channel has no live stream id")
+                })?;
+                this.open_streams
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .entry(stream_key(&live_id))
+                    .or_insert_with(|| source.clone());
+                Ok::<_, ServiceError>((source, HeldLiveStream::of(Arc::new(this), live_id)))
+            };
+            let (answer, opened) = tokio::sync::oneshot::channel();
+            let opening = async move {
+                if let Err(Err(error)) = answer.send(opening.await) {
+                    // Nobody waits for it any more, so nobody else logs it.
+                    tracing::warn!(item_id = %channel_id, %error, "a live stream its viewer left did not open");
+                }
+            };
+            tokio::spawn(tracing::Instrument::in_current_span(
+                ferrofin_db::request_time::inherited(opening),
+            ));
+            let (mut source, held) = opened
+                .await
+                .map_err(|_| ServiceError::backend("opening the live stream was stopped"))??;
             // Validate that this is actually possible.
             if source.supports_direct_stream {
                 source.supports_direct_stream =
                     supports_direct_stream(source.path.as_deref(), source.protocol);
             }
-            set_live_tv_key_properties(&mut source);
-            let live_id = source.live_stream_id.clone().unwrap_or_default();
             // Either the tuner already knows its streams (or forbids probing),
             // or the probe fills them in — never both, and a failed probe falls
             // back to the tuner's own info (C# `OpenLiveStreamInternal`).
@@ -2175,7 +2216,8 @@ impl MediaSourceManager for FerrofinMediaSourceManager {
             self.open_streams
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(stream_key(&live_id), source.clone());
+                .insert(stream_key(held.id()), source.clone());
+            held.keep();
             return Ok(source);
         }
 
@@ -2196,28 +2238,6 @@ impl MediaSourceManager for FerrofinMediaSourceManager {
             .ok_or_else(|| ServiceError::not_found(format!("live stream {id}")))
     }
 
-    async fn input_container(
-        &self,
-        source: &MediaSourceInfo,
-    ) -> Result<Option<String>, ServiceError> {
-        // A static source's id is its item's; an open live stream keeps the
-        // container it was opened with.
-        let item_id = source
-            .id
-            .as_deref()
-            .filter(|_| source.live_stream_id.is_none())
-            .and_then(|id| Uuid::parse_str(id).ok());
-        let probed = match item_id {
-            Some(id) => self
-                .items
-                .retrieve_item(id)
-                .await?
-                .and_then(|item| crate::item_data::stored_container(item.data.as_deref())),
-            None => None,
-        };
-        Ok(probed.or_else(|| source.container.clone()))
-    }
-
     async fn close_live_stream(&self, id: &str) -> Result<(), ServiceError> {
         // Port of `MediaSourceManager.CloseLiveStream`: the consumer count
         // lives with the tuner-side stream, so the Live TV manager decides
@@ -2229,7 +2249,7 @@ impl MediaSourceManager for FerrofinMediaSourceManager {
         // (which may differ in case) is first resolved back to the one the
         // stream was opened under. Closing under the caller's spelling would
         // miss the tuner entry and leak the handle while still forgetting the
-        // source.
+        // source. An id with no open stream closes nothing.
         let key = stream_key(id);
         let canonical = {
             let open = self
@@ -2239,7 +2259,9 @@ impl MediaSourceManager for FerrofinMediaSourceManager {
             open.get(&key)
                 .and_then(|source| source.live_stream_id.clone())
         };
-        let canonical = canonical.unwrap_or_else(|| id.to_owned());
+        let Some(canonical) = canonical else {
+            return Ok(());
+        };
         let gone = match self.live_tv.as_ref() {
             // The Live TV manager keys its streams by the id IT minted, before
             // `SetKeyProperties` prefixed it with the provider key.
@@ -2269,6 +2291,7 @@ mod tests {
     use crate::media_stream_repository::FerrofinMediaStreamRepository;
     use crate::test_support::{seed_item, test_db};
     use ferrofin_db::Database;
+    use ferrofin_db::sql;
     use ferrofin_db::store::guid_to_db;
     use ferrofin_model::data::BaseItemKind;
     use ferrofin_model::entities::{IsoType, Video3DFormat, VideoType};
@@ -2646,8 +2669,11 @@ mod tests {
     /// input it cannot read.
     const UNREADABLE: &str = "http://tuner.example/gone.ts";
 
+    /// A source path the stub encoder finds a container and no stream in.
+    const NO_PROGRAMME: &str = "http://tuner.example/idle.ts";
+
     /// A stub encoder whose probe returns a fixed source (no ffmpeg needed),
-    /// or fails for [`UNREADABLE`].
+    /// without its streams for [`NO_PROGRAMME`], or fails for [`UNREADABLE`].
     pub(super) struct StubEncoder;
 
     #[async_trait]
@@ -2672,7 +2698,13 @@ mod tests {
             }
             Ok(MediaSourceInfo {
                 id: request.media_source.id.clone(),
+                path: request.media_source.path.clone(),
                 container: Some("mkv".to_owned()),
+                media_streams: if request.media_source.path.as_deref() == Some(NO_PROGRAMME) {
+                    Vec::new()
+                } else {
+                    probed_streams()
+                },
                 ..Default::default()
             })
         }
@@ -2926,59 +2958,50 @@ mod tests {
         );
     }
 
-    /// `AttachMediaSourceInfo`'s `InputContainer = mediaSource.Container`,
-    /// which `BaseItem.GetVersionInfo` fills with the probed container and
-    /// falls back to the extension: a transcode names the probed demuxer for
-    /// an `.ogv` holding Ogg and an `.mp4` holding Matroska, the extension for
-    /// a file never probed, and a source with no item id or an open live
-    /// stream keeps its own container.
-    #[tokio::test]
-    async fn a_stream_is_read_as_its_probed_container() {
-        let db = test_db().await;
-        let mgr = manager(&db);
-        let ogv = Uuid::from_u128(0x321);
-        let mislabelled = Uuid::from_u128(0x322);
-        let unprobed = Uuid::from_u128(0x323);
-        seed_strm(&db, ogv, "/lib/clip.ogv", r#"{"Container":"ogg"}"#).await;
-        seed_strm(&db, mislabelled, "/lib/clip.mp4", r#"{"Container":"mkv"}"#).await;
-        seed_strm(&db, unprobed, "/lib/clip.m2t", "{}").await;
-        let input = |id| {
-            let mgr = &mgr;
-            async move {
-                let source = mgr
-                    .get_stream_media_source(id, None, None, None)
-                    .await
-                    .expect("source");
-                mgr.input_container(&source).await.expect("container")
-            }
-        };
-
-        assert_eq!(input(ogv).await.as_deref(), Some("ogg"));
-        assert_eq!(input(mislabelled).await.as_deref(), Some("mkv"));
-        // Upstream's fallback too: an unprobed `.m2t` still names no demuxer.
-        assert_eq!(input(unprobed).await.as_deref(), Some("m2t"));
-        let not_a_guid = MediaSourceInfo {
-            id: Some("tuner-1".to_owned()),
-            container: Some("ts".to_owned()),
-            ..MediaSourceInfo::default()
-        };
-        assert_eq!(
-            mgr.input_container(&not_a_guid)
-                .await
-                .expect("channel")
-                .as_deref(),
-            Some("ts")
-        );
-        let live = MediaSourceInfo {
-            id: Some(ogv.simple().to_string()),
-            live_stream_id: Some("live".to_owned()),
-            container: Some("ts".to_owned()),
-            ..MediaSourceInfo::default()
-        };
-        assert_eq!(
-            mgr.input_container(&live).await.expect("live").as_deref(),
-            Some("ts")
-        );
+    /// `BaseItem.GetVersionInfo`'s `Container = item.Container`: a source names
+    /// the container the probe stored, a comma list as it is, whatever the
+    /// file's extension says; a file no probe answered for names its extension
+    /// as written (`GetExtension(item.Path).TrimStart('.')`), the `.strm` of a
+    /// remote shortcut included.
+    #[rstest::rstest]
+    #[case::mp4(
+        "/lib/a.mp4",
+        r#"{"Container":"mov,mp4,m4a,3gp,3g2,mj2"}"#,
+        "mov,mp4,m4a,3gp,3g2,mj2"
+    )]
+    #[case::webm_codecs("/lib/a.mkv", r#"{"Container":"mkv,webm"}"#, "mkv,webm")]
+    #[case::mislabelled("/lib/a.mp4", r#"{"Container":"mkv"}"#, "mkv")]
+    #[case::ogv("/lib/a.ogv", r#"{"Container":"ogg"}"#, "ogg")]
+    #[case::m2ts("/lib/a.m2ts", r#"{"Container":"ts"}"#, "ts")]
+    #[case::unprobed("/lib/a.MKV", r"{}", "MKV")]
+    #[case::probed_as_nothing("/lib/a.m2t", r#"{"Container":""}"#, "m2t")]
+    #[case::no_extension("/lib/Disc", r"{}", "")]
+    #[case::shortcut(
+        "/lib/a.strm",
+        r#"{"IsShortcut":true,"ShortcutPath":"https://origin/a","Container":"mkv"}"#,
+        "mkv"
+    )]
+    #[case::unprobed_shortcut(
+        "/lib/a.strm",
+        r#"{"IsShortcut":true,"ShortcutPath":"https://origin/a.mp4"}"#,
+        "strm"
+    )]
+    fn a_source_names_its_probed_container(
+        #[case] path: &str,
+        #[case] data: &str,
+        #[case] container: &str,
+    ) {
+        for media_type in ["Video", "Audio"] {
+            let item = BaseItemEntity {
+                id: "item-1".to_owned(),
+                path: Some(path.to_owned()),
+                media_type: Some(media_type.to_owned()),
+                data: Some(data.to_owned()),
+                ..Default::default()
+            };
+            let source = FerrofinMediaSourceManager::static_source(&item, Vec::new(), Vec::new());
+            assert_eq!(source.container.as_deref(), Some(container), "{media_type}");
+        }
     }
 
     /// `BaseItem.GetVersionInfo`'s shortcut arm: a `.strm` whose `ShortcutPath`
@@ -3260,6 +3283,10 @@ mod tests {
         more_sources: Vec<MediaSourceInfo>,
         /// The file a capture is writing, if any.
         recording: Option<String>,
+        /// How long the tuner takes to answer an open.
+        connect: std::time::Duration,
+        /// Whether an opened stream is worth probing, which waits first.
+        probes: bool,
     }
 
     #[async_trait]
@@ -3454,6 +3481,7 @@ mod tests {
             channel_id: Uuid,
             media_source_id: Option<&str>,
         ) -> Result<MediaSourceInfo, ServiceError> {
+            tokio::time::sleep(self.connect).await;
             let mut source = self.get_channel_media_sources(channel_id).await?.remove(0);
             source.open_token = None;
             source.path =
@@ -3463,8 +3491,7 @@ mod tests {
                 "servicekey_{}",
                 media_source_id.unwrap_or("source-1")
             ));
-            // The fake has no tuner to probe, so skip the probe branch.
-            source.supports_probing = false;
+            source.supports_probing = self.probes;
             Ok(source)
         }
         async fn close_channel_stream(&self, live_stream_id: &str) -> Result<bool, ServiceError> {
@@ -3968,6 +3995,70 @@ mod tests {
         assert!(mgr.get_live_stream(&live_id).await.is_err());
     }
 
+    /// A viewer who leaves during the connect, or during the wait before the
+    /// probe, never learns the stream's id, so no close is coming from them.
+    #[rstest::rstest]
+    #[case::connecting(FakeLiveTv { connect: std::time::Duration::from_millis(50), ..Default::default() })]
+    #[case::waiting_to_probe(FakeLiveTv { probes: true, ..Default::default() })]
+    #[tokio::test]
+    async fn an_open_its_viewer_leaves_releases_the_tuner(#[case] live_tv: FakeLiveTv) {
+        let db = test_db().await;
+        let live_tv = Arc::new(live_tv);
+        let mgr = manager(&db).with_live_tv(Arc::clone(&live_tv) as Arc<_>);
+        leave_while_opening(&mgr, &live_tv).await;
+        assert!(mgr.open_streams.lock().expect("lock").is_empty());
+    }
+
+    /// One who leaves a channel another viewer watches takes only their own
+    /// place on it.
+    #[tokio::test]
+    async fn an_open_its_viewer_leaves_keeps_the_other_viewers_stream() {
+        let db = test_db().await;
+        let live_tv = Arc::new(FakeLiveTv {
+            connect: std::time::Duration::from_millis(50),
+            remaining_consumers: std::sync::Mutex::new(vec![false]),
+            ..Default::default()
+        });
+        let mgr = manager(&db).with_live_tv(Arc::clone(&live_tv) as Arc<_>);
+        let watched = mgr
+            .open_live_stream(&channel_request())
+            .await
+            .expect("open");
+        leave_while_opening(&mgr, &live_tv).await;
+        let live_id = watched.live_stream_id.as_deref().expect("live stream id");
+        assert_eq!(mgr.get_live_stream(live_id).await.expect("open"), watched);
+    }
+
+    fn channel_request() -> LiveStreamRequest {
+        LiveStreamRequest {
+            open_token: Some(format!(
+                "{}_LiveTvChannel_{}_source-1",
+                live_tv_provider_key(),
+                Uuid::from_u128(0x77A).simple()
+            )),
+            ..Default::default()
+        }
+    }
+
+    /// Starts an open, drops it 10 ms later and waits for the tuner's close.
+    async fn leave_while_opening(mgr: &FerrofinMediaSourceManager, live_tv: &FakeLiveTv) {
+        let request = channel_request();
+        let hung_up = tokio::time::timeout(
+            std::time::Duration::from_millis(10),
+            mgr.open_live_stream(&request),
+        );
+        assert!(hung_up.await.is_err(), "the open must still be running");
+
+        let closed = || live_tv.closed.lock().expect("lock").clone();
+        for _ in 0..1000 {
+            if !closed().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(closed(), ["servicekey_source-1"], "the tuner was left open");
+    }
+
     #[tokio::test]
     async fn a_close_under_another_casing_still_reaches_the_tuner() {
         // A client echoes the id back however it likes. Upstream's `_openStreams`
@@ -4003,6 +4094,39 @@ mod tests {
         );
         // …and the source is forgotten either way.
         assert!(mgr.get_live_stream(&live_id).await.is_err());
+    }
+
+    /// Upstream's `CloseLiveStream` finds the stream in `_openStreams` or does
+    /// nothing. The id the tuner side minted, without the provider key, is not
+    /// one of those: a close under it must not take a consumer from a viewer.
+    #[tokio::test]
+    async fn a_close_naming_no_open_stream_reaches_no_tuner() {
+        let db = test_db().await;
+        let live_tv = Arc::new(FakeLiveTv::default());
+        let mgr = manager(&db).with_live_tv(Arc::clone(&live_tv) as Arc<_>);
+        let channel = Uuid::from_u128(0x77B);
+        let opened = mgr
+            .open_live_stream(&LiveStreamRequest {
+                open_token: Some(format!(
+                    "{}_LiveTvChannel_{}_source-1",
+                    live_tv_provider_key(),
+                    channel.simple()
+                )),
+                item_id: channel,
+                ..Default::default()
+            })
+            .await
+            .expect("open");
+        let live_id = opened.live_stream_id.clone().expect("live stream id");
+
+        for id in [strip_provider_key(&live_id), "made-up"] {
+            mgr.close_live_stream(id).await.expect("close");
+        }
+        assert_eq!(
+            *live_tv.closed.lock().expect("closed"),
+            Vec::<String>::new()
+        );
+        assert!(mgr.get_live_stream(&live_id).await.is_ok());
     }
 
     #[test]
@@ -4100,7 +4224,7 @@ mod tests {
         // Avoid id 1 — it collides with the query translator's placeholder row.
         let id = Uuid::from_u128(0x101);
         seed_item(&db, id, BaseItemKind::Movie).await;
-        sqlx::query(
+        sql::query(
             r#"UPDATE "BaseItems" SET "Path" = '/media/m.mkv', "RunTimeTicks" = 100 WHERE "Id" = ?1"#,
         )
         .bind(guid_to_db(id))
@@ -4563,56 +4687,200 @@ mod tests {
         assert!(mgr.get_live_stream(&id).await.is_err());
     }
 
-    /// Upstream's probe cache file is written once and deleted by "Clean
-    /// Cache Directory" once it is more than `CACHE_FILE_MAX_AGE` old: until
-    /// then every open of the token reuses the probe, after it the next open
-    /// probes again, and storing that probe drops the other aged-out entries.
-    #[tokio::test]
-    async fn a_cached_live_stream_probe_ages_out_with_the_cache_directory() {
-        async fn probed_container(mgr: &FerrofinMediaSourceManager, key: &str) -> Option<String> {
-            let mut source = MediaSourceInfo::default();
-            assert!(
-                mgr.add_media_info_with_probe(&mut source, Some(key), false)
-                    .await
-            );
-            source.container
-        }
+    /// The probe the stub encoder reads off any live stream.
+    fn probed_streams() -> Vec<MediaStream> {
+        vec![
+            MediaStream {
+                stream_type: MediaStreamType::Video,
+                codec: Some("h264".to_owned()),
+                width: Some(1280),
+                height: Some(720),
+                average_frame_rate: Some(25.0),
+                is_avc: Some(false),
+                ..Default::default()
+            },
+            MediaStream {
+                stream_type: MediaStreamType::Audio,
+                index: 1,
+                codec: Some("aac".to_owned()),
+                language: Some("eng".to_owned()),
+                bit_rate: Some(71_919),
+                ..Default::default()
+            },
+        ]
+    }
 
-        let db = test_db().await;
-        let mgr = manager(&db);
-        // Nothing below touches the database, so the paused clock cannot time
-        // out a pool acquire.
-        tokio::time::pause();
-        let earlier = MediaSourceInfo {
-            container: Some("ts".to_owned()),
+    /// A server's media-source manager keeping its probes in `dir`.
+    fn caching_manager(db: &Database, dir: &std::path::Path) -> FerrofinMediaSourceManager {
+        manager(db).with_probe_cache_dir(dir.to_path_buf().into())
+    }
+
+    /// The files of a probe cache directory.
+    fn probe_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir).map_or_default(|entries| {
+            entries
+                .map(|entry| entry.expect("entry").path())
+                .collect::<Vec<_>>()
+        })
+    }
+
+    /// Probes the live stream `path` under the cache key `key`: whether it was
+    /// answered, and the source after it. [`UNREADABLE`] can only be answered
+    /// by a kept probe.
+    async fn probe_live(
+        mgr: &FerrofinMediaSourceManager,
+        path: &str,
+        key: &str,
+    ) -> (bool, MediaSourceInfo) {
+        let mut source = MediaSourceInfo {
+            path: Some(path.to_owned()),
             ..Default::default()
         };
-        for key in ["tuned", "abandoned"] {
-            mgr.probe_cache.lock().expect("cache").insert(
-                key.to_owned(),
-                (tokio::time::Instant::now(), earlier.clone()),
-            );
-        }
+        let probed = mgr
+            .add_media_info_with_probe(&mut source, Some(key), false)
+            .await;
+        (probed, source)
+    }
 
-        tokio::time::advance(CACHE_FILE_MAX_AGE).await;
-        assert_eq!(
-            probed_container(&mgr, "tuned").await.as_deref(),
-            Some("ts"),
-            "not past the sweep's age yet: the cached probe"
+    /// `LiveStreamHelper` keeps a probe in a file, so it outlives the server
+    /// that made it. "Clean Cache Directory" deletes the file once it is more
+    /// than `CACHE_FILE_MAX_AGE` old, and one past that age is not read either.
+    #[tokio::test]
+    async fn a_live_stream_probe_outlives_a_restart_until_it_ages_out() {
+        let db = test_db().await;
+        let cache = tempfile::tempdir().expect("dir");
+        let dir = cache.path().join("mediainfo");
+        let (probed, first) = probe_live(&caching_manager(&db, &dir), "http://t/1.ts", "tok").await;
+        assert!(probed);
+        assert_eq!(first.container.as_deref(), Some("mkv"));
+
+        let restarted = caching_manager(&db, &dir);
+        let (kept, mut again) = probe_live(&restarted, UNREADABLE, "tok").await;
+        assert!(kept, "the first server's probe is read, not made again");
+        again.path.clone_from(&first.path);
+        assert_eq!(again, first, "a kept probe tells what a fresh one does");
+        assert!(
+            !probe_live(&restarted, UNREADABLE, "other token").await.0,
+            "another source is another probe"
         );
-        tokio::time::advance(std::time::Duration::from_secs(1)).await;
-        assert_eq!(
-            probed_container(&mgr, "tuned").await.as_deref(),
-            Some("mkv"),
-            "aged out: probed again (the stub encoder answers mkv)"
+
+        let files = probe_files(&dir);
+        assert_eq!(files.len(), 1, "{files:?}");
+        let age_to = |age: std::time::Duration| {
+            std::fs::File::options()
+                .write(true)
+                .open(&files[0])
+                .and_then(|file| file.set_modified(std::time::SystemTime::now() - age))
+                .expect("set mtime");
+        };
+        let minute = std::time::Duration::from_mins(1);
+        age_to(CACHE_FILE_MAX_AGE.saturating_sub(minute));
+        assert!(probe_live(&restarted, UNREADABLE, "tok").await.0);
+        age_to(CACHE_FILE_MAX_AGE + minute);
+        assert!(!probe_live(&restarted, UNREADABLE, "tok").await.0);
+        assert!(probe_live(&restarted, "http://t/1.ts", "tok").await.0);
+        assert!(
+            probe_live(&restarted, UNREADABLE, "tok").await.0,
+            "the new probe took the aged-out one's place"
         );
-        let cache = mgr.probe_cache.lock().expect("cache");
-        assert_eq!(
-            cache.keys().collect::<Vec<_>>(),
-            ["tuned"],
-            "the aged-out probe nobody opened again is dropped"
+    }
+
+    /// The tuner's URL often carries the provider's credentials. Upstream
+    /// writes it to the file with the rest of the probe; nothing reads it back.
+    #[tokio::test]
+    async fn a_kept_probe_holds_no_tuner_url_and_never_brings_one_back() {
+        let db = test_db().await;
+        let dir = tempfile::tempdir().expect("dir");
+        let mgr = caching_manager(&db, dir.path());
+        assert!(
+            probe_live(&mgr, "http://t/live/USER/SECRET/1.ts", "tok")
+                .await
+                .0
         );
-        assert_eq!(cache["tuned"].1.container.as_deref(), Some("mkv"));
+        let files = probe_files(dir.path());
+        assert_eq!(files.len(), 1, "{files:?}");
+        let kept = std::fs::read_to_string(&files[0]).expect("read");
+        assert!(!kept.contains("SECRET"), "{kept}");
+        let (_, now) = probe_live(&mgr, "http://t/live/USER/NEW/1.ts", "tok").await;
+        assert_eq!(now.path.as_deref(), Some("http://t/live/USER/NEW/1.ts"));
+    }
+
+    /// A file cut short, or one with nothing to play in it, is no probe: the
+    /// stream is probed and the file written anew.
+    #[rstest::rstest]
+    #[case::cut_short(r#"{"Container":"ts","MediaStr"#)]
+    #[case::empty("")]
+    #[case::not_a_probe("{}")]
+    #[case::no_streams(r#"{"Container":"ts","MediaStreams":[]}"#)]
+    #[tokio::test]
+    async fn a_probe_file_that_does_not_read_is_probed_again(#[case] contents: &str) {
+        let db = test_db().await;
+        let dir = tempfile::tempdir().expect("dir");
+        let mgr = caching_manager(&db, dir.path());
+        assert!(probe_live(&mgr, "http://t/1.ts", "tok").await.0);
+        for file in probe_files(dir.path()) {
+            std::fs::write(file, contents).expect("spoil");
+        }
+        assert!(!probe_live(&mgr, UNREADABLE, "tok").await.0);
+        assert!(probe_live(&mgr, "http://t/1.ts", "tok").await.0);
+        assert!(probe_live(&mgr, UNREADABLE, "tok").await.0);
+    }
+
+    /// A probe that found nothing to play is not kept, and neither is one the
+    /// cache directory does not take; the open has what was found all the same.
+    #[tokio::test]
+    async fn a_probe_that_is_not_kept_still_answers_its_open() {
+        let db = test_db().await;
+        let dir = tempfile::tempdir().expect("dir");
+        let mgr = caching_manager(&db, dir.path());
+        let (probed, source) = probe_live(&mgr, NO_PROGRAMME, "tok").await;
+        assert!(probed);
+        assert_eq!(source.container.as_deref(), Some("mkv"));
+        assert_eq!(probe_files(dir.path()), [] as [std::path::PathBuf; 0]);
+
+        let file = dir.path().join("a file, not a directory");
+        std::fs::write(&file, "").expect("write");
+        let mgr = caching_manager(&db, &file.join("mediainfo"));
+        let (probed, source) = probe_live(&mgr, "http://t/1.ts", "tok").await;
+        assert!(probed);
+        assert_eq!(source.container.as_deref(), Some("mkv"));
+        assert_eq!(source.media_streams.len(), 2);
+    }
+
+    /// An adopted cache directory: the file Jellyfin 12.4 wrote for a channel
+    /// (`testdata/jellyfin_probe.json`, from its container) is found under the
+    /// same open token and read.
+    #[tokio::test]
+    async fn a_probe_file_jellyfin_wrote_is_read() {
+        let db = test_db().await;
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::write(
+            dir.path().join("ec77895d0bc2f0c6a10b25a3031c13d2.json"),
+            include_str!("media_source_manager/testdata/jellyfin_probe.json"),
+        )
+        .expect("write");
+        let (kept, source) = probe_live(
+            &caching_manager(&db, dir.path()),
+            UNREADABLE,
+            "e2329f4997b378e64ccf8fa396deb76e_LiveTvChannel_\
+             c2f2b289e7d3810238b6f0e2e3a592d8_7ba654d78865d57a6f9d50a2ca7bcaa4",
+        )
+        .await;
+        assert!(kept);
+        assert_eq!(source.path.as_deref(), Some(UNREADABLE));
+        assert_eq!(source.container.as_deref(), Some("ts"));
+        let streams: Vec<_> = source
+            .media_streams
+            .iter()
+            .map(|s| (s.codec.as_deref(), s.index, s.width, s.bit_rate))
+            .collect();
+        assert_eq!(
+            streams,
+            [
+                (Some("h264"), -1, Some(1280), Some(8_000_000)),
+                (Some("aac"), -1, None, Some(71_919)),
+            ]
+        );
     }
 
     /// `OpenLiveStreamInternal` catches a failed probe: the source keeps the
@@ -4621,7 +4889,8 @@ mod tests {
     #[tokio::test]
     async fn a_failed_live_stream_probe_keeps_the_tuners_info_and_caches_nothing() {
         let db = test_db().await;
-        let mgr = manager(&db);
+        let dir = tempfile::tempdir().expect("dir");
+        let mgr = caching_manager(&db, dir.path());
         let tuned = MediaSourceInfo {
             path: Some(UNREADABLE.to_owned()),
             container: Some("ts".to_owned()),
@@ -4639,7 +4908,7 @@ mod tests {
         );
         assert_eq!(source.container, tuned.container);
         assert_eq!(source.media_streams, tuned.media_streams);
-        assert!(mgr.probe_cache.lock().expect("cache").is_empty());
+        assert_eq!(probe_files(dir.path()), [] as [std::path::PathBuf; 0]);
     }
 }
 
@@ -4652,26 +4921,8 @@ mod tests {
 #[cfg(test)]
 mod audio_stream_index_tests {
     use super::*;
-    use crate::item_repository::FerrofinItemRepository;
-    use crate::item_type_lookup::ItemTypeLookup;
-    use crate::media_attachment_repository::FerrofinMediaAttachmentRepository;
-    use crate::media_stream_repository::FerrofinMediaStreamRepository;
-    use crate::test_support::test_db;
     use ferrofin_model::entities::MediaStreamType;
     use rstest::rstest;
-
-    use super::tests::StubEncoder;
-
-    fn test_manager(db: &ferrofin_db::Database) -> FerrofinMediaSourceManager {
-        let lookup: Arc<dyn ferrofin_traits::persistence::ItemTypeLookup> =
-            Arc::new(ItemTypeLookup::new());
-        FerrofinMediaSourceManager::new(
-            Arc::new(FerrofinItemRepository::new(db.clone(), lookup)),
-            Arc::new(FerrofinMediaStreamRepository::new(db.clone())),
-            Arc::new(FerrofinMediaAttachmentRepository::new(db.clone())),
-            Arc::new(StubEncoder),
-        )
-    }
 
     fn test_user(pref: &str, play_default: bool) -> ferrofin_db::entities::users::UserEntity {
         ferrofin_db::entities::users::UserEntity {
@@ -4788,35 +5039,66 @@ mod audio_stream_index_tests {
     #[case(1, "OriginalLanguage", Some("fre"), false, false)]
     #[case(2, "OriginalLanguage", Some("fre"), true, true)]
     #[case(2, "OriginalLanguage", Some("fre"), true, false)]
-    #[tokio::test]
-    async fn audio_index_correct(
+    fn audio_index_correct(
         #[case] expected: i32,
         #[case] preferred: &str,
         #[case] original_language: Option<&str>,
         #[case] play_default: bool,
         #[case] original_exist: bool,
     ) {
-        let db = test_db().await;
-        let mgr = test_manager(&db);
-
         let mut source = MediaSourceInfo {
             media_streams: fixture_streams(original_exist),
             ..Default::default()
         };
         let user = test_user(preferred, play_default);
 
-        mgr.stream_defaults().set_default_audio_stream_index(
-            &mut source,
-            None,
-            &user,
-            original_language,
-        );
+        StreamDefaults::set_default_audio_stream_index(&mut source, None, &user, original_language);
 
         assert_eq!(
             source.default_audio_stream_index,
             Some(expected),
             "pref={preferred:?}, orig_lang={original_language:?}, play_default={play_default}, orig_exist={original_exist}"
         );
+    }
+
+    /// `SetDefaultAudioStreamIndex_VariantPreference_MatchesBaseCodeTrack`
+    /// (`MediaSourceManagerTests.cs:154-177` at `060233101d`), then the other
+    /// preferences that name a track by another code, a track of each stream
+    /// type tagged `track` beside an English default one.
+    #[rstest]
+    #[case("pt-br", "por")]
+    #[case("pob", "por")]
+    #[case("frc", "fra")]
+    #[case("es-419", "spa")]
+    #[case("zh-tw", "chi")]
+    #[case("ell", "ell")]
+    #[case("gre", "ell")]
+    // A sidecar scanned before the parser stored Greek's code.
+    #[case("ell", "Greek, Modern (1453-)")]
+    fn a_preference_matches_the_tracks_it_means(#[case] preferred: &str, #[case] track: &str) {
+        let stream = |index, stream_type, language: &str| MediaStream {
+            index,
+            stream_type,
+            language: Some(language.to_owned()),
+            is_default: language == "eng",
+            ..Default::default()
+        };
+        let mut source = MediaSourceInfo {
+            media_streams: vec![
+                stream(1, MediaStreamType::Audio, "eng"),
+                stream(2, MediaStreamType::Audio, track),
+                stream(3, MediaStreamType::Subtitle, "eng"),
+                stream(4, MediaStreamType::Subtitle, track),
+            ],
+            ..Default::default()
+        };
+        let mut user = test_user(preferred, false);
+        user.subtitle_language_preference = Some(preferred.to_owned());
+        user.subtitle_mode =
+            ferrofin_model::configuration::SubtitlePlaybackMode::Always.json_value();
+        StreamDefaults::apply(None, &mut source, &user, (None, None), None);
+        assert_eq!(source.default_audio_stream_index, Some(2));
+        assert_eq!(source.default_subtitle_stream_index, Some(4));
     }
 }
 

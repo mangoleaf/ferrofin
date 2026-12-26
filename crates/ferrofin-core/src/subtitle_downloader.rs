@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use crate::ScanCancel;
 use crate::db_error::media_stream_type_from_disc;
+use crate::localization_manager::media_stream_language_codes;
 
 /// Downloads missing languages using Jellyfin's `SubtitleDownloader` rules.
 /// A shared gate keeps the scan and the scheduled task from downloading for
@@ -344,6 +345,15 @@ fn eligible_video(video: &BaseItemEntity, is_active_recording: bool) -> bool {
             .any(|tag| tag.eq_ignore_ascii_case("livestream")))
 }
 
+/// Whether `stream`'s stored language is one of `codes`
+/// ([`media_stream_language_codes`]).
+fn is_tagged(stream: &MediaStreamInfoEntity, codes: &[String]) -> bool {
+    stream
+        .language
+        .as_deref()
+        .is_some_and(|stored| codes.iter().any(|code| code.eq_ignore_ascii_case(stored)))
+}
+
 /// Port of the scheduled task's union of language-specific candidate queries:
 /// unlike the downloader, its audio test considers every audio track.
 fn task_needs_language(streams: &[MediaStreamInfoEntity], options: &LibraryOptions) -> bool {
@@ -352,11 +362,9 @@ fn task_needs_language(streams: &[MediaStreamInfoEntity], options: &LibraryOptio
         .as_ref()
         .is_some_and(|languages| {
             languages.iter().any(|language| {
+                let codes = media_stream_language_codes(language);
                 !streams.iter().any(|stream| {
-                    stream
-                        .language
-                        .as_deref()
-                        .is_some_and(|stored| stored.eq_ignore_ascii_case(language))
+                    is_tagged(stream, &codes)
                         && match media_stream_type_from_disc(stream.stream_type) {
                             MediaStreamType::Audio => options.skip_subtitles_if_audio_track_matches,
                             MediaStreamType::Subtitle => {
@@ -378,11 +386,8 @@ fn needs_language(
     language: &str,
     options: &LibraryOptions,
 ) -> bool {
-    let matches = |s: &MediaStreamInfoEntity| {
-        s.language
-            .as_deref()
-            .is_some_and(|l| l.eq_ignore_ascii_case(language))
-    };
+    let codes = media_stream_language_codes(language);
+    let matches = |s: &MediaStreamInfoEntity| is_tagged(s, &codes);
     let audio = |s: &&MediaStreamInfoEntity| {
         media_stream_type_from_disc(s.stream_type) == MediaStreamType::Audio
     };
@@ -470,6 +475,38 @@ mod tests {
         assert!(needs_language(&streams, "eng", &options));
     }
 
+    /// A library's download language is satisfied by a track under any code it
+    /// can carry, on the task's candidate check and on the download's own.
+    #[rstest::rstest]
+    #[case("deu", "ger", true)]
+    #[case("ger", "deu", true)]
+    #[case("pt-br", "por", true)]
+    #[case("pob", "pt-br", true)]
+    #[case("frc", "fr-ca", true)]
+    #[case("ell", "gre", true)]
+    // A sidecar scanned before the parser stored Greek's code.
+    #[case("ell", "Greek, Modern (1453-)", true)]
+    // The base language does not count a variant as itself.
+    #[case("por", "pt-br", false)]
+    #[case("eng", "ger", false)]
+    fn a_track_under_any_code_of_the_language_satisfies_it(
+        #[case] wanted: &str,
+        #[case] stored: &str,
+        #[case] satisfied: bool,
+    ) {
+        let options = LibraryOptions {
+            subtitle_download_languages: Some(vec![wanted.to_owned()]),
+            skip_subtitles_if_embedded_subtitles_present: true,
+            skip_subtitles_if_audio_track_matches: true,
+            ..Default::default()
+        };
+        for kind in [0, 2] {
+            let streams = [stream(kind, stored)];
+            assert_eq!(!task_needs_language(&streams, &options), satisfied);
+            assert_eq!(!needs_language(&streams, wanted, &options), satisfied);
+        }
+    }
+
     #[derive(Default)]
     struct Provider {
         searches: AtomicUsize,
@@ -545,8 +582,7 @@ mod tests {
 
     async fn harness() -> Harness {
         let temp = tempfile::tempdir().unwrap();
-        let db = ferrofin_db::Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let path = temp.path().join("Movie.mkv");
         std::fs::write(&path, b"video").unwrap();
         let video = BaseItemEntity {

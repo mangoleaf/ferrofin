@@ -3,8 +3,8 @@
 //! cannot revive an obsolete GUID alias. Every operation uses its caller's
 //! transaction, including the compatible mirror's cleanup.
 
+use ferrofin_db::sql;
 use ferrofin_traits::error::ServiceError;
-use sqlx::SqliteConnection;
 
 use crate::db_error::db_err;
 use crate::translate_query::PLACEHOLDER_ID;
@@ -14,11 +14,11 @@ fn json<T: serde::Serialize + ?Sized>(value: &T) -> Result<String, ServiceError>
 }
 
 pub(crate) async fn capture(
-    tx: &mut SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     ids: &[String],
     retained_at: &str,
 ) -> Result<(), ServiceError> {
-    let snapshots: Vec<(i64, String, String)> = sqlx::query_as(
+    let snapshots: Vec<(i64, String, String)> = sql::query_as(
         r#"WITH ranked AS (
             SELECT *, ROW_NUMBER() OVER (
                 PARTITION BY "ItemId", "UserId"
@@ -53,7 +53,7 @@ pub(crate) async fn capture(
             .map(|identity| (identity.id, identity.retention_keys))
             .collect();
     for (snapshot, item, user) in snapshots {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "FerrofinUserDataRetentionKeys" ("SnapshotId", "Kind", "Key")
             SELECT ?1, 'mirror', "CustomDataKey" FROM "UserData"
             WHERE "ItemId" = ?2 AND "UserId" = ?3"#,
@@ -65,7 +65,7 @@ pub(crate) async fn capture(
         .await
         .map_err(db_err)?;
         if let Some(keys) = identities.get(&item) {
-            sqlx::query(
+            sql::query(
                 r#"INSERT OR IGNORE INTO "FerrofinUserDataRetentionKeys" ("SnapshotId", "Kind", "Key")
                 SELECT ?1, 'identity', value FROM json_each(?2)"#,
             )
@@ -80,13 +80,13 @@ pub(crate) async fn capture(
 }
 
 pub(crate) async fn recover(
-    tx: &mut SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     item: &str,
     keys: &[String],
     retention_keys: &[String],
 ) -> Result<(), ServiceError> {
     let keys = json(keys)?;
-    let candidates: Vec<i64> = sqlx::query_scalar(
+    let candidates: Vec<i64> = sql::query_scalar(
         r#"SELECT DISTINCT s."SnapshotId" FROM "FerrofinUserDataRetentionSnapshots" s
         JOIN "FerrofinUserDataRetentionKeys" k USING ("SnapshotId")
         WHERE k."Kind" = 'identity' AND k."Key" IN (SELECT value FROM json_each(?1))
@@ -101,13 +101,13 @@ pub(crate) async fn recover(
     if candidates.is_empty() {
         return Ok(());
     }
-    sqlx::query(
+    sql::query(
         r#"WITH ranked AS MATERIALIZED (
             SELECT *, ROW_NUMBER() OVER (PARTITION BY "UserId"
                 ORDER BY "RetentionDate" DESC, "LastPlayedDate" DESC, "PlayCount" DESC,
                     "ItemId" ASC, "SnapshotId" DESC) AS priority
             FROM "FerrofinUserDataRetentionSnapshots" s
-            WHERE "SnapshotId" IN (SELECT value FROM json_each(?1))
+            WHERE "SnapshotId" IN (SELECT CAST(value AS BIGINT) FROM json_each(?1))
         )
         INSERT INTO "UserData" (
             "ItemId", "UserId", "CustomDataKey", "AudioStreamIndex", "IsFavorite",
@@ -128,29 +128,29 @@ pub(crate) async fn recover(
     consume(tx, &candidates).await
 }
 
-async fn consume(tx: &mut SqliteConnection, snapshots: &[i64]) -> Result<(), ServiceError> {
+async fn consume(tx: &mut sql::Conn<'_>, snapshots: &[i64]) -> Result<(), ServiceError> {
     let snapshots = json(snapshots)?;
     // A colliding snapshot may still own the same compatible mirror key.
     // Leave that row shadowed until its last owning snapshot is consumed.
-    sqlx::query(
+    sql::query(
         r#"DELETE FROM "UserData" AS ud WHERE ud."ItemId" = ?1
         AND EXISTS (SELECT 1 FROM "FerrofinUserDataRetentionSnapshots" s
             JOIN "FerrofinUserDataRetentionKeys" k USING ("SnapshotId")
             WHERE k."Kind" = 'mirror' AND k."Key" = ud."CustomDataKey"
-            AND s."UserId" = ud."UserId" AND s."SnapshotId" IN (SELECT value FROM json_each(?2)))
+            AND s."UserId" = ud."UserId" AND s."SnapshotId" IN (SELECT CAST(value AS BIGINT) FROM json_each(?2)))
         AND NOT EXISTS (SELECT 1 FROM "FerrofinUserDataRetentionSnapshots" s
             JOIN "FerrofinUserDataRetentionKeys" k USING ("SnapshotId")
             WHERE k."Kind" = 'mirror' AND k."Key" = ud."CustomDataKey"
-            AND s."UserId" = ud."UserId" AND s."SnapshotId" NOT IN (SELECT value FROM json_each(?2)))"#,
+            AND s."UserId" = ud."UserId" AND s."SnapshotId" NOT IN (SELECT CAST(value AS BIGINT) FROM json_each(?2)))"#,
     )
     .bind(PLACEHOLDER_ID)
     .bind(&snapshots)
     .execute(&mut *tx)
     .await
     .map_err(db_err)?;
-    sqlx::query(
+    sql::query(
         r#"DELETE FROM "FerrofinUserDataRetentionSnapshots"
-        WHERE "SnapshotId" IN (SELECT value FROM json_each(?1))"#,
+        WHERE "SnapshotId" IN (SELECT CAST(value AS BIGINT) FROM json_each(?1))"#,
     )
     .bind(snapshots)
     .execute(&mut *tx)
@@ -164,12 +164,8 @@ pub(crate) async fn purge_expired(
     cutoff: &str,
 ) -> Result<u64, ServiceError> {
     // Reads before it writes: lock first (see `Database::writer`).
-    let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(db_err)?;
-    let snapshots: Vec<i64> = sqlx::query_scalar(
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
+    let snapshots: Vec<i64> = sql::query_scalar(
         r#"SELECT "SnapshotId" FROM "FerrofinUserDataRetentionSnapshots" WHERE "RetentionDate" < ?1"#,
     )
     .bind(cutoff)
@@ -178,7 +174,7 @@ pub(crate) async fn purge_expired(
     .map_err(db_err)?;
     consume(&mut tx, &snapshots).await?;
     let deleted =
-        sqlx::query(r#"DELETE FROM "UserData" WHERE "ItemId" = ?1 AND "RetentionDate" < ?2"#)
+        sql::query(r#"DELETE FROM "UserData" WHERE "ItemId" = ?1 AND "RetentionDate" < ?2"#)
             .bind(PLACEHOLDER_ID)
             .bind(cutoff)
             .execute(&mut *tx)
@@ -226,7 +222,7 @@ mod tests {
         assert!(moved > start, "{moved:?} after {start:?}");
 
         // Every snapshot expires and is purged; the epoch stays where it was.
-        sqlx::query(
+        sql::query(
             r#"UPDATE "FerrofinUserDataRetentionSnapshots"
             SET "RetentionDate" = '2000-01-01 00:00:00.0000000'"#,
         )
@@ -237,6 +233,47 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(store.user_data_detach_epoch().await.unwrap(), moved);
+    }
+
+    /// SQLite shows a detach's number with its rows, at the commit, so there the
+    /// epoch waits for no write. On PostgreSQL it does
+    /// (`tests/postgres_item_writes.rs`).
+    #[tokio::test]
+    async fn the_detach_epoch_waits_for_no_write_on_sqlite() {
+        use ferrofin_db::test_support::{file_db, postgres::TestServer};
+
+        if TestServer::configured().is_some() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        // A file, as the reader and the writer of one in memory are one connection.
+        let db = file_db(&tmp.path().join("epoch.db")).await;
+        let (user, item) = (Uuid::new_v4(), Uuid::new_v4());
+        seed_user(&db, user).await;
+        seed_item(&db, item, BaseItemKind::Movie).await;
+        seed_user_data(&db, user, item, true, None).await;
+        let store = crate::FerrofinItemPersistenceService::new(db.clone());
+        let before = store.user_data_detach_epoch().await.unwrap();
+
+        // Holds the file's write lock and this server's one writer connection.
+        let mut detach = db.writer().begin_write().await.unwrap();
+        capture(
+            &mut detach,
+            &[guid_to_db(item)],
+            "2030-01-01 00:00:00.0000000",
+        )
+        .await
+        .unwrap();
+        let during = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            store.user_data_detach_epoch(),
+        )
+        .await
+        .expect("an answer during the write");
+        assert_eq!(during.unwrap(), before);
+
+        detach.commit().await.unwrap();
+        assert!(store.user_data_detach_epoch().await.unwrap() > before);
     }
 
     #[tokio::test]
@@ -254,7 +291,7 @@ mod tests {
             .delete_items(&[old, recent])
             .await
             .unwrap();
-        sqlx::query(
+        sql::query(
             r#"UPDATE "FerrofinUserDataRetentionSnapshots"
             SET "RetentionDate" = '2000-01-01 00:00:00.0000000' WHERE "ItemId" = ?1"#,
         )
@@ -266,22 +303,22 @@ mod tests {
             .await
             .unwrap();
         let owners: Vec<String> =
-            sqlx::query_scalar(r#"SELECT "ItemId" FROM "FerrofinUserDataRetentionSnapshots""#)
+            sql::query_scalar(r#"SELECT "ItemId" FROM "FerrofinUserDataRetentionSnapshots""#)
                 .fetch_all(db.pool())
                 .await
                 .unwrap();
         assert_eq!(owners, vec![guid_to_db(recent)]);
-        let keys: Vec<String> = sqlx::query_scalar(r#"SELECT "CustomDataKey" FROM "UserData""#)
+        let keys: Vec<String> = sql::query_scalar(r#"SELECT "CustomDataKey" FROM "UserData""#)
             .fetch_all(db.pool())
             .await
             .unwrap();
         assert_eq!(keys, vec![recent.to_string()]);
-        sqlx::query(r#"DELETE FROM "Users" WHERE "Id" = ?1"#)
+        sql::query(r#"DELETE FROM "Users" WHERE "Id" = ?1"#)
             .bind(guid_to_db(user))
             .execute(db.writer())
             .await
             .unwrap();
-        let remaining: i64 = sqlx::query_scalar(
+        let remaining: i64 = sql::query_scalar(
             r#"SELECT
             (SELECT COUNT(*) FROM "FerrofinUserDataRetentionSnapshots") +
             (SELECT COUNT(*) FROM "FerrofinUserDataRetentionKeys") +

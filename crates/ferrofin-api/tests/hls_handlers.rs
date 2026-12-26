@@ -2573,6 +2573,408 @@ async fn the_stream_route_literal_matches_in_any_case(
     }
 }
 
+/// The positions of the legacy `params` key (`StreamingHelpers.ParseParams`)
+/// that set a field: the position, the parameter naming that field, a value the
+/// parameter carries, the value `params` carries, and whether only a video
+/// request takes it. `Static` (3) is apart: it also picks who answers.
+const LEGACY_PARAMS: [(usize, &str, &str, &str, bool); 26] = [
+    (1, "deviceId", "old", "new device/1", false),
+    (2, "mediaSourceId", "old", "new", false),
+    (4, "videoCodec", "h264", "hevc,av1", true),
+    (5, "audioCodec", "aac", "ac3|mp3", false),
+    (6, "audioStreamIndex", "1", " 2 ", true),
+    (7, "subtitleStreamIndex", "3", "-1", true),
+    (8, "videoBitRate", "1000", "+2000", true),
+    (9, "audioBitRate", "1000", "2000", false),
+    (10, "maxAudioChannels", "2", "6", false),
+    (11, "maxFramerate", "30", "23.976", true),
+    (12, "maxWidth", "1280", "640", true),
+    (13, "maxHeight", "720", "360", true),
+    (14, "startTimeTicks", "1", "99999999999", false),
+    (15, "level", "41", "3.1", true),
+    (16, "maxRefFrames", "1", "4", true),
+    (17, "maxVideoBitDepth", "8", "10", true),
+    (18, "profile", "main", "high", true),
+    (20, "playSessionId", "old", "new", false),
+    (22, "liveStreamId", "old", "new", false),
+    (24, "copyTimestamps", "false", "TRUE", true),
+    (25, "subtitleMethod", "Encode", "Hls", true),
+    (26, "transcodingMaxAudioChannels", "2", "6", false),
+    (29, "requireAvc", "false", "True", true),
+    (31, "requireNonAnamorphic", "false", "true", true),
+    (32, "deInterlace", "false", "TRUE", true),
+    (
+        33,
+        "transcodeReasons",
+        "old",
+        "ContainerNotSupported,AudioCodecNotSupported",
+        false,
+    ),
+];
+
+/// The route families that read `params`, each with its `[Required]` members
+/// and whether it is a video request.
+fn legacy_params_routes() -> [(String, bool); 11] {
+    [
+        ("Videos/ITEM/master.m3u8?x=1", true),
+        ("Videos/ITEM/main.m3u8?x=1", true),
+        ("Videos/ITEM/live.m3u8?x=1", true),
+        (
+            "Videos/ITEM/hls1/main/0.ts?runtimeTicks=0&actualSegmentLengthTicks=0",
+            true,
+        ),
+        ("Videos/ITEM/stream?x=1", true),
+        ("Videos/ITEM/stream.ts?x=1", true),
+        ("Audio/ITEM/master.m3u8?maxStreamingBitrate=9000", false),
+        ("Audio/ITEM/main.m3u8?x=1", false),
+        (
+            "Audio/ITEM/hls1/main/0.ts?runtimeTicks=0&actualSegmentLengthTicks=0",
+            false,
+        ),
+        ("Audio/ITEM/stream?x=1", false),
+        ("Audio/ITEM/stream.mp3?x=1", false),
+    ]
+    .map(|(route, video)| {
+        (
+            format!("/{}", route.replace("ITEM", &ITEM_ID.to_string())),
+            video,
+        )
+    })
+}
+
+fn encoded(value: &str) -> String {
+    form_urlencoded::byte_serialize(value.as_bytes()).collect()
+}
+
+/// `&params=` with `values` at their positions.
+fn legacy_params(values: &[(usize, &str)]) -> String {
+    let last = values.iter().map(|(at, _)| *at).max().unwrap_or_default();
+    let mut positions = vec![""; last + 1];
+    for (at, value) in values {
+        positions[*at] = value;
+    }
+    format!("&params={}", encoded(&positions.join(";")))
+}
+
+/// The status and body `uri` answers with, and the request the stream manager
+/// got, without the query string it forwards. A master playlist needs a
+/// `mediaSourceId`; the first one sent binds, so this one is only a default.
+async fn dispatched(uri: &str) -> (StatusCode, String, Option<HlsStreamRequest>) {
+    let uri = &format!("{uri}&mediaSourceId=default");
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let rec = Arc::new(Recorded::default());
+    let router = router_no_static(ok_hls(file.path().to_str().unwrap(), Arc::clone(&rec)));
+    let response = router.oneshot(authed("GET", uri)).await.unwrap();
+    let status = response.status();
+    let body = body_string(response).await;
+    let request = rec.last.lock().unwrap().take();
+    let forwarded = uri.split_once('?').map(|(_, query)| format!("?{query}"));
+    let request = request.map(|request| {
+        assert_eq!(Some(&request.query_string), forwarded.as_ref(), "{uri}");
+        HlsStreamRequest {
+            query_string: String::new(),
+            ..request
+        }
+    });
+    (status, body, request)
+}
+
+/// `StreamingHelpers.ParseParams`: each position of `params` overwrites the
+/// field its named parameter sets, so the request is the one the named
+/// parameters alone make; an audio request leaves the video-only ones as named.
+/// The manager gets the query as sent, so the URLs in a playlist carry the key
+/// on.
+#[tokio::test]
+async fn params_positions_overwrite_the_named_parameters_on_every_stream_route() {
+    let values: Vec<_> = LEGACY_PARAMS.iter().map(|p| (p.0, p.3)).collect();
+    let named = |pick: &dyn Fn(bool) -> bool| {
+        let pairs = LEGACY_PARAMS
+            .iter()
+            .map(|&(_, name, old, new, video_only)| {
+                (name, if pick(video_only) { new } else { old })
+            });
+        form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(pairs)
+            .finish()
+    };
+    for (route, is_video) in legacy_params_routes() {
+        let sent = format!("{route}&{}{}", named(&|_| false), legacy_params(&values));
+        let (status, body, got) = dispatched(&sent).await;
+        assert_eq!(status, StatusCode::OK, "{sent}: {body}");
+        let wanted = format!("{route}&{}", named(&|video_only| is_video || !video_only));
+        let (status, body, want) = dispatched(&wanted).await;
+        assert_eq!(status, StatusCode::OK, "{wanted}: {body}");
+        assert!(want.is_some(), "{wanted}");
+        assert_eq!(got, want, "{route}");
+        // A blank position, and a key of nothing else, leaves the field alone.
+        let blank = format!("{wanted}{}", legacy_params(&[(4, " "), (33, "")]));
+        assert_eq!(dispatched(&blank).await.2, want, "{route}");
+    }
+}
+
+/// The copy vetoes and timestamp switches a PlaybackInfo URL carries
+/// (`StreamInfo.ToUrl` writes `True`, `false`) bind on every stream route, and
+/// a URL without them asks for upstream's defaults.
+#[tokio::test]
+async fn the_copy_vetoes_and_timestamp_switches_bind_on_every_stream_route() {
+    let switches = |request: &HlsStreamRequest| {
+        [
+            request.copy_timestamps,
+            request.enable_mpegts_m2ts_mode,
+            request.require_avc,
+            request.require_non_anamorphic,
+            request.enable_auto_stream_copy,
+        ]
+    };
+    for (route, _) in legacy_params_routes() {
+        let request = dispatched(&route).await.2.unwrap();
+        assert_eq!(
+            switches(&request),
+            [false, false, false, false, true],
+            "{route}"
+        );
+        let uri = format!(
+            "{route}&CopyTimestamps=True&EnableMpegtsM2TsMode=True&RequireAvc=true\
+             &RequireNonAnamorphic=True&EnableAutoStreamCopy=false"
+        );
+        let request = dispatched(&uri).await.2.unwrap();
+        assert_eq!(switches(&request), [true, true, true, true, false], "{uri}");
+    }
+}
+
+/// The two positions no text comparison covers: the manifest flag, whose
+/// default differs by route, and the subtitle codec beside its pattern.
+#[tokio::test]
+async fn params_set_the_manifest_flag_and_the_subtitle_codec() {
+    let values = legacy_params(&[(27, "True"), (30, "ass")]);
+    for (route, is_video) in legacy_params_routes() {
+        let request = dispatched(&format!("{route}{values}")).await.2.unwrap();
+        assert_eq!(request.subtitle_codec.as_deref(), Some("ass"), "{route}");
+        if is_video {
+            assert!(request.enable_subtitles_in_manifest, "{route}");
+        }
+        let off = legacy_params(&[(27, "yes")]);
+        let request = dispatched(&format!("{route}{off}")).await.2.unwrap();
+        assert!(!request.enable_subtitles_in_manifest, "{route}");
+    }
+}
+
+/// Text that must never reach an ffmpeg command line from a codec, profile or
+/// level: more arguments, quotes, paths, a filter, a line break, a long value.
+const HOSTILE: [&str; 10] = [
+    "h264 -vf scale=1:1",
+    "41 -y /tmp/x",
+    "\"h264\"",
+    "'41'",
+    "../../etc/passwd",
+    "movie=/etc/passwd",
+    "h264\n",
+    "41\n-f",
+    "$(id)",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+];
+
+/// A codec, profile or level in `params` passes the check its named parameter
+/// passes, or is dropped: the request stays as the named parameters made it.
+#[tokio::test]
+async fn params_text_outside_the_named_pattern_is_dropped() {
+    let named = "&videoCodec=h264&audioCodec=aac&level=41&profile=main&subtitleCodec=srt";
+    let routes = legacy_params_routes();
+    for (route, _) in routes
+        .iter()
+        .filter(|(route, _)| route.contains("/stream?"))
+    {
+        let want = dispatched(&format!("{route}{named}")).await.2;
+        assert!(want.is_some(), "{route}");
+        for position in [4, 5, 15, 18, 30] {
+            for hostile in HOSTILE {
+                let params = legacy_params(&[(position, hostile)]);
+                let (status, body, got) = dispatched(&format!("{route}{named}{params}")).await;
+                assert_eq!(
+                    status,
+                    StatusCode::OK,
+                    "{route} {position} {hostile}: {body}"
+                );
+                assert_eq!(got, want, "{route} {position} {hostile}");
+            }
+        }
+    }
+    // The same text is refused from the named parameters themselves.
+    let (route, _) = &legacy_params_routes()[0];
+    for name in ["videoCodec", "audioCodec", "level", "subtitleCodec"] {
+        for hostile in HOSTILE {
+            let uri = format!("{route}&{name}={}", encoded(hostile));
+            assert_eq!(dispatched(&uri).await.0, StatusCode::BAD_REQUEST, "{uri}");
+        }
+    }
+    // A codec's own characters include a leading `-`, wherever it is sent.
+    let dash = dispatched(&format!("{route}{}", legacy_params(&[(4, "-h264")]))).await;
+    assert_eq!(
+        dash.2,
+        dispatched(&format!("{route}&videoCodec=-h264")).await.2
+    );
+}
+
+/// The ids are the ones their named parameters carry, whatever their text: the
+/// same request, so the same item, version, session and device checks.
+#[tokio::test]
+async fn params_ids_are_read_as_the_named_ones() {
+    let routes = legacy_params_routes();
+    for (route, _) in routes
+        .iter()
+        .filter(|(route, _)| route.contains("/stream?"))
+    {
+        for (position, name) in [
+            (1, "deviceId"),
+            (2, "mediaSourceId"),
+            (20, "playSessionId"),
+            (22, "liveStreamId"),
+        ] {
+            for hostile in HOSTILE {
+                let named = format!("{route}&{name}={}", encoded(hostile));
+                let params = format!("{route}{}", legacy_params(&[(position, hostile)]));
+                let want = dispatched(&named).await;
+                assert!(want.2.is_some(), "{named}: {}", want.1);
+                assert_eq!(dispatched(&params).await, want, "{params}");
+            }
+        }
+    }
+}
+
+/// The reasons go into a URL of the master playlist as they are, so text that
+/// is no list of names is dropped.
+#[tokio::test]
+async fn params_transcode_reasons_are_names() {
+    let (route, _) = &legacy_params_routes()[0];
+    for reasons in [
+        "x\n#EXT-X-Y",
+        "x\0",
+        "x#y",
+        "x&level=1",
+        "x y",
+        "../x",
+        "\"x\"",
+    ] {
+        let uri = format!("{route}{}", legacy_params(&[(33, reasons)]));
+        assert_eq!(dispatched(&uri).await.2.unwrap().transcode_reasons, None);
+    }
+}
+
+/// `Enum.TryParse`: a method by its exact name or its number; anything else
+/// leaves the named one.
+#[rstest]
+#[case::name(" External ", "External")]
+#[case::number("1", "Embed")]
+#[case::another_case("encode", "Hls")]
+#[case::undefined_number("99", "Hls")]
+#[case::hostile("Encode -y", "Hls")]
+#[tokio::test]
+async fn params_subtitle_method_is_a_defined_member(#[case] value: &str, #[case] expected: &str) {
+    let (route, _) = &legacy_params_routes()[0];
+    let params = legacy_params(&[(25, value)]);
+    let uri = format!("{route}&subtitleMethod=Hls{params}");
+    let request = dispatched(&uri).await.2.unwrap();
+    assert_eq!(request.subtitle_method.as_deref(), Some(expected));
+}
+
+/// A number `int.Parse`, `long.Parse` or `float.Parse` refuses is a `400` with
+/// nothing started (upstream's exception is a `500`), on the routes that read
+/// its position; a named parameter's own complaint comes first.
+#[tokio::test]
+async fn a_params_number_that_does_not_parse_is_a_400() {
+    for (route, is_video) in legacy_params_routes() {
+        for (position, video_only) in [
+            (6, true),
+            (7, true),
+            (8, true),
+            (9, false),
+            (10, false),
+            (11, true),
+            (12, true),
+            (13, true),
+            (14, false),
+            (16, true),
+            (17, true),
+            (26, false),
+        ] {
+            for value in ["abc", "0x10", "1 -y", "--1", "1\n2"] {
+                let uri = format!("{route}{}", legacy_params(&[(position, value)]));
+                let (status, body, request) = dispatched(&uri).await;
+                let read = is_video || !video_only;
+                let expected = if read {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::OK
+                };
+                assert_eq!(status, expected, "{uri}: {body}");
+                assert_eq!(request.is_none(), read, "{uri}");
+            }
+        }
+        let overflow = legacy_params(&[(9, "2147483648")]);
+        let uri = format!("{route}{overflow}");
+        assert_eq!(dispatched(&uri).await.0, StatusCode::BAD_REQUEST, "{uri}");
+        let uri = format!("{route}&level=abc{overflow}");
+        let (_, body, _) = dispatched(&uri).await;
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(body["errors"]["level"].is_array(), "{uri}: {body}");
+    }
+}
+
+/// `VideosController.GetVideoStream` branches on its own `static` and
+/// `AudioHelper.GetAudioStream` on the one `params` may have replaced.
+#[tokio::test]
+async fn params_static_decides_for_audio_and_not_for_video() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = |name: &str| {
+        let path = directory.path().join(name);
+        std::fs::write(&path, name).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let transcode = file("transcode");
+    let source = ferrofin_model::dto::MediaSourceInfo {
+        path: Some(file("source")),
+        ..ferrofin_model::dto::MediaSourceInfo::default()
+    };
+    for (kind, named, params, expected) in [
+        ("Videos", "false", "true", "transcode"),
+        ("Videos", "true", "false", "source"),
+        ("Audio", "false", "true", "source"),
+        ("Audio", "true", "false", "transcode"),
+    ] {
+        for route in ["stream", "stream.mkv"] {
+            let app = router_with_sources(
+                ok_hls(&transcode, Arc::default()),
+                Arc::new(ok_auth()),
+                vec![source.clone()],
+            );
+            let uri = format!(
+                "/{kind}/{ITEM_ID}/{route}?static={named}{}",
+                legacy_params(&[(3, params)])
+            );
+            let response = app.oneshot(authed("GET", &uri)).await.unwrap();
+            assert_eq!(body_string(response).await, expected, "{uri}");
+        }
+    }
+}
+
+/// `params` signs nobody in: its `api_key` position (21) is read by nothing, on
+/// the routes that need a caller.
+#[tokio::test]
+async fn params_carry_no_credential() {
+    let params = legacy_params(&[(4, "h264"), (21, "token")]);
+    for (route, _) in legacy_params_routes() {
+        let rec = Arc::new(Recorded::default());
+        let app = router_no_static_with_auth(
+            ok_hls("/unused", Arc::clone(&rec)),
+            Arc::new(ApiKeyOrHeaderAuth),
+        );
+        let uri = format!("{route}{params}");
+        let response = app.oneshot(anonymous("GET", &uri)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{uri}");
+        assert!(rec.last.lock().unwrap().is_none(), "{uri}");
+    }
+}
+
 /// `StreamingHelpers.GetStreamingState`: a static request whose
 /// `PlaySessionId` names a running transcode reads that job's source, whatever
 /// `mediaSourceId` names; another play session, or another user's job, leaves
@@ -2618,15 +3020,18 @@ async fn a_static_stream_reads_the_source_of_its_play_sessions_running_job() {
             &b"named version"[..],
         ),
     ] {
-        let path = format!(
-            "/Videos/{ITEM_ID}/stream?static=true&mediaSourceId=named&PlaySessionId={session}"
-        );
-        let response = app(job_user).oneshot(authed("GET", &path)).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK, "{path}");
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        assert_eq!(&body[..], expected, "{job_user} {path}");
+        for session in [
+            format!("&PlaySessionId={session}"),
+            legacy_params(&[(20, session)]),
+        ] {
+            let path = format!("/Videos/{ITEM_ID}/stream?static=true&mediaSourceId=named{session}");
+            let response = app(job_user).oneshot(authed("GET", &path)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(&body[..], expected, "{job_user} {path}");
+        }
     }
 }
 

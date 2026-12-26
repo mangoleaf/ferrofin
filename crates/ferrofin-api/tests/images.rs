@@ -2243,15 +2243,15 @@ async fn tmdb_client_configuration_returns_tmdbs_image_config() {
     );
 }
 
-/// A configuration without images is a null result: `204`, as ASP.NET
-/// answers one.
+/// A configuration without images is a null result: `200` with `null`, as
+/// measured on Jellyfin 12.4.
 #[tokio::test]
-async fn tmdb_client_configuration_without_images_is_no_content() {
+async fn tmdb_client_configuration_without_images_is_null() {
     let s = stubs(String::new(), String::new());
     *s.providers.tmdb_images.lock().expect("lock") = Ok(None);
     let (status, body) = send(&s, "GET", "/Tmdb/ClientConfiguration", None).await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
-    assert_eq!(&body[..], b"", "no body");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(&body[..], b"null");
 }
 
 /// TMDb answering no configuration fails the request as upstream's

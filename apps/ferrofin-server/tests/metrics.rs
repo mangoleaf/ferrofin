@@ -12,6 +12,7 @@ use std::sync::Arc;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use ferrofin_db::Database;
+use ferrofin_db::test_support::test_db;
 use ferrofin_metrics::RouteLabels;
 use ferrofin_server::config::Config;
 use ferrofin_server::metrics_wiring;
@@ -40,8 +41,7 @@ async fn boot_with_network(network: Option<&str>) -> (WiredApp, Database, tempfi
         std::fs::write(tmp.path().join("config/network.json"), network).unwrap();
     }
     let config = test_config(tmp.path());
-    let db = Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = test_db().await;
     let ffmpeg = ferrofin_server::bootstrap::FfmpegPaths {
         encoder_app_path_display: None,
         ffmpeg: "ffmpeg".into(),
@@ -85,6 +85,50 @@ async fn metrics_disabled_by_default_and_route_absent() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+/// Every request has both parts of its database time, and they fit in its duration:
+/// one that reads the database (the public users), one that does not (a ping) and one
+/// that matches no route.
+async fn assert_database_time(router: &axum::Router, metrics: &ferrofin_metrics::MetricsHandle) {
+    for uri in [
+        "/Users/Public",
+        "/Users/Public",
+        "/System/Ping",
+        "/no/such/path",
+    ] {
+        get(router.clone(), uri).await;
+    }
+    let out = metrics.render();
+    // What the series `name` of the endpoint add up to, over its status codes.
+    let total = |name: &str, endpoint: &str, part: &str| -> f64 {
+        out.lines()
+            .filter(|l| l.starts_with(&format!("{name}{{")))
+            .filter(|l| l.contains(&format!(r#"endpoint="{endpoint}""#)) && l.contains(part))
+            .map(|l| l.rsplit(' ').next().unwrap().parse::<f64>().unwrap())
+            .sum()
+    };
+    let parts = [r#"part="query""#, r#"part="connection_wait""#];
+    for endpoint in ["/Users/Public", "/System/Ping", ""] {
+        let requests = total("http_request_duration_seconds_count", endpoint, "");
+        let took = total("http_request_duration_seconds_sum", endpoint, "");
+        assert!(requests > 0.0, "{endpoint}\n{out}");
+        let used = parts.map(|part| {
+            let count = total(
+                "ferrofin_http_request_database_seconds_count",
+                endpoint,
+                part,
+            );
+            assert!(
+                (count - requests).abs() < 0.5,
+                "{endpoint} {part}: {count}\n{out}"
+            );
+            total("ferrofin_http_request_database_seconds_sum", endpoint, part)
+        });
+        assert!(used[0] + used[1] <= took, "{endpoint}: {used:?} of {took}");
+        let reads = endpoint == "/Users/Public";
+        assert_eq!(used[0] > 0.0, reads, "{endpoint}: {used:?}\n{out}");
+    }
+}
+
 #[tokio::test]
 async fn metrics_enabled_serves_exposition() {
     // A blocklist naming one remote subnet; the in-process requests below
@@ -109,6 +153,8 @@ async fn metrics_enabled_serves_exposition() {
         0,
     );
 
+    assert_database_time(&router, &handle).await;
+
     // Let the sampler's immediate first tick populate the mirror gauges.
     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
 
@@ -128,6 +174,8 @@ async fn metrics_enabled_serves_exposition() {
             "missing `{name}` in exposition:\n{body}"
         );
     }
+    // The gauge above, for each of the two pools.
+    assert!(body.contains(r#"pool="read""#) && body.contains(r#"pool="write""#));
     // gl-903: Startup's response-time and CORS middleware run above
     // `MapMetrics`, and mounting `/metrics` keeps the API router's layered
     // fallback, so both answers carry the headers.

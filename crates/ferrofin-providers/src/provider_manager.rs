@@ -106,6 +106,9 @@ use ferrofin_traits::providers::{
     GeneratedImageProvider, ItemUpdateType, MetadataRefreshMode, MetadataRefreshOptions,
     ProviderManager, RefreshPriority, RemoteSearchRequest,
 };
+use ferrofin_traits::stubs::{
+    ImageDownloadFailureAction, SchedulesDirectImages, is_schedules_direct_url,
+};
 use uuid::Uuid;
 
 use crate::error::ProvidersError;
@@ -113,10 +116,13 @@ use crate::image_download::ImageFetchError;
 use crate::library_options::{
     channel_fetcher_override, fetcher_names, image_fetcher_enabled, metadata_fetcher_enabled,
 };
+use crate::long_text::{self, FileNames};
+use crate::metadata_merge::MetadataResult;
 use crate::refresh_plan::{
     FileFacts, ImageFetch, ItemRefreshPlan, LocalMetadataFile, LocalMetadataFormat, PassOutcome,
     ProbeKind, RefreshRequest, StoredState, decide_save, plan_item_refresh,
 };
+use crate::remote_fold::{RemoteAnswer, RemoteFold, ask_dynamic, dynamic_sources, provider_order};
 use crate::tmdb::{TmdbClient, TmdbDetails, TmdbImage, TmdbKind};
 use ferrofin_db::entities::base_items::{BaseItemEntity, item_values_of};
 
@@ -390,6 +396,7 @@ impl RemoteSearchProvider for TvdbSearchProvider {
             let Some(details) = self.tvdb.series_details(id, "usa").await else {
                 return Ok(Vec::new());
             };
+            let images = self.tvdb.series_images(&details).await;
             let mut provider_ids = indexmap::IndexMap::from([("Tvdb".to_owned(), id.to_string())]);
             for (key, value) in [
                 ("Imdb", details.imdb_id),
@@ -404,11 +411,10 @@ impl RemoteSearchProvider for TvdbSearchProvider {
                 name: details.name,
                 overview: details.overview,
                 production_year: details.production_year,
-                image_url: details
-                    .images
-                    .iter()
+                image_url: images
+                    .into_iter()
                     .find(|image| image.image_type == ImageType::Primary)
-                    .map(|image| image.url.clone()),
+                    .map(|image| image.url),
                 provider_ids: Some(provider_ids),
                 search_provider_name: Some(self.name().to_owned()),
                 ..RemoteSearchResult::default()
@@ -1288,8 +1294,10 @@ pub struct LocalProviderManager {
     /// Runtime-registered named metadata providers (WASM plugins) as
     /// (name, supported kinds), surfaced in library options.
     dynamic_fetchers: Vec<(String, Vec<String>)>,
-    /// Named plugin implementations used by automatic path-less image refresh.
-    dynamic_image_providers: Vec<Arc<dyn ferrofin_traits::providers::DynamicMetadataProvider>>,
+    /// The plugins' (Tier-1b WASM) metadata and artwork sources, which the
+    /// refresh of an item without a file asks as the scan asks them of one
+    /// with a file.
+    dynamic_providers: Vec<Arc<dyn ferrofin_traits::providers::DynamicMetadataProvider>>,
     remote_search_providers: Vec<Arc<dyn RemoteSearchProvider>>,
     /// The item-image store (rows) + the item-art root (`{metadata}/library`)
     /// uploaded images are written to. Present enables the
@@ -1302,6 +1310,8 @@ pub struct LocalProviderManager {
     remote_image_cache: Option<DirectoryPath>,
     /// What those requests share, across clones of this manager.
     remote_image_requests: Arc<RemoteImageRequests>,
+    /// Which Schedules Direct images may be asked for. Absent, all of them.
+    schedules_direct: Option<Arc<dyn SchedulesDirectImages>>,
     /// The TMDB client + item store used by the remote-image ("Choose Image")
     /// methods to resolve an item and list/download its TMDB artwork.
     tmdb: Option<Arc<TmdbClient>>,
@@ -1312,9 +1322,9 @@ pub struct LocalProviderManager {
     /// The Studio Images client, used to supply a `Studio` item's thumb from the
     /// artwork repository. Absent → studios contribute no remote images.
     studios: Option<Arc<crate::studios::StudiosClient>>,
-    /// fanart.tv — movie/series/artist/album artwork keyed by the item's
-    /// stored Tmdb/Imdb/Tvdb/MusicBrainz ids. Absent → not a remote image
-    /// provider.
+    /// fanart.tv — artwork of the kinds the Fanart plugin supports, keyed by
+    /// the item's stored Tmdb/Imdb/Tvdb/MusicBrainz ids. Absent → not a remote
+    /// image provider.
     fanart: Option<Arc<crate::fanart::FanartClient>>,
     /// TheAudioDb — artist/album artwork keyed by MusicBrainz ids.
     audiodb: Option<Arc<crate::audiodb::AudioDbClient>>,
@@ -1382,6 +1392,9 @@ pub struct LocalProviderManager {
     /// Year at a path (`None` for any other kind). Absent → no by-name item
     /// is ever rebased by a refresh.
     by_name_rebase: Option<ByNameRebase>,
+    /// The reads of an item's parents that failed the last time
+    /// ([`Self::parents_read`]).
+    failing_reads: Arc<std::sync::Mutex<std::collections::BTreeSet<&'static str>>>,
 }
 
 /// [`LocalProviderManager::with_by_name_rebase`]'s reader, stored.
@@ -1402,6 +1415,9 @@ struct RemoteImageRequests {
     /// tries again, so nothing here hides an image. Its entries have no time
     /// to live, so they stay until it is full, then all go together.
     failed: crate::image_download::NegativeImageCache,
+    /// The turn to ask Schedules Direct for an image: one at a time, so that
+    /// those waiting learn of a limit the one before them ran into.
+    schedules_direct: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl RemoteImageRequests {
@@ -1410,6 +1426,7 @@ impl RemoteImageRequests {
             downloads: ferrofin_util::keyed_locks::KeyedLocks::new(),
             negative: crate::image_download::NegativeImageCache::new(negative_ttl),
             failed: crate::image_download::NegativeImageCache::new(std::time::Duration::ZERO),
+            schedules_direct: Arc::default(),
         }
     }
 }
@@ -1420,6 +1437,11 @@ impl Default for RemoteImageRequests {
             crate::DEFAULT_IMAGE_NEGATIVE_CACHE_TTL_SECS,
         ))
     }
+}
+
+/// The answer for an image Schedules Direct must not be asked for (again).
+fn withdrawn_image() -> ServiceError {
+    ServiceError::not_found("Schedules Direct must not be asked for the image")
 }
 
 /// A temporary file gone when this is dropped, however the work on it ended: a
@@ -1484,6 +1506,7 @@ impl std::fmt::Debug for LocalProviderManager {
             .field("has_by_name_rebase", &self.by_name_rebase.is_some())
             .field("remote_image_cache", &self.remote_image_cache)
             .field("remote_image_requests", &self.remote_image_requests)
+            .field("schedules_direct", &self.schedules_direct.is_some())
             .field("has_tmdb", &self.tmdb.is_some())
             .field("has_items", &self.items.is_some())
             .field("has_chapters", &self.chapters.is_some())
@@ -1498,16 +1521,14 @@ impl std::fmt::Debug for LocalProviderManager {
             .field("has_generated_images", &self.generated_images.is_some())
             .field("has_localization", &self.localization.is_some())
             .field("dynamic_fetchers", &self.dynamic_fetchers.len())
-            .field(
-                "dynamic_image_providers",
-                &self.dynamic_image_providers.len(),
-            )
+            .field("dynamic_providers", &self.dynamic_providers.len())
             .field("kind_by_type_name", &self.kind_by_type_name.len())
             .field("has_metadata_options", &self.metadata_options.is_some())
             .field(
                 "has_display_specials_within_seasons",
                 &self.display_specials_within_seasons.is_some(),
             )
+            .field("failing_reads", &self.failing_reads)
             .finish()
     }
 }
@@ -1559,14 +1580,14 @@ impl LocalProviderManager {
         self
     }
 
-    /// Attaches named plugin image implementations to automatic item refresh.
-    /// These dynamic providers do not appear in the remote-image chooser.
+    /// Attaches the plugins' metadata and artwork sources to the refresh of an
+    /// item without a file. They do not appear in the remote-image chooser.
     #[must_use]
-    pub fn with_dynamic_image_providers(
+    pub fn with_dynamic_providers(
         mut self,
         providers: Vec<Arc<dyn ferrofin_traits::providers::DynamicMetadataProvider>>,
     ) -> Self {
-        self.dynamic_image_providers = providers;
+        self.dynamic_providers = providers;
         self
     }
 
@@ -1588,12 +1609,13 @@ impl LocalProviderManager {
             image_processor: None,
             external_id_infos,
             dynamic_fetchers: Vec::new(),
-            dynamic_image_providers: Vec::new(),
+            dynamic_providers: Vec::new(),
             remote_search_providers: Vec::new(),
             image_store: None,
             metadata_dir: None,
             remote_image_cache: None,
             remote_image_requests: Arc::default(),
+            schedules_direct: None,
             tmdb: None,
             items: None,
             chapters: None,
@@ -1614,6 +1636,7 @@ impl LocalProviderManager {
             metadata_options: None,
             display_specials_within_seasons: None,
             by_name_rebase: None,
+            failing_reads: Arc::default(),
         }
     }
 
@@ -1728,7 +1751,8 @@ impl LocalProviderManager {
     }
 
     /// Attaches the fanart.tv client as a remote image provider for movies,
-    /// series, artists and albums (keyed by their stored external ids).
+    /// box sets, music videos, series, seasons, artists and albums (keyed by
+    /// their stored external ids).
     #[must_use]
     pub fn with_fanart(mut self, fanart: Arc<crate::fanart::FanartClient>) -> Self {
         self.fanart = Some(fanart);
@@ -1906,6 +1930,14 @@ impl LocalProviderManager {
         self
     }
 
+    /// Has [`ProviderManager::cached_remote_image`] ask `images` before it
+    /// downloads a Schedules Direct image, and report what came of it.
+    #[must_use]
+    pub fn with_schedules_direct(mut self, images: Arc<dyn SchedulesDirectImages>) -> Self {
+        self.schedules_direct = Some(images);
+        self
+    }
+
     /// Attaches the virtual-folder manager so an on-demand refresh can read the
     /// owning library's `LibraryOptions` and honour its fetcher checkboxes.
     ///
@@ -1949,7 +1981,7 @@ impl LocalProviderManager {
             ) else {
                 break;
             };
-            let Ok(Some(row)) = items.retrieve_item(id).await else {
+            let Some(row) = self.parents_read("row", id, items.retrieve_item(id).await) else {
                 break;
             };
             path = row.path.filter(|p| !p.is_empty());
@@ -1964,6 +1996,42 @@ impl LocalProviderManager {
         .clone()
     }
 
+    /// The `answer` of `read`, which looks up `item_id`'s parents, or `None` when it
+    /// failed: the refresh goes on without the language, country and library they
+    /// give. A library refresh meets the same failure once per item, so only the
+    /// first one after that read last worked warns.
+    fn parents_read<T>(
+        &self,
+        read: &'static str,
+        item_id: Uuid,
+        answer: Result<Option<T>, ServiceError>,
+    ) -> Option<T> {
+        let mut failing = self
+            .failing_reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match answer {
+            Ok(found) => {
+                failing.remove(read);
+                found
+            }
+            Err(err) if !failing.insert(read) => {
+                tracing::debug!(read, %item_id, %err, "could not read an item's parents");
+                None
+            }
+            Err(err) => {
+                tracing::warn!(
+                    read,
+                    %item_id,
+                    %err,
+                    "could not read an item's parents; metadata is refreshed without the \
+                     language, country and library they give (more of these are logged at debug)"
+                );
+                None
+            }
+        }
+    }
+
     /// `options` with the refresh modes forced to `None` wherever the C# gate
     /// would refuse the provider.
     ///
@@ -1973,11 +2041,10 @@ impl LocalProviderManager {
     ///   mode is not `FullRefresh`, then `IsImageFetcherEnabled`.
     ///
     /// The metadata half runs when any of the item's remote metadata
-    /// providers this manager drives ([`metadata_fetchers`]) is enabled; each
-    /// one is gated again by its own checkbox when it runs. Images likewise
-    /// run when any registered image provider is enabled.
+    /// providers is enabled ([`metadata_sources`]), and then runs the enabled
+    /// ones. Images likewise run when any registered image provider is enabled.
     ///
-    /// [`metadata_fetchers`]: Self::metadata_fetchers
+    /// [`metadata_sources`]: Self::metadata_sources
     async fn gated_options(
         &self,
         entity: &BaseItemEntity,
@@ -1988,11 +2055,9 @@ impl LocalProviderManager {
         let global = self.global_metadata_options_for(kind);
         let channel = channel_gate(entity);
         let metadata_allowed = !entity.is_locked
-            && self.metadata_fetchers(kind).iter().any(|name| {
-                channel.unwrap_or_else(|| {
-                    metadata_fetcher_enabled(library.as_ref(), global.as_ref(), kind, name)
-                })
-            });
+            && !self
+                .metadata_sources(entity, library.as_ref(), None)
+                .is_empty();
         let image_enabled = |name: &str| {
             channel.unwrap_or_else(|| {
                 image_fetcher_enabled(library.as_ref(), global.as_ref(), kind, name)
@@ -2007,7 +2072,7 @@ impl LocalProviderManager {
                     .image_sources_for(entity)
                     .iter()
                     .any(|source| image_enabled(source.name()))
-                    || self.dynamic_image_providers.iter().any(|provider| {
+                    || self.dynamic_providers.iter().any(|provider| {
                         provider.library_gated() && image_enabled(provider.name())
                     }));
         MetadataRefreshOptions {
@@ -2032,8 +2097,69 @@ impl LocalProviderManager {
         }
     }
 
-    /// The remote metadata providers this manager's refresh runs for `kind`,
-    /// in registration order ([`BUILT_IN_METADATA_FETCHERS`]): TheMovieDb's,
+    /// The remote metadata providers `row`'s refresh runs, in the order
+    /// upstream runs them (`GetMetadataProvidersInternal`): the enabled ones, by
+    /// the rule the library scan orders its providers by ([`provider_order`]),
+    /// `prefer` — an Identify result's provider — first. None for an extra
+    /// (`CanRefreshMetadata`) or a channel's item ([`channel_gate`]).
+    ///
+    /// The plugins' (Tier-1b WASM) metadata sources are among them as in the
+    /// scan ([`dynamic_sources`]), and a named one only for a kind it declares:
+    /// Jellyfin's providers are typed by the kind they serve
+    /// (`IRemoteMetadataProvider<TItemType, TIdType>`). A library's saved
+    /// checkboxes say so by themselves, as the dashboard lists a plugin only
+    /// under its kinds; an item in no library, or in one that saved nothing for
+    /// its kind, has no checkbox to go by. One without a name has no kinds and no
+    /// checkbox anywhere: it is asked about the kinds the built-in providers
+    /// answer for, not about a user's playlists and views.
+    fn metadata_sources(
+        &self,
+        row: &BaseItemEntity,
+        library: Option<&ferrofin_model::configuration::LibraryOptions>,
+        prefer: Option<&str>,
+    ) -> Vec<MetadataSource> {
+        use crate::library_options::{default_metadata_order, metadata_fetcher_rank};
+        let channel = channel_gate(row);
+        if row.extra_type.is_some() || channel == Some(false) {
+            return Vec::new();
+        }
+        let kind = short_kind(row);
+        let global = self.global_metadata_options_for(kind);
+        let enabled = |name: &str| {
+            channel
+                .unwrap_or_else(|| metadata_fetcher_enabled(library, global.as_ref(), kind, name))
+        };
+        let declared = |name: &str| {
+            self.dynamic_fetchers
+                .iter()
+                .any(|(fetcher, kinds)| fetcher == name && kinds.iter().any(|k| k == kind))
+        };
+        let mut candidates: Vec<(MetadataSource, Option<&str>, i32)> =
+            dynamic_sources(&self.dynamic_providers, |name| {
+                declared(name) && enabled(name)
+            })
+            .into_iter()
+            .filter(|(_, name, _)| {
+                name.is_some() || matches!(kind, "BoxSet" | "Person" | "Season" | "Episode")
+            })
+            .map(|(index, name, order)| (MetadataSource::Dynamic(index), name, order))
+            .collect();
+        candidates.extend(
+            self.metadata_fetchers(kind)
+                .into_iter()
+                .filter(|name| enabled(name))
+                .map(|name| {
+                    let order = default_metadata_order(name, kind);
+                    (MetadataSource::BuiltIn(name), Some(name), order)
+                }),
+        );
+        provider_order(&candidates, prefer, |name| {
+            metadata_fetcher_rank(library, global.as_ref(), kind, name)
+        })
+    }
+
+    /// The built-in remote metadata providers this manager's refresh runs for
+    /// `kind`, in registration order ([`BUILT_IN_METADATA_FETCHERS`]): TheMovieDb's,
     /// and for a season or an episode the TVDB plugin's providers too when
     /// its client is wired — first, as a plugin registers before the server's
     /// providers in Jellyfin — and for an episode OMDb's `OmdbEpisodeProvider`
@@ -2058,9 +2184,8 @@ impl LocalProviderManager {
 
     /// Resolves what a refresh should fetch for `entity`: a box set or a
     /// person searches TMDB by its own name; seasons/episodes hop to their
-    /// parent series (its name/year drive the TMDB series search, the
-    /// season/episode numbers select within it). Every other kind has no
-    /// provider here — `None`.
+    /// parent series, whose stored ids name it, and their numbers select
+    /// within it. Every other kind has no built-in provider here — `None`.
     async fn resolve_refresh_target(
         &self,
         items: &Arc<dyn ItemRepository>,
@@ -2103,29 +2228,6 @@ impl LocalProviderManager {
                 .await
                 .and_then(|series| series.data)
                 .as_deref(),
-        )
-    }
-
-    /// The parent series' TMDB id: its stored ids first (`Tmdb`, else `Imdb`
-    /// or `Tvdb` through `/find`), else the first hit of a name/year search.
-    ///
-    /// This is the key every TMDB TV lookup hangs off — season and episode
-    /// artwork included, since TMDB has no standalone season or episode id.
-    async fn series_tmdb_id(
-        tmdb: &Arc<TmdbClient>,
-        stored: &[(String, String)],
-        series_name: &str,
-        series_year: Option<i32>,
-    ) -> Option<i64> {
-        if let Some(id) = resolve_tmdb_id(tmdb, TmdbKind::Series, stored).await {
-            return Some(id);
-        }
-        Some(
-            tmdb.search(TmdbKind::Series, series_name, series_year, None)
-                .await
-                .into_iter()
-                .next()?
-                .tmdb_id,
         )
     }
 
@@ -2385,20 +2487,17 @@ impl LocalProviderManager {
         }
     }
 
-    /// The box-set arm of the single-item refresh — port of
-    /// `TmdbBoxSetProvider`: the collection a
-    /// `Tmdb` id pins (on the box set, or on the chosen Identify result),
-    /// else the top hit of a collection search by the box set's name, parsed
-    /// and cleaned as `GetMetadata` does (`TmdbBoxSetProvider.cs:105-108`), as
-    /// a provider result — its name and overview, and its id. Its artwork is
-    /// `refresh_ordered_images`' (`TmdbBoxSetImageProvider`).
-    async fn fetch_box_set(
+    /// `TmdbBoxSetProvider`'s answer: the collection `collection_id` names (the
+    /// lookup's `Tmdb` id), else the top hit of a collection search by the box
+    /// set's name, parsed and cleaned as `GetMetadata` does
+    /// (`TmdbBoxSetProvider.cs:105-108`): its name and overview, and its id. Its
+    /// artwork is `refresh_ordered_images`' (`TmdbBoxSetImageProvider`).
+    async fn tmdb_box_set(
         tmdb: &TmdbClient,
         name: &str,
         collection_id: Option<i64>,
-        fetch: Fetch,
         language: Option<&str>,
-    ) -> Option<Fetched> {
+    ) -> Option<MetadataResult> {
         let collection_id = if let Some(id) = collection_id {
             id
         } else {
@@ -2410,40 +2509,36 @@ impl LocalProviderManager {
                 .tmdb_id
         };
         let collection = tmdb.collection(collection_id, language).await?;
-        let mut fetched = Fetched::default();
-        if fetch.metadata {
-            fetched.item = Some(BaseItemEntity {
+        Some(MetadataResult {
+            provider_ids: vec![("Tmdb".to_owned(), collection_id.to_string())],
+            ..MetadataResult::of(BaseItemEntity {
                 name: Some(collection.name),
                 overview: collection.overview,
                 ..BaseItemEntity::default()
-            });
-            fetched.provider_ids = vec![("Tmdb".to_owned(), collection_id.to_string())];
-        }
-        Some(fetched)
+            })
+        })
     }
 
-    /// The person arm — port of `TmdbPersonProvider`: the person's TMDB id
-    /// (stored or chosen, else the first name-search hit), and its biography,
-    /// birth and death dates and birthplace under the looked-up `name`. Its
-    /// profile image is `refresh_ordered_images`' (`TmdbPersonImageProvider`),
-    /// which reads the same `/person` response ([`TmdbClient::person_images`]).
-    async fn fetch_person(
+    /// `TmdbPersonProvider`'s answer: the person's TMDB id (the lookup's, else
+    /// the first name-search hit), and its biography, birth and death dates and
+    /// birthplace under the looked-up `name`. Its profile image is
+    /// `refresh_ordered_images`' (`TmdbPersonImageProvider`), which reads the
+    /// same `/person` response ([`TmdbClient::person_images`]).
+    async fn tmdb_person(
         tmdb: &TmdbClient,
         name: &str,
         tmdb_id: Option<i64>,
-        fetch: Fetch,
         language: Option<&str>,
-    ) -> Option<Fetched> {
+    ) -> Option<MetadataResult> {
         let tmdb_id = if let Some(id) = tmdb_id {
             id
         } else {
             tmdb.search_person(name).await.into_iter().next()?.tmdb_id
         };
-        let mut fetched = Fetched::default();
-        if fetch.metadata
-            && let Some(details) = tmdb.person_details_for_language(tmdb_id, language).await
-        {
-            fetched.item = Some(BaseItemEntity {
+        let details = tmdb.person_details_for_language(tmdb_id, language).await?;
+        Some(MetadataResult {
+            provider_ids: vec![("Tmdb".to_owned(), tmdb_id.to_string())],
+            ..MetadataResult::of(BaseItemEntity {
                 // `Name = info.Name`: the name it was looked up by.
                 name: Some(name.to_owned()),
                 overview: details.biography,
@@ -2451,117 +2546,157 @@ impl LocalProviderManager {
                 premiere_date: details.birthday.as_deref().and_then(parse_ymd),
                 end_date: details.deathday.as_deref().and_then(parse_ymd),
                 ..BaseItemEntity::default()
-            });
-            fetched.provider_ids = vec![("Tmdb".to_owned(), tmdb_id.to_string())];
-        }
-        Some(fetched)
+            })
+        })
     }
 
-    /// The season arm — every season provider of the library, in its
-    /// fetcher order (`ExecuteRemoteProviders`, `MetadataService.cs:
-    /// 955-1025`): `TmdbSeasonProvider` and the TVDB plugin's
-    /// `TvdbSeasonProvider`, each answer folded into `temp` by `MergeData(
-    /// result, temp, [], false, false)` (`:1003`), mapped as the scan maps
-    /// them ([`crate::season`]).
+    /// Every enabled remote metadata provider of an item with no file of its
+    /// own, one after the other in the library's order
+    /// ([`metadata_sources`](Self::metadata_sources)), each answer folded into
+    /// `temp` as the library scan folds it ([`RemoteFold`], the port of
+    /// `ExecuteRemoteProviders`): the first answer wins a field, a later one
+    /// fills what is still empty, and the ids an answer brings join the lookup
+    /// the next provider resolves by.
     ///
-    /// Both providers resolve by the SERIES' ids (`SeasonInfo.
-    /// SeriesProviderIds`): the series row's, or — identifying — the chosen
-    /// result's (`ApplySearchResult`, `:272-293`). TheMovieDb's needs the
-    /// series' `Tmdb` id and never searches (`TmdbSeasonProvider.cs:49-56`).
-    /// TheTVDB's needs the series' `Tvdb` id when the season has none of
-    /// its own (below).
-    /// Neither provider declares an `IHasOrder`, so the library's saved
-    /// order ranks them and registration — TheTVDB first, a plugin in
-    /// Jellyfin, whose plugins register before the server's providers
-    /// ([`BUILT_IN_METADATA_FETCHERS`]) — breaks a tie;
-    /// identifying runs the chosen result's provider first (`:876-882`).
-    /// Neither names a `ResultLanguage` here, so the fold's language
-    /// fallback (`:977-999`) never applies to a season: its request carries
-    /// the resolved metadata language. The lookup's own ids are the
-    /// season's, with the ids each answer gathers added (`MergeNewData`,
-    /// `:1004`), and TheTVDB looks the season up by its `Tvdb` id among them
-    /// first, through its series only without one (plugin `v24`, see
-    /// [`crate::season::tvdb_season`]).
+    /// A plugin's metadata source is told what the scan tells it of an item with
+    /// a file: its id, kind, name, year and path, and the ids known at its turn.
+    async fn fetch_remote_metadata(&self, item_id: Uuid, lookup: MetadataLookup<'_>) -> Fetched {
+        let row = lookup.row;
+        let mut sources = self.metadata_sources(row, lookup.library, lookup.prefer);
+        if lookup.target.is_none() {
+            sources.retain(|source| matches!(source, MetadataSource::Dynamic(_)));
+        }
+        if sources.is_empty() {
+            return Fetched::default();
+        }
+        let language = self.preferred_metadata_language(row).await;
+        // A plugin is not told a country, so without a built-in provider to ask
+        // none is read.
+        let country = match lookup.target {
+            Some(_) => self.preferred_metadata_country_code(row).await,
+            None => String::new(),
+        };
+        let mut fold = RemoteFold::new(lookup.own_ids, &language);
+        let mut temp = RemoteAnswer::for_row(row, None).item;
+        for source in sources {
+            let answer = match source {
+                MetadataSource::BuiltIn(name) => {
+                    self.built_in_answer(name, &lookup, &fold.lookup, (&language, &country))
+                        .await
+                }
+                MetadataSource::Dynamic(index) => {
+                    let request = ferrofin_traits::providers::DynamicMetadataLookup {
+                        item_id,
+                        kind: short_kind(row).to_owned(),
+                        name: lookup
+                            .chosen_name
+                            .or(row.name.as_deref())
+                            .unwrap_or_default()
+                            .to_owned(),
+                        production_year: lookup.year,
+                        path: row.path.clone(),
+                        provider_ids: fold.lookup.clone(),
+                    };
+                    ask_dynamic(self.dynamic_providers[index].as_ref(), &request, row).await
+                }
+            };
+            if let Some(answer) = answer {
+                fold.take(&mut temp, answer);
+            }
+        }
+        Fetched {
+            item: fold.result.answered.then_some(temp),
+            provider_ids: fold.result.provider_ids,
+            credits: fold.result.credits,
+        }
+    }
+
+    /// Built-in provider `name`'s answer for the item `lookup` names, by `ids`,
+    /// the lookup's own ids and those the answers before it brought.
     ///
-    /// [`BUILT_IN_METADATA_FETCHERS`]: crate::library_options::BUILT_IN_METADATA_FETCHERS
-    async fn fetch_season_providers(&self, season: SeasonRefresh<'_>) -> Fetched {
-        use crate::library_options::metadata_fetcher_rank;
-        use crate::metadata_merge::{MetadataResult, merge_data, merge_provider_ids};
-        let SeasonRefresh {
-            row,
-            series_ids,
-            own_ids,
-            season_number,
-            library,
-            prefer,
-            fetch,
-        } = season;
-        let global = self.global_metadata_options_for("Season");
-        let enabled =
-            |name: &str| metadata_fetcher_enabled(library, global.as_ref(), "Season", name);
-        let id_of = |key: &str| {
-            provider_id_of_pairs(series_ids, key)
+    /// - A box set or a person: TheMovieDb, by its `Tmdb` id, else its name.
+    /// - A season or an episode resolves by ids, never by a name: TheMovieDb by
+    ///   the series' `Tmdb` id (`TmdbSeasonProvider.cs:49-56`,
+    ///   `TmdbEpisodeProvider.cs:92-97`), OMDb by the series' `Imdb` id and the
+    ///   episode's own, TheTVDB by the item's own `Tvdb` id when `ids` has one
+    ///   (plugin `v24`), else by the series' `Tvdb` id in the series' display
+    ///   order. A missing episode (no path) gets no answer from TheMovieDb or
+    ///   OMDb ([`answers_for_episode`]).
+    ///
+    /// Only OMDb claims an answer language: the others were asked in the item's.
+    async fn built_in_answer(
+        &self,
+        name: &str,
+        lookup: &MetadataLookup<'_>,
+        ids: &[(String, String)],
+        (language, country): (&str, &str),
+    ) -> Option<RemoteAnswer> {
+        let row = lookup.row;
+        let tmdb_language = crate::tmdb::normalize_language(Some(language), Some(country));
+        let tmdb_language = tmdb_language.as_deref();
+        let own_tmdb = provider_id_of_pairs(ids, "Tmdb").and_then(parse_numeric_provider_id);
+        let series_id = |key: &str| {
+            provider_id_of_pairs(lookup.series_ids, key)
                 .and_then(parse_numeric_provider_id)
                 .filter(|id| *id > 0)
         };
-        let tmdb = self.tmdb.as_ref().zip(id_of("Tmdb"));
-        let mut sources: Vec<&'static str> = self
-            .metadata_fetchers("Season")
-            .into_iter()
-            .filter(|name| fetch.metadata && enabled(name))
-            .collect();
-        sources.sort_by_key(|name| metadata_fetcher_rank(library, global.as_ref(), "Season", name));
-        if let Some(prefer) = prefer {
-            sources.sort_by_key(|name| !name.eq_ignore_ascii_case(prefer));
-        }
-        let language = crate::tmdb::normalize_language(
-            Some(&self.preferred_metadata_language(row).await),
-            Some(&self.preferred_metadata_country_code(row).await),
-        );
-        let details = match tmdb {
-            Some((client, id)) if sources.contains(&fetcher_names::TMDB) => {
-                client
-                    .season_details_for_language(id, season_number, language.as_deref())
-                    .await
+        let result = match lookup.target.as_ref()? {
+            RefreshTarget::BoxSet { name } => {
+                let name = lookup.chosen_name.unwrap_or(name);
+                Self::tmdb_box_set(self.tmdb.as_ref()?, name, own_tmdb, tmdb_language).await?
             }
-            _ => None,
-        };
-        let mut lookup: Vec<(String, String)> = own_ids.to_vec();
-        let mut fetched = Fetched::default();
-        let mut temp = MetadataResult::of(BaseItemEntity::default());
-        let mut answered = false;
-        for name in sources {
-            let answer = if name == fetcher_names::TMDB {
-                match (&details, self.tmdb.as_ref()) {
-                    (Some(details), Some(client)) => Some(crate::season::tmdb_answer(
-                        details,
-                        season_number,
-                        client.import_season_name().await,
-                    )),
-                    _ => None,
+            RefreshTarget::Person { name } => {
+                let name = lookup.chosen_name.unwrap_or(name);
+                Self::tmdb_person(self.tmdb.as_ref()?, name, own_tmdb, tmdb_language).await?
+            }
+            &RefreshTarget::Season { season_number, .. } if name == fetcher_names::TMDB => {
+                let (client, series) = self.tmdb.as_ref().zip(series_id("Tmdb"))?;
+                let details = client
+                    .season_details_for_language(series, season_number, tmdb_language)
+                    .await?;
+                crate::season::tmdb_answer(
+                    &details,
+                    season_number,
+                    client.import_season_name().await,
+                )
+            }
+            &RefreshTarget::Season { season_number, .. } => {
+                self.tvdb_season(row, (ids, series_id("Tvdb")), season_number)
+                    .await?
+            }
+            &RefreshTarget::Episode {
+                season_number,
+                episode_number,
+                ..
+            } => {
+                if !answers_for_episode(row, name) {
+                    return None;
                 }
-            } else {
-                self.tvdb_season(row, (&lookup, id_of("Tvdb")), season_number)
+                let numbers = (season_number, episode_number);
+                let answer = if name == fetcher_names::TMDB {
+                    self.tmdb_episode(
+                        (row, series_id("Tmdb")),
+                        season_number,
+                        (episode_number, crate::episode::lookup_range_end(row)),
+                        tmdb_language,
+                    )
                     .await
-            };
-            let Some(answer) = answer else { continue };
-            merge_data(
-                &MetadataResult::of(answer.item),
-                &mut temp,
-                &[],
-                false,
-                false,
-            );
-            temp.provider_ids = merge_provider_ids(&answer.provider_ids, &temp.provider_ids, false);
-            lookup = merge_provider_ids(&temp.provider_ids, &lookup, false);
-            fetched.credits.push(answer.people);
-            answered = true;
-        }
-        if answered {
-            fetched.item = Some(temp.item);
-            fetched.provider_ids = temp.provider_ids;
-        }
-        fetched
+                } else if name == fetcher_names::OMDB {
+                    self.omdb_episode(
+                        provider_id_of_pairs(lookup.series_ids, "Imdb"),
+                        provider_id_of_pairs(ids, "Imdb"),
+                        numbers,
+                        (language, country),
+                    )
+                    .await
+                } else {
+                    self.tvdb_episode(row, (ids, series_id("Tvdb")), numbers, language)
+                        .await
+                }?;
+                return Some(RemoteAnswer::of_result(row, answer.result, answer.language));
+            }
+        };
+        Some(RemoteAnswer::of_result(row, result, None))
     }
 
     /// `TvdbSeasonProvider`'s answer for a path-less season (plugin `v24`):
@@ -2573,7 +2708,7 @@ impl LocalProviderManager {
         row: &BaseItemEntity,
         (ids, series_tvdb_id): (&[(String, String)], Option<i64>),
         season_number: i32,
-    ) -> Option<crate::metadata_merge::MetadataResult> {
+    ) -> Option<MetadataResult> {
         let client = self.tvdb.as_ref()?;
         let own_id = crate::tvdb::own_tvdb_id(ids)?;
         if own_id == 0 && series_tvdb_id.is_none() {
@@ -2604,129 +2739,6 @@ impl LocalProviderManager {
         self.localization.as_ref().map_or_else(Vec::new, |l| {
             crate::tvdb::three_letter_language_names(&l.get_cultures(), language)
         })
-    }
-
-    /// Every episode provider for an episode with no file of its own —
-    /// `TmdbEpisodeProvider`, `OmdbEpisodeProvider` and the TVDB plugin's
-    /// `TvdbEpisodeProvider`, those the library has enabled, in its provider
-    /// order — as `ExecuteRemoteProviders` folds them
-    /// (`MetadataService.cs:955-1025`).
-    ///
-    /// A missing episode (no path) gets no answer from TheMovieDb or OMDb, so
-    /// only TheTVDB is asked ([`answers_for_episode`]); one with a remote path,
-    /// or a path outside every library, is asked of all three.
-    ///
-    /// Each provider resolves by ids, never by its name: TheMovieDb by the
-    /// series' `Tmdb` id (`TmdbEpisodeProvider.cs:92-97`, no search), OMDb by
-    /// its `Imdb` id and the episode's own, TheTVDB by the episode's own `Tvdb`
-    /// id when the lookup has one (plugin `v24`), else by the series' `Tvdb` id
-    /// in the series' display order. An answer folds into `temp` as the scan
-    /// folds it: an answer in the preferred language with an overview drops
-    /// one an earlier answer in another language supplied (and one in another
-    /// language marks the overview it is first to supply as a fallback), the
-    /// fields fill only where `temp` is empty, and the ids it gathered join the
-    /// lookup the providers after it resolve by (OMDb finds the episode's own
-    /// `Imdb` id there, TheTVDB its `Tvdb` id). Each answer's credits are kept
-    /// to be folded as the scan folds them.
-    async fn fetch_episode_providers(&self, episode: EpisodeRefresh<'_>) -> Fetched {
-        use crate::library_options::metadata_fetcher_rank;
-        use crate::metadata_merge::{MetadataResult, merge_data, merge_provider_ids};
-        let EpisodeRefresh {
-            row,
-            series_ids,
-            own_ids,
-            season_number,
-            episode_number,
-            library,
-            prefer,
-            fetch,
-        } = episode;
-        let global = self.global_metadata_options_for("Episode");
-        let enabled =
-            |name: &str| metadata_fetcher_enabled(library, global.as_ref(), "Episode", name);
-        let series_id_of = |key: &str| {
-            provider_id_of_pairs(series_ids, key)
-                .and_then(parse_numeric_provider_id)
-                .filter(|id| *id > 0)
-        };
-        let mut sources: Vec<&'static str> = self
-            .metadata_fetchers("Episode")
-            .into_iter()
-            .filter(|name| fetch.metadata && enabled(name) && answers_for_episode(row, name))
-            .collect();
-        sources
-            .sort_by_key(|name| metadata_fetcher_rank(library, global.as_ref(), "Episode", name));
-        if let Some(prefer) = prefer {
-            sources.sort_by_key(|name| !name.eq_ignore_ascii_case(prefer));
-        }
-        let language = self.preferred_metadata_language(row).await;
-        let country = self.preferred_metadata_country_code(row).await;
-        let tmdb_language = crate::tmdb::normalize_language(Some(&language), Some(&country));
-        let mut lookup: Vec<(String, String)> = own_ids.to_vec();
-        let mut fetched = Fetched::default();
-        let mut temp = MetadataResult::of(BaseItemEntity::default());
-        let mut overview_is_fallback = false;
-        let mut answered = false;
-        for name in sources {
-            let answer = if name == fetcher_names::TMDB {
-                self.tmdb_episode(
-                    (row, series_id_of("Tmdb")),
-                    season_number,
-                    (episode_number, crate::episode::lookup_range_end(row)),
-                    tmdb_language.as_deref(),
-                )
-                .await
-            } else if name == fetcher_names::OMDB {
-                self.omdb_episode(
-                    provider_id_of_pairs(series_ids, "Imdb"),
-                    provider_id_of_pairs(&lookup, "Imdb"),
-                    (season_number, episode_number),
-                    (&language, &country),
-                )
-                .await
-            } else {
-                self.tvdb_episode(
-                    row,
-                    (&lookup, series_id_of("Tvdb")),
-                    (season_number, episode_number),
-                    &language,
-                )
-                .await
-            };
-            let Some(answer) = answer else { continue };
-            let has_overview = answer
-                .result
-                .item
-                .overview
-                .as_deref()
-                .is_some_and(|text| !text.is_empty());
-            if crate::metadata_merge::matches_preferred_language(answer.language, &language) {
-                if overview_is_fallback && has_overview {
-                    temp.item.overview = None;
-                    overview_is_fallback = false;
-                }
-            } else {
-                overview_is_fallback |=
-                    temp.item.overview.as_deref().is_none_or(str::is_empty) && has_overview;
-            }
-            merge_data(
-                &MetadataResult::of(answer.result.item),
-                &mut temp,
-                &[],
-                false,
-                false,
-            );
-            temp.provider_ids =
-                merge_provider_ids(&answer.result.provider_ids, &temp.provider_ids, false);
-            lookup = merge_provider_ids(&temp.provider_ids, &lookup, false);
-            fetched.credits.push(answer.result.people);
-            answered = true;
-        }
-        if answered {
-            fetched.item = Some(temp.item);
-            fetched.provider_ids = temp.provider_ids;
-        }
-        fetched
     }
 
     /// `OmdbEpisodeProvider`'s answer: the episode's entry in its series' season
@@ -2864,35 +2876,6 @@ impl LocalProviderManager {
         ))
     }
 
-    /// Runs the provider arm `target` names, the way the chosen Identify
-    /// result or the item's own ids pin it.
-    async fn fetch_target(
-        &self,
-        tmdb: &Arc<TmdbClient>,
-        target: RefreshTarget,
-        provider_ids: &[(String, String)],
-        chosen_name: Option<&str>,
-        fetch: Fetch,
-        language: Option<&str>,
-    ) -> Option<Fetched> {
-        let tmdb_id =
-            provider_id_of_pairs(provider_ids, "Tmdb").and_then(parse_numeric_provider_id);
-        match target {
-            RefreshTarget::BoxSet { name } => {
-                Self::fetch_box_set(tmdb, chosen_name.unwrap_or(&name), tmdb_id, fetch, language)
-                    .await
-            }
-            RefreshTarget::Person { name } => {
-                Self::fetch_person(tmdb, chosen_name.unwrap_or(&name), tmdb_id, fetch, language)
-                    .await
-            }
-            // The season and episode arms run every provider of their kind;
-            // `refresh_item` routes them to `fetch_season_providers` and
-            // `fetch_episode_providers`.
-            RefreshTarget::Season { .. } | RefreshTarget::Episode { .. } => None,
-        }
-    }
-
     /// The image types `item_id` already has — what a refresh that fills only
     /// the missing ones ([`ImageFetch::MissingOnly`]) leaves alone. Unknown
     /// (no store, or a failed read) counts every type as present, so nothing
@@ -2909,6 +2892,36 @@ impl LocalProviderManager {
         }
     }
 
+    /// Makes `edit`'s change to the item's stored images. An image list saved
+    /// between the read and the write is not overwritten: `edit` runs again on
+    /// the rows as they are then. Returns whether the rows were saved.
+    async fn edit_stored_images(
+        &self,
+        item_id: Uuid,
+        mut edit: impl FnMut(&mut Vec<ItemImageInfo>) + Send,
+    ) -> Result<bool, ServiceError> {
+        let Some(store) = &self.image_store else {
+            return Ok(false);
+        };
+        loop {
+            let Some(stored) = self.stored_images(item_id).await else {
+                return Ok(false);
+            };
+            let mut images = stored.clone();
+            edit(&mut images);
+            if images == stored {
+                return Ok(false);
+            }
+            if store
+                .save_item_images_if_unchanged(item_id, &stored, &images)
+                .await?
+            {
+                return Ok(true);
+            }
+            tracing::debug!(%item_id, "the item's images changed before the save; starting over");
+        }
+    }
+
     /// The refresh behind [`refresh_full_item`](ProviderManager::refresh_full_item)
     /// / [`refresh_single_item`](ProviderManager::refresh_single_item), for the
     /// items the library scan does not refresh: the ones with no file of their
@@ -2918,8 +2931,8 @@ impl LocalProviderManager {
     /// probe, the NFO and every metadata provider.
     ///
     /// The port of `MetadataService.RefreshMetadata` for those kinds: the
-    /// providers the item's kind has — TMDB's, and for a season every season
-    /// provider in the library's order ([`fetch_season_providers`]) — are
+    /// providers of the item's kind, built-in and plugin, in the library's
+    /// order ([`fetch_remote_metadata`]), are
     /// resolved by the item's own or the chosen ids, their result merged
     /// onto the stored row by `RefreshWithProviders`' rule
     /// ([`merge_refresh`](crate::metadata_merge::merge_refresh), shared with
@@ -2941,7 +2954,7 @@ impl LocalProviderManager {
     /// the result only as `ApplySearchResult` hands it on: a season's or an
     /// episode's series ids, its own left as stored.
     ///
-    /// [`fetch_season_providers`]: Self::fetch_season_providers
+    /// [`fetch_remote_metadata`]: Self::fetch_remote_metadata
     // One gate-fetch-merge-save sequence, read top to bottom.
     #[allow(clippy::too_many_lines)]
     async fn refresh_item(
@@ -2951,9 +2964,7 @@ impl LocalProviderManager {
         identified: bool,
         replay: Option<RefreshReplay>,
     ) -> Result<ItemUpdateType, ServiceError> {
-        use crate::metadata_merge::{
-            MetadataResult, RefreshAnswers, RefreshMerge, supports_people,
-        };
+        use crate::metadata_merge::{RefreshAnswers, RefreshMerge, supports_people};
         // The item's metadata lock. A first pass takes it only after its
         // fetches, to read the row again before it saves, so an edit never
         // waits for a provider; a pass merging onto a changed row fetches
@@ -2989,14 +3000,19 @@ impl LocalProviderManager {
             store.replace_provider_ids(item_id, &chosen_ids).await?;
         }
         // The item store comes with the TMDB client (`with_remote_images`):
-        // without it there is no remote provider to run — nothing to fetch
-        // (faithful: Jellyfin with no metadata plugins leaves the item
-        // unchanged).
+        // without it there is no row to refresh.
         let Some(items) = &self.items else {
             return Ok(ItemUpdateType::None);
         };
         let Some(stored) = items.retrieve_item(item_id).await? else {
             return Err(ServiceError::not_found(format!("item {item_id}")));
+        };
+        // The images this refresh may replace: one stored from here on is an
+        // upload, which it keeps ([`replaceable`]).
+        let mut images_at_start = if replay.is_none() {
+            self.stored_images(item_id).await.unwrap_or_default()
+        } else {
+            Vec::new()
         };
         // `if (refreshOptions.RemoveOldMetadata &&
         // refreshOptions.ReplaceAllImages) ImageProvider.RemoveImages(item)`
@@ -3007,7 +3023,9 @@ impl LocalProviderManager {
             None => {
                 options.remove_old_metadata
                     && options.replace_all_images
-                    && self.remove_own_images(item_id, &stored).await?
+                    && self
+                        .remove_own_images(item_id, &stored, &images_at_start)
+                        .await?
             }
         };
         // The item's `LockedFields`: the merge leaves them as stored.
@@ -3045,7 +3063,10 @@ impl LocalProviderManager {
         } else if saves_local_and_replaces {
             (false, false)
         } else {
-            match self.validate_virtual_season_images(item_id, &stored).await {
+            match self
+                .validate_virtual_season_images(item_id, &stored, &mut images_at_start)
+                .await
+            {
                 Ok(saved) => (saved, false),
                 Err(err) => {
                     tracing::warn!(%item_id, %err, "could not validate the item's local images");
@@ -3110,20 +3131,19 @@ impl LocalProviderManager {
                 && plan.remote_images != ImageFetch::None
                 && wants_fetch(gated.image_refresh_mode),
         };
-        // A child is looked up by its own name and year, never the chosen
-        // result's (the first divergence of the `metadata-refresh` row).
-        let chosen_name = options
+        // The result whose name and year the item is looked up by. A season or
+        // an episode is looked up by its own, as the result is its series'
+        // (`ApplySearchResult`), and so is any other child of an identified
+        // item (a divergence of the `metadata-refresh` row).
+        let series_child = matches!(short_kind(&stored), "Season" | "Episode");
+        let chosen = options
             .search_result
             .as_ref()
-            .filter(|_| identified)
+            .filter(|_| identified && !series_child);
+        let chosen_name = chosen
             .and_then(|r| r.name.as_deref())
             .map(str::trim)
             .filter(|n| !n.is_empty());
-        let target = if fetch.metadata && replay.is_none() {
-            self.resolve_refresh_target(items, &stored).await?
-        } else {
-            None
-        };
         // `ApplySearchResult` (`MetadataService.cs:272-293`) clears an
         // identified season's or episode's own ids whenever the item has a
         // provider (`providers.Count > 0`): the lookup's `ProviderIds` are the
@@ -3141,99 +3161,52 @@ impl LocalProviderManager {
         // The fetch, with its provider failures counted: a provider that
         // failed keeps the refresh from being stamped, one that found nothing
         // does not (owner decision D1, `RefreshResult.Failures`).
-        let (fetched, failures) = match target {
-            Some(RefreshTarget::Season {
-                series_id,
-                season_number,
-                ..
-            }) => {
-                // `ApplySearchResult` (`MetadataService.cs:272-293`): an
-                // identified season looks up by the chosen result's ids as
-                // its SERIES' ids and has none of its own.
-                let (series_ids, own_ids) = match (&options.search_result, series_id) {
-                    (Some(_), _) => (chosen_ids.clone(), Vec::new()),
-                    (None, Some(series)) => {
-                        (self.stored_provider_ids(series).await, stored_ids.clone())
-                    }
-                    (None, None) => (Vec::new(), stored_ids.clone()),
+        let (fetched, failures) = if fetch.metadata && replay.is_none() {
+            let target = self.resolve_refresh_target(items, &stored).await?;
+            // `ApplySearchResult`: an identified season or episode looks up by
+            // the chosen result's ids as its SERIES' ids and has none of its own.
+            let (series_ids, own_ids) = if !series_child {
+                (Vec::new(), stored_ids.clone())
+            } else if options.search_result.is_some() {
+                (chosen_ids.clone(), Vec::new())
+            } else {
+                let series_ids = match target.as_ref().and_then(RefreshTarget::series_id) {
+                    Some(series) => self.stored_provider_ids(series).await,
+                    None => Vec::new(),
                 };
-                let season = SeasonRefresh {
-                    row: &stored,
-                    series_ids: &series_ids,
-                    own_ids: &own_ids,
-                    season_number,
-                    library: library.as_ref(),
-                    prefer: options
-                        .search_result
-                        .as_ref()
-                        .and_then(|r| r.search_provider_name.as_deref()),
-                    fetch,
-                };
-                // Boxed: the fold's future carries both providers' state
-                // (`clippy::large_futures`).
-                let (fetched, failures) = crate::rate_limit::count_request_failures(Box::pin(
-                    self.fetch_season_providers(season),
-                ))
-                .await;
-                (Some(fetched), failures)
-            }
-            Some(RefreshTarget::Episode {
-                series_id,
-                season_number,
-                episode_number,
-            }) => {
-                // `ApplySearchResult`: an identified episode looks up by the
-                // chosen result's ids as its SERIES' ids and has none of its own.
-                let (series_ids, own_ids) = match (&options.search_result, series_id) {
-                    (Some(_), _) => (chosen_ids.clone(), Vec::new()),
-                    (None, Some(series)) => {
-                        (self.stored_provider_ids(series).await, stored_ids.clone())
-                    }
-                    (None, None) => (Vec::new(), stored_ids.clone()),
-                };
-                let episode = EpisodeRefresh {
-                    row: &stored,
-                    series_ids: &series_ids,
-                    own_ids: &own_ids,
-                    season_number,
-                    episode_number,
-                    library: library.as_ref(),
-                    prefer: options
-                        .search_result
-                        .as_ref()
-                        .and_then(|r| r.search_provider_name.as_deref()),
-                    fetch,
-                };
-                let (fetched, failures) = crate::rate_limit::count_request_failures(Box::pin(
-                    self.fetch_episode_providers(episode),
-                ))
-                .await;
-                (Some(fetched), failures)
-            }
-            Some(target) => match &self.tmdb {
-                Some(tmdb) => {
-                    let language = crate::tmdb::normalize_language(
-                        Some(&self.preferred_metadata_language(&stored).await),
-                        Some(&self.preferred_metadata_country_code(&stored).await),
-                    );
-                    crate::rate_limit::count_request_failures(self.fetch_target(
-                        tmdb,
-                        target,
-                        &stored_ids,
-                        chosen_name,
-                        fetch,
-                        language.as_deref(),
-                    ))
-                    .await
-                }
-                None => (None, 0),
-            },
-            None => (None, 0),
+                (series_ids, stored_ids.clone())
+            };
+            let lookup = MetadataLookup {
+                row: &stored,
+                target,
+                chosen_name,
+                year: match chosen {
+                    Some(result) => result.production_year,
+                    None => stored
+                        .production_year
+                        .and_then(|year| i32::try_from(year).ok()),
+                },
+                series_ids: &series_ids,
+                own_ids: &own_ids,
+                library: library.as_ref(),
+                prefer: options
+                    .search_result
+                    .as_ref()
+                    .and_then(|result| result.search_provider_name.as_deref()),
+            };
+            // Boxed: the fold's future carries every provider's state
+            // (`clippy::large_futures`).
+            crate::rate_limit::count_request_failures(Box::pin(
+                self.fetch_remote_metadata(item_id, lookup),
+            ))
+            .await
+        } else {
+            (Fetched::default(), 0)
         };
         // A pass merging onto a changed row takes the first pass's answers.
         let (fetched, fetch_failures) = match &replay {
             Some(replay) => (replay.fetched.clone(), replay.fetch_failures),
-            None => (fetched.unwrap_or_default(), failures),
+            None => (fetched, failures),
         };
         let answers = replay.is_none().then(|| fetched.clone());
         let mut failures = fetch_failures + u32::from(local_images_failed);
@@ -3362,7 +3335,7 @@ impl LocalProviderManager {
         // keeps the stored ones. A locked item and a `Cast` lock keep them
         // too (`MetadataService.cs:1235`), and a kind without people never
         // saves any (`SaveItemAsync`, `:320`): a `playlist.xml`'s are dropped.
-        let credits = if stored.is_locked
+        let mut credits = if stored.is_locked
             || locked_fields.contains(&MetadataField::Cast)
             || !supports_people(BaseItemKind::from_stored_type_name(&stored.type_))
         {
@@ -3370,7 +3343,7 @@ impl LocalProviderManager {
         } else {
             crate::metadata_merge::pass_credits(local_people, &fetched.credits, merge.keep_existing)
         };
-        let merged = match (local, fetched.item) {
+        let mut merged = match (local, fetched.item) {
             // `RefreshWithProviders` with a local result: `temp` starts with
             // the item's path, ids, `ParentIndexNumber` and preferred
             // language and country (`MetadataService.cs:790-795`), takes the
@@ -3456,6 +3429,18 @@ impl LocalProviderManager {
         }
         crate::season::apply_zero_display_name(&mut row, &locked_fields, library.as_ref());
         crate::metadata_merge::settle_sort_name(&mut row);
+        let mut left_out = Vec::new();
+        let store = self.image_store.as_ref();
+        if let Some(limit) = store.and_then(|store| store.indexed_text_limit()) {
+            let file = FileNames {
+                title: stored.name.as_deref(),
+                album: stored.album.as_deref(),
+            };
+            left_out = long_text::leave_out(limit, &mut row, credits.as_mut(), file);
+            if long_text::leave_out_ids(limit, &mut merged.provider_ids) {
+                left_out.push("ProviderIds");
+            }
+        }
         // `RefreshWithProviders`' custom providers, after the merge
         // (`MetadataService.cs:922-925`): a genre's, music genre's or
         // playlist's generated Primary (`BaseDynamicImageProvider`). As an
@@ -3483,6 +3468,16 @@ impl LocalProviderManager {
             }
             _ => false,
         };
+        // The Primary just drawn is this refresh's own, no upload.
+        if generated {
+            images_at_start.extend(
+                self.stored_images(item_id)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|image| image.image_type == ImageType::Primary),
+            );
+        }
         let image_saved = if replay.is_none() && fetch.images && self.image_store.is_some() {
             let (saved, image_failures) = Box::pin(crate::rate_limit::count_request_failures(
                 self.refresh_ordered_images(
@@ -3494,6 +3489,7 @@ impl LocalProviderManager {
                         .search_result
                         .as_ref()
                         .and_then(|r| r.search_provider_name.as_deref()),
+                    &images_at_start,
                 ),
             ))
             .await;
@@ -3580,6 +3576,10 @@ impl LocalProviderManager {
                 row.date_last_refreshed = Some(Utc::now());
             }
             restat_directory(&mut row).await;
+            if !left_out.is_empty() {
+                let (path, fields) = (row.path.as_deref(), left_out.join(", "));
+                tracing::warn!(%item_id, path, fields, "texts too long for PostgreSQL were left out");
+            }
             store.save_items(std::slice::from_ref(&row)).await?;
             // Re-derive the by-name index from the row that was just written:
             // C# `BaseItemRepository.SaveItems` saves the row and then
@@ -3745,15 +3745,15 @@ impl LocalProviderManager {
     ///
     /// The measuring reads files, so the rows are read again before they are
     /// written, and only the measured and dropped ones still as they were read
-    /// change: an image saved before that second read stays. Returns whether
-    /// the rows were saved.
+    /// change: an image saved meanwhile stays. Returns whether the rows were
+    /// saved.
     async fn update_images(
         &self,
         item_id: Uuid,
         update_type: ItemUpdateType,
     ) -> Result<bool, ServiceError> {
         use crate::image_metadata::{fill_image_metadata, image_needs_refresh};
-        let (Some(processor), Some(store)) = (&self.image_processor, &self.image_store) else {
+        let Some(processor) = &self.image_processor else {
             return Ok(false);
         };
         let force = matches!(
@@ -3812,55 +3812,62 @@ impl LocalProviderManager {
         }
         // A row saved meanwhile, or changed since it was read, is not one
         // measured here: it stays as it is now.
-        let Some(stored) = self.stored_images(item_id).await else {
-            return Ok(false);
-        };
-        let images: Vec<ItemImageInfo> = stored
-            .iter()
-            .filter_map(|row| {
-                changes
-                    .iter()
-                    .find(|(original, _)| original == row)
-                    .map_or_else(|| Some(row.clone()), |(_, new)| new.clone())
-            })
-            .collect();
-        if images == stored {
-            return Ok(false);
-        }
-        store.save_item_images(item_id, &images).await?;
-        Ok(true)
+        self.edit_stored_images(item_id, |images| {
+            images.retain_mut(
+                |row| match changes.iter().find(|(original, _)| original == row) {
+                    Some((_, Some(measured))) => {
+                        row.clone_from(measured);
+                        true
+                    }
+                    Some((_, None)) => false,
+                    None => true,
+                },
+            );
+        })
+        .await
     }
 
     /// [`remove_images`](crate::local_images::remove_images) over the item's
     /// stored images in its own metadata folders, and beside it when its art
     /// is saved there, the rows it removed saved at once so the providers
-    /// after it see them gone. Returns whether any image was removed.
+    /// after it see them gone. An image uploaded since the refresh started
+    /// (not in `at_start`) stays. Returns whether any image was removed.
     async fn remove_own_images(
         &self,
         item_id: Uuid,
         row: &BaseItemEntity,
+        at_start: &[ItemImageInfo],
     ) -> Result<bool, ServiceError> {
-        let (Some(store), Some(root)) = (&self.image_store, &self.metadata_dir) else {
+        let Some(root) = &self.metadata_dir else {
             return Ok(false);
         };
-        let Some(mut images) = self.stored_images(item_id).await.filter(|i| !i.is_empty()) else {
+        if at_start.is_empty() {
             return Ok(false);
-        };
+        }
         let folders = crate::local_images::internal_metadata_dirs(&root.resolve(), item_id);
         let beside = match &self.image_saver {
             Some(saver) => saver.beside_art(row).await?,
             None => None,
         };
-        if !crate::local_images::remove_images(
-            &mut images,
-            &folders,
-            &item_id.to_string(),
-            beside.as_ref(),
-        ) {
-            return Ok(false);
-        }
-        store.save_item_images(item_id, &images).await?;
-        Ok(true)
+        // An upload may be writing over one of these files.
+        let _metadata = self.lock_item_metadata(item_id).await;
+        // Kept across a second run: the image list may have dropped the rows
+        // of the files the first one deleted.
+        let mut removed = false;
+        self.edit_stored_images(item_id, |images| {
+            let uploaded: Vec<_> = images
+                .extract_if(.., |image| !replaceable(image, at_start))
+                .collect();
+            removed |= crate::local_images::remove_images(
+                images,
+                &folders,
+                &item_id.to_string(),
+                beside.as_ref(),
+            );
+            images.extend(uploaded);
+        })
+        .await?;
+        Ok(removed)
     }
 
     /// `ImageProvider.ValidateImages` for a season with no folder of its own:
@@ -3869,12 +3876,14 @@ impl LocalProviderManager {
     /// `PopulateSeasonImagesFromSeriesFolder`). What it finds merges onto the
     /// stored images by `MergeImages`' rule, as the library scan merges a
     /// season's. `CanRefreshImages` enables every `ILocalImageProvider` before
-    /// the lock and the fetcher checkboxes, so neither gates it. Returns
-    /// whether the images were saved.
+    /// the lock and the fetcher checkboxes, so neither gates it. What it adds
+    /// or changes joins the images the item had `at_start`: it is no upload.
+    /// Returns whether the images were saved.
     async fn validate_virtual_season_images(
         &self,
         item_id: Uuid,
         row: &BaseItemEntity,
+        at_start: &mut Vec<ItemImageInfo>,
     ) -> Result<bool, ServiceError> {
         use crate::local_images::{
             FsDirectoryService, ImageItem, LocalImageProvider, local_image_infos,
@@ -3885,7 +3894,7 @@ impl LocalProviderManager {
         {
             return Ok(false);
         }
-        let (Some(items), Some(store)) = (&self.items, &self.image_store) else {
+        let Some(items) = &self.items else {
             return Ok(false);
         };
         let Some(series_id) = row
@@ -3915,18 +3924,20 @@ impl LocalProviderManager {
         if found.is_empty() {
             return Ok(false);
         }
-        let Some(mut images) = self.stored_images(item_id).await else {
-            return Ok(false);
-        };
-        if !merge_local_images(&mut images, &found) {
-            return Ok(false);
-        }
-        store.save_item_images(item_id, &images).await?;
-        Ok(true)
+        self.edit_stored_images(item_id, |images| {
+            let before = images.clone();
+            merge_local_images(images, &found);
+            let merged = images.iter().filter(|image| !before.contains(image));
+            at_start.extend(merged.cloned());
+        })
+        .await
     }
 
     /// Remote and dynamic image providers share one ordered acquisition pass,
-    /// an Identify's chosen provider (`identified_by`) first.
+    /// an Identify's chosen provider (`identified_by`) first. `at_start` is
+    /// what the item had when its refresh started, the images "Replace all
+    /// images" replaces ([`replaceable`]). Returns whether the item's images
+    /// changed.
     async fn refresh_ordered_images(
         &self,
         item_id: Uuid,
@@ -3934,6 +3945,7 @@ impl LocalProviderManager {
         ids: &[(String, String)],
         fetch: ImageFetch,
         identified_by: Option<&str>,
+        at_start: &[ItemImageInfo],
     ) -> Result<bool, ServiceError> {
         let kind = short_kind(row);
         let library = self.library_options_for(row).await;
@@ -3942,17 +3954,17 @@ impl LocalProviderManager {
             return Ok(false);
         };
         let preferences = crate::image_policy::ImageAcquisitionPolicy::new(library.as_ref(), kind);
-        let mut images = if fetch == ImageFetch::MissingOnly {
-            stored.clone()
-        } else {
-            Vec::new()
-        };
+        // What fills a type's slots already.
+        let kept: Vec<_> = stored
+            .into_iter()
+            .filter(|image| fetch != ImageFetch::All || !replaceable(image, at_start))
+            .collect();
         let remote_sources = self.image_sources_for(row);
         let mut sources: Vec<(
             &str,
             Option<&dyn ferrofin_traits::providers::DynamicMetadataProvider>,
         )> = self
-            .dynamic_image_providers
+            .dynamic_providers
             .iter()
             .filter(|p| p.library_gated())
             .map(|p| (p.name(), Some(p.as_ref())))
@@ -3983,15 +3995,13 @@ impl LocalProviderManager {
             path: row.path.clone(),
             provider_ids: ids.to_vec(),
         };
-        let mut saved = false;
+        let mut acquired = Vec::new();
         // One provider at a time, as `ItemImageProvider.RefreshImages`: each
-        // reads `images` as the earlier ones left it, to skip a provider whose
-        // slots are filled and to stop downloading at each type's limit.
+        // reads `acquired` as the earlier ones left it, to skip a provider
+        // whose slots are filled and to stop downloading at each type's limit.
         for (name, dynamic) in sources {
             if let Some(provider) = dynamic {
-                saved |= self
-                    .refresh_plugin_images(item_id, &lookup, provider, preferences, &mut images)
-                    .await;
+                fetch_plugin_images(&lookup, provider, preferences, &kept, &mut acquired).await;
             } else {
                 if fetch != ImageFetch::All
                     && remote_sources
@@ -3999,11 +4009,7 @@ impl LocalProviderManager {
                         .find(|source| source.name() == name)
                         .is_none_or(|source| {
                             !source.supported_images().iter().any(|kind| {
-                                images
-                                    .iter()
-                                    .filter(|image| image.image_type == *kind)
-                                    .count()
-                                    < preferences.limit(*kind)
+                                filled_slots(*kind, &kept, &acquired) < preferences.limit(*kind)
                             })
                         })
                 {
@@ -4016,165 +4022,186 @@ impl LocalProviderManager {
                     ..Default::default()
                 };
                 let candidates = self.available_images_for(row, ids, &query).await?;
-                saved |= self
-                    .download_candidate_images(
-                        item_id,
-                        kind,
-                        candidates,
-                        preferences,
-                        &mut images,
-                        fetch == ImageFetch::All,
-                    )
-                    .await;
+                download_candidate_images(
+                    candidates,
+                    preferences,
+                    &kept,
+                    &mut acquired,
+                    fetch == ImageFetch::All,
+                )
+                .await;
             }
         }
-        if saved {
-            self.persist_acquired_images(item_id, row, &mut images, &stored, fetch)
-                .await?;
+        if acquired.is_empty() {
+            return Ok(false);
         }
-        Ok(saved)
+        self.persist_acquired_images(item_id, row, acquired, at_start, preferences, fetch)
+            .await
     }
 
+    /// Saves what a refresh acquired onto the item's images as they are now,
+    /// not as the refresh read them before its downloads. An image uploaded
+    /// meanwhile stays: it fills its type's slot, so the acquired one it meets
+    /// is dropped, and only the images the item had `at_start` are replaced
+    /// ([`ImageFetch::All`]). Returns whether the item's images changed.
     async fn persist_acquired_images(
         &self,
         item_id: Uuid,
         row: &BaseItemEntity,
-        images: &mut Vec<ItemImageInfo>,
-        stored: &[ItemImageInfo],
+        acquired: Vec<AcquiredImage>,
+        at_start: &[ItemImageInfo],
+        policy: crate::image_policy::ImageAcquisitionPolicy<'_>,
         fetch: ImageFetch,
-    ) -> Result<(), ServiceError> {
-        let acquired: std::collections::HashSet<_> =
-            images.iter().map(|image| image.image_type).collect();
-        if fetch == ImageFetch::All {
-            images.extend(
-                stored
-                    .iter()
-                    .filter(|image| !acquired.contains(&image.image_type))
-                    .cloned(),
-            );
+    ) -> Result<bool, ServiceError> {
+        // An upload holds it from its read of the images to its save, so no
+        // file is written or deleted under one.
+        let _metadata = self.lock_item_metadata(item_id).await;
+        let Some(stored) = self.stored_images(item_id).await else {
+            return Ok(false);
+        };
+        let outdated = |image: &ItemImageInfo, types: &[ImageType]| {
+            fetch == ImageFetch::All
+                && types.contains(&image.image_type)
+                && replaceable(image, at_start)
+        };
+        let wanted: Vec<_> = acquired.iter().map(|image| image.image_type).collect();
+        // The types this refresh settled, by an image of its own or an upload.
+        let mut types = Vec::new();
+        let mut new: Vec<ItemImageInfo> = Vec::new();
+        for image in acquired {
+            let kind = image.image_type;
+            let filled = stored
+                .iter()
+                .filter(|image| !outdated(image, &wanted))
+                .chain(&new)
+                .filter(|image| image.image_type == kind)
+                .count();
+            if filled < policy.limit(kind) {
+                match self
+                    .write_acquired_image(item_id, short_kind(row), image)
+                    .await
+                {
+                    Ok(image) => new.push(image),
+                    Err(err) => {
+                        tracing::warn!(%err, %item_id, "failed to save acquired artwork");
+                        continue;
+                    }
+                }
+            }
+            types.push(kind);
         }
+        let (replaced, kept): (Vec<_>, Vec<_>) = stored
+            .into_iter()
+            .partition(|image| outdated(image, &types));
+        let kept_count = kept.len();
+        let mut images = kept.clone();
+        images.extend(new);
         let published = if let (Some(saver), Some(items)) = (&self.image_saver, &self.items)
             && let Some(mut owner) = items.retrieve_item(item_id).await?
         {
             // At the path this refresh gives the item: `BeforeMetadataRefresh`
             // may have moved a by-name item, and its art goes beside it there.
             owner.path.clone_from(&row.path);
-            saver.save_all(&owner, images, stored).await
+            // The saver deletes the previous image at a new one's index of its
+            // type. With the kept images first in both lists, that is always a
+            // replaced one.
+            let mut previous = kept;
+            let named = previous.len();
+            for old in &replaced {
+                if !previous[..named].iter().any(|image| image.path == old.path) {
+                    previous.push(old.clone());
+                }
+            }
+            saver.save_all(&owner, &mut images, &previous).await
         } else {
             Ok(())
         };
-        if let Some(store) = &self.image_store {
-            store.save_item_images(item_id, images).await?;
-        }
+        let new = images.split_off(kept_count);
+        // Not every writer holds the lock, so the change is made again on the
+        // rows as they are when another save comes first.
+        let mut replaced = Vec::new();
+        let mut current = Vec::new();
+        let mut unchanged = false;
+        let changed = self
+            .edit_stored_images(item_id, |images| {
+                let before = images.clone();
+                (replaced, *images) = std::mem::take(images)
+                    .into_iter()
+                    .partition(|image| outdated(image, &types));
+                for image in &new {
+                    if image.image_type == ImageType::Backdrop
+                        || !images
+                            .iter()
+                            .any(|kept| kept.image_type == image.image_type)
+                    {
+                        images.push(image.clone());
+                    }
+                }
+                unchanged = *images == before;
+                current.clone_from(images);
+            })
+            .await?;
         published?;
-        // `ImageSaver.SaveImage` deletes each image a save replaces when the
-        // server keeps it: every type acquired, in any of the item's own
-        // folders (an earlier build's `{ID}` one too).
-        if fetch == ImageFetch::All
-            && let Some(root) = &self.metadata_dir
-        {
-            let folders = crate::local_images::internal_metadata_dirs(&root.resolve(), item_id);
-            for old in stored.iter().filter(|image| {
-                acquired.contains(&image.image_type)
-                    && !images.iter().any(|kept| kept.path == image.path)
-                    && folders
-                        .iter()
-                        .any(|folder| std::path::Path::new(&image.path).starts_with(folder))
-            }) {
-                let _ = std::fs::remove_file(&old.path);
-            }
+        // Neither when the rows could not be read: they may name any file.
+        if changed || unchanged {
+            // One dropped for an image stored since it was written goes too.
+            replaced.extend(new);
+            replaced.retain(|old| !current.iter().any(|kept| kept.path == old.path));
+            self.delete_replaced_files(item_id, row, &replaced).await;
         }
-        Ok(())
+        Ok(changed)
     }
 
-    async fn download_candidate_images(
+    /// `ImageSaver.SaveImage` deletes each image a save replaces when the
+    /// server keeps it: every type acquired, in any of the item's own folders
+    /// (an earlier build's `{ID}` one too). An old Backdrop beside the item
+    /// goes as well when its art is saved there (`PruneImages`): the saver
+    /// deleted only those it wrote a new one for. No row names any of
+    /// `replaced` any more.
+    async fn delete_replaced_files(
         &self,
         item_id: Uuid,
-        item_kind: &str,
-        mut candidates: Vec<RemoteImageInfo>,
-        policy: crate::image_policy::ImageAcquisitionPolicy<'_>,
-        images: &mut Vec<ItemImageInfo>,
-        replacing: bool,
-    ) -> bool {
-        let mut saved = false;
-        let mut stopped = std::collections::HashSet::new();
-        candidates.sort_by_key(|image| {
-            image.type_ == ImageType::Backdrop
-                && image
-                    .language
-                    .as_deref()
-                    .is_some_and(|language| !language.is_empty())
-        });
-        for candidate in candidates {
-            let kind = candidate.type_;
-            if stopped.contains(&kind)
-                || !policy.accepts(kind, candidate.width)
-                || images
+        row: &BaseItemEntity,
+        replaced: &[ItemImageInfo],
+    ) {
+        let Some(root) = &self.metadata_dir else {
+            return;
+        };
+        if replaced.is_empty() {
+            return;
+        }
+        let folders = crate::local_images::internal_metadata_dirs(&root.resolve(), item_id);
+        let beside = match &self.image_saver {
+            Some(saver) => saver.beside_art(row).await.unwrap_or_else(|err| {
+                tracing::warn!(%err, %item_id, "could not tell whether the item's art is saved beside it");
+                None
+            }),
+            None => None,
+        };
+        for old in replaced.iter().filter(|image| {
+            image.is_local_file()
+                && (folders
                     .iter()
-                    .filter(|image| image.image_type == kind)
-                    .count()
-                    >= policy.limit(kind)
-            {
-                continue;
-            }
-            let Some(url) = candidate.url else {
-                continue;
-            };
-            let download = match crate::image_download::download_artwork(&url).await {
-                Ok(download) => download,
-                Err(crate::ArtworkDownloadFailure::Skip) => continue,
-                Err(crate::ArtworkDownloadFailure::Stop) => {
-                    stopped.insert(kind);
-                    continue;
-                }
-            };
-            if kind == ImageType::Backdrop
-                && !replacing
-                && download.content_length.is_some_and(|length| {
-                    images
-                        .iter()
-                        .filter(|image| image.image_type == kind)
-                        .any(|image| {
-                            std::fs::metadata(&image.path)
-                                .is_ok_and(|metadata| metadata.len() == length)
-                        })
-                })
-            {
-                continue;
-            }
-            match self
-                .write_automatic_image(
-                    item_id,
-                    item_kind,
-                    kind,
-                    download.bytes,
-                    &download.content_type,
-                )
-                .await
-            {
-                Ok(image) => {
-                    images.push(image);
-                    saved = true;
-                }
-                Err(err) => tracing::warn!(%err, %item_id, "failed to save acquired artwork"),
-            }
+                    .any(|folder| std::path::Path::new(&image.path).starts_with(folder))
+                    || beside.as_ref().is_some_and(|beside| beside.removes(image)))
+        }) {
+            let _ = std::fs::remove_file(&old.path);
         }
-        saved
     }
 
-    async fn write_automatic_image(
+    /// Writes an acquired image into the item's own folder, a Backdrop beside
+    /// those already there.
+    async fn write_acquired_image(
         &self,
         item_id: Uuid,
         item_kind: &str,
-        kind: ImageType,
-        bytes: Vec<u8>,
-        mime: &str,
+        image: AcquiredImage,
     ) -> Result<ItemImageInfo, ServiceError> {
-        let index = if kind == ImageType::Backdrop {
+        let index = if image.image_type == ImageType::Backdrop {
             let root = self
                 .metadata_dir
                 .as_ref()
-                .ok_or_else(|| Self::unwired("write_automatic_image"))?;
+                .ok_or_else(|| Self::unwired("write_acquired_image"))?;
             let dir = crate::local_images::own_art_dir(&root.resolve(), item_id);
             (0..i32::MAX).find(|index| {
                 let stem = backdrop_stem(Some(*index));
@@ -4185,56 +4212,15 @@ impl LocalProviderManager {
         } else {
             None
         };
-        self.write_image_file(item_id, item_kind, bytes, mime, kind, index)
-            .await
-    }
-
-    async fn refresh_plugin_images(
-        &self,
-        item_id: Uuid,
-        lookup: &ferrofin_traits::providers::DynamicMetadataLookup,
-        provider: &dyn ferrofin_traits::providers::DynamicMetadataProvider,
-        policy: crate::image_policy::ImageAcquisitionPolicy<'_>,
-        images: &mut Vec<ItemImageInfo>,
-    ) -> bool {
-        let mut saved = false;
-        let wanted: Vec<_> = [ImageType::Primary, ImageType::Backdrop]
-            .into_iter()
-            .filter(|kind| {
-                policy.limit(*kind) > 0 && !images.iter().any(|image| image.image_type == *kind)
-            })
-            .collect();
-        if wanted.is_empty() {
-            return false;
-        }
-        let contributed = match provider.images(lookup, &wanted).await {
-            Ok(images) => images,
-            Err(err) => {
-                crate::rate_limit::note_request_failure();
-                tracing::warn!(%err, provider = provider.name(), %item_id, "plugin image provider failed");
-                return false;
-            }
-        };
-        for (kind, bytes) in contributed {
-            if !wanted.contains(&kind) || images.iter().any(|image| image.image_type == kind) {
-                continue;
-            }
-            let Some(ext) = crate::sniff_image_ext(&bytes) else {
-                continue;
-            };
-            let mime = mime_types::get_mime_type(&format!("image.{ext}"));
-            match self
-                .write_automatic_image(item_id, &lookup.kind, kind, bytes, mime)
-                .await
-            {
-                Ok(image) => {
-                    images.push(image);
-                    saved = true;
-                }
-                Err(err) => tracing::warn!(%err, %item_id, "failed to save plugin artwork"),
-            }
-        }
-        saved
+        self.write_image_file(
+            item_id,
+            item_kind,
+            image.bytes,
+            &image.mime,
+            image.image_type,
+            index,
+        )
+        .await
     }
 
     async fn write_image_file(
@@ -4461,6 +4447,134 @@ struct Fetched {
     credits: Vec<Option<Vec<ferrofin_db::entities::base_items::PeopleEntity>>>,
 }
 
+/// An image a refresh downloaded or a plugin gave it, not on disk before the
+/// refresh saves its images: an upload may take its place until then.
+// shortcut: an item's images are held in memory together, at most its types'
+// limits of them; stage them on disk if a refresh of many Backdrops grows.
+struct AcquiredImage {
+    image_type: ImageType,
+    bytes: Vec<u8>,
+    mime: String,
+}
+
+/// Whether "Replace all images" replaces `image`: the item had it `at_start`,
+/// when the refresh started. One stored since, or an earlier one's path with
+/// new content (its date), was uploaded meanwhile and stays. ACCEPTED
+/// DIVERGENCE (owner decision 2026-12-24, gl-2277): upstream's
+/// `RefreshImages` replaces an upload that lands before its type's download.
+fn replaceable(image: &ItemImageInfo, at_start: &[ItemImageInfo]) -> bool {
+    at_start
+        .iter()
+        .any(|old| crate::local_images::same_image(old, image))
+}
+
+/// How many images of `kind` an item has, with those a refresh acquired.
+fn filled_slots(kind: ImageType, kept: &[ItemImageInfo], acquired: &[AcquiredImage]) -> usize {
+    kept.iter().filter(|image| image.image_type == kind).count()
+        + acquired
+            .iter()
+            .filter(|image| image.image_type == kind)
+            .count()
+}
+
+/// Downloads one provider's `candidates` into the slots still open.
+async fn download_candidate_images(
+    mut candidates: Vec<RemoteImageInfo>,
+    policy: crate::image_policy::ImageAcquisitionPolicy<'_>,
+    kept: &[ItemImageInfo],
+    acquired: &mut Vec<AcquiredImage>,
+    replacing: bool,
+) {
+    let mut stopped = std::collections::HashSet::new();
+    candidates.sort_by_key(|image| {
+        image.type_ == ImageType::Backdrop
+            && image
+                .language
+                .as_deref()
+                .is_some_and(|language| !language.is_empty())
+    });
+    for candidate in candidates {
+        let kind = candidate.type_;
+        if stopped.contains(&kind)
+            || !policy.accepts(kind, candidate.width)
+            || filled_slots(kind, kept, acquired) >= policy.limit(kind)
+        {
+            continue;
+        }
+        let Some(url) = candidate.url else {
+            continue;
+        };
+        let download = match crate::image_download::download_artwork(&url).await {
+            Ok(download) => download,
+            Err(crate::ArtworkDownloadFailure::Skip) => continue,
+            Err(crate::ArtworkDownloadFailure::Stop) => {
+                stopped.insert(kind);
+                continue;
+            }
+        };
+        if kind == ImageType::Backdrop
+            && !replacing
+            && download.content_length.is_some_and(|length| {
+                kept.iter()
+                    .filter(|image| image.image_type == kind)
+                    .any(|image| {
+                        std::fs::metadata(&image.path)
+                            .is_ok_and(|metadata| metadata.len() == length)
+                    })
+                    || acquired.iter().any(|image| {
+                        image.image_type == kind
+                            && u64::try_from(image.bytes.len()).is_ok_and(|size| size == length)
+                    })
+            })
+        {
+            continue;
+        }
+        acquired.push(AcquiredImage {
+            image_type: kind,
+            bytes: download.bytes,
+            mime: download.content_type,
+        });
+    }
+}
+
+/// Takes from a plugin the Primary and Backdrop the item still lacks.
+async fn fetch_plugin_images(
+    lookup: &ferrofin_traits::providers::DynamicMetadataLookup,
+    provider: &dyn ferrofin_traits::providers::DynamicMetadataProvider,
+    policy: crate::image_policy::ImageAcquisitionPolicy<'_>,
+    kept: &[ItemImageInfo],
+    acquired: &mut Vec<AcquiredImage>,
+) {
+    let wanted: Vec<_> = [ImageType::Primary, ImageType::Backdrop]
+        .into_iter()
+        .filter(|kind| policy.limit(*kind) > 0 && filled_slots(*kind, kept, acquired) == 0)
+        .collect();
+    if wanted.is_empty() {
+        return;
+    }
+    let contributed = match provider.images(lookup, &wanted).await {
+        Ok(images) => images,
+        Err(err) => {
+            crate::rate_limit::note_request_failure();
+            tracing::warn!(%err, provider = provider.name(), item_id = %lookup.item_id, "plugin image provider failed");
+            return;
+        }
+    };
+    for (image_type, bytes) in contributed {
+        if !wanted.contains(&image_type) || filled_slots(image_type, kept, acquired) > 0 {
+            continue;
+        }
+        let Some(ext) = crate::sniff_image_ext(&bytes) else {
+            continue;
+        };
+        acquired.push(AcquiredImage {
+            image_type,
+            bytes,
+            mime: mime_types::get_mime_type(&format!("image.{ext}")).to_owned(),
+        });
+    }
+}
+
 /// What a single-item refresh did before it read its row again and found it
 /// changed ([`LocalProviderManager::refresh_item`]). The pass that merges onto
 /// the changed row reuses it, so no provider runs twice and no image is
@@ -4491,44 +4605,39 @@ fn same_pairs(a: &[(String, String)], b: &[(String, String)]) -> bool {
     a == b
 }
 
-/// What [`LocalProviderManager::fetch_season_providers`] looks a season up
-/// by.
-struct SeasonRefresh<'a> {
-    /// The season's stored row (its preferred metadata language).
-    row: &'a BaseItemEntity,
-    /// The series' ids the providers resolve by (`SeriesProviderIds`).
-    series_ids: &'a [(String, String)],
-    /// The season's own ids (the lookup info's `ProviderIds`).
-    own_ids: &'a [(String, String)],
-    /// The season's number.
-    season_number: i32,
-    /// The owning library's options (its fetcher checkboxes and order).
-    library: Option<&'a ferrofin_model::configuration::LibraryOptions>,
-    /// Identify's chosen provider, which runs first.
-    prefer: Option<&'a str>,
-    /// Which halves run.
-    fetch: Fetch,
+/// A remote metadata provider an item's refresh runs.
+#[derive(Debug, Clone, Copy)]
+enum MetadataSource {
+    /// A built-in provider, by its fetcher name.
+    BuiltIn(&'static str),
+    /// A plugin's (Tier-1b WASM) metadata source: its index in the manager's
+    /// registration order.
+    Dynamic(usize),
 }
 
-/// What [`LocalProviderManager::fetch_episode_providers`] looks an episode up
-/// by.
-struct EpisodeRefresh<'a> {
-    /// The episode's stored row (its preferred metadata language, its series).
+/// What an item's remote metadata providers look it up by (`ItemLookupInfo`),
+/// and the options that pick and order them.
+struct MetadataLookup<'a> {
+    /// The item's stored row (its kind, name, path and preferred metadata
+    /// language).
     row: &'a BaseItemEntity,
-    /// The series' ids the providers resolve by (`SeriesProviderIds`).
+    /// What the kind's built-in providers fetch; `None` when there is none, or
+    /// the row lacks what they look up by.
+    target: Option<RefreshTarget>,
+    /// The name of the result the item was identified as.
+    chosen_name: Option<&'a str>,
+    /// The year looked up: the item's, or that of the result it was identified
+    /// as.
+    year: Option<i32>,
+    /// The ids a season's or an episode's series resolves by
+    /// (`SeriesProviderIds`).
     series_ids: &'a [(String, String)],
-    /// The episode's own ids (the lookup info's `ProviderIds`).
+    /// The item's own ids (`ProviderIds`).
     own_ids: &'a [(String, String)],
-    /// The season's number.
-    season_number: i32,
-    /// The episode's number.
-    episode_number: i32,
     /// The owning library's options (its fetcher checkboxes and order).
     library: Option<&'a ferrofin_model::configuration::LibraryOptions>,
     /// Identify's chosen provider, which runs first.
     prefer: Option<&'a str>,
-    /// Which halves run.
-    fetch: Fetch,
 }
 
 /// What a metadata refresh should fetch for one item with no file of its own
@@ -4537,7 +4646,7 @@ struct EpisodeRefresh<'a> {
 /// refresh through the library scan instead.
 enum RefreshTarget {
     /// A season: every season provider, by the parent series' stored ids
-    /// and the season number ([`LocalProviderManager::fetch_season_providers`]).
+    /// and the season number.
     Season {
         /// The parent series row id (its stored provider ids are what the
         /// season providers resolve by).
@@ -4552,14 +4661,13 @@ enum RefreshTarget {
         name: String,
     },
     /// A person: TMDB's `/search/person` by name, then `/person/{id}`
-    /// (C# `TmdbPersonProvider` + `TmdbPersonImageProvider`).
+    /// (C# `TmdbPersonProvider`), whose id `TmdbPersonImageProvider` then reads.
     Person {
         /// The person's name to search for.
         name: String,
     },
     /// An episode: every episode provider, by the parent series' stored ids
-    /// and the season and episode numbers
-    /// ([`LocalProviderManager::fetch_episode_providers`]).
+    /// and the season and episode numbers.
     Episode {
         /// The parent series row id (its stored provider ids are what the
         /// episode providers resolve by).
@@ -4569,6 +4677,16 @@ enum RefreshTarget {
         /// The episode number within the season.
         episode_number: i32,
     },
+}
+
+impl RefreshTarget {
+    /// The series a season or an episode resolves by.
+    fn series_id(&self) -> Option<Uuid> {
+        match self {
+            Self::Season { series_id, .. } | Self::Episode { series_id, .. } => *series_id,
+            Self::BoxSet { .. } | Self::Person { .. } => None,
+        }
+    }
 }
 
 /// One remote image provider as the "Choose Image" flow sees it: the
@@ -4593,7 +4711,8 @@ enum RemoteImageSource {
     TvdbSeries,
     TvdbSeason,
     TvdbEpisode,
-    /// The fanart.tv plugin's `MovieProvider`.
+    /// The fanart.tv plugin's `MovieProvider`: a movie, a box set or a music
+    /// video.
     FanartMovie,
     /// The fanart.tv plugin's `SeriesProvider`.
     FanartSeries,
@@ -4710,7 +4829,8 @@ impl LocalProviderManager {
         }
         if let Some(items) = &self.items
             && let Ok(id) = Uuid::parse_str(&entity.id)
-            && let Ok(Some(chain)) = items.get_ancestor_chain(id).await
+            && let Some(chain) =
+                self.parents_read("ancestors", id, items.get_ancestor_chain(id).await)
             && let Some(lang) = chain
                 .iter()
                 .find_map(|a| usable(a.preferred_metadata_language.as_deref()))
@@ -4750,7 +4870,8 @@ impl LocalProviderManager {
         }
         if let Some(items) = &self.items
             && let Ok(id) = Uuid::parse_str(&entity.id)
-            && let Ok(Some(chain)) = items.get_ancestor_chain(id).await
+            && let Some(chain) =
+                self.parents_read("ancestors", id, items.get_ancestor_chain(id).await)
             && let Some(lang) = chain
                 .iter()
                 .find_map(|a| usable(a.preferred_metadata_country_code.as_deref()))
@@ -4785,13 +4906,20 @@ impl LocalProviderManager {
         let mut sources = Vec::new();
         let has = |flag: bool, source: RemoteImageSource| flag.then_some(source);
         match short_kind(entity) {
-            "Movie" | "Trailer" => {
+            kind @ ("Movie" | "Trailer") => {
                 sources.extend(has(
                     self.tmdb.is_some(),
                     RemoteImageSource::TmdbTitle(TmdbKind::Movie),
                 ));
-                sources.extend(has(self.fanart.is_some(), RemoteImageSource::FanartMovie));
+                // The plugin's `item is Movie`, which a `Trailer` is not.
+                sources.extend(has(
+                    kind == "Movie" && self.fanart.is_some(),
+                    RemoteImageSource::FanartMovie,
+                ));
                 sources.extend(has(self.omdb.is_some(), RemoteImageSource::Omdb));
+            }
+            "MusicVideo" => {
+                sources.extend(has(self.fanart.is_some(), RemoteImageSource::FanartMovie));
             }
             "Series" => {
                 sources.extend(has(self.tvdb.is_some(), RemoteImageSource::TvdbSeries));
@@ -4815,7 +4943,12 @@ impl LocalProviderManager {
                 sources.extend(has(self.tmdb.is_some(), RemoteImageSource::TmdbEpisode));
                 sources.extend(has(self.omdb.is_some(), RemoteImageSource::Omdb));
             }
-            "BoxSet" => sources.extend(has(self.tmdb.is_some(), RemoteImageSource::TmdbBoxSet)),
+            "BoxSet" => {
+                sources.extend(has(self.tmdb.is_some(), RemoteImageSource::TmdbBoxSet));
+                // By its TMDb collection id, as the plugin asks: fanart.tv's
+                // `/movies/{id}` answers one with the collection's artwork.
+                sources.extend(has(self.fanart.is_some(), RemoteImageSource::FanartMovie));
+            }
             "Person" => sources.extend(has(self.tmdb.is_some(), RemoteImageSource::TmdbPerson)),
             "MusicArtist" => {
                 sources.extend(has(
@@ -5025,10 +5158,10 @@ impl LocalProviderManager {
         };
         let mut images = if source == RemoteImageSource::TvdbSeries {
             match id_of(ids) {
-                Some(id) => client
-                    .series_details(id, "usa")
-                    .await
-                    .map_or_default(|details| details.images),
+                Some(id) => match client.series_details(id, "usa").await {
+                    Some(details) => client.series_images(&details).await,
+                    None => Vec::new(),
+                },
                 None => Vec::new(),
             }
         } else {
@@ -5120,10 +5253,10 @@ impl LocalProviderManager {
             .map(|culture| culture.two_letter_iso_language_name.to_ascii_lowercase())
     }
 
-    /// The TMDB image providers: a title's poster/backdrop/logo set (by its
-    /// stored/found id, else a title search), a box set's collection artwork,
-    /// a person's profile.
-    #[allow(clippy::too_many_lines)]
+    /// The TMDB image providers: a title's poster/backdrop/logo set, a box
+    /// set's collection artwork, a season's posters, an episode's stills, a
+    /// person's profile. None of them searches: without the id it reads, a
+    /// provider has no images.
     async fn tmdb_images(
         &self,
         source: RemoteImageSource,
@@ -5134,47 +5267,28 @@ impl LocalProviderManager {
             return Vec::new();
         };
         let request_language = self.preferred_metadata_language(entity).await;
-        let name = entity_name(entity);
-        let stored_tmdb_id = provider_id_of_pairs(ids, "Tmdb").and_then(parse_numeric_provider_id);
+        let tmdb_id_in = |ids: &[(String, String)]| {
+            provider_id_of_pairs(ids, "Tmdb").and_then(parse_numeric_provider_id)
+        };
+        let stored_tmdb_id = tmdb_id_in(ids);
         match source {
             RemoteImageSource::TmdbTitle(kind) => {
-                // The stored Tmdb id (or an Imdb/Tvdb id via `/find`) pins the
-                // title; without any, best-match the title by name/year.
-                let mut tmdb_id = resolve_tmdb_id(tmdb, kind, ids).await;
-                if tmdb_id.is_none()
-                    && let Some((kind, name, year)) = title_lookup(entity)
-                {
-                    tmdb_id = tmdb
-                        .search(kind, &name, year, None)
-                        .await
-                        .into_iter()
-                        .next()
-                        .map(|h| h.tmdb_id);
-                }
+                // `TmdbMovieImageProvider` falls back to the Imdb id through
+                // `/find`; `TmdbSeriesImageProvider` reads the Tmdb id alone.
+                let tmdb_id = match (stored_tmdb_id, provider_id_of_pairs(ids, "Imdb")) {
+                    (None, Some(imdb)) if kind == TmdbKind::Movie => {
+                        tmdb.find_id_by_external_id(kind, "imdb_id", imdb).await
+                    }
+                    (stored, _) => stored,
+                };
                 match tmdb_id {
                     Some(id) => tmdb.all_images(kind, id, Some(&request_language)).await,
                     None => Vec::new(),
                 }
             }
             RemoteImageSource::TmdbBoxSet => {
-                // `TmdbBoxSetImageProvider`: the collection's artwork, by the
-                // box set's Tmdb id or its name.
-                let mut collection_id = stored_tmdb_id;
-                if collection_id.is_none()
-                    && let Some(name) = name
-                {
-                    let language = crate::tmdb::normalize_language(
-                        Some(&self.preferred_metadata_language(entity).await),
-                        Some(&self.preferred_metadata_country_code(entity).await),
-                    );
-                    collection_id = tmdb
-                        .search_collection(name, language.as_deref())
-                        .await
-                        .into_iter()
-                        .next()
-                        .map(|h| h.tmdb_id);
-                }
-                let Some(collection_id) = collection_id else {
+                // `TmdbBoxSetImageProvider`: the collection's artwork.
+                let Some(collection_id) = stored_tmdb_id else {
                     return Vec::new();
                 };
                 tmdb.collection_images(collection_id, Some(&request_language))
@@ -5190,18 +5304,11 @@ impl LocalProviderManager {
                 let Some(series) = self.parent_series_of(entity).await else {
                     return Vec::new();
                 };
-                let series_name = series.name.clone().filter(|n| !n.is_empty());
-                let Some(series_name) = series_name else {
-                    return Vec::new();
-                };
-                let series_year = series.production_year.and_then(|y| i32::try_from(y).ok());
                 let stored = match Uuid::parse_str(&series.id) {
                     Ok(id) => self.stored_provider_ids(id).await,
                     Err(_) => Vec::new(),
                 };
-                let Some(series_tmdb_id) =
-                    Self::series_tmdb_id(tmdb, &stored, &series_name, series_year).await
-                else {
+                let Some(series_tmdb_id) = tmdb_id_in(&stored) else {
                     return Vec::new();
                 };
                 let number = |v: Option<i64>| v.and_then(|n| i32::try_from(n).ok());
@@ -5236,29 +5343,16 @@ impl LocalProviderManager {
                 }
             }
             _ => {
-                // `TmdbPersonImageProvider`: the person's profile by Tmdb id,
-                // else the first name-search hit.
+                // `TmdbPersonImageProvider`: the person's profile.
+                let Some(id) = stored_tmdb_id else {
+                    return Vec::new();
+                };
                 let language = crate::tmdb::normalize_language(
                     Some(&request_language),
                     Some(&self.preferred_metadata_country_code(entity).await),
                 );
-                let id = match (stored_tmdb_id, name) {
-                    (Some(id), _) => Some(id),
-                    (None, Some(name)) => tmdb
-                        .search_person(name)
-                        .await
-                        .into_iter()
-                        .next()
-                        .map(|person| person.tmdb_id),
-                    (None, None) => None,
-                };
-                match id {
-                    Some(id) => {
-                        tmdb.person_images(id, language.as_deref(), Some(&request_language))
-                            .await
-                    }
-                    None => Vec::new(),
-                }
+                tmdb.person_images(id, language.as_deref(), Some(&request_language))
+                    .await
             }
         }
     }
@@ -5290,8 +5384,9 @@ impl LocalProviderManager {
     }
 
     /// The fanart.tv image providers, each keyed by the id the plugin reads:
-    /// movies by Tmdb (else Imdb), series by Tvdb, artists by MusicBrainz
-    /// artist, albums by album artist, then release or release group.
+    /// movies, box sets and music videos by Tmdb (else Imdb), series by Tvdb,
+    /// artists by MusicBrainz artist, albums by album artist, then release or
+    /// release group.
     async fn fanart_images(
         &self,
         source: RemoteImageSource,
@@ -5436,32 +5531,6 @@ fn adjust_tmdb_image_language(language: Option<String>, requested: &str) -> Opti
     }
 }
 
-/// The TMDB id an item's external ids pin it to: its own `Tmdb` id, else an
-/// `Imdb` id (or, for series, a `Tvdb` id) resolved through TMDB's `/find` —
-/// the `TmdbMovieProvider`/`TmdbSeriesProvider.GetMetadata` precedence. `None`
-/// when nothing on the item identifies it, so the caller searches by title.
-async fn resolve_tmdb_id(
-    tmdb: &Arc<TmdbClient>,
-    kind: TmdbKind,
-    ids: &[(String, String)],
-) -> Option<i64> {
-    if let Some(id) = provider_id_of_pairs(ids, "Tmdb").and_then(parse_numeric_provider_id) {
-        return Some(id);
-    }
-    if let Some(imdb) = provider_id_of_pairs(ids, "Imdb")
-        && let Some(id) = tmdb.find_id_by_external_id(kind, "imdb_id", imdb).await
-    {
-        return Some(id);
-    }
-    if kind == TmdbKind::Series
-        && let Some(tvdb) = provider_id_of_pairs(ids, "Tvdb")
-        && let Some(id) = tmdb.find_id_by_external_id(kind, "tvdb_id", tvdb).await
-    {
-        return Some(id);
-    }
-    None
-}
-
 /// The short (C#-unqualified) kind name of a row, e.g. the stored
 /// `MediaBrowser.Controller.Entities.TV.Episode` → `Episode`.
 fn short_kind(entity: &BaseItemEntity) -> &str {
@@ -5485,24 +5554,10 @@ fn answers_for_episode(row: &BaseItemEntity, name: &str) -> bool {
         || ![fetcher_names::TMDB, fetcher_names::OMDB].contains(&name)
 }
 
-/// The pure `(kind, name, year)` extraction for a movie/series row, shared by
-/// [`LocalProviderManager::get_available_remote_images`] and the refresh-target
-/// resolver.
-fn title_lookup(entity: &BaseItemEntity) -> Option<(TmdbKind, String, Option<i32>)> {
-    let kind = match short_kind(entity) {
-        "Movie" => TmdbKind::Movie,
-        "Series" => TmdbKind::Series,
-        _ => return None,
-    };
-    let name = entity.name.clone().filter(|n| !n.is_empty())?;
-    let year = entity.production_year.and_then(|y| i32::try_from(y).ok());
-    Some((kind, name, year))
-}
-
 /// Classifies what a refresh should fetch for `entity` — the pure half of
 /// [`LocalProviderManager::resolve_refresh_target`]. `series` is the item's
 /// parent-series row when one was resolvable (seasons/episodes only). `None`
-/// for kinds with no provider here (music etc.), for movies and series (which
+/// for kinds with no built-in provider here (music etc.), for movies and series (which
 /// refresh through the library scan), broken series links, or missing
 /// season/episode numbers.
 fn refresh_target_of(
@@ -5778,7 +5833,8 @@ impl LocalProviderManager {
 impl LocalProviderManager {
     /// `url`'s file in the cache under `root`, downloaded unless it is there
     /// already. `None` when the URL gave no image, now or within its
-    /// negative-cache entry.
+    /// negative-cache entry; [`ServiceError::NotFound`] when Schedules Direct
+    /// must not be asked for it (again).
     async fn remote_image_file(
         &self,
         root: &std::path::Path,
@@ -5791,20 +5847,68 @@ impl LocalProviderManager {
         if let Some(file) = cached_file(&folder).await {
             return Ok(Some(file));
         }
+        let schedules_direct = self
+            .schedules_direct
+            .as_ref()
+            .filter(|_| is_schedules_direct_url(url));
+        let withdrawn = || schedules_direct.is_some_and(|images| !images.can_download_image(url));
+        if withdrawn() {
+            return Err(withdrawn_image());
+        }
         if requests.negative.contains(key) {
             return Ok(None);
         }
         let arrived = std::time::Instant::now();
-        let download = requests.downloads.get(&name);
-        let _download = download.lock().await;
+        let download = requests.downloads.get(&name).lock_owned().await;
         // The download this one waited for has usually settled it.
         if let Some(file) = cached_file(&folder).await {
             return Ok(Some(file));
         }
+        if withdrawn() {
+            return Err(withdrawn_image());
+        }
         if requests.negative.contains(key) || requests.failed.inserted_since(key, arrived) {
             return Ok(None);
         }
-        let err = match Self::download_remote_image(url, &folder).await {
+        let Some(images) = schedules_direct else {
+            let opened = crate::image_download::open_image(url).await;
+            return Self::settle_remote_image(requests, key, url, &folder, opened).await;
+        };
+        let turn = Arc::clone(&requests.schedules_direct).lock_owned().await;
+        if withdrawn() {
+            return Err(withdrawn_image());
+        }
+        let (requests, images) = (Arc::clone(requests), Arc::clone(images));
+        let url = url.to_owned();
+        // On a task of its own, as upstream takes no cancellation token here:
+        // Schedules Direct counts the request even when the client that caused
+        // it has gone, so its answer must not go with that client.
+        let settled = tokio::spawn(tracing::Instrument::in_current_span(async move {
+            let _download = download;
+            let opened = Self::open_schedules_direct_image(&*images, &requests, key, &url).await;
+            drop(turn);
+            Self::settle_remote_image(&requests, key, &url, &folder, opened).await
+        }));
+        settled
+            .await
+            .unwrap_or_else(|error| Err(ServiceError::backend(error.to_string())))
+    }
+
+    /// Stores what a download of `url` opened in `folder`, or remembers why
+    /// there is nothing to store. Returns as
+    /// [`remote_image_file`](Self::remote_image_file) does.
+    async fn settle_remote_image(
+        requests: &RemoteImageRequests,
+        key: Uuid,
+        url: &str,
+        folder: &std::path::Path,
+        opened: Result<crate::image_download::RemoteImage, ImageFetchError>,
+    ) -> Result<Option<String>, ServiceError> {
+        let stored = match opened {
+            Ok(image) => Self::store_remote_image(image, folder).await,
+            Err(err) => Err(err),
+        };
+        let err = match stored {
             Ok(file) => return Ok(Some(file)),
             Err(err) => err,
         };
@@ -5814,6 +5918,7 @@ impl LocalProviderManager {
             requests.failed.insert(key);
         }
         match err {
+            ImageFetchError::Withdrawn => Err(withdrawn_image()),
             ImageFetchError::Storage(err) => Err(ServiceError::backend(format!(
                 "could not cache a remote image in {}: {err}",
                 folder.display()
@@ -5829,15 +5934,44 @@ impl LocalProviderManager {
         }
     }
 
-    /// Streams `url` into `folder` and returns the file's path. Nothing is
+    /// Opens the Schedules Direct image at `url` and tells `images` how that
+    /// went, as `SchedulesDirect.ConvertImageToLocal` and
+    /// `GuideManager.PreCacheImages` do (jellyfin/jellyfin#18048, merged after
+    /// v12.4).
+    async fn open_schedules_direct_image(
+        images: &dyn SchedulesDirectImages,
+        requests: &RemoteImageRequests,
+        key: Uuid,
+        url: &str,
+    ) -> Result<crate::image_download::RemoteImage, ImageFetchError> {
+        let (error, refusal) = match crate::image_download::open_image_once(url).await {
+            Ok(image) => {
+                images.report_image_download_success(url);
+                return Ok(image);
+            }
+            Err(failure) => failure,
+        };
+        let Some(refusal) = refusal else {
+            return Err(error);
+        };
+        // Whatever the status: ten refusals in a row stop the day's images.
+        if refusal.status.is_some() {
+            requests.negative.insert(key);
+        }
+        match images.report_image_download_failure(url, refusal.status, &refusal.body) {
+            ImageDownloadFailureAction::RemoveImage => Err(ImageFetchError::Withdrawn),
+            ImageDownloadFailureAction::None => Err(error),
+        }
+    }
+
+    /// Streams `image` into `folder` and returns the file's path. Nothing is
     /// created until the response has shown it is an image, and the file gets
     /// its name only when it is whole, so a reader never sees half of one and
     /// [`cached_file`] never finds a refused one.
-    async fn download_remote_image(
-        url: &str,
+    async fn store_remote_image(
+        image: crate::image_download::RemoteImage,
         folder: &std::path::Path,
     ) -> Result<String, ImageFetchError> {
-        let image = crate::image_download::open_image(url).await?;
         let ext = mime_types::to_extension(image.content_type()).unwrap_or(".jpg");
         let file = folder.join(format!("image{ext}"));
         let partial = PartialFile(folder.join(format!(".{}.partial", Uuid::new_v4().simple())));
@@ -6029,6 +6163,9 @@ impl ProviderManager for LocalProviderManager {
             .image_store
             .as_ref()
             .ok_or_else(|| Self::unwired("save_image"))?;
+        // Held to the save, so a refresh of the item saves its own images
+        // before this one or keeps it (`persist_acquired_images`).
+        let metadata = self.lock_item_metadata(item_id).await;
         let current = if let Some(items) = &self.items {
             items.get_image_infos(item_id).await?
         } else {
@@ -6079,6 +6216,7 @@ impl ProviderManager for LocalProviderManager {
             return Err(error);
         }
         backdrop?;
+        drop(metadata);
         self.update_to_repository(item_id, ItemUpdateType::ImageUpdate)
             .await
     }
@@ -6429,10 +6567,17 @@ impl ProviderManager for LocalProviderManager {
             .metadata_options
             .as_ref()
             .map_or_default(|options| options());
+        // A disabled plugin's fetcher is none a library can pick.
+        let mut dynamic_fetchers = self.dynamic_fetchers.clone();
+        for provider in &self.dynamic_providers {
+            if provider.library_gated() && !provider.is_enabled().await {
+                dynamic_fetchers.retain(|(name, _)| name != provider.name());
+            }
+        }
         Ok(crate::library_options::library_options_info(
             item_types,
             is_new_library,
-            &self.dynamic_fetchers,
+            &dynamic_fetchers,
             &global,
         ))
     }
@@ -8132,6 +8277,53 @@ mod tests {
         assert_eq!(manager.preferred_metadata_country_code(&entity).await, "FR");
     }
 
+    /// Parents that cannot be read cost an item the language they give, not its
+    /// refresh, and the log says so: once at `warn`, however many items follow,
+    /// until a read works again.
+    #[tokio::test]
+    async fn parents_that_cannot_be_read_are_logged_once() {
+        crate::log_capture::init_log_capture();
+        let logs = crate::log_capture::LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(logs.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let (seen, _) = tokio::sync::mpsc::unbounded_channel();
+        let manager = LocalProviderManager::default().with_remote_images(
+            Arc::new(crate::tmdb::TmdbClient::new()),
+            Arc::new(FakeItems {
+                rows: HashMap::new(),
+                seen,
+            }),
+        );
+        let entity = || BaseItemEntity {
+            id: Uuid::new_v4().to_string(),
+            ..BaseItemEntity::default()
+        };
+        let (first, second, readable) = (entity(), entity(), entity());
+        UNREADABLE_PARENTS
+            .lock()
+            .unwrap()
+            .extend([&first, &second].map(|item| Uuid::parse_str(&item.id).unwrap()));
+        let levels = || {
+            let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            let lines = text.lines().filter(|line| line.contains("no answer"));
+            lines
+                .map(|line| line.contains(" WARN "))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(manager.preferred_metadata_language(&first).await, "en");
+        assert_eq!(manager.preferred_metadata_country_code(&second).await, "US");
+        assert_eq!(levels(), [true, false]);
+
+        manager.preferred_metadata_language(&readable).await;
+        manager.preferred_metadata_language(&first).await;
+        assert_eq!(levels(), [true, false, true]);
+    }
+
     /// Port check for `ProviderManager.GetRemoteSearchResults`
     /// (v12.4 `ProviderManager.cs:920`) → `GetMetadataProvidersInternal` →
     /// `CanRefreshMetadata` (`:571`) → `BaseItemManager.IsMetadataFetcherEnabled`.
@@ -8880,6 +9072,36 @@ mod tests {
         assert!(parse_ymd("not-a-date").is_none());
     }
 
+    /// A named plugin's fetcher is listed for the kinds it declares while the
+    /// plugin is enabled, and not once it is disabled.
+    #[rstest::rstest]
+    #[case::enabled(true, &["ArtworkPlugin"])]
+    #[case::disabled(false, &[])]
+    #[tokio::test]
+    async fn a_disabled_plugins_fetcher_is_not_offered(
+        #[case] enabled: bool,
+        #[case] expected: &[&str],
+    ) {
+        let mgr = LocalProviderManager::default()
+            .with_dynamic_fetchers(vec![("ArtworkPlugin".to_owned(), vec!["Movie".to_owned()])])
+            .with_dynamic_providers(vec![Arc::new(OrderingArtwork { enabled })]);
+        let options = mgr
+            .get_library_options_info(&["Movie".to_owned()], false)
+            .await
+            .expect("options");
+        for fetchers in [
+            &options.type_options[0].metadata_fetchers,
+            &options.type_options[0].image_fetchers,
+        ] {
+            let listed: Vec<&str> = fetchers
+                .iter()
+                .filter_map(|f| f.name.as_deref())
+                .filter(|name| *name == "ArtworkPlugin")
+                .collect();
+            assert_eq!(listed, expected);
+        }
+    }
+
     /// The read-only descriptor queries return empty/default results when the
     /// manager has no store and no remote providers attached (its `Default`),
     /// except the compiled-in metadata-plugin registry — never an error.
@@ -8969,6 +9191,10 @@ mod tests {
     static FAKE_IMAGES: std::sync::Mutex<Vec<(Uuid, ItemImageInfo)>> =
         std::sync::Mutex::new(Vec::new());
 
+    /// The items whose parents no [`FakeItems`] can read, shared as
+    /// [`FAKE_IMAGES`] is.
+    static UNREADABLE_PARENTS: std::sync::Mutex<Vec<Uuid>> = std::sync::Mutex::new(Vec::new());
+
     /// An [`ItemRepository`] over a fixed map, reporting each `retrieve_item`
     /// call on a channel so a test can observe a background refresh running.
     /// Every method the refresh path never touches is `unimplemented!`.
@@ -9012,8 +9238,11 @@ mod tests {
         }
         async fn get_ancestor_chain(
             &self,
-            _item_id: Uuid,
+            item_id: Uuid,
         ) -> Result<Option<Vec<BaseItemEntity>>, ServiceError> {
+            if UNREADABLE_PARENTS.lock().unwrap().contains(&item_id) {
+                return Err(ServiceError::Backend("no answer".to_owned()));
+            }
             // These fixtures are flat: no ancestor carries a
             // `PreferredMetadataLanguage`, so the language chain falls through
             // to the library/server tiers.
@@ -9311,8 +9540,19 @@ mod tests {
         copied: std::sync::Mutex<Vec<(Vec<Uuid>, bool, bool)>>,
         /// Each refresh `copy_owner_metadata_to_extras` was asked for.
         extras_copied: std::sync::Mutex<Vec<OwnerExtrasRefresh>>,
-        /// Refuses every `save_item_images`, as a store that cannot write.
+        /// Refuses every image list save, as a store that cannot write.
         fail_image_saves: bool,
+        /// The rows another save stores just before the next image list save
+        /// that compares.
+        saved_meanwhile: std::sync::Mutex<Option<Vec<(Uuid, ItemImageInfo)>>>,
+    }
+
+    impl RecordingStore {
+        /// The images stored now.
+        fn stored(&self) -> Vec<ItemImageInfo> {
+            let images = self.images.lock().unwrap();
+            images.iter().map(|(_, image)| image.clone()).collect()
+        }
     }
 
     #[async_trait]
@@ -9329,6 +9569,22 @@ mod tests {
             stored.retain(|(id, _)| *id != item_id);
             stored.extend(images.iter().cloned().map(|image| (item_id, image)));
             Ok(())
+        }
+        async fn save_item_images_if_unchanged(
+            &self,
+            item_id: Uuid,
+            expected: &[ItemImageInfo],
+            images: &[ItemImageInfo],
+        ) -> Result<bool, ServiceError> {
+            if let Some(rows) = self.saved_meanwhile.lock().unwrap().take() {
+                *self.images.lock().unwrap() = rows;
+            }
+            let stored = self.scan_stored_links(&[item_id]).await?;
+            if stored.is_none_or(|stored| stored[&item_id].images != expected) {
+                return Ok(false);
+            }
+            self.save_item_images(item_id, images).await?;
+            Ok(true)
         }
         async fn scan_stored_links(
             &self,
@@ -10131,6 +10387,278 @@ mod tests {
         assert_eq!(saved[0].name.as_deref(), Some("The Matrix Collection"));
         // The sort key is settled the way the scan settles it.
         assert_eq!(saved[0].sort_name.as_deref(), Some("matrix collection"));
+    }
+
+    /// A plugin's metadata source, `MetadataPlugin`, that records what it is
+    /// asked. It answers with an overview, a tagline and an id, or fails.
+    struct MetadataPlugin {
+        gated: bool,
+        fails: bool,
+        asked: std::sync::Mutex<Vec<ferrofin_traits::providers::DynamicMetadataLookup>>,
+    }
+
+    impl MetadataPlugin {
+        const NAME: &'static str = "MetadataPlugin";
+
+        /// The source under `mgr`, declaring `kinds`.
+        fn attach(
+            mgr: LocalProviderManager,
+            kinds: &[&str],
+            gated: bool,
+            fails: bool,
+        ) -> (Arc<Self>, LocalProviderManager) {
+            let plugin = Arc::new(Self {
+                gated,
+                fails,
+                asked: std::sync::Mutex::default(),
+            });
+            let kinds = kinds.iter().map(|kind| (*kind).to_owned()).collect();
+            let mgr = mgr
+                .with_dynamic_fetchers(vec![(Self::NAME.to_owned(), kinds)])
+                .with_dynamic_providers(vec![Arc::clone(&plugin) as Arc<_>]);
+            (plugin, mgr)
+        }
+
+        fn asked(&self) -> Vec<ferrofin_traits::providers::DynamicMetadataLookup> {
+            self.asked.lock().expect("lock").clone()
+        }
+    }
+
+    #[async_trait]
+    impl ferrofin_traits::providers::DynamicMetadataProvider for MetadataPlugin {
+        fn name(&self) -> &str {
+            Self::NAME
+        }
+        fn library_gated(&self) -> bool {
+            self.gated
+        }
+        async fn lookup(
+            &self,
+            item: &ferrofin_traits::providers::DynamicMetadataLookup,
+        ) -> Result<Option<ferrofin_traits::providers::DynamicMetadataResult>, ServiceError>
+        {
+            self.asked.lock().expect("lock").push(item.clone());
+            if self.fails {
+                return Err(ServiceError::backend("down"));
+            }
+            Ok(Some(ferrofin_traits::providers::DynamicMetadataResult {
+                overview: Some("Plugin.".to_owned()),
+                tagline: Some("Plugin tagline.".to_owned()),
+                provider_ids: vec![("PluginDb".to_owned(), "p1".to_owned())],
+                ..Default::default()
+            }))
+        }
+    }
+
+    /// The options of a library that ticks `enabled` for `kind`, in `order`.
+    fn fetchers_of(
+        kind: &str,
+        enabled: &[&str],
+        order: &[&str],
+    ) -> ferrofin_model::configuration::LibraryOptions {
+        let names = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect();
+        ferrofin_model::configuration::LibraryOptions {
+            type_options: vec![ferrofin_model::configuration::TypeOptions {
+                type_: Some(kind.to_owned()),
+                metadata_fetchers: names(enabled),
+                metadata_fetcher_order: names(order),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// gl-1773: a box set asks a plugin's metadata source with TheMovieDb, where
+    /// its library ticks it and at its rank there (`ExecuteRemoteProviders`): the
+    /// first answer wins the overview, a later one fills what is empty (only the
+    /// plugin has a tagline, only TheMovieDb a name), and an Identify's provider
+    /// leads. Neither declares an `IHasOrder` for a box set, so with no saved
+    /// order the plugin, registered first, leads. It is told what the scan tells
+    /// it: the name, year and path, and the ids known at its turn.
+    #[rstest::rstest]
+    #[case::ranked_first(Some((&["MetadataPlugin", "TheMovieDb"][..], &["MetadataPlugin", "TheMovieDb"][..])), None, "Plugin.", Some(&[][..]))]
+    #[case::ranked_last(Some((&["MetadataPlugin", "TheMovieDb"][..], &["TheMovieDb", "MetadataPlugin"][..])), None, "Decoy.", Some(&["Tmdb"][..]))]
+    #[case::nothing_saved(None, None, "Plugin.", Some(&[][..]))]
+    #[case::identified(Some((&["MetadataPlugin", "TheMovieDb"][..], &["TheMovieDb", "MetadataPlugin"][..])), Some("metadataplugin"), "Plugin.", Some(&["Imdb"][..]))]
+    #[case::tmdb_unticked(Some((&["MetadataPlugin"][..], &[][..])), None, "Plugin.", Some(&[][..]))]
+    #[case::unticked(Some((&["TheMovieDb"][..], &["MetadataPlugin", "TheMovieDb"][..])), None, "Decoy.", None)]
+    #[case::nothing_ticked(Some((&[][..], &[][..])), None, "Stored.", None)]
+    #[tokio::test]
+    async fn a_box_set_asks_the_plugins_its_library_ticks_at_their_rank(
+        #[case] saved: Option<(&[&str], &[&str])>,
+        #[case] identified_by: Option<&str>,
+        #[case] overview: &str,
+        #[case] ids_at_its_turn: Option<&[&str]>,
+    ) {
+        let (_server, tmdb) = tmdb_with_decoy_search().await;
+        let store = Arc::new(RecordingStore::default());
+        let library_id = Uuid::new_v4();
+        let mut stored = row("Movies.BoxSet", "Matrix");
+        stored.top_parent_id = Some(library_id.to_string());
+        stored.path = Some("/data/collections/Matrix [boxset]".to_owned());
+        stored.production_year = Some(1999);
+        stored.overview = Some("Stored.".to_owned());
+        let (item_id, mgr) = box_set_manager(stored, tmdb, Arc::clone(&store));
+        let options =
+            saved.map_or_default(|(enabled, order)| fetchers_of("BoxSet", enabled, order));
+        let mgr = mgr.with_virtual_folders(Arc::new(FakeLibraries {
+            item_id: library_id,
+            options,
+        }));
+        let (plugin, mgr) = MetadataPlugin::attach(mgr, &["BoxSet"], true, false);
+        let chosen = identified_by.map(|provider| RemoteSearchResult {
+            name: Some("The Matrix Collection".to_owned()),
+            production_year: Some(2021),
+            search_provider_name: Some(provider.to_owned()),
+            provider_ids: Some(indexmap::IndexMap::from([(
+                "Imdb".to_owned(),
+                "tt0133093".to_owned(),
+            )])),
+            ..RemoteSearchResult::default()
+        });
+        mgr.refresh_full_item(
+            item_id,
+            &MetadataRefreshOptions {
+                search_result: chosen,
+                ..full_metadata_refresh()
+            },
+        )
+        .await
+        .expect("refresh");
+
+        let row = store
+            .saved
+            .lock()
+            .expect("lock")
+            .last()
+            .cloned()
+            .expect("saved");
+        assert_eq!(row.overview.as_deref(), Some(overview));
+        assert_eq!(
+            row.tagline.as_deref(),
+            ids_at_its_turn.map(|_| "Plugin tagline.")
+        );
+        assert!(row.date_last_refreshed.is_some(), "no provider failed");
+        let asked = plugin.asked();
+        let Some(ids) = ids_at_its_turn else {
+            assert!(asked.is_empty(), "{asked:?}");
+            return;
+        };
+        let [request] = asked.as_slice() else {
+            panic!("asked once: {asked:?}");
+        };
+        let (name, year) = if identified_by.is_some() {
+            ("The Matrix Collection", Some(2021))
+        } else {
+            ("Matrix", Some(1999))
+        };
+        assert_eq!(request.item_id, item_id);
+        assert_eq!(request.kind, "BoxSet");
+        assert_eq!(request.name, name);
+        assert_eq!(request.production_year, year);
+        assert_eq!(
+            request.path.as_deref(),
+            Some("/data/collections/Matrix [boxset]")
+        );
+        let known: Vec<&str> = request
+            .provider_ids
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .collect();
+        assert_eq!(known, ids);
+    }
+
+    /// gl-1773: an item in no library (a person, a genre) takes upstream's `new
+    /// LibraryOptions()` (`LibraryManager.GetLibraryOptions`), so the server-wide
+    /// options decide: a source runs unless they disable it. A named source is
+    /// asked only about a kind it declares, as a provider in Jellyfin is typed
+    /// by the kind it serves; one without `provider-info` declares none and is
+    /// asked about a person but not a playlist. A locked item, an extra and a
+    /// channel's item ask nobody.
+    #[rstest::rstest]
+    #[case::person("Person", &["Person"], true, &[], "nothing", true)]
+    #[case::genre("Genre", &["Genre"], true, &[], "nothing", true)]
+    #[case::disabled_server_wide("Person", &["Person"], true, &["MetadataPlugin"], "nothing", false)]
+    #[case::kind_not_declared("Person", &["Movie"], true, &[], "nothing", false)]
+    #[case::unnamed("Person", &[], false, &["MetadataPlugin"], "nothing", true)]
+    #[case::unnamed_box_set("BoxSet", &[], false, &[], "nothing", true)]
+    #[case::unnamed_playlist("Playlist", &[], false, &[], "nothing", false)]
+    #[case::locked("Person", &["Person"], true, &[], "locked", false)]
+    #[case::extra("Video", &["Video"], true, &[], "extra", false)]
+    #[case::channel_item("Video", &["Video"], true, &[], "channel", false)]
+    #[tokio::test]
+    async fn an_item_in_no_library_asks_plugins_by_the_server_wide_options(
+        #[case] kind: &str,
+        #[case] declared: &[&str],
+        #[case] gated: bool,
+        #[case] disabled: &[&str],
+        #[case] refusal: &str,
+        #[case] is_asked: bool,
+    ) {
+        let server = crate::mock_http::MockServer::start(vec![]).await;
+        let tmdb = Arc::new(crate::tmdb::TmdbClient::new().with_base_url(&server.base_url));
+        let store = Arc::new(RecordingStore::default());
+        let mut stored = row(kind, "Ada");
+        match refusal {
+            "locked" => stored.is_locked = true,
+            "extra" => stored.extra_type = Some(1),
+            "channel" => stored.channel_id = Some(Uuid::max().to_string()),
+            _ => {}
+        }
+        let (item_id, mgr) = box_set_manager(stored, tmdb, Arc::clone(&store));
+        let options = vec![MetadataOptions {
+            item_type: Some(kind.to_owned()),
+            disabled_metadata_fetchers: disabled.iter().map(|n| (*n).to_owned()).collect(),
+            ..MetadataOptions::default()
+        }];
+        let mgr = mgr.with_metadata_options(move || options.clone());
+        let (plugin, mgr) = MetadataPlugin::attach(mgr, declared, gated, false);
+        mgr.refresh_full_item(item_id, &full_metadata_refresh())
+            .await
+            .expect("refresh");
+        let asked: Vec<String> = plugin.asked().into_iter().map(|item| item.kind).collect();
+        assert_eq!(asked, if is_asked { vec![kind] } else { vec![] });
+        let overview = store
+            .saved
+            .lock()
+            .expect("lock")
+            .last()
+            .and_then(|row| row.overview.clone());
+        assert_eq!(overview.as_deref(), is_asked.then_some("Plugin."));
+    }
+
+    /// gl-1773: a plugin that fails is a provider that failed: TheMovieDb's
+    /// answer is saved and the refresh is left unstamped, so the next one asks
+    /// again. A field the user locked keeps its value whoever answers.
+    #[rstest::rstest]
+    #[case::fails(true, &[], "Decoy.", false)]
+    #[case::overview_locked(false, &[MetadataField::Overview], "Stored.", true)]
+    #[tokio::test]
+    async fn a_failing_plugin_or_a_locked_field_costs_a_box_set_nothing(
+        #[case] fails: bool,
+        #[case] locked_fields: &[MetadataField],
+        #[case] overview: &str,
+        #[case] stamped: bool,
+    ) {
+        let (_server, tmdb) = tmdb_with_decoy_search().await;
+        let mut stored = row("Movies.BoxSet", "Matrix");
+        stored.overview = Some("Stored.".to_owned());
+        let (item_id, mgr) = box_set_manager(stored, tmdb, Arc::default());
+        let store = Arc::new(RecordingStore {
+            locked: HashMap::from([(item_id, locked_fields.to_vec())]),
+            ..RecordingStore::default()
+        });
+        let mgr = mgr.with_image_store(Arc::clone(&store) as Arc<_>, std::env::temp_dir());
+        let (plugin, mgr) = MetadataPlugin::attach(mgr, &["BoxSet"], true, fails);
+        mgr.refresh_full_item(item_id, &full_metadata_refresh())
+            .await
+            .expect("a plugin never fails the refresh");
+        assert_eq!(plugin.asked().len(), 1);
+        let saved = store.saved.lock().expect("lock");
+        let row = saved.last().expect("saved");
+        assert_eq!(row.overview.as_deref(), Some(overview));
+        assert_eq!(row.name.as_deref(), Some("Wrong Collection"));
+        assert_eq!(row.date_last_refreshed.is_some(), stamped);
     }
 
     /// `TmdbBoxSetProvider.GetMetadata` (`TmdbBoxSetProvider.cs:102-109`): a box
@@ -11249,6 +11777,51 @@ mod tests {
         assert_eq!(all[0].language.as_deref(), Some("en"));
     }
 
+    /// The Fanart plugin's `MovieProvider.Supports`: `item is Movie || item is
+    /// BoxSet || item is MusicVideo`. A trailer is none of them, and a box set's
+    /// TMDb collection id is asked as `/movies/{id}`.
+    #[rstest::rstest]
+    #[case::box_set("Movies.BoxSet", &["TheMovieDb", "FanArt"])]
+    #[case::music_video("MusicVideo", &["FanArt"])]
+    #[case::trailer("Trailer", &["TheMovieDb"])]
+    #[tokio::test]
+    async fn fanart_movie_artwork_is_offered_for_the_plugins_kinds(
+        #[case] kind: &str,
+        #[case] providers: &[&str],
+    ) {
+        let server = crate::mock_http::MockServer::start(vec![(
+            "/movies/8091",
+            r#"{"hdmovielogo":[{"url":"https://f/logo.png"}]}"#.to_owned(),
+        )])
+        .await;
+        let base = server.base_url.clone();
+        let (item_id, mgr) = image_manager(
+            kind,
+            "Alien",
+            &[("Tmdb", "8091")],
+            Arc::new(crate::tmdb::TmdbClient::new().with_base_url(&base)),
+            |mgr| {
+                mgr.with_fanart(Arc::new(
+                    crate::fanart::FanartClient::new(None).with_base_url(&base),
+                ))
+            },
+        );
+        let info = mgr.get_remote_image_provider_info(item_id).await.unwrap();
+        let names: Vec<&str> = info.iter().filter_map(|i| i.name.as_deref()).collect();
+        assert_eq!(names, providers);
+        let images = mgr
+            .get_available_remote_images(item_id, &RemoteImageQuery::default())
+            .await
+            .unwrap();
+        let urls: Vec<&str> = images.iter().filter_map(|i| i.url.as_deref()).collect();
+        let expected: &[&str] = if providers.contains(&"FanArt") {
+            &["https://f/logo.png"]
+        } else {
+            &[]
+        };
+        assert_eq!(urls, expected);
+    }
+
     #[tokio::test]
     async fn refresh_single_item_refreshes_a_person_and_reports_the_verdict() {
         let server = crate::mock_http::MockServer::start(vec![
@@ -11779,30 +12352,130 @@ mod tests {
         assert!(refresh_target_of(&unnamed, None).is_none());
     }
 
+    /// TheMovieDb's image providers never search (gl-1045): a movie's art is
+    /// asked for by its Tmdb id, else its IMDb id through `/find`, every other
+    /// kind's by the Tmdb id alone, a season's and an episode's being the
+    /// series'. `ids` is what that item has stored (an `own` one is the
+    /// season's or episode's), `asked` every request made.
+    #[rstest::rstest]
+    #[case::movie("Movies.Movie", &[], &[])]
+    #[case::movie_imdb("Movies.Movie", &[("Imdb", "tt1")], &["/find/tt1", "/movie/9/images"])]
+    #[case::movie_imdb_unknown("Movies.Movie", &[("Imdb", "tt2")], &["/find/tt2"])]
+    #[case::movie_tmdb("Movies.Movie", &[("Tmdb", "7"), ("Imdb", "tt1")], &["/movie/7/images"])]
+    #[case::movie_no_usable_tmdb(
+        "Movies.Movie",
+        &[("Tmdb", "nm7"), ("Imdb", "tt1")],
+        &["/find/tt1", "/movie/9/images"]
+    )]
+    #[case::series("TV.Series", &[], &[])]
+    #[case::series_other_ids("TV.Series", &[("Imdb", "tt1"), ("Tvdb", "1")], &[])]
+    #[case::series_tmdb("TV.Series", &[("Tmdb", "7")], &["/tv/7/images"])]
+    #[case::season("TV.Season", &[], &[])]
+    #[case::season_other_ids("TV.Season", &[("Imdb", "tt1"), ("Tvdb", "1")], &[])]
+    #[case::season_tmdb("TV.Season", &[("Tmdb", "7")], &["/tv/7/season/1/images"])]
+    #[case::season_own_tmdb("TV.Season", &[("own Tmdb", "8")], &[])]
+    #[case::episode("TV.Episode", &[], &[])]
+    #[case::episode_other_ids("TV.Episode", &[("Imdb", "tt1"), ("Tvdb", "1")], &[])]
+    #[case::episode_tmdb("TV.Episode", &[("Tmdb", "7")], &["/tv/7/season/1/episode/2/images"])]
+    #[case::episode_own_tmdb("TV.Episode", &[("own Tmdb", "8")], &[])]
+    #[case::box_set("Movies.BoxSet", &[], &[])]
+    #[case::person("Person", &[], &[])]
+    #[case::person_other_ids("Person", &[("Imdb", "nm1")], &[])]
+    #[case::person_tmdb("Person", &[("Tmdb", "7")], &["/person/7"])]
+    #[tokio::test]
+    async fn tmdb_images_are_asked_for_by_id_never_by_name(
+        #[case] kind: &str,
+        #[case] ids: &[(&str, &str)],
+        #[case] asked: &[&str],
+    ) {
+        let hit = r#"{"results":[{"id":5,"name":"A Name","title":"A Name"}]}"#;
+        let art = r#"{"posters":[{"file_path":"/p.jpg"}],"stills":[{"file_path":"/s.jpg"}]}"#;
+        let server = crate::mock_http::MockServer::start(vec![
+            ("/search/", hit.to_owned()),
+            (
+                "/find/tt1",
+                r#"{"movie_results":[{"id":9,"title":"A Name"}]}"#.to_owned(),
+            ),
+            ("/find/tt2", r#"{"movie_results":[]}"#.to_owned()),
+            (
+                "/person/7",
+                r#"{"id":7,"name":"A Name","images":{"profiles":[{"file_path":"/f.jpg"}]}}"#
+                    .to_owned(),
+            ),
+            ("/images", art.to_owned()),
+        ])
+        .await;
+        let (item_id, series_id) = (Uuid::new_v4(), Uuid::new_v4());
+        let mut item = row(kind, "A Name");
+        item.id = item_id.to_string();
+        item.parent_index_number = Some(1);
+        item.index_number = Some(2);
+        let mut identified = item_id;
+        if matches!(kind, "TV.Season" | "TV.Episode") {
+            item.series_id = Some(series_id.to_string());
+            identified = series_id;
+        }
+        if kind == "TV.Season" {
+            item.index_number = Some(1);
+        }
+        let mut series = row("TV.Series", "A Name");
+        series.id = series_id.to_string();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let items = Arc::new(FakeItems {
+            rows: HashMap::from([(item_id, item), (series_id, series)]),
+            seen: tx,
+        });
+        let store = Arc::new(RecordingStore::default());
+        for (key, value) in ids {
+            let (id, key) = match key.strip_prefix("own ") {
+                Some(key) => (item_id, key),
+                None => (identified, *key),
+            };
+            let mut stored = store.stored_ids.lock().expect("lock");
+            let stored = stored.entry(id).or_default();
+            stored.push((key.to_owned(), (*value).to_owned()));
+        }
+        let tmdb = Arc::new(crate::tmdb::TmdbClient::new().with_base_url(&server.base_url));
+        let mgr = LocalProviderManager::default()
+            .with_remote_images(tmdb, items)
+            .with_image_store(store, std::env::temp_dir());
+
+        let images = mgr
+            .get_available_remote_images(item_id, &RemoteImageQuery::default())
+            .await
+            .expect("images");
+
+        let targets = server.targets();
+        assert_eq!(targets.len(), asked.len(), "{targets:?}");
+        for (target, path) in targets.iter().zip(asked) {
+            assert!(target.contains(path), "{targets:?}");
+        }
+        let art_asked = asked.last().is_some_and(|path| !path.contains("/find/"));
+        assert_eq!(!images.is_empty(), art_asked, "{images:?}");
+    }
+
     #[tokio::test]
     async fn box_set_remote_images_come_from_the_tmdb_collection() {
-        // "Choose Image" on a box set searches TMDB's collections, then lists
-        // that collection's appended candidate lists, without the single default pick.
-        let search = r#"{"results":[{"id":2344,"name":"The Matrix Collection",
-                         "poster_path":"/c.jpg","overview":"Neo."}]}"#;
+        // "Choose Image" on a box set lists its collection's appended
+        // candidate lists, without the single default pick.
         let collection = r#"{"id":2344,"name":"The Matrix Collection","overview":"Neo.",
             "poster_path":"/pick.jpg","backdrop_path":"/back.jpg",
             "images":{"posters":[{"file_path":"/alt.jpg"}],"backdrops":[{"file_path":"/alt-back.jpg"}]}}"#;
-        let server = crate::mock_http::MockServer::start(vec![
-            ("/search/collection", search.to_owned()),
-            ("/collection/", collection.to_owned()),
-        ])
-        .await;
-        let item_id = Uuid::new_v4();
-        let mut boxset = row("Movies.BoxSet", "The Matrix Collection");
-        boxset.id = item_id.to_string();
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let items = Arc::new(FakeItems {
-            rows: HashMap::from([(item_id, boxset)]),
-            seen: tx,
-        });
+        let server =
+            crate::mock_http::MockServer::start(vec![("/collection/2344", collection.to_owned())])
+                .await;
         let tmdb = Arc::new(crate::tmdb::TmdbClient::new().with_base_url(&server.base_url));
-        let mgr = LocalProviderManager::default().with_remote_images(tmdb, items);
+        let store = Arc::new(RecordingStore::default());
+        let (item_id, mgr) = box_set_manager(
+            row("Movies.BoxSet", "The Matrix Collection"),
+            tmdb,
+            Arc::clone(&store),
+        );
+        store
+            .stored_ids
+            .lock()
+            .expect("lock")
+            .insert(item_id, vec![("Tmdb".to_owned(), "2344".to_owned())]);
 
         let images = mgr
             .get_available_remote_images(item_id, &RemoteImageQuery::default())
@@ -12029,7 +12702,7 @@ mod tests {
     #[tokio::test]
     async fn an_extra_refuses_plugin_artwork() {
         let mgr = LocalProviderManager::new(Vec::new())
-            .with_dynamic_image_providers(vec![Arc::new(OrderingArtwork)]);
+            .with_dynamic_providers(vec![Arc::new(OrderingArtwork { enabled: true })]);
         let movie = BaseItemEntity {
             type_: "MediaBrowser.Controller.Entities.Movies.Movie".to_owned(),
             ..Default::default()
@@ -12574,6 +13247,243 @@ mod tests {
         assert!(!image_request.is_finished());
         save.abort();
         image_request.abort();
+    }
+
+    use ferrofin_traits::stubs::{ImageDownloadFailureAction, SchedulesDirectImages};
+    use std::sync::Mutex;
+
+    /// Records what was reported to it. A refusal whose body names the daily
+    /// limit withdraws every image; `action` answers any refusal.
+    #[derive(Default)]
+    struct FakeSchedulesDirect {
+        succeeded: Mutex<Vec<String>>,
+        failed: Mutex<Vec<(Option<u16>, String)>>,
+        withdrawn: std::sync::atomic::AtomicBool,
+        action: Option<ImageDownloadFailureAction>,
+    }
+
+    impl SchedulesDirectImages for FakeSchedulesDirect {
+        fn can_download_image(&self, _: &str) -> bool {
+            !self.withdrawn.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn report_image_download_success(&self, url: &str) {
+            self.succeeded.lock().expect("lock").push(url.to_owned());
+        }
+        fn report_image_download_failure(
+            &self,
+            _: &str,
+            status: Option<u16>,
+            body: &[u8],
+        ) -> ImageDownloadFailureAction {
+            let body = String::from_utf8_lossy(body).into_owned();
+            if body.contains("5002") {
+                self.withdrawn
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.failed.lock().expect("lock").push((status, body));
+            self.action.unwrap_or(ImageDownloadFailureAction::None)
+        }
+    }
+
+    const SD_LIMIT: &str = r#"{"response":"MAX_IMAGE_DOWNLOADS","code":5002}"#;
+
+    /// A raw response of `status` with an SD error body.
+    fn sd_refusal(status: &str, body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    /// `ProviderManagerTests.SaveImage_ProviderRefusesWithBody_KeepsTheBody`
+    /// and `LibraryManagerConvertImageTests`
+    /// (jellyfin/jellyfin#18048, merged after v12.4): the refused body reaches
+    /// the Schedules Direct client, whatever the status. A `429` or a `5xx`
+    /// is not asked for again to get it.
+    #[rstest::rstest]
+    #[case("200 OK", 200)]
+    #[case("403 Forbidden", 403)]
+    #[case("404 Not Found", 404)]
+    #[case("429 Too Many Requests", 429)]
+    #[case("503 Service Unavailable", 503)]
+    #[tokio::test]
+    async fn a_schedules_direct_refusal_is_reported_with_its_body(
+        #[case] line: &str,
+        #[case] status: u16,
+    ) {
+        use crate::mock_http::MockServer;
+        let server = MockServer::start_raw(vec![sd_refusal(line, SD_LIMIT)]).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sd = Arc::new(FakeSchedulesDirect::default());
+        let mgr =
+            remote_image_manager(&dir, Duration::from_hours(1)).with_schedules_direct(sd.clone());
+
+        let url = format!("{}/schedulesdirect/image/a.jpg?token=x", server.base_url);
+        let err = mgr.cached_remote_image(&url).await.expect_err("refused");
+        assert!(matches!(err, ServiceError::Backend(_)), "{err}");
+        assert_eq!(
+            *sd.failed.lock().expect("lock"),
+            [(Some(status), SD_LIMIT.to_owned())]
+        );
+
+        // The limit now holds: another image is not asked for at all.
+        let url = format!("{}/schedulesdirect/image/b.jpg?token=x", server.base_url);
+        let err = mgr.cached_remote_image(&url).await.expect_err("withdrawn");
+        assert!(matches!(err, ServiceError::NotFound(_)), "{err}");
+        assert_eq!(server.requests(), 1);
+        assert_cache_is_empty(&dir);
+    }
+
+    /// Images wanted at once wait for each other's answer, so the limit the
+    /// first one runs into stops the rest.
+    #[tokio::test]
+    async fn the_schedules_direct_limit_stops_the_images_already_waiting() {
+        use crate::mock_http::MockServer;
+        let server = MockServer::start_raw(vec![sd_refusal("200 OK", SD_LIMIT)]).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mgr = remote_image_manager(&dir, Duration::from_hours(1))
+            .with_schedules_direct(Arc::new(FakeSchedulesDirect::default()));
+
+        let requests: Vec<_> = Vec::from_fn(10, |i| {
+            let url = format!("{}/schedulesdirect/image/{i}.jpg", server.base_url);
+            let mgr = mgr.clone();
+            tokio::spawn(async move { mgr.cached_remote_image(&url).await })
+        });
+        for request in requests {
+            assert!(request.await.expect("request").is_err());
+        }
+
+        assert_eq!(server.requests(), 1);
+    }
+
+    /// Schedules Direct counts a request whether or not the client that caused
+    /// it is still there, so its answer is kept, as upstream keeps it: the next
+    /// view waits for it and sends no request of its own.
+    #[rstest::rstest]
+    #[case(
+        crate::mock_http::MockServer::raw_ok("Content-Type: image/png\r\n", PNG),
+        true
+    )]
+    #[case(sd_refusal("400 Bad Request", "{}"), false)]
+    #[tokio::test]
+    async fn a_schedules_direct_answer_is_kept_after_the_client_left(
+        #[case] answer: Vec<u8>,
+        #[case] image: bool,
+    ) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        crate::destination::test_support::allow_loopback_images();
+        let (listener, _ipv6) = crate::mock_http::loopback_listener().await;
+        let address = listener.local_addr().expect("address");
+        let url = format!("http://{address}/schedulesdirect/image/a.png");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sd = Arc::new(FakeSchedulesDirect::default());
+        let mgr =
+            remote_image_manager(&dir, Duration::from_hours(1)).with_schedules_direct(sd.clone());
+        let view = || {
+            let (mgr, url) = (mgr.clone(), url.clone());
+            tokio::spawn(async move { mgr.cached_remote_image(&url).await })
+        };
+
+        let client = view();
+        let (mut request, _) = listener.accept().await.expect("a request");
+        // Another request would be refused, and reported as a failure.
+        drop(listener);
+        let read = request.read(&mut [0; 4096]).await.expect("read");
+        assert_ne!(read, 0);
+        client.abort();
+        assert!(client.await.expect_err("aborted").is_cancelled());
+        let next = view();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        request.write_all(&answer).await.expect("answer");
+        drop(request);
+
+        assert_eq!(next.await.expect("next view").is_ok(), image);
+        assert_eq!(sd.succeeded.lock().expect("lock").len(), usize::from(image));
+        let refusal = (!image).then(|| (Some(400), "{}".to_owned()));
+        assert_eq!(*sd.failed.lock().expect("lock"), Vec::from_iter(refusal));
+    }
+
+    /// An image Schedules Direct says to drop is reported as gone, where any
+    /// other failure only means "not now". Neither is asked for again on the
+    /// next view, whatever the status: a stale token stays in the row's URL
+    /// until the next guide refresh.
+    #[rstest::rstest]
+    #[case(ImageDownloadFailureAction::RemoveImage, true)]
+    #[case(ImageDownloadFailureAction::None, false)]
+    #[tokio::test]
+    async fn a_dropped_schedules_direct_image_is_not_found(
+        #[case] action: ImageDownloadFailureAction,
+        #[case] gone: bool,
+    ) {
+        use crate::mock_http::MockServer;
+        let server = MockServer::start_raw(vec![sd_refusal("400 Bad Request", "{}")]).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mgr = remote_image_manager(&dir, Duration::from_hours(1)).with_schedules_direct(
+            Arc::new(FakeSchedulesDirect {
+                action: Some(action),
+                ..FakeSchedulesDirect::default()
+            }),
+        );
+
+        let url = format!("{}/SchedulesDirect/a.jpg", server.base_url);
+        let err = mgr.cached_remote_image(&url).await.expect_err("refused");
+        assert_eq!(matches!(err, ServiceError::NotFound(_)), gone, "{err}");
+
+        assert!(mgr.cached_remote_image(&url).await.is_err());
+        assert_eq!(server.requests(), 1);
+    }
+
+    /// `ConvertImageToLocal_Blocked_DoesNotDownload`: a withdrawn image is not
+    /// asked for, but one already cached is still served, and nobody else's
+    /// images are touched or reported.
+    #[tokio::test]
+    async fn the_schedules_direct_limit_leaves_cached_and_other_images_alone() {
+        use crate::mock_http::MockServer;
+        let png = MockServer::raw_ok("Content-Type: image/png\r\n", PNG);
+        let server = MockServer::start_raw(vec![png]).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sd = Arc::new(FakeSchedulesDirect::default());
+        let mgr =
+            remote_image_manager(&dir, Duration::from_hours(1)).with_schedules_direct(sd.clone());
+        let cached = format!("{}/schedulesdirect/image/a.jpg", server.base_url);
+        mgr.cached_remote_image(&cached).await.expect("downloaded");
+        assert_eq!(*sd.succeeded.lock().expect("lock"), [cached.as_str()]);
+
+        sd.withdrawn
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        mgr.cached_remote_image(&cached).await.expect("cached");
+        assert_eq!(server.requests(), 1);
+        let new = format!("{}/schedulesdirect/image/b.jpg", server.base_url);
+        assert!(mgr.cached_remote_image(&new).await.is_err());
+        assert_eq!(server.requests(), 1);
+        let other = format!("{}/image/b.jpg", server.base_url);
+        mgr.cached_remote_image(&other).await.expect("downloaded");
+        assert_eq!(server.requests(), 2);
+        assert_eq!(sd.succeeded.lock().expect("lock").len(), 1);
+        assert!(sd.failed.lock().expect("lock").is_empty());
+    }
+
+    /// Upstream counts a failed connection, and nothing that Schedules Direct
+    /// never answered for: a cooldown sends no request at all.
+    #[tokio::test]
+    async fn a_schedules_direct_cooldown_is_not_reported() {
+        crate::destination::test_support::allow_loopback_images();
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let base = format!("http://{}", closed.local_addr().expect("addr"));
+        drop(closed);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sd = Arc::new(FakeSchedulesDirect::default());
+        let mgr = remote_image_manager(&dir, Duration::ZERO).with_schedules_direct(sd.clone());
+
+        for image in ["a", "b", "c"] {
+            let url = format!("{base}/schedulesdirect/image/{image}.jpg");
+            assert!(mgr.cached_remote_image(&url).await.is_err());
+        }
+
+        assert_eq!(*sd.failed.lock().expect("lock"), [(None, String::new())]);
     }
 
     /// Each kind of answer that holds no image costs one request per lifetime
@@ -13386,6 +14296,59 @@ mod tests {
         assert_eq!(saved[2], thumb, "the image saved meanwhile stays");
     }
 
+    /// gl-2262: a refresh that replaces the images deletes their files first
+    /// and saves the new rows later, often under an old path. An image list
+    /// that found the files gone drops only the rows it read, even when the
+    /// refresh saves between its last read and its write, and what it measured
+    /// still lands.
+    #[tokio::test]
+    async fn images_saved_just_before_the_measured_ones_are_written_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(RecordingStore::default());
+        let item = Uuid::from_u128(0x2262);
+        let old = stored_image(
+            dir.path(),
+            "backdrop.png",
+            ImageType::Backdrop,
+            (7, 7),
+            Some("B"),
+        );
+        std::fs::remove_file(&old.path).unwrap();
+        let logo = stored_image(dir.path(), "logo.png", ImageType::Logo, (0, 0), None);
+        let new = ItemImageInfo {
+            date_modified: old.date_modified + chrono::TimeDelta::seconds(5),
+            ..old.clone()
+        };
+        let thumb = stored_image(
+            dir.path(),
+            "landscape.png",
+            ImageType::Thumb,
+            (7, 7),
+            Some("T"),
+        );
+        store
+            .images
+            .lock()
+            .unwrap()
+            .extend([(item, old), (item, logo.clone())]);
+        *store.saved_meanwhile.lock().unwrap() = Some(vec![
+            (item, new.clone()),
+            (item, logo.clone()),
+            (item, thumb.clone()),
+        ]);
+        measuring(&store, dir.path(), Some((120, 180)), Some("NEW"))
+            .update_outdated_images(item)
+            .await
+            .expect("update");
+        let logo = ItemImageInfo {
+            width: 120,
+            height: 180,
+            blur_hash: Some("NEW".to_owned()),
+            ..logo
+        };
+        assert_eq!(store.stored(), [new, logo, thumb]);
+    }
+
     /// As upstream, a size that cannot be read is stored 0x0, and a blurhash
     /// that cannot be computed is empty (as a 0x0 image's is).
     #[rstest::rstest]
@@ -13561,31 +14524,154 @@ mod tests {
             stored_at("primary.jpg", ImageType::Primary),
             stored_at("logo.png", ImageType::Logo),
         ];
-        let new = manager
-            .write_image_file(
-                item_id,
-                "Movie",
-                b"new",
-                "image/png",
-                ImageType::Primary,
-                None,
-            )
-            .await
-            .unwrap();
-        let mut images = vec![new.clone()];
-        manager
-            .persist_acquired_images(
-                item_id,
-                &row("Movie", "Heat"),
-                &mut images,
-                &stored,
-                super::ImageFetch::All,
-            )
-            .await
-            .unwrap();
-        assert!(std::path::Path::new(&new.path).is_file());
+        store
+            .images
+            .lock()
+            .unwrap()
+            .extend(stored.iter().map(|image| (item_id, image.clone())));
+        let acquired = super::AcquiredImage {
+            image_type: ImageType::Primary,
+            bytes: b"new".to_vec(),
+            mime: "image/png".to_owned(),
+        };
+        assert!(
+            manager
+                .persist_acquired_images(
+                    item_id,
+                    &row("Movie", "Heat"),
+                    vec![acquired],
+                    &stored,
+                    crate::image_policy::ImageAcquisitionPolicy::new(None, "Movie"),
+                    super::ImageFetch::All,
+                )
+                .await
+                .unwrap()
+        );
+        let saved = store.images.lock().unwrap().clone();
+        let new = &saved
+            .iter()
+            .find(|(_, image)| image.image_type == ImageType::Primary)
+            .unwrap()
+            .1;
+        assert_eq!(std::fs::read(&new.path).unwrap(), b"new");
+        assert_eq!(saved.len(), 2);
         assert!(!std::path::Path::new(&stored[0].path).exists(), "replaced");
         assert!(std::path::Path::new(&stored[1].path).is_file(), "kept");
+    }
+
+    /// An image uploaded since the refresh started is neither removed nor
+    /// replaced, and takes one of its type's slots.
+    #[tokio::test]
+    async fn a_replacing_refresh_keeps_what_was_uploaded_since_it_started() {
+        use ferrofin_model::configuration::{ImageOption, LibraryOptions, TypeOptions};
+        let directory = tempfile::tempdir().unwrap();
+        let item_id = Uuid::from_u128(0x2277);
+        let store = Arc::new(RecordingStore::default());
+        let manager = LocalProviderManager::default()
+            .with_image_store(Arc::clone(&store) as _, directory.path().to_path_buf());
+        let own = crate::local_images::own_art_dir(directory.path(), item_id);
+        std::fs::create_dir_all(&own).unwrap();
+        let backdrop = |name: &str| {
+            let path = own.join(name);
+            std::fs::write(&path, name).unwrap();
+            ItemImageInfo {
+                path: path.to_string_lossy().into_owned(),
+                image_type: ImageType::Backdrop,
+                date_modified: chrono::Utc::now(),
+                width: 0,
+                height: 0,
+                blur_hash: None,
+            }
+        };
+        let at_start = [backdrop("backdrop.png")];
+        let upload = backdrop("backdrop1.png");
+        store
+            .images
+            .lock()
+            .unwrap()
+            .extend([(item_id, at_start[0].clone()), (item_id, upload.clone())]);
+
+        let movie = row("Movie", "Heat");
+        let removed = manager.remove_own_images(item_id, &movie, &at_start).await;
+        assert!(removed.unwrap());
+        assert_eq!(store.stored(), std::slice::from_ref(&upload));
+        assert!(!std::path::Path::new(&at_start[0].path).exists());
+
+        let library = LibraryOptions {
+            type_options: vec![TypeOptions {
+                type_: Some("Movie".to_owned()),
+                image_options: vec![ImageOption {
+                    type_: ImageType::Backdrop,
+                    limit: 2,
+                    min_width: 0,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let acquired = |bytes: &[u8]| super::AcquiredImage {
+            image_type: ImageType::Backdrop,
+            bytes: bytes.to_vec(),
+            mime: "image/png".to_owned(),
+        };
+        let changed = manager
+            .persist_acquired_images(
+                item_id,
+                &movie,
+                vec![acquired(b"first"), acquired(b"second")],
+                &at_start,
+                crate::image_policy::ImageAcquisitionPolicy::new(Some(&library), "Movie"),
+                super::ImageFetch::All,
+            )
+            .await;
+        assert!(changed.unwrap());
+        let content: Vec<_> = store
+            .stored()
+            .iter()
+            .map(|image| std::fs::read(&image.path).unwrap())
+            .collect();
+        assert_eq!(content, [b"backdrop1.png".to_vec(), b"first".to_vec()]);
+        assert_eq!(
+            std::fs::read_dir(&own).unwrap().count(),
+            2,
+            "no file left over"
+        );
+    }
+
+    /// A writer that does not wait for the lock can store an image after the
+    /// refresh wrote its own of that type: the refresh's file goes, though it
+    /// changes no row.
+    #[tokio::test]
+    async fn an_acquired_image_dropped_at_the_save_leaves_no_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let item_id = Uuid::from_u128(0x2277);
+        let store = Arc::new(RecordingStore::default());
+        let manager = LocalProviderManager::default()
+            .with_image_store(Arc::clone(&store) as _, directory.path().to_path_buf());
+        let photo = ItemImageInfo {
+            path: "https://img.example/photo.jpg".to_owned(),
+            image_type: ImageType::Primary,
+            ..ItemImageInfo::default()
+        };
+        *store.saved_meanwhile.lock().unwrap() = Some(vec![(item_id, photo.clone())]);
+        let changed = manager
+            .persist_acquired_images(
+                item_id,
+                &row("Person", "Al Pacino"),
+                vec![super::AcquiredImage {
+                    image_type: ImageType::Primary,
+                    bytes: b"acquired".to_vec(),
+                    mime: "image/png".to_owned(),
+                }],
+                &[],
+                crate::image_policy::ImageAcquisitionPolicy::new(None, "Person"),
+                super::ImageFetch::MissingOnly,
+            )
+            .await;
+        assert!(!changed.unwrap());
+        assert_eq!(store.stored(), [photo]);
+        let own = crate::local_images::own_art_dir(directory.path(), item_id);
+        assert_eq!(std::fs::read_dir(own).unwrap().count(), 0);
     }
 
     /// `SetImagePath(…, FileInfo)`: an upload records its file's own
@@ -15491,6 +16577,46 @@ mod tests {
         }
     }
 
+    /// An image saved while "Replace all metadata" removes the item's own ones
+    /// stays: only the removed rows go.
+    #[tokio::test]
+    async fn an_image_saved_while_the_own_ones_are_removed_stays() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let item_id = Uuid::new_v4();
+        let ours = crate::local_images::own_art_dir(tmp.path(), item_id);
+        std::fs::create_dir_all(&ours).expect("dir");
+        let poster = stored_image(&ours, "poster.jpg", ImageType::Primary, (1, 1), Some("P"));
+        let logo = stored_image(tmp.path(), "logo.png", ImageType::Logo, (1, 1), Some("L"));
+        let mut stored = row("Genre", "Crime");
+        stored.id = item_id.to_string();
+        stored.date_last_refreshed = Some(chrono::Utc::now());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let store = Arc::new(RecordingStore::default());
+        store.images.lock().unwrap().push((item_id, poster.clone()));
+        *store.saved_meanwhile.lock().unwrap() =
+            Some(vec![(item_id, poster), (item_id, logo.clone())]);
+        LocalProviderManager::default()
+            .with_remote_images(
+                Arc::new(crate::tmdb::TmdbClient::new()),
+                Arc::new(FakeItems {
+                    rows: HashMap::from([(item_id, stored)]),
+                    seen: tx,
+                }),
+            )
+            .with_image_store(Arc::clone(&store) as _, tmp.path().to_path_buf())
+            .refresh_single_item(
+                item_id,
+                &Opts {
+                    remove_old_metadata: true,
+                    replace_all_images: true,
+                    ..Opts::default()
+                },
+            )
+            .await
+            .expect("refresh");
+        assert_eq!(store.stored(), [logo]);
+    }
+
     /// A season with no folder of its own (a virtual season) refreshes here,
     /// through its series' TMDB season, by the refresh decision and mode: a
     /// Default refresh of a season already refreshed asks nothing, "Search
@@ -15990,6 +17116,61 @@ mod tests {
             .expect("second refresh");
         assert_eq!(update, ItemUpdateType::None);
         assert_eq!(season.store.saved.lock().expect("lock").len(), 1);
+    }
+
+    /// An image saved just before the series folder's artwork is written stays:
+    /// the artwork merges onto the rows as they are then.
+    #[tokio::test]
+    async fn an_image_saved_while_a_seasons_artwork_is_merged_stays() {
+        let season = SeriesArtSeason::new(ferrofin_model::configuration::LibraryOptions::default());
+        let banner = ItemImageInfo {
+            path: "https://img.example/banner.jpg".to_owned(),
+            image_type: ImageType::Banner,
+            ..ItemImageInfo::default()
+        };
+        let mut rows = season.store.images.lock().expect("lock").clone();
+        rows.push((season.season_id, banner.clone()));
+        *season.store.saved_meanwhile.lock().expect("lock") = Some(rows);
+        season
+            .mgr
+            .refresh_single_item(season.season_id, &Opts::default())
+            .await
+            .expect("refresh");
+        assert_eq!(
+            season.images(),
+            [
+                (season.art("season01-poster.jpg"), ImageType::Primary),
+                (banner.path, ImageType::Banner),
+                (season.art("season01-fanart.jpg"), ImageType::Backdrop),
+            ]
+        );
+    }
+
+    /// The refresh's own validation counts only the images it found as the
+    /// item's from before, not an upload stored meanwhile (gl-2277).
+    #[tokio::test]
+    async fn a_seasons_validation_counts_only_the_images_it_found() {
+        let season = SeriesArtSeason::new(ferrofin_model::configuration::LibraryOptions::default());
+        let upload = ItemImageInfo {
+            path: "https://img.example/banner.jpg".to_owned(),
+            image_type: ImageType::Banner,
+            ..ItemImageInfo::default()
+        };
+        *season.store.saved_meanwhile.lock().expect("lock") =
+            Some(vec![(season.season_id, upload.clone())]);
+        let items = season.mgr.items.as_ref().expect("items");
+        let row = items.retrieve_item(season.season_id).await.expect("read");
+        let mut at_start = Vec::new();
+        let changed = season
+            .mgr
+            .validate_virtual_season_images(season.season_id, &row.expect("row"), &mut at_start)
+            .await;
+        assert!(changed.expect("validated"));
+        assert!(season.images().contains(&(upload.path, ImageType::Banner)));
+        for (path, _) in season.images() {
+            let found = at_start.iter().any(|image| image.path == path);
+            assert_eq!(found, !path.starts_with("https:"), "{path}");
+        }
     }
 
     /// A local image validation that fails (here the image store refuses the
@@ -16572,8 +17753,11 @@ mod tests {
     /// credited provider's credits are folded. Every provider resolves by the
     /// series' ids — never a search — but TheTVDB by the episode's own `Tvdb`
     /// id first, which TheMovieDb's answer carries when it ran first
-    /// (`MergeNewData`; plugin `v24`).
+    /// (`MergeNewData`; plugin `v24`). With no saved order (an empty `order`:
+    /// no `TypeOptions` at all) the providers' own `IHasOrder` ranks them:
+    /// TheMovieDb's 1 before TheTVDB's 50.
     #[rstest::rstest]
+    #[case::no_saved_order(&[], "TMDB Episode", "TMDB synopsis.", "2011-04-24", "tt0002002", "/tvdb/episodes/5002/extended")]
     #[case::tmdb_first(&[crate::library_options::fetcher_names::TMDB, crate::library_options::fetcher_names::TVDB, crate::library_options::fetcher_names::OMDB], "TMDB Episode", "TMDB synopsis.", "2011-04-24", "tt0002002", "/tvdb/episodes/5002/extended")]
     #[case::tvdb_first(&[crate::library_options::fetcher_names::TVDB, crate::library_options::fetcher_names::TMDB, crate::library_options::fetcher_names::OMDB], "TVDB Episode", "TVDB synopsis.", "2011-04-23", "tt0005002", "/tvdb/series/121361/episodes/official")]
     #[tokio::test]
@@ -16586,10 +17770,15 @@ mod tests {
         #[case] tvdb_request: &str,
     ) {
         let (base, log) = spawn_episode_providers(false);
+        let options = if order.is_empty() {
+            ferrofin_model::configuration::LibraryOptions::default()
+        } else {
+            episode_fetchers(order)
+        };
         let episode = VirtualEpisode::new(
             &base,
             &[("Tmdb", "1399"), ("Tvdb", "121361"), ("Imdb", "tt0000001")],
-            episode_fetchers(order),
+            options,
             remote,
         );
         episode
@@ -16891,6 +18080,75 @@ mod tests {
         }
     }
 
+    /// gl-1773: a path-less season and a missing episode ask a plugin's metadata
+    /// source at its rank too. The ids it gets are the item's own and those
+    /// answered before it. Under an Identify of the series it gets the item's own
+    /// name and year and none of the series' ids (`ApplySearchResult`).
+    #[rstest::rstest]
+    #[case::season("Season", None, "Plugin.")]
+    #[case::season_after_tmdb("Season", Some(&["TheMovieDb", "MetadataPlugin"][..]), "TMDB season.")]
+    #[case::missing_episode("Episode", None, "Plugin.")]
+    #[tokio::test]
+    async fn a_virtual_season_or_episode_asks_a_plugin(
+        #[case] kind: &str,
+        #[case] order: Option<&[&str]>,
+        #[case] overview: &str,
+    ) {
+        let options = order.map_or_else(Default::default, |names| fetchers_of(kind, names, names));
+        let ids = [("Tmdb", "1399")];
+        let (item_id, store, mgr) = if kind == "Season" {
+            let (base, _log) = spawn_season_providers(false);
+            let season =
+                VirtualSeason::new(&base, &ids, options, |r| r.production_year = Some(2011));
+            (season.season_id, season.store, season.mgr)
+        } else {
+            let (base, _log) = spawn_episode_providers(false);
+            let episode =
+                VirtualEpisode::new(&base, &ids, options, |r| r.production_year = Some(2011));
+            (episode.episode_id, episode.store, episode.mgr)
+        };
+        let (plugin, mgr) = MetadataPlugin::attach(mgr, &["Season", "Episode"], true, false);
+        mgr.refresh_full_item(item_id, &search_missing())
+            .await
+            .expect("refresh");
+        let row = store
+            .saved
+            .lock()
+            .expect("lock")
+            .last()
+            .cloned()
+            .expect("saved");
+        assert_eq!(row.overview.as_deref(), Some(overview));
+        assert_eq!(row.tagline.as_deref(), Some("Plugin tagline."));
+        let only = |asked: Vec<ferrofin_traits::providers::DynamicMetadataLookup>| {
+            let [request] = asked.as_slice() else {
+                panic!("asked once: {asked:?}");
+            };
+            assert_eq!(request.kind, kind);
+            request.clone()
+        };
+        let own = only(plugin.asked());
+        assert_eq!(own.provider_ids.is_empty(), order.is_none());
+
+        plugin.asked.lock().expect("lock").clear();
+        mgr.refresh_full_item(item_id, &identify_series(CHOSEN))
+            .await
+            .expect("apply");
+        let identified = only(plugin.asked());
+        assert_eq!(
+            (identified.name, identified.production_year),
+            (own.name, Some(2011)),
+            "its own name and year, not the series'"
+        );
+        let known = identified.provider_ids;
+        assert!(
+            CHOSEN
+                .iter()
+                .all(|(k, v)| !known.contains(&((*k).to_owned(), (*v).to_owned()))),
+            "the series' ids are not the item's: {known:?}"
+        );
+    }
+
     /// The episode's own credits: TheMovieDb's guest star and TheTVDB's guest are
     /// both written (each provider answers with its own list), and a `Cast`
     /// lock keeps the stored ones.
@@ -17111,7 +18369,9 @@ mod tests {
         assert_eq!(languages, [Some("fr"), Some("en")]);
     }
 
-    struct OrderingArtwork;
+    struct OrderingArtwork {
+        enabled: bool,
+    }
     #[async_trait::async_trait]
     impl ferrofin_traits::providers::DynamicMetadataProvider for OrderingArtwork {
         fn name(&self) -> &'static str {
@@ -17119,6 +18379,9 @@ mod tests {
         }
         fn library_gated(&self) -> bool {
             true
+        }
+        async fn is_enabled(&self) -> bool {
+            self.enabled
         }
         async fn lookup(
             &self,
@@ -17200,7 +18463,7 @@ mod tests {
             .unwrap()
             .insert(item_id, vec![("Tmdb".to_owned(), "603".to_owned())]);
         let mgr = LocalProviderManager::default()
-            .with_dynamic_image_providers(vec![Arc::new(OrderingArtwork)])
+            .with_dynamic_providers(vec![Arc::new(OrderingArtwork { enabled: true })])
             .with_remote_images(
                 Arc::new(
                     crate::tmdb::TmdbClient::new()
@@ -17373,22 +18636,31 @@ mod tests {
                 .map(|(_, image)| std::fs::read(&image.path).unwrap())
                 .collect();
             assert_eq!(bytes, [b"GIF89afirst".to_vec(), b"GIF89asecond".to_vec()]);
+            let at_start: Vec<_> = first.iter().map(|(_, image)| image.clone()).collect();
             assert!(
                 !mgr.refresh_ordered_images(
                     item_id,
                     &movie,
                     &ids,
                     super::ImageFetch::MissingOnly,
-                    None
+                    None,
+                    &at_start,
                 )
                 .await
                 .unwrap()
             );
             assert_eq!(*store.images.lock().unwrap(), first);
             assert!(
-                mgr.refresh_ordered_images(item_id, &movie, &ids, super::ImageFetch::All, None)
-                    .await
-                    .unwrap()
+                mgr.refresh_ordered_images(
+                    item_id,
+                    &movie,
+                    &ids,
+                    super::ImageFetch::All,
+                    None,
+                    &at_start,
+                )
+                .await
+                .unwrap()
             );
             assert!(
                 first
@@ -17480,7 +18752,7 @@ mod tests {
     ) {
         let server = crate::mock_http::MockServer::start(vec![
             ("/login", r#"{"data":{"token":"tok"}}"#.to_owned()),
-            ("/artwork/types", r#"{"data":[{"id":7,"name":"Poster","recordType":"season"}]}"#.to_owned()),
+            ("/artwork/types", r#"{"data":[{"id":2,"name":"Poster","recordType":"series"},{"id":7,"name":"Poster","recordType":"season"}]}"#.to_owned()),
             ("/series/5/extended", r#"{"data":{"id":5,"seasons":[{"id":51,"number":1,"type":{"type":"dvd"}},{"id":52,"number":1,"type":{"type":"official"}}],"artworks":[{"type":2,"image":"series.jpg","language":"eng"}]}}"#.to_owned()),
             ("/seasons/51/extended", r#"{"data":{"artwork":[{"type":7,"image":"season.jpg","language":"fre"}]}}"#.to_owned()),
             ("/seasons/52/extended", r#"{"data":{"artwork":[{"type":7,"image":"official.jpg","language":"fre"}]}}"#.to_owned()),
@@ -17581,18 +18853,9 @@ mod tests {
         }
     }
 
-    /// TheTVDB's series artwork carries TheTVDB's score as its
-    /// `CommunityRating` and keeps a missing dimension unknown, as v1.5.1 did
-    /// (accepted divergence from jellyfin-plugin-tvdb's `CreateRemoteImageInfo`,
-    /// see `tvdb::ArtworkWire::into_series_image`). `OrderByLanguageDescending`
-    /// breaks a same-language tie by rating, so the higher-scored poster comes
-    /// first although TheTVDB lists it second.
-    #[tokio::test]
-    async fn tvdb_series_images_carry_the_score_and_sort_by_it() {
-        let server = crate::mock_http::MockServer::start(vec![
-            ("/login", r#"{"data":{"token":"tok"}}"#.to_owned()),
-            ("/series/5/extended", r#"{"data":{"id":5,"artworks":[{"type":2,"image":"low.jpg","language":"eng","score":1,"width":680,"height":1000},{"type":2,"image":"high.jpg","language":"eng","score":9}]}}"#.to_owned()),
-        ]).await;
+    /// A manager whose one item, the returned series, has the Tvdb id 5 in a
+    /// library with TheTVDB as its image fetcher, TheTVDB being at `base_url`.
+    fn tvdb_series_manager(base_url: &str) -> (LocalProviderManager, Uuid) {
         let series_id = Uuid::new_v4();
         let library_id = Uuid::new_v4();
         let mut series = row("TV.Series", "Show");
@@ -17607,7 +18870,7 @@ mod tests {
             .insert(series_id, vec![("Tvdb".to_owned(), "5".to_owned())]);
         let mut mgr = LocalProviderManager::default()
             .with_tvdb(Arc::new(
-                crate::tvdb::TvdbClient::new().with_base_url(&server.base_url),
+                crate::tvdb::TvdbClient::new().with_base_url(base_url),
             ))
             .with_image_store(store, std::env::temp_dir())
             .with_localization(Arc::new(EnglishAndFrench))
@@ -17626,6 +18889,23 @@ mod tests {
             rows: HashMap::from([(series_id, series)]),
             seen: tx,
         }));
+        (mgr, series_id)
+    }
+
+    /// TheTVDB's series artwork carries TheTVDB's score as its
+    /// `CommunityRating` and keeps a missing dimension unknown, as v1.5.1 did
+    /// (accepted divergence from jellyfin-plugin-tvdb's `CreateRemoteImageInfo`,
+    /// see `tvdb::TvdbArtwork::into_series_image`). `OrderByLanguageDescending`
+    /// breaks a same-language tie by rating, so the higher-scored poster comes
+    /// first although TheTVDB lists it second.
+    #[tokio::test]
+    async fn tvdb_series_images_carry_the_score_and_sort_by_it() {
+        let server = crate::mock_http::MockServer::start(vec![
+            ("/login", r#"{"data":{"token":"tok"}}"#.to_owned()),
+            ("/artwork/types", r#"{"data":[{"id":2,"name":"Poster","recordType":"series"}]}"#.to_owned()),
+            ("/series/5/extended", r#"{"data":{"id":5,"artworks":[{"type":2,"image":"low.jpg","language":"eng","score":1,"width":680,"height":1000},{"type":2,"image":"high.jpg","language":"eng","score":9}]}}"#.to_owned()),
+        ]).await;
+        let (mgr, series_id) = tvdb_series_manager(&server.base_url);
         let images = mgr
             .get_available_remote_images(series_id, &RemoteImageQuery::default())
             .await
@@ -17648,6 +18928,35 @@ mod tests {
                 (Some("low.jpg"), Some(1.0), Some(680), Some(1000)),
             ]
         );
+    }
+
+    /// A series' TheTVDB clear logo is offered as its Logo and its clear art
+    /// as its Art, by the names TheTVDB's `/artwork/types` gives 23 and 22
+    /// (gl-1856: a fixed table had them the other way round).
+    #[rstest::rstest]
+    #[case::logo(ImageType::Logo, "clearlogo.png")]
+    #[case::art(ImageType::Art, "clearart.png")]
+    #[tokio::test]
+    async fn tvdb_series_clear_logo_and_clear_art_are_offered_as_logo_and_art(
+        #[case] image_type: ImageType,
+        #[case] url: &str,
+    ) {
+        let server = crate::mock_http::MockServer::start(vec![
+            ("/login", r#"{"data":{"token":"tok"}}"#.to_owned()),
+            ("/artwork/types", r#"{"data":[{"id":22,"name":"ClearArt","recordType":"series"},{"id":23,"name":"ClearLogo","recordType":"series"}]}"#.to_owned()),
+            ("/series/5/extended", r#"{"data":{"id":5,"artworks":[{"type":22,"image":"clearart.png"},{"type":23,"image":"clearlogo.png"}]}}"#.to_owned()),
+        ]).await;
+        let (mgr, series_id) = tvdb_series_manager(&server.base_url);
+        let query = RemoteImageQuery {
+            image_type: Some(image_type),
+            ..Default::default()
+        };
+        let images = mgr
+            .get_available_remote_images(series_id, &query)
+            .await
+            .unwrap();
+        let urls: Vec<_> = images.iter().map(|image| image.url.as_deref()).collect();
+        assert_eq!(urls, [Some(url)]);
     }
 
     #[tokio::test]

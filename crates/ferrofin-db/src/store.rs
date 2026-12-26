@@ -122,10 +122,8 @@ mod tests {
     }
 
     #[test]
-    fn stored_datetime_round_trips_through_sqlx_tolerant_decode() {
-        // The written format must stay parseable by the `%F %T%.f` fallback
-        // sqlx uses when decoding TEXT into chrono types, with a fraction and
-        // without one.
+    fn stored_datetime_round_trips_through_its_pattern() {
+        // With a fraction and without one, as `DateTimeText` reads it.
         for text in [
             "2026-08-11 17:46:47.7539647",
             "2026-08-11 17:46:47.5",

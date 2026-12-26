@@ -12,29 +12,35 @@
 //!   its history; the file coming back at its path recovers it.
 //! - A part or version released from a pruned owner keeps its row, and so
 //!   its history in place; only the pruned owner's history is detached.
+//! - A deletion while a scan runs detaches history the next scan gives back.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use ferrofin_core::file_system::FerrofinFileSystem;
 use ferrofin_core::item_type_lookup::{ItemTypeLookup, derive_item_id, stored_type_name};
 use ferrofin_core::{
     FerrofinItemPersistenceService, FerrofinItemRepository, FerrofinServerApplicationPaths,
     FerrofinServerConfigurationManager, FerrofinUserDataManager, FerrofinVirtualFolderManager,
-    LibraryScanner,
+    LibraryScanner, ScanCancel, ScanRun,
 };
 use ferrofin_db::Database;
 use ferrofin_db::PLACEHOLDER_ITEM_ID;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::entities::users::UserEntity;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
 use ferrofin_traits::configuration::ServerConfigurationManager;
-use ferrofin_traits::library::{UserDataManager as _, VirtualFolderManager};
+use ferrofin_traits::library::{ScanTarget, UserDataManager as _, VirtualFolderManager};
 use ferrofin_traits::options::InternalItemsQuery;
 use ferrofin_traits::persistence::{ItemPersistenceService as _, ItemRepository as _};
+use ferrofin_traits::providers::MetadataRefreshOptions;
+use rstest::rstest;
 use uuid::Uuid;
 
 /// One movie library over a temporary media folder, scanned by a real
@@ -59,8 +65,7 @@ impl Fixture {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, b"").unwrap();
         }
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = test_db().await;
         let store = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("views"))
@@ -121,7 +126,7 @@ impl Fixture {
     }
 
     async fn row(&self, relative: &str) -> BaseItemEntity {
-        sqlx::query_as(r#"SELECT * FROM "BaseItems" WHERE "Path" = ?"#)
+        sql::query_as(r#"SELECT * FROM "BaseItems" WHERE "Path" = ?"#)
             .bind(self.path(relative))
             .fetch_one(self.db.pool())
             .await
@@ -129,7 +134,7 @@ impl Fixture {
     }
 
     async fn rows_at(&self, relative: &str) -> i64 {
-        sqlx::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Path" = ?"#)
+        sql::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Path" = ?"#)
             .bind(self.path(relative))
             .fetch_one(self.db.pool())
             .await
@@ -159,7 +164,7 @@ impl Fixture {
     /// Every user-data row of `user`: (item, key, play count, ticks,
     /// retention date), sorted.
     async fn user_data(&self, user: Uuid) -> Vec<UserDataRow> {
-        sqlx::query_as(
+        sql::query_as(
             r#"SELECT "ItemId", "CustomDataKey", "PlayCount", "PlaybackPositionTicks",
                       "RetentionDate"
                FROM "UserData" WHERE "UserId" = ?1 ORDER BY "ItemId", "CustomDataKey""#,
@@ -172,7 +177,7 @@ impl Fixture {
 
     /// The retention snapshots taken of item `id`.
     async fn snapshots_of(&self, id: Uuid) -> i64 {
-        sqlx::query_scalar(
+        sql::query_scalar(
             r#"SELECT COUNT(*) FROM "FerrofinUserDataRetentionSnapshots" WHERE "ItemId" = ?1"#,
         )
         .bind(guid_to_db(id))
@@ -182,7 +187,7 @@ impl Fixture {
     }
 
     async fn all_snapshots(&self) -> i64 {
-        sqlx::query_scalar(r#"SELECT COUNT(*) FROM "FerrofinUserDataRetentionSnapshots""#)
+        sql::query_scalar(r#"SELECT COUNT(*) FROM "FerrofinUserDataRetentionSnapshots""#)
             .fetch_one(self.db.pool())
             .await
             .unwrap()
@@ -190,11 +195,11 @@ impl Fixture {
 }
 
 /// (item, key, play count, ticks, retention date).
-type UserDataRow = (String, String, i64, i64, Option<String>);
+type UserDataRow = (String, String, i32, i64, Option<String>);
 
 async fn seed_user(db: &Database) -> Uuid {
     let user = Uuid::new_v4();
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Users"
            ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
             "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -217,7 +222,7 @@ async fn seed_user(db: &Database) -> Uuid {
 /// `user` played item `id` `count` times, last on `date`, stopping at
 /// `ticks` — under the item's own guid key, as `UserDataManager` keys it.
 async fn play(db: &Database, id: Uuid, user: Uuid, count: i64, ticks: i64, date: &str) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "UserData" ("ItemId", "UserId", "CustomDataKey", "IsFavorite",
            "PlayCount", "PlaybackPositionTicks", "Played", "LastPlayedDate")
            VALUES (?1, ?2, ?3, 0, ?4, ?5, 1, ?6)"#,
@@ -275,7 +280,7 @@ async fn a_folds_loser_history_moves_once_and_is_never_detached() {
 /// Lets `user` see every library (`EnableAllFolders`): a user with no
 /// `Permissions` row sees none, so no list would hold anything.
 async fn grant_all_folders(db: &Database, user: Uuid) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Permissions" ("Kind", "RowVersion", "UserId", "Value")
            VALUES (?1, 1, ?2, 1)"#,
     )
@@ -316,7 +321,7 @@ async fn lists_and_dto(
     id: Uuid,
     user: Uuid,
 ) -> ([bool; 3], [bool; 3]) {
-    let entity: UserEntity = sqlx::query_as(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
+    let entity: UserEntity = sql::query_as(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
         .bind(guid_to_db(user))
         .fetch_one(f.db.pool())
         .await
@@ -379,7 +384,7 @@ async fn a_fold_leaves_the_kept_rows_lists_agreeing_with_its_dto() {
         (finished, rip_id, own, false, true, 1, 0, 6),
         (finished, loser, IMDB, false, false, 1, 300, 1),
     ] {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "UserData" ("ItemId", "UserId", "CustomDataKey", "IsFavorite",
                "Played", "PlayCount", "PlaybackPositionTicks", "LastPlayedDate")
                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"#,
@@ -437,18 +442,33 @@ async fn a_fold_leaves_the_kept_rows_lists_agreeing_with_its_dto() {
 }
 
 /// Every `UserData` row of `user`: its key and its nine user fields as one
-/// JSON array, sorted by item and key.
+/// text, sorted by item and key.
 async fn user_fields(db: &Database, user: Uuid) -> Vec<(String, String)> {
-    sqlx::query_as(
-        r#"SELECT "CustomDataKey", json_array("AudioStreamIndex", "IsFavorite",
-             "LastPlayedDate", "Likes", "PlaybackPositionTicks", "PlayCount", "Played",
-             "Rating", "SubtitleStreamIndex")
+    type Row = (
+        String,
+        Option<i32>,
+        bool,
+        Option<String>,
+        Option<bool>,
+        i64,
+        i32,
+        bool,
+        Option<f64>,
+        Option<i32>,
+    );
+    let rows: Vec<Row> = sql::query_as(
+        r#"SELECT "CustomDataKey", "AudioStreamIndex", "IsFavorite", "LastPlayedDate", "Likes",
+             "PlaybackPositionTicks", "PlayCount", "Played", "Rating", "SubtitleStreamIndex"
            FROM "UserData" WHERE "UserId" = ?1 ORDER BY "ItemId", "CustomDataKey""#,
     )
     .bind(guid_to_db(user))
     .fetch_all(db.pool())
     .await
-    .unwrap()
+    .unwrap();
+    // The key leaves the row first, so the text is the nine fields alone.
+    rows.into_iter()
+        .map(|mut row| (std::mem::take(&mut row.0), format!("{row:?}")))
+        .collect()
 }
 
 /// A row a rip swallows (a loose video beside its `VIDEO_TS`) is pruned
@@ -504,15 +524,13 @@ async fn a_released_version_keeps_its_history_attached() {
     let other = f.row("B/Other.mkv").await;
     let other_id = Uuid::parse_str(&other.id).unwrap();
     // The owned row is elsewhere: no walk of `A` plans it.
-    sqlx::query(
-        r#"UPDATE "BaseItems" SET "OwnerId" = ?2, "PrimaryVersionId" = ?2 WHERE "Id" = ?1"#,
-    )
-    .bind(&other.id)
-    .bind(&primary.id)
-    .execute(f.db.writer())
-    .await
-    .unwrap();
-    sqlx::query(
+    sql::query(r#"UPDATE "BaseItems" SET "OwnerId" = ?2, "PrimaryVersionId" = ?2 WHERE "Id" = ?1"#)
+        .bind(&other.id)
+        .bind(&primary.id)
+        .execute(f.db.writer())
+        .await
+        .unwrap();
+    sql::query(
         r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
            VALUES (?1, 0, ?2, 2)"#,
     )
@@ -560,7 +578,7 @@ async fn a_released_version_keeps_its_history_attached() {
 }
 
 /// `user`'s history rows on item `id`: (key, play count), sorted.
-async fn history_on(f: &Fixture, id: &str, user: Uuid) -> Vec<(String, i64)> {
+async fn history_on(f: &Fixture, id: &str, user: Uuid) -> Vec<(String, i32)> {
     f.user_data(user)
         .await
         .into_iter()
@@ -683,4 +701,79 @@ async fn the_first_touched_scan_after_a_restart_sweeps() {
         !recovered.is_empty() && recovered.iter().all(|(_, count)| *count == 3),
         "{recovered:?}"
     );
+}
+
+/// Two films are deleted when a running scan reports `percent`: Alpha with its file,
+/// and Gamma, whose file stays. The scan waits there until both are gone, or goes on
+/// beside the deletion. After one more scan, of Gamma's folder, Alpha's history is on
+/// Beta, which has the same TMDB id, and Gamma's is on Gamma again. The first scan
+/// runs its closing passes from 96 on. At 100 it has one step left: to give detached
+/// history back.
+#[rstest]
+#[case::while_it_walks(1.0)]
+#[case::while_it_closes(97.0)]
+#[case::while_it_gives_back(100.0)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deletion_beside_a_running_scan_loses_no_history(
+    #[case] percent: f64,
+    #[values(true, false)] the_scan_waits: bool,
+) {
+    let f = Fixture::movies(&["A/Alpha.mkv", "B/Beta.mkv", "C/Gamma.mkv"]).await;
+    f.scanner.scan_all().await.unwrap();
+    let [alpha, beta, gamma] = [
+        f.row("A/Alpha.mkv").await.id,
+        f.row("B/Beta.mkv").await.id,
+        f.row("C/Gamma.mkv").await.id,
+    ];
+    let [alpha_id, beta_id, gamma_id] =
+        [&alpha, &beta, &gamma].map(|id| Uuid::parse_str(id).unwrap());
+    for id in [alpha_id, beta_id] {
+        f.store.save_provider_id(id, "Tmdb", "603").await.unwrap();
+    }
+    let user = seed_user(&f.db).await;
+    play(&f.db, alpha_id, user, 3, 33, "2026-03-01").await;
+    play(&f.db, gamma_id, user, 5, 55, "2026-03-02").await;
+
+    let deletion = Arc::new(Mutex::new(None));
+    let report = {
+        let (deletion, store) = (deletion.clone(), f.store.clone());
+        let (file, runtime) = (f.path("A/Alpha.mkv"), tokio::runtime::Handle::current());
+        move |at: f64| {
+            let mut deletion = deletion.lock().unwrap();
+            if at < percent || deletion.is_some() {
+                return;
+            }
+            std::fs::remove_file(&file).unwrap();
+            let store = store.clone();
+            let delete = async move { store.delete_items(&[alpha_id, gamma_id]).await };
+            let delete = runtime.spawn(delete);
+            let end = Instant::now() + Duration::from_secs(30);
+            tokio::task::block_in_place(|| {
+                while the_scan_waits && !delete.is_finished() {
+                    assert!(Instant::now() < end, "the deletion waits for the scan");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            *deletion = Some(delete);
+        }
+    };
+    let options = MetadataRefreshOptions::default();
+    let cancel = ScanCancel::new();
+    let run = ScanRun::new(&options, &options, &cancel).with_progress(&report);
+    f.scanner.scan_target(&ScanTarget::All, run).await.unwrap();
+    let deletion = deletion.lock().unwrap().take();
+    let deleted = deletion.expect("the scan got there").await.unwrap();
+    assert_eq!(deleted.unwrap().len(), 2);
+
+    f.scanner.scan_paths(&[f.path("C")]).await.unwrap();
+    for (id, count) in [(&beta, 3), (&gamma, 5)] {
+        let history = history_on(&f, id, user).await;
+        assert!(
+            !history.is_empty() && history.iter().all(|(_, played)| *played == count),
+            "{id}: {history:?}"
+        );
+    }
+    assert_eq!(f.all_snapshots().await, 0, "every snapshot is consumed");
+    let detached = history_on(&f, PLACEHOLDER_ITEM_ID, user).await;
+    assert_eq!(detached, Vec::new(), "no history is left behind");
 }

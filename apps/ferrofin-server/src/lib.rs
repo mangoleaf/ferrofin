@@ -23,9 +23,11 @@ mod base_url;
 pub mod bootstrap;
 pub mod config;
 mod connection_limits;
+pub mod database_cmd;
 mod encoding_options;
 mod existing_database;
 pub mod export_cmd;
+mod last_backend;
 pub mod listen;
 mod log_file;
 mod log_lines;
@@ -61,7 +63,7 @@ use tower_http::services::ServeDir;
 use crate::bootstrap::{
     FfmpegPaths, discover_ffmpeg, init_tracing, open_database, shutdown_tracing,
 };
-use crate::config::Config;
+use crate::config::{Config, DatabaseBackend};
 use crate::seed::{SeedOutcome, seed_default_admin, seed_library_roots};
 use crate::state::{WiredApp, build_app_state};
 
@@ -321,9 +323,10 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
 /// filter and format, the scan-duration histogram buckets) keeps its running
 /// value, with a warning naming each such setting that changed
 /// ([`Config::for_restart`]). A reload that fails (a `config.toml` that no
-/// longer parses or validates) is logged as an error naming the file, and the
-/// next lifetime runs on the configuration this one ran on: a server with no
-/// supervisor must not stop over an edit. A cold boot still fails fast, in
+/// longer parses or validates, or one that takes a server on PostgreSQL back to
+/// SQLite) is logged as an error naming the file, and the next lifetime runs on
+/// the configuration this one ran on: a server with no supervisor must not stop
+/// over an edit. A cold boot still fails fast, in
 /// `main`, before this is called.
 ///
 /// # Errors
@@ -393,11 +396,16 @@ async fn run_lifetimes(
 
 /// The configuration the next in-process lifetime runs on: `reloaded`, with
 /// what the process holds for its life kept at its running value
-/// ([`Config::for_restart`]); or `running` again when the reload failed.
+/// ([`Config::for_restart`]); or `running` again when the reload failed, or would
+/// take a server off PostgreSQL that [`last_backend`] keeps there.
 fn next_lifetime_config(running: &Config, reloaded: anyhow::Result<Config>) -> Config {
-    match reloaded {
-        Ok(reloaded) => {
-            let (next, kept) = running.for_restart(reloaded);
+    let usable = reloaded.and_then(|reloaded| {
+        let (next, kept) = running.for_restart(reloaded);
+        last_backend::refuse_sqlite(&next)?;
+        Ok((next, kept))
+    });
+    match usable {
+        Ok((next, kept)) => {
             tracing::info!(
                 path = %next.config_file.display(),
                 config_file_found = next.config_file_found,
@@ -417,7 +425,7 @@ fn next_lifetime_config(running: &Config, reloaded: anyhow::Result<Config>) -> C
             tracing::error!(
                 path = %running.config_file.display(),
                 error = format!("{error:#}"),
-                "the configuration could not be loaded again; restarting on the one already running"
+                "the new configuration cannot be used; restarting on the one already running"
             );
             running.clone()
         }
@@ -548,9 +556,34 @@ async fn apply_scheduled_restore_off_runtime(
     config: &Config,
 ) -> anyhow::Result<Option<ferrofin_core::backup::RestoreFailure>> {
     let config = config.clone();
-    tokio::task::spawn_blocking(move || apply_scheduled_restore(&config))
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || apply_scheduled_restore(&config, &runtime))
         .await
         .context("the scheduled restore task failed")?
+}
+
+/// Answers on the HTTP port, as a starting server does, while a scheduled restore
+/// fills a PostgreSQL database: for a large library that takes minutes, after
+/// which Kubernetes would have killed a server that answers no liveness probe.
+/// `None` on SQLite, where a restore only moves files, and when the port cannot be
+/// bound, which the bind after the restore reports.
+async fn answer_during_restore(config: &Config) -> Option<Serving> {
+    if config.database.backend == DatabaseBackend::Sqlite {
+        return None;
+    }
+    match bind_http_listeners(config).await {
+        Ok((listeners, addresses, _)) => {
+            tracing::info!(addresses = ?addresses, "answering probes while the backup is restored");
+            Some(Serving::start(
+                listeners.into_iter().map(listen::ServedListener::Plain),
+                &startup::dispatcher(startup::Ready::default()),
+            ))
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "no probe is answered while the backup is restored");
+            None
+        }
+    }
 }
 
 /// Applies a restore scheduled by `POST /Backup/Restore`, before the database
@@ -562,8 +595,12 @@ async fn apply_scheduled_restore_off_runtime(
 /// Jellyfin does: once per process (`Program.cs:138`), and again when a restore
 /// is pending (`BackupService.RestoreBackupAsync`). An API restart with nothing
 /// to restore is not re-checked, as Jellyfin's restart loop is not.
+///
+/// On PostgreSQL the archive's rows go into the database on `runtime`, so the
+/// caller must not be one of its workers.
 fn apply_scheduled_restore(
     config: &Config,
+    runtime: &tokio::runtime::Handle,
 ) -> anyhow::Result<Option<ferrofin_core::backup::RestoreFailure>> {
     static STORAGE_CHECKED: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
@@ -573,7 +610,25 @@ fn apply_scheduled_restore(
     {
         check_storage_capacity(config)?;
     }
-    Ok(match ferrofin_core::backup::apply_pending_restore(&roots) {
+    let applied = match config.database.backend {
+        DatabaseBackend::Sqlite => ferrofin_core::backup::apply_pending_restore(&roots, None),
+        DatabaseBackend::Postgres => {
+            let settings = config.database.postgres()?;
+            let load = |file: &std::path::Path| {
+                tracing::info!("restoring the backup into PostgreSQL: minutes for a large library");
+                let report = runtime.block_on(ferrofin_db::copy::archive::restore(
+                    file,
+                    &settings,
+                    ferrofin_db::copy::Existing::Replace,
+                    ferrofin_health::build_version(),
+                ))?;
+                tracing::info!(rows = report.rows(), "the database is restored");
+                Ok(report)
+            };
+            ferrofin_core::backup::apply_pending_restore(&roots, Some(&load))
+        }
+    };
+    Ok(match applied {
         Ok(Some(archive)) => {
             tracing::warn!(archive = %archive.display(), "restored backup");
             None
@@ -602,10 +657,12 @@ fn apply_scheduled_restore(
 }
 
 /// Records a restore that replaced nothing in the activity log: the only durable,
-/// administrator-visible trace of it.
+/// administrator-visible trace of it. Until it is there, the next start on
+/// PostgreSQL finds the restore again.
 async fn record_restore_failure(
     activity: &dyn ferrofin_traits::activity::ActivityManager,
     failure: &ferrofin_core::backup::RestoreFailure,
+    config: &Config,
 ) {
     let entry = ferrofin_traits::activity::ActivityLogCreate {
         name: "Restoring the backup failed".to_owned(),
@@ -614,8 +671,11 @@ async fn record_restore_failure(
         severity: ferrofin_model::activity::LogLevel::Error,
         ..Default::default()
     };
-    if let Err(error) = activity.create_entry(entry).await {
-        tracing::warn!(%error, "could not record the failed restore in the activity log");
+    match activity.create_entry(entry).await {
+        Ok(()) => ferrofin_core::backup::forget_failed_restore(&boot_tree_roots(config)),
+        Err(error) => {
+            tracing::warn!(%error, "could not record the failed restore in the activity log");
+        }
     }
 }
 
@@ -632,6 +692,8 @@ async fn serve_once(
     metrics: &mut Option<ProcessMetrics>,
     signals: &Signals,
 ) -> anyhow::Result<bool> {
+    // Before anything is changed: a scheduled restore would replace the SQLite database.
+    last_backend::refuse_sqlite(config)?;
     // Process-wide SQLite setup must precede every open, the restore and the
     // existing-database check below included.
     ferrofin_db::init_sqlite();
@@ -645,7 +707,12 @@ async fn serve_once(
     // after it.
     let restore_pending = ferrofin_core::backup::restore_pending(&boot_tree_roots(config));
     let early_restore = if restore_pending {
-        Some(apply_scheduled_restore_off_runtime(config).await?)
+        let answering = answer_during_restore(config).await;
+        let failure = apply_scheduled_restore_off_runtime(config).await?;
+        if let Some(answering) = answering {
+            answering.close().await;
+        }
+        Some(failure)
     } else {
         None
     };
@@ -723,7 +790,7 @@ async fn serve_once(
         .context("failed to assemble application state")?;
     boot_stage(started, "app state wired");
     if let Some(failure) = &restore_failure {
-        record_restore_failure(wired.state.activity.as_ref(), failure).await;
+        record_restore_failure(wired.state.activity.as_ref(), failure, config).await;
     }
 
     // Fresh-install seeding: on a database with no users, create the configured
@@ -1329,6 +1396,12 @@ impl Serving {
                     .await
             });
         }
+    }
+
+    /// Closes the listeners, so that their addresses can be bound again, and each
+    /// connection after the request it is on.
+    async fn close(mut self) {
+        self.servers.shutdown().await;
     }
 
     /// Serves until the shutdown trigger fires and the drain completes — or

@@ -32,6 +32,7 @@ pub mod local_images;
 pub mod local_xml;
 #[cfg(test)]
 mod log_capture;
+pub mod long_text;
 pub mod lrclib;
 pub mod mediainfo;
 pub mod metadata_merge;
@@ -47,6 +48,7 @@ pub mod plugin_config;
 pub mod provider_manager;
 pub mod rate_limit;
 pub mod refresh_plan;
+pub mod remote_fold;
 pub mod remote_images;
 pub mod season;
 pub mod season_episodes;
@@ -91,7 +93,7 @@ pub use tmdb::{
     TmdbDetails, TmdbImage, TmdbKind, TmdbPerson, TmdbPersonHit, TmdbSearchHit, TmdbTrailer,
 };
 pub use tvdb::{
-    TvdbClient, TvdbEpisodeDetails, TvdbPerson, TvdbPersonDetails, TvdbSearchHit,
+    TvdbArtwork, TvdbClient, TvdbEpisodeDetails, TvdbPerson, TvdbPersonDetails, TvdbSearchHit,
     TvdbSeasonDetails, TvdbSeriesDetails, TvdbTranslation,
 };
 

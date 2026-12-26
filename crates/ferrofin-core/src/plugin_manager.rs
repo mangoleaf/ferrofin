@@ -22,7 +22,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use async_trait::async_trait;
 use ferrofin_model::net::mime_types;
@@ -33,9 +33,10 @@ use uuid::Uuid;
 
 use ferrofin_traits::configuration::ServerConfigurationManager;
 use ferrofin_traits::error::ServiceError;
+use ferrofin_traits::events::PLUGIN_INSTALLATION_CANCELLED;
 use ferrofin_traits::plugins::{
-    PluginArtifactValidator, PluginDescriptor, PluginImage, PluginImageSource, PluginManager,
-    PluginUpdateInfo,
+    PluginArtifactValidator, PluginDescriptor, PluginFilesHold, PluginImage, PluginImageSource,
+    PluginManager, PluginUpdateInfo, ValidatedArtifact,
 };
 use ferrofin_util::string_extensions::equals_ordinal_ignore_case;
 
@@ -357,6 +358,24 @@ fn copy_missing(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The `InstallationInfo` `GetCompatibleVersions` builds for `version` of
+/// `package`, downloaded from `source_url`.
+fn installation_info(
+    package: &PackageInfo,
+    version: &VersionInfo,
+    source_url: &str,
+) -> InstallationInfo {
+    InstallationInfo {
+        id: package.id,
+        name: Some(package.name.clone()),
+        version: Some(version.version_number.clone()),
+        changelog: version.changelog.clone(),
+        source_url: Some(source_url.to_owned()),
+        checksum: version.checksum.clone(),
+        package_info: Some(package.clone()),
+    }
+}
+
 /// The image [`stored_image`] finds in `dir`, served from its file and typed
 /// by its extension, as `GetPluginImage` serves a manifest's `ImagePath`
 /// (`PhysicalFile(imagePath, MimeTypes.GetMimeType(imagePath))`).
@@ -472,6 +491,10 @@ pub struct FerrofinPluginManager {
     /// construction, so these ids are skipped by every lookup instead, which
     /// also stops the host running them until the restart.
     removed: Mutex<HashSet<Uuid>>,
+    /// Read-locked over each write to a plugin's files
+    /// ([`PluginManager::hold_plugin_files`]); an uninstall write-locks it to
+    /// add to `removed`, so afterwards every write is done or refused.
+    file_writes: RwLock<()>,
     /// The plugins an enable turned on since the boot, which `GET /Plugins`
     /// reports as `Restart`: upstream's memory-only `LocalPlugin.RestartRequired`.
     restart_required: Mutex<HashSet<Uuid>>,
@@ -482,6 +505,10 @@ pub struct FerrofinPluginManager {
     /// The packages installed since the boot (`_completedInstallationsInternal`),
     /// reported by [`PluginManager::completed_installations`].
     completed: Mutex<Vec<InstallationInfo>>,
+    /// The running installs a cancel can stop, by package id, in the order
+    /// they started (`_currentInstallations`). One whose receiver is closed or
+    /// gone can no longer be cancelled; the next install or cancel drops it.
+    current: Mutex<Vec<(Uuid, tokio::sync::oneshot::Sender<()>)>>,
     /// The `(plugin, setting)` pairs whose stored fraction a read has rounded
     /// and warned about since the boot ([`round_stored_fractions`]): a read
     /// runs per request (the skip button's), so each warns once.
@@ -552,9 +579,11 @@ impl FerrofinPluginManager {
             legacy_repositories_migrated: tokio::sync::OnceCell::new(),
             events: None,
             removed: Mutex::default(),
+            file_writes: RwLock::default(),
             restart_required: Mutex::default(),
             offered_items: None,
             completed: Mutex::default(),
+            current: Mutex::default(),
             rounded_warned: Mutex::default(),
         }
     }
@@ -884,6 +913,15 @@ impl FerrofinPluginManager {
             .map_err(|e| ServiceError::backend(format!("write {}: {e}", path.display())))
     }
 
+    /// [`Self::atomic_write`] to a file of the plugin `id`, which is not
+    /// found once uninstalled.
+    fn write_plugin_file(&self, id: Uuid, path: &Path, bytes: &[u8]) -> Result<(), ServiceError> {
+        let _hold = self
+            .hold_plugin_files(id)
+            .ok_or_else(|| ServiceError::not_found(format!("plugin {id}")))?;
+        Self::atomic_write(path, bytes)
+    }
+
     /// Persists the in-memory state to `state.json`. Called with the state
     /// lock held, so writes land in the order the state changed and an older
     /// snapshot never replaces a newer one.
@@ -1008,27 +1046,95 @@ impl FerrofinPluginManager {
         }
     }
 
-    /// Records a finished install (`_completedInstallationsInternal.Add`): the
-    /// `InstallationInfo` `GetCompatibleVersions` built for `version` of
-    /// `package`, downloaded from `source_url`.
-    fn record_completed_installation(
+    /// The running installs, without those that ended.
+    fn current_installations(
         &self,
-        package: &PackageInfo,
-        version: &VersionInfo,
-        source_url: &str,
-    ) {
-        self.completed
+    ) -> std::sync::MutexGuard<'_, Vec<(Uuid, tokio::sync::oneshot::Sender<()>)>> {
+        let mut current = self
+            .current
             .lock()
-            .expect("completed installations lock poisoned")
-            .push(InstallationInfo {
-                id: package.id,
-                name: Some(package.name.clone()),
-                version: Some(version.version_number.clone()),
-                changelog: version.changelog.clone(),
-                source_url: Some(source_url.to_owned()),
-                checksum: version.checksum.clone(),
-                package_info: Some(package.clone()),
-            });
+            .expect("current installations lock poisoned");
+        current.retain(|(_, cancel)| !cancel.is_closed());
+        current
+    }
+
+    /// Lets [`cancel_installation`](PluginManager::cancel_installation) stop
+    /// the install of `package_id` that is starting: the receiver resolves
+    /// when it does, and dropping or closing it ends the tracking.
+    fn track_installation(&self, package_id: Uuid) -> tokio::sync::oneshot::Receiver<()> {
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        self.current_installations().push((package_id, cancel));
+        cancelled
+    }
+
+    /// Steps 3 to 5 of an install, all that a cancel can stop: downloads
+    /// `chosen`'s artifact and proves it is the plugin the catalog lists.
+    /// Returns it with its sha256 and what it says about itself.
+    async fn fetch_artifact(
+        &self,
+        validator: &dyn PluginArtifactValidator,
+        package: &PackageInfo,
+        name: &str,
+        chosen: &VersionInfo,
+        source_url: &str,
+    ) -> Result<(Vec<u8>, String, ValidatedArtifact), ServiceError> {
+        // 3–4. Download (HTTPS required, size-capped) and verify integrity.
+        // The http-loopback exemption is granted only when *this version's
+        // own repository* is loopback (a dev rig) — `repository_url` is
+        // stamped by `list_packages` from the repo actually fetched, so a
+        // remote manifest can neither claim it nor ride a loopback repo
+        // configured alongside it. See `require_https`.
+        let loopback_ok = is_loopback_url(&chosen.repository_url);
+        let bytes = download_and_verify(
+            source_url,
+            name,
+            chosen,
+            loopback_ok,
+            self.max_download_bytes,
+            PACKAGE_DOWNLOAD_TIMEOUT,
+        )
+        .await?;
+
+        // 4b. A published version is immutable: if this guid+version was
+        //     installed before, the artifact must be byte-identical, so a
+        //     compromised repository cannot silently swap the code under a
+        //     version the admin already vetted.
+        let digest = sha256_hex(&bytes);
+        self.refuse_mutated_version(package.id, name, &chosen.version, &digest)?;
+
+        // 5. Validate the artifact is a real plugin component and that its
+        //    self-reported id matches the catalog guid (otherwise enable/
+        //    disable/uninstall would target a different identity than the
+        //    loader registers on boot).
+        let artifact = validator.validate(&bytes).await?;
+        if artifact.id != package.id {
+            return Err(ServiceError::invalid_input(format!(
+                "artifact reports plugin id {}, catalog says {} — refusing",
+                artifact.id, package.id
+            )));
+        }
+        Ok((bytes, digest, artifact))
+    }
+
+    /// Logs and publishes a cancelled install
+    /// (`PluginInstallationCancelledEventArgs`).
+    async fn announce_cancelled(&self, installation: &InstallationInfo) {
+        tracing::info!(
+            package = installation.name,
+            version = installation.version,
+            plugin = %installation.id,
+            "package installation cancelled"
+        );
+        let Some(events) = &self.events else { return };
+        let Ok(payload) = serde_json::to_string(installation) else {
+            return;
+        };
+        if let Err(error) = events
+            .publish(PLUGIN_INSTALLATION_CANCELLED, &payload)
+            .await
+        {
+            tracing::debug!(%error, plugin = %installation.id, "cancelled installation not announced");
+        }
     }
 
     /// Records an installed plugin's declared egress (best-effort persist).
@@ -1264,20 +1370,21 @@ impl FerrofinPluginManager {
                 if legacy.is_empty() {
                     return Ok(());
                 }
-                let current = config.configuration().await?;
-                let mut merged = current.plugin_repositories.clone();
-                for repo in legacy {
-                    if !merged.iter().any(|existing| existing.url == repo.url) {
-                        merged.push(repo);
-                    }
-                }
-                tracing::info!(
-                    count = merged.len(),
-                    "migrated plugin repositories from state.json into the server configuration"
-                );
-                let mut updated = (*current).clone();
-                updated.plugin_repositories = merged;
-                config.update_configuration(&updated).await?;
+                config
+                    .edit_configuration(Box::new(|configuration| {
+                        let merged = &mut configuration.plugin_repositories;
+                        for repo in legacy {
+                            if !merged.iter().any(|existing| existing.url == repo.url) {
+                                merged.push(repo);
+                            }
+                        }
+                        tracing::info!(
+                            count = merged.len(),
+                            "migrated plugin repositories from state.json into the server configuration"
+                        );
+                        true
+                    }))
+                    .await?;
                 let state = self.state.lock().expect("plugin state lock poisoned");
                 self.persist(&state)
             })
@@ -1461,26 +1568,48 @@ impl PluginManager for FerrofinPluginManager {
                 // `RemovePlugin`: what `DeletePlugin` cannot delete is marked
                 // `Deleted`, and the uninstall goes on.
                 self.mark_deleted_on_startup(id, wasm_dir, &undeletable)?;
+                // `DeletePlugin`'s `_plugins.Remove`: gone from every lookup,
+                // so it no longer runs, until the restart that drops it. Its
+                // guest can still be running: the lock waits for the file
+                // writes in progress, and the later ones are refused.
+                {
+                    let _no_write = self
+                        .file_writes
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    self.removed
+                        .lock()
+                        .expect("plugin removal lock poisoned")
+                        .insert(id);
+                }
                 // Best-effort cleanup of the plugin's KV state, segment cache,
                 // its directory (configuration, private data and image) and
                 // enabled override; the artifact removal above is the
                 // load-bearing part.
-                let _ = std::fs::remove_file(wasm_dir.join(format!("{id}.state.json")));
-                let _ = std::fs::remove_file(wasm_dir.join(format!("{id}.state.lock")));
+                let report = |path: &Path, removed: std::io::Result<()>| {
+                    if let Err(error) = removed
+                        && error.kind() != std::io::ErrorKind::NotFound
+                    {
+                        tracing::warn!(
+                            plugin = %id,
+                            path = %path.display(),
+                            %error,
+                            "could not remove what the uninstalled plugin stored; installed again, it starts with it"
+                        );
+                    }
+                };
+                for file in ["state.json", "state.lock"] {
+                    let path = wasm_dir.join(format!("{id}.{file}"));
+                    report(&path, std::fs::remove_file(&path));
+                }
                 // The segment cache is the directory `CachedMediaSegmentProvider`
                 // writes (`{item}.json` + `producer.json`), not a file.
-                let segments = wasm_dir.join(format!("{id}.segments"));
-                if let Err(error) = std::fs::remove_dir_all(&segments)
-                    && error.kind() != std::io::ErrorKind::NotFound
-                {
-                    tracing::warn!(
-                        plugin = %id,
-                        path = %segments.display(),
-                        %error,
-                        "could not remove the uninstalled plugin's segment cache; installed again, it can serve the segments it wrote before"
-                    );
+                for path in [
+                    wasm_dir.join(format!("{id}.segments")),
+                    self.plugins_dir.join(id.to_string()),
+                ] {
+                    report(&path, std::fs::remove_dir_all(&path));
                 }
-                let _ = std::fs::remove_dir_all(self.plugins_dir.join(id.to_string()));
                 // The items the analysis pass offered it go with its state,
                 // so the plugin installed again is offered the whole library.
                 if let Some(offered_items) = &self.offered_items
@@ -1492,12 +1621,6 @@ impl PluginManager for FerrofinPluginManager {
                         "could not forget the items offered to the uninstalled plugin; installed again, it is offered only the items added since"
                     );
                 }
-                // `DeletePlugin`'s `_plugins.Remove`: gone from every lookup,
-                // so it no longer runs, until the restart that drops it.
-                self.removed
-                    .lock()
-                    .expect("plugin removal lock poisoned")
-                    .insert(id);
                 {
                     let mut state = self.state.lock().expect("plugin state lock poisoned");
                     state.enabled.remove(&id.to_string());
@@ -1714,41 +1837,27 @@ impl PluginManager for FerrofinPluginManager {
             }
         }
 
-        // 3–4. Download (HTTPS required, size-capped) and verify integrity.
-        // The http-loopback exemption is granted only when *this version's
-        // own repository* is loopback (a dev rig) — `repository_url` is
-        // stamped by `list_packages` from the repo actually fetched, so a
-        // remote manifest can neither claim it nor ride a loopback repo
-        // configured alongside it. See `require_https`.
-        let loopback_ok = is_loopback_url(&chosen.repository_url);
-        let bytes = download_and_verify(
-            source_url,
-            name,
-            chosen,
-            loopback_ok,
-            self.max_download_bytes,
-            PACKAGE_DOWNLOAD_TIMEOUT,
-        )
-        .await?;
+        // From here until the artifact proves valid, a cancel stops the install.
+        let installation = installation_info(package, chosen, source_url);
+        let mut cancelled = self.track_installation(package.id);
 
-        // 4b. A published version is immutable: if this guid+version was
-        //     installed before, the artifact must be byte-identical, so a
-        //     compromised repository cannot silently swap the code under a
-        //     version the admin already vetted.
-        let digest = sha256_hex(&bytes);
-        self.refuse_mutated_version(package.id, name, &chosen.version, &digest)?;
-
-        // 5. Validate the artifact is a real plugin component and that its
-        //    self-reported id matches the catalog guid (otherwise enable/
-        //    disable/uninstall would target a different identity than the
-        //    loader registers on boot).
-        let artifact = validator.validate(&bytes).await?;
-        if artifact.id != package.id {
-            return Err(ServiceError::invalid_input(format!(
-                "artifact reports plugin id {}, catalog says {} — refusing",
-                artifact.id, package.id
+        let prepare = self.fetch_artifact(validator.as_ref(), package, name, chosen, source_url);
+        let prepared = tokio::select! {
+            biased;
+            Ok(()) = &mut cancelled => None,
+            prepared = prepare => Some(prepared?),
+        };
+        // `close` turns every later cancel into a no-op; `try_recv` then finds
+        // the one that came as the artifact proved valid.
+        cancelled.close();
+        let Some((bytes, digest, artifact)) = prepared.filter(|_| cancelled.try_recv().is_err())
+        else {
+            self.announce_cancelled(&installation).await;
+            return Err(ServiceError::Cancelled(format!(
+                "installation of package {name} v{}",
+                chosen.version
             )));
-        }
+        };
         // Surface egress growth on upgrade: any newly-declared destination
         // is a change in what this plugin can reach.
         self.warn_on_egress_growth(package.id, &chosen.version, &artifact.declared_egress);
@@ -1766,9 +1875,10 @@ impl PluginManager for FerrofinPluginManager {
         // Record the installed digest (see step 4b) + declared egress.
         self.record_installed_digest(package.id, &chosen.version, digest);
         self.record_installed_egress(package.id, artifact.declared_egress);
-        self.record_completed_installation(package, chosen, source_url);
-
-        self.replace_image(package).await;
+        self.completed
+            .lock()
+            .expect("completed installations lock poisoned")
+            .push(installation);
 
         // 7. Activate on next restart (Jellyfin's model).
         if let Some(lifecycle) = &self.lifecycle {
@@ -1780,7 +1890,19 @@ impl PluginManager for FerrofinPluginManager {
             plugin = %package.id,
             "wasm plugin installed; restart required to activate"
         );
+
+        // After the restart is flagged: stopping the Update Plugins task can
+        // drop the install at this download, with the plugin already staged.
+        self.replace_image(package).await;
         Ok(())
+    }
+
+    fn cancel_installation(&self, package_id: Uuid) {
+        let mut current = self.current_installations();
+        if let Some(index) = current.iter().position(|(id, _)| *id == package_id) {
+            // Refused when the install ended just now: nothing is left to cancel.
+            let _ = current.remove(index).1.send(());
+        }
     }
 
     fn completed_installations(&self) -> Vec<InstallationInfo> {
@@ -1788,6 +1910,14 @@ impl PluginManager for FerrofinPluginManager {
             .lock()
             .expect("completed installations lock poisoned")
             .clone()
+    }
+
+    fn hold_plugin_files(&self, id: Uuid) -> Option<PluginFilesHold<'_>> {
+        let hold = self
+            .file_writes
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        (!self.is_removed(id)).then_some(PluginFilesHold(Some(hold)))
     }
 
     async fn get_plugin_configuration(&self, id: Uuid) -> Result<Vec<u8>, ServiceError> {
@@ -1849,7 +1979,7 @@ impl PluginManager for FerrofinPluginManager {
                     Some(save) => with_hook(projected, save),
                     None => projected,
                 };
-                Self::atomic_write(&self.config_path(id), &projected)?;
+                self.write_plugin_file(id, &self.config_path(id), &projected)?;
                 // `UpdateConfiguration` raises `ConfigurationChanged` after the
                 // save; a consumer's failure is its own.
                 if let Some(events) = &self.events {
@@ -1889,7 +2019,7 @@ impl PluginManager for FerrofinPluginManager {
             return Err(ServiceError::not_found(format!("plugin {id}")));
         }
         // `atomic_write` writes a private temporary file and renames it over.
-        Self::atomic_write(&self.private_data_path(id), &data)
+        self.write_plugin_file(id, &self.private_data_path(id), &data)
     }
 
     async fn plugin_image(&self, id: Uuid) -> Result<Option<PluginImage>, ServiceError> {
@@ -1919,9 +2049,12 @@ impl PluginManager for FerrofinPluginManager {
             return self.persist(&state);
         };
         self.migrate_legacy_repositories(config.as_ref()).await?;
-        let mut updated = (*config.configuration().await?).clone();
-        updated.plugin_repositories = repositories;
-        config.update_configuration(&updated).await
+        config
+            .edit_configuration(Box::new(|configuration| {
+                configuration.plugin_repositories = repositories;
+                true
+            }))
+            .await
     }
 
     async fn list_packages(&self) -> Result<Vec<PackageInfo>, ServiceError> {
@@ -2560,6 +2693,7 @@ fn same_json_kind(slot: &serde_json::Value, value: &serde_json::Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    mod cancel_installation;
     mod delete_on_startup;
     mod plugin_id_move;
     mod repository_images;
@@ -3557,6 +3691,50 @@ mod tests {
         assert_eq!(persisted["repositories"], serde_json::json!([]));
     }
 
+    /// The repositories are one member of the server configuration: a save of
+    /// another that lands while theirs waits for the save lock is kept, by
+    /// `POST /Repositories` and by the one-shot move out of `state.json`.
+    #[rstest::rstest]
+    #[case::set(false)]
+    #[case::migrated(true)]
+    #[tokio::test]
+    async fn saving_the_repositories_keeps_a_save_committed_first(#[case] legacy: bool) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let added = repo("Added", "https://added.test/m.json");
+        if legacy {
+            std::fs::write(
+                dir.path().join("state.json"),
+                serde_json::json!({"enabled": {}, "repositories": [&added]}).to_string(),
+            )
+            .unwrap();
+        }
+        let config = std::sync::Arc::new(
+            crate::configuration_manager::FerrofinServerConfigurationManager::load(
+                crate::app_paths::test_paths(dir.path()),
+            )
+            .await
+            .expect("load"),
+        );
+        let mgr = FerrofinPluginManager::new(Vec::new(), dir.path().to_path_buf())
+            .with_configuration(config.clone());
+        let save = async {
+            if legacy {
+                mgr.get_repositories().await.map(drop)
+            } else {
+                mgr.set_repositories(vec![added.clone()]).await
+            }
+        };
+        config
+            .commit_ahead_of(save, |configuration| {
+                configuration.server_name = "saved first".to_owned();
+            })
+            .await
+            .expect("saved");
+        let saved = config.snapshot();
+        assert_eq!(saved.plugin_repositories.last(), Some(&added));
+        assert_eq!(saved.server_name, "saved first");
+    }
+
     #[tokio::test]
     async fn plugin_image_returned_when_present() {
         let id = Uuid::from_u128(5);
@@ -4271,6 +4449,79 @@ mod tests {
             rig.mgr.remove_plugin(PKG_ID).await,
             Err(ServiceError::NotFound(_))
         ));
+    }
+
+    /// gl-1653: an uninstall waits for a write to the plugin's files that has
+    /// already started, then deletes what it wrote; every later write is
+    /// refused, also once the same plugin is installed again, since the
+    /// instance loaded at the start runs until the restart.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_uninstall_waits_for_a_started_file_write_and_refuses_later_ones() {
+        let rig = Arc::new(update_rig("0.9.0", true, true).await);
+        // An update uninstalls nothing: the running version still writes.
+        rig.mgr
+            .install_package("HelloPkg", None, None, None)
+            .await
+            .expect("updated");
+        assert!(rig.mgr.hold_plugin_files(PKG_ID).is_some());
+        let artifact = rig.wasm_dir.join(format!("{PKG_ID}.wasm"));
+        let state = rig.wasm_dir.join(format!("{PKG_ID}.state.json"));
+        let (written, write_done) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn({
+            let (rig, artifact, state) = (Arc::clone(&rig), artifact.clone(), state.clone());
+            move || {
+                let hold = rig.mgr.hold_plugin_files(PKG_ID).expect("installed");
+                written.send(()).unwrap();
+                // The uninstall is under way once the artifact is gone.
+                while artifact.exists() {
+                    std::thread::yield_now();
+                }
+                std::fs::write(&state, b"{}").unwrap();
+                drop(hold);
+            }
+        });
+        write_done.recv().unwrap();
+        rig.mgr.remove_plugin(PKG_ID).await.expect("uninstall");
+        writer.join().unwrap();
+        assert!(!state.exists(), "the write in progress is deleted");
+        assert!(rig.mgr.hold_plugin_files(PKG_ID).is_none());
+        assert!(rig.mgr.hold_plugin_files(Uuid::nil()).is_some());
+        assert!(matches!(
+            rig.mgr
+                .write_plugin_file(PKG_ID, &rig.mgr.config_path(PKG_ID), b"{}"),
+            Err(ServiceError::NotFound(_))
+        ));
+
+        rig.mgr
+            .install_package("HelloPkg", None, None, None)
+            .await
+            .expect("installed again");
+        assert!(rig.mgr.hold_plugin_files(PKG_ID).is_none());
+    }
+
+    /// What an uninstall cannot remove is logged with its path, and the
+    /// uninstall goes on; a file that is not there is no failure.
+    #[tokio::test]
+    async fn an_uninstall_logs_the_stored_file_it_cannot_remove() {
+        let rig = update_rig("0.9.0", true, true).await;
+        // `remove_file` refuses a directory.
+        let state = rig.wasm_dir.join(format!("{PKG_ID}.state.json"));
+        std::fs::create_dir(&state).unwrap();
+        let logs = crate::test_support::CapturedLogs::default();
+        {
+            let _guard = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(logs.clone())
+                    .with_ansi(false)
+                    .finish(),
+            );
+            rig.mgr.remove_plugin(PKG_ID).await.expect("uninstall");
+        }
+        let logs = logs.text();
+        assert!(logs.contains("could not remove"), "{logs}");
+        assert!(logs.contains(&state.display().to_string()), "{logs}");
+        assert!(!logs.contains("state.lock"), "{logs}");
+        assert!(rig.mgr.get_plugin(PKG_ID).await.unwrap().is_none());
     }
 
     /// Uninstalling a WASM plugin forgets the items the analysis pass offered

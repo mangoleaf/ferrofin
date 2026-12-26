@@ -34,10 +34,12 @@
 //!   [`FerrofinSessionManager::run_playback_checks`], which the composition root
 //!   starts with the host and aborts with it: a session playing without a
 //!   check-in for five minutes is stopped, and with `InactiveSessionThreshold`
-//!   set, a session paused past it is told to stop. Automatic progress
-//!   (`SessionInfo.StartAutomaticProgress`) is tracked as a flag on the
-//!   in-memory session. TODO(gl-803): port its one-second position estimate,
-//!   keeping the client-reported position the idle stop saves.
+//!   set, a session paused past it is told to stop.
+//! - **Automatic progress** (`SessionInfo.StartAutomaticProgress`): a playing
+//!   session's position advances by a second each second between its client's
+//!   reports. One loop, [`FerrofinSessionManager::run_automatic_progress`],
+//!   started and aborted with the host like the checks above, serves every
+//!   session in place of upstream's timer per session.
 //! - **The session pool is evicted where upstream evicts it, and also on an
 //!   idle timer** (a divergence, owner decision on gl-1267, 2026-11-05):
 //!   [`SessionManager::report_session_ended`] (`/Sessions/Logout`),
@@ -74,6 +76,7 @@ use ferrofin_db::entities::security::DeviceEntity;
 use ferrofin_db::entities::series_episodes::series_episode_rows;
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::enums::PermissionKind;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::{BaseItemDto, MediaSourceInfo, SessionInfoDto, SortOrder};
@@ -102,9 +105,10 @@ use ferrofin_traits::session::{
     AuthenticationRequest, AuthenticationResultData, SessionEvent, SessionManager, SessionSummary,
 };
 use ferrofin_traits::session_bus::SessionMessageBus;
-use ferrofin_util::ticks::TICKS_PER_MS;
+use ferrofin_util::ticks::{TICKS_PER_MS, TICKS_PER_SECOND};
 
 use crate::db_error::db_err;
+use crate::media_source_manager::stream_key;
 use crate::user_entity_ext::{cached_permission, has_permission};
 
 /// How long a user's `LastActivityDate` stands before session activity
@@ -275,6 +279,19 @@ impl NowPlayingItem {
         }
     }
 
+    /// The shown item's runtime (C# `info.Item.RunTimeTicks`): until a listing
+    /// builds the item, its library row's.
+    fn run_time_ticks(&self) -> Option<i64> {
+        let shown = self
+            .reported
+            .as_ref()
+            .or_else(|| self.built.get().and_then(Option::as_ref));
+        match shown {
+            Some(item) => item.run_time_ticks,
+            None => self.row.as_ref().and_then(|row| row.run_time_ticks),
+        }
+    }
+
     /// Whether its build ran and failed: the session shows no item until a
     /// report names the item again.
     fn failed(&self) -> bool {
@@ -306,6 +323,10 @@ struct SessionInfo {
     /// .NET's `DateTime.MinValue` until the first start or non-automated
     /// progress report stamps it.
     last_playback_check_in: DateTime<Utc>,
+    /// The position that check-in reported (C#
+    /// `LastPlaybackCheckInPositionTicks`), which automatic progress leaves
+    /// alone: the idle stop saves it, not the estimate in `play_state`.
+    last_playback_check_in_position_ticks: Option<i64>,
     last_paused_date: Option<DateTime<Utc>>,
     now_playing_item_id: Option<Uuid>,
     /// The item the session shows as playing (C# `SessionInfo.NowPlayingItem`):
@@ -334,11 +355,22 @@ struct SessionInfo {
     /// C# `TranscodingInfo`: what the transcode the session runs is doing, set
     /// and cleared through `set_device_transcoding_info`.
     transcoding_info: Option<TranscodingInfo>,
-    /// Whether automatic progress reporting was started for the current item
-    /// (C# `StartAutomaticProgress`). No automatic-progress timer runs; the
-    /// flag preserves the observable state. TODO(gl-803): port the
-    /// one-second position estimate.
-    is_playing: bool,
+    /// The running automatic progress (C# `_progressTimer` with
+    /// `_lastProgressInfo`): started over by each check-in, `None` while
+    /// nothing plays or the client reported a pause.
+    automatic_progress: Option<AutomaticProgress>,
+}
+
+/// A session's automatic progress between two check-ins.
+#[derive(Clone)]
+struct AutomaticProgress {
+    /// The `ItemId` the check-in named.
+    item_id: Uuid,
+    /// The `PlaySessionId` the check-in named, whose transcode each automated
+    /// progress keeps alive.
+    play_session_id: Option<String>,
+    /// When the position next advances.
+    due: tokio::time::Instant,
 }
 
 impl SessionInfo {
@@ -366,6 +398,12 @@ impl SessionInfo {
         self.last_activity_date = now;
         if update_check_in {
             self.last_playback_check_in = now;
+            self.last_playback_check_in_position_ticks = info.position_ticks;
+            self.automatic_progress = (!info.is_paused).then(|| AutomaticProgress {
+                item_id: info.item_id,
+                play_session_id: info.play_session_id.clone(),
+                due: tokio::time::Instant::now() + AUTOMATIC_PROGRESS_PERIOD,
+            });
         }
         // The date the pause began: kept across paused reports.
         if !info.is_paused {
@@ -393,6 +431,39 @@ impl SessionInfo {
             live_stream_id: info.live_stream_id.clone(),
         };
         self.playlist_item_id.clone_from(&info.playlist_item_id);
+    }
+
+    /// Advances the position by a second (C# `ProgressIncrement`) when that is
+    /// due at `now` (C# `OnProgressTimerCallback`, and what its automated
+    /// `OnPlaybackProgress` changes on the session), and says whether it did.
+    /// No position, or a negative one, counts as 0, and the position never
+    /// reaches the item's runtime. A session that plays no item ends its
+    /// automatic progress here: neither the idle stop nor the idle-session
+    /// sweep would.
+    fn advance_position(&mut self, now: tokio::time::Instant) -> bool {
+        if self.now_playing_item.is_none() {
+            self.automatic_progress = None;
+        }
+        let Some(progress) = self.automatic_progress.as_mut().filter(|p| p.due <= now) else {
+            return false;
+        };
+        progress.due = now + AUTOMATIC_PROGRESS_PERIOD;
+        let position = self
+            .play_state
+            .position_ticks
+            .unwrap_or(0)
+            .max(0)
+            .saturating_add(TICKS_PER_SECOND);
+        let runtime = self
+            .now_playing_item
+            .as_ref()
+            .and_then(|item| item.run_time_ticks());
+        if runtime.is_some_and(|runtime| position >= runtime) {
+            return false;
+        }
+        self.play_state.position_ticks = Some(position);
+        self.last_activity_date = Utc::now();
+        true
     }
 
     /// Whether the session references `user_id` as its primary or an additional
@@ -517,6 +588,10 @@ impl PlaybackSession {
 /// `TotalMinutes > 5`).
 const IDLE_PLAYBACK_MINUTES: u64 = 5;
 
+/// How often a playing session's position advances by a second between
+/// check-ins (C# `SessionInfo`'s one-second timer).
+const AUTOMATIC_PROGRESS_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// How often the playback checks run: upstream's inactive-session timer
 /// period, one minute.
 const PLAYBACK_CHECK_PERIOD: std::time::Duration = std::time::Duration::from_mins(1);
@@ -570,9 +645,10 @@ pub struct FerrofinSessionManager {
     /// userId`) ignoring case, matching the C# `_activeConnections` keying
     /// (`StringComparer.OrdinalIgnoreCase`).
     sessions: Arc<Mutex<HashMap<String, SessionInfo>>>,
-    /// Which sessions are still holding each open live stream, keyed by
-    /// `LiveStreamId`; the inner map pairs each session id with its play-session
-    /// id and back again.
+    /// Which sessions are still holding each open live stream, keyed by the
+    /// [`stream_key`] of its `LiveStreamId` (upstream's dictionary is
+    /// `OrdinalIgnoreCase`); the inner map pairs each session id with its
+    /// play-session id and back again.
     ///
     /// Port of `SessionManager._activeLiveStreamSessions`. It exists because a
     /// live stream's consumer count is real and shared: a Live TV channel two
@@ -587,13 +663,19 @@ pub struct FerrofinSessionManager {
     /// it counts once. A plain set of released ids would count that viewer
     /// twice and close a stream another viewer is still watching.
     ///
-    /// Entries come only from start and progress reports that name a
-    /// `LiveStreamId`, and the guard lasts only while a stream has one. A
-    /// stream with no entry (no report named it, or its last holder released)
-    /// is closed by any release, as upstream has done since 12.0-rc2: that is
-    /// what frees the tuner of a client whose reports omit the `LiveStreamId`.
-    /// So a release after the last holder's closes again, which costs nothing
-    /// unless an unregistered viewer shares the stream.
+    /// Entries come only from start and progress reports that name the
+    /// `LiveStreamId` of a stream the server has open, and go with the release
+    /// that closes it, else within a minute of another close
+    /// ([`Self::forget_closed_live_streams`]). Upstream registers any
+    /// id a report names, so one signed-in client can grow its map until a
+    /// restart (owner decision, gl-1490, 2026-12-23).
+    ///
+    /// The guard lasts only while a stream has an entry. A stream with no entry
+    /// (no report named it while open, or its last holder released) is closed
+    /// by any release, as upstream has done since 12.0-rc2: that is what frees
+    /// the tuner of a client whose reports omit the `LiveStreamId`. So a
+    /// release after the last holder's closes again, which costs nothing unless
+    /// an unregistered viewer shares the stream.
     active_live_stream_sessions: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
     /// Serializes the `MaxActiveSessions` admission decision with the session
     /// creation that satisfies it.
@@ -632,6 +714,9 @@ pub struct FerrofinSessionManager {
     /// (`SendPlayCommand`'s `Series.GetEpisodes`). Without it that setting
     /// takes its stock default.
     config: Option<Arc<dyn ServerConfigurationManager>>,
+    /// Wakes [`Self::run_automatic_progress`] when a check-in moved the time a
+    /// session's position next advances.
+    automatic_progress_restarted: Arc<tokio::sync::Notify>,
     /// The C# `event` fields `SessionInfoWebSocketListener` subscribes to, as
     /// one broadcast ([`SessionManager::subscribe_session_events`]). Raised by
     /// [`Self::raise`] after each state change, outside the sessions lock.
@@ -681,6 +766,7 @@ impl FerrofinSessionManager {
             music_manager: None,
             config: None,
             bus: None,
+            automatic_progress_restarted: Arc::new(tokio::sync::Notify::new()),
             session_events: tokio::sync::broadcast::channel(SESSION_EVENT_CAPACITY).0,
         }
     }
@@ -823,7 +909,7 @@ impl FerrofinSessionManager {
                         item_id: s.now_playing_item_id.unwrap_or_default(),
                         session_id: Some(s.id.clone()),
                         media_source_id: s.play_state.media_source_id.clone(),
-                        position_ticks: s.play_state.position_ticks,
+                        position_ticks: s.last_playback_check_in_position_ticks,
                         ..PlaybackStopInfo::default()
                     };
                     (s.id.clone(), stop)
@@ -922,9 +1008,10 @@ impl FerrofinSessionManager {
     /// [`Self::check_for_inactive_streams`] and [`Self::evict_idle_sessions`]
     /// for as long as the host lives: the port of
     /// `SessionManager.StartCheckTimers`' two timers, plus the idle-session
-    /// sweep upstream does not have. Every minute the inactive check runs
-    /// while `InactiveSessionThreshold` (read live) is above 0 and sessions
-    /// idle past `idle_session_window` end, and every
+    /// sweep and `forget_closed_live_streams`, which upstream does not have.
+    /// Every minute the inactive check runs while `InactiveSessionThreshold`
+    /// (read live) is above 0, sessions idle past `idle_session_window` end
+    /// and closed live streams lose their holders, and every
     /// `IDLE_PLAYBACK_MINUTES` minutes the idle check runs. Upstream starts
     /// its timers with a playback and stops them while nothing plays; here
     /// they then find nothing to do. The composition root spawns this and
@@ -973,6 +1060,85 @@ impl FerrofinSessionManager {
             self.check_for_idle_playback(now).await;
         }
         self.evict_idle_sessions(idle_session_window, now).await;
+        self.forget_closed_live_streams().await;
+    }
+
+    /// Advances the position of every playing session by a second each second
+    /// its client does not report (C# `SessionInfo.StartAutomaticProgress`),
+    /// until the caller aborts it. Asleep while no session plays. The
+    /// composition root spawns this and aborts it when the host is torn down.
+    pub async fn run_automatic_progress(self: Arc<Self>) {
+        loop {
+            let next = {
+                let sessions = self.sessions.lock().await;
+                sessions
+                    .values()
+                    .filter_map(|s| s.automatic_progress.as_ref().map(|p| p.due))
+                    .min()
+            };
+            let due = async {
+                match next {
+                    Some(due) => tokio::time::sleep_until(due).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = self.automatic_progress_restarted.notified() => {}
+                () = due => self.advance_positions(tokio::time::Instant::now()).await,
+            }
+        }
+    }
+
+    /// Advances every session whose automatic progress is due at `now` and
+    /// announces each, as upstream's automated `OnPlaybackProgress` does: no
+    /// check-in and no saved user data. The session changes under one lock, so
+    /// a stop that arrives meanwhile is not undone, which upstream's timer can
+    /// do.
+    async fn advance_positions(&self, now: tokio::time::Instant) {
+        let payloads: Vec<String> = {
+            let mut sessions = self.sessions.lock().await;
+            let mut payloads = Vec::new();
+            let mut not_transcoding = Vec::new();
+            for s in sessions.values_mut() {
+                if !s.advance_position(now) {
+                    continue;
+                }
+                let Some(progress) = &s.automatic_progress else {
+                    continue;
+                };
+                let playing = s.now_playing_item.as_deref();
+                payloads.push(playback_event_payload(
+                    &PlaybackSession::of(s),
+                    progress.item_id,
+                    s.play_state.position_ticks,
+                    playing.and_then(NowPlayingItem::media_info).as_ref(),
+                    playing
+                        .and_then(|item| item.row.as_ref())
+                        .map(playback_library_item)
+                        .as_ref(),
+                    progress.play_session_id.as_deref(),
+                    true,
+                ));
+                if s.play_state.play_method != Some(PlayMethod::Transcode) {
+                    not_transcoding.push(s.device_id.clone());
+                }
+            }
+            for device_id in not_transcoding {
+                set_device_transcoding_info(&mut sessions, &device_id, None);
+            }
+            payloads
+        };
+        for payload in &payloads {
+            let _ = self
+                .event_manager
+                .publish("PlaybackProgress", payload)
+                .await;
+        }
+        // Once for them all: it names no session, and one each could overflow
+        // the channel when many play.
+        if !payloads.is_empty() {
+            self.raise(SessionEvent::PlaybackProgress { is_automated: true });
+        }
     }
 
     /// Computes the session key the pool is indexed by (C# `GetSessionKey`:
@@ -1119,6 +1285,7 @@ impl FerrofinSessionManager {
                     has_custom_device_name: has_custom,
                     last_activity_date: now,
                     last_playback_check_in: ferrofin_model::json::datetime::dotnet_min(),
+                    last_playback_check_in_position_ticks: None,
                     last_paused_date: None,
                     now_playing_item_id: None,
                     now_playing_item: None,
@@ -1130,7 +1297,7 @@ impl FerrofinSessionManager {
                     additional_users: Vec::new(),
                     capabilities: device_capabilities,
                     transcoding_info: None,
-                    is_playing: false,
+                    automatic_progress: None,
                 }
             });
             touch(session, is_new)
@@ -2086,12 +2253,11 @@ impl SessionManager for FerrofinSessionManager {
         // C# `MediaInfo = info.Item`.
         let media_info = now_playing.as_deref().and_then(NowPlayingItem::media_info);
 
-        // Record the now-playing item + mark automatic progress started.
+        // Record the now-playing item + start automatic progress.
         {
             let mut sessions = self.sessions.lock().await;
             if let Some(s) = sessions.values_mut().find(|s| s.id == session_id) {
                 s.update_now_playing(now_playing, info, true);
-                s.is_playing = true;
                 // `if (info.PlayMethod != PlayMethod.Transcode) ClearTranscodingInfo(session.DeviceId)`.
                 if info.play_method != PlayMethod::Transcode {
                     let device_id = s.device_id.clone();
@@ -2099,6 +2265,7 @@ impl SessionManager for FerrofinSessionManager {
                 }
             }
         }
+        self.automatic_progress_restarted.notify_one();
 
         // Record the start on every session user's data (C# OnPlaybackStart:
         // PlayCount++ and the LastPlayedDate stamp Next Up filters on); the
@@ -2122,6 +2289,8 @@ impl SessionManager for FerrofinSessionManager {
             info.position_ticks,
             media_info.as_ref(),
             library_item.as_ref(),
+            info.play_session_id.as_deref(),
+            false,
         );
         let _ = self.event_manager.publish("PlaybackStart", &payload).await;
         self.raise(SessionEvent::PlaybackStart);
@@ -2182,14 +2351,15 @@ impl SessionManager for FerrofinSessionManager {
                 }
             }
         }
+        self.automatic_progress_restarted.notify_one();
 
         // Persist play-state for every user on the session (C#
         // `OnPlaybackProgress(user, item, info)` → `UpdatePlayState` and
         // `UpdatePlaybackSettings`, which keeps the reported tracks as the
         // user's "Remember audio/subtitle selections" say). A progress save is
         // not announced (`UserDataChangeNotifier`). Only for a library item:
-        // C# `if (libraryItem is not null …)`.
-        if is_library_item {
+        // C# `if (libraryItem is not null && !isAutomated)`.
+        if is_library_item && !is_automated {
             let progress_item = self
                 .progress_item(info.item_id, info.media_source_id.as_deref())
                 .await?;
@@ -2213,6 +2383,8 @@ impl SessionManager for FerrofinSessionManager {
             info.position_ticks,
             media_info.as_ref(),
             library_item.as_ref(),
+            info.play_session_id.as_deref(),
+            is_automated,
         );
         let _ = self
             .event_manager
@@ -2237,7 +2409,7 @@ impl SessionManager for FerrofinSessionManager {
             {
                 let mut sessions = self.sessions.lock().await;
                 if let Some(s) = sessions.values_mut().find(|s| s.id == session_id) {
-                    s.is_playing = false;
+                    s.automatic_progress = None;
                 }
             }
             if let Some(live_stream_id) = info.live_stream_id.as_deref() {
@@ -2271,7 +2443,7 @@ impl SessionManager for FerrofinSessionManager {
                 s.now_playing_item_id = None;
                 s.now_playing_item = None;
                 s.play_state = PlayerStateInfo::default();
-                s.is_playing = false;
+                s.automatic_progress = None;
                 let device_id = s.device_id.clone();
                 set_device_transcoding_info(&mut sessions, &device_id, None);
             }
@@ -2330,6 +2502,8 @@ impl SessionManager for FerrofinSessionManager {
             info.position_ticks,
             media_info.as_ref(),
             library_item.as_ref(),
+            info.play_session_id.as_deref(),
+            false,
         );
         let _ = self
             .event_manager
@@ -2973,7 +3147,7 @@ impl SessionManager for FerrofinSessionManager {
         //   released, or never held it): nothing is closed, so one release too
         //   many cannot take the channel from someone still watching;
         // - the stream has no holder entry at all (no start or progress report
-        //   named it, or its last holder already released): it is closed
+        //   named it while open, or its last holder already released): it is closed
         //   (upstream's `else { liveStreamNeedsToBeClosed = true; }`). That frees
         //   the tuner of a client whose play-state reports omit the
         //   `LiveStreamId`; closing a stream that is already closed is a no-op.
@@ -2981,8 +3155,9 @@ impl SessionManager for FerrofinSessionManager {
             return Ok(());
         }
         let needs_close = {
+            let key = stream_key(live_stream_id);
             let mut holders = self.active_live_stream_sessions.lock().await;
-            if let Some(mappings) = holders.get_mut(live_stream_id) {
+            if let Some(mappings) = holders.get_mut(&key) {
                 let released = if let Some(partner) = mappings.remove(session_or_play_session_id) {
                     if !partner.is_empty() {
                         mappings.remove(&partner);
@@ -2997,7 +3172,7 @@ impl SessionManager for FerrofinSessionManager {
                     false
                 };
                 if mappings.is_empty() {
-                    holders.remove(live_stream_id);
+                    holders.remove(&key);
                 }
                 released
             } else {
@@ -3020,6 +3195,7 @@ impl SessionManager for FerrofinSessionManager {
         if let Err(err) = media_sources.close_live_stream(live_stream_id).await {
             error!(%live_stream_id, %err, "error closing live stream");
         }
+        self.forget_closed_live_streams().await;
         Ok(())
     }
 
@@ -3052,7 +3228,8 @@ impl FerrofinSessionManager {
     /// Port of `SessionManager.UpdateLiveStreamActiveSessionMappings`, called
     /// from playback start and progress: both directions are stored, so a later
     /// close under either id releases the viewer exactly once. A re-report with a
-    /// new play-session id replaces the old pairing.
+    /// new play-session id replaces the old pairing. Unlike upstream, an id the
+    /// server has no open stream for is not registered (see the map's field docs).
     async fn update_live_stream_session_mapping(
         &self,
         live_stream_id: &str,
@@ -3062,8 +3239,13 @@ impl FerrofinSessionManager {
         if live_stream_id.is_empty() || session_id.is_empty() {
             return;
         }
+        // The stream is looked up under the guard, so a release that closes it
+        // meanwhile finds the entry to drop.
         let mut holders = self.active_live_stream_sessions.lock().await;
-        let mappings = holders.entry(live_stream_id.to_owned()).or_default();
+        if !self.live_stream_is_open(live_stream_id).await {
+            return;
+        }
+        let mappings = holders.entry(stream_key(live_stream_id)).or_default();
         match play_session_id.filter(|id| !id.is_empty()) {
             Some(play_session_id) => {
                 if mappings.get(session_id).map(String::as_str) != Some(play_session_id) {
@@ -3081,6 +3263,28 @@ impl FerrofinSessionManager {
                 mappings
                     .entry(session_id.to_owned())
                     .or_insert_with(String::new);
+            }
+        }
+    }
+
+    /// Whether the server has the live stream `id` open.
+    async fn live_stream_is_open(&self, id: &str) -> bool {
+        match &self.media_sources {
+            Some(sources) => sources.get_live_stream(id).await.is_ok(),
+            None => false,
+        }
+    }
+
+    /// Drops the holders of every live stream that is no longer open. Run after
+    /// a release closes a stream, and every minute for the streams closed
+    /// without one (`POST /LiveStreams/Close` goes straight to the media-source
+    /// manager).
+    async fn forget_closed_live_streams(&self) {
+        let mut holders = self.active_live_stream_sessions.lock().await;
+        let ids: Vec<String> = holders.keys().cloned().collect();
+        for id in ids {
+            if !self.live_stream_is_open(&id).await {
+                holders.remove(&id);
             }
         }
     }
@@ -3274,7 +3478,7 @@ impl FerrofinSessionManager {
         &self,
         token: &str,
     ) -> Result<Option<DeviceEntity>, ServiceError> {
-        sqlx::query_as::<_, DeviceEntity>(
+        sql::query_as::<DeviceEntity>(
             r#"SELECT * FROM "Devices" WHERE "AccessToken" = ?1 ORDER BY "Id" LIMIT 1"#,
         )
         .bind(token)
@@ -3391,14 +3595,18 @@ fn envelope_text(message_type: SessionMessageType, data: &str) -> Result<String,
 /// [`reported_media_info`]) for its `MediaInfo`, the item the report names or
 /// carries, and `Item` ([`playback_library_item`], `null` for an item the
 /// library does not have) for its `Item`: the playback activity loggers read
-/// the user and device names and the items ([`crate::playback_activity`]), and
-/// plugins receive them all, as upstream's event consumers do.
+/// the user and device names and the items ([`crate::playback_activity`]).
+/// `PlaySessionId` and `IsAutomated` are named as in `PlaybackProgressEventArgs`,
+/// and the transcode keep-alive reads them. Plugins receive every member, as
+/// upstream's event consumers do.
 fn playback_event_payload(
     session: &PlaybackSession,
     item_id: Uuid,
     position_ticks: Option<i64>,
     media_info: Option<&serde_json::Value>,
     library_item: Option<&serde_json::Value>,
+    play_session_id: Option<&str>,
+    is_automated: bool,
 ) -> String {
     serde_json::json!({
         "SessionId": session.id,
@@ -3410,6 +3618,8 @@ fn playback_event_payload(
         "PositionTicks": position_ticks,
         "MediaInfo": media_info,
         "Item": library_item,
+        "PlaySessionId": play_session_id,
+        "IsAutomated": is_automated,
     })
     .to_string()
 }

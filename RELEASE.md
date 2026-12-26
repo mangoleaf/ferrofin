@@ -229,6 +229,14 @@ from.
    leaves the combinations out. Whether the release session does that is still open: the
    owner decides.
 
+   **PostgreSQL.** Every release that ships PostgreSQL also measures Ferrofin on it, on the candidate and in
+   the same window as the gate:
+   `FERROFIN_BENCH_IMAGE=ferrofin:vX.Y.Z-rc gates/bench/run.sh --servers ferrofin,ferrofin-postgres`
+   ([`gates/bench/README.md`](gates/bench/README.md#ferrofin-on-postgresql)). The first such release makes one
+   run: its numbers are recorded only (step 5) and block nothing. Every later release makes three runs, judged
+   as SQLite's are. `gates/bench/gate.py` cannot judge `ferrofin-postgres` yet: it has to learn that before the
+   second such release.
+
    **Run the publication inputs.** Every release publishes its results in the root README
    (step 6) from local runs of the release candidate's image, all of one commit: one full gates
    session, `make run-gates IMAGE=<candidate>` without `PREVIOUS=` (its adoption and parity gates give the README's
@@ -295,7 +303,7 @@ from.
    area with each PR linked, and on approval edits the Release and publishes it. Do this
    after the verification below and before announcing the release.
 5. **Record the results** after the tag, so the record never moves the frozen head: attach
-   the benchmark gate's `report.md` files (A/B, scan, endpoints and, when it was run, ramp) to the release
+   the benchmark gate's `report.md` files (A/B, scan, endpoints, PostgreSQL and, when it was run, ramp) to the release
    PR (release branch → `main`), or to the GitHub Release for a patch release from `main`, and
    update the adoption test record in `gates/adoption/README.md` with the link to the green
    `Adoption` run from step 2.
@@ -341,7 +349,7 @@ existing rc tag.
 
 For template/values fixes with no app change:
 
-1. `helm lint charts/ferrofin` and render-test with a real values file.
+1. `helm lint charts/ferrofin`, `bats charts/tests` and render-test with a real values file.
 2. Run the workflow with `force_version = chart-vA.B.C`. CI publishes the chart only, at
    version `A.B.C`, leaving the app version untouched.
 

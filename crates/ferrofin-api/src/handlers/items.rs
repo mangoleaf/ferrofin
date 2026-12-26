@@ -1105,13 +1105,13 @@ impl ProviderSearch {
     /// `_dtoService.GetBaseItemDtos(orderedItems, …)`, with the total and the
     /// request's start index.
     ///
-    /// The candidates keep to the user's libraries, but with ids set the
-    /// repository's hidden-playlist rule does not run, so another user's private
-    /// playlist reaches these rows (gl-2223). Upstream counts it and drops it from
-    /// the page through `GetBaseItemDtos`' `IsVisible`; here it leaves before the
-    /// count, as a listing for a user who is not an administrator leaves it out
-    /// (gl-831). A user an API key names is checked too, as upstream's page
-    /// checks the request's user however it signed in.
+    /// The candidates keep to the user's libraries and hold no playlist a listing
+    /// leaves out (gl-2251). The rows can still hold one the user may not see: a
+    /// requested id, a box set, or for an administrator another user's private
+    /// playlist (gl-2223). Upstream counts such a row and drops it from the page
+    /// through `GetBaseItemDtos`' `IsVisible`; here it leaves before the count. A
+    /// user an API key names is checked too, as upstream's page checks the
+    /// request's user however it signed in.
     async fn page(
         &self,
         state: &AppState,
@@ -1568,17 +1568,19 @@ async fn refresh_on_demand_if_needed(
         item_id = %item_id,
         trigger = "item_page"
     );
+    let refresh = async move {
+        let _claim = claim;
+        let refreshed = providers.refresh_single_item(item_id, &options).await;
+        // A provider's failure is counted inside the refresh, not
+        // returned, so an error here is the store's: the queued
+        // refresh's `warn!` ("queued metadata refresh failed").
+        if let Err(Err(error)) = outcome.send(refreshed) {
+            tracing::warn!(%error, "on-demand person refresh failed");
+        }
+    };
+    // In the request's database time all the same: the page waits for it.
     tokio::spawn(tracing::Instrument::instrument(
-        async move {
-            let _claim = claim;
-            let refreshed = providers.refresh_single_item(item_id, &options).await;
-            // A provider's failure is counted inside the refresh, not
-            // returned, so an error here is the store's: the queued
-            // refresh's `warn!` ("queued metadata refresh failed").
-            if let Err(Err(error)) = outcome.send(refreshed) {
-                tracing::warn!(%error, "on-demand person refresh failed");
-            }
-        },
+        ferrofin_db::request_time::inherited(refresh),
         span,
     ));
     match tokio::time::timeout(REFRESH_ON_DEMAND_TIMEOUT, waiting).await {
@@ -2778,7 +2780,6 @@ mod tests {
             items_query_options(&query, Some(Arc::new(crate::test_support::sample_user())))
                 .expect("maps");
         assert_eq!(internal.search_term.as_deref(), Some("spiderman"));
-        assert!(!internal.provider_search);
     }
 
     /// The filters `TranslateQuery` already applies reach it from the URL

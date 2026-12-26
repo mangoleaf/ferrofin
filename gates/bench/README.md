@@ -113,7 +113,9 @@ warm-up at the same rate (different picks) that is discarded, and a window in wh
   the run drains into.
   Every server runs under an 8 GiB cgroup limit with swap disabled (`--memory-swap` =
   `--memory`; the sampler records `memory.swap.current` to prove it stayed 0), which is
-  part of the definition (.NET sizes its GC heap from it).
+  part of the definition (.NET sizes its GC heap from it). For
+  [Ferrofin on PostgreSQL](#ferrofin-on-postgresql) the memory figure is Ferrofin's `anon` plus the
+  PostgreSQL container's `anon` and `shmem`, taken in the same sample; page cache is in no server's figure.
 - **CPU seconds** — change in the raw cgroup `usage_usec` counter between the
   bracketing samples, divided by one million, for the server and its children; load
   windows include k6 setup/teardown and harness overhead, and steady is post-load idle.
@@ -302,6 +304,8 @@ validation, not full decoding or sustained playback evidence.
 | memory sampler (`mem_sample.py`) | a container that allocates and touches exactly 512 MiB | 515.2 MiB anon (interpreter overhead ≈ 3 MiB), identical across 80 samples |
 | restart timer (`coldstart.py`) | a container sleeps 3.000 s before serving authenticated-view probes | 3,144–3,190 ms over 3 restarts, re-measured with the 100 ms connect bound; polling was active 42–57 ms before process start; Python startup accounts for the additional time |
 | cumulative CPU (`mem_sample.py`) | a process burns 2.000 CPU seconds | 2.021 cgroup CPU seconds across 23 bracketing samples, including container command overhead |
+| memory of a database (`mem_sample.py`) | PostgreSQL 17.12 with 256 MB of `shared_buffers`, all of them filled, reports 279 MB of shared memory (`shared_memory_size`) | `shmem` 274.5 MiB; 278.3 MiB once 20 more processes had mapped and read it all, so it is counted once, not once per process |
+| round trips (`network.py`) | 300,000 `SELECT 1`, counted by the server itself, in 4.47 s of wall time; a statement that sleeps 0.6 ms | 15 µs each, 300,004 transactions on the server; no time under 1.0 ms with the sleep |
 | load client (`screens.js`) | a stub server answering every request after exactly 20 ms, at 5 screens/s | every endpoint p50 = 20 ms, p99 = 20–21 ms, max 21 ms — the client adds ≤ 1 ms |
 
 ## Throughput ceiling: the saturation ramp
@@ -464,6 +468,51 @@ and 8 on Jellyfin. A three-pair gate session of the whole catalogue therefore ta
 hours; `ENDPOINT_SETS` without `gates/parity/requests/sweep/combos.jsonl` brings it to about an hour,
 nearly half of it the library scan every Ferrofin boot does.
 
+## Ferrofin on PostgreSQL
+
+`run.sh --servers ferrofin,ferrofin-postgres` sets Ferrofin on PostgreSQL beside Ferrofin on SQLite: the
+same image, the same phases, a column of its own in the report. It is opt-in: the default run, the
+README's tables and the release gate have no PostgreSQL in them. `ramp` and `soak` stay SQLite only.
+
+- **Data.** The server adopts the corpus, is isolated and scans it on SQLite, as `ferrofin` does. It is then
+  stopped, `ferrofin-server database copy` moves its database into an empty PostgreSQL, the SQLite file is
+  removed and the server starts on PostgreSQL (`gates/postgres.sh`). The PostgreSQL is the image in
+  `testdata/postgres-image.txt`, the oldest major Ferrofin supports, on its own defaults but for
+  `huge_pages=off`: on a host that reserves huge pages, `shared_buffers` would lie in them and be in no memory
+  counter. Its files lie in the run directory, on the disk the SQLite file is on.
+- **Vacuum.** `VACUUM (ANALYZE)` follows the copy, because a server in use has had its autovacuum by then and
+  this one would otherwise get it inside a measured window. `database.json` and the report give the time of
+  the copy and of the vacuum separately: neither is part of a measured phase, and the vacuum is not part of
+  what a copy takes.
+- **Cores.** Both containers have the whole server cpuset and share it, so the pair has no more cores than any
+  other server. CPU figures are the two together.
+- **Memory limit.** Each of the two has the 8 GiB limit, so the pair may use twice what a server without
+  a database container may.
+- **Memory.** As defined [above](#definitions-one-sentence-each): PostgreSQL keeps `shared_buffers` in shared
+  memory, which the kernel charges to its container once. `mem.csv` has PostgreSQL's part in a last column,
+  `database`. Ferrofin itself has no shared memory on either database.
+- **Cold start** restarts Ferrofin; its PostgreSQL stays up, as a database server would.
+- Without Jellyfin in the run every latency cell carries the note that there is no oracle run. The report does
+  not check that the two databases gave the same answers: `gates/parity/run.sh --databases` does.
+
+### A scan over a network
+
+`network.py IMAGE` measures what a network between Ferrofin and its PostgreSQL costs: `scan.py`'s
+[library scan](#scan-and-migration) of an empty data dir on SQLite, then on a fresh PostgreSQL with 0, 0.3 and
+1 ms added **each way** (so 0.6 and 2 ms per round trip), and once more without a delay, so that its
+`report.md` can say how far two equal scans lie apart. During each scan one player reports its progress every
+second, and the report has those requests' p50, p95, p99 and maximum: a progress report is answered once it is
+saved, through the one writer the scan uses too.
+
+The delay is `tc netem` in the database container's own network namespace, set by a helper container whose
+image the script builds at its first use (alpine with `tc`; that needs the internet, and the image stays). No
+interface of the host is touched, but the host's kernel loads its `sch_netem` module at the first use and
+keeps it until a reboot. 1000 `SELECT 1` round trips before and after every scan, and after the delay is taken
+away, prove that it was there and that it went; a run where they do not stops. The report prints the
+measured round trip beside every figure. The options and why they default to what they do:
+`network.py --help`. It has the idle check, cores and memory limit of `scan.py`, and its result blocks
+nothing.
+
 ## Running it
 
 The reporter has a fast correctness check, also run in CI:
@@ -473,6 +522,7 @@ python3 -m unittest discover -s gates/bench -p test_report.py
 python3 -m unittest discover -s gates/bench -p test_ramp.py
 python3 -m unittest discover -s gates/bench -p test_soak.py
 python3 -m unittest discover -s gates/bench -p test_endpoints.py
+python3 -m unittest discover -s gates/bench -p test_network.py
 ```
 
 It uses self-contained fixtures and does not start servers or measure performance.
@@ -495,6 +545,9 @@ docker pull "$(cat gates/bench/testdata/jellyfin-image.txt)"   # the pinned Jell
 gates/bench/testdata/build.sh                           # source fixture, once, ~20 min → $FERROFIN_GATES_DIR/fixtures/bench-testdata
 gates/bench/testdata/build.sh --prepare-jellyfin          # once per source fixture / pinned image
 gates/bench/run.sh                                      # one full run, ~40 min → $FERROFIN_GATES_DIR/runs/bench-<version>/report.md
+docker pull "$(cat gates/bench/testdata/postgres-image.txt)"   # only for the next two
+gates/bench/run.sh --servers ferrofin,ferrofin-postgres # Ferrofin on SQLite and on PostgreSQL
+python3 gates/bench/network.py ferrofin:bench           # a library scan with a delayed network → $FERROFIN_GATES_DIR/runs/bench-network-…/report.md
 python3 gates/bench/report.py "$FERROFIN_GATES_DIR"/runs/bench-{A,B,C}   # the full tables: medians, markers, notes
 make publish-results VERSION=vX.Y.Z BENCH="$FERROFIN_GATES_DIR/runs/bench-A …"
                                                   # the release's summary, the README Results block and its graphs (gates/README.md)

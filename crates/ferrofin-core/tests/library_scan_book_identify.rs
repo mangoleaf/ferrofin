@@ -19,6 +19,8 @@ use ferrofin_core::{
     LibraryScanner, ScanCancel, ScanPasses, ScanRun,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -53,8 +55,7 @@ impl DynamicMetadataProvider for ChosenDb {
 
 /// A books library over `media`, scanned with [`ChosenDb`].
 async fn books_library(tmp: &Path, media: &Path) -> (Database, LibraryScanner) {
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(tmp.join("views")).with_item_store(persistence.clone()),
@@ -119,7 +120,7 @@ async fn identifying_a_book_does_not_read_its_file() {
     );
 
     // The user clears the overview, then identifies the book.
-    let cleared = sqlx::query(r#"UPDATE "BaseItems" SET "Overview" = NULL WHERE "Path" = ?1"#)
+    let cleared = sql::query(r#"UPDATE "BaseItems" SET "Overview" = NULL WHERE "Path" = ?1"#)
         .bind(&path)
         .execute(db.pool())
         .await
@@ -206,8 +207,7 @@ async fn identifying_runs_the_chosen_plugin_source_first(
     std::fs::create_dir_all(&media).expect("media");
     let path = media.join(file);
     std::fs::write(&path, b"not media").expect("file");
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(tmp.path().join("views"))

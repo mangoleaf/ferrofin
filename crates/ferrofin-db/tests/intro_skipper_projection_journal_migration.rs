@@ -17,7 +17,7 @@ async fn the_journal_is_added_empty_beside_a_populated_tier() {
     let db = ferrofin_db::Database::connect_in_memory()
         .await
         .expect("database");
-    let pool = db.pool().clone();
+    let pool = db.sqlite_pool().expect("SQLite").clone();
     let full = sqlx::migrate!("./migrations");
     let before = Migrator {
         migrations: Cow::Owned(

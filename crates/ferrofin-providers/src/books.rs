@@ -25,6 +25,7 @@ use std::io::Read as _;
 use std::path::Path;
 
 use chrono::{DateTime, NaiveDate, TimeZone as _, Utc};
+use ferrofin_util::invariant_float;
 use serde::Deserialize;
 
 use crate::xbmc::xml_reader::XmlCursor;
@@ -916,10 +917,7 @@ fn title_with_id(titles: &[(Option<String>, String)], id: &str) -> Option<String
 /// (LOGGING.md, rule 3): the parser has no path to pass, and the span is at
 /// `debug` level, so it costs nothing at the default level.
 fn calibre_int(meta: &str, content: &str) -> Option<i32> {
-    let value = content
-        .trim()
-        .parse::<f64>()
-        .ok()
+    let value = invariant_float::parse::<f64>(content)
         .map(f64::round_ties_even)
         .filter(|v| v.is_finite() && v.abs() <= f64::from(i32::MAX))
         .map(|v| {
@@ -2085,6 +2083,8 @@ mod tests {
     #[case("1.5", Some(2))]
     #[case("3.49", Some(3))]
     #[case("1.0", Some(1))]
+    #[case("1,000", Some(1000))]
+    #[case("\u{a0}1", None)]
     #[case("x", None)]
     fn calibre_numbers_round_half_to_even(#[case] content: &str, #[case] expected: Option<i32>) {
         let book = parse_opf(&format!(

@@ -28,7 +28,9 @@ use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::{BaseItemEntity, MediaStreamInfoEntity};
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::enums::{LinkedChildType, MediaStreamTypeEntity};
+use ferrofin_db::sql::{self, QueryBuilder};
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::SortOrder;
 use ferrofin_model::live_tv::ItemSortBy;
@@ -37,7 +39,6 @@ use ferrofin_traits::persistence::{
     ItemPersistenceService as _, ItemRepository as _, MediaStreamRepository as _,
 };
 use rstest::rstest;
-use sqlx::{Execute as _, Row as _};
 use uuid::Uuid;
 
 // Upstream's fixture ids (`_library`, `_withSubtitles`, …).
@@ -82,7 +83,8 @@ const LINKED_VERSION_OWNER: Uuid = Uuid::from_u128(0x2006);
 const EXTERNAL_SUBTITLE_MOVIE: Uuid = Uuid::from_u128(0x2007);
 const EXTERNAL_SUBTITLE_FOLDER: Uuid = Uuid::from_u128(0x2008);
 
-async fn fresh_db() -> Database {
+/// SQLite only: for the tests that read `EXPLAIN QUERY PLAN`.
+async fn sqlite_db() -> Database {
     let db = Database::connect_in_memory().await.expect("connect");
     db.run_migrations().await.expect("migrate");
     db
@@ -111,7 +113,7 @@ fn row(
 }
 
 async fn ancestor(db: &Database, item: Uuid, parent: Uuid) {
-    sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+    sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
         .bind(guid_to_db(item))
         .bind(guid_to_db(parent))
         .execute(db.writer())
@@ -120,7 +122,7 @@ async fn ancestor(db: &Database, item: Uuid, parent: Uuid) {
 }
 
 async fn link(db: &Database, parent: Uuid, child: Uuid, kind: LinkedChildType) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
            VALUES (?1, (SELECT COUNT(*) FROM "LinkedChildren" WHERE "ParentId" = ?1), ?2, ?3)"#,
     )
@@ -181,7 +183,7 @@ async fn seed_chapters_and_external_subtitle(db: &Database) {
 
 /// Stores one chapter of `item` with a picture, as chapter extraction does.
 async fn chapter_image(db: &Database, item: Uuid, path: &str) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Chapters" ("ItemId", "ChapterIndex", "StartPositionTicks", "ImagePath")
            VALUES (?1, 0, 0, ?2)"#,
     )
@@ -199,7 +201,7 @@ async fn seeded() -> Database {
     use BaseItemKind::{BoxSet, Folder, Movie};
     use MediaStreamTypeEntity::{Audio, Subtitle, Video};
 
-    let db = fresh_db().await;
+    let db = test_db().await;
     let rows: Vec<BaseItemEntity> = [
         (LIBRARY, Folder, None, None),
         (WITH_SUBTITLES, Movie, None, None),
@@ -518,6 +520,19 @@ async fn has_no_audio_track_with_language_excludes_an_item_whose_alternate_versi
     assert!(!found.contains(&VERSIONED_MOVIE));
 }
 
+/// `HasNoAudioTrackWithLanguage_VariantExcludesAnItemWithItsBaseCode`
+/// (`BaseItemRepositoryStreamFilterTests.cs:187-201` at `060233101d`): ffprobe
+/// tags a fr-CA track as the base code, so a `fr-ca` setting has to see it.
+#[tokio::test]
+async fn has_no_audio_track_with_language_variant_excludes_an_item_with_its_base_code() {
+    let db = seeded().await;
+    let found = ids_without(&db, |q| {
+        q.has_no_audio_track_with_language = Some("fr-ca".to_owned());
+    })
+    .await;
+    assert!(!found.contains(&VERSIONED_MOVIE));
+}
+
 /// `HasChapterImages_MatchesAnItemWhoseAlternateVersionCarriesThem`
 /// (`BaseItemRepositoryStreamFilterTests.cs:185-189`).
 #[tokio::test]
@@ -610,7 +625,7 @@ async fn has_chapter_images_false_is_the_complement() {
 /// `DescendantQueryHelperTests.AddFolder` / `AddItem`, each fact on its own
 /// store.
 async fn bare_items(items: &[(Uuid, BaseItemKind)]) -> Database {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let rows: Vec<BaseItemEntity> = items
         .iter()
         .map(|&(id, kind)| row(id, kind, None, None))
@@ -1116,7 +1131,7 @@ async fn is_4k_false_alone_matches_nothing() {
 /// `false`).
 async fn seed_user(db: &Database, id: Uuid) -> UserEntity {
     let key = guid_to_db(id);
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Users"
            ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
             "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -1132,7 +1147,7 @@ async fn seed_user(db: &Database, id: Uuid) -> UserEntity {
     .execute(db.writer())
     .await
     .expect("seed user");
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Permissions" ("Kind", "RowVersion", "UserId", "Value")
            VALUES (?1, 1, ?2, 1)"#,
     )
@@ -1143,7 +1158,7 @@ async fn seed_user(db: &Database, id: Uuid) -> UserEntity {
     .execute(db.writer())
     .await
     .expect("grant library access");
-    sqlx::query_as(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
+    sql::query_as(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
         .bind(key)
         .fetch_one(db.pool())
         .await
@@ -1175,7 +1190,7 @@ async fn a_version_group_matching_only_on_its_alternate_lists_the_primary() {
     const ALTERNATE: Uuid = Uuid::from_u128(0x3002);
     const CONTROL: Uuid = Uuid::from_u128(0x3003);
     const MOVIES: Uuid = Uuid::from_u128(0x3000);
-    let db = fresh_db().await;
+    let db = test_db().await;
     let user = seed_user(&db, Uuid::from_u128(0xB02)).await;
     let keyed = |entity: BaseItemEntity, key: &str| BaseItemEntity {
         presentation_unique_key: Some(key.to_owned()),
@@ -1231,9 +1246,7 @@ async fn a_version_group_matching_only_on_its_alternate_lists_the_primary() {
 
 /// `(sql, bind count)` of `filter` in `shape`.
 fn sql_of(filter: &InternalItemsQuery, shape: QueryShape) -> (String, usize) {
-    let mut builder = build_query(filter, shape);
-    let query = builder.build();
-    let sql = query.sql().as_str().to_owned();
+    let sql = build_query(filter, shape).sql().to_owned();
     let binds = sql.matches('?').count();
     (sql, binds)
 }
@@ -1249,7 +1262,7 @@ const PREDICATE_TAIL: &str = r#"(SELECT "Id" FROM link_ancestors))))"#;
 /// both the page and the grouped-count shapes `GET /Items` runs.
 #[tokio::test]
 async fn empty_language_lists_leave_the_browse_statement_unchanged() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let user = seed_user(&db, Uuid::from_u128(0xB00)).await;
     for shape in [QueryShape::IdsOnly, QueryShape::GroupedCount] {
         let plain = movie_browse(user.clone());
@@ -1271,11 +1284,12 @@ async fn empty_language_lists_leave_the_browse_statement_unchanged() {
 
 /// `EXPLAIN QUERY PLAN` of `filter` as a full-row page.
 async fn plan_of(db: &Database, filter: &InternalItemsQuery) -> Vec<String> {
-    let mut builder = build_query(filter, QueryShape::FullRows);
-    let mut query = builder.build();
-    let args = query.take_arguments().expect("arguments").expect("binds");
-    let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-    sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+    let (sql, args) = build_query(filter, QueryShape::FullRows)
+        .build()
+        .into_parts();
+    let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+    QueryBuilder::with_arguments(sql, args)
+        .build()
         .fetch_all(db.pool())
         .await
         .expect("explain")
@@ -1290,7 +1304,7 @@ async fn plan_of(db: &Database, filter: &InternalItemsQuery) -> Vec<String> {
 /// and the outer `BaseItems` access path is the unfiltered browse's.
 #[tokio::test]
 async fn filtered_browse_plan_is_index_driven() {
-    let db = fresh_db().await;
+    let db = sqlite_db().await;
     let user = seed_user(&db, Uuid::from_u128(0xB01)).await;
     let plain = movie_browse(user);
     let filtered = InternalItemsQuery {
@@ -1367,7 +1381,7 @@ async fn filtered_browse_plan_is_index_driven() {
 /// uncorrelated, so it runs once, and only when a folder row reaches it.
 #[tokio::test]
 async fn absence_and_chapter_filter_plans_keep_the_browse_steps() {
-    let db = fresh_db().await;
+    let db = sqlite_db().await;
     let user = seed_user(&db, Uuid::from_u128(0xB02)).await;
     let plain = InternalItemsQuery {
         include_owned_items: true,
@@ -1381,11 +1395,22 @@ async fn absence_and_chapter_filter_plans_keep_the_browse_steps() {
             .collect()
     };
     let unfiltered = bi_steps(&plan_of(&db, &plain).await);
-    let streams: [fn(&mut InternalItemsQuery); 4] = [
+    // `eng` binds one code, `fr-ca` the four its tracks can carry.
+    let streams: [fn(&mut InternalItemsQuery); 5] = [
         |q| q.has_no_audio_track_with_language = Some("eng".to_owned()),
         |q| q.has_no_internal_subtitle_track_with_language = Some("eng".to_owned()),
         |q| q.has_no_external_subtitle_track_with_language = Some("eng".to_owned()),
         |q| q.has_no_subtitle_track_with_language = Some("eng".to_owned()),
+        |q| {
+            for language in [
+                &mut q.has_no_audio_track_with_language,
+                &mut q.has_no_internal_subtitle_track_with_language,
+                &mut q.has_no_external_subtitle_track_with_language,
+                &mut q.has_no_subtitle_track_with_language,
+            ] {
+                *language = Some("fr-ca".to_owned());
+            }
+        },
     ];
     for set in streams {
         let mut filter = plain.clone();

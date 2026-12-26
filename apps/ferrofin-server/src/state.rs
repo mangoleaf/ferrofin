@@ -880,11 +880,15 @@ pub async fn build_app_state(
         ferrofin_health::RELEASE_VERSION,
     ));
     // TheAudioDb — artist bio/genre + artist/album artwork by MusicBrainz id
-    // (built-in free key). Shared by the scan and the "Choose Image" methods.
-    let audiodb_client = Arc::new(match endpoints.audiodb.as_deref() {
+    // (built-in free key). Shared by the scan, the "Choose Image" methods and
+    // Identify. Its answers by id are kept for two days under
+    // `{cache}/audiodb-artist` and `{cache}/audiodb-album`, as Jellyfin keeps
+    // them.
+    let audiodb_client = match endpoints.audiodb.as_deref() {
         Some(base) => ferrofin_providers::AudioDbClient::with_base_url(base),
         None => ferrofin_providers::AudioDbClient::new(),
-    });
+    };
+    let audiodb_client = Arc::new(audiodb_client.with_cache_dir(cache_root.clone()));
     // fanart.tv — logos/clear-art/disc/banners keyed off the Tmdb/Imdb/Tvdb/
     // MusicBrainz ids. Built-in key works keyless; FERROFIN_FANART_KEY adds a
     // personal client_key. Shared by the scan and the "Choose Image" methods.
@@ -1642,15 +1646,17 @@ pub async fn build_app_state(
                 cache_root.child("remote-images"),
                 std::time::Duration::from_secs(config.image_negative_cache_ttl_secs),
             )
+            .with_schedules_direct(live_tv_impl.schedules_direct_images())
             .with_remote_images(Arc::clone(&tmdb_client), Arc::clone(&item_repository))
             // A Chapter image's delete removes the file its chapter names.
             .with_chapters(Arc::clone(&chapter_repository))
             .with_remote_search_providers(search_providers)
             .with_dynamic_fetchers(wasm_host.provider_names())
-            .with_dynamic_image_providers(wasm_host.metadata_providers())
+            .with_dynamic_providers(wasm_host.metadata_providers())
             .with_studios(Arc::clone(&studios_client))
-            // The other "Choose Image" providers: fanart.tv (movies/series/
-            // artists/albums), TheAudioDb (artists/albums) and OMDb's poster
+            // The other "Choose Image" providers: fanart.tv (movies/box sets/
+            // music videos/series/seasons/artists/albums), TheAudioDb
+            // (artists/albums) and OMDb's poster
             // (movies/trailers/episodes; shared API key by default).
             .with_fanart(Arc::clone(&fanart_client))
             .with_audiodb(Arc::clone(&audiodb_client))
@@ -1811,7 +1817,7 @@ pub async fn build_app_state(
     // The rest of the `CreateItemByName<T>` family (`GetGenre`/`GetMusicGenre`/
     // `GetStudio`/`GetArtist`): a by-name lookup upstream MATERIALIZES the row
     // at `{metadata}/<Kind>/{name}` rather than 404-ing. Shared by the scan's
-    // post-pass (which backfills the `Path` on rows the scan itself wrote) and
+    // post-pass (which backfills the `Path` of rows written without one) and
     // the library manager's on-demand `/MusicGenres/{name}` resolution.
     let by_name_store = ferrofin_core::by_name_store::ByNameStore::new(
         Arc::clone(&item_persistence_service),
@@ -1990,12 +1996,13 @@ pub async fn build_app_state(
         let config_mgr = Arc::clone(&config_mgr);
         move || config_mgr.metadata_configuration()
     });
+    scanner = scanner.with_statistics_after_items(config.db_statistics_after_items as usize);
     // Scan-progress log cadence (bootstrap knob); `None` keeps the 100-item default.
     if let Some(every) = config.scan_progress_every {
         scanner = scanner.with_progress_every(every as usize);
     }
-    // How many ffprobe processes the scan keeps in flight (bootstrap knob);
-    // `None`/zero keeps the crate default.
+    // The most ffprobe processes the scan keeps in flight (bootstrap knob),
+    // beside the dashboard's limit above; `None`/zero is the usable cores.
     if let Some(concurrency) = config.scan_probe_concurrency.filter(|c| *c > 0) {
         scanner = scanner.with_probe_concurrency(concurrency as usize);
     }
@@ -2040,7 +2047,7 @@ pub async fn build_app_state(
             ),
         )
         .with_config(Arc::clone(&config_trait))
-        .with_recording_paths(recording_paths),
+        .with_recording_paths(Arc::clone(&recording_paths)),
     );
     scanner = scanner
         .with_events(Arc::clone(&event_manager))
@@ -2084,6 +2091,8 @@ pub async fn build_app_state(
         .with_chapters(Arc::clone(&chapter_repository))
         // A merge re-points playlist and collection entries to the primary.
         .with_linked_children(Arc::clone(&linked_children_service))
+        // A delete spares the file Live TV is writing.
+        .with_recording_paths(recording_paths)
         // `Items/Root` creates the root on first use; `/Years/{year}` creates
         // the year on first use — both as Jellyfin does.
         .with_user_root(user_root_store)
@@ -2247,6 +2256,8 @@ pub async fn build_app_state(
             Arc::clone(&media_encoder),
         )
         .with_live_tv(Arc::clone(&live_tv))
+        // `LiveStreamHelper`'s probe cache.
+        .with_probe_cache_dir(cache_root.child("mediainfo"))
         // `GetPlaybackMediaSources`' forced probe of a `.strm` shortcut or an
         // item with no main stream: a full refresh of that file with the
         // remote content probe on, awaited before the sources are read again.
@@ -2931,9 +2942,6 @@ pub async fn build_app_state(
         // A genre or studio link to a name with no row yet carries the id its
         // row is created with (gl-1597).
         .with_by_name_identity(by_name_identity.clone())
-        // The `MediaSources`' default-stream selection normalizes languages
-        // through the same localization the media-source manager does.
-        .with_localization(Arc::clone(&localization))
         // `GetMappedPath` maps `Path` and the sources through `PathSubstitutions`.
         .with_configuration(Arc::clone(&config_trait)),
     );
@@ -3000,6 +3008,17 @@ pub async fn build_app_state(
             parent: None,
             "playback_checks",
             task = "playback_checks",
+            trigger = "startup"
+        ),
+    )));
+    // Each playing session's position between its client's reports (C#
+    // `SessionInfo.StartAutomaticProgress`), for this host's lifetime.
+    background.push(tokio::spawn(tracing::Instrument::instrument(
+        Arc::clone(&sessions_impl).run_automatic_progress(),
+        tracing::info_span!(
+            parent: None,
+            "automatic_progress",
+            task = "automatic_progress",
             trigger = "startup"
         ),
     )));
@@ -3106,6 +3125,12 @@ pub async fn build_app_state(
             &event_bus,
             "TaskCompleted",
             SessionMessageType::ScheduledTaskEnded,
+            true,
+        );
+        forward(
+            &event_bus,
+            ferrofin_traits::events::PLUGIN_INSTALLATION_CANCELLED,
+            SessionMessageType::PackageInstallationCancelled,
             true,
         );
 
@@ -3353,10 +3378,11 @@ pub async fn build_app_state(
         Arc::new(auth_context_concrete);
 
     let quick_connect: Arc<dyn ferrofin_traits::security::QuickConnect> =
-        Arc::new(FerrofinQuickConnect::with_pending_per_ip(
+        Arc::new(FerrofinQuickConnect::with_pending_limits(
             Arc::clone(&config_trait),
             Arc::clone(&sessions),
             config.quick_connect_pending_per_ip.unwrap_or(0) as usize,
+            config.quick_connect_pending_total.unwrap_or(0) as usize,
         ));
 
     // Clone the collaborators the media-encoding pair needs before they are
@@ -3456,6 +3482,7 @@ pub async fn build_app_state(
             },
         },
     );
+    subscribe_transcode_keep_alive(&event_bus, &hls);
     let state = state
         .with_media_encoding(hls, attachments)
         .with_subtitle_encoder(subtitle_encoder)
@@ -3670,6 +3697,7 @@ pub async fn build_app_state(
             Arc::clone(&state.library),
             Arc::clone(&state.system),
             Arc::clone(&lifecycle),
+            db.backend(),
             ferrofin_health::RELEASE_VERSION,
         ));
     let state = state
@@ -3696,6 +3724,19 @@ pub async fn build_app_state(
             parent: None,
             "intro_skipper_projections",
             task = "intro_skipper_projections",
+            trigger = "startup"
+        ),
+    )));
+
+    // The timers created and cancelled, by a request or by the guide refresh,
+    // reach the users who may use Live TV (upstream's `RecordingNotifier`).
+    // Endless too, so started here.
+    background.push(tokio::spawn(tracing::Instrument::instrument(
+        live_tv_impl.relay_timer_events(Arc::clone(&state.sessions)),
+        tracing::info_span!(
+            parent: None,
+            "timer_event_relay",
+            task = "timer_event_relay",
             trigger = "startup"
         ),
     )));
@@ -3913,6 +3954,35 @@ fn subscribe_opensubtitles(
             ferrofin_core::event_manager::consumer_done()
         }),
     );
+}
+
+/// Keeps a session's transcode alive while its position advances on its own
+/// (C# `TranscodeManager.OnPlaybackProgress` for an automated progress). A
+/// client's own report does so in its handler. Holds `hls` weakly: it reports
+/// to the sessions, which publish here.
+fn subscribe_transcode_keep_alive(
+    bus: &FerrofinEventManager,
+    hls: &Arc<dyn ferrofin_traits::media_encoding::HlsStreamManager>,
+) {
+    let hls = Arc::downgrade(hls);
+    bus.subscribe(
+        "PlaybackProgress",
+        Arc::new(move |payload: &str| {
+            let (Some(hls), Some(id)) = (hls.upgrade(), automated_play_session(payload)) else {
+                return ferrofin_core::event_manager::consumer_done();
+            };
+            // Only an unpaused session advances on its own.
+            Box::pin(async move { hls.ping_transcoding_job(&id, Some(false)).await })
+        }),
+    );
+}
+
+/// The play session a `PlaybackProgress` payload names, when the progress is
+/// automated.
+fn automated_play_session(payload: &str) -> Option<String> {
+    let event = serde_json::from_str::<serde_json::Value>(payload).ok()?;
+    let id = event.get("PlaySessionId")?.as_str()?;
+    (event.get("IsAutomated")?.as_bool()? && !id.trim().is_empty()).then(|| id.to_owned())
 }
 
 /// Feeds the Intro Skipper's automatic analysis from the event bus (its
@@ -4519,7 +4589,105 @@ mod tests {
     }
 
     use super::*;
+    use ferrofin_traits::error::ServiceError;
+    use ferrofin_traits::events::EventManager as _;
+    use ferrofin_traits::media_encoding::{
+        HlsStreamManager, HlsStreamRequest, ServedFile, TranscodingJobHandle,
+    };
     use std::path::PathBuf;
+
+    /// A stream manager that records which transcodes it is told to keep.
+    #[derive(Default)]
+    struct PingedHls(std::sync::Mutex<Vec<(String, Option<bool>)>>);
+
+    #[async_trait::async_trait]
+    impl HlsStreamManager for PingedHls {
+        async fn master_playlist(
+            &self,
+            _: &HlsStreamRequest,
+            _: bool,
+        ) -> Result<String, ServiceError> {
+            unimplemented!()
+        }
+        async fn variant_playlist(
+            &self,
+            _: &HlsStreamRequest,
+            _: bool,
+        ) -> Result<String, ServiceError> {
+            unimplemented!()
+        }
+        async fn live_playlist(&self, _: &HlsStreamRequest) -> Result<String, ServiceError> {
+            unimplemented!()
+        }
+        async fn dynamic_segment(
+            &self,
+            _: &HlsStreamRequest,
+            _: i32,
+            _: bool,
+        ) -> Result<ServedFile, ServiceError> {
+            unimplemented!()
+        }
+        async fn resolve_transcode_file(
+            &self,
+            _: &str,
+            _: bool,
+            _: Option<&str>,
+        ) -> Result<ServedFile, ServiceError> {
+            unimplemented!()
+        }
+        async fn transcode_stream(
+            &self,
+            _: &HlsStreamRequest,
+            _: bool,
+        ) -> Result<ServedFile, ServiceError> {
+            unimplemented!()
+        }
+        async fn stop_encoding(&self, _: &HlsStreamRequest) -> Result<(), ServiceError> {
+            unimplemented!()
+        }
+        async fn ping_transcoding_job(
+            &self,
+            play_session_id: &str,
+            is_user_paused: Option<bool>,
+        ) -> Result<(), ServiceError> {
+            let mut pinged = self.0.lock().unwrap();
+            pinged.push((play_session_id.to_owned(), is_user_paused));
+            Ok(())
+        }
+        async fn get_transcoding_job(
+            &self,
+            _: &str,
+        ) -> Result<Option<TranscodingJobHandle>, ServiceError> {
+            unimplemented!()
+        }
+    }
+
+    /// An automated progress that names a play session keeps its transcode
+    /// alive; a client's report did so before it was announced. The bus does
+    /// not keep the stream manager itself alive.
+    #[tokio::test]
+    async fn only_an_automated_progress_keeps_its_transcode_alive() {
+        let bus = FerrofinEventManager::new();
+        let pinged = Arc::new(PingedHls::default());
+        let hls: Arc<dyn HlsStreamManager> = pinged.clone();
+        subscribe_transcode_keep_alive(&bus, &hls);
+        for payload in [
+            r#"{"PlaySessionId":"reported","IsAutomated":false}"#,
+            r#"{"PlaySessionId":" ","IsAutomated":true}"#,
+            r#"{"PlaySessionId":null,"IsAutomated":true}"#,
+            r#"{"PlaySessionId":"automated","IsAutomated":true}"#,
+        ] {
+            bus.publish("PlaybackProgress", payload).await.unwrap();
+        }
+        assert_eq!(
+            *pinged.0.lock().unwrap(),
+            [("automated".to_owned(), Some(false))]
+        );
+
+        let gone = Arc::downgrade(&pinged);
+        drop((pinged, hls));
+        assert!(gone.upgrade().is_none());
+    }
 
     #[test]
     fn dashboard_image_limit_matches_upstream_constructor_defaults() {
@@ -4560,10 +4728,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("config")).unwrap();
         let config = test_config(tmp.path());
-        let db = Database::connect_in_memory()
-            .await
-            .expect("in-memory db opens");
-        db.run_migrations().await.expect("migrations apply");
+        let db = ferrofin_db::test_support::test_db().await;
         let ffmpeg = FfmpegPaths {
             encoder_app_path_display: None,
             ffmpeg: PathBuf::from("ffmpeg"),
@@ -4611,10 +4776,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("config")).unwrap();
         let config = test_config(tmp.path());
-        let db = Database::connect_in_memory()
-            .await
-            .expect("in-memory db opens");
-        db.run_migrations().await.expect("migrations apply");
+        let db = ferrofin_db::test_support::test_db().await;
 
         let ffmpeg = FfmpegPaths {
             encoder_app_path_display: None,

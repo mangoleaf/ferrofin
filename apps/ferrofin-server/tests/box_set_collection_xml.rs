@@ -10,7 +10,7 @@ use axum::{
     body::Body,
     http::{Request, StatusCode, header},
 };
-use ferrofin_db::Database;
+use ferrofin_db::test_support::{file_db, incompressible};
 use ferrofin_server::{config::Config, state::build_app_state};
 use ferrofin_traits::providers::MetadataRefreshOptions;
 use serde_json::{Value, json};
@@ -124,8 +124,7 @@ async fn a_box_sets_collection_xml_follows_its_members_and_edits_and_is_read_bac
     };
     std::fs::create_dir_all(&config.data_dir).unwrap();
     std::fs::create_dir_all(temp.path().join("config")).unwrap();
-    let db = Database::connect(&config.database_url()).await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = file_db(&config.database_path()).await;
     let ffmpeg = ferrofin_server::bootstrap::FfmpegPaths {
         encoder_app_path_display: None,
         ffmpeg: "ffmpeg".into(),
@@ -358,7 +357,9 @@ async fn a_box_sets_collection_xml_follows_its_members_and_edits_and_is_read_bac
     assert_eq!(std::fs::read_to_string(&xml).unwrap(), edited);
 
     // ── A box set folder outside the data directory, in the movies library:
-    // its file's members join its links, file first.
+    // its file's members join its links, file first. A genre too long for
+    // PostgreSQL costs the refresh that genre alone.
+    let long = incompressible(5_000);
     let folder = media.join("Heist [boxset]");
     std::fs::create_dir_all(&folder).unwrap();
     let outside_xml = folder.join("collection.xml");
@@ -366,6 +367,7 @@ async fn a_box_sets_collection_xml_follows_its_members_and_edits_and_is_read_bac
         &outside_xml,
         format!(
             "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<Item>\n  <LocalTitle>The Heist</LocalTitle>\n  \
+             <Genres><Genre>Crime</Genre><Genre>{long}</Genre></Genres>\n  \
              <CollectionItems>\n    <CollectionItem><Path>{beta_path}</Path></CollectionItem>\n    \
              <CollectionItem><Path>{alpha_path}</Path></CollectionItem>\n    \
              <CollectionItem><Path>/nowhere/Gone.mkv</Path></CollectionItem>\n  </CollectionItems>\n</Item>\n"
@@ -401,6 +403,11 @@ async fn a_box_sets_collection_xml_follows_its_members_and_edits_and_is_read_bac
     )
     .await;
     assert_eq!(item["Name"], "The Heist");
+    if db.backend() == ferrofin_db::sql::Backend::Sqlite {
+        assert_eq!(item["Genres"], json!(["Crime", long]));
+    } else {
+        assert_eq!(item["Genres"], json!(["Crime"]));
+    }
     let (_, children) = call(
         &router,
         Some(token),

@@ -4,6 +4,7 @@
 use async_trait::async_trait;
 use ferrofin_db::Database;
 use ferrofin_db::entities::{base_items::BaseItemEntity, playback::MediaSegmentEntity};
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::configuration::LibraryOptions;
 use ferrofin_model::entities_media::owning_library;
@@ -113,6 +114,12 @@ impl FerrofinMediaSegmentManager {
             .into_iter()
             .find(|p| Self::identifies(p.as_ref(), id))
     }
+    fn info(provider: &dyn MediaSegmentProvider) -> MediaSegmentProviderInfo {
+        MediaSegmentProviderInfo {
+            name: provider.name().to_owned(),
+            id: media_segment_provider_id(provider.name()),
+        }
+    }
     fn namespaces(provider: &dyn MediaSegmentProvider) -> Vec<String> {
         let mut ids = vec![media_segment_provider_id(provider.name())];
         ids.extend(provider.legacy_ids());
@@ -178,7 +185,7 @@ impl FerrofinMediaSegmentManager {
         } else {
             return Ok(Vec::new());
         };
-        sqlx::query_as::<_, MediaSegmentEntity>(sqlx::AssertSqlSafe(sql.to_owned()))
+        sql::query_as::<MediaSegmentEntity>(sql::AssertSqlSafe(sql.to_owned()))
             .bind(identifier)
             .fetch_all(self.db.pool())
             .await
@@ -302,7 +309,7 @@ impl FerrofinMediaSegmentManager {
         &self,
         segment_id: Uuid,
     ) -> Result<Option<MediaSegmentEntity>, ServiceError> {
-        sqlx::query_as::<_, MediaSegmentEntity>(
+        sql::query_as::<MediaSegmentEntity>(
             r#"DELETE FROM "MediaSegments" WHERE "Id" = ?1 RETURNING *"#,
         )
         .bind(guid_to_db(segment_id))
@@ -351,7 +358,7 @@ impl FerrofinMediaSegmentManager {
         Ok(stored)
     }
     async fn clear_stored(&self, item: Uuid) -> Result<(), ServiceError> {
-        sqlx::query(r#"DELETE FROM "MediaSegments" WHERE "ItemId" = ?1"#)
+        sql::query(r#"DELETE FROM "MediaSegments" WHERE "ItemId" = ?1"#)
             .bind(guid_to_db(item))
             .execute(self.db.writer())
             .await
@@ -476,11 +483,17 @@ impl MediaSegmentManager for FerrofinMediaSegmentManager {
     fn registered_segment_providers(&self) -> Vec<MediaSegmentProviderInfo> {
         self.providers()
             .iter()
-            .map(|provider| MediaSegmentProviderInfo {
-                name: provider.name().to_owned(),
-                id: media_segment_provider_id(provider.name()),
-            })
+            .map(|provider| Self::info(provider.as_ref()))
             .collect()
+    }
+    async fn enabled_segment_providers(&self) -> Vec<MediaSegmentProviderInfo> {
+        let mut enabled = Vec::new();
+        for provider in self.providers() {
+            if provider.is_enabled().await {
+                enabled.push(Self::info(provider.as_ref()));
+            }
+        }
+        enabled
     }
     async fn is_provider_enabled(
         &self,
@@ -811,7 +824,7 @@ impl MediaSegmentManager for FerrofinMediaSegmentManager {
             .collect()
     }
     async fn has_segments(&self, item: Uuid) -> Result<bool, ServiceError> {
-        let count: i64 = sqlx::query_scalar(media_segment_repository::ITEM_ROW_COUNT)
+        let count: i64 = sql::query_scalar(media_segment_repository::ITEM_ROW_COUNT)
             .bind(guid_to_db(item))
             .fetch_one(self.db.pool())
             .await
@@ -823,7 +836,7 @@ impl MediaSegmentManager for FerrofinMediaSegmentManager {
         item: Uuid,
     ) -> Result<Vec<MediaSegmentProviderInfo>, ServiceError> {
         Ok(if self.is_type_supported(item).await? {
-            self.registered_segment_providers()
+            self.enabled_segment_providers().await
         } else {
             Vec::new()
         })
@@ -1066,6 +1079,38 @@ mod tests {
                 .is_err()
         );
         assert_eq!(stored().await, ran, "replace_loaded_producer_segments");
+    }
+
+    /// A disabled plugin's provider stays registered, but no list offers it
+    /// (`PluginManager.LoadAssemblies` loads no disabled plugin).
+    #[tokio::test]
+    async fn a_disabled_plugins_provider_is_not_offered() {
+        let db = test_db().await;
+        let episode = Uuid::new_v4();
+        seed_item(&db, episode, BaseItemKind::Episode).await;
+        let mgr = FerrofinMediaSegmentManager::new(db.clone(), library_manager_over(db));
+        let dir = tempfile::tempdir().unwrap();
+        mgr.register_segment_provider(std::sync::Arc::new(crate::CachedMediaSegmentProvider::new(
+            "Disabled".to_owned(),
+            Uuid::new_v4(),
+            std::sync::Arc::new(ferrofin_traits::plugins::DisabledPluginManager),
+            vec![BaseItemKind::Episode],
+            dir.path().to_owned(),
+        )));
+        mgr.register_segment_provider(provider("Enabled", 0, 0, &std::sync::Arc::default()));
+
+        let names = |list: Vec<ferrofin_traits::media_segments::MediaSegmentProviderInfo>| {
+            list.into_iter().map(|p| p.name).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(mgr.registered_segment_providers()),
+            ["Disabled", "Enabled"]
+        );
+        assert_eq!(names(mgr.enabled_segment_providers().await), ["Enabled"]);
+        assert_eq!(
+            names(mgr.get_supported_providers(episode).await.unwrap()),
+            ["Enabled"]
+        );
     }
 
     #[tokio::test]
@@ -1844,14 +1889,12 @@ mod tests {
             .await
             .unwrap();
         // The legacy namespace is cleared after the producer's own id: make it fail.
-        sqlx::query(
-            r#"CREATE TRIGGER "FailLegacyDelete" BEFORE DELETE ON "MediaSegments"
-               WHEN OLD."SegmentProviderId" = 'legacy:Producer'
-               BEGIN SELECT RAISE(ABORT, 'injected'); END"#,
+        ferrofin_db::test_support::writes::refuse_writes(
+            &db,
+            r#"DELETE ON "MediaSegments""#,
+            r#"OLD."SegmentProviderId" = 'legacy:Producer'"#,
         )
-        .execute(db.writer())
-        .await
-        .unwrap();
+        .await;
         let snapshot = manager
             .get_producer_segments(item, "legacy:Producer")
             .await

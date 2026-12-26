@@ -20,14 +20,17 @@
 //!   it and a sibling's stays (`ChangeExtension(GetFileName(Path))`); a folder
 //!   whose entries cannot be removed fails the delete with nothing deleted.
 //!
-//! A rescan afterwards brings none of the deleted items back.
+//! A rescan afterwards brings none of the deleted items back. An item the
+//! database never takes keeps nobody from deleting the others.
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use ferrofin_db::Database;
+use ferrofin_db::test_support::file_db;
+use ferrofin_db::test_support::writes::refuse_writes;
+use ferrofin_db::{Database, sql};
 use ferrofin_server::config::Config;
 use ferrofin_server::state::{WiredApp, build_app_state};
 use ferrofin_traits::library::ScanTrigger;
@@ -40,6 +43,7 @@ const ADMIN_PASSWORD: &str = "deletion-admin-pw";
 /// A booted server and the temp dir holding its data and the media it
 /// scanned.
 struct Harness {
+    db: Database,
     wired: WiredApp,
     temp: tempfile::TempDir,
 }
@@ -97,10 +101,7 @@ async fn boot() -> Harness {
     ] {
         touch(&temp.path().join(path), &contents);
     }
-    let db = Database::connect(&config.database_url())
-        .await
-        .expect("open db");
-    db.run_migrations().await.expect("migrations");
+    let db = file_db(&config.database_path()).await;
     let ffmpeg = ferrofin_server::bootstrap::FfmpegPaths {
         encoder_app_path_display: None,
         ffmpeg: PathBuf::from("ffmpeg"),
@@ -115,7 +116,7 @@ async fn boot() -> Harness {
     ferrofin_server::seed::seed_default_admin(wired.state.users.as_ref(), &config)
         .await
         .expect("seed admin");
-    Harness { wired, temp }
+    Harness { db, wired, temp }
 }
 
 /// Sends one request as `token` (on its own device) and returns status + body.
@@ -273,6 +274,86 @@ async fn scan(harness: &Harness) {
     );
 }
 
+/// Adds the three libraries, without scanning them.
+async fn add_libraries(h: &Harness, router: &axum::Router, admin: &str) {
+    for (name, kind, dir) in [
+        ("Movies", "movies", "movies"),
+        ("More", "movies", "more"),
+        ("Shows", "tvshows", "shows"),
+    ] {
+        let path = encode(&h.path(dir).to_string_lossy());
+        let (status, body) = call(
+            router,
+            "POST",
+            &format!(
+                "/Library/VirtualFolders?name={name}&collectionType={kind}&paths={path}&refreshLibrary=false"
+            ),
+            Some(admin),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{name}: {body}");
+    }
+}
+
+/// PostgreSQL never takes a path too long for its indexes, however often the
+/// file is scanned. A new install with one such file still deletes the others
+/// from a client, in that library and in the next. A row an older build stored
+/// and the scan cannot write keeps its own library's files, and no other's.
+#[tokio::test]
+async fn an_item_that_is_never_saved_keeps_no_other_from_being_deleted() {
+    let h = boot().await;
+    let router = ferrofin_api::create_router(h.wired.state.clone());
+    let (admin, _) = login(&router, ADMIN_USER, ADMIN_PASSWORD).await;
+    add_libraries(&h, &router, &admin).await;
+    refuse_writes(
+        &h.db,
+        r#"INSERT ON "BaseItems""#,
+        r#"NEW."Path" LIKE '%/Epsilon (2003).mkv'"#,
+    )
+    .await;
+    scan(&h).await;
+    let ids = items_by_path(&router, &admin).await;
+    let path = |relative: &str| h.path(relative).to_string_lossy().into_owned();
+    assert!(!ids.contains_key(&path("movies/Epsilon (2003)/Epsilon (2003).mkv")));
+
+    for file in ["movies/Kilo.Two.mkv", "shows/Show/Season 1/Show S01E02.mkv"] {
+        let uri = format!("/Items/{}", ids[&path(file)]);
+        let (status, body) = call(&router, "DELETE", &uri, Some(&admin), None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{file}: {body}");
+        assert!(!h.path(file).exists(), "{file} is still there");
+    }
+
+    for change in [
+        r#"DELETE FROM "FerrofinMeta" WHERE "Key" LIKE 'library_scanned_by:%'"#,
+        r#"UPDATE "BaseItems" SET "DateLastRefreshed" = NULL WHERE "Name" = 'Alien'"#,
+    ] {
+        sql::query(change)
+            .execute(h.db.writer())
+            .await
+            .expect("an older row");
+    }
+    refuse_writes(&h.db, r#"UPDATE ON "BaseItems""#, r#"OLD."Name" = 'Alien'"#).await;
+    scan(&h).await;
+    for (file, expected) in [
+        ("movies/Aliens.mkv", StatusCode::CONFLICT),
+        ("more/Gamma (2001)/Gamma (2001).mkv", StatusCode::NO_CONTENT),
+        (
+            "shows/Show/Season 1/Show S01E01.mkv",
+            StatusCode::NO_CONTENT,
+        ),
+    ] {
+        let uri = format!("/Items/{}", ids[&path(file)]);
+        let (status, body) = call(&router, "DELETE", &uri, Some(&admin), None).await;
+        assert_eq!(status, expected, "{file}: {body}");
+        assert_eq!(
+            h.path(file).exists(),
+            status == StatusCode::CONFLICT,
+            "{file}"
+        );
+    }
+}
+
 // One client flow, asserted step by step: each step depends on the state
 // the previous ones left, and re-booting and re-scanning per step would add
 // nothing.
@@ -283,24 +364,7 @@ async fn deleting_items_over_http_checks_can_delete_and_removes_their_files() {
     let router = ferrofin_api::create_router(h.wired.state.clone());
     let (admin, _) = login(&router, ADMIN_USER, ADMIN_PASSWORD).await;
 
-    for (name, kind, dir) in [
-        ("Movies", "movies", "movies"),
-        ("More", "movies", "more"),
-        ("Shows", "tvshows", "shows"),
-    ] {
-        let path = encode(&h.path(dir).to_string_lossy());
-        let (status, body) = call(
-            &router,
-            "POST",
-            &format!(
-                "/Library/VirtualFolders?name={name}&collectionType={kind}&paths={path}&refreshLibrary=false"
-            ),
-            Some(&admin),
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::NO_CONTENT, "{name}: {body}");
-    }
+    add_libraries(&h, &router, &admin).await;
     let (_, folders) = call(
         &router,
         "GET",

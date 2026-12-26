@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use ferrofin_core::system_manager::LifecycleController as _;
 use ferrofin_model::server_settings::{ServerSettingsUpdateDto, ServerSettingsUpdateResultDto};
+use ferrofin_traits::configuration::ServerConfigurationManager;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::server_settings::ServerSettingsManager;
 use serde_json::{Value, json};
@@ -192,6 +193,41 @@ fn null_removes_a_key_and_keeps_the_comment_lines_above_it() {
     let loaded = load(data.cli(), &env);
     assert_eq!(loaded.scan_probe_concurrency, None);
     assert_eq!(loaded.db_pool, None);
+}
+
+/// A `[database]` section below the keys keeps its place and its text: the
+/// comment of a removed last key stays above it, and a new key goes there too.
+#[test]
+fn a_save_leaves_the_database_section_as_it_is() {
+    let section = "\n# Where the data is.\n[database]\nbackend = \"sqlite\" # for now\n";
+    let data = DataDir::new(&[]);
+    std::fs::write(
+        data.config_file(),
+        format!("log_level = \"debug\"\n# About the pool.\ndb_pool = 4\n{section}"),
+    )
+    .expect("write");
+    let env = FakeEnv::new();
+
+    saved(&data, &env, &[("db_pool", Value::Null)]).expect("saved");
+    assert_eq!(
+        contents(&data),
+        format!("log_level = \"debug\"\n# About the pool.\n{section}")
+    );
+
+    saved(&data, &env, &[("scan_probe_concurrency", json!(4))]).expect("saved");
+    assert_eq!(
+        contents(&data),
+        format!("log_level = \"debug\"\nscan_probe_concurrency = 4\n# About the pool.\n{section}")
+    );
+
+    // Below a section that has no line of its own to put it above, not lost.
+    std::fs::write(
+        data.config_file(),
+        "# About the pool.\ndb_pool = 4\n[a.b]\nc = 1\n",
+    )
+    .expect("write");
+    saved(&data, &env, &[("db_pool", Value::Null)]).expect("saved");
+    assert_eq!(contents(&data), "[a.b]\nc = 1\n# About the pool.\n");
 }
 
 /// Removing a key the file does not hold changes nothing: no write, and no
@@ -457,6 +493,8 @@ fn a_read_only_setting_is_refused_with_its_reason() {
         ("data_dir", json!("/tmp"), "other files"),
         ("disable_extensions", json!(true), "measurement switch"),
         ("server_name", Value::Null, "Dashboard → General"),
+        ("database.backend", json!("postgres"), "another database"),
+        ("database.password", json!("hunter2"), "another database"),
         (
             "OTEL_EXPORTER_OTLP_ENDPOINT",
             json!("http://otel"),
@@ -671,6 +709,11 @@ fn a_value_outside_a_settings_range_is_refused_naming_it() {
     let env = FakeEnv::new();
     for (key, value, range) in [
         ("quick_connect_pending_per_ip", json!(0), "from 1 to 1000"),
+        (
+            "quick_connect_pending_total",
+            json!(99),
+            "from 100 to 10000",
+        ),
         ("metrics_sample_interval", json!(0), "from 1 to 300"),
         ("wasm_call_timeout_secs", json!(0), "from 1 to 600"),
         ("wasm_call_grace_secs", json!(1), "from 2 to 600"),
@@ -692,6 +735,8 @@ fn a_value_outside_a_settings_range_is_refused_naming_it() {
         ),
         ("tvdb_cache_hours", json!(169), "from 1 to 168"),
         ("shutdown_timeout_secs", json!(4), "from 5 to 600"),
+        ("db_statistics_after_items", json!(99), "from 100 to 2000"),
+        ("db_statistics_after_items", json!(2001), "from 100 to 2000"),
         ("item_values_write_chunk", json!(0), "from 1 to 5000"),
         ("item_values_write_chunk", json!(5001), "from 1 to 5000"),
         ("session_idle_hours", json!(0), "from 1 to 168"),
@@ -854,6 +899,11 @@ fn a_save_is_judged_on_the_file_it_would_leave() {
 
     save(&running, &env, &changes(&[("db_pool", json!(4))])).expect("the fix saves");
     assert_eq!(contents(&data), "db_pool = 4\n");
+
+    // The settings that only a start judges together.
+    std::fs::write(data.config_file(), "[database]\nhost = \"db\"\n").expect("edit");
+    let err = save(&running, &env, &changes(&[("log_level", json!("info"))])).expect_err("refused");
+    assert!(refused(err).contains("database.host"));
 }
 
 // ---- the manager ----------------------------------------------------------------
@@ -906,7 +956,7 @@ fn manager(
 /// A manager over `data` and `configuration`.
 fn stored_manager(
     data: &DataDir,
-    configuration: Arc<FakeConfiguration>,
+    configuration: Arc<impl ServerConfigurationManager + 'static>,
 ) -> (
     FerrofinServerSettings,
     Arc<crate::state::FerrofinLifecycleController>,
@@ -1339,9 +1389,24 @@ async fn a_stored_row_saves_over_a_broken_config_toml() {
     assert!(!lifecycle.has_pending_restart());
 }
 
-/// The server configuration is read only once `config.toml` is staged, just
-/// before it is written, so a Dashboard save made meanwhile is not written
-/// over: a save whose `config.toml` part is refused never reads it.
+/// The page's save changes its own rows of the server configuration: a
+/// Dashboard save that lands while it runs is kept.
+#[tokio::test]
+async fn a_dashboard_save_that_races_the_pages_save_is_kept() {
+    let data = DataDir::new(&[]);
+    let configuration = Arc::new(ferrofin_api::test_support::RacedConfig::default());
+    let (manager, _lifecycle) = stored_manager(&data, Arc::clone(&configuration));
+
+    let result = manager
+        .update(update(&[(STORED, json!("quality"))]))
+        .await
+        .expect("saved");
+    assert_eq!(result.applied_now, [STORED]);
+    assert_eq!(configuration.stored().trickplay_options.qscale, 2);
+}
+
+/// The server configuration is edited only once `config.toml` is staged: a
+/// save whose `config.toml` part is refused never reads it.
 #[tokio::test]
 async fn the_server_configuration_is_read_only_once_config_toml_is_staged() {
     let data = DataDir::new(&[]);

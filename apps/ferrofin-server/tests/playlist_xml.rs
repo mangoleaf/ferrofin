@@ -23,7 +23,9 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::file_db;
 use ferrofin_server::{config::Config, state::build_app_state};
 use ferrofin_traits::persistence::PeopleRepository as _;
 use ferrofin_traits::providers::{MetadataRefreshMode, MetadataRefreshOptions};
@@ -133,7 +135,7 @@ fn edit(path: &Path, text: &str) {
 
 /// How many credit rows (`PeopleBaseItemMap`) `item` has.
 async fn credit_rows(db: &Database, item: Uuid) -> i64 {
-    sqlx::query_scalar(r#"SELECT count(*) FROM "PeopleBaseItemMap" WHERE "ItemId" = ?1"#)
+    sql::query_scalar(r#"SELECT count(*) FROM "PeopleBaseItemMap" WHERE "ItemId" = ?1"#)
         .bind(guid_to_db(item))
         .fetch_one(db.pool())
         .await
@@ -142,7 +144,7 @@ async fn credit_rows(db: &Database, item: Uuid) -> i64 {
 
 /// A playlist's share rows, in share order.
 async fn shares(db: &Database, playlist: Uuid) -> Vec<(Uuid, bool)> {
-    let rows: Vec<(String, bool)> = sqlx::query_as(
+    let rows: Vec<(String, bool)> = sql::query_as(
         r#"SELECT "UserId", "CanEdit" FROM "FerrofinPlaylistShares"
            WHERE "PlaylistId" = ?1 ORDER BY rowid"#,
     )
@@ -169,8 +171,7 @@ async fn a_playlists_xml_follows_its_changes_and_is_read_back() {
     };
     std::fs::create_dir_all(&config.data_dir).unwrap();
     std::fs::create_dir_all(temp.path().join("config")).unwrap();
-    let db = Database::connect(&config.database_url()).await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = file_db(&config.database_path()).await;
     let ffmpeg = ferrofin_server::bootstrap::FfmpegPaths {
         encoder_app_path_display: None,
         ffmpeg: "ffmpeg".into(),
@@ -275,7 +276,7 @@ async fn a_playlists_xml_follows_its_changes_and_is_read_back() {
 
     // ── A playlist folder in the media library: the scan reads its title,
     // overview, members and shares, and writes nothing back into the folder.
-    let scanned: String = sqlx::query_scalar(
+    let scanned: String = sql::query_scalar(
         r#"SELECT "Id" FROM "BaseItems" WHERE "Path" = ?1 AND "Type" LIKE '%.Playlist'"#,
     )
     .bind(mix.to_str().unwrap())
@@ -728,8 +729,7 @@ async fn the_first_boot_writes_the_playlists_folders_files_from_the_database() {
     let config = Config::test_stub(temp.path());
     std::fs::create_dir_all(&config.data_dir).unwrap();
     std::fs::create_dir_all(temp.path().join("config")).unwrap();
-    let db = Database::connect(&config.database_url()).await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = file_db(&config.database_path()).await;
     let playlists = config.data_dir.join("data/playlists");
     let (playlist, broken, library, owner, kept, removed) = (
         Uuid::new_v4(),
@@ -782,7 +782,7 @@ async fn the_first_boot_writes_the_playlists_folders_files_from_the_database() {
         .await
         .unwrap();
     let marker = || async {
-        sqlx::query_scalar::<_, String>(
+        sql::query_scalar::<String>(
             r#"SELECT "Value" FROM "FerrofinMeta" WHERE "Key" = 'playlist_xml_saved_v1'"#,
         )
         .fetch_optional(db.pool())
@@ -809,7 +809,7 @@ async fn the_first_boot_writes_the_playlists_folders_files_from_the_database() {
     );
     // Stamped after the write, so the file reads as no change.
     let saved: String =
-        sqlx::query_scalar(r#"SELECT "DateLastSaved" FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_scalar(r#"SELECT "DateLastSaved" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(guid_to_db(playlist))
             .fetch_one(db.pool())
             .await
@@ -912,7 +912,7 @@ async fn the_first_boot_restores_an_emptied_10_11_playlist_before_rewriting_its_
         .unwrap();
     boot(&db, &config).await;
 
-    let children: Vec<String> = sqlx::query_scalar(
+    let children: Vec<String> = sql::query_scalar(
         r#"SELECT "ChildId" FROM "LinkedChildren" WHERE "ParentId" = ?1 ORDER BY "SortOrder""#,
     )
     .bind(guid_to_db(playlist))

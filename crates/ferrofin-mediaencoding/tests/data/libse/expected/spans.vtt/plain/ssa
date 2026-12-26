@@ -1,0 +1,50 @@
+[Script Info]
+; This is a Sub Station Alpha v4 script.
+Title: untitled
+ScriptType: v4.00
+Collisions: Normal
+PlayDepth: 0
+
+[V4 Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, TertiaryColour, BackColour, Bold, Italic, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, AlphaLevel, Encoding
+Style: Default,Arial,20,16777215,65535,0,0,0,0,1,1,1,2,10,10,10,0,1
+
+[Events]
+Format: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: Marked=0,0:00:01.00,0:00:02.00,*Default,NTP,0000,0000,0000,,<c.y>whole cue</c>
+Dialogue: Marked=0,0:00:03.00,0:00:04.00,*Default,NTP,0000,0000,0000,,<c.y.bg>two classes</c>
+Dialogue: Marked=0,0:00:05.00,0:00:06.00,*Default,NTP,0000,0000,0000,,<c.all.off>overridden</c>
+Dialogue: Marked=0,0:00:07.00,0:00:08.00,*Default,NTP,0000,0000,0000,,<c.y>one</c> then <c.bg>two</c>
+Dialogue: Marked=0,0:00:09.00,0:00:10.00,*Default,NTP,0000,0000,0000,,<c.y>one</c> two <c.bg>three</c> four <c.lime>five</c> six
+Dialogue: Marked=0,0:00:11.00,0:00:12.00,*Default,NTP,0000,0000,0000,,<c.y>a<c.bg>b</c>c<c.i>d</c>e</c>f
+Dialogue: Marked=0,0:00:13.00,0:00:14.00,*Default,NTP,0000,0000,0000,,<c.i>a<c.b>b</c>c<c.magenta>d</c>e</c> aliased styles
+Dialogue: Marked=0,0:00:15.00,0:00:16.00,*Default,NTP,0000,0000,0000,,<c.b>a<c.i.y.b>b<c.i>c</c>d</c>e</c> f
+Dialogue: Marked=0,0:00:17.00,0:00:18.00,*Default,NTP,0000,0000,0000,,<c.u.strike.i>a rule named like a tag</c> x
+Dialogue: Marked=0,0:00:19.00,0:00:20.00,*Default,NTP,0000,0000,0000,,<c.none>unknown</c> class
+Dialogue: Marked=0,0:00:21.00,0:00:22.00,*Default,NTP,0000,0000,0000,,<c.Lime>wrong case</c> <c.black>black</c>
+Dialogue: Marked=0,0:00:23.00,0:00:24.00,*Default,NTP,0000,0000,0000,,<c>no class</c> text <c.y>after</c> it
+Dialogue: Marked=0,0:00:25.00,0:00:26.00,*Default,NTP,0000,0000,0000,,the<00:00:00.799><c> quick</c><00:00:01.000><c> brown</c><00:00:01.200><c> fox</c>
+Dialogue: Marked=0,0:00:27.00,0:00:28.00,*Default,NTP,0000,0000,0000,,😀<c.y>😀😀</c>😀 <c.bg>x</c>😀😀😀😀
+Dialogue: Marked=0,0:00:29.00,0:00:30.00,*Default,NTP,0000,0000,0000,,a😀<c.y>b</c>😀😀<c.bg>😀</c>😀c
+Dialogue: Marked=0,0:00:31.00,0:00:32.00,*Default,NTP,0000,0000,0000,,<<c>c.y>joined tag</c> end
+Dialogue: Marked=0,0:00:33.00,0:00:34.00,*Default,NTP,0000,0000,0000,,<</c>/c>joined <c.y>close</c>
+Dialogue: Marked=0,0:00:35.00,0:00:36.00,*Default,NTP,0000,0000,0000,,<c.re</c>d>hello 😀 world</c> again</c>
+Dialogue: Marked=0,0:00:37.00,0:00:38.00,*Default,NTP,0000,0000,0000,,<c.<c>re</c>d>😀😀😀</c>😀
+Dialogue: Marked=0,0:00:39.00,0:00:40.00,*Default,NTP,0000,0000,0000,,</c>leading close <c.y>x</c>
+Dialogue: Marked=0,0:00:41.00,0:00:42.00,*Default,NTP,0000,0000,0000,,<c.y>never closed
+Dialogue: Marked=0,0:00:43.00,0:00:44.00,*Default,NTP,0000,0000,0000,,<c.y>closed twice</c> tail</c>
+Dialogue: Marked=0,0:00:45.00,0:00:46.00,*Default,NTP,0000,0000,0000,,<c.y>{\i1}italic{\i0} inside</c>
+Dialogue: Marked=0,0:00:47.00,0:00:48.00,*Default,NTP,0000,0000,0000,,{\i1}<c.y>italic outside</c>{\i0}
+Dialogue: Marked=0,0:00:49.00,0:00:50.00,*Default,NTP,0000,0000,0000,,<c.y one>a space in the class</c> z
+Dialogue: Marked=0,0:00:51.00,0:00:52.00,*Default,NTP,0000,0000,0000,,{\c&H0000ff&}font{\c} and <c.y>class</c>
+Dialogue: Marked=0,0:00:53.00,0:00:54.00,*Default,NTP,0000,0000,0000,,<c.y>first line\Nsecond</c> line\N<c.bg>third</c> line
+Dialogue: Marked=0,0:00:55.00,0:00:56.00,*Default,NTP,0000,0000,0000,,<cfoo>bar</cfoo> <c.y>x</c.y> y</c> z
+Dialogue: Marked=0,0:00:57.00,0:00:58.00,*Default,NTP,0000,0000,0000,,<c.y>escaped</c> tag
+Dialogue: Marked=0,0:00:59.00,0:01:00.00,*Default,NTP,0000,0000,0000,,<ruby>base<rt>text</rt></ruby> <lang en>hi</lang> <c.y>x</c>
+Dialogue: Marked=0,0:01:01.00,0:01:02.00,*Default,NTP,0000,0000,0000,,<c.٣.y>digit class</c> <c.é>accent</c>
+Dialogue: Marked=0,0:01:03.00,0:01:04.00,*Default,NTP,0000,0000,0000,,{\an8}<c.y>top</c>
+Dialogue: Marked=0,0:01:05.00,0:01:06.00,*Default,NTP,0000,0000,0000,,<c..y.>empty names</c> <c.>none</c>
+Dialogue: Marked=0,0:01:07.00,0:01:08.00,*Default,NTP,0000,0000,0000,,x < y <c.y>and</c> y > z
+Dialogue: Marked=0,0:01:09.00,0:01:10.00,*Default,NTP,0000,0000,0000,,<c.y></c>
+Dialogue: Marked=0,0:01:11.00,0:01:12.00,*Default,NTP,0000,0000,0000,,<c></c>
+Dialogue: Marked=0,0:01:13.00,0:01:14.00,*Default,NTP,0000,0000,0000,,<c.y>x</c> y

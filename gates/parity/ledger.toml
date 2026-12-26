@@ -650,43 +650,50 @@ reason = "Jellyfin answers this error with its message as a bare JSON string; Fe
 request = "GetLibraryOptionsInfo"
 path = "SubtitleFetchers"
 kind = "length"
-issue = 862
+verified = "GET /Libraries/AvailableOptions"
 reason = "Ferrofin compiles in TheTVDB, FanArt and OpenSubtitles (documented scope), which stock Jellyfin lacks."
 
 [[entry]]
 request = "GetLibraryOptionsInfo"
 path = "TypeOptions[].ImageFetchers"
 kind = "length"
-issue = 862
+verified = "GET /Libraries/AvailableOptions"
 reason = "Ferrofin compiles in TheTVDB, FanArt and OpenSubtitles (documented scope), which stock Jellyfin lacks."
 
 [[entry]]
 request = "GetLibraryOptionsInfo"
 path = "TypeOptions[].ImageFetchers[].Name"
 kind = "value"
-issue = 862
+verified = "GET /Libraries/AvailableOptions"
 reason = "Ferrofin compiles in TheTVDB, FanArt and OpenSubtitles (documented scope), which stock Jellyfin lacks."
 
 [[entry]]
 request = "GetLibraryOptionsInfo"
 path = "TypeOptions[].MetadataFetchers"
 kind = "length"
-issue = 862
+verified = "GET /Libraries/AvailableOptions"
 reason = "Ferrofin compiles in TheTVDB, FanArt and OpenSubtitles (documented scope), which stock Jellyfin lacks."
 
 [[entry]]
 request = "GetLibraryOptionsInfo"
 path = "TypeOptions[].MetadataFetchers[].Name"
 kind = "value"
-issue = 862
+verified = "GET /Libraries/AvailableOptions"
 reason = "Ferrofin compiles in TheTVDB, FanArt and OpenSubtitles (documented scope), which stock Jellyfin lacks."
 
 [[entry]]
 request = "GetLibraryOptionsInfo"
 path = "TypeOptions[].SupportedImageTypes"
 kind = "length"
-issue = 862
+verified = "GET /Libraries/AvailableOptions"
 reason = "Ferrofin compiles in TheTVDB, FanArt and OpenSubtitles (documented scope), which stock Jellyfin lacks."
+
+[[entry]]
+request = "GetLibraryOptionsInfo"
+path = "TypeOptions[].SupportedImageTypes[]"
+kind = "value"
+verified = "GET /Libraries/AvailableOptions"
+reason = "FanArt, compiled in (documented scope), ranks first for a series, so its image types lead the list."
 
 [[entry]]
 request = "GetRemoteImageProviders"
@@ -939,14 +946,6 @@ path = "ServerVersion"
 kind = "value"
 issue = 862
 reason = "Owner decision 2026-10-24: a Ferrofin backup records Ferrofin's own release version, not Jellyfin's."
-
-# Cancelling a package installation always answers 404.
-[[entry]]
-request = "CancelPackageInstallation"
-path = "$status"
-kind = "status"
-issue = 844
-reason = "Cancelling a package installation always answers 404."
 
 # Ferrofin sends the session's NowPlayingItem with every field; Jellyfin trims it (SessionManager.GetItemInfo).
 [[entry]]

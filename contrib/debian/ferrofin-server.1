@@ -4,13 +4,15 @@
 .SH NAME
 ferrofin\-server \- Ferrofin media server
 .SH SYNOPSIS
-\fBferrofin\-server\fR [\fB\-\-data\-dir\fR] [\fB\-\-bind\fR] [\fB\-\-port\fR] [\fB\-\-published\-url\fR] [\fB\-\-ffmpeg\fR] [\fB\-\-config\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] [\fIsubcommands\fR]
+\fBferrofin\-server\fR [\fB\-\-data\-dir\fR] [\fB\-\-bind\fR] [\fB\-\-port\fR] [\fB\-\-published\-url\fR] [\fB\-\-ffmpeg\fR] [\fB\-\-config\fR] [\fB\-\-database\-backend\fR] [\fB\-\-database\-host\fR] [\fB\-\-database\-port\fR] [\fB\-\-database\-user\fR] [\fB\-\-database\-name\fR] [\fB\-\-database\-ssl\-mode\fR] [\fB\-\-database\-ssl\-root\-cert\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] [\fIsubcommands\fR]
 .SH DESCRIPTION
 Ferrofin is a Rust implementation of the Jellyfin media server. It speaks the same HTTP API, so existing Jellyfin web, mobile and TV clients connect to it unchanged.
 .PP
 Pointed at a data directory holding a Jellyfin database, it adopts it in place: Ferrofin copies the original to jellyfin.db.pre\-ferrofin, then migrates it.
 .PP
 \fBferrofin\-server export\-jellyfin \-\-out\fR \fIDIR\fR, run while the server is stopped, copies its data directory into DIR for Jellyfin\*(Aqs docker image and leaves the source untouched. \fB\-\-layout debian\fR writes it for Jellyfin\*(Aqs Debian package instead: the paths it stores name /var/lib/jellyfin and /etc/jellyfin. The steps and limits are in \fI/usr/share/doc/ferrofin/EXPORT.md\fR.
+.PP
+\fBferrofin\-server database copy \-\-to\fR \fIBACKEND\fR, run while the server is stopped, copies its database to an empty PostgreSQL database (postgres) or back into a new file in the data directory (sqlite), and checks that both hold the same rows. \fBferrofin\-server database restore\fR \fIARCHIVE\fR fills an empty PostgreSQL database from a backup. The limits are in \fI/usr/share/doc/ferrofin/CONFIG.md\fR.
 .SH OPTIONS
 .TP
 \fB\-\-data\-dir\fR \fI<DIR>\fR
@@ -32,6 +34,27 @@ Explicit path to the `ffmpeg` executable (overrides `FERROFIN_FFMPEG_PATH`)
 Path to an optional `config.toml` bootstrap file (overrides `FERROFIN_CONFIG_FILE`).
 
 When omitted, `config.toml` in the data directory (`\-\-data\-dir`, else `FERROFIN_DATA_DIR`, else the default location) is read if present.
+.TP
+\fB\-\-database\-backend\fR \fI<BACKEND>\fR
+Database to run on, `sqlite` or `postgres` (overrides `FERROFIN_DATABASE_BACKEND`)
+.TP
+\fB\-\-database\-host\fR \fI<HOST>\fR
+PostgreSQL server\*(Aqs host name or address (overrides `FERROFIN_DATABASE_HOST`)
+.TP
+\fB\-\-database\-port\fR \fI<PORT>\fR
+PostgreSQL server\*(Aqs port (overrides `FERROFIN_DATABASE_PORT`)
+.TP
+\fB\-\-database\-user\fR \fI<USER>\fR
+PostgreSQL user to connect as (overrides `FERROFIN_DATABASE_USER`)
+.TP
+\fB\-\-database\-name\fR \fI<NAME>\fR
+PostgreSQL database\*(Aqs name (overrides `FERROFIN_DATABASE_NAME`)
+.TP
+\fB\-\-database\-ssl\-mode\fR \fI<MODE>\fR
+TLS to the PostgreSQL server: `disable`, `prefer`, `require`, `verify\-ca` or `verify\-full` (overrides `FERROFIN_DATABASE_SSL_MODE`)
+.TP
+\fB\-\-database\-ssl\-root\-cert\fR \fI<FILE>\fR
+Certificate authority to trust for the PostgreSQL server\*(Aqs certificate, besides the system\*(Aqs (overrides `FERROFIN_DATABASE_SSL_ROOT_CERT`)
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help (see a summary with \*(Aq\-h\*(Aq)

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use ferrofin_db::Database;
+use ferrofin_db::test_support::file_db;
 use ferrofin_server::config::Config;
 use ferrofin_server::state::{WiredApp, build_app_state};
 use ferrofin_traits::library::ScanTrigger;
@@ -59,10 +60,7 @@ async fn boot() -> Harness {
     ] {
         touch(&temp.path().join(path), &contents);
     }
-    let db = Database::connect(&config.database_url())
-        .await
-        .expect("open db");
-    db.run_migrations().await.expect("migrations");
+    let db = file_db(&config.database_path()).await;
     let ffmpeg = ferrofin_server::bootstrap::FfmpegPaths {
         encoder_app_path_display: None,
         ffmpeg: PathBuf::from("ffmpeg"),
@@ -2748,24 +2746,58 @@ async fn listings_hide_the_playlists_a_user_cannot_see() {
     paged.sort();
     assert_eq!(paged, visible);
 
-    // Library-wide search reads the same rows.
-    let uri = format!("/Search/Hints?{viewer}&searchTerm=Admin");
-    let (_, hints) = call(&f.router, "GET", &uri, Some(&f.viewer), None).await;
-    let mut names: Vec<&str> = hints["SearchHints"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|hint| hint["Name"].as_str())
-        .collect();
-    names.sort_unstable();
-    assert_eq!(names, ["Admin open", "Admin shared"], "{hints}");
+    // Search hints come from the providers' candidates, which hold no playlist
+    // the user may not see.
+    // An administrator keeps Jellyfin's answer, as in a listing; an API key is
+    // checked as the user it names, and one that names no user sees every row.
+    let key = only_api_key(&f).await;
+    for (token, scope, term, expected) in [
+        (
+            &f.viewer,
+            viewer.as_str(),
+            "Admin",
+            &["Admin open", "Admin shared"][..],
+        ),
+        (&f.viewer, viewer.as_str(), "Viewer", &["Viewer own"][..]),
+        (
+            &f.admin,
+            "",
+            "Admin",
+            &["Admin open", "Admin private", "Admin shared"][..],
+        ),
+        (&f.admin, "", "Viewer", &["Viewer own"][..]),
+        (
+            &key,
+            viewer.as_str(),
+            "Admin",
+            &["Admin open", "Admin shared"][..],
+        ),
+        (
+            &key,
+            "",
+            "Admin",
+            &["Admin open", "Admin private", "Admin shared"][..],
+        ),
+    ] {
+        let uri = format!("/Search/Hints?{scope}&searchTerm={term}");
+        let (status, hints) = call(&f.router, "GET", &uri, Some(token), None).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {hints}");
+        let mut names: Vec<&str> = hints["SearchHints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|hint| hint["Name"].as_str())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, expected, "{uri}: {hints}");
+        assert_eq!(hints["TotalRecordCount"], expected.len(), "{uri}: {hints}");
+    }
 
     // jellyfin-web's search is `GET /Items` with a term: rows the user may not
     // see leave before the count (gl-2223), an administrator's too, whose rows
     // keep upstream's `IsVisible` pass, which has no administrator arm. An API
     // key that names the viewer is checked as the viewer, as upstream's page is;
     // one that names no user sees every row.
-    let key = only_api_key(&f).await;
     for (token, scope, term, expected) in [
         (&f.viewer, "", "Admin", &["Admin open", "Admin shared"][..]),
         (&f.viewer, "", "Viewer", &["Viewer own"][..]),
@@ -2859,6 +2891,59 @@ async fn listings_hide_the_playlists_a_user_cannot_see() {
     let uri = format!("/Items?userId={plain_id}&recursive=true");
     let (_, listing) = call(&f.router, "GET", &uri, Some(&plain), None).await;
     assert_eq!(playlist_names(&listing), ["Admin open"], "{uri}: {listing}");
+}
+
+/// gl-2251: the playlists a user may not see take no place in a search's
+/// candidate window, so they never push what the user may see off a page with a
+/// `limit`, nor count in its total. Eight private playlists outrank the movie (a
+/// prefix match against one inside the title) and fill both windows: `limit`
+/// candidates for the hints, three times as many for `GET /Items`.
+#[tokio::test]
+async fn hidden_playlists_take_no_place_in_a_searchs_window() {
+    let f = fixture().await;
+    for n in 1..=8 {
+        create_playlist(&f, &f.admin, &format!("Pha {n}"), false).await;
+    }
+    create_playlist(&f, &f.admin, "Pha open", true).await;
+    for (uri, list) in [
+        ("/Search/Hints?searchTerm=pha", "SearchHints"),
+        (
+            "/Items?recursive=true&enableTotalRecordCount=true&searchTerm=pha",
+            "Items",
+        ),
+    ] {
+        for (limit, expected) in [
+            ("&limit=2", &["Pha open", "Alpha (1999)"][..]),
+            ("&limit=1", &["Pha open"][..]),
+            ("", &["Pha open", "Alpha (1999)"][..]),
+        ] {
+            let uri = format!("{uri}{limit}");
+            let (status, found) = call(&f.router, "GET", &uri, Some(&f.viewer), None).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {found}");
+            let names: Vec<&str> = found[list]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|row| row["Name"].as_str())
+                .collect();
+            assert_eq!(names, expected, "{uri}: {found}");
+            // Upstream's totals count the window: `limit` hints, thrice that for items.
+            let total = if list == "Items" { 2 } else { expected.len() };
+            assert_eq!(found["TotalRecordCount"], total, "{uri}: {found}");
+        }
+    }
+    // An administrator's hints keep Jellyfin's answer: every playlist, best first.
+    let uri = "/Search/Hints?searchTerm=pha&limit=9";
+    let (_, hints) = call(&f.router, "GET", uri, Some(&f.admin), None).await;
+    assert_eq!(hints["TotalRecordCount"], 9, "{uri}: {hints}");
+    assert!(
+        hints["SearchHints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|hint| hint["Type"] == "Playlist"),
+        "{uri}: {hints}"
+    );
 }
 
 /// Sends `GET uri` with exactly the given headers (no default
@@ -3223,6 +3308,18 @@ async fn a_visible_item_does_not_lend_out_a_hidden_version() {
         format!("/Videos/{allowed}/master.m3u8?MediaSourceId={hidden}"),
         format!("/Videos/{allowed}/main.m3u8?MediaSourceId={hidden}"),
         format!("/Videos/{allowed}/hls1/main/0.ts?MediaSourceId={hidden}&{SEGMENT_QUERY}"),
+        // The legacy `params` key's second position is the same parameter.
+        format!("/Videos/{allowed}/stream?static=true&params=%3B%3B{hidden}"),
+        format!("/Videos/{allowed}/stream.mkv?static=true&params=%3B%3B{hidden}"),
+        format!("/Audio/{allowed}/stream?params=%3B%3B{hidden}%3Btrue"),
+        format!("/Audio/{allowed}/stream.mkv?params=%3B%3B{hidden}%3Btrue"),
+        format!("/Videos/{allowed}/master.m3u8?MediaSourceId={allowed}&params=%3B%3B{hidden}"),
+        format!("/Videos/{allowed}/main.m3u8?MediaSourceId={allowed}&params=%3B%3B{hidden}"),
+        format!("/Videos/{allowed}/live.m3u8?MediaSourceId={allowed}&params=%3B%3B{hidden}"),
+        format!("/Videos/{allowed}/hls1/main/0.ts?params=%3B%3B{hidden}&{SEGMENT_QUERY}"),
+        format!("/Audio/{allowed}/master.m3u8?MediaSourceId={allowed}&params=%3B%3B{hidden}"),
+        format!("/Audio/{allowed}/main.m3u8?MediaSourceId={allowed}&params=%3B%3B{hidden}"),
+        format!("/Audio/{allowed}/hls1/main/0.ts?params=%3B%3B{hidden}&{SEGMENT_QUERY}"),
         format!("/Audio/{allowed}/universal?mediaSourceId={hidden}"),
         format!("/Videos/{allowed}/{hidden}/Subtitles/0/Stream.srt"),
         format!("/Videos/{allowed}/{hidden}/Subtitles/0/0/Stream.srt"),
@@ -3251,6 +3348,18 @@ async fn a_visible_item_does_not_lend_out_a_hidden_version() {
                 "{uri}"
             );
         }
+    }
+    // An id nobody has, by either spelling of the request.
+    let unknown = uuid::Uuid::from_u128(0xDEAD);
+    for id in [
+        format!("mediaSourceId={unknown}"),
+        format!("params=%3B%3B{unknown}"),
+        "liveStreamId=nope".to_owned(),
+        format!("params={}nope", "%3B".repeat(22)),
+    ] {
+        let uri = format!("/Audio/{allowed}/stream?static=true&{id}");
+        let status = call(&f.router, "GET", &uri, Some(&f.viewer), None).await.0;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
     }
     for (token, id) in [
         (&f.viewer, allowed),

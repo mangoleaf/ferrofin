@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
+use ferrofin_db::entities::date_time_text::DateTimeText;
+use ferrofin_db::sql;
 use uuid::Uuid;
 
 use super::{LatestCard, LatestEpisode, analyse_series, choose_cards};
@@ -221,7 +223,7 @@ async fn step_two_tests_played_per_row() {
             Some(at(0)),
         )
     };
-    let sql = build().sql().as_str().to_owned();
+    let sql = build().sql().to_owned();
     assert!(
         !sql.contains(r#"bi."Id" IN (SELECT ud."ItemId""#),
         "no played list built for the rows themselves: {sql}"
@@ -316,9 +318,8 @@ async fn step_two_selects_what_the_played_lists_select() {
                 .into_iter()
                 .map(|row| row.0)
                 .collect();
-        let mut oracle = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-            r#"SELECT bi."Id" FROM "BaseItems" AS bi WHERE 1 = 1"#,
-        );
+        let mut oracle =
+            sql::QueryBuilder::new(r#"SELECT bi."Id" FROM "BaseItems" AS bi WHERE 1 = 1"#);
         crate::translate_query::append_predicates(&mut oracle, &filter);
         oracle
             .push(r#" AND bi."SeriesName" IN ("#)
@@ -421,7 +422,7 @@ async fn the_newest_series_stream_reads_what_the_grouped_statement_reads() {
                 crate::translate_query::build_newest_series_rows_query(&filter).is_some(),
                 "a capped request over two libraries streams"
             );
-            let grouped: Vec<(String, Option<DateTime<Utc>>)> =
+            let grouped: Vec<(String, DateTimeText)> =
                 crate::translate_query::build_latest_tv_series_query(&filter)
                     .build_query_as()
                     .fetch_all(db.pool())
@@ -430,6 +431,7 @@ async fn the_newest_series_stream_reads_what_the_grouped_statement_reads() {
             let streamed = super::newest_series(&db, &filter)
                 .await
                 .expect("streamed step 1");
+            let grouped: Vec<_> = grouped.into_iter().map(|(n, d)| (n, d.into())).collect();
             assert_eq!(streamed, grouped, "is_played {is_played:?}, limit {limit}");
             streamed
         }

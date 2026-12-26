@@ -47,6 +47,9 @@ workflow:
 # ci:web-$JELLYFIN_WEB_VERSION; the service image pulls it via WEB_IMAGE.
 variables:
   JELLYFIN_WEB_VERSION: "12.4"
+  # GitLab keeps 4 MiB of a job's log. A line for each of 25,000 tests that pass filled it before the
+  # last failures and the summary, so nextest names only the tests that fail or are slow.
+  NEXTEST_STATUS_LEVEL: slow
 
 # ---------------------------------------------------------------------------
 # request-release — the manual release GATE. It has NO needs and lives in .pre,
@@ -60,7 +63,7 @@ request-release:
   stage: .pre
   image: alpine:3
   script:
-    - echo "Release requested — create-release runs once lint + dependencies + vet + coverage pass."
+    - echo "Release requested — create-release runs once lint + dependencies + vet + coverage + postgres + postgres-run-time pass."
   rules:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
       when: manual
@@ -68,8 +71,8 @@ request-release:
 
 # ---------------------------------------------------------------------------
 # create-release — main only. GATED by the manual request-release job above plus
-# lint + dependencies + vet + coverage (via needs): it is SKIPPED unless you clicked request-release
-# AND all the checks passed. This is how a release is triggered early WITHOUT waiting
+# lint + dependencies + vet + coverage + postgres + postgres-run-time (via needs): it is SKIPPED unless
+# you clicked request-release AND all the checks passed. This is how a release is triggered early WITHOUT waiting
 # — click request-release any time; this then runs automatically once the checks
 # go green, or is skipped/cancelled if they fail. It never auto-releases: no
 # request-release click means this is skipped.
@@ -96,6 +99,14 @@ create-release:
       parallel:
         matrix:
           - SHARD: [core, heavy, rest]   # every shard; keep in step with the `coverage` job's matrix
+    - job: postgres
+      parallel:
+        matrix:
+          - POSTGRES: ["17", "19"]   # both majors; keep in step with the `postgres` job's matrix
+    - job: postgres-run-time
+      parallel:
+        matrix:
+          - POSTGRES: ["17", "19"]   # as above, for `postgres-run-time`
     - job: benchmark-report
   image: alpine/git:v2.54.0       # has git + busybox awk/grep/sed; NO git-cliff
   variables:
@@ -138,7 +149,7 @@ create-release:
       fi
   rules:
     # No `when:` -> on_success. The manual gate is request-release (a need above);
-    # this runs automatically once request-release + lint + dependencies + vet + coverage all succeed,
+    # this runs automatically once request-release + lint + dependencies + vet + coverage + postgres + postgres-run-time all succeed,
     # and is skipped otherwise — so it never releases without a request-release click.
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
 
@@ -367,19 +378,104 @@ lint:
     # Build+run the real WASM example guest (ferrofin-wasm's end-to-end test)
     # so the WIT contract can't drift silently.
     FERROFIN_WASM_GUEST_TESTS: "1"
+    FERROFIN_STATEMENT_LOG: $CI_PROJECT_DIR/statements   # for postgres-run-time
   before_script:
     - !reference [.sccache-setup, script]
     # No-op once the ci-image bakes it (ci/Dockerfile); covers the window where
     # an MR pipeline still runs on the pre-wasm image.
     - rustup target add wasm32-wasip2
     # The libjpeg-turbo the workspace links: the official release the script pins and checks,
-    # built with the image's cmake and nasm. `coverage` runs it too.
+    # built with the image's cmake and nasm. `postgres` and `coverage` run it too.
     - scripts/libjpeg-turbo.sh
   script:
     - cargo fmt --all --check
     - cargo clippy --locked --all-targets --all-features -- -D warnings
     - cargo nextest run --locked --workspace
     - cargo test --locked --workspace --doc   # nextest can't run doctests
+    # What a release build does on SQLite: no statement is rendered or logged there.
+    - cargo nextest run --locked -p ferrofin-db --test sql_statement_allocations
+      a_release_build_renders_nothing_on_sqlite
+      --config profile.dev.package.ferrofin-db.debug-assertions=false
+  artifacts:
+    paths: [statements/]
+    expire_in: 1 day
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      interruptible: true
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+(-rc\.\d+)?$/'
+
+# lint's tests on PostgreSQL, on the oldest supported major and the newest released one, against the
+# lists in ci/ of the tests that fail there for now and of those about SQLite alone.
+postgres:
+  stage: test
+  image: $CI_REGISTRY_IMAGE/ci:rust-1.100.1   # toolchain + nextest/llvm-cov baked in
+  extends: .sccache
+  parallel:
+    matrix:
+      - POSTGRES: ["17", "19"]   # move the second to each new major once it is released
+  services:
+    - name: postgres:$POSTGRES-alpine
+      alias: postgres
+  variables:
+    CARGO_HOME: $CI_PROJECT_DIR/.cargo
+    CARGO_PROFILE_DEV_DEBUG: "0"   # as in lint
+    CARGO_BUILD_JOBS: "4"
+    POSTGRES_PASSWORD: ferrofin-test   # a throwaway server only this job reaches
+    # Without the first it trusts the pod's own loopback, password or not. fsync=off is for a test server
+    # alone: a crash can lose the database.
+    POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --set fsync=off --set max_connections=300
+    FERROFIN_TEST_DATABASE_URL: postgres://postgres:ferrofin-test@postgres:5432/postgres
+  before_script:
+    - !reference [.sccache-setup, script]
+  script:
+    - scripts/libjpeg-turbo.sh   # the libjpeg-turbo the workspace links (see lint)
+    - scripts/postgres-suite.py --locked --workspace
+  # What each test said and the suite's verdict, for when many failures fill the log all the same. Not as
+  # `reports: junit`: the file has the tests on ci/postgres-sqlite-only.txt too, which may fail.
+  artifacts:
+    when: always
+    paths: [target/nextest/postgres/]
+    expire_in: 1 week
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      interruptible: true
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+(-rc\.\d+)?$/'
+
+# The SQL that is put together at run time, which `postgres` cannot read in the sources: every
+# statement the tests of `lint` ran on SQLite, prepared with the types it bound and read
+# (crates/ferrofin-db/tests/postgres_texts/run_time.rs).
+postgres-run-time:
+  stage: test
+  image: $CI_REGISTRY_IMAGE/ci:rust-1.100.1   # toolchain + nextest/llvm-cov baked in
+  extends: .sccache
+  needs:
+    - job: sccache-creds   # as in .sccache
+      optional: true
+    - job: ci-image
+      optional: true
+    - lint   # the log
+  parallel:
+    matrix:
+      - POSTGRES: ["17", "19"]   # move the second to each new major once it is released
+  services:
+    - name: postgres:$POSTGRES-alpine
+      alias: postgres
+  variables:
+    CARGO_HOME: $CI_PROJECT_DIR/.cargo
+    CARGO_PROFILE_DEV_DEBUG: "0"   # as in lint
+    CARGO_BUILD_JOBS: "4"
+    POSTGRES_PASSWORD: ferrofin-test   # a throwaway server only this job reaches
+    # Without the first it trusts the pod's own loopback, password or not. fsync=off is for a test server
+    # alone: a crash can lose the database.
+    POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --set fsync=off --set max_connections=300
+    FERROFIN_TEST_DATABASE_URL: postgres://postgres:ferrofin-test@postgres:5432/postgres
+    FERROFIN_STATEMENT_LOG: $CI_PROJECT_DIR/statements
+  before_script:
+    - !reference [.sccache-setup, script]
+  script:
+    - cargo nextest run --locked -p ferrofin-db --test postgres_texts --run-ignored only
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
       interruptible: true
@@ -442,9 +538,9 @@ vet:
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
     - if: '$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+(-rc\.\d+)?$/'
 
-# The shell tooling has its own tests, the same as GitHub's shell-tests job (ci.yml, which says what each
-# suite covers): scripts/ (version.sh, ci-config-check.sh, coverage-gate.sh, third-party-notices.sh, the
-# git-cliff config and the Python helpers) and every gate's own shellcheck, bats and Python tests, one
+# The shell tooling has its own tests, the same as GitHub's shell-tests and shell-tests-roundtrip
+# jobs (ci.yml, which says what each suite covers): scripts/ (version.sh, ci-config-check.sh, coverage-gate.sh,
+# third-party-notices.sh, the git-cliff config and the Python helpers) and every gate's own shellcheck, bats and Python tests, one
 # list in the Makefile's test-gates-offline target. None needs docker, a server or fixtures.
 shell-tests:
   stage: test
@@ -452,10 +548,10 @@ shell-tests:
   before_script:
     # Adoption checks invoke Python, with Pillow to validate preserved artwork and PyICU for the
     # CleanValue check. The gates' scripts need findmnt (the network-filesystem refusal), GNU
-    # coreutils (realpath -m, tail --pid, truncate's size suffixes) and taskset (util-linux-misc: the
-    # parity runner's CPU pin), which the Alpine image lacks; GitHub's Ubuntu runner has them. make
-    # runs the Makefile's test-gates-offline.
-    - apk add --no-cache bash bats shellcheck sqlite git jq curl python3 py3-pillow py3-yaml py3-icu findmnt coreutils util-linux-misc py3-pip make tini
+    # coreutils (realpath -m, tail --pid, truncate's size suffixes), GNU diff (BusyBox's prints only the
+    # unified format) and taskset (util-linux-misc: the parity runner's CPU pin), which the Alpine image
+    # lacks; GitHub's Ubuntu runner has them. make runs the Makefile's test-gates-offline.
+    - apk add --no-cache bash bats shellcheck sqlite git jq curl python3 py3-pillow py3-yaml py3-icu findmnt coreutils diffutils util-linux-misc py3-pip make tini
     # scripts/tests/git-cliff.bats runs git-cliff; the version is mise.toml's and release.yml's
     # (Alpine's PEP 668 marker needs --break-system-packages in this throwaway container).
     - pip install --break-system-packages git-cliff==2.14.2
@@ -488,7 +584,15 @@ coverage:
   parallel:
     matrix:
       - SHARD: [core, heavy, rest]
+  services:   # for ferrofin-db's PostgreSQL code (coverage-gate.sh)
+    - name: postgres:17-alpine
+      alias: postgres
   variables:
+    POSTGRES_PASSWORD: ferrofin-test   # a throwaway server only this job reaches
+    # Without the first it trusts the pod's own loopback, password or not. fsync=off is for a test server
+    # alone: a crash can lose the database.
+    POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --set fsync=off --set max_connections=300
+    FERROFIN_TEST_DATABASE_URL: postgres://postgres:ferrofin-test@postgres:5432/postgres
     CARGO_HOME: $CI_PROJECT_DIR/.cargo
     # Same 12Gi OOM as `lint` (see its variables): debuginfo links of the
     # instrumented test binaries, many at once. Line coverage reads the coverage

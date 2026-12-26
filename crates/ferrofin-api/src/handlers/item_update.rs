@@ -109,17 +109,35 @@ pub(crate) async fn update_item(
     if is_series {
         parse_series_status(request.status.as_deref()).map_err(ApiError::BadRequest)?;
     }
-    // "Do this first so that metadata savers can pull the updates from the
-    // database" (`ItemUpdateController.cs:93-103`).
-    if let Some(people) = &request.people {
-        let people: Vec<PeopleEntity> = people.iter().filter_map(PersonRequest::entity).collect();
-        state.library.update_people(&item, &people).await?;
-    }
     // `item.IsLocked = request.LockData ?? false` (`ItemUpdateController.cs:
     // 422`) — exactly, inside `apply_update`. Editing a field never locks the
     // row: the scan merges onto the stored row and honours `LockedFields`,
     // so an unlocked edit survives a rescan that runs no provider.
     apply_update(&mut item, &request, &*state.localization);
+    let people: Option<Vec<PeopleEntity>> = request
+        .people
+        .as_ref()
+        .map(|people| people.iter().filter_map(PersonRequest::entity).collect());
+    // Checked before anything is written, so that no part of the edit is stored.
+    let too_long = state.library.texts_too_long(
+        &item,
+        people.as_deref().unwrap_or_default(),
+        request
+            .provider_ids
+            .as_ref()
+            .map_or(&[], |ProviderIdPairs(pairs)| pairs.as_slice()),
+    );
+    if !too_long.is_empty() {
+        let fields = too_long.join(", ");
+        return Err(ApiError::BadRequest(format!(
+            "too long for the database to store: {fields}"
+        )));
+    }
+    // "Do this first so that metadata savers can pull the updates from the
+    // database" (`ItemUpdateController.cs:93-103`).
+    if let Some(people) = &people {
+        state.library.update_people(&item, people).await?;
+    }
     state
         .library
         .update_items(std::slice::from_ref(&item), None)
@@ -143,20 +161,28 @@ pub(crate) async fn update_item(
             .update_item_locked_fields(item_id, fields)
             .await?;
     }
-    // The item's own writes are done; the cascade takes each child's lock.
-    drop(metadata);
-    cascade_to_children(&state, &item, &previous_ratings, &request, &current_tags).await?;
     // `item.UpdateToRepositoryAsync(MetadataEdit)` (`ItemUpdateController.cs:
     // 107-109`): the savers, then `UpdateImagesAsync` measures every image and
     // drops one whose file is gone, and a video's local versions take the
-    // measured rows.
-    state
+    // measured rows. Under the lock, and so before the cascade (upstream
+    // cascades before this save): until the savers have written, a box set's
+    // or playlist's file says what it said before the edit, and a refresh
+    // that merged it now would undo the edit.
+    let saved = state
         .providers
         .update_to_repository(
             item_id,
             ferrofin_traits::providers::ItemUpdateType::MetadataEdit,
         )
-        .await?;
+        .await;
+    // For a scan that read the item's file before it was written.
+    state.library.item_edited(item_id);
+    // The item's own writes are done; the cascade takes each child's lock. It
+    // follows a failed save too, as it comes before that upstream: the row is
+    // stored by now, so a retried edit would find no changed rating to pass on.
+    drop(metadata);
+    cascade_to_children(&state, &item, &previous_ratings, &request, &current_tags).await?;
+    saved?;
     // `if (isLockedChanged && item.IsFolder)`: every descendant takes the
     // new lock (`:111-120`).
     if lock_changed && item.is_folder {
@@ -292,8 +318,13 @@ pub(crate) struct UpdateItemRequest {
     /// `Episode.AirsBeforeEpisodeNumber`.
     #[serde(default, deserialize_with = "ferrofin_model::json::value::nullable")]
     airs_before_episode_number: Option<i32>,
-    /// `Video.Video3DFormat`, a null clearing it.
-    #[serde(default, rename = "Video3DFormat")]
+    /// `Video.Video3DFormat`, a null or the editor's blank option (`""`)
+    /// clearing it.
+    #[serde(
+        default,
+        rename = "Video3DFormat",
+        deserialize_with = "ferrofin_model::json::value::nullable"
+    )]
     video3d_format: Option<Video3DFormat>,
     /// A Live TV channel's `Height`, written only when present.
     #[serde(default, deserialize_with = "ferrofin_model::json::value::nullable")]
@@ -1060,22 +1091,29 @@ async fn update_item_content_type(
     if item_id.is_nil() {
         return Err(ApiError::BadRequest("Guid can't be empty".to_owned()));
     }
-    let item = state
-        .library
-        .get_item_by_id_for_user(item_id, auth.user.as_deref())
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("item {item_id}")))?;
-    let folder = state.library.containing_folder_path(&item).await;
-
-    let mut configuration = (*state.config.configuration().await?).clone();
-    configuration.content_types =
-        ferrofin_model::content_type_overrides::with_content_type_override(
-            &configuration.content_types,
-            folder.as_deref(),
-            query.content_type.as_deref(),
-        );
-    state.config.update_configuration(&configuration).await?;
-    Ok(StatusCode::NO_CONTENT)
+    // The synchronous action finishes for a client that hangs up.
+    crate::handlers::run_detached(async move {
+        let item = state
+            .library
+            .get_item_by_id_for_user(item_id, auth.user.as_deref())
+            .await?
+            .ok_or_else(|| ApiError::NotFound(format!("item {item_id}")))?;
+        let folder = state.library.containing_folder_path(&item).await;
+        state
+            .config
+            .edit_configuration(Box::new(|configuration| {
+                configuration.content_types =
+                    ferrofin_model::content_type_overrides::with_content_type_override(
+                        &configuration.content_types,
+                        folder.as_deref(),
+                        query.content_type.as_deref(),
+                    );
+                true
+            }))
+            .await?;
+        Ok::<_, ApiError>(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 /// Query parameters for `POST /Items/{itemId}/Refresh`.

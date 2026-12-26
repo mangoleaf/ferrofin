@@ -39,6 +39,7 @@ use async_trait::async_trait;
 use ferrofin_db::Database;
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::enums::{PermissionKind, PreferenceKind};
+use ferrofin_db::sql;
 use ferrofin_db::store::{datetime_to_db, guid_to_db, opt_datetime_to_db};
 use ferrofin_model::configuration::{SubtitlePlaybackMode, UserConfiguration};
 use ferrofin_model::data::UnratedItem;
@@ -47,7 +48,6 @@ use ferrofin_model::users::{
     ForgotPasswordResult, PinRedeemResult, SyncPlayUserAccessType, UserPolicy,
 };
 use ferrofin_util::string_extensions::upper_invariant;
-use sqlx::{Sqlite, SqliteExecutor};
 use uuid::Uuid;
 
 use ferrofin_traits::error::ServiceError;
@@ -389,7 +389,7 @@ impl FerrofinUserManager {
                 tracing::warn!(user_id = %user.id, %error, "could not record the lockout in the activity log");
             }
         }
-        sqlx::query(r#"UPDATE "Users" SET "InvalidLoginAttemptCount" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "Users" SET "InvalidLoginAttemptCount" = ?2 WHERE "Id" = ?1"#)
             .bind(&user.id)
             .bind(attempts)
             .execute(self.db.writer())
@@ -779,9 +779,9 @@ impl FerrofinUserManager {
     /// the *writing* transaction rather than the read pool.
     async fn fetch_user_on<'e, E>(executor: E, id: Uuid) -> Result<Option<UserEntity>, ServiceError>
     where
-        E: SqliteExecutor<'e>,
+        E: sql::Executor<'e>,
     {
-        sqlx::query_as::<_, UserEntity>(r#"SELECT * FROM "Users" WHERE "Id" = ?1 LIMIT 1"#)
+        sql::query_as::<UserEntity>(r#"SELECT * FROM "Users" WHERE "Id" = ?1 LIMIT 1"#)
             .bind(guid_to_db(id))
             .fetch_optional(executor)
             .await
@@ -795,7 +795,7 @@ impl FerrofinUserManager {
     /// moved, so the caller can move it back if the transaction fails.
     async fn move_profile_image_on(
         &self,
-        conn: &mut sqlx::SqliteConnection,
+        conn: &mut sql::Conn<'_>,
         user_id: Uuid,
         old_name: &str,
         new_name: &str,
@@ -855,7 +855,7 @@ impl FerrofinUserManager {
         exclude: Option<String>,
     ) -> Result<Option<String>, ServiceError>
     where
-        E: SqliteExecutor<'e>,
+        E: sql::Executor<'e>,
     {
         // 12.0 `UserManager` (`RenameUser` :185, `CreateUserInternalAsync`
         // :348): an exact match on `NormalizedUsername` against the
@@ -866,7 +866,7 @@ impl FerrofinUserManager {
         // `IS NOT` (not `!=`): with no exclusion the bind is NULL, and
         // `"Id" != NULL` is NULL — i.e. matches nothing — where
         // `"Id" IS NOT NULL` is the intended "no exclusion".
-        sqlx::query_scalar(
+        sql::query_scalar(
             r#"SELECT "Id" FROM "Users"
                WHERE "NormalizedUsername" = ?1 AND "Id" IS NOT ?2 LIMIT 1"#,
         )
@@ -880,9 +880,9 @@ impl FerrofinUserManager {
     /// The count of user rows, from any executor.
     async fn user_count_on<'e, E>(executor: E) -> Result<i64, ServiceError>
     where
-        E: SqliteExecutor<'e>,
+        E: sql::Executor<'e>,
     {
-        sqlx::query_scalar::<_, i64>(r#"SELECT COUNT(*) FROM "Users""#)
+        sql::query_scalar::<i64>(r#"SELECT COUNT(*) FROM "Users""#)
             .fetch_one(executor)
             .await
             .map_err(db_err)
@@ -897,9 +897,9 @@ impl FerrofinUserManager {
     /// guard).
     async fn admin_count_on<'e, E>(executor: E) -> Result<i64, ServiceError>
     where
-        E: SqliteExecutor<'e>,
+        E: sql::Executor<'e>,
     {
-        sqlx::query_scalar::<_, i64>(
+        sql::query_scalar::<i64>(
             r#"SELECT COUNT(*) FROM "Users" u
                WHERE EXISTS (
                    SELECT 1 FROM "Permissions" p
@@ -943,12 +943,7 @@ impl FerrofinUserManager {
         };
 
         // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let was_disabled = has_permission(&mut *tx, &id, PermissionKind::IsDisabled).await?;
         if guarded {
             let state = PolicyGuardState {
@@ -964,7 +959,7 @@ impl FerrofinUserManager {
                 return Err(ServiceError::Forbidden(refusal.to_owned()));
             }
         }
-        sqlx::query(
+        sql::query(
             r#"UPDATE "Users" SET
                 "MaxActiveSessions" = ?2, "MaxParentalRatingScore" = ?3,
                 "MaxParentalRatingSubScore" = ?4, "LoginAttemptsBeforeLockout" = ?5,
@@ -1042,9 +1037,9 @@ impl FerrofinUserManager {
     /// creations cannot mint the same id.
     async fn next_internal_id_on<'e, E>(executor: E) -> Result<i64, ServiceError>
     where
-        E: SqliteExecutor<'e>,
+        E: sql::Executor<'e>,
     {
-        let max: Option<i64> = sqlx::query_scalar(r#"SELECT MAX("InternalId") FROM "Users""#)
+        let max: Option<i64> = sql::query_scalar(r#"SELECT MAX("InternalId") FROM "Users""#)
             .fetch_one(executor)
             .await
             .map_err(db_err)?;
@@ -1070,7 +1065,7 @@ impl FerrofinUserManager {
     ) -> Result<UserEntity, ServiceError>
     where
         F: for<'t> FnOnce(
-            &'t mut sqlx::Transaction<'_, Sqlite>,
+            &'t mut sql::Tx<'_>,
             &'t str,
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<(), ServiceError>> + Send + 't>,
@@ -1080,12 +1075,7 @@ impl FerrofinUserManager {
         let id_str = guid_to_db(id);
 
         // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         if Self::user_id_by_name_on(&mut *tx, name, None)
             .await?
             .is_some()
@@ -1095,7 +1085,7 @@ impl FerrofinUserManager {
             )));
         }
         let internal_id = Self::next_internal_id_on(&mut *tx).await?;
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "Users"
                ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
                 "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -1175,7 +1165,7 @@ impl ferrofin_traits::security::AuthProviderRegistry for FerrofinUserManager {
 #[async_trait]
 impl UserManager for FerrofinUserManager {
     async fn get_users(&self) -> Result<Vec<UserEntity>, ServiceError> {
-        sqlx::query_as::<_, UserEntity>(r#"SELECT * FROM "Users" ORDER BY "Username""#)
+        sql::query_as::<UserEntity>(r#"SELECT * FROM "Users" ORDER BY "Username""#)
             .fetch_all(self.db.pool())
             .await
             .map_err(db_err)
@@ -1201,7 +1191,7 @@ impl UserManager for FerrofinUserManager {
     }
 
     async fn get_first_user(&self) -> Result<Option<UserEntity>, ServiceError> {
-        sqlx::query_as::<_, UserEntity>(r#"SELECT * FROM "Users" ORDER BY "InternalId" LIMIT 1"#)
+        sql::query_as::<UserEntity>(r#"SELECT * FROM "Users" ORDER BY "InternalId" LIMIT 1"#)
             .fetch_optional(self.db.pool())
             .await
             .map_err(db_err)
@@ -1211,7 +1201,7 @@ impl UserManager for FerrofinUserManager {
         // 12.0 `UserManager.GetUserByName` (:163): an exact match on
         // `NormalizedUsername` against `name.ToUpperInvariant()` — which is
         // also how `AuthenticateUser` re-finds the user (:588, :594).
-        sqlx::query_as::<_, UserEntity>(
+        sql::query_as::<UserEntity>(
             r#"SELECT * FROM "Users" WHERE "NormalizedUsername" = ?1 LIMIT 1"#,
         )
         .bind(upper_invariant(name))
@@ -1238,12 +1228,7 @@ impl UserManager for FerrofinUserManager {
         // read pool loses the same way `create_user`'s did — the rename that
         // gets there second fails the index and turns a `400` into a `500`.
         // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         if Self::user_id_by_name_on(&mut *tx, new_name, Some(guid_to_db(user_id)))
             .await?
             .is_some()
@@ -1257,7 +1242,7 @@ impl UserManager for FerrofinUserManager {
         if Self::fetch_user_on(&mut *tx, user_id).await?.is_none() {
             return Err(ServiceError::not_found(format!("user {user_id}")));
         }
-        sqlx::query(
+        sql::query(
             // `UpdateUserInternalAsync` marks the user `Modified`, so EF bumps `RowVersion`.
             r#"UPDATE "Users" SET "Username" = ?2, "NormalizedUsername" = ?3,
                 "RowVersion" = "RowVersion" + 1
@@ -1300,12 +1285,7 @@ impl UserManager for FerrofinUserManager {
             .map_err(|_| ServiceError::invalid_input("user id is not a valid guid"))?;
 
         // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let stored = Self::fetch_user_on(&mut *tx, id)
             .await?
             .ok_or_else(|| ServiceError::not_found(format!("user {id}")))?;
@@ -1333,7 +1313,7 @@ impl UserManager for FerrofinUserManager {
                 user.username
             )));
         }
-        sqlx::query(
+        sql::query(
             r#"UPDATE "Users" SET
                 "AudioLanguagePreference" = ?2, "AuthenticationProviderId" = ?3,
                 "CastReceiverId" = ?4, "DisplayCollectionsView" = ?5,
@@ -1500,12 +1480,7 @@ impl UserManager for FerrofinUserManager {
         // The row deletions are in the same transaction, so a failure part-way
         // no longer strands a user's permissions/preferences either.
         // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let user = Self::fetch_user_on(&mut *tx, user_id)
             .await?
             .ok_or_else(|| ServiceError::not_found(format!("user {user_id}")))?;
@@ -1540,13 +1515,13 @@ impl UserManager for FerrofinUserManager {
             "FerrofinExternalIdentities",
         ] {
             let sql = format!(r#"DELETE FROM "{table}" WHERE "UserId" = ?1"#);
-            sqlx::query(sqlx::AssertSqlSafe(sql))
+            sql::query(sql::AssertSqlSafe(sql))
                 .bind(guid_to_db(user_id))
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
         }
-        sqlx::query(r#"DELETE FROM "Users" WHERE "Id" = ?1"#)
+        sql::query(r#"DELETE FROM "Users" WHERE "Id" = ?1"#)
             .bind(guid_to_db(user_id))
             .execute(&mut *tx)
             .await
@@ -1667,7 +1642,7 @@ impl UserManager for FerrofinUserManager {
         // the login/activity dates.
         let now = chrono::Utc::now();
         if is_user_session {
-            sqlx::query(
+            sql::query(
                 r#"UPDATE "Users" SET "InvalidLoginAttemptCount" = 0,
                     "LastActivityDate" = ?2, "LastLoginDate" = ?2 WHERE "Id" = ?1"#,
             )
@@ -1680,7 +1655,7 @@ impl UserManager for FerrofinUserManager {
             user.last_activity_date = Some(now);
             user.last_login_date = Some(now);
         } else {
-            sqlx::query(r#"UPDATE "Users" SET "InvalidLoginAttemptCount" = 0 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "Users" SET "InvalidLoginAttemptCount" = 0 WHERE "Id" = ?1"#)
                 .bind(&user.id)
                 .execute(self.db.writer())
                 .await
@@ -1977,11 +1952,9 @@ impl UserManager for FerrofinUserManager {
             .accepted_cast_receiver_id(config.cast_receiver_id.as_deref())
             .await;
 
-        // One writer transaction, as upstream's single `SaveChangesAsync`. It
-        // starts with the UPDATE, so it holds the write lock from its first
-        // statement and never reads a snapshot a scan write could invalidate.
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
-        sqlx::query(
+        // One writer transaction, as upstream's single `SaveChangesAsync`.
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
+        sql::query(
             r#"UPDATE "Users" SET
                 "AudioLanguagePreference" = ?2, "PlayDefaultAudioTrack" = ?3,
                 "SubtitleLanguagePreference" = ?4, "DisplayMissingEpisodes" = ?5,
@@ -2058,12 +2031,7 @@ impl UserManager for FerrofinUserManager {
     ) -> Result<AdminFlagOutcome, ServiceError> {
         let id = guid_to_db(user_id);
         // Reads before it writes: lock first (see `Database::writer`).
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let user = Self::fetch_user_on(&mut *tx, user_id)
             .await?
             .ok_or_else(|| ServiceError::not_found(format!("user {user_id}")))?;
@@ -2119,7 +2087,7 @@ impl UserManager for FerrofinUserManager {
         std::fs::write(&dest, content)
             .map_err(|e| ServiceError::backend(format!("write profile image: {e}")))?;
         // One image per user: replace any existing row (unique index on UserId).
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         user_repository::replace_profile_image(&mut tx, &user.id, &dest.to_string_lossy())
             .await
             .map_err(db_err)?;
@@ -2131,7 +2099,7 @@ impl UserManager for FerrofinUserManager {
     async fn clear_profile_image(&self, user: &UserEntity) -> Result<(), ServiceError> {
         // `DeleteUserImage`: delete the file, then the row. The row delete is held
         // open so a failure C# lets escape keeps it, as upstream does.
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         let path = user_repository::delete_profile_image(&mut *tx, &user.id)
             .await
             .map_err(db_err)?;
@@ -2194,14 +2162,14 @@ impl UserManager for FerrofinUserManager {
 /// two-queries-per-DTO pair — with a single `UNION ALL` over the two small
 /// indexed `(UserId, Kind)` tables: the DTO-building path is a per-request hot
 /// path (`/Users/Me`, authenticate), so round-trips matter more than rows.
-/// `Permissions.Value` is an INTEGER bool; `CAST(… AS TEXT)` unifies the value
-/// column ("0"/"1") across the union.
+/// The two casts give a permission's bool as "0"/"1" for the union's text column
+/// on both backends: PostgreSQL's boolean cast straight to text is "false"/"true".
 async fn load_permission_and_preference_maps(
-    pool: &sqlx::sqlite::SqlitePool,
+    pool: &sql::Pool,
     user_id: &str,
 ) -> Result<(HashMap<i32, bool>, HashMap<i32, String>), ServiceError> {
-    let rows: Vec<(i64, i32, String)> = sqlx::query_as(
-        r#"SELECT 0 AS "Src", "Kind", CAST("Value" AS TEXT) AS "Value"
+    let rows: Vec<(i32, i32, String)> = sql::query_as(
+        r#"SELECT 0 AS "Src", "Kind", CAST(CAST("Value" AS INTEGER) AS TEXT) AS "Value"
            FROM "Permissions" WHERE "UserId" = ?1
            UNION ALL
            SELECT 1, "Kind", "Value" FROM "Preferences" WHERE "UserId" = ?1"#,
@@ -2247,7 +2215,7 @@ fn guid_pref(map: &HashMap<i32, String>, kind: PreferenceKind) -> Vec<Uuid> {
 }
 
 async fn build_user_policy(
-    pool: &sqlx::sqlite::SqlitePool,
+    pool: &sql::Pool,
     user: &UserEntity,
     user_uuid: Uuid,
     perms: &HashMap<i32, bool>,
@@ -3377,6 +3345,26 @@ mod tests {
         );
     }
 
+    /// A name with a NUL character is not the account without it.
+    #[tokio::test]
+    async fn a_name_with_a_nul_character_is_no_account() {
+        let mgr = FerrofinUserManager::new(test_db().await);
+        let alice = mgr.create_user("alice").await.unwrap();
+        let id = Uuid::parse_str(&alice.id).unwrap();
+        mgr.change_password(id, "nul-test-password").await.unwrap();
+        assert!(mgr.get_user_by_name("alice").await.unwrap().is_some());
+        for name in ["\0alice", "al\0ice", "alice\0"] {
+            assert_eq!(mgr.get_user_by_name(name).await.unwrap(), None, "{name:?}");
+            let signed_in = mgr
+                .authenticate_user(name, "nul-test-password", "127.0.0.1", true)
+                .await;
+            assert!(
+                matches!(signed_in, Err(ServiceError::Unauthorized(_))),
+                "{name:?}: {signed_in:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn concurrent_unicode_creates_allow_only_one_account() {
         let mgr = FerrofinUserManager::new(test_db().await);
@@ -3862,7 +3850,7 @@ mod tests {
             .expect("pw");
 
         // Lockout after 2 failures.
-        sqlx::query(r#"UPDATE "Users" SET "LoginAttemptsBeforeLockout" = 2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "Users" SET "LoginAttemptsBeforeLockout" = 2 WHERE "Id" = ?1"#)
             .bind(&user.id)
             .execute(db.writer())
             .await

@@ -3,14 +3,14 @@
 //! Port of the `User.AccessSchedules` navigation `UserManager.UpdatePolicyAsync`
 //! clears and refills, and `GetUserDto` reads back.
 
+use ferrofin_db::sql;
 use ferrofin_model::users::{AccessSchedule, DynamicDayOfWeek};
 use ferrofin_traits::error::ServiceError;
-use sqlx::sqlite::SqlitePool;
 use uuid::Uuid;
 
 use crate::db_error::db_err;
 
-/// Reads a user's access schedules.
+/// Reads a user's access schedules, in the order they were added.
 ///
 /// `user_id` is the stored `Guid` text used for the lookup; `uid` is that same
 /// id already parsed by the caller, so the emitted `AccessSchedule.UserId`
@@ -20,13 +20,13 @@ use crate::db_error::db_err;
 ///
 /// Returns a backend error when the query fails.
 pub async fn list(
-    pool: &SqlitePool,
+    pool: &sql::Pool,
     user_id: &str,
     uid: Uuid,
 ) -> Result<Vec<AccessSchedule>, ServiceError> {
-    let rows: Vec<(i64, i32, f64, f64)> = sqlx::query_as(
+    let rows: Vec<(i64, i32, f64, f64)> = sql::query_as(
         r#"SELECT "Id", "DayOfWeek", "StartHour", "EndHour"
-           FROM "AccessSchedules" WHERE "UserId" = ?1"#,
+           FROM "AccessSchedules" WHERE "UserId" = ?1 ORDER BY "Id""#,
     )
     .bind(user_id)
     .fetch_all(pool)
@@ -45,17 +45,17 @@ pub async fn list(
 }
 
 /// `user.AccessSchedules.Clear()` + re-add: replaces a user's schedule rows in
-/// one transaction.
+/// one transaction, on [`Database::writer`](ferrofin_db::Database::writer).
 ///
 /// # Errors
 ///
 /// Returns a backend error when a statement fails.
 pub async fn replace(
-    pool: &SqlitePool,
+    pool: &sql::Pool,
     user_id: &str,
     schedules: &[AccessSchedule],
 ) -> Result<(), ServiceError> {
-    let mut tx = pool.begin().await.map_err(db_err)?;
+    let mut tx = pool.begin_write().await.map_err(db_err)?;
     replace_tx(&mut tx, user_id, schedules).await?;
     tx.commit().await.map_err(db_err)
 }
@@ -67,17 +67,17 @@ pub async fn replace(
 ///
 /// Returns a backend error when a statement fails.
 pub async fn replace_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sql::Tx<'_>,
     user_id: &str,
     schedules: &[AccessSchedule],
 ) -> Result<(), ServiceError> {
-    sqlx::query(r#"DELETE FROM "AccessSchedules" WHERE "UserId" = ?1"#)
+    sql::query(r#"DELETE FROM "AccessSchedules" WHERE "UserId" = ?1"#)
         .bind(user_id)
         .execute(&mut **tx)
         .await
         .map_err(db_err)?;
     for schedule in schedules {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "AccessSchedules" ("DayOfWeek", "StartHour", "EndHour", "UserId")
                VALUES (?1, ?2, ?3, ?4)"#,
         )

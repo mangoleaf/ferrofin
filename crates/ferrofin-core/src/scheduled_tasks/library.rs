@@ -34,6 +34,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::sql;
 use ferrofin_db::store::datetime_to_db;
 #[cfg(test)]
 use ferrofin_model::configuration::LibraryOptions;
@@ -405,7 +406,7 @@ impl AudioNormalizationTask {
 
     /// Stores a measured LUFS value on an item.
     async fn save_lufs(&self, item_id: &str, lufs: f64) -> Result<(), ServiceError> {
-        sqlx::query(r#"UPDATE "BaseItems" SET "LUFS" = ?1 WHERE "Id" = ?2"#)
+        sql::query(r#"UPDATE "BaseItems" SET "LUFS" = ?1 WHERE "Id" = ?2"#)
             .bind(lufs)
             .bind(item_id)
             .execute(self.db.writer())
@@ -973,7 +974,7 @@ impl PeopleValidationTask {
 
     /// Phase 1: merge duplicate people and drop orphans.
     async fn dedupe_and_orphans(&self, progress: &TaskProgress) -> Result<(), ServiceError> {
-        let dup_groups: Vec<String> = sqlx::query_scalar(
+        let dup_groups: Vec<String> = sql::query_scalar(
             r#"SELECT GROUP_CONCAT("Id")
                FROM "Peoples"
                GROUP BY "Name", "PersonType"
@@ -988,14 +989,16 @@ impl PeopleValidationTask {
             if progress.stop_requested() {
                 return Ok(());
             }
-            let ids: Vec<&str> = group.split(',').collect();
+            // The lowest id is kept: the group is in no fixed order.
+            let mut ids: Vec<&str> = group.split(',').collect();
+            ids.sort_unstable();
             let Some((keep, dups)) = ids.split_first() else {
                 continue;
             };
             for dup in dups {
                 // Re-point links to the survivor; a link that would collide
                 // with an existing (item, person, role) row is dropped.
-                sqlx::query(
+                sql::query(
                     r#"UPDATE OR IGNORE "PeopleBaseItemMap" SET "PeopleId" = ?1
                        WHERE "PeopleId" = ?2"#,
                 )
@@ -1004,12 +1007,12 @@ impl PeopleValidationTask {
                 .execute(self.db.writer())
                 .await
                 .map_err(db_err)?;
-                sqlx::query(r#"DELETE FROM "PeopleBaseItemMap" WHERE "PeopleId" = ?1"#)
+                sql::query(r#"DELETE FROM "PeopleBaseItemMap" WHERE "PeopleId" = ?1"#)
                     .bind(dup)
                     .execute(self.db.writer())
                     .await
                     .map_err(db_err)?;
-                sqlx::query(r#"DELETE FROM "Peoples" WHERE "Id" = ?1"#)
+                sql::query(r#"DELETE FROM "Peoples" WHERE "Id" = ?1"#)
                     .bind(dup)
                     .execute(self.db.writer())
                     .await
@@ -1020,7 +1023,7 @@ impl PeopleValidationTask {
         if progress.stop_requested() {
             return Ok(());
         }
-        let orphans = sqlx::query(
+        let orphans = sql::query(
             r#"DELETE FROM "Peoples"
                WHERE "Id" NOT IN (SELECT DISTINCT "PeopleId" FROM "PeopleBaseItemMap")"#,
         )
@@ -2002,10 +2005,12 @@ impl ScheduledTask for MediaSegmentExtractionTask {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::sync::Mutex;
 
     use ferrofin_db::entities::base_items::{KeyframeDataEntity, MediaStreamInfoEntity};
     use ferrofin_db::store::guid_to_db;
+    use ferrofin_db::test_support::rows::sorted_rows;
     use ferrofin_model::configuration::MediaPathInfo;
     use ferrofin_model::entities::CollectionTypeOptions;
     use ferrofin_model::entities::MediaStreamType as StreamTypeEnum;
@@ -2892,6 +2897,17 @@ mod tests {
         async fn update_item_rating(&self, item: BaseItemEntity) -> Result<(), ServiceError> {
             self.0.update_item_rating(item).await
         }
+        fn item_edited(&self, item_id: Uuid) {
+            self.0.item_edited(item_id);
+        }
+        fn texts_too_long(
+            &self,
+            item: &BaseItemEntity,
+            people: &[ferrofin_db::entities::base_items::PeopleEntity],
+            provider_ids: &[(String, String)],
+        ) -> Vec<&'static str> {
+            self.0.texts_too_long(item, people, provider_ids)
+        }
         async fn get_locked_fields_batch(
             &self,
             item_ids: &[Uuid],
@@ -3083,7 +3099,7 @@ mod tests {
     // -- db seed helpers ----------------------------------------------------
 
     async fn set_path(db: &ferrofin_db::Database, id: Uuid, path: &str) {
-        sqlx::query(r#"UPDATE "BaseItems" SET "Path" = ?1 WHERE "Id" = ?2"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Path" = ?1 WHERE "Id" = ?2"#)
             .bind(path)
             .bind(guid_to_db(id))
             .execute(db.writer())
@@ -3092,7 +3108,7 @@ mod tests {
     }
 
     async fn set_media_type(db: &ferrofin_db::Database, id: Uuid, media_type: &str) {
-        sqlx::query(r#"UPDATE "BaseItems" SET "MediaType" = ?1 WHERE "Id" = ?2"#)
+        sql::query(r#"UPDATE "BaseItems" SET "MediaType" = ?1 WHERE "Id" = ?2"#)
             .bind(media_type)
             .bind(guid_to_db(id))
             .execute(db.writer())
@@ -3101,7 +3117,7 @@ mod tests {
     }
 
     async fn add_ancestor(db: &ferrofin_db::Database, item: Uuid, ancestor: Uuid) {
-        sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+        sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
             .bind(guid_to_db(item))
             .bind(guid_to_db(ancestor))
             .execute(db.writer())
@@ -3194,7 +3210,7 @@ mod tests {
         assert!(summaries[0].contains("albums=1 tracks=2"), "{text}");
 
         let lufs: Vec<(String, Option<f64>)> =
-            sqlx::query_as(r#"SELECT "Id", "LUFS" FROM "BaseItems" WHERE "LUFS" IS NOT NULL"#)
+            sql::query_as(r#"SELECT "Id", "LUFS" FROM "BaseItems" WHERE "LUFS" IS NOT NULL"#)
                 .fetch_all(db.pool())
                 .await
                 .expect("query");
@@ -4426,7 +4442,7 @@ mod tests {
             let db = db.clone();
             let name = name.to_owned();
             async move {
-                sqlx::query(
+                sql::query(
                     r#"INSERT INTO "Peoples" ("Id", "Name", "PersonType") VALUES (?1, ?2, 'Actor')"#,
                 )
                 .bind(guid_to_db(id))
@@ -4445,7 +4461,7 @@ mod tests {
         insert_person(dup, "John Smith").await;
         insert_person(orphan, "Ghost").await;
         // The duplicate person carries the only item link.
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "PeopleBaseItemMap" ("ItemId", "PeopleId", "Role") VALUES (?1, ?2, 'Hero')"#,
         )
         .bind(guid_to_db(item))
@@ -4483,21 +4499,21 @@ mod tests {
         assert_eq!(task.key(), "RefreshPeople");
         task.execute(&TaskProgress::default()).await.expect("run");
 
-        let people: Vec<(String, String)> = sqlx::query_as(r#"SELECT "Id", "Name" FROM "Peoples""#)
+        let people: Vec<(String, String)> = sql::query_as(r#"SELECT "Id", "Name" FROM "Peoples""#)
             .fetch_all(db.pool())
             .await
             .expect("people");
         assert_eq!(people.len(), 1, "dup merged, orphan removed");
-        assert_eq!(people[0].0, guid_to_db(keep), "first id survives");
+        assert_eq!(people[0].0, guid_to_db(keep), "lowest id survives");
 
         let mapped: Vec<String> =
-            sqlx::query_scalar(r#"SELECT "PeopleId" FROM "PeopleBaseItemMap""#)
+            sql::query_scalar(r#"SELECT "PeopleId" FROM "PeopleBaseItemMap""#)
                 .fetch_all(db.pool())
                 .await
                 .expect("map");
         assert_eq!(mapped, vec![guid_to_db(keep)], "link re-pointed");
 
-        let person_items: Vec<String> = sqlx::query_scalar(
+        let person_items: Vec<String> = sql::query_scalar(
             r#"SELECT "Id" FROM "BaseItems" WHERE "Type" = 'MediaBrowser.Controller.Entities.Person'"#,
         )
         .fetch_all(db.pool())
@@ -4530,6 +4546,37 @@ mod tests {
                 (person_item, FullRefresh, FullRefresh),
             ],
         );
+    }
+
+    /// Three rows of one person become the one with the lowest id, whichever was
+    /// stored first, and it has the credits of all three.
+    #[tokio::test]
+    async fn duplicate_people_merge_into_the_lowest_id() {
+        let db = test_db().await;
+        let (film, show) = (Uuid::from_u128(0x81), Uuid::from_u128(0x82));
+        seed_item(&db, film, BaseItemKind::Movie).await;
+        seed_item(&db, show, BaseItemKind::Series).await;
+        let [first, second, third] = [0x91, 0x92, 0x93].map(Uuid::from_u128);
+        for (item, person) in [(film, third), (film, first), (show, second)] {
+            crate::people_repository::seed_credit(&db, item, person, "John Roe").await;
+        }
+        unwired_people_task(&db, Arc::new(RecordingProviders::default()))
+            .dedupe_and_orphans(&TaskProgress::default())
+            .await
+            .expect("merge");
+        let credits = sorted_rows(
+            &db,
+            r#"SELECT "ItemId", "PeopleId" FROM "PeopleBaseItemMap""#,
+        )
+        .await;
+        let credit = |item| {
+            let ids = [("ItemId", item), ("PeopleId", first)];
+            BTreeMap::from(
+                ids.map(|(column, id)| (column.to_owned(), format!("{:?}", guid_to_db(id)))),
+            )
+        };
+        assert_eq!(credits, [credit(film), credit(show)]);
+        assert_eq!(crate::people_repository::people_row_count(&db).await, 1);
     }
 
     /// gl-1709: `ExecuteAsync` opens with `ThrowIfCancellationRequested()`, so

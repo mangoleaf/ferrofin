@@ -10,7 +10,9 @@
 //!
 //! - It is a [`FileSystem`]: a listing is memoised, and every other call but
 //!   `directory_exists` goes to the filesystem it wraps. A listing that
-//!   fails is not memoised, so the next reader tries again.
+//!   fails is not memoised, so the next reader tries again. Upstream
+//!   memoises a missing folder, and one it may not read, as empty; any other
+//!   failure throws there and is not memoised either.
 //! - [`directory_exists`](FileSystem::directory_exists) says yes for a
 //!   folder it holds a listing of (over a filesystem whose listing fails for
 //!   anything but a directory, as `FerrofinFileSystem`'s does), so the
@@ -101,8 +103,9 @@ struct State {
     /// `path → entries` (upstream's `_cache` and `_filePathCache`, one map:
     /// the file paths are the entries that are files).
     entries: HashMap<String, Arc<[FileSystemEntryInfo]>>,
-    /// `path → entries` as the local image providers read them.
-    metadata: HashMap<String, Arc<[FileSystemMetadata]>>,
+    /// `path → its subdirectories and image files`, as the local image
+    /// providers read them.
+    metadata: HashMap<String, ImageListing>,
     /// The records held, as upstream counts them.
     records: usize,
     /// When the cache was last read.
@@ -110,6 +113,17 @@ struct State {
     /// Bumped by every invalidation, clear and drop: a listing read across
     /// one is not memoised.
     generation: u64,
+}
+
+/// A folder's subdirectories and image files: what the local image providers
+/// read of its listing. The videos, NFOs and subtitles they pass over are left
+/// out, as a scan holds one of these for every folder it has reached.
+struct ImageListing {
+    entries: Arc<[FileSystemMetadata]>,
+    /// What it counts toward `max_records`: every entry of the folder plus
+    /// one, those left out too, so the cap allows as many folders as if they
+    /// were held.
+    records: usize,
 }
 
 impl State {
@@ -137,8 +151,8 @@ impl State {
         if let Some(entries) = self.entries.remove(path) {
             self.records = self.records.saturating_sub(entries.len() + 1);
         }
-        if let Some(entries) = self.metadata.remove(path) {
-            self.records = self.records.saturating_sub(entries.len() + 1);
+        if let Some(listing) = self.metadata.remove(path) {
+            self.records = self.records.saturating_sub(listing.records);
         }
     }
 }
@@ -296,62 +310,72 @@ impl FileSystem for DirectoryCache {
 
 /// The local image providers' view of the same listings.
 ///
-/// They read a file's length only for image files, to pass over empty ones
+/// They read a folder's subdirectories and image files, so it holds nothing
+/// else (`ImageListing`). A file's length is read to pass over empty images
 /// (`LocalImageProvider.GetImage`, `PopulateBackdropsFromExtraFanart`), so
-/// only image files are stat'ed; every other entry reports length `0`. A
-/// link counts as what it points to, as the listing classifies it.
+/// image files are stat'ed; a subdirectory reports length `0`. A link counts
+/// as what it points to, as the listing classifies it: an image name that ends
+/// at no file (a dangling link, or one back up its own path) does not exist.
 impl ferrofin_providers::DirectoryService for DirectoryCache {
     fn file_system_entries(&self, path: &str) -> Arc<[FileSystemMetadata]> {
         let (hit, generation) = {
             let state = self.state();
-            (state.metadata.get(path).map(Arc::clone), state.generation)
+            let hit = state.metadata.get(path);
+            (hit.map(|l| Arc::clone(&l.entries)), state.generation)
         };
         if let Some(hit) = hit {
             return hit;
         }
-        let entries: Arc<[FileSystemMetadata]> = self
-            .shared_file_system_entries(path)
-            .iter()
-            .map(image_metadata)
-            .collect();
+        // A listing that failed is not memoised: the next reader tries again.
+        let Some(whole) = or_empty(path, self.try_shared(path).map(Some), || None) else {
+            return Arc::from([]);
+        };
+        let entries: Arc<[FileSystemMetadata]> = whole.iter().filter_map(image_metadata).collect();
         let mut state = self.state();
         if state.generation == generation {
-            if let Some(old) = state.metadata.insert(path.to_owned(), Arc::clone(&entries)) {
-                state.records = state.records.saturating_sub(old.len() + 1);
+            let listing = ImageListing {
+                entries: Arc::clone(&entries),
+                records: whole.len() + 1,
+            };
+            state.records += listing.records;
+            if let Some(old) = state.metadata.insert(path.to_owned(), listing) {
+                state.records = state.records.saturating_sub(old.records);
             }
-            state.records += entries.len() + 1;
         }
         drop(state);
         entries
     }
 }
 
-/// `entry` as the local image providers read it (see the impl above).
-fn image_metadata(entry: &FileSystemEntryInfo) -> FileSystemMetadata {
+/// `entry` as the local image providers read it (see the impl above); `None`
+/// for a file that is no image.
+fn image_metadata(entry: &FileSystemEntryInfo) -> Option<FileSystemMetadata> {
     let is_directory = entry.type_ == FileSystemEntryType::Directory;
     let extension = Path::new(&entry.path)
         .extension()
         .map(|e| format!(".{}", e.to_string_lossy()));
-    let image = !is_directory
-        && extension
-            .as_deref()
-            .is_some_and(ferrofin_providers::local_images::is_supported_image_extension);
-    let length = if image {
-        std::fs::metadata(&entry.path)
-            .ok()
-            .and_then(|m| i64::try_from(m.len()).ok())
-            .unwrap_or(0)
-    } else {
-        0
-    };
-    FileSystemMetadata {
-        exists: true,
+    let image = extension
+        .as_deref()
+        .is_some_and(ferrofin_providers::local_images::is_supported_image_extension);
+    if !is_directory && !image {
+        return None;
+    }
+    let file = (!is_directory)
+        .then(|| std::fs::metadata(&entry.path).ok())
+        .flatten()
+        .filter(|file| !file.is_dir());
+    let length = file
+        .as_ref()
+        .and_then(|file| i64::try_from(file.len()).ok())
+        .unwrap_or(0);
+    Some(FileSystemMetadata {
+        exists: is_directory || file.is_some(),
         full_name: entry.path.clone(),
         name: entry.name.clone(),
         extension,
         length,
         is_directory,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -445,11 +469,16 @@ mod tests {
         assert!(cache.try_get_file_system_entries(&missing).is_err());
         let file_system_entries = cache.get_file_system_entries(&missing);
         assert!(file_system_entries.is_empty(), "{file_system_entries:?}");
+        let images = cache.file_system_entries(&missing);
+        assert!(images.is_empty(), "{images:?}");
         assert!(!cache.directory_exists(&missing));
         std::fs::create_dir(&missing).unwrap();
+        std::fs::write(Path::new(&missing).join("poster.jpg"), b"jpeg").unwrap();
         assert!(cache.directory_exists(&missing), "a no is never memoised");
+        let images = cache.file_system_entries(&missing);
+        assert_eq!(images.len(), 1, "nor is an empty image listing");
         assert!(cache.try_get_file_system_entries(&missing).is_ok());
-        assert_eq!(fs.listings(), 3);
+        assert_eq!(fs.listings(), 4);
     }
 
     #[test]
@@ -475,7 +504,13 @@ mod tests {
         let (tmp, dir, fs, cache) = cache();
         std::fs::write(tmp.path().join("poster.jpg"), b"jpeg").unwrap();
         std::fs::write(tmp.path().join("fanart.png"), b"").unwrap();
+        std::fs::write(tmp.path().join("BANNER.JPG"), b"jpg").unwrap();
+        std::fs::write(tmp.path().join("notes"), b"x").unwrap();
         std::fs::create_dir(tmp.path().join("extrafanart")).unwrap();
+        std::fs::create_dir(tmp.path().join("folder.jpg")).unwrap();
+        // The video and the notes are in the scan's listing, not in the image
+        // providers'.
+        assert_eq!(cache.get_file_system_entries(&dir).len(), 7);
         let mut entries = cache.file_system_entries(&dir).to_vec();
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         let lengths: Vec<_> = entries
@@ -485,22 +520,81 @@ mod tests {
         assert_eq!(
             lengths,
             [
-                ("a.mkv", 0, false),
+                ("BANNER.JPG", 3, false),
                 ("extrafanart", 0, true),
                 ("fanart.png", 0, false),
+                ("folder.jpg", 0, true),
                 ("poster.jpg", 4, false),
             ]
         );
-        assert_eq!(entries[3].extension.as_deref(), Some(".jpg"));
+        assert_eq!(entries[4].extension.as_deref(), Some(".jpg"));
         cache.file_system_entries(&dir);
         cache.get_file_system_entries(&dir);
         assert_eq!(fs.listings(), 1);
     }
 
+    /// gl-1828: the scan's listing and the image providers' own answer a
+    /// folder of images alike: a link is what it points at, and an image name
+    /// that dangles or leads back to a folder on its own path is no file.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_of_links_lists_as_the_image_providers_own_service_lists_it() {
+        use std::os::unix::fs::symlink;
+        let (tmp, dir, _fs, cache) = cache();
+        let root = tmp.path();
+        std::fs::create_dir(root.join("art")).unwrap();
+        std::fs::write(root.join("cover.png"), b"xy").unwrap();
+        symlink(root.join("art"), root.join("extrafanart")).unwrap();
+        symlink(root.join("cover.png"), root.join("poster.png")).unwrap();
+        symlink(root.join("gone.png"), root.join("logo.png")).unwrap();
+        symlink(root, root.join("loop.png")).unwrap();
+        // The cache lists no other file (see the impl above).
+        std::fs::remove_file(root.join("a.mkv")).unwrap();
+        let listed = |entries: Arc<[FileSystemMetadata]>| {
+            let mut entries = entries.to_vec();
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            entries
+        };
+
+        let cached = listed(cache.file_system_entries(&dir));
+
+        let own = ferrofin_providers::FsDirectoryService::new();
+        assert_eq!(cached, listed(own.file_system_entries(&dir)));
+        let read: Vec<_> = cached
+            .iter()
+            .map(|e| (e.name.as_str(), e.is_directory, e.exists, e.length))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("art", true, true, 0),
+                ("cover.png", false, true, 2),
+                ("extrafanart", true, true, 0),
+                ("logo.png", false, false, 0),
+                ("loop.png", false, false, 0),
+                ("poster.png", false, true, 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_image_listing_counts_every_entry_of_its_folder() {
+        let (tmp, dir, _, cache) = cache();
+        std::fs::write(tmp.path().join("a.srt"), b"x").unwrap();
+        std::fs::write(tmp.path().join("poster.jpg"), b"jpeg").unwrap();
+        assert_eq!(cache.file_system_entries(&dir).len(), 1);
+        // Three entries plus one, for each of the folder's two listings.
+        assert_eq!(cache.state().records, 8);
+        cache.invalidate(&dir);
+        assert_eq!(cache.state().records, 0);
+    }
+
     #[test]
     fn image_entries_are_shared_not_copied() {
-        let (_tmp, dir, fs, cache) = cache();
+        let (tmp, dir, fs, cache) = cache();
+        std::fs::write(tmp.path().join("poster.jpg"), b"jpeg").unwrap();
         let first = cache.file_system_entries(&dir);
+        assert_eq!(first.len(), 1);
         let second = cache.file_system_entries(&dir);
         assert!(
             Arc::ptr_eq(&first, &second),

@@ -998,7 +998,8 @@ compare with.
   through the core split behind `DELETE /Videos/{itemId}/AlternateSources`, as
   upstream calls `VideosController` since `23eee6a`; the loops run one group
   at a time, stop between groups when the task is stopped and report progress
-  after each; the four routes require an administrator
+  after each; a group whose merge failed or was cut short is merged again by the
+  next run, unless the server restarted in between; the four routes require an administrator
   (`Policies.RequiresElevation`; owner decision D1, 2026-12-16, replacing the
   2026-10-24 decision to keep the plain `[Authorize]`). Numbers-first episode
   merge key (`f834b34`: numbers → Tvdb→Tmdb→Imdb → title, case-insensitive);

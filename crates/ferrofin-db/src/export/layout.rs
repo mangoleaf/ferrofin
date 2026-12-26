@@ -99,13 +99,15 @@ pub struct SourceDirs {
     /// metadata directory when it is not the data directory's own.
     pub metadata: PathBuf,
     /// Its directories that hold nothing Jellyfin reads (its cache, its log,
-    /// its web client): left out where they are inside the data directory.
+    /// its web client, what a killed restore left): left out where they are inside
+    /// the data directory.
     pub not_needed: Vec<PathBuf>,
     /// Its files that Jellyfin does not read and the export either writes for
     /// it in another form (its configuration, written as XML) or has no use
-    /// for (its tasks' last results), each of which may or may not exist:
-    /// digested, never copied, wherever they are. A copy of the configuration
-    /// would outrank that XML at a later adoption by Ferrofin.
+    /// for (its tasks' last results, its bootstrap file, its copies of the
+    /// database), each of which may or may not exist: digested, never copied,
+    /// wherever they are. A copy of the configuration would outrank that XML at
+    /// a later adoption by Ferrofin.
     pub not_needed_files: Vec<PathBuf>,
 }
 
@@ -119,7 +121,7 @@ pub enum LeftOut {
     /// directory at another place than Jellyfin's: copied to Jellyfin's.
     Moved,
     /// A directory of the server that holds nothing Jellyfin reads: its
-    /// cache, log or web client.
+    /// cache, log or web client, or what a killed restore left.
     NotNeeded,
 }
 

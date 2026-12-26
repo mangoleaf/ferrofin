@@ -17,6 +17,7 @@
 use async_trait::async_trait;
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::MediaStreamInfoEntity;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::entities::MediaStreamType;
 use uuid::Uuid;
@@ -106,9 +107,9 @@ impl FerrofinMediaStreamRepository {
         item_ids: &[Uuid],
     ) -> Result<Vec<Uuid>, ServiceError> {
         let mut matching = Vec::new();
-        for chunk in ferrofin_db::padded_in_chunks(item_ids) {
+        for chunk in ferrofin_db::padded_in_chunks(item_ids, self.db.backend().list_max()) {
             let sql = stream_type_probe_sql(chunk.len());
-            let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
+            let mut query = sql::query_scalar::<String>(sql::AssertSqlSafe(sql))
                 .bind(i64::from(media_stream_type_disc(stream_type)));
             for id in chunk {
                 query = query.bind(guid_to_db(*id));
@@ -153,7 +154,7 @@ impl MediaStreamRepository for FerrofinMediaStreamRepository {
         }
         sql.push_str(r#" ORDER BY "StreamIndex""#);
 
-        let mut query = sqlx::query_as::<_, MediaStreamInfoEntity>(sqlx::AssertSqlSafe(sql))
+        let mut query = sql::query_as::<MediaStreamInfoEntity>(sql::AssertSqlSafe(sql))
             .bind(guid_to_db(filter.item_id));
         if let Some(index) = filter.index {
             query = query.bind(i64::from(index));
@@ -180,13 +181,13 @@ impl MediaStreamRepository for FerrofinMediaStreamRepository {
             return Ok(map);
         }
         // One query for the whole page; rows arrive in per-item StreamIndex order.
-        for chunk in ferrofin_db::padded_in_chunks(item_ids) {
+        for chunk in ferrofin_db::padded_in_chunks(item_ids, self.db.backend().list_max()) {
             let ph = ferrofin_db::numbered_placeholders(1..=chunk.len());
             let sql = format!(
                 r#"SELECT * FROM "MediaStreamInfos" WHERE "ItemId" IN ({ph})
                    ORDER BY "ItemId", "StreamIndex""#,
             );
-            let mut query = sqlx::query_as::<_, MediaStreamInfoEntity>(sqlx::AssertSqlSafe(sql));
+            let mut query = sql::query_as::<MediaStreamInfoEntity>(sql::AssertSqlSafe(sql));
             for id in chunk {
                 query = query.bind(guid_to_db(*id));
             }
@@ -202,8 +203,11 @@ impl MediaStreamRepository for FerrofinMediaStreamRepository {
     async fn sync_has_subtitles(&self, item_id: Uuid) -> Result<(), ServiceError> {
         let id = guid_to_db(item_id);
         // The JSON functions read `Data` only once `json_valid` passed: they
-        // raise on malformed input, which would fail the statement.
-        let written = sqlx::query(
+        // raise on malformed input, which would fail the statement. The value
+        // is compared by its JSON type, as a boolean is a number to SQLite's
+        // `json_extract` and a text to PostgreSQL's. So a stored 0 or 1, which
+        // nothing here writes, does not agree and becomes a boolean.
+        let written = sql::query(
             r#"UPDATE "BaseItems"
                SET "Data" = json_set(coalesce(nullif("Data", ''), '{}'), '$.HasSubtitles',
                    json(CASE WHEN EXISTS (SELECT 1 FROM "MediaStreamInfos"
@@ -212,9 +216,10 @@ impl MediaStreamRepository for FerrofinMediaStreamRepository {
                WHERE "Id" = ?1
                  AND CASE WHEN json_valid(coalesce(nullif("Data", ''), '{}'))
                      THEN json_type(coalesce(nullif("Data", ''), '{}')) = 'object'
-                          AND json_extract(coalesce(nullif("Data", ''), '{}'), '$.HasSubtitles')
-                              IS NOT EXISTS (SELECT 1 FROM "MediaStreamInfos"
-                                             WHERE "ItemId" = ?1 AND "StreamType" = ?2)
+                          AND json_type(coalesce(nullif("Data", ''), '{}'), '$.HasSubtitles')
+                              IS NOT CASE WHEN EXISTS (SELECT 1 FROM "MediaStreamInfos"
+                                                       WHERE "ItemId" = ?1 AND "StreamType" = ?2)
+                                     THEN 'true' ELSE 'false' END
                      ELSE 0 END"#,
         )
         .bind(&id)
@@ -255,7 +260,7 @@ impl MediaStreamRepository for FerrofinMediaStreamRepository {
     ) -> Result<Vec<String>, ServiceError> {
         // Distinct language codes for streams of this type across the library,
         // "und" (undetermined) standing in for a missing/empty language (C#).
-        let rows = sqlx::query_scalar::<_, String>(
+        let rows = sql::query_scalar::<String>(
             r#"SELECT DISTINCT CASE WHEN "Language" IS NULL OR "Language" = ''
                  THEN 'und' ELSE "Language" END
                FROM "MediaStreamInfos" WHERE "StreamType" = ?1"#,
@@ -273,8 +278,8 @@ impl MediaStreamRepository for FerrofinMediaStreamRepository {
         streams: &[MediaStreamInfoEntity],
     ) -> Result<(), ServiceError> {
         let item_id_db = guid_to_db(item_id);
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
-        sqlx::query(r#"DELETE FROM "MediaStreamInfos" WHERE "ItemId" = ?1"#)
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
+        sql::query(r#"DELETE FROM "MediaStreamInfos" WHERE "ItemId" = ?1"#)
             .bind(&item_id_db)
             .execute(&mut *tx)
             .await
@@ -289,7 +294,7 @@ impl MediaStreamRepository for FerrofinMediaStreamRepository {
                 r#"INSERT INTO "MediaStreamInfos" ({STREAM_COLUMNS}) VALUES {}"#,
                 ferrofin_db::values_rows(chunk.len(), columns)
             );
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+            let mut query = sql::query(sql::AssertSqlSafe(sql));
             for s in chunk {
                 query = query
                     .bind(&item_id_db)
@@ -357,6 +362,7 @@ mod tests {
     use super::FerrofinMediaStreamRepository;
     use crate::test_support::{seed_item, test_db};
     use ferrofin_db::entities::base_items::MediaStreamInfoEntity;
+    use ferrofin_db::sql;
     use ferrofin_model::data::BaseItemKind;
     use ferrofin_model::entities::MediaStreamType;
     use ferrofin_traits::persistence::{MediaStreamQuery, MediaStreamRepository};
@@ -364,8 +370,9 @@ mod tests {
 
     /// `sync_has_subtitles` stores `Data.HasSubtitles` from the item's rows in
     /// one statement: a `NULL` or empty blob becomes an object holding it, a
-    /// missing, `null` or disagreeing key is written, and an agreeing key or a
-    /// blob that is no JSON object is left as it was, byte for byte.
+    /// missing, `null` or disagreeing key is written, one that holds a text or a
+    /// number among them, and an agreeing boolean or a blob that is no JSON
+    /// object is left as it was, byte for byte.
     #[rstest::rstest]
     #[case::null(None, true, Some(r#"{"HasSubtitles":true}"#))]
     #[case::empty(Some(""), false, Some(r#"{"HasSubtitles":false}"#))]
@@ -385,6 +392,22 @@ mod tests {
         true,
         Some(r#"{"HasSubtitles": true, "A" : 1}"#)
     )]
+    #[case::text(
+        Some(r#"{"HasSubtitles":"true"}"#),
+        true,
+        Some(r#"{"HasSubtitles":true}"#)
+    )]
+    #[case::text_true_without_a_row(
+        Some(r#"{"HasSubtitles":"true"}"#),
+        false,
+        Some(r#"{"HasSubtitles":false}"#)
+    )]
+    #[case::number(Some(r#"{"HasSubtitles":1}"#), true, Some(r#"{"HasSubtitles":true}"#))]
+    #[case::number_without_a_row(
+        Some(r#"{"HasSubtitles":0}"#),
+        false,
+        Some(r#"{"HasSubtitles":false}"#)
+    )]
     #[case::invalid(Some("not json"), true, Some("not json"))]
     #[case::array(Some("[1]"), true, Some("[1]"))]
     #[tokio::test]
@@ -396,7 +419,7 @@ mod tests {
         let db = test_db().await;
         let id = Uuid::new_v4();
         seed_item(&db, id, BaseItemKind::Movie).await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
             .bind(ferrofin_db::store::guid_to_db(id))
             .bind(data)
             .execute(db.writer())
@@ -412,7 +435,7 @@ mod tests {
         repo.sync_has_subtitles(id).await.expect("sync");
 
         let stored: Option<String> =
-            sqlx::query_scalar(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#)
+            sql::query_scalar(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#)
                 .bind(ferrofin_db::store::guid_to_db(id))
                 .fetch_one(db.pool())
                 .await
@@ -506,7 +529,7 @@ mod tests {
             .expect("save");
 
         let stored: Option<String> =
-            sqlx::query_scalar(r#"SELECT "Path" FROM "MediaStreamInfos" WHERE "ItemId" = ?1"#)
+            sql::query_scalar(r#"SELECT "Path" FROM "MediaStreamInfos" WHERE "ItemId" = ?1"#)
                 .bind(ferrofin_db::store::guid_to_db(item))
                 .fetch_one(db.pool())
                 .await
@@ -555,6 +578,33 @@ mod tests {
         let expected: Vec<(i64, Option<String>)> =
             (0..25).zip(languages.into_iter().map(Some)).collect();
         assert_eq!(got, expected);
+    }
+
+    /// Two streams of one index are refused, and the stored ones stay.
+    #[tokio::test]
+    async fn a_failed_save_keeps_the_stored_streams() {
+        let db = test_db().await;
+        let item = Uuid::new_v4();
+        seed_item(&db, item, BaseItemKind::Movie).await;
+        let repo = FerrofinMediaStreamRepository::new(db);
+        repo.save_media_streams(item, &[stream(0, 1, Some("eng"))])
+            .await
+            .expect("save");
+
+        repo.save_media_streams(item, &[stream(1, 0, None), stream(1, 0, None)])
+            .await
+            .expect_err("one index twice");
+
+        let kept = repo
+            .get_media_streams(&MediaStreamQuery {
+                item_id: item,
+                stream_type: None,
+                index: None,
+            })
+            .await
+            .expect("read");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].language.as_deref(), Some("eng"));
     }
 
     #[tokio::test]
@@ -642,14 +692,14 @@ mod tests {
             rows.iter().map(|s| s.is_original).collect::<Vec<_>>(),
             [false, true]
         );
-        let stored: Vec<i64> = sqlx::query_scalar(
+        let stored: Vec<bool> = sql::query_scalar(
             r#"SELECT "IsOriginal" FROM "MediaStreamInfos" WHERE "ItemId" = ?1 ORDER BY "StreamIndex""#,
         )
         .bind(ferrofin_db::store::guid_to_db(item))
         .fetch_all(db.pool())
         .await
         .expect("column");
-        assert_eq!(stored, [0, 1]);
+        assert_eq!(stored, [false, true]);
         // And back into the DTO the playback path builds from the row.
         assert!(crate::media_source_manager::stream_to_dto(rows[1].clone()).is_original);
     }
@@ -669,8 +719,7 @@ mod tests {
         for n in (1..=ferrofin_db::PADDED_LIST_MAX.ilog2()).map(|k| 1_usize << k) {
             let sql = super::stream_type_probe_sql(n);
             let explain = format!("EXPLAIN QUERY PLAN {sql}");
-            let mut query =
-                sqlx::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(explain));
+            let mut query = sql::query_as::<(i64, i64, i64, String)>(sql::AssertSqlSafe(explain));
             for _ in 0..=n {
                 query = query.bind("x");
             }

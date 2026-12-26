@@ -34,10 +34,7 @@ async fn boot(temp: &std::path::Path, documents: &[(&str, &str)]) -> (Config, Wi
     for (name, xml) in documents {
         std::fs::write(configurations.join(name), xml).expect("write");
     }
-    let db = ferrofin_db::Database::connect(&config.database_url())
-        .await
-        .expect("open db");
-    db.run_migrations().await.expect("migrations");
+    let db = ferrofin_db::test_support::file_db(&config.database_path()).await;
     let ffmpeg = ferrofin_server::bootstrap::FfmpegPaths {
         encoder_app_path_display: None,
         ffmpeg: std::path::PathBuf::from("ffmpeg"),

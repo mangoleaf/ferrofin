@@ -23,6 +23,7 @@ use ferrofin_db::entities::base_items::{BaseItemEntity, BaseItemImageInfoEntity}
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::enums::{ItemValueType, PermissionKind, PreferenceKind};
 use ferrofin_db::row_cache::LibrarySet;
+use ferrofin_db::sql::{self, QueryBuilder};
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
 use ferrofin_model::data::{BaseItemKind, CollectionType};
 use ferrofin_model::dto::ItemCounts;
@@ -45,6 +46,7 @@ use crate::db_error::{db_err, media_stream_type_disc};
 use crate::item_type_lookup::stored_type_name;
 use crate::item_visibility::ItemVisibility;
 use crate::kinds::is_video;
+use crate::latest_tv_repository::read_until;
 use crate::translate_query::{
     PAGE_TOTAL, PLACEHOLDER_ID, QueryShape, append_name_ranges, append_predicates,
     build_latest_music_albums_query, build_query, media_type_name, non_blank, page_carries_total,
@@ -52,7 +54,6 @@ use crate::translate_query::{
 };
 use crate::user_entity_ext::{cached_guid_preference, cached_permission, live_tv_enabled_for};
 use crate::virtual_paths::VirtualPathExpander;
-use sqlx::{FromRow, QueryBuilder, Row, Sqlite};
 
 #[derive(sqlx::FromRow)]
 struct FolderChildRow {
@@ -79,6 +80,7 @@ struct EpisodeOrderRow {
     path: Option<String>,
     index_number: Option<i64>,
     parent_index_number: Option<i64>,
+    #[sqlx(try_from = "ferrofin_db::entities::date_time_text::DateTimeText")]
     premiere_date: Option<DateTime<Utc>>,
     presentation_unique_key: Option<String>,
     sort_name: Option<String>,
@@ -349,9 +351,13 @@ pub(crate) async fn resolve_descendant_query(
 
 /// [`resolve_descendant_query`]'s root sets below `parent`, one link level per
 /// read. With `visible_to`, a folder found that the user cannot see
-/// (`IsVisible(user)`) is neither a root nor walked on, as
-/// `Folder.AddChildrenFromCollection` keeps and descends into only the visible
-/// children; one batched visibility check per level.
+/// (`IsVisible(user)`), one only a box set or playlist links from outside the
+/// user's root children (`GetLinkedChildren(user)`), or a link owner
+/// found below a physical folder the user cannot see or below a music album
+/// (whose walk takes only its tracks), is neither a root nor walked on, as
+/// `Folder.AddChildrenFromCollection` keeps and descends into only the
+/// visible children; one batched visibility check per level. A
+/// dropped one may be found again through a root a later level adds.
 pub(crate) async fn descendant_roots(
     db: &Database,
     parent: Uuid,
@@ -365,18 +371,29 @@ pub(crate) async fn descendant_roots(
     let mut visited = std::collections::HashSet::from([parent]);
     let mut frontier = vec![parent];
     while !frontier.is_empty() {
-        let mut found = Vec::new();
-        for (id, linked_folder) in discover_linked_roots(db, &frontier).await? {
+        let (mut found, mut per_user) = (Vec::new(), std::collections::HashSet::new());
+        for (id, linked_folder, filtered) in discover_linked_roots(db, &frontier).await? {
             let id =
                 Uuid::parse_str(&id).map_err(|error| ServiceError::backend(error.to_string()))?;
             if visited.insert(id) {
-                found.push((id, linked_folder));
+                found.push((id, linked_folder != 0));
+                if filtered != 0 {
+                    per_user.insert(id);
+                }
             }
         }
         if let Some((visibility, user)) = visible_to {
-            let ids: Vec<Uuid> = found.iter().map(|(id, _)| *id).collect();
-            let visible = visibility.visible_ids(&ids, user).await?;
-            found.retain(|(id, _)| visible.contains(id));
+            let walked_from = roots.link_roots.iter().copied().collect();
+            let reached = visibility
+                .reached_ids(&found, user, &walked_from, &per_user, true)
+                .await?;
+            found.retain(|(id, _)| {
+                let kept = reached.get(id) == Some(&true);
+                if !kept {
+                    visited.remove(id);
+                }
+                kept
+            });
         }
         frontier.clear();
         for (id, linked_folder) in found {
@@ -394,7 +411,7 @@ pub(crate) async fn descendant_roots(
 /// the test `SetTopParentIdsOrAncestors` makes before it scopes a box set or
 /// playlist by its descendant set.
 pub(crate) async fn has_linked_children(db: &Database, parent: Uuid) -> Result<bool, ServiceError> {
-    sqlx::query_scalar(r#"SELECT EXISTS (SELECT 1 FROM "LinkedChildren" WHERE "ParentId" = ?1)"#)
+    sql::query_scalar(r#"SELECT EXISTS (SELECT 1 FROM "LinkedChildren" WHERE "ParentId" = ?1)"#)
         .bind(guid_to_db(parent))
         .fetch_one(db.pool())
         .await
@@ -403,12 +420,27 @@ pub(crate) async fn has_linked_children(db: &Database, parent: Uuid) -> Result<b
 
 /// One batched frontier query; all link kinds qualify, and only actual folders
 /// become new roots. Canonical JSON IDs avoid a bind per leaf or a variable cap.
+/// Each id found says whether a frontier member links it as a folder (else it
+/// is a link owner below one), and whether only box sets and playlists, whose
+/// `GetLinkedChildren(user)` filters per user (`FilterLinkedChildrenPerUser`),
+/// lead to it: one other link reaches it unfiltered, and so does a link
+/// owner's own place below a frontier member, which the walk reaches physically.
 async fn discover_linked_roots(
     db: &Database,
     frontier: &[Uuid],
-) -> Result<Vec<(String, bool)>, ServiceError> {
-    sqlx::query_as(
-        r#"WITH frontier("Id") AS (SELECT value FROM json_each(?1)),
+) -> Result<Vec<(String, i32, i32)>, ServiceError> {
+    sql::query_as(DISCOVER_LINKED_ROOTS_SQL)
+        .bind(serde_json::json!(to_guid_strings(frontier)).to_string())
+        .bind(stored_type_name(BaseItemKind::BoxSet).unwrap_or_default())
+        .bind(stored_type_name(BaseItemKind::Playlist).unwrap_or_default())
+        .fetch_all(db.pool())
+        .await
+        .map_err(db_err)
+}
+
+/// [`discover_linked_roots`]' statement: `?1` the frontier's ids as JSON, `?2`
+/// and `?3` the stored `BoxSet` and `Playlist` types.
+const DISCOVER_LINKED_ROOTS_SQL: &str = r#"WITH frontier("Id") AS (SELECT value FROM json_each(?1)),
         closure_direct("Id") AS (
             SELECT a."ItemId" FROM "AncestorIds" a
             JOIN frontier f ON f."Id" = a."ParentItemId"
@@ -417,23 +449,19 @@ async fn discover_linked_roots(
             UNION
             SELECT a."ItemId" FROM "AncestorIds" a
             JOIN closure_direct d ON d."Id" = a."ParentItemId"
-        ), candidates("Id", "LinkedFolder") AS (
-            SELECT child."Id", 1 FROM "LinkedChildren" link
+        ), candidates("Id", "LinkedFolder", "PerUser") AS (
+            SELECT child."Id", 1, CASE WHEN parent."Type" IN (?2, ?3) THEN 1 ELSE 0 END
+            FROM "LinkedChildren" link
             JOIN frontier f ON f."Id" = link."ParentId"
+            JOIN "BaseItems" parent ON parent."Id" = link."ParentId"
             JOIN "BaseItems" child ON child."Id" = link."ChildId"
             WHERE child."IsFolder"
             UNION ALL
-            SELECT owner."Id", 0 FROM "LinkedChildren" link
+            SELECT owner."Id", 0, 0 FROM "LinkedChildren" link
             JOIN closure_descendants d ON d."Id" = link."ParentId"
             JOIN "BaseItems" owner ON owner."Id" = link."ParentId"
             WHERE owner."IsFolder"
-        ) SELECT "Id", MAX("LinkedFolder") FROM candidates GROUP BY "Id""#,
-    )
-    .bind(serde_json::json!(to_guid_strings(frontier)).to_string())
-    .fetch_all(db.pool())
-    .await
-    .map_err(db_err)
-}
+        ) SELECT "Id", MAX("LinkedFolder"), MIN("PerUser") FROM candidates GROUP BY "Id""#;
 
 /// The columns [`FerrofinItemRepository::top_parent_ids_for_query`] reads to
 /// resolve one view.
@@ -492,7 +520,8 @@ impl FerrofinItemRepository {
     /// stops there), then load those rows newest first (`LoadLatestByIds`,
     /// `DateCreated DESC, Id DESC`). The read is a `fetch` stream, so stopping
     /// early saves reading and decoding the rest; dropping it mid-way resets
-    /// the statement. Over a few libraries it saves the sort too: each
+    /// the statement. PostgreSQL is asked for a few rows at a time instead
+    /// ([`read_until`]). Over a few libraries it saves the sort too: each
     /// library's rows come newest first off an index and are merged
     /// (`build_latest_movies_query`). Over more, or past the bind limit, no
     /// index orders the rows by date, and SQLite sorts every matching `(Id,
@@ -511,32 +540,25 @@ impl FerrofinItemRepository {
         filter: &InternalItemsQuery,
         without_series: bool,
     ) -> Result<Vec<BaseItemEntity>, ServiceError> {
-        use futures_util::TryStreamExt;
         let limit = filter
             .limit
             .map_or(usize::MAX, |limit| usize::try_from(limit).unwrap_or(0));
         let mut ids: Vec<String> = Vec::new();
-        if limit > 0 {
-            let mut keys: std::collections::HashSet<String> = std::collections::HashSet::new();
-            let mut qb = crate::translate_query::build_latest_movies_query(filter, without_series);
-            let mut rows = qb
-                .build_query_as::<(String, String)>()
-                .fetch(self.db.pool());
-            while let Some((id, key)) = rows.try_next().await.map_err(db_err)? {
-                if keys.insert(key) {
-                    ids.push(id);
-                    if ids.len() >= limit {
-                        break;
-                    }
-                }
+        let mut keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let qb = crate::translate_query::build_latest_movies_query(filter, without_series);
+        let take = |(id, key): (String, String)| {
+            if keys.insert(key) {
+                ids.push(id);
             }
-        }
+            ids.len() >= limit
+        };
+        read_until(&self.db, qb, limit, take).await?;
         if ids.is_empty() {
             return Ok(Vec::new());
         }
         let ids =
             serde_json::to_string(&ids).map_err(|e| ServiceError::BackendSource(Box::new(e)))?;
-        sqlx::query_as::<_, BaseItemEntity>(
+        sql::query_as::<BaseItemEntity>(
             r#"SELECT * FROM "BaseItems" WHERE "Id" IN (SELECT value FROM json_each(?1))
                ORDER BY "DateCreated" DESC, "Id" DESC"#,
         )
@@ -975,7 +997,7 @@ impl FerrofinItemRepository {
             || filter.has_tvdb_id.is_some()
         {
             let ids = folder_row_ids_json(&rows)?;
-            let providers: Vec<(String, String, String)> = sqlx::query_as(
+            let providers: Vec<(String, String, String)> = sql::query_as(
                 r#"SELECT "ItemId", "ProviderId", "ProviderValue" FROM "BaseItemProviders"
                    WHERE "ItemId" IN (SELECT value FROM json_each(?1))"#,
             )
@@ -1011,7 +1033,7 @@ impl FerrofinItemRepository {
         }
         if !filter.image_types.is_empty() {
             let ids = folder_row_ids_json(&rows)?;
-            let image_types: Vec<(String, i32)> = sqlx::query_as(
+            let image_types: Vec<(String, i32)> = sql::query_as(
                 r#"SELECT "ItemId", "ImageType" FROM "BaseItemImageInfos"
                    WHERE "ImageType" <> 10 AND "ItemId" IN (SELECT value FROM json_each(?1))
                    UNION ALL SELECT "ItemId", 10 FROM "Chapters"
@@ -1090,7 +1112,8 @@ impl FerrofinItemRepository {
         Ok(rows)
     }
 
-    /// Resolve the source's first current key, then its attached-row fallback.
+    /// Each row's user data, by the rule of the item's own page
+    /// (`FerrofinUserDataManager::preferred_row`).
     /// Batch queries avoid introducing a read per immediate child.
     pub(crate) async fn folder_own_user_data(
         &self,
@@ -1120,13 +1143,13 @@ impl FerrofinItemRepository {
                 .await?
                 .into_iter()
                 .collect();
-        let candidates: Vec<UserDataEntity> = sqlx::query_as(
+        let candidates: Vec<UserDataEntity> = sql::query_as(
             r#"SELECT * FROM "UserData" WHERE "UserId" = ?1
-               AND "ItemId" IN (SELECT value FROM json_each(?2)) ORDER BY "CustomDataKey""#,
+               AND "ItemId" IN (SELECT value FROM json_each(?2))"#,
         )
         .bind(guid_to_db(user))
         .bind(folder_row_ids_json(rows)?)
-        .fetch_all(&mut *connection)
+        .fetch_all(&mut connection)
         .await
         .map_err(db_err)?;
         let mut by_item: HashMap<String, Vec<UserDataEntity>> = HashMap::new();
@@ -1168,12 +1191,8 @@ impl FerrofinItemRepository {
                 // the channel key is immediately before the own-Guid last key.
                 current.insert(current.len().saturating_sub(1), external.clone());
             }
-            let preferred = current.iter().find_map(|key| {
-                candidates
-                    .iter()
-                    .position(|value| value.custom_data_key == *key)
-            });
-            if let Some(value) = candidates.into_iter().nth(preferred.unwrap_or(0)) {
+            if let Some(value) = crate::FerrofinUserDataManager::preferred_row(candidates, &current)
+            {
                 selected.insert(row.id.clone(), value);
             }
         }
@@ -1204,7 +1223,7 @@ impl FerrofinItemRepository {
     }
 
     async fn query_view_row(db: &Database, id: Uuid) -> Result<Option<ViewRow>, ServiceError> {
-        sqlx::query_as(
+        sql::query_as(
             r#"SELECT "Type", "ParentId", "Path", "Data", "TopParentId",
             EXISTS (SELECT 1 FROM "LinkedChildren" WHERE "ParentId" = ?1) AS "_HasLinkedChildren"
             FROM "BaseItems" WHERE "Id" = ?1"#,
@@ -1296,6 +1315,79 @@ impl FerrofinItemRepository {
         let parent = self.query_parent_row(filter).await?;
         self.resolve_views_with_parent(filter, parent.as_ref())
             .await
+    }
+
+    /// What `user` may find in a provider search: `ApplyUserAccessFilter`'s
+    /// `SearchQueryAccessFilter.Build`, an `InternalItemsQuery(user)` with the
+    /// query's types and by-name items unless a parent scopes the search,
+    /// through `ConfigureUserAccess`.
+    ///
+    /// Inside a library the user may open, the scope is that library's top
+    /// parents alone, as a browse of it: what descends from it carries one of
+    /// them, and the statement would otherwise read every library's rows and
+    /// drop them by the parent (gl-2250).
+    async fn search_access(
+        &self,
+        query: &ferrofin_traits::library::SearchProviderQuery,
+        user: &UserEntity,
+    ) -> Result<InternalItemsQuery, ServiceError> {
+        let parent = query.parent_id.filter(|id| !id.is_nil());
+        let mut filter = InternalItemsQuery {
+            include_item_types: query.include_item_types.clone(),
+            exclude_item_types: query.exclude_item_types.clone(),
+            include_items_by_name: Some(parent.is_none()),
+            ..InternalItemsQuery::default()
+        };
+        filter.set_user(Arc::new(user.clone()));
+        let mut access = scope_to_user_libraries(
+            &self.db,
+            &self.virtual_paths,
+            self.visibility().as_deref(),
+            &self.user_views,
+            &filter,
+        )
+        .await?
+        .unwrap_or(filter);
+        // Only a library in the scope narrows it, so it never ends up empty,
+        // which would mean no scope at all.
+        if let Some(parent) = parent.filter(|id| access.top_parent_ids.contains(id))
+            && library_ids(&self.db).await?.contains(&guid_to_db(parent))
+        {
+            let by_view = library_top_parents_by_view(&self.db, &[parent]).await?;
+            let own = top_parents_of([parent], &by_view);
+            access.top_parent_ids.retain(|id| own.contains(id));
+        }
+        Ok(access)
+    }
+
+    /// The best `limit` of `rows`, a provider search's as `user`, without the
+    /// playlists a listing leaves out for them (gl-831). The statement returns as
+    /// many rows more as it matched playlists, so those left out take no place in
+    /// the window (gl-2251). A window without a playlist reads nothing.
+    ///
+    /// Fails without an evaluator, which could not tell a private playlist from
+    /// a shared one.
+    async fn without_hidden_playlists(
+        &self,
+        user: &UserEntity,
+        limit: i32,
+        mut rows: Vec<(String, i32, bool)>,
+    ) -> Result<Vec<(String, i32, bool)>, ServiceError> {
+        let limit = usize::try_from(limit).unwrap_or(0);
+        if rows.iter().take(limit).any(|(_, _, playlist)| *playlist) {
+            let playlists: Vec<Uuid> = rows
+                .iter()
+                .filter(|(_, _, playlist)| *playlist)
+                .filter_map(|(id, ..)| Uuid::parse_str(id).ok())
+                .collect();
+            let visibility = self
+                .visibility()
+                .ok_or_else(|| ServiceError::backend("item visibility is not configured"))?;
+            let hidden = Box::pin(visibility.hidden_playlists_among(user, &playlists)).await?;
+            rows.retain(|(id, ..)| Uuid::parse_str(id).is_ok_and(|id| !hidden.contains(&id)));
+        }
+        rows.truncate(limit);
+        Ok(rows)
     }
 
     /// [`Self::resolve_scope`], less the playlists the user cannot see
@@ -1808,7 +1900,7 @@ impl FerrofinItemRepository {
     async fn collection_type_of(db: &Database, id: Uuid) -> Result<Option<String>, ServiceError> {
         let data: Option<Option<String>> = match cached_view_row(db, id) {
             Some(row) => Some(row.data),
-            None => sqlx::query_scalar(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#)
+            None => sql::query_scalar(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#)
                 .bind(guid_to_db(id))
                 .fetch_optional(db.pool())
                 .await
@@ -1877,7 +1969,7 @@ impl FerrofinItemRepository {
             limit: None,
             ..filter.clone()
         };
-        let mut qb = build_query(&unpaged, QueryShape::IdsOnly);
+        let qb = build_query(&unpaged, QueryShape::IdsOnly);
         let ids: Vec<Uuid> = qb
             .build_query_scalar::<String>()
             .fetch_all(self.db.pool())
@@ -1910,12 +2002,12 @@ impl FerrofinItemRepository {
     /// adjacency window ([`Self::rows_in_order`]) read them.
     async fn stored_rows(&self, ids: &[Uuid]) -> Result<Vec<BaseItemEntity>, ServiceError> {
         let mut rows = Vec::new();
-        for chunk in ferrofin_db::padded_in_chunks(ids) {
+        for chunk in ferrofin_db::padded_in_chunks(ids, self.db.backend().list_max()) {
             let sql = format!(
                 r#"SELECT * FROM "BaseItems" WHERE "Id" IN ({})"#,
                 placeholders(chunk.len())
             );
-            let mut query = sqlx::query_as::<_, BaseItemEntity>(sqlx::AssertSqlSafe(sql.as_str()));
+            let mut query = sql::query_as::<BaseItemEntity>(sql::AssertSqlSafe(sql.as_str()));
             for id in chunk {
                 query = query.bind(guid_to_db(*id));
             }
@@ -1934,7 +2026,7 @@ impl FerrofinItemRepository {
         filter: &InternalItemsQuery,
         shape: QueryShape,
     ) -> Result<Vec<BaseItemEntity>, ServiceError> {
-        let mut qb = build_query(filter, shape);
+        let qb = build_query(filter, shape);
         let rows = if shape == QueryShape::EpisodeOrder {
             qb.build_query_as::<EpisodeOrderRow>()
                 .fetch_all(self.db.pool())
@@ -1969,7 +2061,7 @@ impl FerrofinItemRepository {
                 .await?;
             return Ok((rows, None));
         }
-        let mut qb = build_query(filter, QueryShape::CountedRows);
+        let qb = build_query(filter, QueryShape::CountedRows);
         let rows = qb.build().fetch_all(self.db.pool()).await.map_err(db_err)?;
         let total = rows
             .first()
@@ -1979,7 +2071,7 @@ impl FerrofinItemRepository {
             .map(|total| i32::try_from(total).unwrap_or(i32::MAX));
         let rows = rows
             .iter()
-            .map(BaseItemEntity::from_row)
+            .map(sql::Row::decode)
             .collect::<Result<Vec<_>, _>>()
             .map_err(db_err)?;
         Ok((rows, total))
@@ -2019,7 +2111,7 @@ impl FerrofinItemRepository {
                 filter,
             )));
         }
-        let mut qb = build_query(filter, QueryShape::IdAndCleanName);
+        let qb = build_query(filter, QueryShape::IdAndCleanName);
         qb.build_query_as::<(String, Option<String>)>()
             .fetch_all(self.db.pool())
             .await
@@ -2042,7 +2134,7 @@ impl FerrofinItemRepository {
         if let Some(window) = window {
             return Ok(sql_page(window, filter));
         }
-        let mut qb = build_query(filter, QueryShape::IdsOnly);
+        let qb = build_query(filter, QueryShape::IdsOnly);
         let ids: Vec<String> = qb
             .build_query_scalar::<String>()
             .fetch_all(self.db.pool())
@@ -2057,7 +2149,7 @@ impl FerrofinItemRepository {
     /// Its one caller — `get_items` — resolves once for both the page and the
     /// count, so there is no resolving wrapper here to tempt a second lookup.
     async fn fetch_count_resolved(&self, filter: &InternalItemsQuery) -> Result<i32, ServiceError> {
-        let mut qb = build_query(filter, QueryShape::GroupedCount);
+        let qb = build_query(filter, QueryShape::GroupedCount);
         let count: i64 = qb
             .build_query_scalar::<i64>()
             .fetch_one(self.db.pool())
@@ -2099,7 +2191,7 @@ impl FerrofinItemRepository {
         // grouping the page query applies. `COUNT(DISTINCT key)` would be
         // wrong: it drops NULL keys entirely, and the whole point of the
         // grouping is that the unkeyed rows form ONE group.
-        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+        let mut qb = QueryBuilder::new(
             r#"SELECT COUNT(*) FROM (SELECT 1 FROM "BaseItems" AS bi WHERE bi."Type" = "#,
         );
         qb.push_bind(return_type.to_owned());
@@ -2270,7 +2362,7 @@ impl FerrofinItemRepository {
         let episodes_per_series: HashMap<String, i64> = if series_ids.is_empty() {
             HashMap::new()
         } else {
-            let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+            let mut qb = QueryBuilder::new(
                 r#"SELECT ci."SeriesId", COUNT(*) FROM "BaseItems" ci WHERE ci."Type" = "#,
             );
             qb.push_bind(episode_type)
@@ -2317,6 +2409,41 @@ impl FerrofinItemRepository {
         Ok(episode_counts)
     }
 
+    /// Which of [`ScopedLibraries`] a by-name request counts the items of: `parents` are the
+    /// ids it names, none for all its user may see, and `top_parents` what they came to.
+    async fn scoped_libraries(
+        &self,
+        parents: &[String],
+        top_parents: &[String],
+    ) -> Result<ScopedLibraries, ServiceError> {
+        if top_parents.is_empty() {
+            return Ok(ScopedLibraries::Other);
+        }
+        if !parents.is_empty() {
+            // A library is among its own top parents. A grouped view is not: it stands for
+            // the libraries its user put in it.
+            let is_library = parents.iter().all(|id| top_parents.contains(id));
+            return Ok(if is_library {
+                ScopedLibraries::Named
+            } else {
+                ScopedLibraries::Other
+            });
+        }
+        let set = crate::item_visibility::library_set(&self.db, &self.virtual_paths).await?;
+        let is_whole = set.rows.iter().all(|library| {
+            top_parents.contains(&library.id) || {
+                // One that only links to items is left out of the scope while it is empty.
+                let kind = crate::item_data::stored_collection_type(library.data.as_deref());
+                crate::item_visibility::linked_kind(kind.as_deref()).is_some()
+            }
+        });
+        Ok(if is_whole {
+            ScopedLibraries::All
+        } else {
+            ScopedLibraries::Other
+        })
+    }
+
     /// Resolves the by-name items of `kind` to [`ItemWithCounts`], counting the
     /// content items that reference each via `ItemValues` of the given types
     /// (port of C# `GetItemValues`).
@@ -2335,6 +2462,7 @@ impl FerrofinItemRepository {
         return_type: BaseItemKind,
         filter: &InternalItemsQuery,
     ) -> Result<QueryResult<ItemWithCounts>, ServiceError> {
+        let parents = to_guid_strings(&filter.ancestor_ids);
         let rewritten = self.top_parent_or_ancestor_scope(filter).await?;
         let filter = rewritten.as_ref().unwrap_or(filter);
         // Every kind the six callers pass (`Genre`, `MusicGenre`, `Studio`,
@@ -2398,23 +2526,13 @@ impl FerrofinItemRepository {
         .await?;
         let filter = scoped.as_ref().unwrap_or(filter);
         let top_parents = to_guid_strings(&filter.top_parent_ids);
+        let libraries = self.scoped_libraries(&parents, &top_parents).await?;
 
         // v12 assigns `TotalRecordCount = representativeIds.Count` whenever
         // `EnableTotalRecordCount` (`ByName.cs:227-230`), with or without a
         // `Limit`; 10.11.8's "no limit → no total" rule
         // (`BaseItemRepository.cs:1255-1258` there) is gone.
         let want_total = filter.enable_total_record_count;
-        // Two levels, because the representative collapse sits BETWEEN the
-        // filtered row set and the ordering/paging (see `push_representative_rank`).
-        // The outer level is where `COUNT(*) OVER()` belongs: run in the inner
-        // one it would count the rows BEFORE the collapse, i.e. report a total
-        // larger than the number of rows any amount of paging could ever return.
-        let mut select = String::from(r"SELECT bi.*");
-        if want_total {
-            select.push_str(r#", COUNT(*) OVER() AS "total_count""#);
-        }
-        select.push_str(r" FROM (SELECT bi.*");
-        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(select);
         let scope = ByNameScope {
             filter,
             type_ints: &type_ints,
@@ -2423,62 +2541,10 @@ impl FerrofinItemRepository {
             media_types: &media_types,
             ancestors: &ancestors,
             top_parents: &top_parents,
+            libraries,
         };
         let outer = by_name_outer_filter(filter);
-        push_representative_rank(&mut qb, return_type, &top_parents);
-        // The C# outer filter is **two** clauses — `.Where(e => e.Type ==
-        // returnType)` and the `ItemValuesMap … .Any()` semijoin
-        // (`ByName.cs:166-175`). Both are load-bearing: `CleanName` is the
-        // only link on an adopted database (where `ItemValues.ItemValueId` is
-        // a synthetic guid matching no item), and `Type` is what keeps the
-        // answer to *this* browse — without it a Movie named "Drama" is
-        // returned by `/Genres` beside the real genre, and `/Genres` and
-        // `/MusicGenres`, which query the same `ItemValueType`, stop being
-        // distinguishable. It is also the leading column of
-        // `IX_BaseItems_Type_CleanName`, so constraining it keeps this
-        // an index seek instead of a scan of every item.
-        qb.push(r#" FROM "BaseItems" AS bi WHERE bi."Type" = "#)
-            .push_bind(return_type.to_owned());
-        push_value_exists(&mut qb, &scope, InnerScope::Page);
-        append_by_name_filters(&mut qb, filter, &outer);
-        qb.push(r#") AS bi WHERE bi."rep_rank" = 1"#);
-        // C# `GetItemValues` runs the same `ApplyOrder(query, filter, context)`
-        // the main browse does, so the caller's `sortBy`/`sortOrder` apply and
-        // the no-`sortBy` default is `OrderBy(e => e.SortName)` — not `Name` —
-        // or, with a `searchTerm`, the relevance rank alone.
-        // It runs on the COLLAPSED set (`ApplyOrder` is applied to the query
-        // over `representativeIds`, ByName.cs:232-236), which is why it is
-        // pushed at this level and not inside the derived table. Every
-        // expression `append_order_by` emits is `bi."<column>"`, and the
-        // derived table is aliased `bi` and carries `bi.*`, so they still
-        // resolve.
-        crate::translate_query::append_order_by(&mut qb, filter);
-        // Then `Id`, last. `GetItemValues` loads the page through
-        // `ApplyNavigations` over `AsSingleQuery()` (`ByName.cs:269-283`), and
-        // EF Core orders single-query collection includes by the principal key
-        // after the caller's ordering. Jellyfin 12.4's statement for
-        // `/Artists?searchTerm=…` ends `ORDER BY "b1"."c", "b1"."Id", …`, and
-        // with no search `ORDER BY "b1"."SortName", "b1"."Id", …`. So rows
-        // that tie on every key come back by `Id`, never in the order the
-        // representative window yields them. Upstream picks a full page's
-        // rows by the caller's keys alone, so which tied rows reach a page cut
-        // is engine-defined there; taking them by `Id` too is one valid
-        // instance of that. No index can serve this `ORDER BY` (it sorts a
-        // derived table that holds a window function), so the extra key
-        // changes no plan.
-        qb.push(r#", bi."Id" ASC"#);
-        if let Some(limit) = filter.limit {
-            // A literal, as in `translate_query`'s `append_paging`.
-            qb.push(" LIMIT ").push(limit);
-            let offset = filter.start_index.unwrap_or(0);
-            if offset > 0 {
-                qb.push(" OFFSET ").push_bind(i64::from(offset));
-            }
-        } else if let Some(offset) = filter.start_index.filter(|o| *o > 0) {
-            qb.push(" LIMIT -1 OFFSET ").push_bind(i64::from(offset));
-        }
-
-        let rows = qb
+        let rows = by_name_page_statement(&scope, return_type, &outer)
             .build_query_as::<ByNameRow>()
             .fetch_all(self.db.pool())
             .await
@@ -2549,7 +2615,7 @@ impl FerrofinItemRepository {
         // SQLite's variable cap. Each name's counts are computed entirely within
         // its own chunk (the grouping key is the name), so merging is exact.
         let mut counts = HashMap::new();
-        for chunk in page_clean_names.chunks(ferrofin_db::PADDED_LIST_MAX) {
+        for chunk in page_clean_names.chunks(self.db.backend().list_max()) {
             counts.extend(
                 self.item_counts_by_clean_name(scope, value_types, chunk)
                     .await?,
@@ -2570,6 +2636,81 @@ struct ByNameRow {
     total_count: i64,
 }
 
+/// The statement behind a page of [`FerrofinItemRepository::item_values_with_counts`]: the
+/// by-name rows of `return_type` that `outer` matches ([`by_name_outer_filter`]) and that an
+/// item of `scope` carries, each with the count of all of them when that is asked for.
+fn by_name_page_statement(
+    scope: &ByNameScope<'_>,
+    return_type: &str,
+    outer: &InternalItemsQuery,
+) -> QueryBuilder<'static> {
+    let filter = scope.filter;
+    // Two levels, because the representative collapse sits BETWEEN the
+    // filtered row set and the ordering/paging (see `push_representative_rank`).
+    // The outer level is where `COUNT(*) OVER()` belongs: run in the inner
+    // one it would count the rows BEFORE the collapse, i.e. report a total
+    // larger than the number of rows any amount of paging could ever return.
+    let mut select = String::from(r"SELECT bi.*");
+    if filter.enable_total_record_count {
+        select.push_str(r#", COUNT(*) OVER() AS "total_count""#);
+    }
+    select.push_str(r" FROM (SELECT bi.*");
+    let mut qb = QueryBuilder::new(select);
+    push_representative_rank(&mut qb, return_type, scope.top_parents);
+    // The C# outer filter is **two** clauses — `.Where(e => e.Type ==
+    // returnType)` and the `ItemValuesMap … .Any()` semijoin
+    // (`ByName.cs:166-175`). Both are load-bearing: `CleanName` is the
+    // only link on an adopted database (where `ItemValues.ItemValueId` is
+    // a synthetic guid matching no item), and `Type` is what keeps the
+    // answer to *this* browse — without it a Movie named "Drama" is
+    // returned by `/Genres` beside the real genre, and `/Genres` and
+    // `/MusicGenres`, which query the same `ItemValueType`, stop being
+    // distinguishable. It is also the leading column of
+    // `IX_BaseItems_Type_CleanName`, so constraining it keeps this
+    // an index seek instead of a scan of every item.
+    qb.push(r#" FROM "BaseItems" AS bi WHERE bi."Type" = "#)
+        .push_bind(return_type.to_owned());
+    push_value_exists(&mut qb, scope, InnerScope::Page);
+    append_by_name_filters(&mut qb, filter, outer);
+    qb.push(r#") AS bi WHERE bi."rep_rank" = 1"#);
+    // C# `GetItemValues` runs the same `ApplyOrder(query, filter, context)`
+    // the main browse does, so the caller's `sortBy`/`sortOrder` apply and
+    // the no-`sortBy` default is `OrderBy(e => e.SortName)` — not `Name` —
+    // or, with a `searchTerm`, the relevance rank alone.
+    // It runs on the COLLAPSED set (`ApplyOrder` is applied to the query
+    // over `representativeIds`, ByName.cs:232-236), which is why it is
+    // pushed at this level and not inside the derived table. Every
+    // expression `append_order_by` emits is `bi."<column>"`, and the
+    // derived table is aliased `bi` and carries `bi.*`, so they still
+    // resolve.
+    crate::translate_query::append_order_by(&mut qb, filter);
+    // Then `Id`, last. `GetItemValues` loads the page through
+    // `ApplyNavigations` over `AsSingleQuery()` (`ByName.cs:269-283`), and
+    // EF Core orders single-query collection includes by the principal key
+    // after the caller's ordering. Jellyfin 12.4's statement for
+    // `/Artists?searchTerm=…` ends `ORDER BY "b1"."c", "b1"."Id", …`, and
+    // with no search `ORDER BY "b1"."SortName", "b1"."Id", …`. So rows
+    // that tie on every key come back by `Id`, never in the order the
+    // representative window yields them. Upstream picks a full page's
+    // rows by the caller's keys alone, so which tied rows reach a page cut
+    // is engine-defined there; taking them by `Id` too is one valid
+    // instance of that. No index can serve this `ORDER BY` (it sorts a
+    // derived table that holds a window function), so the extra key
+    // changes no plan.
+    qb.push(r#", bi."Id" ASC"#);
+    if let Some(limit) = filter.limit {
+        // A literal, as in `translate_query`'s `append_paging`.
+        qb.push(" LIMIT ").push(limit);
+        let offset = filter.start_index.unwrap_or(0);
+        if offset > 0 {
+            qb.push(" OFFSET ").push_bind(i64::from(offset));
+        }
+    } else if let Some(offset) = filter.start_index.filter(|o| *o > 0) {
+        qb.push(" LIMIT -1 OFFSET ").push_bind(i64::from(offset));
+    }
+    qb
+}
+
 /// Narrows one aggregate count to the `i32` the DTO field is.
 fn clamp_count(n: i64) -> i32 {
     i32::try_from(n).unwrap_or(i32::MAX)
@@ -2588,7 +2729,7 @@ fn clamp_count(n: i64) -> i32 {
 /// `(Type, CleanValue)`, then the map's primary key and the content row's.
 /// Shared by the page query and the total-count query so their WHERE stays
 /// identical.
-fn push_value_exists(qb: &mut QueryBuilder<Sqlite>, scope: &ByNameScope<'_>, inner: InnerScope) {
+fn push_value_exists(qb: &mut QueryBuilder<'_>, scope: &ByNameScope<'_>, inner: InnerScope) {
     qb.push(
         r#" AND EXISTS (SELECT 1 FROM "ItemValues" iv
            JOIN "ItemValuesMap" ivm ON ivm."ItemValueId" = iv."ItemValueId"
@@ -2597,18 +2738,28 @@ fn push_value_exists(qb: &mut QueryBuilder<Sqlite>, scope: &ByNameScope<'_>, inn
     );
     push_in_list(qb, r#"iv."Type""#, scope.type_ints);
     push_content_scope(qb, scope, inner);
-    qb.push(")");
+    // On the whole server nearly every name has an item, found at once when each name is
+    // tested by itself. SQLite always does that. PostgreSQL turns the `EXISTS` into a join
+    // that reads the items of every name first, unless it has an `OFFSET`. SQLite takes one
+    // only after a `LIMIT`; together they change nothing.
+    //
+    // For a part of the server's items the choice stays PostgreSQL's: a name without such an
+    // item costs all its other items.
+    let is_unfiltered = scope.content_type_names.is_none()
+        && scope.exclude_type_names.is_empty()
+        && scope.media_types.is_empty()
+        && !crate::translate_query::has_parental_restrictions(scope.filter);
+    qb.push(match scope.libraries {
+        ScopedLibraries::All if is_unfiltered => " LIMIT -1 OFFSET 0)",
+        _ => ")",
+    });
 }
 
 /// Pushes the `FROM` of a value-links statement (v12 `valueLinks`,
 /// `ByName.cs:314-317`): the `ItemValues` rows of `scope.type_ints` whose
 /// `CleanValue` is one of `clean_names`, joined to the content rows (`ci`)
 /// that carry them. Ends inside the `WHERE`, ready for more `AND` terms.
-fn push_value_links(
-    qb: &mut QueryBuilder<Sqlite>,
-    scope: &ByNameScope<'_>,
-    clean_names: &[String],
-) {
+fn push_value_links(qb: &mut QueryBuilder<'_>, scope: &ByNameScope<'_>, clean_names: &[String]) {
     qb.push(
         r#""ItemValues" iv
            JOIN "ItemValuesMap" ivm ON ivm."ItemValueId" = iv."ItemValueId"
@@ -2624,8 +2775,8 @@ fn push_value_links(
 /// `(CleanValue, Type, SeriesId)`, the in-scope items carrying one of
 /// `clean_names`, counted distinct, so an item linked to one clean name through
 /// two value rows (two spellings, or Artist and AlbumArtist) counts once.
-fn raw_counts_statement(scope: &ByNameScope<'_>, clean_names: &[String]) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+fn raw_counts_statement(scope: &ByNameScope<'_>, clean_names: &[String]) -> QueryBuilder<'static> {
+    let mut qb = QueryBuilder::new(
         r#"SELECT iv."CleanValue", ci."Type", ci."SeriesId", COUNT(DISTINCT ci."Id") FROM "#,
     );
     push_value_links(&mut qb, scope, clean_names);
@@ -2652,8 +2803,8 @@ fn raw_counts_statement(scope: &ByNameScope<'_>, clean_names: &[String]) -> Quer
 fn tagged_series_statement(
     scope: &ByNameScope<'_>,
     clean_names: &[String],
-) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+) -> QueryBuilder<'static> {
+    let mut qb = QueryBuilder::new(
         r#"SELECT iv."CleanValue", ci."Id" FROM "BaseItems" ci
            CROSS JOIN "ItemValuesMap" ivm ON ivm."ItemId" = ci."Id"
            CROSS JOIN "ItemValues" iv ON iv."ItemValueId" = ivm."ItemValueId"
@@ -2688,7 +2839,7 @@ enum InnerScope {
 /// primary is in the same library, no owned non-extras (v12.2
 /// `TranslateQuery.cs:798-811`).
 #[allow(clippy::too_many_lines)] // one predicate per C# field, kept in the C# order
-fn push_content_scope(qb: &mut QueryBuilder<Sqlite>, scope: &ByNameScope<'_>, inner: InnerScope) {
+fn push_content_scope(qb: &mut QueryBuilder<'_>, scope: &ByNameScope<'_>, inner: InnerScope) {
     crate::translate_query::append_parental_restrictions(qb, scope.filter, "ci");
     let ByNameScope {
         filter,
@@ -2697,6 +2848,7 @@ fn push_content_scope(qb: &mut QueryBuilder<Sqlite>, scope: &ByNameScope<'_>, in
         media_types,
         ancestors,
         top_parents,
+        libraries,
         ..
     } = scope;
     // The kinds, as `TranslateQuery` filters them (v12.2
@@ -2844,9 +2996,20 @@ fn push_content_scope(qb: &mut QueryBuilder<Sqlite>, scope: &ByNameScope<'_>, in
     // `IX_BaseItems_TopParentId_Id` as a cheap seek and drives the join from
     // `ci`, walking the whole library per value (the 927 ms above). Pinned,
     // the predicate is a filter on the row the primary key already fetched.
+    //
+    // The libraries a request names stand in the text. PostgreSQL can plan a statement once for
+    // all its binds, and only a plan for these libraries can tell whether to start from
+    // their few items or from the names. The ids are UUIDs, so nothing in them ends the
+    // literal.
     if !top_parents.is_empty() {
+        let is_named = matches!(libraries, ScopedLibraries::Named);
         qb.push(" AND ");
-        push_in_list(qb, r#"+ci."TopParentId""#, top_parents);
+        if is_named && top_parents.iter().all(|id| Uuid::parse_str(id).is_ok()) {
+            let ids = top_parents.join("', '");
+            qb.push(format!(r#"+ci."TopParentId" IN ('{ids}')"#));
+        } else {
+            push_in_list(qb, r#"+ci."TopParentId""#, top_parents);
+        }
     }
 }
 
@@ -2876,6 +3039,20 @@ struct ByNameScope<'a> {
     ancestors: &'a [String],
     /// The user's libraries (`AddUserToQuery`), empty when unconfined.
     top_parents: &'a [String],
+    /// Which libraries those are.
+    libraries: ScopedLibraries,
+}
+
+/// Which libraries a by-name query counts the items of. Its answer is the same with any of
+/// these; PostgreSQL's plan is not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScopedLibraries {
+    /// Those the request names, and no user's choice of them.
+    Named,
+    /// All of the server's.
+    All,
+    /// Some that the request does not name, or no libraries at all.
+    Other,
 }
 
 /// The representative-selection window — the port of `GetItemValues`'s
@@ -2911,11 +3088,7 @@ struct ByNameScope<'a> {
 /// `MIN(Id)` is expressed as `ROW_NUMBER() ... ORDER BY bi."Id"` so the chosen
 /// row's own columns come back with it; ids are stored as the uppercase
 /// hyphenated GUID text, so the ordering is the text ordering of that form.
-fn push_representative_rank(
-    qb: &mut QueryBuilder<Sqlite>,
-    return_type: &str,
-    top_parents: &[String],
-) {
+fn push_representative_rank(qb: &mut QueryBuilder<'_>, return_type: &str, top_parents: &[String]) {
     qb.push(r#", ROW_NUMBER() OVER (PARTITION BY bi."PresentationUniqueKey" ORDER BY "#);
     // `isMusicArtist` arm (ByName.cs:215-222): an artist that exists in a
     // library the caller can reach outranks the same artist's folder in one
@@ -2984,8 +3157,8 @@ pub(crate) async fn physical_folders_by_view(
     let mut by_view = HashMap::new();
     // Chunked: a count batch passes a whole unpaged page, which can exceed
     // SQLite's bind limit.
-    for chunk in ids.chunks(ferrofin_db::PADDED_LIST_MAX) {
-        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+    for chunk in ids.chunks(db.backend().list_max()) {
+        let mut qb = QueryBuilder::new(
             // `+"Type"`: the id list is the selective side; see `append_type_filters`.
             r#"SELECT "Id", "Data" FROM "BaseItems" WHERE "Data" IS NOT NULL AND +"Type" = "#,
         );
@@ -3045,7 +3218,7 @@ pub(crate) async fn library_ids(db: &Database) -> Result<Vec<String>, ServiceErr
     let Some(collection_folder) = stored_type_name(BaseItemKind::CollectionFolder) else {
         return Ok(Vec::new());
     };
-    sqlx::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "Type" = ?1"#)
+    sql::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "Type" = ?1"#)
         .bind(collection_folder)
         .fetch_all(db.pool())
         .await
@@ -3261,7 +3434,8 @@ const PLAYLIST_ITEMS_SQL: &str = r#"SELECT ch.*,
 /// - `SearchTerm` is `TranslateQuery`'s predicate
 ///   ([`crate::translate_query::push_search_term`] without `provider_search`),
 ///   as v12.4 runs `TranslateQuery` on the outer query (gl-957). Only `GET
-///   /Items` and `GET /Search/Hints` search through `SqlSearchProvider`.
+///   /Items` and `GET /Search/Hints` search through `SqlSearchProvider`
+///   ([`crate::translate_query::build_search_provider_query`]).
 /// - `NameStartsWith`, `NameStartsWithOrGreater` and `NameLessThan` are the
 ///   browse's v12.2 `ApplyNameFilters` ([`append_name_ranges`]): a literal
 ///   `SortName` prefix and full-string comparisons against the lowercased,
@@ -3275,7 +3449,7 @@ const PLAYLIST_ITEMS_SQL: &str = r#"SELECT ch.*,
 /// runs, so it runs through [`append_predicates`] over `outer`, the filter
 /// narrowed to exactly those fields (see [`by_name_outer_filter`]).
 fn append_by_name_filters(
-    qb: &mut QueryBuilder<Sqlite>,
+    qb: &mut QueryBuilder<'_>,
     filter: &InternalItemsQuery,
     outer: &InternalItemsQuery,
 ) {
@@ -3402,7 +3576,7 @@ pub(crate) async fn query_user(
     db: &Database,
     id: Uuid,
 ) -> Result<Option<UserEntity>, ServiceError> {
-    sqlx::query_as(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
+    sql::query_as(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
         .bind(guid_to_db(id))
         .fetch_optional(db.pool())
         .await
@@ -3497,8 +3671,8 @@ async fn scope_to_user_libraries_prepared(
 /// Whether `filter`'s rows can hold a playlist its user may not see, and no one
 /// else checks: a query limited to kinds or leaves that leave `Playlist` out pays
 /// nothing. Named ids stop at their own check (`retain_visible_ids`), a search's
-/// candidates at `ProviderSearch::page` (gl-2223), and a plain
-/// folder's direct children at `Folder.GetChildren`'s.
+/// candidates at [`FerrofinItemRepository::without_hidden_playlists`], and a
+/// plain folder's direct children at `Folder.GetChildren`'s.
 ///
 /// TODO(gl-1127): box sets `BoxSet.IsVisible` hides are still listed.
 fn may_list_playlists(filter: &InternalItemsQuery) -> bool {
@@ -4220,51 +4394,33 @@ impl ItemRepository for FerrofinItemRepository {
             return Ok(Vec::new());
         }
         let clean = crate::text_util::get_clean_value(&raw);
-        if clean.is_empty() {
-            return Ok(Vec::new());
-        }
-        // `ApplyUserAccessFilter`: `SearchQueryAccessFilter.Build`, an
-        // `InternalItemsQuery(user)` with the query's types and by-name items
-        // unless a parent scopes the search, through `ConfigureUserAccess`.
-        let access = match user {
-            Some(user) => {
-                let mut filter = InternalItemsQuery {
-                    include_item_types: query.include_item_types.clone(),
-                    exclude_item_types: query.exclude_item_types.clone(),
-                    include_items_by_name: Some(query.parent_id.is_none_or(|id| id.is_nil())),
-                    ..InternalItemsQuery::default()
-                };
-                filter.set_user(Arc::new(user.clone()));
-                Some(
-                    scope_to_user_libraries(
-                        &self.db,
-                        &self.virtual_paths,
-                        self.visibility().as_deref(),
-                        &self.user_views,
-                        &filter,
-                    )
-                    .await?
-                    .unwrap_or(filter),
-                )
-            }
-            None => None,
-        };
         let limit = query
             .limit
             .unwrap_or(crate::translate_query::DEFAULT_SEARCH_LIMIT);
-        let rows: Vec<(String, i64)> = crate::translate_query::build_search_provider_query(
-            query,
-            &clean,
-            access.as_ref(),
-            limit,
-        )
-        .build_query_as()
-        .fetch_all(self.db.pool())
-        .await
-        .map_err(db_err)?;
+        if clean.is_empty() || limit <= 0 {
+            return Ok(Vec::new());
+        }
+        let access = match user {
+            Some(user) => Some(self.search_access(query, user).await?),
+            None => None,
+        };
+        let mut rows: Vec<(String, i32, bool)> =
+            crate::translate_query::build_search_provider_query(
+                query,
+                &clean,
+                access.as_ref(),
+                limit,
+            )
+            .build_query_as()
+            .fetch_all(self.db.pool())
+            .await
+            .map_err(db_err)?;
+        if let Some(user) = user {
+            rows = self.without_hidden_playlists(user, limit, rows).await?;
+        }
         Ok(rows
             .into_iter()
-            .filter_map(|(id, score)| {
+            .filter_map(|(id, score, _)| {
                 Some(ferrofin_traits::library::SearchResult {
                     item_id: Uuid::parse_str(&id).ok()?,
                     score: f32::from(i16::try_from(score).ok()?),
@@ -4277,7 +4433,7 @@ impl ItemRepository for FerrofinItemRepository {
         if id.is_nil() {
             return Err(ServiceError::invalid_input("item id can't be empty"));
         }
-        let row = sqlx::query_as::<_, BaseItemEntity>(
+        let row = sql::query_as::<BaseItemEntity>(
             r#"SELECT * FROM "BaseItems" WHERE "Id" = ?1 AND "Id" <> ?2"#,
         )
         .bind(guid_to_db(id))
@@ -4294,7 +4450,7 @@ impl ItemRepository for FerrofinItemRepository {
 
     async fn locked_item_ids(&self) -> Result<Vec<Uuid>, ServiceError> {
         let rows: Vec<String> =
-            sqlx::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "IsLocked" = 1"#)
+            sql::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "IsLocked" = 1"#)
                 .fetch_all(self.db.pool())
                 .await
                 .map_err(db_err)?;
@@ -4309,7 +4465,7 @@ impl ItemRepository for FerrofinItemRepository {
         item_id: Uuid,
     ) -> Result<Option<Vec<BaseItemEntity>>, ServiceError> {
         let db_id = guid_to_db(item_id);
-        let rows: Vec<BaseItemEntity> = sqlx::query_as(
+        let rows: Vec<BaseItemEntity> = sql::query_as(
             r#"WITH RECURSIVE chain(id, depth) AS (
                  SELECT ?1, 0
                  UNION ALL
@@ -4479,7 +4635,7 @@ impl ItemRepository for FerrofinItemRepository {
         };
         let resolved = self.resolve_views(&scope).await?;
         let scope = resolved.as_ref().unwrap_or(&scope);
-        let mut builder = crate::translate_query::build_folder_children_query(
+        let builder = crate::translate_query::build_folder_children_query(
             scope.parent_id,
             &scope.parent_physical_folder_ids,
             query.user.is_some(),
@@ -4578,7 +4734,7 @@ impl ItemRepository for FerrofinItemRepository {
         // ancestor fallback's inner subquery. The rows come back already
         // "grouped" — an album carries no `LatestItemsIndexContainer`, so
         // the caller's grouping pass is a no-op over them.
-        let mut qb = build_latest_music_albums_query(filter);
+        let qb = build_latest_music_albums_query(filter);
         qb.build_query_as::<BaseItemEntity>()
             .fetch_all(self.db.pool())
             .await
@@ -4587,12 +4743,11 @@ impl ItemRepository for FerrofinItemRepository {
     }
 
     async fn item_exists(&self, id: Uuid) -> Result<bool, ServiceError> {
-        let exists: Option<i64> =
-            sqlx::query_scalar(r#"SELECT 1 FROM "BaseItems" WHERE "Id" = ?1"#)
-                .bind(guid_to_db(id))
-                .fetch_optional(self.db.pool())
-                .await
-                .map_err(db_err)?;
+        let exists: Option<i32> = sql::query_scalar(r#"SELECT 1 FROM "BaseItems" WHERE "Id" = ?1"#)
+            .bind(guid_to_db(id))
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(db_err)?;
         Ok(exists.is_some())
     }
 
@@ -4612,8 +4767,11 @@ impl ItemRepository for FerrofinItemRepository {
         if primary_id.is_nil() {
             return Ok(Vec::new());
         }
-        let rows = sqlx::query_as::<_, BaseItemEntity>(
-            r#"SELECT * FROM "BaseItems" WHERE "PrimaryVersionId" = ?1 AND "Id" <> ?2"#,
+        let rows = sql::query_as::<BaseItemEntity>(
+            // SQLite's index gives the rows in the order they were added
+            // unasked; on PostgreSQL an edited one would move to the end.
+            r#"SELECT * FROM "BaseItems" WHERE "PrimaryVersionId" = ?1 AND "Id" <> ?2
+               ORDER BY rowid"#,
         )
         .bind(guid_to_db(primary_id))
         .bind(PLACEHOLDER_ID)
@@ -4627,7 +4785,7 @@ impl ItemRepository for FerrofinItemRepository {
         // `IX_LinkedChildren_ParentId_ChildType` for the rows, a
         // `PrimaryVersionId` scan for the pointers (as
         // `get_items_by_primary_version`).
-        let ids: Vec<String> = sqlx::query_scalar(
+        let ids: Vec<String> = sql::query_scalar(
             r#"SELECT "ChildId" FROM "LinkedChildren" WHERE "ParentId" = ?1 AND "ChildType" = 3
                UNION
                SELECT b."Id" FROM "BaseItems" b
@@ -4642,10 +4800,13 @@ impl ItemRepository for FerrofinItemRepository {
         .fetch_all(self.db.pool())
         .await
         .map_err(db_err)?;
-        Ok(ids
+        let mut ids: Vec<Uuid> = ids
             .iter()
             .filter_map(|id| Uuid::parse_str(id).ok())
-            .collect())
+            .collect();
+        // As SQLite's `UNION` returns them; PostgreSQL's gives no order.
+        ids.sort_unstable();
+        Ok(ids)
     }
 
     async fn get_items_by_primary_version_batch(
@@ -4653,14 +4814,15 @@ impl ItemRepository for FerrofinItemRepository {
         primary_ids: &[Uuid],
     ) -> Result<HashMap<Uuid, Vec<BaseItemEntity>>, ServiceError> {
         let mut map: HashMap<Uuid, Vec<BaseItemEntity>> = HashMap::new();
-        for chunk in ferrofin_db::padded_in_chunks(primary_ids) {
+        for chunk in ferrofin_db::padded_in_chunks(primary_ids, self.db.backend().list_max()) {
             let sql = format!(
                 r#"SELECT * FROM "BaseItems"
-                   WHERE "PrimaryVersionId" IN ({}) AND "Id" <> ?{}"#,
+                   WHERE "PrimaryVersionId" IN ({}) AND "Id" <> ?{}
+                   ORDER BY "PrimaryVersionId", rowid"#,
                 placeholders(chunk.len()),
                 chunk.len() + 1
             );
-            let mut query = sqlx::query_as::<_, BaseItemEntity>(sqlx::AssertSqlSafe(sql));
+            let mut query = sql::query_as::<BaseItemEntity>(sql::AssertSqlSafe(sql));
             for id in chunk {
                 query = query.bind(guid_to_db(*id));
             }
@@ -4697,7 +4859,7 @@ impl ItemRepository for FerrofinItemRepository {
         &self,
         provider_key: &str,
     ) -> Result<Vec<(Uuid, String)>, ServiceError> {
-        let rows: Vec<(String, String)> = sqlx::query_as(
+        let rows: Vec<(String, String)> = sql::query_as(
             r#"SELECT "ItemId", "ProviderValue" FROM "BaseItemProviders"
                WHERE "ProviderId" = ?1 COLLATE NOCASE"#,
         )
@@ -4714,7 +4876,7 @@ impl ItemRepository for FerrofinItemRepository {
     async fn get_image_infos(&self, item_id: Uuid) -> Result<Vec<ItemImageInfo>, ServiceError> {
         // Within each type use insertion order, as BaseItem.ImageInfos does.
         // Random GUID order changes a newly appended backdrop's public index.
-        let rows = sqlx::query_as::<_, BaseItemImageInfoEntity>(
+        let rows = sql::query_as::<BaseItemImageInfoEntity>(
             r#"SELECT * FROM "BaseItemImageInfos" WHERE "ItemId" = ?1
                 ORDER BY "ImageType", rowid"#,
         )
@@ -4734,9 +4896,9 @@ impl ItemRepository for FerrofinItemRepository {
     ) -> Result<std::collections::HashMap<Uuid, Vec<ItemImageInfo>>, ServiceError> {
         let mut map: std::collections::HashMap<Uuid, Vec<ItemImageInfo>> =
             std::collections::HashMap::with_capacity(item_ids.len());
-        for chunk in ferrofin_db::padded_in_chunks(item_ids) {
+        for chunk in ferrofin_db::padded_in_chunks(item_ids, self.db.backend().list_max()) {
             let placeholders = ferrofin_db::numbered_placeholders(1..=chunk.len());
-            let mut query = sqlx::query_as::<_, BaseItemImageInfoEntity>(sqlx::AssertSqlSafe(
+            let mut query = sql::query_as::<BaseItemImageInfoEntity>(sql::AssertSqlSafe(
                 images_of_items_sql(&placeholders),
             ));
             for id in chunk {
@@ -4770,7 +4932,7 @@ impl ItemRepository for FerrofinItemRepository {
             is_live_tv: bool,
         }
         // The image read of `get_image_infos`, plus the owner by primary key.
-        let rows = sqlx::query_as::<_, Row>(
+        let rows = sql::query_as::<Row>(
             r#"SELECT ii.*, bi."Type" = ?2 AS "IsPhoto",
                     CASE WHEN bi."Type" = ?2 THEN bi."Data" END AS "PhotoData",
                     bi."Type" IN (?3, ?4) AS "IsLiveTv"
@@ -4828,7 +4990,7 @@ impl ItemRepository for FerrofinItemRepository {
         // get_image_infos exposes, so the caller's 0-based indices address the
         // same images the read side does.
         let disc = image_type_to_disc(image_type);
-        let rows = sqlx::query_as::<_, Row>(
+        let rows = sql::query_as::<Row>(
             r#"SELECT ii.*, bi."Type" IN (?3, ?4) AS "IsLiveTv"
                 FROM "BaseItemImageInfos" ii
                 JOIN "BaseItems" bi ON bi."Id" = ii."ItemId"
@@ -4893,10 +5055,10 @@ impl ItemRepository for FerrofinItemRepository {
         // their paths — and then clears the cached dimensions and re-reads each
         // modified time from its file.
         let modified = swap_image_files_dated(path1, path2).await?;
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         for (row, modified) in [(first, modified.0), (second, modified.1)] {
             // The blur hash described the old content, so it goes too.
-            sqlx::query(
+            sql::query(
                 r#"UPDATE "BaseItemImageInfos"
                     SET "Width" = 0, "Height" = 0, "Blurhash" = NULL, "DateModified" = ?2
                     WHERE "Id" = ?1"#,
@@ -5023,12 +5185,12 @@ impl ItemRepository for FerrofinItemRepository {
         let scoped = self.resolve_views(&narrowed).await?;
         let filter = scoped.as_ref().unwrap_or(&narrowed);
         // Map disc -> type so the rows sort back into per-type lists.
-        let by_disc: std::collections::HashMap<i64, MediaStreamType> = stream_types
+        let by_disc: std::collections::HashMap<i32, MediaStreamType> = stream_types
             .iter()
-            .map(|&t| (i64::from(media_stream_type_disc(t)), t))
+            .map(|&t| (media_stream_type_disc(t), t))
             .collect();
-        let mut qb = stream_languages_statement(filter, by_disc.keys().copied());
-        let rows: Vec<(i64, String)> = qb
+        let qb = stream_languages_statement(filter, by_disc.keys().copied());
+        let rows: Vec<(i32, String)> = qb
             .build_query_as()
             .fetch_all(self.db.pool())
             .await
@@ -5125,13 +5287,11 @@ impl ItemRepository for FerrofinItemRepository {
         } else {
             None
         };
-        let all_played: i64 =
-            crate::translate_query::build_is_played_query(id, descendants.as_ref(), &user.id)
-                .build_query_scalar()
-                .fetch_one(self.db.pool())
-                .await
-                .map_err(db_err)?;
-        Ok(all_played != 0)
+        crate::translate_query::build_is_played_query(id, descendants.as_ref(), &user.id)
+            .build_query_scalar()
+            .fetch_one(self.db.pool())
+            .await
+            .map_err(db_err)
     }
 
     async fn get_playlist_items_with_access(
@@ -5141,7 +5301,7 @@ impl ItemRepository for FerrofinItemRepository {
         child_type: i32,
     ) -> Result<PlaylistItemsWithAccess, ServiceError> {
         use futures_util::TryStreamExt;
-        let mut rows = sqlx::query(PLAYLIST_ITEMS_SQL)
+        let mut rows = sql::query(PLAYLIST_ITEMS_SQL)
             .bind(guid_to_db(playlist_id))
             .bind(guid_to_db(user_id))
             .bind(i64::from(child_type))
@@ -5167,7 +5327,7 @@ impl ItemRepository for FerrofinItemRepository {
             } else {
                 // An unknown member has no entry, as `ResolveLinkedChildren`
                 // drops an item `GetItemById` cannot read.
-                let Some(item) = self.mapped(BaseItemEntity::from_row(&row).map_err(db_err)?)
+                let Some(item) = self.mapped(row.decode::<BaseItemEntity>().map_err(db_err)?)
                 else {
                     continue;
                 };
@@ -5199,7 +5359,7 @@ impl ParentalRestrictions for FerrofinItemRepository {
 
     fn push_restrictions(
         &self,
-        qb: &mut QueryBuilder<Sqlite>,
+        qb: &mut QueryBuilder<'_>,
         query: &InternalItemsQuery,
         alias: &str,
     ) {
@@ -5219,9 +5379,9 @@ impl ParentalRestrictions for FerrofinItemRepository {
 /// BINARY comparison, as EF's `Distinct()` is.
 fn stream_languages_statement(
     filter: &InternalItemsQuery,
-    discs: impl IntoIterator<Item = i64>,
-) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+    discs: impl IntoIterator<Item = i32>,
+) -> QueryBuilder<'static> {
+    let mut qb = QueryBuilder::new(
         r#"SELECT DISTINCT ms."StreamType",
              CASE WHEN ms."Language" IS NULL OR ms."Language" = '' THEN 'und'
                   ELSE ms."Language" END
@@ -5338,14 +5498,14 @@ impl FerrofinItemRepository {
                     .await?,
             ));
         }
-        let rows: Vec<(i64, String)> = genres_and_tags_statement(filter)
+        let rows: Vec<(i32, String)> = genres_and_tags_statement(filter)
             .build_query_as()
             .fetch_all(self.db.pool())
             .await
             .map_err(db_err)?;
         // Each type's rows are already in its own order; the statement reads
         // no type but these two.
-        let genre = i64::from(i32::from(ItemValueType::Genre));
+        let genre = i32::from(ItemValueType::Genre);
         let (genres, tags): (Vec<_>, Vec<_>) = rows.into_iter().partition(|(t, _)| *t == genre);
         Ok((
             genres.into_iter().map(|(_, value)| value).collect(),
@@ -5371,8 +5531,8 @@ impl FerrofinItemRepository {
 }
 
 /// The statement [`FerrofinItemRepository::distinct_years`] runs.
-fn years_statement(filter: &InternalItemsQuery) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+fn years_statement(filter: &InternalItemsQuery) -> QueryBuilder<'static> {
+    let mut qb = QueryBuilder::new(
         r#"SELECT DISTINCT bi."ProductionYear" FROM "BaseItems" AS bi WHERE bi."Id" <> "#,
     );
     qb.push_bind(PLACEHOLDER_ID);
@@ -5389,8 +5549,8 @@ fn years_statement(filter: &InternalItemsQuery) -> QueryBuilder<Sqlite> {
 /// matches, one walk of them where a year and a rating statement walked them
 /// twice. `years_and_ratings_statement_reads_items_once_like_the_year_statement`
 /// pins it.
-fn years_and_ratings_statement(filter: &InternalItemsQuery) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+fn years_and_ratings_statement(filter: &InternalItemsQuery) -> QueryBuilder<'static> {
+    let mut qb = QueryBuilder::new(
         r#"SELECT DISTINCT bi."ProductionYear", bi."OfficialRating"
            FROM "BaseItems" AS bi WHERE bi."Id" <> "#,
     );
@@ -5414,8 +5574,8 @@ fn years_and_ratings_statement(filter: &InternalItemsQuery) -> QueryBuilder<Sqli
 fn item_values_statement(
     filter: &InternalItemsQuery,
     value_type: ItemValueType,
-) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+) -> QueryBuilder<'static> {
+    let mut qb = QueryBuilder::new(
         r#"SELECT MIN(iv."Value") FROM "ItemValues" AS iv
            CROSS JOIN "ItemValuesMap" ivm ON ivm."ItemValueId" = iv."ItemValueId"
            CROSS JOIN "BaseItems" AS bi ON bi."Id" = ivm."ItemId"
@@ -5445,8 +5605,8 @@ fn item_values_statement(
 /// 25,607 against 536,316). `filter` has no ancestor scope (see
 /// [`FerrofinItemRepository::distinct_genres_and_tags`]).
 /// `genres_and_tags_statement_walks_items_then_map_then_values` pins it.
-fn genres_and_tags_statement(filter: &InternalItemsQuery) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+fn genres_and_tags_statement(filter: &InternalItemsQuery) -> QueryBuilder<'static> {
+    let mut qb = QueryBuilder::new(
         r#"SELECT iv."Type", MIN(iv."Value") FROM "BaseItems" AS bi
            CROSS JOIN "ItemValuesMap" ivm ON ivm."ItemId" = bi."Id"
            CROSS JOIN "ItemValues" AS iv ON iv."ItemValueId" = ivm."ItemValueId"
@@ -5475,8 +5635,8 @@ fn item_value_names_statement(
     types: &[ItemValueType],
     with: &[&str],
     exclude: &[&str],
-) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> =
+) -> QueryBuilder<'static> {
+    let mut qb =
         QueryBuilder::new(r#"SELECT MIN(iv."Value") FROM "ItemValues" AS iv WHERE iv."Type" IN ("#);
     let mut sep = qb.separated(", ");
     for t in types {
@@ -5532,15 +5692,19 @@ pub(crate) async fn select_item_rows(
 /// [`select_item_rows`] on a given connection — inside a transaction, the
 /// owned-video copy reads what it is about to write.
 pub(crate) async fn select_item_rows_on(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     column: &str,
     ids: &[Uuid],
 ) -> Result<Vec<BaseItemEntity>, ServiceError> {
     let mut rows = Vec::new();
-    for chunk in ferrofin_db::padded_in_chunks(ids) {
+    for chunk in ferrofin_db::padded_in_chunks(ids, conn.backend().list_max()) {
         let marks = ferrofin_db::numbered_placeholders(1..=chunk.len());
-        let sql = format!(r#"SELECT * FROM "BaseItems" WHERE {column} IN ({marks})"#);
-        let mut query = sqlx::query_as::<_, BaseItemEntity>(sqlx::AssertSqlSafe(sql));
+        // The rows of one value in the order they were added, as the column's
+        // index yields them.
+        let sql = format!(
+            r#"SELECT * FROM "BaseItems" WHERE {column} IN ({marks}) ORDER BY {column}, rowid"#
+        );
+        let mut query = sql::query_as::<BaseItemEntity>(sql::AssertSqlSafe(sql));
         for id in chunk {
             query = query.bind(guid_to_db(*id));
         }
@@ -5561,14 +5725,16 @@ struct FlaggedRow {
 /// The statement [`rows_by_primary_flagged`] runs over `n` primary ids: the
 /// rows pointing at them (never the placeholder row, never one pointing at
 /// itself), each with whether a row points at IT — an `EXISTS` the partial
-/// `IX_BaseItems_PrimaryVersionId` answers by one seek per row.
+/// `IX_BaseItems_PrimaryVersionId` answers by one seek per row. A primary's
+/// rows come in the order they were added, which that index yields too.
 pub(crate) fn rows_by_primary_flagged_sql(n: usize) -> String {
     format!(
         r#"SELECT b.*, EXISTS (SELECT 1 FROM "BaseItems" x
                                WHERE x."PrimaryVersionId" = b."Id" AND x."Id" <> b."Id")
                    AS "HasVersions"
            FROM "BaseItems" b
-           WHERE b."PrimaryVersionId" IN ({}) AND b."Id" <> ?{} AND b."Id" <> b."PrimaryVersionId""#,
+           WHERE b."PrimaryVersionId" IN ({}) AND b."Id" <> ?{} AND b."Id" <> b."PrimaryVersionId"
+           ORDER BY b."PrimaryVersionId", b.rowid"#,
         placeholders(n),
         n + 1
     )
@@ -5582,9 +5748,9 @@ pub(crate) async fn rows_by_primary_flagged(
     primary_ids: &[Uuid],
 ) -> Result<HashMap<Uuid, Vec<(BaseItemEntity, bool)>>, ServiceError> {
     let mut map: HashMap<Uuid, Vec<(BaseItemEntity, bool)>> = HashMap::new();
-    for chunk in ferrofin_db::padded_in_chunks(primary_ids) {
+    for chunk in ferrofin_db::padded_in_chunks(primary_ids, db.backend().list_max()) {
         let sql = rows_by_primary_flagged_sql(chunk.len());
-        let mut query = sqlx::query_as::<_, FlaggedRow>(sqlx::AssertSqlSafe(sql));
+        let mut query = sql::query_as::<FlaggedRow>(sql::AssertSqlSafe(sql));
         for id in chunk {
             query = query.bind(guid_to_db(*id));
         }
@@ -5716,7 +5882,7 @@ mod tests {
         }
         // gl-1678: an id repeated past one IN chunk still reads its rows once.
         let mut repeated = vec![first];
-        repeated.extend((0..ferrofin_db::PADDED_LIST_MAX).map(|_| Uuid::new_v4()));
+        repeated.extend((0..db.backend().list_max()).map(|_| Uuid::new_v4()));
         repeated.push(first);
         let once = repo.get_image_infos_batch(&repeated).await.unwrap();
         assert_eq!(once[&first].len(), 3);
@@ -5731,7 +5897,7 @@ mod tests {
         let db = test_db().await;
         for n in (1..=ferrofin_db::PADDED_LIST_MAX.ilog2()).map(|k| 1_usize << k) {
             let sql = format!("EXPLAIN QUERY PLAN {}", item_ids_by_clean_name_sql(n));
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+            let mut query = sql::query(sql::AssertSqlSafe(sql))
                 .bind("MediaBrowser.Controller.Entities.Audio.MusicAlbum");
             for _ in 0..n {
                 query = query.bind("a");
@@ -5741,7 +5907,7 @@ mod tests {
                 .await
                 .expect("plan")
                 .iter()
-                .map(|row| sqlx::Row::get::<String, _>(row, "detail"))
+                .map(|row| row.get::<String, _>("detail"))
                 .collect();
             assert!(
                 plan.iter()
@@ -5766,7 +5932,7 @@ mod tests {
     async fn page_image_read_needs_no_sort() {
         let db = test_db().await;
         for n in (1..=ferrofin_db::PADDED_LIST_MAX.ilog2()).map(|k| 1_usize << k) {
-            let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            let plan: Vec<(i64, i64, i64, String)> = sql::query_as(sql::AssertSqlSafe(format!(
                 "EXPLAIN QUERY PLAN {}",
                 images_of_items_sql(&ferrofin_db::numbered_placeholders(1..=n))
             )))
@@ -6004,7 +6170,7 @@ mod tests {
             (orphan, BaseItemKind::BoxSet, "Orphan set"),
         ] {
             seed_top_parented_item(&db, id, kind, name, library).await;
-            sqlx::query(r#"UPDATE "BaseItems" SET "SortName" = ? WHERE "Id" = ?"#)
+            sql::query(r#"UPDATE "BaseItems" SET "SortName" = ? WHERE "Id" = ?"#)
                 .bind(name.to_lowercase())
                 .bind(guid_to_db(id))
                 .execute(db.writer())
@@ -6014,7 +6180,7 @@ mod tests {
         }
         // Collections can live outside the candidate library and still replace members.
         for collection in [set, second_set, shortcut_set] {
-            sqlx::query(r#"UPDATE "BaseItems" SET "TopParentId" = NULL WHERE "Id" = ?"#)
+            sql::query(r#"UPDATE "BaseItems" SET "TopParentId" = NULL WHERE "Id" = ?"#)
                 .bind(guid_to_db(collection))
                 .execute(db.writer())
                 .await
@@ -6026,7 +6192,7 @@ mod tests {
             (set, series, 0, 1),
             (shortcut_set, other, 1, 0),
         ] {
-            sqlx::query(r#"INSERT INTO "LinkedChildren" ("ParentId", "ChildId", "ChildType", "SortOrder") VALUES (?, ?, ?, ?)"#)
+            sql::query(r#"INSERT INTO "LinkedChildren" ("ParentId", "ChildId", "ChildType", "SortOrder") VALUES (?, ?, ?, ?)"#)
                 .bind(guid_to_db(parent)).bind(guid_to_db(child)).bind(kind).bind(order).execute(db.writer()).await.unwrap();
         }
         let query = InternalItemsQuery {
@@ -6179,7 +6345,7 @@ mod tests {
             _ => seed_named_item(&db, tagged, BaseItemKind::Movie, "Tagged").await,
         }
         if source == "ancestor" {
-            sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?, ?)"#)
+            sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?, ?)"#)
                 .bind(guid_to_db(tagged))
                 .bind(guid_to_db(parent))
                 .execute(db.writer())
@@ -6281,7 +6447,6 @@ mod tests {
     /// statement's candidates (`push_resume_candidates`).
     #[tokio::test]
     async fn resumable_played_arm_drives_from_the_played_leaf_list() {
-        use sqlx::{Execute, Row};
         let db = test_db().await;
         let user = seed_user(&db, Uuid::from_u128(0xA0F0)).await;
         let filter = InternalItemsQuery {
@@ -6289,11 +6454,11 @@ mod tests {
             is_resumable: Some(true),
             ..Default::default()
         };
-        let mut builder = build_query(&filter, QueryShape::FullRows);
-        let mut query = builder.build();
-        let args = query.take_arguments().unwrap().unwrap();
-        let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-        let plan = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+        let builder = build_query(&filter, QueryShape::FullRows);
+        let (sql, args) = builder.build().into_parts();
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        let plan = sql::QueryBuilder::with_arguments(sql, args)
+            .build()
             .fetch_all(db.pool())
             .await
             .unwrap()
@@ -6321,26 +6486,25 @@ mod tests {
             "no walk over every leaf: {plan:#?}"
         );
         assert!(
-            plan.iter()
-                .all(|d| !d.starts_with("SCAN") || d == "SCAN pl" || d == "SCAN resumed"),
+            plan.iter().all(|d| !d.starts_with("SCAN")
+                || matches!(d.as_str(), "SCAN pl" | "SCAN listed" | "SCAN resumed")),
             "{plan:#?}"
         );
     }
 
     #[tokio::test]
     async fn tag_query_keeps_tag_value_map_and_ancestor_index_seeks() {
-        use sqlx::{Execute, Row};
         let db = test_db().await;
         let filter = InternalItemsQuery {
             include_inherited_tags: vec!["safe".into()],
             exclude_inherited_tags: vec!["private".into()],
             ..Default::default()
         };
-        let mut builder = build_query(&filter, QueryShape::FullRows);
-        let mut query = builder.build();
-        let args = query.take_arguments().unwrap().unwrap();
-        let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-        let plan = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+        let builder = build_query(&filter, QueryShape::FullRows);
+        let (sql, args) = builder.build().into_parts();
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        let plan = sql::QueryBuilder::with_arguments(sql, args)
+            .build()
             .fetch_all(db.pool())
             .await
             .unwrap()
@@ -6402,7 +6566,7 @@ mod tests {
         let rated = Uuid::new_v4();
         for (id, score) in [(unrated, None), (rated, Some(0_i64))] {
             seed_named_item(&db, id, kind, "Rating category").await;
-            sqlx::query(r#"UPDATE "BaseItems" SET "InheritedParentalRatingValue" = ?, "UnratedType" = NULL, "ChannelId" = ? WHERE "Id" = ?"#)
+            sql::query(r#"UPDATE "BaseItems" SET "InheritedParentalRatingValue" = ?, "UnratedType" = NULL, "ChannelId" = ? WHERE "Id" = ?"#)
                 .bind(score).bind(channel.then(|| guid_to_db(Uuid::new_v4()))).bind(guid_to_db(id)).execute(db.writer()).await.unwrap();
         }
         let query = InternalItemsQuery {
@@ -6484,10 +6648,9 @@ mod tests {
         assert_eq!(resolved.block_unrated_items, [UnratedItem::LiveTvProgram]);
         let again = repository.resolve(&resolved).await.unwrap().expect("kept");
         assert_eq!(again.block_unrated_items, [UnratedItem::LiveTvProgram]);
-        let mut qb = QueryBuilder::<Sqlite>::new("");
+        let mut qb = QueryBuilder::new("");
         repository.push_restrictions(&mut qb, &resolved, "bi");
         let sql = qb.sql();
-        let sql = sql.as_str();
         assert!(
             sql.contains(r#"bi."InheritedParentalRatingValue" IS NOT NULL"#),
             "{sql}"
@@ -6504,7 +6667,7 @@ mod tests {
         for (name, rating) in [("Child", 10), ("Adult", 18)] {
             let id = Uuid::new_v4();
             seed_named_item(&db, id, BaseItemKind::Movie, name).await;
-            sqlx::query(
+            sql::query(
                 r#"UPDATE "BaseItems" SET "InheritedParentalRatingValue" = ? WHERE "Id" = ?"#,
             )
             .bind(rating)
@@ -6543,19 +6706,19 @@ mod tests {
         seed_folder_item(&db, series, BaseItemKind::Series, "Series", None).await;
         seed_child_item(&db, episode, BaseItemKind::Episode, "Episode", series).await;
         seed_library_over(&db, &[series, episode]).await;
-        sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?, ?)"#)
+        sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?, ?)"#)
             .bind(guid_to_db(episode))
             .bind(guid_to_db(series))
             .execute(db.writer())
             .await
             .unwrap();
-        sqlx::query(r#"UPDATE "BaseItems" SET "InheritedParentalRatingValue" = 18 WHERE "Id" = ?"#)
+        sql::query(r#"UPDATE "BaseItems" SET "InheritedParentalRatingValue" = 18 WHERE "Id" = ?"#)
             .bind(guid_to_db(episode))
             .execute(db.writer())
             .await
             .unwrap();
         seed_user_data(&db, uid, episode, false, None).await;
-        sqlx::query(r#"UPDATE "UserData" SET "PlaybackPositionTicks" = 100 WHERE "ItemId" = ?"#)
+        sql::query(r#"UPDATE "UserData" SET "PlaybackPositionTicks" = 100 WHERE "ItemId" = ?"#)
             .bind(guid_to_db(episode))
             .execute(db.writer())
             .await
@@ -6662,7 +6825,7 @@ mod tests {
             (ids[4], None, None),
         ] {
             seed_named_item(&db, id, BaseItemKind::Movie, "Synthetic rating case").await;
-            sqlx::query(
+            sql::query(
                 r#"UPDATE "BaseItems" SET "InheritedParentalRatingValue"=?,
                 "InheritedParentalRatingSubValue"=? WHERE "Id"=?"#,
             )
@@ -6692,7 +6855,7 @@ mod tests {
             "Synthetic restricted collection",
         )
         .await;
-        sqlx::query(
+        sql::query(
             r#"UPDATE "BaseItems" SET "TopParentId" =
             (SELECT "TopParentId" FROM "BaseItems" WHERE "Id"=?) WHERE "Id"=?"#,
         )
@@ -6758,7 +6921,7 @@ mod tests {
                 .await
                 .unwrap();
             ids.push(member);
-            sqlx::query(
+            sql::query(
                 r#"UPDATE "BaseItems" SET "InheritedParentalRatingValue" = ? WHERE "Id" = ?"#,
             )
             .bind(score)
@@ -6767,7 +6930,7 @@ mod tests {
             .await
             .unwrap();
         }
-        sqlx::query(r#"UPDATE "BaseItems" SET "InheritedParentalRatingValue" = ? WHERE "Id" = ?"#)
+        sql::query(r#"UPDATE "BaseItems" SET "InheritedParentalRatingValue" = ? WHERE "Id" = ?"#)
             .bind(own)
             .bind(guid_to_db(container))
             .execute(db.writer())
@@ -6791,7 +6954,6 @@ mod tests {
     /// the member's rating is a primary-key probe — never a scan.
     #[tokio::test]
     async fn max_parental_rating_container_probes_keep_their_index_seeks() {
-        use sqlx::{Execute, Row};
         let db = test_db().await;
         let filter = InternalItemsQuery {
             max_parental_rating: Some(ferrofin_model::entities_media::ParentalRatingScore {
@@ -6800,11 +6962,11 @@ mod tests {
             }),
             ..Default::default()
         };
-        let mut builder = build_query(&filter, QueryShape::FullRows);
-        let mut query = builder.build();
-        let args = query.take_arguments().unwrap().unwrap();
-        let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-        let plan = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+        let builder = build_query(&filter, QueryShape::FullRows);
+        let (sql, args) = builder.build().into_parts();
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        let plan = sql::QueryBuilder::with_arguments(sql, args)
+            .build()
             .fetch_all(db.pool())
             .await
             .unwrap()
@@ -6855,7 +7017,7 @@ mod tests {
         let db = test_db().await;
         let id = Uuid::new_v4();
         seed_named_item(&db, id, BaseItemKind::Person, stored).await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "SortName" = ?1 WHERE "Id" = ?2"#)
+        sql::query(r#"UPDATE "BaseItems" SET "SortName" = ?1 WHERE "Id" = ?2"#)
             .bind(stored)
             .bind(guid_to_db(id))
             .execute(db.writer())
@@ -6896,7 +7058,7 @@ mod tests {
                 (collection, BaseItemKind::BoxSet, "Collection"),
             ] {
                 seed_named_item(&db, id, kind, name).await;
-                sqlx::query(r#"UPDATE "BaseItems" SET "SortName" = ? WHERE "Id" = ?"#)
+                sql::query(r#"UPDATE "BaseItems" SET "SortName" = ? WHERE "Id" = ?"#)
                     .bind(if id == child {
                         Some("child-name-must-not-control-collection-filter")
                     } else {
@@ -6960,7 +7122,7 @@ mod tests {
         let db = test_db().await;
         let id = Uuid::new_v4();
         seed_named_item(&db, id, BaseItemKind::Movie, "Unrelated title").await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "OriginalTitle" = ?1 WHERE "Id" = ?2"#)
+        sql::query(r#"UPDATE "BaseItems" SET "OriginalTitle" = ?1 WHERE "Id" = ?2"#)
             .bind(stored)
             .bind(guid_to_db(id))
             .execute(db.writer())
@@ -6976,6 +7138,140 @@ mod tests {
             .unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].id, guid_to_db(id));
+    }
+
+    /// Names whose characters mean something to `LIKE` or fold differently from
+    /// one language to the next.
+    const AWKWARD_NAMES: [&str; 20] = [
+        r"Back\slash",
+        "Backslash",
+        r"Ends with \",
+        "Ends with %",
+        "100% Wolf",
+        "100 Wolf",
+        "Under_score",
+        "Under-score",
+        "Amélie",
+        "AMÉLIE",
+        "Amelie",
+        "İstanbul",
+        "istanbul",
+        "ISTANBUL",
+        "ıstanbul",
+        "Straße",
+        "STRASSE",
+        "Ünder",
+        "Zoo",
+        "apple",
+    ];
+
+    /// The names of the films `query` lists, by sort name.
+    async fn film_names(
+        repository: &FerrofinItemRepository,
+        query: InternalItemsQuery,
+    ) -> Vec<String> {
+        let query = InternalItemsQuery {
+            include_item_types: vec![BaseItemKind::Movie],
+            order_by: vec![(
+                ferrofin_model::live_tv::ItemSortBy::SortName,
+                ferrofin_model::dto::SortOrder::Ascending,
+            )],
+            ..query
+        };
+        let rows = repository.get_item_list(&query).await.expect("list");
+        rows.into_iter().filter_map(|row| row.name).collect()
+    }
+
+    /// A search of `OriginalTitle` and the letter filters on `SortName`, over
+    /// [`AWKWARD_NAMES`]. PostgreSQL has a `LIKE` escape SQLite has not (`\`),
+    /// and folds and sorts by the database's own language unless told.
+    #[tokio::test]
+    async fn awkward_names_are_found_and_sorted_as_text() {
+        let db = test_db().await;
+        let repository = repo(&db);
+        for (n, name) in (1_u128..).zip(AWKWARD_NAMES) {
+            let id = Uuid::from_u128(0xE100 + n);
+            seed_named_item(&db, id, BaseItemKind::Movie, "Movie").await;
+            sql::query(
+                r#"UPDATE "BaseItems" SET "Name" = ?1, "SortName" = ?1, "OriginalTitle" = ?1
+                   WHERE "Id" = ?2"#,
+            )
+            .bind(name)
+            .bind(guid_to_db(id))
+            .execute(db.writer())
+            .await
+            .expect("name it");
+        }
+        let sorted = |matches: &dyn Fn(&str) -> bool| -> Vec<String> {
+            let mut kept = AWKWARD_NAMES.map(str::to_owned).to_vec();
+            kept.retain(|name| matches(name));
+            kept.sort_unstable(); // by bytes
+            kept
+        };
+        assert_eq!(
+            film_names(&repository, InternalItemsQuery::default()).await,
+            sorted(&|_| true)
+        );
+        for (term, expected) in [
+            (r"back\slash", &[r"Back\slash"][..]),
+            (r"with \", &[r"Ends with \"]),
+            ("AMÉL", &["AMÉLIE", "Amélie"]),
+            ("amel", &["Amelie"]),
+            ("strass", &["STRASSE"]),
+            ("STRAß", &["Straße"]),
+            ("ünd", &["Ünder"]),
+            ("istan", &["ISTANBUL", "istanbul"]),
+            ("İstan", &["İstanbul"]),
+            ("ıstan", &["ıstanbul"]),
+            // A `LIKE` wildcard in the term stays one (`push_search_term`).
+            ("100% w", &["100 Wolf", "100% Wolf"]),
+            ("r_s", &["STRASSE", "Under-score", "Under_score"]),
+        ] {
+            let query = InternalItemsQuery {
+                search_term: Some(term.to_owned()),
+                ..Default::default()
+            };
+            assert_eq!(
+                film_names(&repository, query).await,
+                expected,
+                "searchTerm={term}"
+            );
+        }
+        // The row is folded as SQLite's `lower` does, `A` to `Z` alone, and the
+        // request's text as .NET does.
+        for term in [
+            r"BACK\", "100%", "under_", "amé", "AMÉ", "İ", "I", "ı", "STRAß", "%", "_", r"\", "z",
+        ] {
+            let bound = lower_invariant(term);
+            let folded = |name: &str| name.to_ascii_lowercase();
+            let starts_with = InternalItemsQuery {
+                name_starts_with: Some(term.to_owned()),
+                ..Default::default()
+            };
+            assert_eq!(
+                film_names(&repository, starts_with).await,
+                sorted(&|name| folded(name).starts_with(&bound)),
+                "nameStartsWith={term}"
+            );
+            let less_than = InternalItemsQuery {
+                name_less_than: Some(term.to_owned()),
+                ..Default::default()
+            };
+            assert_eq!(
+                film_names(&repository, less_than).await,
+                sorted(&|name| folded(name) < bound),
+                "nameLessThan={term}"
+            );
+            let or_greater = InternalItemsQuery {
+                name_starts_with_or_greater: Some(term.to_owned()),
+                ..Default::default()
+            };
+            assert_eq!(
+                film_names(&repository, or_greater).await,
+                sorted(&|name| folded(name) >= bound),
+                "nameStartsWithOrGreater={term}"
+            );
+        }
     }
 
     /// Fixtures persist the actual folder flag and ancestor rows. Raw ParentId
@@ -7140,7 +7436,7 @@ mod tests {
 
         // The trim runs after grouping: two versions sharing a presentation
         // key are one row, so the hidden version has no window at all.
-        sqlx::query(
+        sql::query(
             r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = 'shared' WHERE "Id" IN (?, ?)"#,
         )
         .bind(guid_to_db(alpha))
@@ -7730,7 +8026,6 @@ mod tests {
     /// per-row correlated walk.
     #[tokio::test]
     async fn an_audio_walk_below_a_descendant_seed_reads_the_set_once() {
-        use sqlx::{Execute as _, Row as _};
         let db = test_db().await;
         let seed = Uuid::from_u128(0x201);
         let query = InternalItemsQuery {
@@ -7744,14 +8039,14 @@ mod tests {
             recursive: true,
             ..InternalItemsQuery::default()
         };
-        let mut builder = crate::translate_query::build_query(
+        let builder = crate::translate_query::build_query(
             &query,
             crate::translate_query::QueryShape::FullRows,
         );
-        let mut built = builder.build();
-        let args = built.take_arguments().expect("arguments").expect("binds");
-        let sql = format!("EXPLAIN QUERY PLAN {}", built.sql().as_str());
-        let plan = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+        let (sql, args) = builder.build().into_parts();
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        let plan = sql::QueryBuilder::with_arguments(sql, args)
+            .build()
             .fetch_all(db.pool())
             .await
             .expect("explain")
@@ -7764,6 +8059,31 @@ mod tests {
         assert!(!plan.contains("SCAN bi"), "{plan}");
         assert!(plan.contains("MATERIALIZE all_descendants"), "{plan}");
         assert!(!plan.contains("CORRELATED LIST SUBQUERY"), "{plan}");
+    }
+
+    /// The walk's level statement ([`DISCOVER_LINKED_ROOTS_SQL`]) reads a
+    /// link's parent, for its kind, and its child by key: the parent costs one
+    /// primary-key probe per link, not a scan.
+    #[tokio::test]
+    async fn the_linked_root_statement_reads_each_links_parent_by_key() {
+        let db = test_db().await;
+        let plan = sql::query(sql::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {DISCOVER_LINKED_ROOTS_SQL}"
+        )))
+        .bind(serde_json::json!([guid_to_db(Uuid::from_u128(0x201))]).to_string())
+        .bind(stored_type_name(BaseItemKind::BoxSet).unwrap_or_default())
+        .bind(stored_type_name(BaseItemKind::Playlist).unwrap_or_default())
+        .fetch_all(db.pool())
+        .await
+        .expect("explain")
+        .iter()
+        .map(|row| row.get::<String, _>("detail"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+        for alias in ["parent", "child", "owner"] {
+            assert!(plan.contains(&format!("SEARCH {alias} USING")), "{plan}");
+            assert!(!plan.contains(&format!("SCAN {alias}")), "{plan}");
+        }
     }
 
     #[tokio::test]
@@ -8238,7 +8558,7 @@ mod tests {
             (Uuid::from_u128(0x9113), "Carol Ferrofin"),
         ];
         for (id, name) in people {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "BaseItems"
                    ("Id","Type","Name","IsFolder","IsInMixedFolder","IsLocked",
                     "IsMovie","IsRepeat","IsSeries","IsVirtualItem")
@@ -8466,7 +8786,7 @@ mod tests {
     #[tokio::test]
     async fn locked_item_ids_seeks_the_partial_index() {
         let db = test_db().await;
-        let plan: Vec<String> = sqlx::query_as::<_, (i64, i64, i64, String)>(
+        let plan: Vec<String> = sql::query_as::<(i64, i64, i64, String)>(
             r#"EXPLAIN QUERY PLAN SELECT "Id" FROM "BaseItems" WHERE "IsLocked" = 1"#,
         )
         .fetch_all(db.pool())
@@ -8497,39 +8817,41 @@ mod tests {
     #[tokio::test]
     async fn the_flagged_version_read_seeks_the_partial_index() {
         let db = test_db().await;
-        // At every length a padded list takes (gl-1243).
-        for n in (1..=ferrofin_db::PADDED_LIST_MAX.ilog2()).map(|k| 1_usize << k) {
-            let mut query = sqlx::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(
-                format!("EXPLAIN QUERY PLAN {}", rows_by_primary_flagged_sql(n)),
-            ));
-            for _ in 0..=n {
-                query = query.bind("00000000-0000-0000-0000-000000000001");
+        if ferrofin_db::test_support::is_sqlite(&db) {
+            // At every length a padded list takes (gl-1243).
+            for n in (1..=ferrofin_db::PADDED_LIST_MAX.ilog2()).map(|k| 1_usize << k) {
+                let mut query = sql::query_as::<(i64, i64, i64, String)>(sql::AssertSqlSafe(
+                    format!("EXPLAIN QUERY PLAN {}", rows_by_primary_flagged_sql(n)),
+                ));
+                for _ in 0..=n {
+                    query = query.bind("00000000-0000-0000-0000-000000000001");
+                }
+                let plan: Vec<String> = query
+                    .fetch_all(db.pool())
+                    .await
+                    .expect("explain query plan")
+                    .into_iter()
+                    .map(|(_, _, _, detail)| detail)
+                    .collect();
+                let seeks = |alias: &str| {
+                    plan.iter().any(|d| {
+                        d.starts_with(&format!("SEARCH {alias} USING"))
+                            && d.contains("_PrimaryVersionId (PrimaryVersionId=?)")
+                    })
+                };
+                assert!(
+                    seeks("b"),
+                    "{n} ids: the rows by their pointer, got: {plan:?}"
+                );
+                assert!(
+                    seeks("x"),
+                    "{n} ids: the flag by the same index, got: {plan:?}"
+                );
+                assert!(
+                    !plan.iter().any(|d| d.starts_with("SCAN")),
+                    "{n} ids: no scan, got: {plan:?}"
+                );
             }
-            let plan: Vec<String> = query
-                .fetch_all(db.pool())
-                .await
-                .expect("explain query plan")
-                .into_iter()
-                .map(|(_, _, _, detail)| detail)
-                .collect();
-            let seeks = |alias: &str| {
-                plan.iter().any(|d| {
-                    d.starts_with(&format!("SEARCH {alias} USING"))
-                        && d.contains("_PrimaryVersionId (PrimaryVersionId=?)")
-                })
-            };
-            assert!(
-                seeks("b"),
-                "{n} ids: the rows by their pointer, got: {plan:?}"
-            );
-            assert!(
-                seeks("x"),
-                "{n} ids: the flag by the same index, got: {plan:?}"
-            );
-            assert!(
-                !plan.iter().any(|d| d.starts_with("SCAN")),
-                "{n} ids: no scan, got: {plan:?}"
-            );
         }
 
         let (primary, merged, local) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
@@ -8537,7 +8859,7 @@ mod tests {
             seed_item(&db, id, BaseItemKind::Movie).await;
         }
         for (id, to) in [(merged, primary), (local, merged)] {
-            sqlx::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?2 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?2 WHERE "Id" = ?1"#)
                 .bind(guid_to_db(id))
                 .bind(guid_to_db(to))
                 .execute(db.writer())
@@ -8574,7 +8896,7 @@ mod tests {
         for n in [0x9201u128, 0x9202, 0x9203] {
             seed_named_item(&db, Uuid::from_u128(n), BaseItemKind::Person, "Jane Doe").await;
             set_clean_name(&db, Uuid::from_u128(n), "Jane Doe").await;
-            sqlx::query(r#"UPDATE "BaseItems" SET "SortName" = NULL WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "SortName" = NULL WHERE "Id" = ?1"#)
                 .bind(guid_to_db(Uuid::from_u128(n)))
                 .execute(db.writer())
                 .await
@@ -8627,7 +8949,7 @@ mod tests {
             set_clean_name(&db, Uuid::from_u128(n), name).await;
             // A real SortName, so the shared ORDER BY actually orders and the
             // two forms are compared on a non-trivial row order.
-            sqlx::query(r#"UPDATE "BaseItems" SET "SortName" = ?2 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "SortName" = ?2 WHERE "Id" = ?1"#)
                 .bind(guid_to_db(Uuid::from_u128(n)))
                 .bind(lower_invariant(name))
                 .execute(db.writer())
@@ -8721,26 +9043,22 @@ mod tests {
         seed_named_item(&db, library, BaseItemKind::CollectionFolder, "TV").await;
         seed_named_item(&db, series, BaseItemKind::Series, "Show").await;
         seed_named_item(&db, episode, BaseItemKind::Episode, "Pilot").await;
-        sqlx::query(
-            r#"UPDATE "BaseItems" SET "ParentId" = ?2, "TopParentId" = ?3 WHERE "Id" = ?1"#,
-        )
-        .bind(guid_to_db(series))
-        .bind(guid_to_db(library))
-        .bind(guid_to_db(library))
-        .execute(db.writer())
-        .await
-        .expect("series parent");
-        sqlx::query(
-            r#"UPDATE "BaseItems" SET "ParentId" = ?2, "TopParentId" = ?3 WHERE "Id" = ?1"#,
-        )
-        .bind(guid_to_db(episode))
-        .bind(guid_to_db(series))
-        .bind(guid_to_db(library))
-        .execute(db.writer())
-        .await
-        .expect("episode parent");
+        sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2, "TopParentId" = ?3 WHERE "Id" = ?1"#)
+            .bind(guid_to_db(series))
+            .bind(guid_to_db(library))
+            .bind(guid_to_db(library))
+            .execute(db.writer())
+            .await
+            .expect("series parent");
+        sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2, "TopParentId" = ?3 WHERE "Id" = ?1"#)
+            .bind(guid_to_db(episode))
+            .bind(guid_to_db(series))
+            .bind(guid_to_db(library))
+            .execute(db.writer())
+            .await
+            .expect("episode parent");
         for ancestor in [series, library] {
-            sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+            sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
                 .bind(guid_to_db(episode))
                 .bind(guid_to_db(ancestor))
                 .execute(db.writer())
@@ -8772,6 +9090,13 @@ mod tests {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].id, guid_to_db(episode));
         }
+
+        // `GET /Items/{id}/Ancestors`: the nearest first.
+        let chain = repository.get_ancestor_chain(episode).await.expect("chain");
+        assert_eq!(
+            chain.map(|rows| rows.into_iter().map(|row| row.id).collect::<Vec<_>>()),
+            Some(vec![guid_to_db(series), guid_to_db(library)])
+        );
     }
 
     #[tokio::test]
@@ -8805,7 +9130,7 @@ mod tests {
         assert_eq!(rows[0].id, guid_to_db(movie));
 
         // Removing the membership makes the browse empty again.
-        sqlx::query(r#"DELETE FROM "LinkedChildren" WHERE "ParentId" = ?1 AND "ChildId" = ?2"#)
+        sql::query(r#"DELETE FROM "LinkedChildren" WHERE "ParentId" = ?1 AND "ChildId" = ?2"#)
             .bind(guid_to_db(boxset))
             .bind(guid_to_db(movie))
             .execute(db.writer())
@@ -8828,14 +9153,14 @@ mod tests {
         let person = Uuid::from_u128(0xC0FF);
         seed_named_item(&db, movie_a, BaseItemKind::Movie, "Heat").await;
         seed_named_item(&db, movie_b, BaseItemKind::Movie, "Solaris").await;
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "Peoples" ("Id","Name","PersonType") VALUES (?1,'Al Pacino','Actor')"#,
         )
         .bind(guid_to_db(person))
         .execute(db.writer())
         .await
         .expect("person");
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "PeopleBaseItemMap" ("ItemId","PeopleId","Role","ListOrder","SortOrder")
                VALUES (?1,?2,'',0,0)"#,
         )
@@ -8874,7 +9199,7 @@ mod tests {
         // resolve via the name bridge, not just when the two ids coincide.
         let person_item = Uuid::from_u128(0xB0FF);
         assert_ne!(person_item, person);
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "BaseItems"
                ("Id","Type","Name","IsFolder","IsInMixedFolder","IsLocked",
                 "IsMovie","IsRepeat","IsSeries","IsVirtualItem")
@@ -8916,7 +9241,7 @@ mod tests {
             (heat, "Tmdb", "949"),
             (solaris, "Tmdb", "296"),
         ] {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "BaseItemProviders" ("ItemId", "ProviderId", "ProviderValue")
                    VALUES (?1, ?2, ?3)"#,
             )
@@ -8968,7 +9293,7 @@ mod tests {
         let item = Uuid::from_u128(0x9003);
         seed_named_item(&db, item, BaseItemKind::Series, "Adopted").await;
         // What an adopted Jellyfin row holds: the metadata dir as a token.
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "BaseItemImageInfos"
                 ("Id", "Blurhash", "DateModified", "Height", "ImageType", "ItemId", "Path", "Width")
                 VALUES (?1, NULL, NULL, 0, 4, ?2, '%MetadataPath%/library/9c/9c3f/thumb.jpg', 0)"#,
@@ -9019,7 +9344,7 @@ mod tests {
             (folder, "%AppDataPath%/playlists"),
             (movie, "/media/movies/Film.mkv"),
         ] {
-            sqlx::query(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#)
                 .bind(guid_to_db(id))
                 .bind(path)
                 .execute(db.writer())
@@ -9088,7 +9413,7 @@ mod tests {
 
         // A Backdrop (type 2) and a Primary (type 0); the query orders by type so
         // Primary comes back first regardless of insertion order.
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "BaseItemImageInfos"
                 ("Id", "Blurhash", "DateModified", "Height", "ImageType", "ItemId", "Path", "Width")
                 VALUES (?1, ?2, NULL, 1080, 2, ?3, '/backdrop.jpg', 1920)"#,
@@ -9100,7 +9425,7 @@ mod tests {
         .await
         .expect("insert backdrop");
 
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "BaseItemImageInfos"
                 ("Id", "Blurhash", "DateModified", "Height", "ImageType", "ItemId", "Path", "Width")
                 VALUES (?1, NULL, NULL, 0, 0, ?2, '/poster.jpg', 0)"#,
@@ -9147,14 +9472,15 @@ mod tests {
             })
             .collect();
         for (n, path) in paths.iter().enumerate() {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "BaseItemImageInfos"
                     ("Id", "Blurhash", "DateModified", "Height", "ImageType", "ItemId", "Path", "Width")
-                    VALUES (?1, X'6162', NULL, 1080, 2, ?2, ?3, 1920)"#,
+                    VALUES (?1, ?4, NULL, 1080, 2, ?2, ?3, 1920)"#,
             )
             .bind(guid_to_db(Uuid::from_u128(0x9210 + n as u128)))
             .bind(guid_to_db(item))
             .bind(path)
+            .bind(b"ab".to_vec())
             .execute(db.writer())
             .await
             .expect("insert backdrop");
@@ -9202,7 +9528,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let only = dir.path().join("only.jpg");
         std::fs::write(&only, "ONLY").unwrap();
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "BaseItemImageInfos"
                 ("Id", "Blurhash", "DateModified", "Height", "ImageType", "ItemId", "Path", "Width")
                 VALUES (?1, NULL, NULL, 1080, 2, ?2, ?3, 1920)"#,
@@ -9245,7 +9571,7 @@ mod tests {
         let present = dir.path().join("present.jpg");
         std::fs::write(&present, "PRESENT").unwrap();
         for (n, path) in [(0_u128, &present), (1, &dir.path().join("gone.jpg"))] {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "BaseItemImageInfos"
                     ("Id", "Blurhash", "DateModified", "Height", "ImageType", "ItemId", "Path", "Width")
                     VALUES (?1, NULL, NULL, 1080, 2, ?2, ?3, 1920)"#,
@@ -9284,7 +9610,7 @@ mod tests {
         std::fs::write(&locked, "LOCKED").unwrap();
         std::fs::write(&other, "OTHER").unwrap();
         for (n, path) in [(0_u128, &locked), (1, &other)] {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "BaseItemImageInfos"
                     ("Id", "Blurhash", "DateModified", "Height", "ImageType", "ItemId", "Path", "Width")
                     VALUES (?1, NULL, NULL, 1080, 2, ?2, ?3, 1920)"#,
@@ -9338,7 +9664,7 @@ mod tests {
         let item = Uuid::from_u128(0x9400);
         seed_named_item(&db, item, BaseItemKind::Movie, "Remote Backdrop").await;
         for (n, path) in [(0u128, "/local.jpg"), (1, "HTTPS://example.test/b.jpg")] {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "BaseItemImageInfos"
                     ("Id", "Blurhash", "DateModified", "Height", "ImageType", "ItemId", "Path", "Width")
                     VALUES (?1, NULL, NULL, 1080, 2, ?2, ?3, 1920)"#,
@@ -9526,7 +9852,7 @@ mod tests {
         )
         .await;
         for (version, genre) in [(same_library, "Hidden"), (other_library, "Shown")] {
-            sqlx::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?1 WHERE "Id" = ?2"#)
+            sql::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?1 WHERE "Id" = ?2"#)
                 .bind(guid_to_db(primary))
                 .bind(guid_to_db(version))
                 .execute(db.writer())
@@ -9977,7 +10303,7 @@ mod tests {
         for genre in ["Rock and Roll", "Acb", "Rock Roll", "A B", "Sci-Fi"] {
             seed_item_genre(&db, movie, genre).await;
         }
-        sqlx::query(r#"UPDATE "BaseItems" SET "OriginalTitle" = 'Quixotic' WHERE "Name" = 'Acb'"#)
+        sql::query(r#"UPDATE "BaseItems" SET "OriginalTitle" = 'Quixotic' WHERE "Name" = 'Acb'"#)
             .execute(db.writer())
             .await
             .unwrap();
@@ -9998,8 +10324,8 @@ mod tests {
         assert_eq!(names, expected);
     }
 
-    /// v12.4 `SqlSearchProvider` (`GET /Items`, `GET /Search/Hints`): a search
-    /// also matches `SortName`, the term put through the same derivation.
+    /// v12.4 `SqlSearchProvider` (`GET /Items`, `GET /Search/Hints`): a search's
+    /// candidates also match `SortName`, the term put through the same derivation.
     /// `SortName` drops `-` and `'`, so a title is found typed as one word. The
     /// stored values are the ones a stock Jellyfin 12.4 writes for these titles.
     /// `TranslateQuery`'s predicate (`GetResumeItems`, by-name lists) has no
@@ -10044,7 +10370,7 @@ mod tests {
             ),
         ] {
             seed_named_item(&db, Uuid::from_u128(id), BaseItemKind::Movie, name).await;
-            sqlx::query(
+            sql::query(
                 r#"UPDATE "BaseItems" SET "SortName" = ?1, "CleanName" = ?2 WHERE "Name" = ?3"#,
             )
             .bind(sort_name)
@@ -10055,41 +10381,61 @@ mod tests {
             .expect("seed the stored names");
         }
 
-        sqlx::query(r#"UPDATE "BaseItems" SET "OriginalTitle" = 'Lawless' WHERE "Name" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "OriginalTitle" = 'Lawless' WHERE "Name" = ?1"#)
             .bind("Des hommes sans loi")
             .execute(db.writer())
             .await
             .expect("seed the original title");
 
-        for (provider_search, found) in [(true, provider_found), (false, translate_query_found)] {
-            let rows = repo(&db)
-                .get_item_list(&InternalItemsQuery {
-                    search_term: Some(term.to_owned()),
-                    provider_search,
+        let candidates = provider_candidates(&db, term).await;
+        assert_eq!(candidates.len(), provider_found, "candidates for {term:?}");
+        let rows = repo(&db)
+            .get_item_list(&InternalItemsQuery {
+                search_term: Some(term.to_owned()),
+                include_item_types: vec![BaseItemKind::Movie],
+                recursive: true,
+                ..Default::default()
+            })
+            .await
+            .expect("search");
+        assert_eq!(rows.len(), translate_query_found, "searching {term:?}");
+    }
+
+    /// The names of the movies the search provider's statement finds for `term`.
+    async fn provider_candidates(db: &Database, term: &str) -> Vec<String> {
+        let candidates = repo(db)
+            .search_provider_candidates(
+                &ferrofin_traits::library::SearchProviderQuery {
+                    search_term: term.to_owned(),
                     include_item_types: vec![BaseItemKind::Movie],
-                    recursive: true,
                     ..Default::default()
-                })
-                .await
-                .expect("search");
-            assert_eq!(
-                rows.len(),
-                found,
-                "searching {term:?}, provider_search {provider_search}"
-            );
-        }
+                },
+                None,
+            )
+            .await
+            .expect("candidates");
+        let ids: Vec<Uuid> = candidates.iter().map(|c| c.item_id).collect();
+        let mut names: Vec<String> = repo(db)
+            .retrieve_items(&ids)
+            .await
+            .expect("rows")
+            .into_iter()
+            .filter_map(|row| row.name)
+            .collect();
+        names.sort_unstable();
+        names
     }
 
     /// v12.4 `SqlSearchProvider` cleans the term once it is trimmed and
     /// stripped of its diacritics, which drop `¡`, `¿` and U+FFFD: "¡ ¿" strips
     /// to " ", which `GetCleanValue` keeps, so the provider finds the names of
-    /// more than one word; "¡¿ " is trimmed first, strips to nothing and finds
-    /// every name. `TranslateQuery` cleans the term as given, to nothing, and
-    /// finds every name (gl-2209).
+    /// more than one word; "¡¿ " is trimmed first and strips to nothing, for
+    /// which it finds no candidate (`rawSearchTerm` empty). `TranslateQuery`
+    /// cleans the term as given, to nothing, and finds every name (gl-2209).
     #[rstest::rstest]
     #[case("¡ ¿", &["Heat Wave"])]
     #[case("\u{FFFD} \u{FFFD}", &["Heat Wave"])]
-    #[case("¡¿ ", &["Heat", "Heat Wave"])]
+    #[case("¡¿ ", &[])]
     #[tokio::test]
     async fn a_provider_term_that_strips_to_a_space_finds_multi_word_names(
         #[case] term: &str,
@@ -10101,24 +10447,23 @@ mod tests {
             set_clean_name(&db, Uuid::from_u128(id), name).await;
         }
 
-        for (provider_search, found) in [(true, provider_found), (false, &["Heat", "Heat Wave"])] {
-            let rows = repo(&db)
-                .get_item_list(&InternalItemsQuery {
-                    search_term: Some(term.to_owned()),
-                    provider_search,
-                    include_item_types: vec![BaseItemKind::Movie],
-                    recursive: true,
-                    ..Default::default()
-                })
-                .await
-                .expect("search");
-            let mut names: Vec<_> = rows.iter().filter_map(|row| row.name.as_deref()).collect();
-            names.sort_unstable();
-            assert_eq!(
-                names, found,
-                "searching {term:?}, provider_search {provider_search}"
-            );
-        }
+        assert_eq!(
+            provider_candidates(&db, term).await,
+            provider_found,
+            "candidates for {term:?}"
+        );
+        let rows = repo(&db)
+            .get_item_list(&InternalItemsQuery {
+                search_term: Some(term.to_owned()),
+                include_item_types: vec![BaseItemKind::Movie],
+                recursive: true,
+                ..Default::default()
+            })
+            .await
+            .expect("search");
+        let mut names: Vec<_> = rows.iter().filter_map(|row| row.name.as_deref()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["Heat", "Heat Wave"], "searching {term:?}");
     }
 
     /// `NameStartsWith` on a by-name list is v12.2 `ApplyNameFilters`, the
@@ -10159,7 +10504,7 @@ mod tests {
         ] {
             assert_eq!(names(prefix).await, expected, "nameStartsWith={prefix:?}");
         }
-        sqlx::query(r#"UPDATE "BaseItems" SET "SortName" = NULL WHERE "Name" = 'Rock'"#)
+        sql::query(r#"UPDATE "BaseItems" SET "SortName" = NULL WHERE "Name" = 'Rock'"#)
             .execute(db.writer())
             .await
             .expect("clear sort name");
@@ -10211,7 +10556,7 @@ mod tests {
     /// `DateCreated` and a sort by name disagree.
     async fn date_rows_by_name(db: &Database, oldest_first: &[&str]) {
         for (day, name) in (1..).zip(oldest_first) {
-            sqlx::query(
+            sql::query(
                 r#"UPDATE "BaseItems" SET "SortName" = lower("Name"), "CleanName" = lower("Name"),
                    "DateCreated" = ?1 WHERE "Name" = ?2"#,
             )
@@ -10264,7 +10609,7 @@ mod tests {
     /// renumbering them leaves every link intact.
     async fn renumber_by_name_rows(db: &Database, kind: BaseItemKind, names: &[&str], first: u128) {
         for (id, name) in (first..).zip(names) {
-            sqlx::query(r#"UPDATE "BaseItems" SET "Id" = ?1 WHERE "Type" = ?2 AND "Name" = ?3"#)
+            sql::query(r#"UPDATE "BaseItems" SET "Id" = ?1 WHERE "Type" = ?2 AND "Name" = ?3"#)
                 .bind(guid_to_db(Uuid::from_u128(id)))
                 .bind(stored_type_name(kind).expect("stored type"))
                 .bind(*name)
@@ -10394,7 +10739,7 @@ mod tests {
             async move {
                 let item = Uuid::from_u128(id);
                 seed_named_item(&db, item, BaseItemKind::Movie, name).await;
-                sqlx::query(
+                sql::query(
                     r#"INSERT INTO "UserData"
                        ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
                         "PlaybackPositionTicks", "Played", "Rating")
@@ -10477,7 +10822,7 @@ mod tests {
         // Favorite the "Action" genre: the state lives in the by-name row's OWN
         // UserData (C# joins UserData on the by-name item id), so the row is
         // keyed to the materialized Genre item, not to either movie.
-        let genre_id: String = sqlx::query_scalar(
+        let genre_id: String = sql::query_scalar(
             r#"SELECT "Id" FROM "BaseItems"
                WHERE "Name" = 'Action'
                  AND "Type" = 'MediaBrowser.Controller.Entities.Genre'"#,
@@ -10485,7 +10830,7 @@ mod tests {
         .fetch_one(db.pool())
         .await
         .expect("materialized genre row");
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "UserData"
                ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
                 "PlaybackPositionTicks", "Played")
@@ -10572,7 +10917,7 @@ mod tests {
         let audio = Uuid::from_u128(0x9012);
         seed_named_item(&db, audio, BaseItemKind::Audio, "Audio").await;
         seed_item_genre(&db, audio, "Music Genre").await;
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "ItemValues" ("ItemValueId", "CleanValue", "Type", "Value")
                VALUES (?1, 'orphaned genre', ?2, 'Orphaned Genre')"#,
         )
@@ -10629,7 +10974,7 @@ mod tests {
         let movie = Uuid::from_u128(0xA001);
         seed_named_item(&db, movie, BaseItemKind::Movie, "Rated").await;
         seed_item_genre(&db, movie, "Comedy").await;
-        sqlx::query(
+        sql::query(
             r#"UPDATE "BaseItems" SET "ProductionYear" = 1999, "OfficialRating" = 'PG-13'
                WHERE "Id" = ?1"#,
         )
@@ -10671,7 +11016,7 @@ mod tests {
         for (n, year) in [(0xA201_u128, 1999), (0xA202, 1977), (0xA203, 1999)] {
             let id = Uuid::from_u128(n);
             seed_named_item(&db, id, BaseItemKind::Movie, &format!("Film {n}")).await;
-            sqlx::query(r#"UPDATE "BaseItems" SET "ProductionYear" = ?2 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "ProductionYear" = ?2 WHERE "Id" = ?1"#)
                 .bind(guid_to_db(id))
                 .bind(i64::from(year))
                 .execute(db.writer())
@@ -10725,7 +11070,7 @@ mod tests {
         seed_item(&db, item, BaseItemKind::Movie).await;
         // Two audio streams: one English, one with no language → 'und'.
         for (idx, lang) in [(0_i64, Some("eng")), (1, None)] {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "MediaStreamInfos"
                    ("ItemId", "StreamIndex", "IsDefault", "IsExternal", "IsForced",
                     "StreamType", "Language")
@@ -10769,7 +11114,7 @@ mod tests {
         stream_type: MediaStreamType,
         language: Option<&str>,
     ) {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "MediaStreamInfos"
                ("ItemId", "StreamIndex", "IsDefault", "IsExternal", "IsForced",
                 "StreamType", "Language")
@@ -10819,14 +11164,14 @@ mod tests {
         seed_named_item(&db, playlists, BaseItemKind::PlaylistsFolder, "Playlists").await;
         seed_top_parented_item(&db, in_playlists, BaseItemKind::Movie, "Listed", playlists).await;
         seed_named_item(&db, adopted, BaseItemKind::CollectionFolder, "Adopted").await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(adopted))
             .bind(collection_folder_data(location))
             .execute(db.writer())
             .await
             .expect("library data");
         seed_top_parented_item(&db, in_location, BaseItemKind::Movie, "Adopted", location).await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(view))
             .bind(format!(
                 r#"{{"ViewType":"movies","DisplayParentId":"{}"}}"#,
@@ -10961,7 +11306,7 @@ mod tests {
             seed_top_parented_item(db, id, BaseItemKind::Movie, name, library).await;
         }
         for id in [LANG_PRIMARY, LANG_ALTERNATE] {
-            sqlx::query(
+            sql::query(
                 r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = 'merged' WHERE "Id" = ?1"#,
             )
             .bind(guid_to_db(id))
@@ -10969,7 +11314,7 @@ mod tests {
             .await
             .expect("presentation key");
         }
-        sqlx::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?1 WHERE "Id" = ?2"#)
+        sql::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?1 WHERE "Id" = ?2"#)
             .bind(guid_to_db(LANG_PRIMARY))
             .bind(guid_to_db(LANG_ALTERNATE))
             .execute(db.writer())
@@ -11078,7 +11423,7 @@ mod tests {
         for (item, language) in [(child, "eng"), (grandchild, "fra"), (elsewhere, "jpn")] {
             insert_stream(&db, item, 0, MediaStreamType::Audio, Some(language)).await;
         }
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "LinkedChildren" ("ParentId", "ChildId", "ChildType", "SortOrder")
                VALUES (?, ?, 0, 0)"#,
         )
@@ -11217,7 +11562,7 @@ mod tests {
             (grandchild, sub),
             (grandchild, folder),
         ] {
-            sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?, ?)"#)
+            sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?, ?)"#)
                 .bind(guid_to_db(item))
                 .bind(guid_to_db(ancestor))
                 .execute(db.writer())
@@ -11279,15 +11624,14 @@ mod tests {
     /// and no worse access path.
     #[tokio::test]
     async fn years_and_ratings_statement_reads_items_once_like_the_year_statement() {
-        use sqlx::{Execute, Row};
         let db = test_db().await;
-        let plan_of = |mut qb: QueryBuilder<Sqlite>| {
+        let plan_of = |qb: QueryBuilder<'static>| {
             let db = db.clone();
             async move {
-                let mut query = qb.build();
-                let args = query.take_arguments().expect("arguments").expect("binds");
-                let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-                sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+                let (sql, args) = qb.build().into_parts();
+                let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+                sql::QueryBuilder::with_arguments(sql, args)
+                    .build()
                     .fetch_all(db.pool())
                     .await
                     .expect("plan")
@@ -11344,7 +11688,6 @@ mod tests {
     /// `IX_BaseItems_Type_TopParentId_Id` ending in `Id=?`).
     #[tokio::test]
     async fn item_values_statement_walks_values_then_map_then_items() {
-        use sqlx::{Execute, Row};
         let db = test_db().await;
         let libraries = [Uuid::from_u128(0xA4D1), Uuid::from_u128(0xA4D2)];
         // Unscoped, under a strict parent, and a user-scoped statement
@@ -11362,11 +11705,11 @@ mod tests {
                 ancestor_ids,
                 ..InternalItemsQuery::default()
             };
-            let mut qb = item_values_statement(&filter, ItemValueType::Tags);
-            let mut query = qb.build();
-            let args = query.take_arguments().expect("arguments").expect("binds");
-            let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-            let plan = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+            let qb = item_values_statement(&filter, ItemValueType::Tags);
+            let (sql, args) = qb.build().into_parts();
+            let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+            let plan = sql::QueryBuilder::with_arguments(sql, args)
+                .build()
                 .fetch_all(db.pool())
                 .await
                 .expect("plan")
@@ -11398,7 +11741,6 @@ mod tests {
     #[tokio::test]
     async fn item_value_names_statement_reads_values_by_type_and_probes_the_map() {
         use crate::item_type_lookup::MUSIC_GENRE_TYPES;
-        use sqlx::{Execute, Row};
         let db = test_db().await;
         for (types, with, exclude) in [
             (GENRE_TYPES, MUSIC_GENRE_TYPES, &[][..]),
@@ -11406,11 +11748,11 @@ mod tests {
             (STUDIO_TYPES, &[][..], &[][..]),
             (ALL_ARTIST_TYPES, &[][..], &[][..]),
         ] {
-            let mut qb = item_value_names_statement(types, with, exclude);
-            let mut query = qb.build();
-            let args = query.take_arguments().expect("arguments").expect("binds");
-            let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-            let plan = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+            let qb = item_value_names_statement(types, with, exclude);
+            let (sql, args) = qb.build().into_parts();
+            let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+            let plan = sql::QueryBuilder::with_arguments(sql, args)
+                .build()
                 .fetch_all(db.pool())
                 .await
                 .expect("plan")
@@ -11443,10 +11785,10 @@ mod tests {
     /// under a folder): each of the value's map rows reaches its item by the
     /// item's primary key, with or without a kind filter. Driven from the
     /// parent's children instead (`IX_BaseItems_ParentId`), every candidate
-    /// value walked the folder's whole child list.
+    /// value walked the folder's whole child list. It does so for each of
+    /// [`ScopedLibraries`] alike: only PostgreSQL's plan depends on them.
     #[tokio::test]
     async fn by_name_semijoin_under_a_parent_probes_items_by_id() {
-        use sqlx::{Execute, Row};
         let db = test_db().await;
         let filter = InternalItemsQuery {
             parent_id: Uuid::from_u128(0xA2D0),
@@ -11456,7 +11798,15 @@ mod tests {
         let movie = [stored_type_name(BaseItemKind::Movie)
             .expect("stored")
             .to_owned()];
-        for content_type_names in [Some(&movie[..]), None] {
+        let two = to_guid_strings(&[Uuid::from_u128(0xA2D1), Uuid::from_u128(0xA2D2)]);
+        let mut plans = Vec::new();
+        for (content_type_names, top_parents, libraries) in [
+            (Some(&movie[..]), &[][..], ScopedLibraries::Other),
+            (None, &[][..], ScopedLibraries::Other),
+            (None, &two[..], ScopedLibraries::Other),
+            (None, &two[..], ScopedLibraries::Named),
+            (None, &two[..], ScopedLibraries::All),
+        ] {
             let scope = ByNameScope {
                 filter: &filter,
                 type_ints: &type_ints,
@@ -11464,16 +11814,17 @@ mod tests {
                 exclude_type_names: &[],
                 media_types: &[],
                 ancestors: &[],
-                top_parents: &[],
+                top_parents,
+                libraries,
             };
-            let mut qb: QueryBuilder<Sqlite> =
+            let mut qb =
                 QueryBuilder::new(r#"SELECT bi."Id" FROM "BaseItems" AS bi WHERE bi."Type" = "#);
             qb.push_bind(stored_type_name(BaseItemKind::Genre).expect("stored"));
             push_value_exists(&mut qb, &scope, InnerScope::Page);
-            let mut query = qb.build();
-            let args = query.take_arguments().expect("arguments").expect("binds");
-            let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-            let plan = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+            let (sql, args) = qb.build().into_parts();
+            let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+            let plan = sql::QueryBuilder::with_arguments(sql, args)
+                .build()
                 .fetch_all(db.pool())
                 .await
                 .expect("plan")
@@ -11489,7 +11840,12 @@ mod tests {
                 !plan.iter().any(|d| d.contains("IX_BaseItems_ParentId")),
                 "{plan:#?}"
             );
+            plans.push(plan);
         }
+        assert!(
+            plans[2..].iter().all(|plan| *plan == plans[2]),
+            "{plans:#?}"
+        );
     }
 
     /// Plan pin for the by-name semijoin under a media-type filter
@@ -11499,7 +11855,6 @@ mod tests {
     /// item of that media type: 2.6 s for an empty page on the gl-637 corpus.
     #[tokio::test]
     async fn by_name_semijoin_under_a_media_type_probes_items_by_id() {
-        use sqlx::{Execute, Row};
         let db = test_db().await;
         let filter = InternalItemsQuery::default();
         let type_ints = [i64::from(i32::from(ItemValueType::Artist))];
@@ -11514,15 +11869,16 @@ mod tests {
                 media_types: &media_types,
                 ancestors: &[],
                 top_parents,
+                libraries: ScopedLibraries::Other,
             };
-            let mut qb: QueryBuilder<Sqlite> =
+            let mut qb =
                 QueryBuilder::new(r#"SELECT bi."Id" FROM "BaseItems" AS bi WHERE bi."Type" = "#);
             qb.push_bind(stored_type_name(BaseItemKind::MusicArtist).expect("stored"));
             push_value_exists(&mut qb, &scope, InnerScope::Page);
-            let mut query = qb.build();
-            let args = query.take_arguments().expect("arguments").expect("binds");
-            let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-            let plan = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+            let (sql, args) = qb.build().into_parts();
+            let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+            let plan = sql::QueryBuilder::with_arguments(sql, args)
+                .build()
                 .fetch_all(db.pool())
                 .await
                 .expect("plan")
@@ -11637,7 +11993,6 @@ mod tests {
     /// user-scoped top-parent index.
     #[tokio::test]
     async fn media_stream_languages_plan_seeks_the_stream_index() {
-        use sqlx::{Execute, Row};
         let db = test_db().await;
         let repository = repo(&db);
         let user = versioned_language_library(&db).await;
@@ -11645,13 +12000,12 @@ mod tests {
         let resolved = repository.resolve_views(&narrowed).await.expect("resolve");
         let filter = resolved.as_ref().unwrap_or(&narrowed);
         assert!(!filter.top_parent_ids.is_empty(), "user scope applied");
-        let discs = [MediaStreamType::Audio, MediaStreamType::Subtitle]
-            .map(|t| i64::from(media_stream_type_disc(t)));
-        let mut builder = stream_languages_statement(filter, discs);
-        let mut query = builder.build();
-        let args = query.take_arguments().unwrap().unwrap();
-        let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-        let plan = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+        let discs = [MediaStreamType::Audio, MediaStreamType::Subtitle].map(media_stream_type_disc);
+        let builder = stream_languages_statement(filter, discs);
+        let (sql, args) = builder.build().into_parts();
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        let plan = sql::QueryBuilder::with_arguments(sql, args)
+            .build()
             .fetch_all(db.pool())
             .await
             .unwrap()
@@ -11681,7 +12035,7 @@ mod tests {
         seed_item(&db, parent, BaseItemKind::Series).await;
         let child = Uuid::from_u128(0xC002);
         seed_item(&db, child, BaseItemKind::Episode).await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(child))
             .bind(guid_to_db(parent))
             .execute(db.writer())
@@ -11693,7 +12047,7 @@ mod tests {
 
         // The recursive form reads the descendants resolve_descendant_query
         // finds: with an ancestor row present, the played child is all of them.
-        sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+        sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
             .bind(guid_to_db(child))
             .bind(guid_to_db(parent))
             .execute(db.writer())
@@ -11719,7 +12073,7 @@ mod tests {
         // And an UNplayed direct child makes it not-all-played.
         let unplayed = Uuid::from_u128(0xBEEF);
         seed_item(&db, unplayed, BaseItemKind::Episode).await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(unplayed))
             .bind(guid_to_db(parent))
             .execute(db.writer())
@@ -11754,7 +12108,6 @@ mod tests {
     /// `IsFolder` index), the direct form `IX_BaseItems_ParentId`.
     #[tokio::test]
     async fn is_played_query_seeks_the_folders_rows() {
-        use sqlx::Execute;
         let db = test_db().await;
         let parent = Uuid::from_u128(0xC001);
         let descendants = InternalItemsQuery {
@@ -11776,12 +12129,12 @@ mod tests {
                 "SEARCH bi USING INDEX IX_BaseItems_ParentId (ParentId=?)",
             ),
         ] {
-            let mut builder =
+            let builder =
                 crate::translate_query::build_is_played_query(parent, descendants, "user");
-            let mut query = builder.build();
-            let args = query.take_arguments().unwrap().unwrap();
-            let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-            let plan = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+            let (sql, args) = builder.build().into_parts();
+            let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+            let plan = sql::QueryBuilder::with_arguments(sql, args)
+                .build()
                 .fetch_all(db.pool())
                 .await
                 .unwrap()
@@ -11881,14 +12234,14 @@ mod tests {
         ];
         for (id, name, key, created) in rows {
             seed_latest_row(&db, id, BaseItemKind::Movie, name, "", day(created)).await;
-            sqlx::query(r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = ?1 WHERE "Id" = ?2"#)
+            sql::query(r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = ?1 WHERE "Id" = ?2"#)
                 .bind(key)
                 .bind(guid_to_db(id))
                 .execute(db.writer())
                 .await
                 .expect("set key");
         }
-        sqlx::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?1 WHERE "Id" = ?2"#)
+        sql::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?1 WHERE "Id" = ?2"#)
             .bind(guid_to_db(ids(1)))
             .bind(guid_to_db(ids(2)))
             .execute(db.writer())
@@ -11938,7 +12291,7 @@ mod tests {
             (ids(5), ids(0x12), 9),
         ] {
             seed_latest_row(&db, id, BaseItemKind::Movie, "Movie", "", day(created)).await;
-            sqlx::query(r#"UPDATE "BaseItems" SET "TopParentId" = ?1 WHERE "Id" = ?2"#)
+            sql::query(r#"UPDATE "BaseItems" SET "TopParentId" = ?1 WHERE "Id" = ?2"#)
                 .bind(guid_to_db(library))
                 .bind(guid_to_db(id))
                 .execute(db.writer())
@@ -11973,7 +12326,7 @@ mod tests {
         let (a, b) = (ids(0x10), ids(0x11));
         for (id, library, created) in [(ids(1), a, 3), (ids(2), b, 5), (ids(3), a, 5)] {
             seed_latest_row(&db, id, BaseItemKind::Movie, "Movie", "", day(created)).await;
-            sqlx::query(r#"UPDATE "BaseItems" SET "TopParentId" = ?1 WHERE "Id" = ?2"#)
+            sql::query(r#"UPDATE "BaseItems" SET "TopParentId" = ?1 WHERE "Id" = ?2"#)
                 .bind(guid_to_db(library))
                 .bind(guid_to_db(id))
                 .execute(db.writer())
@@ -12094,7 +12447,7 @@ mod tests {
         let other = seed_named_user(&db, id(0x21), "other").await;
         set_playback_position(&db, twice, &user.id, 42).await;
         // The same item again, under another custom data key.
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "UserData"
                ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
                 "PlaybackPositionTicks", "Played")
@@ -12120,7 +12473,7 @@ mod tests {
             row.media_type = Some(media_type.to_owned());
             save_item(&db, &row).await;
         }
-        sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+        sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
             .bind(guid_to_db(episode))
             .bind(guid_to_db(series))
             .execute(db.writer())
@@ -12193,7 +12546,8 @@ mod tests {
     /// in another, and have ids in a third: they keep the order the library's
     /// walk gave them (`RESUME_CANDIDATE_TIES`). Asked by kind, the old
     /// statement walked another index, which ordered them its own way, so
-    /// there only those ties may differ.
+    /// there only those ties may differ. PostgreSQL promises no walk's order, so
+    /// there the old statement names the ties for every query.
     #[tokio::test]
     #[allow(clippy::too_many_lines)] // one library of every resumable shape, then three queries
     async fn untyped_resume_lists_what_the_row_by_row_statement_lists() {
@@ -12201,7 +12555,7 @@ mod tests {
         use ferrofin_model::data::MediaType;
         use ferrofin_model::dto::SortOrder;
         use ferrofin_model::live_tv::ItemSortBy;
-        async fn ids(db: &Database, mut qb: QueryBuilder<Sqlite>) -> Vec<String> {
+        async fn ids(db: &Database, qb: QueryBuilder<'static>) -> Vec<String> {
             qb.build()
                 .fetch_all(db.pool())
                 .await
@@ -12287,7 +12641,7 @@ mod tests {
                 .into_iter()
                 .flatten()
             {
-                sqlx::query(
+                sql::query(
                     r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#,
                 )
                 .bind(guid_to_db(*item))
@@ -12314,7 +12668,7 @@ mod tests {
         ];
         for (item, who, position, played, last_played) in user_data {
             let last_played = format!("2026-01-{last_played:02} 00:00:00.0000000");
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "UserData"
                    ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
                     "PlaybackPositionTicks", "Played", "LastPlayedDate")
@@ -12330,7 +12684,7 @@ mod tests {
             .expect("user data");
         }
         // `0x41` again, under another custom data key.
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "UserData"
                ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
                 "PlaybackPositionTicks", "Played")
@@ -12397,7 +12751,7 @@ mod tests {
                 every_row.push_bind(PLACEHOLDER_ID);
                 append_predicates(&mut every_row, &filter);
                 crate::translate_query::append_order_by(&mut every_row, &filter);
-                if !same_walk {
+                if !same_walk || !ferrofin_db::test_support::is_sqlite(&db) {
                     every_row.push(crate::translate_query::RESUME_CANDIDATE_TIES);
                 }
                 if let Some(limit) = limit {
@@ -12629,6 +12983,53 @@ mod tests {
         assert!(none.is_empty(), "{none:?}");
     }
 
+    /// Series whose newest episodes were added at the same instant come by name,
+    /// last first, on both of the statements that pick them: the one a request
+    /// for the whole server sends, and the one per library.
+    #[tokio::test]
+    async fn latest_tv_series_that_tie_are_picked_by_name() {
+        let db = test_db().await;
+        let repository = repo(&db);
+        let library = Uuid::from_u128(0xD300);
+        // The card of a show whose episodes are all new is the show.
+        let show = |n: u128| Uuid::from_u128(0xD400 + n * 0x10);
+        // Added in an order that is neither the names' nor its reverse.
+        for n in (0..30_u128).map(|n| (n * 7) % 30) {
+            seed_latest_show(
+                &db,
+                show(n),
+                &format!("Show {n:02}"),
+                &[(
+                    Uuid::from_u128(0xD400 + n * 0x10 + 1),
+                    &[(Uuid::from_u128(0xD400 + n * 0x10 + 2), day(5))],
+                )],
+            )
+            .await;
+        }
+        sql::query(r#"UPDATE "BaseItems" SET "TopParentId" = ?1 WHERE "SeriesName" IS NOT NULL"#)
+            .bind(guid_to_db(library))
+            .execute(db.writer())
+            .await
+            .expect("library");
+        for top_parent_ids in [vec![], vec![library]] {
+            let rows = repository
+                .get_latest_item_list(
+                    &InternalItemsQuery {
+                        top_parent_ids: top_parent_ids.clone(),
+                        ..latest_tv_filter(4)
+                    },
+                    CollectionType::tvshows,
+                )
+                .await
+                .expect("latest tvshows");
+            let ids: Vec<Uuid> = rows
+                .iter()
+                .map(|row| Uuid::parse_str(&row.id).unwrap())
+                .collect();
+            assert_eq!(ids, [29, 28, 27, 26].map(show), "in {top_parent_ids:?}");
+        }
+    }
+
     /// A Season card the user's parental limit hides is replaced by the
     /// series' newest episode (`GetLatestTvShowItems` step 5b,
     /// `Querying.cs:458-490`): a matching episode does not make its container
@@ -12649,13 +13050,11 @@ mod tests {
         )
         .await;
         // The season is rated above the limit; its episodes carry no rating.
-        sqlx::query(
-            r#"UPDATE "BaseItems" SET "InheritedParentalRatingValue" = 18 WHERE "Id" = ?1"#,
-        )
-        .bind(guid_to_db(id(0x13)))
-        .execute(db.writer())
-        .await
-        .expect("rate the season");
+        sql::query(r#"UPDATE "BaseItems" SET "InheritedParentalRatingValue" = 18 WHERE "Id" = ?1"#)
+            .bind(guid_to_db(id(0x13)))
+            .execute(db.writer())
+            .await
+            .expect("rate the season");
         let card = |rows: Vec<BaseItemEntity>| -> Vec<(Uuid, String)> {
             rows.iter()
                 .map(|r| {
@@ -12859,7 +13258,7 @@ mod tests {
         // Same date, but virtual: excluded by `!album.IsVirtualItem`.
         let virt = Uuid::from_u128(0xD213);
         seed_latest_album(&db, virt, "Album virtual", Some(library), day(9)).await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "IsVirtualItem" = 1 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "IsVirtualItem" = 1 WHERE "Id" = ?1"#)
             .bind(guid_to_db(virt))
             .execute(db.writer())
             .await
@@ -12960,7 +13359,7 @@ mod tests {
         // so must not come back despite its newer date.
         let track = Uuid::from_u128(0xD233);
         seed_latest_row(&db, track, BaseItemKind::Audio, "X t1", "Album X", day(1)).await;
-        sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+        sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
             .bind(guid_to_db(track))
             .bind(guid_to_db(album))
             .execute(db.writer())
@@ -13001,7 +13400,7 @@ mod tests {
             (trailer, ExtraType::Trailer),
             (behind, ExtraType::BehindTheScenes),
         ] {
-            sqlx::query(
+            sql::query(
                 r#"UPDATE "BaseItems" SET "OwnerId" = ?2, "ExtraType" = ?3 WHERE "Id" = ?1"#,
             )
             .bind(guid_to_db(id))
@@ -13061,7 +13460,7 @@ mod tests {
 
         // A user-data row with a non-zero position marks the first item resumable.
         seed_user_data(&db, Uuid::from_u128(0xF00D), resumable, false, None).await;
-        sqlx::query(r#"UPDATE "UserData" SET "PlaybackPositionTicks" = 5000 WHERE "ItemId" = ?1"#)
+        sql::query(r#"UPDATE "UserData" SET "PlaybackPositionTicks" = 5000 WHERE "ItemId" = ?1"#)
             .bind(guid_to_db(resumable))
             .execute(db.writer())
             .await
@@ -13088,7 +13487,7 @@ mod tests {
         seed_item(&db, alt, BaseItemKind::Movie).await;
         seed_item(&db, unrelated, BaseItemKind::Movie).await;
         // Only `alt` points at `primary`.
-        sqlx::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?1 WHERE "Id" = ?2"#)
+        sql::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?1 WHERE "Id" = ?2"#)
             .bind(guid_to_db(primary))
             .bind(guid_to_db(alt))
             .execute(db.writer())
@@ -13297,7 +13696,7 @@ mod tests {
         let program = Uuid::from_u128(0xA602);
         seed_named_item(&db, movie, BaseItemKind::Movie, "Film").await;
         seed_named_item(&db, program, BaseItemKind::LiveTvProgram, "Airing").await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "IsMovie" = 1 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "IsMovie" = 1 WHERE "Id" = ?1"#)
             .bind(guid_to_db(program))
             .execute(db.writer())
             .await
@@ -13380,7 +13779,7 @@ mod tests {
         for g in ["Action", "Drama"] {
             seed_item_genre(&db, movie, g).await;
         }
-        let drama: String = sqlx::query_scalar(
+        let drama: String = sql::query_scalar(
             r#"SELECT "Id" FROM "BaseItems" WHERE "Name" = 'Drama' AND "Type" = 'MediaBrowser.Controller.Entities.Genre'"#,
         )
         .fetch_one(db.pool())
@@ -13418,7 +13817,7 @@ mod tests {
         let repository = repo(&db);
         let movie = Uuid::from_u128(0xA501);
         seed_named_item(&db, movie, BaseItemKind::Movie, "Film").await;
-        sqlx::query(
+        sql::query(
             r#"UPDATE "BaseItems" SET "ProductionYear" = 1999, "OfficialRating" = 'R' WHERE "Id" = ?1"#,
         )
         .bind(guid_to_db(movie))
@@ -13429,13 +13828,13 @@ mod tests {
             seed_item_genre(&db, movie, g).await;
         }
         // Only the "Drama" genre ROW carries the year, the rating and a tag.
-        let drama: String = sqlx::query_scalar(
+        let drama: String = sql::query_scalar(
             r#"SELECT "Id" FROM "BaseItems" WHERE "Name" = 'Drama' AND "Type" = 'MediaBrowser.Controller.Entities.Genre'"#,
         )
         .fetch_one(db.pool())
         .await
         .expect("genre row");
-        sqlx::query(
+        sql::query(
             r#"UPDATE "BaseItems" SET "ProductionYear" = 2001, "OfficialRating" = 'PG' WHERE "Id" = ?1"#,
         )
         .bind(&drama)
@@ -13503,7 +13902,7 @@ mod tests {
         seed_item_genre(&db, series, "Drama").await;
         // A movie is `Video`; a series row carries `Unknown`, as Jellyfin writes it.
         for (id, media) in [(movie, "Video"), (series, "Unknown")] {
-            sqlx::query(r#"UPDATE "BaseItems" SET "MediaType" = ?1 WHERE "Id" = ?2"#)
+            sql::query(r#"UPDATE "BaseItems" SET "MediaType" = ?1 WHERE "Id" = ?2"#)
                 .bind(media)
                 .bind(guid_to_db(id))
                 .execute(db.writer())
@@ -13514,7 +13913,7 @@ mod tests {
         // nothing (`TranslateQuery.cs:796-807`).
         let alternate = Uuid::from_u128(0xA403);
         seed_named_item(&db, alternate, BaseItemKind::Movie, "Film 4K").await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?1 WHERE "Id" = ?2"#)
+        sql::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?1 WHERE "Id" = ?2"#)
             .bind(guid_to_db(movie))
             .bind(guid_to_db(alternate))
             .execute(db.writer())
@@ -13579,7 +13978,7 @@ mod tests {
     /// Gives `user` a playback position on `item`, which is what makes a row
     /// resumable.
     async fn set_playback_position(db: &Database, item: Uuid, user_id: &str, ticks: i64) {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "UserData"
                ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
                 "PlaybackPositionTicks", "Played")
@@ -13596,7 +13995,7 @@ mod tests {
     /// Stamps a library's `CollectionType` into its `Data` blob, where both
     /// Jellyfin and the grouping arm read it from.
     async fn set_collection_type(db: &Database, id: Uuid, collection_type: &str) {
-        sqlx::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(id))
             .bind(format!(r#"{{"CollectionType":"{collection_type}"}}"#))
             .execute(db.writer())
@@ -13900,7 +14299,7 @@ mod tests {
         );
 
         // Drop `EnableAllFolders` and name only the first library.
-        sqlx::query(r#"UPDATE "Permissions" SET "Value" = 0 WHERE "UserId" = ?1 AND "Kind" = ?2"#)
+        sql::query(r#"UPDATE "Permissions" SET "Value" = 0 WHERE "UserId" = ?1 AND "Kind" = ?2"#)
             .bind(guid_to_db(user_id))
             .bind(i32::from(PermissionKind::EnableAllFolders))
             .execute(db.writer())
@@ -13951,7 +14350,7 @@ mod tests {
         )
         .await
         .expect("clear tag");
-        sqlx::query(r#"UPDATE "Permissions" SET "Value" = 0 WHERE "UserId" = ?1 AND "Kind" = ?2"#)
+        sql::query(r#"UPDATE "Permissions" SET "Value" = 0 WHERE "UserId" = ?1 AND "Kind" = ?2"#)
             .bind(&user_key)
             .bind(i32::from(PermissionKind::EnableAllFolders))
             .execute(db.writer())
@@ -14080,7 +14479,7 @@ mod tests {
         ] {
             let id = Uuid::from_u128(id);
             seed_named_item(&db, id, kind, "Live TV").await;
-            sqlx::query(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#)
                 .bind(guid_to_db(id))
                 .bind(path)
                 .execute(db.writer())
@@ -14088,7 +14487,7 @@ mod tests {
                 .expect("path");
         }
         let suffix = crate::user_view_manager::LIVE_TV_VIEW_PATH_SUFFIX;
-        let oracle: Option<String> = sqlx::query_scalar(
+        let oracle: Option<String> = sql::query_scalar(
             r#"SELECT "Id" FROM "BaseItems"
                WHERE "Type" = ?1 AND ("Path" LIKE ?2 OR "Path" LIKE ?3)
                ORDER BY "Id" LIMIT 1"#,
@@ -14101,7 +14500,7 @@ mod tests {
         .expect("oracle");
         assert_eq!(oracle.is_some(), found, "the oracle on {path}");
         let rows: Vec<(String, String, Option<String>)> =
-            sqlx::query_as(r#"SELECT "Id", "Type", "Path" FROM "BaseItems""#)
+            sql::query_as(r#"SELECT "Id", "Type", "Path" FROM "BaseItems""#)
                 .fetch_all(db.pool())
                 .await
                 .expect("rows");
@@ -14154,7 +14553,7 @@ mod tests {
         seed_named_item(&db, scanned, BaseItemKind::CollectionFolder, "Scanned").await;
         seed_named_item(&db, folder, BaseItemKind::Folder, "Not a library").await;
         let set_data = async |id: Uuid, physical: Uuid| {
-            sqlx::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
                 .bind(guid_to_db(id))
                 .bind(collection_folder_data(physical))
                 .execute(db.writer())
@@ -14215,7 +14614,7 @@ mod tests {
         assert_eq!(unscoped_names(&repository, &user).await, all);
         cache_library_set(&db, HashMap::new()).await;
 
-        sqlx::query(r#"UPDATE "BaseItems" SET "Type" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Type" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(view))
             .bind(stored_type_name(BaseItemKind::Folder).expect("folder type"))
             .execute(db.writer())
@@ -14259,7 +14658,7 @@ mod tests {
             seed_named_item(&db, id, kind, "Row").await;
         }
         for (id, collection_type) in [(movies, "movies"), (boxsets, "boxsets")] {
-            sqlx::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
                 .bind(guid_to_db(id))
                 .bind(format!(r#"{{"CollectionType":"{collection_type}"}}"#))
                 .execute(db.writer())
@@ -14306,7 +14705,7 @@ mod tests {
         let (first, second, _user_id, _user) = two_libraries(&db).await;
         let view = Uuid::from_u128(0x9806);
         seed_child_item(&db, view, BaseItemKind::UserView, "View", second).await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(view))
             .bind(format!(
                 r#"{{"ViewType":"movies","DisplayParentId":"{}"}}"#,
@@ -14316,7 +14715,7 @@ mod tests {
             .await
             .expect("view data");
         let set_type = async |collection_type: &str| {
-            sqlx::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
                 .bind(guid_to_db(first))
                 .bind(format!(r#"{{"CollectionType":"{collection_type}"}}"#))
                 .execute(db.writer())
@@ -14390,7 +14789,7 @@ mod tests {
         let view = Uuid::from_u128(0x9806);
         seed_child_item(&db, view, BaseItemKind::UserView, "View", second).await;
         let set_data = async |id: Uuid, data: String| {
-            sqlx::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
                 .bind(guid_to_db(id))
                 .bind(data)
                 .execute(db.writer())
@@ -14432,7 +14831,7 @@ mod tests {
         );
 
         set_data(first, tvshows.to_owned()).await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "Type" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Type" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(view))
             .bind(stored_type_name(BaseItemKind::Folder).expect("folder type"))
             .execute(db.writer())
@@ -14463,7 +14862,7 @@ mod tests {
         db.enable_row_cache(ferrofin_db::row_cache::ROW_CACHE_TTL);
         let repository = repo(&db);
         let (first, second, _user_id, user) = two_libraries(&db).await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(second))
             .bind("%AppDataPath%/collections")
             .execute(db.writer())
@@ -14559,7 +14958,7 @@ mod tests {
         }
 
         // Restrict the user to the first library.
-        sqlx::query(r#"UPDATE "Permissions" SET "Value" = 0 WHERE "UserId" = ?1 AND "Kind" = ?2"#)
+        sql::query(r#"UPDATE "Permissions" SET "Value" = 0 WHERE "UserId" = ?1 AND "Kind" = ?2"#)
             .bind(guid_to_db(user_id))
             .bind(i32::from(PermissionKind::EnableAllFolders))
             .execute(db.writer())
@@ -14614,7 +15013,7 @@ mod tests {
             [1999, 2018]
         );
 
-        sqlx::query(r#"UPDATE "Permissions" SET "Value" = 0 WHERE "UserId" = ?1 AND "Kind" = ?2"#)
+        sql::query(r#"UPDATE "Permissions" SET "Value" = 0 WHERE "UserId" = ?1 AND "Kind" = ?2"#)
             .bind(guid_to_db(user_id))
             .bind(i32::from(PermissionKind::EnableAllFolders))
             .execute(db.writer())
@@ -14827,6 +15226,204 @@ mod tests {
         assert_eq!(ids, [mine, theirs], "no evaluator, no rule");
     }
 
+    /// The playlists a user may not see take no place in a provider search's
+    /// window (gl-2251): three hidden ones outrank everything else the term
+    /// finds, and each window still holds the best rows left. An administrator's
+    /// window keeps them all.
+    #[rstest::rstest]
+    #[case::none(Some(0), &[], &[])]
+    #[case::negative(Some(-1), &[], &[])]
+    #[case::one(Some(1), &["Earth mine"], &["Earth 1"])]
+    #[case::two(Some(2), &["Earth mine", "Old Earth"], &["Earth 1", "Earth 2"])]
+    #[case::four(
+        Some(4),
+        &["Earth mine", "Old Earth"],
+        &["Earth 1", "Earth 2", "Earth 3", "Earth mine"]
+    )]
+    #[case::no_limit(
+        None,
+        &["Earth mine", "Old Earth"],
+        &["Earth 1", "Earth 2", "Earth 3", "Earth mine", "Old Earth"]
+    )]
+    #[tokio::test]
+    async fn a_searchs_window_holds_no_hidden_playlist(
+        #[case] limit: Option<i32>,
+        #[case] expected: &[&str],
+        #[case] administrator: &[&str],
+    ) {
+        let db = test_db().await;
+        let id = Uuid::from_u128;
+        let slot = VisibilitySlot::default();
+        let repository = Arc::new(repo(&db).with_visibility(Arc::clone(&slot)));
+        let visibility = Arc::new(ItemVisibility::new(
+            db.clone(),
+            repository.clone(),
+            Arc::new(crate::localization_manager::LocalizationManager::new("US")),
+            "/server/data".to_owned(),
+        ));
+        slot.set(Arc::downgrade(&visibility)).unwrap();
+        let user = seed_user_with_defaults(&db, id(0xC100)).await;
+        let admin = crate::test_support::seed_named_user(&db, id(0xC101), "admin").await;
+        crate::test_support::grant_default_permissions(&db, id(0xC101)).await;
+        crate::user_entity_ext::set_permission(
+            &db,
+            &admin.id,
+            ferrofin_db::enums::PermissionKind::IsAdministrator,
+            true,
+        )
+        .await
+        .unwrap();
+        let (playlists, movies) = (id(0xC102), id(0xC103));
+        seed_named_item(&db, playlists, BaseItemKind::PlaylistsFolder, "Playlists").await;
+        seed_named_item(&db, movies, BaseItemKind::CollectionFolder, "Movies").await;
+        for (n, name, owner) in [
+            (0xC111, "Earth 1", 0xC101),
+            (0xC112, "Earth 2", 0xC101),
+            (0xC113, "Earth 3", 0xC101),
+            (0xC114, "Earth mine", 0xC100),
+        ] {
+            seed_top_parented_item(&db, id(n), BaseItemKind::Playlist, name, playlists).await;
+            let mut row = repository.retrieve_item(id(n)).await.unwrap().unwrap();
+            row.path = Some(format!("/server/data/playlists/{name}"));
+            row.data = Some(serde_json::json!({ "OwnerUserId": id(owner) }).to_string());
+            crate::test_support::save_item(&db, &row).await;
+        }
+        seed_top_parented_item(&db, id(0xC115), BaseItemKind::Movie, "Old Earth", movies).await;
+        let movie = repository.retrieve_item(id(0xC115)).await.unwrap().unwrap();
+        crate::test_support::save_item(&db, &movie).await;
+
+        for (user, expected) in [(user, expected), (admin, administrator)] {
+            let query = ferrofin_traits::library::SearchProviderQuery {
+                search_term: "earth".to_owned(),
+                limit,
+                ..Default::default()
+            };
+            let found = repository
+                .search_provider_candidates(&query, Some(&user))
+                .await
+                .expect("candidates");
+            let mut names = Vec::new();
+            for candidate in found {
+                let row = repository.retrieve_item(candidate.item_id).await.unwrap();
+                names.push(row.and_then(|row| row.name).unwrap_or_default());
+            }
+            assert_eq!(names, expected);
+        }
+    }
+
+    /// A provider search inside a library reads that library's rows alone: its
+    /// scope is the parent's own top parents, as a browse of it. A parent that is
+    /// none of the user's libraries leaves their whole scope to the parent filter,
+    /// and never opens a library they may not see.
+    #[tokio::test]
+    async fn a_search_inside_a_library_is_scoped_to_its_top_parents() {
+        let db = test_db().await;
+        let id = Uuid::from_u128;
+        let (movies, movies_folder) = (id(0xB101), id(0xB102));
+        let (shows, shows_folder) = (id(0xB103), id(0xB104));
+        let (bare, series, elsewhere) = (id(0xB108), id(0xB105), id(0xB106));
+        for (library, name, folder) in [
+            (movies, "Movies", movies_folder),
+            (shows, "Shows", shows_folder),
+        ] {
+            seed_named_item(&db, library, BaseItemKind::CollectionFolder, name).await;
+            let mut row = crate::test_support::fetch_item(&db, library).await;
+            row.data = Some(collection_folder_data(folder));
+            crate::test_support::save_item(&db, &row).await;
+        }
+        // A library no scan has given its folder ids.
+        seed_named_item(&db, bare, BaseItemKind::CollectionFolder, "Bare").await;
+        // An adopted row carries the physical folder until a scan saves it.
+        for (n, name, library, top_parent) in [
+            (0xB111, "Earth 1", movies, movies),
+            (0xB112, "Earth 2", movies, movies_folder),
+            (0xB113, "Earth 3", shows, shows_folder),
+            (0xB114, "Earth 4", bare, bare),
+        ] {
+            seed_top_parented_item(&db, id(n), BaseItemKind::Movie, name, top_parent).await;
+            let mut row = crate::test_support::fetch_item(&db, id(n)).await;
+            row.parent_id = Some(guid_to_db(library));
+            crate::test_support::save_item(&db, &row).await;
+        }
+        let user = seed_user_with_defaults(&db, id(0xB100)).await;
+        let repository = repo(&db);
+        let scope = async |user: &UserEntity, parent_id: Option<Uuid>| {
+            repository
+                .search_access(
+                    &ferrofin_traits::library::SearchProviderQuery {
+                        search_term: "earth".to_owned(),
+                        parent_id,
+                        ..Default::default()
+                    },
+                    user,
+                )
+                .await
+                .expect("access")
+                .top_parent_ids
+        };
+        let everything = scope(&user, None).await;
+        let mut sorted = everything.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, [movies, movies_folder, shows, shows_folder, bare]);
+        assert_eq!(scope(&user, Some(movies)).await, [movies, movies_folder]);
+        assert_eq!(scope(&user, Some(shows)).await, [shows, shows_folder]);
+        assert_eq!(scope(&user, Some(bare)).await, [bare]);
+        // A library's own folder is in the scope but is no library: narrowed to
+        // it, a search would lose the rows a scan has saved.
+        for parent in [movies_folder, series, elsewhere, Uuid::nil()] {
+            assert_eq!(scope(&user, Some(parent)).await, everything, "{parent}");
+        }
+
+        let limited = crate::test_support::seed_named_user(&db, id(0xB107), "limited").await;
+        crate::test_support::grant_default_permissions(&db, id(0xB107)).await;
+        crate::user_entity_ext::set_permission(
+            &db,
+            &limited.id,
+            ferrofin_db::enums::PermissionKind::EnableAllFolders,
+            false,
+        )
+        .await
+        .unwrap();
+        crate::user_entity_ext::set_preference(
+            &db,
+            &limited.id,
+            ferrofin_db::enums::PreferenceKind::EnabledFolders,
+            &[movies.to_string()],
+        )
+        .await
+        .unwrap();
+        for parent in [None, Some(movies), Some(shows)] {
+            assert_eq!(
+                scope(&limited, parent).await,
+                [movies, movies_folder],
+                "{parent:?}"
+            );
+        }
+
+        for (user, parent_id, expected) in [
+            (&user, None, &[0xB111, 0xB112, 0xB113, 0xB114][..]),
+            (&user, Some(movies), &[0xB111, 0xB112][..]),
+            (&user, Some(shows), &[0xB113][..]),
+            (&user, Some(bare), &[0xB114][..]),
+            (&limited, Some(movies), &[0xB111, 0xB112][..]),
+            (&limited, Some(shows), &[][..]),
+        ] {
+            let query = ferrofin_traits::library::SearchProviderQuery {
+                search_term: "earth".to_owned(),
+                parent_id,
+                ..Default::default()
+            };
+            let found: Vec<u128> = repository
+                .search_provider_candidates(&query, Some(user))
+                .await
+                .expect("candidates")
+                .iter()
+                .map(|candidate| candidate.item_id.as_u128())
+                .collect();
+            assert_eq!(found, expected, "{parent_id:?}");
+        }
+    }
+
     /// A `UserView` resolves through its `DisplayParentId` — C#
     /// `GetTopParentIdsForQuery`'s second arm.
     ///
@@ -14881,7 +15478,7 @@ mod tests {
         ] {
             seed_top_parented_item(&db, id, BaseItemKind::Playlist, name, folder).await;
         }
-        sqlx::query(r#"UPDATE "BaseItems" SET "SortName" = lower("Name")"#)
+        sql::query(r#"UPDATE "BaseItems" SET "SortName" = lower("Name")"#)
             .execute(db.writer())
             .await
             .unwrap();
@@ -15155,6 +15752,50 @@ mod tests {
             ["In First"],
             "a music library does not group into a movies view"
         );
+    }
+
+    /// Which libraries a by-name request stands for: its own library, a view of its user's
+    /// choice, what the user may see, and the whole server.
+    #[tokio::test]
+    async fn a_by_name_request_names_its_library_or_asks_for_the_whole_server() {
+        let db = test_db().await;
+        let repository = repo(&db);
+        let (first, second, user_id, user) = two_libraries(&db).await;
+        let view = Uuid::from_u128(0x9F85);
+        seed_item_with_data(&db, view, BaseItemKind::UserView, "Media", "{}").await;
+        let box_sets = Uuid::from_u128(0x9F86);
+        seed_named_item(&db, box_sets, BaseItemKind::CollectionFolder, "Collections").await;
+        set_collection_type(&db, box_sets, "boxsets").await;
+        let grouped = [first, second];
+        set_folder_preference(&db, user_id, PreferenceKind::GroupedFolders, &grouped).await;
+
+        let user = Arc::new(user);
+        let which = async |parents: &[Uuid]| {
+            let filter = InternalItemsQuery {
+                ancestor_ids: parents.to_vec(),
+                user: Some(Arc::clone(&user)),
+                ..InternalItemsQuery::default()
+            };
+            let scope = match repository.top_parent_or_ancestor_scope(&filter).await {
+                Ok(None) => {
+                    let (paths, views) = (&repository.virtual_paths, &repository.user_views);
+                    scope_to_user_libraries(&db, paths, None, views, &filter).await
+                }
+                scope => scope,
+            };
+            let mut scope = scope.expect("a scope").expect("top parents").top_parent_ids;
+            // As the visibility check does, not set up here, for one without a box set.
+            scope.retain(|id| *id != box_sets);
+            let (parents, scope) = (to_guid_strings(parents), to_guid_strings(&scope));
+            let which = repository.scoped_libraries(&parents, &scope).await;
+            which.expect("which")
+        };
+        assert_eq!(which(&[first]).await, ScopedLibraries::Named);
+        assert_eq!(which(&[view]).await, ScopedLibraries::Other);
+        assert_eq!(which(&[first, view]).await, ScopedLibraries::Other);
+        assert_eq!(which(&[]).await, ScopedLibraries::All);
+        set_folder_preference(&db, user_id, PreferenceKind::BlockedMediaFolders, &[first]).await;
+        assert_eq!(which(&[]).await, ScopedLibraries::Other);
     }
 
     /// `BlockedMediaFolders` hides exactly the libraries it names.
@@ -15544,7 +16185,7 @@ mod tests {
         ] {
             let name = key.unwrap_or("keyless");
             seed_top_parented_item(&db, id, BaseItemKind::Movie, name, top_parent).await;
-            sqlx::query(
+            sql::query(
                 r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = ?2, "PrimaryVersionId" = ?3 WHERE "Id" = ?1"#,
             )
             .bind(guid_to_db(id))
@@ -15636,7 +16277,7 @@ mod tests {
         let date_progress = |id: Uuid, date: &'static str| {
             let db = db.clone();
             async move {
-                sqlx::query(r#"UPDATE "UserData" SET "LastPlayedDate" = ?2 WHERE "ItemId" = ?1"#)
+                sql::query(r#"UPDATE "UserData" SET "LastPlayedDate" = ?2 WHERE "ItemId" = ?1"#)
                     .bind(guid_to_db(id))
                     .bind(date)
                     .execute(db.writer())
@@ -15669,7 +16310,7 @@ mod tests {
         );
 
         // A tie on the date (both NULL here) falls to the lower id.
-        sqlx::query(r#"UPDATE "UserData" SET "LastPlayedDate" = NULL"#)
+        sql::query(r#"UPDATE "UserData" SET "LastPlayedDate" = NULL"#)
             .execute(db.writer())
             .await
             .expect("clear dates");
@@ -15719,7 +16360,7 @@ mod tests {
         seed_top_parented_item(&db, a, BaseItemKind::Movie, "Alpha", library).await;
         seed_top_parented_item(&db, b, BaseItemKind::Movie, "Beta", library).await;
         seed_top_parented_item(&db, b_alt, BaseItemKind::Movie, "Beta 4K", library).await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?1 WHERE "Id" = ?2"#)
+        sql::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?1 WHERE "Id" = ?2"#)
             .bind(guid_to_db(b))
             .bind(guid_to_db(b_alt))
             .execute(db.writer())
@@ -15736,7 +16377,7 @@ mod tests {
             (b, 1, "2026-01-01 00:00:00.0000000"),
             (b_alt, 9, "2026-06-01 00:00:00.0000000"),
         ] {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "UserData"
                    ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "LastPlayedDate",
                     "PlayCount", "PlaybackPositionTicks", "Played")
@@ -15810,7 +16451,7 @@ mod tests {
         seed_top_parented_item(&db, b, BaseItemKind::Movie, "Beta", library).await;
         seed_top_parented_item(&db, b_alt, BaseItemKind::Movie, "Beta 4K", library).await;
         seed_top_parented_item(&db, c, BaseItemKind::Movie, "Gamma", library).await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?1 WHERE "Id" = ?2"#)
+        sql::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?1 WHERE "Id" = ?2"#)
             .bind(guid_to_db(b))
             .bind(guid_to_db(b_alt))
             .execute(db.writer())
@@ -15827,7 +16468,7 @@ mod tests {
             (b, &second, "2026-01-01 00:00:00.0000000"),
             (b_alt, &first, "2026-03-01 00:00:00.0000000"),
         ] {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "UserData"
                    ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "LastPlayedDate",
                     "PlayCount", "PlaybackPositionTicks", "Played")
@@ -15951,7 +16592,7 @@ mod tests {
             (unplayed_movie, vec![box_set]),
         ] {
             for parent in parents {
-                sqlx::query(
+                sql::query(
                     r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#,
                 )
                 .bind(guid_to_db(item))
@@ -15967,7 +16608,7 @@ mod tests {
             (c_s1e1, true, 0),
             (played_movie, true, 0),
         ] {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "UserData"
                    ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
                     "PlaybackPositionTicks", "Played")
@@ -16286,7 +16927,7 @@ mod tests {
         seed_item_genre(&db, movie, "Drama").await;
         // Replace the scanner's by-name row with one keyed the Jellyfin way:
         // an unrelated id, found only through `CleanName`.
-        sqlx::query(r#"DELETE FROM "BaseItems" WHERE "Type" LIKE '%Genre'"#)
+        sql::query(r#"DELETE FROM "BaseItems" WHERE "Type" LIKE '%Genre'"#)
             .execute(db.writer())
             .await
             .expect("drop the ferrofin-keyed genre row");
@@ -16321,14 +16962,14 @@ mod tests {
 
         seed_named_item(&db, movie, BaseItemKind::Movie, "A Drama Film").await;
         seed_item_genre(&db, movie, "Drama").await;
-        sqlx::query(r#"DELETE FROM "BaseItems" WHERE "Type" LIKE '%Genre'"#)
+        sql::query(r#"DELETE FROM "BaseItems" WHERE "Type" LIKE '%Genre'"#)
             .execute(db.writer())
             .await
             .expect("drop the scanner row");
         for id in [lo, hi] {
             seed_named_item(&db, id, BaseItemKind::Genre, "Drama").await;
             set_clean_name(&db, id, "Drama").await;
-            sqlx::query(
+            sql::query(
                 r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = 'Genre-Drama'
                        WHERE "Id" = ?1"#,
             )
@@ -16369,7 +17010,7 @@ mod tests {
         seed_named_item(&db, movie, BaseItemKind::Movie, "Film").await;
         seed_item_genre(&db, movie, "Drama").await;
         crate::test_support::seed_item_value(&db, movie, ItemValueType::Studios, "Acme").await;
-        sqlx::query(r#"DELETE FROM "BaseItems" WHERE "Id" <> ?1"#)
+        sql::query(r#"DELETE FROM "BaseItems" WHERE "Id" <> ?1"#)
             .bind(guid_to_db(movie))
             .execute(db.writer())
             .await
@@ -16379,7 +17020,7 @@ mod tests {
             set_clean_name(&db, id, "Drama").await;
         }
         let acme_value: String =
-            sqlx::query_scalar(r#"SELECT "ItemValueId" FROM "ItemValues" WHERE "Value" = 'Acme'"#)
+            sql::query_scalar(r#"SELECT "ItemValueId" FROM "ItemValues" WHERE "Value" = 'Acme'"#)
                 .fetch_one(db.pool())
                 .await
                 .expect("value id");
@@ -16419,25 +17060,27 @@ mod tests {
             "no row: no value id"
         );
 
-        // At every length the padding produces (gl-1403).
-        for n in (0..=ferrofin_db::PADDED_LIST_MAX.ilog2()).map(|k| 1_usize << k) {
-            let mut query = sqlx::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(
-                format!("EXPLAIN QUERY PLAN {}", by_name_ids_sql(n, true)),
-            ));
-            for _ in 0..n {
-                query = query.bind("t").bind(2).bind("c");
-            }
-            let plan = query.fetch_all(db.pool()).await.expect("plan");
-            let has = |needle: &str| plan.iter().any(|(_, _, _, line)| line.contains(needle));
-            assert!(
-                has("SEARCH bi USING INDEX IX_BaseItems_Type_CleanName (Type=? AND CleanName=?)")
-                    && has(
+        if ferrofin_db::test_support::is_sqlite(&db) {
+            // At every length the padding produces (gl-1403).
+            for n in (0..=ferrofin_db::PADDED_LIST_MAX.ilog2()).map(|k| 1_usize << k) {
+                let mut query = sql::query_as::<(i64, i64, i64, String)>(sql::AssertSqlSafe(
+                    format!("EXPLAIN QUERY PLAN {}", by_name_ids_sql(n, true)),
+                ));
+                for _ in 0..n {
+                    query = query.bind("t").bind(2).bind("c");
+                }
+                let plan = query.fetch_all(db.pool()).await.expect("plan");
+                let has = |needle: &str| plan.iter().any(|(_, _, _, line)| line.contains(needle));
+                assert!(
+                    has(
+                        "SEARCH bi USING INDEX IX_BaseItems_Type_CleanName (Type=? AND CleanName=?)"
+                    ) && has(
                         "SEARCH iv USING INDEX IX_ItemValues_Type_CleanValue (Type=? AND CleanValue=?)"
-                    )
-                    && !has("SCAN bi")
-                    && !has("SCAN iv"),
-                "{n} keys: {plan:?}"
-            );
+                    ) && !has("SCAN bi")
+                        && !has("SCAN iv"),
+                    "{n} keys: {plan:?}"
+                );
+            }
         }
     }
 
@@ -16446,9 +17089,16 @@ mod tests {
     #[tokio::test]
     async fn by_name_link_ids_prepare_one_statement_per_padded_length() {
         let db = test_db().await;
+        // The cache is one connection's own. The test pool has one on SQLite and
+        // two on PostgreSQL: with one held, the other runs every read.
+        let _held = if ferrofin_db::test_support::is_sqlite(&db) {
+            None
+        } else {
+            Some(db.pool().acquire().await.expect("held"))
+        };
         let cached = async |db: &ferrofin_db::Database| {
             let reader = db.pool().acquire().await.expect("reader");
-            sqlx::Connection::cached_statements_size(&*reader)
+            reader.cached_statements_size()
         };
         let before = cached(&db).await;
         for n in 1..=20 {
@@ -16483,14 +17133,14 @@ mod tests {
         seed_item_genre(&db, movie, "Drama").await;
         seed_named_item(&db, other, BaseItemKind::Movie, "A Comedy Film").await;
         seed_item_genre(&db, other, "Comedy").await;
-        sqlx::query(r#"DELETE FROM "BaseItems" WHERE "Type" LIKE '%Genre'"#)
+        sql::query(r#"DELETE FROM "BaseItems" WHERE "Type" LIKE '%Genre'"#)
             .execute(db.writer())
             .await
             .expect("drop the scanner rows");
         for (id, name) in [(drama, "Drama"), (comedy, "Comedy")] {
             seed_named_item(&db, id, BaseItemKind::Genre, name).await;
             set_clean_name(&db, id, name).await;
-            sqlx::query(r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = NULL WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = NULL WHERE "Id" = ?1"#)
                 .bind(guid_to_db(id))
                 .execute(db.writer())
                 .await
@@ -16744,7 +17394,7 @@ mod tests {
         }
         seed_library_over(&db, &everything).await;
         for (version, of) in [(alternate, primary), (alternate_2, primary_2)] {
-            sqlx::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?2 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?2 WHERE "Id" = ?1"#)
                 .bind(ferrofin_db::store::guid_to_db(version))
                 .bind(ferrofin_db::store::guid_to_db(of))
                 .execute(db.writer())
@@ -16978,7 +17628,7 @@ mod tests {
         )
         .await;
         for id in [first, second] {
-            sqlx::query(r#"UPDATE "BaseItems" SET "ParentId" = ? WHERE "Id" = ?"#)
+            sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ? WHERE "Id" = ?"#)
                 .bind(guid_to_db(roots.user_root))
                 .bind(guid_to_db(id))
                 .execute(db.writer())
@@ -17063,14 +17713,12 @@ mod tests {
         )
         .await;
         for id in [first, second] {
-            sqlx::query(
-                r#"UPDATE "BaseItems" SET "ParentId" = ?2, "IsFolder" = 1 WHERE "Id" = ?1"#,
-            )
-            .bind(guid_to_db(id))
-            .bind(guid_to_db(roots.user_root))
-            .execute(db.writer())
-            .await
-            .unwrap();
+            sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2, "IsFolder" = 1 WHERE "Id" = ?1"#)
+                .bind(guid_to_db(id))
+                .bind(guid_to_db(roots.user_root))
+                .execute(db.writer())
+                .await
+                .unwrap();
         }
         let playlists = Uuid::new_v4();
         seed_folder_item(
@@ -17083,7 +17731,7 @@ mod tests {
         .await;
         let view = Uuid::new_v4();
         seed_folder_item(&db, view, BaseItemKind::UserView, "Folders", None).await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "Data" = '{"ViewType":"folders"}' WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Data" = '{"ViewType":"folders"}' WHERE "Id" = ?1"#)
             .bind(guid_to_db(view))
             .execute(db.writer())
             .await
@@ -17186,7 +17834,7 @@ mod tests {
             3
         );
         crate::test_support::seed_user_data(&db, user_id, first, false, None).await;
-        sqlx::query(r#"UPDATE "UserData" SET "PlaybackPositionTicks" = 10 WHERE "UserId" = ?1 AND "ItemId" = ?2"#).bind(guid_to_db(user_id)).bind(guid_to_db(first)).execute(db.writer()).await.unwrap();
+        sql::query(r#"UPDATE "UserData" SET "PlaybackPositionTicks" = 10 WHERE "UserId" = ?1 AND "ItemId" = ?2"#).bind(guid_to_db(user_id)).bind(guid_to_db(first)).execute(db.writer()).await.unwrap();
         assert_eq!(
             repository
                 .get_items(&InternalItemsQuery {
@@ -17215,7 +17863,7 @@ mod tests {
             (Uuid::from_u128(0x9803), first),
             (Uuid::from_u128(0x9804), second),
         ] {
-            sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+            sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
                 .bind(guid_to_db(leaf))
                 .bind(guid_to_db(parent))
                 .execute(db.writer())
@@ -17341,7 +17989,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(repository.get_items(&query).await.unwrap().items.len(), 3);
-        sqlx::query(r#"UPDATE "Permissions" SET "Value" = 0 WHERE "UserId" = ?1 AND "Kind" = ?2"#)
+        sql::query(r#"UPDATE "Permissions" SET "Value" = 0 WHERE "UserId" = ?1 AND "Kind" = ?2"#)
             .bind(guid_to_db(user_id))
             .bind(i32::from(PermissionKind::EnableAllFolders))
             .execute(db.writer())
@@ -17565,7 +18213,7 @@ mod folder_get_result_tests {
         seed_folder_item(&db, candidate, BaseItemKind::Folder, "candidate", None).await;
         seed_named_item(&db, accented, BaseItemKind::Movie, "CAFÉ").await;
         seed_named_item(&db, cleaned, BaseItemKind::Genre, "cafe").await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "Genres" = 'Café', "Tags" = 'ÉCLAIR', "Studios" = 'Café' WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Genres" = 'Café', "Tags" = 'ÉCLAIR', "Studios" = 'Café' WHERE "Id" = ?1"#)
             .bind(guid_to_db(candidate)).execute(db.writer()).await.unwrap();
         let rows = ordered_rows(&repo, &[candidate]).await;
         for query in [
@@ -17623,17 +18271,17 @@ mod folder_get_result_tests {
             seed_folder_item(&db, id, BaseItemKind::Folder, "folder", None).await;
             seed_user_data(&db, user_id, id, false, None).await;
         }
-        sqlx::query(r#"UPDATE "UserData" SET "Rating" = 6.5, "Likes" = 0 WHERE "ItemId" = ?1"#)
+        sql::query(r#"UPDATE "UserData" SET "Rating" = 6.5, "Likes" = 0 WHERE "ItemId" = ?1"#)
             .bind(guid_to_db(liked))
             .execute(db.writer())
             .await
             .unwrap();
-        sqlx::query(r#"UPDATE "UserData" SET "Rating" = 6.4, "Likes" = 1 WHERE "ItemId" = ?1"#)
+        sql::query(r#"UPDATE "UserData" SET "Rating" = 6.4, "Likes" = 1 WHERE "ItemId" = ?1"#)
             .bind(guid_to_db(disliked))
             .execute(db.writer())
             .await
             .unwrap();
-        sqlx::query(r#"UPDATE "UserData" SET "IsFavorite" = 1 WHERE "ItemId" = ?1"#)
+        sql::query(r#"UPDATE "UserData" SET "IsFavorite" = 1 WHERE "ItemId" = ?1"#)
             .bind(guid_to_db(favorite))
             .execute(db.writer())
             .await
@@ -17703,8 +18351,8 @@ mod folder_get_result_tests {
         seed_user_data(&db, user_id, movie, false, None).await;
         // Stale own-ID row says favorite/resume/played; source current TMDB row
         // says disliked/unplayed. ANY-row SQL would select the movie incorrectly.
-        sqlx::query(r#"UPDATE "UserData" SET "IsFavorite" = 1, "Rating" = 10, "PlaybackPositionTicks" = 55, "Played" = 1 WHERE "ItemId" = ?1"#).bind(guid_to_db(movie)).execute(db.writer()).await.unwrap();
-        sqlx::query(r#"INSERT INTO "UserData" ("ItemId","UserId","CustomDataKey","IsFavorite","PlayCount","PlaybackPositionTicks","Played","Rating") VALUES (?1,?2,'123',0,0,0,0,1)"#).bind(guid_to_db(movie)).bind(guid_to_db(user_id)).execute(db.writer()).await.unwrap();
+        sql::query(r#"UPDATE "UserData" SET "IsFavorite" = 1, "Rating" = 10, "PlaybackPositionTicks" = 55, "Played" = 1 WHERE "ItemId" = ?1"#).bind(guid_to_db(movie)).execute(db.writer()).await.unwrap();
+        sql::query(r#"INSERT INTO "UserData" ("ItemId","UserId","CustomDataKey","IsFavorite","PlayCount","PlaybackPositionTicks","Played","Rating") VALUES (?1,?2,'123',0,0,0,0,1)"#).bind(guid_to_db(movie)).bind(guid_to_db(user_id)).execute(db.writer()).await.unwrap();
         let rows = ordered_rows(&repo, &[movie]).await;
         for query in [
             InternalItemsQuery {
@@ -17777,7 +18425,7 @@ mod folder_get_result_tests {
             // The canonical own-id row and the channel-keyed row disagree on
             // favorite: only the key the item really has decides.
             seed_user_data(&db, user_id, id, false, None).await;
-            sqlx::query(r#"INSERT INTO "UserData" ("ItemId","UserId","CustomDataKey","IsFavorite","PlayCount","PlaybackPositionTicks","Played") VALUES (?1,?2,'channel-key',1,0,0,0)"#)
+            sql::query(r#"INSERT INTO "UserData" ("ItemId","UserId","CustomDataKey","IsFavorite","PlayCount","PlaybackPositionTicks","Played") VALUES (?1,?2,'channel-key',1,0,0,0)"#)
                 .bind(guid_to_db(id)).bind(guid_to_db(user_id)).execute(db.writer()).await.unwrap();
             cases.push((id, wants_external));
         }
@@ -17830,7 +18478,7 @@ mod folder_get_result_tests {
         entity.external_id = Some("channel-key".to_owned());
         crate::test_support::save_item(&db, &entity).await;
         seed_user_data(&db, user_id, id, false, None).await;
-        sqlx::query(r#"INSERT INTO "UserData" ("ItemId","UserId","CustomDataKey","IsFavorite","PlayCount","PlaybackPositionTicks","Played") VALUES (?1,?2,'channel-key',1,0,0,0)"#)
+        sql::query(r#"INSERT INTO "UserData" ("ItemId","UserId","CustomDataKey","IsFavorite","PlayCount","PlaybackPositionTicks","Played") VALUES (?1,?2,'channel-key',1,0,0,0)"#)
             .bind(guid_to_db(id)).bind(guid_to_db(user_id)).execute(db.writer()).await.unwrap();
         let pool = db.pool().clone();
         slot.set(Arc::new(move || {
@@ -17875,8 +18523,8 @@ mod folder_get_result_tests {
         entity.channel_id = Some(guid_to_db(Uuid::new_v4()));
         entity.data = Some(r#"{"SourceType":0}"#.to_owned());
         crate::test_support::save_item(&db, &entity).await;
-        sqlx::query(r#"UPDATE "UserData" SET "CustomDataKey" = 'retired-only', "IsFavorite" = 1 WHERE "ItemId" = ?1"#).bind(guid_to_db(fallback)).execute(db.writer()).await.unwrap();
-        sqlx::query(r#"INSERT INTO "UserData" ("ItemId","UserId","CustomDataKey","IsFavorite","PlayCount","PlaybackPositionTicks","Played") VALUES (?1,?2,'channel-key',1,0,0,0)"#).bind(guid_to_db(channel)).bind(guid_to_db(user_id)).execute(db.writer()).await.unwrap();
+        sql::query(r#"UPDATE "UserData" SET "CustomDataKey" = 'retired-only', "IsFavorite" = 1 WHERE "ItemId" = ?1"#).bind(guid_to_db(fallback)).execute(db.writer()).await.unwrap();
+        sql::query(r#"INSERT INTO "UserData" ("ItemId","UserId","CustomDataKey","IsFavorite","PlayCount","PlaybackPositionTicks","Played") VALUES (?1,?2,'channel-key',1,0,0,0)"#).bind(guid_to_db(channel)).bind(guid_to_db(user_id)).execute(db.writer()).await.unwrap();
         let rows = ordered_rows(&repo, &[fallback, channel]).await;
         assert_eq!(
             ids(&repo
@@ -17892,6 +18540,65 @@ mod folder_get_result_tests {
                 .unwrap()),
             [fallback, channel]
         );
+    }
+
+    /// A child whose stored rows are all under keys it no longer reports is
+    /// filtered by the row its own page shows: upstream has one
+    /// `ResolveUserDataRow` for both.
+    #[rstest::rstest]
+    #[case::played(|wanted| InternalItemsQuery { is_played: wanted, ..Default::default() })]
+    #[case::favourite(|wanted| InternalItemsQuery { is_favorite: wanted, ..Default::default() })]
+    #[case::resumable(|wanted| InternalItemsQuery { is_resumable: wanted, ..Default::default() })]
+    #[tokio::test]
+    async fn a_folder_filter_reads_the_row_the_childs_own_page_shows(
+        #[case] filter: fn(Option<bool>) -> InternalItemsQuery,
+    ) {
+        use ferrofin_traits::library::UserDataManager as _;
+        let db = test_db().await;
+        let repo = repository(&db);
+        let (user_id, child) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let user = Arc::new(seed_user_with_defaults(&db, user_id).await);
+        seed_named_item(&db, child, BaseItemKind::Movie, "child").await;
+        // The row with the lowest key answers, and is the only one with a state.
+        for (key, day) in [("b-old", 2), ("a-old", 3), ("c-old", 1)] {
+            let date = chrono::DateTime::from_timestamp(day * 86_400, 0);
+            crate::user_data_manager::seed_keyed_user_data(&db, user_id, child, key, false, date)
+                .await;
+        }
+        sql::query(
+            r#"UPDATE "UserData" SET "Played" = 1, "IsFavorite" = 1, "PlaybackPositionTicks" = 7
+               WHERE "CustomDataKey" = 'a-old'"#,
+        )
+        .execute(db.writer())
+        .await
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::configuration_with_path_substitution(
+            dir.path(),
+            "/unused",
+            "/unused",
+        )
+        .await;
+        let page = crate::user_data_manager::FerrofinUserDataManager::new(db.clone(), config)
+            .get_user_data_dto(child, user_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(page.played && page.is_favorite && page.playback_position_ticks == 7);
+
+        let rows = ordered_rows(&repo, &[child]).await;
+        for (wanted, listed) in [(true, vec![child]), (false, Vec::new())] {
+            let query = InternalItemsQuery {
+                user: Some(Arc::clone(&user)),
+                ..filter(Some(wanted))
+            };
+            let children = repo
+                .filter_folder_children(rows.clone(), &query)
+                .await
+                .unwrap();
+            assert_eq!(ids(&children), listed, "asked for {wanted}");
+        }
     }
 
     #[tokio::test]
@@ -17949,10 +18656,10 @@ mod folder_get_result_tests {
             // this item's favorite value.
             for selected_user in [user_id, other_id] {
                 seed_user_data(&db, selected_user, id, false, None).await;
-                sqlx::query(r#"UPDATE "UserData" SET "CustomDataKey" = ?3, "IsFavorite" = 0 WHERE "ItemId" = ?1 AND "UserId" = ?2"#)
+                sql::query(r#"UPDATE "UserData" SET "CustomDataKey" = ?3, "IsFavorite" = 0 WHERE "ItemId" = ?1 AND "UserId" = ?2"#)
                     .bind(guid_to_db(id)).bind(guid_to_db(selected_user)).bind(id.to_string())
                     .execute(db.writer()).await.unwrap();
-                sqlx::query(r#"INSERT INTO "UserData" ("ItemId","UserId","CustomDataKey","IsFavorite","PlayCount","PlaybackPositionTicks","Played") VALUES (?1,?2,'shared-channel-key',?3,0,0,0)"#)
+                sql::query(r#"INSERT INTO "UserData" ("ItemId","UserId","CustomDataKey","IsFavorite","PlayCount","PlaybackPositionTicks","Played") VALUES (?1,?2,'shared-channel-key',?3,0,0,0)"#)
                     .bind(guid_to_db(id)).bind(guid_to_db(selected_user)).bind(selected_user == user_id)
                     .execute(db.writer()).await.unwrap();
             }
@@ -18034,7 +18741,7 @@ mod folder_get_result_tests {
                 .unwrap()),
             [leaf]
         );
-        sqlx::query(r#"UPDATE "UserData" SET "Played" = 1, "PlaybackPositionTicks" = 1 WHERE "ItemId" = ?1"#).bind(guid_to_db(leaf)).execute(db.writer()).await.unwrap();
+        sql::query(r#"UPDATE "UserData" SET "Played" = 1, "PlaybackPositionTicks" = 1 WHERE "ItemId" = ?1"#).bind(guid_to_db(leaf)).execute(db.writer()).await.unwrap();
         assert_eq!(
             ids(&repo
                 .filter_folder_children(
@@ -18067,7 +18774,7 @@ mod folder_get_result_tests {
             (empty, 1, "later.jpg"),
             (present, 0, "first.jpg"),
         ] {
-            sqlx::query(r#"INSERT INTO "Chapters" ("ItemId","ChapterIndex","ImagePath","StartPositionTicks") VALUES (?1,?2,?3,0)"#).bind(guid_to_db(id)).bind(index).bind(path).execute(db.writer()).await.unwrap();
+            sql::query(r#"INSERT INTO "Chapters" ("ItemId","ChapterIndex","ImagePath","StartPositionTicks") VALUES (?1,?2,?3,0)"#).bind(guid_to_db(id)).bind(index).bind(path).execute(db.writer()).await.unwrap();
         }
         let rows = ordered_rows(&repo, &[empty, present]).await;
         assert_eq!(
@@ -18671,10 +19378,9 @@ pub(crate) async fn item_ids_by_clean_name(
     cleans: &[&String],
 ) -> Result<HashMap<String, Uuid>, ServiceError> {
     let mut ids: HashMap<String, Uuid> = HashMap::new();
-    for chunk in ferrofin_db::padded_in_chunks(cleans) {
+    for chunk in ferrofin_db::padded_in_chunks(cleans, db.backend().list_max()) {
         let sql = item_ids_by_clean_name_sql(chunk.len());
-        let mut query =
-            sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(sql)).bind(type_name);
+        let mut query = sql::query_as::<(String, String)>(sql::AssertSqlSafe(sql)).bind(type_name);
         for clean in chunk {
             query = query.bind(clean.as_str());
         }
@@ -18749,8 +19455,9 @@ pub(crate) async fn by_name_ids_by_clean_name(
     // (gl-1403). A repeated key returns its row again; the map keeps one.
     // Three binds a key: a full chunk binds 768, above `BATCH_BIND_CHUNK` on
     // purpose (padded shapes, gl-1403) and far under SQLite's 32,766 limit.
-    for chunk in ferrofin_db::padded_in_chunks(keys) {
-        let mut query = sqlx::query_as::<_, (String, String, Option<String>)>(sqlx::AssertSqlSafe(
+    // PostgreSQL gets no array of rows, so no longer list either.
+    for chunk in ferrofin_db::padded_in_chunks(keys, ferrofin_db::PADDED_LIST_MAX) {
+        let mut query = sql::query_as::<(String, String, Option<String>)>(sql::AssertSqlSafe(
             by_name_ids_sql(chunk.len(), value_fallback),
         ));
         for (kind, clean) in chunk {
@@ -18805,6 +19512,10 @@ mod unknown_type_tests;
 #[cfg(test)]
 #[path = "item_repository/by_name_count_tests.rs"]
 mod by_name_count_tests;
+
+#[cfg(test)]
+#[path = "item_repository/postgres_plan_tests.rs"]
+mod postgres;
 
 #[cfg(test)]
 #[path = "item_repository/query_filter_facet_tests.rs"]

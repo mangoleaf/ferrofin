@@ -10,6 +10,12 @@
 //! and are written so a database that is already in the 12.0 state is left
 //! alone (an adopted 12.0 database went through the real routines in Jellyfin).
 //!
+//! On PostgreSQL only [`rebase_program_data_paths`] does anything: the others repair
+//! what Jellyfin or an earlier Ferrofin left in a SQLite file, and none of that
+//! reaches a PostgreSQL database ([`ferrofin_db::repair_markers`] says why). Their
+//! markers are written there all the same ([`once_on_sqlite`]), so that nothing is
+//! repaired either once the database is copied back to SQLite.
+//!
 //! A repair runs while the previous version can still be writing: the chart's
 //! default rolling update keeps the old pod up until this boot is ready. A row
 //! saved after a repair ran stays as it was, so read "Migrations and one-shot
@@ -20,6 +26,7 @@ use std::path::{Path, PathBuf};
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::entities::playback::UserDataEntity;
+use ferrofin_db::sql::{self, Backend};
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::collections::PlaylistManager;
@@ -66,6 +73,9 @@ const PLACEHOLDER_ID: &str = "00000000-0000-0000-0000-000000000001";
 /// # Errors
 /// Returns [`ServiceError`] if a repair's queries fail.
 pub async fn run_all(db: &Database, paths: &VirtualPathExpander) -> Result<(), ServiceError> {
+    // This repair is a step of the SQLite migrations, which leaves its marker.
+    // PostgreSQL's migrations have no such step, so the marker is written here.
+    once_on_sqlite(db, ferrofin_db::repair_markers::NORMALIZED_USERNAMES).await?;
     let imported = import_membership_once(db, paths).await?;
     if imported > 0 {
         tracing::info!(
@@ -161,11 +171,11 @@ pub async fn run_all(db: &Database, paths: &VirtualPathExpander) -> Result<(), S
 /// Returns [`ServiceError`] if an update fails.
 pub async fn sync_child_parent_names(db: &Database) -> Result<u64, ServiceError> {
     const KEY: &str = "child_parent_names_synced_v140";
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok(0);
     }
     let now = ferrofin_db::store::datetime_to_db(chrono::Utc::now());
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     let mut changed = 0;
     for (name, parent) in [("SeriesName", "SeriesId"), ("SeasonName", "SeasonId")] {
         let sql = format!(
@@ -175,7 +185,7 @@ pub async fn sync_child_parent_names(db: &Database) -> Result<u64, ServiceError>
                  AND nullif(parent."Name", '') IS NOT NULL
                  AND "BaseItems"."{name}" IS NOT parent."Name""#
         );
-        changed += sqlx::query(sqlx::AssertSqlSafe(sql))
+        changed += sql::query(sql::AssertSqlSafe(sql))
             .bind(&now)
             .execute(&mut *tx)
             .await
@@ -190,6 +200,24 @@ pub async fn sync_child_parent_names(db: &Database) -> Result<u64, ServiceError>
 /// Whether `key` still has to run.
 async fn once(db: &Database, key: &str) -> Result<bool, ServiceError> {
     Ok(db.meta_get(key).await?.is_none())
+}
+
+/// [`once`], for a repair of what only a SQLite database can hold. On PostgreSQL
+/// it leaves the marker, as the repair does where it finds nothing, and answers
+/// that nothing has to run. A new repair takes [`once`] and works on both, unless
+/// its data cannot exist on PostgreSQL ("Migrations and one-shot repairs" in
+/// `CONTRIBUTING.md`).
+///
+/// A repair that fails or stops short, and so leaves no marker, has to end the
+/// start or say so to it. The start is then not recorded, and `database copy`
+/// refuses the database, which would never be repaired on PostgreSQL.
+async fn once_on_sqlite(db: &Database, key: &str) -> Result<bool, ServiceError> {
+    let owed = once(db, key).await?;
+    if owed && db.backend() == Backend::Postgres {
+        done(db, key).await?;
+        return Ok(false);
+    }
+    Ok(owed)
 }
 
 async fn done(db: &Database, key: &str) -> Result<(), ServiceError> {
@@ -241,7 +269,7 @@ pub async fn import_membership_once(
         stored_type_name(BaseItemKind::Movie).unwrap_or_default(),
         stored_type_name(BaseItemKind::Episode).unwrap_or_default(),
     ];
-    let rows: Vec<ImportRow> = sqlx::query_as(
+    let rows: Vec<ImportRow> = sql::query_as(
         r#"SELECT "Id", "Type", "Path", "IsFolder", "Data" FROM "BaseItems"
            WHERE "Data" IS NOT NULL AND "Type" IN (?1, ?2, ?3, ?4, ?5)"#,
     )
@@ -255,11 +283,7 @@ pub async fn import_membership_once(
     .map_err(db_err)?;
 
     // Reads before it writes: lock first (see `Database::writer`).
-    let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     let mut written = 0usize;
     let mut dropped = 0usize;
     for (id, type_, path, is_folder, data) in rows {
@@ -297,12 +321,12 @@ pub async fn import_membership_once(
     // Upstream's `RestorePlaylistChildrenFromMetadata` runs later in the same
     // migration pass: [`run_all`] runs it at that point on this boot, keyed by
     // this marker, which commits with the flag.
-    sqlx::query(r#"INSERT OR REPLACE INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, '1')"#)
+    sql::query(r#"INSERT OR REPLACE INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, '1')"#)
         .bind(RESTORE_PLAYLISTS_KEY)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-    sqlx::query(r#"UPDATE "FerrofinAdoption" SET "MembershipImportDone" = 1"#)
+    sql::query(r#"UPDATE "FerrofinAdoption" SET "MembershipImportDone" = 1"#)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
@@ -433,7 +457,7 @@ async fn listed_playlist_entries(
     paths: &VirtualPathExpander,
     done: &mut RestoredPlaylists,
 ) -> Result<Vec<(String, PathBuf, Vec<String>)>, ServiceError> {
-    let playlists: Vec<(String, String)> = sqlx::query_as(
+    let playlists: Vec<(String, String)> = sql::query_as(
         r#"SELECT "Id", "Path" FROM "BaseItems" WHERE "Type" = ?1 AND "Path" IS NOT NULL
            ORDER BY rowid"#,
     )
@@ -496,14 +520,10 @@ async fn restore_playlist_children_once(
         return Ok(done);
     }
     let listed = listed_playlist_entries(db, paths, &mut done).await?;
-    let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     for (id, file, entries) in listed {
         // `None`: the other version deleted the playlist since it was read.
-        let children: Option<i64> = sqlx::query_scalar(
+        let children: Option<i64> = sql::query_scalar(
             r#"SELECT (SELECT COUNT(*) FROM "LinkedChildren" WHERE "ParentId" = p."Id")
                FROM "BaseItems" p WHERE p."Id" = ?1"#,
         )
@@ -530,7 +550,7 @@ async fn restore_playlist_children_once(
         let mut order = 0_i64;
         for entry in &entries {
             // Upstream's map takes the first row of each `Path`, as stored.
-            let child: Option<String> = sqlx::query_scalar(
+            let child: Option<String> = sql::query_scalar(
                 r#"SELECT "Id" FROM "BaseItems" WHERE "Path" = ?1 ORDER BY rowid LIMIT 1"#,
             )
             .bind(entry)
@@ -542,7 +562,7 @@ async fn restore_playlist_children_once(
                 done.unresolved += 1;
                 continue;
             };
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
                    VALUES (?1, ?2, ?3, ?4)"#,
             )
@@ -561,7 +581,7 @@ async fn restore_playlist_children_once(
             done.entries += usize::try_from(order).unwrap_or_default();
         }
     }
-    sqlx::query(r#"DELETE FROM "FerrofinMeta" WHERE "Key" = ?1"#)
+    sql::query(r#"DELETE FROM "FerrofinMeta" WHERE "Key" = ?1"#)
         .bind(RESTORE_PLAYLISTS_KEY)
         .execute(&mut *tx)
         .await
@@ -577,7 +597,7 @@ async fn restore_playlist_children_once(
 /// left alone (local beats linked), a linked version pointing at an item the
 /// parent owns is skipped.
 async fn import_video_alternate_versions(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     parent_db: &str,
     map: &Map<String, Value>,
     virtual_paths: &VirtualPathExpander,
@@ -616,7 +636,7 @@ async fn import_video_alternate_versions(
     let mut written = 0usize;
     for (child_db, child_type) in candidates {
         if child_type == LINKED_ALTERNATE_VERSION {
-            let owned: Option<i64> = sqlx::query_scalar(
+            let owned: Option<i64> = sql::query_scalar(
                 r#"SELECT 1 FROM "BaseItems" WHERE "Id" = ?1 AND "OwnerId" = ?2"#,
             )
             .bind(&child_db)
@@ -628,7 +648,7 @@ async fn import_video_alternate_versions(
                 continue;
             }
         }
-        let exists: Option<i64> = sqlx::query_scalar(
+        let exists: Option<i64> = sql::query_scalar(
             r#"SELECT 1 FROM "LinkedChildren" WHERE "ParentId" = ?1 AND "ChildId" = ?2"#,
         )
         .bind(parent_db)
@@ -646,12 +666,12 @@ async fn import_video_alternate_versions(
 }
 
 async fn append_link(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     parent_db: &str,
     child_db: &str,
     child_type: i64,
 ) -> Result<(), ServiceError> {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
            VALUES (?1,
                (SELECT COALESCE(MAX("SortOrder"), -1) + 1 FROM "LinkedChildren" WHERE "ParentId" = ?1),
@@ -676,11 +696,11 @@ async fn append_link(
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub async fn cleanup_orphaned_extras(db: &Database) -> Result<usize, ServiceError> {
     const KEY: &str = "cleanup_orphaned_extras_v12";
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok(0);
     }
     let ids: Vec<String> =
-        sqlx::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "OwnerId" = ?1 AND "Id" <> ?1"#)
+        sql::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "OwnerId" = ?1 AND "Id" <> ?1"#)
             .bind(PLACEHOLDER_ID)
             .fetch_all(db.pool())
             .await
@@ -693,11 +713,7 @@ pub async fn cleanup_orphaned_extras(db: &Database) -> Result<usize, ServiceErro
     // Every row the delete takes (descendants and owned extras too) is noted
     // before it goes, for [`cleanup_deleted_item_data`].
     let closure = persistence.deletion_closure(&parsed).await?;
-    let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     note_deleted_rows(&mut tx, closure.into_iter().map(DeletedRow::from).collect()).await?;
     tx.commit().await.map_err(db_err)?;
     persistence.delete_items(&parsed).await?;
@@ -724,18 +740,14 @@ pub async fn cleanup_orphaned_extras(db: &Database) -> Result<usize, ServiceErro
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub async fn fix_owner_id_relationships(db: &Database) -> Result<usize, ServiceError> {
     const KEY: &str = ferrofin_db::repair_markers::OWNER_ID_RELATIONSHIPS;
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok(0);
     }
     let video = stored_type_name(BaseItemKind::Video).unwrap_or_default();
     let movie = stored_type_name(BaseItemKind::Movie).unwrap_or_default();
     let folder = stored_type_name(BaseItemKind::Folder).unwrap_or_default();
     // Reads before it writes: lock first (see `Database::writer`).
-    let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     let deleted = dedupe_paths(&mut tx, folder).await?;
     // Step 2: videos/movies (not extras) owned by a video/movie or by nothing
     // — except the owner's own local versions and stacked parts (its
@@ -745,7 +757,7 @@ pub async fn fix_owner_id_relationships(db: &Database) -> Result<usize, ServiceE
     // `Video.RefreshMetadataForOwnedVideo`, `Video.cs:670-691`): upstream
     // clears their owner here and its scan sets it back, Ferrofin keeps it
     // and [`rehome_local_versions`] completes the shape.
-    let cleared = sqlx::query(
+    let cleared = sql::query(
         r#"UPDATE "BaseItems" SET "OwnerId" = NULL
            WHERE "OwnerId" IS NOT NULL
              AND ("ExtraType" IS NULL OR "ExtraType" = 0)
@@ -777,7 +789,7 @@ pub async fn fix_owner_id_relationships(db: &Database) -> Result<usize, ServiceE
     .rows_affected();
     let reassigned = reattach_orphaned_extras(&mut tx, video, movie).await?;
     // Step 4: the pointer follows the link.
-    let pointed = sqlx::query(
+    let pointed = sql::query(
         r#"UPDATE "BaseItems" SET "PrimaryVersionId" = (
                SELECT lc."ParentId" FROM "LinkedChildren" lc
                WHERE lc."ChildId" = "BaseItems"."Id" AND lc."ChildType" IN (2, 3)
@@ -799,11 +811,11 @@ pub async fn fix_owner_id_relationships(db: &Database) -> Result<usize, ServiceE
 /// `FixIncorrectOwnerIdRelationships` step 3: extras whose owner is gone are
 /// re-attached by directory, else left unowned. Returns how many were updated.
 async fn reattach_orphaned_extras(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     video: &str,
     movie: &str,
 ) -> Result<usize, ServiceError> {
-    let orphans: Vec<(String, Option<String>)> = sqlx::query_as(
+    let orphans: Vec<(String, Option<String>)> = sql::query_as(
         r#"SELECT "Id", "Path" FROM "BaseItems"
            WHERE "ExtraType" IS NOT NULL AND "ExtraType" <> 0 AND "OwnerId" IS NOT NULL
              AND "OwnerId" NOT IN (SELECT "Id" FROM "BaseItems")"#,
@@ -818,7 +830,7 @@ async fn reattach_orphaned_extras(
     if orphans.is_empty() {
         return Ok(0);
     }
-    let candidates: Vec<(String, String)> = sqlx::query_as::<_, (String, String)>(
+    let candidates: Vec<(String, String)> = sql::query_as::<(String, String)>(
         r#"SELECT "Id", "Path" FROM "BaseItems"
            WHERE "Type" IN (?1, ?2) AND "Path" IS NOT NULL ORDER BY "Id""#,
     )
@@ -854,7 +866,7 @@ async fn reattach_orphaned_extras(
                     })
                     .clone()
             });
-        sqlx::query(r#"UPDATE "BaseItems" SET "OwnerId" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "OwnerId" = ?2 WHERE "Id" = ?1"#)
             .bind(&id)
             .bind(parent)
             .execute(&mut *tx)
@@ -866,14 +878,11 @@ async fn reattach_orphaned_extras(
 }
 
 /// `FixIncorrectOwnerIdRelationships` step 1: items sharing a `Path`.
-async fn dedupe_paths(
-    tx: &mut sqlx::SqliteConnection,
-    folder: &str,
-) -> Result<usize, ServiceError> {
+async fn dedupe_paths(tx: &mut sql::Conn<'_>, folder: &str) -> Result<usize, ServiceError> {
     // Step 1: duplicate paths. `(has_children, has_extras, not_folder, created)`
     // sorts the keeper first; the query returns rows newest-first so the
     // last tiebreak is already in order.
-    let dups: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
+    let dups: Vec<(String, String, String, Option<String>)> = sql::query_as(
         r#"SELECT b."Path", b."Id", b."Type", b."DateCreated" FROM "BaseItems" b
            WHERE b."Path" IS NOT NULL
              AND b."Path" IN (SELECT "Path" FROM "BaseItems" WHERE "Path" IS NOT NULL
@@ -896,13 +905,13 @@ async fn dedupe_paths(
         let mut ranked: Vec<(u8, u8, u8, usize, String)> = Vec::new();
         for (index, (id, type_)) in rows.iter().enumerate() {
             let children: i64 =
-                sqlx::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "ParentId" = ?1"#)
+                sql::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "ParentId" = ?1"#)
                     .bind(id)
                     .fetch_one(&mut *tx)
                     .await
                     .map_err(db_err)?;
             let extras: i64 =
-                sqlx::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "OwnerId" = ?1"#)
+                sql::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "OwnerId" = ?1"#)
                     .bind(id)
                     .fetch_one(&mut *tx)
                     .await
@@ -932,42 +941,41 @@ async fn dedupe_paths(
 /// left unowned. Returns the rows deleted (`id` and its descendants), for
 /// the caller to note ([`note_deleted_rows`]).
 async fn fold_into(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     id: &str,
     keeper: &str,
 ) -> Result<Vec<DeletedRow>, ServiceError> {
     move_user_data(tx, id, keeper).await?;
     // ParentId cascades may reach children even though the repair keeps
     // owned extras by clearing OwnerId below.
-    let gone: Vec<DeletedRow> =
-        sqlx::query_as::<_, (String, Option<String>, bool, Option<String>)>(
-            r#"WITH RECURSIVE gone("Id") AS (
+    let gone: Vec<DeletedRow> = sql::query_as::<(String, Option<String>, bool, Option<String>)>(
+        r#"WITH RECURSIVE gone("Id") AS (
             SELECT "Id" FROM "BaseItems" WHERE "Id" = ?1
             UNION SELECT b."Id" FROM "BaseItems" b JOIN gone g ON b."ParentId" = g."Id"
         ) SELECT b."Id", b."Path", b."IsFolder", b."Data"
           FROM gone JOIN "BaseItems" b ON b."Id" = gone."Id""#,
-        )
-        .bind(id)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(db_err)?
-        .into_iter()
-        .map(|(id, path, is_folder, data)| DeletedRow::new(id, path, is_folder, data))
-        .collect();
+    )
+    .bind(id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(db_err)?
+    .into_iter()
+    .map(|(id, path, is_folder, data)| DeletedRow::new(id, path, is_folder, data))
+    .collect();
     let descendants: Vec<String> = gone.iter().map(|row| row.id.clone()).collect();
     detach_user_data(tx, &descendants).await?;
 
-    sqlx::query(r#"DELETE FROM "LinkedChildren" WHERE "ParentId" = ?1 OR "ChildId" = ?1"#)
+    sql::query(r#"DELETE FROM "LinkedChildren" WHERE "ParentId" = ?1 OR "ChildId" = ?1"#)
         .bind(id)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-    sqlx::query(r#"UPDATE "BaseItems" SET "OwnerId" = NULL WHERE "OwnerId" = ?1"#)
+    sql::query(r#"UPDATE "BaseItems" SET "OwnerId" = NULL WHERE "OwnerId" = ?1"#)
         .bind(id)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-    sqlx::query(r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#)
+    sql::query(r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#)
         .bind(id)
         .execute(&mut *tx)
         .await
@@ -1019,14 +1027,14 @@ impl From<BaseItemEntity> for DeletedRow {
 /// Adds `rows` to [`DELETED_ROWS_KEY`] on `conn`, inside the caller's
 /// transaction.
 async fn note_deleted_rows(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     rows: Vec<DeletedRow>,
 ) -> Result<(), ServiceError> {
     if rows.is_empty() {
         return Ok(());
     }
     let noted: Option<String> =
-        sqlx::query_scalar(r#"SELECT "Value" FROM "FerrofinMeta" WHERE "Key" = ?1"#)
+        sql::query_scalar(r#"SELECT "Value" FROM "FerrofinMeta" WHERE "Key" = ?1"#)
             .bind(DELETED_ROWS_KEY)
             .fetch_optional(&mut *conn)
             .await
@@ -1040,7 +1048,7 @@ async fn note_deleted_rows(
     });
     all.extend(rows);
     let value = serde_json::to_string(&all).map_err(|e| ServiceError::Backend(e.to_string()))?;
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, ?2)
            ON CONFLICT("Key") DO UPDATE SET "Value" = excluded."Value""#,
     )
@@ -1092,7 +1100,7 @@ pub async fn cleanup_deleted_item_data(
     let json = |values: Vec<&str>| {
         serde_json::to_string(&values).map_err(|e| ServiceError::Backend(e.to_string()))
     };
-    let stored: HashSet<String> = sqlx::query_scalar(
+    let stored: HashSet<String> = sql::query_scalar(
         r#"SELECT "Id" FROM "BaseItems" WHERE "Id" IN (SELECT "value" FROM json_each(?1))"#,
     )
     .bind(json(noted.iter().map(|row| row.id.as_str()).collect())?)
@@ -1101,7 +1109,7 @@ pub async fn cleanup_deleted_item_data(
     .map_err(db_err)?
     .into_iter()
     .collect();
-    let in_use: HashSet<String> = sqlx::query_scalar(
+    let in_use: HashSet<String> = sql::query_scalar(
         r#"SELECT DISTINCT "Path" FROM "BaseItems"
            WHERE "Path" IN (SELECT "value" FROM json_each(?1))"#,
     )
@@ -1131,7 +1139,7 @@ pub async fn cleanup_deleted_item_data(
             row.path.as_ref().is_some_and(|path| in_use.contains(path))
         })
         .await;
-    sqlx::query(r#"DELETE FROM "FerrofinMeta" WHERE "Key" = ?1"#)
+    sql::query(r#"DELETE FROM "FerrofinMeta" WHERE "Key" = ?1"#)
         .bind(DELETED_ROWS_KEY)
         .execute(db.writer())
         .await
@@ -1178,18 +1186,14 @@ pub async fn run_cleanup_deleted_item_data(db: &Database, cleanup: &ItemDataClea
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub async fn reunite_split_versions(db: &Database) -> Result<usize, ServiceError> {
     const KEY: &str = "split_versions_v1";
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok(0);
     }
     let video = stored_type_name(BaseItemKind::Video).unwrap_or_default();
     // Reads before it writes: lock first (see `Database::writer`).
-    let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     // (stale video, standalone row, primary, path, primary's path, primary's Data)
-    let splits: Vec<(String, String, String, String, String, Option<String>)> = sqlx::query_as(
+    let splits: Vec<(String, String, String, String, String, Option<String>)> = sql::query_as(
         r#"SELECT v."Id", m."Id", p."Id", v."Path", p."Path", p."Data"
            FROM "BaseItems" v
            JOIN "BaseItems" p ON p."Id" = v."OwnerId"
@@ -1246,7 +1250,7 @@ pub async fn reunite_split_versions(db: &Database) -> Result<usize, ServiceError
             }
         }
         data["LocalAlternateVersions"] = serde_json::Value::Array(versions);
-        sqlx::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
             .bind(&primary)
             .bind(data.to_string())
             .execute(&mut *tx)
@@ -1270,10 +1274,10 @@ pub async fn reunite_split_versions(db: &Database) -> Result<usize, ServiceError
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub async fn backfill_alternate_version_links(db: &Database) -> Result<usize, ServiceError> {
     const KEY: &str = "alternate_version_links_v12";
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok(0);
     }
-    let pairs: Vec<(String, String)> = sqlx::query_as(
+    let pairs: Vec<(String, String)> = sql::query_as(
         r#"SELECT a."Id", a."PrimaryVersionId" FROM "BaseItems" a
            WHERE a."PrimaryVersionId" IS NOT NULL
              AND a."PrimaryVersionId" IN (SELECT "Id" FROM "BaseItems")
@@ -1286,11 +1290,7 @@ pub async fn backfill_alternate_version_links(db: &Database) -> Result<usize, Se
     .await
     .map_err(db_err)?;
     // Reads before it writes: lock first (see `Database::writer`).
-    let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     let mut written = 0usize;
     for (child, primary) in &pairs {
         let (Ok(child_id), Ok(primary_id)) = (Uuid::parse_str(child), Uuid::parse_str(primary))
@@ -1324,10 +1324,10 @@ pub async fn backfill_alternate_version_links(db: &Database) -> Result<usize, Se
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub async fn repair_alternate_version_links(db: &Database) -> Result<(usize, usize), ServiceError> {
     const KEY: &str = "alternate_version_links_repaired_v121";
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok((0, 0));
     }
-    let links: Vec<(String, String, i64)> = sqlx::query_as(
+    let links: Vec<(String, String, i64)> = sql::query_as(
         r#"SELECT "ParentId", "ChildId", "ChildType" FROM "LinkedChildren"
            WHERE "ChildType" IN (2, 3) ORDER BY "ChildId", "ChildType", "ParentId""#,
     )
@@ -1363,15 +1363,11 @@ pub async fn repair_alternate_version_links(db: &Database) -> Result<(usize, usi
     item_ids.sort_unstable();
     item_ids.dedup();
     // Reads before it writes: lock first (see `Database::writer`).
-    let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     let (mut repaired, mut promoted) = (0usize, 0usize);
     for id in item_ids {
         let Some((primary_version_id, key, owner_id)) =
-            sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>)>(
+            sql::query_as::<(Option<String>, Option<String>, Option<String>)>(
                 r#"SELECT "PrimaryVersionId", "PresentationUniqueKey", "OwnerId"
                    FROM "BaseItems" WHERE "Id" = ?1"#,
             )
@@ -1410,7 +1406,7 @@ pub async fn repair_alternate_version_links(db: &Database) -> Result<(usize, usi
             promoted += 1;
         }
     }
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, '1')
            ON CONFLICT("Key") DO UPDATE SET "Value" = '1'"#,
     )
@@ -1423,12 +1419,12 @@ pub async fn repair_alternate_version_links(db: &Database) -> Result<(usize, usi
 }
 
 async fn set_primary(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     id: Uuid,
     primary: Option<Uuid>,
     key: &str,
 ) -> Result<(), ServiceError> {
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?2, "PresentationUniqueKey" = ?3
            WHERE "Id" = ?1"#,
     )
@@ -1517,10 +1513,10 @@ fn dotnet_guid_cmp(a: Uuid, b: Uuid) -> std::cmp::Ordering {
 /// Returns [`ServiceError`] if the update fails.
 pub async fn strip_embedded_linked_children(db: &Database) -> Result<u64, ServiceError> {
     const KEY: &str = "strip_embedded_linked_children_v121";
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok(0);
     }
-    let updated = sqlx::query(
+    let updated = sql::query(
         r#"UPDATE "BaseItems"
            SET "Data" = json_remove("Data", '$.LinkedChildren', '$.ExtraIds', '$.SupportsExternalTransfer')
            WHERE "Data" IS NOT NULL
@@ -1557,10 +1553,10 @@ pub async fn strip_embedded_linked_children(db: &Database) -> Result<u64, Servic
 /// Returns [`ServiceError`] if the update fails.
 pub async fn retype_merged_version_links(db: &Database) -> Result<u64, ServiceError> {
     const KEY: &str = "merged_version_links_linked_v121";
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok(0);
     }
-    let retyped = sqlx::query(
+    let retyped = sql::query(
         r#"UPDATE "LinkedChildren" SET "ChildType" = ?2
            WHERE "ChildType" = ?1
              AND NOT EXISTS (
@@ -1700,7 +1696,7 @@ pub async fn rehome_local_versions(
     persistence: &dyn ItemPersistenceService,
 ) -> Result<RehomedVersions, ServiceError> {
     const KEY: &str = ferrofin_db::repair_markers::REHOME_LOCAL_VERSIONS;
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok(RehomedVersions::default());
     }
     // Primaries an earlier boot moved or linked versions of without copying
@@ -1801,10 +1797,10 @@ fn encode_copies(owners: &BTreeSet<Uuid>) -> String {
 /// Writes `owners` as [`COPY_KEY`] on `conn`, inside its caller's
 /// transaction.
 async fn store_copies(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     owners: &BTreeSet<Uuid>,
 ) -> Result<(), ServiceError> {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES (?1, ?2)
            ON CONFLICT("Key") DO UPDATE SET "Value" = excluded."Value""#,
     )
@@ -1832,7 +1828,7 @@ async fn copy_to_versions(
     persistence
         .copy_metadata_to_owned_videos(&ids, true, false)
         .await?;
-    sqlx::query(r#"DELETE FROM "FerrofinMeta" WHERE "Key" = ?1"#)
+    sql::query(r#"DELETE FROM "FerrofinMeta" WHERE "Key" = ?1"#)
         .bind(COPY_KEY)
         .execute(db.writer())
         .await
@@ -1886,7 +1882,7 @@ pub async fn rederive_adopted_versions(db: &Database) -> Result<u64, ServiceErro
     if once(db, REHOME_KEY).await? || !once(db, KEY).await? || !adopted_from_10_11(db).await? {
         return Ok(0);
     }
-    let handed_back = sqlx::query(
+    let handed_back = sql::query(
         r#"UPDATE "BaseItems" SET "DateLastRefreshed" = NULL
            WHERE "DateLastRefreshed" IS NOT NULL
              AND "Id" IN (SELECT link."ChildId" FROM "LinkedChildren" AS link
@@ -1908,12 +1904,15 @@ pub async fn rederive_adopted_versions(db: &Database) -> Result<u64, ServiceErro
 /// versions re-created) never ran on it: its adoption record names a 10.11
 /// release, or, adopted by a Ferrofin before 1.2 that wrote no record, its
 /// Jellyfin history, which adoption leaves untouched, lacks the routine. A
-/// Ferrofin-native database has neither.
+/// Ferrofin-native database has neither, nor has one on PostgreSQL.
 async fn adopted_from_10_11(db: &Database) -> Result<bool, ServiceError> {
+    if db.backend() == Backend::Postgres {
+        return Ok(false);
+    }
     if let Some(adoption) = db.adoption_state().await? {
         return Ok(adoption.generation.starts_with("10.11."));
     }
-    let jellyfin: Option<i64> = sqlx::query_scalar(
+    let jellyfin: Option<i64> = sql::query_scalar(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '__EFMigrationsHistory'",
     )
     .fetch_optional(db.pool())
@@ -1997,11 +1996,11 @@ pub async fn rekey_virtual_seasons(
     path_manager: Option<&dyn PathManager>,
 ) -> Result<usize, ServiceError> {
     const KEY: &str = VIRTUAL_SEASON_IDS_KEY;
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok(0);
     }
     let season_type = stored_type_name(BaseItemKind::Season).unwrap_or_default();
-    let rows: Vec<(String, String, Option<i64>, String)> = sqlx::query_as(
+    let rows: Vec<(String, String, Option<i64>, String)> = sql::query_as(
         r#"SELECT s."Id", s."ParentId", s."IndexNumber", p."Path"
            FROM "BaseItems" s JOIN "BaseItems" p ON p."Id" = s."ParentId"
            WHERE s."Type" = ?1 AND s."Path" IS NULL AND p."Path" IS NOT NULL"#,
@@ -2145,11 +2144,11 @@ pub async fn rekey_pathless_playlists(
     path_manager: Option<&dyn PathManager>,
 ) -> Result<usize, ServiceError> {
     const KEY: &str = PLAYLIST_FOLDERS_KEY;
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok(0);
     }
     let playlist_type = stored_type_name(BaseItemKind::Playlist).unwrap_or_default();
-    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+    let rows: Vec<(String, Option<String>)> = sql::query_as(
         r#"SELECT "Id", "Name" FROM "BaseItems"
            WHERE "Type" = ?1 AND ("Path" IS NULL OR "Path" = '')
            ORDER BY rowid"#,
@@ -2295,7 +2294,7 @@ async fn plan_by_name_moves(
         // A genre or studio is Ferrofin's when its id is its value's
         // `ItemValueId`; a music genre has no value row of its own.
         let rows: Vec<(String, Option<String>, bool)> = match value_type {
-            Some(value_type) => sqlx::query_as(
+            Some(value_type) => sql::query_as(
                 r#"SELECT b."Id", b."Name",
                           EXISTS (SELECT 1 FROM "ItemValues" v
                                   WHERE v."ItemValueId" = b."Id" AND v."Type" = ?2)
@@ -2303,7 +2302,7 @@ async fn plan_by_name_moves(
             )
             .bind(type_name)
             .bind(value_type),
-            None => sqlx::query_as(
+            None => sql::query_as(
                 r#"SELECT "Id", "Name", 0 FROM "BaseItems" WHERE "Type" = ?1 ORDER BY rowid"#,
             )
             .bind(type_name),
@@ -2450,7 +2449,7 @@ pub async fn rekey_by_name_rows(
 
 /// [`rekey_by_name_rows`] and its log line, for the composition root: a
 /// failure is logged and the next boot retries, never stopping this one.
-/// Returns whether it succeeded (or had nothing to do).
+/// Returns whether it succeeded (or had nothing to do, as always on PostgreSQL).
 pub async fn run_rekey_by_name_rows(
     db: &Database,
     identity: Option<&ByNameIdentity>,
@@ -2458,7 +2457,7 @@ pub async fn run_rekey_by_name_rows(
     art_root: Option<&Path>,
     path_manager: Option<&dyn PathManager>,
 ) -> bool {
-    let Some(identity) = identity else {
+    let Some(identity) = identity.filter(|_| db.backend() == Backend::Sqlite) else {
         return true;
     };
     let result = rekey_by_name_rows(db, identity, virtual_paths, art_root, path_manager).await;
@@ -2522,10 +2521,10 @@ pub async fn expand_saved_playlist_containers(
 ) -> Result<ExpandedPlaylists, ServiceError> {
     const KEY: &str = "playlist_containers_expanded_v1";
     let mut result = ExpandedPlaylists::default();
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok(result);
     }
-    let rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+    let rows: Vec<(String, Option<String>, Option<String>)> = sql::query_as(
         r#"SELECT p."Id", p."Path", fp."OwnerUserId" FROM "BaseItems" p
            LEFT JOIN "FerrofinPlaylists" fp ON fp."PlaylistId" = p."Id"
            WHERE p."Type" = ?1 ORDER BY p.rowid"#,
@@ -2674,11 +2673,11 @@ pub async fn save_playlist_xml_once(
 ) -> Result<SavedPlaylistXml, ServiceError> {
     const KEY: &str = "playlist_xml_saved_v1";
     let mut result = SavedPlaylistXml::default();
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok(result);
     }
     let rows: Vec<(String, Option<String>)> =
-        sqlx::query_as(r#"SELECT "Id", "Path" FROM "BaseItems" WHERE "Type" = ?1 ORDER BY rowid"#)
+        sql::query_as(r#"SELECT "Id", "Path" FROM "BaseItems" WHERE "Type" = ?1 ORDER BY rowid"#)
             .bind(stored_type_name(BaseItemKind::Playlist).unwrap_or_default())
             .fetch_all(db.pool())
             .await
@@ -2793,7 +2792,8 @@ pub struct MergedCollectionsLibrary {
 /// name; that library's `Folder`; and every box set under it.
 ///
 /// Decided from the rows alone, so it needs no marker and runs again after any
-/// step that failed. The order keeps each stop usable:
+/// step that failed (never on PostgreSQL, which holds no such row). The order
+/// keeps each stop usable:
 ///
 /// 1. The database file goes aside once, as before a table-rebuilding migration.
 /// 2. The library and its `Folder` are made. The old row still stands, and
@@ -2817,6 +2817,9 @@ pub async fn merge_legacy_collections_library(
 ) -> Result<Option<MergedCollectionsLibrary>, ServiceError> {
     use crate::collections_library::{CollectionsLibrary, parse_id};
     use crate::library_structure_repository::{LocationTarget, merge_into_location};
+    if db.backend() == Backend::Postgres {
+        return Ok(None);
+    }
     let library = CollectionsLibrary::new(
         db.clone(),
         derivation.clone(),
@@ -2935,11 +2938,11 @@ pub async fn rekey_pathless_box_sets(
     path_manager: Option<&dyn PathManager>,
 ) -> Result<usize, ServiceError> {
     const KEY: &str = BOX_SET_FOLDERS_KEY;
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok(0);
     }
     let box_set_type = stored_type_name(BaseItemKind::BoxSet).unwrap_or_default();
-    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+    let rows: Vec<(String, Option<String>)> = sql::query_as(
         r#"SELECT "Id", "Name" FROM "BaseItems"
            WHERE "Type" = ?1 AND ("Path" IS NULL OR "Path" = '')
            ORDER BY rowid"#,
@@ -3023,7 +3026,7 @@ async fn give_box_set_its_folder(
     // members refreshes it at once in `FullRefresh`, which keeps the name.
     // TODO(gl-1717, open work item): queue that create-time refresh; the
     // stamp only keeps the scan's first refresh from renaming it.
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItems" SET "DateLastRefreshed" = ?2
            WHERE "Id" = ?1 AND "DateLastRefreshed" IS NULL"#,
     )
@@ -3277,12 +3280,12 @@ pub async fn remove_orphaned_playlists(
     playlists: &dyn PlaylistManager,
 ) -> Result<usize, ServiceError> {
     const KEY: &str = ORPHANED_PLAYLIST_OWNERS_KEY;
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok(0);
     }
     // Owners before users: a user the previous version adds meanwhile is
     // read with the users, so their new playlist never looks orphaned.
-    let owners: BTreeSet<Uuid> = sqlx::query_scalar::<_, String>(
+    let owners: BTreeSet<Uuid> = sql::query_scalar::<String>(
         r#"SELECT DISTINCT p."OwnerUserId" FROM "FerrofinPlaylists" p
            JOIN "BaseItems" bi ON bi."Id" = p."PlaylistId"
            WHERE p."OwnerUserId" IS NOT NULL"#,
@@ -3298,7 +3301,7 @@ pub async fn remove_orphaned_playlists(
         done(db, KEY).await?;
         return Ok(0);
     }
-    let users: HashSet<Uuid> = sqlx::query_scalar::<_, String>(r#"SELECT "Id" FROM "Users""#)
+    let users: HashSet<Uuid> = sql::query_scalar::<String>(r#"SELECT "Id" FROM "Users""#)
         .fetch_all(db.pool())
         .await
         .map_err(db_err)?
@@ -3460,7 +3463,7 @@ pub async fn cleanup_orphaned_external_data(
     db: &Database,
     roots: &ExtractedDataRoots,
 ) -> Result<usize, ServiceError> {
-    if !once(db, ORPHANED_EXTERNAL_DATA_KEY).await? {
+    if !once_on_sqlite(db, ORPHANED_EXTERNAL_DATA_KEY).await? {
         return Ok(0);
     }
     let known = std::sync::Arc::new(stored_item_ids(db).await?);
@@ -3499,7 +3502,7 @@ pub async fn run_cleanup_orphaned_external_data(
 
 /// Every stored item's id (`context.BaseItems.Select(b => b.Id)`).
 async fn stored_item_ids(db: &Database) -> Result<HashSet<Uuid>, ServiceError> {
-    let ids: Vec<String> = sqlx::query_scalar(r#"SELECT "Id" FROM "BaseItems""#)
+    let ids: Vec<String> = sql::query_scalar(r#"SELECT "Id" FROM "BaseItems""#)
         .fetch_all(db.pool())
         .await
         .map_err(db_err)?;
@@ -3747,14 +3750,14 @@ async fn items_from_deleted_libraries(
         .collect();
     {
         let mut ids =
-            sqlx::query_scalar::<_, String>(r#"SELECT "Id" FROM "BaseItems""#).fetch(&mut *tx);
+            sql::query_scalar::<String>(r#"SELECT "Id" FROM "BaseItems""#).fetch(&mut *tx);
         while let Some(id) = ids.try_next().await.map_err(db_err)? {
             stored.extend(Uuid::parse_str(&id).ok());
         }
     }
     let mut orphaned = Vec::new();
     {
-        let mut rows = sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
+        let mut rows = sql::query_as::<(String, Option<String>, Option<String>)>(
             r#"SELECT "Id", "TopParentId", "Path" FROM "BaseItems""#,
         )
         .fetch(&mut *tx);
@@ -3795,7 +3798,7 @@ async fn stale_file_items(
     use futures_util::TryStreamExt;
     let mut rows: Vec<(Uuid, String)> = Vec::new();
     {
-        let mut stored = sqlx::query_as::<_, (String, String)>(
+        let mut stored = sql::query_as::<(String, String)>(
             r#"SELECT "Id", "Path" FROM "BaseItems"
                WHERE "Path" IS NOT NULL AND "Path" <> '' AND NOT "IsFolder" AND NOT "IsVirtualItem""#,
         )
@@ -3944,7 +3947,7 @@ async fn items_in_missing_libraries(
         .filter_map(|folder| folder.name.as_deref())
         .map(|name| ordinal_ignore_case_key(&Path::new(user_views).join(name).to_string_lossy()))
         .collect();
-    let libraries: Vec<(String, String)> = sqlx::query_as(
+    let libraries: Vec<(String, String)> = sql::query_as(
         r#"SELECT "Id", "Path" FROM "BaseItems" WHERE "Type" = ?1 AND "Path" IS NOT NULL"#,
     )
     .bind(
@@ -3970,7 +3973,7 @@ async fn items_in_missing_libraries(
     );
     let missing =
         serde_json::to_string(&missing).map_err(|e| ServiceError::Backend(e.to_string()))?;
-    let items: Vec<String> = sqlx::query_scalar(
+    let items: Vec<String> = sql::query_scalar(
         r#"SELECT "ItemId" FROM "AncestorIds" WHERE "ParentItemId" IN (SELECT value FROM json_each(?1))"#,
     )
     .bind(missing)
@@ -4067,7 +4070,7 @@ fn same_folder(a: &str, b: &str) -> bool {
 /// ([`data_paths`]) and is left out.
 async fn listing_videos(db: &Database, key: &str) -> Result<Vec<GroupRow>, ServiceError> {
     let types = grouped_type_names();
-    let rows: Vec<GroupRow> = sqlx::query_as(
+    let rows: Vec<GroupRow> = sql::query_as(
         r#"SELECT "Id", "Type", "Path", "Data" FROM "BaseItems"
            WHERE "Type" IN (?1, ?2, ?3, ?4) AND "ExtraType" IS NULL AND "Path" IS NOT NULL
              AND "Data" IS NOT NULL AND instr("Data", ?5) > 0
@@ -4110,7 +4113,7 @@ async fn rows_at(db: &Database, path: &str, owner: &str) -> Result<Vec<GroupRow>
         stored_type_name(BaseItemKind::Video).unwrap_or_default(),
         stored_type_name(BaseItemKind::Episode).unwrap_or_default(),
     ];
-    sqlx::query_as(
+    sql::query_as(
         r#"SELECT "Id", "Type", "Path", "Data" FROM "BaseItems"
            WHERE "Path" = ?1 AND "Id" <> ?2 AND "ExtraType" IS NULL
              AND "Type" IN (?3, ?4, ?5, ?6)
@@ -4169,7 +4172,7 @@ async fn version_pairs(db: &Database) -> Result<Vec<OwnedPair>, ServiceError> {
         }
     }
     let types = grouped_type_names();
-    let linked: Vec<(String, String, Option<String>, String)> = sqlx::query_as(
+    let linked: Vec<(String, String, Option<String>, String)> = sql::query_as(
         r#"SELECT p."Id", p."Type", p."Path", c."Path"
            FROM "LinkedChildren" lc
            JOIN "BaseItems" p ON p."Id" = lc."ParentId"
@@ -4299,7 +4302,7 @@ async fn needs_work(
 
 /// Whether the row `id` is stored.
 async fn stored(db: &Database, id: Uuid) -> Result<bool, ServiceError> {
-    let row: Option<String> = sqlx::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "Id" = ?1"#)
+    let row: Option<String> = sql::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "Id" = ?1"#)
         .bind(guid_to_db(id))
         .fetch_optional(db.pool())
         .await
@@ -4434,7 +4437,7 @@ async fn rekey_to_owner_kind(
 /// version (`versions`) also the owner as `PrimaryVersionId`, its N-format
 /// id as the key, and a `ChildType` 2 link.
 async fn place_differs(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     pair: &OwnedPair,
     versions: bool,
 ) -> Result<bool, ServiceError> {
@@ -4445,7 +4448,7 @@ async fn place_differs(
         ..
     } = pair;
     let key = simple_key(&owner.id)?;
-    let row: bool = sqlx::query_scalar(
+    let row: bool = sql::query_scalar(
         r#"SELECT EXISTS (SELECT 1 FROM "BaseItems" c, "BaseItems" o
            WHERE c."Id" = ?1 AND o."Id" = ?2
              AND (c."OwnerId" IS NOT o."Id" OR c."ParentId" IS NOT o."ParentId"
@@ -4489,11 +4492,7 @@ async fn place_owned(
 ) -> Result<usize, ServiceError> {
     let versions = copies.is_some();
     // Reads before it writes: lock first (see `Database::writer`).
-    let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     let mut changed = 0usize;
     let mut owed = false;
     for pair in pairs {
@@ -4506,7 +4505,7 @@ async fn place_owned(
             rekeyed,
             ..
         } = pair;
-        sqlx::query(
+        sql::query(
             r#"UPDATE "BaseItems" SET "OwnerId" = o."Id", "ParentId" = o."ParentId",
                    "TopParentId" = o."TopParentId",
                    "IsInMixedFolder" = CASE WHEN ?3 OR ?4 OR "BaseItems"."ParentId" IS NULL
@@ -4529,12 +4528,12 @@ async fn place_owned(
         .await
         .map_err(db_err)?;
         if ancestors_differ(&mut tx, &owner.id, &child.id).await? {
-            sqlx::query(r#"DELETE FROM "AncestorIds" WHERE "ItemId" = ?1"#)
+            sql::query(r#"DELETE FROM "AncestorIds" WHERE "ItemId" = ?1"#)
                 .bind(&child.id)
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId")
                    SELECT ?2, "ParentItemId" FROM "AncestorIds" WHERE "ItemId" = ?1"#,
             )
@@ -4562,13 +4561,13 @@ async fn place_owned(
 
 /// Whether `child`'s ancestors are not `owner`'s.
 async fn ancestors_differ(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     owner: &str,
     child: &str,
 ) -> Result<bool, ServiceError> {
     let mut of = Vec::with_capacity(2);
     for id in [owner, child] {
-        let ancestors: Vec<String> = sqlx::query_scalar(
+        let ancestors: Vec<String> = sql::query_scalar(
             r#"SELECT "ParentItemId" FROM "AncestorIds" WHERE "ItemId" = ?1 ORDER BY 1"#,
         )
         .bind(id)
@@ -4582,11 +4581,11 @@ async fn ancestors_differ(
 
 /// The `ChildType` of the link of `child` under `owner`, if any.
 async fn link_type(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     owner: &str,
     child: &str,
 ) -> Result<Option<i64>, ServiceError> {
-    sqlx::query_scalar(
+    sql::query_scalar(
         r#"SELECT "ChildType" FROM "LinkedChildren" WHERE "ParentId" = ?1 AND "ChildId" = ?2"#,
     )
     .bind(owner)
@@ -4599,7 +4598,7 @@ async fn link_type(
 /// Links `child` under `owner` as a local version (`ChildType` 2): a linked
 /// one (3) is re-typed, a missing one appended. Returns whether it wrote.
 async fn link_local_version(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     owner: &str,
     child: &str,
 ) -> Result<bool, ServiceError> {
@@ -4607,7 +4606,7 @@ async fn link_local_version(
     match stored {
         Some(LOCAL_ALTERNATE_VERSION) => Ok(false),
         Some(_) => {
-            sqlx::query(
+            sql::query(
                 r#"UPDATE "LinkedChildren" SET "ChildType" = ?3
                    WHERE "ParentId" = ?1 AND "ChildId" = ?2"#,
             )
@@ -4638,7 +4637,7 @@ async fn link_local_version(
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub async fn merge_duplicate_music_artists(db: &Database) -> Result<usize, ServiceError> {
     const KEY: &str = "merge_duplicate_music_artists_v12";
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok(0);
     }
     let type_name = stored_type_name(BaseItemKind::MusicArtist).unwrap_or_default();
@@ -4657,7 +4656,7 @@ pub async fn merge_duplicate_music_artists(db: &Database) -> Result<usize, Servi
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub async fn merge_duplicate_people(db: &Database) -> Result<usize, ServiceError> {
     const KEY: &str = "merge_duplicate_people_v12";
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok(0);
     }
     let type_name = stored_type_name(BaseItemKind::Person).unwrap_or_default();
@@ -4686,12 +4685,8 @@ struct Candidate {
     user_data: i64,
 }
 
-async fn count(
-    tx: &mut sqlx::SqliteConnection,
-    sql: &'static str,
-    id: &str,
-) -> Result<i64, ServiceError> {
-    sqlx::query_scalar(sql)
+async fn count(tx: &mut sql::Conn<'_>, sql: &'static str, id: &str) -> Result<i64, ServiceError> {
+    sql::query_scalar(sql)
         .bind(id)
         .fetch_one(&mut *tx)
         .await
@@ -4705,7 +4700,7 @@ async fn merge_case_duplicates(
     type_name: &str,
     rule: KeeperRule,
 ) -> Result<usize, ServiceError> {
-    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+    let rows: Vec<(String, String, Option<String>)> = sql::query_as(
         r#"SELECT "Id", "Name", "DateCreated" FROM "BaseItems"
            WHERE "Type" = ?1 AND "Name" IS NOT NULL ORDER BY "Id""#,
     )
@@ -4722,11 +4717,7 @@ async fn merge_case_duplicates(
             .push((id, created));
     }
     // Reads before it writes: lock first (see `Database::writer`).
-    let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     let mut deleted = 0usize;
     for members in groups.into_values().filter(|g| g.len() > 1) {
         let mut candidates = Vec::with_capacity(members.len());
@@ -4771,7 +4762,7 @@ async fn merge_case_duplicates(
         let keeper = candidates[0].id.clone();
         for dup in candidates.iter().skip(1) {
             repoint_references(&mut tx, &dup.id, &keeper).await?;
-            sqlx::query(r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#)
+            sql::query(r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#)
                 .bind(&dup.id)
                 .execute(&mut *tx)
                 .await
@@ -4786,7 +4777,7 @@ async fn merge_case_duplicates(
 /// Re-points every reference from `dup` to `keeper`, the keeper's own rows
 /// winning any collision (the exact rewrite set of both 12.0 routines).
 async fn repoint_references(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     dup: &str,
     keeper: &str,
 ) -> Result<(), ServiceError> {
@@ -4812,7 +4803,7 @@ async fn repoint_references(
         r#"UPDATE "UserData" SET "ItemId" = ?2 WHERE "ItemId" = ?1"#,
     ];
     for sql in statements {
-        sqlx::query(sql)
+        sql::query(sql)
             .bind(dup)
             .bind(keeper)
             .execute(&mut *tx)
@@ -4828,7 +4819,7 @@ type PeopleGroups = std::collections::BTreeMap<(String, Option<String>), Vec<(St
 /// `MergePeoplesRowsAsync`: the `Peoples` lookup table, grouped by
 /// `(lower(Name), PersonType)`.
 async fn merge_peoples_rows(db: &Database) -> Result<usize, ServiceError> {
-    let rows: Vec<(String, String, Option<String>, i64)> = sqlx::query_as(
+    let rows: Vec<(String, String, Option<String>, i64)> = sql::query_as(
         r#"SELECT p."Id", p."Name", p."PersonType",
                   (SELECT COUNT(*) FROM "PeopleBaseItemMap" m WHERE m."PeopleId" = p."Id")
            FROM "Peoples" p ORDER BY p."Id""#,
@@ -4843,14 +4834,14 @@ async fn merge_peoples_rows(db: &Database) -> Result<usize, ServiceError> {
             .or_default()
             .push((id, maps));
     }
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     let mut deleted = 0usize;
     for mut members in groups.into_values().filter(|g| g.len() > 1) {
         // Most map rows keeps them; tie → lowest Id (the input is Id-ordered).
         members.sort_by_key(|(_, maps)| std::cmp::Reverse(*maps));
         let keeper = members[0].0.clone();
         for (dup, _) in members.iter().skip(1) {
-            sqlx::query(
+            sql::query(
                 r#"DELETE FROM "PeopleBaseItemMap" WHERE "PeopleId" = ?1
                    AND EXISTS (SELECT 1 FROM "PeopleBaseItemMap" k WHERE k."PeopleId" = ?2
                                AND k."ItemId" = "PeopleBaseItemMap"."ItemId"
@@ -4861,13 +4852,13 @@ async fn merge_peoples_rows(db: &Database) -> Result<usize, ServiceError> {
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
-            sqlx::query(r#"UPDATE "PeopleBaseItemMap" SET "PeopleId" = ?2 WHERE "PeopleId" = ?1"#)
+            sql::query(r#"UPDATE "PeopleBaseItemMap" SET "PeopleId" = ?2 WHERE "PeopleId" = ?1"#)
                 .bind(dup)
                 .bind(&keeper)
                 .execute(&mut *tx)
                 .await
                 .map_err(db_err)?;
-            sqlx::query(r#"DELETE FROM "Peoples" WHERE "Id" = ?1"#)
+            sql::query(r#"DELETE FROM "Peoples" WHERE "Id" = ?1"#)
                 .bind(dup)
                 .execute(&mut *tx)
                 .await
@@ -4976,7 +4967,7 @@ pub async fn harmonize_conflicting_user_data(db: &Database) -> Result<usize, Ser
 /// [`harmonize_conflicting_user_data`] with `partition` groups per
 /// transaction.
 async fn harmonize_in_partitions(db: &Database, partition: i64) -> Result<usize, ServiceError> {
-    if !once(db, HARMONIZE_KEY).await? {
+    if !once_on_sqlite(db, HARMONIZE_KEY).await? {
         return Ok(0);
     }
     let mut groups = conflicting_groups(db, ("", ""), partition).await?;
@@ -5023,7 +5014,7 @@ async fn conflicting_groups(
     after: (&str, &str),
     limit: i64,
 ) -> Result<Vec<(String, String)>, ServiceError> {
-    sqlx::query_as(CONFLICTING_GROUPS)
+    sql::query_as(CONFLICTING_GROUPS)
         .bind(PLACEHOLDER_ID)
         .bind(after.0)
         .bind(after.1)
@@ -5040,15 +5031,11 @@ async fn harmonize_groups(
     groups: &[(String, String)],
 ) -> Result<usize, ServiceError> {
     // Reads before it writes: lock first (see `Database::writer`).
-    let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     let mut updated = 0u64;
     for (item, user) in groups {
         let rows: Vec<UserDataEntity> =
-            sqlx::query_as(r#"SELECT * FROM "UserData" WHERE "ItemId" = ?1 AND "UserId" = ?2"#)
+            sql::query_as(r#"SELECT * FROM "UserData" WHERE "ItemId" = ?1 AND "UserId" = ?2"#)
                 .bind(item)
                 .bind(user)
                 .fetch_all(&mut *tx)
@@ -5059,7 +5046,7 @@ async fn harmonize_groups(
         };
         // The date as the winner stores it: a re-format would change EF's
         // trimmed text and leave the group differing as text.
-        updated += sqlx::query(
+        updated += sql::query(
             r#"UPDATE "UserData" SET
                  "AudioStreamIndex" = ?1, "IsFavorite" = ?2,
                  "LastPlayedDate" = (
@@ -5119,7 +5106,7 @@ mod tests {
 
     /// The id of the row of `type_suffix` named `name`.
     async fn row_id(db: &Database, type_suffix: &str, name: &str) -> Option<String> {
-        sqlx::query_scalar(
+        sql::query_scalar(
             r#"SELECT "Id" FROM "BaseItems" WHERE "Type" LIKE '%.' || ?1 AND "Name" = ?2"#,
         )
         .bind(type_suffix)
@@ -5155,7 +5142,7 @@ mod tests {
             .await
             .expect("song values");
         let old_genre = row_id(&db, "Genre", "Adventure").await.expect("old genre");
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "UserData" ("ItemId","UserId","CustomDataKey","IsFavorite","Played",
                                        "PlayCount","PlaybackPositionTicks")
                VALUES (?1, ?2, lower(?1), 1, 0, 0, 0)"#,
@@ -5199,7 +5186,7 @@ mod tests {
             Some(guid_to_db(adopted)),
             "an adopted row keeps Jellyfin's id"
         );
-        let favourite: Option<bool> = sqlx::query_scalar(
+        let favourite: Option<bool> = sql::query_scalar(
             r#"SELECT "IsFavorite" FROM "UserData" WHERE "ItemId" = ?1 AND "UserId" = ?2"#,
         )
         .bind(&genre)
@@ -5268,7 +5255,7 @@ mod tests {
                 Some("Season One"),
             ),
         ] {
-            sqlx::query(
+            sql::query(
                 r#"UPDATE "BaseItems" SET "SeriesId" = ?2, "SeriesName" = ?3,
                        "SeasonId" = ?4, "SeasonName" = ?5 WHERE "Id" = ?1"#,
             )
@@ -5284,7 +5271,7 @@ mod tests {
         let names = |id: Uuid| {
             let db = db.clone();
             async move {
-                sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>)>(
+                sql::query_as::<(Option<String>, Option<String>, Option<String>)>(
                     r#"SELECT "SeriesName", "SeasonName", "DateLastSaved" FROM "BaseItems" WHERE "Id" = ?1"#,
                 )
                 .bind(guid_to_db(id))
@@ -5303,7 +5290,7 @@ mod tests {
         assert_eq!(names(series).await.0, None, "a series has no SeriesName");
 
         // Once per database.
-        sqlx::query(r#"UPDATE "BaseItems" SET "SeriesName" = 'Stale' WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "SeriesName" = 'Stale' WHERE "Id" = ?1"#)
             .bind(guid_to_db(episode))
             .execute(db.writer())
             .await
@@ -5312,7 +5299,7 @@ mod tests {
     }
 
     async fn set_path(db: &Database, id: Uuid, path: &str) {
-        sqlx::query(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(id))
             .bind(path)
             .execute(db.writer())
@@ -5321,7 +5308,7 @@ mod tests {
     }
 
     async fn set_data(db: &Database, id: Uuid, data: &str) {
-        sqlx::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(id))
             .bind(data)
             .execute(db.writer())
@@ -5330,7 +5317,7 @@ mod tests {
     }
 
     async fn exists(db: &Database, id: Uuid) -> bool {
-        sqlx::query_scalar::<_, i64>(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_scalar::<i64>(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(guid_to_db(id))
             .fetch_one(db.pool())
             .await
@@ -5339,7 +5326,7 @@ mod tests {
     }
 
     async fn owner_of(db: &Database, id: Uuid) -> Option<String> {
-        sqlx::query_scalar(r#"SELECT "OwnerId" FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_scalar(r#"SELECT "OwnerId" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(guid_to_db(id))
             .fetch_one(db.pool())
             .await
@@ -5347,7 +5334,7 @@ mod tests {
     }
 
     async fn links(db: &Database) -> Vec<(String, String, i64, i64)> {
-        sqlx::query_as(
+        sql::query_as(
             r#"SELECT "ParentId", "ChildId", "ChildType", "SortOrder" FROM "LinkedChildren"
                ORDER BY "ParentId", "SortOrder""#,
         )
@@ -5429,7 +5416,7 @@ mod tests {
                 .membership_import_done
         );
         // A second boot changes nothing, even after the table is emptied.
-        sqlx::query(r#"DELETE FROM "LinkedChildren""#)
+        sql::query(r#"DELETE FROM "LinkedChildren""#)
             .execute(db.writer())
             .await
             .expect("empty");
@@ -5572,7 +5559,7 @@ mod tests {
             .collect()
         );
         // Once: emptied again, it stays empty.
-        sqlx::query(r#"DELETE FROM "LinkedChildren" WHERE "ParentId" = ?1"#)
+        sql::query(r#"DELETE FROM "LinkedChildren" WHERE "ParentId" = ?1"#)
             .bind(g(keyless))
             .execute(db.writer())
             .await
@@ -5670,7 +5657,7 @@ mod tests {
             db.record_adoption(generation).await.expect("record");
         }
         if imported {
-            sqlx::query(r#"UPDATE "FerrofinAdoption" SET "MembershipImportDone" = 1"#)
+            sql::query(r#"UPDATE "FerrofinAdoption" SET "MembershipImportDone" = 1"#)
                 .execute(db.writer())
                 .await
                 .expect("imported");
@@ -5722,7 +5709,7 @@ mod tests {
         ] {
             seed_item(&db, id, BaseItemKind::Movie).await;
             set_path(&db, id, "/m/dup.mkv").await;
-            sqlx::query(r#"UPDATE "BaseItems" SET "DateCreated" = ?2 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "DateCreated" = ?2 WHERE "Id" = ?1"#)
                 .bind(guid_to_db(id))
                 .bind(created)
                 .execute(db.writer())
@@ -5899,7 +5886,7 @@ mod tests {
     }
 
     async fn link(db: &Database, parent: Uuid, child: Uuid, child_type: i64, order: i64) {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
                VALUES (?1, ?2, ?3, ?4)"#,
         )
@@ -5913,7 +5900,7 @@ mod tests {
     }
 
     async fn primary_and_key(db: &Database, id: Uuid) -> (Option<String>, Option<String>) {
-        sqlx::query_as(
+        sql::query_as(
             r#"SELECT "PrimaryVersionId", "PresentationUniqueKey" FROM "BaseItems" WHERE "Id" = ?1"#,
         )
         .bind(guid_to_db(id))
@@ -5925,7 +5912,7 @@ mod tests {
     /// Sets `columns` (`"Col" = value` SQL, values bound in order) on `id`.
     async fn set_columns(db: &Database, id: Uuid, columns: &str, values: &[Option<String>]) {
         let sql = format!(r#"UPDATE "BaseItems" SET {columns} WHERE "Id" = ?1"#);
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(guid_to_db(id));
+        let mut query = sql::query(sql::AssertSqlSafe(sql)).bind(guid_to_db(id));
         for value in values {
             query = query.bind(value.clone());
         }
@@ -5933,7 +5920,7 @@ mod tests {
     }
 
     async fn add_ancestor(db: &Database, item: Uuid, ancestor: Uuid) {
-        sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+        sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
             .bind(guid_to_db(item))
             .bind(guid_to_db(ancestor))
             .execute(db.writer())
@@ -5942,7 +5929,7 @@ mod tests {
     }
 
     async fn ancestors(db: &Database, item: &str) -> Vec<String> {
-        sqlx::query_scalar(
+        sql::query_scalar(
             r#"SELECT "ParentItemId" FROM "AncestorIds" WHERE "ItemId" = ?1 ORDER BY 1"#,
         )
         .bind(item)
@@ -5965,7 +5952,7 @@ mod tests {
     );
 
     async fn shape(db: &Database, id: Uuid) -> Option<Shape> {
-        sqlx::query_as(
+        sql::query_as(
             r#"SELECT "Type", "OwnerId", "PrimaryVersionId", "PresentationUniqueKey",
                       "ParentId", "TopParentId", "IsInMixedFolder", "DateLastRefreshed"
                FROM "BaseItems" WHERE "Id" = ?1"#,
@@ -6112,7 +6099,7 @@ mod tests {
         // A Ferrofin before 1.2 wrote no adoption record; Jellyfin's own
         // history, which adoption leaves untouched, tells the release.
         if let Some(migrated) = history_migrated_linked_children {
-            sqlx::query(
+            sql::query(
                 r#"CREATE TABLE "__EFMigrationsHistory" ("MigrationId" TEXT, "ProductVersion" TEXT)"#,
             )
             .execute(db.writer())
@@ -6123,7 +6110,7 @@ mod tests {
             } else {
                 "20250714044826_ResetJournalMode"
             };
-            sqlx::query(r#"INSERT INTO "__EFMigrationsHistory" VALUES (?1, '9.0.0')"#)
+            sql::query(r#"INSERT INTO "__EFMigrationsHistory" VALUES (?1, '9.0.0')"#)
                 .bind(id)
                 .execute(db.writer())
                 .await
@@ -6280,7 +6267,7 @@ mod tests {
             ancestors(&db, &guid_to_db(alternate)).await,
             vec![guid_to_db(g.library)]
         );
-        let played: i64 = sqlx::query_scalar(
+        let played: i64 = sql::query_scalar(
             r#"SELECT COUNT(*) FROM "UserData" WHERE "ItemId" = ?1 AND "Played" = 1
                  AND "CustomDataKey" = ?2"#,
         )
@@ -6333,7 +6320,7 @@ mod tests {
                 .unwrap(),
             RehomedVersions::default()
         );
-        sqlx::query(r#"DELETE FROM "FerrofinMeta" WHERE "Key" = 'rehome_local_versions_v12'"#)
+        sql::query(r#"DELETE FROM "FerrofinMeta" WHERE "Key" = 'rehome_local_versions_v12'"#)
             .execute(db.writer())
             .await
             .unwrap();
@@ -6360,7 +6347,7 @@ mod tests {
     );
 
     async fn copied(db: &Database, id: Uuid) -> Copied {
-        sqlx::query_as(
+        sql::query_as(
             r#"SELECT "OfficialRating", "InheritedParentalRatingValue",
                       "InheritedParentalRatingSubValue", "Name", "Overview",
                       "CommunityRating", "Genres", "ProductionYear"
@@ -6373,7 +6360,7 @@ mod tests {
     }
 
     async fn provider_ids(db: &Database, id: Uuid) -> Vec<(String, String)> {
-        sqlx::query_as(
+        sql::query_as(
             r#"SELECT "ProviderId", "ProviderValue" FROM "BaseItemProviders"
                WHERE "ItemId" = ?1 ORDER BY 1"#,
         )
@@ -6543,6 +6530,14 @@ mod tests {
             _: bool,
         ) -> Result<usize, ServiceError> {
             Err(ServiceError::Backend("disk I/O error".to_owned()))
+        }
+        async fn save_item_images_if_unchanged(
+            &self,
+            _: Uuid,
+            _: &[ferrofin_traits::options::ItemImageInfo],
+            _: &[ferrofin_traits::options::ItemImageInfo],
+        ) -> Result<bool, ServiceError> {
+            unused()
         }
         async fn set_parent_id(&self, _: Uuid, _: Uuid) -> Result<(), ServiceError> {
             unused()
@@ -6766,7 +6761,7 @@ mod tests {
     /// Makes every re-key transaction fail at its commit: a moved row gets
     /// an ancestor that does not exist (a deferred foreign-key violation).
     async fn fail_moves(db: &Database) {
-        sqlx::query(
+        sql::query(
             r#"CREATE TRIGGER "TestFailMove" AFTER UPDATE OF "Id" ON "BaseItems"
                BEGIN INSERT INTO "AncestorIds" ("ItemId", "ParentItemId")
                      VALUES (NEW."Id", '00000000-0000-0000-0000-00000000DEAD'); END"#,
@@ -6813,7 +6808,7 @@ mod tests {
             None
         );
 
-        sqlx::query(r#"DROP TRIGGER "TestFailMove""#)
+        sql::query(r#"DROP TRIGGER "TestFailMove""#)
             .execute(db.writer())
             .await
             .unwrap();
@@ -6825,7 +6820,7 @@ mod tests {
         assert_eq!((rehomed.rekeyed, rehomed.versions), (2, 1));
         assert!(!exists(&db, adopted).await);
         let name: Option<String> =
-            sqlx::query_scalar(r#"SELECT "Name" FROM "BaseItems" WHERE "Id" = ?1"#)
+            sql::query_scalar(r#"SELECT "Name" FROM "BaseItems" WHERE "Id" = ?1"#)
                 .bind(guid_to_db(target))
                 .fetch_one(db.pool())
                 .await
@@ -6865,7 +6860,7 @@ mod tests {
         assert_eq!((rehomed.rekeyed, rehomed.versions), (1, 1));
         assert!(!exists(&db, adopted).await);
         let name: Option<String> =
-            sqlx::query_scalar(r#"SELECT "Name" FROM "BaseItems" WHERE "Id" = ?1"#)
+            sql::query_scalar(r#"SELECT "Name" FROM "BaseItems" WHERE "Id" = ?1"#)
                 .bind(guid_to_db(target))
                 .fetch_one(db.pool())
                 .await
@@ -7112,7 +7107,7 @@ mod tests {
         )
         .await;
         for (id, extra_type) in [(owned, None), (extra, Some(1))] {
-            sqlx::query(
+            sql::query(
                 r#"UPDATE "BaseItems" SET "OwnerId" = ?2, "ExtraType" = ?3 WHERE "Id" = ?1"#,
             )
             .bind(guid_to_db(id))
@@ -7178,14 +7173,14 @@ mod tests {
         // under it) but owned: left alone.
         link(&db, q, s, LOCAL_ALTERNATE_VERSION, 0).await;
         for (id, stale) in [(q, c), (r, c)] {
-            sqlx::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?2 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?2 WHERE "Id" = ?1"#)
                 .bind(guid_to_db(id))
                 .bind(guid_to_db(stale))
                 .execute(db.writer())
                 .await
                 .expect("stale primary");
         }
-        sqlx::query(r#"UPDATE "BaseItems" SET "OwnerId" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "OwnerId" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(r))
             .bind(guid_to_db(owner))
             .execute(db.writer())
@@ -7259,7 +7254,7 @@ mod tests {
         )
         .await;
         set_data(&db, b, r#"{"Overview":"kept"}"#).await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "Data" = '{not json' WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Data" = '{not json' WHERE "Id" = ?1"#)
             .bind(guid_to_db(c))
             .execute(db.writer())
             .await
@@ -7269,7 +7264,7 @@ mod tests {
         let data = |id: Uuid| {
             let db = db.clone();
             async move {
-                sqlx::query_scalar::<_, String>(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#)
+                sql::query_scalar::<String>(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#)
                     .bind(guid_to_db(id))
                     .fetch_one(db.pool())
                     .await
@@ -7328,27 +7323,27 @@ mod tests {
         for item in [extra, child] {
             crate::test_support::seed_user_data(&db, user, item, true, None).await;
         }
-        sqlx::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(child))
             .bind(guid_to_db(extra))
             .execute(db.writer())
             .await
             .unwrap();
-        sqlx::query(r#"UPDATE "BaseItems" SET "OwnerId" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "OwnerId" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(extra))
             .bind(PLACEHOLDER_ID)
             .execute(db.writer())
             .await
             .expect("own");
         assert_eq!(cleanup_orphaned_extras(&db).await.expect("cleanup"), 1);
-        let left: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Id" = ?1"#)
+        let left: i64 = sql::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(guid_to_db(extra))
             .fetch_one(db.pool())
             .await
             .expect("count");
         assert_eq!(left, 0);
         assert_eq!(cleanup_orphaned_extras(&db).await.expect("again"), 0);
-        let kept: i64 = sqlx::query_scalar(
+        let kept: i64 = sql::query_scalar(
             r#"SELECT COUNT(*) FROM "UserData" WHERE "ItemId" = ?1 AND "Played" = 1"#,
         )
         .bind(PLACEHOLDER_ID)
@@ -7418,7 +7413,7 @@ mod tests {
     }
 
     async fn set_parent(db: &Database, id: Uuid, parent: Uuid) {
-        sqlx::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(id))
             .bind(guid_to_db(parent))
             .execute(db.writer())
@@ -7427,7 +7422,7 @@ mod tests {
     }
 
     async fn own_by_placeholder(db: &Database, id: Uuid) {
-        sqlx::query(r#"UPDATE "BaseItems" SET "OwnerId" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "OwnerId" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(id))
             .bind(PLACEHOLDER_ID)
             .execute(db.writer())
@@ -7468,7 +7463,7 @@ mod tests {
             (dup, "2026-01-01 00:00:00"),
         ] {
             set_path(&db, id, "/m/dup/dup.mkv").await;
-            sqlx::query(r#"UPDATE "BaseItems" SET "DateCreated" = ?2 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "DateCreated" = ?2 WHERE "Id" = ?1"#)
                 .bind(guid_to_db(id))
                 .bind(created)
                 .execute(db.writer())
@@ -7547,7 +7542,7 @@ mod tests {
         for id in [stale, twin] {
             set_path(&db, id, "/m/arc/Arc - 480p.mkv").await;
         }
-        sqlx::query(r#"UPDATE "BaseItems" SET "OwnerId" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "OwnerId" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(stale))
             .bind(guid_to_db(primary))
             .execute(db.writer())
@@ -7640,14 +7635,14 @@ mod tests {
         // Step 1: two rows share a path; the one with a child is the keeper.
         set_path(&db, keeper, "/m/same.mkv").await;
         set_path(&db, dup, "/m/same.mkv").await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(extra))
             .bind(guid_to_db(keeper))
             .execute(db.writer())
             .await
             .expect("child");
         // Step 2: a movie owned by another movie is not an extra — unowned.
-        sqlx::query(r#"UPDATE "BaseItems" SET "OwnerId" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "OwnerId" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(owned_movie))
             .bind(guid_to_db(movie))
             .execute(db.writer())
@@ -7658,27 +7653,27 @@ mod tests {
         set_path(&db, extra, "/m/film/trailer.mkv").await;
         let gone = Uuid::new_v4();
         seed_item(&db, gone, BaseItemKind::Movie).await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "OwnerId" = ?2, "ExtraType" = 1 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "OwnerId" = ?2, "ExtraType" = 1 WHERE "Id" = ?1"#)
             .bind(guid_to_db(extra))
             .bind(guid_to_db(gone))
             .execute(db.writer())
             .await
             .expect("orphan");
-        sqlx::query("PRAGMA foreign_keys = OFF")
+        sql::query("PRAGMA foreign_keys = OFF")
             .execute(db.writer())
             .await
             .expect("fk off");
-        sqlx::query(r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query(r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(guid_to_db(gone))
             .execute(db.writer())
             .await
             .expect("delete owner");
-        sqlx::query("PRAGMA foreign_keys = ON")
+        sql::query("PRAGMA foreign_keys = ON")
             .execute(db.writer())
             .await
             .expect("fk on");
         // Step 4: a version link whose child has no pointer yet.
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
                VALUES (?1, 0, ?2, 3)"#,
         )
@@ -7694,7 +7689,7 @@ mod tests {
         assert_eq!(owner_of(&db, owned_movie).await, None);
         assert_eq!(owner_of(&db, extra).await, Some(guid_to_db(movie)));
         let pointer: Option<String> =
-            sqlx::query_scalar(r#"SELECT "PrimaryVersionId" FROM "BaseItems" WHERE "Id" = ?1"#)
+            sql::query_scalar(r#"SELECT "PrimaryVersionId" FROM "BaseItems" WHERE "Id" = ?1"#)
                 .bind(guid_to_db(alt))
                 .fetch_one(db.pool())
                 .await
@@ -7750,25 +7745,23 @@ mod tests {
         ] {
             seed_item(&db, id, BaseItemKind::Trailer).await;
             set_path(&db, id, path).await;
-            sqlx::query(
-                r#"UPDATE "BaseItems" SET "OwnerId" = ?2, "ExtraType" = 1 WHERE "Id" = ?1"#,
-            )
-            .bind(guid_to_db(id))
-            .bind(guid_to_db(gone))
-            .execute(db.writer())
-            .await
-            .expect("orphan");
+            sql::query(r#"UPDATE "BaseItems" SET "OwnerId" = ?2, "ExtraType" = 1 WHERE "Id" = ?1"#)
+                .bind(guid_to_db(id))
+                .bind(guid_to_db(gone))
+                .execute(db.writer())
+                .await
+                .expect("orphan");
         }
-        sqlx::query("PRAGMA foreign_keys = OFF")
+        sql::query("PRAGMA foreign_keys = OFF")
             .execute(db.writer())
             .await
             .expect("fk off");
-        sqlx::query(r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query(r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(guid_to_db(gone))
             .execute(db.writer())
             .await
             .expect("delete owner");
-        sqlx::query("PRAGMA foreign_keys = ON")
+        sql::query("PRAGMA foreign_keys = ON")
             .execute(db.writer())
             .await
             .expect("fk on");
@@ -7809,21 +7802,21 @@ mod tests {
         // A merge in the same folder is still a merge.
         set_path(&db, merged, "/m/film/film 720p.mkv").await;
         set_path(&db, linked, "/m/other/film.mkv").await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "OwnerId" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "OwnerId" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(local))
             .bind(guid_to_db(primary))
             .execute(db.writer())
             .await
             .expect("owner");
         for id in [local, merged, linked, already] {
-            sqlx::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?2 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "PrimaryVersionId" = ?2 WHERE "Id" = ?1"#)
                 .bind(guid_to_db(id))
                 .bind(guid_to_db(primary))
                 .execute(db.writer())
                 .await
                 .expect("pointer");
         }
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
                VALUES (?1, 0, ?2, 3)"#,
         )
@@ -7872,7 +7865,7 @@ mod tests {
         seed_named_item(&db, dup, BaseItemKind::MusicArtist, "GOJIRA").await;
         seed_named_item(&db, album, BaseItemKind::MusicAlbum, "Magma").await;
         // The keeper is the one with a child.
-        sqlx::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(album))
             .bind(guid_to_db(keeper))
             .execute(db.writer())
@@ -7880,7 +7873,7 @@ mod tests {
             .expect("child");
         crate::test_support::seed_user(&db, listener).await;
         for (item, key) in [(dup, "a"), (dup, "b"), (keeper, "a")] {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "UserData" ("UserId", "ItemId", "CustomDataKey", "Played",
                        "IsFavorite", "PlayCount", "PlaybackPositionTicks")
                    VALUES (?1, ?2, ?3, 1, 0, 1, 0)"#,
@@ -7894,7 +7887,7 @@ mod tests {
         }
         assert_eq!(merge_duplicate_music_artists(&db).await.expect("merge"), 1);
         assert!(exists(&db, keeper).await && !exists(&db, dup).await);
-        let keys: Vec<String> = sqlx::query_scalar(
+        let keys: Vec<String> = sql::query_scalar(
             r#"SELECT "CustomDataKey" FROM "UserData" WHERE "ItemId" = ?1 ORDER BY 1"#,
         )
         .bind(guid_to_db(keeper))
@@ -7916,7 +7909,7 @@ mod tests {
         seed_item(&db, movie, BaseItemKind::Movie).await;
         let (keeper, dup) = (guid_to_db(Uuid::new_v4()), guid_to_db(Uuid::new_v4()));
         for (id, name) in [(&keeper, "Alice Parity"), (&dup, "alice parity")] {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "Peoples" ("Id", "Name", "PersonType") VALUES (?1, ?2, 'Actor')"#,
             )
             .bind(id)
@@ -7926,7 +7919,7 @@ mod tests {
             .expect("person");
         }
         for (person, role) in [(&keeper, "Lead"), (&dup, "Lead"), (&dup, "Cameo")] {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "PeopleBaseItemMap" ("ItemId", "PeopleId", "Role") VALUES (?1, ?2, ?3)"#,
             )
             .bind(guid_to_db(movie))
@@ -7938,7 +7931,7 @@ mod tests {
         }
         assert_eq!(merge_duplicate_people(&db).await.expect("merge"), 1);
         let roles: Vec<(String, String)> =
-            sqlx::query_as(r#"SELECT "PeopleId", "Role" FROM "PeopleBaseItemMap" ORDER BY "Role""#)
+            sql::query_as(r#"SELECT "PeopleId", "Role" FROM "PeopleBaseItemMap" ORDER BY "Role""#)
                 .fetch_all(db.pool())
                 .await
                 .expect("roles");
@@ -7951,7 +7944,7 @@ mod tests {
                 (dup.clone(), "Lead".to_owned())
             ]
         );
-        let left: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM "Peoples""#)
+        let left: i64 = sql::query_scalar(r#"SELECT COUNT(*) FROM "Peoples""#)
             .fetch_one(db.pool())
             .await
             .expect("count");
@@ -7992,7 +7985,7 @@ mod tests {
 
     /// Inserts `play` for `user` on the item stored as `item`.
     async fn insert_play_as(db: &Database, item: &str, user: Uuid, play: Play<'_>) {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "UserData"
                ("ItemId", "UserId", "CustomDataKey", "AudioStreamIndex", "IsFavorite",
                 "LastPlayedDate", "Likes", "PlayCount", "PlaybackPositionTicks", "Played",
@@ -8019,7 +8012,7 @@ mod tests {
 
     /// The rows stored on `item`, by `CustomDataKey`.
     async fn plays(db: &Database, item: &str) -> Vec<UserDataEntity> {
-        sqlx::query_as(r#"SELECT * FROM "UserData" WHERE "ItemId" = ?1 ORDER BY "CustomDataKey""#)
+        sql::query_as(r#"SELECT * FROM "UserData" WHERE "ItemId" = ?1 ORDER BY "CustomDataKey""#)
             .bind(item)
             .fetch_all(db.pool())
             .await
@@ -8029,7 +8022,7 @@ mod tests {
     /// Overwrites the stored `LastPlayedDate` text of `item`'s `key` row — a
     /// date as another writer formats it.
     async fn set_date_text(db: &Database, item: &str, key: &str, text: &str) {
-        sqlx::query(
+        sql::query(
             r#"UPDATE "UserData" SET "LastPlayedDate" = ?3
                WHERE "ItemId" = ?1 AND "CustomDataKey" = ?2"#,
         )
@@ -8043,7 +8036,7 @@ mod tests {
 
     /// The stored `LastPlayedDate` texts of `item`'s rows, by key.
     async fn date_texts(db: &Database, item: &str) -> Vec<Option<String>> {
-        sqlx::query_scalar(
+        sql::query_scalar(
             r#"SELECT "LastPlayedDate" FROM "UserData" WHERE "ItemId" = ?1
                ORDER BY "CustomDataKey""#,
         )
@@ -8162,7 +8155,7 @@ mod tests {
         let snapshot = r#"SELECT "ItemId", "CustomDataKey", "PlayCount",
                  "PlaybackPositionTicks", "Played", "LastPlayedDate"
                FROM "FerrofinUserDataRetentionSnapshots""#;
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "FerrofinUserDataRetentionSnapshots"
                ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "LastPlayedDate",
                 "PlayCount", "PlaybackPositionTicks", "Played", "RetentionDate")
@@ -8175,7 +8168,7 @@ mod tests {
         .await
         .unwrap();
         let before: Vec<(String, String, i64, i64, bool, String)> =
-            sqlx::query_as(snapshot).fetch_all(db.pool()).await.unwrap();
+            sql::query_as(snapshot).fetch_all(db.pool()).await.unwrap();
 
         assert_eq!(harmonize_conflicting_user_data(&db).await.unwrap(), 0);
 
@@ -8183,7 +8176,7 @@ mod tests {
         assert_eq!(rows[0].playback_position_ticks, 0);
         assert_eq!(rows[1].playback_position_ticks, 490);
         let after: Vec<(String, String, i64, i64, bool, String)> =
-            sqlx::query_as(snapshot).fetch_all(db.pool()).await.unwrap();
+            sql::query_as(snapshot).fetch_all(db.pool()).await.unwrap();
         assert_eq!(after, before);
     }
 
@@ -8410,7 +8403,7 @@ mod tests {
         insert_play_as(&db, &ids[0], second, RECENT).await;
         insert_play_as(&db, &ids[0], second, FOSSIL).await;
         let fossils = || async {
-            sqlx::query_as::<_, (String, String)>(
+            sql::query_as::<(String, String)>(
                 r#"SELECT "ItemId", "UserId" FROM "UserData" WHERE "PlayCount" = 7
                    ORDER BY "ItemId", "UserId""#,
             )
@@ -8419,7 +8412,7 @@ mod tests {
             .unwrap()
         };
         assert_eq!(fossils().await.len(), 4);
-        sqlx::query(sqlx::AssertSqlSafe(format!(
+        sql::query(sql::AssertSqlSafe(format!(
             r#"CREATE TRIGGER "fail_last" BEFORE UPDATE ON "UserData"
                WHEN OLD."ItemId" = '{}' BEGIN SELECT RAISE(ABORT, 'boom'); END"#,
             ids[2]
@@ -8437,7 +8430,7 @@ mod tests {
             [(ids[2].clone(), guid_to_db(HARMONIZE_USER))]
         );
 
-        sqlx::query(r#"DROP TRIGGER "fail_last""#)
+        sql::query(r#"DROP TRIGGER "fail_last""#)
             .execute(db.writer())
             .await
             .unwrap();
@@ -8452,7 +8445,6 @@ mod tests {
     /// and not at all when there is none.
     #[tokio::test]
     async fn harmonize_snapshots_only_when_rows_conflict() {
-        use sqlx::Connection;
         let tmp = tempfile::tempdir().unwrap();
         let quiet = open_file_db(tmp.path(), "quiet.db").await;
         let ids = seed_harmonize(&quiet, &[Uuid::from_u128(0xaaaa)]).await;
@@ -8476,19 +8468,13 @@ mod tests {
         assert_eq!(harmonize_conflicting_user_data(&db).await.unwrap(), 1);
         let backup = tmp.path().join("jellyfin.db.pre-harmonize");
         assert!(backup.is_file());
-        let mut snapshot = sqlx::SqliteConnection::connect_with(
-            &sqlx::sqlite::SqliteConnectOptions::new()
-                .filename(&backup)
-                .read_only(true),
-        )
-        .await
-        .unwrap();
-        let fossil: i64 = sqlx::query_scalar(
+        let snapshot = ferrofin_db::test_support::open_sqlite_file(&backup).await;
+        let fossil: i64 = sql::query_scalar(
             r#"SELECT "PlayCount" FROM "UserData" WHERE "ItemId" = ?1 AND "CustomDataKey" = ?2"#,
         )
         .bind(&ids[0])
         .bind(FOSSIL.key)
-        .fetch_one(&mut snapshot)
+        .fetch_one(&snapshot)
         .await
         .unwrap();
         assert_eq!(fossil, 7, "the snapshot predates the writes");
@@ -8522,7 +8508,7 @@ mod tests {
         let owner = Uuid::new_v4();
         seed_user(&db, owner).await;
         seed_user_data(&db, owner, older, true, None).await;
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "FerrofinPlaylists" ("PlaylistId", "OwnerUserId", "OpenAccess")
                VALUES (?1, ?2, 0)"#,
         )
@@ -8531,7 +8517,7 @@ mod tests {
         .execute(db.writer())
         .await
         .expect("owner row");
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
                VALUES (?1, 0, ?2, 0)"#,
         )
@@ -8558,7 +8544,7 @@ mod tests {
         let at = |id: Uuid| {
             let db = db.clone();
             async move {
-                sqlx::query_scalar::<_, Option<String>>(
+                sql::query_scalar::<Option<String>>(
                     r#"SELECT "Path" FROM "BaseItems" WHERE "Id" = ?1"#,
                 )
                 .bind(guid_to_db(id))
@@ -8580,7 +8566,7 @@ mod tests {
         }
         let new = derive_item_id_with(&mode, BaseItemKind::Playlist, &format!("{playlists}/Mix"))
             .expect("id");
-        let (owner_row, entry, user_data): (Option<String>, Option<String>, i64) = sqlx::query_as(
+        let (owner_row, entry, user_data): (Option<String>, Option<String>, i64) = sql::query_as(
             r#"SELECT
                      (SELECT "OwnerUserId" FROM "FerrofinPlaylists" WHERE "PlaylistId" = ?1),
                      (SELECT "ChildId" FROM "LinkedChildren" WHERE "ParentId" = ?1),
@@ -8615,7 +8601,7 @@ mod tests {
     }
 
     async fn stored_path(db: &Database, id: Uuid) -> Option<Option<String>> {
-        sqlx::query_scalar(r#"SELECT "Path" FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_scalar(r#"SELECT "Path" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(guid_to_db(id))
             .fetch_optional(db.pool())
             .await
@@ -8668,7 +8654,7 @@ mod tests {
         let (mode, playlists) = playlist_repair_fixture(&tmp);
         let pathless = Uuid::new_v4();
         seed_named_item(&db, pathless, BaseItemKind::Playlist, "Mix").await;
-        sqlx::query(
+        sql::query(
             r#"CREATE TRIGGER "fail_rekey" BEFORE UPDATE OF "Id" ON "BaseItems"
                BEGIN SELECT RAISE(ABORT, 'disk full'); END"#,
         )
@@ -8691,7 +8677,7 @@ mod tests {
         let folder = format!("{playlists}/Mix");
         assert!(!Path::new(&folder).exists(), "the unused folder is removed");
 
-        sqlx::query(r#"DROP TRIGGER "fail_rekey""#)
+        sql::query(r#"DROP TRIGGER "fail_rekey""#)
             .execute(db.writer())
             .await
             .expect("drop trigger");
@@ -8804,7 +8790,7 @@ mod tests {
             .iter_mut()
             .zip([guid_to_db(item), PLACEHOLDER_ID.to_owned()])
         {
-            *count = sqlx::query_scalar::<_, i64>(
+            *count = sql::query_scalar::<i64>(
                 r#"SELECT COUNT(*) FROM "UserData" WHERE "ItemId" = ?1 AND "CustomDataKey" = ?2"#,
             )
             .bind(on)
@@ -8943,7 +8929,7 @@ mod tests {
         seed_folder_item(&f.db, folder, BaseItemKind::Folder, "Gone Folder", None).await;
         set_path(&f.db, folder, &format!("{movies}/Gone Folder")).await;
         let virtual_item = f.movie(&format!("{movies}/Virtual.mkv")).await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "IsVirtualItem" = 1 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "IsVirtualItem" = 1 WHERE "Id" = ?1"#)
             .bind(guid_to_db(virtual_item))
             .execute(f.db.writer())
             .await
@@ -8994,12 +8980,9 @@ mod tests {
                 );
             } else {
                 // The copy is the database before the removal: the item is in it.
-                let copy =
-                    sqlx::SqlitePool::connect(&format!("sqlite://{}?mode=ro", snapshot.display()))
-                        .await
-                        .expect("open the copy");
+                let copy = ferrofin_db::test_support::open_sqlite_file(&snapshot).await;
                 let rows: i64 =
-                    sqlx::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Id" = ?1"#)
+                    sql::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Id" = ?1"#)
                         .bind(guid_to_db(gone))
                         .fetch_one(&copy)
                         .await
@@ -9046,7 +9029,7 @@ mod tests {
         .await;
         set_path(&f.db, gone_library, &format!("{}/Gone", f.views())).await;
         let in_gone_library = f.movie(&f.path("old-media/Kept.mkv")).await;
-        sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+        sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
             .bind(guid_to_db(in_gone_library))
             .bind(guid_to_db(gone_library))
             .execute(f.db.writer())
@@ -9457,8 +9440,8 @@ pub struct Rebased {
 /// `{config}/users/<name>/<file>`, but only when that file exists: a file that
 /// did not move keeps its row. A path that already works under one of `dirs`
 /// is left alone, which settles a move into or out of a subdirectory of the
-/// old directory. The rewrite takes a database snapshot first and commits
-/// whole.
+/// old directory. The rewrite takes a database snapshot first (not on
+/// PostgreSQL, which has no file to copy) and commits whole.
 ///
 /// Returns `None` when nothing was rewritten. A server that did not move only
 /// reads its root and library rows. A library row whose own folder was not
@@ -9487,7 +9470,8 @@ pub async fn rebase_program_data_paths(
 struct RebasePlan {
     /// The previous program-data directories.
     from: Vec<String>,
-    /// `(index into PATH_COLUMNS, rowid, stored path, new path)`.
+    /// `(index into PATH_COLUMNS, rowid, stored path, new path)`; on PostgreSQL a
+    /// running number takes the place of the rowid ([`rows_to_check`]).
     rewrites: Vec<(usize, i64, String, String)>,
 }
 
@@ -9536,18 +9520,24 @@ async fn plan_rebase(
     }))
 }
 
-/// Writes `plan` after a database snapshot, in one transaction; a row saved
-/// since the plan was read keeps its value. `None` when no row was rewritten.
+/// Writes `plan` in one transaction, on SQLite after a snapshot of the file; a
+/// row saved since the plan was read keeps its value. `None` when no row was rewritten.
 async fn apply_rebase(db: &Database, plan: &RebasePlan) -> Result<Option<Rebased>, ServiceError> {
-    // It rewrites paths users' artwork hangs on: the file as it was goes aside
-    // first, as before the other row-rewriting repairs.
-    if let Some(backup) = db.snapshot_once(PROGRAM_DATA_SNAPSHOT_EXTENSION).await? {
-        tracing::info!(
-            backup = %backup.display(),
-            "database snapshot taken before rewriting paths under a previous program-data directory"
-        );
-    }
-    let rows = rewrite_paths(db, &PATH_COLUMNS, &plan.rewrites).await?;
+    let rows = match db.backend() {
+        Backend::Sqlite => {
+            // It rewrites paths users' artwork hangs on: the file as it was goes
+            // aside first, as before the other row-rewriting repairs.
+            if let Some(backup) = db.snapshot_once(PROGRAM_DATA_SNAPSHOT_EXTENSION).await? {
+                tracing::info!(
+                    backup = %backup.display(),
+                    "database snapshot taken before rewriting paths under a previous program-data \
+                     directory"
+                );
+            }
+            rewrite_paths(db, &PATH_COLUMNS, &plan.rewrites).await?
+        }
+        Backend::Postgres => rewrite_paths_by_value(db, &plan.rewrites).await?,
+    };
     Ok((rows > 0).then(|| Rebased {
         from: plan.from.clone(),
         rows,
@@ -9565,12 +9555,8 @@ async fn rewrite_paths(
     // One statement per column, not per row, keeps the write lock short (the
     // other version waits 30 s for it): each column's rewrites go into a
     // temporary table keyed by rowid, and the column is updated from it.
-    let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(db_err)?;
-    sqlx::query(
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
+    sql::query(
         r#"CREATE TEMP TABLE "FerrofinPathRebase"
            ("Row" INTEGER PRIMARY KEY, "Old" TEXT NOT NULL, "New" TEXT NOT NULL)"#,
     )
@@ -9589,11 +9575,11 @@ async fn rewrite_paths(
         }
         let moves =
             serde_json::to_string(&moves).map_err(|e| ServiceError::Backend(e.to_string()))?;
-        sqlx::query(r#"DELETE FROM temp."FerrofinPathRebase""#)
+        sql::query(r#"DELETE FROM temp."FerrofinPathRebase""#)
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO temp."FerrofinPathRebase" ("Row", "Old", "New")
                SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'),
                       json_extract(value, '$[2]')
@@ -9605,7 +9591,7 @@ async fn rewrite_paths(
         .map_err(db_err)?;
         // Table and column names come from the callers' constants.
         // Compare-and-set: a row saved since it was read keeps its value.
-        rows += sqlx::query(sqlx::AssertSqlSafe(format!(
+        rows += sql::query(sql::AssertSqlSafe(format!(
             r#"UPDATE "{table}" SET "{name}" = r."New" FROM temp."FerrofinPathRebase" r
                WHERE r."Row" = "{table}".rowid AND r."Old" = "{table}"."{name}""#
         )))
@@ -9614,10 +9600,44 @@ async fn rewrite_paths(
         .map_err(db_err)?
         .rows_affected();
     }
-    sqlx::query(r#"DROP TABLE temp."FerrofinPathRebase""#)
+    sql::query(r#"DROP TABLE temp."FerrofinPathRebase""#)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
+    tx.commit().await.map_err(db_err)?;
+    Ok(rows)
+}
+
+/// [`rewrite_paths`] of [`PATH_COLUMNS`] on PostgreSQL, which has no rowid: each
+/// row that holds a stored path gets its new one.
+async fn rewrite_paths_by_value(
+    db: &Database,
+    rewrites: &[(usize, i64, String, String)],
+) -> Result<u64, ServiceError> {
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
+    let mut rows = 0;
+    for (column, (table, name)) in PATH_COLUMNS.into_iter().enumerate() {
+        let moves: Vec<(&str, &str)> = rewrites
+            .iter()
+            .filter(|(of, ..)| *of == column)
+            .map(|(_, _, from, to)| (from.as_str(), to.as_str()))
+            .collect();
+        if moves.is_empty() {
+            continue;
+        }
+        let moves =
+            serde_json::to_string(&moves).map_err(|e| ServiceError::Backend(e.to_string()))?;
+        // Table and column names come from `PATH_COLUMNS`.
+        rows += sql::query(sql::AssertSqlSafe(format!(
+            r#"UPDATE "{table}" SET "{name}" = json_extract(r.value, '$[1]')
+               FROM json_each(?1) r WHERE "{table}"."{name}" = json_extract(r.value, '$[0]')"#
+        )))
+        .bind(moves)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?
+        .rows_affected();
+    }
     tx.commit().await.map_err(db_err)?;
     Ok(rows)
 }
@@ -9651,7 +9671,7 @@ async fn previous_program_data_dirs(
     let aggregate = crate::item_type_lookup::aggregate_folder_id(derivation, &dirs.root);
     let user_root =
         crate::item_type_lookup::user_root_folder_id(derivation, &user_views.to_string_lossy());
-    let rows: Vec<(String, String)> = sqlx::query_as(
+    let rows: Vec<(String, String)> = sql::query_as(
         r#"SELECT "Id", "Path" FROM "BaseItems"
            WHERE ("Id" IN (?1, ?2) OR "Type" = ?3) AND "Path" IS NOT NULL"#,
     )
@@ -9702,29 +9722,37 @@ async fn previous_program_data_dirs(
 /// The `(rowid, path)` rows of `table.column` that may move: those under a
 /// `previous` directory, and every profile image (its old configuration
 /// directory need not have been under program data, as Debian's
-/// `/etc/jellyfin` is not).
+/// `/etc/jellyfin` is not). On PostgreSQL, which has no rowid, each path once,
+/// with a number of its own.
 async fn rows_to_check(
     db: &Database,
     table: &str,
     column: &str,
     previous: &[String],
 ) -> Result<Vec<(i64, String)>, ServiceError> {
+    let rowid = match db.backend() {
+        Backend::Sqlite => "rowid",
+        Backend::Postgres => "CAST(0 AS BIGINT)",
+    };
     // Table and column names come from `PATH_COLUMNS`; the directory is bound.
-    if table == PROFILE_IMAGE_TABLE {
-        return sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            r#"SELECT rowid, "{column}" FROM "{table}" WHERE "{column}" IS NOT NULL"#
+    let mut found: Vec<(i64, String)> = Vec::new();
+    let previous = if table == PROFILE_IMAGE_TABLE {
+        found = sql::query_as(sql::AssertSqlSafe(format!(
+            r#"SELECT {rowid}, "{column}" FROM "{table}" WHERE "{column}" IS NOT NULL"#
         )))
         .fetch_all(db.pool())
         .await
-        .map_err(db_err);
-    }
-    let mut found = Vec::new();
+        .map_err(db_err)?;
+        &[]
+    } else {
+        previous
+    };
     for old in previous {
         // Paths below the directory (never the directory itself, which names
         // none of its subdirectories): `/var/lib/jellyfin/`, or `/` for the root.
         let below = format!("{}/", old.trim_end_matches('/'));
-        let rows: Vec<(i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            r#"SELECT rowid, "{column}" FROM "{table}"
+        let rows: Vec<(i64, String)> = sql::query_as(sql::AssertSqlSafe(format!(
+            r#"SELECT {rowid}, "{column}" FROM "{table}"
                WHERE substr("{column}", 1, length(?1)) = ?1"#
         )))
         .bind(below)
@@ -9732,6 +9760,10 @@ async fn rows_to_check(
         .await
         .map_err(db_err)?;
         found.extend(rows);
+    }
+    if db.backend() == Backend::Postgres {
+        let paths: BTreeSet<String> = found.into_iter().map(|(_, path)| path).collect();
+        return Ok((0..).zip(paths).collect());
     }
     Ok(found)
 }
@@ -9879,7 +9911,7 @@ async fn reverse_virtual_paths_in_partitions(
     let (Some(data), Some(metadata)) = (paths.data_path(), paths.internal_metadata_path()) else {
         return Ok(0);
     };
-    if !once(db, KEY).await? {
+    if !once_on_sqlite(db, KEY).await? {
         return Ok(0);
     }
     tracing::info!(
@@ -9898,7 +9930,7 @@ async fn reverse_virtual_paths_in_partitions(
             let end = format!("{dir}]");
             let mut cursor = (dir.to_owned(), i64::MIN);
             loop {
-                let rows: Vec<(i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql.as_str()))
+                let rows: Vec<(i64, String)> = sql::query_as(sql::AssertSqlSafe(sql.as_str()))
                     .bind(&cursor.0)
                     .bind(cursor.1)
                     .bind(&end)
@@ -10024,10 +10056,10 @@ async fn store_has_subtitles_in_partitions(
     db: &Database,
     partition: i64,
 ) -> Result<u64, ServiceError> {
-    if !once(db, HAS_SUBTITLES_STORED).await? {
+    if !once_on_sqlite(db, HAS_SUBTITLES_STORED).await? {
         return Ok(0);
     }
-    let (first, last): (Option<i64>, Option<i64>) = sqlx::query_as(
+    let (first, last): (Option<i64>, Option<i64>) = sql::query_as(
         r#"SELECT (SELECT min(rowid) FROM "BaseItems"), (SELECT max(rowid) FROM "BaseItems")"#,
     )
     .fetch_one(db.pool())
@@ -10038,7 +10070,7 @@ async fn store_has_subtitles_in_partitions(
     if let (Some(mut from), Some(last)) = (first, last) {
         loop {
             let to = from.saturating_add(partition - 1).min(last);
-            stored += sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            stored += sql::query(sql::AssertSqlSafe(sql.as_str()))
                 .bind(from)
                 .bind(to)
                 .bind(i32::from(
@@ -10091,7 +10123,7 @@ mod has_subtitles_tests {
     async fn seed(db: &Database, kind: BaseItemKind, data: Option<&str>) -> Uuid {
         let id = Uuid::new_v4();
         seed_item(db, id, kind).await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(id))
             .bind(data)
             .execute(db.writer())
@@ -10102,7 +10134,7 @@ mod has_subtitles_tests {
 
     /// A stream row of `stream_type` (`MediaStreamTypeEntity`'s value).
     async fn seed_stream(db: &Database, item: Uuid, index: i64, stream_type: i32, external: bool) {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "MediaStreamInfos"
                ("ItemId", "StreamIndex", "StreamType", "IsDefault", "IsExternal", "IsForced")
                VALUES (?1, ?2, ?3, 0, ?4, 0)"#,
@@ -10117,7 +10149,7 @@ mod has_subtitles_tests {
     }
 
     async fn data(db: &Database, id: Uuid) -> Option<String> {
-        sqlx::query_scalar(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_scalar(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(guid_to_db(id))
             .fetch_one(db.pool())
             .await
@@ -10227,7 +10259,7 @@ mod has_subtitles_tests {
     async fn a_failed_write_leaves_the_repair_due() {
         let db = test_db().await;
         let movie = seed(&db, BaseItemKind::Movie, Some("{}")).await;
-        sqlx::query(
+        sql::query(
             r#"CREATE TRIGGER "refuse" BEFORE UPDATE ON "BaseItems"
                BEGIN SELECT RAISE(ABORT, 'refused'); END"#,
         )
@@ -10247,7 +10279,7 @@ mod has_subtitles_tests {
         let db = test_db().await;
         let explain = format!("EXPLAIN QUERY PLAN {}", has_subtitles_update_sql());
         let plan: Vec<String> =
-            sqlx::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(explain.as_str()))
+            sql::query_as::<(i64, i64, i64, String)>(sql::AssertSqlSafe(explain.as_str()))
                 .bind(1_i64)
                 .bind(2_i64)
                 .bind(SUBTITLE)
@@ -10295,7 +10327,7 @@ mod virtual_path_tests {
     async fn seed(db: &Database, kind: BaseItemKind, path: &str) -> Uuid {
         let id = Uuid::new_v4();
         seed_folder_item(db, id, kind, "x", None).await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(id))
             .bind(path)
             .execute(db.writer())
@@ -10305,7 +10337,7 @@ mod virtual_path_tests {
     }
 
     async fn seed_stream(db: &Database, item: Uuid, index: i64, path: Option<&str>) {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "MediaStreamInfos"
                ("ItemId", "StreamIndex", "StreamType", "IsDefault", "IsExternal", "IsForced", "Path")
                VALUES (?1, ?2, 2, 0, 1, 0, ?3)"#,
@@ -10319,7 +10351,7 @@ mod virtual_path_tests {
     }
 
     async fn item_path(db: &Database, id: Uuid) -> Option<String> {
-        sqlx::query_scalar(r#"SELECT "Path" FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_scalar(r#"SELECT "Path" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(guid_to_db(id))
             .fetch_one(db.pool())
             .await
@@ -10327,7 +10359,7 @@ mod virtual_path_tests {
     }
 
     async fn stream_paths(db: &Database, item: Uuid) -> Vec<Option<String>> {
-        sqlx::query_scalar(
+        sql::query_scalar(
             r#"SELECT "Path" FROM "MediaStreamInfos" WHERE "ItemId" = ?1 ORDER BY "StreamIndex""#,
         )
         .bind(guid_to_db(item))
@@ -10394,7 +10426,7 @@ mod virtual_path_tests {
         ] {
             let id = seed(&db, kind, stored.unwrap_or_default()).await;
             if stored.is_none() {
-                sqlx::query(r#"UPDATE "BaseItems" SET "Path" = NULL WHERE "Id" = ?1"#)
+                sql::query(r#"UPDATE "BaseItems" SET "Path" = NULL WHERE "Id" = ?1"#)
                     .bind(guid_to_db(id))
                     .execute(db.writer())
                     .await
@@ -10491,7 +10523,7 @@ mod virtual_path_tests {
     async fn a_failed_write_leaves_the_repair_due() {
         let db = test_db().await;
         let genre = seed(&db, BaseItemKind::Genre, "/pd/metadata/Genre/Rock").await;
-        sqlx::query(
+        sql::query(
             r#"CREATE TRIGGER "fail_path" BEFORE UPDATE OF "Path" ON "BaseItems"
                BEGIN SELECT RAISE(ABORT, 'disk full'); END"#,
         )
@@ -10504,7 +10536,7 @@ mod virtual_path_tests {
             Some("/pd/metadata/Genre/Rock")
         );
 
-        sqlx::query(r#"DROP TRIGGER "fail_path""#)
+        sql::query(r#"DROP TRIGGER "fail_path""#)
             .execute(db.writer())
             .await
             .unwrap();
@@ -10528,7 +10560,7 @@ mod virtual_path_tests {
             virtual_path_candidates_sql("BaseItems", "Path")
         );
         let plan: Vec<String> =
-            sqlx::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(explain.as_str()))
+            sql::query_as::<(i64, i64, i64, String)>(sql::AssertSqlSafe(explain.as_str()))
                 .bind("/pd/data")
                 .bind(i64::MIN)
                 .bind("/pd/data]")
@@ -10606,7 +10638,7 @@ mod program_data_tests {
 
     async fn seed(db: &Database, id: Uuid, kind: BaseItemKind, path: &str) {
         seed_folder_item(db, id, kind, "x", None).await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(id))
             .bind(path)
             .execute(db.writer())
@@ -10615,7 +10647,7 @@ mod program_data_tests {
     }
 
     async fn seed_image(db: &Database, item: Uuid, path: &str) {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "BaseItemImageInfos"
                ("Id", "ItemId", "Path", "ImageType", "DateModified", "Width", "Height")
                VALUES (?1, ?2, ?3, 0, '2026-01-01 00:00:00', 0, 0)"#,
@@ -10629,7 +10661,7 @@ mod program_data_tests {
     }
 
     async fn item_path(db: &Database, id: Uuid) -> String {
-        sqlx::query_scalar(r#"SELECT "Path" FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_scalar(r#"SELECT "Path" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(guid_to_db(id))
             .fetch_one(db.writer())
             .await
@@ -10637,7 +10669,7 @@ mod program_data_tests {
     }
 
     async fn image_paths(db: &Database) -> Vec<String> {
-        sqlx::query_scalar(r#"SELECT "Path" FROM "BaseItemImageInfos" ORDER BY "Path""#)
+        sql::query_scalar(r#"SELECT "Path" FROM "BaseItemImageInfos" ORDER BY "Path""#)
             .fetch_all(db.writer())
             .await
             .unwrap()
@@ -10721,7 +10753,7 @@ mod program_data_tests {
             ),
         ] {
             touch(&program_data.join(relative));
-            let mut insert = sqlx::query(statement).bind(format!("{old}/{relative}"));
+            let mut insert = sql::query(statement).bind(format!("{old}/{relative}"));
             if of_movie {
                 insert = insert.bind(guid_to_db(MOVIE));
             }
@@ -10882,7 +10914,7 @@ mod program_data_tests {
             ),
             ("FerrofinLiveTvListingProviders", "Path", "data/guide.xml"),
         ] {
-            let stored: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            let stored: String = sql::query_scalar(sql::AssertSqlSafe(format!(
                 r#"SELECT "{column}" FROM "{table}""#
             )))
             .fetch_one(moved.db.writer())
@@ -10931,7 +10963,7 @@ mod program_data_tests {
     async fn a_database_whose_aggregate_root_v1_4_already_repathed_is_still_rebased() {
         let moved = moved(Previous::Elsewhere).await;
         let pd = moved.pd();
-        sqlx::query(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(moved.aggregate))
             .bind(format!("{pd}/root"))
             .execute(moved.db.writer())
@@ -10975,7 +11007,7 @@ mod program_data_tests {
         .unwrap()
         .unwrap();
         // The previous version, still running, saves the library meanwhile.
-        sqlx::query(r#"UPDATE "BaseItems" SET "Path" = '/saved/meanwhile' WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Path" = '/saved/meanwhile' WHERE "Id" = ?1"#)
             .bind(guid_to_db(moved.library))
             .execute(moved.db.writer())
             .await
@@ -11015,7 +11047,7 @@ mod program_data_tests {
         let moved = moved(Previous::Elsewhere).await;
         let pd = moved.pd();
         let second = "/var/lib/ferrofin/data";
-        sqlx::query(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(moved.library))
             .bind(format!("{second}/root/default/Movies"))
             .execute(moved.db.writer())
@@ -11061,7 +11093,7 @@ mod program_data_tests {
     async fn a_server_that_did_not_move_writes_nothing() {
         let moved = moved(Previous::Elsewhere).await;
         let pd = moved.pd();
-        sqlx::query(
+        sql::query(
             r#"UPDATE "BaseItems" SET "Path" = ?1 || substr("Path", length(?2) + 1)
                WHERE substr("Path", 1, length(?2) + 1) = ?2 || '/'"#,
         )
@@ -11089,7 +11121,7 @@ mod program_data_tests {
             (moved.user_root, "/srv/library/default"),
             (moved.library, "/srv/Movies"),
         ] {
-            sqlx::query(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#)
                 .bind(guid_to_db(id))
                 .bind(path)
                 .execute(moved.db.writer())
@@ -11111,7 +11143,7 @@ mod program_data_tests {
             (moved.user_root, "root/default"),
             (moved.library, "root/default/Movies"),
         ] {
-            sqlx::query(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#)
                 .bind(guid_to_db(id))
                 .bind(path)
                 .execute(moved.db.writer())
@@ -11138,7 +11170,7 @@ mod program_data_tests {
     async fn a_library_row_whose_id_is_not_its_name_s_is_no_evidence_of_a_move() {
         let moved = moved(Previous::Elsewhere).await;
         for id in [moved.aggregate, moved.user_root, moved.library] {
-            sqlx::query(r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#)
+            sql::query(r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#)
                 .bind(guid_to_db(id))
                 .execute(moved.db.writer())
                 .await
@@ -11176,7 +11208,7 @@ mod program_data_tests {
         );
         touch(Path::new(&copied));
         for (user, path) in [(USER, &copied), (Uuid::from_u128(0xa8), &missing)] {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "ImageInfos" ("LastModified", "Path", "UserId") VALUES ('2026-01-01', ?1, ?2)"#,
             )
             .bind(path)
@@ -11189,7 +11221,7 @@ mod program_data_tests {
         moved.rebase().await;
 
         let paths: Vec<String> =
-            sqlx::query_scalar(r#"SELECT "Path" FROM "ImageInfos" ORDER BY "Path""#)
+            sql::query_scalar(r#"SELECT "Path" FROM "ImageInfos" ORDER BY "Path""#)
                 .fetch_all(moved.db.writer())
                 .await
                 .unwrap();
@@ -11215,7 +11247,7 @@ mod playlist_container_tests {
     const KEY: &str = "playlist_containers_expanded_v1";
 
     async fn media_type(db: &Database, id: Uuid) -> Option<String> {
-        sqlx::query_scalar(r#"SELECT "MediaType" FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_scalar(r#"SELECT "MediaType" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(guid_to_db(id))
             .fetch_one(db.pool())
             .await
@@ -11269,7 +11301,7 @@ mod playlist_container_tests {
             .unwrap()
             .expect("a media type is owed");
         assert!(plan.stamps() && !plan.expands());
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
                VALUES (?1, 0, ?2, 0)"#,
         )

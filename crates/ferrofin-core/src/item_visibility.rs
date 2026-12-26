@@ -15,6 +15,7 @@ use ferrofin_db::row_cache::LibrarySet;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::localization::LocalizationManager;
+use ferrofin_traits::options::DescendantQueryRoots;
 use ferrofin_traits::persistence::{FolderChild, ItemRepository};
 use serde_json::Value;
 use uuid::Uuid;
@@ -248,36 +249,63 @@ impl ItemVisibility {
         Ok(Some((item, kept)))
     }
 
-    /// The ids among `ids` that `user` may see as a folder's children
-    /// (`IsVisible(user)`), from one read of their rows and the chain above them.
+    /// Whether `Folder.AddChildrenFromCollection`'s walk reaches each of
+    /// `found` for `user`, from one read of their rows and the chain above
+    /// them: a linked one (`true`) when it passes `IsVisible(user)` and, when
+    /// in `per_user` (only box sets and playlists link it), their
+    /// `GetLinkedChildren(user)` check against the user's root children
+    /// ([`Context::linked_allowed`]); one found in a root's physical tree
+    /// (`false`) when it and the folders above it up to the nearest of `roots`
+    /// pass ([`Context::reached`]): with `owners` (it is a link owner the walk
+    /// would descend into) no music album is among those folders, and without
+    /// it (it holds songs) the folders below such an album are not tested. An
+    /// id with no row has no answer.
     ///
     /// # Errors
     /// Returns storage errors or an error for cyclic hierarchy/channel corruption.
-    pub(crate) async fn visible_ids(
+    pub(crate) async fn reached_ids(
         &self,
-        ids: &[Uuid],
+        found: &[(Uuid, bool)],
         user: &UserEntity,
-    ) -> Result<HashSet<Uuid>, ServiceError> {
-        if ids.is_empty() {
-            return Ok(HashSet::new());
+        roots: &HashSet<Uuid>,
+        per_user: &HashSet<Uuid>,
+        owners: bool,
+    ) -> Result<HashMap<Uuid, bool>, ServiceError> {
+        if found.is_empty() {
+            return Ok(HashMap::new());
         }
-        let chain = repository::reachable(&self.db, ids).await?;
-        let wanted: HashSet<Uuid> = ids.iter().copied().collect();
+        let ids: Vec<Uuid> = found.iter().map(|(id, _)| *id).collect();
+        #[cfg(test)]
+        self.hierarchy_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let chain = repository::reachable(&self.db, &ids).await?;
+        let linked: HashMap<Uuid, bool> = found.iter().copied().collect();
         let items: Vec<&BaseItemEntity> = chain
             .iter()
-            .filter(|row| wanted.contains(&row_id(row)))
+            .filter(|row| linked.contains_key(&row_id(row)))
             .collect();
         let libraries = self.rating_libraries().await?;
         let context = self
             .load_known(items.iter().copied(), &chain, Some(user), &libraries.set)
             .await?;
-        let mut visible = HashSet::new();
+        let open = if per_user.is_empty() {
+            HashSet::new()
+        } else {
+            context.root_children()?
+        };
+        let (mut seen, mut reached) = (HashMap::new(), HashMap::new());
         for item in items {
-            if context.visible(context.row(item), false)? {
-                visible.insert(row_id(item));
-            }
+            let id = row_id(item);
+            let item = context.row(item);
+            let kept = if linked[&id] {
+                (!per_user.contains(&id) || context.linked_allowed(item, &open)?)
+                    && context.visible(item, false)?
+            } else {
+                context.reached(item, roots, &mut seen, owners)?
+            };
+            reached.insert(id, kept);
         }
-        Ok(visible)
+        Ok(reached)
     }
 
     /// `Folder.GetRecursiveChildren(user, …)`'s walk below `parent`: the
@@ -290,8 +318,55 @@ impl ItemVisibility {
         &self,
         parent: Uuid,
         user: &UserEntity,
-    ) -> Result<ferrofin_traits::options::DescendantQueryRoots, ServiceError> {
+    ) -> Result<DescendantQueryRoots, ServiceError> {
         crate::item_repository::descendant_roots(&self.db, parent, Some((self, user))).await
+    }
+
+    /// The rows of the descendant query over `roots` (from
+    /// [`Self::descendant_roots`]) that `Folder.GetRecursiveChildren(user, …)`
+    /// reaches: the query takes each closure root's physical tree whole, and
+    /// the walk descends only into the folders `user` can see. A row stays
+    /// when its parent is reached ([`Self::reached_ids`]) or a root links it.
+    /// Of `IsVisible`'s rules only the parental ones (rating, unrated, tags)
+    /// can hide the plain folders, artists, albums and series above a song:
+    /// the library, channel, playlist and box set rules apply to rows that
+    /// hold no song physically. So without them
+    /// ([`Self::parental_can_reject`]) nothing is read.
+    ///
+    /// # Errors
+    /// Returns storage errors or an error for cyclic hierarchy/channel corruption.
+    pub(crate) async fn walked(
+        &self,
+        mut rows: Vec<BaseItemEntity>,
+        roots: &DescendantQueryRoots,
+        user: &UserEntity,
+    ) -> Result<Vec<BaseItemEntity>, ServiceError> {
+        if !self.parental_can_reject(user, false).await? {
+            return Ok(rows);
+        }
+        let walked_from: HashSet<Uuid> = roots.link_roots.iter().copied().collect();
+        let parents: HashSet<Uuid> = rows
+            .iter()
+            .filter_map(|row| uuid(row.parent_id.as_deref()))
+            .filter(|id| !walked_from.contains(id))
+            .collect();
+        let found: Vec<(Uuid, bool)> = parents.into_iter().map(|id| (id, false)).collect();
+        let reached = self
+            .reached_ids(&found, user, &walked_from, &HashSet::new(), false)
+            .await?;
+        let blocked = |row: &BaseItemEntity| {
+            uuid(row.parent_id.as_deref()).is_some_and(|id| reached.get(&id) == Some(&false))
+        };
+        if !rows.iter().any(blocked) {
+            return Ok(rows);
+        }
+        let linked: HashSet<Uuid> = repository::linked_children(&self.db, &roots.link_roots)
+            .await?
+            .iter()
+            .filter_map(|(_, child)| uuid(Some(child)))
+            .collect();
+        rows.retain(|row| !blocked(row) || linked.contains(&row_id(row)));
+        Ok(rows)
     }
 
     /// `BaseItem.IsParentalAllowed(user, skipAllowedTagsCheck)` for each row,
@@ -411,27 +486,8 @@ impl ItemVisibility {
             .collect();
         let keeps = |child: &FolderChild| -> Result<bool, ServiceError> {
             let item = context.row(&child.item);
-            if child.linked && filter_linked && !crate::kinds::is_item_by_name(kind(item)) {
-                // BaseItem.GetOwner is a single optional owner lookup.
-                let owner = uuid(item.owner_id.as_deref())
-                    .and_then(|id| context.get(&id))
-                    .unwrap_or(item);
-                if owner
-                    .path
-                    .as_deref()
-                    .filter(|path| !path.is_empty())
-                    .is_some_and(crate::media_info_resolver::is_file_protocol)
-                {
-                    if !context
-                        .libraries(owner)?
-                        .iter()
-                        .any(|id| root_ids.contains(id))
-                    {
-                        return Ok(false);
-                    }
-                } else if !context.standalone(owner)? {
-                    return Ok(false);
-                }
+            if child.linked && filter_linked && !context.linked_allowed(item, &root_ids)? {
+                return Ok(false);
             }
             context.visible(item, false)
         };
@@ -509,6 +565,35 @@ impl ItemVisibility {
             return Ok(Vec::new());
         }
         let playlists = repository::playlists(&self.db, top_parents).await?;
+        let visible = self.visible(&playlists, user, true).await?;
+        Ok(playlists
+            .iter()
+            .zip(visible)
+            .filter(|(_, visible)| !visible)
+            .map(|(playlist, _)| row_id(playlist))
+            .collect())
+    }
+
+    /// [`Self::hidden_playlists`] of `playlists` alone, by the same rule: what a
+    /// search asks of the few it found.
+    ///
+    /// # Errors
+    /// As [`Self::hidden_playlists`].
+    pub(crate) async fn hidden_playlists_among(
+        &self,
+        user: &UserEntity,
+        playlists: &[Uuid],
+    ) -> Result<HashSet<Uuid>, ServiceError> {
+        if crate::user_entity_ext::cached_permission(
+            &self.db,
+            &user.id,
+            PermissionKind::IsAdministrator,
+        )
+        .await?
+        {
+            return Ok(HashSet::new());
+        }
+        let playlists = self.items.retrieve_items(playlists).await?;
         let visible = self.visible(&playlists, user, true).await?;
         Ok(playlists
             .iter()
@@ -1235,7 +1320,13 @@ impl Context<'_> {
         Ok(chain)
     }
 
-    fn libraries(&self, item: &BaseItemEntity) -> Result<Vec<Uuid>, ServiceError> {
+    /// The row `LibraryManager.GetCollectionFolders` matches for `item`: the
+    /// first library up its parent (else owner) chain, or the topmost row
+    /// below the aggregate root.
+    fn collection_root<'r>(
+        &'r self,
+        item: &'r BaseItemEntity,
+    ) -> Result<&'r BaseItemEntity, ServiceError> {
         let mut current = item;
         let mut seen = HashSet::new();
         loop {
@@ -1243,18 +1334,25 @@ impl Context<'_> {
                 return Err(ServiceError::backend("cycle in item visibility ownership"));
             }
             if kind(current) == BaseItemKind::CollectionFolder {
-                return Ok(vec![row_id(current)]);
+                return Ok(current);
             }
             let parent = uuid(current.parent_id.as_deref()).and_then(|id| self.get(&id));
             if parent.is_some_and(|r| kind(r) == BaseItemKind::AggregateFolder) {
-                break;
+                return Ok(current);
             }
             let next =
                 parent.or_else(|| uuid(current.owner_id.as_deref()).and_then(|id| self.get(&id)));
             let Some(next) = next else {
-                break;
+                return Ok(current);
             };
             current = next;
+        }
+    }
+
+    fn libraries(&self, item: &BaseItemEntity) -> Result<Vec<Uuid>, ServiceError> {
+        let current = self.collection_root(item)?;
+        if kind(current) == BaseItemKind::CollectionFolder {
+            return Ok(vec![row_id(current)]);
         }
         let Some(path) = nonempty(current.path.as_deref()) else {
             return Ok(Vec::new());
@@ -1310,6 +1408,113 @@ impl Context<'_> {
             && (nonempty(item.path.as_deref()).is_none()
                 || self.in_data_directory(item)
                 || self.links.get(&row_id(item)).is_some_and(|v| !v.is_empty()))
+    }
+
+    /// The ids of what `UserRootFolder.GetChildren(user, true)` lists: the
+    /// libraries and the playlists folder, the aggregate root's virtual child,
+    /// that pass `IsVisible(user)`.
+    fn root_children(&self) -> Result<HashSet<Uuid>, ServiceError> {
+        let playlists = self.libraries.views.iter().filter(|row| {
+            matches!(
+                kind(row),
+                BaseItemKind::PlaylistsFolder | BaseItemKind::ManualPlaylistsFolder
+            )
+        });
+        let mut open = HashSet::new();
+        for row in self.libraries.rows.iter().chain(playlists) {
+            if self.visible(self.row(row), false)? {
+                open.insert(row_id(row));
+            }
+        }
+        Ok(open)
+    }
+
+    /// `Folder.GetLinkedChildren(user)`'s check on a box set's or playlist's
+    /// linked `item` (`FilterLinkedChildrenPerUser`): an item by name passes;
+    /// else its owner (`GetOwner() ?? item`) must, for a file path, belong to
+    /// one of `open`, the ids of the user's root children
+    /// (`GetCollectionFolders`), and otherwise pass `IsVisibleStandalone(user)`.
+    fn linked_allowed(
+        &self,
+        item: &BaseItemEntity,
+        open: &HashSet<Uuid>,
+    ) -> Result<bool, ServiceError> {
+        if crate::kinds::is_item_by_name(kind(item)) {
+            return Ok(true);
+        }
+        // BaseItem.GetOwner is a single optional owner lookup.
+        let owner = uuid(item.owner_id.as_deref())
+            .and_then(|id| self.get(&id))
+            .unwrap_or(item);
+        if owner
+            .path
+            .as_deref()
+            .filter(|path| !path.is_empty())
+            .is_some_and(crate::media_info_resolver::is_file_protocol)
+        {
+            // GetCollectionFoldersInternal matches every root child, not only the libraries:
+            // the playlists folder holds the data directory's playlists.
+            Ok(open.contains(&row_id(self.collection_root(owner)?))
+                || self.libraries(owner)?.iter().any(|id| open.contains(id)))
+        } else {
+            self.standalone(owner)
+        }
+    }
+
+    /// `Folder.AddChildrenFromCollection`'s walk down to `item`, found in a
+    /// root's physical tree: `item` and each folder above it, up to the
+    /// nearest of `roots`, pass `IsVisible(user)`. A library's physical
+    /// folder (a child of the aggregate root), whose children a
+    /// `CollectionFolder` lists as its own, ends the walk untested. A music
+    /// album above `item`, up to and including that root, takes only its
+    /// `Tracks` (`MusicAlbum.GetEligibleChildrenForRecursiveChildren`), which
+    /// `AddChildrenToList` collects below it with no visibility test and no
+    /// link followed. So with `owner` (`item` is a folder the walk would
+    /// descend into for its links) the album ends the walk, and without it
+    /// (`item` holds songs) the folders below the album go untested. `seen`
+    /// keeps each row's answer across calls.
+    fn reached(
+        &self,
+        item: &BaseItemEntity,
+        roots: &HashSet<Uuid>,
+        seen: &mut HashMap<Uuid, bool>,
+        owner: bool,
+    ) -> Result<bool, ServiceError> {
+        let chain = self.chain(item, false)?;
+        // A folder below the rows tested so far failed IsVisible(user).
+        let mut hidden = false;
+        for (index, row) in chain.iter().enumerate() {
+            let id = row_id(row);
+            if index > 0 && kind(row) == BaseItemKind::MusicAlbum {
+                if owner {
+                    return Ok(false);
+                }
+                hidden = false;
+            }
+            let library_folder = chain
+                .get(index + 1)
+                .is_some_and(|parent| kind(parent) == BaseItemKind::AggregateFolder);
+            if roots.contains(&id) || library_folder {
+                return Ok(!hidden);
+            }
+            if hidden {
+                continue;
+            }
+            let visible = if let Some(visible) = seen.get(&id) {
+                *visible
+            } else {
+                let visible = self.visible(row, false)?;
+                seen.insert(id, visible);
+                visible
+            };
+            if !visible {
+                if owner {
+                    return Ok(false);
+                }
+                hidden = true;
+            }
+        }
+        Ok(!hidden)
     }
 
     fn visible(&self, item: &BaseItemEntity, skip_allowed: bool) -> Result<bool, ServiceError> {
@@ -1575,10 +1780,9 @@ impl Context<'_> {
                     .find_map(|row| nonempty(row.preferred_metadata_country_code.as_deref()))
             })
             .or_else(|| {
-                libraries
-                    .iter()
-                    .filter_map(|id| self.libraries.options.get(id))
-                    .find_map(|opts| nonempty(opts.metadata_country_code.as_deref()))
+                // `GetLibraryOptions` is the first library's, whatever the others set.
+                let options = self.libraries.options.get(libraries.first()?)?;
+                nonempty(options.metadata_country_code.as_deref())
             }))
     }
 
@@ -1618,6 +1822,7 @@ mod tests {
         item_repository_over, seed_named_item, seed_user_with_defaults, test_db,
     };
     use crate::user_entity_ext::{set_permission, set_preference};
+    use ferrofin_model::configuration::LibraryOptions;
     use ferrofin_traits::persistence::{ItemPersistenceService, LinkedChildrenService};
 
     struct Fixture {
@@ -2112,6 +2317,55 @@ mod tests {
         assert!(visible.is_empty(), "{visible:?}");
     }
 
+    /// `GetCollectionFoldersInternal` matches a linked member's top folder
+    /// against every root child, not only the libraries: a playlist in the
+    /// data directory, below the playlists folder (the aggregate root's
+    /// virtual child), stays among a box set's linked children while the
+    /// user's root children list that folder.
+    #[tokio::test]
+    async fn a_linked_playlist_belongs_to_the_playlists_folder_root_child() {
+        use ferrofin_traits::persistence::FolderChild;
+        let f = Fixture::new().await;
+        let folder = f
+            .item(
+                0x501,
+                BaseItemKind::PlaylistsFolder,
+                Some("/server/data/playlists"),
+                None,
+            )
+            .await;
+        let mut playlist = f
+            .item(
+                0x502,
+                BaseItemKind::Playlist,
+                Some("/server/data/playlists/Mine"),
+                Some(&folder),
+            )
+            .await;
+        playlist.data = Some(serde_json::json!({"OpenAccess": true}).to_string());
+        f.save(&playlist).await;
+        let library = f
+            .item(
+                0x503,
+                BaseItemKind::CollectionFolder,
+                Some("/views/music"),
+                None,
+            )
+            .await;
+        for (roots, kept) in [(&folder, 1), (&library, 0)] {
+            let linked = vec![FolderChild {
+                item: playlist.clone(),
+                linked: true,
+            }];
+            let visible = f
+                .service
+                .folder_children(linked, &f.user, true, std::slice::from_ref(roots))
+                .await
+                .unwrap();
+            assert_eq!(visible.len(), kept, "roots {}", roots.type_);
+        }
+    }
+
     #[tokio::test]
     async fn hidden_libraries_owners_and_policy_changes() {
         let f = Fixture::new().await;
@@ -2335,6 +2589,67 @@ mod tests {
         );
     }
 
+    /// A playlist only the hierarchy walk finds, here as an item's parent, has its access checked
+    /// like one the caller asks about: the permission row decides, not what the item's `Data` says.
+    #[tokio::test]
+    async fn a_playlist_found_by_the_walk_has_its_access_checked() {
+        let mut f = Fixture::new().await;
+        let me = uuid(Some(&f.user.id)).unwrap();
+        let mut playlists = Vec::new();
+        for (id, name) in [(0x2331, "theirs"), (0x2332, "mine")] {
+            let path = format!("/server/data/playlists/{name}");
+            let mut row = f.item(id, BaseItemKind::Playlist, Some(&path), None).await;
+            row.data = Some(serde_json::json!({ "OpenAccess": name == "theirs" }).to_string());
+            f.save(&row).await;
+            let owner = if name == "mine" {
+                me
+            } else {
+                Uuid::from_u128(0x9001)
+            };
+            crate::item_data::seed_playlist_owner(&f.db, Uuid::from_u128(id), owner).await;
+            playlists.push(row);
+        }
+        let [theirs, mine] = playlists.try_into().expect("two playlists");
+        let member = f
+            .item(0x2333, BaseItemKind::Movie, None, Some(&theirs))
+            .await;
+        let own = f.item(0x2334, BaseItemKind::Movie, None, Some(&mine)).await;
+        assert!(!f.visible(&member).await, "not shared with the user");
+        assert!(f.visible(&own).await, "their own");
+
+        // Beside a playlist the caller asks about.
+        let rows = [mine, member.clone(), theirs.clone()];
+        let visible =
+            async |rows: &[BaseItemEntity]| f.service.visible(rows, &f.user, true).await.unwrap();
+        assert_eq!(visible(&rows[..2]).await, [true, false]);
+        assert_eq!(visible(&rows).await, [true, false, false]);
+
+        let mut conn = f.db.writer().acquire().await.unwrap();
+        crate::item_data::share_playlist_in(&mut conn, row_id(&theirs), me, false)
+            .await
+            .unwrap();
+        drop(conn);
+        assert_eq!(visible(&rows[..2]).await, [true, true], "shared now");
+
+        // With a rating limit its members count too, though only the walk found it.
+        f.user.max_parental_rating_score = Some(13);
+        for (order, rating, allowed) in [(0, "R", false), (1, "G", true)] {
+            let id = 0x2335 + u128::try_from(order).unwrap();
+            let mut movie = f.item(id, BaseItemKind::Movie, None, None).await;
+            movie.official_rating = Some(rating.to_owned());
+            f.save(&movie).await;
+            crate::FerrofinLinkedChildrenService::new(f.db.clone())
+                .upsert_linked_child(row_id(&theirs), row_id(&movie), order)
+                .await
+                .unwrap();
+            assert_eq!(
+                f.visible(&member).await,
+                allowed,
+                "with a film rated {rating}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn metadata_scores_follow_parent_country_custom_rating_and_clear_unknowns() {
         let f = Fixture::new().await;
@@ -2364,6 +2679,104 @@ mod tests {
             .unwrap();
         assert_eq!(child.inherited_parental_rating_value, None);
         assert_eq!(child.inherited_parental_rating_sub_value, None);
+    }
+
+    /// A movie rated PG in a folder that two libraries hold. They are added in the order given,
+    /// each `(its sort name, the country its row prefers, the country its options set)`.
+    async fn movie_in_two_libraries(
+        f: &Fixture,
+        views: &std::path::Path,
+        libraries: [(&str, Option<&str>, Option<&str>); 2],
+    ) -> (Vec<BaseItemEntity>, BaseItemEntity) {
+        let root = f
+            .item(0xc0, BaseItemKind::AggregateFolder, Some("/root"), None)
+            .await;
+        let physical = f
+            .item(0xc1, BaseItemKind::Folder, Some("/media/both"), Some(&root))
+            .await;
+        let mut rows = Vec::new();
+        for (id, (name, preferred, option)) in (0xc2..).zip(libraries) {
+            let path = views.join(id.to_string());
+            std::fs::create_dir(&path).expect("library folder");
+            let options = LibraryOptions {
+                metadata_country_code: option.map(str::to_owned),
+                ..LibraryOptions::default()
+            };
+            let options = serde_json::to_string(&options).expect("options");
+            std::fs::write(path.join("options.json"), options).expect("options file");
+            let mut row = f
+                .item(id, BaseItemKind::CollectionFolder, path.to_str(), None)
+                .await;
+            row.data = Some(locations_data(&["/media/both"]));
+            row.sort_name = Some(name.to_owned());
+            row.preferred_metadata_country_code = preferred.map(str::to_owned);
+            f.save(&row).await;
+            rows.push(row);
+        }
+        let path = Some("/media/both/a.mkv");
+        let mut movie = f
+            .item(0xc4, BaseItemKind::Movie, path, Some(&physical))
+            .await;
+        movie.official_rating = Some("PG".to_owned());
+        (rows, movie)
+    }
+
+    /// `movie`'s rating score, computed anew: PG is 8 in Canada and 10 in the United States.
+    async fn score(f: &Fixture, movie: &mut BaseItemEntity) -> Option<i64> {
+        f.service
+            .update_rating_scores(std::slice::from_mut(movie))
+            .await
+            .expect("scores");
+        movie.inherited_parental_rating_value
+    }
+
+    /// An item in two libraries that prefer different countries is rated by the country of the
+    /// first by name, whichever was added first; of two with one name, by the one added first.
+    /// Saving a library again, which moves its row on PostgreSQL, changes nothing.
+    #[rstest::rstest]
+    #[case::added_in_the_order_of_the_names(["a", "b"], 8)]
+    #[case::added_against_it(["b", "a"], 10)]
+    #[case::of_one_name(["a", "a"], 8)]
+    #[tokio::test]
+    async fn an_item_in_two_libraries_is_rated_by_the_country_of_the_first_by_name(
+        #[case] names: [&str; 2],
+        #[case] expected: i64,
+    ) {
+        let f = Fixture::new().await;
+        let views = tempfile::tempdir().expect("views");
+        let libraries = [(names[0], Some("CA"), None), (names[1], Some("US"), None)];
+        let (libraries, mut movie) = movie_in_two_libraries(&f, views.path(), libraries).await;
+
+        assert_eq!(score(&f, &mut movie).await, Some(expected));
+        for library in [0, 1, 0] {
+            f.save(&libraries[library]).await;
+            let score = score(&f, &mut movie).await;
+            assert_eq!(score, Some(expected), "library {library} saved again");
+        }
+    }
+
+    /// Where no library's row prefers a country, only the first library's options are asked
+    /// (`GetLibraryOptions`): when they set none, the server's country rates the item, not
+    /// the second library's. The first by name is the one added second.
+    #[rstest::rstest]
+    #[case::the_first_sets_one(Some("CA"), None, 8)]
+    #[case::the_first_sets_an_empty_one(Some(""), Some("CA"), 10)]
+    #[case::only_the_second_sets_one(None, Some("CA"), 10)]
+    #[case::neither_sets_one(None, None, 10)]
+    #[tokio::test]
+    async fn only_the_first_librarys_options_name_the_rating_country(
+        #[case] first: Option<&str>,
+        #[case] second: Option<&str>,
+        #[case] expected: i64,
+    ) {
+        let f = Fixture::new().await;
+        let views = tempfile::tempdir().expect("views");
+        let libraries = [("b", None, second), ("a", None, first)];
+        let (libraries, mut movie) = movie_in_two_libraries(&f, views.path(), libraries).await;
+
+        assert_eq!(score(&f, &mut movie).await, Some(expected));
+        f.save(&libraries[1]).await;
+        assert_eq!(score(&f, &mut movie).await, Some(expected), "saved again");
     }
 
     /// A library holding a series rated PG for Canada, one season of it and three episodes:

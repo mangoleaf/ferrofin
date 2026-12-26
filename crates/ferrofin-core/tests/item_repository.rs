@@ -10,11 +10,14 @@ mod sql_statements;
 use std::sync::Arc;
 
 use ferrofin_core::item_type_lookup::ItemTypeLookup;
+use ferrofin_core::video_versions::{DbVersionReader, VersionRowReader as _};
 use ferrofin_core::{
     FerrofinItemCountService, FerrofinItemPersistenceService, FerrofinItemRepository,
 };
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::sql::{self, QueryBuilder};
+use ferrofin_db::test_support::{is_sqlite, test_db};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::SortOrder;
 use ferrofin_model::live_tv::ItemSortBy;
@@ -111,7 +114,8 @@ fn item(id: Uuid, kind: BaseItemKind, name: &str) -> BaseItemEntity {
     }
 }
 
-async fn fresh_db() -> Database {
+/// SQLite only: for the tests that read `EXPLAIN QUERY PLAN`.
+async fn sqlite_db() -> Database {
     let db = Database::connect_in_memory().await.expect("connect");
     db.run_migrations().await.expect("migrate");
     db
@@ -126,7 +130,7 @@ async fn plan(db: &Database, sql: &str) -> String {
     use sqlx::Row as _;
 
     sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
-        .fetch_all(db.pool())
+        .fetch_all(db.sqlite_pool().expect("SQLite"))
         .await
         .expect("explain")
         .iter()
@@ -140,23 +144,22 @@ async fn plan(db: &Database, sql: &str) -> String {
 /// This keeps the oracle's predicates, grouping, ordering and binds identical.
 async fn full_row_page(db: &Database, filter: &InternalItemsQuery) -> Vec<BaseItemEntity> {
     use ferrofin_core::translate_query::{QueryShape, build_query};
-    use sqlx::Execute as _;
 
-    let mut builder = build_query(filter, QueryShape::IdsOnly);
-    let mut query = builder.build();
-    let args = query.take_arguments().expect("arguments").expect("binds");
-    let sql = query
-        .sql()
+    let (sql, args) = build_query(filter, QueryShape::IdsOnly)
+        .build()
+        .into_parts();
+    let sql = sql
         .as_str()
         .replacen(r#"SELECT bi."Id" FROM"#, "SELECT bi.* FROM", 1);
-    sqlx::query_as_with(sqlx::AssertSqlSafe(sql), args)
+    QueryBuilder::with_arguments(sql, args)
+        .build_query_as()
         .fetch_all(db.pool())
         .await
         .expect("full-row page")
 }
 
 async fn movie_page_fixture() -> (Database, InternalItemsQuery) {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let user = seed_user_who_sees_everything(&db, Uuid::from_u128(0xB00)).await;
     let library = Uuid::from_u128(0xB01);
@@ -197,7 +200,7 @@ async fn movie_page_fixture() -> (Database, InternalItemsQuery) {
     persist.save_items(&rows).await.expect("save");
     // The writer fills missing sort names; reproduce nullable adopted rows
     // explicitly so the regression exercises SQL's NULL ordering too.
-    sqlx::query(r#"UPDATE "BaseItems" SET "SortName" = NULL WHERE "Id" <= ? AND "Type" = ?"#)
+    sql::query(r#"UPDATE "BaseItems" SET "SortName" = NULL WHERE "Id" <= ? AND "Type" = ?"#)
         .bind(Uuid::from_u128(0xC04).to_string().to_uppercase())
         .bind(type_name(BaseItemKind::Movie))
         .execute(db.writer())
@@ -234,20 +237,22 @@ async fn a_movie_page_and_its_total_are_one_statement() {
     let (page, statements) = sql_statements::statements_of(repository.get_items(&filter)).await;
     let page = page.expect("page");
     assert_eq!((page.items.len(), page.total_record_count), (5, 23));
-    assert_eq!(
-        statements
-            .iter()
-            .filter(|statement| statement.contains("movie_reps"))
-            .count(),
-        1,
-        "{statements:#?}"
-    );
-    assert!(
-        !statements
-            .iter()
-            .any(|statement| statement.trim_start().starts_with("SELECT COUNT(*)")),
-        "no count statement: {statements:#?}"
-    );
+    if is_sqlite(&db) {
+        assert_eq!(
+            statements
+                .iter()
+                .filter(|statement| statement.contains("movie_reps"))
+                .count(),
+            1,
+            "{statements:#?}"
+        );
+        assert!(
+            !statements
+                .iter()
+                .any(|statement| statement.trim_start().starts_with("SELECT COUNT(*)")),
+            "no count statement: {statements:#?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -319,12 +324,35 @@ async fn movie_page_hydration_preserves_versions_filters_ties_and_totals() {
     );
 }
 
+/// A film's neighbours are the films beside it on the page, also among films
+/// that tie on every sort key: they are read from the list's ids, unpaged,
+/// by another statement than the page.
+#[tokio::test]
+async fn a_tied_films_neighbours_are_those_beside_it_on_the_page() {
+    let (db, base) = movie_page_fixture().await;
+    let repository = repo(&db);
+    let page = InternalItemsQuery {
+        limit: Some(100),
+        ..base.clone()
+    };
+    let page = repository.get_item_list(&page).await.expect("page");
+    let page: Vec<Uuid> = page.iter().map(|row| row.id.parse().unwrap()).collect();
+    assert_eq!(page.len(), 23);
+    for beside in page.windows(3) {
+        let filter = InternalItemsQuery {
+            adjacent_to: Some(beside[1]),
+            ..base.clone()
+        };
+        let listed = repository.get_item_ids(&filter).await.expect("neighbours");
+        assert_eq!(listed, beside);
+    }
+}
+
 #[tokio::test]
 async fn movie_page_hydration_plan_materializes_keys_before_primary_key_fetches() {
     use ferrofin_core::translate_query::{QueryShape, build_query};
-    use sqlx::{Execute as _, Row as _};
 
-    let db = fresh_db().await;
+    let db = sqlite_db().await;
     let user = seed_user_who_sees_everything(&db, Uuid::from_u128(0xB00)).await;
     let filter = InternalItemsQuery {
         user: Some(Arc::new(user)),
@@ -337,11 +365,12 @@ async fn movie_page_hydration_plan_materializes_keys_before_primary_key_fetches(
         ],
         ..Default::default()
     };
-    let mut builder = build_query(&filter, QueryShape::FullRows);
-    let mut query = builder.build();
-    let args = query.take_arguments().expect("arguments").expect("binds");
-    let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-    let plan = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+    let (sql, args) = build_query(&filter, QueryShape::FullRows)
+        .build()
+        .into_parts();
+    let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+    let plan = QueryBuilder::with_arguments(sql, args)
+        .build()
         .fetch_all(db.pool())
         .await
         .expect("explain")
@@ -382,7 +411,7 @@ async fn movie_page_hydration_plan_materializes_keys_before_primary_key_fetches(
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // the fixture, then the matrix of pages
 async fn a_keys_page_keeps_rows_ties_and_totals() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let user = seed_user_who_sees_everything(&db, Uuid::from_u128(0x2150)).await;
     let (library, other_library) = (Uuid::from_u128(0x2151), Uuid::from_u128(0x2152));
@@ -414,7 +443,7 @@ async fn a_keys_page_keeps_rows_ties_and_totals() {
         row.id = row.id.to_uppercase();
     }
     persist.save_items(&rows).await.expect("save");
-    sqlx::query(r#"UPDATE "BaseItems" SET "SortName" = NULL WHERE "Id" <= ? AND "Type" = ?"#)
+    sql::query(r#"UPDATE "BaseItems" SET "SortName" = NULL WHERE "Id" <= ? AND "Type" = ?"#)
         .bind(Uuid::from_u128(0x2203).to_string().to_uppercase())
         .bind(type_name(BaseItemKind::Audio))
         .execute(db.writer())
@@ -424,30 +453,33 @@ async fn a_keys_page_keeps_rows_ties_and_totals() {
     let (asc, desc) = (SortOrder::Ascending, SortOrder::Descending);
     // The fixture turns ties around only under this index. (The driving
     // index also follows the `LIMIT` literal.)
-    for (top_parent_ids, is_folder, limit) in [
-        (vec![library, other_library], None, 4),
-        (vec![library], Some(false), 100),
-    ] {
-        let filter = InternalItemsQuery {
-            recursive: true,
-            top_parent_ids,
-            is_folder,
-            include_item_types: vec![BaseItemKind::Audio],
-            order_by: vec![(ItemSortBy::SortName, desc)],
-            limit: Some(limit),
-            ..Default::default()
-        };
-        let plan = plan_rows(
-            &db,
-            &filter,
-            ferrofin_core::translate_query::QueryShape::FullRows,
-        )
-        .await;
-        assert!(
-            plan.iter()
-                .any(|(_, _, detail)| detail.contains("IX_BaseItems_Type_TopParentId_StartDate")),
-            "{plan:?}"
-        );
+    if is_sqlite(&db) {
+        for (top_parent_ids, is_folder, limit) in [
+            (vec![library, other_library], None, 4),
+            (vec![library], Some(false), 100),
+        ] {
+            let filter = InternalItemsQuery {
+                recursive: true,
+                top_parent_ids,
+                is_folder,
+                include_item_types: vec![BaseItemKind::Audio],
+                order_by: vec![(ItemSortBy::SortName, desc)],
+                limit: Some(limit),
+                ..Default::default()
+            };
+            let plan = plan_rows(
+                &db,
+                &filter,
+                ferrofin_core::translate_query::QueryShape::FullRows,
+            )
+            .await;
+            assert!(
+                plan.iter().any(
+                    |(_, _, detail)| detail.contains("IX_BaseItems_Type_TopParentId_StartDate")
+                ),
+                "{plan:?}"
+            );
+        }
     }
     let orders = [
         vec![],
@@ -513,9 +545,8 @@ async fn a_keys_page_keeps_rows_ties_and_totals() {
 #[tokio::test]
 async fn grouped_browse_plan_computes_representatives_once() {
     use ferrofin_core::translate_query::{QueryShape, build_query};
-    use sqlx::{Execute as _, Row as _};
 
-    let db = fresh_db().await;
+    let db = sqlite_db().await;
     let user = seed_user_who_sees_everything(&db, Uuid::from_u128(0xB00)).await;
     let filter = InternalItemsQuery {
         user: Some(Arc::new(user)),
@@ -525,11 +556,12 @@ async fn grouped_browse_plan_computes_representatives_once() {
         order_by: vec![(ItemSortBy::DateCreated, SortOrder::Descending)],
         ..Default::default()
     };
-    let mut builder = build_query(&filter, QueryShape::FullRows);
-    let mut query = builder.build();
-    let args = query.take_arguments().expect("arguments").expect("binds");
-    let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-    let plan = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+    let (sql, args) = build_query(&filter, QueryShape::FullRows)
+        .build()
+        .into_parts();
+    let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+    let plan = QueryBuilder::with_arguments(sql, args)
+        .build()
         .fetch_all(db.pool())
         .await
         .expect("explain")
@@ -566,8 +598,7 @@ async fn grouped_browse_plan_computes_representatives_once() {
 /// a change of driving order shows), a primary and its alternate sharing a
 /// key in each kind, two rows with no key, which group as one, and a box set
 /// outside the library that collapses two of the movies.
-async fn grouped_page_fixture() -> (Database, InternalItemsQuery) {
-    let db = fresh_db().await;
+async fn grouped_page_fixture(db: Database) -> (Database, InternalItemsQuery) {
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let user = seed_user_who_sees_everything(&db, Uuid::from_u128(0xE00)).await;
     let library = Uuid::from_u128(0xE01);
@@ -634,7 +665,7 @@ async fn grouped_page_fixture() -> (Database, InternalItemsQuery) {
     rows.push(box_set);
     persist.save_items(&rows).await.expect("save");
     for (order, member) in [id(0x23), id(0x24)].into_iter().enumerate() {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "LinkedChildren" ("ParentId", "ChildId", "ChildType", "SortOrder")
                VALUES (?, ?, 0, ?)"#,
         )
@@ -646,7 +677,7 @@ async fn grouped_page_fixture() -> (Database, InternalItemsQuery) {
         .expect("box set member");
     }
     // The writer fills a missing key; a guide airing has none.
-    sqlx::query(r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = NULL WHERE "Id" IN (?, ?)"#)
+    sql::query(r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = NULL WHERE "Id" IN (?, ?)"#)
         .bind(upper(id(0x29)))
         .bind(upper(id(0x2A)))
         .execute(db.writer())
@@ -760,7 +791,7 @@ fn collapsed_pages(base: &InternalItemsQuery) -> Vec<InternalItemsQuery> {
 #[tokio::test]
 async fn a_grouped_page_and_its_total_are_one_statement() {
     sql_statements::record_statements();
-    let (db, base) = grouped_page_fixture().await;
+    let (db, base) = grouped_page_fixture(test_db().await).await;
     let repository = repo(&db);
     for filter in grouped_pages(&base)
         .into_iter()
@@ -772,23 +803,25 @@ async fn a_grouped_page_and_its_total_are_one_statement() {
         };
         let (page, statements) = sql_statements::statements_of(repository.get_items(&filter)).await;
         let page = page.expect("page");
-        assert!(
-            !statements
-                .iter()
-                .any(|statement| statement.trim_start().starts_with("SELECT COUNT(*)")),
-            "no count statement: {statements:#?}"
-        );
         assert_eq!(page.items.len(), 1, "{statements:#?}");
-        assert_eq!(
-            statements
-                .iter()
-                .filter(|statement| {
-                    statement.contains("page_reps") || statement.contains("collapsed_ids")
-                })
-                .count(),
-            1,
-            "{statements:#?}"
-        );
+        if is_sqlite(&db) {
+            assert!(
+                !statements
+                    .iter()
+                    .any(|statement| statement.trim_start().starts_with("SELECT COUNT(*)")),
+                "no count statement: {statements:#?}"
+            );
+            assert_eq!(
+                statements
+                    .iter()
+                    .filter(|statement| {
+                        statement.contains("page_reps") || statement.contains("collapsed_ids")
+                    })
+                    .count(),
+                1,
+                "{statements:#?}"
+            );
+        }
     }
 }
 
@@ -800,7 +833,7 @@ async fn a_grouped_page_and_its_total_are_one_statement() {
 async fn a_grouped_page_carries_the_total_its_count_reported() {
     use ferrofin_core::translate_query::{QueryShape, build_query};
 
-    let (db, base) = grouped_page_fixture().await;
+    let (db, base) = grouped_page_fixture(test_db().await).await;
     let repository = repo(&db);
     for grouped in grouped_pages(&base)
         .into_iter()
@@ -860,13 +893,12 @@ async fn plan_rows(
     filter: &InternalItemsQuery,
     shape: ferrofin_core::translate_query::QueryShape,
 ) -> Vec<(i64, i64, String)> {
-    use sqlx::{Execute as _, Row as _};
-
-    let mut builder = ferrofin_core::translate_query::build_query(filter, shape);
-    let mut query = builder.build();
-    let args = query.take_arguments().expect("arguments").expect("binds");
-    let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-    sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+    let (sql, args) = ferrofin_core::translate_query::build_query(filter, shape)
+        .build()
+        .into_parts();
+    let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+    QueryBuilder::with_arguments(sql, args)
+        .build()
         .fetch_all(db.pool())
         .await
         .expect("explain")
@@ -886,7 +918,7 @@ async fn plan_rows(
 async fn a_counted_grouped_page_keeps_the_page_plan_and_groups_once() {
     use ferrofin_core::translate_query::QueryShape;
 
-    let (db, base) = grouped_page_fixture().await;
+    let (db, base) = grouped_page_fixture(sqlite_db().await).await;
     let mut filters = grouped_pages(&base);
     for filter in grouped_pages(&base) {
         // A season's episodes, a search, a person and a played-state sort.
@@ -976,9 +1008,8 @@ async fn a_counted_grouped_page_keeps_the_page_plan_and_groups_once() {
 #[allow(clippy::too_many_lines)] // every person filter shape, scoped and not
 async fn person_filters_plan_starts_from_the_persons_credits() {
     use ferrofin_core::translate_query::{QueryShape, build_query};
-    use sqlx::{Execute as _, Row as _};
 
-    let db = fresh_db().await;
+    let db = sqlite_db().await;
     let user = seed_user_who_sees_everything(&db, Uuid::from_u128(0xB10)).await;
     let by_name = InternalItemsQuery {
         user: Some(Arc::new(user.clone())),
@@ -1038,11 +1069,10 @@ async fn person_filters_plan_starts_from_the_persons_credits() {
         }
     }
     for (filter, shape) in filters {
-        let mut builder = build_query(&filter, shape);
-        let mut query = builder.build();
-        let args = query.take_arguments().expect("arguments").expect("binds");
-        let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-        let plan: Vec<String> = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+        let (sql, args) = build_query(&filter, shape).build().into_parts();
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        let plan: Vec<String> = QueryBuilder::with_arguments(sql, args)
+            .build()
             .fetch_all(db.pool())
             .await
             .expect("explain")
@@ -1101,7 +1131,7 @@ async fn person_types_restrict_the_matching_credit() {
     use ferrofin_db::entities::base_items::PeopleEntity;
     use ferrofin_traits::persistence::PeopleRepository as _;
 
-    let db = fresh_db().await;
+    let db = test_db().await;
     let acted = Uuid::from_u128(0xB21);
     let directed = Uuid::from_u128(0xB22);
     for (id, name) in [(acted, "Acted"), (directed, "Directed")] {
@@ -1191,7 +1221,7 @@ async fn person_filters_match_each_credited_item_once() {
     use ferrofin_db::store::guid_to_db;
     use ferrofin_traits::persistence::PeopleRepository as _;
 
-    let db = fresh_db().await;
+    let db = test_db().await;
     let library = Uuid::from_u128(0xB30);
     let user = seed_user_who_sees_everything(&db, Uuid::from_u128(0xB31)).await;
     let credit = |name: &str, person_type: &str, role: &str| PeopleEntity {
@@ -1261,7 +1291,7 @@ async fn person_filters_match_each_credited_item_once() {
             .await
             .expect("credit");
     }
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "UserData"
            ("ItemId","UserId","CustomDataKey","IsFavorite","PlayCount","PlaybackPositionTicks","Played")
            VALUES (?1,?2,?3,0,1,0,1)"#,
@@ -1281,7 +1311,7 @@ async fn person_filters_match_each_credited_item_once() {
         }])
         .await
         .expect("seed person");
-    let pat: String = sqlx::query_scalar(r#"SELECT "Id" FROM "Peoples" WHERE "Name" = ?1"#)
+    let pat: String = sql::query_scalar(r#"SELECT "Id" FROM "Peoples" WHERE "Name" = ?1"#)
         .bind("Pat Other")
         .fetch_one(db.pool())
         .await
@@ -1370,7 +1400,7 @@ async fn person_filters_match_each_credited_item_once() {
 async fn movie_page_hydration_leaves_other_query_plans_unchanged() {
     use ferrofin_core::translate_query::{QueryShape, build_query};
 
-    let db = fresh_db().await;
+    let db = test_db().await;
     let user = seed_user_who_sees_everything(&db, Uuid::from_u128(0xB00)).await;
     let filter = InternalItemsQuery {
         user: Some(Arc::new(user)),
@@ -1428,7 +1458,6 @@ async fn movie_page_hydration_leaves_other_query_plans_unchanged() {
         assert!(
             !build_query(&other, QueryShape::FullRows)
                 .sql()
-                .as_str()
                 .contains("movie_page")
         );
     }
@@ -1439,18 +1468,13 @@ async fn movie_page_hydration_leaves_other_query_plans_unchanged() {
         QueryShape::GroupedCount,
         QueryShape::TypeCounts,
     ] {
-        assert!(
-            !build_query(&filter, shape)
-                .sql()
-                .as_str()
-                .contains("movie_page")
-        );
+        assert!(!build_query(&filter, shape).sql().contains("movie_page"));
     }
 }
 
 #[tokio::test]
 async fn save_then_retrieve_roundtrips() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
 
@@ -1474,7 +1498,7 @@ async fn save_then_retrieve_roundtrips() {
 /// trample a locked item's user-owned metadata.
 #[tokio::test]
 async fn locked_item_ids_returns_only_locked_rows() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
 
@@ -1503,7 +1527,7 @@ async fn locked_item_ids_returns_only_locked_rows() {
 /// common case, and the one the scan pays for on every run.
 #[tokio::test]
 async fn locked_item_ids_is_empty_when_nothing_is_locked() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
 
@@ -1518,7 +1542,7 @@ async fn locked_item_ids_is_empty_when_nothing_is_locked() {
 
 #[tokio::test]
 async fn retrieve_rejects_nil_and_misses_absent() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let repository = repo(&db);
     assert!(repository.retrieve_item(Uuid::nil()).await.is_err());
     assert!(
@@ -1536,7 +1560,7 @@ async fn retrieve_rejects_nil_and_misses_absent() {
 /// that have no row (that absence is how the scan tells a new item).
 #[tokio::test]
 async fn retrieve_items_reads_across_chunks_and_skips_missing_ids() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
 
@@ -1598,7 +1622,7 @@ async fn retrieve_items_reads_across_chunks_and_skips_missing_ids() {
 
 #[tokio::test]
 async fn include_item_types_filters_by_kind() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
     persist
@@ -1631,7 +1655,7 @@ async fn include_item_types_filters_by_kind() {
 
 #[tokio::test]
 async fn name_and_ordering_translate() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
     persist
@@ -1666,7 +1690,7 @@ async fn name_and_ordering_translate() {
 /// track is `{disc} - {track} - {name}` and so would give track order.
 #[tokio::test]
 async fn name_sort_orders_by_clean_name_not_sort_name() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
     let track = |id: u128, number: &str, name: &str| {
@@ -1714,9 +1738,8 @@ async fn artist_lookups_match_on_the_clean_name(#[case] stored: &str, #[case] re
     use ferrofin_core::FerrofinLinkedChildrenService;
     use ferrofin_core::translate_query::{QueryShape, build_query};
     use ferrofin_traits::persistence::LinkedChildrenService as _;
-    use sqlx::Execute as _;
 
-    let db = fresh_db().await;
+    let db = test_db().await;
     let (artist, person) = (Uuid::new_v4(), Uuid::new_v4());
     FerrofinItemPersistenceService::new(db.clone())
         .save_items(&[
@@ -1738,24 +1761,25 @@ async fn artist_lookups_match_on_the_clean_name(#[case] stored: &str, #[case] re
         .collect();
     assert_eq!(ids, [artist]);
 
-    let mut builder = build_query(&filter, QueryShape::FullRows);
-    let mut query = builder.build();
-    let args = query.take_arguments().expect("arguments").expect("binds");
-    let plan = sqlx::query_with(
-        sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {}", query.sql().as_str())),
-        args,
-    )
-    .fetch_all(db.pool())
-    .await
-    .expect("explain")
-    .iter()
-    .map(|row| sqlx::Row::get::<String, _>(row, "detail"))
-    .collect::<Vec<_>>()
-    .join(" | ");
-    assert!(
-        plan.contains("IX_BaseItems_Type_CleanName (Type=? AND CleanName=?)"),
-        "{plan}"
-    );
+    if is_sqlite(&db) {
+        let (sql, args) = build_query(&filter, QueryShape::FullRows)
+            .build()
+            .into_parts();
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        let plan = QueryBuilder::with_arguments(sql, args)
+            .build()
+            .fetch_all(db.pool())
+            .await
+            .expect("explain")
+            .iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(
+            plan.contains("IX_BaseItems_Type_CleanName (Type=? AND CleanName=?)"),
+            "{plan}"
+        );
+    }
 
     let found = FerrofinLinkedChildrenService::new(db)
         .find_artists(&[requested.to_owned(), "absent".to_owned()])
@@ -1776,20 +1800,20 @@ async fn artist_lookups_match_on_the_clean_name(#[case] stored: &str, #[case] re
 #[tokio::test]
 async fn named_item_id_lookup_seeks_the_type_clean_name_index() {
     use ferrofin_core::translate_query::{QueryShape, build_query};
-    use sqlx::{Execute as _, Row as _};
 
-    let db = fresh_db().await;
+    let db = sqlite_db().await;
     for n in (0..=ferrofin_db::PADDED_LIST_MAX.ilog2()).map(|k| 1_usize << k) {
         let filter = InternalItemsQuery {
             include_item_types: vec![BaseItemKind::Studio],
             names: Vec::from_fn(n, |i| format!("Studio {i}")),
             ..Default::default()
         };
-        let mut builder = build_query(&filter, QueryShape::IdAndCleanName);
-        let mut query = builder.build();
-        let args = query.take_arguments().expect("arguments").expect("binds");
-        let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-        let plan = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+        let (sql, args) = build_query(&filter, QueryShape::IdAndCleanName)
+            .build()
+            .into_parts();
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        let plan = QueryBuilder::with_arguments(sql, args)
+            .build()
             .fetch_all(db.pool())
             .await
             .expect("explain")
@@ -1812,9 +1836,8 @@ async fn named_item_id_lookup_seeks_the_type_clean_name_index() {
 #[tokio::test]
 async fn name_sort_plan_sorts_rather_than_walking_the_clean_name_index() {
     use ferrofin_core::translate_query::{QueryShape, build_query};
-    use sqlx::{Execute as _, Row as _};
 
-    let db = fresh_db().await;
+    let db = sqlite_db().await;
     for order in [SortOrder::Ascending, SortOrder::Descending] {
         let filter = InternalItemsQuery {
             include_item_types: vec![BaseItemKind::Audio],
@@ -1823,11 +1846,12 @@ async fn name_sort_plan_sorts_rather_than_walking_the_clean_name_index() {
             order_by: vec![(ItemSortBy::Name, order)],
             ..Default::default()
         };
-        let mut builder = build_query(&filter, QueryShape::FullRows);
-        let mut query = builder.build();
-        let args = query.take_arguments().expect("arguments").expect("binds");
-        let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-        let plan = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+        let (sql, args) = build_query(&filter, QueryShape::FullRows)
+            .build()
+            .into_parts();
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        let plan = QueryBuilder::with_arguments(sql, args)
+            .build()
             .fetch_all(db.pool())
             .await
             .expect("explain")
@@ -1857,7 +1881,7 @@ async fn random_order_draws_a_fresh_page_each_call() {
     const PAGE: usize = 5;
     const CALLS: usize = 20;
 
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
     for i in 0..LIBRARY {
@@ -1908,7 +1932,7 @@ async fn random_order_draws_a_fresh_page_each_call() {
 
 #[tokio::test]
 async fn paging_limits_and_reports_total() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
     for i in 0..5u128 {
@@ -1933,9 +1957,189 @@ async fn paging_limits_and_reports_total() {
     assert_eq!(result.total_record_count, 5);
 }
 
+/// Rows that tie on every sort key come in an order of the database's own, so
+/// a page has to cut the same order as the page before it: every row comes
+/// once, in a plain list as in a grouped one. PostgreSQL also sorts
+/// and joins a large table with other plans than a handful of rows.
+#[tokio::test]
+async fn pages_of_tied_rows_hold_every_row_once() {
+    const ROWS: usize = 20_001;
+    // The last page holds one row.
+    const PAGE: usize = 4_000;
+    let db = test_db().await;
+    let mut library = item(
+        Uuid::from_u128(0xA01),
+        BaseItemKind::CollectionFolder,
+        "Films",
+    );
+    library.id = library.id.to_uppercase();
+    let persist = FerrofinItemPersistenceService::new(db.clone());
+    persist
+        .save_items(std::slice::from_ref(&library))
+        .await
+        .expect("library");
+    let ids: Vec<String> = (0..ROWS)
+        .map(|n| ferrofin_db::store::guid_to_db(Uuid::from_u128(0xA_0000 + n as u128)))
+        .collect();
+    // Every row has the same `SortName`, and one in sixteen no rating.
+    sql::query(
+        r#"INSERT INTO "BaseItems" ("Id", "Type", "Name", "SortName", "CommunityRating",
+             "PresentationUniqueKey", "TopParentId", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie",
+             "IsRepeat", "IsSeries", "IsVirtualItem")
+           SELECT value, ?2, 'Same', 'same', CASE WHEN value LIKE '%3' THEN NULL ELSE 5.0 END,
+             value, ?3, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE
+           FROM json_each(?1)"#,
+    )
+    .bind(serde_json::to_string(&ids).expect("ids"))
+    .bind(type_name(BaseItemKind::Movie))
+    .bind(&library.id)
+    .execute(db.writer())
+    .await
+    .expect("seed");
+    // Only a user's list is grouped.
+    let user = seed_user_who_sees_everything(&db, Uuid::from_u128(0xA00)).await;
+    let user = Some(Arc::new(user));
+    let repository = repo(&db);
+    let by_name = vec![(ItemSortBy::SortName, SortOrder::Ascending)];
+    let by_rating = vec![(ItemSortBy::CommunityRating, SortOrder::Descending)];
+    for (user, order_by) in [
+        (None, by_name.clone()),
+        (None, by_rating.clone()),
+        (user.clone(), by_name),
+        (user, by_rating),
+    ] {
+        let mut seen = std::collections::HashSet::new();
+        for start in (0..ROWS).step_by(PAGE) {
+            let page = repository
+                .get_items(&InternalItemsQuery {
+                    user: user.clone(),
+                    recursive: true,
+                    include_item_types: vec![BaseItemKind::Movie],
+                    order_by: order_by.clone(),
+                    start_index: i32::try_from(start).ok(),
+                    limit: i32::try_from(PAGE).ok(),
+                    enable_total_record_count: true,
+                    ..Default::default()
+                })
+                .await
+                .expect("page");
+            assert_eq!(page.total_record_count, 20_001);
+            assert_eq!(page.items.len(), PAGE.min(ROWS - start), "{order_by:?}");
+            for row in page.items {
+                assert!(seen.insert(row.id.clone()), "{} came twice", row.id);
+            }
+        }
+        assert_eq!(seen.len(), ROWS, "{order_by:?}");
+    }
+}
+
+/// The versions of a film are its version menu, in the order their rows were
+/// added. An edit of one must not move it to the end, as it does on PostgreSQL
+/// for a statement that names no order.
+#[tokio::test]
+async fn an_edited_version_keeps_its_place() {
+    let db = test_db().await;
+    let persist = FerrofinItemPersistenceService::new(db.clone());
+    let repository = repo(&db);
+    // Added from the highest id to the lowest, so sorting by id fails the test.
+    let films = [Uuid::from_u128(0xB_0900), Uuid::from_u128(0xB_0800)];
+    let versions = films.map(|film| [3, 2, 1].map(|n| Uuid::from_u128(film.as_u128() + n)));
+    let mut rows = Vec::new();
+    for (film, versions) in films.iter().zip(&versions) {
+        rows.push(item(*film, BaseItemKind::Movie, "Film"));
+        for id in versions {
+            let mut row = item(*id, BaseItemKind::Movie, "Film");
+            row.primary_version_id = Some(ferrofin_db::store::guid_to_db(*film));
+            rows.push(row);
+        }
+    }
+    for row in &mut rows {
+        row.id = row.id.to_uppercase();
+    }
+    persist.save_items(&rows).await.expect("save");
+
+    let ids = |rows: &[BaseItemEntity]| -> Vec<Uuid> {
+        rows.iter()
+            .map(|row| Uuid::parse_str(&row.id).expect("id"))
+            .collect()
+    };
+    for edited in [None, Some(versions[0][0]), Some(versions[1][1])] {
+        if let Some(id) = edited {
+            // An indexed column: PostgreSQL then gives the row new index entries.
+            sql::query(r#"UPDATE "BaseItems" SET "SortName" = 'edited' WHERE "Id" = ?"#)
+                .bind(ferrofin_db::store::guid_to_db(id))
+                .execute(db.writer())
+                .await
+                .expect("edit");
+        }
+        let batch = repository
+            .get_items_by_primary_version_batch(&films)
+            .await
+            .expect("batch");
+        let flagged = repository
+            .get_items_by_primary_version_batch_flagged(&films)
+            .await
+            .expect("flagged batch");
+        let read = DbVersionReader(&db).rows_by_primary(&films).await;
+        let read = read.expect("version reader");
+        for (film, versions) in films.iter().zip(&versions) {
+            let one = repository
+                .get_items_by_primary_version(*film)
+                .await
+                .expect("versions");
+            assert_eq!(ids(&one), versions, "after {edited:?}");
+            assert_eq!(ids(&batch[film]), versions, "batch, after {edited:?}");
+            assert_eq!(ids(&read[film]), versions, "reader, after {edited:?}");
+            let flagged: Vec<_> = flagged[film].iter().map(|(row, _)| row.clone()).collect();
+            assert_eq!(ids(&flagged), versions, "flagged, after {edited:?}");
+            let mut merged = *versions;
+            merged.sort_unstable();
+            assert_eq!(
+                repository
+                    .get_merged_version_ids(*film)
+                    .await
+                    .expect("merged"),
+                merged,
+                "merged ids, after {edited:?}"
+            );
+        }
+    }
+}
+
+/// The order the version reads name is the one SQLite read them in already: it
+/// plans them as it does without.
+#[tokio::test]
+async fn the_order_of_the_version_reads_changes_no_plan() {
+    sql_statements::record_statements();
+    let db = sqlite_db().await;
+    let repository = repo(&db);
+    let films = [Uuid::from_u128(1), Uuid::from_u128(2)];
+    let ((), statements) = sql_statements::statements_of(async {
+        let _ = repository.get_items_by_primary_version(films[0]).await;
+        let _ = repository.get_items_by_primary_version_batch(&films).await;
+        let _ = repository
+            .get_items_by_primary_version_batch_flagged(&films)
+            .await;
+        let _ = DbVersionReader(&db).rows_by_primary(&films).await;
+        let _ = DbVersionReader(&db).rows_by_id(&films).await;
+    })
+    .await;
+    assert_eq!(statements.len(), 5, "{statements:#?}");
+    for statement in statements {
+        // The summary, when it is cut short, then the whole statement.
+        let ordered = statement.rsplit("\n\n").next().unwrap().trim();
+        let unordered = &ordered[..ordered.rfind("ORDER BY").expect("an order")];
+        assert_eq!(
+            plan(&db, ordered).await,
+            plan(&db, unordered).await,
+            "{ordered}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn counts_group_by_kind() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let counts = FerrofinItemCountService::new(db.clone());
     persist
@@ -1961,7 +2165,7 @@ async fn counts_group_by_kind() {
 
 #[tokio::test]
 async fn delete_removes_rows_but_not_placeholder() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
     let id = Uuid::from_u128(0x2002);
@@ -1983,7 +2187,7 @@ async fn delete_removes_rows_but_not_placeholder() {
 
 #[tokio::test]
 async fn item_ids_query_returns_only_ids() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
     let a = Uuid::from_u128(0xA);
@@ -2010,7 +2214,7 @@ async fn has_subtitles_filters_on_stream_rows() {
     use ferrofin_db::entities::base_items::MediaStreamInfoEntity;
     use ferrofin_traits::persistence::MediaStreamRepository;
 
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
     let subbed = Uuid::from_u128(0x601);
@@ -2066,7 +2270,7 @@ async fn has_subtitles_filters_on_stream_rows() {
 
 #[tokio::test]
 async fn video_type_and_3d_filters_match_data_blob() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
     let bluray = Uuid::from_u128(0x701);
@@ -2113,7 +2317,7 @@ async fn video_type_and_3d_filters_match_data_blob() {
 
 #[tokio::test]
 async fn linked_child_ancestor_filter_finds_collections_of_a_library() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
     let library = Uuid::from_u128(0x11B);
@@ -2137,13 +2341,13 @@ async fn linked_child_ancestor_filter_finds_collections_of_a_library() {
         .await
         .expect("save");
     // The movie descends from the library; the in-library box set links it.
-    sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+    sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
         .bind(movie.to_string().to_uppercase())
         .bind(library.to_string().to_uppercase())
         .execute(db.writer())
         .await
         .expect("ancestor");
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
                    VALUES (?1, (SELECT COALESCE(MAX("SortOrder"), -1) + 1 FROM "LinkedChildren" WHERE "ParentId" = ?1), ?2, 0)"#,
     )
@@ -2176,7 +2380,7 @@ async fn user_data_sorts_order_by_play_state() {
     use ferrofin_model::dto::SortOrder;
     use ferrofin_model::live_tv::ItemSortBy;
 
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
     let user_id = Uuid::from_u128(0x9);
@@ -2200,7 +2404,7 @@ async fn user_data_sorts_order_by_play_state() {
         .expect("save");
     // Seed the user + play state directly (this file's fixtures are raw rows;
     // the column list mirrors test_support::seed_user).
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Users"
            ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
             "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -2218,7 +2422,7 @@ async fn user_data_sorts_order_by_play_state() {
     .expect("seed user");
     // …and the permission `create_user` grants, without which the user can see
     // no library at all.
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Permissions" ("Kind", "RowVersion", "UserId", "Value")
            VALUES (?1, 1, ?2, 1)"#,
     )
@@ -2233,7 +2437,7 @@ async fn user_data_sorts_order_by_play_state() {
         (often, 9_i64, "2026-08-10 00:00:00.0000000"),
         (rarely, 1, "2026-01-01 00:00:00.0000000"),
     ] {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "UserData"
                ("ItemId","UserId","CustomDataKey","IsFavorite","LastPlayedDate",
                 "PlayCount","PlaybackPositionTicks","Played")
@@ -2249,7 +2453,7 @@ async fn user_data_sorts_order_by_play_state() {
         .expect("user data");
     }
 
-    let user: UserEntity = sqlx::query_as(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
+    let user: UserEntity = sql::query_as(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
         .bind(user_id.to_string().to_uppercase())
         .fetch_one(db.pool())
         .await
@@ -2277,7 +2481,7 @@ async fn user_data_sorts_order_by_play_state() {
     never.id = never.id.to_uppercase();
     never.top_parent_id = Some(library.to_string().to_uppercase());
     persist.save_items(&[maybe, never]).await.expect("save");
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "UserData"
            ("ItemId","UserId","CustomDataKey","IsFavorite","PlayCount","PlaybackPositionTicks","Played")
            VALUES (?1,?2,?3,0,0,0,0)"#,
@@ -2324,7 +2528,7 @@ async fn premiere_date_sort_falls_back_to_production_year() {
     use ferrofin_model::dto::SortOrder;
     use ferrofin_model::live_tv::ItemSortBy;
 
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
     // No PremiereDate anywhere — only filename-derived years.
@@ -2353,7 +2557,7 @@ async fn premiere_date_sort_falls_back_to_production_year() {
 #[tokio::test]
 async fn aired_episode_order_query_sorts_by_sort_name() {
     tokio::time::timeout(std::time::Duration::from_mins(1), async {
-        let db = fresh_db().await;
+        let db = test_db().await;
         let persist = FerrofinItemPersistenceService::new(db.clone());
         let repository = repo(&db);
         let row = |id: u128, kind: BaseItemKind, name: &str, sort_name: &str| {
@@ -2406,11 +2610,11 @@ async fn paged_user_data_sort_with_total_count_works() {
     // The EXACT shape the Movies grid sends for a "Play Count" sort: paged,
     // total-count enabled, multi-key SortBy=PlayCount,SortName,ProductionYear,
     // recursive under a parent, user attached.
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
     let user_id = Uuid::from_u128(0x9);
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Users"
            ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
             "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -2439,14 +2643,14 @@ async fn paged_user_data_sort_with_total_count_works() {
         .save_items(&[lib_row, movie_row])
         .await
         .expect("save");
-    sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+    sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
         .bind(movie.to_string().to_uppercase())
         .bind(library.to_string().to_uppercase())
         .execute(db.writer())
         .await
         .expect("ancestor");
 
-    let user: UserEntity = sqlx::query_as(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
+    let user: UserEntity = sql::query_as(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
         .bind(user_id.to_string().to_uppercase())
         .fetch_one(db.pool())
         .await
@@ -2480,7 +2684,7 @@ async fn paged_user_data_sort_with_total_count_works() {
 
 #[tokio::test]
 async fn child_counts_exclude_merged_alternate_versions() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let counts = FerrofinItemCountService::new(db.clone());
     let season = Uuid::from_u128(0xD01);
@@ -2538,7 +2742,7 @@ async fn child_counts_exclude_merged_alternate_versions() {
 /// `SortName`, so the whole by-name half of a mixed browse ties.
 #[tokio::test]
 async fn explicit_sort_name_breaks_ties_on_name() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
 
@@ -2606,7 +2810,7 @@ async fn explicit_sort_name_breaks_ties_on_name() {
 async fn sort_name_browse_uses_the_index_and_the_pinned_shapes_do_not() {
     const INDEX: &str = "FerrofinIX_BaseItems_SortName_Name";
 
-    let db = fresh_db().await;
+    let db = sqlite_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     persist
         .save_items(&[item(Uuid::from_u128(0x70), BaseItemKind::Movie, "Solaris")])
@@ -2648,7 +2852,7 @@ async fn sort_name_browse_uses_the_index_and_the_pinned_shapes_do_not() {
 async fn id_list_queries_are_driven_by_the_primary_key_not_the_type_index() {
     const PK: &str = "sqlite_autoindex_BaseItems_1 (Id=?)";
 
-    let db = fresh_db().await;
+    let db = sqlite_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     persist
         .save_items(&[item(Uuid::from_u128(0x71), BaseItemKind::Movie, "Stalker")])
@@ -2691,7 +2895,7 @@ async fn id_list_queries_are_driven_by_the_primary_key_not_the_type_index() {
 /// episodes that Jellyfin 12.1 lists and 12.0 did not).
 #[tokio::test]
 async fn a_version_is_hidden_only_behind_a_primary_in_the_same_library() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let (lib_a, lib_b) = (Uuid::from_u128(0xA), Uuid::from_u128(0xB));
     let mut primary = item(Uuid::from_u128(0x81), BaseItemKind::Movie, "Primary");
@@ -2738,7 +2942,7 @@ async fn a_version_is_hidden_only_behind_a_primary_in_the_same_library() {
 async fn a_created_collection_survives_an_unscoped_user_query() {
     use ferrofin_traits::collections::{CollectionCreationOptions, CollectionManager};
 
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
 
@@ -2800,7 +3004,7 @@ async fn a_created_collection_survives_an_unscoped_user_query() {
         "a collection must not be filed into a media library"
     );
     let container: (Option<String>, Option<String>) =
-        sqlx::query_as(r#"SELECT "Name", "Path" FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_as(r#"SELECT "Name", "Path" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(&parent)
             .fetch_one(db.pool())
             .await
@@ -2820,7 +3024,7 @@ async fn seed_user_who_sees_everything(
     id: Uuid,
 ) -> ferrofin_db::entities::users::UserEntity {
     let key = id.to_string().to_uppercase();
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Users"
            ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
             "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -2836,7 +3040,7 @@ async fn seed_user_who_sees_everything(
     .execute(db.writer())
     .await
     .expect("seed user");
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Permissions" ("Kind", "RowVersion", "UserId", "Value")
            VALUES (?1, 1, ?2, 1)"#,
     )
@@ -2847,7 +3051,7 @@ async fn seed_user_who_sees_everything(
     .execute(db.writer())
     .await
     .expect("grant library access");
-    sqlx::query_as(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
+    sql::query_as(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
         .bind(key.clone())
         .fetch_one(db.pool())
         .await
@@ -2907,7 +3111,7 @@ async fn collection_manager_over(
 async fn maximum_rating_gates_every_container_on_its_members() {
     use ferrofin_model::entities_media::ParentalRatingScore;
     use ferrofin_traits::persistence::LinkedChildrenService as _;
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let links = ferrofin_core::FerrofinLinkedChildrenService::new(db.clone());
     let mut child = item(Uuid::from_u128(0x990), BaseItemKind::Movie, "adult");
@@ -2957,7 +3161,7 @@ async fn item_value_sorts_order_by_the_first_value_of_the_type() {
     use ferrofin_model::dto::SortOrder;
     use ferrofin_model::live_tv::ItemSortBy;
 
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
     let mut rows = Vec::new();
@@ -3056,7 +3260,7 @@ async fn series_play_fixture(db: &Database) -> ferrofin_db::entities::users::Use
     }];
     let user = seed_user_who_sees_everything(db, Uuid::from_u128(0x83FF)).await;
     let other = Uuid::from_u128(0x83FE).to_string().to_uppercase();
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Users"
            ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
             "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -3103,7 +3307,7 @@ async fn series_play_fixture(db: &Database) -> ferrofin_db::entities::users::Use
         (2, &user.id, false, "2026-05-10 00:00:00.0000000"),
         (2, &other, true, "2026-06-10 00:00:00.0000000"),
     ] {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "UserData"
                ("ItemId","UserId","CustomDataKey","IsFavorite","LastPlayedDate",
                 "PlayCount","PlaybackPositionTicks","Played")
@@ -3133,7 +3337,7 @@ async fn series_play_fixture(db: &Database) -> ferrofin_db::entities::users::Use
 /// caller's, after the relevance rank (`OrderMapper.cs:78-83`).
 #[tokio::test]
 async fn series_date_played_orders_series_by_their_newest_finished_episode() {
-    let db = fresh_db().await;
+    let db = test_db().await;
     let user = series_play_fixture(&db).await;
     let order = |user: Option<ferrofin_db::entities::users::UserEntity>,
                  search_term: Option<&str>,
@@ -3225,9 +3429,8 @@ async fn series_date_played_orders_series_by_their_newest_finished_episode() {
 #[tokio::test]
 async fn series_date_played_plan_groups_the_users_plays_once() {
     use ferrofin_core::translate_query::{QueryShape, build_query};
-    use sqlx::{Execute as _, Row as _};
 
-    let db = fresh_db().await;
+    let db = sqlite_db().await;
     let user = series_play_fixture(&db).await;
     let filter = InternalItemsQuery {
         user: Some(Arc::new(user)),
@@ -3239,11 +3442,12 @@ async fn series_date_played_plan_groups_the_users_plays_once() {
         limit: Some(100),
         ..Default::default()
     };
-    let mut builder = build_query(&filter, QueryShape::FullRows);
-    let mut query = builder.build();
-    let args = query.take_arguments().expect("arguments").expect("binds");
-    let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-    let plan = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+    let (sql, args) = build_query(&filter, QueryShape::FullRows)
+        .build()
+        .into_parts();
+    let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+    let plan = QueryBuilder::with_arguments(sql, args)
+        .build()
         .fetch_all(db.pool())
         .await
         .expect("explain")
@@ -3267,7 +3471,7 @@ async fn image_infos_carry_what_their_owner_decides_about_serving_them() {
     use ferrofin_model::entities::ImageType;
     use ferrofin_traits::options::{ItemImageInfo, ItemImagesToServe};
 
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let rotated = Uuid::new_v4();
     let upright = Uuid::new_v4();
@@ -3337,26 +3541,28 @@ async fn image_infos_carry_what_their_owner_decides_about_serving_them() {
         .expect("read");
     assert_eq!(served, ItemImagesToServe::default());
 
-    // The owner is read by primary key beside the image rows' own index, and
-    // that index already yields the order: no scan, no sort.
-    let shown = plan(
-        &db,
-        r#"SELECT ii.*, bi."Type" = 'x' AS "IsPhoto",
+    if is_sqlite(&db) {
+        // The owner is read by primary key beside the image rows' own index, and
+        // that index already yields the order: no scan, no sort.
+        let shown = plan(
+            &db,
+            r#"SELECT ii.*, bi."Type" = 'x' AS "IsPhoto",
                 CASE WHEN bi."Type" = 'x' THEN bi."Data" END AS "PhotoData",
                 bi."Type" IN ('a', 'b') AS "IsLiveTv"
             FROM "BaseItemImageInfos" ii
             JOIN "BaseItems" bi ON bi."Id" = ii."ItemId"
             WHERE ii."ItemId" = 'y'
             ORDER BY ii."ImageType", ii.rowid"#,
-    )
-    .await;
-    assert!(
-        shown.contains("SEARCH bi USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)")
-            && shown.contains("SEARCH ii USING INDEX")
-            && !shown.contains("SCAN")
-            && !shown.contains("TEMP B-TREE"),
-        "{shown}"
-    );
+        )
+        .await;
+        assert!(
+            shown.contains("SEARCH bi USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)")
+                && shown.contains("SEARCH ii USING INDEX")
+                && !shown.contains("SCAN")
+                && !shown.contains("TEMP B-TREE"),
+            "{shown}"
+        );
+    }
 }
 
 /// What `GET /Items`' `albums` and `artists` name filters resolve to and
@@ -3369,7 +3575,7 @@ async fn image_infos_carry_what_their_owner_decides_about_serving_them() {
 async fn album_and_artist_filters_and_the_unresolved_name_id() {
     use ferrofin_db::enums::ItemValueType;
     use ferrofin_db::store::guid_to_db;
-    let db = fresh_db().await;
+    let db = test_db().await;
     let persist = FerrofinItemPersistenceService::new(db.clone());
     let repository = repo(&db);
     // The album that sorts first has the larger id, so neither id nor

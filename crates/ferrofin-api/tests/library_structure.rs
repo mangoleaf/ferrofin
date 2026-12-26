@@ -856,6 +856,45 @@ async fn available_options_without_content_type_is_ok() {
     assert_eq!(response.status(), StatusCode::OK);
 }
 
+/// The registered media segment providers are listed for a library whose
+/// representative types include a `Video` or an `Audio`, and for no other:
+/// `MediaSegmentManager.GetSupportedProviders` answers none for a box set, and
+/// `GetAllMetadataPlugins` has no `Playlist` summary.
+#[tokio::test]
+async fn available_options_lists_segment_providers_for_video_and_audio_libraries_only() {
+    let (state, _vf) = working_state();
+    let router = create_router(state);
+    let fake = serde_json::json!([{"Name": "Fake Segments", "DefaultEnabled": true}]);
+    for (content_type, expected) in [
+        ("?libraryContentType=movies", &fake),
+        ("?libraryContentType=tvshows", &fake),
+        ("?libraryContentType=music", &fake),
+        ("?libraryContentType=musicvideos", &fake),
+        ("?libraryContentType=homevideos", &fake),
+        ("?libraryContentType=photos", &fake),
+        // Audiobooks.
+        ("?libraryContentType=books", &fake),
+        ("", &fake),
+        ("?libraryContentType=boxsets", &serde_json::json!([])),
+        ("?libraryContentType=playlists", &serde_json::json!([])),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/Libraries/AvailableOptions{content_type}"))
+                    .header("X-Emby-Token", TOKEN)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{content_type}");
+        let json = json_body(response).await;
+        assert_eq!(&json["MediaSegmentProviders"], expected, "{content_type}");
+    }
+}
+
 #[tokio::test]
 async fn backend_failure_maps_to_500() {
     let state = authed_state_with_virtual_folders(Arc::new(FakeVirtualFolders::failing()));

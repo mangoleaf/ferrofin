@@ -23,7 +23,9 @@ use std::path::PathBuf;
 use axum::body::{Body, Bytes};
 use axum::http::{Request, StatusCode, header};
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::file_db;
 use ferrofin_server::config::Config;
 use ferrofin_server::state::build_app_state;
 use ferrofin_traits::library::ScanTrigger;
@@ -72,10 +74,7 @@ async fn fixture() -> Fixture {
     let movie_path = temp.path().join(MOVIE);
     std::fs::create_dir_all(movie_path.parent().expect("parent")).expect("dir");
     std::fs::write(&movie_path, b"").expect("movie");
-    let db = Database::connect(&config.database_url())
-        .await
-        .expect("open db");
-    db.run_migrations().await.expect("migrations");
+    let db = file_db(&config.database_path()).await;
     let ffmpeg = ferrofin_server::bootstrap::FfmpegPaths {
         encoder_app_path_display: None,
         ffmpeg: PathBuf::from("ffmpeg"),
@@ -166,7 +165,7 @@ async fn backdrop_tags_name_the_files_served_by_index() {
     for (row_id, name) in [(3_u128, "a"), (1, "b"), (2, "c")] {
         let file = temp.path().join(format!("{name}.jpg"));
         std::fs::write(&file, name).expect("backdrop");
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "BaseItemImageInfos" ("Id","ItemId","ImageType","Path","Width","Height")
                VALUES (?1,?2,?3,?4,0,0)"#,
         )
@@ -265,7 +264,7 @@ async fn a_metadata_edit_measures_the_images_and_drops_a_missing_one() {
     std::fs::write(&poster, WIDE_PNG).expect("poster");
     let gone = temp.path().join("gone.jpg");
     for (row_id, image_type, file) in [(1_u128, PRIMARY, &poster), (2, BACKDROP, &gone)] {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "BaseItemImageInfos" ("Id","ItemId","ImageType","Path","Width","Height")
                VALUES (?1,?2,?3,?4,0,0)"#,
         )
@@ -349,7 +348,7 @@ async fn the_image_list_brings_the_images_up_to_date_first() {
     let gone = temp.path().join("gone.jpg");
     // Both measured long ago; the poster's file has been written since.
     for (row_id, image_type, file) in [(1_u128, PRIMARY, &poster), (2, BACKDROP, &gone)] {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "BaseItemImageInfos"
                 ("Id","ItemId","ImageType","Path","Width","Height","Blurhash","DateModified")
                VALUES (?1,?2,?3,?4,4,2,'stale','2001-01-01 00:00:00')"#,
@@ -392,7 +391,7 @@ async fn the_image_list_brings_the_images_up_to_date_first() {
         "measured again: {primary}"
     );
     let stored: String =
-        sqlx::query_scalar(r#"SELECT "DateModified" FROM "BaseItemImageInfos" WHERE "Path" = ?1"#)
+        sql::query_scalar(r#"SELECT "DateModified" FROM "BaseItemImageInfos" WHERE "Path" = ?1"#)
             .bind(poster.to_string_lossy().as_ref())
             .fetch_one(db.pool())
             .await
@@ -436,7 +435,7 @@ async fn a_chapter_upload_is_refused_before_anything_is_written() {
         (StatusCode::BAD_REQUEST, "Error processing request.")
     );
     let rows: i64 =
-        sqlx::query_scalar(r#"SELECT COUNT(*) FROM "BaseItemImageInfos" WHERE "ItemId" = ?1"#)
+        sql::query_scalar(r#"SELECT COUNT(*) FROM "BaseItemImageInfos" WHERE "ItemId" = ?1"#)
             .bind(guid_to_db(Uuid::parse_str(&movie).expect("id")))
             .fetch_one(db.pool())
             .await
@@ -466,7 +465,7 @@ async fn a_chapter_reorder_exchanges_the_chapters_files() {
     for (index, name) in [(0_i32, "first"), (1, "second")] {
         let file = temp.path().join(format!("{name}.jpg"));
         std::fs::write(&file, name).expect("chapter image");
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "Chapters"
                 ("ItemId","ChapterIndex","StartPositionTicks","Name","ImagePath","ImageDateModified")
                VALUES (?1,?2,?3,?4,?5,'2001-01-01 00:00:00')"#,
@@ -502,7 +501,7 @@ async fn a_chapter_reorder_exchanges_the_chapters_files() {
         .collect();
     assert_eq!(contents, ["second", "first"], "the files are exchanged");
     let dates: Vec<String> =
-        sqlx::query_scalar(r#"SELECT "ImageDateModified" FROM "Chapters" ORDER BY "ChapterIndex""#)
+        sql::query_scalar(r#"SELECT "ImageDateModified" FROM "Chapters" ORDER BY "ChapterIndex""#)
             .fetch_all(db.pool())
             .await
             .expect("chapters");
@@ -545,7 +544,7 @@ async fn a_reorder_whose_file_is_gone_is_404() {
     std::fs::write(&present, "present").expect("backdrop");
     let gone = temp.path().join("gone.jpg");
     for (row_id, file) in [(1_u128, &present), (2, &gone)] {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "BaseItemImageInfos" ("Id","ItemId","ImageType","Path","Width","Height")
                VALUES (?1,?2,?3,?4,0,0)"#,
         )

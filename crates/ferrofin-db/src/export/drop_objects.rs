@@ -73,8 +73,8 @@ pub(super) async fn remove(conn: &mut SqliteConnection) -> Result<DroppedObjects
     Ok(DroppedObjects { tables, indexes })
 }
 
-/// `name` as an SQLite identifier, any `"` in it doubled.
-pub(super) fn quoted(name: &str) -> String {
+/// `name` as an SQL identifier, any `"` in it doubled.
+pub(crate) fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 

@@ -3,6 +3,7 @@
 
 use ferrofin_db::Database;
 use ferrofin_db::enums::PreferenceKind;
+use ferrofin_db::sql;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::error::ServiceError;
 use uuid::Uuid;
@@ -25,7 +26,7 @@ pub(crate) async fn library_at(
     path: &str,
 ) -> Result<Option<(Uuid, Option<String>)>, ServiceError> {
     let rows: Vec<(String, Option<String>, Option<String>)> =
-        sqlx::query_as(r#"SELECT "Id", "Name", "Path" FROM "BaseItems" WHERE "Type" = ?1"#)
+        sql::query_as(r#"SELECT "Id", "Name", "Path" FROM "BaseItems" WHERE "Type" = ?1"#)
             .bind(stored_type_name(BaseItemKind::CollectionFolder).unwrap_or_default())
             .fetch_all(db.pool())
             .await
@@ -61,12 +62,8 @@ pub(crate) async fn rewrite_preferences(
 ) -> Result<usize, ServiceError> {
     // It reads before it writes, and a boot repair calls it while the previous
     // version may be writing: take the lock first (CONTRIBUTING.md).
-    let mut tx = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(db_err)?;
-    let users: Vec<String> = sqlx::query_scalar(r#"SELECT "Id" FROM "Users""#)
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
+    let users: Vec<String> = sql::query_scalar(r#"SELECT "Id" FROM "Users""#)
         .fetch_all(&mut *tx)
         .await
         .map_err(db_err)?;

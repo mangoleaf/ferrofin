@@ -51,7 +51,7 @@ async fn each_listed_episode_becomes_a_record_of_its_season_state() {
     let db = ferrofin_db::Database::connect_in_memory()
         .await
         .expect("database");
-    let pool = db.pool().clone();
+    let pool = db.sqlite_pool().expect("SQLite").clone();
     let full = sqlx::migrate!("./migrations");
     let before = Migrator {
         migrations: Cow::Owned(

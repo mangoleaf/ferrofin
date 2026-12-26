@@ -8,13 +8,13 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ferrofin_common::cryptography::constant_time_eq;
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::external_identities::{
     ConditionalLink, ExternalIdentity, ExternalIdentityKey, ExternalIdentityStore, LinkBy,
 };
 use sha2::{Digest, Sha256};
-use sqlx::SqliteConnection;
 use uuid::Uuid;
 
 use crate::db_error::db_err;
@@ -49,6 +49,7 @@ struct Row {
     issuer: String,
     subject: String,
     avatar_hash: Option<String>,
+    #[sqlx(try_from = "ferrofin_db::entities::date_time_text::NotNullDateTimeText")]
     date_created: DateTime<Utc>,
 }
 
@@ -83,8 +84,8 @@ fn to_identity(row: Row) -> Option<ExternalIdentity> {
 }
 
 /// Whether a user has the stored id `user`.
-async fn user_exists(tx: &mut SqliteConnection, user: &str) -> Result<bool, ServiceError> {
-    let exists: Option<i64> = sqlx::query_scalar(r#"SELECT 1 FROM "Users" WHERE "Id" = ?1"#)
+async fn user_exists(tx: &mut sql::Conn<'_>, user: &str) -> Result<bool, ServiceError> {
+    let exists: Option<i32> = sql::query_scalar(r#"SELECT 1 FROM "Users" WHERE "Id" = ?1"#)
         .bind(user)
         .fetch_optional(tx)
         .await
@@ -94,7 +95,7 @@ async fn user_exists(tx: &mut SqliteConnection, user: &str) -> Result<bool, Serv
 
 /// Inserts the link of `identity` to `user_id` (stored as `user`).
 async fn insert(
-    tx: &mut SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     user_id: Uuid,
     user: &str,
     identity: ExternalIdentityKey<'_>,
@@ -106,7 +107,7 @@ async fn insert(
            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
            RETURNING {COLUMNS}"#
     );
-    let row: Row = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+    let row: Row = sql::query_as(sql::AssertSqlSafe(sql))
         .bind(user)
         .bind(identity.provider_id)
         .bind(identity.issuer)
@@ -130,12 +131,12 @@ async fn insert(
 /// token whose SHA-256 is `session`: a sign-out by any route deletes its
 /// device's row.
 async fn session_live(
-    tx: &mut SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     user: &str,
     session: &[u8; 32],
 ) -> Result<bool, ServiceError> {
     let tokens: Vec<String> =
-        sqlx::query_scalar(r#"SELECT "AccessToken" FROM "Devices" WHERE "UserId" = ?1"#)
+        sql::query_scalar(r#"SELECT "AccessToken" FROM "Devices" WHERE "UserId" = ?1"#)
             .bind(user)
             .fetch_all(tx)
             .await
@@ -161,7 +162,7 @@ impl ExternalIdentityStore for FerrofinExternalIdentityStore {
             r#"SELECT {COLUMNS} FROM "FerrofinExternalIdentities"
                WHERE "ProviderId" = ?1 AND "Issuer" = ?2 AND "Subject" = ?3"#
         );
-        let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        let row: Option<Row> = sql::query_as(sql::AssertSqlSafe(sql))
             .bind(identity.provider_id)
             .bind(identity.issuer)
             .bind(identity.subject)
@@ -176,7 +177,7 @@ impl ExternalIdentityStore for FerrofinExternalIdentityStore {
             r#"SELECT {COLUMNS} FROM "FerrofinExternalIdentities"
                WHERE "ProviderId" = ?1 ORDER BY "Id""#
         );
-        let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        let rows: Vec<Row> = sql::query_as(sql::AssertSqlSafe(sql))
             .bind(provider_id)
             .fetch_all(self.db.pool())
             .await
@@ -194,7 +195,7 @@ impl ExternalIdentityStore for FerrofinExternalIdentityStore {
             r#"SELECT {COLUMNS} FROM "FerrofinExternalIdentities"
                WHERE "UserId" = ?1 AND "ProviderId" = ?2 ORDER BY "Id""#
         );
-        let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        let rows: Vec<Row> = sql::query_as(sql::AssertSqlSafe(sql))
             .bind(guid_to_db(user_id))
             .bind(provider_id)
             .fetch_all(self.db.pool())
@@ -213,12 +214,7 @@ impl ExternalIdentityStore for FerrofinExternalIdentityStore {
         // It reads before it writes: take the write lock first (CONTRIBUTING.md,
         // "Migrations and one-shot repairs"). The one transaction is what keeps
         // two first sign-ins writing at once from losing an entry.
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         if !user_exists(&mut tx, &user).await? {
             return Err(ServiceError::not_found(format!("user {user_id}")));
         }
@@ -227,7 +223,7 @@ impl ExternalIdentityStore for FerrofinExternalIdentityStore {
         // map was LDAP's own, so here both are scoped to the provider, and the
         // user's is scoped to the issuer too: LDAP's is always empty, and an
         // OIDC user keeps their link at another identity provider.
-        sqlx::query(
+        sql::query(
             r#"DELETE FROM "FerrofinExternalIdentities"
                WHERE "UserId" = ?1 AND "ProviderId" = ?2 AND "Issuer" = ?3"#,
         )
@@ -237,7 +233,7 @@ impl ExternalIdentityStore for FerrofinExternalIdentityStore {
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
-        sqlx::query(
+        sql::query(
             r#"DELETE FROM "FerrofinExternalIdentities"
                WHERE "ProviderId" = ?1 AND "Issuer" = ?2 AND "Subject" = ?3"#,
         )
@@ -262,12 +258,7 @@ impl ExternalIdentityStore for FerrofinExternalIdentityStore {
         // The write lock first, so no other link, unlink or sign-out lands
         // between a check below and the write (CONTRIBUTING.md, "Migrations
         // and one-shot repairs"). Each refusal rolls back, changing nothing.
-        let mut tx = self
-            .db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
         if !user_exists(&mut tx, &user).await? {
             return Err(ServiceError::not_found(format!("user {user_id}")));
         }
@@ -280,7 +271,7 @@ impl ExternalIdentityStore for FerrofinExternalIdentityStore {
             r#"SELECT {COLUMNS} FROM "FerrofinExternalIdentities"
                WHERE "ProviderId" = ?1 AND "Issuer" = ?2 AND "Subject" = ?3"#
         );
-        let held: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        let held: Option<Row> = sql::query_as(sql::AssertSqlSafe(sql))
             .bind(identity.provider_id)
             .bind(identity.issuer)
             .bind(identity.subject)
@@ -299,7 +290,7 @@ impl ExternalIdentityStore for FerrofinExternalIdentityStore {
             r#"SELECT {COLUMNS} FROM "FerrofinExternalIdentities"
                WHERE "UserId" = ?1 AND "ProviderId" = ?2 AND "Issuer" = ?3"#
         );
-        let earlier: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        let earlier: Option<Row> = sql::query_as(sql::AssertSqlSafe(sql))
             .bind(&user)
             .bind(identity.provider_id)
             .bind(identity.issuer)
@@ -310,7 +301,7 @@ impl ExternalIdentityStore for FerrofinExternalIdentityStore {
             if matches!(by, LinkBy::Session(_)) {
                 return Ok(ConditionalLink::AlreadyLinked);
             }
-            sqlx::query(
+            sql::query(
                 r#"DELETE FROM "FerrofinExternalIdentities"
                    WHERE "UserId" = ?1 AND "ProviderId" = ?2 AND "Issuer" = ?3"#,
             )
@@ -334,7 +325,7 @@ impl ExternalIdentityStore for FerrofinExternalIdentityStore {
         identity: ExternalIdentityKey<'_>,
         avatar_hash: Option<&str>,
     ) -> Result<bool, ServiceError> {
-        let done = sqlx::query(
+        let done = sql::query(
             r#"UPDATE "FerrofinExternalIdentities" SET "AvatarHash" = ?4
                WHERE "ProviderId" = ?1 AND "Issuer" = ?2 AND "Subject" = ?3"#,
         )
@@ -349,7 +340,7 @@ impl ExternalIdentityStore for FerrofinExternalIdentityStore {
     }
 
     async fn unlink(&self, identity: ExternalIdentityKey<'_>) -> Result<bool, ServiceError> {
-        let done = sqlx::query(
+        let done = sql::query(
             r#"DELETE FROM "FerrofinExternalIdentities"
                WHERE "ProviderId" = ?1 AND "Issuer" = ?2 AND "Subject" = ?3"#,
         )
@@ -404,10 +395,27 @@ mod tests {
     }
 
     async fn count(store: &FerrofinExternalIdentityStore) -> i64 {
-        sqlx::query_scalar(r#"SELECT COUNT(*) FROM "FerrofinExternalIdentities""#)
+        sql::query_scalar(r#"SELECT COUNT(*) FROM "FerrofinExternalIdentities""#)
             .fetch_one(store.db.pool())
             .await
             .expect("count")
+    }
+
+    /// A subject with a NUL character is not the one without it: it never finds
+    /// that account, and its own link takes nothing from it.
+    #[tokio::test]
+    async fn a_nul_character_makes_another_identity() {
+        let (store, _users, ids) = fixture(&["alice", "bob"]).await;
+        let alice = store.link(ids[0], ldap("a-b"), None).await.expect("link");
+        for subject in ["\0a-b", "a\0-b", "a-b\0"] {
+            let found = store.find(ldap(subject)).await.expect("find");
+            assert_eq!(found, None, "{subject:?}");
+            store.link(ids[1], ldap(subject), None).await.expect("link");
+            let own = store.find(ldap(subject)).await.expect("find");
+            assert_eq!(own.map(|link| link.user_id), Some(ids[1]), "{subject:?}");
+            let found = store.find(ldap("a-b")).await.expect("find");
+            assert_eq!(found.as_ref(), Some(&alice), "{subject:?}");
+        }
     }
 
     #[tokio::test]
@@ -729,7 +737,7 @@ mod tests {
             .await
             .expect("set");
         let hash: Option<String> =
-            sqlx::query_scalar(r#"SELECT "AvatarHash" FROM "FerrofinExternalIdentities""#)
+            sql::query_scalar(r#"SELECT "AvatarHash" FROM "FerrofinExternalIdentities""#)
                 .fetch_one(store.db.pool())
                 .await
                 .expect("hash");
@@ -742,11 +750,8 @@ mod tests {
     async fn a_link_whose_user_id_is_not_a_guid_is_skipped() {
         let (store, _users, ids) = fixture(&["alice"]).await;
         store.link(ids[0], ldap("a"), None).await.expect("link");
-        sqlx::query("PRAGMA foreign_keys = OFF")
-            .execute(store.db.writer())
-            .await
-            .expect("foreign keys off");
-        sqlx::query(
+        ferrofin_db::test_support::writes::check_foreign_keys(&store.db, false).await;
+        sql::query(
             r#"INSERT INTO "FerrofinExternalIdentities"
                    ("UserId", "ProviderId", "Subject", "DateCreated")
                VALUES ('not-a-guid', ?1, 'b', '2026-11-02 00:00:00.0000000')"#,
@@ -958,7 +963,7 @@ mod tests {
                 .expect("refused"),
             ConditionalLink::SessionEnded
         );
-        sqlx::query(r#"DELETE FROM "Devices" WHERE "Id" = ?1"#)
+        sql::query(r#"DELETE FROM "Devices" WHERE "Id" = ?1"#)
             .bind(row)
             .execute(store.db.writer())
             .await
@@ -1015,10 +1020,7 @@ mod tests {
     async fn deleting_a_user_removes_their_links_without_the_cascade() {
         let (store, users, ids) = fixture(&["alice", "bob"]).await;
         store.link(ids[0], ldap("a"), None).await.expect("link a");
-        sqlx::query("PRAGMA foreign_keys = OFF")
-            .execute(store.db.writer())
-            .await
-            .expect("foreign keys off");
+        ferrofin_db::test_support::writes::check_foreign_keys(&store.db, false).await;
 
         users.delete_user(ids[0]).await.expect("delete alice");
 

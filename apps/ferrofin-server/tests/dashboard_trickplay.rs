@@ -82,20 +82,14 @@ async fn blocking_custom_provider_service_error_still_updates_the_refresh_stamp(
     )
     .unwrap();
     let original_tile = std::fs::read(grid.join("0.jpg")).unwrap();
-    let db = ferrofin_db::Database::connect(
-        &ferrofin_server::config::Config::test_stub(fixture.tmp.path()).database_url(),
+    let db = ferrofin_db::test_support::file_db(
+        &ferrofin_server::config::Config::test_stub(fixture.tmp.path()).database_path(),
     )
-    .await
-    .unwrap();
+    .await;
     // A real repository failure stops discovery before disabled cleanup. An
     // undecodable JPEG returns zero dimensions in the source and is not an error.
-    sqlx::query(
-        r#"CREATE TRIGGER FerrofinTestRejectTrickplay BEFORE INSERT ON "TrickplayInfos"
-           BEGIN SELECT RAISE(ABORT, 'fixture rejects trickplay discovery'); END"#,
-    )
-    .execute(db.writer())
-    .await
-    .unwrap();
+    ferrofin_db::test_support::writes::refuse_writes(&db, r#"INSERT ON "TrickplayInfos""#, "TRUE")
+        .await;
     let repo = ferrofin_core::FerrofinItemRepository::new(
         db.clone(),
         Arc::new(ferrofin_core::ItemTypeLookup::new()),
@@ -133,15 +127,12 @@ async fn blocking_custom_provider_service_error_still_updates_the_refresh_stamp(
         original_tile,
         "repository error precedes disabled cleanup"
     );
-    sqlx::query("DROP TRIGGER FerrofinTestRejectTrickplay")
-        .execute(db.writer())
-        .await
-        .unwrap();
+    ferrofin_db::test_support::writes::allow_writes(&db).await;
     let etag = fixture.refresh("FullRefresh", false).await;
     fixture.wait_etag(&etag).await;
     assert!(
         !grid.exists(),
-        "without the trigger, the same discovery succeeds and disabled cleanup removes the grid"
+        "without the refusal, the same discovery succeeds and disabled cleanup removes the grid"
     );
     assert_eq!(fixture.extractions(), 0);
     fixture.finish().await;

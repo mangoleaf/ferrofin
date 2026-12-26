@@ -63,8 +63,8 @@ or let the Helm chart provision all three for a Grafana dashboard sidecar
   **saturation** (CPU %, memory, DB pool in-use). Start here.
 - **`grafana-deep-dive.json`** (uid `ferrofin-deep-dive`) — drill-down with a `controller`
   filter variable: a latency heatmap, top endpoints by rate and by p95, status-code and
-  error breakdowns, full DB-pool detail, process/tokio-runtime internals, and
-  playback/library panels.
+  error breakdowns, full DB-pool detail, how much of a request's time the database takes
+  (overall and by endpoint), process/tokio-runtime internals, and playback/library panels.
 - **`grafana-library-scans.json`** (uid `ferrofin-library-scans`) — library scans,
   their ffprobe runs and metadata-provider traffic; see
   [Library scans dashboard](#library-scans-dashboard). Golden Signals carries a
@@ -161,6 +161,7 @@ any other token (prometheus-net copies the raw method; Ferrofin bounds it).
 
 | Metric | Type | Labels | Source |
 |---|---|---|---|
+| `ferrofin_http_request_database_seconds` | histogram | `part` (`query`/`connection_wait`), `method`, `controller`, `action`, `endpoint` | how long each request used the database ([below](#database-time-of-a-request)) |
 | `ferrofin_sessions_active` | gauge | — | session snapshot |
 | `ferrofin_playback_streams_active` | gauge | — | sessions with a now-playing item |
 | `ferrofin_playback_streams` | gauge | `method` (`Transcode`/`DirectStream`/`DirectPlay`) | playing sessions by play method |
@@ -173,6 +174,36 @@ any other token (prometheus-net copies the raw method; Ferrofin bounds it).
 | `ferrofin_tokio_alive_tasks` | gauge | — | tokio runtime alive-task count |
 
 `ferrofin_tokio_*` is the honest analogue of `dotnet_threadpool_*`.
+
+### Database time of a request
+
+`ferrofin_http_request_database_seconds` splits the duration of a request, on SQLite and on
+PostgreSQL. Both parts are wall-clock time of the request and never overlap: queries that run
+side by side count once, so `query` plus `connection_wait` is at most
+`http_request_duration_seconds`, and the rest is Ferrofin's own work.
+
+| `part` | The time in which | A high value means |
+|---|---|---|
+| `query` | at least one statement of the request ran, `COMMIT` and `ROLLBACK` included. A read whose rows are handled one by one counts until its last row, with the time Ferrofin takes over each. On PostgreSQL the network is part of it. | a slow database, or a request that asks it too much |
+| `connection_wait` | none ran and at least one waited for a connection: for a free one, for a new one to open, or for the check of one that was idle (PostgreSQL). A transaction that needs a connection first counts here until it has begun, with the wait for the write lock and the `BEGIN`. On PostgreSQL, preparing a statement's text and values before it asks for a connection counts here too. | too few connections (`FERROFIN_DB_POOL`), or a long write that others wait for |
+
+- Every request records both parts, a zero included, so `_count` of each part is the number of
+  requests. The labels are those of `http_request_duration_seconds` without `code` and `page`. The
+  buckets are too, with 0.125, 0.25 and 0.5 ms below them, because a query on SQLite takes a
+  fraction of a millisecond.
+- As for the request's duration, the request ends when its response starts: a body streamed
+  later is in neither.
+- Only the request's own work counts, not what goes on without it: scans, scheduled tasks and
+  queued refreshes, even when a request started them. Two things are not counted although a
+  request waits for them: the copy of the database that a backup makes, and the queries that a
+  WASM plugin makes for its own web pages.
+
+The share of the requests' time spent in queries, by endpoint:
+
+```promql
+sum by (endpoint) (rate(ferrofin_http_request_database_seconds_sum{part="query"}[5m]))
+  / sum by (endpoint) (rate(http_request_duration_seconds_sum[5m]))
+```
 
 ### Library scans, ffprobe and metadata providers (ferrofin-specific)
 
@@ -195,13 +226,13 @@ used — a metrics setting never stops the server. Like the sampler interval it 
 | Metric | Type | Labels | What it counts |
 |---|---|---|---|
 | `ferrofin_library_scans_total` | counter | `trigger`, `result` (`completed`/`stopped`/`failed`) | Scan passes the scan queue ran. A pass is one queued request: a full or library scan, a folder or item refresh, a watcher/webhook batch. `stopped` = cancelled (shutdown, a replacing scan). |
-| `ferrofin_library_scan_items_total` | counter | `trigger`, `outcome` (`created`/`updated`/`unchanged`/`removed`/`skipped`) | The items each pass processed (a stopped pass's partial counts included), plus those of item refreshes served inside a running scan. `unchanged` = a stored item the scan left untouched; `skipped` = an item it could not read or write, which the next scan retries. |
+| `ferrofin_library_scan_items_total` | counter | `trigger`, `outcome` (`created`/`updated`/`unchanged`/`removed`/`skipped`) | The items each pass processed (a stopped pass's partial counts included), plus those of refreshes served inside a running scan. `unchanged` = a stored item the scan left untouched; `skipped` = an item it could not read or write, which the next scan retries. |
 | `ferrofin_library_scan_duration_seconds` | histogram | `trigger` | Duration of **completed** passes. Default buckets: 1–2.5–5 per decade, 0.001 … 5000 s (21 buckets; configurable, above): a watcher scan is 20–60 ms, an unchanged 20k-item rescan ~2 s, a first scan of a big library tens of minutes. |
 | `ferrofin_library_scan_in_progress` | gauge | — | 1 while the scan queue is running a scan. |
 | `ferrofin_library_scan_last_completed_timestamp_seconds` | gauge | `trigger` | Unix time the last pass of that trigger completed (absent until one has). |
 | `ferrofin_library_scan_last_duration_seconds` | gauge | `trigger` | Duration of the last completed pass of that trigger. |
 | `ferrofin_library_scan_pass_duration_seconds` | histogram | `pass` (`music`, `artists`, `dead_by_name`, `aggregates`, `by_name_paths`, `studios`, `library_images`, `dynamic_images`, `collections`, `splashscreen`) | Each closing pass of a completed library validation — the fields of the `post-scan passes complete` log line. Same buckets. Watcher, webhook and item refreshes run only the touched items' passes, which are not recorded here. |
-| `ferrofin_library_scan_lane_refreshes_total` | counter | `result` | Item refreshes (refresh, Identify → Apply) a running scan served between its own items instead of making the caller wait. Their items count in `…_items_total{trigger="api"}`; they are not passes. |
+| `ferrofin_library_scan_lane_refreshes_total` | counter | `result` | Item and folder refreshes (refresh, Identify → Apply) a running scan served between its own items instead of making the caller wait. Their items count in `…_items_total{trigger="api"}`; they are not passes. |
 | `ferrofin_media_probe_total` | counter | `result` (`ok`/`failed`/`cancelled`) | ffprobe runs of the scan's media probe, one per new or changed media file (its sidecar subtitle/audio probes are not counted separately). `cancelled` = the scan stopped mid-probe and the child was killed. **~0 on an unchanged rescan.** |
 | `ferrofin_metadata_provider_requests_total` | counter | `provider`, `result` (`ok`/`not_found`/`failed`/`skipped`) | One per logical request through a provider's rate limiter, retries excluded (the `metadata provider request` debug line). `not_found` = a 404 answer; `failed` = transport error, another error status, or a request that went out and then gave up (a 429 whose `Retry-After` outlasts the wait for its retry); `skipped` = never sent (cooldown or open circuit). An image download follows redirects itself, to check where each one leads: each hop is a request of its own, and a redirect it follows is `ok`. |
 | `ferrofin_metadata_provider_retries_total` | counter | `provider` | Retry attempts beyond each request's first (408/429/5xx, timeouts). |
@@ -250,7 +281,7 @@ Label sets:
 | | Failed or skipped requests (range) | same, `result=~"failed\|skipped"` |
 | | Provider retries | `increase(ferrofin_metadata_provider_retries_total)` |
 | Library | Library items by type | `ferrofin_library_items` |
-| | Item refreshes served mid-scan | `increase(…_lane_refreshes_total)` |
+| | Refreshes served mid-scan | `increase(…_lane_refreshes_total)` |
 
 The per-interval panels take `increase()` over `$__rate_interval` (the step plus one
 scrape), so a scan ending on a step boundary is never lost; the price is that one

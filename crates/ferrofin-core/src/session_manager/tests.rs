@@ -2,6 +2,7 @@
 //! real concrete sibling managers (user/device/user-data/library) and a minimal
 //! fake [`DtoService`] (only its unused-here trait surface).
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -10,6 +11,7 @@ use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::enums::PermissionKind;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::configuration::ServerConfiguration;
 use ferrofin_model::data::BaseItemKind;
@@ -38,6 +40,7 @@ use crate::item_repository::FerrofinItemRepository;
 use crate::item_type_lookup::ItemTypeLookup;
 use crate::library_manager::FerrofinLibraryManager;
 use crate::people_repository::FerrofinPeopleRepository;
+use crate::test_support::test_db;
 use crate::user_data_manager::FerrofinUserDataManager;
 use crate::user_entity_ext::set_permission;
 use crate::user_manager::FerrofinUserManager;
@@ -129,7 +132,7 @@ fn manager(db: &Database) -> Arc<FerrofinSessionManager> {
 
 /// Inserts a minimal `Users` row with the given username, returning the row.
 async fn seed_named_user(db: &Database, id: Uuid, username: &str) -> UserEntity {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Users"
            ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
             "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -147,17 +150,11 @@ async fn seed_named_user(db: &Database, id: Uuid, username: &str) -> UserEntity 
     .execute(db.writer())
     .await
     .expect("insert user");
-    sqlx::query_as::<_, UserEntity>(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
+    sql::query_as::<UserEntity>(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
         .bind(guid_to_db(id))
         .fetch_one(db.pool())
         .await
         .expect("fetch user")
-}
-
-async fn test_db() -> Database {
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
-    db
 }
 
 #[tokio::test]
@@ -679,7 +676,7 @@ async fn authenticate_direct_opens_a_session_and_mints_a_token() {
     // A device row (with an access token) now exists for the user, and it is the
     // *same* token the result returned.
     let persisted: String =
-        sqlx::query_scalar(r#"SELECT "AccessToken" FROM "Devices" WHERE "DeviceId" = ?1"#)
+        sql::query_scalar(r#"SELECT "AccessToken" FROM "Devices" WHERE "DeviceId" = ?1"#)
             .bind("dev-1")
             .fetch_one(db.pool())
             .await
@@ -904,7 +901,7 @@ async fn authenticate_new_session_enforces_password_and_returns_the_token() {
     assert!(result.user.last_login_date.is_some());
 
     let persisted: String =
-        sqlx::query_scalar(r#"SELECT "AccessToken" FROM "Devices" WHERE "DeviceId" = ?1"#)
+        sql::query_scalar(r#"SELECT "AccessToken" FROM "Devices" WHERE "DeviceId" = ?1"#)
             .bind("dev-9")
             .fetch_one(db.pool())
             .await
@@ -972,7 +969,7 @@ async fn logout_by_token_ends_the_session() {
     mgr.logout(token.expose()).await.unwrap();
 
     // The device row is gone and the token no longer resolves.
-    let count: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM "Devices""#)
+    let count: i64 = sql::query_scalar(r#"SELECT COUNT(*) FROM "Devices""#)
         .fetch_one(db.pool())
         .await
         .unwrap();
@@ -1967,11 +1964,27 @@ async fn progress_remembers_the_reported_audio_and_subtitle_tracks() {
     );
 }
 
-/// A media-source manager that records every `close_live_stream` id. A
-/// listing's `NowPlayingItem` build also looks up its media source, which
-/// finds none here.
+/// A media-source manager that holds the live streams a test opened and
+/// records every `close_live_stream` id. A listing's `NowPlayingItem` build
+/// also looks up its media source, which finds none here.
 struct RecordingMediaSources {
+    /// The consumers of each open stream, by its lower-cased id.
+    open: Mutex<HashMap<String, usize>>,
     closed: Mutex<Vec<String>>,
+}
+
+impl RecordingMediaSources {
+    /// Holds one consumer of a stream for each time `ids` names it.
+    fn opened(ids: &[&str]) -> Arc<Self> {
+        let mut open = HashMap::new();
+        for id in ids {
+            *open.entry(id.to_ascii_lowercase()).or_default() += 1;
+        }
+        Arc::new(Self {
+            open: Mutex::new(open),
+            closed: Mutex::new(Vec::new()),
+        })
+    }
 }
 
 #[async_trait]
@@ -2015,9 +2028,20 @@ impl ferrofin_traits::library::MediaSourceManager for RecordingMediaSources {
         &self,
         id: &str,
     ) -> Result<ferrofin_model::dto::MediaSourceInfo, ServiceError> {
-        Err(ServiceError::NotFound(format!("live stream {id}")))
+        let open = self.open.lock().expect("open mutex");
+        open.get(&id.to_ascii_lowercase())
+            .map(|_| ferrofin_model::dto::MediaSourceInfo::default())
+            .ok_or_else(|| ServiceError::NotFound(format!("live stream {id}")))
     }
     async fn close_live_stream(&self, id: &str) -> Result<(), ServiceError> {
+        let mut open = self.open.lock().expect("open mutex");
+        let key = id.to_ascii_lowercase();
+        if let Some(consumers) = open.get_mut(&key) {
+            *consumers -= 1;
+            if *consumers == 0 {
+                open.remove(&key);
+            }
+        }
         self.closed
             .lock()
             .expect("closed mutex")
@@ -2035,9 +2059,7 @@ async fn stopping_playback_closes_the_reported_live_stream() {
     use ferrofin_model::session::PlaybackStopInfo;
 
     let db = test_db().await;
-    let sources = Arc::new(RecordingMediaSources {
-        closed: Mutex::new(Vec::new()),
-    });
+    let sources = RecordingMediaSources::opened(&["live-42", "live-42"]);
     let mgr = Arc::new(
         Arc::try_unwrap(manager(&db))
             .expect("sole owner")
@@ -2136,9 +2158,7 @@ async fn stopping_playback_closes_the_reported_live_stream() {
 async fn a_live_stream_no_session_registered_is_closed() {
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         let db = test_db().await;
-        let sources = Arc::new(RecordingMediaSources {
-            closed: Mutex::new(Vec::new()),
-        });
+        let sources = RecordingMediaSources::opened(&[]);
         let mgr = manager_recording_releases(&db, &sources);
 
         mgr.close_live_stream_if_needed("live-job", "play-job")
@@ -2173,9 +2193,7 @@ async fn a_release_by_a_stranger_does_not_close_a_registered_stream() {
 
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         let db = test_db().await;
-        let sources = Arc::new(RecordingMediaSources {
-            closed: Mutex::new(Vec::new()),
-        });
+        let sources = RecordingMediaSources::opened(&["shared"]);
         let mgr = manager_recording_releases(&db, &sources);
         let user = seed_named_user(&db, Uuid::new_v4(), "bob").await;
         let bob = mgr
@@ -2226,9 +2244,7 @@ async fn one_viewer_stopping_does_not_release_another_viewers_stream() {
     use ferrofin_model::session::{PlaybackStartInfo, PlaybackStopInfo};
 
     let db = test_db().await;
-    let sources = Arc::new(RecordingMediaSources {
-        closed: Mutex::new(Vec::new()),
-    });
+    let sources = RecordingMediaSources::opened(&["shared", "shared"]);
     let mgr = Arc::new(
         Arc::try_unwrap(manager(&db))
             .expect("sole owner")
@@ -2317,9 +2333,7 @@ async fn a_stop_for_an_item_the_library_no_longer_has_still_releases_the_live_st
     use ferrofin_model::session::{PlaybackStartInfo, PlaybackStopInfo};
 
     let db = test_db().await;
-    let sources = Arc::new(RecordingMediaSources {
-        closed: Mutex::new(Vec::new()),
-    });
+    let sources = RecordingMediaSources::opened(&["live-gone"]);
     let mgr = manager_recording_releases(&db, &sources);
     let user = seed_named_user(&db, Uuid::new_v4(), "viewer").await;
     let session = mgr
@@ -2367,9 +2381,7 @@ async fn a_stop_whose_save_fails_still_releases_the_live_stream_and_returns_the_
     use ferrofin_model::session::{PlaybackStartInfo, PlaybackStopInfo};
 
     let db = test_db().await;
-    let sources = Arc::new(RecordingMediaSources {
-        closed: Mutex::new(Vec::new()),
-    });
+    let sources = RecordingMediaSources::opened(&["live-err"]);
     let mgr = manager_recording_releases(&db, &sources);
     let user_id = Uuid::new_v4();
     let user = seed_named_user(&db, user_id, "leaving").await;
@@ -2572,9 +2584,7 @@ async fn a_stop_at_a_negative_position_releases_the_live_stream_and_keeps_the_re
     use ferrofin_traits::library::UserDataManager as _;
 
     let db = test_db().await;
-    let sources = Arc::new(RecordingMediaSources {
-        closed: Mutex::new(Vec::new()),
-    });
+    let sources = RecordingMediaSources::opened(&["live-neg"]);
     let mgr = manager_recording_releases(&db, &sources);
     let user_id = Uuid::new_v4();
     let user = seed_named_user(&db, user_id, "viewer").await;
@@ -2633,7 +2643,10 @@ async fn a_stop_at_a_negative_position_releases_the_live_stream_and_keeps_the_re
         .await
         .unwrap();
     assert_eq!(
-        (snapshot.now_playing_item_id, snapshot.is_playing),
+        (
+            snapshot.now_playing_item_id,
+            snapshot.automatic_progress.is_some()
+        ),
         (Some(item), false)
     );
     let user_data = FerrofinUserDataManager::new(
@@ -2659,9 +2672,7 @@ async fn the_last_socket_closing_releases_the_sessions_live_stream() {
     use ferrofin_model::session::PlaybackStartInfo;
 
     let db = test_db().await;
-    let sources = Arc::new(RecordingMediaSources {
-        closed: Mutex::new(Vec::new()),
-    });
+    let sources = RecordingMediaSources::opened(&["live-vanish"]);
     let mgr = manager_recording_releases(&db, &sources);
     let user = seed_named_user(&db, Uuid::new_v4(), "vanishing").await;
     let session = mgr
@@ -2698,9 +2709,7 @@ async fn a_logout_or_an_already_stopped_stream_is_not_released_on_session_end() 
     use ferrofin_model::session::{PlaybackStartInfo, PlaybackStopInfo};
 
     let db = test_db().await;
-    let sources = Arc::new(RecordingMediaSources {
-        closed: Mutex::new(Vec::new()),
-    });
+    let sources = RecordingMediaSources::opened(&["live-out", "live-stop"]);
     let mgr = manager_recording_releases(&db, &sources);
     let user = seed_named_user(&db, Uuid::new_v4(), "viewer").await;
     let start = |session: &SessionInfoDto, stream: &str| PlaybackStartInfo {
@@ -2772,9 +2781,7 @@ async fn the_sessions_live_stream_follows_the_reports() {
     use ferrofin_model::session::{PlaybackProgressInfo, PlaybackStartInfo, PlaybackStopInfo};
 
     let db = test_db().await;
-    let sources = Arc::new(RecordingMediaSources {
-        closed: Mutex::new(Vec::new()),
-    });
+    let sources = RecordingMediaSources::opened(&["live-follow"]);
     let mgr = manager_recording_releases(&db, &sources);
     let user = seed_named_user(&db, Uuid::new_v4(), "viewer").await;
     let session = mgr
@@ -5269,6 +5276,9 @@ mod now_playing_item;
 /// the idle window, and their devices' capabilities stay.
 mod idle_eviction;
 
+/// Which live streams the holder map keeps sessions for.
+mod live_stream_holders;
+
 /// The session's play state, queue, transcoding info and now-viewing item.
 mod play_state;
 
@@ -5277,6 +5287,9 @@ mod report_reads;
 
 /// The item a playback event carries for its consumers.
 mod playback_events;
+
+/// A playing session's position between its client's reports.
+mod automatic_progress;
 
 /// The session DTO members that do not follow the playback state.
 mod session_dto;

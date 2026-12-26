@@ -124,16 +124,18 @@ tokio-tungstenite = "0.30.0"
 futures-util = "0.3.34"
 notify = "8.2"
 
-# ── persistence: sqlx + SQLite (speed-first; see plan) ─────────────
-# SQLite has no network transport, so no TLS; `macros` stays only because it carries `migrate!`.
-sqlx = { version = "0.9.0", default-features = false, features = ["sqlite", "runtime-tokio", "macros", "migrate", "chrono", "uuid"] }
+# ── persistence: sqlx + SQLite, or PostgreSQL ──────────────────────
+# TLS (to PostgreSQL only) is aws-lc as everywhere else, with roots from the system store. `macros`
+# stays only because it carries `migrate!`. No `chrono`: a date column is text, read through
+# ferrofin-db's `DateTimeText`.
+sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "postgres", "tls-rustls-aws-lc-rs-native-roots", "runtime-tokio", "macros", "migrate", "uuid"] }
 # Direct handle on the SQLite C API, pinned to the exact version sqlx resolves so
 # cargo unifies them to ONE linked copy — a second copy would mean a second,
-# unconfigured SQLite. Used only to call sqlite3_config() before any connection.
-# Held at 0.37 (latest 0.39.1): sqlx-sqlite 0.9.0, still the latest sqlx, requires
-# `>=0.30.1, <0.38.0`. Lift it when a sqlx release widens that bound, and drop
-# RUSTSEC-2026-0459 (fixed in 0.39) from deny.toml's advisory ignores.
-libsqlite3-sys = "0.37.0"
+# unconfigured SQLite. For what sqlx has no API for: sqlite3_config() before any
+# connection, SQL functions, the VFS shim, planner settings and the WAL hook.
+# Held at 0.40 (latest 0.41.0): sqlx-sqlite 0.9.1, the latest sqlx, requires
+# `>=0.30.1, <0.41.0`. Move it with the sqlx release that widens that bound.
+libsqlite3-sys = "0.40.0"
 
 # ── serde / errors ─────────────────────────────────────────────────
 serde = { version = "1.0.230", features = ["derive"] }
@@ -256,7 +258,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_Threading",
 ] }
 pbkdf2 = "0.13.0"          # password hashing — matches Jellyfin's Rfc2898DeriveBytes.Pbkdf2
-sha2 = "0.11.1"            # PBKDF2-HMAC-SHA512 (default hash id); a PDF book's AES-256 key (revisions 5 and 6)
+sha2 = "0.11.1"            # PBKDF2-HMAC-SHA512 (default hash id); a PDF book's AES-256 key (revisions 5 and 6); a subtitle cache's source path
 sha1 = "0.11.0"            # PBKDF2-HMAC-SHA1 (legacy "PBKDF2" hash id)
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "ico"] }
 kamadak-exif = "0.6.2"                                      # photo EXIF (ferrofin-drawing PhotoProvider)
@@ -305,6 +307,9 @@ lofty = "0.25.5"
 
 # ── dev / test ─────────────────────────────────────────────────────
 rstest = "0.28.0"         # [Theory]/[InlineData] → #[case] transliteration
+# The Rust sources as tokens, for the test that reads every SQL statement in them.
+proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
+syn = { version = "3.0.10", default-features = false }
 tempfile = "3"          # temp SQLite files for ferrofin-db tests
 
 # ── build profiles ─────────────────────────────────────────────────

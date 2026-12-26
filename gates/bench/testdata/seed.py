@@ -10,6 +10,7 @@ positions / ratings) → wait for every scheduled task to go idle → OUT_JSON w
 and the persisted bench token that run.sh, screens.js and ttfs.py use.
 """
 
+import http.client
 import json
 import os
 import random
@@ -72,7 +73,7 @@ def wait_ready(api, secs=300):
             # camelCase JSON; wait for the actual API's PascalCase response.
             if api.get("/System/Info/Public").get("Version"):
                 return
-        except (urllib.error.URLError, ConnectionError, OSError):
+        except (urllib.error.URLError, ConnectionError, OSError, http.client.HTTPException):
             pass
         time.sleep(0.5)
     sys.exit("server never became ready")

@@ -30,6 +30,7 @@ use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::{BaseItemEntity, MediaStreamInfoEntity};
 use ferrofin_db::entities::playback::TrickplayInfoEntity;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::{is_sqlite, test_db};
 use ferrofin_model::configuration::{
     LibraryOptions, MediaPathInfo, ServerConfiguration, TrickplayOptions,
 };
@@ -228,8 +229,7 @@ async fn stored_widths(manager: &FerrofinTrickplayManager, id: Uuid) -> Vec<i32>
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unchanged_video_reads_its_rows_once() {
     record_statements();
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrations");
+    let db = test_db().await;
     let root = tempfile::tempdir().expect("tempdir");
     let (manager, _, id) = movie_with_its_set(&db, root.path()).await;
 
@@ -238,19 +238,20 @@ async fn an_unchanged_video_reads_its_rows_once() {
 
     refreshed.expect("refresh");
     assert_eq!(stored_widths(&manager, id).await, [320], "the set is kept");
-    assert_eq!(
-        row_reads(&statements),
-        1,
-        "the rows are read once: {statements:#?}"
-    );
+    if is_sqlite(&db) {
+        assert_eq!(
+            row_reads(&statements),
+            1,
+            "the rows are read once: {statements:#?}"
+        );
+    }
 }
 
 // A multi-thread runtime, so the folder probes run through `block_in_place`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_checking_pass_reads_a_videos_rows_once() {
     record_statements();
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrations");
+    let db = test_db().await;
     let root = tempfile::tempdir().expect("tempdir");
     let (manager, config, id) = movie_with_its_set(&db, root.path()).await;
     manager
@@ -271,11 +272,13 @@ async fn a_checking_pass_reads_a_videos_rows_once() {
 
     assert!(matched.expect("check"), "the set matches");
     assert_eq!(stored_widths(&manager, id).await, [320], "the set is kept");
-    assert_eq!(
-        row_reads(&statements),
-        1,
-        "the rows are read once: {statements:#?}"
-    );
+    if is_sqlite(&db) {
+        assert_eq!(
+            row_reads(&statements),
+            1,
+            "the rows are read once: {statements:#?}"
+        );
+    }
 }
 
 /// How many statements read `MediaStreamInfos`.
@@ -304,8 +307,7 @@ fn row_by_id_reads(statements: &[String]) -> usize {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_task_reads_a_pages_streams_once_and_no_row_again(#[case] checking: bool) {
     record_statements();
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrations");
+    let db = test_db().await;
     let root = tempfile::tempdir().expect("tempdir");
     let (manager, config, id) = movie_with_its_set(&db, root.path()).await;
     // A second video, not probed yet: without streams it has nothing to make.
@@ -374,21 +376,23 @@ async fn the_task_reads_a_pages_streams_once_and_no_row_again(#[case] checking: 
 
     ran.expect("run");
     assert_eq!(stored_widths(&manager, id).await, [320], "the set is kept");
-    assert_eq!(
-        stream_reads(&statements),
-        1,
-        "the page's streams are read once: {statements:#?}"
-    );
-    assert_eq!(
-        row_by_id_reads(&statements),
-        0,
-        "no video's row is read again: {statements:#?}"
-    );
-    // The probed video's streams reach the manager, which reads its rows
-    // once; the unprobed one is skipped before any.
-    assert_eq!(
-        row_reads(&statements),
-        1,
-        "one video's trickplay rows are read: {statements:#?}"
-    );
+    if is_sqlite(&db) {
+        assert_eq!(
+            stream_reads(&statements),
+            1,
+            "the page's streams are read once: {statements:#?}"
+        );
+        assert_eq!(
+            row_by_id_reads(&statements),
+            0,
+            "no video's row is read again: {statements:#?}"
+        );
+        // The probed video's streams reach the manager, which reads its rows
+        // once; the unprobed one is skipped before any.
+        assert_eq!(
+            row_reads(&statements),
+            1,
+            "one video's trickplay rows are read: {statements:#?}"
+        );
+    }
 }

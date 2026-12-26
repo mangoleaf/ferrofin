@@ -227,8 +227,9 @@ impl FerrofinMusicManager {
     /// `GetRecursiveChildren` adds each folder's linked children at every
     /// level (`Folder.AddChildren`), so the walk is `descendant_of_id`'s
     /// physical and linked descendants, not the `AncestorIds` closure alone.
-    /// For a user it walks only the linked folders and link owners the user
-    /// can see (`AddChildrenFromCollection`'s `IsVisible(user)`).
+    /// For a user it walks only the folders the user can see
+    /// (`AddChildrenFromCollection`'s `IsVisible(user)`): the linked folders
+    /// and link owners, then the physical folders above each song.
     async fn mix_from_folder(
         &self,
         seed: &BaseItemEntity,
@@ -241,17 +242,20 @@ impl FerrofinMusicManager {
             }
             _ => None,
         };
-        let children = self
-            .items
-            .get_item_list(&InternalItemsQuery {
-                descendant_of_id: Some(seed_id),
-                descendant_roots,
-                include_item_types: vec![BaseItemKind::Audio],
-                recursive: true,
-                user: user.clone(),
-                ..InternalItemsQuery::default()
-            })
-            .await?;
+        let query = InternalItemsQuery {
+            descendant_of_id: Some(seed_id),
+            descendant_roots,
+            include_item_types: vec![BaseItemKind::Audio],
+            recursive: true,
+            user: user.clone(),
+            ..InternalItemsQuery::default()
+        };
+        let mut children = self.items.get_item_list(&query).await?;
+        if let (Some(user), Some(visibility), Some(roots)) =
+            (&user, &self.visibility, &query.descendant_roots)
+        {
+            children = visibility.walked(children, roots, user).await?;
+        }
         let mut genres: Vec<String> = children.iter().flat_map(row_genres).collect();
         genres.extend(row_genres(seed));
         let genre_ids = self.music_genre_ids(&genres).await?;
@@ -322,6 +326,7 @@ mod tests {
         seed_folder_item, seed_item, seed_item_genre, seed_named_item, test_db,
     };
     use ferrofin_db::Database;
+    use ferrofin_db::sql;
 
     #[rstest::rstest]
     #[case("ς", "σ", true)]
@@ -370,7 +375,7 @@ mod tests {
     /// Writes the row's display `Genres` column — the seed the C# reads through
     /// `item.Genres` before resolving it to genre ids.
     async fn set_genres(db: &Database, id: Uuid, genres: &str) {
-        sqlx::query(r#"UPDATE "BaseItems" SET "Genres" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Genres" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(id))
             .bind(genres)
             .execute(db.writer())
@@ -861,6 +866,533 @@ mod tests {
             names.sort_unstable();
             assert_eq!(names, expected, "{} for {}", seed.type_, user.id);
         }
+    }
+
+    /// `AddChildrenFromCollection` descends only into the physical children
+    /// that pass `IsVisible(user)`: below an album rated above the user's
+    /// limit, a song with its own lower rating feeds no genre, nor, below a
+    /// folder rated above the limit, does a playlist file with one (and what
+    /// it links). What another path reaches still counts: a song the seed
+    /// links itself, and, below the rated folder, a folder with its own rating
+    /// that the seed links (its song, and what a playlist file in it links).
+    /// That playlist file is found below the hidden folder before the folder
+    /// that reaches it is a root, and found again through it a level later. A
+    /// folder only a box set links passes the box set's
+    /// `GetLinkedChildren(user)` only if it passes `IsVisibleStandalone(user)`
+    /// when it has no path, as here, so below the hidden folder it adds
+    /// nothing (what a playlist file in it links). The playlist files sit in
+    /// plain folders, as one in an album is never walked
+    /// (`a_folder_seed_walks_no_link_owner_inside_a_music_album`). A song in a
+    /// disc folder inside a visible album counts even when the folder is rated
+    /// above the limit: the album's `Tracks` take it with no test of the
+    /// folders between. One in a disc folder inside the rated album does not.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn a_folder_seed_stops_at_the_physical_folders_the_user_cannot_see() {
+        let db = test_db().await;
+        let library = Uuid::from_u128(0x501);
+        seed_named_item(&db, library, BaseItemKind::CollectionFolder, "Music").await;
+        let [
+            seed,
+            rated,
+            open,
+            rated_folder,
+            own_rating,
+            list,
+            beside,
+            deep,
+            below,
+            set,
+            disc,
+            rated_disc,
+        ] = [
+            0x201, 0x202, 0x203, 0x204, 0x205, 0x206, 0x207, 0x208, 0x209, 0x20a, 0x20b, 0x20c,
+        ]
+        .map(Uuid::from_u128);
+        seed_folder_item(&db, seed, BaseItemKind::Folder, "Folder", None).await;
+        seed_folder_item(&db, set, BaseItemKind::BoxSet, "Set", None).await;
+        for (id, kind, name, parent, rating) in [
+            (rated, BaseItemKind::MusicAlbum, "Rated", &[seed][..], "R"),
+            (open, BaseItemKind::MusicAlbum, "Open", &[seed], "PG"),
+            (
+                rated_folder,
+                BaseItemKind::Folder,
+                "Rated Folder",
+                &[seed],
+                "R",
+            ),
+            (
+                own_rating,
+                BaseItemKind::Folder,
+                "Own Rating",
+                &[rated_folder, seed],
+                "PG",
+            ),
+            (
+                list,
+                BaseItemKind::Playlist,
+                "Inside",
+                &[rated_folder, seed],
+                "G",
+            ),
+            (
+                beside,
+                BaseItemKind::Playlist,
+                "Beside",
+                &[own_rating, rated_folder, seed],
+                "G",
+            ),
+            (
+                deep,
+                BaseItemKind::Folder,
+                "Deep",
+                &[rated_folder, seed],
+                "PG",
+            ),
+            (
+                below,
+                BaseItemKind::Playlist,
+                "Below",
+                &[deep, rated_folder, seed],
+                "G",
+            ),
+            (disc, BaseItemKind::Folder, "Disc 2", &[open, seed], "R"),
+            (
+                rated_disc,
+                BaseItemKind::Folder,
+                "Disc 1",
+                &[rated, seed],
+                "PG",
+            ),
+        ] {
+            seed_folder_item(&db, id, kind, name, Some(parent[0])).await;
+            set_ancestors(&db, id, parent).await;
+            set_rating(&db, id, rating).await;
+        }
+        for id in [list, beside, below] {
+            edit_row(&db, id, |row| {
+                row.path = Some(format!("/music/folder/{id}.m3u"));
+            })
+            .await;
+        }
+        let [rock, jazz, pop, blues, country, folk, soul, funk, ska] = [
+            0x101, 0x102, 0x103, 0x104, 0x105, 0x106, 0x107, 0x108, 0x109,
+        ]
+        .map(Uuid::from_u128);
+        for (id, name, genre, ancestors) in [
+            (rock, "Rock A", "Rock", &[rated, seed][..]),
+            (jazz, "Jazz A", "Jazz", &[open, seed]),
+            (pop, "Pop A", "Pop", &[]),
+            (blues, "Blues A", "Blues", &[own_rating, rated_folder, seed]),
+            (country, "Country A", "Country", &[rated, seed]),
+            (folk, "Folk A", "Folk", &[]),
+            (soul, "Soul A", "Soul", &[]),
+            (funk, "Funk A", "Funk", &[disc, open, seed]),
+            (ska, "Ska A", "Ska", &[rated_disc, rated, seed]),
+        ] {
+            seed_rated_song(&db, id, name, genre, library, ancestors).await;
+        }
+        for (parent, child) in [
+            (list, pop),
+            (seed, own_rating),
+            (seed, country),
+            (beside, folk),
+            (seed, set),
+            (set, deep),
+            (below, soul),
+        ] {
+            link(&db, parent, child).await;
+        }
+        let mut users = Vec::new();
+        for (id, name) in [(0x601, "open"), (0x602, "limited")] {
+            let id = Uuid::from_u128(id);
+            users.push(crate::test_support::seed_named_user(&db, id, name).await);
+            crate::test_support::grant_default_permissions(&db, id).await;
+        }
+        let [unlimited, mut limited] = <[UserEntity; 2]>::try_from(users).expect("two users");
+        limited.max_parental_rating_score = Some(13);
+        let mgr =
+            manager(&db).with_visibility(Arc::new(crate::item_visibility::ItemVisibility::new(
+                db.clone(),
+                crate::test_support::item_repository_over(db.clone()),
+                Arc::new(crate::localization_manager::LocalizationManager::new("US")),
+                "/server/data".to_owned(),
+            )));
+
+        let folder = crate::test_support::fetch_item(&db, seed).await;
+        for (user, expected) in [
+            (
+                &unlimited,
+                vec![
+                    "Blues A",
+                    "Country A",
+                    "Folk A",
+                    "Funk A",
+                    "Jazz A",
+                    "Pop A",
+                    "Rock A",
+                    "Ska A",
+                    "Soul A",
+                ],
+            ),
+            (
+                &limited,
+                vec!["Blues A", "Country A", "Folk A", "Funk A", "Jazz A"],
+            ),
+        ] {
+            let mix = mgr
+                .mix_from_folder(&folder, seed, Some(Arc::new(user.clone())))
+                .await
+                .expect("mix");
+            let mut names: Vec<&str> = mix.iter().filter_map(|r| r.name.as_deref()).collect();
+            names.sort_unstable();
+            assert_eq!(names, expected, "for {}", user.id);
+        }
+    }
+
+    /// A library-wide InstantMix starts below the library's physical folder,
+    /// as a `CollectionFolder`'s children are its physical folders' children:
+    /// that folder is never tested, so its own rating above the user's limit
+    /// hides only the album that inherits it, not the albums with their own.
+    /// An album without the user's allowed tag hides its song that carries
+    /// it. Only a user whose rules can hide a folder has the walk's parents
+    /// read, in one read.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn a_library_seed_walks_below_its_physical_folder() {
+        let db = test_db().await;
+        let [root, library, physical, tagged, untagged, inherits] =
+            [0x701, 0x702, 0x703, 0x704, 0x705, 0x706].map(Uuid::from_u128);
+        seed_folder_item(&db, root, BaseItemKind::AggregateFolder, "root", None).await;
+        seed_named_item(&db, library, BaseItemKind::CollectionFolder, "Music").await;
+        seed_folder_item(&db, physical, BaseItemKind::Folder, "music", Some(root)).await;
+        set_rating(&db, physical, "R").await;
+        for (album, rating) in [
+            (tagged, Some("PG")),
+            (untagged, Some("PG")),
+            (inherits, None),
+        ] {
+            seed_folder_item(
+                &db,
+                album,
+                BaseItemKind::MusicAlbum,
+                "Album",
+                Some(physical),
+            )
+            .await;
+            set_ancestors(&db, album, &[physical, library]).await;
+            if let Some(rating) = rating {
+                set_rating(&db, album, rating).await;
+            }
+        }
+        let [rock, jazz, pop] = [0x101, 0x102, 0x103].map(Uuid::from_u128);
+        for (id, name, genre, album) in [
+            (rock, "Rock A", "Rock", tagged),
+            (jazz, "Jazz A", "Jazz", untagged),
+            (pop, "Pop A", "Pop", inherits),
+        ] {
+            seed_rated_song(&db, id, name, genre, library, &[album, physical, library]).await;
+        }
+        for id in [tagged, rock, jazz, pop] {
+            edit_row(&db, id, |row| row.tags = Some("Kids".to_owned())).await;
+            crate::test_support::seed_item_value(
+                &db,
+                id,
+                ferrofin_db::enums::ItemValueType::Tags,
+                "Kids",
+            )
+            .await;
+        }
+        let mut users = Vec::new();
+        for (id, name) in [(0x601, "open"), (0x602, "limited"), (0x603, "kids")] {
+            let id = Uuid::from_u128(id);
+            users.push(crate::test_support::seed_named_user(&db, id, name).await);
+            crate::test_support::grant_default_permissions(&db, id).await;
+        }
+        let [unlimited, mut limited, kids] =
+            <[UserEntity; 3]>::try_from(users).expect("three users");
+        limited.max_parental_rating_score = Some(13);
+        crate::user_entity_ext::set_preference(
+            &db,
+            &kids.id,
+            ferrofin_db::enums::PreferenceKind::AllowedTags,
+            &["Kids".to_owned()],
+        )
+        .await
+        .expect("allowed tags");
+        let visibility = Arc::new(crate::item_visibility::ItemVisibility::new(
+            db.clone(),
+            crate::test_support::item_repository_over(db.clone()),
+            Arc::new(crate::localization_manager::LocalizationManager::new("US")),
+            "/server/data".to_owned(),
+        ));
+        let mgr = manager(&db).with_visibility(Arc::clone(&visibility));
+
+        let seed = crate::test_support::fetch_item(&db, library).await;
+        for (user, expected, reads) in [
+            (&unlimited, vec!["Jazz A", "Pop A", "Rock A"], 0),
+            (&limited, vec!["Jazz A", "Rock A"], 1),
+            (&kids, vec!["Rock A"], 1),
+        ] {
+            let before = visibility.hierarchy_reads();
+            let mix = mgr
+                .mix_from_folder(&seed, library, Some(Arc::new(user.clone())))
+                .await
+                .expect("mix");
+            let mut names: Vec<&str> = mix.iter().filter_map(|r| r.name.as_deref()).collect();
+            names.sort_unstable();
+            assert_eq!(names, expected, "for {}", user.id);
+            assert_eq!(
+                visibility.hierarchy_reads() - before,
+                reads,
+                "for {}",
+                user.id
+            );
+        }
+    }
+
+    /// A box set's `GetLinkedChildren(user)` drops a linked folder from a
+    /// library the user cannot open before the walk descends into it
+    /// (`FilterLinkedChildrenPerUser`): a folder from another library, linked
+    /// from a box set seed, adds nothing, not even what a playlist file inside
+    /// it links from the library the user can open. A plain folder's links
+    /// are not filtered, so the same folder linked from one is walked: at the
+    /// same level as the box set's link, or a level after it drops the folder.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn a_folder_seed_skips_a_folder_a_box_set_links_from_a_library_the_user_cannot_open() {
+        let db = test_db().await;
+        let [first, second] = [0x501, 0x502].map(Uuid::from_u128);
+        seed_named_item(&db, first, BaseItemKind::CollectionFolder, "First").await;
+        seed_named_item(&db, second, BaseItemKind::CollectionFolder, "Second").await;
+        let [set, mixes, list, shelf, crate_folder, long_shelf, outer] =
+            [0x201, 0x202, 0x203, 0x204, 0x205, 0x206, 0x207].map(Uuid::from_u128);
+        seed_folder_item(&db, set, BaseItemKind::BoxSet, "Set", None).await;
+        seed_folder_item(&db, shelf, BaseItemKind::Folder, "Shelf", None).await;
+        for (id, name) in [
+            (crate_folder, "Crate"),
+            (long_shelf, "Long Shelf"),
+            (outer, "Outer"),
+        ] {
+            seed_folder_item(&db, id, BaseItemKind::Folder, name, None).await;
+        }
+        seed_folder_item(&db, mixes, BaseItemKind::Folder, "Mixes", Some(second)).await;
+        set_ancestors(&db, mixes, &[second]).await;
+        seed_folder_item(&db, list, BaseItemKind::Playlist, "List", Some(mixes)).await;
+        set_ancestors(&db, list, &[mixes, second]).await;
+        for (id, path) in [
+            (mixes, "/music/second/Mixes"),
+            (list, "/music/second/Mixes/list.m3u"),
+        ] {
+            edit_row(&db, id, |row| row.path = Some(path.to_owned())).await;
+        }
+        let [jazz, pop, rock] = [0x101, 0x102, 0x103].map(Uuid::from_u128);
+        for (id, name, genre, library, ancestors) in [
+            (jazz, "Jazz A", "Jazz", first, &[first][..]),
+            (pop, "Pop A", "Pop", first, &[first]),
+            (rock, "Rock B", "Rock", second, &[mixes, second]),
+        ] {
+            seed_library_song(&db, id, name, genre, library).await;
+            edit_row(&db, id, |row| {
+                row.parent_id = Some(guid_to_db(ancestors[0]));
+            })
+            .await;
+            set_ancestors(&db, id, ancestors).await;
+        }
+        for (parent, child) in [
+            (set, jazz),
+            (set, mixes),
+            (list, pop),
+            (shelf, set),
+            (shelf, crate_folder),
+            (crate_folder, mixes),
+            (long_shelf, set),
+            (long_shelf, outer),
+            (outer, crate_folder),
+        ] {
+            link(&db, parent, child).await;
+        }
+        let mut users = Vec::new();
+        for (id, name) in [(0x601, "everything"), (0x602, "first only")] {
+            let id = Uuid::from_u128(id);
+            users.push(crate::test_support::seed_named_user(&db, id, name).await);
+            crate::test_support::grant_default_permissions(&db, id).await;
+        }
+        let [everything, first_only] = <[UserEntity; 2]>::try_from(users).expect("two users");
+        crate::user_entity_ext::set_permission(
+            &db,
+            &first_only.id,
+            ferrofin_db::enums::PermissionKind::EnableAllFolders,
+            false,
+        )
+        .await
+        .expect("permission");
+        crate::user_entity_ext::set_preference(
+            &db,
+            &first_only.id,
+            ferrofin_db::enums::PreferenceKind::EnabledFolders,
+            &[first.to_string()],
+        )
+        .await
+        .expect("enabled folders");
+        let mgr =
+            manager(&db).with_visibility(Arc::new(crate::item_visibility::ItemVisibility::new(
+                db.clone(),
+                crate::test_support::item_repository_over(db.clone()),
+                Arc::new(crate::localization_manager::LocalizationManager::new("US")),
+                "/server/data".to_owned(),
+            )));
+
+        for (seed_id, user, expected) in [
+            (set, &everything, vec!["Jazz A", "Pop A", "Rock B"]),
+            (set, &first_only, vec!["Jazz A"]),
+            (shelf, &everything, vec!["Jazz A", "Pop A", "Rock B"]),
+            (shelf, &first_only, vec!["Jazz A", "Pop A"]),
+            (long_shelf, &first_only, vec!["Jazz A", "Pop A"]),
+        ] {
+            let seed = crate::test_support::fetch_item(&db, seed_id).await;
+            let mix = mgr
+                .mix_from_folder(&seed, seed_id, Some(Arc::new(user.clone())))
+                .await
+                .expect("mix");
+            let mut names: Vec<&str> = mix.iter().filter_map(|r| r.name.as_deref()).collect();
+            names.sort_unstable();
+            assert_eq!(names, expected, "{} for {}", seed.type_, user.id);
+        }
+    }
+
+    /// An album's walk takes only its tracks
+    /// (`MusicAlbum.GetEligibleChildrenForRecursiveChildren` returns `Tracks`,
+    /// whose `AddChildrenToList` follows no link below the album), so a
+    /// playlist file inside an album adds nothing of what it links: not for a
+    /// library seed that reaches the album below its physical folder, nor for
+    /// a box set that links the album. One in a plain folder does, and so do
+    /// the album's own links (`AddChildren` adds its `GetLinkedChildren(user)`).
+    #[tokio::test]
+    async fn a_folder_seed_walks_no_link_owner_inside_a_music_album() {
+        let db = test_db().await;
+        let [root, library, physical] = [0x701, 0x702, 0x703].map(Uuid::from_u128);
+        seed_folder_item(&db, root, BaseItemKind::AggregateFolder, "root", None).await;
+        seed_named_item(&db, library, BaseItemKind::CollectionFolder, "Music").await;
+        seed_folder_item(&db, physical, BaseItemKind::Folder, "music", Some(root)).await;
+        let [album, mixes, album_list, mixes_list, album_set, folder_set] =
+            [0x201, 0x202, 0x203, 0x204, 0x205, 0x206].map(Uuid::from_u128);
+        for (id, kind, name, ancestors) in [
+            (
+                album,
+                BaseItemKind::MusicAlbum,
+                "Album Three",
+                &[physical, library][..],
+            ),
+            (mixes, BaseItemKind::Folder, "Mixes", &[physical, library]),
+            (
+                album_list,
+                BaseItemKind::Playlist,
+                "list",
+                &[album, physical, library],
+            ),
+            (
+                mixes_list,
+                BaseItemKind::Playlist,
+                "mix",
+                &[mixes, physical, library],
+            ),
+        ] {
+            seed_folder_item(&db, id, kind, name, Some(ancestors[0])).await;
+            set_ancestors(&db, id, ancestors).await;
+        }
+        for (id, path) in [
+            (album_list, "/music/Album Three/list.m3u"),
+            (mixes_list, "/music/Mixes/mix.m3u"),
+        ] {
+            edit_row(&db, id, |row| row.path = Some(path.to_owned())).await;
+        }
+        for (id, name) in [(album_set, "Album Set"), (folder_set, "Folder Set")] {
+            seed_folder_item(&db, id, BaseItemKind::BoxSet, name, None).await;
+        }
+        let [jazz, rock, pop, folk, soul] =
+            [0x101, 0x102, 0x103, 0x104, 0x105].map(Uuid::from_u128);
+        for (id, name, genre, ancestors) in [
+            (jazz, "Jazz A", "Jazz", &[][..]),
+            (rock, "Rock A", "Rock", &[album, physical, library]),
+            (pop, "Pop A", "Pop", &[]),
+            (folk, "Folk A", "Folk", &[]),
+            (soul, "Soul A", "Soul", &[]),
+        ] {
+            seed_rated_song(&db, id, name, genre, library, ancestors).await;
+        }
+        for (parent, child) in [
+            (album_list, pop),
+            (mixes_list, folk),
+            (album, soul),
+            (album_set, jazz),
+            (album_set, album),
+            (folder_set, jazz),
+            (folder_set, mixes),
+        ] {
+            link(&db, parent, child).await;
+        }
+        let user = crate::test_support::seed_named_user(&db, Uuid::from_u128(0x601), "user").await;
+        crate::test_support::grant_default_permissions(&db, Uuid::from_u128(0x601)).await;
+        let mgr =
+            manager(&db).with_visibility(Arc::new(crate::item_visibility::ItemVisibility::new(
+                db.clone(),
+                crate::test_support::item_repository_over(db.clone()),
+                Arc::new(crate::localization_manager::LocalizationManager::new("US")),
+                "/server/data".to_owned(),
+            )));
+
+        for (seed_id, expected) in [
+            (library, vec!["Folk A", "Rock A", "Soul A"]),
+            (album_set, vec!["Jazz A", "Rock A", "Soul A"]),
+            (folder_set, vec!["Folk A", "Jazz A"]),
+        ] {
+            let seed = crate::test_support::fetch_item(&db, seed_id).await;
+            let mix = mgr
+                .mix_from_folder(&seed, seed_id, Some(Arc::new(user.clone())))
+                .await
+                .expect("mix");
+            let mut names: Vec<&str> = mix.iter().filter_map(|r| r.name.as_deref()).collect();
+            names.sort_unstable();
+            assert_eq!(names, expected, "{}", seed.type_);
+        }
+    }
+
+    /// Seeds a song rated G in `library` with its genre, below `ancestors`
+    /// (nearest first), the first of them its parent.
+    async fn seed_rated_song(
+        db: &Database,
+        id: Uuid,
+        name: &str,
+        genre: &str,
+        library: Uuid,
+        ancestors: &[Uuid],
+    ) {
+        crate::test_support::seed_top_parented_item(db, id, BaseItemKind::Audio, name, library)
+            .await;
+        set_genres(db, id, genre).await;
+        seed_item_genre(db, id, genre).await;
+        set_rating(db, id, "G").await;
+        if let Some(parent) = ancestors.first() {
+            edit_row(db, id, |row| row.parent_id = Some(guid_to_db(*parent))).await;
+            set_ancestors(db, id, ancestors).await;
+        }
+    }
+
+    /// Stores `rating` as the row's own rating and its parental score, as a
+    /// refresh does ([`crate::item_visibility::ItemVisibility::update_rating_scores`]).
+    async fn set_rating(db: &Database, id: Uuid, rating: &str) {
+        let score = match rating {
+            "G" => 0,
+            "PG" => 10,
+            _ => 17,
+        };
+        edit_row(db, id, |row| {
+            row.official_rating = Some(rating.to_owned());
+            row.inherited_parental_rating_value = Some(score);
+            row.inherited_parental_rating_sub_value = Some(0);
+        })
+        .await;
     }
 
     /// `GetInstantMixFromGenres` catches a `GetMusicGenre` that throws and

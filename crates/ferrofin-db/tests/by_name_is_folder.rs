@@ -45,7 +45,7 @@ async fn folder(pool: &SqlitePool, id: &str, type_: &str, parent: Option<&str>) 
 async fn by_name_rows_stop_being_folders() {
     // `Database` registers the SQL functions earlier migrations call.
     let db = Database::connect_in_memory().await.expect("database");
-    let pool = db.pool().clone();
+    let pool = db.sqlite_pool().expect("SQLite").clone();
     through(42)
         .run(&pool)
         .await

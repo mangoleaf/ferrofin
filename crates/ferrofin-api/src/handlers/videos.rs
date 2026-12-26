@@ -37,12 +37,15 @@ async fn get_video_stream(
     request: Request,
 ) -> Result<Response, ApiError> {
     let raw = request.uri().query().map(ToOwned::to_owned);
-    let req = crate::handlers::hls::request_from_query(item_id, query, raw, &auth);
+    let mut req = crate::handlers::hls::request_from_query(item_id, query, raw, &auth);
     if let Some(rejection) =
         crate::handlers::hls::stream_pattern_failures(&req, req.output_container.as_deref())
     {
         return Ok(rejection);
     }
+    // The action branches on its own `static`; the one `params` sets shapes only the transcode.
+    let is_static = req.is_static;
+    crate::handlers::hls::apply_params(&mut req, false)?;
     require_streamable_item(
         &state,
         &auth,
@@ -52,7 +55,7 @@ async fn get_video_stream(
         req.media_source_id.as_deref(),
     )
     .await?;
-    static_or_transcode(&state, item_id, false, req, request).await
+    static_or_transcode(&state, item_id, false, is_static, req, request).await
 }
 
 /// The extension route has the same Static=false default as the bare route.
@@ -70,6 +73,9 @@ async fn get_video_stream_by_container(
     if let Some(rejection) = crate::handlers::hls::route_container_failures(&req, Some(container)) {
         return Ok(rejection);
     }
+    // The action branches on its own `static`; the one `params` sets shapes only the transcode.
+    let is_static = req.is_static;
+    crate::handlers::hls::apply_params(&mut req, false)?;
     req.output_container = Some(container.to_owned());
     require_streamable_item(
         &state,
@@ -80,7 +86,7 @@ async fn get_video_stream_by_container(
         req.media_source_id.as_deref(),
     )
     .await?;
-    static_or_transcode(&state, item_id, false, req, request).await
+    static_or_transcode(&state, item_id, false, is_static, req, request).await
 }
 
 /// Query parameters for `GET /Videos/{itemId}/AdditionalParts`.
@@ -166,9 +172,13 @@ struct MergeVersionsQuery {
 
 /// `POST /Videos/MergeVersions` — merge videos into a single version group.
 ///
-/// Port of `VideosController.MergeVersions`. Requires at least two ids (else
-/// `400`); delegates the primary-selection and `PrimaryVersionId` linkage to
-/// [`LibraryManager::merge_versions`](ferrofin_traits::library::LibraryManager::merge_versions).
+/// Port of `VideosController.MergeVersions`. A nil id is `GetItemById`'s
+/// `400` before anything changes; the ids that name a video the caller can
+/// see are kept, a repeated one each time it is named, and fewer than two is
+/// a `400`. Delegates the primary selection, the `PrimaryVersionId` links
+/// and the saves to
+/// [`LibraryManager::merge_versions`](ferrofin_traits::library::LibraryManager::merge_versions),
+/// on a task of its own ([`crate::handlers::run_detached`]).
 /// Returns `204 No Content` on success. Administrators and API keys only
 /// (`Policies.RequiresElevation`, enforced by [`RequireAdmin`]).
 #[utoipa::path(
@@ -186,8 +196,16 @@ async fn merge_versions(
     RequireAdmin(auth): RequireAdmin,
     Query(query): Query<MergeVersionsQuery>,
 ) -> Result<StatusCode, ApiError> {
+    let requested = parse_csv_uuids(Some(&query.ids))?;
+    // `ids.Select(i => GetItemById<BaseItem>(i, userId))` reaches
+    // `GetItemById(Guid.Empty)`, which throws for a nil id wherever it
+    // stands: a `400`, and nothing is merged.
+    for &id in &requested {
+        super::user_library::reject_nil_item_id(id)?;
+    }
+    // `.OfType<Video>()` keeps every entry, so a repeated id counts each time.
     let mut ids = Vec::new();
-    for id in parse_csv_uuids(Some(&query.ids))? {
+    for id in requested {
         if state
             .library
             .get_item_by_id_for_user(id, auth.user.as_deref())
@@ -202,7 +220,10 @@ async fn merge_versions(
             "please supply at least two videos to merge".to_owned(),
         ));
     }
-    state.library.merge_versions(&ids).await?;
+    // Upstream saves with `CancellationToken.None`: a client that hangs up
+    // does not leave the group half merged.
+    let library = std::sync::Arc::clone(&state.library);
+    crate::handlers::run_detached(async move { library.merge_versions(&ids).await }).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

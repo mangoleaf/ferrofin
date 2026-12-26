@@ -8,16 +8,21 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use ferrofin_db::Database;
+use ferrofin_db::test_support::file_db;
 use ferrofin_model::tasks::{TaskCompletionStatus, TaskState};
 use ferrofin_server::config::Config;
 use ferrofin_server::state::{WiredApp, build_app_state};
 use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt as _;
 use tower::ServiceExt as _;
+
+#[path = "support/guide_refresh.rs"]
+mod guide_refresh;
 
 const ADMIN_USER: &str = "admin";
 const ADMIN_PASSWORD: &str = "recording-folders-pw";
-/// How long [`library_scanned_since`] waits for a scan to end.
+/// How long [`library_scanned_since`] waits for a scan to end, and
+/// [`tuner_recording`] for the first bytes of a recording.
 const SCAN_DEADLINE: Duration = Duration::from_mins(1);
 
 /// Boots the real server over `root`.
@@ -31,10 +36,7 @@ async fn boot(root: &Path) -> WiredApp {
         admin_password: ADMIN_PASSWORD.to_owned(),
         ..Config::test_stub(root)
     };
-    let db = Database::connect(&config.database_url())
-        .await
-        .expect("open db");
-    db.run_migrations().await.expect("migrations");
+    let db = file_db(&config.database_path()).await;
     let ffmpeg = ferrofin_server::bootstrap::FfmpegPaths {
         encoder_app_path_display: None,
         ffmpeg: PathBuf::from("ffmpeg"),
@@ -498,6 +500,190 @@ async fn a_recording_is_its_library_item() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// Starts recording an episode of season 1 of `Bulletin` from a channel that
+/// never stops sending, and returns its file under `dvr` once it holds
+/// something.
+async fn tuner_recording(
+    wired: &WiredApp,
+    router: &axum::Router,
+    token: &str,
+    root: &Path,
+    dvr: &Path,
+) -> PathBuf {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let origin = listener.local_addr().expect("local addr");
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let head =
+                    b"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\n\r\n";
+                let mut sent = socket.write_all(head).await;
+                while sent.is_ok() {
+                    sent = socket.write_all(&[0x47; 1880]).await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+        }
+    });
+    let playlist = root.join("playlist.m3u");
+    std::fs::write(
+        &playlist,
+        format!("#EXTM3U\n#EXTINF:-1 tvg-id=\"one\" tvg-chno=\"1\",one\nhttp://{origin}/one.ts\n"),
+    )
+    .expect("playlist");
+    let now = chrono::Utc::now();
+    let stamp = |minutes| {
+        (now + chrono::Duration::minutes(minutes))
+            .format("%Y%m%d%H%M%S +0000")
+            .to_string()
+    };
+    let guide = root.join("guide.xml");
+    std::fs::write(
+        &guide,
+        format!(
+            "<tv><channel id=\"one\"><display-name>one</display-name></channel>\
+             <programme start=\"{}\" stop=\"{}\" channel=\"one\"><title>Bulletin</title>\
+             <episode-num system=\"xmltv_ns\">0.1.</episode-num></programme></tv>",
+            stamp(-1),
+            stamp(60)
+        ),
+    )
+    .expect("guide");
+    let (status, body) = call(
+        router,
+        "POST",
+        "/LiveTv/TunerHosts",
+        Some(token),
+        Some(&json!({ "Type": "m3u", "Url": playlist.to_string_lossy() })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let since = chrono::Utc::now();
+    let (status, body) = call(
+        router,
+        "POST",
+        "/LiveTv/ListingProviders",
+        Some(token),
+        Some(&json!({
+            "Type": "xmltv",
+            "Path": guide.to_string_lossy(),
+            "EnableAllTuners": true,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    guide_refresh::guide_refreshed_since(wired.state.tasks.as_ref(), since).await;
+    let (_, programs) = call(router, "GET", "/LiveTv/Programs", Some(token), None).await;
+    let program = &programs["Items"][0];
+    let (status, body) = call(
+        router,
+        "POST",
+        "/LiveTv/Timers",
+        Some(token),
+        Some(&json!({
+            "ChannelId": program["ChannelId"],
+            "ProgramId": program["Id"],
+            "Name": program["Name"],
+            "StartDate": program["StartDate"],
+            "EndDate": program["EndDate"],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    let deadline = Instant::now() + SCAN_DEADLINE;
+    loop {
+        let recording = std::fs::read_dir(dvr.join("Bulletin/Season 1"))
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .find(|entry| entry.metadata().is_ok_and(|file| file.len() > 0));
+        if let Some(recording) = recording {
+            return recording.path();
+        }
+        assert!(Instant::now() < deadline, "nothing was recorded");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Deleting a film takes its folder, but not the recording Live TV is writing
+/// under it (gl-1693): the film's own file goes alone, and the recording goes
+/// on.
+#[tokio::test]
+async fn a_recording_in_progress_survives_the_delete_of_the_film_above_it() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let wired = boot(temp.path()).await;
+    let router = ferrofin_api::create_router(wired.state.clone());
+    let token = login(&router, ADMIN_USER, ADMIN_PASSWORD).await;
+    let films = made(temp.path(), "films");
+    made(temp.path(), "films/Bulletin");
+    let film = temp.path().join("films/Bulletin/Bulletin.mkv");
+    std::fs::write(&film, b"a film").expect("file");
+    let (status, body) = call(
+        &router,
+        "POST",
+        &format!(
+            "/Library/VirtualFolders?name=Films&collectionType=movies&paths={films}\
+             &refreshLibrary=false"
+        ),
+        Some(&token),
+        Some(&json!({ "LibraryOptions": {} })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    save_live_tv(
+        &router,
+        &token,
+        &json!({ "RecordingPath": films, "SaveRecordingNFO": false }),
+    )
+    .await;
+    assert!(
+        wired
+            .state
+            .library
+            .run_library_scan(ferrofin_traits::library::ScanTrigger::Api, None)
+            .await
+            .expect("scan"),
+        "the scan ran to its end"
+    );
+    let recording = tuner_recording(&wired, &router, &token, temp.path(), Path::new(&films)).await;
+    let (_, listed) = call(
+        &router,
+        "GET",
+        "/Items?recursive=true&mediaTypes=Video&fields=Path",
+        Some(&token),
+        None,
+    )
+    .await;
+    let id = listed["Items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|item| item["Path"] == film.display().to_string())
+        .and_then(|item| item["Id"].as_str())
+        .expect("the film");
+
+    let (status, body) = call(
+        &router,
+        "DELETE",
+        &format!("/Items/{id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(!film.exists(), "the film is deleted");
+    let written = std::fs::metadata(&recording).expect("the recording").len();
+    let deadline = Instant::now() + SCAN_DEADLINE;
+    while std::fs::metadata(&recording).expect("the recording").len() == written {
+        assert!(Instant::now() < deadline, "the recording stopped");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// `RecordingsHost.StartAsync`: the pass runs at boot, for a directory that

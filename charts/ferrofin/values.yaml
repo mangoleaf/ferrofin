@@ -8,7 +8,8 @@
 #   - the app config block is `ferrofin:` (not `jellyfin:`), and has no enableDLNA (Ferrofin has no DLNA).
 #   - config mounts at /data (Ferrofin's data dir), not /config.
 
-# -- Number of Ferrofin replicas. Ferrofin is single-writer (SQLite); leave at 1.
+# -- Number of Ferrofin replicas. One running Ferrofin per database, on SQLite and on
+# PostgreSQL alike; leave at 1.
 replicaCount: 1
 
 # -- Deployment update strategy. RollingUpdate + maxUnavailable 0 starts the new pod
@@ -30,6 +31,9 @@ replicaCount: 1
 # also schedule: with RWO it has to land on the old pod's node, and any exclusive
 # resource in `resources` (e.g. nvidia.com/gpu) must have a spare unit. If that cannot
 # hold, use Recreate.
+#
+# With `ferrofin.database.backend: postgres` the versions overlap in the same way; the
+# chart README says what differs.
 strategy:
   type: RollingUpdate
   rollingUpdate:
@@ -147,7 +151,8 @@ volumeMounts: []
 
 persistence:
   config:
-    # -- Persist Ferrofin's data dir (SQLite DB, config.toml, metadata). false → emptyDir (ephemeral).
+    # -- Persist Ferrofin's data dir (SQLite DB, config.toml, metadata, backups). A server on
+    # PostgreSQL needs it too. false → emptyDir (ephemeral).
     enabled: true
     # -- Where the config/data volume mounts. Ferrofin's data dir.
     mountPath: /data
@@ -164,6 +169,39 @@ persistence:
 
 # -- Ferrofin application configuration.
 ferrofin:
+  # -- The database Ferrofin runs on: the SQLite file in the data dir, or a PostgreSQL
+  # server you run yourself (version 17 or later; the chart does not install one). An
+  # install that has been set up needs its database copied to PostgreSQL first; see
+  # docs/POSTGRESQL.md. With `sqlite`, leave the other keys here as they are.
+  database:
+    # -- `sqlite` or `postgres`.
+    backend: sqlite
+    # -- The PostgreSQL server's host name or address. Required with `postgres`.
+    host: ""
+    # -- The PostgreSQL server's port.
+    port: 5432
+    # -- The PostgreSQL user, the owner of the database. Required with `postgres`.
+    user: ""
+    # -- The database, which has to exist. Required with `postgres`.
+    name: ""
+    # -- An EXISTING Secret with the user's password. The chart mounts that key as a file and
+    # points Ferrofin at it, so the password is in no value and no manifest. The file is read
+    # at the start: restart the pod after changing the Secret. Leave the name empty when
+    # PostgreSQL asks for no password, or when a Secret in `envFrom` holds
+    # FERROFIN_DATABASE_PASSWORD.
+    passwordSecret:
+      name: ""
+      key: password
+    # -- TLS to the PostgreSQL server: disable, prefer, require, verify-ca or verify-full.
+    # Empty → Ferrofin's default, `prefer`.
+    sslMode: ""
+    # -- A certificate authority (PEM) to trust for the PostgreSQL server's certificate, from
+    # an EXISTING ConfigMap or Secret: name one of the two. `disable` and `prefer` check no
+    # certificate, so set sslMode too.
+    sslRootCert:
+      configMap: ""
+      secret: ""
+      key: ca.crt
   # -- Extra CLI args passed to ferrofin-server (flags override FERROFIN_* env).
   args: []
   # -- Extra environment variables. Config is FERROFIN_* env or {data_dir}/config.toml.
@@ -203,7 +241,7 @@ readinessProbe:
   failureThreshold: 6
 
 # -- Startup probe. Ferrofin binds its port before it adopts or migrates the database
-# (a scheduled backup restore runs first), and answers while it does (/health/live 200, /health/ready 503, other
+# (a scheduled backup restore runs first, and on PostgreSQL the port closes for a moment after it), and answers while it does (/health/live 200, /health/ready 503, other
 # requests 503 with Retry-After), so this passes as soon as the process is up and a
 # long migration is never restarted by the liveness probe.
 startupProbe:
@@ -260,7 +298,9 @@ networkPolicy:
     - Ingress
     - Egress
   ingress:
-    # -- Allow ingress from any pod/namespace. Set false to restrict to the selectors below.
+    # -- Allow ingress from any pod/namespace. Set false to restrict to the selectors below: the chart
+    # then needs podSelector or namespaceSelector (or both), and fails to render without one, even
+    # with customRules.
     allowExternal: true
     podSelector: {}
     namespaceSelector: {}

@@ -301,8 +301,8 @@ struct ItemCollectionsQuery {
 /// Port of `LibraryController.GetItemCollections` (Jellyfin 12.1; not in the
 /// 10.11.8 contract): no user is a `401`, an item the user cannot see a `404`;
 /// the visible box sets that manually link the item are sorted by `SortName`
-/// then `Name` (both `OrdinalIgnoreCase`) and paged, with the pre-paging count
-/// as the total. The projection is `new DtoOptions { Fields = fields }` — no
+/// then `Name` (both `OrdinalIgnoreCase`), here then by id, and paged, with the
+/// pre-paging count as the total. The projection is `new DtoOptions { Fields = fields }` — no
 /// client or image options.
 #[utoipa::path(
     get,
@@ -357,12 +357,13 @@ async fn get_item_collections(
             .unwrap_or_default()
     };
     collections.sort_by(|a, b| {
-        compare_ordinal_ignore_case(&sort_name(a), &sort_name(b)).then_with(|| {
-            match (a.name.as_deref(), b.name.as_deref()) {
+        compare_ordinal_ignore_case(&sort_name(a), &sort_name(b))
+            .then_with(|| match (a.name.as_deref(), b.name.as_deref()) {
                 (Some(a), Some(b)) => compare_ordinal_ignore_case(a, b),
                 (a, b) => a.is_some().cmp(&b.is_some()),
-            }
-        })
+            })
+            // Two of one name keep their places from page to page.
+            .then_with(|| a.id.cmp(&b.id))
     });
     let total = i32::try_from(collections.len()).unwrap_or(i32::MAX);
     // LINQ `Skip`/`Take`: a negative count skips nothing / takes nothing.
@@ -550,9 +551,10 @@ fn representative_item_types(
 /// compiled-in provider registry (via the
 /// [`ProviderManager`](ferrofin_traits::providers::ProviderManager)) into the
 /// available metadata/image/subtitle/lyric/segment providers, grouped by the
-/// representative item types of `libraryContentType`: the subtitle and lyric
-/// fetchers only when one of those types is theirs (Open Subtitles for movies
-/// and episodes, LrcLib for audio and audiobooks).
+/// representative item types of `libraryContentType`. A saver, a reader or a
+/// fetcher is listed only when one of those types is its own (Open Subtitles for
+/// movies and episodes, LrcLib for audio and audiobooks), and the media segment
+/// providers only when one of them is a `Video` or an `Audio`.
 #[utoipa::path(
     get,
     path = "/Libraries/AvailableOptions",
@@ -592,17 +594,30 @@ async fn get_available_options(
                 .is_some_and(|name| enabled.iter().any(|enabled| enabled == name))
         });
     }
-    options.media_segment_providers = state
-        .media_segments
-        .registered_segment_providers()
-        .into_iter()
-        .map(
-            |provider| ferrofin_model::configuration::LibraryOptionInfoDto {
-                name: Some(provider.name),
-                default_enabled: true,
-            },
+    // `GetPluginSummary` asks `GetSupportedProviders` about each type's item,
+    // which answers none for one that is not a `Video` or an `Audio`.
+    let has_segments = item_types.iter().any(|kind| {
+        matches!(
+            kind.as_str(),
+            "Movie" | "Episode" | "MusicVideo" | "Video" | "Audio" | "AudioBook"
         )
-        .collect();
+    });
+    options.media_segment_providers = if has_segments {
+        state
+            .media_segments
+            .enabled_segment_providers()
+            .await
+            .into_iter()
+            .map(
+                |provider| ferrofin_model::configuration::LibraryOptionInfoDto {
+                    name: Some(provider.name),
+                    default_enabled: true,
+                },
+            )
+            .collect()
+    } else {
+        Vec::new()
+    };
     Ok(Json(options))
 }
 

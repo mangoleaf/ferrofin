@@ -9,12 +9,18 @@ description = "SQLite persistence for Ferrofin (port of Jellyfin.Database) — e
 [lints]
 workspace = true
 
+[features]
+# The databases other crates' tests open (`test_support`). Enable it from
+# `[dev-dependencies]` only: no production build may contain it.
+test-util = []
+
 [dependencies]
 ferrofin-model.workspace = true
 ferrofin-util.workspace = true
 # Reading `BaseItems.Data`, the JSON payload of each item (`item_data`).
 serde_json.workspace = true
 sqlx = { workspace = true, features = ["migrate"] }
+futures-util.workspace = true
 libsqlite3-sys.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
@@ -25,6 +31,11 @@ libc.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
+# Itself, for `test_support` in the integration tests.
+ferrofin-db = { workspace = true, features = ["test-util"] }
+proc-macro2.workspace = true
+rcgen.workspace = true
 rstest.workspace = true
+syn.workspace = true
 tempfile.workspace = true
 tracing-subscriber.workspace = true

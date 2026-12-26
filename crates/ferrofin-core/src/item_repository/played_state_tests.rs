@@ -463,6 +463,69 @@ async fn get_is_played_counts_a_series_watched_through_an_episode_alternate_vers
     assert!(!played(f).await.expect("F"));
 }
 
+/// A play counts for every version of its group, whichever version the tested row is: listed by
+/// id, and as a folder's one item. The other group stays unplayed beside it.
+#[rstest::rstest]
+#[case::the_primary(Some(0))]
+#[case::the_tested_version(Some(1))]
+#[case::the_other_version(Some(2))]
+#[case::none(None)]
+#[tokio::test]
+async fn a_play_counts_for_every_version_of_the_group(#[case] played: Option<usize>) {
+    let (db, repository, user, user_id) = library().await;
+    let mut seed = Seed::default();
+    let mut groups = Vec::new();
+    for _ in 0..2 {
+        let mut group = Vec::new();
+        for _ in 0..3 {
+            let movie = seed.leaf(&db, BaseItemKind::Movie, "Film").await;
+            let folder = seed.folder(&db, BaseItemKind::Folder, "Folder").await;
+            edit(&db, movie, |row| row.parent_id = Some(guid_to_db(folder))).await;
+            seed.ancestors.push((movie, folder));
+            group.push((movie, folder));
+        }
+        let primary = group[0].0;
+        seed.versions
+            .extend([(group[1].0, primary), (group[2].0, primary)]);
+        groups.push(group);
+    }
+    seed.played
+        .extend(played.map(|version| groups[0][version].0));
+    seed.write(&db, user_id).await;
+
+    let all: Vec<Uuid> = groups.iter().flatten().map(|(movie, _)| *movie).collect();
+    let (first, second) = all.split_at(3);
+    let (is_played, unplayed) = match played {
+        Some(_) => (first, second),
+        None => (&all[..0], &all[..]),
+    };
+    for (want, expected) in [(true, is_played), (false, unplayed)] {
+        let filter = InternalItemsQuery {
+            item_ids: all.clone(),
+            include_owned_items: true,
+            group_by_presentation_unique_key: false,
+            is_played: Some(want),
+            ..query(&user, BaseItemKind::Movie)
+        };
+        let listed: HashSet<Uuid> = ids(&repository, &filter).await.into_iter().collect();
+        assert_eq!(
+            listed,
+            expected.iter().copied().collect(),
+            "IsPlayed={want}"
+        );
+    }
+    for (movie, folder) in groups.into_iter().flatten() {
+        for recursive in [true, false] {
+            let state = repository.get_is_played(&user, folder, recursive).await;
+            assert_eq!(
+                state.expect("played"),
+                is_played.contains(&movie),
+                "recursive: {recursive}"
+            );
+        }
+    }
+}
+
 /// Upstream `IsResumable_DropsASeriesWhoseLastEpisodeWasPlayedThroughAnAlternateVersion`:
 /// the resumable roll-up's played and unplayed arms read the leaf's version
 /// group (`BuildLeafIsPlayedFilter`), so a series whose last episode was

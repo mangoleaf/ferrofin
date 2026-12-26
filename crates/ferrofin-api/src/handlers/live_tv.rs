@@ -386,7 +386,7 @@ struct GetProgramsDto {
     #[serde(with = "ferrofin_model::json::guid::option")]
     user_id: Option<Uuid>,
     /// The minimum programme start date.
-    #[serde(with = "ferrofin_model::json::datetime::option")]
+    #[serde(with = "ferrofin_model::json::datetime::server_local_option")]
     min_start_date: Option<DateTime<Utc>>,
     /// Filter by programmes that have finished airing.
     #[serde(default, deserialize_with = "ferrofin_model::json::value::nullable")]
@@ -395,13 +395,13 @@ struct GetProgramsDto {
     #[serde(default, deserialize_with = "ferrofin_model::json::value::nullable")]
     is_airing: Option<bool>,
     /// The maximum programme start date.
-    #[serde(with = "ferrofin_model::json::datetime::option")]
+    #[serde(with = "ferrofin_model::json::datetime::server_local_option")]
     max_start_date: Option<DateTime<Utc>>,
     /// The minimum programme end date.
-    #[serde(with = "ferrofin_model::json::datetime::option")]
+    #[serde(with = "ferrofin_model::json::datetime::server_local_option")]
     min_end_date: Option<DateTime<Utc>>,
     /// The maximum programme end date.
-    #[serde(with = "ferrofin_model::json::datetime::option")]
+    #[serde(with = "ferrofin_model::json::datetime::server_local_option")]
     max_end_date: Option<DateTime<Utc>>,
     /// Filter for movies.
     #[serde(default, deserialize_with = "ferrofin_model::json::value::nullable")]
@@ -1667,8 +1667,8 @@ impl SetChannelMappingDto {
 /// returns that tuner channel's recomputed
 /// [`TunerChannelMapping`](ferrofin_model::live_tv::TunerChannelMapping).
 /// `400` when an id is missing or blank, `404` when the provider id or the
-/// tuner channel id names nothing, or, after the pair is stored, when a local
-/// XMLTV guide file is not there and no copy is cached.
+/// tuner channel id names nothing, or when a local XMLTV guide file is not there
+/// and no copy is cached, which stores nothing.
 async fn set_channel_mapping(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
@@ -1794,46 +1794,8 @@ async fn create_timer(
     RequireLiveTvManagement(_auth): RequireLiveTvManagement,
     JsonBody(timer): JsonBody<TimerInfoDto>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    let program_id = timer.base.program_id.clone();
-    let id = live_tv(&state)?.create_timer(timer).await?;
-    notify_timer_event(
-        &state,
-        ferrofin_model::session::SessionMessageType::TimerCreated,
-        &id,
-        program_id.as_deref(),
-    )
-    .await;
+    live_tv(&state)?.create_timer(timer).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
-}
-
-/// Pushes a timer lifecycle message (`TimerCreated` / `TimerCancelled` /
-/// `SeriesTimerCreated` / `SeriesTimerCancelled`) to the sessions of the users
-/// holding `EnableLiveTvAccess`, carrying the C# `TimerEventInfo` shape (`Id` +
-/// optional `ProgramId`) — the push Jellyfin's `RecordingNotifier.SendMessage`
-/// sends so clients refresh their recording views. Best-effort: delivery must
-/// not fail the request.
-async fn notify_timer_event(
-    state: &AppState,
-    message_type: ferrofin_model::session::SessionMessageType,
-    timer_id: &str,
-    program_id: Option<&str>,
-) {
-    let mut data = serde_json::json!({ "Id": timer_id });
-    if let Some(program_id) = program_id {
-        data["ProgramId"] = serde_json::Value::String(program_id.to_owned());
-    }
-    if let Err(error) = state
-        .sessions
-        .send_message_to_sessions_with_permission(
-            ferrofin_db::enums::PermissionKind::EnableLiveTvAccess,
-            message_type,
-            &data.to_string(),
-        )
-        .await
-    {
-        // `RecordingNotifier.SendMessage` logs the failure and carries on.
-        tracing::debug!(%error, "live tv: could not push a timer event");
-    }
 }
 
 /// `POST /LiveTv/Timers/{timerId}` — update a recording timer.
@@ -1850,8 +1812,7 @@ async fn update_timer(
 /// `DELETE /LiveTv/Timers/{timerId}` — cancel a recording timer.
 ///
 /// Port of `LiveTvManager.CancelTimer`: an id [`find_timer`] does not find is
-/// a `404`, and `TimerCancelled` goes out only when the cancel changed the
-/// timer's status (`CancelTimerInternal`'s `statusChanging`).
+/// a `404`.
 async fn cancel_timer(
     State(state): State<AppState>,
     RequireLiveTvManagement(_auth): RequireLiveTvManagement,
@@ -1863,17 +1824,9 @@ async fn cancel_timer(
             "Timer with Id {timer_id} not found"
         )));
     };
-    let id = timer.base.id.as_deref().unwrap_or(&timer_id);
-    manager.cancel_timer(id).await?;
-    if timer.status != ferrofin_model::live_tv::RecordingStatus::Cancelled {
-        notify_timer_event(
-            &state,
-            ferrofin_model::session::SessionMessageType::TimerCancelled,
-            id,
-            None,
-        )
-        .await;
-    }
+    manager
+        .cancel_timer(timer.base.id.as_deref().unwrap_or(&timer_id))
+        .await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
@@ -1958,16 +1911,13 @@ async fn get_series_timers(
     }
 }
 
-/// `GET /LiveTv/SeriesTimers/{timerId}` — a single series timer (`404` if absent).
-///
 /// Port of `LiveTvManager.GetSeriesTimer`: the first series timer
 /// `GetSeriesTimers` lists whose id equals `timer_id` ignoring case.
-async fn get_series_timer(
-    State(state): State<AppState>,
-    RequireLiveTvAccess(_auth): RequireLiveTvAccess,
-    RequiredRouteString(timer_id, _): RequiredRouteString<TimerId>,
-) -> Result<Json<SeriesTimerInfoDto>, ApiError> {
-    live_tv(&state)?
+async fn find_series_timer(
+    manager: &dyn ferrofin_traits::stubs::LiveTvManager,
+    timer_id: &str,
+) -> Result<Option<SeriesTimerInfoDto>, ApiError> {
+    Ok(manager
         .get_series_timers(&ferrofin_model::live_tv::SeriesTimerQuery::default())
         .await?
         .into_iter()
@@ -1976,8 +1926,18 @@ async fn get_series_timer(
                 .base
                 .id
                 .as_deref()
-                .is_some_and(|id| id.eq_ignore_ascii_case(&timer_id))
-        })
+                .is_some_and(|id| id.eq_ignore_ascii_case(timer_id))
+        }))
+}
+
+/// `GET /LiveTv/SeriesTimers/{timerId}` — a single series timer (`404` if absent).
+async fn get_series_timer(
+    State(state): State<AppState>,
+    RequireLiveTvAccess(_auth): RequireLiveTvAccess,
+    RequiredRouteString(timer_id, _): RequiredRouteString<TimerId>,
+) -> Result<Json<SeriesTimerInfoDto>, ApiError> {
+    find_series_timer(live_tv(&state)?.as_ref(), &timer_id)
+        .await?
         .map(Json)
         .ok_or_else(|| ApiError::NotFound("series timer".into()))
 }
@@ -1988,15 +1948,7 @@ async fn create_series_timer(
     RequireLiveTvManagement(_auth): RequireLiveTvManagement,
     JsonBody(timer): JsonBody<SeriesTimerInfoDto>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    let program_id = timer.base.program_id.clone();
-    let id = live_tv(&state)?.create_series_timer(timer).await?;
-    notify_timer_event(
-        &state,
-        ferrofin_model::session::SessionMessageType::SeriesTimerCreated,
-        &id,
-        program_id.as_deref(),
-    )
-    .await;
+    live_tv(&state)?.create_series_timer(timer).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
@@ -2013,20 +1965,22 @@ async fn update_series_timer(
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
-/// `DELETE /LiveTv/SeriesTimers/{timerId}` — cancel a series timer.
+/// `DELETE /LiveTv/SeriesTimers/{timerId}` — cancel a series timer (`404` if
+/// absent, as `LiveTvManager.CancelSeriesTimer`).
 async fn cancel_series_timer(
     State(state): State<AppState>,
     RequireLiveTvManagement(_auth): RequireLiveTvManagement,
     RequiredRouteString(timer_id, _): RequiredRouteString<TimerId>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    live_tv(&state)?.cancel_series_timer(&timer_id).await?;
-    notify_timer_event(
-        &state,
-        ferrofin_model::session::SessionMessageType::SeriesTimerCancelled,
-        &timer_id,
-        None,
-    )
-    .await;
+    let manager = live_tv(&state)?;
+    let Some(timer) = find_series_timer(manager.as_ref(), &timer_id).await? else {
+        return Err(ApiError::NotFound(format!(
+            "SeriesTimer with Id {timer_id} not found"
+        )));
+    };
+    manager
+        .cancel_series_timer(timer.base.id.as_deref().unwrap_or(&timer_id))
+        .await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
@@ -3597,6 +3551,70 @@ mod tests {
         let state = fake_state().with_live_tv(std::sync::Arc::new(FakeLiveTv::default()));
         let err = get_programs(State(state), auth(), query).await.unwrap_err();
         assert_eq!(err.status(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    /// Both forms of the route reach the guide with the same window. A date with
+    /// no offset is server-local in both: EF's `ToUniversalTime` reads it when
+    /// `TranslateQuery` compares it.
+    #[tokio::test]
+    async fn get_and_post_programs_read_the_same_window() {
+        if crate::test_support::rerun_in_time_zone(
+            "handlers::live_tv::tests::get_and_post_programs_read_the_same_window",
+        ) {
+            return;
+        }
+        let window = |query: &InternalItemsQuery| {
+            [
+                query.min_start_date,
+                query.max_start_date,
+                query.min_end_date,
+                query.max_end_date,
+            ]
+        };
+        // The offset-less forms are Asia/Kolkata (+05:30) wall time.
+        for (sent, instant) in [
+            ("2026-08-19", "2026-08-18T18:30:00Z"),
+            ("2026-08-19T13:00:00.5", "2026-08-19T07:30:00.5Z"),
+            ("2026-08-19T13:00:00Z", "2026-08-19T13:00:00Z"),
+            ("2026-08-19T13:00:00-02:00", "2026-08-19T15:00:00Z"),
+        ] {
+            let expected = [Some(instant.parse::<DateTime<Utc>>().unwrap()); 4];
+            let query = recorded_programs_query(&format!(
+                "/LiveTv/Programs?minStartDate={sent}&maxStartDate={sent}\
+                 &minEndDate={sent}&maxEndDate={sent}"
+            ))
+            .await;
+            assert_eq!(window(&query), expected, "GET {sent}");
+
+            let fake = std::sync::Arc::new(FakeLiveTv::default());
+            let state = fake_state().with_live_tv(fake.clone());
+            let body = programs_body(&format!(
+                r#"{{"MinStartDate":"{sent}","MaxStartDate":"{sent}",
+                    "MinEndDate":"{sent}","MaxEndDate":"{sent}"}}"#
+            ));
+            let _ = post_programs(State(state), auth(), JsonBody(body))
+                .await
+                .expect("ok");
+            let query = fake.programs_query.lock().unwrap().clone().expect("called");
+            assert_eq!(window(&query), expected, "POST {sent}");
+        }
+    }
+
+    /// A timer's dates stay in memory and in its JSON file upstream: with no
+    /// offset they keep their ticks, 13:00 is 13:00Z in any zone.
+    #[test]
+    fn a_timers_offsetless_date_keeps_its_ticks() {
+        if crate::test_support::rerun_in_time_zone(
+            "handlers::live_tv::tests::a_timers_offsetless_date_keeps_its_ticks",
+        ) {
+            return;
+        }
+        let timer: TimerInfoDto =
+            serde_json::from_str(r#"{"StartDate":"2026-08-19T13:00:00"}"#).unwrap();
+        assert_eq!(
+            timer.base.start_date,
+            "2026-08-19T13:00:00Z".parse::<DateTime<Utc>>().unwrap()
+        );
     }
 
     /// `GetProgramsDto.EnableTotalRecordCount` is C#'s non-nullable

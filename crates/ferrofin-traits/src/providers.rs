@@ -282,9 +282,19 @@ pub trait ProviderManager: Send + Sync {
     /// its fetches to its last save, a metadata edit (`POST /Items/{itemId}`)
     /// around its own load and save and then around each child row its
     /// cascade rewrites, one at a time, and the library scan around its check
-    /// for an edit and the save that follows (`scan_item`), so none saves
-    /// over another with the row it loaded first. No holder waits for a
-    /// second item's lock while it holds one.
+    /// for an edit and the save that follows (`scan_item`), and around
+    /// merging a playlist's `playlist.xml`, so none saves over another with
+    /// what it loaded first. A change of a playlist or
+    /// box set (its name, shares, access or members) holds it too. It and an
+    /// edit keep it until the item's own files are written, so a refresh
+    /// never reads one from before them. An upload
+    /// ([`save_image`](Self::save_image)) holds it from its read of the item's
+    /// images to its save, and a refresh of either kind around each image file
+    /// it writes over or deletes and the save that follows, so neither removes
+    /// a file of the other's (not yet around a drawn image, a studio's first
+    /// thumb or a person's photo: gl-2317). No holder waits for a second item's
+    /// lock while it holds one, and it is taken before the playlist entry
+    /// lock and the database writer.
     ///
     /// Upstream needs no lock: the edit and the refresh both change the cached
     /// `BaseItem` that `LibraryManager.GetItemById` hands out, so the
@@ -352,13 +362,20 @@ pub trait ProviderManager: Send + Sync {
     /// its artwork changed: a rewritten row never matches again, so every
     /// refresh would re-download every logo and guide image.
     ///
+    /// A Schedules Direct URL not cached yet is asked for only while Schedules
+    /// Direct allows it
+    /// ([`SchedulesDirectImages`](crate::stubs::SchedulesDirectImages)).
+    ///
     /// The default has no cache.
     ///
     /// # Errors
     ///
-    /// [`ServiceError::Backend`] when no URL could be downloaded as an image,
-    /// or no cache is wired. The error never names the URL: tuner and guide
-    /// image URLs can carry credentials, and the image routes repeat it.
+    /// [`ServiceError::NotFound`] when Schedules Direct must not be asked for
+    /// the image (again): nothing may go on offering the row, which the guide
+    /// refresh drops. [`ServiceError::Backend`] when no URL could be
+    /// downloaded as an image, or no cache is wired. The error never names the
+    /// URL: tuner and guide image URLs can carry credentials, and the image
+    /// routes repeat it.
     async fn cached_remote_image(&self, path: &str) -> Result<String, ServiceError> {
         let _ = path;
         Err(ServiceError::backend("no remote image cache is wired"))
@@ -599,7 +616,8 @@ pub struct DynamicMetadataResult {
 /// A dynamically-registered remote metadata provider — the seam Tier-1b WASM
 /// plugins implement (`metadata-lookup` in the `ferrofin:plugin` world).
 ///
-/// The scanner runs it as one of the item kind's remote providers
+/// An item's refresh — the scanner's, or the provider manager's for an item
+/// with no file of its own — runs it as one of the item kind's remote providers
 /// (`IRemoteMetadataProvider`), in the same fold as the built-in ones
 /// (`MetadataService.ExecuteRemoteProviders`), at its rank in upstream's
 /// order (`ProviderManager.GetMetadataProvidersInternal`):
@@ -649,14 +667,22 @@ pub trait DynamicMetadataProvider: Send + Sync {
         false
     }
 
+    /// Whether the plugin behind this source is enabled. The library-options
+    /// fetcher lists leave a disabled plugin's source out, as upstream's
+    /// `PluginManager.LoadAssemblies` never loads a disabled plugin. Default:
+    /// `true`.
+    async fn is_enabled(&self) -> bool {
+        true
+    }
+
     /// Offers metadata for one item, or `Ok(None)` when this source has
     /// nothing to contribute.
     ///
     /// # Errors
-    /// Provider-internal failure. The scanner counts it as a provider failure
-    /// (the refresh is not recorded as complete, so the next scan asks
+    /// Provider-internal failure. The refresh counts it as a provider failure
+    /// (the refresh is not recorded as complete, so the next one asks
     /// again), logs it and runs the remaining providers (one bad source
-    /// never fails a scan).
+    /// never fails a scan or a refresh).
     async fn lookup(
         &self,
         item: &DynamicMetadataLookup,

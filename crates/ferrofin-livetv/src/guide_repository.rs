@@ -5,8 +5,8 @@
 //! [`crate::manager::FerrofinLiveTvManager`].
 
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
-use sqlx::Row as _;
 use uuid::Uuid;
 
 use ferrofin_traits::error::{ServiceError, db_err};
@@ -27,7 +27,7 @@ pub(crate) type UserRestrictions<'a> =
 /// `id_column`, a trusted column expression (never a value). A guide row whose
 /// item is not stored yet is not shown to such a user.
 pub(crate) fn push_item_restrictions(
-    qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
+    qb: &mut sql::QueryBuilder<'_>,
     id_column: &str,
     (filter, user): &(&dyn ParentalRestrictions, InternalItemsQuery),
 ) {
@@ -137,8 +137,8 @@ fn channel_rows_query(
     restrictions: UserRestrictions<'_>,
     stored_items_only: bool,
     order: ChannelOrder<'_>,
-) -> sqlx::QueryBuilder<sqlx::Sqlite> {
-    let mut qb = sqlx::QueryBuilder::new(
+) -> sql::QueryBuilder<'static> {
+    let mut qb = sql::QueryBuilder::new(
         r#"SELECT "FerrofinLiveTvChannels"."Id","FerrofinLiveTvChannels"."TvgId",
                   "FerrofinLiveTvChannels"."ExternalId","FerrofinLiveTvChannels"."Name",
                   "FerrofinLiveTvChannels"."Number","FerrofinLiveTvChannels"."ChannelType",
@@ -243,7 +243,7 @@ fn channel_rows_query(
 ///
 /// Fails when the database read fails.
 pub async fn channel_row(db: &Database, id: Uuid) -> Result<Option<ChannelRow>, ServiceError> {
-    sqlx::query_as(
+    sql::query_as(
         r#"SELECT "Id","TvgId","ExternalId","Name","Number","ChannelType","DateCreated"
            FROM "FerrofinLiveTvChannels" WHERE "Id" = ?1"#,
     )
@@ -269,11 +269,11 @@ pub async fn channel_rows_by_ids(
     ids: &[Uuid],
 ) -> Result<std::collections::HashMap<Uuid, ChannelRow>, ServiceError> {
     let mut out = std::collections::HashMap::new();
-    // One bind per id, so the page has to be chunked: a recursive `/Items` page
+    // One bind per id on SQLite, so the page has to be chunked: a recursive `/Items` page
     // can name thousands of items and a channel only has to be one of them for
     // this lookup to run.
-    for chunk in ferrofin_db::padded_in_chunks(ids) {
-        let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> = sqlx::QueryBuilder::new(
+    for chunk in ferrofin_db::padded_in_chunks(ids, db.backend().list_max()) {
+        let mut qb = sql::QueryBuilder::new(
             r#"SELECT "Id","TvgId","ExternalId","Name","Number","ChannelType","DateCreated"
            FROM "FerrofinLiveTvChannels" WHERE "Id" IN ("#,
         );
@@ -322,8 +322,8 @@ pub async fn channel_program_rows(
 }
 
 /// [`channel_program_rows`]'s statement, shared with its plan pin.
-fn channel_program_rows_query(channel_id: &str) -> sqlx::QueryBuilder<sqlx::Sqlite> {
-    let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> = sqlx::QueryBuilder::new(PROGRAM_SELECT);
+fn channel_program_rows_query(channel_id: &str) -> sql::QueryBuilder<'static> {
+    let mut qb = sql::QueryBuilder::new(PROGRAM_SELECT);
     qb.push(r#" WHERE p."ChannelId" = "#);
     qb.push_bind(channel_id.to_owned());
     qb
@@ -344,8 +344,8 @@ pub async fn program_rows_by_ids(
     ids: &[Uuid],
 ) -> Result<std::collections::HashMap<Uuid, ProgramRow>, ServiceError> {
     let mut out = std::collections::HashMap::new();
-    for chunk in ferrofin_db::padded_in_chunks(ids) {
-        let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> = sqlx::QueryBuilder::new(PROGRAM_SELECT);
+    for chunk in ferrofin_db::padded_in_chunks(ids, db.backend().list_max()) {
+        let mut qb = sql::QueryBuilder::new(PROGRAM_SELECT);
         qb.push(r#" WHERE p."Id" IN ("#);
         let mut separated = qb.separated(", ");
         for id in chunk {
@@ -376,7 +376,7 @@ pub async fn channel_user_data(
     db: &Database,
     user_id: Uuid,
 ) -> Result<ChannelUserData, ServiceError> {
-    let rows = sqlx::query(
+    let rows = sql::query(
         r#"SELECT ud."ItemId", ud."IsFavorite", ud."Rating"
            FROM "UserData" ud
            JOIN "FerrofinLiveTvChannels" c ON c."Id" = ud."ItemId"
@@ -439,7 +439,7 @@ pub async fn channel_recommendation_data(
     db: &Database,
     user_id: Uuid,
 ) -> Result<std::collections::HashMap<String, (Option<bool>, bool, i32)>, ServiceError> {
-    let rows = sqlx::query(
+    let rows = sql::query(
         r#"SELECT ud."ItemId", ud."Likes", ud."IsFavorite", ud."PlayCount"
            FROM "UserData" ud
            JOIN "FerrofinLiveTvChannels" c ON c."Id" = ud."ItemId"
@@ -477,7 +477,7 @@ pub async fn tuner_lineup(
     db: &Database,
     tuner_host_id: &str,
 ) -> Result<Vec<TunerLineupRow>, ServiceError> {
-    let rows = sqlx::query(
+    let rows = sql::query(
         r#"SELECT "Id","TvgId","Name","Number","ExternalId" FROM "FerrofinLiveTvChannels"
            WHERE "TunerHostId" = ?1 COLLATE NOCASE ORDER BY "SortIndex", "Name""#,
     )
@@ -507,7 +507,7 @@ pub async fn tuner_lineup(
 ///
 /// Fails when the database read fails.
 pub async fn all_channel_ids(db: &Database) -> Result<Vec<String>, ServiceError> {
-    sqlx::query_scalar(r#"SELECT "Id" FROM "FerrofinLiveTvChannels""#)
+    sql::query_scalar(r#"SELECT "Id" FROM "FerrofinLiveTvChannels""#)
         .fetch_all(db.pool())
         .await
         .map_err(db_err)
@@ -532,7 +532,7 @@ pub async fn delete_channels(db: &Database, ids: &[String]) -> Result<(), Servic
 ///
 /// Fails when the database read fails.
 pub async fn all_program_ids(db: &Database) -> Result<Vec<String>, ServiceError> {
-    sqlx::query_scalar(r#"SELECT "Id" FROM "FerrofinLiveTvPrograms""#)
+    sql::query_scalar(r#"SELECT "Id" FROM "FerrofinLiveTvPrograms""#)
         .fetch_all(db.pool())
         .await
         .map_err(db_err)
@@ -564,8 +564,8 @@ pub(crate) async fn programs_with_tag_values(
     ids: &[Uuid],
 ) -> Result<std::collections::HashSet<Uuid>, ServiceError> {
     let mut out = std::collections::HashSet::new();
-    for chunk in ferrofin_db::padded_in_chunks(ids) {
-        let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> = sqlx::QueryBuilder::new(
+    for chunk in ferrofin_db::padded_in_chunks(ids, db.backend().list_max()) {
+        let mut qb = sql::QueryBuilder::new(
             r#"SELECT DISTINCT m."ItemId" FROM "ItemValuesMap" m
                JOIN "ItemValues" v ON v."ItemValueId" = m."ItemValueId"
                WHERE v."Type" = "#,
@@ -594,10 +594,10 @@ pub(crate) async fn programs_with_tag_values(
 ///
 /// Fails when the database read fails.
 pub(crate) async fn channel_program_ids(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     channel_id: &str,
 ) -> Result<Vec<String>, ServiceError> {
-    sqlx::query_scalar(r#"SELECT "Id" FROM "FerrofinLiveTvPrograms" WHERE "ChannelId" = ?1"#)
+    sql::query_scalar(r#"SELECT "Id" FROM "FerrofinLiveTvPrograms" WHERE "ChannelId" = ?1"#)
         .bind(channel_id)
         .fetch_all(conn)
         .await
@@ -610,7 +610,7 @@ pub(crate) async fn channel_program_ids(
 ///
 /// Fails when the database write fails.
 pub(crate) async fn delete_programs_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     ids: &[String],
 ) -> Result<(), ServiceError> {
     for chunk in ids.chunks(ferrofin_db::BATCH_BIND_CHUNK) {
@@ -642,9 +642,8 @@ async fn delete_by_id(
 }
 
 /// The statement deleting the rows of `table` whose ids are `ids`.
-fn delete_by_id_statement(table: &'static str, ids: &[String]) -> sqlx::QueryBuilder<sqlx::Sqlite> {
-    let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> =
-        sqlx::QueryBuilder::new(format!(r#"DELETE FROM "{table}" WHERE "Id" IN ("#));
+fn delete_by_id_statement<'q>(table: &'static str, ids: &'q [String]) -> sql::QueryBuilder<'q> {
+    let mut qb = sql::QueryBuilder::new(format!(r#"DELETE FROM "{table}" WHERE "Id" IN ("#));
     let mut separated = qb.separated(", ");
     for id in ids {
         separated.push_bind(id);
@@ -677,7 +676,7 @@ pub async fn existing_config_id(
 ) -> Result<Option<String>, ServiceError> {
     // `table` is one of the two crate constants above, never caller input.
     let sql = format!(r#"SELECT "Id" FROM "{table}" WHERE "Id" = ?1 COLLATE NOCASE"#);
-    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+    sql::query_scalar(sql::AssertSqlSafe(sql))
         .bind(wanted)
         .fetch_optional(db.pool())
         .await
@@ -703,16 +702,16 @@ pub async fn store_listing_provider(
     path: &str,
     data: &str,
 ) -> Result<(), ServiceError> {
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     if let Some(stored) = renamed_from.filter(|stored| *stored != id) {
-        sqlx::query(r#"UPDATE "FerrofinLiveTvListingProviders" SET "Id" = ?1 WHERE "Id" = ?2"#)
+        sql::query(r#"UPDATE "FerrofinLiveTvListingProviders" SET "Id" = ?1 WHERE "Id" = ?2"#)
             .bind(id)
             .bind(stored)
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
     }
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "FerrofinLiveTvListingProviders" ("Id","Type","Path","Data") VALUES (?1,?2,?3,?4)
            ON CONFLICT("Id") DO UPDATE SET "Type"=excluded."Type","Path"=excluded."Path","Data"=excluded."Data""#,
     )
@@ -748,15 +747,15 @@ pub async fn store_tuner_host(
     tuner_type: &str,
     data: &str,
 ) -> Result<(), ServiceError> {
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     if let Some(stored) = renamed_from.filter(|stored| *stored != id) {
-        sqlx::query(r#"UPDATE "FerrofinLiveTvTunerHosts" SET "Id" = ?1 WHERE "Id" = ?2"#)
+        sql::query(r#"UPDATE "FerrofinLiveTvTunerHosts" SET "Id" = ?1 WHERE "Id" = ?2"#)
             .bind(id)
             .bind(stored)
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
-        sqlx::query(
+        sql::query(
             r#"UPDATE "FerrofinLiveTvChannels" SET "TunerHostId" = ?1 WHERE "TunerHostId" = ?2"#,
         )
         .bind(id)
@@ -765,7 +764,7 @@ pub async fn store_tuner_host(
         .await
         .map_err(db_err)?;
     }
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "FerrofinLiveTvTunerHosts" ("Id","Url","Type","Data") VALUES (?1,?2,?3,?4)
            ON CONFLICT("Id") DO UPDATE SET "Url"=excluded."Url","Type"=excluded."Type","Data"=excluded."Data""#,
     )
@@ -796,7 +795,7 @@ pub async fn channel_external_id(
     channel_id: Uuid,
 ) -> Result<Option<String>, ServiceError> {
     let external: Option<String> =
-        sqlx::query_scalar(r#"SELECT "ExternalId" FROM "FerrofinLiveTvChannels" WHERE "Id" = ?1"#)
+        sql::query_scalar(r#"SELECT "ExternalId" FROM "FerrofinLiveTvChannels" WHERE "Id" = ?1"#)
             .bind(guid_to_db(channel_id))
             .fetch_optional(db.pool())
             .await
@@ -814,12 +813,10 @@ pub async fn channel_external_id(
 ///
 /// Fails when the database read fails.
 pub async fn tuner_hosts_exist(db: &Database) -> Result<bool, ServiceError> {
-    let exists: i64 =
-        sqlx::query_scalar(r#"SELECT EXISTS(SELECT 1 FROM "FerrofinLiveTvTunerHosts")"#)
-            .fetch_one(db.pool())
-            .await
-            .map_err(db_err)?;
-    Ok(exists != 0)
+    sql::query_scalar(r#"SELECT EXISTS(SELECT 1 FROM "FerrofinLiveTvTunerHosts")"#)
+        .fetch_one(db.pool())
+        .await
+        .map_err(db_err)
 }
 
 /// The tuner stream URL and owning tuner-host id of one channel, or `None`
@@ -832,7 +829,7 @@ pub async fn channel_stream_source(
     db: &Database,
     id: Uuid,
 ) -> Result<Option<(crate::tuner_host::StoredChannel, String)>, ServiceError> {
-    let row = sqlx::query(
+    let row = sql::query(
         r#"SELECT "StreamUrl","TunerHostId","ExternalId","IsHd","VideoCodec","AudioCodec"
            FROM "FerrofinLiveTvChannels" WHERE "Id" = ?1"#,
     )
@@ -862,53 +859,41 @@ pub async fn channel_stream_source(
 #[allow(clippy::missing_errors_doc)] // test seeding helpers; every error is "the write failed"
 pub mod test_support {
     use super::{ChannelUserDataRow, Database, PROGRAM_SELECT, ProgramRow, db_err};
+    use ferrofin_db::sql;
+    use ferrofin_db::test_support::rows::sorted_rows;
+    use ferrofin_db::test_support::writes::{record_writes, take_writes};
     use ferrofin_traits::error::ServiceError;
+    use std::collections::BTreeMap;
 
     /// From now on, counts each programme row written to `BaseItems` (an
     /// insert, or an upsert that updates the stored row) and each
     /// `ItemValuesMap` link written or removed. Call it once per database.
-    pub async fn count_program_writes(db: &Database) -> Result<(), ServiceError> {
-        for statement in [
-            r#"CREATE TABLE "TestProgramWrites" ("Kind" TEXT, "Id" TEXT)"#,
-            r#"CREATE TRIGGER "TestProgramInserted" AFTER INSERT ON "BaseItems"
-               WHEN NEW."Type" = 'MediaBrowser.Controller.LiveTv.LiveTvProgram'
-               BEGIN INSERT INTO "TestProgramWrites" VALUES ('item', NEW."Id"); END"#,
-            r#"CREATE TRIGGER "TestProgramUpdated" AFTER UPDATE ON "BaseItems"
-               WHEN NEW."Type" = 'MediaBrowser.Controller.LiveTv.LiveTvProgram'
-               BEGIN INSERT INTO "TestProgramWrites" VALUES ('item', NEW."Id"); END"#,
-            r#"CREATE TRIGGER "TestValueLinked" AFTER INSERT ON "ItemValuesMap"
-               BEGIN INSERT INTO "TestProgramWrites" VALUES ('value', NEW."ItemId"); END"#,
-            r#"CREATE TRIGGER "TestValueUnlinked" AFTER DELETE ON "ItemValuesMap"
-               BEGIN INSERT INTO "TestProgramWrites" VALUES ('value', OLD."ItemId"); END"#,
+    pub async fn count_program_writes(db: &Database) {
+        let program = r#"NEW."Type" = 'MediaBrowser.Controller.LiveTv.LiveTvProgram'"#;
+        for (event, when) in [
+            (r#"INSERT ON "BaseItems""#, program),
+            (r#"UPDATE ON "BaseItems""#, program),
+            (r#"INSERT ON "ItemValuesMap""#, "TRUE"),
+            (r#"DELETE ON "ItemValuesMap""#, "TRUE"),
         ] {
-            sqlx::query(statement)
-                .execute(db.writer())
-                .await
-                .map_err(db_err)?;
+            record_writes(db, event, when, "NULL").await;
         }
-        Ok(())
     }
 
     /// The writes [`count_program_writes`] has counted since it started, or
     /// since the last call: `(programme rows, value links)`.
-    pub async fn take_program_writes(db: &Database) -> Result<(i64, i64), ServiceError> {
-        let counts = sqlx::query_as(
-            r#"SELECT COALESCE(SUM("Kind" = 'item'), 0), COALESCE(SUM("Kind" = 'value'), 0)
-               FROM "TestProgramWrites""#,
-        )
-        .fetch_one(db.pool())
-        .await
-        .map_err(db_err)?;
-        sqlx::query(r#"DELETE FROM "TestProgramWrites""#)
-            .execute(db.writer())
-            .await
-            .map_err(db_err)?;
-        Ok(counts)
+    pub async fn take_program_writes(db: &Database) -> (usize, usize) {
+        let writes = take_writes(db).await;
+        let links = writes
+            .iter()
+            .filter(|(event, _)| event.ends_with(r#""ItemValuesMap""#))
+            .count();
+        (writes.len() - links, links)
     }
 
     /// Every stored guide programme, channel-joined, in one read.
     pub async fn program_rows(db: &Database) -> Result<Vec<ProgramRow>, ServiceError> {
-        sqlx::query_as(PROGRAM_SELECT)
+        sql::query_as(PROGRAM_SELECT)
             .fetch_all(db.pool())
             .await
             .map_err(db_err)
@@ -948,22 +933,18 @@ pub mod test_support {
     /// The `EXPLAIN QUERY PLAN` details of `qb`'s statement, in plan order.
     pub async fn plan(
         db: &Database,
-        mut qb: sqlx::QueryBuilder<sqlx::Sqlite>,
+        qb: sql::QueryBuilder<'_>,
     ) -> Result<Vec<String>, ServiceError> {
-        use sqlx::Execute as _;
-        let mut query = qb.build();
-        let args = query
-            .take_arguments()
-            .map_err(|e| ServiceError::Backend(e.to_string()))?
-            .unwrap_or_default();
-        let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-        let rows = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+        let (sql, args) = qb.build().into_parts();
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        let rows = sql::QueryBuilder::with_arguments(sql, args)
+            .build()
             .fetch_all(db.pool())
             .await
             .map_err(db_err)?;
         Ok(rows
             .iter()
-            .map(|row| sqlx::Row::get::<String, _>(row, "detail"))
+            .map(|row| row.get::<String, _>("detail"))
             .collect())
     }
 
@@ -976,7 +957,7 @@ pub mod test_support {
         id: &str,
     ) -> Result<(), ServiceError> {
         let sql = format!(r#"UPDATE "{table}" SET "Data" = '{{' WHERE "Id" = ?1"#);
-        sqlx::query(sqlx::AssertSqlSafe(sql))
+        sql::query(sql::AssertSqlSafe(sql))
             .bind(id)
             .execute(db.writer())
             .await
@@ -986,7 +967,7 @@ pub mod test_support {
 
     /// Inserts the minimal `BaseItems` row `UserData`'s FK needs for an item id.
     pub async fn seed_base_item_stub(db: &Database, id_db: &str) -> Result<(), ServiceError> {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "BaseItems"
                ("Id","Type","IsFolder","IsInMixedFolder","IsLocked","IsMovie",
                 "IsRepeat","IsSeries","IsVirtualItem")
@@ -1005,7 +986,7 @@ pub mod test_support {
     pub async fn stored_channel_items(
         db: &Database,
     ) -> Result<Vec<(String, Option<String>, Option<String>)>, ServiceError> {
-        sqlx::query_as(
+        sql::query_as(
             r#"SELECT "Id","ParentId","TopParentId" FROM "BaseItems"
                WHERE "Type" = ?1 ORDER BY "Id""#,
         )
@@ -1018,7 +999,7 @@ pub mod test_support {
     /// Every channel item's `AncestorIds` rows as `(ItemId, ParentItemId)`,
     /// ordered.
     pub async fn channel_ancestors(db: &Database) -> Result<Vec<(String, String)>, ServiceError> {
-        sqlx::query_as(
+        sql::query_as(
             r#"SELECT a."ItemId", a."ParentItemId" FROM "AncestorIds" a
                JOIN "BaseItems" bi ON bi."Id" = a."ItemId"
                WHERE bi."Type" = ?1 ORDER BY 1, 2"#,
@@ -1039,7 +1020,7 @@ pub mod test_support {
     pub async fn stored_program_items(
         db: &Database,
     ) -> Result<Vec<(String, Option<String>, Option<String>, Option<String>)>, ServiceError> {
-        sqlx::query_as(
+        sql::query_as(
             r#"SELECT "Id","ParentId","TopParentId","PresentationUniqueKey" FROM "BaseItems"
                WHERE "Type" = ?1 ORDER BY "Id""#,
         )
@@ -1053,7 +1034,7 @@ pub mod test_support {
     pub async fn channel_logos(
         db: &Database,
     ) -> Result<Vec<(String, Option<String>)>, ServiceError> {
-        sqlx::query_as(r#"SELECT "Name", "ImageUrl" FROM "FerrofinLiveTvChannels" ORDER BY "Name""#)
+        sql::query_as(r#"SELECT "Name", "ImageUrl" FROM "FerrofinLiveTvChannels" ORDER BY "Name""#)
             .fetch_all(db.pool())
             .await
             .map_err(db_err)
@@ -1062,7 +1043,16 @@ pub mod test_support {
     /// Every stored image row as `(Path, DateModified)`, the date as its stored
     /// text, path-ordered.
     pub async fn image_rows(db: &Database) -> Result<Vec<(String, Option<String>)>, ServiceError> {
-        sqlx::query_as(r#"SELECT "Path", "DateModified" FROM "BaseItemImageInfos" ORDER BY "Path""#)
+        sql::query_as(r#"SELECT "Path", "DateModified" FROM "BaseItemImageInfos" ORDER BY "Path""#)
+            .fetch_all(db.pool())
+            .await
+            .map_err(db_err)
+    }
+
+    /// The names of the stored items of the type `kind`, ordered.
+    pub async fn item_names(db: &Database, kind: &str) -> Result<Vec<String>, ServiceError> {
+        sql::query_scalar(r#"SELECT "Name" FROM "BaseItems" WHERE "Type" = ?1 ORDER BY "Name""#)
+            .bind(kind)
             .fetch_all(db.pool())
             .await
             .map_err(db_err)
@@ -1071,7 +1061,7 @@ pub mod test_support {
     /// Every programme item's genre links as `(Id, genre)`, ordered — the
     /// `ItemValues` the guide refresh's mirror wrote for its airings.
     pub async fn program_genre_links(db: &Database) -> Result<Vec<(String, String)>, ServiceError> {
-        sqlx::query_as(
+        sql::query_as(
             r#"SELECT bi."Id", v."Value" FROM "ItemValuesMap" m
                JOIN "ItemValues" v ON v."ItemValueId" = m."ItemValueId"
                JOIN "BaseItems" bi ON bi."Id" = m."ItemId"
@@ -1094,7 +1084,7 @@ pub mod test_support {
         row: &ChannelUserDataRow,
         (play_count, played, last_played): (i32, bool, Option<&str>),
     ) -> Result<(), ServiceError> {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "UserData"
                ("ItemId","UserId","CustomDataKey","IsFavorite","Rating","PlayCount",
                 "PlaybackPositionTicks","Played","LastPlayedDate")
@@ -1119,7 +1109,7 @@ pub mod test_support {
         item_id_db: &str,
         user_id: &str,
     ) -> Result<(), ServiceError> {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "UserData"
                ("ItemId","UserId","CustomDataKey","IsFavorite","PlayCount",
                 "PlaybackPositionTicks","Played")
@@ -1141,7 +1131,7 @@ pub mod test_support {
         user_id: &str,
         key: &str,
     ) -> Result<Option<String>, ServiceError> {
-        sqlx::query_scalar(
+        sql::query_scalar(
             r#"SELECT "ItemId" FROM "UserData"
                WHERE "UserId" = ?1 AND "CustomDataKey" = ?2 AND "IsFavorite" = 1"#,
         )
@@ -1154,7 +1144,7 @@ pub mod test_support {
 
     /// Pins every channel's `DateCreated` to a sentinel value.
     pub async fn pin_channel_dates(db: &Database, value: &str) -> Result<(), ServiceError> {
-        sqlx::query(r#"UPDATE "FerrofinLiveTvChannels" SET "DateCreated" = ?1"#)
+        sql::query(r#"UPDATE "FerrofinLiveTvChannels" SET "DateCreated" = ?1"#)
             .bind(value)
             .execute(db.writer())
             .await
@@ -1165,7 +1155,7 @@ pub mod test_support {
     /// Pins every airing's `DateCreated` to a sentinel value, or to NULL (an
     /// airing stored before the column existed).
     pub async fn pin_program_dates(db: &Database, value: Option<&str>) -> Result<(), ServiceError> {
-        sqlx::query(r#"UPDATE "FerrofinLiveTvPrograms" SET "DateCreated" = ?1"#)
+        sql::query(r#"UPDATE "FerrofinLiveTvPrograms" SET "DateCreated" = ?1"#)
             .bind(value)
             .execute(db.writer())
             .await
@@ -1178,7 +1168,7 @@ pub mod test_support {
     pub async fn program_dates(
         db: &Database,
     ) -> Result<Vec<(String, String, Option<String>)>, ServiceError> {
-        sqlx::query_as(
+        sql::query_as(
             r#"SELECT p."Title", c."TvgId", p."DateCreated"
                FROM "FerrofinLiveTvPrograms" p
                JOIN "FerrofinLiveTvChannels" c ON c."Id" = p."ChannelId"
@@ -1189,18 +1179,40 @@ pub mod test_support {
         .map_err(db_err)
     }
 
-    /// The rows `conn` has inserted, updated or deleted since it opened
-    /// (`total_changes()`), so a test can tell what a statement wrote.
-    pub async fn total_changes(conn: &mut sqlx::SqliteConnection) -> Result<i64, ServiceError> {
-        sqlx::query_scalar("SELECT total_changes()")
-            .fetch_one(conn)
-            .await
-            .map_err(db_err)
+    /// Every column of every channel and of every airing.
+    pub async fn stored_rows(db: &Database) -> [Vec<BTreeMap<String, String>>; 2] {
+        [
+            sorted_rows(db, r#"SELECT * FROM "FerrofinLiveTvChannels""#).await,
+            sorted_rows(db, r#"SELECT * FROM "FerrofinLiveTvPrograms""#).await,
+        ]
+    }
+
+    /// Every airing's `(Title, Genres, CleanTitle, CleanGenres)`, on PostgreSQL.
+    pub async fn clean_columns(
+        db: &Database,
+    ) -> Result<Vec<(String, Option<String>, String, Option<String>)>, ServiceError> {
+        sql::query_as(
+            r#"SELECT "Title","Genres","CleanTitle","CleanGenres" FROM "FerrofinLiveTvPrograms""#,
+        )
+        .fetch_all(db.pool())
+        .await
+        .map_err(db_err)
+    }
+
+    /// Stores wrong values in every airing's clean columns, on PostgreSQL.
+    pub async fn spoil_clean_columns(db: &Database) -> Result<(), ServiceError> {
+        sql::query(
+            r#"UPDATE "FerrofinLiveTvPrograms" SET "CleanTitle" = 'x', "CleanGenres" = '["x"]'"#,
+        )
+        .execute(db.writer())
+        .await
+        .map_err(db_err)?;
+        Ok(())
     }
 
     /// Every channel's stored `DateCreated`.
     pub async fn channel_dates(db: &Database) -> Result<Vec<String>, ServiceError> {
-        sqlx::query_scalar(r#"SELECT "DateCreated" FROM "FerrofinLiveTvChannels""#)
+        sql::query_scalar(r#"SELECT "DateCreated" FROM "FerrofinLiveTvChannels""#)
             .fetch_all(db.pool())
             .await
             .map_err(db_err)
@@ -1208,7 +1220,7 @@ pub mod test_support {
 
     /// Every channel's stored id, in lineup order.
     pub async fn channel_ids(db: &Database) -> Result<Vec<String>, ServiceError> {
-        sqlx::query_scalar(r#"SELECT "Id" FROM "FerrofinLiveTvChannels" ORDER BY "SortIndex""#)
+        sql::query_scalar(r#"SELECT "Id" FROM "FerrofinLiveTvChannels" ORDER BY "SortIndex""#)
             .fetch_all(db.pool())
             .await
             .map_err(db_err)

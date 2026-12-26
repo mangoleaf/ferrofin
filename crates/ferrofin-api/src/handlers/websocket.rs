@@ -28,7 +28,8 @@
 //! and its `SessionEnded` activity entry is never written.
 //!
 //! The other way round, a session that ends (its device signed out) closes its
-//! sockets, so a revoked token's socket does not outlive it.
+//! sockets, so a revoked token's socket does not outlive it. An API key that is
+//! deleted closes the sockets opened with it.
 
 use std::time::Duration;
 
@@ -37,8 +38,10 @@ use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use ferrofin_model::secret::Secret;
 use ferrofin_traits::activity::ActivityManager;
 use ferrofin_traits::options::AuthorizationInfo;
+use ferrofin_traits::security::ApiKeyManager;
 use ferrofin_traits::session::{SessionEvent, SessionManager};
 use tokio::sync::{mpsc, oneshot};
 
@@ -111,11 +114,23 @@ const PUSH_QUEUE_DEPTH: usize = 256;
 ///
 /// 4 KiB is chosen because nothing a Jellyfin client sends over this socket is
 /// large: the inbound vocabulary is `KeepAlive` and the `*Start`/`*Stop`
-/// subscription messages, all well under 100 bytes. A larger inbound frame is
-/// still handled correctly — tungstenite reserves the frame's full length once
-/// the header is parsed and reads it across several passes — it just costs more
-/// than one read.
+/// subscription messages, all well under 100 bytes. A larger inbound frame, up
+/// to [`MAX_MESSAGE_BYTES`], is still handled correctly — tungstenite reserves
+/// the frame's full length once the header is parsed and reads it across several
+/// passes — it just costs more than one read.
 const READ_BUFFER_BYTES: usize = 4 * 1024;
+
+/// The largest message a client may send, in one frame or in several; a longer
+/// one closes the socket.
+///
+/// tungstenite's defaults, which axum inherits, are 64 MiB a message and 16 MiB
+/// a frame, and a message is held whole before it is parsed. What a client has
+/// any use for sending is under 100 bytes, and Jellyfin, which sets no limit,
+/// never answers a message of 64 KiB or more: `ReceiveAsync` flushes it into a
+/// `Pipe` that pauses at that size and is read only at the end of the message,
+/// so the socket hangs (measured on 12.4). Ferrofin's own number (owner,
+/// 2026-12-23), not a setting.
+const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 
 /// Registers the WebSocket routes (`/socket` + the legacy `/embywebsocket`).
 pub fn register(router: Router<AppState>) -> Router<AppState> {
@@ -153,6 +168,8 @@ async fn websocket_upgrade(
     let culture = ferrofin_util::current_culture::capture();
     let ui_culture = ferrofin_util::current_culture::ambient_ui_culture();
     ws.read_buffer_size(READ_BUFFER_BYTES)
+        .max_message_size(MAX_MESSAGE_BYTES)
+        .max_frame_size(MAX_MESSAGE_BYTES)
         .on_upgrade(move |socket| {
             ferrofin_util::current_culture::scope_with_ui(
                 culture,
@@ -345,7 +362,12 @@ enum Inbound {
 fn action_for(frame: Option<Result<Message, axum::Error>>) -> Action {
     match frame {
         Some(Ok(Message::Ping(payload))) => Action::Pong(payload),
-        Some(Ok(Message::Close(_)) | Err(_)) | None => Action::Stop,
+        Some(Ok(Message::Close(_))) | None => Action::Stop,
+        Some(Err(error)) => {
+            // A dropped connection, or a message over `MAX_MESSAGE_BYTES`.
+            tracing::debug!(%error, "websocket receive failed; closing");
+            Action::Stop
+        }
         Some(Ok(Message::Text(text))) => {
             parse_inbound(&text).map_or(Action::Ignore, Action::Inbound)
         }
@@ -542,6 +564,40 @@ pub fn close_all_sockets() {
     CLOSE_ALL.send_modify(|generation| *generation += 1);
 }
 
+/// The "an API key was deleted" generation: bumped by
+/// [`close_deleted_api_key_sockets`], watched by every API-key socket.
+/// Process-wide as [`CLOSE_ALL`] is; a socket looks its key up in its own
+/// server's keys.
+static API_KEY_DELETED: std::sync::LazyLock<tokio::sync::watch::Sender<u64>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(0).0);
+
+/// Closes every open WebSocket whose API key no longer exists. To be called
+/// once a key is deleted.
+pub(super) fn close_deleted_api_key_sockets() {
+    API_KEY_DELETED.send_modify(|generation| *generation += 1);
+}
+
+/// Returns once the API key `token` is gone: at once when it was deleted while
+/// the upgrade was under way. By the key and not by the session, which two keys
+/// of one name share. A failed lookup counts as gone, so that a deleted key
+/// never keeps its socket; the client of a valid one reconnects.
+async fn api_key_deleted(api_keys: &dyn ApiKeyManager, token: Option<&Secret>) {
+    let mut deletions = API_KEY_DELETED.subscribe();
+    loop {
+        match api_keys.get_api_keys().await {
+            Ok(keys) if keys.iter().any(|key| key.access_token.as_ref() == token) => {}
+            Ok(_) => return,
+            Err(error) => {
+                tracing::warn!(%error, "websocket API key could not be looked up");
+                return;
+            }
+        }
+        if deletions.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 /// Server drain: the ServerShuttingDown or ServerRestarting push was queued
 /// just before the close-all fired and `select!` is unordered, so flush
 /// whatever is queued first, then say goodbye properly so the client
@@ -560,13 +616,13 @@ async fn say_goodbye(
     let _ = send_frame(socket, Message::Close(None), overflowed).await;
 }
 
-/// Closes the socket of a session that ended, with the frame upstream sends
+/// Closes the socket of a session or API key that ended, with the frame upstream sends
 /// (`WebSocketConnection.DisposeAsyncCore`, whatever the reason). What is still
 /// queued for the client is dropped. A client that stopped reading cannot take
 /// the frame, so the wait for it ends after the timeout that makes a silent
 /// socket a lost one.
 async fn close_ended(socket: &mut WebSocket) {
-    tracing::info!("websocket session ended; closing");
+    tracing::info!("websocket session or API key ended; closing");
     let close = Message::Close(Some(CloseFrame {
         code: close_code::NORMAL,
         reason: "System Shutdown".into(),
@@ -575,8 +631,8 @@ async fn close_ended(socket: &mut WebSocket) {
 }
 
 /// Holds a WebSocket open: register the caller's push sink (if it has a session),
-/// serve it until the peer goes away or the session ends, and close cleanly,
-/// unregistering the sink.
+/// serve it until the peer goes away or the session or its API key ends, and
+/// close cleanly, unregistering the sink.
 #[tracing::instrument(
     name = "ws_session",
     skip_all,
@@ -614,6 +670,7 @@ async fn handle_socket(
     let ended = tokio::select! {
         biased;
         _ = session_ended, if registration.is_some() => true,
+        () = api_key_deleted(state.api_keys.as_ref(), info.token.as_ref()), if info.is_api_key => true,
         () = serve_socket(
             &mut socket, &state, caller.as_ref(), &mut rx, &overflowed, &mut close_all,
         ) => false,
@@ -633,7 +690,7 @@ async fn handle_socket(
 /// Serves one open socket until it is done with: answers pings, forwards
 /// server→client pushes and the subscribed streams, and watches the keep-alive.
 /// [`handle_socket`] drops this future, blocked write included, when the
-/// session ends.
+/// session or the API key ends.
 async fn serve_socket(
     socket: &mut WebSocket,
     state: &AppState,
@@ -1372,13 +1429,70 @@ mod tests {
     use super::{
         Action, DEFAULT_STREAM_MILLIS, Inbound, KEEPALIVE_FORCE_AFTER_SECS, KEEPALIVE_LOST_SECS,
         KEEPALIVE_SECS, KeepAlive, PUSH_QUEUE_DEPTH, SessionEvent, SocketCaller, Streams, Wake,
-        action_for, drain, force_keep_alive_message, keep_alive_ack, keep_alive_action,
-        may_subscribe, parse_inbound, push_sink, session_event_forces, should_send, visible_tasks,
+        action_for, api_key_deleted, close_deleted_api_key_sockets, drain,
+        force_keep_alive_message, keep_alive_ack, keep_alive_action, may_subscribe, parse_inbound,
+        push_sink, session_event_forces, should_send, visible_tasks,
     };
     use crate::test_support::{FakeActivity, FakeSessions};
     use axum::extract::ws::Message;
+    use ferrofin_model::secret::Secret;
+    use ferrofin_model::security::AuthenticationInfo;
+    use ferrofin_traits::error::ServiceError;
+    use ferrofin_traits::security::ApiKeyManager;
+    use futures_util::FutureExt as _;
+    use std::sync::Mutex;
     use std::time::Duration;
     use tokio::sync::mpsc;
+
+    /// The keys a server has, or `None` when they cannot be read.
+    struct Keys(Mutex<Option<Vec<&'static str>>>);
+
+    #[async_trait::async_trait]
+    impl ApiKeyManager for Keys {
+        async fn get_api_keys(&self) -> Result<Vec<AuthenticationInfo>, ServiceError> {
+            let keys = self.0.lock().unwrap().clone();
+            let info = |key: &str| AuthenticationInfo {
+                app_name: Some("automation".to_owned()),
+                access_token: Some(key.into()),
+                ..AuthenticationInfo::default()
+            };
+            keys.map(|keys| keys.into_iter().map(info).collect())
+                .ok_or_else(|| ServiceError::backend("the keys cannot be read"))
+        }
+        async fn create_api_key(&self, _name: &str) -> Result<(), ServiceError> {
+            unimplemented!("fake")
+        }
+        async fn delete_api_key(&self, _access_token: &str) -> Result<(), ServiceError> {
+            unimplemented!("fake")
+        }
+    }
+
+    /// A socket ends with its own key, not with another of the same name, and
+    /// at once when the key went before the socket looked: during its upgrade.
+    #[tokio::test]
+    async fn an_api_key_socket_ends_with_its_key() {
+        let keys = Keys(Mutex::new(Some(vec!["other", "own"])));
+        let set = |left: Option<Vec<&'static str>>| {
+            *keys.0.lock().unwrap() = left;
+            close_deleted_api_key_sockets();
+        };
+        let own = Secret::from("own");
+        let mut ended = std::pin::pin!(api_key_deleted(&keys, Some(&own)));
+        assert!(ended.as_mut().now_or_never().is_none(), "the key exists");
+        set(Some(vec!["own"]));
+        assert!(ended.as_mut().now_or_never().is_none(), "another key went");
+        set(Some(Vec::new()));
+        assert!(ended.as_mut().now_or_never().is_some(), "its key went");
+
+        let late = api_key_deleted(&keys, Some(&own)).now_or_never();
+        assert!(late.is_some(), "deleted during the upgrade");
+        set(None);
+        let unread = api_key_deleted(&keys, Some(&own)).now_or_never();
+        assert!(
+            unread.is_some(),
+            "a key that cannot be looked up is not trusted"
+        );
+    }
 
     /// A subscription keeps the period the client asked for, however small:
     /// upstream's `IntervalMs` has no floor (`event_stream`, which every

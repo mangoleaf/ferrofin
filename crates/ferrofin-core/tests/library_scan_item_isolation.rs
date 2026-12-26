@@ -22,6 +22,9 @@ use ferrofin_core::{
     FerrofinVirtualFolderManager, LibraryScanner, LocalizationManager, ScanOutcome,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
+use ferrofin_db::test_support::test_db;
+use ferrofin_db::test_support::writes::{allow_writes, refuse_writes};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -41,6 +44,7 @@ struct Fixture {
     db: Database,
     shows: PathBuf,
     movies: PathBuf,
+    libraries: Arc<dyn VirtualFolderManager>,
     scanner: LibraryScanner,
     notifier: Arc<LibraryChangedNotifier>,
     changes: Arc<Mutex<Vec<serde_json::Value>>>,
@@ -58,30 +62,14 @@ impl Fixture {
         let movies = tmp.path().join("movies");
         std::fs::create_dir_all(&shows).expect("shows");
         std::fs::create_dir_all(&movies).expect("movies");
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrate");
+        let db = test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
                 .with_item_store(persistence.clone()),
         );
-        for (name, kind, path) in [
-            ("Shows", CollectionTypeOptions::tvshows, &shows),
-            ("Movies", CollectionTypeOptions::movies, &movies),
-        ] {
-            vf.add_virtual_folder(
-                name,
-                Some(kind),
-                &LibraryOptions {
-                    path_infos: vec![MediaPathInfo {
-                        path: path.to_string_lossy().into_owned(),
-                    }],
-                    ..LibraryOptions::default()
-                },
-            )
-            .await
-            .expect("add library");
-        }
+        add_library(&vf, "Shows", CollectionTypeOptions::tvshows, &shows).await;
+        add_library(&vf, "Movies", CollectionTypeOptions::movies, &movies).await;
         let items: Arc<dyn ItemRepository> = Arc::new(FerrofinItemRepository::new(
             db.clone(),
             Arc::new(ItemTypeLookup::new()),
@@ -109,7 +97,8 @@ impl Fixture {
             Arc::clone(&events) as Arc<dyn EventManager>,
             std::time::Duration::from_secs(3600),
         ));
-        let scanner = LibraryScanner::new(vf, Arc::new(FerrofinFileSystem::new()), persistence)
+        let files = Arc::new(FerrofinFileSystem::new());
+        let scanner = LibraryScanner::new(Arc::clone(&vf), files, persistence)
             .with_items(items)
             .with_localization(Arc::new(LocalizationManager::new("US")))
             .with_rating_resolver(visibility)
@@ -121,6 +110,7 @@ impl Fixture {
             db,
             shows,
             movies,
+            libraries: vf,
             scanner,
             notifier,
             changes,
@@ -164,10 +154,37 @@ impl Fixture {
     }
 
     async fn run(&self, sql: &str) {
-        sqlx::query(sqlx::AssertSqlSafe(sql))
+        sql::query(sql::AssertSqlSafe(sql))
             .execute(self.db.pool())
             .await
             .unwrap_or_else(|err| panic!("{sql}: {err}"));
+    }
+
+    /// The libraries recorded as gone over by this build.
+    async fn recorded(&self) -> Vec<String> {
+        sql::query_scalar(
+            r#"SELECT b."Name" FROM "BaseItems" b JOIN "FerrofinMeta" m
+                 ON m."Key" = 'library_scanned_by:' || b."Id" ORDER BY b."Name""#,
+        )
+        .fetch_all(self.db.pool())
+        .await
+        .expect("recorded")
+    }
+
+    /// Leaves the rows as an older build does, which recorded no scan.
+    async fn forget_the_scans(&self) {
+        self.run(r#"DELETE FROM "FerrofinMeta" WHERE "Key" LIKE 'library_scanned_by:%'"#)
+            .await;
+    }
+
+    /// Makes the next scans refresh the row named `name`, and fail to.
+    async fn refuse_to_save(&self, name: &str) {
+        self.run(&format!(
+            r#"UPDATE "BaseItems" SET "DateLastRefreshed" = NULL WHERE "Name" = '{name}'"#
+        ))
+        .await;
+        let stored = format!(r#"OLD."Name" = '{name}'"#);
+        refuse_writes(&self.db, r#"UPDATE ON "BaseItems""#, &stored).await;
     }
 
     /// A stored value the row decoder rejects, on the `kind` row of the
@@ -187,7 +204,7 @@ impl Fixture {
     }
 
     async fn refreshed(&self, path: &Path) -> Option<String> {
-        sqlx::query_scalar(r#"SELECT "DateLastRefreshed" FROM "BaseItems" WHERE "Path" = ?1"#)
+        sql::query_scalar(r#"SELECT "DateLastRefreshed" FROM "BaseItems" WHERE "Path" = ?1"#)
             .bind(path.to_string_lossy().into_owned())
             .fetch_one(self.db.pool())
             .await
@@ -195,7 +212,7 @@ impl Fixture {
     }
 
     async fn rating_score(&self, path: &Path) -> Option<i64> {
-        sqlx::query_scalar(
+        sql::query_scalar(
             r#"SELECT "InheritedParentalRatingValue" FROM "BaseItems" WHERE "Path" = ?1"#,
         )
         .bind(path.to_string_lossy().into_owned())
@@ -207,7 +224,7 @@ impl Fixture {
     /// `(Name, SeriesName, SeasonName)` of the row at `path`, without decoding
     /// the rest of it.
     async fn names(&self, path: &Path) -> Option<(String, Option<String>, Option<String>)> {
-        sqlx::query_as(
+        sql::query_as(
             r#"SELECT "Name", "SeriesName", "SeasonName" FROM "BaseItems" WHERE "Path" = ?1"#,
         )
         .bind(path.to_string_lossy().into_owned())
@@ -215,6 +232,24 @@ impl Fixture {
         .await
         .expect("names")
     }
+}
+
+async fn add_library(
+    libraries: &Arc<dyn VirtualFolderManager>,
+    name: &str,
+    kind: CollectionTypeOptions,
+    path: &Path,
+) {
+    let options = LibraryOptions {
+        path_infos: vec![MediaPathInfo {
+            path: path.to_string_lossy().into_owned(),
+        }],
+        ..LibraryOptions::default()
+    };
+    libraries
+        .add_virtual_folder(name, Some(kind), &options)
+        .await
+        .expect("add library");
 }
 
 fn movie_id(path: &Path) -> String {
@@ -298,7 +333,7 @@ async fn children_of_an_undecodable_series_keep_its_stored_key() {
     fx.scanner.scan_all().await.expect("rescan");
 
     for path in [&episode, &new_episode] {
-        let key: Option<String> = sqlx::query_scalar(
+        let key: Option<String> = sql::query_scalar(
             r#"SELECT "SeriesPresentationUniqueKey" FROM "BaseItems" WHERE "Path" = ?1"#,
         )
         .bind(path.to_string_lossy().into_owned())
@@ -340,7 +375,7 @@ async fn a_child_of_an_undecodable_series_is_still_rated() {
 
     fx.scanner.scan_all().await.expect("rescan");
 
-    let (rating, score): (Option<String>, Option<i64>) = sqlx::query_as(
+    let (rating, score): (Option<String>, Option<i64>) = sql::query_as(
         r#"SELECT "OfficialRating", "InheritedParentalRatingValue" FROM "BaseItems"
            WHERE "Path" = ?1"#,
     )
@@ -577,7 +612,7 @@ async fn children_of_an_undecodable_parent_get_remote_metadata(#[case] kind: &st
     );
     for path in &new_episodes {
         let overview: Option<String> =
-            sqlx::query_scalar(r#"SELECT "Overview" FROM "BaseItems" WHERE "Path" = ?1"#)
+            sql::query_scalar(r#"SELECT "Overview" FROM "BaseItems" WHERE "Path" = ?1"#)
                 .bind(path.to_string_lossy().into_owned())
                 .fetch_one(fx.db.pool())
                 .await
@@ -618,7 +653,7 @@ async fn a_season_of_an_undecodable_series_is_refreshed() {
         fx.refreshed(&season).await.is_some(),
         "the season is stamped"
     );
-    let dates: (Option<String>, Option<i64>) = sqlx::query_as(
+    let dates: (Option<String>, Option<i64>) = sql::query_as(
         r#"SELECT substr("PremiereDate", 1, 10), "ProductionYear" FROM "BaseItems"
            WHERE "Path" = ?1"#,
     )
@@ -654,10 +689,10 @@ async fn a_failed_save_skips_only_that_item() {
     let doomed = fx.movie("Doomed");
     fx.scanner.scan_all().await.expect("first scan");
     fx.added().await;
-    fx.run(
-        r#"CREATE TRIGGER "refuse_broken" BEFORE INSERT ON "BaseItems"
-           WHEN NEW."Name" = 'Broken'
-           BEGIN SELECT RAISE(ABORT, 'refused'); END"#,
+    refuse_writes(
+        &fx.db,
+        r#"INSERT ON "BaseItems""#,
+        r#"NEW."Name" = 'Broken'"#,
     )
     .await;
     let broken = fx.movie("Broken");
@@ -680,7 +715,7 @@ async fn a_failed_save_skips_only_that_item() {
     assert!(fx.names(&doomed).await.is_none(), "the prune ran");
     assert_eq!(fx.added().await, vec![movie_id(&later)]);
 
-    fx.run(r#"DROP TRIGGER "refuse_broken""#).await;
+    allow_writes(&fx.db).await;
     let retry = fx.scanner.scan_all().await.expect("retry");
     assert_eq!(retry.created, 1, "the next scan creates it");
     assert_eq!(retry.skipped, 0);
@@ -715,12 +750,14 @@ async fn a_failure_after_the_row_is_saved_leaves_the_item_to_retry(#[case] new: 
             "the row starts stamped"
         );
     }
-    fx.run(&format!(
-        r#"CREATE TRIGGER "refuse_closure" BEFORE INSERT ON "AncestorIds"
-           WHEN NEW."ItemId" = (SELECT "Id" FROM "BaseItems" WHERE "Path" = '{}')
-           BEGIN SELECT RAISE(ABORT, 'refused'); END"#,
-        failing.to_string_lossy()
-    ))
+    refuse_writes(
+        &fx.db,
+        r#"INSERT ON "AncestorIds""#,
+        &format!(
+            r#"NEW."ItemId" = (SELECT "Id" FROM "BaseItems" WHERE "Path" = '{}')"#,
+            failing.to_string_lossy()
+        ),
+    )
     .await;
 
     let rescan = fx.scanner.scan_all().await.expect("rescan");
@@ -738,12 +775,12 @@ async fn a_failure_after_the_row_is_saved_leaves_the_item_to_retry(#[case] new: 
         }
     );
 
-    fx.run(r#"DROP TRIGGER "refuse_closure""#).await;
+    allow_writes(&fx.db).await;
     let retry = fx.scanner.scan_all().await.expect("retry");
     assert_eq!(retry.skipped, 0);
     assert_eq!(retry.updated, 1, "the next scan finishes it");
     assert!(fx.refreshed(&failing).await.is_some(), "stamped now");
-    let closure: i64 = sqlx::query_scalar(
+    let closure: i64 = sql::query_scalar(
         r#"SELECT COUNT(*) FROM "AncestorIds" WHERE "ItemId" =
            (SELECT "Id" FROM "BaseItems" WHERE "Path" = ?1)"#,
     )
@@ -772,10 +809,10 @@ async fn children_of_a_series_that_failed_to_save_keep_its_stored_key() {
            WHERE "Type" LIKE '%.Season' OR "Type" LIKE '%.Episode'"#,
     )
     .await;
-    fx.run(
-        r#"CREATE TRIGGER "refuse_series" BEFORE UPDATE ON "BaseItems"
-           WHEN OLD."Type" LIKE '%.Series'
-           BEGIN SELECT RAISE(ABORT, 'refused'); END"#,
+    refuse_writes(
+        &fx.db,
+        r#"UPDATE ON "BaseItems""#,
+        r#"OLD."Type" LIKE '%.Series'"#,
     )
     .await;
     let new_episode = fx.episode("Show", 2);
@@ -783,7 +820,7 @@ async fn children_of_a_series_that_failed_to_save_keep_its_stored_key() {
     let rescan = fx.scanner.scan_all().await.expect("rescan");
 
     assert_eq!(rescan.skipped, 1);
-    let key: Option<String> = sqlx::query_scalar(
+    let key: Option<String> = sql::query_scalar(
         r#"SELECT "SeriesPresentationUniqueKey" FROM "BaseItems" WHERE "Path" = ?1"#,
     )
     .bind(new_episode.to_string_lossy().into_owned())
@@ -806,10 +843,10 @@ async fn a_save_that_fails_after_writing_the_row_leaves_it_to_retry() {
         .await;
     fx.run(r#"UPDATE "BaseItems" SET "SeriesName" = 'Stale' WHERE "Type" LIKE '%.Season'"#)
         .await;
-    fx.run(
-        r#"CREATE TRIGGER "refuse_name" BEFORE UPDATE OF "SeriesName" ON "BaseItems"
-           WHEN OLD."Type" LIKE '%.Season'
-           BEGIN SELECT RAISE(ABORT, 'refused'); END"#,
+    refuse_writes(
+        &fx.db,
+        r#"UPDATE OF "SeriesName" ON "BaseItems""#,
+        r#"OLD."Type" LIKE '%.Season'"#,
     )
     .await;
 
@@ -818,41 +855,99 @@ async fn a_save_that_fails_after_writing_the_row_leaves_it_to_retry() {
     assert!(rescan.skipped > 0);
     assert_eq!(fx.refreshed(&series).await, None, "no stamp");
 
-    fx.run(r#"DROP TRIGGER "refuse_name""#).await;
+    allow_writes(&fx.db).await;
     let retry = fx.scanner.scan_all().await.expect("retry");
     assert_eq!(retry.skipped, 0);
     assert!(fx.refreshed(&series).await.is_some(), "stamped now");
 }
 
-// A scan that skipped an item did not write its row, so no library counts as
-// gone over by this build, which is what lets a delete remove files there.
+// A library counts as gone over by this build, which is what lets a delete
+// remove files there, unless the scan skipped a row of it that was stored
+// before: an older build may have written that one. An item the database never
+// takes has no row and holds nothing back, nor does one of another library.
 #[tokio::test]
-async fn a_scan_that_skipped_an_item_does_not_record_the_library() {
+async fn only_a_skipped_row_keeps_its_library_from_being_recorded() {
     let fx = Fixture::new().await;
-    fx.run(
-        r#"CREATE TRIGGER "refuse_broken" BEFORE INSERT ON "BaseItems"
-           WHEN NEW."Name" = 'Broken'
-           BEGIN SELECT RAISE(ABORT, 'refused'); END"#,
+    refuse_writes(
+        &fx.db,
+        r#"INSERT ON "BaseItems""#,
+        r#"NEW."Name" = 'Broken'"#,
     )
     .await;
     fx.movie("Broken");
-    let recorded = || async {
-        sqlx::query_scalar::<_, i64>(
-            r#"SELECT COUNT(*) FROM "FerrofinMeta" WHERE "Key" LIKE 'library_scanned_by:%'"#,
-        )
-        .fetch_one(fx.db.pool())
-        .await
-        .expect("recorded")
-    };
+    fx.movie("Stored");
+    fx.episode("Broken", 1);
 
-    let scan = fx.scanner.scan_all().await.expect("scan");
+    for scan in ["first", "second"] {
+        let outcome = fx.scanner.scan_all().await.expect(scan);
+        assert_eq!(outcome.skipped, 4, "a movie, a series and its children");
+        assert_eq!(fx.recorded().await, ["Movies", "Shows"], "{scan}");
+    }
 
-    assert_eq!(scan.skipped, 1);
-    assert_eq!(recorded().await, 0);
+    // A stored row the scan cannot write now, in a library recorded before: the
+    // record stays, and on purpose. It says that a scan of this layout
+    // generation wrote every row of the library once, this one too.
+    fx.refuse_to_save("Stored").await;
+    let outcome = fx.scanner.scan_all().await.expect("a scan of its own rows");
+    assert_eq!(outcome.skipped, 5);
+    assert_eq!(fx.recorded().await, ["Movies", "Shows"]);
 
-    fx.run(r#"DROP TRIGGER "refuse_broken""#).await;
+    fx.forget_the_scans().await;
+    let outcome = fx.scanner.scan_all().await.expect("a scan of old rows");
+    assert_eq!(outcome.skipped, 5);
+    assert_eq!(fx.recorded().await, ["Shows"]);
+
+    allow_writes(&fx.db).await;
     fx.scanner.scan_all().await.expect("retry");
-    assert_eq!(recorded().await, 2, "both libraries");
+    assert_eq!(fx.recorded().await, ["Movies", "Shows"]);
+}
+
+// One library's folder may lie inside another's, and the scan refreshes an item
+// in both once. Either library may be removed later, so a row it skipped keeps
+// both from being recorded.
+#[tokio::test]
+async fn a_skipped_row_in_two_libraries_keeps_both_from_being_recorded() {
+    let fx = Fixture::new().await;
+    let kids = fx.movies.join("Kids");
+    let film = kids.join("Film (2001)").join("Film (2001).mkv");
+    Fixture::write(&film, "");
+    add_library(&fx.libraries, "Kids", CollectionTypeOptions::movies, &kids).await;
+    fx.scanner.scan_all().await.expect("first scan");
+    assert_eq!(fx.recorded().await, ["Kids", "Movies", "Shows"]);
+
+    fx.forget_the_scans().await;
+    let (name, ..) = fx.names(&film).await.expect("stored");
+    fx.refuse_to_save(&name).await;
+    let outcome = fx.scanner.scan_all().await.expect("a scan of old rows");
+    assert_eq!(outcome.skipped, 1);
+    assert_eq!(fx.recorded().await, ["Shows"]);
+}
+
+// A stored episode is skipped with the new season it belongs to, and it is what
+// keeps its library from being recorded: the season has no row.
+#[tokio::test]
+async fn a_row_skipped_with_its_new_parent_keeps_its_library_from_being_recorded() {
+    let fx = Fixture::new().await;
+    fx.episode("Show", 1);
+    fx.scanner.scan_all().await.expect("first scan");
+    fx.forget_the_scans().await;
+    for change in [
+        r#"UPDATE "BaseItems" SET "ParentId" = "SeriesId", "SeasonId" = NULL
+           WHERE "Type" LIKE '%.Episode'"#,
+        r#"DELETE FROM "BaseItems" WHERE "Type" LIKE '%.Season'"#,
+    ] {
+        fx.run(change).await;
+    }
+    refuse_writes(
+        &fx.db,
+        r#"INSERT ON "BaseItems""#,
+        r#"NEW."Type" LIKE '%.Season'"#,
+    )
+    .await;
+
+    let outcome = fx.scanner.scan_all().await.expect("a scan of old rows");
+    assert_eq!(outcome.skipped, 2, "the season and its episode");
+    assert_eq!(fx.recorded().await, ["Movies"]);
 }
 
 // A new series that cannot be saved leaves nothing for its seasons and episodes
@@ -863,10 +958,10 @@ async fn a_scan_that_skipped_an_item_does_not_record_the_library() {
 async fn a_new_series_that_fails_takes_its_children_along() {
     let fx = Fixture::new().await;
     fx.scanner.scan_all().await.expect("first scan");
-    fx.run(
-        r#"CREATE TRIGGER "refuse_broken" BEFORE INSERT ON "BaseItems"
-           WHEN NEW."Name" = 'Broken'
-           BEGIN SELECT RAISE(ABORT, 'refused'); END"#,
+    refuse_writes(
+        &fx.db,
+        r#"INSERT ON "BaseItems""#,
+        r#"NEW."Name" = 'Broken'"#,
     )
     .await;
     let child = fx.episode("Broken", 1);
@@ -878,7 +973,7 @@ async fn a_new_series_that_fails_takes_its_children_along() {
     assert!(fx.names(&child).await.is_none(), "no orphan");
     assert!(fx.names(&later).await.is_some(), "the walk went on");
 
-    fx.run(r#"DROP TRIGGER "refuse_broken""#).await;
+    allow_writes(&fx.db).await;
     let retry = fx.scanner.scan_all().await.expect("retry");
     assert_eq!(retry.created, 3);
     assert_eq!(retry.skipped, 0);
@@ -906,10 +1001,10 @@ async fn an_item_refresh_ends_with_its_items_failure() {
         image_refresh_mode: MetadataRefreshMode::None,
         ..MetadataRefreshOptions::default()
     };
-    fx.run(
-        r#"CREATE TRIGGER "refuse_stored" BEFORE UPDATE OF "Name" ON "BaseItems"
-           WHEN OLD."Name" = 'Stored'
-           BEGIN SELECT RAISE(ABORT, 'refused'); END"#,
+    refuse_writes(
+        &fx.db,
+        r#"UPDATE OF "Name" ON "BaseItems""#,
+        r#"OLD."Name" = 'Stored'"#,
     )
     .await;
 
@@ -938,10 +1033,10 @@ async fn an_item_refresh_ends_with_its_items_failure() {
 
     // The refresh of a new item whose new parent cannot be saved applied
     // nothing either, though the item itself never ran.
-    fx.run(
-        r#"CREATE TRIGGER "refuse_series" BEFORE INSERT ON "BaseItems"
-           WHEN NEW."Type" LIKE '%.Series'
-           BEGIN SELECT RAISE(ABORT, 'refused'); END"#,
+    refuse_writes(
+        &fx.db,
+        r#"INSERT ON "BaseItems""#,
+        r#"NEW."Type" LIKE '%.Series'"#,
     )
     .await;
     let episode = fx.episode("New", 1);
@@ -990,10 +1085,10 @@ async fn a_folder_refresh_ends_with_the_folders_own_failure() {
     let series = fx.shows.join("Show");
     fx.scanner.scan_all().await.expect("first scan");
     let (options, none) = identify_options();
-    fx.run(
-        r#"CREATE TRIGGER "refuse_series" BEFORE UPDATE OF "Name" ON "BaseItems"
-           WHEN OLD."Type" LIKE '%.Series'
-           BEGIN SELECT RAISE(ABORT, 'refused'); END"#,
+    refuse_writes(
+        &fx.db,
+        r#"UPDATE OF "Name" ON "BaseItems""#,
+        r#"OLD."Type" LIKE '%.Series'"#,
     )
     .await;
 
@@ -1032,10 +1127,10 @@ async fn a_watcher_scan_skips_a_failed_item_at_its_root() {
     let series = fx.shows.join("Show");
     fx.scanner.scan_all().await.expect("first scan");
     let (options, none) = identify_options();
-    fx.run(
-        r#"CREATE TRIGGER "refuse_series" BEFORE UPDATE OF "Name" ON "BaseItems"
-           WHEN OLD."Type" LIKE '%.Series'
-           BEGIN SELECT RAISE(ABORT, 'refused'); END"#,
+    refuse_writes(
+        &fx.db,
+        r#"UPDATE OF "Name" ON "BaseItems""#,
+        r#"OLD."Type" LIKE '%.Series'"#,
     )
     .await;
 
@@ -1067,12 +1162,11 @@ async fn a_refresh_survives_an_owned_parts_failure() {
     fx.scanner.scan_all().await.expect("first scan");
     assert!(fx.names(&second).await.is_some(), "the part has a row");
     let (options, none) = identify_options();
-    fx.run(&format!(
-        r#"CREATE TRIGGER "refuse_part" BEFORE UPDATE OF "Name" ON "BaseItems"
-           WHEN OLD."Path" = '{}'
-           BEGIN SELECT RAISE(ABORT, 'refused'); END"#,
-        second.to_string_lossy()
-    ))
+    refuse_writes(
+        &fx.db,
+        r#"UPDATE OF "Name" ON "BaseItems""#,
+        &format!(r#"OLD."Path" = '{}'"#, second.to_string_lossy()),
+    )
     .await;
 
     let refreshed = fx
@@ -1099,10 +1193,10 @@ async fn a_stopped_refresh_answers_as_stopped_over_a_failure() {
     let series = fx.shows.join("Show");
     fx.scanner.scan_all().await.expect("first scan");
     let (options, none) = identify_options();
-    fx.run(
-        r#"CREATE TRIGGER "refuse_series" BEFORE UPDATE OF "Name" ON "BaseItems"
-           WHEN OLD."Type" LIKE '%.Series'
-           BEGIN SELECT RAISE(ABORT, 'refused'); END"#,
+    refuse_writes(
+        &fx.db,
+        r#"UPDATE OF "Name" ON "BaseItems""#,
+        r#"OLD."Type" LIKE '%.Series'"#,
     )
     .await;
     let cancel = Arc::new(ScanCancel::new());

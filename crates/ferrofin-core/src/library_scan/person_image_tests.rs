@@ -67,9 +67,7 @@ impl Fixture {
     async fn new() -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         // A file database: an in-memory one reads through its writer too.
-        let url = format!("sqlite://{}", tmp.path().join("people.db").display());
-        let db = Database::connect(&url).await.expect("connect");
-        db.run_migrations().await.expect("migrations apply");
+        let db = ferrofin_db::test_support::file_db(&tmp.path().join("people.db")).await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let items = FerrofinItemRepository::new(db.clone(), Arc::new(ItemTypeLookup::new()));
 
@@ -176,11 +174,7 @@ async fn a_person_with_a_primary_takes_no_writer_and_is_left_as_it_is() {
 
     // The next item crediting the same person: it must finish while another
     // writer holds the database.
-    let held =
-        f.db.writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .expect("hold the writer");
+    let held = f.db.writer().begin_write().await.expect("hold the writer");
     tokio::time::timeout(NO_WAIT, f.enrich())
         .await
         .expect("a person with a Primary waited for the writer");
