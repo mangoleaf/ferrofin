@@ -1748,8 +1748,9 @@ pub fn prevent_hls_audio_copy(state: &EncodingJobInfo, encoding_options: &Encodi
 /// (a `pan=stereo|…` expression from the upstream filter table), then boosts
 /// the volume by `DownMixAudioBoost` (default `2` — a plain downmix roughly
 /// halves perceived loudness, so Jellyfin doubles it back). The `asetpts`
-/// branch is skipped — it only fires when timestamps are *not* copied, and
-/// segmented (HLS) transcodes always copy them.
+/// branch is skipped: it fires only beside a text subtitle burned into a
+/// progressive video that does *not* copy timestamps, with the `setpts` that
+/// breaks that video (gl-2270).
 ///
 /// Returns the comma-separated filter chain (e.g.
 /// `"pan=stereo|…,volume=2"`), or `None` when no filters are needed.
@@ -1813,6 +1814,30 @@ pub fn needs_external_subtitle_muxing(state: &EncodingJobInfo) -> bool {
 /// The first ffmpeg with the `-isync` input option, which offsets an input's
 /// timestamps onto another input's clock. Introduced in FFmpeg 5.1.
 const MIN_FFMPEG_INPUT_SYNC: FfmpegVersion = FfmpegVersion::new(5, 1);
+
+/// Whether a job that copies timestamps counts them from the media file's start
+/// (`-start_at_zero`) rather than keep the file's absolute ones.
+///
+/// Port of `GetProgressiveVideoArguments`: always for a copied video, and for a
+/// re-encoded one unless its subtitle is an external graphical one, whatever
+/// its delivery. `-start_at_zero` moves each input back by its own start time,
+/// and a bitmap file's is its first cue.
+///
+/// Divergence: a copied video that embeds such a file keeps absolute timestamps
+/// too on an ffmpeg without `-isync` (before 5.1), where the subtitle would
+/// come early by its first cue's time, as upstream's does on every version
+/// (9.0.2, cues at 3.5, 10.5 and 20.5 s came out at 0, 7 and 17 s).
+#[must_use]
+pub fn starts_at_zero(state: &EncodingJobInfo, ffmpeg_version: Option<FfmpegVersion>) -> bool {
+    let bitmap_file = state
+        .subtitle_stream
+        .as_ref()
+        .is_some_and(|sub| sub.is_external && !sub.is_text_subtitle_stream());
+    !bitmap_file
+        || (EncodingJobInfo::is_copy_codec(state.output_video_codec.as_deref())
+            && (ffmpeg_version.is_some_and(|version| version >= MIN_FFMPEG_INPUT_SYNC)
+                || !needs_external_subtitle_muxing(state)))
+}
 
 /// The inputs that follow the media file on the command line, as argv tokens:
 /// the external subtitle [`needs_external_subtitle_muxing`] names (input 1),
@@ -1885,11 +1910,14 @@ const MIN_FFMPEG_INPUT_SYNC: FfmpegVersion = FfmpegVersion::new(5, 1);
 /// the owner's choice. The absolute clock needs the media file's container
 /// start time, which the server does not store, for
 /// `-itsoffset -(<ss> + start)` before 5.1; the since-start clock means the
-/// pre-5.1 form on every version. Under
-/// `-copyts -start_at_zero`, which no stream route binds yet (gl-1040), the
-/// pre-5.1 form is wrong as well: `-seek_timestamp` no longer cancels the
-/// sidecar's start time there (with or without the `-itsoffset`), where
-/// `-isync` still does.
+/// pre-5.1 form on every version.
+///
+/// A job that copies timestamps (`-copyts`) takes neither option beside a
+/// bitmap sidecar on absolute timestamps ([`starts_at_zero`]): every file then
+/// keeps its own, which is the same clock, and ffmpeg refuses to start with
+/// `-isync` there ("requires that start_at_zero be set if copyts is set"). With
+/// `-start_at_zero` the inputs are synced as without `-copyts` (a text sidecar,
+/// an external audio track, and a bitmap one beside a copied video).
 ///
 /// A seeked text sidecar can still bring a cue from before the seek. From
 /// ffmpeg 5.1 the embed drops it on the output side
@@ -1898,7 +1926,8 @@ const MIN_FFMPEG_INPUT_SYNC: FfmpegVersion = FfmpegVersion::new(5, 1);
 /// sidecar as upstream's `FilterEvents` would, an embed reads a copy the
 /// server cut to the start instead
 /// ([`EncodingJobInfo::trimmed_subtitle_path`]), neither seeked nor synced,
-/// since its cues already start at the start.
+/// since its cues already start at the start. Beside copied timestamps they are
+/// moved on to it (`-itsoffset <ss>`).
 ///
 /// Fifth divergence (gl-1722): a sidecar whose path is a URL (`://`) is read
 /// from the URL, the way upstream's `GetExternalSubtitleInputArgument` and the
@@ -1914,13 +1943,16 @@ pub fn external_stream_input_arguments(
 ) -> Vec<String> {
     let mut args = Vec::new();
     let can_sync = ffmpeg_version.is_some_and(|version| version >= MIN_FFMPEG_INPUT_SYNC);
+    let copies_timestamps = state.copies_timestamps();
+    // Every file on its own absolute timestamps: nothing to line up.
+    let absolute = copies_timestamps && !starts_at_zero(state, ffmpeg_version);
     let seek = |args: &mut Vec<String>| {
         if let Some(time) = fast_seek {
             args.extend(["-ss".to_owned(), time.to_owned()]);
         }
     };
     let sync = |args: &mut Vec<String>| {
-        if can_sync {
+        if can_sync && !absolute {
             args.extend(["-isync".to_owned(), "0".to_owned()]);
         }
     };
@@ -1965,7 +1997,7 @@ pub fn external_stream_input_arguments(
                     .map(str::to_owned),
             );
         }
-        if bitmap && !can_sync {
+        if bitmap && !can_sync && !absolute {
             // Its own timestamps, moved back by the media file's seek.
             args.extend(["-seek_timestamp".to_owned(), "1".to_owned()]);
             if let Some(time) = fast_seek {
@@ -1973,6 +2005,8 @@ pub fn external_stream_input_arguments(
             }
         } else if trimmed.is_none() {
             sync(&mut args);
+        } else if let Some(time) = fast_seek.filter(|_| copies_timestamps) {
+            args.extend(["-itsoffset".to_owned(), time.to_owned()]);
         }
         // Written as the media file's input is: a URL bare, a file `file:`.
         let input = crate::encoder::get_input_argument("file", &path, MediaProtocol::File);

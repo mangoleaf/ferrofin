@@ -159,6 +159,9 @@ pub(super) struct MusicRefresh<'r> {
     /// existing images", which the image providers then leave alone
     /// (`UpdateReplaceImages(options, foundImageTypes)`).
     pub(super) nfo_image_types: Vec<ImageType>,
+    /// The images "Replace all images" may replace: those the item had when
+    /// its walk began, or that the walk gave it. `None` when no walk ran.
+    pub(super) images_at_start: Option<Vec<ItemImageInfo>>,
 }
 
 /// Which of the music providers one refresh runs.
@@ -904,6 +907,7 @@ impl LibraryScanner {
                 owns_save: true,
                 draw: false,
                 nfo_image_types: Vec::new(),
+                images_at_start: None,
             };
             if let Err(err) = Box::pin(self.refresh_music_item(
                 &work,
@@ -979,6 +983,7 @@ impl LibraryScanner {
             owns_save: true,
             draw: false,
             nfo_image_types: Vec::new(),
+            images_at_start: None,
         };
         let mut skipped = super::SkippedItems::default();
         let saved = Box::pin(self.refresh_music_item(
@@ -1049,16 +1054,23 @@ impl LibraryScanner {
         let locale = self
             .resolve_metadata_locale(&stored, &lookup, work.policy, locales)
             .await;
+        let fetch = self.music_fetch(work.kind, &work.plan, work.policy, stored.is_locked);
+        let images_at_start = match &work.images_at_start {
+            Some(images) => images.clone(),
+            None if fetch.any_images() => self.images_at_start(work.id).await,
+            None => Vec::new(),
+        };
+        let uploads = self.uploads(work.id, &images_at_start);
         let resolved_work = MusicRefresh {
             policy: FetcherPolicy {
                 effective_locale: Some(&locale),
+                uploads: Some(&uploads),
                 ..work.policy
             },
             ..work.clone()
         };
         let work = &resolved_work;
         let options = work.request.options;
-        let fetch = self.music_fetch(work.kind, &work.plan, work.policy, stored.is_locked);
         // The fields the user locked keep their stored values through the
         // merge; a failed read locks every field rather than risk one.
         let locked_fields = match self.persistence.locked_fields_for_items(&[work.id]).await {
@@ -1244,7 +1256,7 @@ impl LibraryScanner {
         }
 
         // The remote image providers, keyed by the ids just settled.
-        let (mut images, mut image_failures) = if fetch.any_images() {
+        let (images, mut image_failures) = if fetch.any_images() {
             let artist_key = answer
                 .artist_id
                 .clone()
@@ -1270,14 +1282,15 @@ impl LibraryScanner {
             (None, 0)
         };
 
-        if let Some(images) = &mut images {
-            let previous = items.get_image_infos(work.id).await?;
-            // No run listings to forget: nothing after the music pass reads
-            // them.
-            image_failures += self
-                .publish_media_artwork(&row, images, &previous, None)
-                .await;
-        }
+        // Whole once begun, whatever the cancel: its files and rows change.
+        let images = match images {
+            Some(images) => {
+                let (images, failed) = self.finish_music_images(work, &row, fetch, images).await;
+                image_failures += u32::from(failed);
+                images
+            }
+            None => None,
+        };
 
         // `RefreshMetadata`'s tail: the stamp and `SaveInternal`.
         let row_changed = row != stored;
@@ -1330,7 +1343,7 @@ impl LibraryScanner {
         }
         let saved_images = images.is_some();
         if let Some(images) = images {
-            self.persistence.save_item_images(work.id, &images).await?;
+            uploads.record(&images).await?;
         }
         if stamp && !work.draw {
             row.date_last_refreshed = Some(Utc::now());
@@ -1892,8 +1905,9 @@ impl LibraryScanner {
     /// artwork), as `ItemImageProvider.RefreshImages` applies them: short of
     /// replacing, only the image types the item lacks are downloaded; with
     /// `ReplaceAllImages` every type but the ones stored with the media or
-    /// just saved from the NFO is replaced. Returns the item's new image set
-    /// when it changed.
+    /// just saved from the NFO, or uploaded since the refresh started, is
+    /// replaced. Returns what [`finish_music_images`](Self::finish_music_images)
+    /// finishes, `None` when no provider had anything.
     // Fetch and rank the two providers before applying the image refresh mode.
     #[allow(clippy::too_many_lines)]
     async fn music_images(
@@ -2043,6 +2057,10 @@ impl LibraryScanner {
             .filter(|image| {
                 fetch.images != ImageFetch::All
                     || work.nfo_image_types.contains(&image.image_type)
+                    || work
+                        .policy
+                        .uploads
+                        .is_some_and(|uploads| !uploads.replaceable(image))
                     || (!std::path::Path::new(&image.path).starts_with(&meta_root)
                         && stored
                             .iter()
@@ -2066,6 +2084,7 @@ impl LibraryScanner {
                     preferences,
                     &images,
                     fetch.images == ImageFetch::All,
+                    work.policy.uploads,
                 )
                 .await;
                 self.fill_image_metadata(work.id, &mut downloaded).await;
@@ -2083,10 +2102,31 @@ impl LibraryScanner {
                 .await;
             }
         }
+        Some(images)
+    }
+
+    /// Settles what [`music_images`](Self::music_images) acquired with the
+    /// item's stored images as they are now: removes the files it replaced,
+    /// keeps the types it has nothing for, publishes and measures it. Returns
+    /// the item's new image set when it changed, and whether publishing
+    /// failed.
+    async fn finish_music_images(
+        &self,
+        work: &MusicRefresh<'_>,
+        row: &BaseItemEntity,
+        fetch: MusicFetch,
+        mut images: Vec<ItemImageInfo>,
+    ) -> (Option<Vec<ItemImageInfo>>, bool) {
+        let (Some(uploads), Some(meta_root)) = (work.policy.uploads, &self.metadata_dir) else {
+            return (None, false);
+        };
+        let held = uploads.hold().await;
+        let stored = held.stored.clone();
         if fetch.images == ImageFetch::All {
             super::artwork::prune_replaced_in(
-                &crate::dynamic_images::internal_metadata_dirs(&meta_root, work.id),
+                &crate::dynamic_images::internal_metadata_dirs(&meta_root.resolve(), work.id),
                 &images,
+                &held.uploaded,
             );
             let acquired: HashSet<_> = images.iter().map(|image| image.image_type).collect();
             images.extend(
@@ -2096,8 +2136,22 @@ impl LibraryScanner {
                     .cloned(),
             );
         }
-        self.fill_image_metadata(work.id, &mut images).await;
-        images_changed(&images, Some(&stored)).then_some(images)
+        // No run listings to forget: nothing after the music pass reads them.
+        let failed = self
+            .finish_item_artwork(
+                work.id,
+                row,
+                &mut images,
+                Some(&stored),
+                work.policy,
+                Some(held),
+                None,
+            )
+            .await;
+        (
+            images_changed(&images, Some(&stored)).then_some(images),
+            failed,
+        )
     }
 }
 
@@ -2160,6 +2214,7 @@ impl LibraryScanner {
                 owns_save: kind == MusicKind::ByNameArtist,
                 draw: false,
                 nfo_image_types: Vec::new(),
+                images_at_start: None,
             })
             .collect();
         self.refresh_music(

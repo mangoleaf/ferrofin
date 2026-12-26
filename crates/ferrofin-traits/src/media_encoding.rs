@@ -746,6 +746,21 @@ pub struct HlsStreamRequest {
     pub allow_video_stream_copy: bool,
     /// Whether `-c:a copy` is permitted (`allowAudioStreamCopy`; default true).
     pub allow_audio_stream_copy: bool,
+    /// Whether a video request may copy an audio stream that fits it
+    /// (`enableAutoStreamCopy`; default true).
+    pub enable_auto_stream_copy: bool,
+    /// Whether an H.264 video that is not in AVC form is re-encoded
+    /// (`requireAvc`; default false).
+    pub require_avc: bool,
+    /// Whether an anamorphic video is re-encoded (`requireNonAnamorphic`;
+    /// default false).
+    pub require_non_anamorphic: bool,
+    /// Whether a progressive video keeps the source's timestamps
+    /// (`copyTimestamps`; default false).
+    pub copy_timestamps: bool,
+    /// Whether a progressive MPEG-TS video is written with the 192-byte
+    /// packets of a Blu-ray (`enableMpegtsM2TsMode`; default false).
+    pub enable_mpegts_m2ts_mode: bool,
     /// Whether the audio may be encoded VBR when the server's encoding options
     /// enable it (`enableAudioVbrEncoding`; default true).
     pub enable_audio_vbr_encoding: bool,
@@ -878,6 +893,11 @@ impl Default for HlsStreamRequest {
             // (the C# request DTO defaults both to true).
             allow_video_stream_copy: true,
             allow_audio_stream_copy: true,
+            enable_auto_stream_copy: true,
+            require_avc: false,
+            require_non_anamorphic: false,
+            copy_timestamps: false,
+            enable_mpegts_m2ts_mode: false,
             enable_audio_vbr_encoding: true,
             is_static: false,
             start_time_ticks: None,

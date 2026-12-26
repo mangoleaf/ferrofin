@@ -1494,14 +1494,17 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    shares), and writes the providers in that order: bind_guide_channels leaves \
                    out a channel an earlier provider filled, so insert_programs and \
                    insert_schedules_direct_programs neither write nor clean it, and \
-                   GuideWrite::finish records the channels each provider wrote an airing on; \
+                   GuideWrite::finish records the channels each provider wrote an airing on. \
+                   fetch_schedules_direct_guide asks for no station whose every channel an \
+                   earlier provider will fill (bind_lineups, GuideSource::has_airings), as \
+                   GetProgramsAsync returns before it asks the next provider; \
                    add_provider_metadata lets each later provider's logo replace an earlier \
                    one's. Compared with ListingsManager.GetProgramsAsync, AddProviderMetadata, \
                    GetListingProviders and SaveListingProvider, TunerHostManager.SaveTunerHost, \
                    BaseTunerHost.GetChannels and DefaultLiveTvService.GetChannelsAsync at the \
                    pinned v12.4 tag, and live against a Jellyfin 12.4 server holding three \
                    tuners and three XMLTV guides (gl-762).",
-        date: "2026-11-26",
+        date: "2026-12-23",
         divergences: &[
             "A listings provider that cannot be read (no copy of its guide cached), or a \
              Schedules Direct station it cannot read, writes nothing, and the next provider \
@@ -1510,9 +1513,11 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              keeps the airings it had until the provider can be read again (a first provider \
              enabled for every tuner that cannot be read stops the whole guide updating). \
              Jellyfin quirk not ported.",
-            "Schedules Direct is asked for every station a tuner channel binds, a channel an \
-             earlier provider fills included; upstream asks it only for a channel no earlier \
-             provider filled. The guide shows the same airings. Fix path: gl-1999.",
+            "A tuner that cannot be read keeps its channels and their airings. Upstream's \
+             refresh leaves its channels out and deletes them with their airings, a Jellyfin bug \
+             not ported. While one is missing, Schedules Direct is asked for every station the \
+             other tuners' channels bind, a filled channel's included, because a kept channel may \
+             share it.",
             "A refusal Schedules Direct sends inside an HTTP 200 keeps the stored airings and \
              the timers on them: a code or a null for the lineup fails the provider, and for \
              the schedules, one day of them or a programme, the station. v12.4 reads a \
@@ -2336,7 +2341,7 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    GetStandardSavePath's name for a save that is not local (ferrofin-db \
                    art.rs own_art_dir and internal_image_stem, re-exported by \
                    ferrofin-providers local_images/merge.rs; used by \
-                   provider_manager.rs write_image_file and write_automatic_image for an \
+                   provider_manager.rs write_image_file and write_acquired_image for an \
                    upload, a chosen remote image, a refresh's downloads and a plugin's \
                    images; ferrofin-core dynamic_images.rs refresh_item for a collage or a \
                    copy, and library_scan.rs refresh_library_image, art_dir_for, \
@@ -2404,6 +2409,15 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              served (cached_remote_image). Upstream's rows of that kind are a Live TV \
              channel's logo, which gl-1560 proposes as an accepted divergence (its P8), \
              pending the owner's decision.",
+            "An image uploaded while the item is refreshed stays (owner decision \
+             2026-12-24, gl-2277): \"Replace all images\" replaces the images the item had when \
+             its refresh started, told by the stored rows (local_images/merge.rs same_image), and \
+             a downloaded image that meets an uploaded one of its type is dropped. Upstream's \
+             RefreshImages does the same while it fills missing images, as SaveImage sets each on \
+             the one item, but under ReplaceAllImages replaces an upload that lands before its \
+             type's download. library_scan/uploads.rs for an item with a file, \
+             provider_manager.rs persist_acquired_images for one without. Not yet for a drawn \
+             collage or library tile, a studio's first thumb or a person's photo (gl-2317).",
             "Ahead of the pin (gl-2135): a Schedules Direct image is asked for only while \
              Schedules Direct allows it, as jellyfin/jellyfin#18048 does (85fa90cb75, merged \
              after v12.4 and in no release yet). cached_remote_image asks ferrofin-livetv \
@@ -3111,9 +3125,10 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    pinned v12.4 tag and against a stock 12.4 container (2026-12-24), by the ffmpeg \
                    command lines of the same request made with params and with the named \
                    parameters. Positions 0, 19, 21, 23 and 28 (DeviceProfileId, cabac, api_key, the \
-                   item id, Tag) change nothing on either side. Not part of this row: \
-                   CopyTimestamps (24), RequireAvc (29) and RequireNonAnamorphic (31), whose own \
-                   parameters are not bound either (gl-1040)",
+                   item id, Tag) change nothing on either side. CopyTimestamps (24), \
+                   RequireAvc (29) and RequireNonAnamorphic (31) apply to a video request \
+                   alone, as ParseParams applies them, and their parameters are bound now \
+                   (gl-1040)",
         date: "2026-12-24",
         divergences: &[
             "A number that does not parse answers 400 with nothing looked up or started. \
@@ -3197,8 +3212,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    hardware device and decoder arguments (GetInputVideoHwaccelArgs, \
                    GetHardwareVideoDecoder) and the video filter graph, gl-1766; the video \
                    encoder and its arguments, gl-1765; the audio arguments, gl-1767; and the \
-                   output and HLS muxer arguments, the -copyts of upstream's HLS command line \
-                   among them, gl-1768",
+                   output and HLS muxer arguments, gl-1768 — of which gl-1040 ports the \
+                   progressive output's -copyts, -start_at_zero and -mpegts_m2ts_mode, the \
+                   HLS command line's -copyts still gl-1768's",
         date: "2026-11-17",
         divergences: &[
             "The -f input format reads IsVideoRequest as is_input_video, the item's media \
@@ -3215,10 +3231,15 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              start at the seek target while the copied video starts at the keyframe before \
              it, measured 3 s apart (gl-406). Deliberate divergence; the timing model it \
              rests on is to be recorded by gl-1768.",
-            "Each external input is synced to the media file's clock with -isync 0 from \
-             ffmpeg 5.1, which upstream does not pass: without -copyts each input's timeline \
-             would start at its own first packet. Deliberate divergence; the timing model it \
-             rests on is to be recorded by gl-1768.",
+            "Each external input of a job that counts from the media file's start is synced \
+             to its clock with -isync 0 from ffmpeg 5.1, which upstream does not pass: \
+             without -copyts each input's timeline would start at its own first packet. A \
+             progressive job that copies timestamps keeps the file's absolute clock instead \
+             (-copyts without -start_at_zero), so -isync, -seek_timestamp and -itsoffset are \
+             dropped and a trimmed bitmap copy takes -itsoffset <ss>; a copied video that \
+             embeds a bitmap sidecar then keeps absolute timestamps on an ffmpeg without \
+             -isync (before 5.1), as upstream's does on every version (gl-1040). Deliberate \
+             divergence; the timing model it rests on is to be recorded by gl-1768.",
             "A bitmap sidecar (.sup, VobSub), embedded or burned in, is read from its start \
              rather than seeked like the media file (gl-1200), and on an ffmpeg before 5.1 \
              (or of a version that cannot be read) with -seek_timestamp 1 and -itsoffset \
@@ -3699,7 +3720,7 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              the providers answer can replace it. Fix path: gl-1968.",
             "A refresh the provider manager runs (provider_manager.rs refresh_item) takes \
              ProviderManager::lock_item_metadata only after its metadata and image \
-             providers, reads the row, its LockedFields and its ids again, and when an \
+             providers (and before that while it removes or saves images), reads the row, its LockedFields and its ids again, and when an \
              edit, an edit's cascade (item_update.rs rewrite_child, under each child's \
              lock) or any other writer changed them since its first read, merges again \
              onto them with the answers it has (RefreshReplay), fetching nothing; a row \
@@ -4941,10 +4962,6 @@ const REMOTE_IMAGES_DIVERGENCES: &[&str] = remote_image_provider_divergences!(
      jellyfin/jellyfin#18072, merged after v12.4 and in no release yet); v12.4 labels each \
      with its own country (es-MX, es-AR, de-DE), leaves it out unless includeAllLanguages is \
      set, and takes the English one.",
-    "TheTVDB's series artwork maps artwork types 22 and 23 through a fixed table (22 a logo, \
-     23 clear art, which TheTVDB's own Kodi scraper numbers the other way round; not yet \
-     confirmed against /artwork/types), where the plugin maps each by its name through \
-     /artwork/types. Fix path: gl-1856.",
     "TheTVDB's lookups differ from plugin v24 where a request fails or TheTVDB's data is \
      unusual: a series' artwork comes from /series/{id}/extended rather than \
      /series/{id}/artworks; a season whose request fails (by its own Tvdb id or not), or a \
@@ -10917,7 +10934,9 @@ pub const VERIFIED: &[Verified] = &[
                Score), tvdb_images and tvdb.rs (jellyfin-plugin-tvdb v24 \
                TvdbSeriesImageProvider, TvdbSeasonImageProvider and TvdbEpisodeImageProvider, \
                a season or an episode by its own Tvdb id, else by its numbers in the series' \
-               display order, a season's art else the aired season's; no IHasOrder so 50; \
+               display order, a season's art else the aired season's; a series' and a \
+               season's artwork typed by the name /artwork/types lists its type id under, \
+               GetImageType; no IHasOrder so 50; \
                tvdb_image_language, NormalizeToJellyfin's culture match and its zhtw, pt and \
                por overrides), fanart_images and fanart_season_images through fanart.rs \
                (jellyfin-plugin-fanart 15, the release Jellyfin 12.4's plugin catalogue \
