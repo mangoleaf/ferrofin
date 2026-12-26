@@ -3959,7 +3959,10 @@ fn append_by_name_access(qb: &mut QueryBuilder<'_>, filter: &InternalItemsQuery,
         );
         // IncludeOwnedItems is true upstream: credits on alternate versions count.
         append_parental_restrictions(qb, filter, "related");
-        qb.push("))");
+        // Each name is tested by itself, as SQLite does it. Without the `OFFSET` PostgreSQL may
+        // read the items of every name first, which takes longer for few names and for many.
+        // `push_value_exists` says why there is a `LIMIT` too.
+        qb.push(" LIMIT -1 OFFSET 0))");
     }
 }
 
