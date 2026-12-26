@@ -1346,6 +1346,9 @@ fn push_predicates(qb: &mut QueryBuilder<'_>, filter: &InternalPeopleQuery, alia
         ));
         qb.push_bind(guid_to_db(parent));
         qb.push(")");
+        // A library has nearly every item below it, most folders have a few. A plan for any
+        // folder expects a few, and goes through a library's items one by one.
+        qb.plan_each_time();
     }
     if !filter.appears_in_item_id.is_nil() {
         qb.push(" AND ");
@@ -5716,5 +5719,44 @@ mod tests {
             rows[0].0, PERSON_TYPE_NAME,
             "the stored row was kept: {rows:?}"
         );
+    }
+
+    mod postgres {
+        use ferrofin_db::test_support::postgres::{TestServer, runs_with_kept_plan};
+
+        use super::*;
+
+        #[tokio::test]
+        async fn the_people_of_a_library_are_always_planned_for_it() {
+            let Some(server) = TestServer::from_env() else {
+                return;
+            };
+            let database = server.migrated().await;
+            // A library of 6,000 films, 500 folders of two, and four people in each film.
+            let library = Uuid::from_u128(1);
+            let fill = format!(
+                r#"SET session_replication_role = replica;
+                INSERT INTO "Peoples" ("Id", "Name", "PersonType")
+                SELECT 'person' || n, 'Person ' || n, 'Actor' FROM generate_series(1, 3000) AS n;
+                INSERT INTO "PeopleBaseItemMap" ("ItemId", "PeopleId", "Role")
+                SELECT 'film' || n, 'person' || (n * credit) % 3000 + 1, credit::text
+                FROM generate_series(1, 6000) AS n, generate_series(1, 4) AS credit;
+                INSERT INTO "AncestorIds" ("ItemId", "ParentItemId")
+                SELECT 'film' || n, '{}' FROM generate_series(1, 6000) AS n
+                UNION ALL
+                SELECT 'film' || n, 'folder' || n % 500 FROM generate_series(1, 1000) AS n;
+                ANALYZE"#,
+                guid_to_db(library)
+            );
+            database.execute(&fill).await;
+            let filter = InternalPeopleQuery {
+                parent_id: Some(library),
+                limit: 100,
+                ..InternalPeopleQuery::default()
+            };
+            let db = database.open().await;
+            let page = || super::super::by_name_page_query(&filter).build();
+            assert_eq!(runs_with_kept_plan(db.pool(), page).await, (0, 3));
+        }
     }
 }

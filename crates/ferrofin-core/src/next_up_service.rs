@@ -907,6 +907,13 @@ fn projection_query(
     .push(r#" WHERE bi."Type" = "#)
     .push_bind(episode_type);
     push_series_keys(&mut qb, series_keys);
+    if series_keys.len() > 1 {
+        // A plan for any values expects ten series and many linked versions, and looks the
+        // versions up for each episode. A user may have hundreds of series in progress, and a
+        // library hardly has a linked version. The few episodes of one series are read as
+        // quickly by that plan, so it is kept.
+        qb.plan_each_time();
+    }
     qb
 }
 
@@ -3288,5 +3295,47 @@ mod tests {
             Some(guid_to_db(e3))
         );
         assert!(series.specials.is_empty(), "{:?}", series.specials);
+    }
+
+    mod postgres {
+        use ferrofin_db::test_support::postgres::{TestServer, runs_with_kept_plan};
+
+        use super::*;
+
+        #[tokio::test]
+        async fn the_episodes_of_many_series_are_always_planned_for_them() {
+            let Some(server) = TestServer::from_env() else {
+                return;
+            };
+            let database = server.migrated().await;
+            // 300 series of four episodes, a quarter of them played, beside other items. All
+            // links are a playlist's (kind 0).
+            let fill = r#"
+                SET session_replication_role = replica;
+                INSERT INTO "BaseItems" ("Id", "Type", "SeriesPresentationUniqueKey", "IsFolder",
+                  "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem")
+                SELECT 'episode' || n, 'Episode', 'series' || n % 300, false, false, false, false,
+                  false, false, false FROM generate_series(1, 1200) AS n
+                UNION ALL SELECT 'track' || n, 'Audio', NULL, false, false, false, false, false,
+                  false, false FROM generate_series(1, 8000) AS n;
+                INSERT INTO "UserData" ("ItemId", "UserId", "CustomDataKey", "IsFavorite",
+                  "PlayCount", "PlaybackPositionTicks", "Played")
+                SELECT 'episode' || n, 'user', key, false, 1, 0, true
+                FROM generate_series(1, 300) AS n, (VALUES ('a'), ('b')) AS keys (key);
+                INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
+                SELECT 'playlist', n, 'track' || n, 0 FROM generate_series(1, 100) AS n;
+                ANALYZE"#;
+            database.execute(fill).await;
+            let db = database.open().await;
+            let filter = InternalItemsQuery::default();
+            let access = super::super::Access {
+                filter: &filter,
+                top_parents: &[],
+            };
+            let keys: Vec<String> = (0..300).map(|n| format!("series{n}")).collect();
+            let episodes =
+                || super::super::projection_query("Episode", "user", &keys, &access, false).build();
+            assert_eq!(runs_with_kept_plan(db.pool(), episodes).await, (0, 3));
+        }
     }
 }
