@@ -4,13 +4,15 @@ mod sql_statements;
 
 use std::collections::HashMap;
 
-use ferrofin_core::{FerrofinItemCountService, FerrofinItemPersistenceService};
+use ferrofin_core::{
+    FerrofinItemCountService, FerrofinItemPersistenceService, FerrofinUserManager,
+};
 use ferrofin_db::entities::base_items::BaseItemEntity;
-use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_db::test_support::test_db;
 use ferrofin_model::data::BaseItemKind;
+use ferrofin_traits::library::UserManager as _;
 use ferrofin_traits::persistence::{
     ItemCountService as _, ItemPersistenceService as _, PlayedAndTotal,
 };
@@ -48,7 +50,7 @@ async fn a_pages_total_and_played_counts_are_one_statement() {
             .expect("ancestors");
     }
     sql::query(
-        r#"INSERT INTO "LinkedChildren" ("ParentId", "ChildId", "ChildType") VALUES (?1, ?2, 0)"#,
+        r#"INSERT INTO "LinkedChildren" ("ParentId", "ChildId", "ChildType", "SortOrder") VALUES (?1, ?2, 0, 0)"#,
     )
     .bind(guid_to_db(playlist))
     .bind(guid_to_db(first))
@@ -56,12 +58,10 @@ async fn a_pages_total_and_played_counts_are_one_statement() {
     .await
     .expect("link");
 
+    let users = FerrofinUserManager::new(db.clone());
+    let user = users.create_user("viewer").await.expect("user");
     let counts = FerrofinItemCountService::new(db);
     let page = [series, season, playlist];
-    let user = UserEntity {
-        id: guid_to_db(Uuid::from_u128(6)),
-        ..UserEntity::default()
-    };
     let (folders, statements) =
         statements_of(counts.get_played_and_total_count_batch(&page, &user)).await;
     let total = |total| PlayedAndTotal { played: 0, total };
