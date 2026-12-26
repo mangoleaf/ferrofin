@@ -318,9 +318,9 @@ pub struct FerrofinVirtualFolderManager {
     /// [`item_type_lookup::IdDerivation`]).
     id_derivation: item_type_lookup::IdDerivation,
     /// `CollectionFolder` ids whose parent link to the `UserRootFolder` has
-    /// been verified (or written) in this process. The self-heal runs on
-    /// every listing, which is a hot read path; once a row is known to be
-    /// parented the two extra probes (root exists, parent set) are skipped.
+    /// been verified (or written) in this process. A listing is a hot read
+    /// path: it skips the self-heal of a library whose row is stored and known
+    /// to be parented.
     parented: Arc<std::sync::Mutex<std::collections::HashSet<uuid::Uuid>>>,
     /// Written by each library-structure change for its whole run, and tried
     /// for reading by the listing's self-heal, which skips a listing's heals
@@ -444,14 +444,14 @@ impl FerrofinVirtualFolderManager {
         let Some(config) = &self.server_configuration else {
             return Ok(());
         };
-        let mut configuration = (*config.configuration().await?).clone();
-        if ferrofin_model::content_type_overrides::remove_content_type_overrides(
-            &mut configuration.content_types,
-            path,
-        ) {
-            config.update_configuration(&configuration).await?;
-        }
-        Ok(())
+        config
+            .edit_configuration(Box::new(|configuration| {
+                ferrofin_model::content_type_overrides::remove_content_type_overrides(
+                    &mut configuration.content_types,
+                    path,
+                )
+            }))
+            .await
     }
 
     /// Marks the start of a write: the library snapshot is dropped when the
@@ -758,8 +758,9 @@ impl FerrofinVirtualFolderManager {
 
     /// Upserts the library's `CollectionFolder` row for `folder_path` when it is
     /// missing (idempotent). No-op without an item store wired. This is the single
-    /// place the row is created — on add and, self-healingly, on every
-    /// [`get_virtual_folders`](VirtualFolderManager::get_virtual_folders) read — so
+    /// place the row is created — on add and, self-healingly, on a
+    /// [`get_virtual_folders`](VirtualFolderManager::get_virtual_folders) read that
+    /// misses it — so
     /// the projected `ItemId` always backs a real row and children can parent to it
     /// without a foreign-key failure.
     ///
@@ -1750,20 +1751,44 @@ impl FerrofinVirtualFolderManager {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(Self::io_err("read user-views root", &e)),
         };
-        let mut folders = Vec::new();
+        let mut paths = Vec::new();
         while let Some(entry) = dir
             .next_entry()
             .await
             .map_err(|e| Self::io_err("iterate user-views root", &e))?
         {
-            let path = entry.path();
             // A directory, or a symbolic link to one, as
             // `Directory.EnumerateDirectories` classifies a link by its target
             // (a dangling link is not one). The root is read one level deep, so
             // a link that leads back up needs no loop guard.
-            if !Self::is_directory(&entry).await {
-                continue;
+            if Self::is_directory(&entry).await {
+                paths.push(entry.path());
             }
+        }
+        // Every library's row and images in one read each. A failed read of the
+        // rows finds none, so the heal below looks at each library itself.
+        let ids: Vec<uuid::Uuid> = paths
+            .iter()
+            .filter_map(|path| self.collection_folder_id(path))
+            .collect();
+        let (rows, images) = match &self.items {
+            Some(items) => (
+                items.retrieve_items(&ids).await.unwrap_or_default(),
+                items.get_image_infos_batch(&ids).await.unwrap_or_default(),
+            ),
+            None => Default::default(),
+        };
+        let stored: std::collections::HashSet<String> =
+            rows.into_iter().map(|row| row.id).collect();
+
+        let mut folders = Vec::new();
+        for path in paths {
+            let library_id = self.collection_folder_id(&path);
+            // Then `ensure_collection_folder` would find nothing to do.
+            let stored_and_parented = library_id.is_some_and(|id| {
+                stored.contains(&guid_to_db(id))
+                    && self.parented.lock().is_ok_and(|set| set.contains(&id))
+            });
             let name = path.file_name().and_then(|s| s.to_str()).map(str::to_owned);
             // Self-heal: the projected ItemId is deterministic and returned even
             // when no row backs it (e.g. a library created before CollectionFolder
@@ -1775,7 +1800,8 @@ impl FerrofinVirtualFolderManager {
             // while a structure change is under way (it may be building this
             // folder, and writes its row itself): a later listing heals what
             // this one skips.
-            if let Some(name) = name.as_deref()
+            if !stored_and_parented
+                && let Some(name) = name.as_deref()
                 && let Ok(_no_change) = self.structure_change.try_read()
                 && let Err(error) = self.ensure_collection_folder(&path, name).await
             {
@@ -1786,22 +1812,16 @@ impl FerrofinVirtualFolderManager {
                     "could not heal the library's CollectionFolder row; listing it anyway"
                 );
             }
-            let library_id = self.collection_folder_id(&path);
             let locations = self.resolve_locations(&path).await?;
-            let primary_image_item_id = match (library_id, self.items.as_ref()) {
-                (Some(id), Some(repo)) => {
-                    let images = repo.get_image_infos(id).await.unwrap_or_default();
-                    if images
-                        .iter()
-                        .any(|i| i.image_type == ferrofin_model::entities::ImageType::Primary)
-                    {
-                        Some(id.simple().to_string())
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
+            let primary_image_item_id = library_id
+                .filter(|id| {
+                    images.get(id).is_some_and(|images| {
+                        images
+                            .iter()
+                            .any(|i| i.image_type == ferrofin_model::entities::ImageType::Primary)
+                    })
+                })
+                .map(|id| id.simple().to_string());
             folders.push(VirtualFolderInfo {
                 name,
                 locations,
@@ -2317,6 +2337,7 @@ mod tests {
     use super::{FerrofinVirtualFolderManager, OPTIONS_FILE, rename_outcome};
     use crate::item_persistence_service::FerrofinItemPersistenceService;
     use ferrofin_db::Database;
+    use ferrofin_db::sql;
     use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
     use ferrofin_model::entities::CollectionTypeOptions;
     use ferrofin_traits::error::ServiceError;
@@ -2336,8 +2357,7 @@ mod tests {
     /// the `CollectionFolder` row create/delete.
     async fn manager_with_store() -> (TempDir, Database, FerrofinVirtualFolderManager) {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let db = Database::connect_in_memory().await.expect("db");
-        db.run_migrations().await.expect("migrate");
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let lookup: Arc<dyn ferrofin_traits::persistence::ItemTypeLookup> =
             Arc::new(crate::item_type_lookup::ItemTypeLookup::new());
@@ -2954,7 +2974,7 @@ mod tests {
 
         // The persisted CollectionFolder row exists with the projected id.
         let (type_, is_folder): (String, bool) =
-            sqlx::query_as(r#"SELECT "Type", "IsFolder" FROM "BaseItems" WHERE "Id" = ?1"#)
+            sql::query_as(r#"SELECT "Type", "IsFolder" FROM "BaseItems" WHERE "Id" = ?1"#)
                 .bind(&db_id)
                 .fetch_one(db.pool())
                 .await
@@ -2965,7 +2985,7 @@ mod tests {
         // Removing the library deletes the row.
         mgr.remove_virtual_folder("Movies").await.expect("remove");
         let remaining: i64 =
-            sqlx::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Id" = ?1"#)
+            sql::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Id" = ?1"#)
                 .bind(&db_id)
                 .fetch_one(db.pool())
                 .await
@@ -3907,7 +3927,7 @@ mod tests {
 
         // Simulate a library created before CollectionFolder rows existed: the
         // on-disk folder remains but its BaseItems row is gone.
-        sqlx::query(r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query(r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(&db_id)
             .execute(db.writer())
             .await
@@ -3917,7 +3937,7 @@ mod tests {
         // without a foreign-key failure).
         let folders = mgr.get_virtual_folders().await.expect("get");
         assert_eq!(folders[0].item_id.as_deref(), Some(item_id.as_str()));
-        let exists: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Id" = ?1"#)
+        let exists: i64 = sql::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(&db_id)
             .fetch_one(db.pool())
             .await
@@ -4137,6 +4157,14 @@ mod tests {
             _: &[(i32, String)],
         ) -> Result<(), ServiceError> {
             self.write()
+        }
+        async fn save_item_images_if_unchanged(
+            &self,
+            _: uuid::Uuid,
+            _: &[ferrofin_traits::options::ItemImageInfo],
+            _: &[ferrofin_traits::options::ItemImageInfo],
+        ) -> Result<bool, ServiceError> {
+            self.write().map(|()| true)
         }
         async fn item_exists(&self, id: uuid::Uuid) -> Result<bool, ServiceError> {
             Ok(self.saved.lock().expect("saved").contains(&id))
@@ -4701,8 +4729,7 @@ mod tests {
     #[tokio::test]
     async fn without_an_item_reader_no_refresh_is_required() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let db = Database::connect_in_memory().await.expect("db");
-        db.run_migrations().await.expect("migrate");
+        let db = crate::test_support::test_db().await;
         let mgr = FerrofinVirtualFolderManager::new(tmp.path().join("default"))
             .with_item_store(Arc::new(FerrofinItemPersistenceService::new(db)));
         let media = media_dir(&tmp, "movies");
@@ -5969,5 +5996,37 @@ mod tests {
             3,
             "nothing dropped, nothing saved"
         );
+    }
+
+    /// Dropping an override keeps a configuration save that lands while its
+    /// own waits for the save lock.
+    #[tokio::test]
+    async fn dropping_a_content_type_override_keeps_a_save_committed_first() {
+        use ferrofin_traits::configuration::ServerConfigurationManager as _;
+        let (tmp, mgr) = manager();
+        let config = Arc::new(
+            crate::configuration_manager::FerrofinServerConfigurationManager::load(
+                crate::app_paths::test_paths(tmp.path()),
+            )
+            .await
+            .expect("load"),
+        );
+        let mut configuration = config.snapshot();
+        configuration.content_types = vec![ferrofin_model::dto::NameValuePair {
+            name: Some("/media/one".to_owned()),
+            value: Some("movies".to_owned()),
+        }];
+        config.update_configuration(&configuration).await.unwrap();
+        let mgr = mgr.with_server_configuration(Arc::clone(&config) as _);
+        config
+            .commit_ahead_of(
+                mgr.remove_content_type_overrides("/media/one"),
+                |configuration| configuration.server_name = "saved first".to_owned(),
+            )
+            .await
+            .unwrap();
+        let saved = config.snapshot();
+        assert_eq!(saved.content_types, Vec::new());
+        assert_eq!(saved.server_name, "saved first");
     }
 }

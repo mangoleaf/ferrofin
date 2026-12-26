@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Generate the parity sweep from the vendored contract: at least one request for every operation.
 
-    generate.py            write gates/parity/requests/sweep/contract.jsonl and combos.jsonl
+    generate.py            write gates/parity/requests/sweep/contract.jsonl and combos.jsonl, and
+                           gates/parity/requests/databases/lists.jsonl
     generate.py --check    exit 1 when the checked-in files are not what this would write
 
 Every operation of contracts/jellyfin-openapi-10.11.8.json gets a request (contract.jsonl). Its path
@@ -12,6 +13,8 @@ operation: a body, setup steps, an `oracle_trap`, the status an operation answer
 its reason, or `readback_of`, which sends a read that needs something a write creates (a playlist) as a
 read-back of that write. `[combos]` adds documented-parameter combinations for the query-heavy
 operations (combos.jsonl): one request per value of each of their enumerated and boolean parameters.
+`[lists]` names the lists `run.sh --databases` reads to the end (lists.jsonl): the types it names by every
+documented sort key, in both directions, and the lists of names.
 
 Writes are written as requests here; the runner sends each on a fresh database copy. The generated files
 are checked in, so a change to the request set is a reviewable diff, and a self-test fails when they are
@@ -30,7 +33,7 @@ ROOT = HERE.parent.parent
 CONTRACT = ROOT / "contracts" / "jellyfin-openapi-10.11.8.json"
 CONFIG = HERE / "sweep.toml"
 OUT = HERE / "requests" / "sweep"
-GENERATED = ("contract.jsonl", "combos.jsonl")
+GENERATED = ("contract.jsonl", "combos.jsonl", "../databases/lists.jsonl")
 OVERRIDE_KEYS = {"path", "query", "body", "setup", "readbacks", "expect_status", "oracle_trap", "readback_of", "source", "variants"}
 
 
@@ -233,6 +236,26 @@ def combo_requests(contract, config):
     return requests
 
 
+def list_requests(contract, config):
+    """lists.jsonl: whole lists, asked page by page (`pages`), in every order the contract documents."""
+    lists = config.get("lists")
+    if not lists:
+        return []
+    get_items = next(operation for op_id, _, _, operation in operations(contract) if op_id == "GetItems")
+    sort_by = next(parameter for parameter in get_items["parameters"] if parameter["name"] == "sortBy")
+    keys = [key for key in values_of(sort_by, contract, config) if key not in lists["skip"]]
+    whole = lambda request_id, path, limit=lists["limit"], **query: {"id": f"list.{request_id}", "method": "GET", "path": path, "pages": True, "source": lists["source"],
+                                               "query": {"userId": "{user}", **query, "limit": limit}}
+    fields = contract["components"]["schemas"]["ItemFields"]["enum"]
+    requests = [whole(path[1:].lower().replace("/", "-"), path) for path in lists["names"]]
+    for kind, limit in lists["types"].items():
+        items = {"recursive": True, "includeItemTypes": kind}
+        requests.append(whole(f"{kind}.fields", "/Items", **items, sortBy="SortName", fields=fields))
+        requests += [whole(f"{kind}.{key}.{order}", "/Items", limit, **items, sortBy=key, sortOrder=order)
+                     for key in keys for order in ("Ascending", "Descending")]
+    return requests
+
+
 def render(requests):
     return "".join(json.dumps(request, ensure_ascii=False) + "\n" for request in requests)
 
@@ -241,7 +264,8 @@ def generate(contract_path=CONTRACT, config_path=CONFIG):
     """`{file name: text}` for the generated request files."""
     contract = json.loads(Path(contract_path).read_text())
     config = tomllib.loads(Path(config_path).read_text())
-    return {"contract.jsonl": render(contract_requests(contract, config)), "combos.jsonl": render(combo_requests(contract, config))}
+    built = (contract_requests, combo_requests, list_requests)
+    return {name: render(build(contract, config)) for name, build in zip(GENERATED, built)}
 
 
 def main(argv):
@@ -258,8 +282,8 @@ def main(argv):
         for name in stale:
             print(f"generate: {OUT / name} is stale: run gates/parity/generate.py", file=sys.stderr)
         return 1 if stale else 0
-    OUT.mkdir(parents=True, exist_ok=True)
     for name, text in files.items():
+        (OUT / name).parent.mkdir(parents=True, exist_ok=True)
         (OUT / name).write_text(text)
     print(f"generate: {', '.join(f'{name} ({text.count(chr(10))} requests)' for name, text in files.items())}")
     return 0

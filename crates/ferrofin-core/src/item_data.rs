@@ -35,6 +35,7 @@
 //! byte-for-byte, so they survive Ferrofin's writes.
 
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::error::ServiceError;
@@ -541,11 +542,19 @@ pub fn merge_data_fields(data: Option<&str>, fields: &[(&str, Option<Value>)]) -
 
 /// `BaseItem.Container`: the container a probe stored in `data`
 /// (`FFProbeVideoInfo`/`AudioFileProber`), if any. The text is read first: a
-/// blob with no `"Container"` key is not parsed.
+/// blob with no `"Container"` key is not parsed. A list reads this for every
+/// item and every media source, so only this key is kept
+/// ([`read_series_fields`]' reason).
 #[must_use]
 pub fn stored_container(data: Option<&str>) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Stored {
+        #[serde(rename = "Container")]
+        container: Option<String>,
+    }
     let text = data.filter(|text| text.contains("\"Container\""))?;
-    read_data_string(&parse_data(Some(text)), "Container").filter(|c| !c.is_empty())
+    let stored: Stored = serde_json::from_str(text).ok()?;
+    stored.container.filter(|c| !c.is_empty())
 }
 
 /// `Video.Timestamp`: the transport stream timestamp a video probe stored in
@@ -669,7 +678,7 @@ fn container_type_names() -> [&'static str; 2] {
 /// Returns [`ServiceError`] if the underlying queries fail.
 #[cfg(test)]
 pub async fn sync_container_data(db: &Database, container: Uuid) -> Result<(), ServiceError> {
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     sync_container_data_in(&mut tx, container).await?;
     tx.commit().await.map_err(db_err)
 }
@@ -686,13 +695,13 @@ pub async fn sync_container_data(db: &Database, container: Uuid) -> Result<(), S
 /// own sync, where it would leave `Data` disagreeing with the tables (see the
 /// module doc for why the copy must stay exact).
 pub(crate) async fn sync_container_data_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     container: Uuid,
 ) -> Result<(), ServiceError> {
     let [playlist_type, _] = container_type_names();
     let container_db = guid_to_db(container);
     let Some((type_, data)): Option<(String, Option<String>)> =
-        sqlx::query_as(r#"SELECT "Type", "Data" FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_as(r#"SELECT "Type", "Data" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(&container_db)
             .fetch_optional(&mut *conn)
             .await
@@ -717,7 +726,7 @@ pub(crate) async fn sync_container_data_in(
         sync_playlist_meta(conn, &container_db, &mut map).await?;
     }
 
-    sqlx::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
+    sql::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
         .bind(&container_db)
         .bind(data_to_string(&map)?)
         .execute(&mut *conn)
@@ -735,11 +744,11 @@ pub(crate) async fn sync_container_data_in(
 /// its permissions (visibility reads them there), so it keeps what the save
 /// wrote.
 pub(crate) async fn sync_saved_playlist_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     playlist: Uuid,
 ) -> Result<(), ServiceError> {
-    let has_row: Option<i64> =
-        sqlx::query_scalar(r#"SELECT 1 FROM "FerrofinPlaylists" WHERE "PlaylistId" = ?1"#)
+    let has_row: Option<i32> =
+        sql::query_scalar(r#"SELECT 1 FROM "FerrofinPlaylists" WHERE "PlaylistId" = ?1"#)
             .bind(guid_to_db(playlist))
             .fetch_optional(&mut *conn)
             .await
@@ -758,12 +767,12 @@ pub(crate) async fn sync_saved_playlist_in(
 /// ([`sync_saved_playlist_in`]). A playlist with that row, or no playlist, is
 /// a no-op.
 pub(crate) async fn import_playlist_meta_if_missing_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     playlist: Uuid,
 ) -> Result<(), ServiceError> {
     let [playlist_type, _] = container_type_names();
     let container_db = guid_to_db(playlist);
-    let pending: Option<Option<String>> = sqlx::query_scalar(
+    let pending: Option<Option<String>> = sql::query_scalar(
         r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1 AND "Type" = ?2
            AND NOT EXISTS (SELECT 1 FROM "FerrofinPlaylists" WHERE "PlaylistId" = ?1)"#,
     )
@@ -800,7 +809,7 @@ pub(crate) async fn playlists_owned_by(
     user: Uuid,
 ) -> Result<Vec<Uuid>, ServiceError> {
     let [playlist_type, _] = container_type_names();
-    let rows: Vec<(String, bool, Option<String>)> = sqlx::query_as(
+    let rows: Vec<(String, bool, Option<String>)> = sql::query_as(
         r#"SELECT bi."Id", p."PlaylistId" IS NOT NULL,
                   CASE WHEN p."PlaylistId" IS NULL THEN bi."Data" END
            FROM "BaseItems" bi
@@ -836,11 +845,11 @@ pub(crate) async fn playlists_owned_by(
 /// # Errors
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub(crate) async fn playlist_permissions_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     playlist: Uuid,
 ) -> Result<Option<PlaylistPermissions>, ServiceError> {
     let playlist_db = guid_to_db(playlist);
-    let row: Option<(Option<String>, bool)> = sqlx::query_as(
+    let row: Option<(Option<String>, bool)> = sql::query_as(
         r#"SELECT p."OwnerUserId", p."OpenAccess"
            FROM "FerrofinPlaylists" p JOIN "BaseItems" bi ON bi."Id" = p."PlaylistId"
            WHERE p."PlaylistId" = ?1"#,
@@ -852,7 +861,7 @@ pub(crate) async fn playlist_permissions_in(
     let Some((owner, open_access)) = row else {
         return Ok(None);
     };
-    let rows: Vec<(String, bool)> = sqlx::query_as(
+    let rows: Vec<(String, bool)> = sql::query_as(
         r#"SELECT s."UserId", s."CanEdit" FROM "FerrofinPlaylistShares" s
            WHERE s."PlaylistId" = ?1
              AND EXISTS (SELECT 1 FROM "Users" u WHERE u."Id" = s."UserId")
@@ -886,28 +895,26 @@ pub(crate) async fn playlist_permissions_in(
 /// # Errors
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub(crate) async fn hand_playlist_to_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     playlist: Uuid,
     heir: Uuid,
 ) -> Result<(), ServiceError> {
     let (playlist_db, heir_db) = (guid_to_db(playlist), guid_to_db(heir));
-    sqlx::query(r#"UPDATE "FerrofinPlaylists" SET "OwnerUserId" = ?2 WHERE "PlaylistId" = ?1"#)
+    sql::query(r#"UPDATE "FerrofinPlaylists" SET "OwnerUserId" = ?2 WHERE "PlaylistId" = ?1"#)
         .bind(&playlist_db)
         .bind(&heir_db)
         .execute(&mut *conn)
         .await
         .map_err(db_err)?;
-    sqlx::query(
-        r#"DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?1 AND "UserId" = ?2"#,
-    )
-    .bind(&playlist_db)
-    .bind(&heir_db)
-    .execute(&mut *conn)
-    .await
-    .map_err(db_err)?;
+    sql::query(r#"DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?1 AND "UserId" = ?2"#)
+        .bind(&playlist_db)
+        .bind(&heir_db)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
     // `Shares = rankedShares.Skip(1)`: the rest, editors first, each group in
     // its share order (`OrderByDescending(x => x.CanEdit)` is stable).
-    let mut rest: Vec<(String, bool)> = sqlx::query_as(
+    let mut rest: Vec<(String, bool)> = sql::query_as(
         r#"SELECT "UserId", "CanEdit" FROM "FerrofinPlaylistShares"
            WHERE "PlaylistId" = ?1 ORDER BY rowid"#,
     )
@@ -916,13 +923,13 @@ pub(crate) async fn hand_playlist_to_in(
     .await
     .map_err(db_err)?;
     rest.sort_by_key(|(_, can_edit)| !can_edit);
-    sqlx::query(r#"DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?1"#)
+    sql::query(r#"DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?1"#)
         .bind(&playlist_db)
         .execute(&mut *conn)
         .await
         .map_err(db_err)?;
     for (user, can_edit) in rest {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "FerrofinPlaylistShares" ("PlaylistId", "UserId", "CanEdit")
                VALUES (?1, ?2, ?3)"#,
         )
@@ -950,21 +957,19 @@ pub(crate) async fn hand_playlist_to_in(
 /// # Errors
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub(crate) async fn share_playlist_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     playlist: Uuid,
     user: Uuid,
     can_edit: bool,
 ) -> Result<(), ServiceError> {
     let (playlist_db, user_db) = (guid_to_db(playlist), guid_to_db(user));
-    sqlx::query(
-        r#"DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?1 AND "UserId" = ?2"#,
-    )
-    .bind(&playlist_db)
-    .bind(&user_db)
-    .execute(&mut *conn)
-    .await
-    .map_err(db_err)?;
-    sqlx::query(
+    sql::query(r#"DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?1 AND "UserId" = ?2"#)
+        .bind(&playlist_db)
+        .bind(&user_db)
+        .execute(&mut *conn)
+        .await
+        .map_err(db_err)?;
+    sql::query(
         r#"INSERT INTO "FerrofinPlaylistShares" ("PlaylistId", "UserId", "CanEdit")
            VALUES (?1, ?2, ?3)"#,
     )
@@ -990,12 +995,12 @@ pub(crate) async fn share_playlist_in(
 /// # Errors
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub(crate) async fn add_listed_shares_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     playlist_db: &str,
     shares: &[(Uuid, bool)],
 ) -> Result<(), ServiceError> {
     for &(user, can_edit) in shares {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "FerrofinPlaylistShares" ("PlaylistId", "UserId", "CanEdit")
                VALUES (?1, ?2, ?3)
                ON CONFLICT("PlaylistId", "UserId") DO UPDATE
@@ -1022,7 +1027,7 @@ pub(crate) async fn playlist_ownership(
     playlist: Uuid,
 ) -> Result<Option<ferrofin_traits::persistence::PlaylistOwnership>, ServiceError> {
     let playlist_db = guid_to_db(playlist);
-    let owner: Option<Option<String>> = sqlx::query_scalar(
+    let owner: Option<Option<String>> = sql::query_scalar(
         r#"SELECT "OwnerUserId" FROM "FerrofinPlaylists" WHERE "PlaylistId" = ?1"#,
     )
     .bind(&playlist_db)
@@ -1032,7 +1037,7 @@ pub(crate) async fn playlist_ownership(
     let Some(owner) = owner else {
         return Ok(None);
     };
-    let shares: Vec<(String, bool)> = sqlx::query_as(
+    let shares: Vec<(String, bool)> = sql::query_as(
         r#"SELECT "UserId", "CanEdit" FROM "FerrofinPlaylistShares"
            WHERE "PlaylistId" = ?1 ORDER BY rowid"#,
     )
@@ -1068,13 +1073,13 @@ pub(crate) async fn playlist_ownership(
 /// # Errors
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub(crate) async fn merge_playlist_shares_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     playlist: Uuid,
     file: &[ferrofin_model::entities_media::PlaylistUserPermissions],
     replace: bool,
 ) -> Result<(), ServiceError> {
     let playlist_db = guid_to_db(playlist);
-    let stored: Vec<(String, bool)> = sqlx::query_as(
+    let stored: Vec<(String, bool)> = sql::query_as(
         r#"SELECT "UserId", "CanEdit" FROM "FerrofinPlaylistShares"
            WHERE "PlaylistId" = ?1 ORDER BY rowid"#,
     )
@@ -1092,7 +1097,7 @@ pub(crate) async fn merge_playlist_shares_in(
         let mut seen = std::collections::HashSet::new();
         merged.retain(|(user, _)| seen.insert(*user));
     }
-    sqlx::query(r#"DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?1"#)
+    sql::query(r#"DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?1"#)
         .bind(&playlist_db)
         .execute(&mut *conn)
         .await
@@ -1104,11 +1109,11 @@ pub(crate) async fn merge_playlist_shares_in(
 /// Folds a playlist's owner / open-access / shares permission rows into its
 /// parsed `Data` object (the `OwnerUserId` / `OpenAccess` / `Shares` keys).
 async fn sync_playlist_meta(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     container_db: &str,
     map: &mut Map<String, Value>,
 ) -> Result<(), ServiceError> {
-    let meta: Option<(Option<String>, bool)> = sqlx::query_as(
+    let meta: Option<(Option<String>, bool)> = sql::query_as(
         r#"SELECT "OwnerUserId", "OpenAccess" FROM "FerrofinPlaylists" WHERE "PlaylistId" = ?1"#,
     )
     .bind(container_db)
@@ -1121,7 +1126,7 @@ async fn sync_playlist_meta(
         }
         map.insert("OpenAccess".to_owned(), Value::Bool(open_access));
     }
-    let shares: Vec<(String, bool)> = sqlx::query_as(
+    let shares: Vec<(String, bool)> = sql::query_as(
         r#"SELECT "UserId", "CanEdit" FROM "FerrofinPlaylistShares"
            WHERE "PlaylistId" = ?1 ORDER BY rowid"#,
     )
@@ -1164,7 +1169,7 @@ async fn sync_playlist_meta(
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub async fn reconcile_playlist_permissions(db: &Database) -> Result<usize, ServiceError> {
     let [playlist_type, _] = container_type_names();
-    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+    let rows: Vec<(String, Option<String>)> = sql::query_as(
         r#"SELECT bi."Id", bi."Data" FROM "BaseItems" bi
            WHERE bi."Type" = ?1
              AND NOT EXISTS (SELECT 1 FROM "FerrofinPlaylists" p WHERE p."PlaylistId" = bi."Id")"#,
@@ -1192,11 +1197,7 @@ pub async fn reconcile_playlist_permissions(db: &Database) -> Result<usize, Serv
         }
         // The import re-checks for the row and reads before it writes: take the
         // write lock first, as the previous version may still be writing.
-        let mut tx = db
-            .writer()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(db_err)?;
+        let mut tx = db.writer().begin_write().await.map_err(db_err)?;
         import_playlist_meta_if_missing_in(&mut tx, playlist).await?;
         tx.commit().await.map_err(db_err)?;
         imported += 1;
@@ -1215,14 +1216,14 @@ pub async fn reconcile_playlist_permissions(db: &Database) -> Result<usize, Serv
 /// # Errors
 /// Returns [`ServiceError`] if the underlying queries fail.
 pub(crate) async fn set_data_key_in(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     item: Uuid,
     key: &str,
     value: Value,
 ) -> Result<(), ServiceError> {
     let item_db = guid_to_db(item);
     let data: Option<Option<String>> =
-        sqlx::query_scalar(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_scalar(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(&item_db)
             .fetch_optional(&mut *conn)
             .await
@@ -1230,7 +1231,7 @@ pub(crate) async fn set_data_key_in(
     let Some(data) = data else { return Ok(()) };
     let mut map = parse_data(data.as_deref());
     map.insert(key.to_owned(), value);
-    sqlx::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
+    sql::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
         .bind(&item_db)
         .bind(data_to_string(&map)?)
         .execute(&mut *conn)
@@ -1256,7 +1257,7 @@ pub(crate) struct ImportedMembership {
 /// keeps one row per child, a `LocalAlternateVersion` before a
 /// `LinkedAlternateVersion` before the rest, each at its own ordinal.
 pub(crate) async fn import_membership(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     container_db: &str,
     containing_folder: Option<&str>,
     keep_repeats: bool,
@@ -1295,13 +1296,13 @@ pub(crate) async fn import_membership(
         let mut seen = std::collections::HashSet::new();
         resolved.retain(|(_, child, _)| seen.insert(child.clone()));
     }
-    sqlx::query(r#"DELETE FROM "LinkedChildren" WHERE "ParentId" = ?1"#)
+    sql::query(r#"DELETE FROM "LinkedChildren" WHERE "ParentId" = ?1"#)
         .bind(container_db)
         .execute(&mut *tx)
         .await
         .map_err(db_err)?;
     for (order, child_db, discriminant) in &resolved {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
                VALUES (?1, ?2, ?3, ?4)"#,
         )
@@ -1325,7 +1326,7 @@ pub(crate) async fn import_membership(
 /// (10.x resolved entries relative to their container), then `LibraryItemId`
 /// while its row exists. `None` when nothing resolves.
 pub(crate) async fn resolve_linked_child(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     child: &LinkedChildJson,
     containing_folder: Option<&str>,
     virtual_paths: &crate::virtual_paths::VirtualPathExpander,
@@ -1358,13 +1359,13 @@ pub(crate) async fn resolve_linked_child(
 
 /// `raw` as a stored id when it parses as a GUID whose row exists.
 async fn live_item(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     raw: Option<&str>,
 ) -> Result<Option<String>, ServiceError> {
     let Some(id) = raw.and_then(|r| Uuid::parse_str(r).ok()) else {
         return Ok(None);
     };
-    sqlx::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "Id" = ?1"#)
+    sql::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "Id" = ?1"#)
         .bind(guid_to_db(id))
         .fetch_optional(&mut *tx)
         .await
@@ -1376,11 +1377,11 @@ async fn live_item(
 /// Jellyfin stores a row under its data or metadata directory, and the
 /// resolved one too (gl-1581).
 pub(crate) async fn item_by_path(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     path: &str,
     virtual_paths: &crate::virtual_paths::VirtualPathExpander,
 ) -> Result<Option<String>, ServiceError> {
-    sqlx::query_scalar(
+    sql::query_scalar(
         r#"SELECT "Id" FROM "BaseItems" WHERE "Path" IN (?1, ?2) ORDER BY "Id" LIMIT 1"#,
     )
     .bind(virtual_paths.reverse(path))
@@ -1394,7 +1395,7 @@ pub(crate) async fn item_by_path(
 /// the `OwnerUserId` / `OpenAccess` / `Shares` keys of its `Data` JSON — the
 /// fields 12.0 still serialises there, so the JSON is current on every path.
 pub(crate) async fn import_playlist_meta(
-    tx: &mut sqlx::SqliteConnection,
+    tx: &mut sql::Conn<'_>,
     container_db: &str,
     map: &Map<String, Value>,
 ) -> Result<(), ServiceError> {
@@ -1407,7 +1408,7 @@ pub(crate) async fn import_playlist_meta(
             .get("OpenAccess")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "FerrofinPlaylists" ("PlaylistId", "OwnerUserId", "OpenAccess")
                VALUES (?1, ?2, ?3)
                ON CONFLICT("PlaylistId") DO UPDATE
@@ -1426,7 +1427,7 @@ pub(crate) async fn import_playlist_meta(
             .cloned()
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default();
-        sqlx::query(r#"DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?1"#)
+        sql::query(r#"DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?1"#)
             .bind(container_db)
             .execute(&mut *tx)
             .await
@@ -1448,7 +1449,7 @@ pub(crate) async fn import_playlist_meta(
 /// `FerrofinPlaylists`, keeping the raw SQL inside the persistence boundary.
 #[cfg(test)]
 pub(crate) async fn seed_playlist_owner(db: &Database, playlist: Uuid, owner: Uuid) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "FerrofinPlaylists" ("PlaylistId", "OwnerUserId", "OpenAccess")
            VALUES (?1, ?2, 0)"#,
     )
@@ -1466,7 +1467,7 @@ pub(crate) async fn seed_playlist_owner(db: &Database, playlist: Uuid, owner: Uu
 #[cfg(test)]
 pub(crate) async fn reimport_from_data(db: &Database, playlist: Uuid) {
     for table in ["FerrofinPlaylistShares", "FerrofinPlaylists"] {
-        sqlx::query(sqlx::AssertSqlSafe(format!(
+        sql::query(sql::AssertSqlSafe(format!(
             r#"DELETE FROM "{table}" WHERE "PlaylistId" = ?1"#
         )))
         .bind(guid_to_db(playlist))
@@ -1480,28 +1481,17 @@ pub(crate) async fn reimport_from_data(db: &Database, playlist: Uuid) {
     assert_eq!(imported, 1, "`Data` names none of the permission keys");
 }
 
-/// Test-only: makes every write of `item`'s `Data` abort (a `BEFORE UPDATE OF
-/// "Data"` trigger), to prove an edit that changes no `Data` key never writes
-/// it, or to fail an edit at its `Data` sync.
+/// Test-only: makes every write of `item`'s `Data` fail, to prove an edit that
+/// changes no `Data` key never writes it, or to fail an edit at its `Data` sync.
 #[cfg(test)]
 pub(crate) async fn fail_data_writes_of(db: &Database, item: Uuid) {
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        r#"CREATE TRIGGER "TestFailDataWrite" BEFORE UPDATE OF "Data" ON "BaseItems"
-           WHEN old."Id" = '{}' BEGIN SELECT RAISE(ABORT, 'injected'); END"#,
-        guid_to_db(item)
-    )))
-    .execute(db.writer())
-    .await
-    .expect("trigger");
-}
-
-/// Test-only: lifts [`fail_data_writes_of`]'s failure.
-#[cfg(test)]
-pub(crate) async fn allow_data_writes(db: &Database) {
-    sqlx::query(r#"DROP TRIGGER "TestFailDataWrite""#)
-        .execute(db.writer())
-        .await
-        .expect("drop trigger");
+    let of_item = format!(r#"OLD."Id" = '{}'"#, guid_to_db(item));
+    ferrofin_db::test_support::writes::refuse_writes(
+        db,
+        r#"UPDATE OF "Data" ON "BaseItems""#,
+        &of_item,
+    )
+    .await;
 }
 
 #[cfg(test)]
@@ -1748,7 +1738,7 @@ mod tests {
     /// Seeds a movie with an on-disk path so path-only links resolve.
     async fn seed_movie_with_path(db: &Database, id: Uuid, path: &str) {
         seed_item(db, id, BaseItemKind::Movie).await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Path" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(id))
             .bind(path)
             .execute(db.writer())
@@ -1764,7 +1754,7 @@ mod tests {
         let owner = Uuid::new_v4();
         seed_named_item(&db, playlist, BaseItemKind::Playlist, "Mix").await;
         seed_movie_with_path(&db, child, "/m/a.mkv").await;
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "FerrofinPlaylists" ("PlaylistId", "OwnerUserId", "OpenAccess")
                VALUES (?1, ?2, 1)"#,
         )
@@ -1773,7 +1763,7 @@ mod tests {
         .execute(db.writer())
         .await
         .expect("meta");
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "LinkedChildren" ("ParentId", "ChildId", "ChildType", "SortOrder")
                VALUES (?1, ?2, 0, 0)"#,
         )
@@ -1786,7 +1776,7 @@ mod tests {
         sync_container_data(&db, playlist).await.expect("sync");
 
         let data: Option<String> =
-            sqlx::query_scalar(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#)
+            sql::query_scalar(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#)
                 .bind(guid_to_db(playlist))
                 .fetch_one(db.pool())
                 .await
@@ -1824,7 +1814,7 @@ mod tests {
         let merge = |file: Vec<Share>, replace: bool| {
             let db = db.clone();
             async move {
-                let mut tx = db.writer().begin().await.expect("tx");
+                let mut tx = db.writer().begin_write().await.expect("tx");
                 merge_playlist_shares_in(&mut tx, playlist, &file, replace)
                     .await
                     .expect("merge");
@@ -1833,7 +1823,7 @@ mod tests {
         };
         merge(vec![Share::new(a, true), Share::new(b, false)], false).await;
         // A `Data` that fell behind the rows is not what the saver writes.
-        sqlx::query(r#"UPDATE "BaseItems" SET "Data" = '{"Shares":[]}' WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Data" = '{"Shares":[]}' WHERE "Id" = ?1"#)
             .bind(guid_to_db(playlist))
             .execute(db.writer())
             .await
@@ -1864,7 +1854,7 @@ mod tests {
             .expect("row");
         assert_eq!(read.shares, []);
         let data: Option<String> =
-            sqlx::query_scalar(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#)
+            sql::query_scalar(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#)
                 .bind(guid_to_db(playlist))
                 .fetch_one(db.pool())
                 .await
@@ -1881,14 +1871,12 @@ mod tests {
         // File-backed: an in-memory database shares one connection between the
         // reader and writer pools, which hides the window.
         let dir = tempfile::tempdir().expect("tempdir");
-        let url = format!("sqlite://{}", dir.path().join("sync.db").display());
-        let db = Database::connect(&url).await.expect("connect");
-        db.run_migrations().await.expect("migrations");
+        let db = ferrofin_db::test_support::file_db(&dir.path().join("sync.db")).await;
         let playlist = Uuid::new_v4();
         let bob = Uuid::new_v4();
         seed_named_item(&db, playlist, BaseItemKind::Playlist, "Mix").await;
         seed_playlist_owner(&db, playlist, Uuid::new_v4()).await;
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "FerrofinPlaylistShares" ("PlaylistId", "UserId", "CanEdit")
                VALUES (?1, ?2, 1)"#,
         )
@@ -1907,24 +1895,24 @@ mod tests {
         // Long enough for a sync that reads outside the writer to read the
         // pre-revoke shares; the fixed sync waits for the writer whatever it is.
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        sqlx::query(r#"DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?1"#)
+        sql::query(r#"DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?1"#)
             .bind(guid_to_db(playlist))
-            .execute(&mut *revoke)
+            .execute(&mut revoke)
             .await
             .expect("revoke");
-        sqlx::query(
+        sql::query(
             r#"UPDATE "BaseItems" SET "Data" = json_set("Data", '$.Shares', json('[]'))
                WHERE "Id" = ?1"#,
         )
         .bind(guid_to_db(playlist))
-        .execute(&mut *revoke)
+        .execute(&mut revoke)
         .await
         .expect("revoke sync");
         drop(revoke);
         edit_sync.await.expect("join").expect("edit sync");
 
         reimport_from_data(&db, playlist).await;
-        let shares: i64 = sqlx::query_scalar(
+        let shares: i64 = sql::query_scalar(
             r#"SELECT COUNT(*) FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?1"#,
         )
         .bind(guid_to_db(playlist))
@@ -1941,7 +1929,7 @@ mod tests {
         let child = Uuid::new_v4();
         seed_named_item(&db, boxset, BaseItemKind::BoxSet, "Set").await;
         seed_movie_with_path(&db, child, "/m/b.mkv").await;
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "LinkedChildren" ("ParentId", "ChildId", "ChildType", "SortOrder")
                VALUES (?1, ?2, 0, 0)"#,
         )
@@ -1954,7 +1942,7 @@ mod tests {
         sync_container_data(&db, boxset).await.expect("sync");
 
         let data: Option<String> =
-            sqlx::query_scalar(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#)
+            sql::query_scalar(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#)
                 .bind(guid_to_db(boxset))
                 .fetch_one(db.pool())
                 .await
@@ -1985,7 +1973,7 @@ mod tests {
             json_guid(owner),
             json_guid(by_id)
         );
-        sqlx::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Data" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(playlist))
             .bind(&blob)
             .execute(db.writer())
@@ -1993,7 +1981,7 @@ mod tests {
             .expect("plant blob");
 
         let map = parse_data(Some(&blob));
-        let mut tx = db.writer().begin().await.expect("tx");
+        let mut tx = db.writer().begin_write().await.expect("tx");
         import_membership(
             &mut tx,
             &guid_to_db(playlist),
@@ -2014,7 +2002,7 @@ mod tests {
             .expect("reconcile");
         assert_eq!(reconciled, 0);
 
-        let edges: Vec<(String, i64)> = sqlx::query_as(
+        let edges: Vec<(String, i64)> = sql::query_as(
             r#"SELECT "ChildId", "SortOrder" FROM "LinkedChildren"
                WHERE "ParentId" = ?1 ORDER BY "SortOrder""#,
         )
@@ -2027,7 +2015,7 @@ mod tests {
             vec![(guid_to_db(by_id), 0), (guid_to_db(by_path), 1)],
             "id-linked and path-only children both resolve, in order"
         );
-        let (stored_owner, open): (Option<String>, bool) = sqlx::query_as(
+        let (stored_owner, open): (Option<String>, bool) = sql::query_as(
             r#"SELECT "OwnerUserId", "OpenAccess" FROM "FerrofinPlaylists" WHERE "PlaylistId" = ?1"#,
         )
         .bind(guid_to_db(playlist))
@@ -2036,7 +2024,7 @@ mod tests {
         .expect("meta");
         assert_eq!(stored_owner.as_deref(), Some(guid_to_db(owner).as_str()));
         assert!(!open);
-        let share: (String, bool) = sqlx::query_as(
+        let share: (String, bool) = sql::query_as(
             r#"SELECT "UserId", "CanEdit" FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = ?1"#,
         )
         .bind(guid_to_db(playlist))
@@ -2090,7 +2078,7 @@ mod tests {
         let meta = |playlist: Uuid| {
             let db = db.clone();
             async move {
-                let row: Option<(Option<String>, bool)> = sqlx::query_as(
+                let row: Option<(Option<String>, bool)> = sql::query_as(
                     r#"SELECT "OwnerUserId", "OpenAccess" FROM "FerrofinPlaylists"
                        WHERE "PlaylistId" = ?1"#,
                 )
@@ -2098,7 +2086,7 @@ mod tests {
                 .fetch_optional(db.pool())
                 .await
                 .expect("meta");
-                let shares: Vec<(String, bool)> = sqlx::query_as(
+                let shares: Vec<(String, bool)> = sql::query_as(
                     r#"SELECT "UserId", "CanEdit" FROM "FerrofinPlaylistShares"
                        WHERE "PlaylistId" = ?1"#,
                 )
@@ -2134,7 +2122,7 @@ mod tests {
         let owner = Uuid::new_v4();
         seed_named_item(&db, playlist, BaseItemKind::Playlist, "Mine").await;
         seed_movie_with_path(&db, child, "/m/c.mkv").await;
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
                VALUES (?1, 0, ?2, 0)"#,
         )
@@ -2143,7 +2131,7 @@ mod tests {
         .execute(db.writer())
         .await
         .expect("edge");
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "FerrofinPlaylists" ("PlaylistId", "OwnerUserId", "OpenAccess")
                VALUES (?1, ?2, 1)"#,
         )
@@ -2156,7 +2144,7 @@ mod tests {
         sync_container_data(&db, playlist).await.expect("sync");
 
         let data: Option<String> =
-            sqlx::query_scalar(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#)
+            sql::query_scalar(r#"SELECT "Data" FROM "BaseItems" WHERE "Id" = ?1"#)
                 .bind(guid_to_db(playlist))
                 .fetch_one(db.pool())
                 .await

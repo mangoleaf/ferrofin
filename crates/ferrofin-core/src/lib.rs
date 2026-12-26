@@ -20,7 +20,7 @@
 //! - [`item_type_lookup`] — the static kind → stored-type-name tables
 //!   ([`ItemTypeLookup`]);
 //! - [`translate_query`] — the [`ferrofin_traits::options::InternalItemsQuery`] →
-//!   SQL builder (a `sqlx::QueryBuilder` translator over `ferrofin-db`);
+//!   SQL builder (a `ferrofin_db::sql::QueryBuilder` translator);
 //! - [`item_repository`] — [`FerrofinItemRepository`] ([`ferrofin_traits::persistence::ItemRepository`]);
 //! - [`item_count_service`] — [`FerrofinItemCountService`] ([`ferrofin_traits::persistence::ItemCountService`]);
 //! - [`item_persistence_service`] — [`FerrofinItemPersistenceService`]

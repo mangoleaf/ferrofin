@@ -20,7 +20,7 @@ use ferrofin_core::{
     FerrofinItemPersistenceService, FerrofinItemRepository, FerrofinVirtualFolderManager,
     LibraryScanner,
 };
-use ferrofin_db::Database;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -168,8 +168,7 @@ async fn library(
     media: &Path,
     file_system: Arc<dyn FileSystem>,
 ) -> (LibraryScanner, Arc<dyn ItemRepository>) {
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let folders: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(tmp.join("default")).with_item_store(persistence.clone()),

@@ -284,6 +284,18 @@ expect_status = 400
 [op.UploadCustomSplashscreen]
 expect_status = 400
 
+# ── whole lists for `run.sh --databases` (requests/databases/lists.jsonl) ───────────────────────────
+# Each of these types by every documented sort key, up and down, read page by page to the end: two databases may
+# order rows apart, or repeat a row on the next page. `Default` sorts by name, and nothing agrees on `Random`.
+# A page is jellyfin-web's 100 rows. The two longest lists take 500 to keep the run short (at 100 this file alone
+# took 6.5 minutes), except in the one list per type that asks for every field, which stays at `limit`.
+[lists]
+limit = 100
+types = { Movie = 100, Series = 100, Season = 100, MusicAlbum = 100, Episode = 500, Audio = 500 }
+names = ["/Persons", "/Artists", "/Artists/AlbumArtists", "/Genres", "/MusicGenres", "/Studios"]
+skip = ["Default", "Random"]
+source = "databases: a whole list, page by page"
+
 # ── documented-parameter combinations for the query-heavy operations (combos.jsonl) ────────────────
 [combos]
 ops = ["GetItems", "GetGenres", "GetStudios", "GetPersons", "GetArtists", "GetAlbumArtists", "GetMusicGenres",

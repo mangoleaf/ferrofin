@@ -419,6 +419,7 @@ impl ScheduledTask for ProfileImageSyncTask {
         }]
     }
 
+    /// Checks no stop, as upstream's `ExecuteAsync` never reads its token.
     async fn execute(&self, _progress: &TaskProgress) -> Result<(), ServiceError> {
         self.provider.sync_profile_images().await
     }

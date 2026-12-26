@@ -240,6 +240,13 @@ impl RegisteredPlugin {
     }
 }
 
+/// A write to a plugin's files in progress
+/// ([`PluginManager::hold_plugin_files`]); it ends when this drops. Not
+/// `Send`, so an `async` caller cannot keep it across an `.await`.
+#[derive(Debug, Default)]
+#[must_use = "the write is protected only while this lives"]
+pub struct PluginFilesHold<'a>(pub Option<std::sync::RwLockReadGuard<'a, ()>>);
+
 /// Manages the server's compiled-in plugins and package repositories.
 ///
 /// Port of `IPluginManager` (the Tier-1 slice). Every method but the in-memory
@@ -273,6 +280,19 @@ pub trait PluginManager: Send + Sync {
     /// Tier-1 plugins are compiled in and cannot be removed at runtime; the real
     /// manager rejects with [`ServiceError::InvalidInput`].
     async fn remove_plugin(&self, id: Uuid) -> Result<(), ServiceError>;
+
+    /// Taken for one write to a file of plugin `id`: its segment cache, its
+    /// key/value state, its own directory. `None` once the plugin was
+    /// uninstalled since the boot, and then the write must not happen. The
+    /// uninstall waits for the holds already taken before it deletes the
+    /// files, so no write puts one back.
+    ///
+    /// Hold it over the file write alone, never over a guest call: every
+    /// uninstall waits for it. A thread holding one must not take another. The
+    /// default never refuses, for a manager that uninstalls nothing.
+    fn hold_plugin_files(&self, _id: Uuid) -> Option<PluginFilesHold<'_>> {
+        Some(PluginFilesHold::default())
+    }
 
     /// Returns a plugin's stored configuration as JSON bytes (`{}` when unset).
     ///
@@ -403,8 +423,11 @@ pub trait PluginManager: Send + Sync {
     /// [`ServiceError::NotFound`] for an unknown package/version, or a plugin
     /// bundled with the server (`CanUninstall: false`), before any fetch;
     /// [`ServiceError::InvalidInput`] for checksum/ABI/validation failures;
-    /// backend errors for download or filesystem problems. The default
-    /// implementation rejects (a manager without an installer).
+    /// backend errors for download or filesystem problems;
+    /// [`ServiceError::Cancelled`] when
+    /// [`cancel_installation`](Self::cancel_installation) stopped it, with
+    /// nothing staged. The default implementation rejects (a manager without
+    /// an installer).
     async fn install_package(
         &self,
         _name: &str,
@@ -416,6 +439,14 @@ pub trait PluginManager: Send + Sync {
             "runtime plugin installation is not available on this server",
         ))
     }
+
+    /// Cancels the running [`install_package`](Self::install_package) of the
+    /// package `package_id`. With none running, or once its artifact is being
+    /// staged, it does nothing.
+    ///
+    /// Port of `IInstallationManager.CancelInstallation`, without the `bool`
+    /// its only caller ignores.
+    fn cancel_installation(&self, _package_id: Uuid) {}
 
     /// Every package [`install_package`](Self::install_package) installed or
     /// updated since the server started, in install order.

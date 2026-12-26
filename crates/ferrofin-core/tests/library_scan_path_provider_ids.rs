@@ -13,6 +13,8 @@ use ferrofin_core::{
     LibraryScanner,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::entities::CollectionTypeOptions;
 use ferrofin_traits::library::VirtualFolderManager;
@@ -28,7 +30,7 @@ fn touch(root: &Path, rel: &str, content: &str) {
 /// The provider ids stored for the item whose path ends in `suffix`, as
 /// `Provider=Value`.
 async fn ids_of(db: &Database, suffix: &str) -> Vec<String> {
-    sqlx::query_scalar(
+    sql::query_scalar(
         r#"SELECT p."ProviderId" || '=' || p."ProviderValue" FROM "BaseItemProviders" p
            JOIN "BaseItems" b ON b."Id" = p."ItemId"
            WHERE b."Path" LIKE '%' || ?1 ORDER BY 1"#,
@@ -68,8 +70,7 @@ async fn new_items_take_the_provider_ids_in_their_names() {
         "",
     );
 
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(tmp.path().join("views"))
@@ -127,7 +128,7 @@ async fn new_items_take_the_provider_ids_in_their_names() {
 
     // Only a new item reads its name: a stored item keeps the ids it has
     // (`UpdateFromResolvedItem` carries none over).
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItemProviders" SET "ProviderValue" = '5'
            WHERE "ProviderId" = 'Tmdb' AND "ItemId" IN
                (SELECT "Id" FROM "BaseItems" WHERE "Path" LIKE '%/Heat (1995).mkv')"#,

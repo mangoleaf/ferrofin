@@ -867,9 +867,15 @@ criteria = "safe-to-deploy"
 version = "0.2.16"
 criteria = "safe-to-deploy"
 
-[[exemptions.libsqlite3-sys]]
-version = "0.37.0"
+[[exemptions.libredox]]
+version = "0.1.25"
 criteria = "safe-to-deploy"
+notes = "2026-12-23: new to Cargo.lock below whoami, which sqlx-postgres 0.9.1 names (gl-1512); built only for Redox, and no imported audit covers 0.1.25; lifted by an imported or Ferrofin audit of 0.1.25"
+
+[[exemptions.libsqlite3-sys]]
+version = "0.40.0"
+criteria = "safe-to-deploy"
+notes = "2026-12-23: moved from 0.37.0, a starting exemption, for the SQLite fix of RUSTSEC-2026-0459 (gl-1512), and no imported audit covers 0.40.0; lifted by an imported or Ferrofin audit of 0.40.0"
 
 [[exemptions.libwebp-sys]]
 version = "0.9.6"
@@ -996,6 +1002,11 @@ notes = "2026-11-20: new to the workspace with openidconnect 4.1.0, the Single S
 [[exemptions.objc2-core-services]]
 version = "0.3.2"
 criteria = "safe-to-deploy"
+
+[[exemptions.objc2-system-configuration]]
+version = "0.3.2"
+criteria = "safe-to-deploy"
+notes = "2026-12-23: new to Cargo.lock below whoami, which sqlx-postgres 0.9.1 names (gl-1512); built only for macOS since 2026-12-24 (gl-639), and no imported audit covers 0.3.2; lifted by an imported or Ferrofin audit of 0.3.2"
 
 [[exemptions.object]]
 version = "0.40.0"
@@ -1496,32 +1507,39 @@ version = "0.8.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.sqlx]]
-version = "0.9.0"
+version = "0.9.1"
 criteria = "safe-to-deploy"
+notes = "2026-12-23: moved from 0.9.0, a starting exemption, because it is the first release that allows the fixed libsqlite3-sys (gl-1512), and no imported audit covers 0.9.1; lifted by an imported or Ferrofin audit of 0.9.1"
 
 [[exemptions.sqlx-core]]
-version = "0.9.0"
+version = "0.9.1"
 criteria = "safe-to-deploy"
+notes = "2026-12-23: moved from 0.9.0, a starting exemption, because it is the first release that allows the fixed libsqlite3-sys (gl-1512), and no imported audit covers 0.9.1; lifted by an imported or Ferrofin audit of 0.9.1"
 
 [[exemptions.sqlx-macros]]
-version = "0.9.0"
+version = "0.9.1"
 criteria = "safe-to-deploy"
+notes = "2026-12-23: moved from 0.9.0, a starting exemption, because it is the first release that allows the fixed libsqlite3-sys (gl-1512), and no imported audit covers 0.9.1; lifted by an imported or Ferrofin audit of 0.9.1"
 
 [[exemptions.sqlx-macros-core]]
-version = "0.9.0"
+version = "0.9.1"
 criteria = "safe-to-deploy"
+notes = "2026-12-23: moved from 0.9.0, a starting exemption, because it is the first release that allows the fixed libsqlite3-sys (gl-1512), and no imported audit covers 0.9.1; lifted by an imported or Ferrofin audit of 0.9.1"
 
 [[exemptions.sqlx-mysql]]
-version = "0.9.0"
+version = "0.9.1"
 criteria = "safe-to-deploy"
+notes = "2026-12-23: moved from 0.9.0, a starting exemption, because it is the first release that allows the fixed libsqlite3-sys (gl-1512), and no imported audit covers 0.9.1; lifted by an imported or Ferrofin audit of 0.9.1"
 
 [[exemptions.sqlx-postgres]]
-version = "0.9.0"
+version = "0.9.1"
 criteria = "safe-to-deploy"
+notes = "2026-12-23: moved from 0.9.0, a starting exemption, because it is the first release that allows the fixed libsqlite3-sys (gl-1512), and no imported audit covers 0.9.1; lifted by an imported or Ferrofin audit of 0.9.1"
 
 [[exemptions.sqlx-sqlite]]
-version = "0.9.0"
+version = "0.9.1"
 criteria = "safe-to-deploy"
+notes = "2026-12-23: moved from 0.9.0, a starting exemption, because it is the first release that allows the fixed libsqlite3-sys (gl-1512), and no imported audit covers 0.9.1; lifted by an imported or Ferrofin audit of 0.9.1"
 
 [[exemptions.stable_deref_trait]]
 version = "1.2.1"

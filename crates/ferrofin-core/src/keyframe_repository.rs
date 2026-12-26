@@ -18,6 +18,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::KeyframeDataEntity;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_util::change_watch::{ChangeWatch, Watch};
 use uuid::Uuid;
@@ -59,7 +60,7 @@ impl KeyframeRepository for FerrofinKeyframeRepository {
         &self,
         item_id: Uuid,
     ) -> Result<Vec<KeyframeDataEntity>, ServiceError> {
-        let rows = sqlx::query_as::<_, KeyframeDataEntity>(
+        let rows = sql::query_as::<KeyframeDataEntity>(
             r#"SELECT * FROM "KeyframeData" WHERE "ItemId" = ?1"#,
         )
         .bind(guid_to_db(item_id))
@@ -74,13 +75,13 @@ impl KeyframeRepository for FerrofinKeyframeRepository {
         item_id: Uuid,
         data: &KeyframeDataEntity,
     ) -> Result<(), ServiceError> {
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
-        sqlx::query(r#"DELETE FROM "KeyframeData" WHERE "ItemId" = ?1"#)
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
+        sql::query(r#"DELETE FROM "KeyframeData" WHERE "ItemId" = ?1"#)
             .bind(guid_to_db(item_id))
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "KeyframeData" ("ItemId", "KeyframeTicks", "TotalDuration")
                VALUES (?1, ?2, ?3)"#,
         )
@@ -95,7 +96,7 @@ impl KeyframeRepository for FerrofinKeyframeRepository {
     }
 
     async fn delete_keyframe_data(&self, item_id: Uuid) -> Result<(), ServiceError> {
-        let delete = sqlx::query(r#"DELETE FROM "KeyframeData" WHERE "ItemId" = ?1"#)
+        let delete = sql::query(r#"DELETE FROM "KeyframeData" WHERE "ItemId" = ?1"#)
             .bind(guid_to_db(item_id))
             .execute(self.db.writer());
         self.extractions

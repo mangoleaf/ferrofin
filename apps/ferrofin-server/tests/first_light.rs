@@ -33,8 +33,8 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::test_support::file_db;
 use ferrofin_server::config::Config;
 use ferrofin_server::state::{WiredApp, build_app_state};
 use ferrofin_traits::devices::DeviceQuery;
@@ -179,12 +179,7 @@ async fn boot() -> Harness {
     // data directory must exist before SQLite can create the file there (the
     // binary's `open_database` does this; the test opens the pool directly).
     std::fs::create_dir_all(&config.data_dir).unwrap();
-    let db = Database::connect(&config.database_url())
-        .await
-        .expect("open db");
-    // `build_app_state` runs against a migrated DB; migrate here (the binary's
-    // `open_database` does this, but the test opens the pool directly).
-    db.run_migrations().await.expect("migrations");
+    let db = file_db(&config.database_path()).await;
 
     let ffmpeg = ferrofin_server::bootstrap::FfmpegPaths {
         encoder_app_path_display: None,

@@ -1,9 +1,10 @@
 //! Two saves of one item that overlap must both land (gl-142).
 //!
-//! Every test here queues its saves behind a held writer, which is what a
-//! library scan does to them for seconds at a time. They run on a **file-backed**
-//! database: an in-memory one shares a single pool between reads and writes, so a
-//! held writer would stop the reads too and hide the window.
+//! The tests queue their saves behind a held writer, which is what a library scan
+//! does to them for seconds at a time; the one with two servers has none and lets
+//! the saves race. They run on a **file-backed** database: an in-memory one shares
+//! a single pool between reads and writes, so a held writer would stop the reads
+//! too and hide the window.
 
 use std::time::Duration;
 
@@ -26,12 +27,13 @@ const POSITION_TICKS: i64 = RUNTIME_TICKS / 2;
 const USER: Uuid = Uuid::from_u128(1);
 const ITEM: Uuid = Uuid::from_u128(2);
 
+/// The database's file, in a test's directory.
+const FILE: &str = "user-data.db";
+
 /// A migrated database on disk, with the real reader pool and single writer,
 /// holding [`USER`] and the movie [`ITEM`].
 async fn file_db(dir: &tempfile::TempDir) -> Database {
-    let url = format!("sqlite://{}", dir.path().join("user-data.db").display());
-    let db = Database::connect(&url).await.expect("file connect");
-    db.run_migrations().await.expect("migrations apply");
+    let db = ferrofin_db::test_support::file_db(&dir.path().join(FILE)).await;
     seed_user(&db, USER).await;
     seed_movie_with_runtime(&db, ITEM, RUNTIME_TICKS).await;
     db
@@ -95,11 +97,7 @@ impl Save {
 
 /// Runs `saves` at once behind a held writer, releases it, and waits for them.
 async fn behind_a_held_writer(db: &Database, mgr: &FerrofinUserDataManager, saves: &[Save]) {
-    let held = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .expect("hold the writer");
+    let held = db.writer().begin_write().await.expect("hold the writer");
     let mut tasks = tokio::task::JoinSet::new();
     for &save in saves {
         let mgr = mgr.clone();
@@ -160,6 +158,36 @@ async fn overlapping_play_starts_all_count() {
     assert_eq!(data.play_count, STARTS);
 }
 
+/// Two servers on one database, as during a rolling update: the starts, the
+/// position and the favourite reported to them at once all count. Neither knows the other's
+/// writer, so only the database can make them take turns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reports_through_two_servers_at_once_all_count() {
+    const STARTS: usize = 10;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let one = file_db(&dir).await;
+    let two = ferrofin_db::test_support::file_db(&dir.path().join(FILE)).await;
+    let servers = [one, two].map(|db| FerrofinUserDataManager::new(db, config()));
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for (mgr, save) in servers.iter().zip([Save::Progress, Save::Favourite]) {
+        for save in std::iter::repeat_n(Save::PlayStart, STARTS).chain([save]) {
+            let mgr = mgr.clone();
+            tasks.spawn(async move { save.run(&mgr).await });
+        }
+    }
+    while let Some(joined) = tasks.join_next().await {
+        joined.expect("a save panicked");
+    }
+
+    for mgr in &servers {
+        let data = data(mgr, ITEM, USER).await;
+        assert_eq!(usize::try_from(data.play_count), Ok(2 * STARTS));
+        Save::Progress.assert_kept(&data);
+        Save::Favourite.assert_kept(&data);
+    }
+}
+
 /// A played mark reaches another version through that version's own save, which
 /// keeps a favourite saved on it meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -169,11 +197,7 @@ async fn a_played_mark_keeps_a_favourite_saved_on_another_version() {
     let (primary, copy) = version_pair(&db).await;
     let mgr = FerrofinUserDataManager::new(db.clone(), config());
 
-    let held = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .expect("hold the writer");
+    let held = db.writer().begin_write().await.expect("hold the writer");
     let mark = {
         let mgr = mgr.clone();
         tokio::spawn(async move { mgr.mark_played(USER, primary, None).await })
@@ -209,11 +233,7 @@ async fn a_report_that_saves_nothing_does_not_wait_for_the_writer() {
         ..Default::default()
     };
 
-    let held = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .expect("hold the writer");
+    let held = db.writer().begin_write().await.expect("hold the writer");
     let played = tokio::time::timeout(NO_WAIT, mgr.update_play_progress(USER, ITEM, None, streams))
         .await
         .expect("the report waited for the writer")
@@ -237,11 +257,7 @@ async fn a_track_change_keeps_a_favourite_saved_while_it_waited() {
         ..Default::default()
     };
 
-    let held = db
-        .writer()
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .expect("hold the writer");
+    let held = db.writer().begin_write().await.expect("hold the writer");
     let report = {
         let mgr = mgr.clone();
         tokio::spawn(async move { mgr.update_play_progress(USER, ITEM, None, streams).await })

@@ -89,7 +89,8 @@ impl EpisodeLocalImageProvider {
         let mut list = Vec::new();
 
         for file in file_paths {
-            if file.is_directory {
+            // Upstream takes a dangling link here, an image nothing can serve.
+            if file.is_directory || !file.exists {
                 continue;
             }
             if !file

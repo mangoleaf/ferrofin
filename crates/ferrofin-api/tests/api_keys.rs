@@ -37,7 +37,9 @@ use ferrofin_traits::net::{AuthService, AuthorizationContext, RequestContext};
 use ferrofin_traits::options::AuthorizationInfo;
 use ferrofin_traits::security::ApiKeyManager;
 use ferrofin_traits::system::ServerApplicationPaths;
+use futures_util::{SinkExt as _, StreamExt as _};
 use std::sync::Arc as StdArc;
+use tokio_tungstenite::tungstenite::Message;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -180,6 +182,9 @@ struct StubApiKeys {
     keys: Mutex<Vec<AuthenticationInfo>>,
     created: Mutex<Vec<String>>,
     deleted: Mutex<Vec<String>>,
+    /// Held between a delete's start and its write: it notifies the first and
+    /// waits for the second.
+    gate: Option<[tokio::sync::Notify; 2]>,
 }
 
 #[async_trait]
@@ -192,6 +197,15 @@ impl ApiKeyManager for StubApiKeys {
         Ok(())
     }
     async fn delete_api_key(&self, access_token: &str) -> Result<(), ServiceError> {
+        if let Some([started, release]) = &self.gate {
+            started.notify_one();
+            release.notified().await;
+        }
+        let deleted = Some(access_token.into());
+        self.keys
+            .lock()
+            .unwrap()
+            .retain(|key| key.access_token != deleted);
         self.deleted.lock().unwrap().push(access_token.to_owned());
         Ok(())
     }
@@ -431,4 +445,73 @@ async fn revoke_key_passes_token() {
     let (status, _) = call(app, "DELETE", "/Auth/Keys/tok-123").await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(captured.deleted.lock().unwrap().as_slice(), &["tok-123"]);
+}
+
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Serves a server with `keys` and opens a socket on it with the key `tok`
+/// ([`OkAuth`]'s).
+async fn socket_with_key(keys: &Arc<StubApiKeys>) -> (AppState, Socket) {
+    let app = state(
+        ok_auth(),
+        Arc::new(FakeDevices),
+        Arc::clone(keys) as Arc<dyn ApiKeyManager>,
+        Arc::new(FakeClientEventLogger),
+        Arc::new(FakeConfig),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/socket", listener.local_addr().unwrap());
+    let router = create_router(app.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    let (socket, _) = tokio_tungstenite::connect_async(url)
+        .await
+        .expect("upgrade");
+    (app, socket)
+}
+
+/// The next frame, failing after 10 s instead of hanging.
+async fn next_frame(socket: &mut Socket) -> Message {
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(10), socket.next());
+    let frame = frame.await.expect("a frame in time");
+    frame.expect("an open socket").expect("a frame")
+}
+
+/// A key deleted between the upgrade's authentication and the socket's start
+/// is noticed, and the socket closed before it is served.
+#[tokio::test]
+async fn a_key_deleted_during_the_upgrade_closes_its_socket() {
+    let (_, mut socket) = socket_with_key(&Arc::default()).await;
+    let first = next_frame(&mut socket).await;
+    assert!(matches!(first, Message::Close(Some(_))), "{first:?}");
+}
+
+/// `RevokeKey` never reads `RequestAborted`: an administrator's client that
+/// hangs up mid-delete leaves neither the key nor a socket opened with it.
+#[tokio::test]
+async fn a_client_that_hangs_up_still_deletes_the_key_and_closes_its_socket() {
+    let keys = Arc::new(StubApiKeys {
+        keys: Mutex::new(vec![AuthenticationInfo {
+            access_token: Some("tok".into()),
+            ..Default::default()
+        }]),
+        gate: Some(Default::default()),
+        ..Default::default()
+    });
+    let (app, mut socket) = socket_with_key(&keys).await;
+    let keep_alive = Message::text(r#"{"MessageType":"KeepAlive"}"#);
+    socket.send(keep_alive).await.expect("send");
+    let ack = next_frame(&mut socket).await;
+    assert!(ack.is_text(), "the socket is served: {ack:?}");
+
+    let request = tokio::spawn(async { call(app, "DELETE", "/Auth/Keys/tok").await });
+    let [started, release] = keys.gate.as_ref().unwrap();
+    started.notified().await;
+    // The client hangs up: the request's future is dropped mid-delete.
+    request.abort();
+    assert!(request.await.is_err_and(|e| e.is_cancelled()));
+    release.notify_one();
+    let end = next_frame(&mut socket).await;
+    assert!(matches!(end, Message::Close(Some(_))), "{end:?}");
+    assert!(keys.keys.lock().unwrap().is_empty());
 }

@@ -158,10 +158,16 @@ impl ApiError {
             Self::Service(ServiceError::Forbidden(_)) | Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::Service(ServiceError::Unavailable(_) | ServiceError::Busy { .. })
             | Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            // PostgreSQL's limit on a text of the request or one made from it; a
+            // scan leaves such a text out (`ferrofin_providers::long_text`).
+            Self::Service(ServiceError::Db(err)) if err.is_too_long_for_an_index() => {
+                StatusCode::BAD_REQUEST
+            }
             Self::NotImplemented => StatusCode::NOT_IMPLEMENTED,
             Self::Problem(p) => p.status(),
             // `Db`/`Backend` (and any future non-exhaustive variant) are internal
-            // failures the client cannot act on.
+            // failures the client cannot act on; upstream's exception
+            // middleware has no other status for `Cancelled`.
             Self::Service(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -215,7 +221,10 @@ impl ApiError {
             // Load shedding, not a failure. Its volume follows the request
             // rate (an anonymous flood), so it is debug, not error.
             tracing::debug!(error = %self, "request shed");
-        } else if status.is_server_error() {
+        } else if status.is_server_error()
+            // Nothing failed: the service that stopped it has logged the cancel.
+            && !matches!(self, Self::Service(ServiceError::Cancelled(_)))
+        {
             tracing::error!(error = %self, "handler failed");
         }
         if let Self::Service(ServiceError::Busy {
@@ -239,10 +248,15 @@ impl ApiError {
             }
             .into_response();
         }
-        let error = if status.is_server_error() {
-            "internal server error".to_owned()
-        } else {
-            self.to_string()
+        let error = match &self {
+            _ if status.is_server_error() => "internal server error".to_owned(),
+            // The error's own text names the item's file, which is for the log.
+            Self::Service(ServiceError::Db(err)) if err.is_too_long_for_an_index() => {
+                tracing::debug!(error = %self, "a text too long for an index refused");
+                let index = err.constraint().unwrap_or("an index");
+                format!("a text is too long for the database to store ({index})")
+            }
+            _ => self.to_string(),
         };
         (status, Json(ErrorBody { error })).into_response()
     }

@@ -224,10 +224,10 @@ struct Scans {
     rescan: Vec<String>,
 }
 
-/// Boots a server over a temp data dir, adds a TV library holding one series
-/// of `episodes` episodes (no remote fetchers: the scan must not wait on the
-/// network), scans it, then scans it again; returns the statements each scan
-/// ran.
+/// Boots a server over a temp data dir, adds [`LIBRARIES`] TV libraries, the
+/// first holding one series of `episodes` episodes and the others no folder (no
+/// remote fetchers: the scan must not wait on the network), scans them, then
+/// scans them again; returns the statements each scan ran.
 async fn scan_statements(episodes: usize) -> Scans {
     let temp = tempfile::tempdir().expect("temp dir");
     std::fs::create_dir_all(temp.path().join("config")).expect("config dir");
@@ -272,20 +272,26 @@ async fn scan_statements(episodes: usize) -> Scans {
     let auth_header = format!("{CLIENT_AUTH}, Token=\"{token}\"");
     let no_fetchers =
         |kind: &str| serde_json::json!({"Type": kind, "MetadataFetchers": [], "ImageFetchers": []});
-    let (status, body) = send(
-        &router,
-        &auth_header,
-        "POST",
-        &format!(
-            "/Library/VirtualFolders?name=Shows&collectionType=tvshows&paths={}&refreshLibrary=false",
-            urlencoding(&shows.to_string_lossy())
-        ),
-        Some(serde_json::json!({"LibraryOptions": {"TypeOptions": [
-            no_fetchers("Series"), no_fetchers("Season"), no_fetchers("Episode")
-        ]}})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::NO_CONTENT, "library added: {body}");
+    for library in 0..LIBRARIES {
+        let paths = if library == 0 {
+            format!("&paths={}", urlencoding(&shows.to_string_lossy()))
+        } else {
+            String::new()
+        };
+        let (status, body) = send(
+            &router,
+            &auth_header,
+            "POST",
+            &format!(
+                "/Library/VirtualFolders?name=Shows{library}&collectionType=tvshows{paths}&refreshLibrary=false"
+            ),
+            Some(serde_json::json!({"LibraryOptions": {"TypeOptions": [
+                no_fetchers("Series"), no_fetchers("Season"), no_fetchers("Episode")
+            ]}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "library added: {body}");
+    }
     take_statements();
     let mut scans = [Vec::new(), Vec::new()];
     for statements in &mut scans {
@@ -372,24 +378,20 @@ async fn an_episode_reads_neither_the_library_listing_nor_its_row_twice() {
     let listing = scans.listing();
     println!("{} statements per episode", scans.total_per_episode());
 
-    // The dashboard's full listing re-heals each library's CollectionFolder
-    // row (`SELECT 1`) and reads its images. The scan runs it once, at its
-    // start; a per-item lookup reads the libraries' snapshot instead, as
-    // upstream's `GetLibraryOptions(item)` reads them from memory. Both texts
-    // are shared with other callers (`item_exists`, `get_image_infos`): a
-    // new per-episode one trips this too.
-    let heal = |s: &str| s == r#"SELECT 1 FROM "BaseItems" WHERE "Id" = ?1"#;
-    let library_images = |s: &str| {
+    for scan in [&scans.few, &scans.many, &rescans.few, &rescans.many] {
+        a_scan_lists_the_libraries_for_itself_alone(scan);
+    }
+
+    // Nor does an episode look an item up, or read its images, by itself
+    // (`item_exists`, `get_image_infos`).
+    let exists = |s: &str| s == r#"SELECT 1 FROM "BaseItems" WHERE "Id" = ?1"#;
+    let own_images = |s: &str| {
         s == r#"SELECT * FROM "BaseItemImageInfos" WHERE "ItemId" = ?1 ORDER BY "ImageType", rowid"#
     };
-    assert!(
-        scans.many.iter().any(|s| heal(s)) && scans.many.iter().any(|s| library_images(s)),
-        "the scan's own listing is recorded:\n{listing}"
-    );
     assert_eq!(
-        (scans.more(heal), scans.more(library_images)),
+        (scans.more(exists), scans.more(own_images)),
         (0, 0),
-        "an episode lists no library:\n{listing}"
+        "an episode reads no single item's state:\n{listing}"
     );
 
     // The NFO saver reads the row it may save once: a scan's `MetadataImport`
@@ -408,7 +410,7 @@ async fn an_episode_reads_neither_the_library_listing_nor_its_row_twice() {
     // An episode's cast is written a few statements at a time, not one or
     // more per guest (gl-1181): each read (the name match, the person items
     // by derived id, then, for the guests with none, the same person under
-    // another id, and the biographies) is one statement up to 256 binds,
+    // another id, and the biographies) is one statement for a chunk of binds,
     // and each insert (the new `Peoples` rows, the new `Person` items, the
     // credits) one per power-of-two run of its rows. With two new guests,
     // each step is one.
@@ -485,6 +487,29 @@ async fn an_episode_reads_neither_the_library_listing_nor_its_row_twice() {
     a_rescanned_episode_reads_its_cast_in_batches(&rescans);
 }
 
+/// How many libraries the server has. Their ids make 16 binds in one read, and
+/// no other image read of a scan here has as many: the walk reads the images of
+/// 3 + `episodes` items at a time, the closing image pass those of a few.
+const LIBRARIES: usize = 9;
+
+/// The dashboard's full listing reads the images of all libraries in one
+/// statement, whose ids are padded to a power of two. A scan runs it twice at
+/// its start and once after its items; a per-item lookup reads the libraries'
+/// snapshot instead, as upstream's `GetLibraryOptions(item)` reads them from
+/// memory.
+fn a_scan_lists_the_libraries_for_itself_alone(scan: &[String]) {
+    let lists_libraries = |s: &&String| {
+        s.starts_with(r#"SELECT * FROM "BaseItemImageInfos" WHERE "ItemId" IN ("#)
+            && s.matches('?').count() == LIBRARIES.next_power_of_two()
+    };
+    assert_eq!(
+        scan.iter().filter(lists_libraries).count(),
+        3,
+        "how often a scan lists the libraries:\n{}",
+        scan.join("\n")
+    );
+}
+
 /// The read of a cast's `Person` items by the ids their names derive (gl-1079).
 const PERSON_ITEMS_BY_ID: &str = r#"SELECT "Id" FROM "BaseItems" WHERE +"Type" = ?1 AND "Id" IN ("#;
 
@@ -495,7 +520,7 @@ const SAME_PERSON_MATCH: &str = r#"SELECT "CleanName", "Name", "Id" FROM "BaseIt
 /// A re-scan finds every episode's cast unchanged (gl-443) and writes none of
 /// it. The people it hands the biography fetch are read a few statements at a
 /// time too (gl-1194), not two per guest: their items by derived id and the
-/// biographies, each one statement up to 256 binds; every guest has an item
+/// biographies, each one statement for a chunk of binds; every guest has an item
 /// at its id by then, so the same-person match is never read.
 fn a_rescanned_episode_reads_its_cast_in_batches(rescans: &PerEpisode) {
     let relisting = rescans.listing();

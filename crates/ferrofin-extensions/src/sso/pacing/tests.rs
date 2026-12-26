@@ -34,16 +34,6 @@ fn the_limits_are_d23s_values() {
     );
 }
 
-#[rstest]
-#[case::ipv4_as_itself("192.0.2.7", "192.0.2.7")]
-#[case::loopback_as_itself("127.0.0.1", "127.0.0.1")]
-#[case::ipv6_by_its_64("2001:db8:1:2:aaaa:bbbb:cccc:dddd", "2001:db8:1:2::")]
-#[case::ipv6_loopback_by_its_64("::1", "::")]
-#[case::ipv4_mapped_as_ipv4("::ffff:192.0.2.7", "192.0.2.7")]
-fn a_client_is_keyed_by_its_address_or_its_ipv6_64(#[case] client: &str, #[case] key: &str) {
-    assert_eq!(address_key(ip(client)), ip(key));
-}
-
 /// The eleventh start in a minute is refused, as is every later one until
 /// the earliest of the ten is a minute old, which frees one start.
 #[test]

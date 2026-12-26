@@ -290,8 +290,9 @@ fn every_rows_variable_has_a_row_in_the_docs() {
 }
 
 /// The page's tabs and the rows on each, in order: owner decision D5, and the
-/// owner's placement of the rows D5's table predates (on gl-1172) and of
-/// `detect_network_change` (on gl-1196).
+/// owner's placement of the rows D5's table predates (on gl-1172), of
+/// `detect_network_change` (on gl-1196) and of the `[database]` rows (D30 of
+/// the PostgreSQL milestone).
 const TABS: &[(Group, &[&str])] = &[
     (
         Group::Network,
@@ -303,6 +304,7 @@ const TABS: &[(Group, &[&str])] = &[
             "base_url",
             "server_name",
             "quick_connect_pending_per_ip",
+            "quick_connect_pending_total",
             "detect_network_change",
             "login_backoff",
             "login_backoff_attempts",
@@ -362,6 +364,7 @@ const TABS: &[(Group, &[&str])] = &[
         &[
             "db_pool",
             "db_statement_cache",
+            "db_statistics_after_items",
             "item_values_write_chunk",
             "auth_cache_ttl_secs",
             "row_cache_ttl_secs",
@@ -418,6 +421,20 @@ const TABS: &[(Group, &[&str])] = &[
             "disable_extensions",
         ],
     ),
+    (
+        Group::Database,
+        &[
+            "database.backend",
+            "database.host",
+            "database.port",
+            "database.user",
+            "database.name",
+            "database.password",
+            "database.password_file",
+            "database.ssl_mode",
+            "database.ssl_root_cert",
+        ],
+    ),
 ];
 
 /// A tab's place in the page's order. Exhaustive, so a new tab must be
@@ -433,6 +450,7 @@ fn tab_position(group: Group) -> usize {
         Group::Logging => 6,
         Group::Plugins => 7,
         Group::System => 8,
+        Group::Database => 9,
     }
 }
 
@@ -447,7 +465,7 @@ fn every_row_is_on_its_tab_and_the_tabs_come_in_order() {
         .collect();
     assert_eq!(rows, pinned);
     let tabs: Vec<usize> = TABS.iter().map(|(group, _)| tab_position(*group)).collect();
-    assert_eq!(tabs, (0..9).collect::<Vec<_>>(), "nine tabs, in order");
+    assert_eq!(tabs, (0..10).collect::<Vec<_>>(), "ten tabs, in order");
 }
 
 /// Every row has a readable name of its own, which is not its key.
@@ -554,6 +572,7 @@ fn the_value_in_use_stays_inside_each_rows_range() {
     let refused_at_boot = [
         "port",
         "https_port",
+        "database.port",
         "db_statement_cache",
         "auth_cache_ttl_secs",
         "row_cache_ttl_secs",
@@ -642,13 +661,16 @@ fn the_source_is_the_layer_the_loader_applied() {
         let Ok(file_only) = Config::load_from(Cli::default(), &base) else {
             panic!("{line} does not load");
         };
-        for raw in ["7", "", " ", "x?"] {
+        for raw in ["7", "", " ", "x?", "tcp://10.0.0.5:5432"] {
             let env = base.clone().with(var, raw);
             let Ok(loaded) = Config::load_from(Cli::default(), &env) else {
                 // The loader refuses this value: no server runs with it.
                 continue;
             };
-            let applied = (spec.running)(&loaded) != (spec.running)(&file_only);
+            // The database's too: its password's row reads the same whatever
+            // the password is.
+            let applied = (spec.running)(&loaded) != (spec.running)(&file_only)
+                || loaded.database != file_only.database;
             let expected = if applied {
                 Source::Environment
             } else {
@@ -1019,6 +1041,15 @@ fn read_only_settings_carry_their_note_whatever_sets_them() {
             "https_port",
             "Dashboard → Networking → Local HTTPS port number sets it",
         ),
+        ("database.backend", DATABASE_FROM_THE_HOST),
+        ("database.host", DATABASE_FROM_THE_HOST),
+        ("database.port", DATABASE_FROM_THE_HOST),
+        ("database.user", DATABASE_FROM_THE_HOST),
+        ("database.name", DATABASE_FROM_THE_HOST),
+        ("database.password", DATABASE_FROM_THE_HOST),
+        ("database.password_file", DATABASE_FROM_THE_HOST),
+        ("database.ssl_mode", DATABASE_FROM_THE_HOST),
+        ("database.ssl_root_cert", DATABASE_FROM_THE_HOST),
     ];
     for (key, note) in notes {
         let setting = entry(&report, key);
@@ -1199,6 +1230,77 @@ fn secrets_are_reported_in_plain_text() {
     }
 }
 
+/// D26 of the PostgreSQL milestone: the database password and the file that
+/// holds it are the exception to
+/// [`secrets_are_reported_in_plain_text`]. The report says only that they are
+/// set, whichever layer sets them, in use or saved.
+#[test]
+fn the_database_password_and_its_file_are_never_reported() {
+    let from_file = DataDir::new(&[
+        "database.password = \"file-secret\"".to_owned(),
+        "database.password_file = \"/run/file-path\"".to_owned(),
+    ]);
+    let from_env = FakeEnv::new()
+        .with("FERROFIN_DATABASE_PASSWORD", "env-secret")
+        .with("FERROFIN_DATABASE_PASSWORD_FILE", "/run/env-path");
+    let in_use = load(from_file.cli(), &FakeEnv::new());
+    let outranked = load(from_file.cli(), &from_env);
+    // In the file only since the server started: reported as saved.
+    let before = Config {
+        database: crate::config::DatabaseSettings::default(),
+        ..in_use.clone()
+    };
+    for (config, env, source, shown_as_saved) in [
+        (in_use, FakeEnv::new(), Source::ConfigFile, false),
+        (outranked, from_env, Source::Environment, false),
+        (before, FakeEnv::new(), Source::ConfigFile, true),
+    ] {
+        let report = report(&config, &env);
+        let json = serde_json::to_string(&report).expect("serialize");
+        for hidden in ["file-secret", "env-secret", "file-path", "env-path"] {
+            assert!(!json.contains(hidden), "{hidden}: {json}");
+        }
+        // The passwords only: a file's path is no secret in a log.
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("-secret"), "{debug}");
+        for key in ["database.password", "database.password_file"] {
+            let setting = entry(&report, key);
+            let shown = Some(json!("set, not shown"));
+            assert_eq!(setting.source, source, "{key}");
+            if shown_as_saved {
+                assert_eq!((&setting.value, &setting.saved_value), (&None, &shown));
+            } else {
+                assert_eq!((&setting.value, &setting.saved_value), (&shown, &None));
+            }
+        }
+    }
+}
+
+/// The page offers what the loader takes, in its order.
+#[test]
+fn the_database_tls_options_are_the_loaders() {
+    let offered: Vec<&str> = spec("database.ssl_mode")
+        .options
+        .iter()
+        .map(|option| option.value)
+        .collect();
+    assert_eq!(offered, crate::config::SSL_MODES);
+}
+
+/// The file is loaded alone for the values it holds, so PostgreSQL settings in
+/// it whose backend a variable sets are no conflict.
+#[test]
+fn database_settings_split_over_the_file_and_a_variable_are_reported() {
+    let data = DataDir::new(&["database.host = \"db\"".to_owned()]);
+    let env = FakeEnv::new().with("FERROFIN_DATABASE_BACKEND", "postgres");
+    let report = report(&load(data.cli(), &env), &env);
+    assert_eq!(
+        entry(&report, "database.backend").value,
+        Some(json!("postgres"))
+    );
+    assert_eq!(entry(&report, "database.host").value, Some(json!("db")));
+}
+
 #[test]
 fn a_config_file_that_no_longer_loads_is_a_conflict_naming_it() {
     let data = DataDir::new(&["scan_probe_concurrency = 4".to_owned()]);
@@ -1237,6 +1339,26 @@ fn a_config_file_that_no_longer_loads_quotes_no_secret() {
         (
             "admin_password = { nested = \"tabled-secret\" }\n",
             "tabled-secret",
+        ),
+        (
+            "database = \"postgres://u:url-secret@db/f\"\n",
+            "url-secret",
+        ),
+        (
+            "[database]\nbackend = \"postgres://u:url-secret@db/f\"\n",
+            "url-secret",
+        ),
+        (
+            "[database]\nssl_mode = \"misplaced-secret\"\n",
+            "misplaced-secret",
+        ),
+        (
+            "[database]\npassword = [\"listed-secret\"]\n",
+            "listed-secret",
+        ),
+        (
+            "[database]\npassword = \"unterminated-secret\n",
+            "unterminated-secret",
         ),
     ] {
         let data = DataDir::new(&["scan_probe_concurrency = 4".to_owned()]);
@@ -1340,6 +1462,15 @@ fn the_statement_cache_row_shows_the_database_default() {
     assert_eq!(
         spec("db_statement_cache").default,
         ferrofin_db::DEFAULT_STATEMENT_CACHE_CAPACITY.to_string()
+    );
+}
+
+/// The statistics row shows the library scanner's default.
+#[test]
+fn the_statistics_row_shows_the_scanners_default() {
+    assert_eq!(
+        spec("db_statistics_after_items").default,
+        ferrofin_core::library_scan::DEFAULT_STATISTICS_AFTER_ITEMS.to_string()
     );
 }
 

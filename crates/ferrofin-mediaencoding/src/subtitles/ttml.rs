@@ -22,9 +22,10 @@ use super::libse_text::{
     remove_ssa_tags, split_to_lines,
 };
 use super::model::{Paragraph, Subtitle, TimeCode};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
-use super::ssa_style::{ssa_style_from_header, styles_from_header};
+use super::ssa_style::ssa_styles_from_header;
 
 /// `TimedText10.TtmlNamespace`.
 const TTML_NS: &str = "http://www.w3.org/ns/ttml";
@@ -96,7 +97,7 @@ pub fn to_text(subtitle: &Subtitle, _title: &str) -> String {
         .and_then(|b| b.attr("style"))
         .unwrap_or_default()
         .to_owned();
-    let header_styles = ids_of(&root, "style");
+    let header_styles: HashSet<String> = ids_of(&root, "style").into_iter().collect();
     let regions = ids_of(&root, "region");
 
     let mut paragraphs = Vec::with_capacity(subtitle.paragraphs.len());
@@ -173,7 +174,7 @@ fn make_paragraph(
     root: &mut Element,
     default_style: &str,
     no: usize,
-    header_styles: &[String],
+    header_styles: &HashSet<String>,
     regions: &[String],
     p: &Paragraph,
     style: Option<&str>,
@@ -242,7 +243,7 @@ fn make_paragraph(
         }
     }
     if let Some(style) = style
-        && header_styles.iter().any(|s| s == style)
+        && header_styles.contains(style)
         && style != default_style
     {
         paragraph.set("", "style", "", style);
@@ -514,8 +515,7 @@ fn ssa_header_document(header: &str) -> Element {
         // `RemoveAll()`.
         styling.attrs.clear();
         styling.children.clear();
-        for name in styles_from_header(header) {
-            let ssa = ssa_style_from_header(&name, header);
+        for ssa in ssa_styles_from_header(header) {
             // `AddStyleToXml`.
             styling.append(Node::Element(Element::created("", "style", TTML_NS).with(
                 &[

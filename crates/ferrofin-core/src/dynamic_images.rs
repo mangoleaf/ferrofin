@@ -1138,12 +1138,15 @@ impl DynamicImageProviders {
             ids.retain(|id| files.contains(id));
         }
         // `CreateSingleImage` takes the Primary only (no Thumb fallback) and
-        // needs a file extension to carry over.
+        // needs a file extension to carry over. A file that is gone (a
+        // person's photo an NFO named, until their own refresh) is no source:
+        // its copy would fail again on every scan.
         let mut paths = Vec::new();
         for id in ids {
             let infos = self.local_images(id).await?;
             if let Some(primary) = infos.iter().find(|i| i.image_type == ImageType::Primary)
                 && Path::new(&primary.path).extension().is_some()
+                && off_runtime(|| Path::new(&primary.path).is_file())
             {
                 paths.push(primary.path.clone());
             }
@@ -2648,6 +2651,20 @@ mod tests {
             "the sort-name-first photo is the one copied"
         );
         assert_eq!(fx.providers.refresh_all().await.expect("pass").generated, 0);
+
+        // With both files gone there is nothing to copy, and no failed draw to
+        // repeat on every scan.
+        for gone in [Path::new(&primary.path), first.as_path()] {
+            std::fs::remove_file(gone).expect("remove");
+        }
+        let row = fx.items.retrieve_item(album).await.expect("read");
+        assert_eq!(
+            fx.providers
+                .refresh_item(&row.expect("album"), false)
+                .await
+                .expect("no error"),
+            ItemUpdateType::None
+        );
     }
 
     /// `MusicAlbumImageProvider`: an album copies its first child that is no

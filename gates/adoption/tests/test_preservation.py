@@ -532,6 +532,36 @@ class ServerReadyTest(unittest.TestCase):
         ready.join(10)
         self.assertFalse(ready.is_alive())
 
+    def test_ready_waits_out_an_answer_that_is_cut_off(self):
+        # The setup server closes its port while it sends the 503 page: http.client.IncompleteRead, no OSError.
+        cut = []
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                self.send_response(200 if cut else 503)
+                self.send_header('Content-Type', 'application/json')
+                if cut:
+                    self.send_header('Content-Length', '2')
+                    self.end_headers()
+                    self.wfile.write(b'{}')
+                    return
+                cut.append(self.path)
+                self.send_header('Transfer-Encoding', 'chunked')
+                self.end_headers()
+                self.wfile.write(b'40\r\nhalf a page')
+                self.close_connection = True
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        synthetic_fixture.Api(f'http://127.0.0.1:{server.server_port}').ready(timeout=10)
+        self.assertEqual(cut, ['/System/Ping'])
+
     def test_a_refused_request_names_its_query_and_the_body(self):
         # Jellyfin answers an exception with a bare 400 body; the error must still tell
         # which request it was (gl-952: GET /Items?parentId=<a removed collection>).
@@ -1236,6 +1266,53 @@ class FirstStartTest(unittest.TestCase):
         self.assertEqual([copy for _, copy, _ in self.first_start()],
                          [f"first-start-{name}" for name in [failing, *rest]])
         self.assertTrue((self.out / f"{failing}.server.log").exists())
+
+
+class DailyTasksTest(unittest.TestCase):
+    """The servers under test start no task at a time of day: the trigger file synthetic.server gives Ferrofin before
+    its first start, and metadata.require_no_daily_tasks on the running server."""
+
+    def files_at_start(self, ferrofin):
+        """The configuration directory's files when docker starts the container of synthetic.server."""
+        import synthetic
+        with tempfile.TemporaryDirectory() as tmp:
+            config, seen = Path(tmp) / "f", []
+            (config / "config").mkdir(parents=True)
+
+            def run(command, **_):
+                if command[:2] == ["docker", "run"]:
+                    seen.extend((path.name, path.read_text()) for path in (config / "config").iterdir())
+
+            with patch.object(synthetic.subprocess, "run", run), patch.object(synthetic, "Api"), \
+                    synthetic.server("img", config, Path(tmp) / "m", "n", 0, ferrofin=ferrofin):
+                pass
+            return dict(seen)
+
+    def test_ferrofin_starts_with_no_trigger_for_its_daily_tasks(self):
+        files = self.files_at_start(ferrofin=True)
+        self.assertEqual(list(files), ["task_triggers.json"])
+        self.assertEqual(json.loads(files["task_triggers.json"]), {
+            "IntroSkipperDetectSegmentsTask": [], "RefreshChapterImages": [], "RefreshTrickplayImages": []})
+
+    def test_jellyfin_builds_a_fixture_with_its_own_triggers(self):
+        self.assertEqual(self.files_at_start(ferrofin=False), {})
+
+    def test_a_task_that_starts_at_a_time_of_day_is_refused_by_name(self):
+        import metadata
+        quiet = [{"Key": "None"}, {"Key": "Cleared", "Triggers": []},
+                 {"Key": "Interval", "Triggers": [{"Type": "IntervalTrigger"}, {"Type": "StartupTrigger"}]}]
+        metadata.require_no_daily_tasks(quiet)
+        with self.assertRaisesRegex(CheckError, "start at a time of day: Nightly, Weekly;"):
+            metadata.require_no_daily_tasks([
+                *quiet, {"Key": "Weekly", "Triggers": [{"Type": "WeeklyTrigger"}]},
+                {"Key": "Nightly", "Triggers": [{"Type": "IntervalTrigger"}, {"Type": "DailyTrigger"}]}])
+
+    def test_the_matrix_and_the_upgrade_check_every_server_they_start(self):
+        for script in ("preservation.py", "upgrade.py"):
+            with self.subTest(script=script):
+                source = (Path(__file__).parent.parent / script).read_text()
+                self.assertGreater(source.count("ferrofin=True) as api:"), 0)
+                self.assertEqual(source.count("ferrofin=True) as api:"), source.count("require_no_daily_tasks("))
 
 
 class LayoutTest(unittest.TestCase):

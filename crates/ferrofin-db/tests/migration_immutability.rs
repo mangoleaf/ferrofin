@@ -5,11 +5,13 @@
 //! (`migration N was previously applied but has been modified`). A one-word
 //! comment edit to `0006_playback_sessions.sql` shipped in v1.0.0 and locked every
 //! existing Ferrofin database out of the upgrade. This test pins the checksum of
-//! every migration so that edit fails CI instead of a user's boot.
+//! every migration, of the SQLite and of the PostgreSQL chain, so that edit fails CI
+//! instead of a user's boot.
 //!
 //! Adding a migration: append its line by running
 //! `FERROFIN_WRITE_MIGRATION_CHECKSUMS=1 cargo test -p ferrofin-db --test migration_immutability`
-//! and commit the updated `tests/data/migration_checksums.txt`. That mode only appends:
+//! and commit the updated files, `tests/data/migration_checksums.txt` (SQLite) and
+//! `tests/data/migration_checksums_postgres.txt`. That mode only appends:
 //! it fails, and writes nothing, while a pinned migration has changed, is gone or is pinned
 //! twice. Changing an existing line is never right: write a new migration instead. The only
 //! lines you may delete by hand first are those of migrations this branch adds that are not on
@@ -19,9 +21,11 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
-static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+use rstest::rstest;
+use sqlx::migrate::Migrator;
 
-const PINNED: &str = "tests/data/migration_checksums.txt";
+static SQLITE: Migrator = sqlx::migrate!("./migrations");
+static POSTGRES: Migrator = sqlx::migrate!("./migrations-postgres");
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().fold(String::new(), |mut s, b| {
@@ -30,8 +34,8 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-fn current() -> BTreeMap<i64, (String, String)> {
-    MIGRATOR
+fn current(chain: &Migrator) -> BTreeMap<i64, (String, String)> {
+    chain
         .iter()
         .map(|m| (m.version, (m.description.to_string(), hex(&m.checksum))))
         .collect()
@@ -98,7 +102,7 @@ fn append_unpinned(now: &BTreeMap<i64, (String, String)>, text: &str) -> Result<
         return Err(format!(
             "{}\nFERROFIN_WRITE_MIGRATION_CHECKSUMS only appends, so it wrote nothing. Only the lines of \
              migrations this branch adds that are not on its base yet, and of migrations moved as \
-             migration_versions.rs describes, may be deleted from {PINNED} by hand before running it again.",
+             migration_versions.rs describes, may be deleted from the pin file by hand before running it again.",
             problems.join("\n")
         ));
     }
@@ -113,11 +117,13 @@ fn append_unpinned(now: &BTreeMap<i64, (String, String)>, text: &str) -> Result<
     Ok(out)
 }
 
-#[test]
-fn released_migrations_have_not_changed() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(PINNED);
-    let now = current();
-    let text = std::fs::read_to_string(&path).expect("tests/data/migration_checksums.txt exists");
+#[rstest]
+#[case::sqlite(&SQLITE, "tests/data/migration_checksums.txt")]
+#[case::postgres(&POSTGRES, "tests/data/migration_checksums_postgres.txt")]
+fn released_migrations_have_not_changed(#[case] chain: &Migrator, #[case] pinned: &str) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(pinned);
+    let now = current(chain);
+    let text = std::fs::read_to_string(&path).expect("the pin file exists");
     if std::env::var_os("FERROFIN_WRITE_MIGRATION_CHECKSUMS").is_some() {
         let appended = append_unpinned(&now, &text).unwrap_or_else(|e| panic!("{e}"));
         std::fs::write(&path, appended).expect("write the pinned checksums");
@@ -140,7 +146,7 @@ fn pins(now: &BTreeMap<i64, (String, String)>) -> String {
 
 #[test]
 fn regenerating_appends_only_the_unpinned_migrations() {
-    let now = current();
+    let now = current(&SQLITE);
     let last = *now.keys().next_back().expect("at least one migration");
     let mut older = now.clone();
     older.remove(&last);
@@ -165,7 +171,7 @@ fn regenerating_appends_only_the_unpinned_migrations() {
 
 #[test]
 fn regenerating_refuses_a_version_pinned_twice() {
-    let now = current();
+    let now = current(&SQLITE);
     let text = pins(&now);
     let first = text.lines().nth(1).expect("the 0001 line");
     let err =
@@ -178,7 +184,7 @@ fn regenerating_refuses_a_version_pinned_twice() {
 
 #[test]
 fn regenerating_refuses_an_edited_released_migration() {
-    let now = current();
+    let now = current(&SQLITE);
     let mut edited = now.clone();
     edited.get_mut(&1).expect("migration 0001").1 = "0".repeat(96);
     let err = append_unpinned(&now, &pins(&edited)).expect_err("an edited 0001 is not re-pinned");
@@ -187,7 +193,7 @@ fn regenerating_refuses_an_edited_released_migration() {
 
 #[test]
 fn regenerating_refuses_a_removed_migration() {
-    let now = current();
+    let now = current(&SQLITE);
     let mut more = now.clone();
     more.insert(9999, ("gone".to_string(), "0".repeat(96)));
     let err = append_unpinned(&now, &pins(&more)).expect_err("a removed 9999 is not dropped");

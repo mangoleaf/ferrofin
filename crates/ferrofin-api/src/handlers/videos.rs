@@ -37,12 +37,15 @@ async fn get_video_stream(
     request: Request,
 ) -> Result<Response, ApiError> {
     let raw = request.uri().query().map(ToOwned::to_owned);
-    let req = crate::handlers::hls::request_from_query(item_id, query, raw, &auth);
+    let mut req = crate::handlers::hls::request_from_query(item_id, query, raw, &auth);
     if let Some(rejection) =
         crate::handlers::hls::stream_pattern_failures(&req, req.output_container.as_deref())
     {
         return Ok(rejection);
     }
+    // The action branches on its own `static`; the one `params` sets shapes only the transcode.
+    let is_static = req.is_static;
+    crate::handlers::hls::apply_params(&mut req, false)?;
     require_streamable_item(
         &state,
         &auth,
@@ -52,7 +55,7 @@ async fn get_video_stream(
         req.media_source_id.as_deref(),
     )
     .await?;
-    static_or_transcode(&state, item_id, false, req, request).await
+    static_or_transcode(&state, item_id, false, is_static, req, request).await
 }
 
 /// The extension route has the same Static=false default as the bare route.
@@ -70,6 +73,9 @@ async fn get_video_stream_by_container(
     if let Some(rejection) = crate::handlers::hls::route_container_failures(&req, Some(container)) {
         return Ok(rejection);
     }
+    // The action branches on its own `static`; the one `params` sets shapes only the transcode.
+    let is_static = req.is_static;
+    crate::handlers::hls::apply_params(&mut req, false)?;
     req.output_container = Some(container.to_owned());
     require_streamable_item(
         &state,
@@ -80,7 +86,7 @@ async fn get_video_stream_by_container(
         req.media_source_id.as_deref(),
     )
     .await?;
-    static_or_transcode(&state, item_id, false, req, request).await
+    static_or_transcode(&state, item_id, false, is_static, req, request).await
 }
 
 /// Query parameters for `GET /Videos/{itemId}/AdditionalParts`.

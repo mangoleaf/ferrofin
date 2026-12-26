@@ -11,9 +11,6 @@
 //! script header (SubRip) or with a WebVTT one, and the SSA writer one without a
 //! header, with a WebVTT one (which it treats as none, as libse does) or with an ASS
 //! header.
-// TODO(gl-816): the ASS writer sends a WebVTT header through libse's
-// `WebVttToAssa.Convert` (the source's `STYLE` classes become ASS styles and inline
-// tags, every event its own layer); it takes the default-header branch here instead.
 // TODO(gl-768): both writers also read a TTML source header
 // (`LoadStylesFromTimedText10`); port that branch with the TTML loader that reaches it.
 
@@ -21,9 +18,12 @@ use super::dotnet::int_try_parse;
 use super::model::{Paragraph, Subtitle, TimeCode, dotnet_int};
 use super::srt::{ErrorText, NEWLINE};
 use super::ssa_style::{
-    DEFAULT_ASS_STYLE_FORMAT, SsaStyle, ssa_style_from_header, styles_from_header,
+    DEFAULT_ASS_STYLE_FORMAT, SsaStyle, ssa_styles_from_header, styles_from_header,
 };
 use super::ssa_tags::{format_text, get_formatted_text, normalize_new_lines};
+use super::webvtt_to_assa;
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 /// The `[Fonts]`/`[Graphics]`/`[Aegisub Extradata]` section markers both writers
@@ -452,11 +452,20 @@ const SSA_EVENTS_FORMAT: &str =
 /// Serializes `subtitle` to Advanced SubStation Alpha (v4+) text.
 ///
 /// Port of `AdvancedSubStationAlpha.ToText(subtitle, title)`. A source ASS header is
-/// reused; any other source gets libse's default header, whose verbatim string
-/// literal carries the CRLF line ends of libse's source file while the lines libse
-/// appends end in LF.
+/// reused, and a source WebVTT header becomes one ([`webvtt_to_assa::convert`]); any
+/// other source gets libse's default header, whose verbatim string literal carries the
+/// CRLF line ends of libse's source file while the lines libse appends end in LF.
+///
+/// Deliberate divergence: libse looks for `[V4+ Styles]`, `[V4 Styles]` and the two TTML
+/// namespaces anywhere in the header before it looks for `WEBVTT`, so a WebVTT file whose
+/// `NOTE` holds one keeps its class tags as text, and with `[V4+ Styles]` is written
+/// under its own WebVTT header. That is a Jellyfin bug.
 #[must_use]
 pub fn to_text_ass(subtitle: &Subtitle, title: &str) -> String {
+    let mut subtitle = Cow::Borrowed(subtitle);
+    if subtitle.header.starts_with("WEBVTT") {
+        subtitle = Cow::Owned(webvtt_to_assa::convert(&subtitle));
+    }
     let mut sb = String::new();
     let is_valid_ass_header = subtitle.header.contains("[V4+ Styles]");
     let styles = if is_valid_ass_header {
@@ -477,10 +486,11 @@ pub fn to_text_ass(subtitle: &Subtitle, title: &str) -> String {
         sb.push_str(NEWLINE);
         styles_from_header(&header)
     };
+    let style_names: HashSet<&str> = styles.iter().map(String::as_str).collect();
 
     for p in &subtitle.paragraphs {
         let extra = p.extra.as_deref().unwrap_or("");
-        let has = |name: &str| styles.iter().any(|s| s == name);
+        let has = |name: &str| style_names.contains(name);
         let mut style = "Default";
         if (!extra.is_empty() && is_valid_ass_header && has(extra))
             || (!styles.is_empty() && !has(style) && has(extra))
@@ -528,8 +538,7 @@ fn ssa_header_no_styles(title: &str, styles: &str) -> String {
 /// `Style:` line (colours as `ToArgb` integers, the alignment renumbered).
 fn ssa_styles_from_ass_header(header: &str) -> String {
     let mut out = String::new();
-    for name in styles_from_header(header) {
-        let style = ssa_style_from_header(&name, header);
+    for style in ssa_styles_from_header(header) {
         let flag = |v: bool| if v { "-1" } else { "0" };
         let alignment = match style.alignment.as_str() {
             "1" => "1",
@@ -604,11 +613,12 @@ pub fn to_text_ssa(subtitle: &Subtitle, title: &str) -> String {
         sb.push_str(&ssa_default_header(title));
         sb.push_str(NEWLINE);
     }
+    let style_names: HashSet<&str> = styles.iter().map(String::as_str).collect();
 
     for p in &subtitle.paragraphs {
         let extra = p.extra.as_deref().unwrap_or("");
         let mut style = "Default";
-        if !extra.is_empty() && is_valid_ssa_header && styles.iter().any(|s| s == extra) {
+        if !extra.is_empty() && is_valid_ssa_header && style_names.contains(extra) {
             style = extra;
         }
         if style == "Default" {

@@ -18,7 +18,7 @@ async fn plan(db: &Database, sql: &str, binds: usize) -> Vec<String> {
     for _ in 0..binds {
         q = q.bind("x");
     }
-    q.fetch_all(db.pool())
+    q.fetch_all(db.sqlite_pool().expect("SQLite"))
         .await
         .expect("explain query plan")
         .into_iter()
@@ -39,6 +39,7 @@ async fn plan(db: &Database, sql: &str, binds: usize) -> Vec<String> {
 /// and 1.4 s once the scope was every folder in the library.
 #[tokio::test]
 async fn series_keys_are_driven_from_the_users_rows_by_primary_key() {
+    // SQLite only: reads `EXPLAIN QUERY PLAN`.
     let db = Database::connect_in_memory().await.expect("connect");
     db.run_migrations().await.expect("migrations");
 
@@ -79,6 +80,7 @@ async fn series_keys_are_driven_from_the_users_rows_by_primary_key() {
 /// `json_each` root lists and the materialized set).
 #[tokio::test]
 async fn series_keys_under_a_box_set_stay_index_driven() {
+    // SQLite only: reads `EXPLAIN QUERY PLAN`.
     let db = Database::connect_in_memory().await.expect("connect");
     db.run_migrations().await.expect("migrations");
 
@@ -128,6 +130,7 @@ async fn series_keys_under_a_box_set_stay_index_driven() {
 /// each episode two index seeks for nothing.
 #[tokio::test]
 async fn the_projection_skips_the_primary_version_probes_without_rewatching() {
+    // SQLite only: reads `EXPLAIN QUERY PLAN`.
     let db = Database::connect_in_memory().await.expect("connect");
     db.run_migrations().await.expect("migrations");
     let filter = ferrofin_traits::options::InternalItemsQuery::default();
@@ -157,6 +160,7 @@ async fn the_projection_skips_the_primary_version_probes_without_rewatching() {
 /// predicates and a parental limit in place.
 #[tokio::test]
 async fn the_projection_is_index_driven() {
+    // SQLite only: reads `EXPLAIN QUERY PLAN`.
     let db = Database::connect_in_memory().await.expect("connect");
     db.run_migrations().await.expect("migrations");
     let filter = ferrofin_traits::options::InternalItemsQuery {
@@ -191,13 +195,14 @@ async fn the_projection_is_index_driven() {
 }
 
 /// gl-1065: the specials statement selects only what the specials merge reads,
-/// and keeps the plan of the full-row `SELECT bi.*` it replaced — the same
-/// index walk, so each series' specials come back in the order they did, which
-/// a tie in the aired-order sort keeps. It is index-driven with no table scan,
-/// with the access predicates and a parental limit in place, both with no
-/// library scope (what the manager's batch sends) and with two libraries.
+/// and keeps the plan of the full-row `SELECT bi.*` it replaced. It is
+/// index-driven with no table scan, with the access predicates and a parental
+/// limit in place, both with no library scope (what the manager's batch sends)
+/// and with two libraries. Their order does not come from this plan:
+/// `fetch_specials` sorts them.
 #[tokio::test]
 async fn the_specials_statement_keeps_the_full_row_plan() {
+    // SQLite only: reads `EXPLAIN QUERY PLAN`.
     let db = Database::connect_in_memory().await.expect("connect");
     db.run_migrations().await.expect("migrations");
     let filter = ferrofin_traits::options::InternalItemsQuery {

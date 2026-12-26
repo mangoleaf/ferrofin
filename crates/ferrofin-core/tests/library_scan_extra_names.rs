@@ -20,6 +20,8 @@ use ferrofin_core::{
     LibraryScanner,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::entities::CollectionTypeOptions;
 use ferrofin_traits::library::VirtualFolderManager;
@@ -38,8 +40,7 @@ impl MovieLibrary {
         let tmp = tempfile::tempdir().unwrap();
         let media = tmp.path().join("movies");
         std::fs::create_dir_all(&media).unwrap();
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let folders: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join(".views"))
@@ -93,7 +94,7 @@ impl MovieLibrary {
     /// Every extra's name, by its path below the library folder.
     async fn extras(&self) -> BTreeMap<String, String> {
         let rows: Vec<(String, Option<String>)> =
-            sqlx::query_as("SELECT Path, Name FROM BaseItems WHERE ExtraType IS NOT NULL")
+            sql::query_as("SELECT Path, Name FROM BaseItems WHERE ExtraType IS NOT NULL")
                 .fetch_all(self.db.pool())
                 .await
                 .unwrap();
@@ -108,7 +109,7 @@ impl MovieLibrary {
 
     /// Stores `name` on the item at `file`, as an edit or an older scan did.
     async fn rename(&self, file: &str, name: &str) {
-        let done = sqlx::query("UPDATE BaseItems SET Name = ? WHERE Path = ?")
+        let done = sql::query("UPDATE BaseItems SET Name = ? WHERE Path = ?")
             .bind(name)
             .bind(self.path(file))
             .execute(self.db.pool())

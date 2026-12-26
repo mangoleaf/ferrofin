@@ -10,13 +10,13 @@
 //! "OOP hierarchy becomes free functions over the row" rule the item `kinds`
 //! module applies.
 //!
-//! Every helper takes a [`sqlx`] executor so callers can run them inside the
+//! Every helper takes a [`sql::Executor`] so callers can run them inside the
 //! caller's transaction. `Guid` identity is the hyphenated `UserEntity::id`
 //! string, matching the stored `UserId` foreign keys.
 
 use ferrofin_db::Database;
 use ferrofin_db::enums::{PermissionKind, PreferenceKind};
-use sqlx::{Sqlite, SqliteExecutor};
+use ferrofin_db::sql;
 
 use crate::db_error::db_err;
 use ferrofin_traits::error::ServiceError;
@@ -160,9 +160,9 @@ pub async fn has_permission<'e, E>(
     kind: PermissionKind,
 ) -> Result<bool, ServiceError>
 where
-    E: SqliteExecutor<'e>,
+    E: sql::Executor<'e>,
 {
-    let value: Option<bool> = sqlx::query_scalar(
+    let value: Option<bool> = sql::query_scalar(
         r#"SELECT "Value" FROM "Permissions" WHERE "UserId" = ?1 AND "Kind" = ?2"#,
     )
     .bind(user_id)
@@ -196,7 +196,7 @@ pub async fn set_permission(
     value: bool,
 ) -> Result<(), ServiceError> {
     let pool = db.writer();
-    sqlx::query(
+    sql::query(
         r#"UPDATE "Permissions" SET "Value" = ?3, "RowVersion" = "RowVersion" + 1
            WHERE "UserId" = ?1 AND "Kind" = ?2 AND "Value" IS NOT ?3"#,
     )
@@ -207,7 +207,7 @@ pub async fn set_permission(
     .await
     .map_err(db_err)?;
 
-    let inserted = sqlx::query(
+    let inserted = sql::query(
         r#"INSERT INTO "Permissions" ("Kind", "RowVersion", "UserId", "Value")
            SELECT ?2, 0, ?1, ?3
            WHERE NOT EXISTS (
@@ -236,9 +236,9 @@ pub async fn get_preference<'e, E>(
     kind: PreferenceKind,
 ) -> Result<Vec<String>, ServiceError>
 where
-    E: SqliteExecutor<'e>,
+    E: sql::Executor<'e>,
 {
-    let value: Option<String> = sqlx::query_scalar(
+    let value: Option<String> = sql::query_scalar(
         r#"SELECT "Value" FROM "Preferences" WHERE "UserId" = ?1 AND "Kind" = ?2"#,
     )
     .bind(user_id)
@@ -267,7 +267,7 @@ pub async fn set_preference(
     kind: PreferenceKind,
     values: &[String],
 ) -> Result<(), ServiceError> {
-    let mut tx = db.writer().begin().await.map_err(db_err)?;
+    let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     set_preference_tx(&mut tx, user_id, kind, values).await?;
     tx.commit().await.map_err(db_err)?;
     db.invalidate_user_policy(user_id);
@@ -290,11 +290,11 @@ pub async fn is_parental_schedule_allowed<'e, E>(
     now: chrono::DateTime<chrono::Local>,
 ) -> Result<bool, ServiceError>
 where
-    E: SqliteExecutor<'e>,
+    E: sql::Executor<'e>,
 {
     use chrono::{Datelike as _, Timelike as _};
 
-    let schedules: Vec<(i32, f64, f64)> = sqlx::query_as(
+    let schedules: Vec<(i32, f64, f64)> = sql::query_as(
         r#"SELECT "DayOfWeek", "StartHour", "EndHour" FROM "AccessSchedules" WHERE "UserId" = ?1"#,
     )
     .bind(user_id)
@@ -358,12 +358,12 @@ fn day_matches(day: i32, weekday: chrono::Weekday) -> bool {
 /// # Errors
 /// Returns [`ServiceError::Db`] if any insert fails.
 pub async fn seed_defaults(
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut sql::Tx<'_>,
     user_id: &str,
     granted: &[PermissionKind],
 ) -> Result<(), ServiceError> {
     for (kind, value) in DEFAULT_PERMISSIONS {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "Permissions" ("Kind", "RowVersion", "UserId", "Value")
                VALUES (?1, 0, ?2, ?3)"#,
         )
@@ -376,7 +376,7 @@ pub async fn seed_defaults(
     }
 
     for kind in ALL_PREFERENCE_KINDS {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "Preferences" ("Kind", "RowVersion", "UserId", "Value")
                VALUES (?1, 0, ?2, '')"#,
         )
@@ -399,13 +399,13 @@ pub async fn seed_defaults(
 ///
 /// Returns a backend error when either statement fails.
 pub async fn set_preference_tx(
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut sql::Tx<'_>,
     user_id: &str,
     kind: PreferenceKind,
     values: &[String],
 ) -> Result<(), ServiceError> {
     let joined = values.join(&PREFERENCE_DELIMITER.to_string());
-    sqlx::query(
+    sql::query(
         r#"UPDATE "Preferences" SET "Value" = ?3, "RowVersion" = "RowVersion" + 1
            WHERE "UserId" = ?1 AND "Kind" = ?2 AND "Value" IS NOT ?3"#,
     )
@@ -415,7 +415,7 @@ pub async fn set_preference_tx(
     .execute(&mut **tx)
     .await
     .map_err(db_err)?;
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Preferences" ("Kind", "RowVersion", "UserId", "Value")
            SELECT ?2, 0, ?1, ?3
            WHERE NOT EXISTS (
@@ -439,12 +439,12 @@ pub async fn set_preference_tx(
 /// # Errors
 /// Returns [`ServiceError::Db`] if either statement fails.
 pub async fn set_permission_tx(
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    tx: &mut sql::Tx<'_>,
     user_id: &str,
     kind: PermissionKind,
     value: bool,
 ) -> Result<(), ServiceError> {
-    sqlx::query(
+    sql::query(
         r#"UPDATE "Permissions" SET "Value" = ?3, "RowVersion" = "RowVersion" + 1
            WHERE "UserId" = ?1 AND "Kind" = ?2 AND "Value" IS NOT ?3"#,
     )
@@ -455,7 +455,7 @@ pub async fn set_permission_tx(
     .await
     .map_err(db_err)?;
 
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Permissions" ("Kind", "RowVersion", "UserId", "Value")
            SELECT ?2, 0, ?1, ?3
            WHERE NOT EXISTS (
@@ -483,7 +483,7 @@ mod tests {
         let db = test_db().await;
         let id = Uuid::from_u128(1);
         seed_user(&db, id).await;
-        let mut tx = db.writer().begin().await.expect("begin");
+        let mut tx = db.writer().begin_write().await.expect("begin");
         seed_defaults(&mut tx, &guid_to_db(id), &[])
             .await
             .expect("seed");
@@ -600,7 +600,7 @@ mod tests {
         let id = Uuid::from_u128(77);
         seed_user(&db, id).await;
         let user = guid_to_db(id);
-        let mut tx = db.writer().begin().await.expect("begin");
+        let mut tx = db.writer().begin_write().await.expect("begin");
         seed_defaults(&mut tx, &user, &[]).await.expect("seed");
         tx.commit().await.expect("commit");
 

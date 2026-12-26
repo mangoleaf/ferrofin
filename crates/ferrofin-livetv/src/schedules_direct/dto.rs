@@ -13,9 +13,11 @@
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 
-/// The Schedules Direct error codes (`SdErrorCode.cs`, v12.4), as published in
-/// the SD JSON API's error table. 1004, 1010, 2200, 2201, 7020 and 7030 are
-/// not in v12.4: jellyfin/jellyfin#18048 added them, in no release yet.
+/// The Schedules Direct error codes that change what is done next
+/// (`SdErrorCode.cs`), as published in the SD JSON API's error table. 1004,
+/// 1010, 2200, 2201, 7020, 7030, 7100 and the meaning of 4100 are not in v12.4:
+/// jellyfin/jellyfin#18048 added them, in no release yet. It lists every
+/// published code to log it by name; the log here has the number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SdErrorCode {
     /// 1004.
@@ -50,8 +52,8 @@ pub enum SdErrorCode {
     MaxLoginAttempts,
     /// 4010.
     MaxIpAttempts,
-    /// 4100.
-    MaxScheduleRequests,
+    /// 4100: "maximum lineup changes" (v12.4 has it as a schedule limit).
+    MaxLineupChanges,
     /// 5000.
     ImageNotFound,
     /// 5002.
@@ -64,6 +66,8 @@ pub enum SdErrorCode {
     ScheduleRangeExceeded,
     /// 7030.
     ScheduleNotInLineup,
+    /// 7100: SD is still building the schedule.
+    ScheduleQueued,
 }
 
 impl SdErrorCode {
@@ -88,13 +92,14 @@ impl SdErrorCode {
             4008 => Self::AccountInactive,
             4009 => Self::MaxLoginAttempts,
             4010 => Self::MaxIpAttempts,
-            4100 => Self::MaxScheduleRequests,
+            4100 => Self::MaxLineupChanges,
             5000 => Self::ImageNotFound,
             5002 => Self::MaxImageDownloads,
             5003 => Self::MaxImageDownloadsTrial,
             5004 => Self::MaxInvalidImages,
             7020 => Self::ScheduleRangeExceeded,
             7030 => Self::ScheduleNotInLineup,
+            7100 => Self::ScheduleQueued,
             _ => return None,
         })
     }
@@ -119,13 +124,14 @@ impl SdErrorCode {
             Self::AccountInactive => 4008,
             Self::MaxLoginAttempts => 4009,
             Self::MaxIpAttempts => 4010,
-            Self::MaxScheduleRequests => 4100,
+            Self::MaxLineupChanges => 4100,
             Self::ImageNotFound => 5000,
             Self::MaxImageDownloads => 5002,
             Self::MaxImageDownloadsTrial => 5003,
             Self::MaxInvalidImages => 5004,
             Self::ScheduleRangeExceeded => 7020,
             Self::ScheduleNotInLineup => 7030,
+            Self::ScheduleQueued => 7100,
         }
     }
 
@@ -162,6 +168,66 @@ pub struct ErrorDto {
     #[serde(deserialize_with = "error_code")]
     pub code: Option<i64>,
     /// `message`.
+    #[serde(deserialize_with = "error_message")]
+    pub message: Option<String>,
+    /// `retryTime`: when to ask again for what SD has queued.
+    #[serde(rename = "retryTime", deserialize_with = "retry_time")]
+    pub retry_time: Option<DateTime<Utc>>,
+}
+
+/// `StatusDto` (jellyfin/jellyfin#18048): the `/status` response.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct StatusDto {
+    /// `account`. Neither it nor `lineups` may hide an offline service, so one
+    /// that cannot be read is left out.
+    #[serde(deserialize_with = "or_default")]
+    pub account: Option<StatusAccountDto>,
+    /// `lineups`: the account's.
+    #[serde(deserialize_with = "or_default")]
+    pub lineups: Vec<StatusLineupDto>,
+    /// `systemStatus`.
+    #[serde(rename = "systemStatus", deserialize_with = "list")]
+    pub system_status: Vec<SystemStatusDto>,
+}
+
+/// `StatusAccountDto` (jellyfin/jellyfin#18048).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct StatusAccountDto {
+    /// `expires`: when the subscription ends.
+    #[serde(deserialize_with = "lenient_datetime")]
+    pub expires: Option<DateTime<Utc>>,
+}
+
+/// `StatusLineupDto` (jellyfin/jellyfin#18048): one lineup of the account.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct StatusLineupDto {
+    /// `lineup`: the lineup id.
+    #[serde(deserialize_with = "lenient_string")]
+    pub lineup: Option<String>,
+    /// `ID`: the lineup id where `lineup` is missing.
+    #[serde(rename = "ID", deserialize_with = "lenient_string")]
+    pub id: Option<String>,
+    /// `modified`: when the lineup last changed. Only ever compared, so it is
+    /// kept as the text it came as.
+    #[serde(deserialize_with = "lenient_string")]
+    pub modified: Option<String>,
+    /// `isDeleted`: the headend no longer has it.
+    #[serde(rename = "isDeleted")]
+    pub is_deleted: Option<bool>,
+}
+
+/// `SystemStatusDto` (jellyfin/jellyfin#18048): one entry of the service's
+/// state.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct SystemStatusDto {
+    /// `status`: `Online` or `Offline`.
+    #[serde(deserialize_with = "lenient_string")]
+    pub status: Option<String>,
+    /// `message`: what SD says about it.
     #[serde(deserialize_with = "error_message")]
     pub message: Option<String>,
 }
@@ -250,7 +316,7 @@ pub struct LineupsDto {
 }
 
 /// `ChannelDto`: the `/lineups/{id}` response, a lineup's channel map.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChannelDto {
     /// `map`.
@@ -262,7 +328,7 @@ pub struct ChannelDto {
 }
 
 /// `MapDto`: one channel → station mapping.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct MapDto {
     /// `stationID`.
@@ -289,7 +355,7 @@ pub struct MapDto {
 }
 
 /// `StationDto`: one station of a lineup.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StationDto {
     /// `stationID`.
@@ -306,7 +372,7 @@ pub struct StationDto {
 }
 
 /// `LogoDto`: a station logo.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LogoDto {
     /// `URL`.
@@ -327,7 +393,7 @@ pub struct RequestScheduleForChannelDto {
 
 /// `DayDto`: one station-day of a `/schedules` response, or the refusal SD
 /// sent in its place.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DayDto {
     /// `stationID`.
@@ -339,13 +405,66 @@ pub struct DayDto {
     /// `message`: what goes with `code`.
     #[serde(deserialize_with = "error_message")]
     pub message: Option<String>,
+    /// `retryTime`: when to ask again, for a day SD is still building.
+    #[serde(rename = "retryTime", deserialize_with = "retry_time")]
+    pub retry_time: Option<DateTime<Utc>>,
     /// `programs`.
     #[serde(deserialize_with = "list")]
     pub programs: Vec<ProgramDto>,
+    /// `metadata`.
+    pub metadata: Option<MetadataScheduleDto>,
+}
+
+impl DayDto {
+    /// The day this is the schedule of, `yyyy-MM-dd`.
+    pub(super) fn date(&self) -> Option<&str> {
+        self.metadata.as_ref()?.start_date.as_deref()?.get(..10)
+    }
+
+    /// What names this content of the day (`/schedules/md5` gives the same).
+    pub(super) fn md5(&self) -> Option<&str> {
+        self.metadata.as_ref()?.md5.as_deref()
+    }
+
+    /// The programmes that air, one entry an airing, blank ids left out.
+    pub(super) fn program_ids(&self) -> impl Iterator<Item = &str> {
+        self.programs
+            .iter()
+            .filter_map(|airing| airing.program_id.as_deref())
+            .filter(|id| !id.is_empty())
+    }
+}
+
+/// `MetadataScheduleDto`: which day a [`DayDto`] is, and its md5.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MetadataScheduleDto {
+    /// `md5`.
+    #[serde(deserialize_with = "lenient_string")]
+    pub md5: Option<String>,
+    /// `startDate`: the day, `yyyy-MM-dd`.
+    #[serde(rename = "startDate", deserialize_with = "lenient_string")]
+    pub start_date: Option<String>,
+}
+
+/// `ScheduleMd5Dto` (jellyfin/jellyfin#18048): one day of the
+/// `/schedules/md5` response, or the refusal SD sent in its place.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ScheduleMd5Dto {
+    /// `code`.
+    #[serde(deserialize_with = "error_code")]
+    pub code: Option<i64>,
+    /// `message`: what goes with `code`.
+    #[serde(deserialize_with = "error_message")]
+    pub message: Option<String>,
+    /// `md5`.
+    #[serde(deserialize_with = "lenient_string")]
+    pub md5: Option<String>,
 }
 
 /// `ProgramDto`: one airing of a station-day.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ProgramDto {
     /// `programID`.
@@ -379,7 +498,7 @@ pub struct ProgramDto {
 }
 
 /// `ProgramDetailsDto`: one `/programs` entry.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ProgramDetailsDto {
     /// `audience`.
@@ -417,11 +536,12 @@ pub struct ProgramDetailsDto {
     /// `contentRating`.
     #[serde(deserialize_with = "list")]
     pub content_rating: Vec<ContentRatingDto>,
-    /// `cast`.
-    #[serde(deserialize_with = "list")]
+    /// `cast`. The guide does not read it or `crew`, and together they are most
+    /// of a programme, so the cached copy has neither.
+    #[serde(deserialize_with = "list", skip_serializing)]
     pub cast: Vec<CastDto>,
     /// `crew`.
-    #[serde(deserialize_with = "list")]
+    #[serde(deserialize_with = "list", skip_serializing)]
     pub crew: Vec<CrewDto>,
     /// `entityType`.
     #[serde(deserialize_with = "lenient_string")]
@@ -433,7 +553,7 @@ pub struct ProgramDetailsDto {
 }
 
 /// `TitleDto`.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TitleDto {
     /// `title120`.
@@ -442,7 +562,7 @@ pub struct TitleDto {
 }
 
 /// `EventDetailsDto`.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct EventDetailsDto {
     /// `subType`.
@@ -451,7 +571,7 @@ pub struct EventDetailsDto {
 }
 
 /// `DescriptionsProgramDto`.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DescriptionsProgramDto {
     /// `description100`.
@@ -463,7 +583,7 @@ pub struct DescriptionsProgramDto {
 }
 
 /// `Description100Dto` / `Description1000Dto` (the same two members).
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct DescriptionDto {
     /// `descriptionLanguage`.
@@ -475,7 +595,7 @@ pub struct DescriptionDto {
 }
 
 /// `MetadataProgramsDto`.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MetadataProgramsDto {
     /// `Gracenote` (capitalised on the wire).
@@ -484,7 +604,7 @@ pub struct MetadataProgramsDto {
 }
 
 /// `GracenoteDto`.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GracenoteDto {
     /// `season`.
@@ -496,7 +616,7 @@ pub struct GracenoteDto {
 }
 
 /// `ContentRatingDto`.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ContentRatingDto {
     /// `body`.
@@ -553,7 +673,7 @@ pub struct CrewDto {
 }
 
 /// `MovieDto`.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MovieDto {
     /// `year`.
@@ -622,6 +742,16 @@ where
     Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+/// A member that is as good as missing when it cannot be read.
+fn or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + serde::de::DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
 /// A string member, as `JsonStringConverter` reads it: a string, or the raw
 /// text of a number or boolean; `null` is `None`.
 fn lenient_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
@@ -681,6 +811,15 @@ where
     Ok(serde_json::Value::deserialize(deserializer)?
         .as_str()
         .map(str::to_owned))
+}
+
+/// The `retryTime` of a refusal. Without one that can be read SD is asked again
+/// at the next refresh.
+fn retry_time<'de, D>(deserializer: D) -> Result<Option<DateTime<Utc>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(error_message(deserializer)?.and_then(|text| parse_datetime(&text)))
 }
 
 /// [`lenient_opt_i64`] for a non-nullable member, where `null` is `0`.
@@ -745,8 +884,20 @@ mod tests {
 
     use super::{
         ChannelDto, DayDto, HeadendsDto, LineupsDto, ProgramDetailsDto,
-        RequestScheduleForChannelDto, SdErrorCode, ShowImagesDto, TokenDto,
+        RequestScheduleForChannelDto, SdErrorCode, ShowImagesDto, StatusDto, TokenDto,
     };
+
+    /// What else `/status` holds cannot hide that the service is offline.
+    #[test]
+    fn an_offline_status_is_read_whatever_is_beside_it() {
+        let status: StatusDto = serde_json::from_str(
+            r#"{"account":"gone","lineups":[{"lineup":"A","isDeleted":"no"}],
+                "systemStatus":[{"status":"Offline"}]}"#,
+        )
+        .expect("status");
+        assert_eq!(status.system_status[0].status.as_deref(), Some("Offline"));
+        assert!(status.account.is_none() && status.lineups.is_empty());
+    }
 
     fn fixture(name: &str) -> Vec<u8> {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1036,13 +1187,14 @@ mod tests {
             (4008, SdErrorCode::AccountInactive),
             (4009, SdErrorCode::MaxLoginAttempts),
             (4010, SdErrorCode::MaxIpAttempts),
-            (4100, SdErrorCode::MaxScheduleRequests),
+            (4100, SdErrorCode::MaxLineupChanges),
             (5000, SdErrorCode::ImageNotFound),
             (5002, SdErrorCode::MaxImageDownloads),
             (5003, SdErrorCode::MaxImageDownloadsTrial),
             (5004, SdErrorCode::MaxInvalidImages),
             (7020, SdErrorCode::ScheduleRangeExceeded),
             (7030, SdErrorCode::ScheduleNotInLineup),
+            (7100, SdErrorCode::ScheduleQueued),
         ] {
             assert_eq!(SdErrorCode::from_code(code), Some(expected));
             assert_eq!(expected.code(), code);

@@ -2131,3 +2131,28 @@ async fn an_empty_conversion_fails_with_ffmpegs_stderr() {
         "the empty output is deleted"
     );
 }
+
+/// A conversion whose ffmpeg fails deletes what it wrote, as a failed
+/// extraction does (`ExtractSubtitlesForFile` runs both).
+#[tokio::test]
+async fn a_failed_conversion_deletes_its_output() {
+    let io = std::sync::Arc::new(FailableIo {
+        extract_fails: true,
+        ..FailableIo::default()
+    });
+    {
+        let mut files = io.inner.files.lock().unwrap();
+        files.insert("/media/movie.en.smi".to_owned(), b"SAMI".to_vec());
+        files.insert("/cache/guid-sami/2.srt".to_owned(), b"cut sh".to_vec());
+    }
+    let stream = sidecar("sami", "/media/movie.en.smi");
+    let source = source_with("guid-sami", "/media/movie.mkv", vec![stream.clone()]);
+
+    SubtitleEncoder::new(SubtitleEditParser::new(), ArcFailable(io.clone()))
+        .get_subtitles(&source, &stream, "vtt", 0, 0, false)
+        .await
+        .unwrap_err();
+
+    let files = io.inner.files.lock().unwrap();
+    assert!(!files.contains_key("/cache/guid-sami/2.srt"));
+}

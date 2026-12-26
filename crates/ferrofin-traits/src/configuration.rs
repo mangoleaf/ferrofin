@@ -53,6 +53,10 @@ pub enum ConfigurationUpdate {
 /// before the save completes, without holding the configuration's read lock.
 pub type ConfigurationListener = dyn Fn(&ConfigurationUpdate) + Send + Sync;
 
+/// An edit of the server configuration: changes the document in place and
+/// answers whether to save it.
+pub type ConfigurationEdit<'a> = Box<dyn FnOnce(&mut ServerConfiguration) -> bool + Send + 'a>;
+
 /// Provides access to the server's configuration and application paths.
 ///
 /// Port of `IServerConfigurationManager` with its generic `IConfigurationManager`
@@ -77,24 +81,27 @@ pub trait ServerConfigurationManager: Send + Sync {
     /// is a large document (dozens of `String`s/`Vec`s plus the per-item-type
     /// metadata-options table) and this accessor sits on the per-request auth
     /// path, so handing out an owned copy cost a deep clone on every
-    /// authenticated request. Readers observe fields through the handle; the
-    /// (rare) caller that needs to *edit* the document clones it explicitly and
-    /// passes the result to
-    /// [`update_configuration`](Self::update_configuration). The handle is a
+    /// authenticated request. Readers observe fields through the handle; a
+    /// caller that changes some of them goes through
+    /// [`edit_configuration`](Self::edit_configuration). The handle is a
     /// point-in-time snapshot — a concurrent update swaps in a new `Arc`, so an
     /// existing handle keeps observing the document it was taken from.
     async fn configuration(&self) -> Result<Arc<ServerConfiguration>, ServiceError>;
 
-    /// Persists a replacement server configuration. The production manager
-    /// keeps a stored `IsStartupWizardCompleted = true` whatever
-    /// `configuration` says.
+    /// Persists a replacement server configuration (C# `ReplaceConfiguration`).
+    /// The production manager keeps a stored `IsStartupWizardCompleted = true`
+    /// whatever `configuration` says. It is for a caller handed the whole
+    /// document: one that read it to change part of it would write back what
+    /// another save changed since, so it uses
+    /// [`edit_configuration`](Self::edit_configuration).
     async fn update_configuration(
         &self,
         configuration: &ServerConfiguration,
     ) -> Result<(), ServiceError>;
 
-    /// Marks the startup wizard completed and saves (C# `CompleteWizard`:
-    /// `IsStartupWizardCompleted = true`, then `SaveConfiguration()`).
+    /// Runs `edit` on the current configuration and saves the result when it
+    /// answers `true` (C#: members assigned on the live `Configuration`, then
+    /// `SaveConfiguration()`).
     ///
     /// The default implementation edits a snapshot and saves it through
     /// [`update_configuration`](Self::update_configuration), for the managers
@@ -104,10 +111,12 @@ pub trait ServerConfigurationManager: Send + Sync {
     /// # Errors
     ///
     /// Returns [`ServiceError`] if the configuration cannot be read or saved.
-    async fn complete_startup_wizard(&self) -> Result<(), ServiceError> {
+    async fn edit_configuration(&self, edit: ConfigurationEdit<'_>) -> Result<(), ServiceError> {
         let mut configuration = (*self.configuration().await?).clone();
-        configuration.is_startup_wizard_completed = true;
-        self.update_configuration(&configuration).await
+        if edit(&mut configuration) {
+            self.update_configuration(&configuration).await?;
+        }
+        Ok(())
     }
 
     /// The current branding options (C# `GetConfiguration<BrandingOptions>("branding")`).

@@ -1427,11 +1427,21 @@ fn get_image_language(
     }
 
     match image_region.filter(|r| !r.is_empty()) {
-        Some(region) if !region.eq_ignore_ascii_case(parts[1]) => {
+        Some(region) if !is_requested_region(region, parts[1]) => {
             format!("{}-{}", lang, region.to_uppercase())
         }
         _ => request.to_owned(),
     }
+}
+
+/// `TmdbUtils.IsRequestedRegion` (jellyfin/jellyfin#18072 at `060233101d`,
+/// merged after v12.4 and in no release yet): TMDb has no Latin American (419)
+/// or Swiss region and files those images under the countries they cover.
+fn is_requested_region(image_region: &str, request_region: &str) -> bool {
+    if request_region == "419" {
+        return !image_region.eq_ignore_ascii_case("ES");
+    }
+    request_region.eq_ignore_ascii_case("CH") || image_region.eq_ignore_ascii_case(request_region)
 }
 
 /// Normalizes a metadata language for TMDB's `language` parameter — a port of
@@ -1464,9 +1474,11 @@ pub fn normalize_language(language: Option<&str>, country_code: Option<&str>) ->
     Some(language)
 }
 
-/// `TmdbUtils.GetImageLanguagesParam` at pin4910aafa1a: the normalized preferred
+/// `TmdbUtils.GetImageLanguagesParam` at `060233101d` (v12.4's, with
+/// jellyfin/jellyfin#18072's es-419 cut): the normalized preferred
 /// language, `null`, and `en` as the final fallback —
-/// comma separated (`"fr,null,en"`, `"en,null"`).
+/// comma separated (`"fr,null,en"`, `"en,null"`). A `language` already normalized with
+/// its country needs no `country_code`.
 ///
 /// `TmdbMovieProvider` hands exactly this string to `FindByExternalIdAsync`'s
 /// `language` argument (`TmdbMovieProvider.cs:96-101` and `:106-111` at v10.11.8), and
@@ -1478,7 +1490,11 @@ pub fn normalize_language(language: Option<&str>, country_code: Option<&str>) ->
 /// would drift apart on a localized title.
 #[must_use]
 pub fn image_languages_param(language: Option<&str>, country_code: Option<&str>) -> String {
-    let preferred = normalize_language(language, country_code).unwrap_or_default();
+    let mut preferred = normalize_language(language, country_code).unwrap_or_default();
+    // TMDb matches no images for es-419, only for the bare language or a country variant.
+    if let Some(bare) = preferred.strip_suffix("-419") {
+        preferred = bare.to_owned();
+    }
     let mut languages = Vec::new();
     if !preferred.is_empty() {
         languages.push(preferred.clone());
@@ -3269,6 +3285,11 @@ mod tests {
     #[case(Some("en"), Some("GB"), Some("en-US"), "en-GB")]
     #[case(Some("en"), Some("US"), Some("en-US"), "en-US")]
     #[case(Some("en"), None, Some("en-US"), "en-US")]
+    // The rows `060233101d` (jellyfin/jellyfin#18072) adds: regions TMDb does not have.
+    #[case(Some("es"), Some("MX"), Some("es-419"), "es-419")]
+    #[case(Some("es"), Some("AR"), Some("es-419"), "es-419")]
+    #[case(Some("es"), Some("ES"), Some("es-419"), "es-ES")]
+    #[case(Some("de"), Some("DE"), Some("de-CH"), "de-CH")]
     #[case(Some("en"), Some("US"), Some("en"), "en")]
     #[case(Some("pt"), Some("PT"), Some("pt"), "pt")]
     #[case(Some("en"), Some("US"), Some("pt-BR"), "en")]
@@ -3286,6 +3307,24 @@ mod tests {
         assert_eq!(
             get_image_language(image_language, image_region, request_language),
             expected,
+        );
+    }
+
+    /// `TmdbUtilsTests.GetImageLanguagesParam_Valid_Success` at `060233101d`.
+    #[rstest::rstest]
+    #[case("es-419", None, "es,null,en")]
+    #[case("es-419", Some("MX"), "es-MX,null,en")]
+    #[case("pt-BR", None, "pt-BR,null,en")]
+    #[case("en", None, "en,null")]
+    #[case("", None, "null,en")]
+    fn image_languages_param_values(
+        #[case] language: &str,
+        #[case] country: Option<&str>,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(
+            super::image_languages_param(Some(language), country),
+            expected
         );
     }
 
@@ -3774,7 +3813,7 @@ mod tests {
             .collect();
         assert_eq!(
             labels,
-            [Some("es-419".to_owned()), Some("es-AR".to_owned())]
+            [Some("es-419".to_owned()), Some("es-419".to_owned())]
         );
     }
 

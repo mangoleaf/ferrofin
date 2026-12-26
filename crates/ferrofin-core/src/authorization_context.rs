@@ -35,6 +35,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use ferrofin_db::Database;
 use ferrofin_db::entities::security::{ApiKeyEntity, DeviceEntity};
+use ferrofin_db::sql;
 use ferrofin_db::store::datetime_to_db;
 use ferrofin_util::string_extensions::equals_ordinal_ignore_case;
 use uuid::Uuid;
@@ -53,6 +54,22 @@ use crate::db_error::db_err;
 /// refreshes it (C# `> 3` minutes). Beyond this window the device row's
 /// last-activity timestamp is rewritten to now.
 const DEVICE_ACTIVITY_REFRESH_MINUTES: i64 = 3;
+
+/// The most bytes kept of the authorization header's `DeviceId`; a longer one
+/// is cut, never refused.
+///
+/// Each session, sign-in's `Devices` row and Quick Connect request keeps copies
+/// of the header's client strings for hours or for good, and upstream bounds
+/// them only by the header's 32 KB. The longest id found in a client is 396
+/// bytes (jellyfin-web on a TitanOS TV) and ends in the timestamp that tells
+/// two such TVs apart, so the limit stays well above it. A fixed constant, not
+/// a setting (owner decision, gl-1491, 2026-12-23).
+const MAX_DEVICE_ID_BYTES: usize = 1024;
+
+/// The most bytes kept of the header's `Client`, `Device` and `Version`, as
+/// [`MAX_DEVICE_ID_BYTES`] is for its `DeviceId`: tens of characters in every
+/// client checked.
+const MAX_CLIENT_FIELD_BYTES: usize = 256;
 
 /// The concrete authorization context.
 #[derive(Clone)]
@@ -308,11 +325,12 @@ impl FerrofinAuthorizationContext {
         info.is_api_key = true;
     }
 
-    /// Looks up the most-recently-active device row bearing this access token.
+    /// Looks up the most-recently-active device row bearing this access token,
+    /// the newest of those that tie.
     async fn device_by_token(&self, token: &str) -> Result<Option<DeviceEntity>, ServiceError> {
-        sqlx::query_as::<_, DeviceEntity>(
+        sql::query_as::<DeviceEntity>(
             r#"SELECT * FROM "Devices" WHERE "AccessToken" = ?1
-               ORDER BY "DateLastActivity" DESC LIMIT 1"#,
+               ORDER BY "DateLastActivity" DESC, "Id" DESC LIMIT 1"#,
         )
         .bind(token)
         .fetch_optional(self.db.pool())
@@ -322,20 +340,18 @@ impl FerrofinAuthorizationContext {
 
     /// Looks up the api-key row bearing this access token.
     async fn api_key_by_token(&self, token: &str) -> Result<Option<ApiKeyEntity>, ServiceError> {
-        sqlx::query_as::<_, ApiKeyEntity>(
-            r#"SELECT * FROM "ApiKeys" WHERE "AccessToken" = ?1 LIMIT 1"#,
-        )
-        .bind(token)
-        .fetch_optional(self.db.pool())
-        .await
-        .map_err(db_err)
+        sql::query_as::<ApiKeyEntity>(r#"SELECT * FROM "ApiKeys" WHERE "AccessToken" = ?1 LIMIT 1"#)
+            .bind(token)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(db_err)
     }
 
     /// Persists a device row's refreshed name/version/activity (C#
     /// `IDeviceManager.UpdateDevice`). Kept local so the context needs no
     /// `DeviceManager` handle just to write back the columns it touched.
     async fn update_device(&self, device: &DeviceEntity) -> Result<(), ServiceError> {
-        sqlx::query(
+        sql::query(
             r#"UPDATE "Devices" SET
                 "DeviceName" = ?2, "AppVersion" = ?3, "DateLastActivity" = ?4
                WHERE "Id" = ?1"#,
@@ -541,18 +557,20 @@ struct AuthorizationParts {
 }
 
 impl AuthorizationParts {
-    /// Records one `key`/raw-`value` pair, URL-decoding the value and stripping
-    /// its surrounding quotes. Unrecognised keys are dropped.
+    /// Records one `key`/raw-`value` pair, URL-decoding the value, stripping
+    /// its surrounding quotes and cutting a client string at its limit.
+    /// Unrecognised keys are dropped.
     fn set(&mut self, key: &str, raw: &str) {
-        let slot = match key {
-            "DeviceId" => &mut self.device_id,
-            "Device" => &mut self.device,
-            "Client" => &mut self.client,
-            "Version" => &mut self.version,
-            "Token" => &mut self.token,
+        let (slot, max) = match key {
+            "DeviceId" => (&mut self.device_id, MAX_DEVICE_ID_BYTES),
+            "Device" => (&mut self.device, MAX_CLIENT_FIELD_BYTES),
+            "Client" => (&mut self.client, MAX_CLIENT_FIELD_BYTES),
+            "Version" => (&mut self.version, MAX_CLIENT_FIELD_BYTES),
+            "Token" => (&mut self.token, usize::MAX),
             _ => return,
         };
-        *slot = Some(url_decode(raw.trim_matches('"')).into_owned());
+        let value = url_decode(raw.trim_matches('"'));
+        *slot = Some(value[..value.floor_char_boundary(max)].to_owned());
     }
 }
 
@@ -897,6 +915,36 @@ mod tests {
             .expect("parsed");
         assert_eq!(p.client.as_deref(), Some("Web"));
         assert_eq!(p.token, None);
+    }
+
+    /// The client strings are cut where the header is parsed, the token never.
+    #[rstest::rstest]
+    #[case::device_id("DeviceId", 1024)]
+    #[case::client("Client", 256)]
+    #[case::device("Device", 256)]
+    #[case::version("Version", 256)]
+    fn an_over_long_client_string_is_cut_on_a_character_boundary(
+        #[case] key: &str,
+        #[case] max: usize,
+    ) {
+        let token = "t".repeat(4096);
+        let parsed = |value: &str| {
+            let header = format!(r#"MediaBrowser {key}="{value}", Token="{token}""#);
+            let parts = parse_authorization_header(&header, false).expect("parsed");
+            assert_eq!(parts.token.as_deref(), Some(token.as_str()));
+            [parts.device_id, parts.client, parts.device, parts.version]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+        };
+        let whole = "x".repeat(max);
+        assert_eq!(parsed(&whole), [whole.as_str()]);
+        assert_eq!(parsed(&format!("{whole}yz")), [whole.as_str()]);
+        // A two-byte character across the limit is dropped, not split.
+        let short = "x".repeat(max - 1);
+        assert_eq!(parsed(&format!("{short}é")), [short.as_str()]);
+        // The limit is on the decoded value, so an escape is never split.
+        assert_eq!(parsed(&"%C3%A9".repeat(max)), ["é".repeat(max / 2)]);
     }
 
     /// Verbatim copy of the pre-optimisation `Vec<char>` parser, kept as the
@@ -1313,10 +1361,51 @@ mod tests {
         assert_eq!(info.user_id(), uid);
     }
 
+    /// The cut signs no one out: a device is found by its token, so one stored
+    /// with a longer id before the cut still authenticates, and keeps its id.
+    #[tokio::test]
+    async fn a_token_stored_with_a_longer_device_id_still_authenticates() {
+        use ferrofin_traits::devices::{DeviceManager as _, DeviceQuery};
+
+        let db = crate::test_support::test_db().await;
+        let uid = Uuid::from_u128(0x1491);
+        crate::test_support::seed_user(&db, uid).await;
+        let long = "d".repeat(3000);
+        let now = Utc::now();
+        let devices = crate::device_manager::FerrofinDeviceManager::new(db.clone());
+        devices
+            .create_device(&DeviceEntity {
+                id: 0,
+                access_token: "long-tok".to_owned(),
+                app_name: "Web".to_owned(),
+                app_version: "1.0".to_owned(),
+                date_created: now,
+                date_last_activity: now,
+                date_modified: now,
+                device_id: long.clone(),
+                device_name: "Firefox".to_owned(),
+                is_active: false,
+                user_id: ferrofin_db::store::guid_to_db(uid),
+            })
+            .await
+            .expect("device");
+
+        let header = format!(r#"MediaBrowser DeviceId="{long}", Token="long-tok""#);
+        let info = context(db)
+            .get_authorization_info(&header_request("Authorization", &header))
+            .await
+            .expect("info");
+        assert!(info.is_authenticated);
+        assert_eq!(info.user_id(), uid);
+        assert_eq!(info.device_id.as_deref(), Some(&long[..1024]));
+        let stored = devices.get_devices(&DeviceQuery::default()).await;
+        assert_eq!(stored.expect("devices").items[0].device_id, long);
+    }
+
     /// Seeds an api-key row with the given token and key name (the name becomes
     /// the api-key branch's client fallback, so tests assert on it).
     async fn seed_api_key(db: &Database, token: &str, name: &str) {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "ApiKeys" ("AccessToken", "DateCreated", "DateLastActivity", "Name")
                VALUES (?1, ?2, ?2, ?3)"#,
         )
@@ -1342,7 +1431,7 @@ mod tests {
         last_activity: chrono::DateTime<Utc>,
         modified: chrono::DateTime<Utc>,
     ) {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "Devices"
                ("AccessToken", "AppName", "AppVersion", "DateCreated",
                 "DateLastActivity", "DateModified", "DeviceId", "DeviceName",
@@ -1557,7 +1646,7 @@ mod tests {
 
         // Delete the row OUT-OF-BAND (no manager, no invalidation): within the
         // TTL the cache still answers — proof the DB is not being consulted.
-        sqlx::query(r#"DELETE FROM "Devices""#)
+        sql::query(r#"DELETE FROM "Devices""#)
             .execute(db.writer())
             .await
             .unwrap();
@@ -1637,6 +1726,33 @@ mod tests {
         assert_eq!(hit, first, "the hit answers as the database read did");
     }
 
+    /// A token or key with a NUL character is not the one without it.
+    #[tokio::test]
+    async fn a_nul_character_makes_another_token() {
+        let db = crate::test_support::test_db().await;
+        let uid = Uuid::from_u128(0xa0);
+        crate::test_support::seed_user(&db, uid).await;
+        seed_device(&db, uid).await;
+        seed_api_key(&db, "key-tok", "sonarr").await;
+        let ctx = context(db);
+        for (query, expected) in [
+            ("ApiKey=%00dev-tok", false),
+            ("ApiKey=dev%00-tok", false),
+            ("ApiKey=dev-tok%00", false),
+            ("ApiKey=%00key-tok", false),
+            ("ApiKey=key%00-tok", false),
+            ("ApiKey=key-tok%00", false),
+            ("ApiKey=dev-tok", true),
+            ("ApiKey=key-tok", true),
+        ] {
+            let info = ctx
+                .get_authorization_info(&query_request(query))
+                .await
+                .unwrap();
+            assert_eq!(info.is_authenticated, expected, "{query}");
+        }
+    }
+
     /// An API key deleted through the shared manager stops authenticating on
     /// the very next request, though its resolution was cached.
     #[tokio::test]
@@ -1664,6 +1780,40 @@ mod tests {
         keys.delete_api_key(token.expose()).await.unwrap();
         let info = ctx.get_authorization_info(&request).await.unwrap();
         assert!(!info.is_authenticated, "a deleted key is rejected at once");
+    }
+
+    /// Two rows with one token and one activity date: the newer is the device,
+    /// wherever the database holds them.
+    #[tokio::test]
+    async fn the_newer_of_two_rows_that_tie_has_the_token() {
+        use ferrofin_traits::devices::DeviceManager as _;
+        let db = crate::test_support::test_db().await;
+        let uid = Uuid::from_u128(0x9d);
+        crate::test_support::seed_user(&db, uid).await;
+        let now = Utc::now();
+        for _ in 0..2 {
+            seed_device_dated(&db, uid, now, now).await;
+        }
+        let rows = crate::device_repository::DeviceRepository::new(db.clone());
+        let mut rows = rows.all_by_last_activity().await.expect("rows");
+        rows.sort_by_key(|row| row.id);
+        let devices = crate::device_manager::FerrofinDeviceManager::new(db.clone());
+        let context = context(db);
+        for moved in [false, true] {
+            if moved {
+                // PostgreSQL writes a changed row at the end of its table, and of its
+                // indexes when a column of theirs changed.
+                for access_token in ["other", "dev-tok"].map(str::to_owned) {
+                    let row = DeviceEntity {
+                        access_token,
+                        ..rows[0].clone()
+                    };
+                    devices.update_device(&row).await.expect("update");
+                }
+            }
+            let device = context.device_by_token("dev-tok").await.expect("read");
+            assert_eq!(device.expect("device").id, rows[1].id, "moved: {moved}");
+        }
     }
 
     /// A token that matched nothing is rejected from the cache: a device row

@@ -4,6 +4,7 @@ can produce, written into the stopped 10.11.8 fixture (seed_database)."""
 import base64
 from contextlib import closing
 import hashlib
+import http.client
 from io import BytesIO
 import json
 from pathlib import Path, PurePosixPath
@@ -108,7 +109,7 @@ class Api:
                 device = "synthetic-login-" + name
                 response = Api(self.base, device=device).post("/Users/AuthenticateByName", {"Username": name, "Pw": PASSWORD})
                 return Api(self.base, response["AccessToken"], response["User"]["Id"], device=device)
-            except OSError:
+            except (OSError, http.client.HTTPException):
                 # Jellyfin may restart once after an upgrade. Authentication is
                 # safe to retry; fixture mutations are deliberately not retried.
                 if attempt == 59:
@@ -126,7 +127,7 @@ class Api:
                 self.get("/System/Ping")
                 self.get("/System/Info/Public")
                 return
-            except (OSError, CheckError):
+            except (OSError, http.client.HTTPException, CheckError):   # HTTPException: an answer cut off at the hand-over
                 time.sleep(1)
         raise CheckError("synthetic server did not become ready")
 

@@ -2679,6 +2679,7 @@ mod tests {
         ) -> bool {
             false
         }
+        fn disconnect(&self, _session_id: &str) {}
         fn send(&self, session_id: &str, message: String) -> bool {
             self.sent.lock().unwrap().push((session_id.into(), message));
             true
@@ -5831,7 +5832,7 @@ mod tests {
         let visible_item_ids = library
             .get_visible_item_ids(
                 &std::iter::once(movie_id)
-                    .chain((1..1200).map(|_| Uuid::new_v4()))
+                    .chain((0..db.backend().list_max()).map(|_| Uuid::new_v4()))
                     .collect::<Vec<_>>(),
                 &guest_user,
             )

@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use ferrofin_db::export::LOSS_REPORT;
+use ferrofin_db::sql;
 use sqlx::ConnectOptions as _;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
 
@@ -1190,7 +1191,7 @@ async fn export_jellyfin_refuses_a_database_it_cannot_vouch_for() {
     .await;
     expect(
         &source,
-        "lacks the proof of that work for: MigrateRatingLevels (rating_levels_v122)",
+        "lacks the proof that it did: MigrateRatingLevels (rating_levels_v122)",
     );
 }
 
@@ -1204,7 +1205,7 @@ async fn start(config: &ferrofin_server::config::Config, statements: &[&str]) {
         .await
         .unwrap();
     for statement in statements {
-        sqlx::query(sqlx::AssertSqlSafe(*statement))
+        sql::query(sql::AssertSqlSafe(*statement))
             .execute(db.writer())
             .await
             .unwrap();
@@ -1473,7 +1474,7 @@ async fn adopted_source(scratch: &Path) -> PathBuf {
             ('rating_levels_v122', '1'), ('missing_item_sweeps_v12', '1')"#,
         r#"UPDATE "FerrofinAdoption" SET "MembershipImportDone" = 1"#,
     ] {
-        let query = sqlx::query(statement);
+        let query = sql::query(statement);
         // Only the user and the snapshot name the user.
         let query = if statement.contains("?1") {
             query.bind(user)
@@ -1606,7 +1607,7 @@ async fn export_jellyfin_reports_every_ferrofin_table_and_leaves_jellyfins_schem
     );
     assert!(
         report.contains(
-            "Backups and scheduled tasks:\n  1 backup archive in data/backups made by Ferrofin, which Jellyfin cannot restore.\n  Scheduled tasks: "
+            "Backups and scheduled tasks:\n  1 backup archive in data/backups made by Ferrofin: left out of the copy; those Jellyfin made are copied. Jellyfin cannot restore Ferrofin's backups, and they can hold a whole database and Ferrofin's settings, with password hashes, tokens and passwords. They stay in Ferrofin's data directory: whoever deletes that directory deletes them.\n  Scheduled tasks: "
         ),
         "{report}"
     );
@@ -1843,7 +1844,7 @@ async fn export_jellyfin_writes_live_tv_and_plugin_settings() {
         "  Settings written for Jellyfin in plugins/configurations: TMDb, LDAP-Auth.\n",
         "  LDAP-Auth: 1 link from directory uids to users in its settings;",
         "  Kept as Jellyfin left them before adoption, as Ferrofin never held settings for them: the settings of Intro Skipper.\n",
-        "  No Jellyfin counterpart, so their settings are not carried: a WASM plugin (5f0e8d1c-0000-4000-8000-000000000001).\n",
+        "  No Jellyfin counterpart, so nothing in Jellyfin would read their settings or the data they stored, which can hold passwords and keys, and both are left out of the copy: a WASM plugin (5f0e8d1c-0000-4000-8000-000000000001).\n",
     ] {
         assert!(report.contains(line), "{line}\nnot in:\n{report}");
     }
@@ -1855,14 +1856,29 @@ async fn export_jellyfin_writes_live_tv_and_plugin_settings() {
     );
 }
 
-/// The settings each plugin's XML is written from, and the task results, are
-/// left out of the copy, as a later adoption by Ferrofin would read them over
-/// what Jellyfin kept; a plugin's with no counterpart, and the task triggers,
-/// which nothing written replaces, are copied (gl-1949).
+/// Each plugin's own settings, those of a plugin with no counterpart and what it
+/// stored too (gl-2301), and the task results are left out of the copy: Jellyfin
+/// reads none of them, they can hold a secret, and a later adoption by Ferrofin
+/// would read them over what Jellyfin kept (gl-1949). The task triggers are copied.
 #[tokio::test]
-async fn export_jellyfin_leaves_out_the_plugin_settings_its_xml_is_written_from() {
+async fn export_jellyfin_leaves_out_the_plugins_own_settings() {
     let scratch = tempfile::tempdir().unwrap();
     let source = live_tv_source(scratch.path()).await;
+    let sso = source.join("config/plugins/67a29a1d-e02b-4aaa-bba0-4b2275e765d0");
+    std::fs::create_dir_all(&sso).unwrap();
+    for file in ["config.json", "private.json"] {
+        let secret = format!(r#"{{"ClientSecret":"{BIND_PASSWORD}"}}"#);
+        std::fs::write(sso.join(file), secret).unwrap();
+    }
+    // The first has settings too, the second has none.
+    let stores = [
+        "plugins/5f0e8d1c-0000-4000-8000-000000000001.state.json",
+        "plugins/5f0e8d1c-0000-4000-8000-000000000002.state.json",
+    ];
+    std::fs::create_dir_all(source.join("plugins")).unwrap();
+    for store in stores {
+        std::fs::write(source.join(store), BIND_PASSWORD).unwrap();
+    }
     let out = scratch.path().join("out");
 
     let run = export(&source, &out);
@@ -1883,8 +1899,14 @@ async fn export_jellyfin_leaves_out_the_plugin_settings_its_xml_is_written_from(
         ),
         (
             "config/plugins/5f0e8d1c-0000-4000-8000-000000000001/config.json",
-            true,
+            false,
         ),
+        (
+            "config/plugins/67a29a1d-e02b-4aaa-bba0-4b2275e765d0/private.json",
+            false,
+        ),
+        (stores[0], false),
+        (stores[1], false),
         ("task_results.json", false),
         ("config/task_triggers.json", true),
     ] {
@@ -1906,6 +1928,89 @@ async fn export_jellyfin_leaves_out_the_plugin_settings_its_xml_is_written_from(
         [Path::new("plugins/configurations/LDAP-Auth.xml")],
         "the bind password is only in the settings written for Jellyfin"
     );
+    let report = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        report.contains(
+            ": Single Sign-On, a WASM plugin (5f0e8d1c-0000-4000-8000-000000000001), a WASM plugin (5f0e8d1c-0000-4000-8000-000000000002).\n"
+        ),
+        "{report}"
+    );
+}
+
+/// `config.toml`, which can hold passwords and keys, under any name `--config`
+/// gives it, the copies of the database Ferrofin took before it changed it and
+/// Ferrofin's backups stay out of the directory made for Jellyfin, and so does what a
+/// backup, a restore or a save of the settings that was killed left of them. The
+/// administrator's own files and Jellyfin's backups are copied (gl-2301).
+#[tokio::test]
+async fn export_jellyfin_leaves_out_config_toml_and_the_database_copies() {
+    const SECRET: &str = "an-invented-secret";
+    let scratch = tempfile::tempdir().unwrap();
+    let source = adopted_source(scratch.path()).await;
+    let toml = format!("omdb_api_key = \"{SECRET}\"\n");
+    for (path, contents) in [
+        ("config.toml", toml.as_str()),
+        ("config/ferrofin.toml", &toml),
+        ("ferrofin.db.pre-0044", SECRET),
+        ("data/jellyfin.db.pre-ferrofin", SECRET),
+        ("data/jellyfin.db.pre-0032.partial", SECRET),
+        (".ferrofin-settings-save.a-killed-one.toml", &toml),
+        ("config/.ferrofin-settings-save.another.toml", &toml),
+        ("config/plugins/x/.ferrofin-config-a-killed-one", SECRET),
+        (".ferrofin-config-a-password-reset", SECRET),
+        ("plugins/.ferrofin-config-a-plugin", SECRET),
+        ("data/backups/.snapshot-1700000000.db", SECRET),
+        ("data/backups/ferrofin-backup-1.zip.partial", SECRET),
+        ("data/backups/ferrofin-backup-2.zip", SECRET),
+        ("data/backups/.restore-database/ferrofin.db", SECRET),
+        ("data/jellyfin.db.restore-tmp", SECRET),
+        ("config/system.json.restore-tmp", SECRET),
+        ("data/notes.db.pre-2025", "the administrator's own"),
+        ("data/.snapshot-of-mine.db", "the administrator's own"),
+    ] {
+        std::fs::create_dir_all(source.join(path).parent().unwrap()).unwrap();
+        std::fs::write(source.join(path), contents).unwrap();
+    }
+    let before = files(&source);
+    let out = scratch.path().join("out");
+
+    let run = command(&source, &out, Some(free_port()))
+        .arg("--config")
+        .arg(source.join("config/ferrofin.toml"))
+        .output()
+        .unwrap();
+
+    let report = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success(),
+        "{}\n{report}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(files(&source), before, "the source keeps every file");
+    let holding: Vec<_> = files(&out)
+        .into_iter()
+        .filter(|(_, bytes)| bytes.windows(SECRET.len()).any(|w| w == SECRET.as_bytes()))
+        .map(|(path, _)| path)
+        .collect();
+    assert_eq!(holding, Vec::<PathBuf>::new());
+    assert!(!out.join("data/backups/.restore-database").exists());
+    assert!(!out.join("data/backups/ferrofin-backup.zip").exists());
+    for path in [
+        "data/notes.db.pre-2025",
+        "data/.snapshot-of-mine.db",
+        "data/backups/jellyfin-backup.zip",
+    ] {
+        assert!(out.join(path).exists(), "{path}");
+    }
+    for line in [
+        "Ferrofin's configuration file (config.toml) is left out of the copy.\n",
+        "\n  data/jellyfin.db.pre-ferrofin: left out of the copy; a copy of the database from before Ferrofin changed it, which stays in Ferrofin's data directory.\n",
+        "\n  ferrofin.db.pre-0044: left out of the copy; ",
+        "\n  2 backup archives in data/backups made by Ferrofin: left out of the copy; ",
+        "\n  10 leftovers of unfinished backups, restores and saves: left out of the copy, ",
+    ] {
+        assert!(report.contains(line), "{line}\nnot in:\n{report}");
+    }
 }
 
 /// The favourite flag on the channel item of the database exported into `out`.

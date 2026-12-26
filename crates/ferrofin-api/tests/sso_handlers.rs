@@ -820,6 +820,47 @@ async fn an_anonymous_caller_is_unauthorized_while_the_plugin_is_enabled() {
     }
 }
 
+/// Every route here that reads a body reads it before it knows the caller, so
+/// each reads at most 64 KiB (gl-1488). A disabled plugin's 404 and an unknown
+/// caller's 401 still come before the 413. The bodies are padded with spaces.
+#[tokio::test]
+async fn a_route_that_reads_a_body_reads_at_most_64_kib() {
+    const LIMIT: usize = 64 * 1024;
+    let body = |len: usize| format!("{{}}{}", " ".repeat(len - "{}".len()));
+    let (allowed, over) = (body(LIMIT), body(LIMIT + 1));
+    for (method, path, anonymous) in [
+        ("POST", "/sso/oidc/exchange", true),
+        ("POST", "/sso/quickconnect", true),
+        ("PUT", "/sso/admin/oidc/providers/pocket", false),
+        ("POST", "/sso/admin/links", false),
+        ("POST", "/sso/oidc/pocket/link", false),
+    ] {
+        let caller = |enabled| {
+            let fake = FakeSso::new(enabled);
+            if path == "/sso/oidc/pocket/link" {
+                as_user(fake)
+            } else {
+                as_admin(fake)
+            }
+        };
+        let (status, _) = send(caller(true), request(method, path, &allowed, true)).await;
+        assert_ne!(status, StatusCode::PAYLOAD_TOO_LARGE, "{method} {path}");
+        let (status, _) = send(caller(true), request(method, path, &over, true)).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{method} {path}");
+
+        let (status, _) = send(caller(false), request(method, path, &over, true)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}: disabled");
+        let nobody = fake_state().with_sso(FakeSso::new(true));
+        let (status, _) = send(nobody, request(method, path, &over, false)).await;
+        let expected = if anonymous {
+            StatusCode::PAYLOAD_TOO_LARGE
+        } else {
+            StatusCode::UNAUTHORIZED
+        };
+        assert_eq!(status, expected, "{method} {path}: not signed in");
+    }
+}
+
 /// B1: a disabled plugin's routes do not exist, for any caller and any body.
 #[tokio::test]
 async fn a_disabled_plugin_answers_not_found_to_everyone_whatever_the_body() {

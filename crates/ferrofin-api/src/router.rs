@@ -553,6 +553,38 @@ mod tests {
         assert!(errors[0].contains("url.path=/health"), "{log}");
     }
 
+    /// A cancelled operation is a `500`, as upstream answers it, but nobody
+    /// logs it as a failure: the service that stopped it logs the cancel.
+    #[test]
+    fn a_cancelled_operation_is_not_logged_as_a_failure() {
+        use axum::response::IntoResponse as _;
+        use ferrofin_traits::error::ServiceError;
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        for error in [
+            ServiceError::Cancelled("the install".to_owned()),
+            ServiceError::backend("disk"),
+        ] {
+            let response = crate::error::ApiError::from(error).into_response();
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(
+                response
+                    .extensions()
+                    .get::<crate::error::FailureLogged>()
+                    .is_some(),
+                "the request span must not log it either"
+            );
+        }
+        let log = String::from_utf8(captured.0.lock().expect("log").clone()).expect("utf-8");
+        assert_eq!(log.lines().count(), 1, "only the failure: {log}");
+        assert!(log.contains("disk"), "{log}");
+    }
+
     #[test]
     fn every_normalized_route_registers() {
         // Building the router registers all routes; a bad pattern would panic

@@ -294,6 +294,16 @@ class Api:
             pause()
 
 
+def require_no_daily_tasks(tasks):
+    """Refuse a server with a task that starts at a time of day (tasks: its /ScheduledTasks): a stage that runs across
+    that hour reports what the task writes as its own change (gl-2325)."""
+    daily = sorted(task["Key"] for task in tasks
+                   if any(trigger["Type"] in ("DailyTrigger", "WeeklyTrigger") for trigger in task.get("Triggers", ())))
+    if daily:
+        raise CheckError("tasks start at a time of day: " + ", ".join(daily) +
+                         '; turn them off (gates/adoption/README.md, "No task starts by the clock")')
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("snapshot", "check", "scan"))

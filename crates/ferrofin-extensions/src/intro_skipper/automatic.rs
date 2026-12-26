@@ -205,7 +205,7 @@ impl DetectSegmentsTask {
         // logs it; nobody awaits a manual scan's or the changed items'.
         let unawaited = matches!(job, Job::ManualScan(_) | Job::ChangedItems(_));
         let span = match &job {
-            Job::Library(_, span) | Job::Clean(span) => span.clone(),
+            Job::Library(_, span) | Job::Clean(_, span) => span.clone(),
             Job::ManualScan(key) => tracing::info_span!(
                 parent: None,
                 "intro_skipper_rescan",
@@ -225,10 +225,15 @@ impl DetectSegmentsTask {
             self.migrate_preview_setting().await;
             let outcome = match job {
                 Job::Library(progress, _) => Box::pin(self.library_pass(&progress)).await,
-                Job::Clean(..) => match self.clean_cache().await {
-                    Ok(()) => Outcome::Completed,
-                    Err(err) => Outcome::Failed(err.to_string()),
-                },
+                // Upstream hands its token to every step of the clean.
+                Job::Clean(progress, _) => {
+                    let clean = Box::pin(self.clean_cache());
+                    match progress.cancel_token().unless_cancelled(clean).await {
+                        Some(Ok(())) => Outcome::Completed,
+                        Some(Err(err)) => Outcome::Failed(err.to_string()),
+                        None => Outcome::Cancelled,
+                    }
+                }
                 Job::ManualScan(key) => self.manual_scan(key).await,
                 Job::ChangedItems(items) => self.changed_items_pass(&items).await,
             };
@@ -248,8 +253,8 @@ impl DetectSegmentsTask {
 
     /// `RunLibraryAsync`: queues a library pass (a cache clean with `clean`)
     /// and waits for it. A stop (`progress`'s token) withdraws the request
-    /// while it waits, and stops a library pass once it runs (a clean runs to
-    /// its end, as before); so does dropping this future.
+    /// while it waits, and stops its pass once it runs; so does dropping this
+    /// future.
     pub(super) async fn request_library(&self, progress: &TaskProgress, clean: bool) -> Outcome {
         /// Withdraws the request if the caller stops waiting.
         struct Withdraw<'a>(&'a Scheduler, u64);

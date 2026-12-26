@@ -26,18 +26,24 @@
 //! `_activeConnections` from accumulating one entry per client that ever
 //! connected. Without it a closed browser tab stays in `GET /Sessions` forever
 //! and its `SessionEnded` activity entry is never written.
+//!
+//! The other way round, a session that ends (its device signed out) closes its
+//! sockets, so a revoked token's socket does not outlive it. An API key that is
+//! deleted closes the sockets opened with it.
 
 use std::time::Duration;
 
 use axum::Router;
 use axum::extract::State;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use ferrofin_model::secret::Secret;
 use ferrofin_traits::activity::ActivityManager;
 use ferrofin_traits::options::AuthorizationInfo;
+use ferrofin_traits::security::ApiKeyManager;
 use ferrofin_traits::session::{SessionEvent, SessionManager};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::auth::AuthenticatedIdentity;
 use crate::error::ApiError;
@@ -108,11 +114,23 @@ const PUSH_QUEUE_DEPTH: usize = 256;
 ///
 /// 4 KiB is chosen because nothing a Jellyfin client sends over this socket is
 /// large: the inbound vocabulary is `KeepAlive` and the `*Start`/`*Stop`
-/// subscription messages, all well under 100 bytes. A larger inbound frame is
-/// still handled correctly — tungstenite reserves the frame's full length once
-/// the header is parsed and reads it across several passes — it just costs more
-/// than one read.
+/// subscription messages, all well under 100 bytes. A larger inbound frame, up
+/// to [`MAX_MESSAGE_BYTES`], is still handled correctly — tungstenite reserves
+/// the frame's full length once the header is parsed and reads it across several
+/// passes — it just costs more than one read.
 const READ_BUFFER_BYTES: usize = 4 * 1024;
+
+/// The largest message a client may send, in one frame or in several; a longer
+/// one closes the socket.
+///
+/// tungstenite's defaults, which axum inherits, are 64 MiB a message and 16 MiB
+/// a frame, and a message is held whole before it is parsed. What a client has
+/// any use for sending is under 100 bytes, and Jellyfin, which sets no limit,
+/// never answers a message of 64 KiB or more: `ReceiveAsync` flushes it into a
+/// `Pipe` that pauses at that size and is read only at the end of the message,
+/// so the socket hangs (measured on 12.4). Ferrofin's own number (owner,
+/// 2026-12-23), not a setting.
+const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 
 /// Registers the WebSocket routes (`/socket` + the legacy `/embywebsocket`).
 pub fn register(router: Router<AppState>) -> Router<AppState> {
@@ -150,11 +168,13 @@ async fn websocket_upgrade(
     let culture = ferrofin_util::current_culture::capture();
     let ui_culture = ferrofin_util::current_culture::ambient_ui_culture();
     ws.read_buffer_size(READ_BUFFER_BYTES)
+        .max_message_size(MAX_MESSAGE_BYTES)
+        .max_frame_size(MAX_MESSAGE_BYTES)
         .on_upgrade(move |socket| {
             ferrofin_util::current_culture::scope_with_ui(
                 culture,
                 ui_culture,
-                handle_socket(socket, state, caller),
+                handle_socket(socket, state, info, caller),
             )
         })
 }
@@ -342,7 +362,12 @@ enum Inbound {
 fn action_for(frame: Option<Result<Message, axum::Error>>) -> Action {
     match frame {
         Some(Ok(Message::Ping(payload))) => Action::Pong(payload),
-        Some(Ok(Message::Close(_)) | Err(_)) | None => Action::Stop,
+        Some(Ok(Message::Close(_))) | None => Action::Stop,
+        Some(Err(error)) => {
+            // A dropped connection, or a message over `MAX_MESSAGE_BYTES`.
+            tracing::debug!(%error, "websocket receive failed; closing");
+            Action::Stop
+        }
         Some(Ok(Message::Text(text))) => {
             parse_inbound(&text).map_or(Action::Ignore, Action::Inbound)
         }
@@ -416,11 +441,16 @@ fn subscription_period(data: Option<&str>) -> Duration {
 /// `overflowed` is raised so [`handle_socket`] closes the connection, after
 /// which the client reconnects and refetches state. A `Closed` channel is the
 /// ordinary "socket already gone" race and is simply swallowed.
+///
+/// The sink owns `connected`, so the bus dropping it (the session ended)
+/// resolves the receiver [`handle_socket`] waits on.
 fn push_sink(
     tx: mpsc::Sender<String>,
     overflowed: std::sync::Arc<tokio::sync::Notify>,
+    connected: oneshot::Sender<()>,
 ) -> ferrofin_traits::session_bus::MessageSink {
     Box::new(move |msg| {
+        let _ = &connected;
         if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(msg) {
             overflowed.notify_one();
         }
@@ -443,9 +473,10 @@ fn warn_overflow() {
 /// indefinitely and the task never returns to the main `select!` — waiting on
 /// `send` alone would leave such a socket registered on the bus forever,
 /// counting as a live listener while receiving nothing. Racing the write against
-/// the overflow signal is what actually retires it. `WebSocket::send` is not
-/// cancel-safe, but the loser of this race is a socket we are about to drop, so
-/// a half-written frame is irrelevant.
+/// the overflow signal is what actually retires it. A cancelled `WebSocket::send`
+/// may not have queued its frame, but the socket serves nothing after it: it is
+/// dropped, or closed by [`close_ended`], whose frame follows whatever whole
+/// frame was still being written.
 async fn send_frame(
     socket: &mut WebSocket,
     msg: Message,
@@ -476,11 +507,12 @@ fn register_sink(
     caller: Option<&SocketCaller>,
     tx: &mpsc::Sender<String>,
     overflowed: &std::sync::Arc<tokio::sync::Notify>,
+    connected: oneshot::Sender<()>,
 ) -> Option<Registration> {
     let (c, bus) = (caller?, state.session_bus.as_ref()?);
     let token = bus.register(
         c.session_id.clone(),
-        push_sink(tx.clone(), std::sync::Arc::clone(overflowed)),
+        push_sink(tx.clone(), std::sync::Arc::clone(overflowed), connected),
     );
     Some((c.session_id.clone(), std::sync::Arc::clone(bus), token))
 }
@@ -491,7 +523,8 @@ fn register_sink(
 ///
 /// `unregister` reports whether a registration survives: a socket that notices
 /// its own death only after the client reconnected finds the reconnect's sink
-/// still there, and must leave that live session alone. Otherwise the session
+/// still there, and must leave that live session alone; so must one whose
+/// session already ended and closed it. Otherwise the session
 /// ends, which drops it from the session pool (upstream `_activeConnections`,
 /// which is why a closed browser tab stops appearing in `GET /Sessions`) and
 /// emits `SessionEnded`. Returns whether the session was ended.
@@ -531,6 +564,40 @@ pub fn close_all_sockets() {
     CLOSE_ALL.send_modify(|generation| *generation += 1);
 }
 
+/// The "an API key was deleted" generation: bumped by
+/// [`close_deleted_api_key_sockets`], watched by every API-key socket.
+/// Process-wide as [`CLOSE_ALL`] is; a socket looks its key up in its own
+/// server's keys.
+static API_KEY_DELETED: std::sync::LazyLock<tokio::sync::watch::Sender<u64>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(0).0);
+
+/// Closes every open WebSocket whose API key no longer exists. To be called
+/// once a key is deleted.
+pub(super) fn close_deleted_api_key_sockets() {
+    API_KEY_DELETED.send_modify(|generation| *generation += 1);
+}
+
+/// Returns once the API key `token` is gone: at once when it was deleted while
+/// the upgrade was under way. By the key and not by the session, which two keys
+/// of one name share. A failed lookup counts as gone, so that a deleted key
+/// never keeps its socket; the client of a valid one reconnects.
+async fn api_key_deleted(api_keys: &dyn ApiKeyManager, token: Option<&Secret>) {
+    let mut deletions = API_KEY_DELETED.subscribe();
+    loop {
+        match api_keys.get_api_keys().await {
+            Ok(keys) if keys.iter().any(|key| key.access_token.as_ref() == token) => {}
+            Ok(_) => return,
+            Err(error) => {
+                tracing::warn!(%error, "websocket API key could not be looked up");
+                return;
+            }
+        }
+        if deletions.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 /// Server drain: the ServerShuttingDown or ServerRestarting push was queued
 /// just before the close-all fired and `select!` is unordered, so flush
 /// whatever is queued first, then say goodbye properly so the client
@@ -549,9 +616,23 @@ async fn say_goodbye(
     let _ = send_frame(socket, Message::Close(None), overflowed).await;
 }
 
+/// Closes the socket of a session or API key that ended, with the frame upstream sends
+/// (`WebSocketConnection.DisposeAsyncCore`, whatever the reason). What is still
+/// queued for the client is dropped. A client that stopped reading cannot take
+/// the frame, so the wait for it ends after the timeout that makes a silent
+/// socket a lost one.
+async fn close_ended(socket: &mut WebSocket) {
+    tracing::info!("websocket session or API key ended; closing");
+    let close = Message::Close(Some(CloseFrame {
+        code: close_code::NORMAL,
+        reason: "System Shutdown".into(),
+    }));
+    let _ = tokio::time::timeout(Duration::from_secs(KEEPALIVE_SECS), socket.send(close)).await;
+}
+
 /// Holds a WebSocket open: register the caller's push sink (if it has a session),
-/// answer pings, forward server→client pushes, send a periodic keep-alive, and
-/// close cleanly — unregistering the sink — when the peer goes away.
+/// serve it until the peer goes away or the session or its API key ends, and
+/// close cleanly, unregistering the sink.
 #[tracing::instrument(
     name = "ws_session",
     skip_all,
@@ -560,6 +641,7 @@ async fn say_goodbye(
 async fn handle_socket(
     mut socket: WebSocket,
     state: AppState,
+    info: AuthorizationInfo,
     caller: Result<SocketCaller, SessionlessReason>,
 ) {
     let started = std::time::Instant::now();
@@ -572,10 +654,51 @@ async fn handle_socket(
     let (tx, mut rx) = mpsc::channel::<String>(PUSH_QUEUE_DEPTH);
     // Raised by the sink when the queue is full; the loop closes the socket.
     let overflowed = std::sync::Arc::new(tokio::sync::Notify::new());
-    let registration = register_sink(&state, caller.as_ref().ok(), &tx, &overflowed);
+    let (connected, session_ended) = oneshot::channel();
+    let registration = register_sink(&state, caller.as_ref().ok(), &tx, &overflowed, connected);
     log_connect(caller.as_ref(), registration.is_some());
     let caller = caller.ok();
 
+    // A sign-out while the upgrade was under way found no sink to drop, so the
+    // token is resolved again now that there is one. Only the sink goes: the
+    // device may have signed in again, and its new session has the same id.
+    if let Some((session_id, bus, token)) = &registration
+        && resolve_caller(&state, &info).await.is_err()
+    {
+        bus.unregister(session_id, *token);
+    }
+    let ended = tokio::select! {
+        biased;
+        _ = session_ended, if registration.is_some() => true,
+        () = api_key_deleted(state.api_keys.as_ref(), info.token.as_ref()), if info.is_api_key => true,
+        () = serve_socket(
+            &mut socket, &state, caller.as_ref(), &mut rx, &overflowed, &mut close_all,
+        ) => false,
+    };
+
+    unregister_socket(&state, registration).await;
+    drop(tx);
+    if ended {
+        close_ended(&mut socket).await;
+    }
+    tracing::info!(
+        elapsed_s = started.elapsed().as_secs(),
+        "websocket disconnected"
+    );
+}
+
+/// Serves one open socket until it is done with: answers pings, forwards
+/// server→client pushes and the subscribed streams, and watches the keep-alive.
+/// [`handle_socket`] drops this future, blocked write included, when the
+/// session or the API key ends.
+async fn serve_socket(
+    socket: &mut WebSocket,
+    state: &AppState,
+    caller: Option<&SocketCaller>,
+    rx: &mut mpsc::Receiver<String>,
+    overflowed: &tokio::sync::Notify,
+    close_all: &mut tokio::sync::watch::Receiver<u64>,
+) {
     // `SessionWebSocketListener.KeepAliveSockets` is a WATCHDOG, not a metronome:
     // it wakes every `IntervalFactor * WebSocketLostTimeout` and only sends a
     // `ForceKeepAlive` to a socket that has been SILENT for longer than
@@ -583,7 +706,7 @@ async fn handle_socket(
     // the client's own `KeepAlive`. A socket past the full timeout is lost:
     // upstream removes it from the watchlist and disposes it (since 12.0-rc3,
     // jellyfin/jellyfin#17079), which ends the receive, so its session and
-    // SyncPlay seat go with it. Here the loop ends and the teardown below runs.
+    // SyncPlay seat go with it. Here the loop ends and `handle_socket` tears down.
     // Every socket has a session upstream (`RequestHelpers.GetSession`), but a
     // sessionless one here (see `resolve_caller`) is only dropped from the
     // watch, as before: nothing told it to send `KeepAlive`.
@@ -600,8 +723,8 @@ async fn handle_socket(
 
     // The connect-time `ForceKeepAlive` (see `greet_with_keep_alive`). Guarded
     // rather than unconditional: a peer that is already gone when the greeting
-    // is sent must still fall through to the teardown below.
-    let open = greet_with_keep_alive(&mut socket, &overflowed, caller.is_some()).await;
+    // is sent must still reach the teardown in `handle_socket`.
+    let open = greet_with_keep_alive(socket, overflowed, caller.is_some()).await;
 
     // The dashboard's streams, armed by *Start subscription messages
     // (each is `None` until subscribed). Only a socket with a session may
@@ -614,7 +737,7 @@ async fn handle_socket(
             tokio::select! {
                 frame = socket.recv() => match action_for(frame) {
                     Action::Pong(payload) => {
-                        if !send_frame(&mut socket, Message::Pong(payload), &overflowed).await {
+                        if !send_frame(socket, Message::Pong(payload), overflowed).await {
                             break;
                         }
                     }
@@ -626,15 +749,15 @@ async fn handle_socket(
                         // is what stops the watchdog prodding a live client.
                         last_keep_alive = tokio::time::Instant::now();
                         let ack = Message::Text(keep_alive_ack().into());
-                        if !send_frame(&mut socket, ack, &overflowed).await {
+                        if !send_frame(socket, ack, overflowed).await {
                             break;
                         }
                     }
                     Action::Inbound(inbound) => {
                         log_task_subscription(inbound, caller.is_some());
-                        if caller.as_ref().is_some_and(|c| may_subscribe(c, inbound)) {
-                            let message = update_task_subscription(&state, inbound, &mut streams).await;
-                            if !send_optional(&mut socket, message, &overflowed).await {
+                        if caller.is_some_and(|c| may_subscribe(c, inbound)) {
+                            let message = update_task_subscription(state, inbound, &mut streams).await;
+                            if !send_optional(socket, message, overflowed).await {
                                 break;
                             }
                             streams.apply(inbound, state.sessions.as_ref(), state.activity.as_ref());
@@ -643,7 +766,7 @@ async fn handle_socket(
                 },
                 Some(push) = rx.recv() => {
                     // A server→client message (SyncPlay command/update, …).
-                    if !send_frame(&mut socket, Message::Text(push.into()), &overflowed).await {
+                    if !send_frame(socket, Message::Text(push.into()), overflowed).await {
                         break;
                     }
                 },
@@ -652,11 +775,11 @@ async fn handle_socket(
                     break;
                 },
                 Ok(()) = close_all.changed() => {
-                    say_goodbye(&mut socket, &mut rx, &overflowed).await;
+                    say_goodbye(socket, rx, overflowed).await;
                     break;
                 },
                 _ = keepalive.tick(), if watched => {
-                    if !keep_alive_watchdog(&mut socket, &overflowed, last_keep_alive,
+                    if !keep_alive_watchdog(socket, overflowed, last_keep_alive,
                         caller.is_some(), &mut watched).await
                     {
                         break;
@@ -664,39 +787,32 @@ async fn handle_socket(
                 }
                 first = next_event(&mut streams.sessions) => {
                     let message =
-                        sessions_wake(&state, caller.as_ref(), &mut streams.sessions, first).await;
-                    if !send_optional(&mut socket, message, &overflowed).await {
+                        sessions_wake(state, caller, &mut streams.sessions, first).await;
+                    if !send_optional(socket, message, overflowed).await {
                         break;
                     }
                 }
                 update = next_task_update(&mut streams.task_updates) => {
-                    let msg = task_transition_message(&state, update, &mut streams).await;
-                    if !send_optional(&mut socket, msg, &overflowed).await {
+                    let msg = task_transition_message(state, update, &mut streams).await;
+                    if !send_optional(socket, msg, overflowed).await {
                         break;
                     }
                 }
                 first = next_event(&mut streams.tasks) => {
-                    let message = task_progress_wake(&state, &mut streams, first).await;
-                    if !send_optional(&mut socket, message, &overflowed).await {
+                    let message = task_progress_wake(state, &mut streams, first).await;
+                    if !send_optional(socket, message, overflowed).await {
                         break;
                     }
                 }
                 first = next_event(&mut streams.activity) => {
                     let message = activity_wake(&mut streams.activity, first);
-                    if !send_optional(&mut socket, message, &overflowed).await {
+                    if !send_optional(socket, message, overflowed).await {
                         break;
                     }
                 }
             }
         }
     }
-
-    unregister_socket(&state, registration).await;
-    drop(tx);
-    tracing::info!(
-        elapsed_s = started.elapsed().as_secs(),
-        "websocket disconnected"
-    );
 }
 
 /// Debug diagnostics for accepted and ignored task subscriptions.
@@ -1313,13 +1429,70 @@ mod tests {
     use super::{
         Action, DEFAULT_STREAM_MILLIS, Inbound, KEEPALIVE_FORCE_AFTER_SECS, KEEPALIVE_LOST_SECS,
         KEEPALIVE_SECS, KeepAlive, PUSH_QUEUE_DEPTH, SessionEvent, SocketCaller, Streams, Wake,
-        action_for, drain, force_keep_alive_message, keep_alive_ack, keep_alive_action,
-        may_subscribe, parse_inbound, push_sink, session_event_forces, should_send, visible_tasks,
+        action_for, api_key_deleted, close_deleted_api_key_sockets, drain,
+        force_keep_alive_message, keep_alive_ack, keep_alive_action, may_subscribe, parse_inbound,
+        push_sink, session_event_forces, should_send, visible_tasks,
     };
     use crate::test_support::{FakeActivity, FakeSessions};
     use axum::extract::ws::Message;
+    use ferrofin_model::secret::Secret;
+    use ferrofin_model::security::AuthenticationInfo;
+    use ferrofin_traits::error::ServiceError;
+    use ferrofin_traits::security::ApiKeyManager;
+    use futures_util::FutureExt as _;
+    use std::sync::Mutex;
     use std::time::Duration;
     use tokio::sync::mpsc;
+
+    /// The keys a server has, or `None` when they cannot be read.
+    struct Keys(Mutex<Option<Vec<&'static str>>>);
+
+    #[async_trait::async_trait]
+    impl ApiKeyManager for Keys {
+        async fn get_api_keys(&self) -> Result<Vec<AuthenticationInfo>, ServiceError> {
+            let keys = self.0.lock().unwrap().clone();
+            let info = |key: &str| AuthenticationInfo {
+                app_name: Some("automation".to_owned()),
+                access_token: Some(key.into()),
+                ..AuthenticationInfo::default()
+            };
+            keys.map(|keys| keys.into_iter().map(info).collect())
+                .ok_or_else(|| ServiceError::backend("the keys cannot be read"))
+        }
+        async fn create_api_key(&self, _name: &str) -> Result<(), ServiceError> {
+            unimplemented!("fake")
+        }
+        async fn delete_api_key(&self, _access_token: &str) -> Result<(), ServiceError> {
+            unimplemented!("fake")
+        }
+    }
+
+    /// A socket ends with its own key, not with another of the same name, and
+    /// at once when the key went before the socket looked: during its upgrade.
+    #[tokio::test]
+    async fn an_api_key_socket_ends_with_its_key() {
+        let keys = Keys(Mutex::new(Some(vec!["other", "own"])));
+        let set = |left: Option<Vec<&'static str>>| {
+            *keys.0.lock().unwrap() = left;
+            close_deleted_api_key_sockets();
+        };
+        let own = Secret::from("own");
+        let mut ended = std::pin::pin!(api_key_deleted(&keys, Some(&own)));
+        assert!(ended.as_mut().now_or_never().is_none(), "the key exists");
+        set(Some(vec!["own"]));
+        assert!(ended.as_mut().now_or_never().is_none(), "another key went");
+        set(Some(Vec::new()));
+        assert!(ended.as_mut().now_or_never().is_some(), "its key went");
+
+        let late = api_key_deleted(&keys, Some(&own)).now_or_never();
+        assert!(late.is_some(), "deleted during the upgrade");
+        set(None);
+        let unread = api_key_deleted(&keys, Some(&own)).now_or_never();
+        assert!(
+            unread.is_some(),
+            "a key that cannot be looked up is not trusted"
+        );
+    }
 
     /// A subscription keeps the period the client asked for, however small:
     /// upstream's `IntervalMs` has no floor (`event_stream`, which every
@@ -1507,7 +1680,11 @@ mod tests {
     async fn a_client_that_never_drains_bounds_the_queue_and_is_dropped() {
         let (tx, mut rx) = mpsc::channel::<String>(PUSH_QUEUE_DEPTH);
         let overflowed = std::sync::Arc::new(tokio::sync::Notify::new());
-        let sink = push_sink(tx, std::sync::Arc::clone(&overflowed));
+        let sink = push_sink(
+            tx,
+            std::sync::Arc::clone(&overflowed),
+            tokio::sync::oneshot::channel().0,
+        );
 
         // Fill the queue exactly; nothing is dropped and no overflow is raised.
         for i in 0..PUSH_QUEUE_DEPTH {
@@ -1547,7 +1724,11 @@ mod tests {
         let (tx, rx) = mpsc::channel::<String>(PUSH_QUEUE_DEPTH);
         drop(rx);
         let overflowed = std::sync::Arc::new(tokio::sync::Notify::new());
-        let sink = push_sink(tx, std::sync::Arc::clone(&overflowed));
+        let sink = push_sink(
+            tx,
+            std::sync::Arc::clone(&overflowed),
+            tokio::sync::oneshot::channel().0,
+        );
         sink("gone".to_owned());
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), overflowed.notified())
@@ -1767,6 +1948,7 @@ mod tests {
                 .push((session_id.to_owned(), token));
             self.still_connected
         }
+        fn disconnect(&self, _session_id: &str) {}
         fn send(&self, _session_id: &str, _message: String) -> bool {
             false
         }

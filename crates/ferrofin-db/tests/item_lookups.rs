@@ -2,19 +2,14 @@
 //! page reads the DTO service and the image walk lean on instead of a full row
 //! per item.
 //!
-//! Every lookup binds its ids in padded `IN (…)` chunks of [`PADDED_LIST_MAX`], keys
-//! its result by the stored (uppercase, hyphenated) GUID, and silently omits
-//! ids that have nothing to report — the caller joins the result back onto its
-//! page, so a missing key must mean "nothing here", never an error.
+//! Every lookup binds its ids in padded `IN (…)` chunks of
+//! [`list_max`](sql::Backend::list_max), keys its result by the stored
+//! (uppercase, hyphenated) GUID, and silently omits ids that have nothing to
+//! report — the caller joins the result back onto its page, so a missing key
+//! must mean "nothing here", never an error.
 
-use ferrofin_db::{Database, ImageParentRow, PADDED_LIST_MAX, PLACEHOLDER_ITEM_ID};
-
-/// A migrated in-memory database.
-async fn db() -> Database {
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
-    db
-}
+use ferrofin_db::test_support::test_db;
+use ferrofin_db::{Database, ImageParentRow, PLACEHOLDER_ITEM_ID, sql};
 
 /// A stored GUID with the given low byte, in Jellyfin's uppercase hyphenated
 /// form.
@@ -24,7 +19,7 @@ fn guid(n: u8) -> String {
 
 /// Inserts a minimal `BaseItems` row of the given stored `Type`.
 async fn insert_item(db: &Database, id: &str, type_: &str) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "BaseItems" (
             "Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie",
             "IsRepeat", "IsSeries", "IsVirtualItem", "Type"
@@ -39,7 +34,7 @@ async fn insert_item(db: &Database, id: &str, type_: &str) {
 
 /// Sets one nullable text column on an existing `BaseItems` row.
 async fn set_text(db: &Database, id: &str, column: &str, value: Option<&str>) {
-    sqlx::query(sqlx::AssertSqlSafe(format!(
+    sql::query(sql::AssertSqlSafe(format!(
         r#"UPDATE "BaseItems" SET "{column}" = ?1 WHERE "Id" = ?2"#
     )))
     .bind(value)
@@ -51,7 +46,7 @@ async fn set_text(db: &Database, id: &str, column: &str, value: Option<&str>) {
 
 #[tokio::test]
 async fn provider_ids_come_back_per_item_and_skip_items_without_any() {
-    let db = db().await;
+    let db = test_db().await;
     let (with_two, with_one, bare) = (guid(0x71), guid(0x72), guid(0x73));
     for id in [&with_two, &with_one, &bare] {
         insert_item(&db, id, "Movie").await;
@@ -61,7 +56,7 @@ async fn provider_ids_come_back_per_item_and_skip_items_without_any() {
         (&with_two, "Imdb", "tt0133093"),
         (&with_one, "Tvdb", "81189"),
     ] {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "BaseItemProviders" ("ItemId", "ProviderId", "ProviderValue")
                VALUES (?1, ?2, ?3)"#,
         )
@@ -99,17 +94,18 @@ async fn provider_ids_come_back_per_item_and_skip_items_without_any() {
 /// past the chunk size must land in a second query and still come back.
 #[tokio::test]
 async fn a_page_wider_than_one_bind_chunk_is_read_in_full() {
-    let db = db().await;
+    let db = test_db().await;
     // One past the chunk (after the seeded placeholder id drops out).
-    let ids: Vec<String> = (0..=u16::try_from(PADDED_LIST_MAX + 1).expect("small chunk"))
+    let chunk = db.backend().list_max();
+    let ids: Vec<String> = (0..=u16::try_from(chunk + 1).expect("small chunk"))
         .map(|n| format!("00000000-0000-0000-0000-00000000{n:04X}"))
         .filter(|id| id != PLACEHOLDER_ITEM_ID)
         .collect();
-    assert!(ids.len() > PADDED_LIST_MAX, "the page must span two chunks");
+    assert!(ids.len() > chunk, "the page must span two chunks");
 
-    let mut tx = db.writer().begin().await.expect("begin");
+    let mut tx = db.writer().begin_write().await.expect("begin");
     for id in &ids {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "BaseItems" (
                 "Id", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie",
                 "IsRepeat", "IsSeries", "IsVirtualItem", "Type", "Data"
@@ -132,7 +128,7 @@ async fn a_page_wider_than_one_bind_chunk_is_read_in_full() {
 
 #[tokio::test]
 async fn data_blobs_omit_rows_without_data() {
-    let db = db().await;
+    let db = test_db().await;
     let (series, keyless) = (guid(0x10), guid(0x11));
     insert_item(&db, &series, "Series").await;
     insert_item(&db, &keyless, "Series").await;
@@ -150,7 +146,7 @@ async fn data_blobs_omit_rows_without_data() {
 
 #[tokio::test]
 async fn studios_omit_null_and_empty_columns() {
-    let db = db().await;
+    let db = test_db().await;
     let (named, empty, unset) = (guid(0x20), guid(0x21), guid(0x22));
     for id in [&named, &empty, &unset] {
         insert_item(&db, id, "Series").await;
@@ -167,7 +163,7 @@ async fn studios_omit_null_and_empty_columns() {
 
 #[tokio::test]
 async fn alternate_version_counts_group_by_primary_and_ignore_the_placeholder() {
-    let db = db().await;
+    let db = test_db().await;
     let (primary, alt_a, alt_b, lonely) = (guid(0x30), guid(0x31), guid(0x32), guid(0x33));
     for id in [&primary, &alt_a, &alt_b, &lonely] {
         insert_item(&db, id, "Movie").await;
@@ -195,7 +191,7 @@ async fn alternate_version_counts_group_by_primary_and_ignore_the_placeholder() 
 
 #[tokio::test]
 async fn image_parent_rows_project_the_walk_columns() {
-    let db = db().await;
+    let db = test_db().await;
     let (root, album, bare) = (guid(0x40), guid(0x41), guid(0x42));
     insert_item(&db, &root, "MediaBrowser.Controller.Entities.Folder").await;
     insert_item(
@@ -205,7 +201,7 @@ async fn image_parent_rows_project_the_walk_columns() {
     )
     .await;
     insert_item(&db, &bare, "Movie").await;
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItems"
            SET "ParentId" = ?1, "OwnerId" = ?2, "SeriesId" = ?3, "SeasonId" = ?4,
                "AlbumArtists" = 'Nina Simone', "Path" = '/music/nina',
@@ -259,7 +255,7 @@ async fn image_parent_rows_project_the_walk_columns() {
 
 #[tokio::test]
 async fn rows_of_type_match_the_stored_type_exactly() {
-    let db = db().await;
+    let db = test_db().await;
     let collection = "MediaBrowser.Controller.Entities.CollectionFolder";
     let (lib, other) = (guid(0x50), guid(0x51));
     insert_item(&db, &lib, collection).await;
@@ -292,7 +288,7 @@ async fn rows_of_type_match_the_stored_type_exactly() {
 
 #[tokio::test]
 async fn photo_album_names_skip_non_albums_and_nameless_albums() {
-    let db = db().await;
+    let db = test_db().await;
     let photo_album = "MediaBrowser.Controller.Entities.PhotoAlbum";
     let (album, nameless, folder) = (guid(0x60), guid(0x61), guid(0x62));
     insert_item(&db, &album, photo_album).await;

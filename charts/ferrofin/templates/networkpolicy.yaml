@@ -31,6 +31,9 @@ spec:
           namespaceSelector:
             {{- toYaml .Values.networkPolicy.ingress.namespaceSelector | nindent 12 }}
           {{- end }}
+        {{- else }}
+        {{- /* An empty `from` admits every source. */}}
+        {{- fail "networkPolicy.ingress.allowExternal is false, so set networkPolicy.ingress.podSelector or networkPolicy.ingress.namespaceSelector: without one the policy would still admit every source" }}
         {{- end }}
       {{- end }}
 

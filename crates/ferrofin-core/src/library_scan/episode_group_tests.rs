@@ -5,7 +5,6 @@
 use std::io::{Read as _, Write as _};
 use std::sync::{Arc, Mutex};
 
-use ferrofin_db::Database;
 use ferrofin_providers::rate_limit::count_request_failures;
 
 use super::{ArtworkCache, LibraryScanner};
@@ -62,8 +61,7 @@ fn spawn_tmdb() -> (String, Arc<Mutex<Vec<String>>>) {
 
 /// A scanner whose TheMovieDb is `base`.
 async fn scanner(base: &str) -> LibraryScanner {
-    let db = Database::connect_in_memory().await.expect("db");
-    db.run_migrations().await.expect("migrations");
+    let db = crate::test_support::test_db().await;
     let tmp = tempfile::tempdir().expect("tmp");
     let vf = Arc::new(FerrofinVirtualFolderManager::new(tmp.path().join("views")));
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db));

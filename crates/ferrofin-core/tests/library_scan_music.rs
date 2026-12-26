@@ -31,6 +31,9 @@ use ferrofin_core::{
 };
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::sql;
+use ferrofin_db::test_support::writes::{allow_writes, refuse_writes};
+use ferrofin_db::test_support::{incompressible, test_db};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo, TypeOptions};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -229,8 +232,7 @@ impl Fixture {
         for track in ["01 - So What.mp3", "02 - Blue in Green.mp3"] {
             std::fs::write(album_dir.join(track), b"").expect("track");
         }
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrate");
+        let db = test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(root.join("views"))
@@ -1001,8 +1003,7 @@ async fn tv_library(root: &Path) -> (Database, Arc<dyn ItemRepository>, LibraryS
         }
     }
     std::fs::create_dir_all(media.join("Charlie").join("Season 01")).expect("empty series");
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(root.join("views")).with_item_store(persistence.clone()),
@@ -1130,8 +1131,7 @@ async fn a_quiet_rescan_still_runs_the_closing_passes() {
     let heat = media.join("Heat (1995)").join("Heat (1995).mkv");
     std::fs::create_dir_all(heat.parent().expect("dir")).expect("mkdir");
     std::fs::write(&heat, b"x").expect("movie");
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(tmp.path().join("views"))
@@ -1157,13 +1157,13 @@ async fn a_quiet_rescan_still_runs_the_closing_passes() {
         .with_items(items)
         .with_progress_every(0);
     let count = || async {
-        sqlx::query_scalar::<_, i64>(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Name" = 'Orphan'"#)
+        sql::query_scalar::<i64>(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Name" = 'Orphan'"#)
             .fetch_one(db.pool())
             .await
             .expect("orphans")
     };
     scanner.scan_all().await.expect("scan");
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "BaseItems"
            ("Id", "Type", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie",
             "IsRepeat", "IsSeries", "IsVirtualItem", "Name", "CleanName")
@@ -1246,7 +1246,7 @@ async fn an_album_refresh_survives_a_scan_cancelled_before_its_music_pass() {
     let fx = Fixture::new(tmp.path(), LibraryOptions::default()).await;
     fx.scan().await;
     fx.music.take();
-    sqlx::query(r#"UPDATE "BaseItems" SET "DateLastRefreshed" = NULL WHERE "Id" = ?1"#)
+    sql::query(r#"UPDATE "BaseItems" SET "DateLastRefreshed" = NULL WHERE "Id" = ?1"#)
         .bind(ferrofin_db::store::guid_to_db(fx.album_id()))
         .execute(fx.db.writer())
         .await
@@ -1925,8 +1925,7 @@ async fn a_quiet_rescan_does_the_work_an_edit_and_a_new_playlist_left() {
         *px = image::Rgb([180, 30, 30]);
     }
     poster.save(dir.join("poster.png")).expect("poster");
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(tmp.path().join("views"))
@@ -2119,12 +2118,19 @@ const PLUGIN: &str = "PluginDb";
 /// and records the kind and name of every item it is asked about.
 struct PluginDb {
     asked: Mutex<Vec<(String, String)>>,
+    /// The genre it answers with, in place of the usual one.
+    genre: Option<String>,
 }
 
 impl PluginDb {
     fn new() -> Arc<Self> {
+        Self::with_genre(None)
+    }
+
+    fn with_genre(genre: Option<String>) -> Arc<Self> {
         Arc::new(Self {
             asked: Mutex::new(Vec::new()),
+            genre,
         })
     }
 
@@ -2164,7 +2170,7 @@ impl DynamicMetadataProvider for PluginDb {
         };
         Ok(Some(DynamicMetadataResult {
             overview: Some(overview.to_owned()),
-            genres: vec![genre.to_owned()],
+            genres: vec![self.genre.clone().unwrap_or_else(|| genre.to_owned())],
             tagline: Some("PluginDb tagline.".to_owned()),
             ..DynamicMetadataResult::default()
         }))
@@ -2338,6 +2344,23 @@ async fn a_plugin_is_never_asked_by_an_unchanged_rescan() {
 
     fx.scan().await;
     assert_eq!(plugin.take(), [], "a stamped by-name artist asks nothing");
+}
+
+/// A plugin's genre that is too long for PostgreSQL's indexes costs the album and the
+/// artist that genre alone. SQLite stores it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugins_long_genre_costs_only_itself() {
+    let long = incompressible(5_000);
+    let plugin = PluginDb::with_genre(Some(long.clone()));
+    let tmp = tempfile::tempdir().expect("tmp");
+    let fx = Fixture::with_plugins(tmp.path(), plugin_ranked(true), plugin.source()).await;
+    fx.scan().await;
+    for id in [fx.album_id(), fx.artist_id()] {
+        let row = fx.row(id).await;
+        assert_eq!(row.tagline.as_deref(), Some("PluginDb tagline."));
+        let stored = (fx.db.backend() == sql::Backend::Sqlite).then_some(long.as_str());
+        assert_eq!(row.genres.as_deref(), stored);
+    }
 }
 
 /// An `album.nfo` and an `artist.nfo` are the items' local metadata, merged
@@ -2603,7 +2626,7 @@ async fn a_row_that_cannot_be_read_skips_itself_only() {
         .expect("edit");
     // The editor saves the lists with their links; a scan save rewrites the
     // links from the lists (gl-1636).
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItems" SET "AlbumArtists" = 'Gil Evans|Bill Evans|Tadd Dameron',
                "Studios" = 'Blue Note|Prestige|Riverside' WHERE "Id" = ?1"#,
     )
@@ -2615,7 +2638,7 @@ async fn a_row_that_cannot_be_read_skips_itself_only() {
     let corrupt = |id: String| {
         let db = fx.db.clone();
         async move {
-            sqlx::query(r#"UPDATE "BaseItems" SET "DateCreated" = 'not a date' WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "DateCreated" = 'not a date' WHERE "Id" = ?1"#)
                 .bind(id)
                 .execute(db.writer())
                 .await
@@ -2626,7 +2649,7 @@ async fn a_row_that_cannot_be_read_skips_itself_only() {
     let first_never_refreshed = |pattern: &'static str| {
         let db = fx.db.clone();
         async move {
-            sqlx::query_scalar::<_, String>(
+            sql::query_scalar::<String>(
                 r#"SELECT "Id" FROM "BaseItems"
                    WHERE "Type" LIKE ?1 AND "DateLastRefreshed" IS NULL
                    ORDER BY "Id" LIMIT 1"#,
@@ -2653,7 +2676,7 @@ async fn a_row_that_cannot_be_read_skips_itself_only() {
         fx.row(sketches_id).await.date_last_refreshed > before,
         "the album after the unreadable one is refreshed"
     );
-    let stamped: Vec<(String, String, bool)> = sqlx::query_as::<_, (String, String, Option<String>)>(
+    let stamped: Vec<(String, String, bool)> = sql::query_as::<(String, String, Option<String>)>(
         r#"SELECT "Id", "Name", "DateLastRefreshed" FROM "BaseItems"
            WHERE ("Type" LIKE '%Audio.MusicArtist' AND ("TopParentId" IS NULL OR "TopParentId" = ''))
               OR "Type" LIKE '%Entities.Studio'"#,
@@ -2683,14 +2706,12 @@ async fn a_failed_write_leaves_the_album_due() {
     let tmp = tempfile::tempdir().expect("tmp");
     let fx = Fixture::new(tmp.path(), LibraryOptions::default()).await;
     let album = ferrofin_db::store::guid_to_db(fx.album_id());
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        r#"CREATE TRIGGER "test_refuse_ids" BEFORE INSERT ON "BaseItemProviders"
-           WHEN NEW."ItemId" = '{album}'
-           BEGIN SELECT RAISE(ABORT, 'refused'); END"#
-    )))
-    .execute(fx.db.writer())
-    .await
-    .expect("trigger");
+    refuse_writes(
+        &fx.db,
+        r#"INSERT ON "BaseItemProviders""#,
+        &format!(r#"NEW."ItemId" = '{album}'"#),
+    )
+    .await;
     fx.scan().await;
     let row = fx.row(fx.album_id()).await;
     assert_eq!(row.date_last_refreshed, None, "unstamped: still due");
@@ -2700,10 +2721,7 @@ async fn a_failed_write_leaves_the_album_due() {
         "the other items go on"
     );
 
-    sqlx::query(r#"DROP TRIGGER "test_refuse_ids""#)
-        .execute(fx.db.writer())
-        .await
-        .expect("drop trigger");
+    allow_writes(&fx.db).await;
     fx.scan().await;
     let row = fx.row(fx.album_id()).await;
     assert!(row.date_last_refreshed.is_some(), "stamped once written");
@@ -2758,7 +2776,7 @@ async fn albums_under_an_undecodable_artist_still_refresh() {
     )
     .await;
     fx.scan().await;
-    sqlx::query(r#"UPDATE "BaseItems" SET "DateCreated" = 'not a date' WHERE "Id" = ?1"#)
+    sql::query(r#"UPDATE "BaseItems" SET "DateCreated" = 'not a date' WHERE "Id" = ?1"#)
         .bind(ferrofin_db::store::guid_to_db(fx.artist_id()))
         .execute(fx.db.writer())
         .await

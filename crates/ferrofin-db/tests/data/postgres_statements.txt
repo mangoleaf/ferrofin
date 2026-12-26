@@ -1,0 +1,634 @@
+# crates/ferrofin-core/src/access_schedule_repository.rs
+SELECT "Id", "DayOfWeek", "StartHour", "EndHour" FROM "AccessSchedules" WHERE "UserId" = $1 ORDER BY "Id" NULLS FIRST
+DELETE FROM "AccessSchedules" WHERE "UserId" = $1
+INSERT INTO "AccessSchedules" ("DayOfWeek", "StartHour", "EndHour", "UserId") VALUES ($1, $2, $3, $4)
+
+# crates/ferrofin-core/src/activity_manager.rs
+INSERT INTO "ActivityLogs" ("Name", "Type", "UserId", "Overview", "ShortOverview", "ItemId", "LogSeverity", "DateCreated", "RowVersion") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0)
+DELETE FROM "ActivityLogs" WHERE "DateCreated" <= $1
+
+# crates/ferrofin-core/src/api_key_manager.rs
+SELECT * FROM "ApiKeys" ORDER BY "Id" NULLS FIRST
+INSERT INTO "ApiKeys" ("AccessToken", "DateCreated", "DateLastActivity", "Name") VALUES ($1, $2, $3, $4)
+DELETE FROM "ApiKeys" WHERE "AccessToken" = $1
+
+# crates/ferrofin-core/src/authorization_context.rs
+SELECT * FROM "Devices" WHERE "AccessToken" = $1 ORDER BY "DateLastActivity" DESC NULLS LAST, "Id" DESC NULLS LAST LIMIT 1
+SELECT * FROM "ApiKeys" WHERE "AccessToken" = $1 LIMIT 1
+UPDATE "Devices" SET "DeviceName" = $2, "AppVersion" = $3, "DateLastActivity" = $4 WHERE "Id" = $1
+
+# crates/ferrofin-core/src/chapter_repository.rs
+DELETE FROM "Chapters" WHERE "ItemId" = $1
+SELECT * FROM "Chapters" WHERE "ItemId" = $1 ORDER BY "StartPositionTicks" NULLS FIRST, "ChapterIndex" NULLS FIRST
+SELECT * FROM "Chapters" WHERE "ItemId" = $1 AND "ChapterIndex" = $2
+
+# crates/ferrofin-core/src/collection_manager.rs
+SELECT p."OwnerUserId", p."OpenAccess", s."CanEdit" FROM "BaseItems" bi LEFT JOIN "FerrofinPlaylists" p ON p."PlaylistId" = bi."Id" LEFT JOIN "FerrofinPlaylistShares" s ON s."PlaylistId" = bi."Id" AND s."UserId" = $2 WHERE bi."Id" = $1
+INSERT INTO "FerrofinPlaylists" ("PlaylistId", "OwnerUserId", "OpenAccess") VALUES ($1, $2, $3)
+UPDATE "FerrofinPlaylists" SET "OpenAccess" = $2 WHERE "PlaylistId" = $1
+DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = $1
+DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = $1 AND "UserId" = $2
+SELECT "UserId", "CanEdit" FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = $1 ORDER BY "FerrofinSeq" NULLS FIRST
+SELECT "ChildId", "ChildType" FROM "LinkedChildren" WHERE "ParentId" = $1 ORDER BY "SortOrder" NULLS FIRST
+DELETE FROM "LinkedChildren" WHERE "ParentId" = $1
+INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType") SELECT $1, ROW_NUMBER() OVER (ORDER BY "key" NULLS FIRST) - 1, ferrofin_json_extract("value", '$[0]'), CAST(ferrofin_json_extract("value", '$[1]') AS BIGINT) FROM ferrofin_json_each($2) WHERE EXISTS (SELECT 1 FROM "BaseItems" WHERE "Id" = ferrofin_json_extract("value", '$[0]'))
+
+# crates/ferrofin-core/src/device_manager.rs
+SELECT * FROM "DeviceOptions" WHERE "DeviceId" = $1 LIMIT 1
+INSERT INTO "Devices" ("AccessToken", "AppName", "AppVersion", "DateCreated", "DateLastActivity", "DateModified", "DeviceId", "DeviceName", "IsActive", "UserId") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+SELECT * FROM "Devices" WHERE "AccessToken" = $1 ORDER BY "Id" DESC NULLS LAST LIMIT 1
+SELECT * FROM "Devices" WHERE "DeviceId" = $1 ORDER BY "DateLastActivity" DESC NULLS LAST, "Id" DESC NULLS LAST LIMIT 1
+SELECT * FROM "Users" WHERE "Id" = $1 LIMIT 1
+DELETE FROM "Devices" WHERE "Id" = $1 RETURNING "AccessToken"
+UPDATE "Devices" SET "AccessToken" = $2, "AppName" = $3, "AppVersion" = $4, "DateCreated" = $5, "DateLastActivity" = $6, "DateModified" = $7, "DeviceId" = $8, "DeviceName" = $9, "IsActive" = $10, "UserId" = $11 WHERE "Id" = $1
+INSERT INTO "DeviceOptions" ("CustomName", "DeviceId") VALUES ($2, $1) ON CONFLICT("DeviceId") DO UPDATE SET "CustomName" = excluded."CustomName"
+
+# crates/ferrofin-core/src/device_repository.rs
+SELECT * FROM "Devices" ORDER BY "DateLastActivity" DESC NULLS LAST, "DeviceId" NULLS FIRST, "Id" NULLS FIRST
+
+# crates/ferrofin-core/src/display_preferences_manager.rs
+SELECT * FROM "DisplayPreferences" WHERE "UserId" = $1 AND "ItemId" = $2 AND "Client" = $3
+INSERT INTO "DisplayPreferences" ("ChromecastVersion", "Client", "DashboardTheme", "EnableNextVideoInfoOverlay", "IndexBy", "ItemId", "ScrollDirection", "ShowBackdrop", "ShowSidebar", "SkipBackwardLength", "SkipForwardLength", "TvHome", "UserId") VALUES ($1, $2, NULL, $3, NULL, $4, $5, $6, $7, $8, $9, NULL, $10) ON CONFLICT("UserId", "ItemId", "Client") DO NOTHING
+SELECT * FROM "ItemDisplayPreferences" WHERE "UserId" = $1 AND "ItemId" = $2 AND "Client" = $3 ORDER BY "Id" NULLS FIRST LIMIT 1
+INSERT INTO "ItemDisplayPreferences" ("Client", "IndexBy", "ItemId", "RememberIndexing", "RememberSorting", "SortBy", "SortOrder", "UserId", "ViewType") SELECT $1, NULL, $2, $3, $4, $5, $6, $7, $8 WHERE NOT EXISTS (SELECT 1 FROM "ItemDisplayPreferences" WHERE "UserId" = $7 AND "ItemId" = $2 AND "Client" = $1)
+SELECT "Key", "Value" FROM "CustomItemDisplayPreferences" WHERE "UserId" = $1 AND "ItemId" = $2 AND "Client" = $3
+DELETE FROM "CustomItemDisplayPreferences" WHERE "UserId" = $1 AND "ItemId" = $2 AND "Client" = $3
+INSERT INTO "CustomItemDisplayPreferences" ("Client", "ItemId", "Key", "UserId", "Value") VALUES ($1, $2, $3, $4, $5)
+UPDATE "DisplayPreferences" SET "ChromecastVersion" = $1, "DashboardTheme" = $2, "EnableNextVideoInfoOverlay" = $3, "IndexBy" = $4, "ScrollDirection" = $5, "ShowBackdrop" = $6, "ShowSidebar" = $7, "SkipBackwardLength" = $8, "SkipForwardLength" = $9, "TvHome" = $10 WHERE "UserId" = $11 AND "ItemId" = $12 AND "Client" = $13
+UPDATE "ItemDisplayPreferences" SET "IndexBy" = $1, "RememberIndexing" = $2, "RememberSorting" = $3, "SortBy" = $4, "SortOrder" = $5, "ViewType" = $6 WHERE "Id" = $7
+
+# crates/ferrofin-core/src/external_identity_repository.rs
+SELECT 1 FROM "Users" WHERE "Id" = $1
+SELECT "AccessToken" FROM "Devices" WHERE "UserId" = $1
+DELETE FROM "FerrofinExternalIdentities" WHERE "UserId" = $1 AND "ProviderId" = $2 AND "Issuer" = $3
+DELETE FROM "FerrofinExternalIdentities" WHERE "ProviderId" = $1 AND "Issuer" = $2 AND "Subject" = $3
+DELETE FROM "FerrofinExternalIdentities" WHERE "UserId" = $1 AND "ProviderId" = $2 AND "Issuer" = $3
+UPDATE "FerrofinExternalIdentities" SET "AvatarHash" = $4 WHERE "ProviderId" = $1 AND "Issuer" = $2 AND "Subject" = $3
+
+# crates/ferrofin-core/src/intro_skipper_repository.rs
+INSERT INTO "FerrofinIntroSkipperSegments" ("ItemId", "Type", "Start", "End", "IsUserProvided", "Source", "ConfigHash") VALUES ($1, $2, $3, $4, $5, $6, $7)
+DELETE FROM "FerrofinIntroSkipperAnalyzedItems" WHERE "ItemId" = ANY ( $1::text[]) AND ($2 IS NULL OR "Type" = $2)
+INSERT INTO "FerrofinIntroSkipperProjectionQueue" ("ItemId", "Version") SELECT DISTINCT lower(value COLLATE "C"), 1 FROM unnest($1::text[] COLLATE "C") AS json_each(value) WHERE true ON CONFLICT ("ItemId") DO UPDATE SET "Version" = "FerrofinIntroSkipperProjectionQueue"."Version" + 1, "NextAttemptAt" = NULL
+SELECT "Id", CASE WHEN ferrofin_typeof("SegmentId") = 'text' THEN "SegmentId" END, CASE WHEN ferrofin_typeof("Type") = 'integer' THEN "Type" END, CASE WHEN ferrofin_typeof("StartTicks") = 'integer' THEN "StartTicks" END, CASE WHEN ferrofin_typeof("EndTicks") = 'integer' THEN "EndTicks" END FROM "FerrofinIntroSkipperProjectionOperations" WHERE "ItemId" = $1 ORDER BY "Id" NULLS FIRST
+SELECT "Type", "Action" FROM "FerrofinIntroSkipperSeasonStates" WHERE "SeasonId" = $1
+INSERT INTO "FerrofinIntroSkipperSeasonStates" ("SeasonId", "Type", "Action") VALUES ($1, $2, $3) ON CONFLICT ("SeasonId", "Type") DO UPDATE SET "Action" = excluded."Action"
+SELECT o."AnalysisPercent", o."AnalysisLengthLimit", COALESCE(o."PreviewFromCreditsEnd", CASE WHEN EXISTS (SELECT 1 FROM "FerrofinMeta" WHERE "Key" = $2) THEN FALSE END), COALESCE(o."PreviewFromCreditsEndRecommended", FALSE), o."SubtitleRecapDetection", o."SubtitlePreviewDetection" FROM (SELECT 1) AS one LEFT JOIN "FerrofinIntroSkipperSeasonOverrides" AS o ON o."SeasonId" = $1
+UPDATE "FerrofinIntroSkipperSeasonOverrides" SET "AnalysisPercent" = NULL, "AnalysisLengthLimit" = NULL, "SubtitleRecapDetection" = NULL, "SubtitlePreviewDetection" = NULL WHERE "SeasonId" = $1
+INSERT INTO "FerrofinIntroSkipperSeasonOverrides" ("SeasonId", "AnalysisPercent", "AnalysisLengthLimit", "PreviewFromCreditsEnd", "SubtitleRecapDetection", "SubtitlePreviewDetection") VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT ("SeasonId") DO UPDATE SET "AnalysisPercent" = excluded."AnalysisPercent", "AnalysisLengthLimit" = excluded."AnalysisLengthLimit", "PreviewFromCreditsEnd" = COALESCE(excluded."PreviewFromCreditsEnd", "FerrofinIntroSkipperSeasonOverrides"."PreviewFromCreditsEnd"), "SubtitleRecapDetection" = excluded."SubtitleRecapDetection", "SubtitlePreviewDetection" = excluded."SubtitlePreviewDetection"
+INSERT INTO "FerrofinIntroSkipperSeasonOverrides" ("SeasonId", "PreviewFromCreditsEndRecommended") VALUES ($1, $2) ON CONFLICT ("SeasonId") DO UPDATE SET "PreviewFromCreditsEndRecommended" = excluded."PreviewFromCreditsEndRecommended"
+SELECT EXISTS (SELECT 1 FROM "FerrofinMeta" WHERE "Key" = $1)
+INSERT INTO "FerrofinIntroSkipperSeasonOverrides" ("SeasonId", "PreviewFromCreditsEnd") SELECT DISTINCT value, TRUE FROM unnest($1::text[] COLLATE "C") AS json_each(value) WHERE true ON CONFLICT ("SeasonId") DO UPDATE SET "PreviewFromCreditsEnd" = TRUE WHERE "FerrofinIntroSkipperSeasonOverrides"."PreviewFromCreditsEnd" IS NULL
+INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES ($1, '1') ON CONFLICT ("Key") DO UPDATE SET "Value" = excluded."Value"
+INSERT INTO "FerrofinIntroSkipperProjectionOperations" ("ItemId", "SegmentId", "Type", "StartTicks", "EndTicks") SELECT $1, $2, $3, $4, $5 WHERE NOT EXISTS ( SELECT 1 FROM "FerrofinIntroSkipperProjectionOperations" WHERE "ItemId" = $1 AND "SegmentId" = $2 AND "Type" = $3 AND "StartTicks" = $4 AND "EndTicks" = $5)
+SELECT "Version", "AttemptCount", "NextAttemptAt", "Failure" FROM "FerrofinIntroSkipperProjectionQueue" WHERE "ItemId" = $1
+DELETE FROM "FerrofinIntroSkipperProjectionOperations" WHERE "ItemId" = $1 AND "Id" IN (SELECT CAST(value AS BIGINT) FROM unnest($2::text[] COLLATE "C") AS json_each(value))
+DELETE FROM "FerrofinIntroSkipperProjectionQueue" WHERE "ItemId" = $1 AND "Version" = $2
+UPDATE "FerrofinIntroSkipperProjectionQueue" SET "AttemptCount" = "AttemptCount" + 1, "NextAttemptAt" = $3, "Failure" = $4 WHERE "ItemId" = $1 AND "Version" = $2
+SELECT "ItemId" FROM "FerrofinIntroSkipperProjectionQueue" WHERE $1 IS NULL OR "NextAttemptAt" IS NULL OR "NextAttemptAt" <= $1 ORDER BY "ItemId" NULLS FIRST
+DELETE FROM "FerrofinIntroSkipperProjectionQueue" WHERE "ItemId" = $1
+SELECT ferrofin_json_group_array(DISTINCT "ItemId") FROM ( SELECT "ItemId" FROM "FerrofinIntroSkipperSegments" WHERE "Type" = $1 UNION ALL SELECT "ItemId" FROM "FerrofinIntroSkipperTombstones" WHERE "Type" = $1)
+SELECT ferrofin_json_group_array(DISTINCT "ItemId") FROM ( SELECT "ItemId" FROM "FerrofinIntroSkipperSegments" WHERE "Type" = $1 AND "Source" = $2 UNION ALL SELECT "ItemId" FROM "FerrofinIntroSkipperTombstones" WHERE "Type" = $1 AND "Source" = $2)
+DELETE FROM "FerrofinIntroSkipperSegments" WHERE "Type" = $1 AND "IsUserProvided" = FALSE
+DELETE FROM "FerrofinIntroSkipperTombstones" WHERE "Type" = $1
+DELETE FROM "FerrofinIntroSkipperAnalyzedItems" WHERE "Type" = $1
+SELECT DISTINCT "ItemId" FROM "FerrofinIntroSkipperSegments" WHERE "Type" = $1
+SELECT "EpisodeId" FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "SeasonId" = $1
+SELECT DISTINCT "EpisodeId" FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "EpisodeId" = ANY ( $1::text[])
+SELECT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "EpisodeId" = $1)
+INSERT INTO "FerrofinIntroSkipperDisabledEpisodes" ("SeasonId", "EpisodeId") VALUES ($1, $2) ON CONFLICT DO NOTHING
+DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "EpisodeId" = $1
+SELECT "ItemId" FROM "FerrofinIntroSkipperSegments" UNION SELECT "ItemId" FROM "FerrofinIntroSkipperTombstones" UNION SELECT "ItemId" FROM "FerrofinIntroSkipperAnalyzedItems"
+SELECT "Type", "Action", "SettledReanalysisEpisodeIds" FROM "FerrofinIntroSkipperSeasonStates" WHERE "SeasonId" = $1
+SELECT "ItemId", "Type", "ConfigHash", "FileVersion", "KeepHash" FROM "FerrofinIntroSkipperAnalyzedItems" WHERE "ItemId" = ANY ( $1::text[])
+INSERT INTO "FerrofinIntroSkipperAnalyzedItems" ("ItemId", "Type", "ConfigHash", "FileVersion", "KeepHash") SELECT ferrofin_json_extract(value, '$[0]'), $2, $3, CAST(ferrofin_json_extract(value, '$[1]') AS BIGINT), $4 FROM ferrofin_json_each($1) WHERE true ON CONFLICT ("ItemId", "Type") DO UPDATE SET "ConfigHash" = excluded."ConfigHash", "FileVersion" = excluded."FileVersion", "KeepHash" = excluded."KeepHash"
+UPDATE "FerrofinIntroSkipperAnalyzedItems" SET "FileVersion" = CAST(ferrofin_json_extract($1, '$."' || "ItemId" || '"') AS BIGINT) WHERE "FileVersion" IS NULL AND "ItemId" IN (SELECT key FROM ferrofin_json_each($1))
+UPDATE "FerrofinIntroSkipperAnalyzedItems" SET "KeepHash" = $1 WHERE "Type" = $2 AND "ConfigHash" = $3 AND "ItemId" = ANY ( $4::text[])
+INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES ($1, $2) ON CONFLICT ("Key") DO UPDATE SET "Value" = excluded."Value"
+UPDATE "FerrofinIntroSkipperAnalyzedItems" SET "KeepHash" = '' WHERE "KeepHash" IS NULL
+INSERT INTO "FerrofinIntroSkipperAnalyzedItems" ("ItemId", "Type", "ConfigHash") VALUES ($1, $2, $3) ON CONFLICT DO NOTHING
+DELETE FROM "FerrofinIntroSkipperSegments" WHERE "ItemId" = ANY ( $1::text[]) AND "Type" = $2 AND "IsUserProvided" = FALSE AND "Source" = $3 RETURNING "ItemId"
+INSERT INTO "FerrofinIntroSkipperSeasonStates" ("SeasonId", "Type", "SettledReanalysisEpisodeIds") VALUES ($1, $2, $3) ON CONFLICT ("SeasonId", "Type") DO UPDATE SET "SettledReanalysisEpisodeIds" = excluded."SettledReanalysisEpisodeIds"
+DELETE FROM "FerrofinIntroSkipperSegments" AS s WHERE "ItemId" = ANY ( $1::text[]) AND "Type" IN (SELECT CAST(value AS BIGINT) FROM unnest($2::text[] COLLATE "C") AS json_each(value)) AND "IsUserProvided" = FALSE AND NOT ("Source" = $3 AND "Type" IN (SELECT CAST(value AS BIGINT) FROM unnest($4::text[] COLLATE "C") AS json_each(value))) AND "Type" NOT IN (SELECT CAST(value AS BIGINT) FROM unnest($5::text[] COLLATE "C") AS json_each(value)) AND NOT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSegments" AS u WHERE u."ItemId" = s."ItemId" AND u."Type" = s."Type" AND u."IsUserProvided" = TRUE) RETURNING "ItemId"
+DELETE FROM "FerrofinIntroSkipperAnalyzedItems" WHERE "ItemId" = ANY ( $1::text[]) AND "Type" IN (SELECT CAST(value AS BIGINT) FROM unnest($2::text[] COLLATE "C") AS json_each(value))
+SELECT ferrofin_json_group_array(DISTINCT "ItemId") FROM "FerrofinIntroSkipperSegments" WHERE "ItemId" = ANY ( $1::text[])
+DELETE FROM "FerrofinIntroSkipperSegments" WHERE "ItemId" = ANY ( $1::text[]) AND "IsUserProvided" = FALSE
+DELETE FROM "FerrofinIntroSkipperTombstones" WHERE "ItemId" = ANY ( $1::text[])
+DELETE FROM "FerrofinIntroSkipperSegments" WHERE "ItemId" = ANY ($1)
+DELETE FROM "FerrofinIntroSkipperTombstones" WHERE "ItemId" = ANY ($1)
+DELETE FROM "FerrofinIntroSkipperAnalyzedItems" WHERE "ItemId" = ANY ($1)
+DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "EpisodeId" = ANY ($1) OR "SeasonId" = ANY ($1)
+DELETE FROM "FerrofinIntroSkipperSeasonStates" WHERE "SeasonId" = ANY ($1)
+DELETE FROM "FerrofinIntroSkipperSeasonOverrides" WHERE "SeasonId" = ANY ($1)
+DELETE FROM "FerrofinIntroSkipperSegments" AS k WHERE k."ItemId" = ANY ($1) AND k."IsUserProvided" = FALSE AND EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSegments" AS l WHERE l."ItemId" = ANY ($2) AND l."Type" = k."Type" AND l."IsUserProvided" <> FALSE) AND NOT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSegments" AS u WHERE u."ItemId" = ANY ($1) AND u."Type" = k."Type" AND u."IsUserProvided" <> FALSE)
+DELETE FROM "FerrofinIntroSkipperSegments" AS l WHERE l."ItemId" = ANY ($1) AND EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSegments" AS k WHERE k."ItemId" = ANY ($2) AND k."Type" = l."Type")
+DELETE FROM "FerrofinIntroSkipperAnalyzedItems" AS l WHERE l."ItemId" = ANY ($1) AND EXISTS (SELECT 1 FROM "FerrofinIntroSkipperAnalyzedItems" AS k WHERE k."ItemId" = ANY ($2) AND k."Type" = l."Type")
+UPDATE "FerrofinIntroSkipperSeasonStates" AS k SET "Action" = (SELECT l."Action" FROM "FerrofinIntroSkipperSeasonStates" AS l WHERE l."SeasonId" = ANY ($1) AND l."Type" = k."Type" AND l."Action" <> 0 ORDER BY l."SeasonId" DESC NULLS LAST LIMIT 1) WHERE k."SeasonId" = ANY ($2) AND k."Action" = 0 AND EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSeasonStates" AS l WHERE l."SeasonId" = ANY ($1) AND l."Type" = k."Type" AND l."Action" <> 0)
+DELETE FROM "FerrofinIntroSkipperSeasonStates" AS l WHERE l."SeasonId" = ANY ($1) AND EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSeasonStates" AS k WHERE k."SeasonId" = ANY ($2) AND k."Type" = l."Type")
+DELETE FROM "FerrofinIntroSkipperSeasonOverrides" WHERE "SeasonId" = ANY ($1) AND EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSeasonOverrides" WHERE "SeasonId" = ANY ($2))
+DELETE FROM "FerrofinIntroSkipperSegments" AS u WHERE u."ItemId" = $2 AND EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSegments" AS l WHERE l."ItemId" = $1 AND l."Type" = u."Type")
+UPDATE "FerrofinIntroSkipperSegments" SET "ItemId" = $1 WHERE "ItemId" = $2
+UPDATE "FerrofinIntroSkipperTombstones" SET "ItemId" = $1 WHERE "ItemId" = $2
+UPDATE "FerrofinIntroSkipperAnalyzedItems" SET "ItemId" = $1 WHERE "ItemId" = $2 AND CAST($1 AS TEXT) IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperAnalyzedItems" AS other WHERE other."ItemId" = $1 AND other."ItemId" <> "FerrofinIntroSkipperAnalyzedItems"."ItemId" AND other."Type" = "FerrofinIntroSkipperAnalyzedItems"."Type")
+DELETE FROM "FerrofinIntroSkipperAnalyzedItems" WHERE "ItemId" = $2
+UPDATE "FerrofinIntroSkipperDisabledEpisodes" SET "EpisodeId" = $1 WHERE "EpisodeId" = $2 AND CAST($1 AS TEXT) IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperDisabledEpisodes" AS other WHERE other."EpisodeId" = $1 AND other."EpisodeId" <> "FerrofinIntroSkipperDisabledEpisodes"."EpisodeId" AND other."SeasonId" = "FerrofinIntroSkipperDisabledEpisodes"."SeasonId")
+DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "EpisodeId" = $2
+UPDATE "FerrofinIntroSkipperDisabledEpisodes" SET "SeasonId" = $1 WHERE "SeasonId" = $2 AND CAST($1 AS TEXT) IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperDisabledEpisodes" AS other WHERE other."SeasonId" = $1 AND other."SeasonId" <> "FerrofinIntroSkipperDisabledEpisodes"."SeasonId" AND other."EpisodeId" = "FerrofinIntroSkipperDisabledEpisodes"."EpisodeId")
+DELETE FROM "FerrofinIntroSkipperDisabledEpisodes" WHERE "SeasonId" = $2
+UPDATE "FerrofinIntroSkipperSeasonStates" SET "SeasonId" = $1 WHERE "SeasonId" = $2 AND CAST($1 AS TEXT) IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSeasonStates" AS other WHERE other."SeasonId" = $1 AND other."SeasonId" <> "FerrofinIntroSkipperSeasonStates"."SeasonId" AND other."Type" = "FerrofinIntroSkipperSeasonStates"."Type")
+DELETE FROM "FerrofinIntroSkipperSeasonStates" WHERE "SeasonId" = $2
+UPDATE "FerrofinIntroSkipperSeasonOverrides" SET "SeasonId" = $1 WHERE "SeasonId" = $2 AND CAST($1 AS TEXT) IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "FerrofinIntroSkipperSeasonOverrides" AS other WHERE other."SeasonId" = $1 AND other."SeasonId" <> "FerrofinIntroSkipperSeasonOverrides"."SeasonId")
+DELETE FROM "FerrofinIntroSkipperSeasonOverrides" WHERE "SeasonId" = $2
+INSERT INTO "FerrofinIntroSkipperProjectionQueue" ("ItemId", "Version") SELECT $1, 1 FROM "FerrofinIntroSkipperProjectionQueue" WHERE "ItemId" = ANY ($2) LIMIT 1 ON CONFLICT ("ItemId") DO UPDATE SET "Version" = "FerrofinIntroSkipperProjectionQueue"."Version" + 1, "NextAttemptAt" = NULL
+DELETE FROM "FerrofinIntroSkipperProjectionQueue" WHERE "ItemId" = ANY ($1)
+UPDATE "FerrofinIntroSkipperProjectionOperations" SET "ItemId" = $1 WHERE "ItemId" = ANY ($2)
+UPDATE "FerrofinIntroSkipperAnalyzedItems" SET "ConfigHash" = $1 WHERE "ItemId" = ANY ( $2::text[]) AND "Type" = $3 AND "ConfigHash" = $4
+
+# crates/ferrofin-core/src/item_count_service.rs
+SELECT r."Id", m."Id" FROM unnest($1::text[] COLLATE "C") AS page(value) JOIN "BaseItems" r ON r."Id" = page.value JOIN "BaseItems" m ON m."PresentationUniqueKey" = r."PresentationUniqueKey" WHERE r."PresentationUniqueKey" <> '' AND m."IsFolder"
+SELECT "Name", "CleanName" FROM "BaseItems" WHERE "Id" = $1
+WITH roots("Id") AS (SELECT $1 UNION SELECT r."Id" FROM "BaseItems" r WHERE r."ParentId" = $2) SELECT COUNT(DISTINCT anc."ItemId") FROM "AncestorIds" anc WHERE anc."ParentItemId" IN (SELECT "Id" FROM roots) AND EXISTS (SELECT 1 FROM "BaseItems" bi WHERE bi."Id" = anc."ItemId" AND bi."IsFolder" = FALSE AND (bi."PrimaryVersionId" IS NULL OR NOT EXISTS (SELECT 1 FROM "BaseItems" p WHERE p."Id" = bi."PrimaryVersionId" AND p."TopParentId" IS NOT DISTINCT FROM bi."TopParentId")) AND bi."IsVirtualItem" = FALSE AND bi."OwnerId" IS NULL)
+WITH roots("Id") AS (SELECT $1 UNION SELECT r."Id" FROM "BaseItems" r WHERE r."ParentId" = $2), played("Id") AS (SELECT ud."ItemId" FROM "UserData" ud WHERE ud."UserId" = $3 AND ud."Played" = TRUE UNION ALL SELECT vl."ParentId" FROM "UserData" ud JOIN "LinkedChildren" vl ON vl."ChildId" = ud."ItemId" WHERE ud."UserId" = $4 AND ud."Played" = TRUE AND vl."ChildType" IN (2, 3)) SELECT COUNT(DISTINCT bi."Id") FROM played JOIN "BaseItems" bi ON bi."Id" = played."Id" WHERE bi."IsFolder" = FALSE AND (bi."PrimaryVersionId" IS NULL OR NOT EXISTS (SELECT 1 FROM "BaseItems" p WHERE p."Id" = bi."PrimaryVersionId" AND p."TopParentId" IS NOT DISTINCT FROM bi."TopParentId")) AND bi."OwnerId" IS NULL AND bi."IsVirtualItem" = FALSE AND EXISTS (SELECT 1 FROM "AncestorIds" anc WHERE anc."ItemId" = bi."Id" AND anc."ParentItemId" IN (SELECT "Id" FROM roots))
+
+# crates/ferrofin-core/src/item_data.rs
+SELECT "Type", "Data" FROM "BaseItems" WHERE "Id" = $1
+UPDATE "BaseItems" SET "Data" = $2 WHERE "Id" = $1
+SELECT 1 FROM "FerrofinPlaylists" WHERE "PlaylistId" = $1
+SELECT "Data" FROM "BaseItems" WHERE "Id" = $1 AND "Type" = $2 AND NOT EXISTS (SELECT 1 FROM "FerrofinPlaylists" WHERE "PlaylistId" = $1)
+SELECT bi."Id", p."PlaylistId" IS NOT NULL, CASE WHEN p."PlaylistId" IS NULL THEN bi."Data" END FROM "BaseItems" bi LEFT JOIN "FerrofinPlaylists" p ON p."PlaylistId" = bi."Id" WHERE bi."Type" = $1 AND (p."OwnerUserId" = $2 OR p."PlaylistId" IS NULL)
+SELECT p."OwnerUserId", p."OpenAccess" FROM "FerrofinPlaylists" p JOIN "BaseItems" bi ON bi."Id" = p."PlaylistId" WHERE p."PlaylistId" = $1
+SELECT s."UserId", s."CanEdit" FROM "FerrofinPlaylistShares" s WHERE s."PlaylistId" = $1 AND EXISTS (SELECT 1 FROM "Users" u WHERE u."Id" = s."UserId") ORDER BY s."FerrofinSeq" NULLS FIRST
+UPDATE "FerrofinPlaylists" SET "OwnerUserId" = $2 WHERE "PlaylistId" = $1
+DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = $1 AND "UserId" = $2
+SELECT "UserId", "CanEdit" FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = $1 ORDER BY "FerrofinSeq" NULLS FIRST
+DELETE FROM "FerrofinPlaylistShares" WHERE "PlaylistId" = $1
+INSERT INTO "FerrofinPlaylistShares" ("PlaylistId", "UserId", "CanEdit") VALUES ($1, $2, $3)
+INSERT INTO "FerrofinPlaylistShares" ("PlaylistId", "UserId", "CanEdit") VALUES ($1, $2, $3)
+INSERT INTO "FerrofinPlaylistShares" ("PlaylistId", "UserId", "CanEdit") VALUES ($1, $2, $3) ON CONFLICT("PlaylistId", "UserId") DO UPDATE SET "CanEdit" = "FerrofinPlaylistShares"."CanEdit" OR excluded."CanEdit"
+SELECT "OwnerUserId" FROM "FerrofinPlaylists" WHERE "PlaylistId" = $1
+SELECT "OwnerUserId", "OpenAccess" FROM "FerrofinPlaylists" WHERE "PlaylistId" = $1
+SELECT bi."Id", bi."Data" FROM "BaseItems" bi WHERE bi."Type" = $1 AND NOT EXISTS (SELECT 1 FROM "FerrofinPlaylists" p WHERE p."PlaylistId" = bi."Id")
+SELECT "Data" FROM "BaseItems" WHERE "Id" = $1
+DELETE FROM "LinkedChildren" WHERE "ParentId" = $1
+INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType") VALUES ($1, $2, $3, $4)
+SELECT "Id" FROM "BaseItems" WHERE "Id" = $1
+SELECT "Id" FROM "BaseItems" WHERE "Path" = ANY ($1) ORDER BY "Id" NULLS FIRST LIMIT 1
+INSERT INTO "FerrofinPlaylists" ("PlaylistId", "OwnerUserId", "OpenAccess") VALUES ($1, $2, $3) ON CONFLICT("PlaylistId") DO UPDATE SET "OwnerUserId" = excluded."OwnerUserId", "OpenAccess" = excluded."OpenAccess"
+
+# crates/ferrofin-core/src/item_persistence_service.rs
+DELETE FROM "BaseItemProviders" WHERE "ItemId" = $1
+INSERT INTO "BaseItemProviders" ("ItemId", "ProviderId", "ProviderValue") VALUES ($1, $2, $3) ON CONFLICT ("ItemId", "ProviderId") DO UPDATE SET "ProviderValue" = excluded."ProviderValue"
+SELECT "Type" FROM "BaseItems" WHERE "Id" = $1
+DELETE FROM "ItemValuesMap" WHERE "ItemId" = $1
+INSERT INTO "BaseItems" ("Id", "Type", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem", "Name", "SortName", "PresentationUniqueKey", "ParentId", "TopParentId", "CleanName", "DateCreated", "DateModified", "DateLastSaved", "UnratedType", "ChannelId","Genres","Studios","Tags","ProductionLocations","Width","Height","MediaType") VALUES ($1, $2, $3, FALSE, $10, FALSE, FALSE, FALSE, FALSE, $4, $5, $7, $6, $6, $8, $9, CASE WHEN $3 THEN NULL ELSE $9 END, $9, $11, '00000000-0000-0000-0000-000000000000','','','','',0,0,'Unknown')
+SELECT "ForcedSortName" FROM "BaseItems" WHERE "Id" = $1
+UPDATE "BaseItems" SET "Name" = $2, "CleanName" = $3, "SortName" = $4 WHERE "Id" = $1
+UPDATE "BaseItems" SET "MediaType" = COALESCE($2, "MediaType"), "DateLastMediaAdded" = COALESCE($3, "DateLastMediaAdded") WHERE "Id" = $1
+UPDATE "BaseItems" SET "Path" = $2 WHERE "Id" = $1
+SELECT "Id" FROM "BaseItems" WHERE "Path" = ANY ($1) ORDER BY "Id" NULLS FIRST LIMIT 1
+SELECT * FROM "BaseItems" WHERE "Id" = $1
+SELECT "Id" FROM "BaseItems" WHERE "Id" = $1
+SELECT "Id" FROM "BaseItems" WHERE "ParentId" = $1 AND "Type" = $2 ORDER BY "FerrofinSeq" NULLS FIRST LIMIT 1
+INSERT INTO "BaseItems" ("Id", "Type", "Name", "SortName", "CleanName", "Path", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem", "PresentationUniqueKey", "DateCreated", "UnratedType", "Data", "ChannelId","Genres","Studios","Tags","ProductionLocations","Width","Height","MediaType") VALUES ($1, $2, $3, $4, $5, $6, TRUE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, $7, $8, $9, $10, '00000000-0000-0000-0000-000000000000','','','','',0,0,'Unknown') ON CONFLICT DO NOTHING
+UPDATE "BaseItems" SET "Data" = $2 WHERE "Id" = $1 AND "Data" IS NULL
+INSERT INTO "BaseItems" ("Id", "Type", "Name", "SortName", "CleanName", "Path", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem", "ParentId", "TopParentId", "PresentationUniqueKey", "DateCreated", "UnratedType", "ChannelId","Genres","Studios","Tags","ProductionLocations","Width","Height","MediaType") SELECT $2, $3, "Name", "SortName", "CleanName", "Path", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem", "ParentId", $2, $4, "DateCreated", $5, coalesce(nullif("ChannelId",''),'00000000-0000-0000-0000-000000000000'), coalesce("Genres",''),coalesce("Studios",''),coalesce("Tags",''), coalesce("ProductionLocations",''),coalesce("Width",0),coalesce("Height",0), coalesce(nullif("MediaType",''),'Unknown') FROM "BaseItems" WHERE "Id" = $1
+UPDATE "BaseItems" SET "ParentId" = $2 WHERE "ParentId" = $1
+UPDATE "BaseItems" SET "TopParentId" = $2 WHERE "TopParentId" = $1
+UPDATE "AncestorIds" SET "ParentItemId" = $2 WHERE "ParentItemId" = $1 AND CAST($2 AS TEXT) IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "AncestorIds" AS other WHERE other."ParentItemId" = $2 AND other."ParentItemId" <> "AncestorIds"."ParentItemId" AND other."ItemId" = "AncestorIds"."ItemId")
+UPDATE "AncestorIds" SET "ItemId" = $2 WHERE "ItemId" = $1 AND CAST($2 AS TEXT) IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "AncestorIds" AS other WHERE other."ItemId" = $2 AND other."ItemId" <> "AncestorIds"."ItemId" AND other."ParentItemId" = "AncestorIds"."ParentItemId")
+DELETE FROM "BaseItems" WHERE "Id" = $1
+UPDATE "BaseItems" SET "ParentId" = $2, "TopParentId" = $1 WHERE "Id" = $1 AND ("ParentId" IS NULL OR "ParentId" = $3)
+UPDATE "BaseItems" SET "Type" = $3 WHERE "Id" = $1 AND "Type" = $2
+UPDATE "BaseItems" SET "Path" = $2, "ParentId" = $3, "TopParentId" = $1, "DateCreated" = $4, "DateModified" = $5, "DateLastSaved" = $6, "DateLastRefreshed" = NULL WHERE "Id" = $1
+UPDATE "BaseItems" SET "Path" = $2, "TopParentId" = $1 WHERE "Id" = $1
+SELECT "Id" FROM "BaseItems" WHERE "Type" = $1 AND "CleanName" = $2 ORDER BY CASE WHEN "Type" = 'MediaBrowser.Controller.Entities.Audio.MusicArtist' THEN "ParentId" IS NULL END NULLS FIRST, CASE WHEN "Type" = 'MediaBrowser.Controller.Entities.Audio.MusicArtist' THEN "SortName" END NULLS FIRST, "FerrofinSeq" NULLS FIRST LIMIT 1
+UPDATE "BaseItems" SET "ParentId" = $2, "TopParentId" = $2 WHERE "Type" = $1 AND "ParentId" IS NULL AND "TopParentId" IS NULL AND "Id" <> $2
+WITH RECURSIVE "chain"("ItemId", "ParentItemId") AS ( SELECT "Id", "ParentId" FROM "BaseItems" WHERE ("Id" = $1 OR ("ParentId" = $1 AND "Type" = $2)) AND "ParentId" IS NOT NULL UNION SELECT c."ItemId", p."ParentId" FROM "chain" c CROSS JOIN LATERAL (SELECT * FROM "BaseItems" p WHERE p."Id" = c."ParentItemId" OFFSET 0) AS p WHERE p."ParentId" IS NOT NULL) INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") SELECT "ItemId", "ParentItemId" FROM "chain" WHERE "ParentItemId" IN (SELECT "Id" FROM "BaseItems") ON CONFLICT DO NOTHING
+SELECT "Id", "Name", "CleanName" FROM "BaseItems" WHERE "Name" IS NOT NULL AND "Name" <> '' AND "Id" > $1 AND NOT ($3 AND "Id" = $4) ORDER BY "Id" NULLS FIRST LIMIT $2
+UPDATE "BaseItems" SET "CleanName" = $2 WHERE "Id" = $1
+SELECT "ItemValueId", "Value", "CleanValue" FROM "ItemValues" WHERE "Value" <> '' AND "ItemValueId" > $1 ORDER BY "ItemValueId" NULLS FIRST LIMIT $2
+UPDATE "ItemValues" SET "CleanValue" = $2 WHERE "ItemValueId" = $1
+SELECT "Id", "Type", "ForcedSortName", "SortName" FROM "BaseItems" WHERE "ForcedSortName" IS NOT NULL AND "ForcedSortName" <> '' AND "Id" > $1 ORDER BY "Id" NULLS FIRST LIMIT $2
+UPDATE "BaseItems" SET "SortName" = $2 WHERE "Id" = $1
+SELECT "Id", "Type", "Name", "ForcedSortName", "SortName", "ParentIndexNumber", "IndexNumber" FROM "BaseItems" WHERE "Id" > $1 ORDER BY "Id" NULLS FIRST LIMIT $2
+UPDATE "BaseItems" SET "SortName" = $2 WHERE "Id" = $1 AND "SortName" = $3
+SELECT "Id", "Type", "Name", "ForcedSortName", "SortName", "CleanName", "ParentIndexNumber", "IndexNumber" FROM "BaseItems" WHERE "Id" > $1 ORDER BY "Id" NULLS FIRST LIMIT $2
+UPDATE "BaseItems" SET "CleanName" = $2 WHERE "Id" = $1 AND "CleanName" = $3
+SELECT "ItemValueId", "Value", "CleanValue" FROM "ItemValues" WHERE "ItemValueId" > $1 ORDER BY "ItemValueId" NULLS FIRST LIMIT $2
+UPDATE "ItemValues" SET "CleanValue" = $2 WHERE "ItemValueId" = $1 AND "CleanValue" = $3
+SELECT "Id", "Name", "ForcedSortName" FROM "BaseItems" WHERE "Type" = $1 AND "DateCreated" IS NULL
+UPDATE "BaseItems" SET "CleanName" = $2, "SortName" = $3, "DateCreated" = $4, "DateLastSaved" = COALESCE("DateLastSaved", $4) WHERE "Id" = $1 AND "DateCreated" IS NULL
+SELECT "Id", "Path" FROM "BaseItems" WHERE ("Type" = $1 OR ("Type" = $2 AND "Path" = ANY ($3))) AND ("DateCreated" IS NULL OR "DateLastSaved" IS NULL OR ("DateModified" IS NULL AND "DateLastRefreshed" IS NULL) OR ("DateModified" IS NOT NULL AND "DateLastRefreshed" IS NOT NULL))
+UPDATE "BaseItems" SET "DateCreated" = COALESCE("DateCreated", $2), "DateModified" = CASE WHEN "DateLastRefreshed" IS NULL THEN COALESCE("DateModified", $3) WHEN $5 THEN NULL ELSE "DateModified" END, "DateLastSaved" = COALESCE("DateLastSaved", $4) WHERE "Id" = $1
+SELECT DISTINCT "OfficialRating" FROM "BaseItems"
+UPDATE "BaseItems" SET "InheritedParentalRatingValue" = NULL, "InheritedParentalRatingSubValue" = NULL WHERE "OfficialRating" IS NULL OR "OfficialRating" = ''
+UPDATE "BaseItems" SET "InheritedParentalRatingValue" = $2, "InheritedParentalRatingSubValue" = $3 WHERE "OfficialRating" = $1
+SELECT "Id", "Name", "Path", "TopParentId", "PreferredMetadataLanguage", "PresentationUniqueKey" FROM "BaseItems" WHERE "Type" = $1
+UPDATE "BaseItems" SET "PresentationUniqueKey" = $2 WHERE "Id" = $1
+UPDATE "BaseItems" SET "SeriesPresentationUniqueKey" = $2 WHERE "SeriesId" = $1
+SELECT "Id", "SeriesId", "IndexNumber", "PresentationUniqueKey" FROM "BaseItems" WHERE "Type" = $1 AND "IndexNumber" IS NOT NULL AND ($2 IS NULL OR "SeriesId" = $2)
+INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES ($1, '1') ON CONFLICT("Key") DO UPDATE SET "Value" = '1'
+UPDATE "BaseItems" SET "SeriesName" = parent."Name", "DateLastSaved" = $1 FROM "BaseItems" AS parent WHERE parent."Id" = $2 AND "BaseItems"."SeriesId" = $2 AND nullif(parent."Name", '') IS NOT NULL AND "BaseItems"."SeriesName" IS DISTINCT FROM parent."Name"
+UPDATE "BaseItems" SET "SeasonName" = parent."Name", "DateLastSaved" = $1 FROM "BaseItems" AS parent WHERE parent."Id" = $2 AND "BaseItems"."SeasonId" = $2 AND nullif(parent."Name", '') IS NOT NULL AND "BaseItems"."SeasonName" IS DISTINCT FROM parent."Name"
+WITH incoming AS MATERIALIZED ( SELECT * FROM "UserData" old WHERE "ItemId" = $1 AND NOT EXISTS (SELECT 1 FROM "UserData" current WHERE current."ItemId" = $2 AND current."UserId" = old."UserId")) INSERT INTO "UserData" ( "ItemId", "UserId", "CustomDataKey", "AudioStreamIndex", "IsFavorite", "LastPlayedDate", "Likes", "PlayCount", "PlaybackPositionTicks", "Played", "Rating", "RetentionDate", "SubtitleStreamIndex") SELECT $2, "UserId", CASE WHEN "CustomDataKey" = lower($1 COLLATE "C") THEN lower($2 COLLATE "C") ELSE "CustomDataKey" END, "AudioStreamIndex", "IsFavorite", "LastPlayedDate", "Likes", "PlayCount", "PlaybackPositionTicks", "Played", "Rating", NULL, "SubtitleStreamIndex" FROM incoming WHERE true ON CONFLICT("ItemId", "UserId", "CustomDataKey") DO NOTHING
+DELETE FROM "UserData" WHERE "ItemId" = $1
+WITH ranked AS ( SELECT *, ROW_NUMBER() OVER ( PARTITION BY "UserId", "CustomDataKey" ORDER BY "LastPlayedDate" DESC NULLS LAST, "PlayCount" DESC NULLS LAST, "ItemId" ASC NULLS FIRST) AS priority FROM "UserData" WHERE "ItemId" = ANY ( $1::text[]) AND "ItemId" <> $2) INSERT INTO "UserData" ( "ItemId", "UserId", "CustomDataKey", "AudioStreamIndex", "IsFavorite", "LastPlayedDate", "Likes", "PlayCount", "PlaybackPositionTicks", "Played", "Rating", "RetentionDate", "SubtitleStreamIndex") SELECT $2, "UserId", "CustomDataKey", "AudioStreamIndex", "IsFavorite", "LastPlayedDate", "Likes", "PlayCount", "PlaybackPositionTicks", "Played", "Rating", $3, "SubtitleStreamIndex" FROM ranked WHERE priority = 1 ON CONFLICT("ItemId", "UserId", "CustomDataKey") DO UPDATE SET "AudioStreamIndex" = excluded."AudioStreamIndex", "IsFavorite" = excluded."IsFavorite", "LastPlayedDate" = excluded."LastPlayedDate", "Likes" = excluded."Likes", "PlayCount" = excluded."PlayCount", "PlaybackPositionTicks" = excluded."PlaybackPositionTicks", "Played" = excluded."Played", "Rating" = excluded."Rating", "RetentionDate" = excluded."RetentionDate", "SubtitleStreamIndex" = excluded."SubtitleStreamIndex"
+DELETE FROM "UserData" WHERE "ItemId" = ANY ( $1::text[]) AND "ItemId" <> $2
+SELECT DISTINCT "UserId" FROM "UserData" ud WHERE "ItemId" = $1 AND "CustomDataKey" = lower($2 COLLATE "C") AND NOT EXISTS (SELECT 1 FROM "UserData" current WHERE current."ItemId" = $3 AND current."UserId" = ud."UserId") AND NOT EXISTS (SELECT 1 FROM "FerrofinUserDataRetentionSnapshots" s JOIN "FerrofinUserDataRetentionKeys" k USING ("SnapshotId") WHERE s."UserId" = ud."UserId" AND k."Kind" = 'mirror' AND k."Key" = ud."CustomDataKey")
+WITH retained AS MATERIALIZED ( SELECT * FROM "UserData" WHERE "ItemId" = $1 AND "CustomDataKey" = lower($2 COLLATE "C") AND "UserId" = ANY ( $3::text[])) INSERT INTO "UserData" ( "ItemId", "UserId", "CustomDataKey", "AudioStreamIndex", "IsFavorite", "LastPlayedDate", "Likes", "PlayCount", "PlaybackPositionTicks", "Played", "Rating", "RetentionDate", "SubtitleStreamIndex") SELECT $2, retained."UserId", keys.value, "AudioStreamIndex", "IsFavorite", "LastPlayedDate", "Likes", "PlayCount", "PlaybackPositionTicks", "Played", "Rating", NULL, "SubtitleStreamIndex" FROM retained CROSS JOIN ferrofin_json_each($4) keys WHERE true ON CONFLICT("ItemId", "UserId", "CustomDataKey") DO NOTHING
+DELETE FROM "UserData" AS ud WHERE "ItemId" = $1 AND "CustomDataKey" = lower($2 COLLATE "C") AND "UserId" = ANY ( $3::text[]) AND NOT EXISTS (SELECT 1 FROM "FerrofinUserDataRetentionSnapshots" s JOIN "FerrofinUserDataRetentionKeys" k USING ("SnapshotId") WHERE s."UserId" = ud."UserId" AND k."Kind" = 'mirror' AND k."Key" = ud."CustomDataKey")
+SET CONSTRAINTS ALL DEFERRED
+SELECT DISTINCT "PeopleId" FROM "PeopleBaseItemMap" WHERE "ItemId" = ANY ( $1::text[])
+DELETE FROM "ItemValues" WHERE NOT EXISTS (SELECT 1 FROM "ItemValuesMap" AS m WHERE m."ItemValueId" = "ItemValues"."ItemValueId")
+INSERT INTO "BaseItems" ( "Id", "Album", "AlbumArtists", "Artists", "Audio", "ChannelId", "CleanName", "CommunityRating", "CriticRating", "CustomRating", "Data", "DateCreated", "DateLastMediaAdded", "DateLastRefreshed", "DateLastSaved", "DateModified", "EndDate", "EpisodeTitle", "ExternalId", "ExternalSeriesId", "ExternalServiceId", "ExtraType", "ForcedSortName", "Genres", "Height", "IndexNumber", "InheritedParentalRatingSubValue", "InheritedParentalRatingValue", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem", "LUFS", "MediaType", "Name", "NormalizationGain", "OfficialRating", "OriginalLanguage", "OriginalTitle", "Overview", "OwnerId", "ParentId", "ParentIndexNumber", "Path", "PreferredMetadataCountryCode", "PreferredMetadataLanguage", "PremiereDate", "PresentationUniqueKey", "PrimaryVersionId", "ProductionLocations", "ProductionYear", "RunTimeTicks", "SeasonId", "SeasonName", "SeriesId", "SeriesName", "SeriesPresentationUniqueKey", "ShowId", "Size", "SortName", "StartDate", "Studios", "Tagline", "Tags", "TopParentId", "TotalBitrate", "Type", "UnratedType", "Width") VALUES ( $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69, $70, $71, $72) ON CONFLICT("Id") DO UPDATE SET "Album" = excluded."Album", "AlbumArtists" = excluded."AlbumArtists", "Artists" = excluded."Artists", "Audio" = excluded."Audio", "ChannelId" = excluded."ChannelId", "CleanName" = excluded."CleanName", "CommunityRating" = excluded."CommunityRating", "CriticRating" = excluded."CriticRating", "CustomRating" = excluded."CustomRating", "Data" = excluded."Data", "DateCreated" = excluded."DateCreated", "DateLastMediaAdded" = excluded."DateLastMediaAdded", "DateLastRefreshed" = excluded."DateLastRefreshed", "DateLastSaved" = $73, "DateModified" = excluded."DateModified", "EndDate" = excluded."EndDate", "EpisodeTitle" = excluded."EpisodeTitle", "ExternalId" = excluded."ExternalId", "ExternalSeriesId" = excluded."ExternalSeriesId", "ExternalServiceId" = excluded."ExternalServiceId", "ExtraType" = excluded."ExtraType", "ForcedSortName" = excluded."ForcedSortName", "Genres" = excluded."Genres", "Height" = excluded."Height", "IndexNumber" = excluded."IndexNumber", "InheritedParentalRatingSubValue" = excluded."InheritedParentalRatingSubValue", "InheritedParentalRatingValue" = excluded."InheritedParentalRatingValue", "IsFolder" = excluded."IsFolder", "IsInMixedFolder" = excluded."IsInMixedFolder", "IsLocked" = excluded."IsLocked", "IsMovie" = excluded."IsMovie", "IsRepeat" = excluded."IsRepeat", "IsSeries" = excluded."IsSeries", "IsVirtualItem" = excluded."IsVirtualItem", "LUFS" = excluded."LUFS", "MediaType" = excluded."MediaType", "Name" = excluded."Name", "NormalizationGain" = excluded."NormalizationGain", "OfficialRating" = excluded."OfficialRating", "OriginalLanguage" = excluded."OriginalLanguage", "OriginalTitle" = excluded."OriginalTitle", "Overview" = excluded."Overview", "OwnerId" = excluded."OwnerId", "ParentId" = excluded."ParentId", "ParentIndexNumber" = excluded."ParentIndexNumber", "Path" = excluded."Path", "PreferredMetadataCountryCode" = excluded."PreferredMetadataCountryCode", "PreferredMetadataLanguage" = excluded."PreferredMetadataLanguage", "PremiereDate" = excluded."PremiereDate", "PresentationUniqueKey" = excluded."PresentationUniqueKey", "PrimaryVersionId" = excluded."PrimaryVersionId", "ProductionLocations" = excluded."ProductionLocations", "ProductionYear" = excluded."ProductionYear", "RunTimeTicks" = excluded."RunTimeTicks", "SeasonId" = excluded."SeasonId", "SeasonName" = excluded."SeasonName", "SeriesId" = excluded."SeriesId", "SeriesName" = excluded."SeriesName", "SeriesPresentationUniqueKey" = excluded."SeriesPresentationUniqueKey", "ShowId" = excluded."ShowId", "Size" = excluded."Size", "SortName" = excluded."SortName", "StartDate" = excluded."StartDate", "Studios" = excluded."Studios", "Tagline" = excluded."Tagline", "Tags" = excluded."Tags", "TopParentId" = excluded."TopParentId", "TotalBitrate" = excluded."TotalBitrate", "Type" = excluded."Type", "UnratedType" = excluded."UnratedType", "Width" = excluded."Width"
+UPDATE "BaseItems" SET "PrimaryVersionId" = $1, "PresentationUniqueKey" = $2 WHERE "Id" = $3
+DELETE FROM "LinkedChildren" WHERE "ChildId" = $1 AND "ChildType" IN (2, 3)
+INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType") VALUES ($1, (SELECT COALESCE(MAX("SortOrder"), -1) + 1 FROM "LinkedChildren" WHERE "ParentId" = $1), $2, $3)
+INSERT INTO "FerrofinPlaylists" ("PlaylistId", "OwnerUserId", "OpenAccess") VALUES ($1, $2, TRUE) ON CONFLICT("PlaylistId") DO NOTHING
+UPDATE "BaseItems" SET "DateLastSaved" = $2 WHERE "Id" = $1
+UPDATE "BaseItems" SET "SeriesPresentationUniqueKey" = $2 WHERE "SeriesId" = $1 AND "SeriesPresentationUniqueKey" IS DISTINCT FROM $2
+SELECT "ParentId" FROM "BaseItems" WHERE "Id" = $1
+UPDATE "BaseItems" SET "ParentId" = $2 WHERE "Id" = $1
+SELECT "Data" FROM "BaseItems" WHERE "Id" = $1
+UPDATE "BaseItems" SET "Data" = $2 WHERE "Id" = $1
+INSERT INTO "ItemValues" ("ItemValueId","CleanValue","Type","Value") VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING
+SELECT "ItemValueId" FROM "ItemValues" WHERE "Type" = $1 AND "Value" = $2
+INSERT INTO "BaseItems" ("Id","Type","Name","CleanName","SortName","PresentationUniqueKey","Path", "DateCreated","DateModified","UnratedType", "IsFolder","IsInMixedFolder","IsLocked","IsMovie","IsRepeat","IsSeries","IsVirtualItem","ChannelId","Genres","Studios","Tags","ProductionLocations","Width","Height","MediaType") VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,FALSE,FALSE,FALSE,FALSE,FALSE,FALSE,FALSE,'00000000-0000-0000-0000-000000000000','','','','',0,0,'Unknown') ON CONFLICT DO NOTHING
+SELECT "Id", "Name" FROM "BaseItems" WHERE "Type" = $1 AND "Path" IS NULL AND "Name" IS NOT NULL
+SELECT 1 FROM "BaseItems" WHERE "Id" = $1
+SELECT "Path" FROM "BaseItems" WHERE "Id" = $1
+DELETE FROM "AncestorIds" WHERE "ItemId" = $1
+WITH RECURSIVE "chain"("ItemId", "ParentItemId") AS ( SELECT "Id", "ParentId" FROM "BaseItems" WHERE "Id" = ANY ( $1::text[]) AND "ParentId" IS NOT NULL UNION SELECT c."ItemId", p."ParentId" FROM "chain" c CROSS JOIN LATERAL (SELECT * FROM "BaseItems" p WHERE p."Id" = c."ParentItemId" OFFSET 0) AS p WHERE p."ParentId" IS NOT NULL) DELETE FROM "AncestorIds" WHERE "ItemId" = ANY ( $1::text[]) AND ("ItemId", "ParentItemId") NOT IN (SELECT "ItemId", "ParentItemId" FROM "chain")
+WITH RECURSIVE "chain"("ItemId", "ParentItemId") AS ( SELECT "Id", "ParentId" FROM "BaseItems" WHERE "Id" = ANY ( $1::text[]) AND "ParentId" IS NOT NULL UNION SELECT c."ItemId", p."ParentId" FROM "chain" c CROSS JOIN LATERAL (SELECT * FROM "BaseItems" p WHERE p."Id" = c."ParentItemId" OFFSET 0) AS p WHERE p."ParentId" IS NOT NULL) INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") SELECT "ItemId", "ParentItemId" FROM "chain" WHERE "ParentItemId" IN (SELECT "Id" FROM "BaseItems") ON CONFLICT DO NOTHING
+INSERT INTO "BaseItemImageInfos" ("Id", "ItemId", "ImageType", "Path", "Width", "Height", "Blurhash", "DateModified") SELECT $1, $2, $3, $4, $5, $6, $7, $8 WHERE NOT EXISTS (SELECT 1 FROM "BaseItemImageInfos" WHERE "ItemId" = $2 AND "ImageType" = $3)
+UPDATE "BaseItems" SET "OwnerId" = NULL, "PrimaryVersionId" = NULL, "PresentationUniqueKey" = $2 WHERE "Id" = $1
+DELETE FROM "LinkedChildren" WHERE "ChildId" = $1 AND "ChildType" = $2
+SELECT b."Id", b."Data", m."Value" FROM "BaseItems" b LEFT JOIN "FerrofinMeta" m ON m."Key" = $2 || upper(b."Id" COLLATE "C") WHERE b."Type" = $1
+INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES ($1, $2) ON CONFLICT("Key") DO UPDATE SET "Value" = excluded."Value" WHERE "FerrofinMeta"."Value" IS DISTINCT FROM excluded."Value"
+SELECT "ChildId", "ChildType" FROM "LinkedChildren" WHERE "ParentId" = $1 AND "ChildType" = ANY ($2) ORDER BY "ChildType" NULLS FIRST, "SortOrder" NULLS FIRST
+UPDATE "BaseItems" SET "OwnerId" = NULL, "PrimaryVersionId" = NULL, "PresentationUniqueKey" = $2, "Data" = $3, "DateLastSaved" = $4 WHERE "Id" = $1
+DELETE FROM "LinkedChildren" WHERE "ChildId" = $1 AND "ChildType" = ANY ($2)
+INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType") SELECT $1, (SELECT COALESCE(MAX("SortOrder"), -1) FROM "LinkedChildren" WHERE "ParentId" = $1) + ROW_NUMBER() OVER (ORDER BY "ChildType" NULLS FIRST, "SortOrder" NULLS FIRST), "ChildId", "ChildType" FROM "LinkedChildren" moved WHERE "ParentId" = $2 AND "ChildType" = ANY ($3) AND NOT EXISTS (SELECT 1 FROM "LinkedChildren" listed WHERE listed."ParentId" = $1 AND listed."ChildId" = moved."ChildId")
+DELETE FROM "LinkedChildren" WHERE "ParentId" = $1 AND "ChildType" = ANY ($2)
+UPDATE "BaseItems" SET "PrimaryVersionId" = $2, "PresentationUniqueKey" = $3, "OwnerId" = $4, "DateLastSaved" = $5 WHERE "Id" = $1
+DELETE FROM "LinkedChildren" WHERE "ParentId" = $1 AND "ChildId" = $2 AND "ChildType" = $3
+UPDATE "BaseItems" SET "Path" = $2, "ParentId" = $3, "TopParentId" = $4, "DateCreated" = CASE WHEN $8 IS NOT NULL AND $5 IS NOT NULL AND ("DateModified" IS NULL OR abs(ferrofin_julianday($5) - ferrofin_julianday("DateModified")) > $9) THEN $8 ELSE "DateCreated" END, "DateModified" = CASE WHEN $10 THEN $5 ELSE coalesce($5, "DateModified") END, "Size" = coalesce($6, "Size"), "DateLastSaved" = $7 WHERE "Id" = $1 AND ("Path" IS DISTINCT FROM $2 OR "ParentId" IS DISTINCT FROM $3 OR "TopParentId" IS DISTINCT FROM $4 OR ($5 IS NOT NULL AND "DateModified" IS DISTINCT FROM $5) OR ($6 IS NOT NULL AND "Size" IS DISTINCT FROM $6))
+UPDATE "BaseItems" SET "RunTimeTicks" = $2, "DateLastSaved" = $3 WHERE "Id" = $1 AND "RunTimeTicks" IS DISTINCT FROM $2
+UPDATE "BaseItems" SET "DateLastMediaAdded" = $2, "DateLastSaved" = $3 WHERE "Id" = $1 AND "DateLastMediaAdded" IS DISTINCT FROM $2
+UPDATE "BaseItems" SET "OfficialRating" = $2, "UnratedType" = coalesce($3, "UnratedType"), "InheritedParentalRatingValue" = $4, "InheritedParentalRatingSubValue" = $5, "DateLastSaved" = $6 WHERE "Id" = $1
+SELECT "Id" FROM "BaseItems" WHERE "Type" = $1 AND "DateLastRefreshed" IS NULL AND ("TopParentId" IS NULL OR "TopParentId" = '') ORDER BY "Id" NULLS FIRST
+SELECT "Id" FROM "BaseItems" WHERE "Type" = $1 AND "DateLastRefreshed" IS NULL ORDER BY "Id" NULLS FIRST
+SELECT b."Id" FROM "BaseItems" AS b WHERE b."Type" = $1 AND (b."TopParentId" IS NULL OR b."TopParentId" = '') AND b."CleanName" IS NOT NULL AND EXISTS (SELECT 1 FROM "BaseItems" AS f WHERE f."Type" = $1 AND f."CleanName" = b."CleanName" AND f."TopParentId" IS NOT NULL AND f."TopParentId" <> '') ORDER BY b."Id" NULLS FIRST
+SELECT b."Id" FROM "BaseItems" AS b WHERE b."Type" = $1 AND b."ParentId" IS NULL AND NOT b."IsLocked" AND NOT EXISTS (SELECT 1 FROM "ItemValues" AS v WHERE v."Type" IN (0, 1) AND v."CleanValue" = b."CleanName" AND EXISTS (SELECT 1 FROM "ItemValuesMap" AS m WHERE m."ItemValueId" = v."ItemValueId")) ORDER BY b."Id" NULLS FIRST
+UPDATE "BaseItems" SET "DateLastRefreshed" = $2 WHERE "Id" = $1
+INSERT INTO "FerrofinPendingChildMetadata" ("ItemId") SELECT $1 WHERE EXISTS (SELECT 1 FROM "BaseItems" WHERE "Id" = $1) ON CONFLICT DO NOTHING
+SELECT "ItemId" FROM "FerrofinPendingChildMetadata"
+DELETE FROM "FerrofinPendingChildMetadata" WHERE "ItemId" = $1
+SELECT "PresentationUniqueKey" FROM "BaseItems" WHERE "Id" = $1
+SELECT "InheritedParentalRatingValue", "InheritedParentalRatingSubValue" FROM "BaseItems" WHERE "Id" = $1
+DELETE FROM "BaseItemMetadataFields" WHERE "ItemId" = $1
+INSERT INTO "BaseItemMetadataFields" ("Id", "ItemId") VALUES ($1, $2) ON CONFLICT DO NOTHING
+DELETE FROM "BaseItemImageInfos" WHERE "ItemId" = $1 AND "ImageType" = $2
+INSERT INTO "BaseItemImageInfos" ("Id", "ItemId", "ImageType", "Path", "Width", "Height", "DateModified") VALUES ($1, $2, $3, $4, $5, $6, $7)
+SELECT "Id" FROM "BaseItemImageInfos" WHERE "ItemId" = $1 AND "ImageType" = $2 ORDER BY "FerrofinSeq" NULLS FIRST
+UPDATE "BaseItemImageInfos" SET "Path" = $2, "Width" = $3, "Height" = $4, "Blurhash" = $5, "DateModified" = $6 WHERE "Id" = $1
+INSERT INTO "BaseItemImageInfos" ("Id", "ItemId", "ImageType", "Path", "Width", "Height", "Blurhash", "DateModified") VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+SELECT "Id", "Path" FROM "BaseItemImageInfos" WHERE "ItemId" = $1 AND "ImageType" = $2 ORDER BY "FerrofinSeq" NULLS FIRST
+DELETE FROM "BaseItemImageInfos" WHERE "Id" = $1
+SELECT EXISTS(SELECT 1 FROM "UserData" WHERE "ItemId" = $1) OR EXISTS(SELECT 1 FROM "FerrofinUserDataRetentionSnapshots")
+(by hand) SELECT pg_sequence_last_value(pg_get_serial_sequence( '"FerrofinUserDataRetentionSnapshots"', 'SnapshotId')::regclass)
+SELECT "CustomDataKey" FROM "UserData" WHERE "ItemId" = $1 UNION SELECT "Key" FROM "FerrofinUserDataRetentionKeys" WHERE "Kind" = 'identity'
+SELECT "Id", ("OwnerId" IS NOT NULL AND "ExtraType" IS NULL) FROM "BaseItems" WHERE "Id" > $1 AND "Id" <> $2 ORDER BY "Id" NULLS FIRST LIMIT 500
+DELETE FROM "ItemValuesMap" WHERE "ItemValueId" IN (SELECT "ItemValueId" FROM "ItemValues" WHERE "Type" = $1)
+(by hand) SELECT c.relname::text, a.attname::text, f.confdeltype = 'c' FROM pg_constraint f JOIN pg_class c ON c.oid = f.conrelid JOIN pg_attribute a ON a.attrelid = f.conrelid AND a.attnum = f.conkey[1] WHERE f.contype = 'f' AND f.confrelid = '"BaseItems"'::regclass
+UPDATE "BaseItems" SET "PresentationUniqueKey" = $1 WHERE "PresentationUniqueKey" = $2 AND "Id" <> $3
+UPDATE "BaseItems" SET "PrimaryVersionId" = NULL, "PresentationUniqueKey" = $2 WHERE "Id" = $1 AND "PrimaryVersionId" = $1
+UPDATE "BaseItems" SET "OwnerId" = NULL WHERE "Id" = $1 AND "OwnerId" = $1
+WITH source AS MATERIALIZED ( SELECT held."UserId", ( SELECT s."CustomDataKey" FROM "UserData" AS s LEFT JOIN ferrofin_json_each($2) AS k ON k.value = s."CustomDataKey" WHERE s."ItemId" = $1 AND s."UserId" = held."UserId" ORDER BY k.key IS NULL NULLS FIRST, k.key NULLS FIRST, ferrofin_julianday(s."LastPlayedDate") DESC NULLS LAST, s."PlayCount" DESC NULLS LAST, s."PlaybackPositionTicks" DESC NULLS LAST, s."CustomDataKey" NULLS FIRST LIMIT 1) AS "CustomDataKey" FROM "UserData" AS held WHERE held."ItemId" = $1 GROUP BY held."UserId" HAVING COUNT(*) > 1) UPDATE "UserData" AS r SET "AudioStreamIndex" = s."AudioStreamIndex", "IsFavorite" = s."IsFavorite", "LastPlayedDate" = s."LastPlayedDate", "Likes" = s."Likes", "PlaybackPositionTicks" = s."PlaybackPositionTicks", "PlayCount" = s."PlayCount", "Played" = s."Played", "Rating" = s."Rating", "SubtitleStreamIndex" = s."SubtitleStreamIndex" FROM source CROSS JOIN "UserData" AS s WHERE s."ItemId" = $1 AND s."UserId" = source."UserId" AND s."CustomDataKey" = source."CustomDataKey" AND r."ItemId" = $1 AND r."UserId" = source."UserId" AND r."CustomDataKey" <> source."CustomDataKey"
+SELECT "PrimaryVersionId", "PresentationUniqueKey", "OwnerId", "ExtraType" FROM "BaseItems" WHERE "Id" = $1
+SELECT "PrimaryVersionId" FROM "BaseItems" WHERE "Id" = $1
+UPDATE "BaseItems" SET "PrimaryVersionId" = $2, "PresentationUniqueKey" = $3, "OwnerId" = CASE WHEN $4 AND "OwnerId" IS NULL AND "ExtraType" IS NULL THEN $2 ELSE "OwnerId" END WHERE "Id" = $1
+SELECT "Id", "IsLocked", "Type" FROM "BaseItems" WHERE "Id" = ANY ($1)
+DELETE FROM "MediaSegments" WHERE "ItemId" = $1
+DELETE FROM "TrickplayInfos" WHERE "ItemId" = $1
+UPDATE "UserData" SET "CustomDataKey" = $1 WHERE "ItemId" = $2 AND "CustomDataKey" = $3
+UPDATE "BaseItems" SET "Id" = $1, "Type" = $2, "IsMovie" = FALSE, "DateLastRefreshed" = CASE WHEN $4 THEN NULL ELSE "DateLastRefreshed" END WHERE "Id" = $3
+UPDATE "BaseItems" SET "PresentationUniqueKey" = $1 WHERE "PresentationUniqueKey" = $2
+UPDATE "BaseItems" SET "PrimaryVersionId" = $2, "PresentationUniqueKey" = $3 WHERE "Id" = $1
+SELECT "ChildId", "ChildType" FROM "LinkedChildren" WHERE "ParentId" = $1 ORDER BY "SortOrder" NULLS FIRST
+DELETE FROM "LinkedChildren" WHERE "ParentId" = $1
+INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType") VALUES ($1, $2, $3, $4)
+SELECT "Id" FROM "BaseItems" WHERE "Path" = ANY ($1) ORDER BY "DateCreated" DESC NULLS LAST, "SortName" NULLS FIRST, "FerrofinSeq" NULLS FIRST LIMIT 1
+DELETE FROM "LinkedChildren" WHERE "ParentId" = $1 AND "ChildType" IN (2, 3)
+INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType") VALUES ($1, $2, $3, $4)
+DELETE FROM "LinkedChildren" WHERE "ParentId" = $1 AND "ChildId" = $2 AND "ChildType" IN (2, 3)
+SELECT 1 FROM "BaseItems" WHERE "Id" = $1 AND "OwnerId" = $2 AND "ExtraType" IS NULL
+SELECT "Id", "Name", "ForcedSortName", "Type", "IndexNumber", "ParentIndexNumber" FROM "BaseItems" WHERE "SortName" IS NULL AND "Name" IS NOT NULL AND "Name" <> '' AND "Type" <> 'PLACEHOLDER'
+UPDATE "BaseItems" SET "SortName" = $1 WHERE "Id" = $2
+SELECT "Id", coalesce("Overview", '') <> '', EXISTS (SELECT 1 FROM "BaseItemImageInfos" i WHERE i."ItemId" = b."Id" AND i."ImageType" = 0) FROM "BaseItems" b WHERE "Type" = $1 AND ("DateLastRefreshed" IS NULL OR "DateLastRefreshed" < $2) AND (("Overview" IS NULL OR "Overview" = '') OR NOT EXISTS (SELECT 1 FROM "BaseItemImageInfos" i WHERE i."ItemId" = b."Id" AND i."ImageType" = 0)) ORDER BY "Id" NULLS FIRST
+SELECT * FROM "BaseItemImageInfos" WHERE "ItemId" = $1 ORDER BY "ImageType" NULLS FIRST, "FerrofinSeq" NULLS FIRST
+INSERT INTO "BaseItemImageInfos" ("Id", "ItemId", "ImageType", "Path", "Width", "Height", "Blurhash", "DateModified") VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT("Id") DO UPDATE SET "Width" = excluded."Width", "Height" = excluded."Height", "Blurhash" = excluded."Blurhash", "DateModified" = excluded."DateModified"
+UPDATE "BaseItems" SET "Overview" = $2, "ProductionYear" = $3, "PremiereDate" = $4, "CommunityRating" = $5, "OfficialRating" = $6, "Genres" = coalesce($7, ''), "InheritedParentalRatingValue" = $8, "InheritedParentalRatingSubValue" = $9, "DateLastSaved" = $10 WHERE "Id" = $1
+UPDATE "BaseItems" SET "Genres" = coalesce($2, ''), "Studios" = coalesce($3, ''), "ProductionLocations" = coalesce($4, ''), "CommunityRating" = $5, "CriticRating" = $6, "Overview" = $7, "OfficialRating" = $8, "CustomRating" = $9, "ProductionYear" = $10, "PremiereDate" = $11, "InheritedParentalRatingValue" = $12, "InheritedParentalRatingSubValue" = $13, "DateLastSaved" = $14 WHERE "Id" = $1
+DELETE FROM "BaseItemImageInfos" WHERE "ItemId" = $1
+INSERT INTO "BaseItemImageInfos" ("Id", "ItemId", "ImageType", "Path", "Width", "Height", "Blurhash", "DateModified") VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+DELETE FROM "UserData" AS l WHERE l."ItemId" = $1 AND l."CustomDataKey" = $2 AND EXISTS (SELECT 1 FROM "UserData" AS w WHERE w."ItemId" = $1 AND w."UserId" = l."UserId" AND w."CustomDataKey" = $3)
+
+# crates/ferrofin-core/src/item_repository.rs
+SELECT EXISTS (SELECT 1 FROM "LinkedChildren" WHERE "ParentId" = $1)
+WITH frontier("Id") AS (SELECT value FROM unnest($1::text[] COLLATE "C") AS json_each(value)), closure_direct("Id") AS ( SELECT a."ItemId" FROM "AncestorIds" a JOIN frontier f ON f."Id" = a."ParentItemId"), closure_descendants("Id") AS ( SELECT "Id" FROM closure_direct UNION SELECT a."ItemId" FROM "AncestorIds" a JOIN closure_direct d ON d."Id" = a."ParentItemId"), candidates("Id", "LinkedFolder", "PerUser") AS ( SELECT child."Id", 1, CASE WHEN parent."Type" = ANY ($2) THEN 1 ELSE 0 END FROM "LinkedChildren" link JOIN frontier f ON f."Id" = link."ParentId" JOIN "BaseItems" parent ON parent."Id" = link."ParentId" JOIN "BaseItems" child ON child."Id" = link."ChildId" WHERE child."IsFolder" UNION ALL SELECT owner."Id", 0, 0 FROM "LinkedChildren" link JOIN closure_descendants d ON d."Id" = link."ParentId" JOIN "BaseItems" owner ON owner."Id" = link."ParentId" WHERE owner."IsFolder") SELECT "Id", MAX("LinkedFolder"), MIN("PerUser") FROM candidates GROUP BY "Id"
+SELECT * FROM "BaseItems" WHERE "Id" = ANY ( $1::text[]) ORDER BY "DateCreated" DESC NULLS LAST, "Id" DESC NULLS LAST
+SELECT "ItemId", "ProviderId", "ProviderValue" FROM "BaseItemProviders" WHERE "ItemId" = ANY ( $1::text[])
+SELECT "ItemId", "ImageType" FROM "BaseItemImageInfos" WHERE "ImageType" <> 10 AND "ItemId" = ANY ( $1::text[]) UNION ALL SELECT "ItemId", 10 FROM "Chapters" WHERE "ChapterIndex" = 0 AND "ImagePath" IS NOT NULL AND "ImagePath" <> '' AND "ItemId" = ANY ( $1::text[])
+SELECT * FROM "UserData" WHERE "UserId" = $1 AND "ItemId" = ANY ( $2::text[])
+SELECT "Type", "ParentId", "Path", "Data", "TopParentId", EXISTS (SELECT 1 FROM "LinkedChildren" WHERE "ParentId" = $1) AS "_HasLinkedChildren" FROM "BaseItems" WHERE "Id" = $1
+SELECT "Data" FROM "BaseItems" WHERE "Id" = $1
+SELECT "Id" FROM "BaseItems" WHERE "Type" = $1
+SELECT * FROM "Users" WHERE "Id" = $1
+SELECT * FROM "BaseItems" WHERE "Id" = $1 AND "Id" <> $2
+SELECT "Id" FROM "BaseItems" WHERE "IsLocked" = TRUE
+WITH RECURSIVE chain(id, depth) AS ( SELECT $1 COLLATE "C", 0 UNION ALL SELECT bi."ParentId", c.depth + 1 FROM chain c CROSS JOIN LATERAL (SELECT * FROM "BaseItems" bi WHERE bi."Id" = c.id OFFSET 0) AS bi WHERE bi."ParentId" IS NOT NULL AND bi."ParentId" <> $2 AND c.depth < $3) SELECT bi.* FROM chain c JOIN "BaseItems" bi ON bi."Id" = c.id WHERE c.depth > 0 ORDER BY c.depth ASC NULLS FIRST, "bi"."FerrofinSeq"
+SELECT 1 FROM "BaseItems" WHERE "Id" = $1
+SELECT * FROM "BaseItems" WHERE "PrimaryVersionId" = $1 AND "Id" <> $2 ORDER BY "FerrofinSeq" NULLS FIRST
+SELECT "ChildId" FROM "LinkedChildren" WHERE "ParentId" = $1 AND "ChildType" = 3 UNION SELECT b."Id" FROM "BaseItems" b WHERE b."PrimaryVersionId" = $1 AND b."Id" <> $2 AND NOT (b."OwnerId" IS NOT NULL AND b."OwnerId" = $1 AND b."ExtraType" IS NULL) AND NOT EXISTS (SELECT 1 FROM "LinkedChildren" l WHERE l."ParentId" = $1 AND l."ChildId" = b."Id" AND l."ChildType" = 2)
+SELECT "ItemId", "ProviderValue" FROM "BaseItemProviders" WHERE lower("ProviderId" COLLATE "C") = lower($1 COLLATE "C")
+SELECT * FROM "BaseItemImageInfos" WHERE "ItemId" = $1 ORDER BY "ImageType" NULLS FIRST, "FerrofinSeq" NULLS FIRST
+SELECT ii.*, bi."Type" = $1 AS "IsPhoto", CASE WHEN bi."Type" = $1 THEN bi."Data" END AS "PhotoData", bi."Type" = ANY ($2) AS "IsLiveTv" FROM "BaseItemImageInfos" ii JOIN "BaseItems" bi ON bi."Id" = ii."ItemId" WHERE ii."ItemId" = $3 ORDER BY ii."ImageType" NULLS FIRST, ii."FerrofinSeq" NULLS FIRST, "bi"."FerrofinSeq"
+SELECT ii.*, bi."Type" = ANY ($1) AS "IsLiveTv" FROM "BaseItemImageInfos" ii JOIN "BaseItems" bi ON bi."Id" = ii."ItemId" WHERE ii."ItemId" = $2 AND ii."ImageType" = $3 ORDER BY ii."FerrofinSeq" NULLS FIRST, "bi"."FerrofinSeq"
+UPDATE "BaseItemImageInfos" SET "Width" = 0, "Height" = 0, "Blurhash" = NULL, "DateModified" = $2 WHERE "Id" = $1
+SELECT ch.*, p."OwnerUserId" AS "PlaylistOwnerUserId", p."OpenAccess" AS "PlaylistOpenAccess", s."CanEdit" AS "PlaylistShareCanEdit" FROM "LinkedChildren" lc JOIN "BaseItems" pl ON pl."Id" = lc."ParentId" JOIN "BaseItems" ch ON ch."Id" = lc."ChildId" LEFT JOIN "FerrofinPlaylists" p ON p."PlaylistId" = lc."ParentId" LEFT JOIN "FerrofinPlaylistShares" s ON s."PlaylistId" = lc."ParentId" AND s."UserId" = $2 WHERE lc."ParentId" = $1 AND lc."ChildType" = $3 ORDER BY lc."SortOrder" NULLS FIRST, "pl"."FerrofinSeq"
+
+# crates/ferrofin-core/src/item_visibility_repository.rs
+WITH RECURSIVE reach("Id") AS ( SELECT value FROM unnest($1::text[] COLLATE "C") AS json_each(value) UNION SELECT ref.value FROM reach CROSS JOIN LATERAL (SELECT * FROM "BaseItems" b WHERE b."Id" = reach."Id" OFFSET 0) AS b CROSS JOIN unnest(ARRAY[b."ParentId", b."OwnerId", b."ChannelId", b."SeasonId", b."SeriesId"]::text[] COLLATE "C") ref(value) WHERE ref.value IS NOT NULL) SELECT * FROM "BaseItems" WHERE "Id" IN (SELECT "Id" FROM reach)
+SELECT * FROM "BaseItems" WHERE "Type" = ANY ($1) ORDER BY "SortName" NULLS FIRST, "FerrofinSeq" NULLS FIRST
+SELECT bi."OfficialRating" FROM "LinkedChildren" lc JOIN "BaseItems" bi ON bi."Id" = lc."ChildId" WHERE lc."ParentId" = $1 ORDER BY lc."SortOrder" NULLS FIRST, "bi"."FerrofinSeq"
+
+# crates/ferrofin-core/src/keyframe_repository.rs
+SELECT * FROM "KeyframeData" WHERE "ItemId" = $1
+DELETE FROM "KeyframeData" WHERE "ItemId" = $1
+INSERT INTO "KeyframeData" ("ItemId", "KeyframeTicks", "TotalDuration") VALUES ($1, $2, $3)
+
+# crates/ferrofin-core/src/library_preference_repository.rs
+SELECT "Id", "Name", "Path" FROM "BaseItems" WHERE "Type" = $1
+SELECT "Id" FROM "Users"
+
+# crates/ferrofin-core/src/library_structure_repository.rs
+SELECT "Id" AS id, "Path" AS path FROM "BaseItems" WHERE "ParentId" = $1
+SELECT "Path", "Data" FROM "BaseItems" WHERE "Id" = $1
+WITH RECURSIVE tree(id) AS ( SELECT "Id" FROM "BaseItems" WHERE "Id" = $1 UNION SELECT b."Id" FROM "BaseItems" b JOIN tree t ON b."ParentId" = t.id) SELECT b."Id" AS id, b."Path" AS path FROM "BaseItems" b JOIN tree t ON b."Id" = t.id
+UPDATE "BaseItems" SET "ParentId" = $1 WHERE "Id" = $2
+UPDATE "BaseItems" SET "TopParentId" = $1 WHERE "Id" = $2 AND "TopParentId" = $3
+INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES ($1, $2), ($3, $4) ON CONFLICT DO NOTHING
+INSERT INTO "BaseItems" ( "Id", "Type", "Name", "SortName", "CleanName", "Path", "ParentId", "TopParentId", "PresentationUniqueKey", "DateCreated", "DateModified", "DateLastSaved", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem", "UnratedType", "ChannelId","Genres","Studios","Tags","ProductionLocations","Width","Height","MediaType") VALUES ($1, $2, $3, $4, $5, $6, $7, $1, $8, $9, $10, $11, TRUE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, $12, '00000000-0000-0000-0000-000000000000','','','','',0,0,'Unknown') ON CONFLICT("Id") DO NOTHING
+INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES ($1, $2) ON CONFLICT DO NOTHING
+SELECT "Id", "Path", "Name" FROM "BaseItems" WHERE "ParentId" = $1 AND "IsFolder" = TRUE AND "Type" <> $2 ORDER BY "SortName" NULLS FIRST, "FerrofinSeq" NULLS FIRST
+SELECT "Id", "Path", "Name" FROM "BaseItems" WHERE "Path" = ANY ($1) AND "Type" = $2 ORDER BY "FerrofinSeq" NULLS FIRST LIMIT 1
+SELECT "Id", "Path", "Name" FROM "BaseItems" WHERE "Id" = $1 AND "Type" = $2
+WITH RECURSIVE "chain"("ParentItemId") AS ( SELECT $2 COLLATE "C" UNION SELECT p."ParentId" FROM "chain" c CROSS JOIN LATERAL (SELECT * FROM "BaseItems" p WHERE p."Id" = c."ParentItemId" OFFSET 0) AS p WHERE p."ParentId" IS NOT NULL) INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") SELECT $1, "ParentItemId" FROM "chain" WHERE "ParentItemId" IN (SELECT "Id" FROM "BaseItems") ON CONFLICT DO NOTHING
+INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") SELECT $1, "Id" FROM "BaseItems" WHERE "Id" = $2 ON CONFLICT DO NOTHING
+INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") SELECT below."Id", $2 FROM ( SELECT "Id" FROM "BaseItems" WHERE "ParentId" = $1 UNION SELECT "ItemId" FROM "AncestorIds" WHERE "ParentItemId" = $1) below WHERE below."Id" <> $2 ON CONFLICT DO NOTHING
+UPDATE "BaseItems" SET "ParentId" = $2 WHERE "ParentId" = $1
+UPDATE "BaseItems" SET "TopParentId" = $2 WHERE "TopParentId" = $1
+DELETE FROM "AncestorIds" WHERE "ParentItemId" = $1 OR "ItemId" = $1
+UPDATE "BaseItemImageInfos" SET "ItemId" = $2 WHERE "ItemId" = $1 AND "ImageType" NOT IN (SELECT "ImageType" FROM "BaseItemImageInfos" WHERE "ItemId" = $2)
+DELETE FROM "BaseItems" WHERE "Id" = $1
+
+# crates/ferrofin-core/src/linked_children_service.rs
+SELECT DISTINCT lc."ParentId" FROM "LinkedChildren" lc JOIN "BaseItems" bi ON bi."Id" = lc."ParentId" WHERE lc."ChildId" = $1 AND lc."ChildType" = $2 AND bi."Type" = $3
+SELECT DISTINCT "ParentId" FROM "LinkedChildren" WHERE "ChildId" = $1 AND "ChildType" = $2
+SELECT DISTINCT "ParentId" FROM "LinkedChildren" WHERE "ChildId" = $1 AND "ChildType" = $2
+DELETE FROM "LinkedChildren" WHERE "ChildId" = $1 AND "ChildType" = $2 AND "ParentId" IN (SELECT "ParentId" FROM "LinkedChildren" WHERE "ChildId" = $3 AND "ChildType" = $2)
+UPDATE "LinkedChildren" SET "ChildId" = $1 WHERE "ChildId" = $2 AND "ChildType" = $3
+UPDATE "LinkedChildren" SET "ChildType" = $3 WHERE "ParentId" = $1 AND "ChildId" = $2
+INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType") VALUES ($1, (SELECT COALESCE(MAX("SortOrder"), -1) + 1 FROM "LinkedChildren" WHERE "ParentId" = $1), $2, $3)
+
+# crates/ferrofin-core/src/media_attachment_repository.rs
+DELETE FROM "AttachmentStreamInfos" WHERE "ItemId" = $1
+INSERT INTO "AttachmentStreamInfos" ("ItemId", "Index", "Codec", "CodecTag", "Comment", "Filename", "MimeType") VALUES ($1, $2, $3, $4, $5, $6, $7)
+
+# crates/ferrofin-core/src/media_segment_manager.rs
+DELETE FROM "MediaSegments" WHERE "Id" = $1 RETURNING *
+DELETE FROM "MediaSegments" WHERE "ItemId" = $1
+SELECT COUNT(*) FROM "MediaSegments" WHERE "ItemId" = $1
+SELECT * FROM "MediaSegments" WHERE "SegmentProviderId" = $1 ORDER BY "StartTicks" NULLS FIRST
+
+# crates/ferrofin-core/src/media_segment_repository.rs
+INSERT INTO "MediaSegments" ("Id", "EndTicks", "ItemId", "SegmentProviderId", "StartTicks", "Type") VALUES ($1, $2, $3, $4, $5, $6)
+SELECT * FROM "MediaSegments" WHERE "ItemId" = $1 ORDER BY "StartTicks" NULLS FIRST
+
+# crates/ferrofin-core/src/media_stream_repository.rs
+UPDATE "BaseItems" SET "Data" = ferrofin_json_set(coalesce(nullif("Data", ''), '{}'), '$.HasSubtitles', ferrofin_json(CASE WHEN EXISTS (SELECT 1 FROM "MediaStreamInfos" WHERE "ItemId" = $1 AND "StreamType" = $2) THEN 'true' ELSE 'false' END)) WHERE "Id" = $1 AND CASE WHEN ferrofin_json_valid(coalesce(nullif("Data", ''), '{}')) THEN ferrofin_json_type(coalesce(nullif("Data", ''), '{}')) = 'object' AND ferrofin_json_type(coalesce(nullif("Data", ''), '{}'), '$.HasSubtitles') IS DISTINCT FROM CASE WHEN EXISTS (SELECT 1 FROM "MediaStreamInfos" WHERE "ItemId" = $1 AND "StreamType" = $2) THEN 'true' ELSE 'false' END ELSE FALSE END
+SELECT DISTINCT CASE WHEN "Language" IS NULL OR "Language" = '' THEN 'und' ELSE "Language" END FROM "MediaStreamInfos" WHERE "StreamType" = $1
+DELETE FROM "MediaStreamInfos" WHERE "ItemId" = $1
+
+# crates/ferrofin-core/src/people_repository.rs
+SELECT EXISTS(SELECT 1 FROM "BaseItems" WHERE "Id" = $1 AND "Type" = $2)
+SELECT "Id", "Name", "CleanName", "IsLocked" FROM "BaseItems" WHERE "Type" = $1 ORDER BY "SortName" NULLS FIRST, "Id" NULLS FIRST
+SELECT DISTINCT "Name" FROM "Peoples" ORDER BY "Name" NULLS FIRST
+INSERT INTO "BaseItems" ("Id","Type","Name","CleanName","SortName","PresentationUniqueKey","Path", "DateCreated","DateModified","DateLastSaved", "IsFolder","IsInMixedFolder", "IsLocked","IsMovie","IsRepeat","IsSeries","IsVirtualItem","UnratedType","ChannelId","Genres","Studios","Tags","ProductionLocations","Width","Height","MediaType") VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8,$8,FALSE,FALSE,FALSE,FALSE,FALSE,FALSE,FALSE,'Other','00000000-0000-0000-0000-000000000000','','','','',0,0,'Unknown') ON CONFLICT DO NOTHING
+UPDATE "BaseItems" SET "Overview" = COALESCE("Overview", (SELECT "Overview" FROM "BaseItems" WHERE "Id" = $1)), "PremiereDate" = COALESCE("PremiereDate", (SELECT "PremiereDate" FROM "BaseItems" WHERE "Id" = $1)), "EndDate" = COALESCE("EndDate", (SELECT "EndDate" FROM "BaseItems" WHERE "Id" = $1)), "ProductionLocations" = COALESCE(NULLIF("ProductionLocations", ''), (SELECT NULLIF("ProductionLocations", '') FROM "BaseItems" WHERE "Id" = $1), '') WHERE "Id" = $2
+UPDATE "UserData" SET "ItemId" = $2 WHERE "ItemId" = $1 AND CAST($2 AS TEXT) IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "UserData" AS other WHERE other."ItemId" = $2 AND other."ItemId" <> "UserData"."ItemId" AND other."UserId" = "UserData"."UserId" AND other."CustomDataKey" = "UserData"."CustomDataKey")
+UPDATE "BaseItemImageInfos" SET "ItemId" = $2 WHERE "ItemId" = $1 AND CAST($2 AS TEXT) IS NOT NULL
+DELETE FROM "UserData" WHERE "ItemId" = $1
+DELETE FROM "BaseItemImageInfos" WHERE "ItemId" = $1
+DELETE FROM "BaseItems" WHERE "Id" = $1
+SELECT "Value" FROM "FerrofinMeta" WHERE "Key" = $1 LIMIT 1
+SELECT "Id", "Name" FROM "BaseItems" WHERE "Type" = $1 ORDER BY "Id" NULLS FIRST
+INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES ($1, '1') ON CONFLICT("Key") DO UPDATE SET "Value" = '1'
+UPDATE "BaseItems" SET "SortName" = COALESCE($2, "SortName"), "Path" = COALESCE("Path", $3) WHERE "Id" = $1
+SELECT "Id", "Name", "SortName", "Path", coalesce("ForcedSortName", '') FROM "BaseItems" WHERE "Type" = $1
+DELETE FROM "Peoples" WHERE "Id" = ANY ( $1::text[]) AND NOT EXISTS (SELECT 1 FROM "PeopleBaseItemMap" m WHERE m."PeopleId" = "Peoples"."Id")
+SELECT "PeopleId", "Role", "SortOrder" FROM "PeopleBaseItemMap" WHERE "ItemId" = $1 ORDER BY "ListOrder" NULLS FIRST
+SELECT p."Name", p."PersonType", m."Role", m."PeopleId", m."ListOrder", m."SortOrder" FROM "PeopleBaseItemMap" m JOIN "Peoples" p ON p."Id" = m."PeopleId" WHERE m."ItemId" = $1
+DELETE FROM "PeopleBaseItemMap" WHERE "ItemId" = $1 RETURNING "PeopleId"
+UPDATE "BaseItems" SET "Overview" = $2, "PremiereDate" = $3, "EndDate" = $4, "ProductionLocations" = coalesce($5, '') WHERE "Id" = $1
+
+# crates/ferrofin-core/src/playback_metrics.rs
+INSERT INTO "FerrofinPlaybackSessions" ("PlaySessionId", "ItemId", "UserId", "Client", "DeviceId", "PlayMethod", "TranscodeReasons", "Container", "VideoCodec", "AudioCodec", "TargetContainer", "TargetVideoCodec", "TargetAudioCodec", "DecidedAt") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) ON CONFLICT("PlaySessionId") DO NOTHING
+UPDATE "FerrofinPlaybackSessions" SET "StartedAt" = COALESCE("StartedAt", $2) WHERE "PlaySessionId" = $1
+UPDATE "FerrofinPlaybackSessions" SET "StoppedAt" = $2, "PositionTicks" = $3 WHERE "PlaySessionId" = $1
+
+# crates/ferrofin-core/src/playback_sessions_repository.rs
+DELETE FROM "FerrofinPlaybackSessions" WHERE "DecidedAt" < $1
+
+# crates/ferrofin-core/src/plugin_offered_item_repository.rs
+INSERT INTO "FerrofinPluginOfferedItems" ("PluginId", "ItemId", "OfferedAt") SELECT $1, bi."Id", $2 FROM "BaseItems" AS bi WHERE bi."Id" = ANY ( $3::text[]) ON CONFLICT DO NOTHING
+INSERT INTO "FerrofinPluginOfferedItems" ("PluginId", "ItemId", "OfferedAt") SELECT $1, bi."Id", $2 FROM "BaseItems" AS bi WHERE bi."Type" = ANY ( $3::text[]) AND ((bi."DateCreated" < $4 AND ($5 IS NULL OR bi."DateCreated" >= $5)) OR ($6 AND bi."DateCreated" IS NULL)) AND bi."Id" <> ALL ( $7::text[]) ON CONFLICT DO NOTHING
+DELETE FROM "FerrofinPluginOfferedItems" WHERE "PluginId" = $1
+
+# crates/ferrofin-core/src/scheduled_tasks/library.rs
+UPDATE "BaseItems" SET "LUFS" = $1 WHERE "Id" = $2
+SELECT string_agg("Id", ',') FROM "Peoples" GROUP BY "Name", "PersonType" HAVING COUNT(*) > 1
+UPDATE "PeopleBaseItemMap" SET "PeopleId" = $1 WHERE "PeopleId" = $2 AND CAST($1 AS TEXT) IS NOT NULL AND NOT EXISTS (SELECT 1 FROM "PeopleBaseItemMap" AS other WHERE other."PeopleId" = $1 AND other."PeopleId" <> "PeopleBaseItemMap"."PeopleId" AND other."ItemId" = "PeopleBaseItemMap"."ItemId" AND other."Role" = "PeopleBaseItemMap"."Role")
+DELETE FROM "PeopleBaseItemMap" WHERE "PeopleId" = $1
+DELETE FROM "Peoples" WHERE "Id" = $1
+DELETE FROM "Peoples" WHERE "Id" NOT IN (SELECT DISTINCT "PeopleId" FROM "PeopleBaseItemMap")
+
+# crates/ferrofin-core/src/scheduled_tasks/maintenance.rs
+SELECT COUNT(*) FROM "UserData" WHERE "ItemId" = $1
+
+# crates/ferrofin-core/src/session_manager.rs
+SELECT * FROM "Devices" WHERE "AccessToken" = $1 ORDER BY "Id" NULLS FIRST LIMIT 1
+
+# crates/ferrofin-core/src/similar_items_repository.rs
+SELECT "ProviderId", "ProviderValue" FROM "BaseItemProviders" WHERE "ItemId" = $1
+SELECT * FROM "Users" WHERE "Id" = $1
+
+# crates/ferrofin-core/src/trickplay_manager.rs
+SELECT * FROM "TrickplayInfos" WHERE "ItemId" = $1 ORDER BY "Width" NULLS FIRST
+DELETE FROM "TrickplayInfos" WHERE "ItemId" = $1 AND "Width" = $2
+SELECT * FROM "TrickplayInfos" ORDER BY "ItemId" NULLS FIRST, "Width" NULLS FIRST LIMIT $1 OFFSET $2
+INSERT INTO "TrickplayInfos" ("ItemId", "Width", "Bandwidth", "Height", "Interval", "ThumbnailCount", "TileHeight", "TileWidth") VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT ("ItemId", "Width") DO UPDATE SET "Bandwidth" = excluded."Bandwidth", "Height" = excluded."Height", "Interval" = excluded."Interval", "ThumbnailCount" = excluded."ThumbnailCount", "TileHeight" = excluded."TileHeight", "TileWidth" = excluded."TileWidth"
+DELETE FROM "TrickplayInfos" WHERE "ItemId" = $1
+
+# crates/ferrofin-core/src/user_activity_repository.rs
+UPDATE "Users" SET "LastActivityDate" = $2, "RowVersion" = "RowVersion" + 1 WHERE "Id" = $1 AND ("LastActivityDate" IS NULL OR "LastActivityDate" < $2)
+
+# crates/ferrofin-core/src/user_data_key_repository.rs
+WITH RECURSIVE identity_ids("Id", "WalkParents") AS ( SELECT "Id", CASE WHEN "Type" = ANY ($1) AND ("SeriesId" IS NULL OR "SeriesId" = $2) THEN 1 ELSE 0 END FROM "BaseItems" WHERE "Id" = ANY ( $3::text[]) UNION SELECT series."Id", 0 FROM unnest($3::text[] COLLATE "C") AS seed(value) JOIN "BaseItems" AS seeded ON seeded."Id" = seed.value JOIN "BaseItems" AS series ON series."Id" = upper(seeded."SeriesId" COLLATE "C") WHERE seeded."Type" = ANY ($1) AND seeded."SeriesId" <> $2 UNION SELECT parent."Id", 1 FROM identity_ids AS current CROSS JOIN LATERAL (SELECT * FROM "BaseItems" AS child WHERE child."Id" = current."Id" OFFSET 0) AS child JOIN "BaseItems" AS parent ON parent."Id" = upper(child."ParentId" COLLATE "C") WHERE current."WalkParents" = 1 AND child."Type" <> $4) SELECT b."Id", b."Type", b."IndexNumber", b."ParentIndexNumber", b."Name", b."Album", b."AlbumArtists", b."SeriesId", b."ExtraType", b."RunTimeTicks", b."EpisodeTitle", b."IsSeries", b."ParentId", p."ProviderId", p."ProviderValue" FROM "BaseItems" AS b LEFT JOIN "BaseItemProviders" AS p ON p."ItemId" = b."Id" WHERE b."Id" IN (SELECT "Id" FROM identity_ids)
+
+# crates/ferrofin-core/src/user_data_manager.rs
+SELECT * FROM "UserData" WHERE "ItemId" = $1 AND "UserId" = $2
+SELECT "RunTimeTicks", "Type", "MediaType", "ExtraType" FROM "BaseItems" WHERE "Id" = $1 LIMIT 1
+UPDATE "UserData" SET "AudioStreamIndex" = $1, "IsFavorite" = $2, "LastPlayedDate" = $3, "Likes" = $4, "PlayCount" = $5, "PlaybackPositionTicks" = $6, "Played" = $7, "Rating" = $8, "SubtitleStreamIndex" = $9 WHERE "ItemId" = $10 AND "UserId" = $11 AND "CustomDataKey" <> ALL ( $12::text[])
+INSERT INTO "UserData" ("ItemId", "UserId", "CustomDataKey", "AudioStreamIndex", "IsFavorite", "LastPlayedDate", "Likes", "PlayCount", "PlaybackPositionTicks", "Played", "Rating", "SubtitleStreamIndex") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT("ItemId", "UserId", "CustomDataKey") DO UPDATE SET "AudioStreamIndex" = excluded."AudioStreamIndex", "IsFavorite" = excluded."IsFavorite", "LastPlayedDate" = excluded."LastPlayedDate", "Likes" = excluded."Likes", "PlayCount" = excluded."PlayCount", "PlaybackPositionTicks" = excluded."PlaybackPositionTicks", "Played" = excluded."Played", "Rating" = excluded."Rating", "SubtitleStreamIndex" = excluded."SubtitleStreamIndex", "RetentionDate" = NULL
+SELECT b."Id" FROM "BaseItems" b WHERE b."Id" = ANY ( $1::text[]) AND (b."PrimaryVersionId" IS NOT NULL OR EXISTS (SELECT 1 FROM "BaseItems" x WHERE x."PrimaryVersionId" = b."Id" AND x."Id" <> b."Id"))
+UPDATE "UserData" SET "Played" = FALSE, "PlayCount" = 0, "PlaybackPositionTicks" = 0, "LastPlayedDate" = NULL WHERE "ItemId" = $1 AND "UserId" = $2 AND ("Played" = TRUE OR "PlayCount" <> 0 OR "PlaybackPositionTicks" <> 0 OR "LastPlayedDate" IS NOT NULL)
+SELECT EXISTS (SELECT 1 FROM "BaseItems" x WHERE x."PrimaryVersionId" = $1 AND x."Id" <> $1)
+UPDATE "UserData" SET "AudioStreamIndex" = NULL, "SubtitleStreamIndex" = NULL WHERE "ItemId" = $1 AND "UserId" = $2
+
+# crates/ferrofin-core/src/user_data_retention_repository.rs
+WITH ranked AS ( SELECT *, ROW_NUMBER() OVER ( PARTITION BY "ItemId", "UserId" ORDER BY ("CustomDataKey" = lower("ItemId" COLLATE "C")) DESC NULLS LAST, "LastPlayedDate" DESC NULLS LAST, "PlayCount" DESC NULLS LAST, "CustomDataKey" NULLS FIRST) AS priority FROM "UserData" WHERE "ItemId" = ANY ( $1::text[]) AND "ItemId" <> $2) INSERT INTO "FerrofinUserDataRetentionSnapshots" ( "ItemId", "UserId", "CustomDataKey", "AudioStreamIndex", "IsFavorite", "LastPlayedDate", "Likes", "PlayCount", "PlaybackPositionTicks", "Played", "Rating", "RetentionDate", "SubtitleStreamIndex") SELECT "ItemId", "UserId", "CustomDataKey", "AudioStreamIndex", "IsFavorite", "LastPlayedDate", "Likes", "PlayCount", "PlaybackPositionTicks", "Played", "Rating", $3, "SubtitleStreamIndex" FROM ranked WHERE priority = 1 RETURNING "SnapshotId", "ItemId", "UserId"
+INSERT INTO "FerrofinUserDataRetentionKeys" ("SnapshotId", "Kind", "Key") SELECT $1, 'mirror', "CustomDataKey" FROM "UserData" WHERE "ItemId" = $2 AND "UserId" = $3
+INSERT INTO "FerrofinUserDataRetentionKeys" ("SnapshotId", "Kind", "Key") SELECT $1, 'identity', value FROM ferrofin_json_each($2) ON CONFLICT DO NOTHING
+SELECT DISTINCT s."SnapshotId" FROM "FerrofinUserDataRetentionSnapshots" s JOIN "FerrofinUserDataRetentionKeys" k USING ("SnapshotId") WHERE k."Kind" = 'identity' AND k."Key" = ANY ( $1::text[]) AND NOT EXISTS (SELECT 1 FROM "UserData" current WHERE current."ItemId" = $2 AND current."UserId" = s."UserId")
+WITH ranked AS MATERIALIZED ( SELECT *, ROW_NUMBER() OVER (PARTITION BY "UserId" ORDER BY "RetentionDate" DESC NULLS LAST, "LastPlayedDate" DESC NULLS LAST, "PlayCount" DESC NULLS LAST, "ItemId" ASC NULLS FIRST, "SnapshotId" DESC NULLS LAST) AS priority FROM "FerrofinUserDataRetentionSnapshots" s WHERE "SnapshotId" IN (SELECT CAST(value AS BIGINT) FROM unnest($1::text[] COLLATE "C") AS json_each(value))) INSERT INTO "UserData" ( "ItemId", "UserId", "CustomDataKey", "AudioStreamIndex", "IsFavorite", "LastPlayedDate", "Likes", "PlayCount", "PlaybackPositionTicks", "Played", "Rating", "RetentionDate", "SubtitleStreamIndex") SELECT $2, "UserId", keys.value, "AudioStreamIndex", "IsFavorite", "LastPlayedDate", "Likes", "PlayCount", "PlaybackPositionTicks", "Played", "Rating", NULL, "SubtitleStreamIndex" FROM ranked CROSS JOIN ferrofin_json_each($3) keys WHERE priority = 1 ON CONFLICT("ItemId", "UserId", "CustomDataKey") DO NOTHING
+DELETE FROM "UserData" AS ud WHERE ud."ItemId" = $1 AND EXISTS (SELECT 1 FROM "FerrofinUserDataRetentionSnapshots" s JOIN "FerrofinUserDataRetentionKeys" k USING ("SnapshotId") WHERE k."Kind" = 'mirror' AND k."Key" = ud."CustomDataKey" AND s."UserId" = ud."UserId" AND s."SnapshotId" IN (SELECT CAST(value AS BIGINT) FROM unnest($2::text[] COLLATE "C") AS json_each(value))) AND NOT EXISTS (SELECT 1 FROM "FerrofinUserDataRetentionSnapshots" s JOIN "FerrofinUserDataRetentionKeys" k USING ("SnapshotId") WHERE k."Kind" = 'mirror' AND k."Key" = ud."CustomDataKey" AND s."UserId" = ud."UserId" AND s."SnapshotId" NOT IN (SELECT CAST(value AS BIGINT) FROM unnest($2::text[] COLLATE "C") AS json_each(value)))
+DELETE FROM "FerrofinUserDataRetentionSnapshots" WHERE "SnapshotId" IN (SELECT CAST(value AS BIGINT) FROM unnest($1::text[] COLLATE "C") AS json_each(value))
+SELECT "SnapshotId" FROM "FerrofinUserDataRetentionSnapshots" WHERE "RetentionDate" < $1
+DELETE FROM "UserData" WHERE "ItemId" = $1 AND "RetentionDate" < $2
+
+# crates/ferrofin-core/src/user_entity_ext.rs
+SELECT "Value" FROM "Permissions" WHERE "UserId" = $1 AND "Kind" = $2
+UPDATE "Permissions" SET "Value" = $3, "RowVersion" = "RowVersion" + 1 WHERE "UserId" = $1 AND "Kind" = $2 AND "Value" IS DISTINCT FROM $3
+INSERT INTO "Permissions" ("Kind", "RowVersion", "UserId", "Value") SELECT $2, 0, $1, $3 WHERE NOT EXISTS ( SELECT 1 FROM "Permissions" WHERE "UserId" = $1 AND "Kind" = $2)
+SELECT "Value" FROM "Preferences" WHERE "UserId" = $1 AND "Kind" = $2
+SELECT "DayOfWeek", "StartHour", "EndHour" FROM "AccessSchedules" WHERE "UserId" = $1
+INSERT INTO "Permissions" ("Kind", "RowVersion", "UserId", "Value") VALUES ($1, 0, $2, $3)
+INSERT INTO "Preferences" ("Kind", "RowVersion", "UserId", "Value") VALUES ($1, 0, $2, '')
+UPDATE "Preferences" SET "Value" = $3, "RowVersion" = "RowVersion" + 1 WHERE "UserId" = $1 AND "Kind" = $2 AND "Value" IS DISTINCT FROM $3
+INSERT INTO "Preferences" ("Kind", "RowVersion", "UserId", "Value") SELECT $2, 0, $1, $3 WHERE NOT EXISTS ( SELECT 1 FROM "Preferences" WHERE "UserId" = $1 AND "Kind" = $2)
+
+# crates/ferrofin-core/src/user_manager.rs
+UPDATE "Users" SET "InvalidLoginAttemptCount" = $2 WHERE "Id" = $1
+SELECT * FROM "Users" WHERE "Id" = $1 LIMIT 1
+SELECT "Id" FROM "Users" WHERE "NormalizedUsername" = $1 AND "Id" IS DISTINCT FROM $2 LIMIT 1
+SELECT COUNT(*) FROM "Users"
+SELECT COUNT(*) FROM "Users" u WHERE EXISTS ( SELECT 1 FROM "Permissions" p WHERE p."UserId" = u."Id" AND p."Kind" = $1 AND p."Value" = TRUE)
+UPDATE "Users" SET "MaxActiveSessions" = $2, "MaxParentalRatingScore" = $3, "MaxParentalRatingSubScore" = $4, "LoginAttemptsBeforeLockout" = $5, "EnableUserPreferenceAccess" = $6, "InvalidLoginAttemptCount" = $7, "RemoteClientBitrateLimit" = $8, "AuthenticationProviderId" = $9, "PasswordResetProviderId" = $10, "SyncPlayAccess" = $11, "RowVersion" = "RowVersion" + 1 WHERE "Id" = $1
+SELECT MAX("InternalId") FROM "Users"
+INSERT INTO "Users" ("Id", "AuthenticationProviderId", "DisplayCollectionsView", "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword", "EnableNextEpisodeAutoPlay", "EnableUserPreferenceAccess", "HidePlayedInLatest", "InternalId", "InvalidLoginAttemptCount", "MaxActiveSessions", "MustUpdatePassword", "PasswordResetProviderId", "PlayDefaultAudioTrack", "RememberAudioSelections", "RememberSubtitleSelections", "RowVersion", "SubtitleMode", "SyncPlayAccess", "Username", "NormalizedUsername") VALUES ($1, $2, FALSE, FALSE, FALSE, FALSE, TRUE, TRUE, TRUE, $3, 0, 0, FALSE, $4, TRUE, TRUE, TRUE, 0, 0, 0, $5, $6)
+SELECT * FROM "Users" ORDER BY "Username" NULLS FIRST
+SELECT * FROM "Users" ORDER BY "InternalId" NULLS FIRST LIMIT 1
+SELECT * FROM "Users" WHERE "NormalizedUsername" = $1 LIMIT 1
+UPDATE "Users" SET "Username" = $2, "NormalizedUsername" = $3, "RowVersion" = "RowVersion" + 1 WHERE "Id" = $1
+UPDATE "Users" SET "AudioLanguagePreference" = $2, "AuthenticationProviderId" = $3, "CastReceiverId" = $4, "DisplayCollectionsView" = $5, "DisplayMissingEpisodes" = $6, "EnableAutoLogin" = $7, "EnableLocalPassword" = $8, "EnableNextEpisodeAutoPlay" = $9, "EnableUserPreferenceAccess" = $10, "HidePlayedInLatest" = $11, "InternalId" = $12, "InvalidLoginAttemptCount" = $13, "LastActivityDate" = CASE WHEN $14 IS NULL OR "LastActivityDate" > $14 THEN "LastActivityDate" ELSE $14 END, "LastLoginDate" = $15, "LoginAttemptsBeforeLockout" = $16, "MaxActiveSessions" = $17, "MaxParentalRatingScore" = $18, "MaxParentalRatingSubScore" = $19, "MustUpdatePassword" = $20, "Password" = $21, "PasswordResetProviderId" = $22, "PlayDefaultAudioTrack" = $23, "RememberAudioSelections" = $24, "RememberSubtitleSelections" = $25, "RemoteClientBitrateLimit" = $26, "SubtitleLanguagePreference" = $27, "SubtitleMode" = $28, "SyncPlayAccess" = $29, "Username" = $30, "NormalizedUsername" = $31, "RowVersion" = "RowVersion" + $32 WHERE "Id" = $1
+DELETE FROM "Users" WHERE "Id" = $1
+UPDATE "Users" SET "InvalidLoginAttemptCount" = 0, "LastActivityDate" = $2, "LastLoginDate" = $2 WHERE "Id" = $1
+UPDATE "Users" SET "InvalidLoginAttemptCount" = 0 WHERE "Id" = $1
+UPDATE "Users" SET "AudioLanguagePreference" = $2, "PlayDefaultAudioTrack" = $3, "SubtitleLanguagePreference" = $4, "DisplayMissingEpisodes" = $5, "SubtitleMode" = $6, "DisplayCollectionsView" = $7, "EnableLocalPassword" = $8, "HidePlayedInLatest" = $9, "RememberAudioSelections" = $10, "RememberSubtitleSelections" = $11, "EnableNextEpisodeAutoPlay" = $12, "CastReceiverId" = coalesce($13, "CastReceiverId"), "RowVersion" = "RowVersion" + 1 WHERE "Id" = $1
+SELECT 0 AS "Src", "Kind", CAST(CAST("Value" AS INTEGER) AS TEXT) AS "Value" FROM "Permissions" WHERE "UserId" = $1 UNION ALL SELECT 1, "Kind", "Value" FROM "Preferences" WHERE "UserId" = $1
+
+# crates/ferrofin-core/src/user_manager/user_repository.rs
+SELECT COUNT(*) FROM "Users" u WHERE NOT EXISTS ( SELECT 1 FROM "Permissions" p WHERE p."UserId" = u."Id" AND p."Kind" = $1 AND p."Value" = TRUE)
+UPDATE "Users" SET "AuthenticationProviderId" = $2 WHERE "Id" = $1
+UPDATE "Users" SET "AuthenticationProviderId" = $2, "PasswordResetProviderId" = $3 WHERE "Id" = $1
+UPDATE "Permissions" SET "RowVersion" = "RowVersion" + 1, "Value" = CASE WHEN "Kind" = $2 THEN TRUE ELSE "Value" END WHERE "UserId" = $1
+INSERT INTO "Permissions" ("Kind", "RowVersion", "UserId", "Value") SELECT $2, 0, $1, TRUE WHERE NOT EXISTS ( SELECT 1 FROM "Permissions" WHERE "UserId" = $1 AND "Kind" = $2)
+UPDATE "Preferences" SET "RowVersion" = "RowVersion" + 1 WHERE "UserId" = $1
+UPDATE "Users" SET "RowVersion" = "RowVersion" + 1 WHERE "Id" = $1
+UPDATE "Users" SET "Password" = $2, "RowVersion" = "RowVersion" + 1 WHERE "Id" = $1
+SELECT * FROM "ImageInfos" WHERE "UserId" = $1 LIMIT 1
+INSERT INTO "ImageInfos" ("LastModified", "Path", "UserId") VALUES ($1, $2, $3)
+DELETE FROM "ImageInfos" WHERE "UserId" = $1 RETURNING "Path"
+UPDATE "ImageInfos" SET "Path" = $2 WHERE "UserId" = $1
+
+# crates/ferrofin-core/src/user_view_repository.rs
+INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES ($1, '1') ON CONFLICT("Key") DO UPDATE SET "Value" = '1'
+SELECT * FROM "BaseItems" WHERE "Type" = $1 ORDER BY "Id" NULLS FIRST
+INSERT INTO "BaseItems" ("Id", "Type", "Name", "SortName", "ForcedSortName", "Path", "DateCreated", "DateModified", "Data", "TopParentId", "PresentationUniqueKey", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem", "UnratedType", "ChannelId","Genres","Studios","Tags","ProductionLocations","Width","Height","MediaType") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, TRUE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, $12, '00000000-0000-0000-0000-000000000000','','','','',0,0,'Unknown')
+SELECT "ItemId" FROM "AncestorIds" WHERE "ParentItemId" = $1
+INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES ($1, $2) ON CONFLICT DO NOTHING
+SELECT "Id", "Value" FROM "Preferences" WHERE "Kind" = ANY ($1)
+UPDATE "Preferences" SET "Value" = $2, "RowVersion" = "RowVersion" + 1 WHERE "Id" = $1
+
+# crates/ferrofin-db/src/database.rs
+SELECT "Kind", "Value" FROM "Permissions" WHERE "UserId" = $1
+SELECT "Kind", "Value" FROM "Preferences" WHERE "UserId" = $1
+SELECT "Type", COUNT(*) FROM "BaseItems" GROUP BY "Type"
+SELECT COUNT(*) FROM "FerrofinLiveTvTunerHosts"
+INSERT INTO "FerrofinMeta" ("Key", "Value") VALUES ($1, $2) ON CONFLICT("Key") DO UPDATE SET "Value" = excluded."Value"
+SELECT "Id", "DisplayPreferencesId", "Order", "Type" FROM "HomeSection" WHERE "DisplayPreferencesId" = $1 ORDER BY "Order" NULLS FIRST, "Id" NULLS FIRST
+DELETE FROM "HomeSection" WHERE "DisplayPreferencesId" = $1
+INSERT INTO "HomeSection" ("DisplayPreferencesId", "Order", "Type") VALUES ($1, $2, $3)
+INSERT INTO "FerrofinLiveTvListingProviders" ("Id","Type","Path","Data") VALUES ($1,$2,$3,$4) ON CONFLICT("Id") DO UPDATE SET "Type"=excluded."Type","Path"=excluded."Path","Data"=excluded."Data"
+SELECT "Id", "Url", "Type", "Data" FROM "FerrofinLiveTvTunerHosts" ORDER BY "Id" NULLS FIRST
+SELECT "Id", "Type", "Path" FROM "FerrofinLiveTvListingProviders" ORDER BY "Id" NULLS FIRST
+DELETE FROM "FerrofinLiveTvTunerHosts"
+INSERT INTO "FerrofinLiveTvTunerHosts" ("Id","Url","Type","Data") VALUES ($1,$2,$3,$4) ON CONFLICT("Id") DO UPDATE SET "Url"=excluded."Url","Type"=excluded."Type","Data"=excluded."Data"
+SELECT "Id", "Path", "Data" FROM "BaseItems" WHERE "Type" = $1
+DELETE FROM "FerrofinMeta" WHERE "Key" = $1
+SELECT "Value" FROM "FerrofinMeta" WHERE "Key" = $1 LIMIT 1
+SELECT 1
+
+# crates/ferrofin-db/src/presentation_key.rs
+UPDATE "BaseItems" SET "PresentationUniqueKey" = $1 WHERE "Id" = $2
+
+# crates/ferrofin-livetv/src/dvr_repository.rs
+INSERT INTO "FerrofinLiveTvTimers" ("Id","ChannelId","ProgramId","SeriesTimerId","Name","StartDate","EndDate","Status", "PrePaddingSeconds","PostPaddingSeconds","Data","IsManual") VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT("Id") DO UPDATE SET "ChannelId"=excluded."ChannelId","ProgramId"=excluded."ProgramId", "SeriesTimerId"=excluded."SeriesTimerId","Name"=excluded."Name", "StartDate"=excluded."StartDate","EndDate"=excluded."EndDate", "Status"=excluded."Status","Data"=excluded."Data", "IsManual"=CASE WHEN ("FerrofinLiveTvTimers"."IsManual") IS NULL OR (excluded."IsManual") IS NULL THEN NULL ELSE GREATEST("FerrofinLiveTvTimers"."IsManual", excluded."IsManual") END
+UPDATE "FerrofinLiveTvTimers" SET "ChannelId"=$2,"ProgramId"=$3,"SeriesTimerId"=$4,"Name"=$5, "StartDate"=$6,"EndDate"=$7,"Status"=$8,"Data"=$9 WHERE "Id"=$1 AND "Status" <> 'Cancelled'
+SELECT "IsManual" FROM "FerrofinLiveTvTimers" WHERE "Id" = $1
+SELECT "Data","ExternalId","SeriesId" FROM "FerrofinLiveTvSeriesTimers" WHERE "Id" = $1
+SELECT "Id","Data","SeriesId" FROM "FerrofinLiveTvSeriesTimers" ORDER BY "FerrofinSeq" NULLS FIRST
+SELECT "Id","Name","SeriesId" FROM "FerrofinLiveTvSeriesTimers" WHERE "SeriesId" IS NOT NULL ORDER BY "FerrofinSeq" NULLS FIRST
+INSERT INTO "FerrofinLiveTvSeriesTimers" ("Id","ChannelId","ProgramId","Name","Data","ExternalId","SeriesId") VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT("Id") DO UPDATE SET "ChannelId"=excluded."ChannelId","ProgramId"=excluded."ProgramId", "Name"=excluded."Name","Data"=excluded."Data", "ExternalId"=excluded."ExternalId","SeriesId"=excluded."SeriesId"
+SELECT "Id" FROM "FerrofinLiveTvTimers" WHERE "SeriesTimerId" = $1
+SELECT "Id","Data" FROM "FerrofinLiveTvTimers" WHERE "SeriesTimerId" = $1 AND "ChannelId" = $2 AND "StartDate" = $3 AND "Status" <> 'Completed' ORDER BY "FerrofinSeq" NULLS FIRST
+UPDATE "FerrofinLiveTvTimers" SET "Id" = $1, "Data" = $2 WHERE "Id" = $3
+SELECT "Id","Data" FROM "FerrofinLiveTvTimers" WHERE "ProgramId" IS NOT NULL AND (lower("ProgramId" COLLATE "C") = lower($1 COLLATE "C") OR lower("ProgramId" COLLATE "C") = lower($2 COLLATE "C")) ORDER BY "FerrofinSeq" NULLS FIRST
+SELECT "Id","Data" FROM "FerrofinLiveTvTimers" WHERE "Status" <> 'Completed' AND lower("ProgramId" COLLATE "C") IN (SELECT lower(value COLLATE "C") FROM unnest($1::text[] COLLATE "C") AS json_each(value)) ORDER BY "StartDate" NULLS FIRST, "FerrofinSeq" NULLS FIRST
+INSERT INTO "FerrofinLiveTvRecordings" ("Id","ChannelId","TimerId","SeriesTimerId","Name","Overview","StartDate","EndDate", "Status","Path","DateCreated","EpisodeTitle","ProductionYear","SeasonNumber", "EpisodeNumber","ProgramId","ExternalProgramId","PrePaddingSeconds", "PostPaddingSeconds","IsMovie","IsSeries","IsNews","IsKids","IsSports","IsLive", "IsRepeat","IsPremiere") VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21, $22,$23,$24,$25,$26,$27)
+UPDATE "FerrofinLiveTvRecordings" SET "Status" = $2, "Path" = $3 WHERE "Id" = $1
+DELETE FROM "FerrofinLiveTvRecordings" WHERE "Id" = $1
+DELETE FROM "FerrofinLiveTvRecordings" WHERE "TimerId" = $1
+DELETE FROM "FerrofinLiveTvRecordings" WHERE "Status" <> 'InProgress' AND ("Path" = $1 OR substr("Path", 1, length($2)) = $2)
+
+# crates/ferrofin-livetv/src/guide_repository.rs
+SELECT "Id","TvgId","ExternalId","Name","Number","ChannelType","DateCreated" FROM "FerrofinLiveTvChannels" WHERE "Id" = $1
+SELECT ud."ItemId", ud."IsFavorite", ud."Rating" FROM "UserData" ud JOIN "FerrofinLiveTvChannels" c ON c."Id" = ud."ItemId" WHERE ud."UserId" = $1 AND ud."CustomDataKey" = lower(ud."ItemId" COLLATE "C")
+SELECT ud."ItemId", ud."Likes", ud."IsFavorite", ud."PlayCount" FROM "UserData" ud JOIN "FerrofinLiveTvChannels" c ON c."Id" = ud."ItemId" WHERE ud."UserId" = $1 AND ud."CustomDataKey" = lower(ud."ItemId" COLLATE "C")
+SELECT "Id","TvgId","Name","Number","ExternalId" FROM "FerrofinLiveTvChannels" WHERE lower("TunerHostId" COLLATE "C") = lower($1 COLLATE "C") ORDER BY "SortIndex" NULLS FIRST, "Name" NULLS FIRST
+SELECT "Id" FROM "FerrofinLiveTvChannels"
+SELECT "Id" FROM "FerrofinLiveTvPrograms"
+SELECT "Id" FROM "FerrofinLiveTvPrograms" WHERE "ChannelId" = $1
+UPDATE "FerrofinLiveTvListingProviders" SET "Id" = $1 WHERE "Id" = $2
+INSERT INTO "FerrofinLiveTvListingProviders" ("Id","Type","Path","Data") VALUES ($1,$2,$3,$4) ON CONFLICT("Id") DO UPDATE SET "Type"=excluded."Type","Path"=excluded."Path","Data"=excluded."Data"
+UPDATE "FerrofinLiveTvTunerHosts" SET "Id" = $1 WHERE "Id" = $2
+UPDATE "FerrofinLiveTvChannels" SET "TunerHostId" = $1 WHERE "TunerHostId" = $2
+INSERT INTO "FerrofinLiveTvTunerHosts" ("Id","Url","Type","Data") VALUES ($1,$2,$3,$4) ON CONFLICT("Id") DO UPDATE SET "Url"=excluded."Url","Type"=excluded."Type","Data"=excluded."Data"
+SELECT "ExternalId" FROM "FerrofinLiveTvChannels" WHERE "Id" = $1
+SELECT EXISTS(SELECT 1 FROM "FerrofinLiveTvTunerHosts")
+SELECT "StreamUrl","TunerHostId","ExternalId","IsHd","VideoCodec","AudioCodec" FROM "FerrofinLiveTvChannels" WHERE "Id" = $1
+
+# crates/ferrofin-livetv/src/manager.rs
+DELETE FROM "FerrofinLiveTvTimers" WHERE "Id" = $1
+SELECT "Id", "Data" FROM "FerrofinLiveTvTunerHosts" ORDER BY "FerrofinSeq" NULLS FIRST
+DELETE FROM "FerrofinLiveTvTunerHosts" WHERE lower("Id" COLLATE "C") = lower($1 COLLATE "C")
+SELECT "Id", "Data" FROM "FerrofinLiveTvListingProviders" ORDER BY "FerrofinSeq" NULLS FIRST
+DELETE FROM "FerrofinLiveTvListingProviders" WHERE lower("Id" COLLATE "C") = lower($1 COLLATE "C")
+SELECT "Id", "Data" FROM "FerrofinLiveTvTimers" WHERE "Status" <> 'Completed' ORDER BY "StartDate" NULLS FIRST, "FerrofinSeq" NULLS FIRST
+SELECT "Data" FROM "FerrofinLiveTvTimers" WHERE "Id" = $1
+SELECT "Data" FROM "FerrofinLiveTvSeriesTimers" WHERE "Id" = $1
+DELETE FROM "FerrofinLiveTvSeriesTimers" WHERE "Id" = $1
+SELECT "Id", "Data" FROM "FerrofinLiveTvTimers" ORDER BY "StartDate" NULLS FIRST, "FerrofinSeq" NULLS FIRST
+SELECT "Id", "Data" FROM "FerrofinLiveTvSeriesTimers" ORDER BY "FerrofinSeq" NULLS FIRST
+DELETE FROM "FerrofinLiveTvTimers" WHERE "Id" = $1 AND "Status" <> 'Cancelled'

@@ -13,6 +13,7 @@ use std::sync::{Arc, OnceLock};
 
 use anyhow::Context as _;
 use ferrofin_db::Database;
+use ferrofin_db::postgres::DEFAULT_PORT;
 use ferrofin_mediaencoding::encoder::{
     EncoderValidator, FfmpegVersion, bsf_option_probe, filter_option_probe,
 };
@@ -30,7 +31,7 @@ use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
 
-use crate::config::Config;
+use crate::config::{Config, DatabaseBackend};
 use crate::log_lines::RecordLines;
 
 /// The OTLP tracer provider, kept alive for its background batch exporter and so
@@ -531,16 +532,18 @@ pub fn check_application_paths(config: &Config) -> anyhow::Result<()> {
         .context("the server's directories failed their startup check")
 }
 
-/// Opens the SQLite database at `{data_dir}/ferrofin.db` and applies migrations.
+/// Opens the database and applies migrations: the SQLite file
+/// `{data_dir}/ferrofin.db`, or the PostgreSQL one the `[database]` settings
+/// name.
 ///
-/// Creates the data directory (and the DB file) if missing, then runs all
+/// Creates the data directory (and SQLite's file) if missing, then runs all
 /// pending migrations to bring the schema to head. Mirrors the
 /// `JellyfinDbContext` migrate-on-startup step.
 ///
 /// # Errors
 ///
-/// Returns an error if the data directory cannot be created, the pool cannot be
-/// opened, or a migration fails.
+/// Returns an error if the data directory cannot be created, the database cannot
+/// be opened, or a migration fails.
 pub async fn open_database(config: &Config) -> anyhow::Result<Database> {
     std::fs::create_dir_all(&config.data_dir).with_context(|| {
         format!(
@@ -549,10 +552,18 @@ pub async fn open_database(config: &Config) -> anyhow::Result<Database> {
         )
     })?;
 
-    let url = config.database_url();
-    let db = Database::connect_tuned(&url, config.db_pool, config.db_statement_cache)
-        .await
-        .with_context(|| format!("failed to open database `{url}`"))?;
+    let (pool, cache) = (config.db_pool, config.db_statement_cache);
+    let db = match config.database.backend {
+        DatabaseBackend::Sqlite => {
+            let url = config.database_url();
+            Database::connect_tuned(&url, pool, cache)
+                .await
+                .with_context(|| format!("failed to open database `{url}`"))?
+        }
+        DatabaseBackend::Postgres => {
+            Database::connect_postgres(&config.database.postgres()?, pool, cache).await?
+        }
+    };
     // Also writes the `{Type}-{Name}` key onto every keyless by-name row
     // (`ferrofin_db::presentation_key::backfill_by_name_presentation_keys`).
     db.run_migrations()
@@ -588,9 +599,42 @@ pub async fn open_database(config: &Config) -> anyhow::Result<Database> {
     if repaired > 0 {
         tracing::info!(items = repaired, "backfilled missing sort names");
     }
-    tracing::info!(database = %config.database_path().display(), "database ready");
+    match config.database.backend {
+        DatabaseBackend::Sqlite => {
+            tracing::info!(database = %config.database_path().display(), "database ready");
+        }
+        // The server answered to them, so none is a connection URL pasted into
+        // the wrong setting, which would hold the password.
+        DatabaseBackend::Postgres => tracing::info!(
+            host = config.database.host,
+            port = config.database.port.unwrap_or(DEFAULT_PORT),
+            database = config.database.name,
+            "database ready"
+        ),
+    }
+    crate::last_backend::record(config);
     spawn_pool_sampler(&db);
+    if db.backend() == ferrofin_db::sql::Backend::Postgres {
+        spawn_search_index(&db);
+    }
     Ok(db)
+}
+
+/// Makes the index that search reads on PostgreSQL ([`Database::build_search_index`]) while
+/// the start goes on. The task ends with the pools of its server lifetime.
+fn spawn_search_index(db: &Database) {
+    let db = db.clone();
+    let build = async move {
+        if let Err(error) = db.build_search_index().await {
+            tracing::warn!(
+                %error,
+                "could not make the index that search reads on PostgreSQL; search works without \
+                 it, and the next start tries again"
+            );
+        }
+    };
+    let span = tracing::info_span!(parent: None, "search_index", trigger = "startup");
+    tokio::spawn(tracing::Instrument::instrument(build, span));
 }
 
 /// Samples the connection pool every 5 s at `debug` level (`RUST_LOG=
@@ -2117,6 +2161,29 @@ mod tests {
             .expect("database opens and migrates");
         assert!(data_dir.exists(), "data dir created");
         assert!(cfg.database_path().exists(), "sqlite file created");
+    }
+
+    /// With `postgres` the server looks there, and creates no SQLite file when it
+    /// finds none.
+    #[tokio::test]
+    async fn open_database_does_not_fall_back_to_sqlite() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = config_with_ffmpeg(None);
+        cfg.data_dir = tmp.path().to_owned();
+        cfg.database.backend = DatabaseBackend::Postgres;
+        cfg.database.host = Some("127.0.0.1".to_owned());
+        cfg.database.port = Some(1); // nobody listens
+        let error = open_database(&cfg).await.expect_err("no server");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("cannot use the PostgreSQL database"),
+            "{message}"
+        );
+        assert!(!cfg.database_path().exists());
+        assert!(
+            !crate::last_backend::marker(&cfg).exists(),
+            "it did not run there"
+        );
     }
 
     /// Writes an executable fake `ffmpeg`-family shell script at `dir/name` that

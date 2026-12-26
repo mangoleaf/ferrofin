@@ -468,8 +468,8 @@ fn embedded_sidecar(state: &EncodingJobInfo) -> Option<&MediaStream> {
 
 /// The output options that trim an embedded external subtitle to the start
 /// of a seeked stream, for the embedded track (`s:0`). `None` when the media
-/// file is not seeked (`seeked`: its `-ss` is past 0), the subtitle is not an
-/// external track embedded into the output, or the job copies timestamps.
+/// file is not seeked (`seek_ticks`, its `-ss`, is 0) or the subtitle is not an
+/// external track embedded into the output.
 ///
 /// Divergence, a Jellyfin bug not ported (gl-930): `GetInputArgument` seeks
 /// the sidecar with the media file's `-ss`, and a subtitle file's seek lands
@@ -516,30 +516,49 @@ fn embedded_sidecar(state: &EncodingJobInfo) -> Option<&MediaStream> {
 /// timestamps) and start it at 0 instead of dropping it; its time on the
 /// output clock follows the clock gl-1214 decides.
 ///
-/// A job that copies timestamps (`-copyts -avoid_negative_ts disabled`) keeps
-/// the source's clock, on which nothing before the seek is negative and no
-/// stream moves (measured: the drop changes nothing there). The stream routes
-/// do not bind `copyTimestamps` yet (gl-1040), so no job does today.
+/// A job that copies timestamps (`-copyts`) counts from the source's start, so
+/// there the cut is at the seek instead of 0 (9.0.2, from 9 s past a cue at
+/// 3.5-8 s: uncut, no stream moved, but MP4 showed the cue that was over until
+/// the next one at 10.5 s, and every earlier display set of a bitmap sidecar
+/// came ahead of the first picture). Beside a bitmap sidecar on absolute
+/// timestamps ([`starts_at_zero`](super::helper::starts_at_zero)) the cut comes
+/// early by the media file's own start time, which the server does not store.
+/// TODO(gl-1221): before 5.0 a bitmap sidecar's earlier display sets stay
+/// there, since `-copypriorss` counts from that input's own seek, which it does
+/// not have.
 #[must_use]
 pub fn embedded_sidecar_trim_arguments(
     state: &EncodingJobInfo,
-    seeked: bool,
+    seek_ticks: i64,
     ffmpeg_version: Option<FfmpegVersion>,
-) -> Option<&'static str> {
-    if !seeked
-        || embedded_sidecar(state).is_none()
-        || state.copies_timestamps()
-        || state.trimmed_subtitle_path.is_some()
+) -> Option<String> {
+    if seek_ticks <= 0 || embedded_sidecar(state).is_none() || state.trimmed_subtitle_path.is_some()
     {
         return None;
     }
+    // The start in each filter's own spelling, and what `setts` takes off a time.
+    let (start, setts_start, less_start) = if state.copies_timestamps() {
+        #[allow(clippy::cast_precision_loss, reason = "tick → seconds, f64 is fine")]
+        let seconds = seek_ticks as f64 / 10_000_000.0;
+        (
+            format!("{seconds:.3}/tb"),
+            format!("{seconds:.3}/TB"),
+            format!("-{seconds:.3}/TB"),
+        )
+    } else {
+        ("0".to_owned(), "0".to_owned(), String::new())
+    };
     let at_least = |minimum| ffmpeg_version.is_some_and(|version| version >= minimum);
     Some(if at_least(MIN_FFMPEG_SETTS_DURATION) {
-        "-bsf:s:0 noise=drop='lt(pts\\,0)*lte(pts+duration\\,0)',setts=pts='max(PTS\\,0)':dts='max(DTS\\,0)':duration='DURATION+min(PTS\\,0)'"
+        format!(
+            "-bsf:s:0 noise=drop='lt(pts\\,{start})*lte(pts+duration\\,{start})',\
+             setts=pts='max(PTS\\,{setts_start})':dts='max(DTS\\,{setts_start})':\
+             duration='DURATION+min(PTS{less_start}\\,0)'"
+        )
     } else if at_least(MIN_FFMPEG_NOISE_BSF_DROP) {
-        "-bsf:s:0 noise=drop='lt(pts\\,0)'"
+        format!("-bsf:s:0 noise=drop='lt(pts\\,{start})'")
     } else {
-        "-copypriorss:s:0 0"
+        "-copypriorss:s:0 0".to_owned()
     })
 }
 
@@ -571,7 +590,6 @@ pub fn embedded_sidecar_needs_trimmed_copy(
 ) -> bool {
     seeked
         && embedded_sidecar(state).is_some_and(MediaStream::is_text_subtitle_stream)
-        && !state.copies_timestamps()
         && ffmpeg_version.is_none_or(|version| version < MIN_FFMPEG_SETTS_DURATION)
 }
 
@@ -1349,28 +1367,54 @@ mod tests {
         #[case] expected: Option<&str>,
     ) {
         let state = embed_state(sub, method);
+        let seek_ticks = if seeked { DEFAULT_SEEK_TICKS } else { 0 };
         let version = version.map(|(major, minor)| FfmpegVersion::new(major, minor));
         assert_eq!(
-            embedded_sidecar_trim_arguments(&state, seeked, version),
+            embedded_sidecar_trim_arguments(&state, seek_ticks, version).as_deref(),
             expected
         );
     }
 
-    /// Copied timestamps keep the source's clock, so nothing is dropped; they
-    /// count only with a known runtime, as the planner's `-copyts` does.
+    /// Copied timestamps count from the source's start, so the sidecar is cut
+    /// at the seek there. They count only with a known runtime and in a
+    /// progressive job, as the planner's `-copyts` does.
     #[rstest]
-    #[case::copied(Some(6_000_000_000), None)]
-    #[case::unknown_runtime(None, Some(FILTER_EVENTS))]
-    fn copied_timestamps_keep_the_sidecar_cues(
+    #[case::copied(
+        Some(6_000_000_000),
+        TranscodingJobType::Progressive,
+        (9, 0),
+        "-bsf:s:0 noise=drop='lt(pts\\,9.250/tb)*lte(pts+duration\\,9.250/tb)',\
+         setts=pts='max(PTS\\,9.250/TB)':dts='max(DTS\\,9.250/TB)':\
+         duration='DURATION+min(PTS-9.250/TB\\,0)'"
+    )]
+    #[case::copied_on_5_0(
+        Some(6_000_000_000),
+        TranscodingJobType::Progressive,
+        (5, 0),
+        "-bsf:s:0 noise=drop='lt(pts\\,9.250/tb)'"
+    )]
+    #[case::copied_before_5_0(
+        Some(6_000_000_000),
+        TranscodingJobType::Progressive,
+        (4, 4),
+        COPY_PRIOR
+    )]
+    #[case::unknown_runtime(None, TranscodingJobType::Progressive, (9, 0), FILTER_EVENTS)]
+    #[case::segment(Some(6_000_000_000), TranscodingJobType::Hls, (9, 0), FILTER_EVENTS)]
+    fn copied_timestamps_cut_the_sidecar_at_the_seek(
         #[case] run_time_ticks: Option<i64>,
-        #[case] expected: Option<&str>,
+        #[case] transcoding_type: TranscodingJobType,
+        #[case] version: (i32, i32),
+        #[case] expected: &str,
     ) {
         let mut state = embed_state(Some(subtitle(true)), SubtitleDeliveryMethod::Embed);
         state.base_request.copy_timestamps = true;
         state.run_time_ticks = run_time_ticks;
+        state.transcoding_type = transcoding_type;
+        let version = Some(FfmpegVersion::new(version.0, version.1));
         assert_eq!(
-            embedded_sidecar_trim_arguments(&state, true, Some(FfmpegVersion::new(9, 0))),
-            expected
+            embedded_sidecar_trim_arguments(&state, 92_500_000, version).as_deref(),
+            Some(expected)
         );
     }
 
@@ -1388,8 +1432,7 @@ mod tests {
     /// (gl-1199): the output trim there drops the cue on screen at the start,
     /// and before 5.0 shifts every stream for a converted track. Not from 5.1,
     /// whose trim cuts as `FilterEvents` does; not without a seek, for a track
-    /// in the media file, a bitmap sidecar, another delivery method, or a job
-    /// that copies timestamps.
+    /// in the media file, a bitmap sidecar or another delivery method.
     #[rstest]
     #[case::on_5_0(true, Some(subtitle(true)), SubtitleDeliveryMethod::Embed, Some((5, 0)), true)]
     #[case::before_5_0(true, Some(subtitle(true)), SubtitleDeliveryMethod::Embed, Some((4, 4)), true)]
@@ -1440,16 +1483,6 @@ mod tests {
         );
     }
 
-    /// Nor does a job copying timestamps get the copy: its clock keeps the
-    /// cues before the start positive.
-    #[test]
-    fn copied_timestamps_read_the_sidecar_itself() {
-        let mut state = embed_state(Some(subtitle(true)), SubtitleDeliveryMethod::Embed);
-        state.base_request.copy_timestamps = true;
-        state.run_time_ticks = Some(6_000_000_000);
-        assert!(!embedded_sidecar_needs_trimmed_copy(&state, true, None));
-    }
-
     /// The copy the server cut starts at the start, so the output trim adds
     /// nothing for it.
     #[rstest]
@@ -1460,6 +1493,9 @@ mod tests {
         let mut state = embed_state(Some(subtitle(true)), SubtitleDeliveryMethod::Embed);
         state.trimmed_subtitle_path = Some("/cache/transcodes/abc-stream.90000000.srt".into());
         let version = version.map(|(major, minor)| FfmpegVersion::new(major, minor));
-        assert_eq!(embedded_sidecar_trim_arguments(&state, true, version), None);
+        assert_eq!(
+            embedded_sidecar_trim_arguments(&state, DEFAULT_SEEK_TICKS, version),
+            None
+        );
     }
 }

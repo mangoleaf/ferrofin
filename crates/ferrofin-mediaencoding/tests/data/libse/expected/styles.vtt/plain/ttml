@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="utf-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttp="http://www.w3.org/ns/ttml#parameter" ttp:timeBase="media" xmlns:tts="http://www.w3.org/ns/ttml#styling" xml:lang="en" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+  <head>
+    <metadata>
+      <ttm:title></ttm:title>
+    </metadata>
+    <styling>
+      <style xml:id="s0" tts:backgroundColor="black" tts:fontStyle="normal" tts:fontSize="16px" tts:fontFamily="sansSerif" tts:color="white" />
+    </styling>
+    <layout>
+      <region tts:extent="80% 40%" tts:origin="10% 10%" tts:displayAlign="before" tts:textAlign="start" xml:id="topLeft" />
+      <region tts:extent="80% 40%" tts:origin="10% 30%" tts:displayAlign="center" tts:textAlign="start" xml:id="centerLeft" />
+      <region tts:extent="80% 40%" tts:origin="10% 50%" tts:displayAlign="after" tts:textAlign="start" xml:id="bottomLeft" />
+      <region tts:extent="80% 40%" tts:origin="10% 10%" tts:displayAlign="before" tts:textAlign="center" xml:id="topCenter" />
+      <region tts:extent="80% 40%" tts:origin="10% 30%" tts:displayAlign="center" tts:textAlign="center" xml:id="centerCenter" />
+      <region tts:extent="80% 40%" tts:origin="10% 50%" tts:displayAlign="after" tts:textAlign="center" xml:id="bottomCenter" />
+      <region tts:extent="80% 40%" tts:origin="10% 10%" tts:displayAlign="before" tts:textAlign="end" xml:id="topRight" />
+      <region tts:extent="80% 40%" tts:origin="10% 30%" tts:displayAlign="center" tts:textAlign="end" xml:id="centerRight" />
+      <region tts:extent="80% 40%" tts:origin="10% 50%" tts:displayAlign="after" tts:textAlign="end" xml:id="bottomRight" />
+    </layout>
+  </head>
+  <body style="s0">
+    <div>
+      <p begin="1.0s" xml:id="p0" end="2.0s">c.fromnotefromnote/c</p>
+      <p begin="3.0s" xml:id="p1" end="4.0s">c.hex8hex8/c</p>
+      <p begin="5.0s" xml:id="p2" end="6.0s">c.familiesfamilies/c</p>
+      <p begin="7.0s" xml:id="p3" end="8.0s">c.ghostghost/c</p>
+      <p begin="9.0s" xml:id="p4" end="10.0s">c.multimulti/c</p>
+      <p begin="11.0s" xml:id="p5" end="12.0s">c.CaseCase/c</p>
+      <p begin="13.0s" xml:id="p6" end="14.0s">c.casecase/c</p>
+      <p begin="15.0s" xml:id="p7" end="16.0s">c.a.ba.b/c</p>
+      <p begin="17.0s" xml:id="p8" end="18.0s">c.under_score-dash#hashunder_score-dash#hash/c</p>
+      <p begin="19.0s" xml:id="p9" end="20.0s">c.digit٣digit٣/c</p>
+      <p begin="21.0s" xml:id="p10" end="22.0s">c.firstfirst/c</p>
+      <p begin="23.0s" xml:id="p11" end="24.0s">c.secondsecond/c</p>
+      <p begin="25.0s" xml:id="p12" end="26.0s">c.blankblank/c</p>
+      <p begin="27.0s" xml:id="p13" end="28.0s">c.quotedquoted/c</p>
+      <p begin="29.0s" xml:id="p14" end="30.0s">c.unclosedunclosed/c</p>
+      <p begin="31.0s" xml:id="p15" end="32.0s">c.strikestrike/c</p>
+      <p begin="33.0s" xml:id="p16" end="34.0s">c.shadownegativeshadownegative/c</p>
+      <p begin="35.0s" xml:id="p17" end="36.0s">c.bbold, or the b rule/c</p>
+      <p begin="37.0s" xml:id="p18" end="38.0s">In: c.namednamed/c</p>
+      <p begin="39.0s" xml:id="p19" end="40.0s">In: c.hex8hex8/c</p>
+      <p begin="41.0s" xml:id="p20" end="42.0s">In: c.rgbargba/c</p>
+      <p begin="43.0s" xml:id="p21" end="44.0s">In: c.numbernumber/c</p>
+      <p begin="45.0s" xml:id="p22" end="46.0s">In: c.twicetwice/c</p>
+      <p begin="47.0s" xml:id="p23" end="48.0s">In: c.badcolorbadcolor/c</p>
+      <p begin="49.0s" xml:id="p24" end="50.0s">In: c.bgbg/c</p>
+      <p begin="51.0s" xml:id="p25" end="52.0s">In: c.bghalfbghalf/c</p>
+      <p begin="53.0s" xml:id="p26" end="54.0s">In: c.bgclearbgclear/c</p>
+      <p begin="55.0s" xml:id="p27" end="56.0s">In: c.familiesfamilies/c</p>
+      <p begin="57.0s" xml:id="p28" end="58.0s">In: c.uprightupright/c</p>
+      <p begin="59.0s" xml:id="p29" end="60.0s">In: c.regularregular/c</p>
+      <p begin="61.0s" xml:id="p30" end="62.0s">In: c.shadowshadow/c</p>
+      <p begin="63.0s" xml:id="p31" end="64.0s">In: c.shadownegativeshadownegative/c</p>
+      <p begin="65.0s" xml:id="p32" end="66.0s">In: c.shadowunitshadowunit/c</p>
+      <p begin="67.0s" xml:id="p33" end="68.0s">In: c.shadowfourshadowfour/c</p>
+      <p begin="69.0s" xml:id="p34" end="70.0s">In: c.underunder/c</p>
+      <p begin="71.0s" xml:id="p35" end="72.0s">In: c.strikestrike/c</p>
+      <p begin="73.0s" xml:id="p36" end="74.0s">In: c.sizesize/c</p>
+      <p begin="75.0s" xml:id="p37" end="76.0s">In: c.multimulti/c</p>
+      <p begin="77.0s" xml:id="p38" end="78.0s">In: c.casecase/c</p>
+      <p begin="79.0s" xml:id="p39" end="80.0s">In: c.blankblank/c</p>
+      <p begin="81.0s" xml:id="p40" end="82.0s">In: c.quotedquoted/c</p>
+      <p begin="83.0s" xml:id="p41" end="84.0s">In: c.nbspnbsp/c</p>
+    </div>
+  </body>
+</tt>

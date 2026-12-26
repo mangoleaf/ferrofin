@@ -27,6 +27,13 @@
 #      Debian package's four directories (lib.sh RT_DEBIAN_*), for which the export is run with --layout debian,
 #      its config/ moved out to a directory of its own, as an operator moves it (stage_export.sh), and each
 #      directory mounted and named in its JELLYFIN_*_DIR variable (run.sh)
+#   9. how it goes through PostgreSQL, when it does (its name then ends in -postgres or -postgres-steps); a route
+#      without this field stays on SQLite. direct: once Ferrofin has adopted and scanned the copy on SQLite, its
+#      database is copied to a PostgreSQL server of the route's own (`database copy --to postgres`), everything
+#      after that runs there, and the export reads it from there, with the SQLite file it no longer uses still in
+#      the data directory; the native route's Ferrofin starts on PostgreSQL at once. steps: the same, but the
+#      database is copied back (`database copy --to sqlite`) and started on once before the export, which reads the
+#      SQLite file (stage_postgres.sh)
 # Every route returns to the same Jellyfin release (rt_jellyfin_image): a route whose Ferrofin runs elsewhere than
 # Jellyfin is one whose stored paths the export must rewrite.
 # shellcheck disable=SC2034  # read by run.sh
@@ -53,4 +60,7 @@ ROUNDTRIP_ROUTES=(
   "10.11.11-messy|jellyfin-10.11.11-messy|10.11.11|oracle/first-start-12.4/jellyfin-10.11.11|/data|-|messy|docker"
   "12.4-messy|jellyfin-12.4-messy|12.2.0|jellyfin-12.4-from-123|/data|-|messy|docker"
   "10.11.11-scale|jellyfin-10.11.11-scale|10.11.11|oracle/first-start-12.4/jellyfin-10.11.11|/data|-|scale|docker"
+  "10.11.11-postgres|jellyfin-10.11.11|10.11.11|oracle/first-start-12.4/jellyfin-10.11.11|/data|-|path|docker|direct"
+  "10.11.11-postgres-steps|jellyfin-10.11.11|10.11.11|oracle/first-start-12.4/jellyfin-10.11.11|/data|-|path|docker|steps"
+  "native-postgres|-|-|jellyfin-12.4-fresh|/data|-|native|docker|direct"
 )

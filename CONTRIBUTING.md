@@ -34,6 +34,7 @@ ffmpeg/ffprobe are auto-discovered on `$PATH`; without them only transcoding is 
 cargo fmt --all --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo nextest run --workspace          # + cargo test --workspace --doc for doctests
+scripts/postgres-suite.py --workspace  # the same tests on PostgreSQL; needs a server (below)
 cargo deny --locked check              # advisories, licenses, bans, sources (deny.toml)
 cargo deny --manifest-path examples/wasm-hello/Cargo.toml --locked check   # the same for the WASM guest
 cargo machete apps crates              # declared but unused dependencies
@@ -171,6 +172,38 @@ source in its total; the regex leaves only the crate's own files. It also drops
 `ferrofin-api`'s `src/test_support.rs`, the test doubles that crate compiles in for its
 tests: scaffolding, not code under test, so it never counts toward the 80%.
 
+For `ferrofin-db` CI adds a second run, of its PostgreSQL tests against a server, and
+gates the two together. To do the same here, start one and name it in
+`FERROFIN_TEST_DATABASE_URL`; `scripts/coverage-gate.sh rest` then measures it as CI does,
+with the other crates of that shard.
+
+CI also runs what `cargo nextest run --workspace` runs on PostgreSQL. To do the same for
+one crate (`--workspace` takes all, and a test's name narrows it down):
+
+```bash
+docker run -d --name ferrofin-pg --memory 1g -p 127.0.0.1:15432:5432 \
+  -e POSTGRES_PASSWORD=test postgres:17-alpine -c max_connections=300 -c fsync=off
+FERROFIN_TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:15432/postgres \
+  scripts/postgres-suite.py -p ferrofin-core
+```
+
+With the variable set, `test_db()`, `file_db()` and the tests' servers open PostgreSQL, so
+set it for one command and do not export it: a plain `cargo nextest run` would fail in the
+tests of SQLite. The script ignores the result of those, which `ci/postgres-sqlite-only.txt`
+names, and fails for any other test that fails. Only a test of SQLite itself that the variable
+still moves to PostgreSQL (a query plan, a start-up repair that PostgreSQL skips) goes on that
+list, with its reason.
+
+A test that cannot run without a server lives in a test binary named `postgres*` or in a
+module named `postgres`: by that name the script counts them, and the coverage run picks
+`ferrofin-db`'s. In an ordinary run it passes without testing anything.
+
+SQL that is put together at run time is checked when a test runs it on SQLite. A debug build
+panics when one of the server's has no PostgreSQL text ("no PostgreSQL text for …"). With
+`FERROFIN_STATEMENT_LOG` naming a directory it also logs each statement there, and CI has
+PostgreSQL prepare all of them with the types they bound and read.
+`crates/ferrofin-db/tests/postgres_texts/run_time.rs` says how to do that here.
+
 Gate each crate on its own; don't pass multiple `-p` flags to one run (that
 checks the merged total and lets a weak crate hide behind a strong one).
 
@@ -221,18 +254,63 @@ migration lock is a no-op. Only SQLite's own file locks apply. Write for that:
   until its pod goes.
 - **Keep write transactions short.** The other version waits 30 seconds for the write lock (the
   busy timeout), then its request fails.
-- **A repair's transaction that reads before it writes takes the lock first**
-  (`begin_with("BEGIN IMMEDIATE")`). A deferred one fails at once with `SQLITE_BUSY_SNAPSHOT`
-  if the previous version commits in between, whatever the busy timeout, and fails the boot.
+- **Every write transaction takes the lock first** (`db.writer().begin_write()`; a test refuses
+  `begin()` on the writer). A deferred one that reads before it writes fails at once with
+  `SQLITE_BUSY_SNAPSHOT` if the previous version commits in between, whatever the busy timeout, and
+  fails the boot.
 - **Never answer this with a refusal or a process-long lock.** With `maxUnavailable: 0` the old
   pod stays until the new one is ready, so a new pod that waits for the old one to leave never
   starts. Boot-time safety checks need a fallback that cannot wedge a rollout, plus a warning.
+- **A repair works on both databases**, or the pull request says why its data cannot exist on
+  PostgreSQL. In `adoption_repairs.rs` that is `once` for one that runs on both, and
+  `once_on_sqlite` for one that only leaves its marker on PostgreSQL. When one of those fails or
+  stops short, it ends the start or clears `converted` in `state.rs`: `database copy` takes a
+  database only once a start of the same release has got through them all.
+- **A repair added after v1.7.0 runs on both databases**: PostgreSQL restores a backup that any
+  release from v1.7.0 on made on SQLite, so rows from before the repair get there.
 - **Say so in the pull request's [upgrade note](#upgrade-notes)** when a migration or repair is
   heavy, or when rows written during the overlap stay wrong, so Kubernetes users know to
   [stop the old pod first](docs/UPGRADING.md#kubernetes-stop-the-old-pod-first-for-heavy-migrations).
 
 Nothing tests two versions running against one database at the same time, so a review is the
 only check on this.
+
+### Both databases: every schema change is two files
+
+SQLite migrations are in `crates/ferrofin-db/migrations/`, PostgreSQL ones in
+`migrations-postgres/` beside it. The PostgreSQL chain starts with `0064_baseline.sql`, which
+creates what the SQLite chain up to `0064` leaves. From there on:
+
+- **A migration has a file of the same number in both** (`tests/migration_versions.rs`). Where
+  one database needs no change, its file is a comment that says why. A PostgreSQL file without
+  SQL is also listed in the test with its reason. Where the SQLite file calls a Rust function
+  (`ferrofin_sort_name`, …) or a Rust step follows it, do that work in Rust from
+  `postgres::schema::migrate`.
+- **Both leave the same schema.** `tests/postgres_schema.rs` compares them, and has lists for the
+  differences below. On PostgreSQL:
+  - a column has the type of the Rust field that reads it: `i64` is `BIGINT`, `i32` `INTEGER`,
+    `bool` `BOOLEAN`, `f64` `DOUBLE PRECISION`, `Vec<u8>` `BYTEA`, and everything else, GUIDs and
+    dates included, `TEXT COLLATE "C"`. The comparison cannot see a wrong integer type; reading a
+    row does (`tests/postgres_entities.rs`);
+  - an index column is `NULLS FIRST`, or `DESC NULLS LAST`, and a foreign key is `DEFERRABLE`;
+  - the index on an item's path is an SP-GiST index, which has no order: a btree takes no path
+    of more than about 2,700 bytes;
+  - a table whose rows are read in `rowid` order gets a `"FerrofinSeq"` column;
+  - a value that SQLite computes with a Rust function while it reads is stored in a column of its
+    own, which every writer fills: `"CleanTitle"` and `"CleanGenres"` of the guide
+    (`src/live_tv_clean.rs`);
+  - no name is longer than 63 bytes: a longer index name is shortened.
+- **A row that a migration inserts is also listed in `postgres::schema::SEEDED_ROWS`.** A database
+  with any other row in it does not count as new.
+- **A released file of either is never edited, comments included** (`tests/migration_immutability.rs`
+  pins both and says how to add a line).
+- **On PostgreSQL, a statement that waits for a table's lock stops every later query on that
+  table, reads too.** So it gives up after a few seconds, its migration is rolled back, and the
+  boot tries again (`postgres/schema.rs` has the numbers). A migration keeps the locks it
+  already has while it waits for the next one, so change one table per migration where you can.
+  No file may start with `-- no-transaction`, so `CREATE INDEX CONCURRENTLY` is out.
+- **Run the tests on PostgreSQL too** (`scripts/postgres-suite.py`, above): those that need a
+  server pass without testing anything when there is none.
 
 ## Commits: Conventional Commits + sign-off
 

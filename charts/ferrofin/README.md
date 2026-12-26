@@ -44,6 +44,7 @@ registry, set `image.repository` and `imagePullSecrets` in your values.
 | `ferrofin.env` / `ferrofin.envFrom` / `ferrofin.args` | `[]` | Config via `FERROFIN_*` env or CLI flags |
 | `livenessProbe` / `readinessProbe` | `/health/live` / `/health/ready` | Ferrofin's health endpoints |
 | `strategy` | RollingUpdate, surge 1 / unavailable 0 | Upgrade without dropping playback, with two versions on one database until the new pod is ready; `type: Recreate` stops the old pod first (see [Upgrades and the database](#upgrades-and-the-database)) |
+| `ferrofin.database` | `backend: sqlite` | The database Ferrofin runs on (see [PostgreSQL](#postgresql)) |
 | `ingress.enabled` | `false` | Standard `Ingress` (most clusters expose Ferrofin this way) |
 | `httpRoute.enabled` | `false` | Gateway API `HTTPRoute` (alternative to ingress) |
 | `networkPolicy.enabled` | `false` | Pod isolation (needs a policy-enforcing CNI) |
@@ -80,11 +81,67 @@ Health probes target Ferrofin's real endpoints: `GET /health/live` is process-on
 Jellyfin keep working. Like Jellyfin's, it obeys `EnableRemoteAccess` and the remote IP filter,
 so a check from an address those refuse gets a 503. The two probes above are not filtered.
 
+## PostgreSQL
+
+Ferrofin's database is a SQLite file in the data volume. It can also run on a PostgreSQL server of
+your own, version 17 or later; the chart does not install one.
+[Running on PostgreSQL](../../docs/POSTGRESQL.md) says when that is worth it, how to create the
+database and how to back it up. An install that has been set up does not start on an empty database:
+[copy its database over](../../docs/POSTGRESQL.md#move-an-install-over) before you set these values.
+
+```sh
+kubectl create namespace ferrofin   # unless it exists
+kubectl create secret generic ferrofin-database -n ferrofin --from-file=password=./password
+```
+
+```yaml
+ferrofin:
+  database:
+    backend: postgres
+    host: postgres.example.com
+    user: ferrofin
+    name: ferrofin
+    passwordSecret:
+      name: ferrofin-database
+```
+
+| Key under `ferrofin.database` | Default | Purpose |
+|---|---|---|
+| `backend` | `sqlite` | `sqlite` or `postgres`. With `sqlite`, leave the keys below as they are |
+| `host`, `user`, `name` | `""` | The PostgreSQL server, the user and the database; `postgres` needs all three |
+| `port` | `5432` | The PostgreSQL server's port |
+| `passwordSecret.name` / `.key` | `""` / `password` | An existing Secret with the user's password |
+| `sslMode` | `""` (Ferrofin's `prefer`) | `disable`, `prefer`, `require`, `verify-ca` or `verify-full` |
+| `sslRootCert.configMap` or `.secret` / `.key` | `""` / `ca.crt` | An existing ConfigMap or Secret with a certificate authority to trust; `disable` and `prefer` do not use it |
+
+- **The password is in no manifest.** The chart mounts the Secret's key as the file
+  `/etc/ferrofin/database/password` and points `FERROFIN_DATABASE_PASSWORD_FILE` at it. Ferrofin
+  reads the file when it starts, so restart the pod after you change the Secret
+  (`kubectl rollout restart deployment/<name>`). A Secret that holds
+  `FERROFIN_DATABASE_PASSWORD` works too, through `ferrofin.envFrom`; leave `passwordSecret.name`
+  empty then.
+- **Set each setting once**: here, or as a `FERROFIN_DATABASE_*` variable in `ferrofin.env`.
+- **TLS is not checked by default.** `prefer` encrypts when the server offers it, and does not check
+  whose server it is. Across a network you do not trust, set `sslMode: verify-full`, with
+  `sslRootCert` unless a public authority signed the server's certificate
+  ([TLS](../../docs/POSTGRESQL.md#tls)).
+- **The data volume stays.** Artwork, settings, playlists and backups are in it on PostgreSQL too.
+- **Restricted egress.** With `networkPolicy.egress.allowAllEgress: false`, a PostgreSQL server in
+  another namespace or outside the cluster needs a rule of its own in
+  `networkPolicy.egress.customRules` or `networkPolicy.egress.restrictedEgress.allowedCIDRs`:
+  `allowInCluster` covers the release's own namespace only.
+- **`backend: sqlite` is not the way back on its own.** An install that has run on PostgreSQL does not
+  start on SQLite, whose file holds nothing done since the move
+  ([Go back to SQLite](../../docs/POSTGRESQL.md#go-back-to-sqlite)).
+- **One pod.** Leave `replicaCount` at 1. PostgreSQL does not make Ferrofin highly available: it
+  keeps state in memory that a second running server would not see.
+
 ## Upgrades and the database
 
 The default `RollingUpdate` (surge 1, unavailable 0) keeps playback going through an
-upgrade because the old pod runs until the new one is ready. Ferrofin's database is one
-SQLite file that both pods open, so the two versions overlap, and that has a cost.
+upgrade because the old pod runs until the new one is ready. Both pods open the same database,
+so the two versions overlap, and that has a cost. This section describes SQLite, Ferrofin's
+default; [PostgreSQL](#upgrades-on-postgresql) differs in a few points.
 
 **The old version keeps serving and writing for the whole of the new pod's boot.** The new
 pod binds its port, then adopts and migrates the database and runs its one-shot repairs, and
@@ -121,6 +178,25 @@ You can keep the default and stop first only for an upgrade that needs it, by ad
 `--set strategy.type=Recreate` to that one `helm upgrade` (with `--reuse-values` it stays set
 for later upgrades too). [`docs/UPGRADING.md`](../../docs/UPGRADING.md#kubernetes-stop-the-old-pod-first-for-heavy-migrations)
 says when to do that.
+
+### Upgrades on PostgreSQL
+
+The versions overlap on [PostgreSQL](#postgresql) too, and what is said above about the old
+version's rows and its restart holds there as well. What differs:
+
+- **Make a dump first.** Ferrofin takes no copy of a PostgreSQL database before it migrates it, and
+  the old version does not start on the migrated one. The dump is what `helm rollback` needs
+  ([Backups](../../docs/POSTGRESQL.md#backups)).
+- **The two versions' writes take turns.** A write of one waits for the other's, and fails only
+  after 30 seconds, with a `500` for the client. The old version can still answer with errors once a
+  migration has changed a table it reads.
+- **A migration waits for the old version's locks, and not for long.** It tries 10 times, for up to
+  3 seconds at a time, in which the old version's queries on the same table wait too. In the pauses
+  between the tries they go on. After the last try the new pod exits with an error that says so, and
+  Kubernetes starts it again.
+- **The next section is about SQLite.** On PostgreSQL the two pods share no database file. They still
+  share the data volume, so a surge pod on another node can start only if the volume can be mounted
+  there. A rolling update across two nodes has not been tested.
 
 ### Storage: one node at a time
 

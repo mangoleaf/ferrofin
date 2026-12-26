@@ -43,7 +43,7 @@ use ferrofin_mediaencoding::keyed_locks::KeyedLocks;
 use ferrofin_mediaencoding::transcoding::manager::StartFfMpegRequest;
 use ferrofin_mediaencoding::transcoding::segment_transcoder::SegmentTranscoder;
 use ferrofin_mediaencoding::transcoding::{
-    FsFileCleaner, SessionReporter, StartFfmpegError, WAIT_FOR_FILE_TIMEOUT_MS,
+    FsFileCleaner, HeldLiveStream, SessionReporter, StartFfmpegError, WAIT_FOR_FILE_TIMEOUT_MS,
 };
 use ferrofin_mediaencoding::{EncodingJobInfo, TranscodeDisplayNames, TranscodeManagerImpl};
 use ferrofin_model::configuration::EncodingOptions;
@@ -165,6 +165,18 @@ pub trait StreamStatePlanner: Send + Sync {
         request: &HlsStreamRequest,
         is_audio: bool,
     ) -> Result<(PathBuf, String), ServiceError>;
+
+    /// Opens the live stream `open_token` names, for a start whose source
+    /// requires it, and returns the hold on it
+    /// (`TranscodeManager.AcquireResources`' `OpenLiveStream`). A caller
+    /// cancelled meanwhile leaves nothing open.
+    ///
+    /// # Errors
+    /// The tuner does not open it: at its stream limit, or unreachable.
+    async fn open_live_stream(
+        &self,
+        open_token: Option<&str>,
+    ) -> Result<HeldLiveStream, ServiceError>;
 
     /// The item, series and library names the transcode logs show for
     /// `item_id`. Asked only when a transcode actually starts, never by
@@ -470,9 +482,8 @@ where
         request: &HlsStreamRequest,
         is_audio: bool,
     ) -> Result<String, ServiceError> {
-        let plan = self
-            .planner
-            .plan(request, is_audio, None, PlaylistKind::Vod)
+        let (plan, _held) = self
+            .plan_with_hold(request, is_audio, None, PlaylistKind::Vod)
             .await?;
         // `HlsError` converts into `ServiceError::BackendSource` (HTTP 500),
         // preserving the typed playlist-generation failure as the cause.
@@ -539,16 +550,121 @@ where
         Some(file)
     }
 
-    /// The plan of a transcode starting at segment `segment_id`.
-    async fn segment_plan(
+    /// The plan of `request`. When a job of its play session, or without one
+    /// the job writing its HLS output, holds a live stream opened for it, the
+    /// plan reads that stream and comes with a hold on it: taken before the
+    /// plan and before the job is stopped, it keeps the tuner open under the
+    /// start that follows.
+    async fn plan_with_hold(
         &self,
         request: &HlsStreamRequest,
         is_audio: bool,
-        segment_id: i32,
+        segment_id: Option<i32>,
+        kind: PlaylistKind,
+    ) -> Result<(TranscodePlan, Option<HeldLiveStream>), ServiceError> {
+        let session = ferrofin_traits::media_encoding::stream_job_session(
+            request.play_session_id.as_deref(),
+            request.live_stream_id.as_deref(),
+        );
+        let held = if let Some(session) = session {
+            self.manager.held_live_stream(|job| {
+                let own = job.play_session_id.as_deref();
+                own.is_some_and(|own| own.eq_ignore_ascii_case(session))
+                    && job.media_source_for(request.user_id).is_some()
+            })
+        } else if kind == PlaylistKind::Progressive {
+            // Planned for an output that no job writes yet.
+            None
+        } else {
+            let (output, _) = self.planner.hls_output(request, is_audio).await?;
+            let output = output.to_string_lossy();
+            self.manager
+                .held_live_stream(|job| job.path.eq_ignore_ascii_case(&output))
+        };
+        let plan = match &held {
+            Some(held) => {
+                self.plan_over(held, request, is_audio, segment_id, kind)
+                    .await?
+            }
+            None => {
+                self.planner
+                    .plan(request, is_audio, segment_id, kind)
+                    .await?
+            }
+        };
+        Ok((plan, held))
+    }
+
+    /// The plan of a start of `request` that reads the live stream `held`
+    /// (`AttachMediaSourceInfo` and `TryStreamCopy`).
+    async fn plan_over(
+        &self,
+        held: &HeldLiveStream,
+        request: &HlsStreamRequest,
+        is_audio: bool,
+        segment_id: Option<i32>,
+        kind: PlaylistKind,
     ) -> Result<TranscodePlan, ServiceError> {
+        let request = HlsStreamRequest {
+            opened_live_stream_id: Some(held.id().to_owned()),
+            ..request.clone()
+        };
         self.planner
-            .plan(request, is_audio, Some(segment_id), PlaylistKind::Vod)
+            .plan(&request, is_audio, segment_id, kind)
             .await
+    }
+
+    /// Port of `TranscodeManager.AcquireResources`, the last step before a job
+    /// starts: a source that `RequiresOpening` and is not an open live stream
+    /// is opened, and the start planned again over the opened stream, the copy
+    /// decision included; then the source's `BufferMs` is waited out. `held` is
+    /// the hold [`Self::plan_with_hold`] took. The caller gives the returned one to
+    /// the job, or drops it, which closes the stream.
+    ///
+    /// Upstream starts ffmpeg on the command line it built before the open, so
+    /// its ffmpeg reads the tuner's URL and the opened stream has no reader;
+    /// here ffmpeg reads the stream that was opened.
+    ///
+    /// The transcode limits are checked after this, by the start itself: only
+    /// the opened stream's probe tells whether it encodes at all, so a start
+    /// they refuse has opened the tuner and gives it back.
+    async fn acquire_resources(
+        &self,
+        plan: TranscodePlan,
+        held: Option<HeldLiveStream>,
+        request: &HlsStreamRequest,
+        is_audio: bool,
+        segment_id: Option<i32>,
+        kind: PlaylistKind,
+    ) -> Result<(TranscodePlan, Option<HeldLiveStream>), ServiceError> {
+        let source = &plan.state.media_source;
+        let (plan, held) = if source.requires_opening && source.live_stream_id.is_none() {
+            let opened = self
+                .planner
+                .open_live_stream(source.open_token.as_deref())
+                .await?;
+            let over_opened = self
+                .plan_over(&opened, request, is_audio, segment_id, kind)
+                .await?;
+            // The output is named by the request, not by what it reads.
+            debug_assert_eq!(over_opened.playlist_path, plan.playlist_path);
+            debug_assert_eq!(
+                over_opened.state.output_file_path,
+                plan.state.output_file_path
+            );
+            (over_opened, Some(opened))
+        } else {
+            (plan, held)
+        };
+        if let Some(buffer) = plan
+            .state
+            .media_source
+            .buffer_ms
+            .and_then(|ms| u64::try_from(ms).ok())
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(buffer)).await;
+        }
+        Ok((plan, held))
     }
 
     /// Starts (or reuses) the transcode for `request` and resolves segment
@@ -685,7 +801,10 @@ where
             // `DynamicHlsController` kills the old job with `closeLiveStream:
             // false` — the restart below re-opens ffmpeg on the SAME live stream,
             // so releasing the tuner here would make it read a closed source.
-            plan = Some(self.segment_plan(request, is_audio, segment_id).await?);
+            plan = Some(
+                self.plan_with_hold(request, is_audio, Some(segment_id), PlaylistKind::Vod)
+                    .await?,
+            );
             // A superseded job is stopped already, and stays the owner of the
             // files it keeps until the job started below registers on its
             // output: a start that is refused or fails leaves them one.
@@ -694,9 +813,12 @@ where
                     .await?;
             }
         }
-        let plan = match plan {
-            Some(plan) => plan,
-            None => self.segment_plan(request, is_audio, segment_id).await?,
+        let (plan, held) = match plan {
+            Some(planned) => planned,
+            None => {
+                self.plan_with_hold(request, is_audio, Some(segment_id), PlaylistKind::Vod)
+                    .await?
+            }
         };
         debug_assert_eq!(plan.playlist_path, playlist_path);
         debug_assert_eq!(plan.segment_container, segment_container);
@@ -715,6 +837,16 @@ where
         }
 
         let starting = self.stop_play_session_jobs(request).await?;
+        let (plan, held) = self
+            .acquire_resources(
+                plan,
+                held,
+                request,
+                is_audio,
+                Some(segment_id),
+                PlaylistKind::Vod,
+            )
+            .await?;
 
         // (Re)start the transcode from this segment and wait for it.
         let state = self.labelled(&plan.state, request.item_id).await;
@@ -728,6 +860,7 @@ where
             env: plan.ffmpeg_env.clone(),
             hardware_acceleration_type: plan.encoding_options.hardware_acceleration_type,
             user_id: request.user_id,
+            live_stream: held,
         };
         let handle = match self.manager.start_ffmpeg(&self.transcoder, start).await {
             Ok(handle) => handle,
@@ -788,9 +921,8 @@ where
     ) -> Result<ServedFile, ServiceError> {
         use ferrofin_traits::media_encoding::TranscodeManager as _;
 
-        let plan = self
-            .planner
-            .plan(request, is_audio, Some(0), PlaylistKind::Vod)
+        let (plan, held) = self
+            .plan_with_hold(request, is_audio, Some(0), PlaylistKind::Vod)
             .await?;
         let ext = segment_file_extension(&plan.segment_container);
         let init_path = init_segment_file(&plan.playlist_path, ext);
@@ -808,18 +940,18 @@ where
         // second plan is a full media-source resolution (3 DB round trips) plus
         // an arg rebuild, paid on every fMP4 playback start.
         let (start, start_ticks) = self.resume_segment(request, &plan).await;
-        let plan = if start == 0 {
-            plan
-        } else {
-            // The transcode starts at the segment's playlist time, which a
-            // segment request carries as `runtimeTicks`.
-            let resume = HlsStreamRequest {
-                current_runtime_ticks: start_ticks,
-                ..request.clone()
-            };
-            self.planner
-                .plan(&resume, is_audio, Some(start), PlaylistKind::Vod)
-                .await?
+        // The transcode starts at the segment's playlist time, which a
+        // segment request carries as `runtimeTicks`.
+        let resume = (start != 0).then(|| HlsStreamRequest {
+            current_runtime_ticks: start_ticks,
+            ..request.clone()
+        });
+        let (plan, held) = match &resume {
+            None => (plan, held),
+            Some(resume) => {
+                self.plan_with_hold(resume, is_audio, Some(start), PlaylistKind::Vod)
+                    .await?
+            }
         };
         let start_segment = segment_file(&plan.playlist_path, start, ext);
 
@@ -932,6 +1064,16 @@ where
                     }
                 }
                 let _starting = self.stop_play_session_jobs(request).await?;
+                let (plan, held) = self
+                    .acquire_resources(
+                        plan,
+                        held,
+                        resume.as_ref().unwrap_or(request),
+                        is_audio,
+                        Some(start),
+                        PlaylistKind::Vod,
+                    )
+                    .await?;
                 // NEVER a select!/cancellation over the start: a cancelled
                 // spawn can orphan an unregistered ffmpeg, and the next segment
                 // request then starts a second writer onto the same segment
@@ -949,6 +1091,7 @@ where
                     env: plan.ffmpeg_env.clone(),
                     hardware_acceleration_type: plan.encoding_options.hardware_acceleration_type,
                     user_id: request.user_id,
+                    live_stream: held,
                 };
                 if let Err(e) = self
                     .manager
@@ -965,7 +1108,7 @@ where
             self.clear_restart_failures(&playlist_key);
             let mut file = served(&init_path, ext);
             file.progress = self.manager.segment_progress(
-                &plan.playlist_path.to_string_lossy(),
+                &playlist_key,
                 request
                     .current_runtime_ticks
                     .wrapping_add(request.actual_segment_length_ticks),
@@ -1195,9 +1338,8 @@ where
         // assemble the playlist from it. The trickplay lookup is the one async
         // collaborator the pure builder cannot own; it is skipped exactly when
         // upstream skips it (a live stream, or `enableTrickplay=false`).
-        let plan = self
-            .planner
-            .plan(request, is_audio, None, PlaylistKind::Vod)
+        let (plan, _held) = self
+            .plan_with_hold(request, is_audio, None, PlaylistKind::Vod)
             .await?;
         // `state.VideoRequest?.EnableTrickplay ?? false`: only a video-route
         // request lists trickplay — the audio master's DTO has no such flag.
@@ -1274,12 +1416,14 @@ where
                         log_dir.display()
                     )));
                 }
-                let plan = self
-                    .planner
-                    .plan(request, false, Some(0), PlaylistKind::Event)
+                let (plan, held) = self
+                    .plan_with_hold(request, false, Some(0), PlaylistKind::Event)
                     .await?;
                 debug_assert_eq!(plan.playlist_path, playlist_path);
                 debug_assert_eq!(plan.segment_container, segment_container);
+                let (plan, held) = self
+                    .acquire_resources(plan, held, request, false, Some(0), PlaylistKind::Event)
+                    .await?;
                 let state = self.labelled(&plan.state, request.item_id).await;
                 let start = StartFfMpegRequest {
                     program: &self.ffmpeg_path,
@@ -1291,6 +1435,7 @@ where
                     env: plan.ffmpeg_env.clone(),
                     hardware_acceleration_type: plan.encoding_options.hardware_acceleration_type,
                     user_id: request.user_id,
+                    live_stream: held,
                 };
                 let handle = match self.manager.start_ffmpeg(&self.transcoder, start).await {
                     Ok(handle) => handle,
@@ -1399,9 +1544,8 @@ where
         request: &HlsStreamRequest,
         is_audio: bool,
     ) -> Result<ServedFile, ServiceError> {
-        let plan = self
-            .planner
-            .plan(request, is_audio, None, PlaylistKind::Progressive)
+        let (plan, held) = self
+            .plan_with_hold(request, is_audio, None, PlaylistKind::Progressive)
             .await?;
         let output = plan.state.output_file_path.clone();
         let ext = Path::new(&output)
@@ -1414,6 +1558,16 @@ where
         let lock = self.playlist_lock(&output);
         let _guard = lock.lock().await;
         if !tokio::fs::try_exists(&output).await.unwrap_or(false) {
+            let (plan, held) = self
+                .acquire_resources(
+                    plan,
+                    held,
+                    request,
+                    is_audio,
+                    None,
+                    PlaylistKind::Progressive,
+                )
+                .await?;
             let state = self.labelled(&plan.state, request.item_id).await;
             let start = StartFfMpegRequest {
                 program: &self.ffmpeg_path,
@@ -1425,6 +1579,7 @@ where
                 env: plan.ffmpeg_env.clone(),
                 hardware_acceleration_type: plan.encoding_options.hardware_acceleration_type,
                 user_id: request.user_id,
+                live_stream: held,
             };
             self.manager
                 .start_ffmpeg(&self.transcoder, start)
@@ -2014,9 +2169,72 @@ mod tests {
         runtime_ticks: PlanTicks,
         /// How often the manager asked for display names.
         labels: std::sync::atomic::AtomicUsize,
+        /// The channel's tuner, when the item is a channel.
+        tuner: Option<FakeTuner>,
         /// Held by a test to park a start where it asks for display names:
         /// after it stopped its play session's jobs, before it registers its own.
         label_gate: tokio::sync::Mutex<()>,
+    }
+
+    /// A tuner of one channel. Every open of it has the same id, as the real
+    /// one's, and counts one viewer.
+    #[derive(Clone, Default)]
+    struct FakeTuner {
+        /// The streams it serves at once; 0 is no limit.
+        limit: usize,
+        /// The wait the opened source asks for before ffmpeg starts.
+        buffer_ms: Option<i32>,
+        /// Its viewers now.
+        viewers: Arc<std::sync::atomic::AtomicUsize>,
+        /// How often it was opened.
+        opened: Arc<std::sync::atomic::AtomicUsize>,
+        /// What the last plan read: the live stream's id, or the tuner itself.
+        read: Arc<Mutex<Option<String>>>,
+    }
+
+    impl FakeTuner {
+        /// One somebody else watches the channel on.
+        fn watched() -> Self {
+            let tuner = Self::default();
+            tuner.viewers.store(1, std::sync::atomic::Ordering::SeqCst);
+            tuner
+        }
+
+        /// `resolve_media_source`: the stream opened for the start or named by
+        /// the client, else the channel's own source, which requires opening.
+        fn source(&self, request: &HlsStreamRequest) -> MediaSourceInfo {
+            let id =
+                (request.opened_live_stream_id.clone()).or_else(|| request.live_stream_id.clone());
+            assert!(id.is_none() || self.open_now() > 0, "reads a closed stream");
+            self.read.lock().unwrap().clone_from(&id);
+            MediaSourceInfo {
+                requires_opening: true,
+                open_token: id.is_none().then(|| "channel".to_owned()),
+                buffer_ms: id.is_some().then_some(self.buffer_ms).flatten(),
+                live_stream_id: id,
+                ..MediaSourceInfo::default()
+            }
+        }
+
+        fn open_now(&self) -> usize {
+            self.viewers.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn opened(&self) -> usize {
+            self.opened.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// Waits out the closes, which run on tasks of their own, until only
+        /// `viewers` are left.
+        async fn left_with(&self, viewers: usize) {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while self.open_now() > viewers {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the tuner was left open");
+        }
     }
 
     impl FakePlanner {
@@ -2057,11 +2275,17 @@ mod tests {
                 .join(format!("{}.{extension}", Self::stem(request)));
             let state = EncodingJobInfo {
                 display: TranscodeDisplayNames::default(),
-                base_request: BaseEncodingJobOptions::default(),
+                base_request: BaseEncodingJobOptions {
+                    live_stream_id: request.live_stream_id.clone(),
+                    ..BaseEncodingJobOptions::default()
+                },
                 video_stream: None,
                 audio_stream: None,
                 subtitle_stream: None,
-                media_source: MediaSourceInfo::default(),
+                media_source: self
+                    .tuner
+                    .as_ref()
+                    .map_or_else(MediaSourceInfo::default, |tuner| tuner.source(request)),
                 output_video_codec: None,
                 output_audio_codec: None,
                 output_video_bitrate: None,
@@ -2086,7 +2310,10 @@ mod tests {
                 segment_length_secs: 6,
                 wait_for_path: (kind == PlaylistKind::Progressive).then(|| playlist.clone()),
                 segment_container: Some(self.segment_container.clone()),
-                play_session_id: Some("sess".to_owned()),
+                play_session_id: self.tuner.as_ref().map_or_else(
+                    || Some("sess".to_owned()),
+                    |_| request.play_session_id.clone(),
+                ),
                 // The request's, as the real planner carries it.
                 device_id: request.device_id.clone(),
             };
@@ -2115,6 +2342,24 @@ mod tests {
                 is_dovi_removed: false,
                 is_hdr10_plus_removed: false,
             })
+        }
+
+        async fn open_live_stream(
+            &self,
+            open_token: Option<&str>,
+        ) -> Result<HeldLiveStream, ServiceError> {
+            use std::sync::atomic::Ordering::SeqCst;
+
+            let tuner = self.tuner.clone().expect("an item needs no opening");
+            assert_eq!(open_token, Some("channel"));
+            if tuner.limit > 0 && tuner.open_now() >= tuner.limit {
+                return Err(ServiceError::backend("the tuner is at its stream limit"));
+            }
+            tuner.opened.fetch_add(1, SeqCst);
+            tuner.viewers.fetch_add(1, SeqCst);
+            Ok(HeldLiveStream::new("live".to_owned(), async move {
+                assert_ne!(tuner.viewers.fetch_sub(1, SeqCst), 0, "closed twice");
+            }))
         }
 
         async fn hls_output(
@@ -2200,6 +2445,7 @@ mod tests {
             remux: keyframes.is_some(),
             runtime_ticks: Arc::clone(&runtime_ticks),
             labels: std::sync::atomic::AtomicUsize::new(0),
+            tuner: None,
             label_gate: tokio::sync::Mutex::new(()),
         };
         let transcoder = FakeSegmentTranscoder::new(script);
@@ -2677,6 +2923,7 @@ mod tests {
                     env: Vec::new(),
                     hardware_acceleration_type: plan.encoding_options.hardware_acceleration_type,
                     user_id: None,
+                    live_stream: None,
                 },
             )
             .await
@@ -3091,6 +3338,7 @@ mod tests {
                     env: Vec::new(),
                     hardware_acceleration_type: plan.encoding_options.hardware_acceleration_type,
                     user_id: user,
+                    live_stream: None,
                 },
             )
             .await
@@ -3297,6 +3545,277 @@ mod tests {
             .unwrap_or_else(|_| panic!("{path:?}: the admitted start hung"))
             .unwrap_or_else(|error| panic!("{path:?}: {error}"));
         }
+    }
+
+    /// A manager playing the channel of `tuner`. Its ffmpegs write
+    /// [`capped_script`]'s files, and run on unless `ffmpeg_exits`.
+    fn channel_manager(dir: &Path, tuner: &FakeTuner, ffmpeg_exits: bool) -> Mgr {
+        let script = FakeScript {
+            exits_immediately: ffmpeg_exits,
+            ..capped_script()
+        };
+        let (mut mgr, ..) = manager_full(dir, script, "ts");
+        mgr.planner.tuner = Some(tuner.clone());
+        mgr
+    }
+
+    /// Runs `start` until the manager has spawned `count` ffmpegs in all: it
+    /// then waits for a file the fake one never writes.
+    async fn until_spawned<T>(mgr: &Mgr, count: usize, start: impl Future<Output = T>) {
+        let spawned = async {
+            while mgr.transcoder.requests.lock().unwrap().len() < count {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        let started = async {
+            tokio::select! {
+                _ = start => {}
+                () = spawned => {}
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), started)
+            .await
+            .expect("no ffmpeg was started");
+        assert_eq!(mgr.transcoder.requests.lock().unwrap().len(), count);
+    }
+
+    /// `AcquireResources`: a request naming no live stream has its channel
+    /// opened before ffmpeg starts, on every start path, and closed once its
+    /// ffmpeg has ended (gl-1963). Upstream reads the tuner's own URL then.
+    #[tokio::test]
+    async fn every_start_path_opens_the_channel_it_reads() {
+        for path in START_PATHS {
+            let tmp = tempfile::tempdir().unwrap();
+            let tuner = FakeTuner::default();
+            let mgr = channel_manager(tmp.path(), &tuner, true);
+            start_through(&mgr, path, &req()).await.unwrap();
+            assert_eq!((tuner.opened(), tuner.open_now()), (1, 1), "{path:?}");
+            assert_eq!(
+                tuner.read.lock().unwrap().as_deref(),
+                Some("live"),
+                "{path:?}: ffmpeg reads the tuner instead of the opened stream"
+            );
+            // So do the playlists of its play session, while the job holds it.
+            mgr.master_playlist(&req(), false).await.unwrap();
+            assert_eq!(tuner.read.lock().unwrap().as_deref(), Some("live"));
+            mgr.variant_playlist(&req(), false).await.unwrap();
+            assert_eq!(tuner.read.lock().unwrap().as_deref(), Some("live"));
+
+            mgr.manager.update_transcoding_jobs().await;
+            tuner.left_with(0).await;
+        }
+    }
+
+    /// A stream the client opened through `PlaybackInfo` is the session
+    /// layer's: nothing is opened for it, and no job closes it.
+    #[tokio::test]
+    async fn a_start_naming_its_live_stream_opens_and_closes_nothing() {
+        for path in START_PATHS {
+            let tmp = tempfile::tempdir().unwrap();
+            let tuner = FakeTuner::watched();
+            let mgr = channel_manager(tmp.path(), &tuner, true);
+            let request = HlsStreamRequest {
+                live_stream_id: Some("playback-info".to_owned()),
+                ..req()
+            };
+            start_through(&mgr, path, &request).await.unwrap();
+            mgr.manager.shutdown().await;
+            assert_eq!((tuner.opened(), tuner.open_now()), (0, 1), "{path:?}");
+        }
+    }
+
+    /// A `HEAD` starts no ffmpeg, so it opens no tuner.
+    #[tokio::test]
+    async fn a_head_request_opens_no_channel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tuner = FakeTuner::default();
+        let mgr = channel_manager(tmp.path(), &tuner, true);
+        let request = HlsStreamRequest {
+            is_head_request: true,
+            ..req()
+        };
+        mgr.transcode_stream(&request, false).await.unwrap();
+        assert_eq!(tuner.opened(), 0);
+    }
+
+    /// A seek stops the running ffmpeg and starts another over the same live
+    /// stream. On a tuner with one stream a second open would be refused, and
+    /// a closed one would lose its buffer.
+    #[rstest::rstest]
+    #[case::segment(StartPath::Segment, Some("sess"))]
+    #[case::no_play_session(StartPath::Segment, None)]
+    #[case::other_output(StartPath::InitSegment, Some("sess"))]
+    #[tokio::test]
+    async fn a_seek_restart_takes_its_live_stream_along(
+        #[case] path: StartPath,
+        #[case] session: Option<&str>,
+    ) {
+        let request = HlsStreamRequest {
+            play_session_id: session.map(str::to_owned),
+            ..req()
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let tuner = FakeTuner {
+            limit: 1,
+            ..FakeTuner::default()
+        };
+        let mgr = channel_manager(tmp.path(), &tuner, false);
+        mgr.dynamic_segment(&request, 0, false).await.unwrap();
+
+        if let StartPath::Segment = path {
+            until_spawned(&mgr, 2, mgr.dynamic_segment(&request, 100, false)).await;
+        } else {
+            // Another output of the play session, as an ABR client's.
+            let other = HlsStreamRequest {
+                video_codec: Some("hevc".to_owned()),
+                ..request
+            };
+            until_spawned(&mgr, 2, start_through(&mgr, path, &other)).await;
+        }
+        assert_eq!((tuner.opened(), tuner.open_now()), (1, 1));
+        assert_eq!(tuner.read.lock().unwrap().as_deref(), Some("live"));
+
+        mgr.manager.stop_transcoding_jobs("dev", session).await;
+        tuner.left_with(0).await;
+    }
+
+    /// A start naming a user takes along no stream opened for another user's
+    /// job, as it reads no such job's source.
+    #[tokio::test]
+    async fn a_start_takes_no_other_users_live_stream_along() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tuner = FakeTuner::default();
+        let mgr = channel_manager(tmp.path(), &tuner, false);
+        for (count, user) in [(1, 7), (2, 8)] {
+            let request = HlsStreamRequest {
+                user_id: Some(uuid::Uuid::from_u128(user)),
+                video_codec: Some(format!("codec-{user}")),
+                ..req()
+            };
+            until_spawned(&mgr, count, mgr.dynamic_segment(&request, 0, false)).await;
+            assert_eq!(tuner.opened(), count);
+        }
+        mgr.manager.shutdown().await;
+        tuner.left_with(0).await;
+    }
+
+    /// Two play sessions transcode one channel: stopping one leaves the
+    /// other's open, whose id is the same.
+    #[tokio::test]
+    async fn stopping_one_viewer_leaves_the_others_live_stream_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tuner = FakeTuner::default();
+        let mgr = channel_manager(tmp.path(), &tuner, false);
+        let viewers = [("sess", "dev", 1), ("other", "tv", 2)];
+        for (session, device, count) in viewers {
+            let request = HlsStreamRequest {
+                play_session_id: Some(session.to_owned()),
+                device_id: Some(device.to_owned()),
+                video_codec: Some(format!("codec-{session}")),
+                ..req()
+            };
+            until_spawned(&mgr, count, mgr.dynamic_segment(&request, 0, false)).await;
+            assert_eq!((tuner.opened(), tuner.open_now()), (count, count));
+        }
+        for (session, device, count) in viewers {
+            let stopping = mgr.manager.stop_transcoding_jobs(device, Some(session));
+            stopping.await;
+            assert_eq!(tuner.open_now(), viewers.len() - count);
+        }
+    }
+
+    /// Two viewers of one channel each count for themselves, though both opens
+    /// have one id: a viewer whose ffmpeg died and who starts another opens the
+    /// channel again rather than read it on the other's open, and stopping one
+    /// leaves the other's open.
+    #[tokio::test]
+    async fn each_viewer_of_a_channel_holds_an_open_of_their_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tuner = FakeTuner::watched();
+        let mgr = channel_manager(tmp.path(), &tuner, true);
+        mgr.dynamic_segment(&req(), 0, false).await.unwrap();
+        assert_eq!((tuner.opened(), tuner.open_now()), (1, 2));
+
+        mgr.manager.update_transcoding_jobs().await;
+        tuner.left_with(1).await;
+        until_spawned(&mgr, 2, mgr.dynamic_segment(&req(), 100, false)).await;
+        assert_eq!((tuner.opened(), tuner.open_now()), (2, 2));
+
+        mgr.manager.stop_transcoding_jobs("dev", Some("sess")).await;
+        tuner.left_with(1).await;
+        mgr.manager.shutdown().await;
+        assert_eq!(tuner.open_now(), 1, "the other viewer's stream was closed");
+    }
+
+    /// A tuner at its stream limit refuses the open: the start answers the
+    /// error, no ffmpeg runs, and it is no strike against the output, which
+    /// plays once a stream frees.
+    #[tokio::test]
+    async fn a_refused_open_starts_no_ffmpeg_and_feeds_no_breaker() {
+        for path in START_PATHS {
+            let tmp = tempfile::tempdir().unwrap();
+            let tuner = FakeTuner {
+                limit: 1,
+                ..FakeTuner::watched()
+            };
+            let mgr = channel_manager(tmp.path(), &tuner, true);
+            for _ in 0..=RESTART_FAILURE_LIMIT {
+                let error = start_through(&mgr, path, &req()).await.unwrap_err();
+                assert!(
+                    error.to_string().contains("stream limit"),
+                    "{path:?}: {error}"
+                );
+            }
+            assert_eq!(mgr.transcoder.requests.lock().unwrap().len(), 0, "{path:?}");
+            assert_eq!(tuner.open_now(), 1, "{path:?}");
+
+            tuner.viewers.store(0, std::sync::atomic::Ordering::SeqCst);
+            start_through(&mgr, path, &req()).await.unwrap();
+        }
+    }
+
+    /// A start that gets no ffmpeg going gives its tuner back: one refused by
+    /// the transcode limits, and one whose ffmpeg cannot be spawned.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn a_start_that_fails_closes_the_channel_it_opened(#[values(true, false)] refused: bool) {
+        for path in START_PATHS {
+            let tmp = tempfile::tempdir().unwrap();
+            let tuner = FakeTuner::default();
+            let mut mgr = manager_capped_at_one(tmp.path());
+            mgr.planner.tuner = Some(tuner.clone());
+            let _reading = if refused {
+                let held = take_the_slot(&mgr, tmp.path(), None).await;
+                mgr.manager.begin_request_guard(&held.path, held.job_type)
+            } else {
+                // The fake ffmpeg cannot write a file where a directory is.
+                let taken = match path {
+                    StartPath::Progressive => "out0.ts",
+                    _ => "out.ts",
+                };
+                std::fs::create_dir(tmp.path().join(taken)).unwrap();
+                None
+            };
+            let started = start_through(&mgr, path, &req()).await;
+            assert!(started.is_err(), "{path:?}");
+            assert_eq!(tuner.opened(), 1, "{path:?}");
+            tuner.left_with(0).await;
+        }
+    }
+
+    /// `AcquireResources` waits out the source's `BufferMs` before ffmpeg
+    /// starts.
+    #[tokio::test]
+    async fn a_start_waits_out_its_sources_buffer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tuner = FakeTuner {
+            buffer_ms: Some(200),
+            ..FakeTuner::default()
+        };
+        let mgr = channel_manager(tmp.path(), &tuner, true);
+        let asked = std::time::Instant::now();
+        mgr.transcode_stream(&req(), false).await.unwrap();
+        assert!(asked.elapsed() >= std::time::Duration::from_millis(200));
     }
 
     /// `GetDynamicSegment` awaits `KillTranscodingJobs(DeviceId, PlaySessionId,

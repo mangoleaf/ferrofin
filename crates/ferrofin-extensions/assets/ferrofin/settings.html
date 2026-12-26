@@ -608,7 +608,7 @@
 
                 /**
                  * The default as the page shows it: a bare number in the
-                 * unit, a described one ("8, capped at the cores") as it is.
+                 * unit, a described one ("the number of cores") as it is.
                  */
                 function defaultText(setting) {
                     if (setting.Kind === 'Choice') {
@@ -1000,7 +1000,7 @@
                 function renderField(setting, state) {
                     var control = controlFor(setting, editedValue(setting, state));
                     var node = element('div', 'ferrofinField');
-                    // A described default ("8, capped at the cores") needs room
+                    // A described default ("the number of cores") needs room
                     // as the placeholder of a number box too.
                     var described = Boolean(setting.Default) && !plainNumber(setting.Default);
                     if (NARROW_KINDS[setting.Kind] !== true || (described && setting.Kind === 'Integer')) {

@@ -69,8 +69,8 @@ impl FerrofinLibraryManager {
     /// has no folder (`MusicArtist.ValidateChildrenInternal` returns on
     /// `IsAccessedByName`): the scanner refreshes it after its albums' folders
     /// (a `path` of `None`), its music providers under the request's options —
-    /// through the scan queue's priority lane when there is no folder to
-    /// validate, so it runs inside a running scan and never beside one. An album
+    /// through the scan queue's priority lane, so it runs inside a running
+    /// scan or waits for it, never beside one. An album
     /// with no artist folder above it names the by-name artist, whose validation
     /// is that no-op, so it is not scanned — as upstream.
     async fn artist_target(

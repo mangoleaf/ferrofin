@@ -120,15 +120,22 @@ async fn provider(
             .query_pairs()
             .find(|(key, _)| key == "language")
             .map_or_else(|| "missing".to_owned(), |(_, value)| value.into_owned());
-        let images: Vec<_> = ["fr", "de", "es", "en", "xx"]
-            .into_iter()
-            .map(|tag| {
-                json!({
-                    "file_path":format!("/locale-{tag}.png"), "iso_639_1":tag,
-                    "width":1600,"height":2400,"vote_average":7,"vote_count":9
-                })
+        // TMDb files nearly every image under a region.
+        let images: Vec<_> = [
+            ("fr", "FR"),
+            ("de", "DE"),
+            ("es", "MX"),
+            ("en", "US"),
+            ("xx", ""),
+        ]
+        .into_iter()
+        .map(|(tag, region)| {
+            json!({
+                "file_path":format!("/locale-{tag}.png"), "iso_639_1":tag, "iso_3166_1":region,
+                "width":1600,"height":2400,"vote_average":7,"vote_count":9
             })
-            .collect();
+        })
+        .collect();
         return Json(json!({
             "id": uri.path().rsplit('/').next().unwrap().parse::<i64>().unwrap(),
             "name":format!("Collection {language}"),"overview":format!("Collection overview {language}"),
@@ -169,7 +176,8 @@ struct Api {
     client: reqwest::Client,
     base: String,
     auth: String,
-    database_url: String,
+    /// The server's database file.
+    database: std::path::PathBuf,
 }
 
 impl Api {
@@ -350,7 +358,7 @@ async fn saved_locales_change_provider_requests_without_restarting() {
         client,
         base,
         auth: CLIENT.to_owned(),
-        database_url: config.database_url(),
+        database: config.database_path(),
     };
     let login: Value = api
         .client
@@ -3413,9 +3421,7 @@ async fn seed_by_name_locale_items(
     [uuid::Uuid; 2],
 ) {
     use ferrofin_traits::persistence::ItemPersistenceService as _;
-    let db = ferrofin_db::Database::connect(&api.database_url)
-        .await
-        .unwrap();
+    let db = ferrofin_db::test_support::file_db(&api.database).await;
     let persistence = ferrofin_core::FerrofinItemPersistenceService::new(db);
     let ids = [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()];
     for ((id, kind), provider) in ids
@@ -3490,6 +3496,8 @@ async fn verify_by_name_metadata_languages(
         ("fr", "fr", "fr"),
         ("de", "de", "de"),
         ("es-419", "es-AR", "es-419"),
+        // Not next to "de": both ask for the person in "de", and the client keeps the last one.
+        ("de-CH", "de", "de-CH"),
     ] {
         config["PreferredMetadataLanguage"] = json!(language);
         api.post("/System/Configuration", config).await;
@@ -3508,7 +3516,7 @@ async fn verify_by_name_metadata_languages(
                 Some(id)
             );
             assert!(item["ImageTags"]["Primary"].is_string(), "{item}");
-            let expected_image = if language == "es-419" { "es" } else { language };
+            let expected_image = language.split('-').next().unwrap();
             assert!(
                 requests
                     .lock()

@@ -86,23 +86,22 @@ pub(super) fn split(
     Ok((stored, filed))
 }
 
-/// `current` with `changes` applied, and the keys whose value changed, in key
+/// Applies `changes` to `configuration`; the keys whose value changed, in key
 /// order. `None` puts back a new server's value.
 pub(super) fn configure(
-    current: &ServerConfiguration,
+    configuration: &mut ServerConfiguration,
     changes: &[StoredChange],
-) -> (ServerConfiguration, Vec<String>) {
+) -> Vec<String> {
     let stock = ServerConfiguration::default();
-    let mut next = current.clone();
     let mut keys = Vec::new();
     for (spec, field, value) in changes {
         let value = value.clone().unwrap_or_else(|| (field.read)(&stock));
-        if (field.read)(&next) != value {
-            (field.write)(&mut next, &value);
+        if (field.read)(configuration) != value {
+            (field.write)(configuration, &value);
             keys.push(spec.key.to_owned());
         }
     }
-    (next, keys)
+    keys
 }
 
 /// A `config.toml` checked, written beside the file it replaces and loaded, to
@@ -277,7 +276,9 @@ fn is_web_url(url: &str) -> bool {
 /// A key already in the file keeps its place, its spelling and the comments
 /// around it, the one at the end of its line included. A removed key's line
 /// goes, the comment at its end with it; the comment lines above it stay, in
-/// front of the next key, or at the end of the file when it was the last.
+/// front of the next key or section, or at the end of the file when it was
+/// the last. `key` is a top-level one: the page may not change a `[database]`
+/// key.
 fn apply(document: &mut DocumentMut, key: &str, value: Option<toml_edit::Value>) -> bool {
     let Some(mut value) = value else {
         return remove(document, key);
@@ -313,24 +314,26 @@ fn remove(document: &mut DocumentMut, key: &str) -> bool {
     if above.trim().is_empty() {
         return true;
     }
-    let next = table
-        .iter_mut()
-        .skip(index)
-        .find(|(_, item)| item.is_value())
-        .map(|(mut next, _)| {
-            let decor = next.leaf_decor_mut();
-            let own = decor
-                .prefix()
-                .and_then(|raw| raw.as_str())
-                .unwrap_or_default();
-            let joined = format!("{above}{own}");
-            decor.set_prefix(joined);
-        });
-    if next.is_none() {
-        let trailing = document.trailing().as_str().unwrap_or_default();
-        let trailing = format!("{above}{trailing}");
-        document.set_trailing(trailing);
+    for (mut next, item) in table.iter_mut().skip(index) {
+        let decor = match item {
+            toml_edit::Item::Value(_) => next.leaf_decor_mut(),
+            // Only a section with a `[header]` line of its own prints what is above it.
+            toml_edit::Item::Table(section) if !section.is_dotted() && !section.is_implicit() => {
+                section.decor_mut()
+            }
+            _ => continue,
+        };
+        let own = decor
+            .prefix()
+            .and_then(|raw| raw.as_str())
+            .unwrap_or_default();
+        let joined = format!("{above}{own}");
+        decor.set_prefix(joined);
+        return true;
     }
+    let trailing = document.trailing().as_str().unwrap_or_default();
+    let trailing = format!("{above}{trailing}");
+    document.set_trailing(trailing);
     true
 }
 
@@ -414,11 +417,42 @@ fn validate(
         config_file: Some(staged.to_path_buf()),
         ..running.cli.clone()
     };
-    Config::load_from(cli, env).map(drop).map_err(|err| {
-        ServiceError::invalid_input(
-            format!("{err:#}").replace(&staged.display().to_string(), &shown.display().to_string()),
-        )
-    })
+    Config::load_from(cli, env)
+        .and_then(Config::startable)
+        .map(drop)
+        .map_err(|err| {
+            ServiceError::invalid_input(
+                format!("{err:#}")
+                    .replace(&staged.display().to_string(), &shown.display().to_string()),
+            )
+        })
+}
+
+/// What the name of a [`Staged`] file begins with.
+const STAGED: &str = ".ferrofin-settings-save.";
+
+/// The [`Staged`] files of saves of `path`: on the disk of a stopped server, what
+/// those that were killed left.
+pub(crate) fn leftovers(path: &Path) -> Vec<PathBuf> {
+    // A link that cannot be followed was never saved through.
+    let Ok(target) = write_target(path) else {
+        return Vec::new();
+    };
+    std::fs::read_dir(directory(&target))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(STAGED))
+        .map(|entry| entry.path())
+        .collect()
+}
+
+/// The directory `target` is in.
+fn directory(target: &Path) -> &Path {
+    target
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
 }
 
 /// The new `config.toml`, written beside the file it replaces and removed
@@ -438,14 +472,8 @@ impl Staged {
     fn write(target: &Path, shown: &Path, contents: &[u8]) -> Result<Self, ServiceError> {
         use std::io::Write as _;
 
-        let dir = target
-            .parent()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let path = dir.join(format!(
-            ".ferrofin-settings-save.{}.toml",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = directory(target);
+        let path = dir.join(format!("{STAGED}{}.toml", uuid::Uuid::new_v4()));
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]

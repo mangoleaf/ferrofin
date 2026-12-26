@@ -18,9 +18,9 @@ pub enum BackupError {
     /// `503` the contract documents rather than queueing.
     #[error("a backup is already in progress")]
     InProgress,
-    /// The archive exists but this engine cannot restore it (a foreign or
-    /// unreadable archive, or one from a newer Ferrofin): a `400` carrying the
-    /// reason.
+    /// The archive exists but this server cannot restore it (a foreign or
+    /// unreadable archive, one from a newer Ferrofin, or any on PostgreSQL): a
+    /// `400` carrying the reason.
     #[error("{0}")]
     Unrestorable(String),
     /// Any other failure, a missing archive's [`ServiceError::NotFound`]

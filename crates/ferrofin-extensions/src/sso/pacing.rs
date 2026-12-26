@@ -23,11 +23,12 @@
 //! their limit are forgotten first.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::IpAddr;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ferrofin_traits::sso::{OidcPacedRoute, SsoReply};
+use ferrofin_util::address_key::address_key;
 
 use super::sign_in::page_linking_home;
 
@@ -54,20 +55,6 @@ pub const MAX_CALLBACKS_PER_WINDOW: usize = 30;
 /// protect no flow. A client costs a few hundred bytes at most.
 /// Candidate setting (D19): a constant until the owner asks for it.
 pub const MAX_PACED_ADDRESSES: usize = 10_000;
-
-/// The key `client` is paced and its pending flows capped by: an IPv4
-/// address as itself, an IPv4-mapped IPv6 address as its IPv4 address, and
-/// any other IPv6 address by its /64.
-#[must_use]
-pub fn address_key(client: IpAddr) -> IpAddr {
-    match client {
-        IpAddr::V4(_) => client,
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or_else(
-            || IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() & !u128::from(u64::MAX))),
-            IpAddr::V4,
-        ),
-    }
-}
 
 /// The pacing's limits: [`PaceLimits::DEFAULT`] on a server, others for a
 /// test that makes more requests from one address than a person would.

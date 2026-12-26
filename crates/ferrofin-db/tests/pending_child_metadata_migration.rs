@@ -72,7 +72,7 @@ async fn assert_shape(pool: &SqlitePool, label: &str) {
 async fn a_fresh_database_has_the_table() {
     let db = Database::connect_in_memory().await.expect("database");
     db.run_migrations().await.expect("migrations");
-    assert_shape(db.pool(), "fresh").await;
+    assert_shape(db.sqlite_pool().expect("SQLite"), "fresh").await;
 }
 
 /// The schema dump a real database of `generation` carries.
@@ -126,7 +126,7 @@ async fn every_adopted_generation_gains_the_table() {
         db.run_migrations()
             .await
             .unwrap_or_else(|e| panic!("{}: migrate failed: {e}", generation.name));
-        assert_shape(db.pool(), generation.name).await;
+        assert_shape(db.sqlite_pool().expect("SQLite"), generation.name).await;
         db.pool().close().await;
         db.writer().close().await;
     }
@@ -147,7 +147,7 @@ async fn record(pool: &SqlitePool, item: &str) -> Result<(), sqlx::Error> {
 async fn a_record_needs_its_album_and_goes_with_it() {
     let db = Database::connect_in_memory().await.expect("database");
     db.run_migrations().await.expect("migrations");
-    let pool = db.writer();
+    let pool = db.sqlite_writer().expect("SQLite");
     sqlx::query(
         r#"INSERT INTO "BaseItems" ("Id", "Type", "IsFolder", "IsInMixedFolder", "IsLocked",
                "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem")

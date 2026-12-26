@@ -13,6 +13,9 @@
 //!
 //! A copy of a database another process is still writing could be torn. The
 //! export is for a stopped server; the refusal rules make sure of it.
+//!
+//! The rows of an install on PostgreSQL are copied into the staged file instead
+//! ([`crate::copy::postgres_to_sqlite`]), and the snapshot is taken from there.
 
 use std::path::{Path, PathBuf};
 
@@ -20,25 +23,27 @@ use sqlx::ConnectOptions as _;
 use sqlx::sqlite::SqliteConnectOptions;
 
 use super::{
-    DatabaseEdits, Layout, LibraryContainer, SourceDirs, blocking, containers, failed, tree,
-    with_suffix,
+    Database, DatabaseEdits, Layout, LibraryContainer, SourceDirs, blocking, containers, failed,
+    tree, with_suffix,
 };
 use crate::Result;
 use crate::database::{
     abandon_on_error, init_sqlite, publish_snapshot, start_snapshot, vacuum_into,
 };
 
-/// Writes a consistent snapshot of the SQLite database at `source` (its real
+/// Writes a consistent snapshot of the database `source` (a SQLite file's real
 /// path, where SQLite keeps its log), including what its write-ahead log or
-/// journal holds, to `dest`, replacing a file already there, with `source`'s
-/// permissions, once the staged copy passed the checks, among them that
+/// journal holds, to `dest`, replacing a file already there, with the
+/// permissions of the SQLite file (the owner's alone for a PostgreSQL
+/// database), once the staged copy passed the checks, among them that
 /// `build`, the exporter's version, started it last. `source` and its
 /// directory are only read.
 ///
 /// # Errors
 /// [`DbError::Export`](crate::DbError::Export) when the database cannot be
-/// staged, the directory for `dest` cannot be made or is a symbolic link, or
-/// the staged copy cannot be removed; [`DbError::Sqlx`](crate::DbError::Sqlx)
+/// staged (a PostgreSQL one: any error of [`crate::copy::postgres_to_sqlite`]),
+/// the directory for `dest` cannot be made or is a symbolic link, or the
+/// staged copy cannot be removed; [`DbError::Sqlx`](crate::DbError::Sqlx)
 /// or [`DbError::Backup`](crate::DbError::Backup) when the snapshot cannot be
 /// taken or published; [`DbError::ExportRefused`](crate::DbError::ExportRefused)
 /// when the staged copy fails its checks. Returns what the export's steps
@@ -48,7 +53,7 @@ use crate::database::{
 /// stores in media libraries with a metadata file Jellyfin may read
 /// ([`containers::in_libraries`]).
 pub(super) async fn snapshot_database(
-    source: &Path,
+    source: Database<'_>,
     dest: &Path,
     out: &Path,
     layout: (&SourceDirs, &Layout),
@@ -56,29 +61,37 @@ pub(super) async fn snapshot_database(
 ) -> Result<(DatabaseEdits, Vec<LibraryContainer>)> {
     let staged = with_suffix(dest, ".export-source");
     let leftovers = staged_files(&staged);
-    let (from, to, files) = (source.to_owned(), staged.clone(), leftovers.clone());
-    let dir = dest.parent().map(Path::to_owned);
-    let staging = blocking(move || {
-        if let Some(dir) = &dir {
-            output_dir(dir)?;
-        }
-        remove_all(&files)?;
-        for suffix in ["", "-wal", "-journal"] {
-            let file = with_suffix(&from, suffix);
-            if suffix.is_empty() || file.try_exists().map_err(failed(&file))? {
-                let staged = with_suffix(&to, suffix);
-                copy(&file, &staged)?;
-                // SQLite recovers the log into the copy, so it must be writable.
-                let mode = std::fs::metadata(&staged)
-                    .map_err(failed(&staged))?
-                    .permissions();
-                std::fs::set_permissions(&staged, writable(&mode)).map_err(failed(&staged))?;
+    let (files, dir) = (leftovers.clone(), dest.parent().map(Path::to_owned));
+    let staging = async {
+        blocking(move || {
+            if let Some(dir) = &dir {
+                output_dir(dir)?;
+            }
+            remove_all(&files)
+        })
+        .await?;
+        match source {
+            Database::File(path) => {
+                let (from, to) = (path.to_owned(), staged.clone());
+                blocking(move || stage_file(&from, &to)).await?;
+            }
+            Database::Postgres(settings) => {
+                crate::copy::postgres_to_sqlite(settings, &staged, build)
+                    .await
+                    .map_err(super::refusal::copy_refused)?;
             }
         }
-        std::fs::metadata(&from)
-            .map(|metadata| metadata.permissions())
-            .map_err(failed(&from))
-    })
+        let from = match source {
+            Database::File(path) => path.to_owned(),
+            Database::Postgres(_) => staged.clone(),
+        };
+        blocking(move || {
+            std::fs::metadata(&from)
+                .map(|metadata| metadata.permissions())
+                .map_err(failed(&from))
+        })
+        .await
+    }
     .await;
     let written = match staging {
         Ok(permissions) => vacuum(&staged, dest, permissions, out, layout, build).await,
@@ -87,6 +100,23 @@ pub(super) async fn snapshot_database(
     // The staged copy goes whether the snapshot was written or not.
     let removed = blocking(move || remove_all(&leftovers)).await;
     written.and_then(|edits| removed.map(|()| edits))
+}
+
+/// Copies the SQLite database at `from`, with its log and any journal, to `to`.
+fn stage_file(from: &Path, to: &Path) -> Result<()> {
+    for suffix in ["", "-wal", "-journal"] {
+        let file = with_suffix(from, suffix);
+        if suffix.is_empty() || file.try_exists().map_err(failed(&file))? {
+            let staged = with_suffix(to, suffix);
+            copy(&file, &staged)?;
+            // SQLite recovers the log into the copy, so it must be writable.
+            let mode = std::fs::metadata(&staged)
+                .map_err(failed(&staged))?
+                .permissions();
+            std::fs::set_permissions(&staged, writable(&mode)).map_err(failed(&staged))?;
+        }
+    }
+    Ok(())
 }
 
 /// `VACUUM INTO` from the database at `from` to `dest`, with `permissions`,

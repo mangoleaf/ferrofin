@@ -15,9 +15,10 @@ use thiserror::Error;
 /// A deliberately small, transport-agnostic taxonomy: the HTTP layer maps each
 /// variant to a status code (`NotFound` → 404, `Unauthorized` → 401, `Forbidden` → 403,
 /// `InvalidInput` → 400, `Conflict` → 409, `Unavailable` → 503, `Busy` → 503 with
-/// `Retry-After`, `Db`/`Backend` → 500). Keep it flat — richer, domain-specific
-/// context belongs in the message strings, not new variants (a variant is only
-/// added for a genuinely distinct HTTP semantic).
+/// `Retry-After`, `Cancelled`/`Db`/`Backend` → 500). Keep it flat — richer,
+/// domain-specific context belongs in the message strings, not new variants (a
+/// variant is only added for a genuinely distinct HTTP semantic, or, as
+/// `Cancelled`, when the caller must not take it for a failure).
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ServiceError {
@@ -62,6 +63,13 @@ pub enum ServiceError {
         /// The `Retry-After` value, in seconds.
         retry_after_secs: u32,
     },
+
+    /// Someone cancelled the operation while it ran (C#
+    /// `OperationCanceledException`). Maps to HTTP `500`, as upstream's
+    /// middleware answers it, but nothing failed: whoever stops the operation
+    /// logs it, and the HTTP boundary does not.
+    #[error("cancelled: {0}")]
+    Cancelled(String),
 
     /// A persistence-layer failure surfaced from [`ferrofin_db`].
     #[error("database error: {0}")]
@@ -145,6 +153,7 @@ impl ServiceError {
             | Self::Conflict(message)
             | Self::Unavailable(message)
             | Self::Busy { message, .. }
+            | Self::Cancelled(message)
             | Self::Backend(message) => message.clone(),
             Self::Db(error) => error.to_string(),
             Self::BackendSource(source) => source.to_string(),

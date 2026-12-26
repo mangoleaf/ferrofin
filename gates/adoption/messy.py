@@ -37,6 +37,7 @@ then whatever DIVERGENCES names. Stdlib plus the harness's own modules.
 
 import argparse
 from contextlib import closing
+import http.client
 import json
 import os
 from pathlib import Path
@@ -754,7 +755,7 @@ def run_oracle_server(config, media, port, name="messy-oracle"):
                 api.get("/System/Ping")
                 api.get("/System/Info/Public")
                 break
-            except (OSError, CheckError):
+            except (OSError, http.client.HTTPException, CheckError):
                 # Still running and not answering is not a refusal: a slow host must not be
                 # recorded as Jellyfin's behaviour.
                 if time.monotonic() >= end:

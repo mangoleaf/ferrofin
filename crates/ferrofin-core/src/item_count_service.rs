@@ -19,10 +19,10 @@ use async_trait::async_trait;
 use ferrofin_db::Database;
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::enums::ItemValueType;
+use ferrofin_db::sql::{self, QueryBuilder};
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::ItemCounts;
-use sqlx::{Execute, QueryBuilder, Sqlite};
 use uuid::Uuid;
 
 use ferrofin_traits::error::ServiceError;
@@ -53,14 +53,10 @@ use crate::translate_query::{
 ///   ` AND …` terms, and a top-level `OR` would take them on its last arm
 ///   only. Nothing checks this; the caller keeps it.
 fn before_group_by<'q>(
-    mut query: impl Execute<'q, Sqlite>,
-    push: impl FnOnce(&mut QueryBuilder<Sqlite>),
-) -> Result<QueryBuilder<Sqlite>, ServiceError> {
-    let arguments = query
-        .take_arguments()
-        .map_err(|error| ServiceError::backend(error.to_string()))?
-        .unwrap_or_default();
-    let sql = query.sql();
+    query: sql::Query<'q>,
+    push: impl FnOnce(&mut QueryBuilder<'q>),
+) -> Result<QueryBuilder<'q>, ServiceError> {
+    let (sql, binds) = query.into_parts();
     let (prefix, suffix) = sql
         .as_str()
         .rsplit_once("GROUP BY")
@@ -73,7 +69,7 @@ fn before_group_by<'q>(
             suffix.trim()
         )));
     }
-    let mut qb = QueryBuilder::with_arguments(prefix, arguments);
+    let mut qb = QueryBuilder::with_arguments(prefix, binds);
     push(&mut qb);
     if let Some(suffix) = suffix {
         qb.push(" GROUP BY").push(suffix);
@@ -87,10 +83,10 @@ fn before_group_by<'q>(
 /// counted row as `bi`, as the child-count aggregates and the whole-server
 /// played arm do.
 fn restrict_count_query<'q>(
-    query: impl Execute<'q, Sqlite>,
+    query: sql::Query<'q>,
     filter: &InternalItemsQuery,
     related_id: Option<&str>,
-) -> Result<QueryBuilder<Sqlite>, ServiceError> {
+) -> Result<QueryBuilder<'q>, ServiceError> {
     before_group_by(query, |qb| {
         if !crate::translate_query::has_parental_restrictions(filter) {
             return;
@@ -119,9 +115,9 @@ fn restrict_count_query<'q>(
 /// `BaseItems` from the names asked for, by primary key or by `Type`, and
 /// keeps that plan (`access_filtered_name_counts_keep_their_seeks`).
 fn access_filtered_count_query<'q>(
-    query: impl Execute<'q, Sqlite>,
+    query: sql::Query<'q>,
     filter: &InternalItemsQuery,
-) -> Result<QueryBuilder<Sqlite>, ServiceError> {
+) -> Result<QueryBuilder<'q>, ServiceError> {
     before_group_by(query, |qb| {
         push_access_filter(qb, filter, &filter.top_parent_ids, TopParentTerm::Residual);
     })
@@ -398,7 +394,7 @@ impl FerrofinItemCountService {
     ) -> Result<HashMap<Uuid, Vec<Uuid>>, ServiceError> {
         let ids: Vec<String> = folder_ids.iter().copied().map(guid_to_db).collect();
         let page = serde_json::to_string(&ids).map_err(ServiceError::backend_source)?;
-        let rows: Vec<(String, String)> = sqlx::query_as(presentation_key_groups_sql())
+        let rows: Vec<(String, String)> = sql::query_as(presentation_key_groups_sql())
             .bind(page)
             .fetch_all(self.db.pool())
             .await
@@ -446,8 +442,8 @@ impl FerrofinItemCountService {
             .iter()
             .filter_map(|k| stored_type_name(*k))
             .collect();
-        // Dedupe by borrowing from `name_by_id` — the names are bound straight
-        // through to sqlx as `&str`, so no name is ever copied on this path.
+        // Dedupe by borrowing from `name_by_id` — the names are bound
+        // as `&str`, so no name is copied to build the statement.
         let distinct_names: Vec<&str> = name_by_id
             .iter()
             .map(|(_, n)| *n)
@@ -456,17 +452,17 @@ impl FerrofinItemCountService {
             .collect();
 
         let mut by_name: HashMap<String, HashMap<String, i32>> = HashMap::new();
-        for chunk in ferrofin_db::padded_in_chunks(&distinct_names) {
+        for chunk in ferrofin_db::padded_in_chunks(&distinct_names, self.db.backend().list_max()) {
             let sql = people_name_counts_sql(chunk.len(), type_names.len());
 
-            let mut query = sqlx::query_as::<_, (String, String, i64)>(sqlx::AssertSqlSafe(sql));
+            let mut query = sql::query(sql::AssertSqlSafe(sql));
             for name in chunk {
                 query = query.bind(*name);
             }
             for t in &type_names {
                 query = query.bind(*t);
             }
-            let mut restricted = access_filtered_count_query(query, access_filter)?;
+            let restricted = access_filtered_count_query(query, access_filter)?;
             for (name, type_, count) in restricted
                 .build_query_as::<(String, String, i64)>()
                 .fetch_all(self.db.pool())
@@ -527,16 +523,16 @@ impl FerrofinItemCountService {
             .collect();
 
         let mut by_year: HashMap<i64, HashMap<String, i32>> = HashMap::new();
-        for chunk in ferrofin_db::padded_in_chunks(&distinct_years) {
+        for chunk in ferrofin_db::padded_in_chunks(&distinct_years, self.db.backend().list_max()) {
             let sql = production_year_counts_sql(chunk.len(), type_names.len());
-            let mut query = sqlx::query_as::<_, (i64, String, i64)>(sqlx::AssertSqlSafe(sql));
+            let mut query = sql::query(sql::AssertSqlSafe(sql));
             for year in chunk {
                 query = query.bind(*year);
             }
             for t in &type_names {
                 query = query.bind(*t);
             }
-            let mut restricted = access_filtered_count_query(query, access_filter)?;
+            let restricted = access_filtered_count_query(query, access_filter)?;
             for (year, type_, count) in restricted
                 .build_query_as::<(i64, String, i64)>()
                 .fetch_all(self.db.pool())
@@ -571,8 +567,8 @@ impl FerrofinItemCountService {
         access_filter: &InternalItemsQuery,
     ) -> Result<HashMap<String, TaggedSeriesEpisodes>, ServiceError> {
         let mut out = HashMap::new();
-        for chunk in cleans.chunks(ferrofin_db::PADDED_LIST_MAX) {
-            let mut qb = tagged_series_episodes_query(chunk, value_types, access_filter);
+        for chunk in cleans.chunks(self.db.backend().list_max()) {
+            let qb = tagged_series_episodes_query(chunk, value_types, access_filter);
             for (clean, of_tagged, tagged_of_tagged) in qb
                 .build_query_as::<(String, i64, i64)>()
                 .fetch_all(self.db.pool())
@@ -626,11 +622,11 @@ fn rolls_up_episodes(kind: BaseItemKind, related_item_kinds: &[BaseItemKind]) ->
 /// keeps it off the `Type`-led composites, which would walk every episode on
 /// the server once per tagged series. `EXPLAIN QUERY PLAN` pinned by
 /// `the_tagged_series_roll_up_seeks_from_the_values`.
-fn tagged_series_episodes_query(
-    cleans: &[&str],
+fn tagged_series_episodes_query<'q>(
+    cleans: &[&'q str],
     value_types: &[ItemValueType],
     access_filter: &InternalItemsQuery,
-) -> QueryBuilder<Sqlite> {
+) -> QueryBuilder<'q> {
     let value_types = value_types
         .iter()
         .map(|t| i32::from(*t).to_string())
@@ -639,7 +635,7 @@ fn tagged_series_episodes_query(
     let series = stored_type_name(BaseItemKind::Series).unwrap_or_default();
     let episode = stored_type_name(BaseItemKind::Episode).unwrap_or_default();
     // Bound discriminants, not user input, inlined as in `item_value_counts_sql`.
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(format!(
+    let mut qb = QueryBuilder::new(format!(
         r#"SELECT ts."CleanValue", COUNT(DISTINCT bi."Id"),
                   COUNT(DISTINCT CASE WHEN EXISTS (
                       SELECT 1 FROM "ItemValuesMap" em
@@ -683,9 +679,9 @@ impl ItemCountService for FerrofinItemCountService {
         owner_ids: &[Uuid],
     ) -> Result<HashMap<Uuid, ExtraCounts>, ServiceError> {
         let mut counts = HashMap::new();
-        for chunk in ferrofin_db::padded_in_chunks(owner_ids) {
+        for chunk in ferrofin_db::padded_in_chunks(owner_ids, self.db.backend().list_max()) {
             let sql = extra_counts_sql(chunk.len());
-            let mut query = sqlx::query_as::<_, (String, i64, i64)>(sqlx::AssertSqlSafe(sql));
+            let mut query = sql::query_as::<(String, i64, i64)>(sql::AssertSqlSafe(sql));
             for id in chunk {
                 query = query.bind(guid_to_db(*id));
             }
@@ -716,7 +712,7 @@ impl ItemCountService for FerrofinItemCountService {
         let descendants =
             crate::item_repository::resolve_descendant_query(&self.db, filter).await?;
         let filter = descendants.as_ref().unwrap_or(filter);
-        let mut qb = build_query(filter, QueryShape::Count);
+        let qb = build_query(filter, QueryShape::Count);
         let count: i64 = qb
             .build_query_scalar::<i64>()
             .fetch_one(self.db.pool())
@@ -738,7 +734,7 @@ impl ItemCountService for FerrofinItemCountService {
         let descendants =
             crate::item_repository::resolve_descendant_query(&self.db, filter).await?;
         let filter = descendants.as_ref().unwrap_or(filter);
-        let mut qb = build_query(filter, QueryShape::TypeCounts);
+        let qb = build_query(filter, QueryShape::TypeCounts);
         let rows = qb
             .build_query_as::<(String, i64)>()
             .fetch_all(self.db.pool())
@@ -765,7 +761,7 @@ impl ItemCountService for FerrofinItemCountService {
         // A single by-name item is a batch of one; the caller passed only an
         // id, so this form is the one place that still reads the name columns.
         let names: Option<(Option<String>, Option<String>)> =
-            sqlx::query_as::<_, (Option<String>, Option<String>)>(
+            sql::query_as::<(Option<String>, Option<String>)>(
                 r#"SELECT "Name", "CleanName" FROM "BaseItems" WHERE "Id" = ?1"#,
             )
             .bind(guid_to_db(id))
@@ -866,8 +862,8 @@ impl ItemCountService for FerrofinItemCountService {
         // Count the related items carrying each clean value, grouped by value
         // and type — one query per chunk covers the whole page.
         // Apply access predicates inside SQL before aggregating each value.
-        // Dedupe by borrowing from `clean_by_id`; the chunks bind straight through
-        // to sqlx as `&str`, so no clean value is copied on this path.
+        // Dedupe by borrowing from `clean_by_id`; the chunks bind `&str`, so
+        // no clean value is copied to build the statement.
         let distinct_cleans: Vec<&str> = clean_by_id
             .iter()
             .map(|(_, c)| *c)
@@ -875,17 +871,17 @@ impl ItemCountService for FerrofinItemCountService {
             .into_iter()
             .collect();
         let mut by_clean: HashMap<String, HashMap<String, i32>> = HashMap::new();
-        for chunk in ferrofin_db::padded_in_chunks(&distinct_cleans) {
+        for chunk in ferrofin_db::padded_in_chunks(&distinct_cleans, self.db.backend().list_max()) {
             let sql = item_value_counts_sql(chunk.len(), type_names.len(), value_types);
 
-            let mut query = sqlx::query_as::<_, (String, String, i64)>(sqlx::AssertSqlSafe(sql));
+            let mut query = sql::query(sql::AssertSqlSafe(sql));
             for clean in chunk {
                 query = query.bind(*clean);
             }
             for t in &type_names {
                 query = query.bind(*t);
             }
-            let mut restricted = access_filtered_count_query(query, access_filter)?;
+            let restricted = access_filtered_count_query(query, access_filter)?;
             for (clean, type_, count) in restricted
                 .build_query_as::<(String, String, i64)>()
                 .fetch_all(self.db.pool())
@@ -1017,9 +1013,9 @@ impl ItemCountService for FerrofinItemCountService {
         // (media) descendants — a series' unplayed count is its unplayed episodes,
         // not its seasons — so we constrain to non-folder items.
         //
-        // Two grouped joins over the `AncestorIds` and `LinkedChildren` branches
-        // resolve the whole page in one pass each: total leaf descendants per
-        // folder, then the played subset.
+        // One grouped read over the `AncestorIds` and `LinkedChildren` branches
+        // resolves the whole page: per folder its leaf descendants, and how many
+        // of them the user has played.
         // The prior path looped a per-folder descendant count, and each call
         // re-scanned every leaf in the library (a folder-independent id set) before
         // intersecting via a thousand-parameter `IN` — O(folders × library) with no
@@ -1035,46 +1031,29 @@ impl ItemCountService for FerrofinItemCountService {
         let ids: Vec<String> = members.iter().copied().map(guid_to_db).collect();
         let page = serde_json::to_string(&ids).map_err(ServiceError::backend_source)?;
 
-        let total_sql = folder_leaf_count_sql();
-        let total_q =
-            sqlx::query_as::<_, (String, i64)>(sqlx::AssertSqlSafe(total_sql)).bind(page.as_str());
         let mut access_filter = InternalItemsQuery::default();
         access_filter.set_user(Arc::new(user.clone()));
         let preferences = crate::query_restrictions::resolve(&self.db, &access_filter).await?;
         let access_filter = preferences.unwrap_or(access_filter);
-        let mut total_q = restrict_count_query(total_q, &access_filter, Some(r#"a."ItemId""#))?;
-        let totals = total_q
-            .build_query_as::<(String, i64)>()
-            .fetch_all(self.db.pool())
-            .await
-            .map_err(db_err)?;
-
-        // Played subset: the same branches, each leaf tested as played
-        // (`folder_played_count_query`).
-        let mut played_builder = folder_played_count_query(&page, &user.id)?;
-        let mut played_q = restrict_count_query(
-            played_builder.build(),
+        let counts = restrict_count_query(
+            folder_leaf_counts_query(page, &user.id).build(),
             &access_filter,
             Some(r#"a."ItemId""#),
-        )?;
-        let played_rows = played_q
-            .build_query_as::<(String, i64)>()
-            .fetch_all(self.db.pool())
-            .await
-            .map_err(db_err)?;
-        let played_by_parent: HashMap<String, i64> = played_rows.into_iter().collect();
-
-        let mut by_parent: HashMap<String, PlayedAndTotal> = HashMap::with_capacity(totals.len());
-        for (parent, total) in totals {
-            let played = played_by_parent.get(&parent).copied().unwrap_or(0);
-            by_parent.insert(
-                parent,
-                PlayedAndTotal {
+        )?
+        .build_query_as::<(String, i64, i64)>()
+        .fetch_all(self.db.pool())
+        .await
+        .map_err(db_err)?;
+        let by_parent: HashMap<String, PlayedAndTotal> = counts
+            .into_iter()
+            .map(|(parent, total, played)| {
+                let counts = PlayedAndTotal {
                     played: i32::try_from(played).unwrap_or(i32::MAX),
                     total: i32::try_from(total).unwrap_or(i32::MAX),
-                },
-            );
-        }
+                };
+                (parent, counts)
+            })
+            .collect();
         // Folders with no countable leaf in any branch are absent from the
         // grouped rows ⇒ 0/0: e.g. an empty folder, a season whose episodes are
         // all virtual (missing or unaired), a folder whose leaves the access
@@ -1197,7 +1176,7 @@ impl ItemCountService for FerrofinItemCountService {
         // limit (32,766). `restrict_count_query` adds only the parental binds,
         // about four per tag in the user's tag policy plus a few tens, so a
         // chunk overflows only past ~8,000 tags on one user.
-        for chunk in ferrofin_db::padded_in_chunks(&ids) {
+        for chunk in ferrofin_db::padded_in_chunks(&ids, self.db.backend().list_max()) {
             let n = chunk.len();
             for (sql, into) in [
                 (
@@ -1210,13 +1189,13 @@ impl ItemCountService for FerrofinItemCountService {
                 ),
                 (linked_count_sql(n, has_user), &mut linked),
             ] {
-                let mut query = sqlx::query_as::<_, (String, i64)>(sqlx::AssertSqlSafe(sql));
+                let mut query = sql::query(sql::AssertSqlSafe(sql));
                 for id in &chunk {
                     query = query.bind(id.as_str());
                 }
                 // Every statement reads the child as `bi`, so the parental and
                 // tag rules apply to it directly.
-                let mut query = restrict_count_query(query, &access_filter, None)?;
+                let query = restrict_count_query(query, &access_filter, None)?;
                 into.extend(
                     query
                         .build_query_as::<(String, i64)>()
@@ -1272,13 +1251,13 @@ impl ItemCountService for FerrofinItemCountService {
         let ids: Vec<String> = parent_ids.iter().copied().map(guid_to_db).collect();
         let mut grouped: HashMap<String, i64> = HashMap::new();
         // Chunked: an unpaged page can hold more parents than SQLite's bind limit.
-        for chunk in ferrofin_db::padded_in_chunks(&ids) {
+        for chunk in ferrofin_db::padded_in_chunks(&ids, self.db.backend().list_max()) {
             let mut sql = String::from(
                 r#"SELECT "ParentId", COUNT(*) FROM "LinkedChildren" WHERE "ParentId" IN ("#,
             );
             sql.push_str(&placeholders(chunk.len()));
             sql.push_str(r#") GROUP BY "ParentId""#);
-            let mut query = sqlx::query_as::<_, (String, i64)>(sqlx::AssertSqlSafe(sql));
+            let mut query = sql::query_as::<(String, i64)>(sql::AssertSqlSafe(sql));
             for id in chunk {
                 query = query.bind(id.as_str());
             }
@@ -1323,7 +1302,7 @@ impl FerrofinItemCountService {
         members.sort_unstable();
         members.dedup();
         let mut keys_by_member: HashMap<String, Vec<String>> = HashMap::new();
-        for chunk in ferrofin_db::padded_in_chunks(&members) {
+        for chunk in ferrofin_db::padded_in_chunks(&members, self.db.backend().list_max()) {
             for child_of in [ChildOf::Parent, ChildOf::Season] {
                 let sql = merged_children_sql(
                     child_of,
@@ -1331,12 +1310,11 @@ impl FerrofinItemCountService {
                     access_filter.user.is_some(),
                     include_virtual,
                 );
-                let mut query =
-                    sqlx::query_as::<_, (String, String, Option<String>)>(sqlx::AssertSqlSafe(sql));
+                let mut query = sql::query(sql::AssertSqlSafe(sql));
                 for id in &chunk {
                     query = query.bind(id.as_str());
                 }
-                let mut query = restrict_count_query(query, access_filter, None)?;
+                let query = restrict_count_query(query, access_filter, None)?;
                 let rows: Vec<(String, String, Option<String>)> = query
                     .build_query_as()
                     .fetch_all(self.db.pool())
@@ -1396,8 +1374,8 @@ impl FerrofinItemCountService {
         let preferences = crate::query_restrictions::resolve(&self.db, &filter).await?;
         let filter = preferences.unwrap_or(filter);
         let (aggregate, user_root) = (guid_to_db(roots.aggregate), guid_to_db(roots.user_root));
-        let mut total_query = restrict_count_query(
-            sqlx::query(WHOLE_SERVER_TOTAL_COUNT_SQL)
+        let total_query = restrict_count_query(
+            sql::query(WHOLE_SERVER_TOTAL_COUNT_SQL)
                 .bind(aggregate.as_str())
                 .bind(user_root.as_str()),
             &filter,
@@ -1408,8 +1386,8 @@ impl FerrofinItemCountService {
             .fetch_one(self.db.pool())
             .await
             .map_err(db_err)?;
-        let mut played_query = restrict_count_query(
-            sqlx::query(WHOLE_SERVER_PLAYED_COUNT_SQL)
+        let played_query = restrict_count_query(
+            sql::query(WHOLE_SERVER_PLAYED_COUNT_SQL)
                 .bind(aggregate.as_str())
                 .bind(user_root.as_str())
                 .bind(user.id.as_str())
@@ -1494,10 +1472,12 @@ fn presentation_key_groups_sql() -> &'static str {
        WHERE r."PresentationUniqueKey" <> '' AND +m."IsFolder""#
 }
 
-/// The grouped leaf-descendant count for a page of folders, the total arm of
-/// the batch. Its one bind is the page's folder ids as one JSON array (`page`,
-/// read through `json_each`); [`folder_played_count_query`] adds the played
-/// test before its `GROUP BY`.
+/// The grouped leaf-descendant counts for a page of folders: a row `(folder,
+/// total, played by user_id)` for each folder with a leaf. `page` is the
+/// page's folder ids as one JSON array, read through `json_each`. Both numbers
+/// come from one pass over the closures, as v12.4 projects `Played` beside
+/// each leaf (`ItemCountService.cs:619-620`), so a primary counts as played
+/// when one of its versions is.
 ///
 /// A folder's leaves come from three branches, v12.2
 /// `GetPlayedAndTotalCountBatch` (`ItemCountService.cs:597-690`): its
@@ -1534,13 +1514,13 @@ fn presentation_key_groups_sql() -> &'static str {
 /// 24-series page `/Items?includeItemTypes=Series`, alternating legs in
 /// process: 23.5 ms → 1.96 ms p50, rows identical.
 ///
-/// The played arm tests each leaf with a correlated `EXISTS`
+/// The played count tests each leaf with a correlated `EXISTS`
 /// ([`push_is_played_by`]), for the same reason: it cannot drive, so the
 /// page's branches stay the outer loop and `UserData` is probed by `ItemId`.
-/// Until gl-441 the arm joined the user's `UserData` rows instead, and that
-/// join had to be a `CROSS JOIN` (SQLite's join-order pin): as a plain `JOIN`,
-/// `ud."UserId" = ? AND ud."Played" = 1` drove the statement from
-/// `IX_UserData_UserId_Played_ItemId (UserId=? AND Played=?)`, every
+/// Until gl-441 a statement of its own joined the user's `UserData` rows
+/// instead, and that join had to be a `CROSS JOIN` (SQLite's join-order pin):
+/// as a plain `JOIN`, `ud."UserId" = ? AND ud."Played" = 1` drove the statement
+/// from `IX_UserData_UserId_Played_ItemId (UserId=? AND Played=?)`, every
 /// played row the user owns, probing the closure per row per parent. On the
 /// adopted bench database (93,818 ancestor edges, 4,886 played rows) that
 /// cost, alone, one season 1.05 ms against 0.01 driven from the page, the
@@ -1565,10 +1545,10 @@ fn presentation_key_groups_sql() -> &'static str {
 /// only the folders whose `UserData` reads the counts (v12.2
 /// `DtoService.cs:207-209`), which drops `CollectionFolder`, `UserView`, the
 /// by-name kinds, and an album or artist page without `RecursiveItemCount`,
-/// but a plain `Folder` passes. What bounds the loss is the `total` arm: it
-/// reads the same closure the same way, and on that page it cost 20.36 ms,
-/// already the same order. These figures were measured before the linked
-/// branches and before the version arm.
+/// but a plain `Folder` passes. What bounds the loss is the total: it
+/// needs the whole closure in any case, and on that page it alone cost 20.36
+/// ms, already the same order. These figures were measured before the linked
+/// branches, before the version arm and with a statement for each count.
 ///
 /// The leaves are v12.4's `IsCountableLeaf` through `ApplyAccessFiltering`
 /// (`GetPlayedAndTotalCountBatch`, `ItemCountService.cs:615-617`). A merged
@@ -1587,10 +1567,15 @@ fn presentation_key_groups_sql() -> &'static str {
 /// (`whole_server_leaf_counts`, the `AggregateFolder`'s counts) carried it,
 /// which meant a page holding both an ordinary folder and the aggregate counted
 /// them by two different rules.
-fn folder_leaf_count_sql() -> String {
-    format!(
-        r#"WITH page("Id") AS (SELECT value FROM json_each(?))
-           SELECT a."ParentItemId", COUNT(DISTINCT a."ItemId")
+fn folder_leaf_counts_query(page: String, user_id: &str) -> QueryBuilder<'static> {
+    let mut qb = QueryBuilder::new(r#"WITH page("Id") AS (SELECT value FROM json_each("#);
+    qb.push_bind(page).push(
+        r#"))
+           SELECT a."ParentItemId", COUNT(DISTINCT a."ItemId"), COUNT(DISTINCT CASE WHEN "#,
+    );
+    push_is_played_by(&mut qb, r#"a."ItemId""#, user_id);
+    qb.push(format!(
+        r#" THEN a."ItemId" END)
            FROM (SELECT anc."ParentItemId", anc."ItemId" FROM "AncestorIds" anc
                   WHERE anc."ParentItemId" IN (SELECT "Id" FROM page)
                  UNION ALL
@@ -1608,24 +1593,8 @@ fn folder_leaf_count_sql() -> String {
                            AND bi."IsVirtualItem" = 0{ALTERNATE_VERSION_HIDDEN}
                            AND (bi."OwnerId" IS NULL OR bi."ExtraType" IS NOT NULL))
            GROUP BY a."ParentItemId""#
-    )
-}
-
-/// The played arm of the batch: [`folder_leaf_count_sql`]'s leaves of the
-/// page folders in `page` (a JSON array) that `user_id` has played, v12.4's
-/// `PlayedStateBy` (`ItemCountService.cs:619-620`), so a primary counts as
-/// played when one of its versions is ([`push_is_played_by`]).
-fn folder_played_count_query(
-    page: &str,
-    user_id: &str,
-) -> Result<QueryBuilder<Sqlite>, ServiceError> {
-    before_group_by(
-        sqlx::query(sqlx::AssertSqlSafe(folder_leaf_count_sql())).bind(page.to_owned()),
-        |qb| {
-            qb.push(" AND ");
-            push_is_played_by(qb, r#"a."ItemId""#, user_id);
-        },
-    )
+    ));
+    qb
 }
 
 /// The folders whose closures hold the `AggregateFolder`'s leaves, bound as
@@ -1644,7 +1613,7 @@ macro_rules! whole_server_roots {
 }
 
 /// The whole-server played-leaf count — the `AggregateFolder`'s played arm,
-/// bound to one `UserId`. The sibling of [`folder_leaf_count_sql`] for the one
+/// bound to one `UserId`. The sibling of [`folder_leaf_counts_query`] for the one
 /// parent whose closure is every library, so it drives from the played rows
 /// rather than from a closure.
 ///
@@ -1669,7 +1638,7 @@ macro_rules! whole_server_roots {
 /// a caller a negative `total - played`.
 ///
 /// `DISTINCT` and not `EXISTS`, which is the opposite of the choice
-/// [`folder_leaf_count_sql`] makes for its leaf test — because the driving side
+/// [`folder_leaf_counts_query`] makes for its leaf test — because the driving side
 /// is the opposite too. There the closure is small and `BaseItems` is the
 /// library, so an `EXISTS` is what STOPS `IsFolder` from driving. Here no
 /// closure drives: an `EXISTS` leaf test makes `bi."IsFolder" = 0` the only
@@ -1718,10 +1687,10 @@ const WHOLE_SERVER_PLAYED_COUNT_SQL: &str = concat!(
 
 /// The whole-server leaf count, the `AggregateFolder`'s total arm: the
 /// distinct countable leaves in the closures of the `whole_server_roots!`,
-/// alternate versions hidden as in [`folder_leaf_count_sql`]. It
+/// alternate versions hidden as in [`folder_leaf_counts_query`]. It
 /// seeds `AncestorIds` by `ParentItemId` per root and tests each row as a
 /// leaf by primary key, the `EXISTS` keeping `BaseItems."IsFolder"` from
-/// driving, as in [`folder_leaf_count_sql`]; `whole_server_leaf_counts_seek_from_the_roots`
+/// driving, as in [`folder_leaf_counts_query`]; `whole_server_leaf_counts_seek_from_the_roots`
 /// pins it.
 const WHOLE_SERVER_TOTAL_COUNT_SQL: &str = concat!(
     whole_server_roots!(),
@@ -1860,10 +1829,10 @@ mod tests {
         let svc = FerrofinItemCountService::new(db.clone());
         assert!(svc.get_extra_counts_batch(&[]).await.unwrap().is_empty());
         // Distinct fillers, so the list still spans two chunks once deduplicated.
-        let mut owners: Vec<Uuid> =
-            Vec::from_fn(ferrofin_db::BATCH_BIND_CHUNK + 1, |_| Uuid::new_v4());
+        let chunk = db.backend().list_max();
+        let mut owners: Vec<Uuid> = Vec::from_fn(chunk + 2, |_| Uuid::new_v4());
         owners[0] = owner;
-        owners[ferrofin_db::BATCH_BIND_CHUNK] = owner;
+        owners[chunk + 1] = owner;
         let counts = svc.get_extra_counts_batch(&owners).await.unwrap();
         assert_eq!(counts.len(), 1);
         assert_eq!(
@@ -1873,14 +1842,16 @@ mod tests {
                 local_trailers: 0
             }
         );
-        // At every length a padded list takes (gl-1243).
-        for n in (0..=ferrofin_db::PADDED_LIST_MAX.ilog2()).map(|k| 1_usize << k) {
-            let plan = query_plan(&db, &extra_counts_sql(n), n).await;
-            assert!(
-                plan.iter()
-                    .any(|d| d.contains("SEARCH BaseItems USING INDEX IX_BaseItems_OwnerId")),
-                "{n} owners: {plan:?}"
-            );
+        if ferrofin_db::test_support::is_sqlite(&db) {
+            // At every length a padded list takes (gl-1243).
+            for n in (0..=ferrofin_db::PADDED_LIST_MAX.ilog2()).map(|k| 1_usize << k) {
+                let plan = query_plan(&db, &extra_counts_sql(n), n).await;
+                assert!(
+                    plan.iter()
+                        .any(|d| d.contains("SEARCH BaseItems USING INDEX IX_BaseItems_OwnerId")),
+                    "{n} owners: {plan:?}"
+                );
+            }
         }
         db.close().await;
         assert!(svc.get_extra_counts_batch(&[owner]).await.is_err());
@@ -1911,7 +1882,7 @@ mod tests {
         r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Type" = ? AND "ParentId" IN (SELECT "ParentId" FROM "BaseItems" GROUP BY "ParentId")"#
     )]
     fn before_group_by_refuses_a_suffix_it_cannot_keep(#[case] sql: &'static str) {
-        let query = sqlx::query(sql).bind("Movie");
+        let query = sql::query(sql).bind("Movie");
         let built = before_group_by(query, |qb| {
             qb.push(r#" AND "IsFolder" = "#).push_bind(0);
         });
@@ -1923,14 +1894,14 @@ mod tests {
     #[test]
     fn before_group_by_adds_before_a_group_by_on_its_own_line() {
         let query =
-            sqlx::query("SELECT \"Type\" FROM \"BaseItems\" WHERE \"Type\" = ?\nGROUP BY \"Type\"")
+            sql::query("SELECT \"Type\" FROM \"BaseItems\" WHERE \"Type\" = ?\nGROUP BY \"Type\"")
                 .bind("Movie");
         let built = before_group_by(query, |qb| {
             qb.push(r#" AND "IsFolder" = "#).push_bind(0);
         })
         .expect("plain suffix");
         assert_eq!(
-            built.sql().as_str(),
+            built.sql(),
             "SELECT \"Type\" FROM \"BaseItems\" WHERE \"Type\" = ?\n AND \"IsFolder\" = ? GROUP BY \"Type\""
         );
     }
@@ -2038,7 +2009,7 @@ mod tests {
         seed_item(db, unplayed, BaseItemKind::Movie).await;
 
         for child in [played, unplayed] {
-            sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+            sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
                 .bind(guid_to_db(child))
                 .bind(guid_to_db(folder))
                 .execute(db.writer())
@@ -2059,13 +2030,13 @@ mod tests {
         let service = svc(&db);
         let (folder, adult, child, mut user) = seed_folder_tree(&db).await;
         user.max_parental_rating_score = Some(12);
-        sqlx::query(r#"UPDATE "Users" SET "MaxParentalRatingScore" = 12 WHERE "Id" = ?"#)
+        sql::query(r#"UPDATE "Users" SET "MaxParentalRatingScore" = 12 WHERE "Id" = ?"#)
             .bind(&user.id)
             .execute(db.writer())
             .await
             .unwrap();
         for (id, rating) in [(adult, 18), (child, 10)] {
-            sqlx::query(r#"UPDATE "BaseItems" SET "InheritedParentalRatingValue" = ?, "ParentId" = ?, "ProductionYear" = 2020 WHERE "Id" = ?"#)
+            sql::query(r#"UPDATE "BaseItems" SET "InheritedParentalRatingValue" = ?, "ParentId" = ?, "ProductionYear" = 2020 WHERE "Id" = ?"#)
                 .bind(rating).bind(guid_to_db(folder)).bind(guid_to_db(id)).execute(db.writer()).await.unwrap();
             seed_item_genre(&db, id, "Shared").await;
         }
@@ -2207,7 +2178,7 @@ mod tests {
         for (series, key) in [(first, "merged"), (second, "merged"), (other, "own")] {
             crate::test_support::seed_folder_item(&db, series, BaseItemKind::Series, "Show", None)
                 .await;
-            sqlx::query(r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = ?1 WHERE "Id" = ?2"#)
+            sql::query(r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = ?1 WHERE "Id" = ?2"#)
                 .bind(key)
                 .bind(guid_to_db(series))
                 .execute(db.writer())
@@ -2215,7 +2186,7 @@ mod tests {
                 .expect("key");
             let episode = Uuid::new_v4();
             seed_item(&db, episode, BaseItemKind::Episode).await;
-            sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+            sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
                 .bind(guid_to_db(episode))
                 .bind(guid_to_db(series))
                 .execute(db.writer())
@@ -2282,7 +2253,7 @@ mod tests {
             seed_top_parented_item(&db, item, BaseItemKind::Episode, name, other_library).await;
         }
         for leaf in leaves {
-            sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+            sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
                 .bind(guid_to_db(leaf))
                 .bind(guid_to_db(series))
                 .execute(db.writer())
@@ -2342,12 +2313,14 @@ mod tests {
         }
     }
 
-    /// Sets one `BaseItems` column of `id` for a child-count fixture.
+    /// Sets one `BaseItems` column of `id` for a child-count fixture. The value
+    /// is a literal (one without a quote), which takes the column's type; a
+    /// bound text does not.
     async fn set_column(db: &Database, id: Uuid, column: &str, value: Option<String>) {
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            r#"UPDATE "BaseItems" SET "{column}" = ?1 WHERE "Id" = ?2"#
+        let value = value.map_or_else(|| "NULL".to_owned(), |value| format!("'{value}'"));
+        sql::query(sql::AssertSqlSafe(format!(
+            r#"UPDATE "BaseItems" SET "{column}" = {value} WHERE "Id" = ?1"#
         )))
-        .bind(value)
         .bind(guid_to_db(id))
         .execute(db.writer())
         .await
@@ -2420,7 +2393,7 @@ mod tests {
             }
         };
         for (shown, expected) in [(true, 2), (false, 0)] {
-            sqlx::query(r#"UPDATE "Users" SET "DisplayMissingEpisodes" = ?1 WHERE "Id" = ?2"#)
+            sql::query(r#"UPDATE "Users" SET "DisplayMissingEpisodes" = ?1 WHERE "Id" = ?2"#)
                 .bind(shown)
                 .bind(guid_to_db(user))
                 .execute(db.writer())
@@ -2475,7 +2448,7 @@ mod tests {
         let db = test_db().await;
         let user = Uuid::new_v4();
         seed_user(&db, user).await;
-        sqlx::query(
+        sql::query(
             r#"UPDATE "Users" SET "DisplayMissingEpisodes" = 0, "MaxParentalRatingScore" = 12
                WHERE "Id" = ?1"#,
         )
@@ -2754,7 +2727,7 @@ mod tests {
         for n in [0xE103_u128, 0xE104] {
             let child = Uuid::from_u128(n);
             seed_item(&db, child, BaseItemKind::Audio).await;
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
                    VALUES (?1, (SELECT COALESCE(MAX("SortOrder"), -1) + 1 FROM "LinkedChildren" WHERE "ParentId" = ?1), ?2, 0)"#,
             )
@@ -2767,7 +2740,7 @@ mod tests {
         // A hierarchical child of the season, which must NOT be counted here.
         let episode = Uuid::from_u128(0xE105);
         seed_item(&db, episode, BaseItemKind::Episode).await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(episode))
             .bind(guid_to_db(season))
             .execute(db.writer())
@@ -2803,7 +2776,7 @@ mod tests {
         seed_item(&db, child, BaseItemKind::Audio).await;
         seed_item(&db, season, BaseItemKind::Season).await;
         seed_item(&db, episode, BaseItemKind::Episode).await;
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
                VALUES (?1, 0, ?2, 0)"#,
         )
@@ -2812,7 +2785,7 @@ mod tests {
         .execute(db.writer())
         .await
         .expect("link child");
-        sqlx::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(episode))
             .bind(guid_to_db(season))
             .execute(db.writer())
@@ -2853,7 +2826,7 @@ mod tests {
         seed_item(&db, parent, BaseItemKind::Folder).await;
         let kid = Uuid::from_u128(0xE002);
         seed_item(&db, kid, BaseItemKind::Movie).await;
-        sqlx::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(kid))
             .bind(guid_to_db(parent))
             .execute(db.writer())
@@ -2888,7 +2861,7 @@ mod tests {
             let child = Uuid::from_u128(n);
             seed_item(&db, child, BaseItemKind::Movie).await;
             if linked {
-                sqlx::query(
+                sql::query(
                     r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
                    VALUES (?1, (SELECT COALESCE(MAX("SortOrder"), -1) + 1 FROM "LinkedChildren" WHERE "ParentId" = ?1), ?2, 0)"#,
                 )
@@ -2898,7 +2871,7 @@ mod tests {
                 .await
                 .expect("link child");
             } else {
-                sqlx::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
+                sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
                     .bind(guid_to_db(child))
                     .bind(guid_to_db(boxset))
                     .execute(db.writer())
@@ -2939,7 +2912,7 @@ mod tests {
             (part, Some(folder), Some(primary), None),
             (extra, None, Some(primary), Some(2)),
         ] {
-            sqlx::query(
+            sql::query(
                 r#"UPDATE "BaseItems" SET "ParentId" = ?2, "OwnerId" = ?3, "ExtraType" = ?4
                    WHERE "Id" = ?1"#,
             )
@@ -2950,7 +2923,7 @@ mod tests {
             .execute(db.writer())
             .await
             .expect("shape");
-            sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+            sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
                 .bind(guid_to_db(child))
                 .bind(guid_to_db(folder))
                 .execute(db.writer())
@@ -2978,7 +2951,7 @@ mod tests {
             .await
             .expect("server");
         let leaves = server.total;
-        sqlx::query(r#"UPDATE "BaseItems" SET "OwnerId" = NULL WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "OwnerId" = NULL WHERE "Id" = ?1"#)
             .bind(guid_to_db(part))
             .execute(db.writer())
             .await
@@ -2988,7 +2961,7 @@ mod tests {
             .await
             .expect("server");
         assert_eq!(unowned.total, leaves + 1, "an unowned part is a leaf");
-        sqlx::query(r#"UPDATE "BaseItems" SET "OwnerId" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "OwnerId" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(part))
             .bind(guid_to_db(primary))
             .execute(db.writer())
@@ -3030,7 +3003,7 @@ mod tests {
         seed_item(&db, unplayed, BaseItemKind::Movie).await;
 
         for child in [played, unplayed] {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
                    VALUES (?1, (SELECT COALESCE(MAX("SortOrder"), -1) + 1 FROM "LinkedChildren" WHERE "ParentId" = ?1), ?2, 0)"#,
             )
@@ -3153,7 +3126,7 @@ mod tests {
         ] {
             let id = Uuid::from_u128(n);
             seed_named_item(&db, id, kind, &format!("Item {n}")).await;
-            sqlx::query(r#"UPDATE "BaseItems" SET "ProductionYear" = ?2 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "ProductionYear" = ?2 WHERE "Id" = ?1"#)
                 .bind(guid_to_db(id))
                 .bind(i64::from(production_year))
                 .execute(db.writer())
@@ -3210,7 +3183,7 @@ mod tests {
         for (n, production_year) in [(0xCE03_u128, 2020), (0xCE04, 2021), (0xCE05, 2021)] {
             let id = Uuid::from_u128(n);
             seed_named_item(&db, id, BaseItemKind::Movie, &format!("M{n}")).await;
-            sqlx::query(r#"UPDATE "BaseItems" SET "ProductionYear" = ?2 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "ProductionYear" = ?2 WHERE "Id" = ?1"#)
                 .bind(guid_to_db(id))
                 .bind(i64::from(production_year))
                 .execute(db.writer())
@@ -3349,7 +3322,7 @@ mod tests {
         ] {
             let item = Uuid::from_u128(raw);
             seed_named_item(&db, item, BaseItemKind::Movie, name).await;
-            sqlx::query(r#"UPDATE "BaseItems" SET "ProductionYear" = ?2 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "ProductionYear" = ?2 WHERE "Id" = ?1"#)
                 .bind(guid_to_db(item))
                 .bind(produced)
                 .execute(db.writer())
@@ -3640,14 +3613,14 @@ mod tests {
         let person = Uuid::from_u128(0xEE02);
         seed_named_item(&db, person, BaseItemKind::Person, "Ada Lovelace").await;
         let people_id = Uuid::from_u128(0xEE03);
-        sqlx::query(r#"INSERT INTO "Peoples" ("Id","Name","PersonType") VALUES (?1,?2,?3)"#)
+        sql::query(r#"INSERT INTO "Peoples" ("Id","Name","PersonType") VALUES (?1,?2,?3)"#)
             .bind(guid_to_db(people_id))
             .bind("Ada Lovelace")
             .bind("Actor")
             .execute(db.writer())
             .await
             .expect("seed people");
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "PeopleBaseItemMap" ("ItemId","PeopleId","Role","ListOrder","SortOrder")
                VALUES (?1,?2,?3,0,0)"#,
         )
@@ -3733,7 +3706,7 @@ mod tests {
         // One `Peoples` row; two Person by-name rows carrying the same Name.
         let raw_name = r#"O'Brien, "Bo%_" Ünïcode"#;
         let people_id = Uuid::from_u128(0x0AA0);
-        sqlx::query(r#"INSERT INTO "Peoples" ("Id","Name","PersonType") VALUES (?1,?2,?3)"#)
+        sql::query(r#"INSERT INTO "Peoples" ("Id","Name","PersonType") VALUES (?1,?2,?3)"#)
             .bind(guid_to_db(people_id))
             .bind(raw_name)
             .bind("Actor")
@@ -3744,7 +3717,7 @@ mod tests {
         // A decoy person whose name shares a LIKE-wildcard prefix — it must not
         // leak into the first person's counts (proving `?` binds literally).
         let decoy_people = Uuid::from_u128(0x0AA1);
-        sqlx::query(r#"INSERT INTO "Peoples" ("Id","Name","PersonType") VALUES (?1,?2,?3)"#)
+        sql::query(r#"INSERT INTO "Peoples" ("Id","Name","PersonType") VALUES (?1,?2,?3)"#)
             .bind(guid_to_db(decoy_people))
             .bind(r#"O'Brien, "Bozo" Ünïcode"#)
             .bind("Actor")
@@ -3762,7 +3735,7 @@ mod tests {
         {
             let item = Uuid::from_u128(0x0AB0 + i as u128);
             seed_named_item(&db, item, *kind, "credit").await;
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "PeopleBaseItemMap" ("ItemId","PeopleId","Role","ListOrder","SortOrder")
                    VALUES (?1,?2,?3,0,0)"#,
             )
@@ -3776,7 +3749,7 @@ mod tests {
         // The decoy is credited on a third movie that must stay uncounted.
         let decoy_movie = Uuid::from_u128(0x0AC0);
         seed_named_item(&db, decoy_movie, BaseItemKind::Movie, "decoy credit").await;
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "PeopleBaseItemMap" ("ItemId","PeopleId","Role","ListOrder","SortOrder")
                VALUES (?1,?2,?3,0,0)"#,
         )
@@ -3812,20 +3785,18 @@ mod tests {
     }
 
     /// The by-name count path reads its names in padded chunks of
-    /// [`ferrofin_db::PADDED_LIST_MAX`]. Seeding one more distinct by-name row
+    /// [`list_max`](ferrofin_db::sql::Backend::list_max). Seeding one more distinct by-name row
     /// than that crosses a chunk boundary in the count query; an off-by-one
     /// there silently drops the tail's counts. Which names land in the tail
     /// chunk is up to a `HashSet`, so every genre is checked.
     #[tokio::test]
     async fn name_item_counts_span_the_chunk_boundary() {
-        /// One past the padded `IN`-chunk size of the by-name count path.
-        const N: u128 = ferrofin_db::PADDED_LIST_MAX as u128 + 1;
-
         let db = test_db().await;
         let service = svc(&db);
 
-        let mut genre_ids = Vec::with_capacity(N as usize);
-        for i in 0..N {
+        // One past the chunk.
+        let mut genre_ids = Vec::new();
+        for i in 0..=db.backend().list_max() as u128 {
             let name = format!("Genre{i}");
             let genre = Uuid::from_u128(0x10_0000 + i);
             seed_named_item(&db, genre, BaseItemKind::Genre, &name).await;
@@ -3848,7 +3819,7 @@ mod tests {
             .await
             .expect("chunked counts");
 
-        assert_eq!(counts.len(), N as usize);
+        assert_eq!(counts.len(), genre_ids.len());
         for (i, id) in genre_ids.iter().enumerate() {
             assert_eq!(counts[id].movie_count, 1, "genre #{i} counted");
         }
@@ -3887,7 +3858,7 @@ mod tests {
         let person = Uuid::from_u128(0xCC01);
         seed_named_item(&db, person, BaseItemKind::Person, "Alice Parity").await;
         let people_id = Uuid::from_u128(0xCC0A);
-        sqlx::query(r#"INSERT INTO "Peoples" ("Id","Name","PersonType") VALUES (?1,?2,?3)"#)
+        sql::query(r#"INSERT INTO "Peoples" ("Id","Name","PersonType") VALUES (?1,?2,?3)"#)
             .bind(guid_to_db(people_id))
             .bind("Alice Parity")
             .bind("Actor")
@@ -3905,7 +3876,7 @@ mod tests {
         {
             let item = Uuid::from_u128(0xCC10 + i as u128);
             seed_named_item(&db, item, *kind, "credit").await;
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "PeopleBaseItemMap" ("ItemId","PeopleId","Role","ListOrder","SortOrder")
                    VALUES (?1,?2,?3,?4,?5)"#,
             )
@@ -3931,7 +3902,7 @@ mod tests {
         assert_eq!(counts.movie_count, 2, "both movie credits counted");
         assert_eq!(counts.series_count, 1);
         assert_eq!(counts.item_count, 3);
-        sqlx::query(r#"UPDATE "BaseItems" SET "InheritedParentalRatingValue" = 18 WHERE "Id" = ?"#)
+        sql::query(r#"UPDATE "BaseItems" SET "InheritedParentalRatingValue" = 18 WHERE "Id" = ?"#)
             .bind(guid_to_db(Uuid::from_u128(0xCC10)))
             .execute(db.writer())
             .await
@@ -3959,7 +3930,7 @@ mod tests {
 
     /// Credits the `Peoples` row `people` on `item`.
     async fn credit(db: &Database, people: Uuid, item: Uuid) {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "PeopleBaseItemMap" ("ItemId","PeopleId","Role","ListOrder","SortOrder")
                VALUES (?1,?2,'Role',0,0)"#,
         )
@@ -4026,7 +3997,7 @@ mod tests {
         }
         let user_id = Uuid::from_u128(0x7905);
         let user = crate::test_support::seed_user_with_defaults(&db, user_id).await;
-        sqlx::query(r#"UPDATE "Permissions" SET "Value" = 0 WHERE "UserId" = ?1 AND "Kind" = ?2"#)
+        sql::query(r#"UPDATE "Permissions" SET "Value" = 0 WHERE "UserId" = ?1 AND "Kind" = ?2"#)
             .bind(guid_to_db(user_id))
             .bind(i32::from(
                 ferrofin_db::enums::PermissionKind::EnableAllFolders,
@@ -4375,7 +4346,7 @@ mod tests {
         crate::test_support::link_alternate_version(&db, alternate, episode).await;
         let user_id = Uuid::from_u128(0x4199);
         let user = crate::test_support::seed_user_with_defaults(&db, user_id).await;
-        sqlx::query(r#"UPDATE "Permissions" SET "Value" = 0 WHERE "UserId" = ?1 AND "Kind" = ?2"#)
+        sql::query(r#"UPDATE "Permissions" SET "Value" = 0 WHERE "UserId" = ?1 AND "Kind" = ?2"#)
             .bind(guid_to_db(user_id))
             .bind(i32::from(
                 ferrofin_db::enums::PermissionKind::EnableAllFolders,
@@ -4419,7 +4390,7 @@ mod tests {
     /// step in outer-to-inner order.
     async fn query_plan(db: &Database, sql: &str, binds: usize) -> Vec<String> {
         let explain = format!("EXPLAIN QUERY PLAN {sql}");
-        let mut query = sqlx::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(explain));
+        let mut query = sql::query_as::<(i64, i64, i64, String)>(sql::AssertSqlSafe(explain));
         for _ in 0..binds {
             query = query.bind("x");
         }
@@ -4507,7 +4478,6 @@ mod tests {
     /// their seeks: no scan of `BaseItems` or `LinkedChildren`.
     #[tokio::test]
     async fn restricted_child_counts_keep_their_seeks() {
-        use sqlx::{Execute, Row};
         let db = test_db().await;
         let filter = InternalItemsQuery {
             max_parental_rating: Some(ferrofin_model::entities_media::ParentalRatingScore {
@@ -4524,15 +4494,15 @@ mod tests {
             linked_count_sql(2, true),
             merged_children_sql(ChildOf::Season, 2, true, false),
         ] {
-            let mut query = sqlx::query_as::<_, (String, i64)>(sqlx::AssertSqlSafe(sql.clone()));
+            let mut query = sql::query(sql::AssertSqlSafe(sql.clone()));
             for id in ["a", "b"] {
                 query = query.bind(id);
             }
-            let mut builder = restrict_count_query(query, &filter, None).expect("restrict");
-            let mut built = builder.build();
-            let args = built.take_arguments().expect("arguments").expect("binds");
-            let explain = format!("EXPLAIN QUERY PLAN {}", built.sql().as_str());
-            let plan: Vec<String> = sqlx::query_with(sqlx::AssertSqlSafe(explain), args)
+            let builder = restrict_count_query(query, &filter, None).expect("restrict");
+            let (restricted, args) = builder.build().into_parts();
+            let explain = format!("EXPLAIN QUERY PLAN {}", restricted.as_str());
+            let plan: Vec<String> = sql::QueryBuilder::with_arguments(explain, args)
+                .build()
                 .fetch_all(db.pool())
                 .await
                 .expect("explain")
@@ -4562,16 +4532,15 @@ mod tests {
         binds: usize,
         filter: &InternalItemsQuery,
     ) -> Vec<String> {
-        use sqlx::{Execute, Row};
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()));
+        let mut query = sql::query(sql::AssertSqlSafe(sql.to_owned()));
         for _ in 0..binds {
             query = query.bind("x");
         }
-        let mut builder = access_filtered_count_query(query, filter).expect("access filter");
-        let mut built = builder.build();
-        let args = built.take_arguments().expect("arguments").expect("binds");
-        let explain = format!("EXPLAIN QUERY PLAN {}", built.sql().as_str());
-        sqlx::query_with(sqlx::AssertSqlSafe(explain), args)
+        let builder = access_filtered_count_query(query, filter).expect("access filter");
+        let (sql, args) = builder.build().into_parts();
+        let explain = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        sql::QueryBuilder::with_arguments(explain, args)
+            .build()
             .fetch_all(db.pool())
             .await
             .expect("explain")
@@ -4657,7 +4626,6 @@ mod tests {
     /// scope, and the per-episode tag test probes `ItemValuesMap` by item.
     #[tokio::test]
     async fn the_tagged_series_roll_up_seeks_from_the_values() {
-        use sqlx::{Execute, Row};
         let db = test_db().await;
         let scoped = InternalItemsQuery {
             top_parent_ids: vec![Uuid::from_u128(0x41A1), Uuid::from_u128(0x41A2)],
@@ -4669,12 +4637,12 @@ mod tests {
             ..Default::default()
         };
         for filter in [&InternalItemsQuery::default(), &scoped] {
-            let mut builder =
+            let builder =
                 tagged_series_episodes_query(&["action", "drama"], &[ItemValueType::Genre], filter);
-            let mut built = builder.build();
-            let args = built.take_arguments().expect("arguments").expect("binds");
-            let explain = format!("EXPLAIN QUERY PLAN {}", built.sql().as_str());
-            let plan: Vec<String> = sqlx::query_with(sqlx::AssertSqlSafe(explain), args)
+            let (sql, args) = builder.build().into_parts();
+            let explain = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+            let plan: Vec<String> = sql::QueryBuilder::with_arguments(explain, args)
+                .build()
                 .fetch_all(db.pool())
                 .await
                 .expect("explain")
@@ -4791,7 +4759,7 @@ mod tests {
     /// `BaseItems` is reached by id. Nothing is scanned but the page's own
     /// `json_each` and the branches' output (`a`).
     ///
-    /// The `played` arm must keep the branches the OUTERMOST loop: each leaf's
+    /// The played test must keep the branches the OUTERMOST loop: each leaf's
     /// `UserData` is probed by `ItemId`, and its version links by `ParentId`
     /// with each linked version's rows by `ItemId`. Driven from
     /// `IX_UserData_UserId_Played_ItemId (UserId=? AND Played=?)`,
@@ -4801,73 +4769,64 @@ mod tests {
     async fn folder_leaf_counts_seek_from_the_page_folders() {
         let db = test_db().await;
 
-        for label in ["total", "played"] {
-            let plan = if label == "total" {
-                query_plan(&db, &folder_leaf_count_sql(), 1).await
-            } else {
-                built_plan(&db, folder_played_count_query("[]", "x").unwrap()).await
-            };
-            let seeds = |table: &str, column: &str| {
-                plan.iter()
-                    .filter(|s| s.starts_with(&format!("SEARCH {table} ")) && s.contains(column))
-                    .count()
-            };
-            assert!(
-                !plan.iter().any(|s| s.contains("IsFolder=?")),
-                "{label} count must not be driven by the IsFolder index, got: {plan:?}"
-            );
-            assert_eq!(
-                (
-                    seeds("anc", "(ParentItemId=?)"),
-                    seeds("lc", "(ParentId=?)"),
-                    seeds("linked", "(ParentItemId=?)"),
-                ),
-                (1, 2, 1),
-                "{label} count must seed every branch by its parent index, got: {plan:?}"
-            );
-            assert!(
-                plan.iter()
-                    .any(|s| s.starts_with("SEARCH bi") && s.contains("Id=?")),
-                "{label} count must reach BaseItems by id, got: {plan:?}"
-            );
-            assert!(
-                plan.iter()
-                    .any(|s| s.starts_with("SEARCH p ") && s.ends_with("(Id=?)")),
-                "{label} count must read an alternate's primary by id, got: {plan:?}"
-            );
-            assert!(
-                plan.iter()
-                    .filter(|s| s.starts_with("SCAN "))
-                    .all(|s| s == "SCAN a" || s.starts_with("SCAN json_each ")),
-                "{label} count must scan nothing but the page and the branches, got: {plan:?}"
-            );
-            if label == "played" {
-                let branches = plan.iter().position(|s| s == "SCAN a");
-                let after_branches = |table: &str, column: &str| {
-                    let probe = plan.iter().position(|s| {
-                        s.starts_with(&format!("SEARCH {table} ")) && s.contains(column)
-                    });
-                    matches!((branches, probe), (Some(b), Some(p)) if b < p)
-                };
-                assert!(
-                    after_branches("ud", "ItemId=?")
-                        && after_branches("vl", "ParentId=?")
-                        && after_branches("vu", "ItemId=?"),
-                    "played count must scan the branches first, then probe UserData by ItemId \
-                     and the version links by ParentId, got: {plan:?}"
-                );
-            }
-        }
+        let plan = built_plan(&db, folder_leaf_counts_query("[]".to_owned(), "x")).await;
+        let seeds = |table: &str, column: &str| {
+            plan.iter()
+                .filter(|s| s.starts_with(&format!("SEARCH {table} ")) && s.contains(column))
+                .count()
+        };
+        assert!(
+            !plan.iter().any(|s| s.contains("IsFolder=?")),
+            "the counts must not be driven by the IsFolder index, got: {plan:?}"
+        );
+        assert_eq!(
+            (
+                seeds("anc", "(ParentItemId=?)"),
+                seeds("lc", "(ParentId=?)"),
+                seeds("linked", "(ParentItemId=?)"),
+            ),
+            (1, 2, 1),
+            "the counts must seed every branch by its parent index, got: {plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .any(|s| s.starts_with("SEARCH bi") && s.contains("Id=?")),
+            "the counts must reach BaseItems by id, got: {plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .any(|s| s.starts_with("SEARCH p ") && s.ends_with("(Id=?)")),
+            "the counts must read an alternate's primary by id, got: {plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .filter(|s| s.starts_with("SCAN "))
+                .all(|s| s == "SCAN a" || s.starts_with("SCAN json_each ")),
+            "the counts must scan nothing but the page and the branches, got: {plan:?}"
+        );
+        let branches = plan.iter().position(|s| s == "SCAN a");
+        let after_branches = |table: &str, column: &str| {
+            let probe = plan
+                .iter()
+                .position(|s| s.starts_with(&format!("SEARCH {table} ")) && s.contains(column));
+            matches!((branches, probe), (Some(b), Some(p)) if b < p)
+        };
+        assert!(
+            after_branches("ud", "ItemId=?")
+                && after_branches("vl", "ParentId=?")
+                && after_branches("vu", "ItemId=?"),
+            "the counts must scan the branches first, then probe UserData by ItemId \
+             and the version links by ParentId, got: {plan:?}"
+        );
     }
 
     /// `EXPLAIN QUERY PLAN` of a built statement, its binds included, as the
     /// `detail` column of each step in outer-to-inner order.
-    async fn built_plan(db: &Database, mut builder: QueryBuilder<Sqlite>) -> Vec<String> {
-        use sqlx::Row;
-        let mut built = builder.build();
-        let args = built.take_arguments().unwrap().unwrap();
-        let sql = format!("EXPLAIN QUERY PLAN {}", built.sql().as_str());
-        sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+    async fn built_plan(db: &Database, builder: QueryBuilder<'_>) -> Vec<String> {
+        let (sql, args) = builder.build().into_parts();
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        sql::QueryBuilder::with_arguments(sql, args)
+            .build()
             .fetch_all(db.pool())
             .await
             .unwrap()
@@ -5008,7 +4967,7 @@ mod tests {
         suffix: usize,
         played: bool,
     ) {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "UserData"
                ("ItemId", "UserId", "CustomDataKey", "IsFavorite",
                 "PlayCount", "PlaybackPositionTicks", "Played")
@@ -5017,7 +4976,7 @@ mod tests {
         .bind(guid_to_db(item))
         .bind(guid_to_db(user))
         .bind(format!("{item}-version-{suffix}"))
-        .bind(i64::from(played))
+        .bind(played)
         .execute(db.writer())
         .await
         .expect("extra user data key");
@@ -5049,7 +5008,7 @@ mod tests {
                 next += 1;
                 let leaf = Uuid::from_u128(0x5EED_2000 + next);
                 seed_item(db, leaf, BaseItemKind::Movie).await;
-                sqlx::query(
+                sql::query(
                     r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#,
                 )
                 .bind(guid_to_db(leaf))
@@ -5123,7 +5082,7 @@ mod tests {
         {
             let leaf = Uuid::from_u128(0x5EED_2000 + n as u128);
             seed_item(&db, leaf, BaseItemKind::Movie).await;
-            sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+            sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
                 .bind(guid_to_db(leaf))
                 .bind(guid_to_db(parent))
                 .execute(db.writer())
@@ -5144,7 +5103,7 @@ mod tests {
     /// Appends `child` to `parent`'s `LinkedChildren`, the only place a box set
     /// or playlist keeps its members.
     async fn link_child(db: &Database, parent: Uuid, child: Uuid) {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
                VALUES (?1, (SELECT COALESCE(MAX("SortOrder"), -1) + 1 FROM "LinkedChildren" WHERE "ParentId" = ?1), ?2, 0)"#,
         )
@@ -5179,7 +5138,7 @@ mod tests {
         seed_item(&db, movie, BaseItemKind::Movie).await;
         for episode in [played_episode, unplayed_episode] {
             seed_item(&db, episode, BaseItemKind::Episode).await;
-            sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+            sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
                 .bind(guid_to_db(episode))
                 .bind(guid_to_db(series))
                 .execute(db.writer())
@@ -5227,7 +5186,7 @@ mod tests {
         let leaf = Uuid::from_u128(0x57A2_0001);
         seed_item(&db, last, BaseItemKind::Folder).await;
         seed_item(&db, leaf, BaseItemKind::Movie).await;
-        sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+        sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
             .bind(guid_to_db(leaf))
             .bind(guid_to_db(last))
             .execute(db.writer())
@@ -5300,7 +5259,7 @@ mod tests {
 
     /// Writes the `AncestorIds` edge `item` → `ancestor`.
     async fn in_library(db: &Database, item: Uuid, ancestor: Uuid) {
-        sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+        sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
             .bind(guid_to_db(item))
             .bind(guid_to_db(ancestor))
             .execute(db.writer())
@@ -5479,7 +5438,7 @@ mod tests {
     /// does: its `PrimaryVersionId` and a `LinkedChildren` row of type 2.
     async fn link_local_version(db: &Database, primary: Uuid, alternate: Uuid) {
         set_column(db, alternate, "PrimaryVersionId", Some(guid_to_db(primary))).await;
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
                VALUES (?1, 0, ?2, 2)"#,
         )

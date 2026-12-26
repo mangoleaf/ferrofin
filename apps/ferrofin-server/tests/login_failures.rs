@@ -10,6 +10,7 @@
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
+use ferrofin_db::test_support::writes::run_ddl;
 use ferrofin_server::config::Config;
 use ferrofin_server::state::{WiredApp, build_app_state};
 use serde_json::{Value, json};
@@ -51,10 +52,7 @@ async fn boot_with(configure: impl FnOnce(Config) -> Config) -> Harness {
         admin_password: ADMIN_PASSWORD.to_owned(),
         ..Config::test_stub(temp.path())
     });
-    let db = ferrofin_db::Database::connect(&config.database_url())
-        .await
-        .expect("open db");
-    db.run_migrations().await.expect("migrations");
+    let db = ferrofin_db::test_support::file_db(&config.database_path()).await;
     let ffmpeg = ferrofin_server::bootstrap::FfmpegPaths {
         encoder_app_path_display: None,
         ffmpeg: std::path::PathBuf::from("ffmpeg"),
@@ -306,10 +304,11 @@ async fn a_sign_in_whose_user_cannot_be_read_mints_nothing() {
     assert_eq!(signed_in["User"]["Policy"]["IsAdministrator"], json!(true));
 
     // The profile-image read is the one the sign-in makes only for its DTO.
-    sqlx::query(r#"ALTER TABLE "ImageInfos" RENAME TO "ImageInfosUnreadable""#)
-        .execute(harness.db.writer())
-        .await
-        .expect("rename");
+    run_ddl(
+        &harness.db,
+        r#"ALTER TABLE "ImageInfos" RENAME TO "ImageInfosUnreadable""#,
+    )
+    .await;
     let failed = login(&router, ADMIN_USER, ADMIN_PASSWORD).await;
     assert_eq!(
         failed.status,

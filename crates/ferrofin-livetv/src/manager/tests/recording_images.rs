@@ -67,6 +67,7 @@ async fn start(
         },
         ..TimerInfoDto::default()
     };
+    lab.mgr.persist_timer(&timer).await.expect("timer");
     let mut info = TimerRecordingInfo::from_timer(&timer);
     crate::manager::apply_program_to_recording_info(&row, &mut info);
     lab.mgr

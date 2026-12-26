@@ -2,7 +2,9 @@
 //!
 //! A server lifetime binds its listeners before it adopts or migrates the
 //! database (a scheduled backup restore runs first, because it may replace
-//! `network.xml`), and answers on them at once: until the lifetime's
+//! `network.xml`; on PostgreSQL, where it can take minutes, these answers are
+//! given on the present addresses meanwhile, and the port is closed for a moment
+//! after it), and answers on them at once: until the lifetime's
 //! router is ready, every request gets the setup answers below; afterwards it
 //! goes to that router. The handover happens on the same sockets, so there is
 //! no window in which the port is closed (upstream stops the setup host and

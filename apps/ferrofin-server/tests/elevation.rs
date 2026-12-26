@@ -55,10 +55,7 @@ async fn boot() -> Harness {
         ..Config::test_stub(temp.path())
     };
 
-    let db = ferrofin_db::Database::connect(&config.database_url())
-        .await
-        .expect("open db");
-    db.run_migrations().await.expect("migrations");
+    let db = ferrofin_db::test_support::file_db(&config.database_path()).await;
 
     let ffmpeg = ferrofin_server::bootstrap::FfmpegPaths {
         encoder_app_path_display: None,
@@ -772,10 +769,7 @@ async fn wired_backend(fpcalc: Option<String>) -> Vec<String> {
         server_name: "ferrofin-fpcalc".to_owned(),
         ..Config::test_stub(temp.path())
     };
-    let db = ferrofin_db::Database::connect(&config.database_url())
-        .await
-        .expect("open db");
-    db.run_migrations().await.expect("migrations");
+    let db = ferrofin_db::test_support::file_db(&config.database_path()).await;
     let ffmpeg = ferrofin_server::bootstrap::FfmpegPaths {
         encoder_app_path_display: None,
         ffmpeg: std::path::PathBuf::from("ffmpeg"),

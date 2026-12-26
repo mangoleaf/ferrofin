@@ -189,9 +189,10 @@ pub trait SubtitleIo: Send + Sync {
     ) -> Option<String>;
 
     /// Runs an ffmpeg subtitle extraction/conversion, writing `output_paths`.
-    /// Port of `RunSubtitleExtractionProcess`, which also returns what ffmpeg
-    /// wrote to stderr: for a caller that finds an output empty, the end of
-    /// it (empty when ffmpeg wrote nothing).
+    /// Port of `RunSubtitleExtractionProcess`. `Ok` means that ffmpeg exited 0,
+    /// not that it wrote every output: the caller checks each one. It holds the
+    /// end of what ffmpeg wrote to stderr, for a caller that finds one empty or
+    /// missing (empty when ffmpeg wrote nothing).
     ///
     /// # Errors
     ///
@@ -1066,10 +1067,15 @@ impl<P: SubtitleParser, I: SubtitleIo> SubtitleEncoder<P, I> {
     /// successful `.ass` outputs get the [`set_ass_font`](Self::set_ass_font)
     /// fix-up.
     ///
-    /// Divergence: upstream throws when any output is empty, so no track of
-    /// the run gets a `.meta` sidecar and, since PR 18577, every request for
-    /// one of them is a `404`. A track without a cue is enough for that, so
-    /// here the tracks that were written are recorded and served.
+    /// Ahead of `UPSTREAM_TAG` on a non-zero exit: v12.4 deletes the outputs
+    /// only of a run it killed (`exitCode == -1`) and keeps the others that are
+    /// not empty, which can be cut short; PR 18577 (`805600b46a`), in no
+    /// Jellyfin release yet, deletes them all (owner decision, gl-1661).
+    ///
+    /// Divergence: upstream throws when any output is missing or empty, so no
+    /// track of the run gets a `.meta` sidecar and, since PR 18577, every
+    /// request for one of them is a `404`. A track without a cue is enough for
+    /// that, so here the tracks that were written are recorded and served.
     async fn validate_extraction(
         &self,
         source_path: &str,
@@ -1081,8 +1087,8 @@ impl<P: SubtitleParser, I: SubtitleIo> SubtitleEncoder<P, I> {
         match result {
             Err(error) => {
                 // Extraction failed — delete all outputs so zero-byte cache
-                // files don't prevent retry on the next request. Port of
-                // upstream's `exitCode != 0` branch.
+                // files don't prevent retry on the next request. PR 18577's
+                // `exitCode != 0` branch; v12.4's is `exitCode == -1`.
                 for path in output_paths {
                     tracing::warn!(path = %path, "deleting extracted subtitle due to failure");
                     if let Err(e) = self.io.delete_file(path).await {
@@ -1179,7 +1185,15 @@ impl<P: SubtitleParser, I: SubtitleIo> SubtitleEncoder<P, I> {
             quote(output_path)
         );
         let output_paths = [output_path.to_owned()];
-        let stderr = self.extract(&args, &output_paths).await?;
+        let stderr = match self.extract(&args, &output_paths).await {
+            Ok(stderr) => stderr,
+            Err(error) => {
+                if let Err(e) = self.io.delete_file(output_path).await {
+                    tracing::error!(error = %e, path = %output_path, "error deleting converted subtitle");
+                }
+                return Err(error.into());
+            }
+        };
 
         // Verify the output was written and is non-empty (port of upstream's
         // per-output check in `ExtractSubtitlesForFile`, also reached via

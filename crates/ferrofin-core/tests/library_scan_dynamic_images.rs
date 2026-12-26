@@ -19,9 +19,10 @@ use ferrofin_core::{
     FerrofinItemPersistenceService, FerrofinItemRepository, FerrofinVirtualFolderManager,
     LibraryScanner, ScanCancel, ScanPasses, ScanRun,
 };
-use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::test_db;
 use ferrofin_drawing::{ImageCrateEncoder, ImageProcessor};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
@@ -56,8 +57,7 @@ async fn scan_generates_the_genre_collage_from_the_library_posters() {
     write_movie_library(&media);
     let meta_root = tmp.path().join("metadata").join("library");
 
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(tmp.path().join("views"))
@@ -215,8 +215,7 @@ async fn an_uploaded_genre_primary_survives_rescans(#[case] adopted: bool) {
         ),
     ));
 
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(
         FerrofinItemPersistenceService::new(db.clone()).with_virtual_paths(virtual_paths.clone()),
     );
@@ -319,7 +318,7 @@ async fn an_uploaded_genre_primary_survives_rescans(#[case] adopted: bool) {
         "saved beside the genre, outside its internal metadata folder"
     );
     let stored: Option<String> =
-        sqlx::query_scalar(r#"SELECT "Path" FROM "BaseItems" WHERE "Id" = ?1"#)
+        sql::query_scalar(r#"SELECT "Path" FROM "BaseItems" WHERE "Id" = ?1"#)
             .bind(guid_to_db(genre_id))
             .fetch_one(db.pool())
             .await
@@ -364,8 +363,7 @@ impl PhotoLibrary {
         let album_dir = media.join("Trip");
         std::fs::create_dir_all(&album_dir).expect("album dir");
         write_photo(&album_dir, colour);
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrate");
+        let db = test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let items: Arc<dyn ItemRepository> = Arc::new(FerrofinItemRepository::new(
             db.clone(),
@@ -1453,8 +1451,7 @@ impl GenreLibrary {
         let tmp = tempfile::tempdir().expect("tempdir");
         let media = tmp.path().join("movies");
         write_movie_library(&media);
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrate");
+        let db = test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("views"))
@@ -1827,4 +1824,92 @@ async fn a_media_root_image_named_after_the_library_is_read() {
             .await,
         BLUE
     );
+}
+
+/// gl-1828: a link at the media root whose file is gone is no image of the
+/// library, though it is named as one: the library keeps the tile its first
+/// scan drew, and no later scan takes the tile away and draws it again.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dangling_link_at_the_media_root_leaves_the_library_its_tile() {
+    let lib = PhotoLibrary::scanned(RED).await;
+    let library =
+        uuid::Uuid::parse_str(&lib.row(BaseItemKind::CollectionFolder, "Photos").await.id)
+            .expect("id");
+    let tile = primary_of(&lib.items, library).await;
+    let drawn = std::fs::metadata(&tile.path).expect("tile").modified();
+    std::os::unix::fs::symlink(
+        lib.tmp.path().join("gone.png"),
+        lib.tmp.path().join("photos/folder.png"),
+    )
+    .expect("link");
+
+    lib.scanner.scan_all().await.expect("rescan");
+
+    assert_eq!(primary_of(&lib.items, library).await, tile);
+    assert_eq!(
+        std::fs::metadata(&tile.path).expect("tile").modified().ok(),
+        drawn.ok(),
+        "not drawn again"
+    );
+}
+
+/// gl-1828: a linked `extrafanart` in a library's own folder gives the library
+/// its backdrops, as in Jellyfin. The files behind the link are not the
+/// server's: an upload in the place of one leaves it, and one saved there
+/// takes a name that is free.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_librarys_linked_extrafanart_is_read_and_never_written_over() {
+    let lib = PhotoLibrary::scanned(RED).await;
+    let root = lib.tmp.path();
+    let art = root.join("elsewhere");
+    let own = root.join("root/default/Photos");
+    std::fs::create_dir(&art).expect("mkdir");
+    std::fs::write(art.join("one.png"), png(RED)).expect("art");
+    std::os::unix::fs::symlink(&art, own.join("extrafanart")).expect("link");
+    std::fs::create_dir_all(root.join("config")).expect("mkdir");
+    std::fs::write(
+        root.join("config/system.json"),
+        r#"{"ImageSavingConvention":"Compatible"}"#,
+    )
+    .expect("config");
+    lib.scanner.scan_all().await.expect("rescan");
+    let library =
+        uuid::Uuid::parse_str(&lib.row(BaseItemKind::CollectionFolder, "Photos").await.id)
+            .expect("id");
+    let backdrops = async || -> Vec<std::path::PathBuf> {
+        let images = lib.items.get_image_infos(library).await.expect("images");
+        images
+            .into_iter()
+            .filter(|i| i.image_type == ImageType::Backdrop)
+            .map(|i| i.path.into())
+            .collect()
+    };
+    assert_eq!(backdrops().await, [own.join("extrafanart/one.png")]);
+
+    let uploader = lib.uploader().await;
+    let upload = async |index| {
+        uploader
+            .save_image(library, &png(BLUE), "image/png", ImageType::Backdrop, index)
+            .await
+            .expect("upload");
+    };
+    upload(Some(0)).await;
+    assert_eq!(backdrops().await, [own.join("fanart.png")]);
+    // `fanart1`, the next upload's name, is taken behind the link.
+    std::fs::write(art.join("fanart1.png"), png(RED)).expect("art");
+    upload(None).await;
+    assert_eq!(
+        backdrops().await,
+        [own.join("fanart.png"), own.join("extrafanart/fanart2.png")]
+    );
+
+    for (file, colour) in [
+        ("one.png", RED),
+        ("fanart1.png", RED),
+        ("fanart2.png", BLUE),
+    ] {
+        assert_eq!(std::fs::read(art.join(file)).expect(file), png(colour));
+    }
 }

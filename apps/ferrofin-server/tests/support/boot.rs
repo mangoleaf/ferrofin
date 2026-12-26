@@ -5,7 +5,8 @@
 
 use std::time::Duration;
 
-use ferrofin_server::config::Config;
+use ferrofin_db::test_support::postgres::TestServer;
+use ferrofin_server::config::{Config, DatabaseBackend, DatabaseSettings};
 
 /// How long a server gets to bind and finish booting: the admin seed hashes a
 /// password before the server is ready, so "booting" is seconds of CPU, and a
@@ -58,6 +59,46 @@ pub async fn is_up(client: &reqwest::Client, base: &str, name: &str) -> bool {
     server_name_at(client, base).await.as_deref() == Some(name)
 }
 
+/// `config`, with the settings of the PostgreSQL database that takes the place
+/// of its SQLite file when `FERROFIN_TEST_DATABASE_URL` is set: the one
+/// `test_support::file_db` opens for the same path. It stays the test's while a
+/// server is down.
+pub async fn on_test_database(mut config: Config) -> Config {
+    if let Some(server) = TestServer::configured() {
+        let path = config.database_path();
+        std::fs::create_dir_all(path.parent().expect("a file's path")).expect("data folder");
+        let database = server.at(&path).await;
+        config.database = DatabaseSettings {
+            backend: DatabaseBackend::Postgres,
+            host: Some(database.host),
+            port: database.port,
+            user: Some(database.user),
+            name: Some(database.name),
+            password: database.password,
+            ..DatabaseSettings::default()
+        };
+    }
+    config
+}
+
+/// [`ferrofin_server::run_reloading`]. When the suite runs on PostgreSQL, every
+/// configuration it loads again gets the database of the first one:
+/// `config.toml` does not name it, so a restart would go on with SQLite.
+pub async fn run_reloading(
+    config: Config,
+    mut reload: impl FnMut() -> anyhow::Result<Config> + Send,
+) -> anyhow::Result<()> {
+    let postgres = TestServer::configured().map(|_| config.database.clone());
+    ferrofin_server::run_reloading(config, move || {
+        let mut config = reload()?;
+        if let Some(database) = &postgres {
+            config.database = database.clone();
+        }
+        Ok(config)
+    })
+    .await
+}
+
 /// Start `run` on a free port and wait until this server answers there.
 ///
 /// The config's `server_name` gets a [`unique_name`] suffix, and the returned
@@ -73,7 +114,8 @@ pub async fn spawn_server(
 
 /// [`spawn_server`], starting the server with `start` (handed the config)
 /// instead of [`ferrofin_server::run`]: a test of
-/// [`ferrofin_server::run_reloading`] passes a closure calling it.
+/// [`ferrofin_server::run_reloading`] passes a closure calling
+/// [`run_reloading`].
 pub async fn spawn_server_with<F>(
     client: &reqwest::Client,
     make_config: impl Fn(u16) -> Config,
@@ -83,7 +125,7 @@ where
     F: std::future::Future<Output = anyhow::Result<()>>,
 {
     for _ in 0..BOOT_ATTEMPTS {
-        let mut config = make_config(free_port());
+        let mut config = on_test_database(make_config(free_port())).await;
         config.server_name = unique_name(&config.server_name);
         let base = format!("http://127.0.0.1:{}", config.port);
         let run_config = config.clone();

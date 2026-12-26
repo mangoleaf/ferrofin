@@ -225,7 +225,7 @@ async fn adoption_removes_orphaned_parent_chains(#[case] generation: &str, #[cas
     let db = Database::connect_sized(&url, Some(2))
         .await
         .expect("adoption succeeds: the boot's foreign_key_check passed");
-    let pool = db.pool();
+    let pool = db.sqlite_pool().expect("SQLite");
 
     assert_eq!(
         ids(pool).await,
@@ -294,7 +294,7 @@ async fn adoption_removes_orphaned_parent_chains(#[case] generation: &str, #[cas
 async fn migrated_before_cleanup() -> (Database, SqlitePool) {
     // `Database` registers the SQL functions earlier migrations call.
     let db = Database::connect_in_memory().await.expect("database");
-    let pool = db.pool().clone();
+    let pool = db.sqlite_pool().expect("SQLite").clone();
     let full = sqlx::migrate!("./migrations");
     let before = Migrator {
         migrations: Cow::Owned(
@@ -450,7 +450,7 @@ async fn orphan_cleanup_covers_every_foreign_key_to_baseitems() {
     let db = Database::connect_in_memory().await.expect("database");
     db.run_migrations().await.expect("migrations");
     let dependents: Vec<(String, String)> = sqlx::query_as(DEPENDENTS)
-        .fetch_all(db.pool())
+        .fetch_all(db.sqlite_pool().expect("SQLite"))
         .await
         .expect("dependents");
     for table in CREATED_EMPTY_AFTER_0042 {
@@ -462,7 +462,7 @@ async fn orphan_cleanup_covers_every_foreign_key_to_baseitems() {
             r#"SELECT "on_delete" FROM pragma_foreign_key_list(?1) WHERE "table" = 'BaseItems'"#,
         )
         .bind(table)
-        .fetch_all(db.pool())
+        .fetch_all(db.sqlite_pool().expect("SQLite"))
         .await
         .expect("on_delete");
         assert_eq!(

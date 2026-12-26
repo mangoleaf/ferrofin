@@ -2,7 +2,7 @@
 
 use thiserror::Error;
 
-/// Errors returned by the `ferrofin-db` SQLite layer.
+/// Errors returned by the `ferrofin-db` layer.
 ///
 /// Wraps the underlying [`sqlx::Error`] (connection, query, and pool
 /// failures) and [`sqlx::migrate::MigrateError`] (schema-migration
@@ -24,6 +24,28 @@ pub enum DbError {
     /// A `sqlx` connection, pool, or query error.
     #[error("database error: {0}")]
     Sqlx(#[from] sqlx::Error),
+
+    /// An item was not stored.
+    #[error("save item {item}: {source}")]
+    ItemNotSaved {
+        /// Its id and what it is called: a new item has no row to look the id up in.
+        item: String,
+        /// What the database answered.
+        source: sqlx::Error,
+    },
+
+    /// The PostgreSQL database cannot be used as the `[database]` settings
+    /// describe it.
+    #[error("cannot use the PostgreSQL database: {reason}")]
+    Postgres {
+        /// What is wrong and which setting to change, without any value.
+        reason: String,
+    },
+
+    /// The call is for SQLite alone (a file snapshot, a `PRAGMA`), and the
+    /// server runs on another database.
+    #[error("not available on PostgreSQL: this works on the SQLite database file")]
+    SqliteOnly,
 
     /// A migration failed to apply.
     #[error("migration error: {0}")]
@@ -98,6 +120,43 @@ pub enum DbError {
         changed: Vec<String>,
     },
 
+    /// A database copy (`ferrofin-server database copy`, or a backup or its
+    /// restore on PostgreSQL) refused to run; the reason names why. The target is
+    /// as it was.
+    #[error("the copy is refused: {reason}")]
+    CopyRefused {
+        /// What would have made the copy unsafe, incomplete or wrong.
+        reason: String,
+    },
+
+    /// A database copy could not write its target, which is as it was.
+    #[error("the copy failed at {place}: {source}")]
+    CopyFailed {
+        /// The table, column and row being written, as far as they are known,
+        /// or the step.
+        place: String,
+        /// What the database said.
+        source: sqlx::Error,
+    },
+
+    /// The connection was lost while a database copy was being committed.
+    #[error(
+        "the connection was lost at the final commit, so the target holds everything or nothing of \
+         the copy, and doing it again settles which: {source}"
+    )]
+    CopyUnconfirmed {
+        /// How the connection was lost.
+        source: sqlx::Error,
+    },
+
+    /// A database copy read back other rows than it had read from its source,
+    /// so it kept nothing of the target.
+    #[error("the copy does not equal its source and was not kept: {}", .tables.join("; "))]
+    CopyDiffers {
+        /// Each table that differs, with its row counts.
+        tables: Vec<String>,
+    },
+
     /// An export (`ferrofin-server export-jellyfin`) refused to run, because
     /// completing it would be unsafe or meaningless; the reason names why.
     #[error("the export is refused: {reason}")]
@@ -107,5 +166,80 @@ pub enum DbError {
     },
 }
 
+impl DbError {
+    /// Whether PostgreSQL refused a row because a text of it is too long for one of
+    /// its indexes (over about 2,700 bytes after compression). SQLite takes any.
+    #[must_use]
+    pub fn is_too_long_for_an_index(&self) -> bool {
+        // `program_limit_exceeded`
+        self.answered()
+            .is_some_and(|cause| cause.code().as_deref() == Some("54000"))
+    }
+
+    /// The index or the constraint that refused a row, if the database names it: for a
+    /// text over about 8,000 bytes PostgreSQL does not.
+    #[must_use]
+    pub fn constraint(&self) -> Option<&str> {
+        self.answered()?.constraint()
+    }
+
+    /// The database's own answer, if the error is one.
+    fn answered(&self) -> Option<&dyn sqlx::error::DatabaseError> {
+        let (Self::Sqlx(cause) | Self::ItemNotSaved { source: cause, .. }) = self else {
+            return None;
+        };
+        cause.as_database_error()
+    }
+}
+
 /// Convenient result alias for fallible `ferrofin-db` operations.
 pub type Result<T> = std::result::Result<T, DbError>;
+
+#[cfg(test)]
+mod tests {
+    use super::DbError;
+
+    /// An error the server answered with this SQLSTATE.
+    #[derive(Debug, thiserror::Error)]
+    #[error("SQLSTATE {0}")]
+    struct Answered(&'static str);
+
+    impl sqlx::error::DatabaseError for Answered {
+        fn message(&self) -> &str {
+            self.0
+        }
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some(self.0.into())
+        }
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    #[test]
+    fn only_one_code_says_that_a_text_is_too_long_for_an_index() {
+        let answered = |code| sqlx::Error::Database(Box::new(Answered(code)));
+        let refused = |code| DbError::from(answered(code)).is_too_long_for_an_index();
+        assert!(refused("54000"));
+        let of_an_item = DbError::ItemNotSaved {
+            item: "1".to_owned(),
+            source: answered("54000"),
+        };
+        assert!(of_an_item.is_too_long_for_an_index());
+        // The rest of its class, and a key that is stored already.
+        assert!(
+            !["54001", "54011", "54023", "23505"]
+                .into_iter()
+                .any(refused)
+        );
+    }
+}

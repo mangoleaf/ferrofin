@@ -293,7 +293,14 @@ pub struct MergeVersionsService {
     /// both runs wrote last; a second call waits for the first instead.
     /// Upstream has no such lock. The routes and both tasks share this
     /// service, so this one lock covers every caller.
-    bulk_run: tokio::sync::Mutex<()>,
+    ///
+    /// Holds the videos of the groups whose merge failed or was stopped. The
+    /// links are written before the saves, so such a group can read as merged
+    /// already while its videos' saves, which tell clients, are still owed:
+    /// the next run merges it again, as upstream's does (there a primary lists
+    /// its versions only from its own save, the last). Kept in memory only, so
+    /// a restart before that run forgets it.
+    bulk_run: tokio::sync::Mutex<HashSet<Uuid>>,
 }
 
 impl MergeVersionsService {
@@ -316,7 +323,7 @@ impl MergeVersionsService {
             library,
             virtual_folders,
             plugins,
-            bulk_run: tokio::sync::Mutex::new(()),
+            bulk_run: tokio::sync::Mutex::default(),
         }
     }
 
@@ -402,10 +409,14 @@ impl MergeVersionsService {
     /// member that sits in another library is unlinked first, or the core
     /// merge would move it to the primary. Callers with no library scope
     /// (episodes, whose merge key is already series-scoped) pass `None`.
+    ///
+    /// The group's videos are in `unfinished` ([`Self::bulk_run`]) until its
+    /// merge succeeds, so one that failed or was stopped leaves them there.
     async fn merge_group(
         &self,
         ids: &[Uuid],
         scope: Option<(&str, &[VirtualFolderInfo])>,
+        unfinished: &mut HashSet<Uuid>,
     ) -> Result<(), ServiceError> {
         if let Some((scope, folders)) = scope {
             let versions = self.items.get_items_by_primary_version_batch(ids).await?;
@@ -425,13 +436,25 @@ impl MergeVersionsService {
         }
         // One per group, which scales with the library: debug (LOGGING.md).
         tracing::debug!(members = ids.len(), "merge versions: merging a group");
-        match self.library.merge_versions(ids).await {
+        let retried = ids.iter().any(|id| unfinished.contains(id));
+        unfinished.extend(ids);
+        let mut merged = self.library.merge_versions(ids).await;
+        // The merge cut short may have linked a video it did not save, which
+        // this one found linked already and left: with every video linked, a
+        // merge saves them all (a second time, if this one did so already).
+        if merged.is_ok() && retried {
+            merged = self.library.merge_versions(ids).await;
+        }
+        match merged {
             Err(ServiceError::InvalidInput(reason)) => {
                 tracing::debug!(%reason, "merge versions: group skipped");
-                Ok(())
             }
-            merged => merged,
+            merged => merged?,
         }
+        for id in ids {
+            unfinished.remove(id);
+        }
+        Ok(())
     }
 
     /// Splits every item in `ids` from its version group, tolerating items
@@ -500,7 +523,7 @@ fn library_key(folders: &[VirtualFolderInfo], item: &BaseItemEntity) -> String {
 impl MergeVersionsManager for MergeVersionsService {
     async fn merge_movies(&self, progress: Option<MergeProgress<'_>>) -> Result<(), ServiceError> {
         self.ensure_enabled().await?;
-        let _bulk_run = self.bulk_run.lock().await;
+        let mut unfinished = self.bulk_run.lock().await;
         if stop_requested(progress) {
             return Ok(());
         }
@@ -584,7 +607,7 @@ impl MergeVersionsManager for MergeVersionsService {
             );
         }
 
-        let duplicates = movie_duplicates(&movies, &tmdb, &library_of, &healed);
+        let duplicates = movie_duplicates(&movies, &tmdb, &library_of, &healed, &unfinished);
         tracing::info!(
             movies = movies.len(),
             duplicate_groups = duplicates.len(),
@@ -595,7 +618,8 @@ impl MergeVersionsManager for MergeVersionsService {
             if stop_requested(progress) {
                 return Ok(());
             }
-            self.merge_group(ids, Some((library, &folders))).await?;
+            self.merge_group(ids, Some((library, &folders)), &mut unfinished)
+                .await?;
             report(progress, percent(index, duplicates.len()));
         }
         finish(progress);
@@ -629,7 +653,7 @@ impl MergeVersionsManager for MergeVersionsService {
         progress: Option<MergeProgress<'_>>,
     ) -> Result<(), ServiceError> {
         self.ensure_enabled().await?;
-        let _bulk_run = self.bulk_run.lock().await;
+        let mut unfinished = self.bulk_run.lock().await;
         if stop_requested(progress) {
             return Ok(());
         }
@@ -701,7 +725,7 @@ impl MergeVersionsManager for MergeVersionsService {
 
         // Upstream `a2cd6b3`: a group is merged only while one member is
         // neither a version nor has versions of its own, as the movies' (a
-        // link the heal just cut is gone).
+        // link the heal just cut is gone), or its last merge did not finish.
         let with_versions: HashSet<Uuid> = episodes
             .iter()
             .filter(|ep| !healed.contains(&ep.id))
@@ -712,8 +736,9 @@ impl MergeVersionsManager for MergeVersionsService {
             if let Some(&key) = key_of.get(&ep.id) {
                 let entry = groups.entry(key).or_default();
                 entry.0.push(ep.id);
-                entry.1 |= (ep.primary_version_id.is_none() || healed.contains(&ep.id))
-                    && !with_versions.contains(&ep.id);
+                entry.1 |= unfinished.contains(&ep.id)
+                    || ((ep.primary_version_id.is_none() || healed.contains(&ep.id))
+                        && !with_versions.contains(&ep.id));
             }
         }
         let duplicates: Vec<Vec<Uuid>> = groups
@@ -731,7 +756,7 @@ impl MergeVersionsManager for MergeVersionsService {
             if stop_requested(progress) {
                 return Ok(());
             }
-            self.merge_group(ids, None).await?;
+            self.merge_group(ids, None, &mut unfinished).await?;
             report(progress, percent(index, duplicates.len()));
         }
         finish(progress);
@@ -756,8 +781,9 @@ impl MergeVersionsManager for MergeVersionsService {
 /// of two or more that still has a member that is neither a version nor has
 /// versions of its own (the upstream duplicate filter,
 /// `PrimaryVersionId == null && !LinkedAlternateVersions.Any()`): a group
-/// without one is merged already. A link the heal just cut (`healed`) is
-/// gone, or the group would sit out until the next run a day later.
+/// without one is merged already, unless its last merge did not finish
+/// (`unfinished`). A link the heal just cut (`healed`) is gone, or the group
+/// would sit out until the next run a day later.
 ///
 /// Scoping the key to the owning library is a deliberate divergence from
 /// upstream, which groups by Tmdb id alone: the same movie held in two
@@ -769,6 +795,7 @@ fn movie_duplicates<'a>(
     tmdb: &'a HashMap<Uuid, String>,
     library_of: &HashMap<&'a str, &'a str>,
     healed: &HashSet<Uuid>,
+    unfinished: &HashSet<Uuid>,
 ) -> Vec<(&'a str, Vec<Uuid>)> {
     let with_versions: HashSet<&str> = movies
         .iter()
@@ -789,8 +816,9 @@ fn movie_duplicates<'a>(
             .unwrap_or_default();
         let entry = groups.entry((library, value.as_str())).or_default();
         entry.0.push(id);
-        entry.1 |= (movie.primary_version_id.is_none() || healed.contains(&id))
-            && !with_versions.contains(movie.id.as_str());
+        entry.1 |= unfinished.contains(&id)
+            || ((movie.primary_version_id.is_none() || healed.contains(&id))
+                && !with_versions.contains(movie.id.as_str()));
     }
     groups
         .into_iter()
@@ -964,9 +992,11 @@ mod tests {
     };
     use ferrofin_db::Database;
     use ferrofin_db::store::guid_to_db;
+    use ferrofin_db::test_support::test_db;
     use ferrofin_model::updates::{PackageInfo, RepositoryInfo};
     use ferrofin_traits::persistence::LinkedChildrenService;
     use ferrofin_traits::plugins::PluginImage;
+    use futures_util::FutureExt as _;
 
     // ---- fakes -------------------------------------------------------------
 
@@ -1118,12 +1148,6 @@ mod tests {
     }
 
     // ---- harness -----------------------------------------------------------
-
-    async fn test_db() -> Database {
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrations");
-        db
-    }
 
     fn service_over(
         db: &Database,
@@ -1707,7 +1731,7 @@ mod tests {
             .set_primary_version_id(hot_untracked, Some(cold_untracked))
             .await
             .expect("untracked link");
-        svc.merge_group(&[cold_movie, hot_movie], None)
+        svc.merge_group(&[cold_movie, hot_movie], None, &mut HashSet::new())
             .await
             .expect("stale cross-library merge");
         assert_eq!(
@@ -1884,7 +1908,7 @@ mod tests {
         }
         let svc = service_over(&db, FakePlugins::enabled(), Vec::new());
         // Pre-merge primary+alt: primary owns an alternate.
-        svc.merge_group(&[primary, alt], None)
+        svc.merge_group(&[primary, alt], None, &mut HashSet::new())
             .await
             .expect("pre-merge");
         assert_eq!(
@@ -2156,7 +2180,7 @@ mod tests {
         }
         let svc = service_over(&db, FakePlugins::enabled(), Vec::new());
         // The provider-first key merged the second episode into the first.
-        svc.merge_group(&[ep1_4k, ep2_4k], None)
+        svc.merge_group(&[ep1_4k, ep2_4k], None, &mut HashSet::new())
             .await
             .expect("provider-id merge");
 
@@ -2642,7 +2666,9 @@ mod tests {
             set_episode_fields(&db, id, "Show", "Season 1", "Pilot", Some((1, 1)), 2020).await;
         }
         let svc = service_over(&db, FakePlugins::enabled(), Vec::new());
-        svc.merge_group(&movies, None).await.expect("merged movies");
+        svc.merge_group(&movies, None, &mut HashSet::new())
+            .await
+            .expect("merged movies");
 
         for run in ["merge movies", "merge episodes", "split movies"] {
             let progress = TaskProgress::default();
@@ -2664,6 +2690,33 @@ mod tests {
         for id in episodes {
             assert_eq!(primary_of(&db, &svc, id).await, None, "{id}");
         }
+    }
+
+    /// Shutdown and a task's max runtime drop a merge where it stands: its
+    /// group is left for the next run, and a merge that finishes clears it.
+    #[tokio::test]
+    async fn a_merge_cut_short_leaves_its_group_unfinished() {
+        let db = test_db().await;
+        let movies = [Uuid::from_u128(0x4d05), Uuid::from_u128(0x4d06)];
+        for (id, width) in [(movies[0], 1920), (movies[1], 640)] {
+            seed(&db, id, BaseItemKind::Movie, None, width).await;
+        }
+        let svc = service_over(&db, FakePlugins::enabled(), Vec::new());
+        let mut unfinished = HashSet::new();
+
+        let cut_short = svc
+            .merge_group(&movies, None, &mut unfinished)
+            .now_or_never();
+
+        assert!(cut_short.is_none(), "{cut_short:?}");
+
+        assert_eq!(unfinished, HashSet::from(movies));
+
+        svc.merge_group(&movies, None, &mut unfinished)
+            .await
+            .expect("merge");
+
+        assert_eq!(unfinished, HashSet::new());
     }
 
     #[tokio::test]

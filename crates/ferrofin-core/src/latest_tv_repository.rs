@@ -20,11 +20,12 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Duration, Utc};
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::entities::date_time_text::DateTimeText;
+use ferrofin_db::sql::{Backend, FromAnyRow, QueryBuilder};
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::options::InternalItemsQuery;
-use sqlx::{QueryBuilder, Sqlite};
 use uuid::Uuid;
 
 use crate::db_error::db_err;
@@ -45,6 +46,7 @@ const RECENT_ADDITION_WINDOW_HOURS: i64 = 24;
 struct EpisodeRow {
     id: String,
     series_name: Option<String>,
+    #[sqlx(try_from = "ferrofin_db::entities::date_time_text::DateTimeText")]
     date_created: Option<DateTime<Utc>>,
     #[sqlx(try_from = "ferrofin_db::entities::unset::NonNilGuid")]
     season_id: Option<String>,
@@ -301,36 +303,94 @@ async fn newest_series(
     db: &Database,
     filter: &InternalItemsQuery,
 ) -> Result<Vec<(String, Option<DateTime<Utc>>)>, ServiceError> {
-    use futures_util::TryStreamExt;
-    let Some(mut newest_rows) = build_newest_series_rows_query(filter) else {
-        return build_latest_tv_series_query(filter)
+    let Some(newest_rows) = build_newest_series_rows_query(filter) else {
+        let rows: Vec<(String, DateTimeText)> = build_latest_tv_series_query(filter)
             .build_query_as()
             .fetch_all(db.pool())
             .await
-            .map_err(db_err);
+            .map_err(db_err)?;
+        return Ok(rows
+            .into_iter()
+            .map(|(name, newest)| (name, newest.into()))
+            .collect());
     };
     // The grouped statement's `LIMIT`: nothing for a limit below one.
     let limit = filter
         .limit
         .map_or(0, |limit| usize::try_from(limit).unwrap_or(0));
     let mut top: Vec<(String, Option<DateTime<Utc>>)> = Vec::new();
-    if limit == 0 {
-        return Ok(top);
-    }
     let mut seen: HashSet<String> = HashSet::new();
-    let mut rows = newest_rows
-        .build_query_as::<(String, Option<DateTime<Utc>>)>()
-        .fetch(db.pool());
-    while let Some((name, newest)) = rows.try_next().await.map_err(db_err)? {
+    let take = |(name, newest): (String, DateTimeText)| {
         if !seen.contains(&name) {
             seen.insert(name.clone());
-            top.push((name, newest));
-            if top.len() >= limit {
-                break;
+            top.push((name, newest.into()));
+        }
+        top.len() >= limit
+    };
+    read_until(db, newest_rows, limit, take).await?;
+    Ok(top)
+}
+
+/// How many rows [`read_until`] asks PostgreSQL for first, for each result the
+/// caller wants: a series adds a few episodes at a time, a film has a few
+/// versions. 4 to 64 is sensible: too few cost another round trip, with too
+/// many it reads rows nobody uses.
+const ROWS_PER_RESULT: i64 = 16;
+
+/// How many times longer each further read of [`read_until`] is: all of them
+/// together then cost at most a third more than the last.
+const MORE_ROWS: i64 = 4;
+
+/// Hands the rows of `statement`, which ends in its order, to `take` until that
+/// has the `wanted` results and says so.
+///
+/// SQLite works a row out when it is asked for it. PostgreSQL works out every
+/// row of the statement, so its text asks for the first ones only, and for
+/// [`MORE_ROWS`] times as many when those were not enough. `take` then gets the
+/// first ones again and has to pass over what it has. All reads give one order
+/// as long as only equal rows tie in it.
+///
+/// The number is a query of its own, so PostgreSQL plans for a tenth of the rows
+/// it expects, whatever the number: it reads them in their order. A number it
+/// sees can be more than it expects, and then it reads and sorts them all.
+pub(crate) async fn read_until<T>(
+    db: &Database,
+    statement: QueryBuilder<'static>,
+    wanted: usize,
+    mut take: impl FnMut(T) -> bool,
+) -> Result<(), ServiceError>
+where
+    T: FromAnyRow + Send + Unpin,
+{
+    use futures_util::TryStreamExt;
+    if wanted == 0 {
+        return Ok(());
+    }
+    let mut asked = match db.backend() {
+        Backend::Sqlite => None,
+        // No limit in the request is `usize::MAX`, for which there is no number.
+        Backend::Postgres => i64::try_from(wanted)
+            .ok()
+            .and_then(|wanted| wanted.checked_mul(ROWS_PER_RESULT)),
+    };
+    loop {
+        let mut statement = statement.clone();
+        if let Some(asked) = asked {
+            statement.push(" LIMIT (SELECT ").push(asked).push(")");
+        }
+        let mut rows = statement.build_query_as::<T>().fetch(db.pool());
+        let mut read = 0;
+        while let Some(row) = rows.try_next().await.map_err(db_err)? {
+            read += 1;
+            if take(row) {
+                return Ok(());
             }
         }
+        match asked {
+            Some(count) if count == read => asked = count.checked_mul(MORE_ROWS),
+            _ => return Ok(()),
+        }
     }
-    Ok(top)
 }
 
 /// How many `kind` rows name each of `ids` in `column` (`SeasonId` or
@@ -344,7 +404,7 @@ async fn count_children(
     ids: &[Uuid],
 ) -> Result<HashMap<Uuid, i64>, ServiceError> {
     let mut counts = HashMap::new();
-    for chunk in ids.chunks(ferrofin_db::PADDED_LIST_MAX) {
+    for chunk in ids.chunks(db.backend().list_max()) {
         let rows: Vec<(String, i64)> = count_children_query(column, kind, chunk)
             .build_query_as()
             .fetch_all(db.pool())
@@ -359,8 +419,8 @@ async fn count_children(
 }
 
 /// The [`count_children`] statement for one chunk of `ids`.
-fn count_children_query(column: &str, kind: BaseItemKind, ids: &[Uuid]) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(format!(
+fn count_children_query(column: &str, kind: BaseItemKind, ids: &[Uuid]) -> QueryBuilder<'static> {
+    let mut qb = QueryBuilder::new(format!(
         r#"SELECT b."{column}", COUNT(*) FROM "BaseItems" AS b WHERE +b."Type" = "#
     ));
     qb.push_bind(stored_type_name(kind).unwrap_or_default());
@@ -381,8 +441,8 @@ async fn allowed_ids(
     ids: &[Uuid],
 ) -> Result<HashSet<Uuid>, ServiceError> {
     let mut allowed = HashSet::new();
-    for chunk in ferrofin_db::padded_in_chunks(ids) {
-        let mut qb: QueryBuilder<Sqlite> =
+    for chunk in ferrofin_db::padded_in_chunks(ids, db.backend().list_max()) {
+        let mut qb =
             QueryBuilder::new(r#"SELECT bi."Id" FROM "BaseItems" AS bi WHERE bi."Id" IN ("#);
         let mut list = qb.separated(", ");
         for id in chunk {
@@ -407,12 +467,11 @@ async fn allowed_ids(
 /// step joined by ` | ` — for the plan pins in the tests, kept here so the
 /// SQL stays inside the repository boundary.
 #[cfg(test)]
-pub(crate) async fn explain(db: &Database, mut qb: QueryBuilder<Sqlite>) -> String {
-    use sqlx::{Execute as _, Row as _};
-    let mut query = qb.build();
-    let args = query.take_arguments().expect("arguments").expect("binds");
-    let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-    sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+pub(crate) async fn explain(db: &Database, qb: QueryBuilder<'_>) -> String {
+    let (sql, args) = qb.build().into_parts();
+    let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+    QueryBuilder::with_arguments(sql, args)
+        .build()
         .fetch_all(db.pool())
         .await
         .expect("explain")
@@ -425,8 +484,8 @@ pub(crate) async fn explain(db: &Database, mut qb: QueryBuilder<Sqlite>) -> Stri
 /// [`explain`] of a statement kept as a string, with `binds` in order.
 #[cfg(test)]
 pub(crate) async fn explain_sql(db: &Database, sql: &str, binds: &[&str]) -> String {
-    use sqlx::Row as _;
-    let mut query = sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")));
+    use ferrofin_db::sql;
+    let mut query = sql::query(sql::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")));
     for bind in binds {
         query = query.bind(*bind);
     }

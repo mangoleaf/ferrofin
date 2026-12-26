@@ -18,7 +18,7 @@ async fn a_populated_tier_keeps_its_segments_and_the_previous_versions_queries()
     let db = ferrofin_db::Database::connect_in_memory()
         .await
         .expect("database");
-    let pool = db.pool().clone();
+    let pool = db.sqlite_pool().expect("SQLite").clone();
     let full = sqlx::migrate!("./migrations");
     let before = Migrator {
         migrations: Cow::Owned(
@@ -110,7 +110,7 @@ async fn the_tombstone_table_has_its_shape() {
         r#"SELECT "name", "type", "notnull", "dflt_value", "pk"
            FROM pragma_table_info('FerrofinIntroSkipperTombstones') ORDER BY "cid""#,
     )
-    .fetch_all(db.pool())
+    .fetch_all(db.sqlite_pool().expect("SQLite"))
     .await
     .expect("table info");
     let column = |name: &str, type_: &str, notnull: bool, default: Option<&str>, pk: i64| {
@@ -137,13 +137,13 @@ async fn the_tombstone_table_has_its_shape() {
     let indexes: Vec<String> = sqlx::query_scalar(
         r#"SELECT "name" FROM pragma_index_list('FerrofinIntroSkipperTombstones')"#,
     )
-    .fetch_all(db.pool())
+    .fetch_all(db.sqlite_pool().expect("SQLite"))
     .await
     .expect("index list");
     assert_eq!(indexes, ["FerrofinIX_IntroSkipperTombstones_ItemId_Type"]);
     let tombstones: i64 =
         sqlx::query_scalar(r#"SELECT count(*) FROM "FerrofinIntroSkipperTombstones""#)
-            .fetch_one(db.pool())
+            .fetch_one(db.sqlite_pool().expect("SQLite"))
             .await
             .expect("count");
     assert_eq!(tombstones, 0);

@@ -8,6 +8,7 @@ Use --reference /path/to/jellyfin/results.json to assert equivalent observations
 """
 import argparse
 import base64
+import http.client
 import json
 import os
 import pathlib
@@ -102,7 +103,7 @@ with (root / 'server.log').open('w') as log:
                 code, info = a.request('GET', '/System/Info/Public')
                 if code == 200 and isinstance(info, dict) and ('Version' in info):
                     break
-            except OSError:
+            except (OSError, http.client.HTTPException):
                 pass
             time.sleep(1)
         else:

@@ -1,11 +1,86 @@
-//! Automatic acquisition: per-type limits, width checks and lazy replacement.
-use super::{ItemImageInfo, RemoteImage, TmdbClient, file_date_modified};
+//! Automatic acquisition: per-type limits, width checks and lazy replacement;
+//! and the artwork an NFO names.
+use super::uploads::{Uploads, claim};
+use super::{
+    BaseItemEntity, ItemImageInfo, RemoteImage, TmdbClient, file_date_modified, local_image_infos,
+    merge_local_images, nfo_image_file, off_runtime,
+};
 use ferrofin_model::entities::ImageType;
 use ferrofin_providers::image_policy::ImageAcquisitionPolicy;
+use ferrofin_providers::{DirectoryService, FileSystemMetadata, LocalImageInfo};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// The artwork an item's NFO names (`<thumb>`, `<fanart><thumb>`), the first
+/// of each type by URL and by file.
+#[derive(Debug, Default)]
+pub(super) struct NfoArtwork {
+    /// Upstream's `localItem.RemoteImages`.
+    pub(super) urls: Vec<(String, ImageType)>,
+    /// Upstream's `localItem.Images`: each an [`nfo_image_file`].
+    pub(super) files: Vec<LocalImageInfo>,
+}
+
+/// Resolves the paths an NFO names as artwork: an [`nfo_image_file`], looked
+/// up off the runtime. It lists no folder.
+pub(super) struct NfoImageFiles;
+
+impl DirectoryService for NfoImageFiles {
+    fn file_system_entries(&self, _path: &str) -> Arc<[FileSystemMetadata]> {
+        Arc::from([])
+    }
+
+    fn get_file(&self, path: &str) -> Option<FileSystemMetadata> {
+        off_runtime(|| nfo_image_file(path))
+    }
+}
+
+/// `ItemImageProvider.MergeImages(item, localItem.Images)`: each of the NFO's
+/// `files` takes the place of the item's image of its type, one found beside
+/// the item included, and a backdrop joins those the item has. The next local
+/// image validation gives the type back to an image it finds beside the item
+/// or in its art folder, as upstream's does.
+///
+/// Under "Replace existing images" (`replacing`), `images` holds only what the
+/// image providers may not replace. A file of a type it lacks stays out of
+/// their reach only when it is stored with the media ([`stored_with`]); any
+/// other is returned, for the caller to add when no provider replaced it.
+pub(super) fn merge_nfo_files(
+    entity: &BaseItemEntity,
+    files: Vec<LocalImageInfo>,
+    images: &mut Vec<ItemImageInfo>,
+    replacing: bool,
+) -> Vec<ItemImageInfo> {
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let (settled, replaceable): (Vec<_>, Vec<_>) = off_runtime(|| local_image_infos(files))
+        .into_iter()
+        .partition(|file| {
+            !replacing
+                || images
+                    .iter()
+                    .any(|image| image.image_type == file.image_type)
+                || stored_with(entity, &file.path)
+        });
+    merge_local_images(images, &settled);
+    replaceable
+}
+
+/// "if image file is stored with media, don't replace that later":
+/// `item.ContainingFolderPath.Contains(GetDirectoryName(file))`, so in the
+/// item's folder or one above it.
+pub(super) fn stored_with(entity: &BaseItemEntity, file: &str) -> bool {
+    let folder = crate::video_versions::containing_folder_path(entity).to_lowercase();
+    Path::new(file)
+        .parent()
+        .is_some_and(|dir| folder.contains(&dir.to_string_lossy().to_lowercase()))
+}
 
 /// Download one provider's candidates; callers pass the images already kept
-/// or acquired so later providers fill only the remaining capacity.
+/// or acquired so later providers fill only the remaining capacity. An image
+/// uploaded meanwhile (`uploads`) stands in for the one that would take its
+/// slot.
 pub(super) async fn acquire_images(
     tmdb: &TmdbClient,
     directory: &Path,
@@ -13,6 +88,7 @@ pub(super) async fn acquire_images(
     policy: ImageAcquisitionPolicy<'_>,
     current: &[ItemImageInfo],
     replacing: bool,
+    uploads: Option<&Uploads<'_>>,
 ) -> Vec<ItemImageInfo> {
     use ferrofin_providers::ArtworkDownloadFailure;
     let mut images = Vec::new();
@@ -62,6 +138,13 @@ pub(super) async fn acquire_images(
         {
             continue;
         }
+        let _held = match claim(uploads, kind, &[current, &images], policy.limit(kind)).await {
+            Ok(held) => held,
+            Err(uploaded) => {
+                images.extend(uploaded);
+                continue;
+            }
+        };
         match write_acquired_image(directory, policy.kind(), kind, &download) {
             Ok(image) => images.push(image),
             Err(err) => {
@@ -134,10 +217,16 @@ fn unused_backdrop_stem(directory: &Path) -> String {
 /// the `{ID}` or `{id}` folder, which would otherwise come back once the new
 /// image is deleted (`ImageSaver.SaveImage`'s "Delete the current path"). The
 /// directories are judged together, as a refresh writes to the item's own
-/// folder only. This never deletes a media sidecar.
-pub(super) fn prune_replaced_in(directories: &[PathBuf], current: &[ItemImageInfo]) {
+/// folder only. This never deletes a media sidecar, nor an image `uploaded`
+/// meanwhile.
+pub(super) fn prune_replaced_in(
+    directories: &[PathBuf],
+    current: &[ItemImageInfo],
+    uploaded: &[ItemImageInfo],
+) {
     let kept: Vec<PathBuf> = current
         .iter()
+        .chain(uploaded)
         .map(|image| PathBuf::from(&image.path))
         .collect();
     let replaced: std::collections::HashSet<ImageType> = current
@@ -287,6 +376,7 @@ mod tests {
             ImageAcquisitionPolicy::new(Some(&library), "Movie"),
             &[],
             false,
+            None,
         )
         .await;
         assert_eq!(images.len(), 2);
@@ -306,6 +396,7 @@ mod tests {
             ImageAcquisitionPolicy::new(Some(&library), "Movie"),
             &images,
             false,
+            None,
         )
         .await;
         assert!(more.is_empty(), "{more:?}");
@@ -329,6 +420,7 @@ mod tests {
             ImageAcquisitionPolicy::new(Some(&library), "Movie"),
             &[],
             false,
+            None,
         )
         .await;
         assert_eq!(images.len(), 2);
@@ -364,6 +456,7 @@ mod tests {
             policy,
             &[],
             true,
+            None,
         )
         .await;
         assert!(images.is_empty(), "{images:?}");
@@ -381,6 +474,7 @@ mod tests {
             policy,
             &images,
             true,
+            None,
         )
         .await;
         assert_eq!(std::fs::read(&next[0].path).unwrap(), image("/fallback"));
@@ -404,9 +498,10 @@ mod tests {
             policy,
             &[],
             true,
+            None,
         )
         .await;
-        prune_replaced_in(std::slice::from_ref(&dir), &failed);
+        prune_replaced_in(std::slice::from_ref(&dir), &failed, &[]);
         assert_eq!(std::fs::read(&old).unwrap(), b"old");
         let local = tmp.path().join("sidecar.png");
         std::fs::write(&local, b"sidecar").unwrap();
@@ -422,12 +517,13 @@ mod tests {
                 policy,
                 &current,
                 true,
+                None,
             )
             .await,
         );
         assert_eq!(current.len(), 2);
         assert!(old.exists(), "old files remain until acquisition succeeds");
-        prune_replaced_in(std::slice::from_ref(&dir), &current);
+        prune_replaced_in(std::slice::from_ref(&dir), &current, &[]);
         assert!(!old.exists());
         assert_eq!(std::fs::read(local).unwrap(), b"sidecar");
         assert_eq!(std::fs::read(&current[1].path).unwrap(), image("/new"));
@@ -449,12 +545,12 @@ mod tests {
         std::fs::write(&new, b"new").unwrap();
         std::fs::write(&old, b"old").unwrap();
         let folders = [own, legacy];
-        prune_replaced_in(&folders, &[]);
+        prune_replaced_in(&folders, &[], &[]);
         assert!(
             old.exists() && new.exists(),
             "no kept backdrop: nothing pruned"
         );
-        prune_replaced_in(&folders, &[stored(&new, ImageType::Backdrop)]);
+        prune_replaced_in(&folders, &[stored(&new, ImageType::Backdrop)], &[]);
         assert!(new.exists());
         assert!(
             !old.exists(),
@@ -489,6 +585,7 @@ mod tests {
                 stored(&kept_thumb, ImageType::Thumb),
                 stored(&media, ImageType::Logo),
             ],
+            &[],
         );
         assert!(poster.exists() && kept_thumb.exists());
         assert!(!old_primary.exists(), "the replaced Primary goes");

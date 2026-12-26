@@ -10,23 +10,30 @@
 //! (Movie/Episode/Metadata tables) is NOT active upstream and is not ported.
 
 pub mod art;
+pub mod copy;
 pub mod database;
 pub mod entities;
 pub mod enums;
 pub mod error;
 pub mod export;
 pub mod item_data;
+pub mod live_tv_clean;
 pub mod normalized_usernames;
 mod placeholders;
+pub mod postgres;
 pub mod presentation_key;
 pub mod repair_markers;
+pub mod request_time;
 pub mod row_cache;
+pub mod sql;
 mod sqlite_casing;
 #[cfg(target_os = "linux")]
 mod sqlite_mapping;
 mod sqlite_plans;
 pub mod sqlite_random;
 pub mod store;
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_support;
 mod wal_checkpoints;
 mod writer_holds;
 
@@ -39,7 +46,7 @@ pub use database::{
 /// How many ids one unpadded `IN (…)` query binds at a time, and the most
 /// parameters one multi-row insert binds (`BATCH_BIND_CHUNK / columns` rows a
 /// statement). The request-path reads pad their lists instead and chunk by
-/// [`PADDED_LIST_MAX`].
+/// [`list_max`](sql::Backend::list_max).
 ///
 /// SQLite's own ceiling is far higher: sqlx links the bundled SQLite
 /// (`libsqlite3-sys`'s `bundled` feature), which keeps the default

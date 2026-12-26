@@ -10,18 +10,31 @@
 //!   `GET /artist.php?i={audiodb_artist_id}`
 //! - artist search: `GET /search.php?s={name}`
 //! - album:  `GET /album-mb.php?i={musicbrainz_release_group_id}`
+//!
+//! The answers to lookups by id are kept on disk for two days, as upstream
+//! keeps them ([`AudioDbClient::with_cache_dir`]). "Identify" by name or by
+//! TheAudioDB's own id is asked every time, as upstream's `FetchArtists`.
 
-use crate::rate_limit::CountedBody as _;
-use crate::rate_limit::{LimitedRequest as _, RateLimiter};
+use crate::rate_limit::RateLimiter;
 use ferrofin_model::entities::ImageType;
+use ferrofin_util::directory_path::DirectoryPath;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::Duration;
 
 use crate::tmdb::TmdbImage;
 
 /// TheAudioDb API base including the plugin's built-in free key (`195003`).
 const API_BASE: &str = "https://www.theaudiodb.com/api/v1/json/195003";
+
+/// How long an answer kept on disk is reused: C# `EnsureArtistInfo`,
+/// `EnsureArtistInfoByAudioDbId` and `AudioDbAlbumProvider.EnsureInfo` keep a
+/// file while `(UtcNow - LastWriteTimeUtc).TotalDays <= 2`. A constant, not a
+/// setting, by owner decision.
+const RESPONSE_CACHE_TTL: Duration = Duration::from_hours(48);
 
 /// Mapped artist metadata + artwork — what `AudioDbArtistProvider.
 /// ProcessResult` and `ToRemoteSearchResult` read.
@@ -171,6 +184,9 @@ pub struct AudioDbClient {
     http: reqwest::Client,
     limiter: RateLimiter,
     base_url: String,
+    /// The server's cache directory, when the composition root wired one
+    /// ([`Self::with_cache_dir`]); without it every lookup is a request.
+    cache_dir: Option<DirectoryPath>,
     /// The AudioDB plugin's dashboard settings (`ReplaceAlbumName`).
     plugin: crate::plugin_config::ConfigSource,
 }
@@ -189,6 +205,7 @@ impl AudioDbClient {
             http: crate::http_client::client(),
             limiter: RateLimiter::new("audiodb"),
             base_url: API_BASE.to_owned(),
+            cache_dir: None,
             plugin: crate::plugin_config::ConfigSource::new(),
         }
     }
@@ -209,39 +226,57 @@ impl AudioDbClient {
             http: crate::http_client::client(),
             limiter: RateLimiter::new("audiodb"),
             base_url: base_url.to_owned(),
+            cache_dir: None,
             plugin: crate::plugin_config::ConfigSource::new(),
         }
     }
 
-    async fn fetch<T: for<'de> Deserialize<'de>>(
-        &self,
-        path: &str,
-        key: &str,
-        value: &str,
-    ) -> Option<T> {
-        let resp = self
-            .http
-            .get(format!("{}{path}", self.base_url))
-            .query(&[(key, value)])
-            .send_limited(&self.limiter)
-            .await
-            .ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        resp.counted_json().await.ok()
+    /// Keeps the answers to lookups by id under `dir`, the server's cache
+    /// directory, where Jellyfin keeps them: `audiodb-artist/{id}/artist.json`
+    /// and `audiodb-album/{id}/album.json`.
+    #[must_use]
+    pub fn with_cache_dir(mut self, dir: impl Into<DirectoryPath>) -> Self {
+        self.cache_dir = Some(dir.into());
+        self
     }
 
-    /// Every artist TheAudioDB answers `path` with (`FetchArtists`), none
-    /// when the request fails.
-    async fn artists(&self, path: &str, key: &str, value: &str) -> Vec<AudioDbArtist> {
-        let result: Option<ArtistResult> = self.fetch(path, key, value).await;
-        result
-            .and_then(|result| result.artists)
-            .unwrap_or_default()
-            .into_iter()
-            .map(AudioDbArtist::from_wire)
-            .collect()
+    /// The answer to `path`, asked every time.
+    async fn fetch<T: DeserializeOwned>(&self, path: &str, key: &str, value: &str) -> Option<T> {
+        self.limiter
+            .get_json(self.request(path, key, value), Duration::ZERO)
+            .await
+    }
+
+    /// The answer to `path` for `id`, from its file while that was written
+    /// within [`RESPONSE_CACHE_TTL`], else asked and kept there. `kind`
+    /// (`artist` or `album`) names the file.
+    async fn fetch_cached<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        kind: &str,
+        id: &str,
+    ) -> Option<T> {
+        let file = self.cache_file(kind, id);
+        let cache = file.as_deref().map(|file| (file, RESPONSE_CACHE_TTL));
+        self.limiter
+            .get_json_cached(self.request(path, "i", id), Duration::ZERO, cache)
+            .await
+    }
+
+    fn request(&self, path: &str, key: &str, value: &str) -> reqwest::RequestBuilder {
+        self.http
+            .get(format!("{}{path}", self.base_url))
+            .query(&[(key, value)])
+    }
+
+    /// The file `id`'s answer is kept in (C# `GetArtistInfoPath` and
+    /// `GetAlbumInfoPath`), when a cache directory is wired and the id is only
+    /// ASCII alphanumerics and `-`, as MusicBrainz's and TheAudioDB's are, so
+    /// a stored id can never name a path outside the directory.
+    fn cache_file(&self, kind: &str, id: &str) -> Option<PathBuf> {
+        let dir = self.cache_dir.as_ref()?;
+        let safe = !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        safe.then(|| dir.join(format!("audiodb-{kind}/{id}/{kind}.json")))
     }
 
     /// Artist metadata + artwork (`AudioDbArtistProvider.GetArtist`): by the
@@ -256,35 +291,36 @@ impl AudioDbClient {
             Some(id) => ("/artist-mb.php", id),
             None => ("/artist.php", given(audiodb_id)?),
         };
-        self.artists(path, "i", id).await.into_iter().next()
+        let answer = self.fetch_cached(path, "artist", id).await;
+        artists(answer).into_iter().next()
     }
 
     /// The artists of an "Identify" search
     /// (`AudioDbArtistProvider.GetSearchResults`): every artist under the
     /// artist's own TheAudioDB id, else under its MusicBrainz id, else every
     /// one a search by its name finds. A lookup that finds nothing does not
-    /// go on to the next.
+    /// go on to the next. Only the answer to a MusicBrainz id is kept on disk.
     pub async fn search_artists(
         &self,
         audiodb_id: Option<&str>,
         musicbrainz_id: Option<&str>,
         name: Option<&str>,
     ) -> Vec<AudioDbArtist> {
-        if let Some(id) = given(audiodb_id) {
-            self.artists("/artist.php", "i", id).await
+        artists(if let Some(id) = given(audiodb_id) {
+            self.fetch("/artist.php", "i", id).await
         } else if let Some(id) = given(musicbrainz_id) {
-            self.artists("/artist-mb.php", "i", id).await
+            self.fetch_cached("/artist-mb.php", "artist", id).await
         } else if let Some(name) = given(name) {
-            self.artists("/search.php", "s", name).await
+            self.fetch("/search.php", "s", name).await
         } else {
-            Vec::new()
-        }
+            None
+        })
     }
 
     /// Album metadata + artwork by MusicBrainz release-group id.
     pub async fn album(&self, mb_release_group_id: &str) -> Option<AudioDbAlbum> {
         let result: AlbumResult = self
-            .fetch("/album-mb.php", "i", mb_release_group_id)
+            .fetch_cached("/album-mb.php", "album", mb_release_group_id)
             .await?;
         let wire = result.album?.into_iter().next()?;
         let mut images = Vec::new();
@@ -316,6 +352,16 @@ impl AudioDbClient {
             images,
         })
     }
+}
+
+/// Every artist of an answer, none when the request failed.
+fn artists(answer: Option<ArtistResult>) -> Vec<AudioDbArtist> {
+    answer
+        .and_then(|answer| answer.artists)
+        .unwrap_or_default()
+        .into_iter()
+        .map(AudioDbArtist::from_wire)
+        .collect()
 }
 
 /// Pushes an artwork URL as a [`TmdbImage`] of `image_type`, skipping blanks.
@@ -650,6 +696,188 @@ mod tests {
         assert_eq!(server.query_values("/search.php", "s"), ["Miles Davis"]);
     }
 
+    /// `EnsureArtistInfo`, `EnsureArtistInfoByAudioDbId` and `EnsureInfo`
+    /// (v12.4): an answer to a lookup by id, "not found" included, is kept in
+    /// Jellyfin's layout and reused while it was written within two days, by
+    /// the metadata, the images and the search by MusicBrainz id alike. A
+    /// search by name or by TheAudioDB's own id is asked every time.
+    #[tokio::test]
+    async fn answers_by_id_are_kept_on_disk_for_two_days() {
+        use crate::mock_http::MockServer;
+        use std::time::{Duration, SystemTime};
+        let cache = tempfile::tempdir().expect("cache");
+        let server = MockServer::start(vec![
+            ("/artist-mb.php?i=unknown", r#"{"artists":null}"#.to_owned()),
+            (
+                "/artist",
+                r#"{"artists":[{"strArtist":"Miles Davis"}]}"#.to_owned(),
+            ),
+            (
+                "/search.php",
+                r#"{"artists":[{"strArtist":"Miles Davis"}]}"#.to_owned(),
+            ),
+            (
+                "/album-mb.php",
+                r#"{"album":[{"strGenre":"Jazz"}]}"#.to_owned(),
+            ),
+        ])
+        .await;
+        let c = AudioDbClient::with_base_url(&server.base_url)
+            .with_cache_dir(cache.path().to_path_buf());
+
+        for _ in 0..2 {
+            assert!(c.artist(Some("mb-1"), None).await.is_some());
+            assert_eq!(c.search_artists(None, Some("mb-1"), None).await.len(), 1);
+            assert!(c.artist(None, Some("113159")).await.is_some());
+            assert!(c.artist(Some("unknown"), None).await.is_none());
+            assert!(c.album("rg-1").await.is_some());
+        }
+        assert_eq!(
+            server.query_values("/artist-mb.php", "i"),
+            ["mb-1", "unknown"]
+        );
+        assert_eq!(server.query_values("/artist.php", "i"), ["113159"]);
+        assert_eq!(server.query_values("/album-mb.php", "i"), ["rg-1"]);
+        let artist_file = cache.path().join("audiodb-artist/mb-1/artist.json");
+        assert_eq!(
+            std::fs::read_to_string(&artist_file).expect("artist"),
+            r#"{"artists":[{"strArtist":"Miles Davis"}]}"#
+        );
+        assert!(
+            cache
+                .path()
+                .join("audiodb-artist/113159/artist.json")
+                .is_file()
+        );
+        let album_file = cache.path().join("audiodb-album/rg-1/album.json");
+        assert!(album_file.is_file());
+
+        // `FetchArtists`: never from disk, though 113159 is there.
+        for _ in 0..2 {
+            assert_eq!(c.search_artists(Some("113159"), None, None).await.len(), 1);
+            assert_eq!(c.search_artists(None, None, Some("Miles")).await.len(), 1);
+        }
+        assert_eq!(server.query_values("/artist.php", "i").len(), 3);
+        assert_eq!(server.query_values("/search.php", "s").len(), 2);
+
+        // Kept up to two days (`TotalDays <= 2`), asked again after.
+        let written = |file: &std::path::Path, hours: u64| {
+            std::fs::File::options()
+                .write(true)
+                .open(file)
+                .expect("open")
+                .set_modified(SystemTime::now() - Duration::from_hours(hours))
+                .expect("age");
+        };
+        written(&artist_file, 47);
+        written(&album_file, 47);
+        assert!(c.artist(Some("mb-1"), None).await.is_some());
+        assert!(c.album("rg-1").await.is_some());
+        assert_eq!(server.query_values("/artist-mb.php", "i").len(), 2);
+        assert_eq!(server.query_values("/album-mb.php", "i").len(), 1);
+        written(&artist_file, 49);
+        written(&album_file, 49);
+        for _ in 0..2 {
+            assert!(c.artist(Some("mb-1"), None).await.is_some());
+            assert!(c.album("rg-1").await.is_some());
+        }
+        assert_eq!(server.query_values("/artist-mb.php", "i").len(), 3);
+        assert_eq!(server.query_values("/album-mb.php", "i").len(), 2);
+
+        // TheAudioDB down: what is kept still answers.
+        drop(server);
+        assert!(c.artist(Some("mb-1"), None).await.is_some());
+        assert!(c.album("rg-1").await.is_some());
+    }
+
+    /// A file cut short by a crash is asked for again and written anew; one
+    /// written "in the future" (the clock was set back) is still reused, as
+    /// C#'s negative age is.
+    #[tokio::test]
+    async fn a_file_that_does_not_parse_is_asked_for_again() {
+        use crate::mock_http::MockServer;
+        const ANSWER: &str = r#"{"artists":[{"strArtist":"Miles Davis"}]}"#;
+        let cache = tempfile::tempdir().expect("cache");
+        let file = cache.path().join("audiodb-artist/mb-1/artist.json");
+        std::fs::create_dir_all(file.parent().expect("parent")).expect("dir");
+        std::fs::write(&file, &ANSWER[..12]).expect("cut short");
+        let server = MockServer::always(ANSWER).await;
+        let c = AudioDbClient::with_base_url(&server.base_url)
+            .with_cache_dir(cache.path().to_path_buf());
+
+        assert!(c.artist(Some("mb-1"), None).await.is_some());
+        assert_eq!(std::fs::read_to_string(&file).expect("artist"), ANSWER);
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .expect("open")
+            .set_modified(std::time::SystemTime::now() + Duration::from_hours(72))
+            .expect("future");
+        assert!(c.artist(Some("mb-1"), None).await.is_some());
+        assert_eq!(server.query_values("/artist-mb.php", "i"), ["mb-1"]);
+    }
+
+    /// An answer that is no artist or album answer, or no success, is a failed
+    /// request and is not kept (`AudioDbAlbumProvider.DownloadInfo` keeps
+    /// either).
+    #[tokio::test]
+    async fn a_failed_answer_is_not_kept() {
+        use crate::mock_http::MockServer;
+        let cache = tempfile::tempdir().expect("cache");
+        let page = MockServer::always("<html>").await;
+        let refused = MockServer::start_raw(vec![
+            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec(),
+        ])
+        .await;
+        for server in [&page, &refused] {
+            let c = AudioDbClient::with_base_url(&server.base_url)
+                .with_cache_dir(cache.path().to_path_buf());
+            let (found, failures) = crate::rate_limit::count_request_failures(async {
+                (
+                    c.artist(Some("mb-1"), None).await,
+                    c.album("rg-1").await.is_some(),
+                )
+            })
+            .await;
+            assert_eq!((found, failures), ((None, false), 2));
+        }
+        assert_eq!(std::fs::read_dir(cache.path()).expect("cache").count(), 0);
+    }
+
+    /// An id is free text a client or an NFO supplies: one that could name a
+    /// path outside the cache directory is asked every time and kept nowhere.
+    #[tokio::test]
+    async fn an_id_that_is_a_path_is_never_kept() {
+        use crate::mock_http::MockServer;
+        let root = tempfile::tempdir().expect("root");
+        let server = MockServer::always(r#"{"artists":[{}],"album":[{}]}"#).await;
+        let c = AudioDbClient::with_base_url(&server.base_url)
+            .with_cache_dir(root.path().join("cache"));
+        let absolute = root.path().join("absolute").display().to_string();
+        let hostile = [
+            "../../escaped",
+            "..",
+            ".",
+            "a/b",
+            "a\\b",
+            "C:x",
+            "a\0b",
+            &absolute,
+        ];
+        for id in hostile {
+            for _ in 0..2 {
+                assert!(c.artist(Some(id), None).await.is_some(), "{id:?}");
+                assert!(c.artist(None, Some(id)).await.is_some(), "{id:?}");
+                assert!(c.album(id).await.is_some(), "{id:?}");
+            }
+        }
+        for path in ["/artist-mb.php", "/artist.php", "/album-mb.php"] {
+            assert_eq!(server.query_values(path, "i").len(), 2 * hostile.len());
+        }
+        assert_eq!(std::fs::read_dir(root.path()).expect("root").count(), 0);
+        assert_eq!(c.cache_file("album", ""), None);
+    }
+
     /// TheAudioDB now returns its English text unsuffixed (`strBiography`,
     /// `strDescription`); the `…EN` keys are gone (jellyfin/jellyfin#16606,
     /// #17081). A live answer in that shape still yields the overview.
@@ -767,6 +995,7 @@ mod tests {
 mod quota_tests {
     use super::*;
     use crate::mock_http::MockServer;
+    use crate::rate_limit::LimitedRequest as _;
 
     #[tokio::test]
     async fn api_quota_blocks_its_own_client_without_blocking_another_provider() {

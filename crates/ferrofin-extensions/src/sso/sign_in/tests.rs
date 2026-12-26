@@ -211,10 +211,7 @@ impl Harness {
             dir.path().to_path_buf(),
         ));
         plugins.enable_plugin(EXTENSION_ID).await.expect("enable");
-        let db = ferrofin_db::Database::connect_in_memory()
-            .await
-            .expect("connect");
-        db.run_migrations().await.expect("migrations");
+        let db = ferrofin_db::test_support::test_db().await;
         // The user manager announces its saves where the sessions publish,
         // as the server wires them.
         let events = Arc::new(FerrofinEventManager::new());

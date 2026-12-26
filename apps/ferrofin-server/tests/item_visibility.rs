@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use ferrofin_db::Database;
+use ferrofin_db::test_support::file_db;
 use ferrofin_server::config::Config;
 use ferrofin_server::state::{WiredApp, build_app_state};
 use ferrofin_traits::library::ScanTrigger;
@@ -59,10 +60,7 @@ async fn boot() -> Harness {
     ] {
         touch(&temp.path().join(path), &contents);
     }
-    let db = Database::connect(&config.database_url())
-        .await
-        .expect("open db");
-    db.run_migrations().await.expect("migrations");
+    let db = file_db(&config.database_path()).await;
     let ffmpeg = ferrofin_server::bootstrap::FfmpegPaths {
         encoder_app_path_display: None,
         ffmpeg: PathBuf::from("ffmpeg"),
@@ -3310,6 +3308,18 @@ async fn a_visible_item_does_not_lend_out_a_hidden_version() {
         format!("/Videos/{allowed}/master.m3u8?MediaSourceId={hidden}"),
         format!("/Videos/{allowed}/main.m3u8?MediaSourceId={hidden}"),
         format!("/Videos/{allowed}/hls1/main/0.ts?MediaSourceId={hidden}&{SEGMENT_QUERY}"),
+        // The legacy `params` key's second position is the same parameter.
+        format!("/Videos/{allowed}/stream?static=true&params=%3B%3B{hidden}"),
+        format!("/Videos/{allowed}/stream.mkv?static=true&params=%3B%3B{hidden}"),
+        format!("/Audio/{allowed}/stream?params=%3B%3B{hidden}%3Btrue"),
+        format!("/Audio/{allowed}/stream.mkv?params=%3B%3B{hidden}%3Btrue"),
+        format!("/Videos/{allowed}/master.m3u8?MediaSourceId={allowed}&params=%3B%3B{hidden}"),
+        format!("/Videos/{allowed}/main.m3u8?MediaSourceId={allowed}&params=%3B%3B{hidden}"),
+        format!("/Videos/{allowed}/live.m3u8?MediaSourceId={allowed}&params=%3B%3B{hidden}"),
+        format!("/Videos/{allowed}/hls1/main/0.ts?params=%3B%3B{hidden}&{SEGMENT_QUERY}"),
+        format!("/Audio/{allowed}/master.m3u8?MediaSourceId={allowed}&params=%3B%3B{hidden}"),
+        format!("/Audio/{allowed}/main.m3u8?MediaSourceId={allowed}&params=%3B%3B{hidden}"),
+        format!("/Audio/{allowed}/hls1/main/0.ts?params=%3B%3B{hidden}&{SEGMENT_QUERY}"),
         format!("/Audio/{allowed}/universal?mediaSourceId={hidden}"),
         format!("/Videos/{allowed}/{hidden}/Subtitles/0/Stream.srt"),
         format!("/Videos/{allowed}/{hidden}/Subtitles/0/0/Stream.srt"),
@@ -3338,6 +3348,18 @@ async fn a_visible_item_does_not_lend_out_a_hidden_version() {
                 "{uri}"
             );
         }
+    }
+    // An id nobody has, by either spelling of the request.
+    let unknown = uuid::Uuid::from_u128(0xDEAD);
+    for id in [
+        format!("mediaSourceId={unknown}"),
+        format!("params=%3B%3B{unknown}"),
+        "liveStreamId=nope".to_owned(),
+        format!("params={}nope", "%3B".repeat(22)),
+    ] {
+        let uri = format!("/Audio/{allowed}/stream?static=true&{id}");
+        let status = call(&f.router, "GET", &uri, Some(&f.viewer), None).await.0;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
     }
     for (token, id) in [
         (&f.viewer, allowed),

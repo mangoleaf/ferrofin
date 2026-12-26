@@ -16,7 +16,7 @@
 //! `lower(replace("Id", '-', ''))` in SQL: it wrote the row's own id where both
 //! Ferrofin's inserts and Jellyfin write `Person-Bob Parity`.
 
-use crate::Result;
+use crate::{Result, sql};
 
 /// The stored CLR type name of each kind that overrides the key, paired with
 /// the prefix C# builds it from.
@@ -99,7 +99,7 @@ pub fn by_name_presentation_key(stored_type: &str, name: &str) -> Option<String>
 ///
 /// # Errors
 /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if a statement fails.
-pub async fn backfill_by_name_presentation_keys(writer: &sqlx::SqlitePool) -> Result<u64> {
+pub async fn backfill_by_name_presentation_keys(writer: &sql::Pool) -> Result<u64> {
     let mut placeholders = String::new();
     for i in 0..BY_NAME_PREFIXES.len() {
         if i > 0 {
@@ -112,8 +112,7 @@ pub async fn backfill_by_name_presentation_keys(writer: &sqlx::SqlitePool) -> Re
             WHERE ("PresentationUniqueKey" IS NULL OR "PresentationUniqueKey" = '')
               AND "Type" IN ({placeholders})"#
     );
-    let mut query =
-        sqlx::query_as::<_, (String, String, Option<String>)>(sqlx::AssertSqlSafe(select));
+    let mut query = sql::query_as::<(String, String, Option<String>)>(sql::AssertSqlSafe(select));
     for (type_name, _) in BY_NAME_PREFIXES {
         query = query.bind(type_name);
     }
@@ -128,7 +127,7 @@ pub async fn backfill_by_name_presentation_keys(writer: &sqlx::SqlitePool) -> Re
             .and_then(|n| by_name_presentation_key(&stored_type, n))
             .unwrap_or_else(|| id.replace('-', "").to_lowercase());
         let done =
-            sqlx::query(r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = ?1 WHERE "Id" = ?2"#)
+            sql::query(r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = ?1 WHERE "Id" = ?2"#)
                 .bind(&key)
                 .bind(&id)
                 .execute(writer)
@@ -217,7 +216,7 @@ mod tests {
     }
 
     async fn keyless_row(db: &crate::Database, id: &str, stored_type: &str, name: &str) {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "BaseItems"
                ("Id","Type","Name","IsFolder","IsInMixedFolder","IsLocked",
                 "IsMovie","IsRepeat","IsSeries","IsVirtualItem")
@@ -232,7 +231,7 @@ mod tests {
     }
 
     async fn key_of(db: &crate::Database, id: &str) -> Option<String> {
-        sqlx::query_scalar::<_, Option<String>>(
+        sql::query_scalar::<Option<String>>(
             r#"SELECT "PresentationUniqueKey" FROM "BaseItems" WHERE "Id" = ?1"#,
         )
         .bind(id)
@@ -297,7 +296,7 @@ mod tests {
         )
         .await;
         for (id, key) in [(studio, ""), (nameless, ""), (keyed, "Genre-Hand Written")] {
-            sqlx::query(r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = ?1 WHERE "Id" = ?2"#)
+            sql::query(r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = ?1 WHERE "Id" = ?2"#)
                 .bind(key)
                 .bind(id)
                 .execute(db.writer())
@@ -387,7 +386,7 @@ mod tests {
         .await;
         // Re-running the migration statement is what a fresh database sees at
         // boot; the row was written after the chain ran, so apply it directly.
-        sqlx::query(include_str!(
+        sql::query(include_str!(
             "../migrations/0028_presentation_key_backfill_all.sql"
         ))
         .execute(db.writer())

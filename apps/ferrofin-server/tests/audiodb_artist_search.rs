@@ -147,6 +147,8 @@ fn audiodb(results: &Value) -> Vec<&Value> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// One boot, every lookup in turn; splitting it would boot the server per step.
+#[allow(clippy::too_many_lines)]
 async fn an_artist_identify_lists_theaudiodb_by_its_id_its_musicbrainz_id_or_its_name() {
     let tmp = tempfile::tempdir().unwrap();
     let (endpoint, asked, mock) = serve_stand_in().await;
@@ -231,6 +233,22 @@ async fn an_artist_identify_lists_theaudiodb_by_its_id_its_musicbrainz_id_or_its
         results[0]["ImageUrl"],
         "https://r2.theaudiodb.com/images/media/artist/thumb/vyypuw1386451839.jpg"
     );
+
+    // Its answer is kept on disk where Jellyfin keeps it, and asked once.
+    let kept = tmp
+        .path()
+        .join(format!("cache/audiodb-artist/{MILES_MBID}/artist.json"));
+    let kept: Value = serde_json::from_slice(&std::fs::read(kept).unwrap()).unwrap();
+    assert_eq!(kept, json!({"artists": [miles()]}));
+    let again = search(
+        &client,
+        &base,
+        &auth,
+        json!({"Name": "Miles Davis", "ProviderIds": {"MusicBrainzArtist": MILES_MBID}}),
+    )
+    .await;
+    assert_eq!(asked.lock().unwrap().len(), 0);
+    assert_eq!(again, results);
 
     // An id TheAudioDB does not know finds nothing, and the name is not
     // searched after it.

@@ -41,11 +41,17 @@
 //!
 //! * **A body past the route's limit is 413.** Every route reads at most
 //!   axum's 2 MiB default, except the uploads and the administrator's plugin
-//!   configuration save, which take `MAX_UPLOAD_BODY_BYTES` through
-//!   `upload_body_limit`. Jellyfin's `ExceptionMiddleware` answers Kestrel's
-//!   "request body too large" with a plain-text 500 (it maps no
-//!   `BadHttpRequestException`); Ferrofin keeps the `413` the condition is,
-//!   never the binder's 400 claiming the body is required.
+//!   configuration save, which read more (`MAX_UPLOAD_BODY_BYTES`, through
+//!   `upload_body_limit`), and the sign-in, password, setup and Single Sign-On
+//!   routes, which read a body before they know the caller and read less of it
+//!   (`MAX_ANONYMOUS_BODY_BYTES`, through `anonymous_body_limit`). Jellyfin's
+//!   `ExceptionMiddleware` answers Kestrel's "request body too large" with a
+//!   plain-text 500 (it maps no `BadHttpRequestException`); Ferrofin keeps the
+//!   `413` the condition is, never the binder's 400 claiming the body is
+//!   required.
+//!
+//! * **A body of too many values is 400**, as one nested too deep is: the tree
+//!   costs far more than its text, so `doc` bounds the values it builds.
 //!
 //! * **The body parameter is named.** Beside the complaint, ASP.NET files an
 //!   entry under the action's C# `[FromBody]` parameter name
@@ -86,8 +92,8 @@ mod doc;
 /// `MaxRequestBodySize`, which Jellyfin never lowers on its image,
 /// splashscreen, subtitle and lyric uploads or on the administrator's plugin
 /// configuration save (the only `[RequestSizeLimit]` in the tree is
-/// `ClientLogController`'s). Every other route keeps axum's 2 MiB default, so
-/// an anonymous JSON route cannot be made to buffer 30 MB.
+/// `ClientLogController`'s). Every other route keeps axum's 2 MiB default or
+/// takes less ([`MAX_ANONYMOUS_BODY_BYTES`]).
 ///
 /// Candidate server setting; it ships as this constant (owner, 2026-10-24).
 pub(crate) const MAX_UPLOAD_BODY_BYTES: usize = 30_000_000;
@@ -97,6 +103,22 @@ pub(crate) const MAX_UPLOAD_BODY_BYTES: usize = 30_000_000;
 /// route's auth extractors still run before the body is read.
 pub(crate) fn upload_body_limit() -> DefaultBodyLimit {
     DefaultBodyLimit::max(MAX_UPLOAD_BODY_BYTES)
+}
+
+/// The largest body, in bytes, of a request to the sign-in, password recovery,
+/// setup wizard and Single Sign-On routes, which read it before they know the
+/// caller. With axum's 2 MiB default, anyone could make the server hold that
+/// much and build its tree. A client sends under 1 KiB there (a name and
+/// password, a recovery PIN, a Quick Connect secret, one step of the wizard),
+/// and typically a few KiB for an identity provider's settings. Ferrofin's own
+/// number (owner, 2026-12-23), not a setting: Jellyfin reads 30,000,000 bytes on
+/// those of the routes it has.
+const MAX_ANONYMOUS_BODY_BYTES: usize = 64 * 1024;
+
+/// The body limit those routes carry in place of axum's 2 MiB default. Layer it
+/// on the handler alone, as [`upload_body_limit`].
+pub(crate) fn anonymous_body_limit() -> DefaultBodyLimit {
+    DefaultBodyLimit::max(MAX_ANONYMOUS_BODY_BYTES)
 }
 
 /// The `type` URI ASP.NET stamps on a validation failure.
@@ -504,7 +526,9 @@ fn bind<T: DeserializeOwned>(bytes: &[u8], want: TopLevel) -> Result<T, ProblemD
 
 /// Binds a required JsonDocument without changing its property names or
 /// number spelling. Named-configuration handlers bind its raw text separately
-/// with JsonDefaults options after resolving the configuration's type.
+/// with JsonDefaults options after resolving the configuration's type. A
+/// document too deep for MVC's options, or of too many values, is refused here:
+/// the caller's 400, not the handler's 500.
 fn bind_document<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ProblemDetails> {
     if bytes.is_empty() {
         return Err(ProblemDetails::empty_body());
@@ -513,6 +537,11 @@ fn bind_document<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ProblemDetails>
         .map_err(|e| ProblemDetails::validation("$", e.to_string()))?;
     if raw.get() == "null" {
         return Err(ProblemDetails::empty_body());
+    }
+    if let Err(e) = serde_json::from_str::<Doc>(raw.get())
+        && doc::is_over_limit(&e)
+    {
+        return Err(ProblemDetails::validation("$", e.to_string()));
     }
     let mut reader = serde_json::Deserializer::from_str(raw.get());
     serde_path_to_error::deserialize(&mut reader).map_err(member_error)
@@ -834,7 +863,7 @@ impl StreamPattern {
     /// Whether the pattern matches all of `value`: `RegularExpressionAttribute`
     /// takes only a match that starts at 0 and spans the whole value, so the
     /// unanchored level pattern is anchored too.
-    fn matches(self, value: &str) -> bool {
+    pub(crate) fn matches(self, value: &str) -> bool {
         match self {
             Self::Container => ferrofin_model::media_info::is_valid_stream_identifier(value),
             Self::Level => {

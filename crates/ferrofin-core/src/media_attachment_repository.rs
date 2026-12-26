@@ -13,6 +13,7 @@
 use async_trait::async_trait;
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::AttachmentStreamInfoEntity;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use uuid::Uuid;
 
@@ -54,7 +55,7 @@ impl MediaAttachmentRepository for FerrofinMediaAttachmentRepository {
         }
         sql.push_str(r#" ORDER BY "Index""#);
 
-        let mut query = sqlx::query_as::<_, AttachmentStreamInfoEntity>(sqlx::AssertSqlSafe(sql))
+        let mut query = sql::query_as::<AttachmentStreamInfoEntity>(sql::AssertSqlSafe(sql))
             .bind(guid_to_db(filter.item_id));
         if let Some(index) = filter.index {
             query = query.bind(i64::from(index));
@@ -69,14 +70,13 @@ impl MediaAttachmentRepository for FerrofinMediaAttachmentRepository {
     {
         let mut map: std::collections::HashMap<Uuid, Vec<AttachmentStreamInfoEntity>> =
             std::collections::HashMap::new();
-        for chunk in ferrofin_db::padded_in_chunks(item_ids) {
+        for chunk in ferrofin_db::padded_in_chunks(item_ids, self.db.backend().list_max()) {
             let ph = ferrofin_db::numbered_placeholders(1..=chunk.len());
             let sql = format!(
                 r#"SELECT * FROM "AttachmentStreamInfos" WHERE "ItemId" IN ({ph})
                    ORDER BY "ItemId", "Index""#,
             );
-            let mut query =
-                sqlx::query_as::<_, AttachmentStreamInfoEntity>(sqlx::AssertSqlSafe(sql));
+            let mut query = sql::query_as::<AttachmentStreamInfoEntity>(sql::AssertSqlSafe(sql));
             for id in chunk {
                 query = query.bind(guid_to_db(*id));
             }
@@ -94,14 +94,14 @@ impl MediaAttachmentRepository for FerrofinMediaAttachmentRepository {
         item_id: Uuid,
         attachments: &[AttachmentStreamInfoEntity],
     ) -> Result<(), ServiceError> {
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
-        sqlx::query(r#"DELETE FROM "AttachmentStreamInfos" WHERE "ItemId" = ?1"#)
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
+        sql::query(r#"DELETE FROM "AttachmentStreamInfos" WHERE "ItemId" = ?1"#)
             .bind(guid_to_db(item_id))
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
         for attachment in attachments {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "AttachmentStreamInfos"
                    ("ItemId", "Index", "Codec", "CodecTag", "Comment", "Filename", "MimeType")
                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"#,
@@ -183,6 +183,32 @@ mod tests {
             .await
             .expect("all");
         assert!(all.is_empty(), "{all:?}");
+    }
+
+    /// Two attachments of one index are refused, and the stored ones stay.
+    #[tokio::test]
+    async fn a_failed_save_keeps_the_stored_attachments() {
+        let db = test_db().await;
+        let item = Uuid::new_v4();
+        seed_item(&db, item, BaseItemKind::Movie).await;
+        let repo = FerrofinMediaAttachmentRepository::new(db);
+        repo.save_media_attachments(item, &[attachment(0, "ttf")])
+            .await
+            .expect("save");
+
+        repo.save_media_attachments(item, &[attachment(1, "otf"), attachment(1, "otf")])
+            .await
+            .expect_err("one index twice");
+
+        let kept = repo
+            .get_media_attachments(&MediaAttachmentQuery {
+                item_id: item,
+                index: None,
+            })
+            .await
+            .expect("read");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].codec.as_deref(), Some("ttf"));
     }
 
     #[tokio::test]

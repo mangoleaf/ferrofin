@@ -22,6 +22,8 @@ use ferrofin_core::{
     FerrofinMediaStreamRepository, FerrofinVirtualFolderManager, LibraryScanner,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::dto::MediaSourceInfo;
 use ferrofin_model::entities::{CollectionTypeOptions, MediaStreamType, Video3DFormat};
@@ -178,8 +180,7 @@ async fn harness_track(
     std::fs::write(&track, bytes).expect("track");
     let meta_root = tmp.join("metadata").join("library");
 
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(tmp.join("views")).with_item_store(persistence.clone()),
@@ -228,7 +229,7 @@ async fn harness_track(
 impl Harness {
     async fn track_id(&self) -> Uuid {
         let id: String =
-            sqlx::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "Type" LIKE '%Audio.Audio'"#)
+            sql::query_scalar(r#"SELECT "Id" FROM "BaseItems" WHERE "Type" LIKE '%Audio.Audio'"#)
                 .fetch_one(self.db.pool())
                 .await
                 .expect("the scanned track row");
@@ -261,12 +262,11 @@ impl Harness {
 
     /// The file names in the track's stored `LyricFiles` (no key: none).
     async fn lyric_files(&self) -> Vec<String> {
-        let data: Option<String> = sqlx::query_scalar(
-            r#"SELECT "Data" FROM "BaseItems" WHERE "Type" LIKE '%Audio.Audio'"#,
-        )
-        .fetch_one(self.db.pool())
-        .await
-        .expect("data");
+        let data: Option<String> =
+            sql::query_scalar(r#"SELECT "Data" FROM "BaseItems" WHERE "Type" LIKE '%Audio.Audio'"#)
+                .fetch_one(self.db.pool())
+                .await
+                .expect("data");
         let data: serde_json::Value =
             serde_json::from_str(data.as_deref().unwrap_or("{}")).expect("json");
         data["LyricFiles"]
@@ -310,7 +310,7 @@ async fn lyric_sidecars_become_the_tracks_lyric_stream_and_changes_reprobe_it() 
 
     // A row scanned before `LyricFiles` was recorded, with a lyric beside
     // it, is re-probed once, which records the list.
-    sqlx::query(r#"UPDATE "BaseItems" SET "Data" = NULL WHERE "Type" LIKE '%Audio.Audio'"#)
+    sql::query(r#"UPDATE "BaseItems" SET "Data" = NULL WHERE "Type" LIKE '%Audio.Audio'"#)
         .execute(h.db.writer())
         .await
         .expect("clear data");
@@ -469,7 +469,7 @@ async fn a_locked_track_never_saves_its_embedded_lyrics() {
     let h = harness(tmp.path()).await;
     h.scanner.scan_all().await.expect("scan");
     assert_eq!(h.probe.take(), ["01 - Song.flac"]);
-    sqlx::query(r#"UPDATE "BaseItems" SET "IsLocked" = 1 WHERE "Type" LIKE '%Audio.Audio'"#)
+    sql::query(r#"UPDATE "BaseItems" SET "IsLocked" = 1 WHERE "Type" LIKE '%Audio.Audio'"#)
         .execute(h.db.writer())
         .await
         .expect("lock");
@@ -722,7 +722,7 @@ async fn a_locked_tracks_lyric_files_follow_its_sidecars() {
     std::fs::write(&lyric, "[00:01.00]hi").expect("lrc");
     h.scanner.scan_all().await.expect("scan");
     assert_eq!(h.lyric_files().await, ["01 - Song.lrc"]);
-    sqlx::query(r#"UPDATE "BaseItems" SET "IsLocked" = 1 WHERE "Type" LIKE '%Audio.Audio'"#)
+    sql::query(r#"UPDATE "BaseItems" SET "IsLocked" = 1 WHERE "Type" LIKE '%Audio.Audio'"#)
         .execute(h.db.writer())
         .await
         .expect("lock");

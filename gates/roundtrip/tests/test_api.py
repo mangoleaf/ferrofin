@@ -25,12 +25,12 @@ class Tasks:
     """/ScheduledTasks answers: the given states in turn, then the last one for ever."""
 
     def __init__(self, *states):
-        self.states, self.polls = list(states), 0
+        self.states, self.polls, self.triggers = list(states), 0, []
 
     def answer(self, method, path, query, body, auth=""):
         state = self.states[min(self.polls, len(self.states) - 1)]
         self.polls += 1
-        return 200, [{"Key": "RefreshLibrary", "State": "Idle"}, {"Key": "Startup", "State": state}]
+        return 200, [{"Key": "RefreshLibrary", "State": "Idle"}, {"Key": "Startup", "State": state, "Triggers": self.triggers}]
 
 
 class Settle(unittest.TestCase):
@@ -58,6 +58,12 @@ class Settle(unittest.TestCase):
         with self.assertRaisesRegex(api.CheckError, "a scheduled task was still running after 0 s"):
             self.server(tasks).settle(timeout=0.05, interval=0.01)
         self.assertGreater(tasks.polls, 1)   # it waited, not gave up at the first look
+
+    def test_a_task_that_starts_at_a_time_of_day_is_a_reason(self):
+        tasks = Tasks("Idle")
+        tasks.triggers = [{"Type": "DailyTrigger", "TimeOfDayTicks": 0}]
+        with self.assertRaisesRegex(api.CheckError, "start at a time of day: Startup;"):
+            self.server(tasks).settle(timeout=10, interval=0.01)
 
 
 class Served(unittest.TestCase):

@@ -4,11 +4,11 @@
 //! process-global meter provider and instrument `OnceLock` (set-once). One
 //! `init` per process; the assertions share the single rendered exposition.
 
-use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use axum::routing::get;
-use ferrofin_metrics::RouteLabels;
+use axum::{Extension, Router};
+use ferrofin_metrics::{DatabaseTime, RouteLabels};
 use std::time::Duration;
 use tower::ServiceExt as _;
 
@@ -23,9 +23,19 @@ fn stub_labels() -> RouteLabels {
 
 fn app() -> Router {
     Router::new()
-        .route("/Items/{itemId}", get(|| async { "ok" }))
+        .route("/Items/{itemId}", get(item))
         .route("/hang", get(std::future::pending::<&'static str>))
         .layer(axum::middleware::from_fn(ferrofin_metrics::track_http))
+}
+
+/// An item, from a handler that also reports how long the request used the database,
+/// as the composition root's layer does for every request.
+async fn item() -> (Extension<DatabaseTime>, &'static str) {
+    let time = DatabaseTime {
+        query: Duration::from_micros(200),
+        connection_wait: Duration::ZERO,
+    };
+    (Extension(time), "ok")
 }
 
 #[tokio::test]
@@ -112,6 +122,7 @@ async fn tracks_requests_and_satisfies_parity_name_set() {
     assert_dropped_request_left_in_progress(&out);
     assert_extension_method_is_other(&out);
     assert_http_series(&out);
+    assert_database_time(&out);
     // Unmatched request rendered with empty-string labels (prometheus-net convention).
     assert!(
         out.contains(r#"endpoint="""#) && out.contains(r#"code="404""#),
@@ -222,6 +233,40 @@ const EXPECTED_HTTP_SERIES: &[&str] = &[
     r#"http_requests_received_total{action="",code="405",controller="",endpoint="/Items/{itemId}",method="_OTHER",page=""} 1"#,
     r#"http_requests_received_total{action="GetItem",code="200",controller="Items",endpoint="Items/{itemId}",method="GET",page=""} 1"#,
 ];
+
+/// The database's part of the one matched request, its labels and its buckets. The
+/// request without a reported time has none, and neither has the dropped one.
+fn assert_database_time(out: &str) {
+    const NAME: &str = "ferrofin_http_request_database_seconds";
+    const BOUNDS: [&str; 20] = [
+        "0.000125", "0.00025", "0.0005", "0.001", "0.002", "0.004", "0.008", "0.016", "0.032",
+        "0.064", "0.128", "0.256", "0.512", "1.024", "2.048", "4.096", "8.192", "16.384", "32.768",
+        "+Inf",
+    ];
+    let mut expected = Vec::new();
+    // 200 µs of queries are above the first bound; no wait is below every one.
+    for (part, sum, in_the_first) in [("connection_wait", "0", 1), ("query", "0.0002", 0)] {
+        let labels = format!(
+            r#"action="GetItem",controller="Items",endpoint="Items/{{itemId}}",method="GET",part="{part}""#
+        );
+        for (at, bound) in BOUNDS.iter().enumerate() {
+            let count = if at == 0 { in_the_first } else { 1 };
+            expected.push(format!(r#"{NAME}_bucket{{{labels},le="{bound}"}} {count}"#));
+        }
+        expected.push(format!("{NAME}_sum{{{labels}}} {sum}"));
+        expected.push(format!("{NAME}_count{{{labels}}} 1"));
+    }
+    let of_item: Vec<&str> = out
+        .lines()
+        .filter(|l| l.starts_with(NAME) && l.contains("GetItem"))
+        .collect();
+    assert_eq!(of_item, expected, "\n{out}");
+    let without = |l: &str| l.contains(r#"endpoint="""#) || l.contains("/hang");
+    assert!(
+        !out.lines().any(|l| l.starts_with(NAME) && without(l)),
+        "a request without a database time has one:\n{out}"
+    );
+}
 
 /// The `process_*` metrics read from `/proc`, registered on Linux only.
 const LINUX_ONLY_METRICS: &[&str] = &[

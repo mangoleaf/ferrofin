@@ -68,6 +68,40 @@ pub(super) fn art_folder(
     }
 }
 
+/// The folder of art `file` lies in, by its name. `metadata` is an episode's
+/// (`EpisodeLocalImageProvider`).
+fn art_subfolder(file: &Path) -> Option<&Path> {
+    file.parent().filter(|parent| {
+        parent.file_name().is_some_and(|name| {
+            ["extrafanart", "extrathumbs", "metadata"]
+                .iter()
+                .any(|art| name.eq_ignore_ascii_case(art))
+        })
+    })
+}
+
+/// Whether `file` lies where the item's art is saved or found beside it: in
+/// its [`art_folder`] or its own folder, or in a folder of art there, unless
+/// that folder is a link: its files are elsewhere on the disk. Any other
+/// folder below holds other media: a movie that lies in its library's root
+/// has the folders of every other movie below its own.
+pub(super) fn in_art_folder(
+    item: &BaseItemEntity,
+    series: Option<&BaseItemEntity>,
+    file: &Path,
+) -> bool {
+    let Some(parent) = file.parent() else {
+        return false;
+    };
+    let folder = art_subfolder(file)
+        .filter(|art| !art.is_symlink())
+        .and_then(Path::parent);
+    [art_folder(item, series), containing_folder(item)]
+        .into_iter()
+        .flatten()
+        .any(|art| parent == art || folder == Some(art.as_path()))
+}
+
 fn season_filename(item: &BaseItemEntity, name: &str, extension: &str) -> Option<String> {
     let season = item.index_number?;
     let marker = if season == 0 {
@@ -96,20 +130,28 @@ fn mixed_path(
     )
 }
 
-fn backdrop_name(images: &[ItemImageInfo], zero: &str, prefix: &str, index: usize) -> String {
+fn backdrop_name(
+    images: &[ItemImageInfo],
+    zero: &str,
+    prefix: &str,
+    index: usize,
+    taken: impl Fn(&str) -> bool,
+) -> String {
     if index == 0 {
         return zero.to_owned();
     }
     let mut number = 1_u64;
     loop {
         let name = format!("{prefix}{number}");
-        if !images.iter().any(|image| {
-            image.image_type == ImageType::Backdrop
-                && Path::new(&image.path)
-                    .file_stem()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|stem| stem.eq_ignore_ascii_case(&name))
-        }) {
+        if !taken(&name)
+            && !images.iter().any(|image| {
+                image.image_type == ImageType::Backdrop
+                    && Path::new(&image.path)
+                        .file_stem()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|stem| stem.eq_ignore_ascii_case(&name))
+            })
+        {
             return name;
         }
         number += 1;
@@ -176,18 +218,21 @@ impl DestinationPolicy<'_> {
                 }
                 return vec![folder.join(format!("fanart{extension}"))];
             }
-            let name = backdrop_name(images, "fanart", "fanart", index);
-            let mut paths = vec![
-                folder
-                    .join("extrafanart")
-                    .join(format!("{name}{extension}")),
-            ];
-            if extra_thumbs {
-                paths.push(
-                    folder
-                        .join("extrathumbs")
-                        .join(format!("thumb{index}{extension}")),
-                );
+            // Nothing in a linked folder is written over ([`in_art_folder`]).
+            let kept = |file: &Path| {
+                file.parent().is_some_and(Path::is_symlink) && file.symlink_metadata().is_ok()
+            };
+            let extra = folder.join("extrafanart");
+            let fanart = |name: &str| extra.join(format!("{name}{extension}"));
+            let name = backdrop_name(images, "fanart", "fanart", index, |name| {
+                kept(&fanart(name))
+            });
+            let mut paths = vec![fanart(&name)];
+            let thumb = folder
+                .join("extrathumbs")
+                .join(format!("thumb{index}{extension}"));
+            if extra_thumbs && !kept(&thumb) {
+                paths.push(thumb);
             }
             return paths;
         }
@@ -235,7 +280,7 @@ impl DestinationPolicy<'_> {
                     "poster".into()
                 }
             }
-            ImageType::Backdrop => backdrop_name(images, "backdrop", "backdrop", index),
+            ImageType::Backdrop => backdrop_name(images, "backdrop", "backdrop", index, |_| false),
             ImageType::Thumb => "landscape".into(),
             ImageType::Art => "clearart".into(),
             ImageType::BoxRear => "back".into(),
@@ -563,6 +608,50 @@ mod tests {
             vec![
                 PathBuf::from("/media/Film/extrafanart/fanart2.png"),
                 PathBuf::from("/media/Film/extrathumbs/thumb3.png")
+            ]
+        );
+    }
+    /// gl-1828: a file in a linked folder is not the server's to write over,
+    /// nor is a link there that dangles, whether or not the item lists it: a
+    /// backdrop takes the next free name,
+    /// and the copy in `extrathumbs`, whose name is fixed, is not written.
+    #[cfg(unix)]
+    #[test]
+    fn no_file_in_a_linked_folder_is_written_over() {
+        let tmp = tempfile::tempdir().unwrap();
+        let film = tmp.path().join("Film");
+        std::fs::create_dir(&film).unwrap();
+        for (folder, file) in [
+            ("extrafanart", "fanart1.png"),
+            ("extrathumbs", "thumb1.png"),
+        ] {
+            let elsewhere = tmp.path().join(folder);
+            std::fs::create_dir(&elsewhere).unwrap();
+            std::fs::write(elsewhere.join(file), b"x").unwrap();
+            std::os::unix::fs::symlink(&elsewhere, film.join(folder)).unwrap();
+        }
+        std::os::unix::fs::symlink(
+            tmp.path().join("gone.png"),
+            tmp.path().join("extrafanart/fanart2.png"),
+        )
+        .unwrap();
+        let item = row("Movie", &film.join("Film.mkv").to_string_lossy(), false);
+        let policy = DestinationPolicy {
+            item: &item,
+            series: None,
+            convention: ImageSavingConvention::Compatible,
+            extra_thumbs: true,
+            images: &[],
+        };
+        assert_eq!(
+            policy.destinations(ImageType::Backdrop, ".png", 1),
+            [film.join("extrafanart/fanart3.png")]
+        );
+        assert_eq!(
+            policy.destinations(ImageType::Backdrop, ".png", 2),
+            [
+                film.join("extrafanart/fanart3.png"),
+                film.join("extrathumbs/thumb2.png")
             ]
         );
     }

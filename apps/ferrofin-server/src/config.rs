@@ -27,9 +27,15 @@ use ferrofin_mediaencoding::encoder::media_encoder::{
     PROBE_SIZE_RANGE,
 };
 use ferrofin_mediaencoding::transcoding::TranscodeLimits;
+use ferrofin_model::secret::Secret;
 use ferrofin_providers::rate_limit::RequestLimits;
 use ferrofin_providers::{DEFAULT_IMAGE_NEGATIVE_CACHE_TTL_SECS, IMAGE_NEGATIVE_CACHE_TTL_SECS};
 use serde::Deserialize;
+
+pub(crate) use database::invalid_port;
+pub use database::{DatabaseBackend, DatabaseFlags, DatabaseSettings, SSL_MODES};
+
+mod database;
 
 /// Default TCP port for the HTTP endpoint.
 ///
@@ -61,11 +67,11 @@ pub const DEFAULT_ADMIN_USER: &str = "admin";
 const SYSTEM_DATA_DIR: &str = "/var/lib/ferrofin";
 
 /// The file stem of the SQLite database inside the data directory.
-const DATABASE_FILE_NAME: &str = "ferrofin.db";
+pub(crate) const DATABASE_FILE_NAME: &str = "ferrofin.db";
 
 /// The bootstrap file's name inside the data directory, where it is read
 /// from unless `--config` or `FERROFIN_CONFIG_FILE` names another.
-const CONFIG_FILE_NAME: &str = "config.toml";
+pub(crate) const CONFIG_FILE_NAME: &str = "config.toml";
 
 /// ASP.NET's `HostOptions.ShutdownTimeout` default, which Jellyfin runs with.
 const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u32 = 30;
@@ -116,6 +122,10 @@ pub struct Cli {
     /// `FERROFIN_DATA_DIR`, else the default location) is read if present.
     #[arg(long = "config", value_name = "FILE", global = true)]
     pub config_file: Option<PathBuf>,
+
+    /// The `[database]` settings a flag may set.
+    #[command(flatten)]
+    pub database: DatabaseFlags,
 }
 
 /// The commands `ferrofin-server` runs instead of the server. Each resolves
@@ -127,6 +137,9 @@ pub enum Command {
     /// new directory, with its configuration as the XML Jellyfin reads,
     /// leaving the source untouched.
     ExportJellyfin(crate::export_cmd::ExportJellyfinArgs),
+    /// Move a stopped server's database between SQLite and PostgreSQL, or fill an
+    /// empty PostgreSQL one from a backup.
+    Database(crate::database_cmd::DatabaseArgs),
 }
 
 /// The `FERROFIN_*` variables whose `config.toml` key is not their stem
@@ -142,6 +155,15 @@ const KEYS_NOT_NAMED_BY_STEM: &[(&str, &str)] = &[
     ("FERROFIN_TVDB_PIN", "tvdb_subscriber_pin"),
     ("FERROFIN_FANART_KEY", "fanart_personal_api_key"),
     ("FERROFIN_MUSICBRAINZ_URL", "musicbrainz_base_url"),
+    ("FERROFIN_DATABASE_BACKEND", "database.backend"),
+    ("FERROFIN_DATABASE_HOST", "database.host"),
+    ("FERROFIN_DATABASE_PORT", "database.port"),
+    ("FERROFIN_DATABASE_USER", "database.user"),
+    ("FERROFIN_DATABASE_NAME", "database.name"),
+    ("FERROFIN_DATABASE_PASSWORD", "database.password"),
+    ("FERROFIN_DATABASE_PASSWORD_FILE", "database.password_file"),
+    ("FERROFIN_DATABASE_SSL_MODE", "database.ssl_mode"),
+    ("FERROFIN_DATABASE_SSL_ROOT_CERT", "database.ssl_root_cert"),
 ];
 
 /// The subset of [`Config`] fields that may appear in `config.toml`.
@@ -150,6 +172,7 @@ const KEYS_NOT_NAMED_BY_STEM: &[(&str, &str)] = &[
 /// whole file is optional. Field names are the keys: the `FERROFIN_*` env var
 /// stems (lower-cased, prefix stripped), except those
 /// [`KEYS_NOT_NAMED_BY_STEM`] lists, so the two layers describe the same knobs.
+/// A key in the `[database]` table is `database.<field>` ([`file_keys`]).
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct FileConfig {
@@ -200,6 +223,7 @@ struct FileConfig {
     admin_password: Option<String>,
     db_pool: Option<DbPoolFileValue>,
     db_statement_cache: Option<u32>,
+    db_statistics_after_items: Option<u32>,
     item_values_write_chunk: Option<u32>,
     enable_metrics: Option<bool>,
     disable_extensions: Option<bool>,
@@ -230,11 +254,30 @@ struct FileConfig {
     playback_metrics_queue: Option<u32>,
     session_idle_hours: Option<u32>,
     quick_connect_pending_per_ip: Option<u32>,
+    quick_connect_pending_total: Option<u32>,
     login_backoff: Option<bool>,
     login_backoff_attempts: Option<u32>,
     login_backoff_max_delay_secs: Option<u32>,
     login_backoff_window_mins: Option<u32>,
     login_backoff_max_tracked: Option<u32>,
+    #[serde(rename = "database.backend")]
+    database_backend: Option<String>,
+    #[serde(rename = "database.host")]
+    database_host: Option<String>,
+    #[serde(rename = "database.port")]
+    database_port: Option<u16>,
+    #[serde(rename = "database.user")]
+    database_user: Option<String>,
+    #[serde(rename = "database.name")]
+    database_name: Option<String>,
+    #[serde(rename = "database.password")]
+    database_password: Option<Secret>,
+    #[serde(rename = "database.password_file")]
+    database_password_file: Option<String>,
+    #[serde(rename = "database.ssl_mode")]
+    database_ssl_mode: Option<String>,
+    #[serde(rename = "database.ssl_root_cert")]
+    database_ssl_root_cert: Option<String>,
 }
 
 /// The `db_pool` value in `config.toml`: an explicit SQLite connection count,
@@ -631,6 +674,10 @@ pub struct Config {
     /// password change on first login.
     pub admin_password: String,
 
+    /// The database to run on, as the `[database]` section, its
+    /// `FERROFIN_DATABASE_*` variables and its `--database-*` flags set it.
+    pub database: DatabaseSettings,
+
     /// SQLite connection-pool size override. `None` = `auto` (the sizing
     /// formula in `ferrofin_db`). Resolved `FERROFIN_DB_POOL` env > `db_pool` in
     /// `config.toml` (integer or `"auto"`) > auto, matching the layering of
@@ -646,6 +693,15 @@ pub struct Config {
     /// `FERROFIN_DB_STATEMENT_CACHE` env > `db_statement_cache` in
     /// `config.toml` > default; must be within [`STATEMENT_CACHE_RANGE`].
     pub db_statement_cache: Option<u32>,
+
+    /// How many items new to a library a scan stores before it has PostgreSQL
+    /// gather statistics on all of Ferrofin's tables. A library that gets fewer in
+    /// a scan has none gathered. SQLite has no use for it. Resolved
+    /// `FERROFIN_DB_STATISTICS_AFTER_ITEMS` env >
+    /// `db_statistics_after_items` in `config.toml` >
+    /// [`ferrofin_core::library_scan::DEFAULT_STATISTICS_AFTER_ITEMS`], clamped to
+    /// [`DB_STATISTICS_AFTER_ITEMS_RANGE`] with a warning.
+    pub db_statistics_after_items: u32,
 
     /// How many items' genre, studio, tag and artist links (`ItemValues`) one
     /// database transaction rewrites when an edit saves many items at once (a
@@ -732,13 +788,12 @@ pub struct Config {
     /// never scan correctness.
     pub scan_progress_every: Option<u32>,
 
-    /// How many ffprobe processes a library scan keeps in flight. The probe is
-    /// ~95% of scan wall time and is a pure per-file read, so probing one file
-    /// at a time leaves every core but one idle. `None`/zero =
-    /// [`ferrofin_core::library_scan::DEFAULT_SCAN_PROBE_CONCURRENCY`]. Raise
-    /// it on a local SSD (it scales close to linearly with cores); leave it low
-    /// on a spinning disk or a network mount, where a wide window turns
-    /// sequential reads into seek thrash. Resolved
+    /// The most ffprobe processes a library scan keeps in flight. `None`/zero =
+    /// the usable cores. The dashboard's "Parallel library scan tasks limit"
+    /// (the usable cores minus 3 when unset) bounds the probes too, and the
+    /// smaller of the two wins, so this only narrows a scan's probes below that
+    /// limit. Lower it for a spinning disk or a network mount, where many probes
+    /// at once can turn sequential reads into seeks. Resolved
     /// `FERROFIN_SCAN_PROBE_CONCURRENCY` env > `scan_probe_concurrency` in
     /// `config.toml` > default, clamped to [`SCAN_PROBE_CONCURRENCY_RANGE`]
     /// with a warning.
@@ -902,13 +957,23 @@ pub struct Config {
     /// warning.
     pub session_idle_hours: u32,
 
-    /// Unauthorized Quick Connect requests one remote IP may hold at once;
-    /// the next `POST /QuickConnect/Initiate` from that IP drops its oldest.
+    /// Unauthorized Quick Connect requests one remote IP (an IPv6 address
+    /// counts by its /64) may hold at once; the next `POST
+    /// /QuickConnect/Initiate` from it drops its oldest.
     /// `None`/zero = `ferrofin_core::quick_connect_manager::DEFAULT_PENDING_PER_IP` (10). Jellyfin has no
     /// cap. Resolved `FERROFIN_QUICK_CONNECT_PENDING_PER_IP` env >
     /// `quick_connect_pending_per_ip` in `config.toml` > default, clamped to
     /// [`QUICK_CONNECT_PENDING_PER_IP_RANGE`] with a warning.
     pub quick_connect_pending_per_ip: Option<u32>,
+
+    /// Unauthorized Quick Connect requests the server holds at once, from
+    /// every address together; the next `POST /QuickConnect/Initiate` drops
+    /// the oldest. `None`/zero =
+    /// `ferrofin_core::quick_connect_manager::DEFAULT_PENDING_TOTAL` (128).
+    /// Jellyfin has no cap. Resolved `FERROFIN_QUICK_CONNECT_PENDING_TOTAL`
+    /// env > `quick_connect_pending_total` in `config.toml` > default, clamped
+    /// to [`QUICK_CONNECT_PENDING_TOTAL_RANGE`] with a warning.
+    pub quick_connect_pending_total: Option<u32>,
 
     /// Whether Ferrofin's login backoff runs (Jellyfin has none): repeated
     /// failed logins make an account's and a client address's next attempts
@@ -973,10 +1038,11 @@ impl Config {
     /// # Errors
     ///
     /// Returns an error if `config.toml` exists but cannot be parsed, if a
-    /// directory cannot be made absolute (a blank one), or if the resolved
-    /// bind address is not a valid IP.
+    /// directory cannot be made absolute (a blank one), if the resolved
+    /// bind address is not a valid IP, or if no server can start on the
+    /// `[database]` settings ([`startable`](Self::startable)).
     pub fn load(cli: Cli) -> anyhow::Result<Self> {
-        Self::load_from(cli, &EnvProvider)
+        Self::load_from(cli, &EnvProvider)?.startable()
     }
 
     /// [`Config::load`] with `vars` in place of the process environment, so a
@@ -994,10 +1060,20 @@ impl Config {
                 (self.0)(key)
             }
         }
-        Self::load_from(cli, &Vars(vars))
+        Self::load_from(cli, &Vars(vars))?.startable()
     }
 
-    /// [`Config::load`] against an injectable environment provider (for tests).
+    /// `self`, when a server can start on its `[database]` settings together
+    /// (`DatabaseSettings::check`). [`load_from`](Self::load_from) leaves this
+    /// out: the settings page loads `config.toml` alone, where a host without
+    /// the backend a variable sets is no mistake.
+    pub(crate) fn startable(self) -> anyhow::Result<Self> {
+        self.database.check()?;
+        Ok(self)
+    }
+
+    /// [`Config::load`] against an injectable environment provider, without
+    /// [`startable`](Self::startable)'s check.
     // One linear layering of CLI > env > file > default per knob; it grows by a
     // line per config field, so the length is inherent (cf. `build_app_state`).
     #[allow(clippy::too_many_lines)]
@@ -1043,6 +1119,8 @@ impl Config {
             }
             (data_dir, config_file, file, found)
         };
+
+        let database = DatabaseSettings::resolve(cli.database, env, &file)?;
 
         let config_dir = env
             .var("FERROFIN_CONFIG_DIR")
@@ -1271,6 +1349,15 @@ impl Config {
 
         let db_pool = resolve_db_pool(env, file.db_pool)?;
         let db_statement_cache = resolve_statement_cache(env, file.db_statement_cache)?;
+        let db_statistics_after_items = resolve_clamped(
+            env,
+            "FERROFIN_DB_STATISTICS_AFTER_ITEMS",
+            "db_statistics_after_items",
+            file.db_statistics_after_items,
+            ferrofin_core::library_scan::DEFAULT_STATISTICS_AFTER_ITEMS,
+            DB_STATISTICS_AFTER_ITEMS_RANGE,
+            "items",
+        );
         let item_values_write_chunk = resolve_clamped(
             env,
             "FERROFIN_ITEM_VALUES_WRITE_CHUNK",
@@ -1362,8 +1449,10 @@ impl Config {
             log_format,
             admin_user,
             admin_password,
+            database,
             db_pool,
             db_statement_cache,
+            db_statistics_after_items,
             item_values_write_chunk,
             enable_metrics: parse_bool_var(env, "FERROFIN_ENABLE_METRICS").or(file.enable_metrics),
             disable_extensions: parse_bool_var(env, "FERROFIN_DISABLE_EXTENSIONS")
@@ -1575,6 +1664,15 @@ impl Config {
                 "requests",
                 Zero::Default,
             ),
+            quick_connect_pending_total: resolve_clamped_or_unset(
+                env,
+                "FERROFIN_QUICK_CONNECT_PENDING_TOTAL",
+                "quick_connect_pending_total",
+                file.quick_connect_pending_total,
+                &QUICK_CONNECT_PENDING_TOTAL_RANGE,
+                "requests",
+                Zero::Default,
+            ),
             login_backoff: parse_bool_var(env, "FERROFIN_LOGIN_BACKOFF")
                 .or(file.login_backoff)
                 .unwrap_or(true),
@@ -1738,7 +1836,9 @@ impl Config {
     /// always applies on a process restart). The test seams that are no
     /// setting (`discovery_bind_addr`, `provider_endpoints`) carry over
     /// without a mention. `web_dir` is served anew each lifetime, so it
-    /// follows the reload, even when it derives from a `data_dir` kept here.
+    /// follows the reload, even when it derives from a `data_dir` kept here. So
+    /// do the `[database]` settings: each lifetime connects anew, and a changed
+    /// password has to apply.
     #[must_use]
     pub fn for_restart(&self, mut next: Config) -> (Config, Vec<&'static str>) {
         let mut kept = Vec::new();
@@ -1853,8 +1953,10 @@ impl Config {
             log_format: LogFormat::Json,
             admin_user: "admin".to_owned(),
             admin_password: String::new(),
+            database: DatabaseSettings::default(),
             db_pool: None,
             db_statement_cache: None,
+            db_statistics_after_items: ferrofin_core::library_scan::DEFAULT_STATISTICS_AFTER_ITEMS,
             item_values_write_chunk:
                 ferrofin_core::library_manager::DEFAULT_ITEM_VALUES_WRITE_CHUNK,
             enable_metrics: None,
@@ -1886,6 +1988,7 @@ impl Config {
             wasm_subtitle_extract_mb: None,
             playback_metrics_queue: None,
             quick_connect_pending_per_ip: None,
+            quick_connect_pending_total: None,
             // Off, so a test's failed logins do not make its next logins wait;
             // the login backoff's own tests turn it on.
             login_backoff: false,
@@ -1930,12 +2033,17 @@ fn keep_running<T: Clone + PartialEq>(
 // milestone). The settings page reads each as its row's bounds, so the page, a
 // save and startup cannot disagree.
 
+/// The unauthorized Quick Connect requests the server holds
+/// (`quick_connect_pending_total`).
+pub const QUICK_CONNECT_PENDING_TOTAL_RANGE: RangeInclusive<u32> = 100..=10_000;
+
 /// The unauthorized Quick Connect requests one client IP may hold
 /// (`quick_connect_pending_per_ip`).
 pub const QUICK_CONNECT_PENDING_PER_IP_RANGE: RangeInclusive<u32> = 1..=1_000;
 
-/// The ffprobe processes a library scan keeps in flight
-/// (`scan_probe_concurrency`).
+/// The most ffprobe processes a library scan keeps in flight
+/// (`scan_probe_concurrency`). It bounds what an operator sets: unset, the
+/// limit is the usable cores, however many there are.
 pub const SCAN_PROBE_CONCURRENCY_RANGE: RangeInclusive<u32> = 1..=64;
 
 /// The items between scan-progress log lines (`scan_progress_every`); `0`
@@ -1964,6 +2072,12 @@ pub const PLAYBACK_METRICS_QUEUE_RANGE: RangeInclusive<u32> = 64..=65_536;
 /// transaction per item's links, to 5000, about 2.5 s of writer hold at the debug
 /// build's measured 0.5 ms per item, well inside the 30 s other writers wait.
 pub const ITEM_VALUES_WRITE_CHUNK_RANGE: RangeInclusive<u32> = 1..=5_000;
+
+/// The items new to a library that a scan stores before PostgreSQL gathers
+/// statistics (`db_statistics_after_items`; owner decision, gl-2320): with much fewer
+/// PostgreSQL has too little to learn from, with more the lists stay slow for longer
+/// and more libraries are too small to have any gathered.
+pub const DB_STATISTICS_AFTER_ITEMS_RANGE: RangeInclusive<u32> = 100..=2_000;
 
 /// The seconds between process-metric samples (`metrics_sample_interval`).
 pub const METRICS_SAMPLE_INTERVAL_RANGE: RangeInclusive<u32> = 1..=300;
@@ -2472,14 +2586,15 @@ fn load_file_config(path: &Path) -> anyhow::Result<(FileConfig, bool, Vec<String
     let Some(settings) = read_config_file(path)? else {
         return Ok((FileConfig::default(), false, Vec::new()));
     };
-    let warnings = unknown_key_warnings(top_level_keys(&settings, path)?.keys());
-    let file = settings
+    let keys = file_keys(settings, path)?;
+    let warnings = unknown_key_warnings(keys.keys());
+    let file = config::Value::from(keys)
         .try_deserialize()
         .map_err(|e| anyhow::anyhow!("failed to parse config file `{}`: {e}", path.display()))?;
     Ok((file, true, warnings))
 }
 
-/// The keys `config.toml` at `path` holds at its top level, read as
+/// The keys `config.toml` at `path` holds ([`file_keys`]), read as
 /// [`Config::load`] reads the file; none when it does not exist.
 ///
 /// # Errors
@@ -2489,10 +2604,10 @@ pub(crate) fn config_file_keys(path: &Path) -> anyhow::Result<Vec<String>> {
     let Some(settings) = read_config_file(path)? else {
         return Ok(Vec::new());
     };
-    Ok(top_level_keys(&settings, path)?.into_keys().collect())
+    Ok(file_keys(settings, path)?.into_keys().collect())
 }
 
-/// The value `config.toml` at `path` holds for its top-level `key`, as text
+/// The value `config.toml` at `path` holds for `key` ([`file_keys`]), as text
 /// (a number or an on/off as written), as the loader reads it before it
 /// judges it; `None` when the file or the key is missing, or the value is a
 /// list or a table.
@@ -2500,7 +2615,7 @@ pub(crate) fn config_file_text(path: &Path, key: &str) -> anyhow::Result<Option<
     let Some(settings) = read_config_file(path)? else {
         return Ok(None);
     };
-    Ok(top_level_keys(&settings, path)?
+    Ok(file_keys(settings, path)?
         .remove(key)
         .and_then(|value| value.into_string().ok()))
 }
@@ -2525,15 +2640,37 @@ fn read_config_file(path: &Path) -> anyhow::Result<Option<config::Config>> {
         })
 }
 
-/// `settings`' top-level table, keyed by the keys as written.
-fn top_level_keys(
-    settings: &config::Config,
+/// `settings`' values, keyed by the keys as written; a `[database]` table's
+/// are `database.<field>`, so every key is one flat name everywhere else.
+fn file_keys(
+    settings: config::Config,
     path: &Path,
 ) -> anyhow::Result<std::collections::HashMap<String, config::Value>> {
-    settings
-        .clone()
+    let written = settings
         .try_deserialize::<std::collections::HashMap<String, config::Value>>()
-        .map_err(|e| anyhow::anyhow!("failed to parse config file `{}`: {e}", path.display()))
+        .map_err(|e| anyhow::anyhow!("failed to parse config file `{}`: {e}", path.display()))?;
+    let mut keys = std::collections::HashMap::new();
+    for (key, value) in written {
+        // In any case, so a key of `[Database]` is told the one to use.
+        if key.eq_ignore_ascii_case("database") {
+            // The error quotes the value: a connection URL holds a password.
+            let table = value.into_table().map_err(|_| {
+                anyhow::anyhow!(
+                    "failed to parse config file `{}`: `{key}` must be a table, `[database]`, \
+                     with its settings below it",
+                    path.display()
+                )
+            })?;
+            keys.extend(
+                table
+                    .into_iter()
+                    .map(|(field, value)| (format!("{key}.{field}"), value)),
+            );
+        } else {
+            keys.insert(key, value);
+        }
+    }
+    Ok(keys)
 }
 
 /// A TOML parse error without the lines of the file it quotes: the line at
@@ -3192,6 +3329,10 @@ mod tests {
         };
         let reloaded = Config {
             server_name: "renamed".to_owned(),
+            database: DatabaseSettings {
+                password: Some(ferrofin_model::secret::Secret::from("rotated")),
+                ..DatabaseSettings::default()
+            },
             scan_probe_concurrency: Some(3),
             // A bad bucket entry (NaN) on both sides is no change.
             metrics_scan_duration_buckets: Some(vec![f64::NAN, 1.0]),
@@ -3202,6 +3343,7 @@ mod tests {
         let (next, kept) = running.for_restart(reloaded);
         assert!(kept.is_empty(), "{kept:?}");
         assert_eq!(next.server_name, "renamed");
+        assert_eq!(next.database.password, Some("rotated".into()));
         assert_eq!(next.scan_probe_concurrency, Some(3));
         assert_eq!(next.discovery_bind_addr, None);
         assert_eq!(next.provider_endpoints, ProviderEndpoints::offline());
@@ -3343,7 +3485,7 @@ mod tests {
         );
     }
 
-    /// Every `FERROFIN_*` variable this module reads has a `config.toml`
+    /// Every `FERROFIN_*` variable the loader reads has a `config.toml`
     /// key, its stem or the one [`KEYS_NOT_NAMED_BY_STEM`] gives it, and
     /// every key has a variable; `docs/CONFIG.md` has a row for every
     /// variable and lists every key that is not a stem. A new setting that
@@ -3351,7 +3493,11 @@ mod tests {
     #[test]
     fn every_variable_has_a_key_and_a_row_in_the_docs() {
         let source = include_str!("config.rs");
-        let code = &source[..source.find("\nmod tests {").expect("the test module")];
+        let code = [
+            &source[..source.find("\nmod tests {").expect("the test module")],
+            include_str!("config/database.rs"),
+        ]
+        .concat();
         let docs = include_str!("../../../docs/CONFIG.md");
         let vars: std::collections::BTreeSet<String> = code
             .match_indices("\"FERROFIN_")
@@ -4173,6 +4319,40 @@ mod tests {
         assert!(cfg.load_warnings.is_empty(), "{:?}", cfg.load_warnings);
     }
 
+    /// gl-2320: a scan gathers statistics after 500 items, the file sets another
+    /// number, the variable beats the file, and a value outside 100 to 2000 is
+    /// clamped with a warning naming the setting.
+    #[test]
+    fn db_statistics_after_items_defaults_env_beats_file_and_clamps() {
+        let unset = Config::load_from(Cli::default(), &FakeEnv::new()).unwrap();
+        assert_eq!(unset.db_statistics_after_items, 500);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "db_statistics_after_items = 1000\n").unwrap();
+        let cli = Cli {
+            config_file: Some(path),
+            ..Cli::default()
+        };
+        let cfg = Config::load_from(cli.clone(), &FakeEnv::new()).unwrap();
+        assert!(cfg.load_warnings.is_empty(), "{:?}", cfg.load_warnings);
+        assert_eq!(cfg.db_statistics_after_items, 1_000);
+
+        for (value, used, warnings) in [("100", 100, 0), ("0", 100, 1), ("2001", 2_000, 1)] {
+            let env = FakeEnv::new().with("FERROFIN_DB_STATISTICS_AFTER_ITEMS", value);
+            let cfg = Config::load_from(cli.clone(), &env).unwrap();
+            assert_eq!(cfg.db_statistics_after_items, used, "{value}");
+            assert_eq!(cfg.load_warnings.len(), warnings, "{:?}", cfg.load_warnings);
+            assert!(
+                cfg.load_warnings
+                    .iter()
+                    .all(|w| w.contains("FERROFIN_DB_STATISTICS_AFTER_ITEMS")),
+                "{:?}",
+                cfg.load_warnings
+            );
+        }
+    }
+
     /// gl-1320: the item-values write chunk defaults to the library
     /// manager's 500, the file sets it, the variable beats the file, and a
     /// value outside 1 to 5000 is clamped with a warning naming the setting.
@@ -4504,6 +4684,34 @@ mod tests {
         let env = FakeEnv::new().with("FERROFIN_QUICK_CONNECT_PENDING_PER_IP", "20");
         let from_env = Config::load_from(cli(), &env).unwrap();
         assert_eq!(from_env.quick_connect_pending_per_ip, Some(20));
+    }
+
+    #[test]
+    fn quick_connect_pending_total_env_beats_file_and_clamps() {
+        let unset = Config::load_from(Cli::default(), &FakeEnv::new()).unwrap();
+        assert_eq!(unset.quick_connect_pending_total, None);
+        let dir = tempfile::tempdir().unwrap();
+        let toml = dir.path().join("config.toml");
+        std::fs::write(&toml, "quick_connect_pending_total = 400\n").unwrap();
+        for (env, total, warnings) in [
+            (None, 400, 0),
+            (Some("2000"), 2_000, 0),
+            (Some("99"), 100, 1),
+            (Some("10001"), 10_000, 1),
+        ] {
+            let vars = env.map_or_else(FakeEnv::new, |value| {
+                FakeEnv::new().with("FERROFIN_QUICK_CONNECT_PENDING_TOTAL", value)
+            });
+            let cli = Cli {
+                config_file: Some(toml.clone()),
+                ..Cli::default()
+            };
+            let config = Config::load_from(cli, &vars).unwrap();
+            assert_eq!(config.quick_connect_pending_total, Some(total), "{env:?}");
+            let named = |w: &&String| w.contains("FERROFIN_QUICK_CONNECT_PENDING_TOTAL");
+            let named = config.load_warnings.iter().filter(named).count();
+            assert_eq!(named, warnings, "{:?}", config.load_warnings);
+        }
     }
 
     #[test]
@@ -4913,6 +5121,7 @@ row_cache_ttl_secs = 10
     fn zero_stays_the_default_where_the_docs_say_so() {
         let keys = [
             "quick_connect_pending_per_ip",
+            "quick_connect_pending_total",
             "scan_probe_concurrency",
             "playback_metrics_queue",
             "wasm_call_timeout_secs",
@@ -4940,6 +5149,7 @@ row_cache_ttl_secs = 10
         assert!(cfg.load_warnings.is_empty(), "{:?}", cfg.load_warnings);
         for value in [
             cfg.quick_connect_pending_per_ip,
+            cfg.quick_connect_pending_total,
             cfg.scan_probe_concurrency,
             cfg.playback_metrics_queue,
             cfg.wasm_call_timeout_secs,
@@ -5004,8 +5214,8 @@ row_cache_ttl_secs = 10
         }
     }
 
-    /// Every default lies inside its setting's range, wherever the default
-    /// is defined.
+    /// Every fixed default lies inside its setting's range, wherever the
+    /// default is defined. `scan_probe_concurrency`'s is the host's cores.
     #[test]
     // One row per ranged setting: the table is the test.
     #[allow(clippy::too_many_lines)]
@@ -5016,14 +5226,14 @@ row_cache_ttl_secs = 10
         let directories = ferrofin_core::library_scan::DirectoryCacheLimits::default();
         for (key, default, range) in [
             (
+                "quick_connect_pending_total",
+                count(ferrofin_core::quick_connect_manager::DEFAULT_PENDING_TOTAL),
+                QUICK_CONNECT_PENDING_TOTAL_RANGE,
+            ),
+            (
                 "quick_connect_pending_per_ip",
                 count(ferrofin_core::quick_connect_manager::DEFAULT_PENDING_PER_IP),
                 QUICK_CONNECT_PENDING_PER_IP_RANGE,
-            ),
-            (
-                "scan_probe_concurrency",
-                count(ferrofin_core::library_scan::DEFAULT_SCAN_PROBE_CONCURRENCY),
-                SCAN_PROBE_CONCURRENCY_RANGE,
             ),
             (
                 "scan_directory_cache_records",
@@ -5049,6 +5259,11 @@ row_cache_ttl_secs = 10
                 "item_values_write_chunk",
                 ferrofin_core::library_manager::DEFAULT_ITEM_VALUES_WRITE_CHUNK,
                 ITEM_VALUES_WRITE_CHUNK_RANGE,
+            ),
+            (
+                "db_statistics_after_items",
+                ferrofin_core::library_scan::DEFAULT_STATISTICS_AFTER_ITEMS,
+                DB_STATISTICS_AFTER_ITEMS_RANGE,
             ),
             (
                 "shutdown_timeout_secs",

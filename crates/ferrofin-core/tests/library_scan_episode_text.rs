@@ -24,6 +24,8 @@ use ferrofin_core::{
     LibraryScanner, ScanOutcome,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -121,8 +123,7 @@ async fn a_rescan_hands_the_stored_episode_text_to_the_gate() {
         std::fs::write(season.join(ep), b"").expect("write");
     }
 
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -227,8 +228,7 @@ async fn a_changed_episode_under_an_unchanged_series_resolves_through_the_record
     for ep in ["GoT S01E01.mkv", "GoT S01E02.mkv"] {
         std::fs::write(season.join(ep), b"").expect("write");
     }
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -343,7 +343,7 @@ async fn a_multi_episode_file_is_titled_from_every_episode_in_its_range() {
     // missing one): a stored end of 1 looks up episode 1 alone, whose
     // overview "Search for missing metadata" fills in. Under "Replace all metadata"
     // the file name's end replaces it (`forceRefresh`).
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItems" SET "Data" = json_set("Data", '$.IndexNumberEnd', 1),
            "Name" = NULL, "Overview" = NULL WHERE "Path" = ?1"#,
     )
@@ -411,8 +411,7 @@ async fn multi_episode_library(
     if let Some(nfo) = nfo {
         std::fs::write(season.join("GoT S01E01-E02.nfo"), nfo).expect("write nfo");
     }
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(root.join("default"))
@@ -552,7 +551,7 @@ async fn a_probed_multi_episode_file_looks_up_the_items_range_not_its_nfos() {
         "the file name's range, not the NFO's"
     );
 
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItems" SET "Data" = json_set("Data", '$.IndexNumberEnd', 1),
            "Overview" = NULL WHERE "Path" = ?1"#,
     )
@@ -572,4 +571,44 @@ async fn a_probed_multi_episode_file_looks_up_the_items_range_not_its_nfos() {
         Some("Ned is summoned south."),
         "the stored range"
     );
+}
+
+/// A probed new episode named by its date takes the air date and year of its
+/// NFO, and the file name's where it has none, as upstream's first refresh
+/// merges what the readers answered over what the file name gave.
+#[tokio::test]
+async fn a_probed_new_episode_named_by_its_date_takes_its_nfos_air_date() {
+    let (base, _) = spawn_tmdb();
+    let tmp = tempfile::tempdir().expect("tmp");
+    let probes = Arc::new(AtomicUsize::new(0));
+    let probe = Arc::new(Probe(Arc::clone(&probes)));
+    let (_db, items, scanner, file) =
+        multi_episode_library(tmp.path(), &base, None, Some(probe)).await;
+    let named = file.with_file_name("GoT 2011-04-20.mkv");
+    let dated = file.with_file_name("GoT 2011-04-21.mkv");
+    for path in [&named, &dated] {
+        std::fs::write(path, b"").expect("write");
+    }
+    std::fs::write(
+        dated.with_extension("nfo"),
+        "<episodedetails><aired>2012-01-02</aired></episodedetails>",
+    )
+    .expect("write nfo");
+
+    scanner.scan_all().await.expect("first");
+    assert_eq!(
+        probes.load(Ordering::SeqCst),
+        3,
+        "the new files were probed"
+    );
+    for (path, date, year) in [(&named, "2011-04-20", 2011), (&dated, "2012-01-02", 2012)] {
+        let id = derive_item_id(BaseItemKind::Episode, &path.to_string_lossy()).expect("id");
+        let row = items.retrieve_item(id).await.expect("read").expect("row");
+        assert_eq!(
+            row.premiere_date.map(|date| date.date_naive().to_string()),
+            Some(date.to_owned()),
+            "{path:?}"
+        );
+        assert_eq!(row.production_year, Some(year), "{path:?}");
+    }
 }

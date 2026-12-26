@@ -1,4 +1,4 @@
-//! The Live TV configuration store on the [`Database`] handle: tuner hosts and
+//! The Live TV configuration store on the `Database` handle: tuner hosts and
 //! listing providers, the two `Ferrofin*` tables behind Jellyfin's
 //! `LiveTvOptions.TunerHosts` / `ListingProviders`.
 //!
@@ -7,18 +7,12 @@
 //! track the rows exactly — a stale count either hides Live TV from every
 //! client or shows an empty view.
 
-use ferrofin_db::Database;
-
-/// A migrated in-memory database.
-async fn db() -> Database {
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
-    db
-}
+use ferrofin_db::sql;
+use ferrofin_db::test_support::test_db;
 
 #[tokio::test]
 async fn tuner_hosts_upsert_by_id_and_drive_the_count() {
-    let db = db().await;
+    let db = test_db().await;
     assert_eq!(db.live_tv_tuner_count().await.expect("count"), 0);
     let live_tv_tuner_hosts = db.live_tv_tuner_hosts().await.expect("hosts");
     assert!(live_tv_tuner_hosts.is_empty(), "{live_tv_tuner_hosts:?}");
@@ -66,7 +60,7 @@ async fn tuner_hosts_upsert_by_id_and_drive_the_count() {
 /// the answer, and an edit made outside it waits for an invalidation (or the TTL).
 #[tokio::test]
 async fn the_cached_tuner_presence_follows_every_write() {
-    let db = db().await;
+    let db = test_db().await;
     db.enable_row_cache(ferrofin_db::row_cache::ROW_CACHE_TTL);
     assert!(!db.live_tv_tuner_hosts_exist().await.expect("none"));
 
@@ -84,7 +78,7 @@ async fn the_cached_tuner_presence_follows_every_write() {
         "a delete drops the cached answer"
     );
 
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "FerrofinLiveTvTunerHosts" ("Id","Url","Type","Data")
            VALUES ('B', 'http://b/playlist.m3u', 'm3u', '{}')"#,
     )
@@ -101,7 +95,7 @@ async fn the_cached_tuner_presence_follows_every_write() {
 
 #[tokio::test]
 async fn listing_providers_upsert_by_id() {
-    let db = db().await;
+    let db = test_db().await;
     let live_tv_listing_providers = db.live_tv_listing_providers().await.expect("empty");
     assert!(
         live_tv_listing_providers.is_empty(),

@@ -1,4 +1,4 @@
-//! `InternalItemsQuery` → SQL, built with a [`sqlx::QueryBuilder`].
+//! `InternalItemsQuery` → SQL, built with a [`QueryBuilder`].
 //!
 //! Port of `BaseItemRepository.TranslateQuery` /
 //! `BaseItemRepository.QueryBuilding` (the EF-Core LINQ predicate pipeline).
@@ -39,11 +39,11 @@ use ferrofin_util::sort_name::create_sort_name;
 use ferrofin_util::string_extensions::{lower_invariant, remove_diacritics};
 
 use ferrofin_db::enums::{ItemValueType, LinkedChildType, MediaStreamTypeEntity};
+use ferrofin_db::sql::{Bind, QueryBuilder};
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::SortOrder;
 use ferrofin_model::live_tv::ItemSortBy;
-use sqlx::{QueryBuilder, Sqlite};
 use uuid::Uuid;
 
 use crate::item_type_lookup::stored_type_name;
@@ -98,7 +98,7 @@ pub(crate) enum TopParentTerm {
 /// No item-by-name type is exempt from the library scope: the callers name
 /// none in `IncludeItemTypes`.
 pub(crate) fn push_access_filter(
-    qb: &mut QueryBuilder<Sqlite>,
+    qb: &mut QueryBuilder<'_>,
     filter: &InternalItemsQuery,
     top_parents: &[Uuid],
     term: TopParentTerm,
@@ -165,7 +165,8 @@ pub enum QueryShape {
 }
 
 /// [`push_group_head`]'s representative of a group, for statements built
-/// with `concat!`.
+/// with `concat!`. PostgreSQL's text knows a list of them by the name `"rep"`
+/// (`array_of_ids` in `ferrofin_db::sql::render`).
 macro_rules! group_representative {
     () => {
         r#"SELECT COALESCE(MIN(CASE WHEN bi."PrimaryVersionId" IS NULL THEN bi."Id" END), MIN(bi."Id")) AS "rep""#
@@ -243,7 +244,7 @@ pub(crate) fn build_folder_children_query(
     parent: Uuid,
     physical_folders: &[Uuid],
     include_linked: bool,
-) -> QueryBuilder<Sqlite> {
+) -> QueryBuilder<'static> {
     let parents: Vec<_> = std::iter::once(parent)
         .chain(physical_folders.iter().copied().filter(|id| *id != parent))
         .collect();
@@ -298,7 +299,7 @@ pub(crate) fn build_folder_children_query(
 /// clause.
 #[must_use]
 #[allow(clippy::too_many_lines)] // every shape's statement, in the statement's order
-pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuilder<Sqlite> {
+pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuilder<'static> {
     if filter.collapse_box_set_items == Some(true)
         && !matches!(shape, QueryShape::Count | QueryShape::TypeCounts)
     {
@@ -351,7 +352,7 @@ pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuild
         QueryShape::TypeCounts => r#"SELECT bi."Type", COUNT(*)"#,
         QueryShape::EpisodeOrder => EPISODE_ORDER_SELECT,
     };
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(select);
+    let mut qb = QueryBuilder::new(select);
     if keys_page {
         // As wide as `bi.*`: see [`BASE_ITEMS_COLUMNS`].
         for _ in 1..BASE_ITEMS_COLUMNS {
@@ -414,9 +415,7 @@ pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuild
         append_predicates(&mut qb, filter);
         // `AS bi`: the names [`append_order_by`] sorts by, over a subquery
         // the planner flattens away, so that `SCAN bi` in a plan still means
-        // a scan of `BaseItems` (what the plan tests refuse). The page sorts
-        // the representatives in group order where it used to read them by
-        // id, so `Id` keeps the order rows that tie on every key had.
+        // a scan of `BaseItems` (what the plan tests refuse).
         qb.push(
             r#" GROUP BY bi."PresentationUniqueKey"),
             movie_page AS MATERIALIZED (
@@ -455,7 +454,11 @@ pub fn build_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuild
         | QueryShape::IdAndCleanName
         | QueryShape::EpisodeOrder => {
             append_order_by(&mut qb, filter);
-            if page_movie_keys {
+            if groups {
+                // Rows that tie on every key come by id in every shape, so a
+                // list's page, its ids and its unpaged rows agree. SQLite
+                // reads the representatives by id anyway, but not those of
+                // the film page, which it lists by group.
                 qb.push(r#", bi."Id" ASC"#);
             }
             if candidates_user.is_some() {
@@ -610,20 +613,21 @@ fn media_type_names(filter: &InternalItemsQuery) -> Vec<String> {
 #[must_use]
 pub(crate) fn build_leaf_played_and_total_query(
     filter: &InternalItemsQuery,
-) -> QueryBuilder<Sqlite> {
+) -> QueryBuilder<'static> {
     debug_assert!(
         filter.is_folder == Some(false) && filter.descendant_of_id.is_some(),
         "the per-item count's row set: countable leaves below one folder"
     );
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("SELECT COUNT(*), ");
+    let mut qb = QueryBuilder::new("SELECT COUNT(*), ");
     match filter.user_id() {
         Some(user_id) => {
             qb.push("COUNT(CASE WHEN ");
             push_is_played_by(&mut qb, r#"bi."Id""#, &guid_to_db(user_id));
             qb.push(" THEN 1 END)");
         }
+        // PostgreSQL's bare `0` is an INTEGER, and a count is read as `i64`.
         None => {
-            qb.push("0");
+            qb.push("CAST(0 AS BIGINT)");
         }
     }
     qb.push(r#" FROM "BaseItems" AS bi WHERE bi."Id" <> "#)
@@ -653,7 +657,7 @@ pub(crate) fn build_is_played_query(
     parent: Uuid,
     descendants: Option<&InternalItemsQuery>,
     user_id: &str,
-) -> QueryBuilder<Sqlite> {
+) -> QueryBuilder<'static> {
     let mut qb = QueryBuilder::new(r#"SELECT NOT EXISTS (SELECT 1 FROM "BaseItems" bi WHERE "#);
     if let Some(filter) = descendants {
         qb.push(r#"+bi."IsFolder" = 0 AND +bi."IsVirtualItem" = 0"#);
@@ -709,7 +713,7 @@ pub(crate) fn pages_movie_keys(filter: &InternalItemsQuery) -> bool {
 /// seasons of one series with the same number, the keyless group described on
 /// [`push_group_tail`], alternates whose primary is gone) was represented by
 /// whichever row SQLite scanned first.
-fn push_group_head(qb: &mut QueryBuilder<Sqlite>) {
+fn push_group_head(qb: &mut QueryBuilder<'_>) {
     qb.push(concat!(
         r#"bi."Id" IN (SELECT "rep" FROM ("#,
         group_representative!(),
@@ -749,7 +753,7 @@ fn push_group_head(qb: &mut QueryBuilder<Sqlite>) {
 /// key reintroduces exactly that, and no query-shape test will see it — the
 /// guard is `presentation_key_backfill_rescues_a_grouped_query` plus the
 /// per-insert tests, not this comment.
-fn push_group_tail(qb: &mut QueryBuilder<Sqlite>) {
+fn push_group_tail(qb: &mut QueryBuilder<'_>) {
     qb.push(r#" GROUP BY bi."PresentationUniqueKey"))"#);
 }
 
@@ -762,15 +766,19 @@ fn push_group_tail(qb: &mut QueryBuilder<Sqlite>) {
 /// No grouping by presentation key: v12's `GetLatestItemList` builds its base
 /// query with `TranslateQuery` alone, without `ApplyGroupingFilter`. The
 /// caller's `order_by` and `start_index` play no part, as upstream.
+///
+/// Series whose newest rows tie come by name, last first: the order SQLite's
+/// sort gave them before the statement said so.
 #[must_use]
-pub(crate) fn build_latest_tv_series_query(filter: &InternalItemsQuery) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+pub(crate) fn build_latest_tv_series_query(filter: &InternalItemsQuery) -> QueryBuilder<'static> {
+    let mut qb = QueryBuilder::new(
         r#"SELECT bi."SeriesName" AS "SeriesName", MAX(bi."DateCreated") AS "MaxDate"
            FROM "BaseItems" AS bi WHERE bi."Id" <> "#,
     );
     qb.push_bind(PLACEHOLDER_ID);
     append_predicates(&mut qb, filter);
-    qb.push(r#" AND bi."SeriesName" IS NOT NULL GROUP BY bi."SeriesName" ORDER BY "MaxDate" DESC"#);
+    qb.push(r#" AND bi."SeriesName" IS NOT NULL GROUP BY bi."SeriesName""#)
+        .push(r#" ORDER BY "MaxDate" DESC, bi."SeriesName" DESC"#);
     if let Some(limit) = filter.limit {
         // A literal, as in `append_paging`.
         qb.push(" LIMIT ").push(limit.max(0));
@@ -806,18 +814,25 @@ pub(crate) const MAX_LIST_BINDS: usize = MAX_BINDS - 1_024;
 /// [`push_in_list`] bound as JSON for want of room. A walk per top parent
 /// repeats the caller's predicates, so a long list in them (a user's blocked
 /// tags) is bound once per walk; the caller then sends its one-walk form.
-fn exceeds_bind_limit(qb: &QueryBuilder<Sqlite>) -> bool {
-    bind_count(qb) > MAX_BINDS || qb.sql().as_str().contains(JSON_IN_LIST)
+fn exceeds_bind_limit(qb: &QueryBuilder<'_>) -> bool {
+    bind_count(qb) > MAX_BINDS
+        || [JSON_IN_LIST, JSON_NUMBERS_IN_LIST]
+            .iter()
+            .any(|list| qb.sql().contains(list))
 }
 
 /// The values `qb` binds so far, counted as the `?` in its text: an upper
 /// bound, as a literal `?` counts too.
-fn bind_count(qb: &QueryBuilder<Sqlite>) -> usize {
-    qb.sql().as_str().matches('?').count()
+fn bind_count(qb: &QueryBuilder<'_>) -> usize {
+    qb.sql().matches('?').count()
 }
 
 /// How [`push_in_list`] opens a list it binds as one JSON array.
 const JSON_IN_LIST: &str = " IN (SELECT value FROM json_each(";
+
+/// [`JSON_IN_LIST`] of numbers. The cast is for PostgreSQL, whose `json_each`
+/// gives each value as text; to SQLite the values are integers already.
+const JSON_NUMBERS_IN_LIST: &str = " IN (SELECT CAST(value AS BIGINT) FROM json_each(";
 
 /// The top parents of `filter`'s scope, when a "latest" statement can read
 /// them one at a time ([`push_newest_first_arms`]): a capped request with a
@@ -862,21 +877,20 @@ fn newest_first_top_parents(filter: &InternalItemsQuery) -> Option<Vec<Uuid>> {
 /// tested per row, 0.4 ms; one library: 4.1 ms against 0.2; measured as the
 /// figures of [`NEWEST_FIRST_MAX_TOP_PARENTS`] were).
 fn push_newest_first_arms(
-    qb: &mut QueryBuilder<Sqlite>,
+    qb: &mut QueryBuilder<'_>,
     filter: &InternalItemsQuery,
     top_parents: Option<&[Uuid]>,
     select: &str,
     tail: &str,
 ) {
-    type Predicates = fn(&mut QueryBuilder<Sqlite>, &InternalItemsQuery);
-    let push_arm =
-        |qb: &mut QueryBuilder<Sqlite>, arm: &InternalItemsQuery, predicates: Predicates| {
-            qb.push(select)
-                .push(r#" FROM "BaseItems" AS bi WHERE bi."Id" <> "#)
-                .push_bind(PLACEHOLDER_ID);
-            predicates(qb, arm);
-            qb.push(tail);
-        };
+    type Predicates = fn(&mut QueryBuilder<'_>, &InternalItemsQuery);
+    let push_arm = |qb: &mut QueryBuilder<'_>, arm: &InternalItemsQuery, predicates: Predicates| {
+        qb.push(select)
+            .push(r#" FROM "BaseItems" AS bi WHERE bi."Id" <> "#)
+            .push_bind(PLACEHOLDER_ID);
+        predicates(qb, arm);
+        qb.push(tail);
+    };
     let Some(top_parents) = top_parents else {
         return push_arm(qb, filter, append_predicates);
     };
@@ -898,7 +912,7 @@ fn push_newest_first_arms(
 /// [`append_predicates`] with the `IsPlayed` filter tested one row at a time
 /// ([`push_leaf_is_played_per_row`]), for a statement that tests few rows.
 /// With no user there is no such filter, as in [`append_predicates`].
-fn append_predicates_played_per_row(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
+fn append_predicates_played_per_row(qb: &mut QueryBuilder<'_>, filter: &InternalItemsQuery) {
     append_predicates(
         qb,
         &InternalItemsQuery {
@@ -907,12 +921,11 @@ fn append_predicates_played_per_row(qb: &mut QueryBuilder<Sqlite>, filter: &Inte
         },
     );
     if let (Some(user_id), Some(want)) = (filter.user_id(), filter.is_played) {
-        qb.push(if want { " AND " } else { " AND NOT " });
-        push_is_played_with(
+        push_is_played_filter(
             qb,
-            "bi",
             &guid_to_db(user_id),
             filter,
+            want,
             push_leaf_is_played_per_row,
         );
     }
@@ -926,14 +939,13 @@ fn append_predicates_played_per_row(qb: &mut QueryBuilder<Sqlite>, filter: &Inte
 /// of a series carries its newest `DateCreated`, so the first `limit`
 /// distinct names read are the grouped statement's rows, and the caller stops
 /// there. `SeriesName DESC` puts the rows of one instant in the order the
-/// grouped statement gives series whose newest rows tie: the groups arrive by
-/// name and SQLite's sort hands ties back last first.
+/// grouped statement gives series whose newest rows tie.
 #[must_use]
 pub(crate) fn build_newest_series_rows_query(
     filter: &InternalItemsQuery,
-) -> Option<QueryBuilder<Sqlite>> {
+) -> Option<QueryBuilder<'static>> {
     let top_parents = newest_first_top_parents(filter)?;
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("");
+    let mut qb = QueryBuilder::new("");
     push_newest_first_arms(
         &mut qb,
         filter,
@@ -955,7 +967,7 @@ pub(crate) fn build_newest_series_rows_query(
 /// DateCreated)`. The caller reads it as a stream and stops at `limit`
 /// distinct keys, keeping the first row of each.
 ///
-/// No grouping by presentation key and no `LIMIT`: v12's `GetLatestItemList`
+/// No grouping by presentation key and no `LIMIT` here: v12's `GetLatestItemList`
 /// builds its base query with `TranslateQuery` alone, and the de-duplication
 /// is what the limit counts. The caller's `order_by` and `start_index` play no
 /// part, as upstream.
@@ -971,7 +983,7 @@ pub(crate) fn build_newest_series_rows_query(
 pub(crate) fn build_latest_movies_query(
     filter: &InternalItemsQuery,
     without_series: bool,
-) -> QueryBuilder<Sqlite> {
+) -> QueryBuilder<'static> {
     let select = r#"SELECT bi."Id" AS "Id", bi."PresentationUniqueKey" AS "PresentationUniqueKey",
            bi."DateCreated" AS "DateCreated""#;
     let tail = if without_series {
@@ -980,7 +992,7 @@ pub(crate) fn build_latest_movies_query(
         r#" AND bi."PresentationUniqueKey" IS NOT NULL"#
     };
     let top_parents = newest_first_top_parents(filter);
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("");
+    let mut qb = QueryBuilder::new("");
     push_newest_first_arms(&mut qb, filter, top_parents.as_deref(), select, tail);
     if top_parents.is_some() && exceeds_bind_limit(&qb) {
         qb = QueryBuilder::new("");
@@ -1013,8 +1025,8 @@ pub(crate) fn build_latest_tv_episodes_query(
     filter: &InternalItemsQuery,
     series_names: &[String],
     cutoff: Option<chrono::DateTime<chrono::Utc>>,
-) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+) -> QueryBuilder<'static> {
+    let mut qb = QueryBuilder::new(
         r#"SELECT bi."Id" AS "Id", bi."SeriesName" AS "SeriesName",
                   bi."DateCreated" AS "DateCreated", bi."SeasonId" AS "SeasonId",
                   bi."SeriesId" AS "SeriesId"
@@ -1065,7 +1077,9 @@ pub(crate) fn build_latest_tv_episodes_query(
 /// same ids under the same `DateCreated DESC, Id DESC` purely to attach EF
 /// navigations, and `SELECT bi.*` already carries the whole row.
 #[must_use]
-pub(crate) fn build_latest_music_albums_query(filter: &InternalItemsQuery) -> QueryBuilder<Sqlite> {
+pub(crate) fn build_latest_music_albums_query(
+    filter: &InternalItemsQuery,
+) -> QueryBuilder<'static> {
     let album_type = stored_type_name(BaseItemKind::MusicAlbum).unwrap_or_default();
     // `Take(limit)`, see the note at the end.
     let limit = filter.limit.map(|limit| i64::from(limit).max(0));
@@ -1076,8 +1090,7 @@ pub(crate) fn build_latest_music_albums_query(filter: &InternalItemsQuery) -> Qu
         // over `TopParentId IN (…)` reads and sorts every album of the
         // libraries (1.2 ms against 0.07 for 800 albums, the statement alone
         // on a copy of the bench corpus database).
-        let mut qb: QueryBuilder<Sqlite> =
-            QueryBuilder::new("WITH latest_albums AS MATERIALIZED (");
+        let mut qb = QueryBuilder::new("WITH latest_albums AS MATERIALIZED (");
         for (i, top_parent) in top_parents.iter().enumerate() {
             if i > 0 {
                 qb.push(" UNION ALL ");
@@ -1106,8 +1119,7 @@ pub(crate) fn build_latest_music_albums_query(filter: &InternalItemsQuery) -> Qu
             return qb;
         }
     }
-    let mut qb: QueryBuilder<Sqlite> =
-        QueryBuilder::new(r#"SELECT bi.* FROM "BaseItems" AS bi WHERE bi."Type" = "#);
+    let mut qb = QueryBuilder::new(r#"SELECT bi.* FROM "BaseItems" AS bi WHERE bi."Type" = "#);
     qb.push_bind(album_type);
     if filter.top_parent_ids.is_empty() {
         // `lam` is an alias `append_predicates` never opens: the shadowed
@@ -1154,7 +1166,7 @@ pub(crate) fn build_latest_music_albums_query(filter: &InternalItemsQuery) -> Qu
 
 /// Jellyfin's parental score, unrated-kind and inherited-tag restrictions.
 pub(crate) fn append_parental_restrictions(
-    qb: &mut QueryBuilder<Sqlite>,
+    qb: &mut QueryBuilder<'_>,
     filter: &InternalItemsQuery,
     alias: &str,
 ) {
@@ -1200,7 +1212,7 @@ pub(crate) fn has_parental_restrictions(filter: &InternalItemsQuery) -> bool {
 
 // ApplyParentalRestrictions uses four separate indexed membership checks. A
 // correlated EXISTS with a four-way OR defeats the tag-map index seeks.
-fn append_inherited_tags(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery, alias: &str) {
+fn append_inherited_tags(qb: &mut QueryBuilder<'_>, filter: &InternalItemsQuery, alias: &str) {
     for (tags, blocked) in [
         (&filter.exclude_inherited_tags, true),
         (&filter.include_inherited_tags, false),
@@ -1247,7 +1259,7 @@ fn append_inherited_tags(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQu
     }
 }
 
-fn append_tagged_item_ids(qb: &mut QueryBuilder<Sqlite>, tags: &[String]) {
+fn append_tagged_item_ids(qb: &mut QueryBuilder<'_>, tags: &[String]) {
     qb.push(
         r#"SELECT tag_map."ItemId" FROM "ItemValues" tag_value
         CROSS JOIN "ItemValuesMap" tag_map ON tag_map."ItemValueId" = tag_value."ItemValueId"
@@ -1283,7 +1295,7 @@ fn max_parental_limit(filter: &InternalItemsQuery) -> Option<(i64, i64)> {
 /// v12.2 `TranslateQuery`'s `MinParentalRating` bound
 /// (`TranslateQuery.cs:690-701`): an unrated item, or one rated above the
 /// minimum, or at its score with at least its sub-score.
-fn append_min_parental_rating(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
+fn append_min_parental_rating(qb: &mut QueryBuilder<'_>, filter: &InternalItemsQuery) {
     let Some(min) = filter.min_parental_rating.as_ref() else {
         return;
     };
@@ -1299,11 +1311,7 @@ fn append_min_parental_rating(qb: &mut QueryBuilder<Sqlite>, filter: &InternalIt
     .push("))");
 }
 
-fn append_max_parental_rating(
-    qb: &mut QueryBuilder<Sqlite>,
-    filter: &InternalItemsQuery,
-    alias: &str,
-) {
+fn append_max_parental_rating(qb: &mut QueryBuilder<'_>, filter: &InternalItemsQuery, alias: &str) {
     let Some((score, subscore)) = max_parental_limit(filter) else {
         return;
     };
@@ -1325,7 +1333,7 @@ fn append_max_parental_rating(
     qb.push(")))");
 }
 
-fn push_rating_limit(qb: &mut QueryBuilder<Sqlite>, alias: &str, score: i64, subscore: i64) {
+fn push_rating_limit(qb: &mut QueryBuilder<'_>, alias: &str, score: i64, subscore: i64) {
     qb.push(format!(r#"({alias}."InheritedParentalRatingValue" IS NULL OR {alias}."InheritedParentalRatingValue" < "#))
         .push_bind(score)
         .push(format!(r#" OR ({alias}."InheritedParentalRatingValue" = "#))
@@ -1339,7 +1347,7 @@ fn push_rating_limit(qb: &mut QueryBuilder<Sqlite>, alias: &str, score: i64, sub
 /// Each block mirrors one C# `if (filter.X …) baseQuery = baseQuery.Where(…)`.
 /// Split out so [`build_query`] and the count path share the exact same WHERE.
 #[allow(clippy::too_many_lines)]
-pub(crate) fn append_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
+pub(crate) fn append_predicates(qb: &mut QueryBuilder<'_>, filter: &InternalItemsQuery) {
     // Divergence (owner decision 2026-10-31, gl-954): upstream's
     // `HasParentalRating == true` arm (`TranslateQuery.cs:709-720`) skips
     // `BlockUnratedItems`, so one request parameter switched a user's unrated
@@ -1835,7 +1843,7 @@ pub(crate) fn linked_descendant_binds(roots: &DescendantQueryRoots) -> [String; 
 /// The repository loads only root folders; leaf IDs stay in this sub-select,
 /// and the same resolved query supplies count, sort and page statements.
 fn append_linked_descendant_predicate(
-    qb: &mut QueryBuilder<Sqlite>,
+    qb: &mut QueryBuilder<'_>,
     filter: &InternalItemsQuery,
     parent: Uuid,
 ) {
@@ -1866,8 +1874,8 @@ fn append_linked_descendant_predicate(
 /// items that are second files. `PrimaryVersionId IS NOT NULL` also keeps a
 /// `NOT IN` over it free of SQL's NULL trap.
 fn push_versions_matching_dimension(
-    qb: &mut QueryBuilder<Sqlite>,
-    push_bound: impl FnOnce(&mut QueryBuilder<Sqlite>),
+    qb: &mut QueryBuilder<'_>,
+    push_bound: impl FnOnce(&mut QueryBuilder<'_>),
 ) {
     qb.push(
         r#"SELECT v."PrimaryVersionId" FROM "BaseItems" v WHERE v."PrimaryVersionId" IS NOT NULL AND "#,
@@ -1880,7 +1888,7 @@ fn push_versions_matching_dimension(
 /// version group offers: a lower bound is met when the item or any alternate
 /// version meets it, an upper bound only when the item does and no alternate
 /// version breaches it.
-fn append_dimension_bounds(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
+fn append_dimension_bounds(qb: &mut QueryBuilder<'_>, filter: &InternalItemsQuery) {
     for (column, bound) in [("Width", filter.min_width), ("Height", filter.min_height)] {
         let Some(bound) = bound.map(i64::from) else {
             continue;
@@ -1944,12 +1952,7 @@ impl Resolution {
 
 /// Pushes `{id} IN` (or `NOT IN`) the primaries with an alternate version in
 /// `bucket`.
-fn push_versions_in_bucket(
-    qb: &mut QueryBuilder<Sqlite>,
-    id: &str,
-    negated: bool,
-    bucket: Resolution,
-) {
+fn push_versions_in_bucket(qb: &mut QueryBuilder<'_>, id: &str, negated: bool, bucket: Resolution) {
     let op = if negated { "NOT IN" } else { "IN" };
     qb.push(format!(" {id} {op} ("));
     push_versions_matching_dimension(qb, |qb| {
@@ -1971,7 +1974,7 @@ fn push_versions_in_bucket(
 /// lowers it to: an unprobed row (NULL dimensions) reads as not 4K rather
 /// than as an unknown that drops the row.
 fn push_resolution_buckets(
-    qb: &mut QueryBuilder<Sqlite>,
+    qb: &mut QueryBuilder<'_>,
     buckets: ResolutionBuckets,
     row: &str,
     id: &str,
@@ -2018,7 +2021,7 @@ fn push_resolution_buckets(
 /// `+`: the same plan pin as [`push_is_played`] on both `IsFolder` disjuncts,
 /// so a browse of three or more kinds keeps its `(Type, TopParentId)` seek
 /// instead of a `MULTI-INDEX OR` over every row of every library in scope.
-fn append_resolution_predicate(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
+fn append_resolution_predicate(qb: &mut QueryBuilder<'_>, filter: &InternalItemsQuery) {
     let buckets = ResolutionBuckets {
         standard_def: filter.is_hd == Some(false),
         high_def: filter.is_hd == Some(true),
@@ -2054,7 +2057,7 @@ fn append_resolution_predicate(qb: &mut QueryBuilder<Sqlite>, filter: &InternalI
 /// type in one library walks a `Type`-led index for the order it gives for
 /// free (`…_PresentationUniqueKey` for the grouping, `…_SortName` for a
 /// `SortName` page) and tests every row against the list.
-fn append_type_filters(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
+fn append_type_filters(qb: &mut QueryBuilder<'_>, filter: &InternalItemsQuery) {
     let credits_listed =
         non_blank(filter.person.as_ref()).is_some() || !filter.person_ids.is_empty();
     let column = if filter.item_ids.is_empty() && !credits_listed {
@@ -2090,12 +2093,7 @@ fn append_type_filters(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuer
 /// (`StartDate <= now && EndDate >= now`), `false` what is not
 /// (`StartDate > now || EndDate < now`, the negation jellyfin/jellyfin#17588
 /// fixed in v12.0-rc5). `now` is already in the stored date format.
-pub(crate) fn push_is_airing(
-    qb: &mut QueryBuilder<Sqlite>,
-    alias: &str,
-    is_airing: bool,
-    now: &str,
-) {
+pub(crate) fn push_is_airing(qb: &mut QueryBuilder<'_>, alias: &str, is_airing: bool, now: &str) {
     if is_airing {
         qb.push(format_args!(r#" AND {alias}."StartDate" <= "#))
             .push_bind(now.to_owned())
@@ -2112,7 +2110,7 @@ pub(crate) fn push_is_airing(
 
 /// Appends the date-range predicates, including the `HasAired` sugar that maps to
 /// an end-date bound relative to now.
-fn append_date_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
+fn append_date_predicates(qb: &mut QueryBuilder<'_>, filter: &InternalItemsQuery) {
     let now = chrono::Utc::now();
     let mut min_end = filter.min_end_date;
     let mut max_end = filter.max_end_date;
@@ -2177,7 +2175,7 @@ fn append_date_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQ
 /// Appends the exact-name and name-range predicates (`Name`, `NameContains`,
 /// `NameStartsWith`, `NameStartsWithOrGreater`, `NameLessThan`).
 fn append_name_predicates(
-    qb: &mut QueryBuilder<Sqlite>,
+    qb: &mut QueryBuilder<'_>,
     filter: &InternalItemsQuery,
     _tags: &[String],
     _exclude_tags: &[String],
@@ -2201,16 +2199,39 @@ fn append_name_predicates(
     }
 
     if let Some(contains) = non_blank(filter.name_contains.as_ref()) {
-        let clean = format!("%{}%", get_clean_value(contains).trim_matches('%'));
-        qb.push(r#" AND (bi."CleanName" LIKE "#)
-            .push_bind(clean)
+        let clean = get_clean_value(contains);
+        let original = lower_invariant(contains);
+        qb.push(" AND (")
+            .push(trigram_pin([&clean, &original]))
+            .push(r#"bi."CleanName" LIKE "#)
+            .push_bind(format!("%{}%", clean.trim_matches('%')))
             .push(r#" OR ferrofin_lower_invariant(bi."OriginalTitle") LIKE "#)
-            .push_bind(format!("%{}%", lower_invariant(contains).trim_matches('%')))
+            .push_bind(format!("%{}%", original.trim_matches('%')))
             .push(")");
     }
 
     if filter.collapse_box_set_items != Some(true) {
         append_name_ranges(qb, filter);
+    }
+}
+
+/// The plan pin of a predicate that looks for `terms` in the names of an item, one
+/// `LIKE` for each: a `+` for the first of them. PostgreSQL's index of the names
+/// (`ferrofin_db`'s `postgres::search_index`) finds a term by the groups of three
+/// letters in it. For a term that has none it reads the whole index, which takes longer
+/// than reading the items, and one `LIKE` that no index serves keeps it from that.
+///
+/// Letters and digits of ASCII, because in a database of the locale `C` the index holds
+/// no others.
+fn trigram_pin<'a>(terms: impl IntoIterator<Item = &'a String>) -> &'static str {
+    let has_trigram = |term: &String| {
+        let mut threes = term.as_bytes().windows(3);
+        threes.any(|three| three.iter().all(u8::is_ascii_alphanumeric))
+    };
+    if terms.into_iter().all(has_trigram) {
+        ""
+    } else {
+        "+"
     }
 }
 
@@ -2241,28 +2262,34 @@ fn append_name_predicates(
 /// matches `OriginalTitle` with the term stripped of its diacritics; here the
 /// term with them matches too, so "élodie" finds an `OriginalTitle` "Élodie" as
 /// well as "Elodie" (a recorded divergence).
-pub(crate) fn push_search_term(qb: &mut QueryBuilder<Sqlite>, term: &str, provider_search: bool) {
+pub(crate) fn push_search_term(qb: &mut QueryBuilder<'_>, term: &str, provider_search: bool) {
     let raw = if provider_search { term.trim() } else { term };
     // Upstream's `rawSearchTerm`: the provider cleans it, not the term (gl-2209).
     let stripped = provider_search.then(|| remove_diacritics(raw));
     let clean = get_clean_value(stripped.as_deref().unwrap_or(raw));
     let original = lower_invariant(raw);
-    qb.push(r#" AND (bi."CleanName" LIKE "#)
+    let stripped = stripped.as_deref();
+    let stripped_lower = stripped
+        .map(lower_invariant)
+        .filter(|lower| *lower != original);
+    let shape = stripped
+        .map(create_sort_name)
+        .filter(|shape| !shape.trim().is_empty());
+    let terms = [&clean, &original].into_iter();
+    qb.push(" AND (")
+        .push(trigram_pin(terms.chain(&stripped_lower).chain(&shape)))
+        .push(r#"bi."CleanName" LIKE "#)
         .push_bind(format!("%{clean}%"))
         .push(r#" OR (bi."OriginalTitle" IS NOT NULL AND ferrofin_lower_invariant(bi."OriginalTitle") LIKE "#)
         .push_bind(format!("%{original}%"))
         .push(")");
-    if let Some(stripped) = stripped.as_deref() {
-        let stripped_lower = lower_invariant(stripped);
-        if stripped_lower != original {
-            qb.push(r#" OR ferrofin_lower_invariant(bi."OriginalTitle") LIKE "#)
-                .push_bind(format!("%{stripped_lower}%"));
-        }
-        let shape = create_sort_name(stripped);
-        if !shape.trim().is_empty() {
-            qb.push(r#" OR bi."SortName" LIKE "#)
-                .push_bind(format!("%{shape}%"));
-        }
+    if let Some(lower) = stripped_lower {
+        qb.push(r#" OR ferrofin_lower_invariant(bi."OriginalTitle") LIKE "#)
+            .push_bind(format!("%{lower}%"));
+    }
+    if let Some(shape) = shape {
+        qb.push(r#" OR bi."SortName" LIKE "#)
+            .push_bind(format!("%{shape}%"));
     }
     qb.push(")");
 }
@@ -2299,13 +2326,13 @@ pub(crate) fn build_search_provider_query(
     clean: &str,
     access: Option<&InternalItemsQuery>,
     limit: i32,
-) -> QueryBuilder<Sqlite> {
+) -> QueryBuilder<'static> {
     let mut qb = QueryBuilder::new(
         r#"WITH matched AS MATERIALIZED (SELECT bi."Id", bi."PrimaryVersionId", CASE WHEN bi."CleanName" = "#,
     );
     qb.push_bind(clean.to_owned())
         .push(r#" THEN 100 WHEN substr(bi."CleanName", 1, "#)
-        .push_bind(i64::try_from(clean.chars().count()).unwrap_or(i64::MAX))
+        .push_bind(i32::try_from(clean.chars().count()).unwrap_or(i32::MAX))
         .push(") = ")
         .push_bind(clean.to_owned())
         .push(r#" THEN 80 WHEN instr(bi."CleanName", "#)
@@ -2390,7 +2417,7 @@ pub(crate) fn build_search_provider_query(
 /// The three letter-range filters run on the substituted BoxSet row in a
 /// recursive collapsed query (pinned ApplyGroupingFilter/ApplyNameFilters).
 /// A by-name list's outer query runs them too (`GetItemValues`).
-pub(crate) fn append_name_ranges(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
+pub(crate) fn append_name_ranges(qb: &mut QueryBuilder<'_>, filter: &InternalItemsQuery) {
     if let Some(prefix) = non_blank(filter.name_starts_with.as_ref()) {
         push_name_starts_with(qb, prefix);
     }
@@ -2410,7 +2437,7 @@ pub(crate) fn append_name_ranges(qb: &mut QueryBuilder<Sqlite>, filter: &Interna
 /// model's `ToLowerInvariant`. `StartsWith` is literal, so `%` and `_` match
 /// only themselves. A browse and a by-name list (`GetItemValues`' outer
 /// query) both run it.
-pub(crate) fn push_name_starts_with(qb: &mut QueryBuilder<Sqlite>, prefix: &str) {
+pub(crate) fn push_name_starts_with(qb: &mut QueryBuilder<'_>, prefix: &str) {
     let prefix = lower_invariant(prefix);
     qb.push(r#" AND substr(lower(bi."SortName"), 1, length("#)
         .push_bind(prefix.clone())
@@ -2420,7 +2447,7 @@ pub(crate) fn push_name_starts_with(qb: &mut QueryBuilder<Sqlite>, prefix: &str)
 
 /// Keep substitution inside SQL: collapsing precedes sorting, counting and
 /// paging, and can return a collection stored outside the queried library.
-fn build_box_set_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuilder<Sqlite> {
+fn build_box_set_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryBuilder<'static> {
     let mut qb = QueryBuilder::new(
         r#"WITH candidate_ids AS MATERIALIZED (
         SELECT bi."Id" FROM "BaseItems" bi WHERE "#,
@@ -2516,7 +2543,7 @@ fn build_box_set_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryB
 /// Ports of C# `TranslateQuery`'s `HasSubtitles`, `HasChapterImages`,
 /// `ImageTypes` and the owned-extra filters; the anti-join
 /// (`not_offered_to_plugin`) is Ferrofin's own.
-fn append_media_attribute_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
+fn append_media_attribute_predicates(qb: &mut QueryBuilder<'_>, filter: &InternalItemsQuery) {
     // Subtitle presence (v12 `TranslateQuery.cs:897-918`, criteria
     // `HasSubtitles`): an item matches on its own subtitle streams or an
     // alternate version's, a folder on a matching item anywhere below it.
@@ -2598,7 +2625,7 @@ fn append_media_attribute_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &Int
 /// The filters matched inside the serialized `Data` blob, by ordinal
 /// substring as C# does: video types, 3D and placeholders (rolled up), series
 /// statuses and box-set library folders.
-fn append_data_blob_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
+fn append_data_blob_predicates(qb: &mut QueryBuilder<'_>, filter: &InternalItemsQuery) {
     // `"VideoType":"<t>"` or `"IsoType":"<t>"` in `Data` (a disc is a folder
     // rip or an image), and `Video3DFormat`, rolled up like `HasOfficialRating`
     // (`TranslateQuery.cs:1181-1199`).
@@ -2678,8 +2705,8 @@ fn append_data_blob_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalI
 /// `WhereNeitherItemNorDescendantMatches`, exact because no id in the set is
 /// NULL (every column it reads is `NOT NULL`).
 fn push_item_or_descendant_matching(
-    qb: &mut QueryBuilder<Sqlite>,
-    condition: &dyn Fn(&mut QueryBuilder<Sqlite>, &str),
+    qb: &mut QueryBuilder<'_>,
+    condition: &dyn Fn(&mut QueryBuilder<'_>, &str),
 ) {
     qb.push(
         r#"(bi."Id" IN (WITH direct("Id") AS MATERIALIZED (SELECT d."Id" FROM "BaseItems" d WHERE "#,
@@ -2698,7 +2725,7 @@ fn push_item_or_descendant_matching(
 /// (`WithPrimaryVersions`: an extra named after a version belongs to that
 /// version). The owners are read once into `o`, and each owner's row is
 /// sought by id for its `PrimaryVersionId`.
-fn push_extra_owner(qb: &mut QueryBuilder<Sqlite>, alias: &str, extra_type: &str) {
+fn push_extra_owner(qb: &mut QueryBuilder<'_>, alias: &str, extra_type: &str) {
     qb.push(format!(
         r#"{alias}."Id" IN (WITH o("Id") AS MATERIALIZED (SELECT x."OwnerId" FROM "BaseItems" x WHERE x."OwnerId" IS NOT NULL AND {extra_type})
         SELECT "Id" FROM o
@@ -2728,7 +2755,7 @@ const UNDETERMINED_LANGUAGE: &str = "und";
 /// folding, so the `StreamType`/`Language` index serves the `IN`. Empty lists
 /// and blank languages push nothing: the statement is byte-identical to one
 /// without the filters.
-fn append_stream_language_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
+fn append_stream_language_predicates(qb: &mut QueryBuilder<'_>, filter: &InternalItemsQuery) {
     for (languages, stream_type) in [
         (&filter.subtitle_languages, MediaStreamTypeEntity::Subtitle),
         (&filter.audio_languages, MediaStreamTypeEntity::Audio),
@@ -2810,7 +2837,7 @@ impl MediaTable {
 ///
 /// Internal and external streams both count (`IsExternal = null`).
 fn push_stream_match(
-    qb: &mut QueryBuilder<Sqlite>,
+    qb: &mut QueryBuilder<'_>,
     alias: &str,
     stream_type: MediaStreamTypeEntity,
     languages: &[String],
@@ -2862,9 +2889,9 @@ fn push_stream_match(
 /// so a browse of three or more kinds keeps its `(Type, TopParentId)` seek
 /// instead of a `MULTI-INDEX OR` over every row of every library in scope.
 fn push_item_version_or_folder_matching(
-    qb: &mut QueryBuilder<Sqlite>,
+    qb: &mut QueryBuilder<'_>,
     table: MediaTable,
-    matches: &dyn Fn(&mut QueryBuilder<Sqlite>, &str),
+    matches: &dyn Fn(&mut QueryBuilder<'_>, &str),
 ) {
     let media = table.name();
     let container_link = format!(
@@ -2913,9 +2940,9 @@ fn push_item_version_or_folder_matching(
 /// alternates, so the partial `IX_BaseItems_PrimaryVersionId` keeps it to the
 /// few items that are second files, each costing one seek into the table.
 fn push_primary_versions_matching(
-    qb: &mut QueryBuilder<Sqlite>,
+    qb: &mut QueryBuilder<'_>,
     table: MediaTable,
-    matches: &dyn Fn(&mut QueryBuilder<Sqlite>, &str),
+    matches: &dyn Fn(&mut QueryBuilder<'_>, &str),
 ) {
     qb.push(format!(
         r#"SELECT v."PrimaryVersionId" FROM "BaseItems" v WHERE v."PrimaryVersionId" IS NOT NULL AND EXISTS (SELECT 1 FROM "{}" ms WHERE ms."ItemId" = v."Id" AND "#,
@@ -2932,7 +2959,7 @@ fn push_primary_versions_matching(
 /// `IsPlayed` is [`push_is_played`]: a leaf's own state, a folder's roll-up.
 /// A query for listed ids tests each leaf by itself
 /// ([`push_leaf_is_played_per_row`]).
-fn append_user_data_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
+fn append_user_data_predicates(qb: &mut QueryBuilder<'_>, filter: &InternalItemsQuery) {
     let Some(user_id) = filter.user_id() else {
         return;
     };
@@ -2950,13 +2977,12 @@ fn append_user_data_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalI
         push_user_data_exists(qb, &uid, r#"ud."Rating" >= 6.5"#, want);
     }
     if let Some(want) = filter.is_played {
-        qb.push(if want { " AND " } else { " AND NOT " });
         let leaf = if filter.item_ids.is_empty() {
             push_leaf_is_played
         } else {
             push_leaf_is_played_per_row
         };
-        push_is_played_with(qb, "bi", &uid, filter, leaf);
+        push_is_played_filter(qb, &uid, filter, want, leaf);
     }
     if let Some(want) = filter.is_resumable {
         push_resumable_predicate(qb, &uid, want, filter);
@@ -2976,7 +3002,7 @@ fn append_user_data_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalI
 /// `IX_BaseItems_TopParentId_IsFolder_…`, whose two halves are every row of
 /// every library in scope, instead of its `(Type, TopParentId)` seek.
 pub(crate) fn push_is_played(
-    qb: &mut QueryBuilder<Sqlite>,
+    qb: &mut QueryBuilder<'_>,
     alias: &str,
     user_id: &str,
     filter: &InternalItemsQuery,
@@ -2984,14 +3010,37 @@ pub(crate) fn push_is_played(
     push_is_played_with(qb, alias, user_id, filter, push_leaf_is_played);
 }
 
+/// The `IsPlayed` filter on `bi`: [`push_is_played_with`], or its negation.
+///
+/// Where the filter leaves folders out (the "latest" rows), "not played" asks
+/// the leaf alone. The half for folders matches no row there, but PostgreSQL
+/// plans its three walks of a folder's descendants for every statement: 25 ms of
+/// planning against 16 for the latest episodes of the home screen. "Played" keeps
+/// both halves, because the leaf's lists by themselves are something SQLite can
+/// seek by, which would be another plan.
+fn push_is_played_filter(
+    qb: &mut QueryBuilder<'_>,
+    user_id: &str,
+    filter: &InternalItemsQuery,
+    want: bool,
+    leaf: fn(&mut QueryBuilder<'_>, &str, &str),
+) {
+    qb.push(if want { " AND " } else { " AND NOT " });
+    if !want && filter.is_folder == Some(false) {
+        leaf(qb, "bi", user_id);
+    } else {
+        push_is_played_with(qb, "bi", user_id, filter, leaf);
+    }
+}
+
 /// [`push_is_played`] with `leaf` testing a leaf's own state:
 /// [`push_leaf_is_played`] or [`push_leaf_is_played_per_row`], the same rule.
 fn push_is_played_with(
-    qb: &mut QueryBuilder<Sqlite>,
+    qb: &mut QueryBuilder<'_>,
     alias: &str,
     user_id: &str,
     filter: &InternalItemsQuery,
-    leaf: fn(&mut QueryBuilder<Sqlite>, &str, &str),
+    leaf: fn(&mut QueryBuilder<'_>, &str, &str),
 ) {
     qb.push(format!(r#"((+{alias}."IsFolder" = 1 AND NOT "#));
     push_has_unplayed_leaf(qb, alias, user_id, filter);
@@ -3009,7 +3058,7 @@ fn push_is_played_with(
 /// [`push_user_data_exists`]: each list is materialized once per statement.
 /// [`push_leaf_is_played_per_row`] tests the same rule one row at a time; a
 /// change to the rule changes both.
-fn push_leaf_is_played(qb: &mut QueryBuilder<Sqlite>, alias: &str, user_id: &str) {
+fn push_leaf_is_played(qb: &mut QueryBuilder<'_>, alias: &str, user_id: &str) {
     qb.push(format!(
         r#"({alias}."Id" IN (SELECT ud."ItemId" FROM "UserData" ud WHERE ud."UserId" = "#
     ))
@@ -3026,21 +3075,23 @@ fn push_leaf_is_played(qb: &mut QueryBuilder<Sqlite>, alias: &str, user_id: &str
 /// `playedGroupIds` of v12 `BuildLeafIsPlayedFilter`: the primaries of every
 /// version group holding a played row of the user's, whichever version
 /// carries it.
-fn push_played_groups(qb: &mut QueryBuilder<Sqlite>, user_id: &str) {
+fn push_played_groups(qb: &mut QueryBuilder<'_>, user_id: &str) {
     qb.push(
         r#"(SELECT v."PrimaryVersionId" FROM "BaseItems" v WHERE v."PrimaryVersionId" IS NOT NULL AND "#,
     );
-    push_version_group_played(qb, user_id);
+    push_version_group_played(qb, user_id, r#"v."PrimaryVersionId""#);
     qb.push(")");
 }
 
 /// The test `playedGroupIds` puts on each version `v` of v12
 /// `BuildLeafIsPlayedFilter`: the user has a played row on the version or on
-/// its primary.
-fn push_version_group_played(qb: &mut QueryBuilder<Sqlite>, user_id: &str) {
+/// its primary, whose id is `primary`.
+fn push_version_group_played(qb: &mut QueryBuilder<'_>, user_id: &str, primary: &str) {
     qb.push(r#"EXISTS (SELECT 1 FROM "UserData" ud WHERE ud."UserId" = "#)
         .push_bind(user_id.to_owned())
-        .push(r#" AND ud."Played" = 1 AND (ud."ItemId" = v."Id" OR ud."ItemId" = v."PrimaryVersionId"))"#);
+        .push(format!(
+            r#" AND ud."Played" = 1 AND (ud."ItemId" = v."Id" OR ud."ItemId" = {primary}))"#
+        ));
 }
 
 /// [`push_leaf_is_played`]'s rule (v12 `BuildLeafIsPlayedFilter`: a played
@@ -3067,7 +3118,7 @@ fn push_version_group_played(qb: &mut QueryBuilder<Sqlite>, user_id: &str) {
 /// of all of them (no caller in the server sorts listed ids by one; for a
 /// client that does, the key builds the lists), keep the list form,
 /// which suits the large result sets they range over.
-fn push_leaf_is_played_per_row(qb: &mut QueryBuilder<Sqlite>, alias: &str, user_id: &str) {
+fn push_leaf_is_played_per_row(qb: &mut QueryBuilder<'_>, alias: &str, user_id: &str) {
     qb.push(format!(
         r#"(EXISTS (SELECT 1 FROM "UserData" ud WHERE ud."ItemId" = {alias}."Id" AND ud."UserId" = "#
     ))
@@ -3075,11 +3126,14 @@ fn push_leaf_is_played_per_row(qb: &mut QueryBuilder<Sqlite>, alias: &str, user_
     .push(format!(
         r#" AND ud."Played" = 1) OR EXISTS (SELECT 1 FROM "BaseItems" v WHERE v."PrimaryVersionId" = {alias}."Id" AND "#
     ));
-    push_version_group_played(qb, user_id);
+    // The primary is named by the outer row's column, which the condition on `v` just before it
+    // makes the same value, for any outer row. Naming that row twice keeps PostgreSQL from
+    // testing every version on the server once instead.
+    push_version_group_played(qb, user_id, &format!(r#"{alias}."Id""#));
     qb.push(format!(
         r#") OR ({alias}."PrimaryVersionId" IS NOT NULL AND EXISTS (SELECT 1 FROM "BaseItems" v WHERE v."PrimaryVersionId" = {alias}."PrimaryVersionId" AND "#
     ));
-    push_version_group_played(qb, user_id);
+    push_version_group_played(qb, user_id, &format!(r#"{alias}."PrimaryVersionId""#));
     qb.push(")))");
 }
 
@@ -3100,26 +3154,27 @@ fn push_leaf_is_played_per_row(qb: &mut QueryBuilder<Sqlite>, alias: &str, user_
 /// for one statement counting both per row.
 /// This rule's own cost on that corpus is unmeasured; the release
 /// measurement reads it.
-pub(crate) fn push_is_played_by(qb: &mut QueryBuilder<Sqlite>, id: &str, user_id: &str) {
+pub(crate) fn push_is_played_by(qb: &mut QueryBuilder<'_>, id: &str, user_id: &str) {
     qb.push(format!(
         r#"(EXISTS (SELECT 1 FROM "UserData" ud WHERE ud."ItemId" = {id} AND ud."UserId" = "#
     ))
     .push_bind(user_id.to_owned())
     // `CROSS JOIN`: the item's few links stay the outer loop, never the
-    // user's played rows.
+    // user's played rows. The user is in the `ON` because PostgreSQL's text
+    // looks a row up by that alone.
+    .push(r#" AND ud."Played" = 1) OR EXISTS (SELECT 1 FROM "LinkedChildren" vl CROSS JOIN "UserData" vu ON vu."ItemId" = vl."ChildId" AND vu."UserId" = "#)
+    .push_bind(user_id.to_owned())
     .push(format!(
-        r#" AND ud."Played" = 1) OR EXISTS (SELECT 1 FROM "LinkedChildren" vl CROSS JOIN "UserData" vu ON vu."ItemId" = vl."ChildId" WHERE vl."ParentId" = {id} AND vl."ChildType" IN ({}, {}) AND vu."UserId" = "#,
+        r#" AND vu."Played" = 1 WHERE vl."ParentId" = {id} AND vl."ChildType" IN ({}, {})))"#,
         i32::from(LinkedChildType::LocalAlternateVersion),
         i32::from(LinkedChildType::LinkedAlternateVersion)
-    ))
-    .push_bind(user_id.to_owned())
-    .push(r#" AND vu."Played" = 1))"#);
+    ));
 }
 
 /// The ids [`push_leaf_is_played`] holds for, as one uncorrelated list: the
 /// user's own played rows, the played groups' primaries, and every version of
 /// those primaries.
-fn push_played_leaf_ids(qb: &mut QueryBuilder<Sqlite>, user_id: &str) {
+fn push_played_leaf_ids(qb: &mut QueryBuilder<'_>, user_id: &str) {
     qb.push(r#"(SELECT ud."ItemId" FROM "UserData" ud WHERE ud."UserId" = "#)
         .push_bind(user_id.to_owned())
         .push(r#" AND ud."Played" = 1 UNION SELECT g."PrimaryVersionId" FROM "#);
@@ -3143,12 +3198,12 @@ fn push_played_leaf_ids(qb: &mut QueryBuilder<Sqlite>, user_id: &str) {
 /// probe, so the planner never starts from every leaf in the library (the
 /// pin [`push_folder_is_resumable`] measures).
 fn push_has_unplayed_leaf(
-    qb: &mut QueryBuilder<Sqlite>,
+    qb: &mut QueryBuilder<'_>,
     alias: &str,
     user_id: &str,
     filter: &InternalItemsQuery,
 ) {
-    let unplayed_leaf = |qb: &mut QueryBuilder<Sqlite>| {
+    let unplayed_leaf = |qb: &mut QueryBuilder<'_>| {
         qb.push(ACCESSIBLE_LEAF);
         append_parental_restrictions(qb, filter, "l");
         qb.push(" AND NOT ");
@@ -3181,7 +3236,7 @@ fn push_has_unplayed_leaf(
 /// uncorrelated `SELECT` so SQLite materializes the user's list once and
 /// drives the outer query through the `BaseItems` primary key — the IN form
 /// [`push_user_data_exists`] measures at 105× the correlated `EXISTS`.
-fn push_in_progress_ids(qb: &mut QueryBuilder<Sqlite>, uid: &str) {
+fn push_in_progress_ids(qb: &mut QueryBuilder<'_>, uid: &str) {
     qb.push(r#"(SELECT ud."ItemId" FROM "UserData" ud WHERE ud."UserId" = "#)
         .push_bind(uid.to_owned())
         .push(r#" AND ud."PlaybackPositionTicks" > 0)"#);
@@ -3195,14 +3250,20 @@ fn push_in_progress_ids(qb: &mut QueryBuilder<Sqlite>, uid: &str) {
 /// folder's kind). Read from the user's history and, for the played version
 /// groups, the alternate versions ([`push_played_groups`]), so it never walks
 /// the library's items.
-fn push_resume_candidates(qb: &mut QueryBuilder<Sqlite>, uid: &str) {
-    qb.push(r#"(SELECT ip."ItemId" FROM "#);
+///
+/// `DISTINCT` over `UNION ALL`, not `UNION`: SQLite 3.54 runs every
+/// `UNION` as a merge that sorts each arm with its duplicates, here every
+/// parent of every leaf, where `DISTINCT` drops a duplicate as it is read
+/// (for a 4,889-row history the statement takes 2.6 ms with `UNION`, 2.2 with
+/// `DISTINCT`).
+fn push_resume_candidates(qb: &mut QueryBuilder<'_>, uid: &str) {
+    qb.push(r#"(SELECT DISTINCT "ItemId" FROM (SELECT ip."ItemId" FROM "#);
     push_in_progress_ids(qb, uid);
-    qb.push(r#" ip UNION SELECT a."ParentItemId" FROM "#);
+    qb.push(r#" ip UNION ALL SELECT a."ParentItemId" FROM "#);
     push_in_progress_ids(qb, uid);
-    qb.push(r#" ip CROSS JOIN "AncestorIds" a ON a."ItemId" = ip."ItemId" UNION SELECT a."ParentItemId" FROM "#);
+    qb.push(r#" ip CROSS JOIN "AncestorIds" a ON a."ItemId" = ip."ItemId" UNION ALL SELECT a."ParentItemId" FROM "#);
     push_played_leaf_ids(qb, uid);
-    qb.push(r#" pl CROSS JOIN "AncestorIds" a ON a."ItemId" = pl."ItemId")"#);
+    qb.push(r#" pl CROSS JOIN "AncestorIds" a ON a."ItemId" = pl."ItemId") listed)"#);
 }
 
 /// `DescendantQueryHelper.IsCountableLeaf` (v12 `DescendantQueryHelper.cs:21-22`):
@@ -3237,7 +3298,7 @@ const ACCESSIBLE_LEAF: &str = r#"l."IsFolder" = 0 AND l."IsVirtualItem" = 0
 /// (`_resumableFolderKinds`), and neither has linked children — the arm can
 /// never match for them.
 fn push_folders_with_leaf(
-    qb: &mut QueryBuilder<Sqlite>,
+    qb: &mut QueryBuilder<'_>,
     uid: &str,
     leaf_set: &str,
     ud_cond: &str,
@@ -3265,7 +3326,7 @@ fn push_folders_with_leaf(
 /// in-progress check ([`COUNTABLE_LEAF`], `includeOwnedItems: true`); towards
 /// the played/unplayed one ([`ACCESSIBLE_LEAF`]) only a version whose primary
 /// is not in its library does.
-fn push_folder_is_resumable(qb: &mut QueryBuilder<Sqlite>, uid: &str, filter: &InternalItemsQuery) {
+fn push_folder_is_resumable(qb: &mut QueryBuilder<'_>, uid: &str, filter: &InternalItemsQuery) {
     // `_resumableFolderKinds` (v12 `BaseItemRepository.cs:66-72`): "the only
     // folder kinds whose children form a single viewing sequence, so playback
     // progress on a child rolls up to them".
@@ -3345,7 +3406,7 @@ fn push_folder_is_resumable(qb: &mut QueryBuilder<Sqlite>, uid: &str, filter: &I
 /// dedupe term needs none: its other disjuncts are not indexable, so it can
 /// never become an index OR.
 fn push_resumable_predicate(
-    qb: &mut QueryBuilder<Sqlite>,
+    qb: &mut QueryBuilder<'_>,
     uid: &str,
     want: bool,
     filter: &InternalItemsQuery,
@@ -3379,7 +3440,7 @@ fn push_resumable_predicate(
         push_in_progress_ids(qb, uid);
         qb.push(r#" AND COALESCE(s."PrimaryVersionId", s."Id") = COALESCE(bi."PrimaryVersionId", bi."Id")"#);
         // `inProgress.Where(u => u.ItemId == <alias>.Id).Max(u => u.LastPlayedDate)`.
-        let push_max_played = |qb: &mut QueryBuilder<Sqlite>, alias: &str| {
+        let push_max_played = |qb: &mut QueryBuilder<'_>, alias: &str| {
             qb.push(format!(
                 r#"(SELECT MAX(pu."LastPlayedDate") FROM "UserData" pu
                     WHERE pu."ItemId" = {alias}."Id" AND pu."UserId" = "#
@@ -3419,7 +3480,7 @@ fn push_resumable_predicate(
 /// Appends `AND [NOT] EXISTS (SELECT 1 FROM UserData ud WHERE ud.ItemId = bi.Id
 /// AND ud.UserId = <uid> AND <cond>)`.
 pub(crate) fn push_user_data_exists(
-    qb: &mut QueryBuilder<Sqlite>,
+    qb: &mut QueryBuilder<'_>,
     user_id: &str,
     cond: &str,
     want: bool,
@@ -3459,8 +3520,8 @@ pub(crate) fn push_user_data_exists(
 /// credits row by row; a movie recommendation's "directed by" statement on a
 /// 3,000-movie library, measured alone, took about 9 ms against 0.6 ms
 /// (gl-1945).
-fn append_people_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
-    let push_person_types = |qb: &mut QueryBuilder<Sqlite>| {
+fn append_people_predicates(qb: &mut QueryBuilder<'_>, filter: &InternalItemsQuery) {
+    let push_person_types = |qb: &mut QueryBuilder<'_>| {
         if !filter.person_types.is_empty() {
             qb.push(" AND ");
             push_in_list(qb, r#"pp."PersonType""#, &filter.person_types);
@@ -3508,7 +3569,7 @@ fn append_people_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItem
 /// Each is an `EXISTS`/`NOT EXISTS` over `ItemValuesMap ⨝ ItemValues` filtered by
 /// the value `Type` discriminant (mirrors the C# `e.ItemValues!.Any(…)`).
 fn append_item_value_predicates(
-    qb: &mut QueryBuilder<Sqlite>,
+    qb: &mut QueryBuilder<'_>,
     filter: &InternalItemsQuery,
     tags: &[String],
     exclude_tags: &[String],
@@ -3581,7 +3642,7 @@ fn append_item_value_predicates(
 /// Appends an `EXISTS`/`NOT EXISTS` over the item's `ItemValues` of the given
 /// discriminant types whose `CleanValue` is in `clean_values`.
 fn push_item_value_exists(
-    qb: &mut QueryBuilder<Sqlite>,
+    qb: &mut QueryBuilder<'_>,
     types: &[ItemValueType],
     clean_values: &[String],
     want: bool,
@@ -3606,7 +3667,7 @@ fn push_item_value_exists(
 /// Port of C# `WhereReferencedItem` — the by-id form resolves the referenced
 /// items' `CleanName` via a sub-select rather than binding the names directly.
 fn push_referenced_item(
-    qb: &mut QueryBuilder<Sqlite>,
+    qb: &mut QueryBuilder<'_>,
     types: &[ItemValueType],
     ids: &[Uuid],
     exclude: bool,
@@ -3627,7 +3688,7 @@ fn push_referenced_item(
 
 /// Appends the `IsDead*` by-name predicate: the by-name item's `Name` no longer
 /// appears as any `ItemValues` value of the given types.
-fn append_is_dead_item_value(qb: &mut QueryBuilder<Sqlite>, types: &[ItemValueType]) {
+fn append_is_dead_item_value(qb: &mut QueryBuilder<'_>, types: &[ItemValueType]) {
     qb.push(r#" AND NOT EXISTS (SELECT 1 FROM "ItemValues" iv WHERE iv."Value" = bi."Name" AND "#);
     push_in_list(qb, r#"iv."Type""#, &item_value_type_ints(types));
     qb.push(")");
@@ -3635,7 +3696,7 @@ fn append_is_dead_item_value(qb: &mut QueryBuilder<Sqlite>, types: &[ItemValueTy
 
 /// Appends provider-id presence predicates (`HasImdbId` / `HasTmdbId` /
 /// `HasTvdbId`) as `EXISTS` over `BaseItemProviders`.
-fn append_provider_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
+fn append_provider_predicates(qb: &mut QueryBuilder<'_>, filter: &InternalItemsQuery) {
     for (flag, provider) in [
         (filter.has_imdb_id, "imdb"),
         (filter.has_tmdb_id, "tmdb"),
@@ -3704,7 +3765,7 @@ fn append_provider_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalIt
 /// as EF's ordinal comparison does. No pairs push nothing. The pairs are
 /// sorted so a map's iteration order never changes the statement.
 fn push_provider_match<'a>(
-    qb: &mut QueryBuilder<Sqlite>,
+    qb: &mut QueryBuilder<'_>,
     pairs: impl Iterator<Item = (&'a str, &'a str)>,
     invert: bool,
 ) {
@@ -3768,11 +3829,7 @@ fn item_by_name_types_in_query(filter: &InternalItemsQuery) -> Vec<String> {
 /// user's libraries and satisfies their parental restrictions
 /// (`ApplyItemByNameAccessFiltering`). Skipped when nothing is hidden from the
 /// user, as upstream gates it on `UserHasContentRestrictions`.
-fn append_by_name_access(
-    qb: &mut QueryBuilder<Sqlite>,
-    filter: &InternalItemsQuery,
-    kinds: &[String],
-) {
+fn append_by_name_access(qb: &mut QueryBuilder<'_>, filter: &InternalItemsQuery, kinds: &[String]) {
     if !filter.user_has_content_restrictions {
         return;
     }
@@ -3857,7 +3914,7 @@ pub(crate) fn restricts_by_name_rows(access: &InternalItemsQuery) -> bool {
 /// `AncestorIds` is an `EXISTS` over the `AncestorIds` closure table; top-parent
 /// is a direct `TopParentId` in-list, widened for the by-name types when the
 /// caller asked for them.
-fn append_ancestor_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
+fn append_ancestor_predicates(qb: &mut QueryBuilder<'_>, filter: &InternalItemsQuery) {
     if !filter.top_parent_ids.is_empty() {
         // C# `BaseItemRepository.TranslateQuery`
         // (v10.11.8 `Jellyfin.Server.Implementations/Item/BaseItemRepository.cs`):
@@ -3925,10 +3982,10 @@ fn append_ancestor_predicates(qb: &mut QueryBuilder<Sqlite>, filter: &InternalIt
 /// other prefix, `3` a match found anywhere else (including one that only hit
 /// `OriginalTitle`). `substr(…) = ?` is the `StartsWith` translation: it needs
 /// no `LIKE` escaping, so a term carrying `%`/`_` still ranks literally.
-fn push_search_relevance(qb: &mut QueryBuilder<Sqlite>, term: &str) {
+fn push_search_relevance(qb: &mut QueryBuilder<'_>, term: &str) {
     let clean = get_clean_value(term);
     let with_space = format!("{clean} ");
-    let clean_len = i64::try_from(clean.chars().count()).unwrap_or(i64::MAX);
+    let clean_len = i32::try_from(clean.chars().count()).unwrap_or(i32::MAX);
     let space_len = clean_len.saturating_add(1);
 
     qb.push(r#"CASE WHEN bi."CleanName" = "#)
@@ -4034,7 +4091,7 @@ fn orders_by_sort_name_column(by: ItemSortBy, filter: &InternalItemsQuery) -> bo
 /// which had made an explicit `sortBy` inert among equal-relevance hits.)
 /// Ranking in SQL rather than after the fact is what makes the `LIMIT` keep
 /// the *best* matches instead of the alphabetically first ones.
-pub(crate) fn append_order_by(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
+pub(crate) fn append_order_by(qb: &mut QueryBuilder<'_>, filter: &InternalItemsQuery) {
     let ordered: Vec<&(ItemSortBy, SortOrder)> = filter
         .order_by
         .iter()
@@ -4137,7 +4194,7 @@ pub(crate) fn append_order_by(qb: &mut QueryBuilder<Sqlite>, filter: &InternalIt
 /// pushed any separator the first key needs. `pin_leading_term` prefixes the
 /// first key with [`SORT_PLAN_PIN`].
 fn push_caller_keys(
-    qb: &mut QueryBuilder<Sqlite>,
+    qb: &mut QueryBuilder<'_>,
     ordered: &[&(ItemSortBy, SortOrder)],
     filter: &InternalItemsQuery,
     pin_leading_term: bool,
@@ -4193,7 +4250,7 @@ fn push_caller_keys(
 /// co-routine inside the correlated look-up); the `EXPLAIN QUERY PLAN` test in
 /// `tests/item_repository.rs` holds that plan. The series key columns lead
 /// with `Type` in every index, so a per-series lookup could not seek them.
-fn push_series_date_played(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
+fn push_series_date_played(qb: &mut QueryBuilder<'_>, filter: &InternalItemsQuery) {
     qb.push(
         r#"(WITH series_plays AS MATERIALIZED (
             SELECT ep."SeriesPresentationUniqueKey" AS "SeriesKey",
@@ -4220,11 +4277,7 @@ fn push_series_date_played(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItems
 /// `UserData`-backed cases; `DatePlayed` reads every user's rows when there is
 /// none), and the played keys are [`push_is_played`]; everything else is a
 /// plain column.
-fn push_order_expression(
-    qb: &mut QueryBuilder<Sqlite>,
-    by: ItemSortBy,
-    filter: &InternalItemsQuery,
-) {
+fn push_order_expression(qb: &mut QueryBuilder<'_>, by: ItemSortBy, filter: &InternalItemsQuery) {
     // `SeriesDatePlayed` keys on every user's plays when there is no user
     // (`OrderMapper.cs:84-87`), so it is not one of the keys below.
     if by == ItemSortBy::SeriesDatePlayed {
@@ -4251,7 +4304,7 @@ fn push_order_expression(
     // `IX_UserData_UserId` and walks the user's rows per candidate again
     // (300 ms).
     if by == ItemSortBy::DatePlayed {
-        let push_user = |qb: &mut QueryBuilder<Sqlite>| {
+        let push_user = |qb: &mut QueryBuilder<'_>| {
             if let Some(user_id) = filter.user_id() {
                 qb.push(r#" AND oud."UserId" = "#)
                     .push_bind(guid_to_db(user_id));
@@ -4399,7 +4452,7 @@ fn order_column(by: ItemSortBy, _has_user: bool) -> &'static str {
 /// ordered walk), and the planner reads no bound value (`ferrofin_db`'s
 /// `sqlite_plans`, which has the numbers). The offset plans nothing and
 /// stays bound.
-fn append_paging(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
+fn append_paging(qb: &mut QueryBuilder<'_>, filter: &InternalItemsQuery) {
     if let Some(limit) = filter.limit {
         qb.push(" LIMIT ").push(limit);
         let offset = filter.start_index.unwrap_or(0);
@@ -4417,13 +4470,15 @@ fn append_paging(qb: &mut QueryBuilder<Sqlite>, filter: &InternalItemsQuery) {
 /// empty set, matches nothing). The binds are padded to a power of two
 /// ([`ferrofin_db::padded_in_list`]), so a list's text is one of a few lengths.
 /// A list that would take the statement past [`MAX_LIST_BINDS`] binds one JSON
-/// array instead (`IN (SELECT value FROM json_each(?))`), still read by key.
+/// array instead (`IN (SELECT value FROM json_each(?))`), still read by key:
+/// texts, or whole numbers ([`JSON_NUMBERS_IN_LIST`]), which is all that callers
+/// have.
 ///
 /// Values are cloned into the builder, so the source slice need not outlive it;
-/// the cloned owned values (`String`/`i64`/`bool`) satisfy the `'a` encode bound.
-pub(crate) fn push_in_list<'a, T>(qb: &mut QueryBuilder<Sqlite>, column: &str, values: &[T])
+/// the cloned owned values (`String`/`i64`) satisfy the `'q` bound.
+pub(crate) fn push_in_list<'q, T>(qb: &mut QueryBuilder<'q>, column: &str, values: &[T])
 where
-    T: sqlx::Type<Sqlite> + sqlx::Encode<'a, Sqlite> + serde::Serialize + Clone + 'a,
+    T: Bind<'q> + serde::Serialize + Clone,
 {
     if values.is_empty() {
         qb.push("1 = 0");
@@ -4435,10 +4490,12 @@ where
     if bind_count(qb) + padded.len() > MAX_LIST_BINDS
         && let Ok(json) = serde_json::to_string(values)
     {
-        qb.push(column)
-            .push(JSON_IN_LIST)
-            .push_bind(json)
-            .push("))");
+        let list = if json.starts_with("[\"") {
+            JSON_IN_LIST
+        } else {
+            JSON_NUMBERS_IN_LIST
+        };
+        qb.push(column).push(list).push_bind(json).push("))");
         return;
     }
     qb.push(column).push(" IN (");
@@ -4475,9 +4532,10 @@ pub(crate) fn non_blank(value: Option<&String>) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::{
-        QueryShape, build_latest_music_albums_query, build_latest_tv_episodes_query,
-        build_latest_tv_series_query, build_query,
+        QueryShape, build_latest_movies_query, build_latest_music_albums_query,
+        build_latest_tv_episodes_query, build_latest_tv_series_query, build_query,
     };
+    use ferrofin_db::sql::{self, QueryBuilder};
     use ferrofin_model::data::BaseItemKind;
     use ferrofin_model::dto::SortOrder;
     use ferrofin_model::live_tv::ItemSortBy;
@@ -4493,11 +4551,10 @@ mod tests {
     #[case(4, "c IN (?, ?, ?, ?)")]
     #[case(5, "c IN (?, ?, ?, ?, ?, ?, ?, ?)")]
     fn an_in_list_is_padded_to_a_power_of_two(#[case] count: i64, #[case] sql: &str) {
-        use sqlx::{QueryBuilder, Sqlite};
         let values: Vec<i64> = (0..count).collect();
-        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("");
+        let mut qb = QueryBuilder::new("");
         super::push_in_list(&mut qb, "c", &values);
-        assert_eq!(qb.sql().as_str(), sql);
+        assert_eq!(qb.sql(), sql);
     }
 
     /// `push_access_filter`'s text: no library term for an empty scope, a
@@ -4506,11 +4563,10 @@ mod tests {
     #[test]
     fn the_access_filter_text_follows_its_scope_and_term() {
         use super::{TopParentTerm, push_access_filter};
-        use sqlx::{QueryBuilder, Sqlite};
         let text = |filter: &InternalItemsQuery, top_parents: &[uuid::Uuid], term| {
-            let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new("");
+            let mut qb = QueryBuilder::new("");
             push_access_filter(&mut qb, filter, top_parents, term);
-            qb.sql().as_str().to_owned()
+            qb.sql().to_owned()
         };
         let plain = InternalItemsQuery::default();
         let one = [uuid::Uuid::from_u128(1)];
@@ -4542,14 +4598,13 @@ mod tests {
     /// whole cost.
     #[tokio::test]
     async fn the_dead_by_name_selections_seek_the_values_by_type_and_value() {
-        use sqlx::{Execute, Row};
         let db = crate::test_support::test_db().await;
         for filter in crate::library_scan::dead_by_name_queries() {
-            let mut builder = build_query(&filter, QueryShape::IdsOnly);
-            let mut query = builder.build();
-            let args = query.take_arguments().expect("arguments").expect("binds");
-            let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-            let plan: Vec<String> = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+            let builder = build_query(&filter, QueryShape::IdsOnly);
+            let (sql, args) = builder.build().into_parts();
+            let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+            let plan: Vec<String> = QueryBuilder::with_arguments(sql, args)
+                .build()
                 .fetch_all(db.pool())
                 .await
                 .expect("explain query plan")
@@ -4572,18 +4627,17 @@ mod tests {
     /// planner could not tell that the index holds the rows.
     #[tokio::test]
     async fn a_locked_filter_seeks_the_partial_index() {
-        use sqlx::{Execute, Row};
         let db = crate::test_support::test_db().await;
         let filter = InternalItemsQuery {
             is_locked: Some(true),
             limit: Some(50),
             ..InternalItemsQuery::default()
         };
-        let mut builder = build_query(&filter, QueryShape::FullRows);
-        let mut query = builder.build();
-        let args = query.take_arguments().expect("arguments").expect("binds");
-        let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-        let plan: Vec<String> = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+        let builder = build_query(&filter, QueryShape::FullRows);
+        let (sql, args) = builder.build().into_parts();
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        let plan: Vec<String> = QueryBuilder::with_arguments(sql, args)
+            .build()
             .fetch_all(db.pool())
             .await
             .expect("explain query plan")
@@ -4609,8 +4663,7 @@ mod tests {
             },
             QueryShape::FullRows,
         )
-        .into_sql()
-        .as_str()
+        .sql()
         .to_owned();
         assert!(
             sql.ends_with(&format!(" LIMIT 50 OFFSET ?{}", super::KEYS_PAGE)),
@@ -4636,8 +4689,7 @@ mod tests {
                 },
                 QueryShape::FullRows,
             )
-            .into_sql()
-            .as_str()
+            .sql()
             .to_owned();
             assert!(sql.starts_with("SELECT bi.* FROM \"BaseItems\""), "{sql}");
             assert!(!sql.contains(super::KEYS_PAGE), "{sql}");
@@ -4657,22 +4709,19 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)] // the matrix of page shapes
     async fn a_keys_page_keeps_the_page_loop() {
-        use sqlx::{Execute, Row};
         let db = crate::test_support::test_db().await;
         let user = std::sync::Arc::new(
             crate::test_support::seed_user_with_defaults(&db, uuid::Uuid::from_u128(0x2152)).await,
         );
         let plan = async |sql: String, args| -> Vec<String> {
-            sqlx::query_with(
-                sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")),
-                args,
-            )
-            .fetch_all(db.pool())
-            .await
-            .unwrap_or_else(|e| panic!("{e}: {sql}"))
-            .iter()
-            .map(|row| row.get::<String, _>("detail"))
-            .collect()
+            QueryBuilder::with_arguments(format!("EXPLAIN QUERY PLAN {sql}"), args)
+                .build()
+                .fetch_all(db.pool())
+                .await
+                .unwrap_or_else(|e| panic!("{e}: {sql}"))
+                .iter()
+                .map(|row| row.get::<String, _>("detail"))
+                .collect()
         };
         let (asc, desc) = (SortOrder::Ascending, SortOrder::Descending);
         let orders: Vec<Vec<(ItemSortBy, SortOrder)>> = vec![
@@ -4814,10 +4863,9 @@ mod tests {
         }
         let mut pages = 0;
         for (shape, filter) in shapes {
-            let mut page = build_query(&filter, QueryShape::FullRows);
-            let mut page = page.build();
-            let args = page.take_arguments().expect("arguments").expect("binds");
-            let text = page.sql().as_str().to_owned();
+            let page = build_query(&filter, QueryShape::FullRows);
+            let (text, args) = page.build().into_parts();
+            let text = text.as_str().to_owned();
             let grouped = super::group_by_presentation_unique_key(&filter);
             assert_eq!(
                 text.contains(super::KEYS_PAGE),
@@ -4829,12 +4877,10 @@ mod tests {
             }
             pages += 1;
             let keys = plan(text, args).await;
-            let mut today = build_query(&filter, QueryShape::IdsOnly);
-            let mut today = today.build();
-            let args = today.take_arguments().expect("arguments").expect("binds");
+            let today = build_query(&filter, QueryShape::IdsOnly);
+            let (today, args) = today.build().into_parts();
             let today_text =
                 today
-                    .sql()
                     .as_str()
                     .replacen(r#"SELECT bi."Id" FROM"#, "SELECT bi.* FROM", 1);
             let mut expected = vec!["CO-ROUTINE page_rowids".to_owned()];
@@ -4846,7 +4892,7 @@ mod tests {
         // 17,248 shapes less the grouped ones.
         assert_eq!(pages, 11_088);
         let columns: i64 =
-            sqlx::query_scalar(r"SELECT COUNT(*) FROM pragma_table_info('BaseItems')")
+            sql::query_scalar(r"SELECT COUNT(*) FROM pragma_table_info('BaseItems')")
                 .fetch_one(db.pool())
                 .await
                 .expect("columns");
@@ -4870,7 +4916,6 @@ mod tests {
     #[tokio::test]
     async fn latest_movies_rows_seek_the_libraries(#[case] without_series: bool) {
         use ferrofin_model::data::MediaType;
-        use sqlx::{Execute, Row};
         let db = crate::test_support::test_db().await;
         let user = crate::test_support::seed_user(&db, uuid::Uuid::from_u128(0x8690)).await;
         let filter = InternalItemsQuery {
@@ -4883,11 +4928,11 @@ mod tests {
             limit: Some(20),
             ..InternalItemsQuery::default()
         };
-        let mut builder = super::build_latest_movies_query(&filter, without_series);
-        let mut query = builder.build();
-        let args = query.take_arguments().expect("arguments").expect("binds");
-        let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-        let plan: Vec<String> = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+        let builder = super::build_latest_movies_query(&filter, without_series);
+        let (sql, args) = builder.build().into_parts();
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        let plan: Vec<String> = QueryBuilder::with_arguments(sql, args)
+            .build()
             .fetch_all(db.pool())
             .await
             .expect("explain query plan")
@@ -4934,7 +4979,6 @@ mod tests {
     /// predicate, which a `GET /Items` search runs when they find none.
     #[tokio::test]
     async fn a_search_probes_type_and_library_not_the_virtual_item_index() {
-        use sqlx::{Execute, Row};
         let db = crate::test_support::test_db().await;
         let filter = InternalItemsQuery {
             search_term: Some("crimson".to_owned()),
@@ -4949,11 +4993,11 @@ mod tests {
             limit: Some(800),
             ..InternalItemsQuery::default()
         };
-        let mut builder = super::build_query(&filter, super::QueryShape::FullRows);
-        let mut query = builder.build();
-        let args = query.take_arguments().expect("arguments").expect("binds");
-        let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-        let plan: Vec<String> = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+        let builder = super::build_query(&filter, super::QueryShape::FullRows);
+        let (sql, args) = builder.build().into_parts();
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        let plan: Vec<String> = QueryBuilder::with_arguments(sql, args)
+            .build()
             .fetch_all(db.pool())
             .await
             .expect("explain query plan")
@@ -4976,8 +5020,8 @@ mod tests {
             search_term: None,
             ..filter
         };
-        let sql = super::build_query(&browse, super::QueryShape::FullRows).into_sql();
-        let sql = sql.as_str();
+        let built = super::build_query(&browse, super::QueryShape::FullRows);
+        let sql = built.sql();
         assert!(
             sql.contains(r#" AND bi."IsVirtualItem" = "#)
                 && !sql.contains(r#"+bi."IsVirtualItem""#),
@@ -5019,7 +5063,6 @@ mod tests {
         #[case] filter: InternalItemsQuery,
         #[case] seek: &str,
     ) {
-        use sqlx::{Execute, Row};
         let id = uuid::Uuid::from_u128;
         let db = crate::test_support::test_db().await;
         let user = crate::test_support::seed_user_with_defaults(&db, id(0x71D1)).await;
@@ -5032,16 +5075,16 @@ mod tests {
             limit: Some(100),
             ..filter
         };
-        let mut builder = build_query(&filter, QueryShape::FullRows);
-        let mut query = builder.build();
-        let args = query.take_arguments().expect("arguments").expect("binds");
-        let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-        let plan: Vec<String> = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+        let builder = build_query(&filter, QueryShape::FullRows);
+        let (sql, args) = builder.build().into_parts();
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        let plan: Vec<String> = QueryBuilder::with_arguments(sql, args)
+            .build()
             .fetch_all(db.pool())
             .await
             .expect("explain query plan")
             .iter()
-            .map(|row| row.get("detail"))
+            .map(|row| row.get::<String, _>("detail"))
             .collect();
         assert!(
             plan.iter()
@@ -5050,23 +5093,73 @@ mod tests {
         );
     }
 
+    /// The `+` that keeps PostgreSQL from its index for a term of two letters
+    /// ([`super::trigram_pin`]) changes no plan of SQLite.
+    #[tokio::test]
+    async fn a_short_term_is_searched_by_the_plan_of_a_long_one() {
+        let db = crate::test_support::test_db().await;
+        let mut plans = Vec::new();
+        for (term, pinned) in [("crimson", false), ("cr", true)] {
+            let provider = ferrofin_traits::library::SearchProviderQuery {
+                search_term: term.to_owned(),
+                include_item_types: vec![BaseItemKind::Movie],
+                ..Default::default()
+            };
+            let browse = InternalItemsQuery {
+                include_item_types: vec![BaseItemKind::Movie],
+                top_parent_ids: vec![uuid::Uuid::from_u128(0x8691)],
+                ..InternalItemsQuery::default()
+            };
+            let searched = InternalItemsQuery {
+                search_term: Some(term.to_owned()),
+                ..browse.clone()
+            };
+            let named = InternalItemsQuery {
+                name_contains: Some(term.to_owned()),
+                ..browse.clone()
+            };
+            let mut steps = Vec::new();
+            for query in [
+                super::build_search_provider_query(&provider, term, Some(&browse), 100),
+                super::build_query(&searched, super::QueryShape::FullRows),
+                super::build_query(&named, super::QueryShape::FullRows),
+            ] {
+                let sql = query.sql().to_owned();
+                assert_eq!(sql.contains(r#"(+bi."CleanName" LIKE"#), pinned, "{sql}");
+                let explain = format!("EXPLAIN QUERY PLAN {sql}");
+                let (_, args) = query.build().into_parts();
+                let rows = QueryBuilder::with_arguments(explain, args)
+                    .build()
+                    .fetch_all(db.pool())
+                    .await
+                    .expect("explain query plan");
+                steps.push(
+                    rows.iter()
+                        .map(|row| row.get::<String, _>("detail"))
+                        .collect::<Vec<_>>(),
+                );
+            }
+            plans.push(steps);
+        }
+        assert_eq!(plans[0], plans[1]);
+    }
+
     /// The search provider's statement for `query` in `access`' scope, explained.
     async fn provider_plan(
         query: &ferrofin_traits::library::SearchProviderQuery,
         access: &InternalItemsQuery,
     ) -> Vec<String> {
-        use sqlx::{Execute, Row};
         let db = crate::test_support::test_db().await;
-        let mut builder = super::build_search_provider_query(
+        let builder = super::build_search_provider_query(
             query,
             "crimson",
             Some(access),
             super::DEFAULT_SEARCH_LIMIT,
         );
-        let mut built = builder.build();
-        let args = built.take_arguments().expect("arguments").expect("binds");
-        let sql = format!("EXPLAIN QUERY PLAN {}", built.sql().as_str());
-        sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+        let (sql, args) = builder.build().into_parts();
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        QueryBuilder::with_arguments(sql, args)
+            .build()
             .fetch_all(db.pool())
             .await
             .expect("explain query plan")
@@ -5180,6 +5273,80 @@ mod tests {
         assert!(!plan.iter().any(|d| d.starts_with("SCAN bi")), "{plan:#?}");
     }
 
+    mod postgres {
+        use ferrofin_db::test_support::postgres::TestServer;
+
+        use super::*;
+
+        /// PostgreSQL finds a term through its index of the names, but reads the items
+        /// for a term, or a sort name made of it, without three letters in a row.
+        #[tokio::test]
+        async fn a_search_reads_the_index_of_the_names() {
+            let Some(server) = TestServer::from_env() else {
+                return;
+            };
+            let database = server.migrated().await;
+            database
+                .execute(
+                    r#"INSERT INTO "BaseItems" ("Id", "Type", "Name", "CleanName", "SortName", "TopParentId",
+                           "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem")
+                       SELECT gen_random_uuid()::text, 'MediaBrowser.Controller.Entities.Movies.Movie', md5(n::text),
+                           md5(n::text), md5(n::text), 'library', false, false, false, true, false, false, false
+                       FROM generate_series(1, 5000) AS n;
+                       ANALYZE "BaseItems""#,
+                )
+                .await;
+            database
+                .open()
+                .await
+                .build_search_index()
+                .await
+                .expect("the index");
+            for (term, by_index) in [
+                ("crimson", true),
+                ("élodie", true),
+                ("a crimson b", true),
+                ("cr", false),
+                ("é", false),
+                ("%_", false),
+                ("the cr", false),
+            ] {
+                let provider = ferrofin_traits::library::SearchProviderQuery {
+                    search_term: term.to_owned(),
+                    include_item_types: vec![BaseItemKind::Movie],
+                    ..Default::default()
+                };
+                let searched = InternalItemsQuery {
+                    search_term: Some(term.to_owned()),
+                    ..InternalItemsQuery::default()
+                };
+                let named = InternalItemsQuery {
+                    name_contains: Some(term.to_owned()),
+                    ..InternalItemsQuery::default()
+                };
+                for (statement, query) in [
+                    (
+                        "provider",
+                        super::super::build_search_provider_query(&provider, term, None, 100),
+                    ),
+                    ("searchTerm", build_query(&searched, QueryShape::FullRows)),
+                    ("nameContains", build_query(&named, QueryShape::FullRows)),
+                ] {
+                    // Only a provider's search has a sort name.
+                    let by_index = by_index || (term == "the cr" && statement != "provider");
+                    let plan = database.plan(query.sql()).await;
+                    assert_eq!(
+                        plan.contains(
+                            "Bitmap Index Scan on \"FerrofinIX_BaseItems_Search_Trigram\""
+                        ),
+                        by_index,
+                        "{statement} of {term:?}: {plan}"
+                    );
+                }
+            }
+        }
+    }
+
     /// The candidates of a search are read back by id, whatever its scope and
     /// filters: neither its library's top parents (gl-2252) nor the media type
     /// jellyfin-web's videos search names (gl-2240) may drive the read, which
@@ -5194,7 +5361,6 @@ mod tests {
         #[values(&[], &[ferrofin_model::data::MediaType::Video])]
         media_types: &[ferrofin_model::data::MediaType],
     ) {
-        use sqlx::{Execute, Row};
         let id = uuid::Uuid::from_u128;
         let db = crate::test_support::test_db().await;
         let user = crate::test_support::seed_user_with_defaults(&db, id(0x71D1)).await;
@@ -5212,11 +5378,11 @@ mod tests {
             recursive: true,
             ..InternalItemsQuery::default()
         };
-        let mut builder = build_query(&filter, QueryShape::FullRows);
-        let mut query = builder.build();
-        let args = query.take_arguments().expect("arguments").expect("binds");
-        let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-        let plan: Vec<String> = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+        let builder = build_query(&filter, QueryShape::FullRows);
+        let (sql, args) = builder.build().into_parts();
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        let plan: Vec<String> = QueryBuilder::with_arguments(sql, args)
+            .build()
             .fetch_all(db.pool())
             .await
             .expect("explain query plan")
@@ -5235,7 +5401,10 @@ mod tests {
             user: None,
             ..filter
         };
-        let sql = build_query(&ungrouped, QueryShape::FullRows).into_sql();
+        let sql = build_query(&ungrouped, QueryShape::FullRows)
+            .build()
+            .into_parts()
+            .0;
         assert!(!sql.as_str().contains(r#"+bi."MediaType""#), "{sql:?}");
     }
 
@@ -5252,16 +5421,10 @@ mod tests {
         #[case] provider_search: bool,
         #[case] arm: bool,
     ) {
-        let mut qb =
-            sqlx::QueryBuilder::<sqlx::Sqlite>::new("SELECT 1 FROM \"BaseItems\" bi WHERE 1");
+        let mut qb = QueryBuilder::new("SELECT 1 FROM \"BaseItems\" bi WHERE 1");
         super::push_search_term(&mut qb, term, provider_search);
-        let sql = qb.into_sql();
-        assert_eq!(
-            sql.as_str().contains(r#"bi."SortName" LIKE"#),
-            arm,
-            "{}",
-            sql.as_str()
-        );
+        let sql = qb.sql();
+        assert_eq!(sql.contains(r#"bi."SortName" LIKE"#), arm, "{sql}");
     }
 
     /// The `ItemValues` sort keys (`OrderMapper`'s `Artist`, `AlbumArtist`,
@@ -5277,18 +5440,17 @@ mod tests {
     #[case(ItemSortBy::Studio)]
     #[tokio::test]
     async fn item_value_sort_keys_read_each_rows_own_values(#[case] by: ItemSortBy) {
-        use sqlx::{Execute, Row};
         let db = crate::test_support::test_db().await;
         let filter = InternalItemsQuery {
             order_by: vec![(by, SortOrder::Ascending)],
             limit: Some(20),
             ..InternalItemsQuery::default()
         };
-        let mut builder = build_query(&filter, QueryShape::FullRows);
-        let mut query = builder.build();
-        let args = query.take_arguments().expect("arguments").expect("binds");
-        let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-        let plan: Vec<String> = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+        let builder = build_query(&filter, QueryShape::FullRows);
+        let (sql, args) = builder.build().into_parts();
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        let plan: Vec<String> = QueryBuilder::with_arguments(sql, args)
+            .build()
             .fetch_all(db.pool())
             .await
             .expect("explain query plan")
@@ -5319,7 +5481,6 @@ mod tests {
     #[case::without_a_user(false)]
     #[tokio::test]
     async fn date_played_seeks_each_arm_by_item(#[case] with_user: bool) {
-        use sqlx::{Execute, Row};
         let db = crate::test_support::test_db().await;
         let user = if with_user {
             let id = uuid::Uuid::from_u128(0x5521);
@@ -5334,13 +5495,13 @@ mod tests {
             limit: Some(20),
             ..InternalItemsQuery::default()
         };
-        let mut builder = build_query(&filter, QueryShape::FullRows);
-        let mut query = builder.build();
-        let args = query.take_arguments().expect("arguments").expect("binds");
-        let text = query.sql().as_str().to_owned();
+        let builder = build_query(&filter, QueryShape::FullRows);
+        let text = builder.sql().to_owned();
+        let (_, args) = builder.build().into_parts();
         assert!(text.contains(" ORDER BY (SELECT MAX("), "{text}");
         let sql = format!("EXPLAIN QUERY PLAN {text}");
-        let plan: Vec<String> = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+        let plan: Vec<String> = QueryBuilder::with_arguments(sql, args)
+            .build()
             .fetch_all(db.pool())
             .await
             .expect("explain query plan")
@@ -5391,7 +5552,6 @@ mod tests {
     /// covering — so the seek is what is pinned.
     #[tokio::test]
     async fn visible_item_candidates_seek_the_type_top_parent_index() {
-        use sqlx::{Execute, Row};
         let db = crate::test_support::test_db().await;
         let user =
             crate::test_support::seed_user_with_defaults(&db, uuid::Uuid::from_u128(0x5501)).await;
@@ -5401,11 +5561,11 @@ mod tests {
                 &user,
                 vec![uuid::Uuid::from_u128(0x5502), uuid::Uuid::from_u128(0x5503)],
             );
-            let mut builder = build_query(&filter, QueryShape::IdsOnly);
-            let mut query = builder.build();
-            let args = query.take_arguments().expect("arguments").expect("binds");
-            let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-            let plan: Vec<String> = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+            let builder = build_query(&filter, QueryShape::IdsOnly);
+            let (sql, args) = builder.build().into_parts();
+            let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+            let plan: Vec<String> = QueryBuilder::with_arguments(sql, args)
+                .build()
                 .fetch_all(db.pool())
                 .await
                 .expect("explain query plan")
@@ -5436,7 +5596,6 @@ mod tests {
     #[case::count(QueryShape::GroupedCount)]
     #[tokio::test]
     async fn excluding_hidden_playlists_keeps_the_listing_plan(#[case] shape: QueryShape) {
-        use sqlx::{Execute, Row};
         let db = crate::test_support::test_db().await;
         let user =
             crate::test_support::seed_user_with_defaults(&db, uuid::Uuid::from_u128(0x5511)).await;
@@ -5450,11 +5609,11 @@ mod tests {
                 limit: Some(50),
                 ..InternalItemsQuery::default()
             };
-            let mut builder = build_query(&filter, shape);
-            let mut query = builder.build();
-            let args = query.take_arguments().expect("arguments").expect("binds");
-            let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-            sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+            let builder = build_query(&filter, shape);
+            let (sql, args) = builder.build().into_parts();
+            let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+            QueryBuilder::with_arguments(sql, args)
+                .build()
                 .fetch_all(db.pool())
                 .await
                 .expect("explain query plan")
@@ -5484,7 +5643,6 @@ mod tests {
     /// do).
     #[tokio::test]
     async fn the_folder_played_roll_up_seeks_each_folders_own_rows() {
-        use sqlx::{Execute, Row};
         let db = crate::test_support::test_db().await;
         let user =
             crate::test_support::seed_user_with_defaults(&db, uuid::Uuid::from_u128(0x5511)).await;
@@ -5526,11 +5684,11 @@ mod tests {
                 ..browse.clone()
             },
         ] {
-            let mut builder = build_query(&filter, QueryShape::FullRows);
-            let mut query = builder.build();
-            let args = query.take_arguments().expect("arguments").expect("binds");
-            let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-            let plan: Vec<String> = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+            let builder = build_query(&filter, QueryShape::FullRows);
+            let (sql, args) = builder.build().into_parts();
+            let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+            let plan: Vec<String> = QueryBuilder::with_arguments(sql, args)
+                .build()
                 .fetch_all(db.pool())
                 .await
                 .expect("explain query plan")
@@ -5579,7 +5737,6 @@ mod tests {
     /// of every library in scope.
     #[tokio::test]
     async fn the_resumable_filter_keeps_the_type_seek_over_three_kinds() {
-        use sqlx::{Execute, Row};
         let db = crate::test_support::test_db().await;
         let user =
             crate::test_support::seed_user_with_defaults(&db, uuid::Uuid::from_u128(0x5521)).await;
@@ -5600,10 +5757,9 @@ mod tests {
                 is_resumable: Some(want),
                 ..browse.clone()
             };
-            let mut builder = if elsewhere {
-                let mut qb = sqlx::QueryBuilder::new(
-                    r#"SELECT bi.* FROM "BaseItems" AS bi WHERE bi."Id" <> "#,
-                );
+            let builder = if elsewhere {
+                let mut qb =
+                    QueryBuilder::new(r#"SELECT bi.* FROM "BaseItems" AS bi WHERE bi."Id" <> "#);
                 qb.push_bind(super::PLACEHOLDER_ID);
                 super::append_predicates(&mut qb, &filter);
                 qb
@@ -5611,10 +5767,10 @@ mod tests {
                 build_query(&filter, QueryShape::FullRows)
             };
             let candidates = want && !elsewhere;
-            let mut query = builder.build();
-            let args = query.take_arguments().expect("arguments").expect("binds");
-            let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-            let plan: Vec<String> = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+            let (sql, args) = builder.build().into_parts();
+            let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+            let plan: Vec<String> = QueryBuilder::with_arguments(sql, args)
+                .build()
                 .fetch_all(db.pool())
                 .await
                 .expect("explain query plan")
@@ -5636,7 +5792,7 @@ mod tests {
                     && (!d.starts_with("SCAN")
                         || d.starts_with("SCAN (subquery-")
                         || d == "SCAN pl"
-                        || (candidates && d == "SCAN resumed"))),
+                        || (candidates && (d == "SCAN resumed" || d == "SCAN listed")))),
                 "IsResumable={want}, elsewhere={elsewhere}: {plan:#?}"
             );
         }
@@ -5653,7 +5809,6 @@ mod tests {
     /// `LinkedChildren` index ORs are theirs to keep.
     #[tokio::test]
     async fn the_media_filters_keep_the_type_seek_over_three_kinds() {
-        use sqlx::{Execute, Row};
         type Shape = (&'static str, fn(&mut InternalItemsQuery));
         let db = crate::test_support::test_db().await;
         let user =
@@ -5694,11 +5849,11 @@ mod tests {
         for (label, set) in shapes {
             let mut filter = browse.clone();
             set(&mut filter);
-            let mut builder = build_query(&filter, QueryShape::FullRows);
-            let mut query = builder.build();
-            let args = query.take_arguments().expect("arguments").expect("binds");
-            let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-            let plan: Vec<String> = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+            let builder = build_query(&filter, QueryShape::FullRows);
+            let (sql, args) = builder.build().into_parts();
+            let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+            let plan: Vec<String> = QueryBuilder::with_arguments(sql, args)
+                .build()
                 .fetch_all(db.pool())
                 .await
                 .expect("explain query plan")
@@ -5744,23 +5899,19 @@ mod tests {
             order_by: vec![(ItemSortBy::DateCreated, SortOrder::Descending)],
             ..InternalItemsQuery::default()
         };
-        let sql = build_latest_tv_series_query(&filter)
-            .into_sql()
-            .as_str()
-            .to_owned();
+        let sql = build_latest_tv_series_query(&filter).sql().to_owned();
         assert!(sql.contains(r#"bi."Type" IN"#), "{sql}");
         assert!(
             sql.ends_with(
-                r#" AND bi."SeriesName" IS NOT NULL GROUP BY bi."SeriesName" ORDER BY "MaxDate" DESC LIMIT 3"#
+                r#" AND bi."SeriesName" IS NOT NULL GROUP BY bi."SeriesName" ORDER BY "MaxDate" DESC, bi."SeriesName" DESC LIMIT 3"#
             ),
             "{sql}"
         );
         let uncapped = build_latest_tv_series_query(&InternalItemsQuery::default())
-            .into_sql()
-            .as_str()
+            .sql()
             .to_owned();
         assert!(
-            uncapped.ends_with(r#"ORDER BY "MaxDate" DESC"#),
+            uncapped.ends_with(r#"ORDER BY "MaxDate" DESC, bi."SeriesName" DESC"#),
             "{uncapped}"
         );
     }
@@ -5775,8 +5926,7 @@ mod tests {
             .with_timezone(&chrono::Utc);
         let sql =
             build_latest_tv_episodes_query(&InternalItemsQuery::default(), &names, Some(cutoff))
-                .into_sql()
-                .as_str()
+                .sql()
                 .to_owned();
         assert!(
             sql.ends_with(
@@ -5786,8 +5936,7 @@ mod tests {
         );
         let unbounded =
             build_latest_tv_episodes_query(&InternalItemsQuery::default(), &names, None)
-                .into_sql()
-                .as_str()
+                .sql()
                 .to_owned();
         assert!(!unbounded.contains(r#""DateCreated" >= ?"#), "{unbounded}");
     }
@@ -5810,7 +5959,7 @@ mod tests {
         };
         assert!(super::build_newest_series_rows_query(&split).is_some());
         assert!(super::build_newest_series_rows_query(&tagged).is_none());
-        let binds = |n: usize| sqlx::QueryBuilder::<sqlx::Sqlite>::new("?".repeat(n));
+        let binds = |n: usize| QueryBuilder::new("?".repeat(n));
         assert!(!super::exceeds_bind_limit(&binds(super::MAX_BINDS)));
         assert!(super::exceeds_bind_limit(&binds(super::MAX_BINDS + 1)));
         for (name, build) in [
@@ -5820,14 +5969,44 @@ mod tests {
             ),
             ("music", build_latest_music_albums_query),
         ] {
-            assert!(
-                build(&split).sql().as_str().contains(" UNION ALL "),
-                "{name}"
-            );
-            let sql = build(&tagged).into_sql();
-            let sql = sql.as_str();
+            assert!(build(&split).sql().contains(" UNION ALL "), "{name}");
+            let built = build(&tagged);
+            let sql = built.sql();
             assert!(!sql.contains(" UNION ALL "), "{name}");
             assert!(sql.matches('?').count() <= super::MAX_BINDS, "{name}");
+        }
+    }
+
+    /// "Not played" walks no folder's descendants where the query has no folders,
+    /// and "played", which could change SQLite's plan, still does.
+    #[rstest::rstest]
+    #[case(Some(false), false, false)]
+    #[case(Some(false), true, true)]
+    #[case(Some(true), false, true)]
+    #[case(None, false, true)]
+    #[tokio::test]
+    async fn unplayed_leaves_are_not_asked_as_folders(
+        #[case] is_folder: Option<bool>,
+        #[case] is_played: bool,
+        #[case] walks: bool,
+    ) {
+        let id = uuid::Uuid::from_u128;
+        let db = crate::test_support::test_db().await;
+        let user = crate::test_support::seed_user_with_defaults(&db, id(0x2289)).await;
+        let filter = InternalItemsQuery {
+            user: Some(std::sync::Arc::new(user)),
+            is_folder,
+            is_played: Some(is_played),
+            top_parent_ids: vec![id(1)],
+            limit: Some(16),
+            ..InternalItemsQuery::default()
+        };
+        for (name, statement) in [
+            ("page", build_query(&filter, QueryShape::FullRows)),
+            ("latest", build_latest_movies_query(&filter, false)),
+        ] {
+            let sql = statement.sql();
+            assert_eq!(sql.contains(r#""LinkedChildren""#), walks, "{name}: {sql}");
         }
     }
 
@@ -5851,8 +6030,7 @@ mod tests {
             ..InternalItemsQuery::default()
         };
         let sql = build_latest_music_albums_query(&filter)
-            .into_sql()
-            .as_str()
+            .sql()
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
@@ -5878,8 +6056,7 @@ mod tests {
                 .collect(),
             ..filter
         })
-        .into_sql()
-        .as_str()
+        .sql()
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
@@ -5928,6 +6105,74 @@ mod tests {
             "{plan}"
         );
         assert!(!plan.contains("SCAN bi"), "{plan}");
+    }
+
+    /// Every row shape of a grouped list ends in the same key, the item's id,
+    /// as a page or as a whole. SQLite gives rows that tie in that order
+    /// unasked; on PostgreSQL the statements of one list would disagree.
+    #[tokio::test]
+    async fn every_shape_of_a_grouped_list_ends_in_the_items_id() {
+        let db = crate::test_support::test_db().await;
+        let user = crate::test_support::seed_user(&db, uuid::Uuid::from_u128(0x8711)).await;
+        let user = std::sync::Arc::new(user);
+        for kind in [Some(BaseItemKind::Movie), Some(BaseItemKind::Episode), None] {
+            for limit in [None, Some(10)] {
+                let filter = InternalItemsQuery {
+                    user: Some(user.clone()),
+                    include_item_types: kind.into_iter().collect(),
+                    order_by: vec![(ItemSortBy::SortName, SortOrder::Ascending)],
+                    limit,
+                    ..InternalItemsQuery::default()
+                };
+                assert!(super::group_by_presentation_unique_key(&filter));
+                for shape in [
+                    QueryShape::FullRows,
+                    QueryShape::CountedRows,
+                    QueryShape::IdsOnly,
+                    QueryShape::IdAndCleanName,
+                    QueryShape::EpisodeOrder,
+                ] {
+                    let sql = build_query(&filter, shape).sql().to_owned();
+                    let keys = sql.rsplit("ORDER BY").next().expect("an order");
+                    let keys = keys.split(" LIMIT").next().expect("its keys");
+                    assert!(
+                        keys.ends_with(r#""Id" ASC"#),
+                        "{kind:?}, {limit:?}, {shape:?}: {sql}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Every shape of a grouped list, collapsed into box sets or not, is one whose
+    /// groups PostgreSQL's text lists once.
+    #[tokio::test]
+    async fn every_shape_of_a_grouped_list_is_made_once_on_postgresql() {
+        let db = crate::test_support::test_db().await;
+        let user = crate::test_support::seed_user(&db, uuid::Uuid::from_u128(0x8712)).await;
+        for collapse in [None, Some(true)] {
+            let filter = InternalItemsQuery {
+                user: Some(std::sync::Arc::new(user.clone())),
+                collapse_box_set_items: collapse,
+                limit: Some(10),
+                ..InternalItemsQuery::default()
+            };
+            for shape in [
+                QueryShape::FullRows,
+                QueryShape::CountedRows,
+                QueryShape::IdsOnly,
+                QueryShape::IdAndCleanName,
+                QueryShape::EpisodeOrder,
+                QueryShape::GroupedCount,
+            ] {
+                let sql = ferrofin_db::sql::render(build_query(&filter, shape).sql());
+                let sql = sql.expect("PostgreSQL's text");
+                assert!(
+                    sql.contains(r#""Id" = ANY (ARRAY(SELECT "rep""#),
+                    "{collapse:?}, {shape:?}: {sql}"
+                );
+            }
+        }
     }
 
     /// Every row shape of a box-set collapse is a statement SQLite accepts:
@@ -6017,10 +6262,7 @@ mod tests {
                 filter(1, vec![MediaType::Video, MediaType::Unknown]),
             ),
         ] {
-            let sql = build_query(&other, QueryShape::FullRows)
-                .into_sql()
-                .as_str()
-                .to_owned();
+            let sql = build_query(&other, QueryShape::FullRows).sql().to_owned();
             assert!(
                 sql.contains("AS resumed") && !sql.contains("has_media"),
                 "{why}: {sql}"
@@ -6043,10 +6285,7 @@ mod tests {
                 },
             ),
         ] {
-            let sql = build_query(&other, QueryShape::FullRows)
-                .into_sql()
-                .as_str()
-                .to_owned();
+            let sql = build_query(&other, QueryShape::FullRows).sql().to_owned();
             assert!(!sql.contains("AS resumed"), "{why}: {sql}");
         }
     }
@@ -6110,6 +6349,11 @@ mod tests {
                         !plan.contains("SCAN bi"),
                         "{why}, {libraries} libraries, {shape:?}: {plan}"
                     );
+                    assert!(
+                        plan.contains("CO-ROUTINE resumed | CO-ROUTINE listed"),
+                        "the candidates are not one `DISTINCT` list: \
+                         {why}, {libraries} libraries, {shape:?}: {plan}"
+                    );
                 }
             }
         }
@@ -6120,7 +6364,6 @@ mod tests {
     /// one builds the leaf test's lists from the whole history as well.
     #[tokio::test]
     async fn an_id_list_tests_the_played_state_row_by_row() {
-        use sqlx::{Execute, Row};
         let db = crate::test_support::test_db().await;
         let user = crate::test_support::seed_user(&db, uuid::Uuid::from_u128(0x71D0)).await;
         let user = std::sync::Arc::new(user);
@@ -6131,11 +6374,11 @@ mod tests {
                 item_ids,
                 ..InternalItemsQuery::default()
             };
-            let mut builder = build_query(&filter, QueryShape::FullRows);
-            let mut query = builder.build();
-            let args = query.take_arguments().expect("arguments").expect("binds");
-            let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-            sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+            let builder = build_query(&filter, QueryShape::FullRows);
+            let (sql, args) = builder.build().into_parts();
+            let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+            QueryBuilder::with_arguments(sql, args)
+                .build()
                 .fetch_all(db.pool())
                 .await
                 .expect("explain query plan")
@@ -6168,7 +6411,6 @@ mod tests {
     /// array and still found by key; a shorter one keeps its binds (gl-2226).
     #[tokio::test]
     async fn an_id_list_past_the_bind_limit_is_bound_as_one_json_array() {
-        use sqlx::{Execute, Row};
         let db = crate::test_support::test_db().await;
         let wanted = uuid::Uuid::from_u128(0x2226);
         crate::test_support::seed_named_item(&db, wanted, BaseItemKind::Movie, "Wanted").await;
@@ -6181,15 +6423,11 @@ mod tests {
         };
 
         let short = build_query(&filter(2), QueryShape::FullRows);
-        assert!(
-            !short.sql().as_str().contains("json_each"),
-            "{}",
-            short.sql().as_str()
-        );
+        assert!(!short.sql().contains("json_each"), "{}", short.sql());
 
         let long = filter(40_000);
-        let mut builder = build_query(&long, QueryShape::FullRows);
-        assert!(builder.sql().as_str().contains("json_each"));
+        let builder = build_query(&long, QueryShape::FullRows);
+        assert!(builder.sql().contains("json_each"));
         let found: Vec<String> = builder
             .build()
             .fetch_all(db.pool())
@@ -6200,23 +6438,25 @@ mod tests {
             .collect();
         assert_eq!(found, [super::guid_to_db(wanted)]);
 
-        let mut builder = build_query(&long, QueryShape::FullRows);
-        let mut query = builder.build();
-        let args = query.take_arguments().expect("arguments").expect("binds");
-        let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-        let plan: Vec<String> = sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
-            .fetch_all(db.pool())
-            .await
-            .expect("explain query plan")
-            .iter()
-            .map(|row| row.get::<String, _>("detail"))
-            .collect();
-        assert!(
-            plan.iter()
-                .any(|d| d == "SEARCH bi USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)"),
-            "{plan:#?}"
-        );
-        assert!(!plan.iter().any(|d| d.starts_with("SCAN bi")), "{plan:#?}");
+        if ferrofin_db::test_support::is_sqlite(&db) {
+            let builder = build_query(&long, QueryShape::FullRows);
+            let (sql, args) = builder.build().into_parts();
+            let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+            let plan: Vec<String> = QueryBuilder::with_arguments(sql, args)
+                .build()
+                .fetch_all(db.pool())
+                .await
+                .expect("explain query plan")
+                .iter()
+                .map(|row| row.get::<String, _>("detail"))
+                .collect();
+            assert!(
+                plan.iter()
+                    .any(|d| d == "SEARCH bi USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)"),
+                "{plan:#?}"
+            );
+            assert!(!plan.iter().any(|d| d.starts_with("SCAN bi")), "{plan:#?}");
+        }
 
         // A list that fits alone but not after the binds before it: the ids
         // keep their binds and the excluded ids go as JSON, and still exclude.
@@ -6232,8 +6472,8 @@ mod tests {
         excluded.exclude_item_ids = (1..=1_000)
             .map(|n| uuid::Uuid::from_u128(n << 64))
             .collect();
-        let mut builder = build_query(&excluded, QueryShape::FullRows);
-        let sql = builder.sql().as_str().to_owned();
+        let builder = build_query(&excluded, QueryShape::FullRows);
+        let sql = builder.sql().to_owned();
         assert_eq!(sql.matches(super::JSON_IN_LIST).count(), 1);
         assert!(sql.contains(&format!("NOT bi.\"Id\"{}", super::JSON_IN_LIST)));
         let found: Vec<String> = builder
@@ -6247,6 +6487,37 @@ mod tests {
         assert_eq!(found, [super::guid_to_db(wanted)]);
     }
 
+    /// A list of numbers that goes as JSON finds its items too: each value is a
+    /// number again, which PostgreSQL's `json_each` gives as text (gl-2281).
+    #[tokio::test]
+    async fn a_year_list_past_the_bind_limit_finds_its_item() {
+        let db = crate::test_support::test_db().await;
+        let wanted = uuid::Uuid::from_u128(0x2281);
+        crate::test_support::seed_named_item(&db, wanted, BaseItemKind::Movie, "Wanted").await;
+        sql::query(r#"UPDATE "BaseItems" SET "ProductionYear" = 2001 WHERE "Id" = ?1"#)
+            .bind(super::guid_to_db(wanted))
+            .execute(db.writer())
+            .await
+            .expect("year");
+        for (years, expected) in [
+            ((1..40_000).collect(), vec![super::guid_to_db(wanted)]),
+            ((2_002..42_000).collect(), Vec::new()),
+        ] {
+            let filter = InternalItemsQuery {
+                years,
+                ..InternalItemsQuery::default()
+            };
+            let builder = build_query(&filter, QueryShape::IdsOnly);
+            assert!(builder.sql().contains(super::JSON_NUMBERS_IN_LIST));
+            let found: Vec<String> = builder
+                .build_query_scalar()
+                .fetch_all(db.pool())
+                .await
+                .expect("a year list past the bind limit");
+            assert_eq!(found, expected);
+        }
+    }
+
     /// A list that exactly fits what is left of [`super::MAX_LIST_BINDS`] keeps
     /// its binds; one value more and it goes as JSON (gl-2226).
     #[test]
@@ -6254,19 +6525,18 @@ mod tests {
         // Past `PADDED_LIST_MAX`, so the list is bound as it is.
         let values: Vec<i64> = (0..300).collect();
         let pushed = |before: usize| {
-            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new("?".repeat(before));
+            let mut qb = QueryBuilder::new("?".repeat(before));
             super::push_in_list(&mut qb, "x", &values);
-            qb.sql().as_str().contains(super::JSON_IN_LIST)
+            qb.sql().contains(super::JSON_NUMBERS_IN_LIST)
         };
         assert!(!pushed(super::MAX_LIST_BINDS - values.len()));
         assert!(pushed(super::MAX_LIST_BINDS - values.len() + 1));
 
         // A shorter list counts as padded: 129 values bind 256.
         let short: Vec<i64> = (0..129).collect();
-        let mut qb =
-            sqlx::QueryBuilder::<sqlx::Sqlite>::new("?".repeat(super::MAX_LIST_BINDS - 200));
+        let mut qb = QueryBuilder::new("?".repeat(super::MAX_LIST_BINDS - 200));
         super::push_in_list(&mut qb, "x", &short);
-        assert!(qb.sql().as_str().contains(super::JSON_IN_LIST));
+        assert!(qb.sql().contains(super::JSON_NUMBERS_IN_LIST));
     }
 
     /// The room [`super::MAX_LIST_BINDS`] leaves holds what an item query binds
@@ -6315,8 +6585,8 @@ mod tests {
             .to_vec(),
             ..InternalItemsQuery::default()
         };
-        let sql = build_query(&filter, QueryShape::FullRows).into_sql();
-        let (_, after) = sql.as_str().split_once(r#"bi."Id" IN (?)"#).expect("ids");
+        let built = build_query(&filter, QueryShape::FullRows);
+        let (_, after) = built.sql().split_once(r#"bi."Id" IN (?)"#).expect("ids");
         let after = after.matches('?').count();
         assert!(after <= super::MAX_BINDS - super::MAX_LIST_BINDS, "{after}");
     }
@@ -6334,8 +6604,7 @@ mod tests {
             },
             QueryShape::FullRows,
         )
-        .into_sql()
-        .as_str()
+        .sql()
         .to_owned();
         assert!(
             with_ids.contains(r#"AND +bi."Type" IN (?)"#)
@@ -6350,8 +6619,7 @@ mod tests {
             },
             QueryShape::FullRows,
         )
-        .into_sql()
-        .as_str()
+        .sql()
         .to_owned();
         assert!(
             without.contains(r#"AND bi."Type" IN (?)"#) && !without.contains(r#"+bi."Type""#),
@@ -6370,10 +6638,7 @@ mod tests {
             ancestor_ids: vec![uuid::Uuid::from_u128(2)],
             ..InternalItemsQuery::default()
         };
-        let sql = build_latest_music_albums_query(&filter)
-            .into_sql()
-            .as_str()
-            .to_owned();
+        let sql = build_latest_music_albums_query(&filter).sql().to_owned();
 
         assert!(
             sql.contains(r#"bi."Id" IN (SELECT lam."ParentItemId" FROM "AncestorIds" AS lam"#),
@@ -6394,10 +6659,7 @@ mod tests {
     }
     /// The `ORDER BY …` tail of the statement `filter` translates to.
     fn order_by(filter: &InternalItemsQuery) -> String {
-        let sql = build_query(filter, QueryShape::FullRows)
-            .into_sql()
-            .as_str()
-            .to_owned();
+        let sql = build_query(filter, QueryShape::FullRows).sql().to_owned();
         let at = sql.find(" ORDER BY ").expect("statement has an ORDER BY");
         sql[at + 1..].to_owned()
     }
@@ -6478,10 +6740,23 @@ mod tests {
             },
             QueryShape::FullRows,
         )
-        .into_sql()
-        .as_str()
+        .sql()
         .to_owned();
         assert_eq!(sql.matches(r#"bi."DateLastSaved" >= "#).count(), 2, "{sql}");
+    }
+
+    /// Whether another version was played names the tested row a second time. With `v."…"` there,
+    /// PostgreSQL may test every version on the server once instead, which a few rows never earn
+    /// back. The planner's choice needs a library larger than a test can fill, so the text is
+    /// pinned.
+    #[test]
+    fn a_rows_version_test_names_the_row_twice() {
+        let mut qb = QueryBuilder::new("");
+        super::push_leaf_is_played_per_row(&mut qb, "bi", "user");
+        for primary in [r#"bi."Id""#, r#"bi."PrimaryVersionId""#] {
+            let test = format!(r#"(ud."ItemId" = v."Id" OR ud."ItemId" = {primary})"#);
+            assert_eq!(qb.sql().matches(&test).count(), 1, "{}", qb.sql());
+        }
     }
 
     /// `ImageTypes` is an `EXISTS` over the item's image rows (C#
@@ -6497,8 +6772,7 @@ mod tests {
             },
             QueryShape::FullRows,
         )
-        .into_sql()
-        .as_str()
+        .sql()
         .to_owned();
         assert!(
             filtered.contains(r#"EXISTS (SELECT 1 FROM "BaseItemImageInfos" ii"#),
@@ -6509,8 +6783,7 @@ mod tests {
             "{filtered}"
         );
         let plain = build_query(&InternalItemsQuery::default(), QueryShape::FullRows)
-            .into_sql()
-            .as_str()
+            .sql()
             .to_owned();
         assert!(!plain.contains("BaseItemImageInfos"), "{plain}");
     }

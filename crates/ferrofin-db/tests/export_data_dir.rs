@@ -1430,7 +1430,7 @@ async fn live_tv_database(database: &Path, user: &str) {
             .replace("?1", &format!("'{user}'"))
             .replace("?2", &format!("'{channel}'"));
         sqlx::query(sqlx::AssertSqlSafe(statement))
-            .execute(db.pool())
+            .execute(db.sqlite_pool().expect("SQLite"))
             .await
             .unwrap();
     }

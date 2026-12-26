@@ -77,8 +77,8 @@ jobs:
       # release it pins, checks it and builds it with cmake; nasm assembles the x86-64 SIMD,
       # which the script makes a hard requirement. It installs beside the script, not under
       # target/: rust-cache deletes every loose file under target/ when it restores another
-      # commit's cache, a PR's among them. lint-tests and coverage-shard reuse this step
-      # (*build-libjpeg-turbo).
+      # commit's cache, a PR's among them. lint-tests, postgres and coverage-shard reuse this
+      # step (*build-libjpeg-turbo).
       - &build-libjpeg-turbo
         name: build libjpeg-turbo (cmake, nasm)
         run: |
@@ -136,7 +136,7 @@ jobs:
       # with ~17 GB (a 72 GB disk). A lint-tests partition grows target to ~33 GB and
       # the core coverage shard to ~19 GB, so on a small runner the preinstalled SDKs
       # these jobs never use are deleted first. The df/du steps record the margin.
-      # coverage-shard reuses this step (*disk-at-start).
+      # coverage-shard and postgres reuse this step (*disk-at-start), postgres also *disk-at-end.
       - &disk-at-start
         name: disk at start
         env:
@@ -183,17 +183,155 @@ jobs:
       # threads-in-one-process model.
       - env:
           PARTITION: ${{ matrix.partition }}
+          FERROFIN_STATEMENT_LOG: ${{ runner.temp }}/statements # for postgres-run-time
         run: FERROFIN_WASM_GUEST_TESTS=1 cargo nextest run --locked --workspace --partition "hash:$PARTITION/3"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: statements-${{ matrix.partition }}
+          path: ${{ runner.temp }}/statements
+          if-no-files-found: error
+          overwrite: true # in a rerun of a job that failed after this step
+          retention-days: 1
       - if: matrix.partition == 1
         run: cargo test --locked --workspace --doc # nextest cannot run doctests
       - name: sccache stats
         if: always()
         run: ${SCCACHE_PATH} --show-stats
-      - name: disk at end
+      - &disk-at-end
+        name: disk at end
         if: always()
         run: |
           df -h /
           du -sh target || true # absent when the job failed before building
+
+  # lint-tests' tests on PostgreSQL, on the oldest supported major and the newest released one, against
+  # the lists in ci/ of the tests that fail there for now and of those about SQLite alone.
+  postgres:
+    if: *not-release-pr
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+    strategy:
+      fail-fast: false # one failing major or partition must not hide another's result
+      matrix:
+        postgres: [17, 19] # move the second to each new major once it is released
+        partition: [1, 2, 3] # the suite step's "/3" is this list's length
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}-alpine
+        env:
+          POSTGRES_PASSWORD: ferrofin-test # a throwaway server only this job reaches
+          # Without the first it trusts its own loopback, password or not. fsync=off is for a test server
+          # alone: a crash can lose the database.
+          POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --set fsync=off --set max_connections=300
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s --health-retries 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - *disk-at-start # target grows as in a lint-tests partition
+      # Same master-commit pin as clippy (see the note there).
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+        with:
+          toolchain: 1.100.1 # = rust-toolchain.toml
+      - run: rustup toolchain uninstall stable # keeps rust-cache's key stable (see clippy)
+      # Before rust-cache and install-action, so `sccache` is on PATH for any cargo they run.
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11 # zizmor: ignore[cache-poisoning] -- CI publishes no artifact; the cache only speeds up checks
+        with:
+          version: v0.16.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2 # zizmor: ignore[cache-poisoning] -- CI publishes no artifact; the cache only speeds up checks
+        with:
+          save-if: ${{ github.event_name == 'push' && matrix.postgres == 17 }} # both majors and all partitions build the same thing
+      # Same release-tag pin as lint-tests (see the note there): never a per-tool tag.
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: nextest
+      - *build-libjpeg-turbo # the libjpeg-turbo the workspace links (see clippy)
+      - env:
+          FERROFIN_TEST_DATABASE_URL: postgres://postgres:ferrofin-test@127.0.0.1:5432/postgres
+          PARTITION: ${{ matrix.partition }}
+        run: scripts/postgres-suite.py --locked --workspace --partition "hash:$PARTITION/3"
+      - name: sccache stats
+        if: always()
+        run: ${SCCACHE_PATH} --show-stats
+      - *disk-at-end
+
+  # The SQL that is put together at run time, which `postgres` cannot read in the sources: every
+  # statement the tests of lint-tests ran on SQLite, prepared by both majors with the types it bound
+  # and read (crates/ferrofin-db/tests/postgres_texts/run_time.rs).
+  postgres-run-time:
+    if: *not-release-pr
+    needs: lint-tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+    services: # one job for both, since they check the same build
+      postgres-17:
+        image: postgres:17-alpine
+        env: &postgres-env
+          POSTGRES_PASSWORD: ferrofin-test # as in `postgres`
+          POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --set fsync=off --set max_connections=300
+        ports: ["5417:5432"]
+        options: &postgres-options >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s --health-retries 30
+      postgres-19: # move it with the matrix of `postgres`
+        image: postgres:19-alpine
+        env: *postgres-env
+        ports: ["5419:5432"]
+        options: *postgres-options
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      # Same master-commit pin as clippy (see the note there).
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067
+        with:
+          toolchain: 1.100.1 # = rust-toolchain.toml
+      - run: rustup toolchain uninstall stable # keeps rust-cache's key stable (see clippy)
+      # Before rust-cache and install-action, so `sccache` is on PATH for any cargo they run.
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11 # zizmor: ignore[cache-poisoning] -- CI publishes no artifact; the cache only speeds up checks
+        with:
+          version: v0.16.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2 # zizmor: ignore[cache-poisoning] -- CI publishes no artifact; the cache only speeds up checks
+        with:
+          save-if: ${{ github.event_name == 'push' }} # PR runs only read (see SCCACHE_GHA_RW_MODE)
+      # Same release-tag pin as lint-tests (see the note there): never a per-tool tag.
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: nextest
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: statements-*
+          path: ${{ runner.temp }}/statements
+          merge-multiple: true
+      - name: prepare the statements on PostgreSQL 17
+        env:
+          FERROFIN_STATEMENT_LOG: ${{ runner.temp }}/statements
+          FERROFIN_TEST_DATABASE_URL: postgres://postgres:ferrofin-test@127.0.0.1:5417/postgres
+        run: cargo nextest run --locked -p ferrofin-db --test postgres_texts --run-ignored only
+      - name: prepare the statements on PostgreSQL 19
+        if: ${{ !cancelled() }} # one failing major must not hide the other's result
+        env:
+          FERROFIN_STATEMENT_LOG: ${{ runner.temp }}/statements
+          FERROFIN_TEST_DATABASE_URL: postgres://postgres:ferrofin-test@127.0.0.1:5419/postgres
+        run: cargo nextest run --locked -p ferrofin-db --test postgres_texts --run-ignored only
+      # What a release build does on SQLite: no statement is rendered or logged there.
+      - if: ${{ !cancelled() }}
+        run: >-
+          cargo nextest run --locked -p ferrofin-db --test sql_statement_allocations
+          a_release_build_renders_nothing_on_sqlite
+          --config profile.dev.package.ferrofin-db.debug-assertions=false
+      - name: sccache stats
+        if: always()
+        run: ${SCCACHE_PATH} --show-stats
 
   # The supply chain, without a build: cargo-deny checks the crates the workspace and the
   # wasm-hello guest build against the RustSec advisory database (yanked versions included) and
@@ -268,20 +406,23 @@ jobs:
     # Renamed as well as skipped in the release PR's run (see benchmark-report): a skipped
     # check named `lint` on the commit could pass for the push run's failed one.
     name: ${{ (github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'release/') && github.base_ref == 'main') && 'lint (release PR, checked by its push run)' || 'lint' }}
-    needs: [clippy, lint-tests, vet]
+    needs: [clippy, lint-tests, postgres, postgres-run-time, vet]
     # always(): a failed or cancelled job must fail this check, not leave it skipped
     if: ${{ always() && !(github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'release/') && github.base_ref == 'main') }}
     runs-on: ubuntu-latest
     permissions: {}
     steps:
-      - name: clippy, every test partition and cargo vet passed
+      - name: clippy, every test partition, both PostgreSQL jobs and cargo vet passed
         env:
           CLIPPY: ${{ needs.clippy.result }}
           TESTS: ${{ needs.lint-tests.result }}
+          POSTGRES: ${{ needs.postgres.result }}
+          RUN_TIME: ${{ needs.postgres-run-time.result }}
           VET: ${{ needs.vet.result }}
         run: |
-          echo "clippy: $CLIPPY, lint-tests: $TESTS, vet: $VET"
-          [ "$CLIPPY" = success ] && [ "$TESTS" = success ] && [ "$VET" = success ]
+          echo "clippy: $CLIPPY, lint-tests: $TESTS, postgres: $POSTGRES, postgres-run-time: $RUN_TIME, vet: $VET"
+          [ "$CLIPPY" = success ] && [ "$TESTS" = success ] && [ "$POSTGRES" = success ] &&
+            [ "$RUN_TIME" = success ] && [ "$VET" = success ]
 
   shell-tests:
     if: *not-release-pr
@@ -295,17 +436,16 @@ jobs:
     # against a python3 static file server, and whole runs against gates/verify/tests/fake_server.py,
     # which plays back a scripted server's scans), gates/parity/ (the live parity replay — its runner is
     # driven against a fake docker and fake servers, its comparison with fixture response pairs),
-    # gates/roundtrip/ (the round trip back to Jellyfin — its runner against a fake docker, its log
-    # checks with canned Jellyfin logs, its usage stage against a stub server), every
-    # gate's Python tests (gates/bench's again, beside benchmark-report) and scripts/ci-timings.py (CI
-    # time medians — its log parsing is driven with canned job logs). The gates' part is one list, the
-    # Makefile's test-gates-offline target.
+    # every gate's Python tests but the round trip's (gates/bench's again, beside benchmark-report) and
+    # scripts/ci-timings.py (CI time medians — its log parsing is driven with canned job logs). The
+    # gates' part is the Makefile's test-gates-offline target, less the round trip's, which
+    # shell-tests-roundtrip runs.
     runs-on: ubuntu-latest
-    # About 17 minutes since the round trip's row-diff, count and second-start tests (12.5 to 13 before
-    # them, 2026-11-27; its make test-gates-offline step alone took 806 s), and about 2.5 more since its
-    # full-refresh window (2026-11-28: its bats tests a quarter longer). The lint-tests jobs take 26 to
-    # 28 minutes, so this limit adds no wall-clock time to a PR. A hung test once held it for 24 minutes (gl-920); without a limit a hang
-    # would run to GitHub's 6-hour default.
+    # This job takes about 7 minutes and shell-tests-roundtrip about 8 (one run, 2026-12-25; runners differ by
+    # about 1.8x). As one job they took 20 to 25 minutes and were once cut off at 25, until the round trip's tests
+    # moved out and stopped waiting out real poll intervals (gl-2324). The slowest lint-tests job of a run takes 28
+    # to 38 minutes, so this limit adds no wall-clock time to a PR. A hung test once held this job for 24 minutes
+    # (gl-920); without a limit a hang would run to GitHub's 6-hour default.
     timeout-minutes: 25
     permissions:
       contents: read
@@ -319,17 +459,34 @@ jobs:
       - run: shellcheck -x scripts/version.sh scripts/ci-config-check.sh scripts/coverage-gate.sh scripts/third-party-notices.sh scripts/libjpeg-turbo.sh
       - run: shellcheck -x -s bash scripts/tests/version.bats scripts/tests/ci-config-check.bats scripts/tests/coverage-gate.bats scripts/tests/git-cliff.bats scripts/tests/third-party-notices.bats scripts/tests/libjpeg-turbo.bats
       - run: bats scripts/tests
-      - run: make test-gates-offline   # the gates' own shellcheck, bats and Python tests: one list, in the Makefile
+      - run: make test-gates-offline-rest   # the gates' own shellcheck, and all their bats and Python tests but the round trip's
       - run: python3 -m unittest discover -s scripts/tests -p 'test_*.py'
       - run: scripts/ci-config-check.sh check
+
+  # The tests of gates/roundtrip/ (the round trip back to Jellyfin — its runner against a fake docker, its
+  # log checks with canned Jellyfin logs, its usage stage against a stub server): the other part of
+  # test-gates-offline, on a machine of its own (the Makefile says why).
+  shell-tests-roundtrip:
+    if: *not-release-pr
+    runs-on: ubuntu-latest
+    timeout-minutes: 25 # as shell-tests
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bats sqlite3 jq curl python3-pil
+      - run: make test-gates-offline-roundtrip
 
   # The Helm chart, linted and rendered. release.yml only runs `helm package`, which renders no
   # template, so a template error would first show on a user's `helm install` of the published
   # chart (gl-148). The first lint renders the defaults (the chart-created PVC among them), the
   # second the example values with every optional template file switched on. Lint checks rendering,
-  # not the Kubernetes schema. The helm is the runner image's, unpinned, so an image update can
-  # turn --strict red with no commit: hence outside `lint`, like `dependencies`. It blocks a
-  # release, not a merge.
+  # not the Kubernetes schema; charts/tests checks what the rendered NetworkPolicy admits and what
+  # ferrofin.database puts in the pod. The helm (and the tests' yq) is the runner image's, unpinned,
+  # so an image update can turn --strict red with no commit: hence outside `lint`, like
+  # `dependencies`. It blocks a release, not a merge.
   chart:
     if: *not-release-pr
     runs-on: ubuntu-latest
@@ -346,6 +503,9 @@ jobs:
           helm lint --strict charts/ferrofin -f charts/ferrofin/values.example.yaml
           --set ingress.enabled=true,httpRoute.enabled=true,discovery.enabled=true,networkPolicy.enabled=true
           --set metrics.enabled=true,metrics.serviceMonitor.enabled=true,dashboards.enabled=true
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bats shellcheck
+      - run: shellcheck -x -s bash charts/tests/database.bats charts/tests/networkpolicy.bats
+      - run: bats charts/tests
 
   # The 80% per-crate gate (scripts/coverage-gate.sh) runs as three parallel shards;
   # the aggregate `coverage` job below is the one status check main's branch protection
@@ -362,6 +522,17 @@ jobs:
       fail-fast: false # one failing shard must not hide another's result
       matrix:
         shard: [core, heavy, rest]
+    services: # for ferrofin-db's PostgreSQL code (coverage-gate.sh)
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: ferrofin-test # a throwaway server only this job reaches
+          # Without the first it trusts its own loopback, password or not. fsync=off is for a test server
+          # alone: a crash can lose the database.
+          POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --set fsync=off --set max_connections=300
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s --health-retries 30
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -394,6 +565,7 @@ jobs:
       - name: coverage gate (per crate)
         env:
           SHARD: ${{ matrix.shard }}
+          FERROFIN_TEST_DATABASE_URL: postgres://postgres:ferrofin-test@127.0.0.1:5432/postgres
         run: scripts/coverage-gate.sh "$SHARD"
       - name: sccache stats
         if: always()
