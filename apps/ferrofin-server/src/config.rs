@@ -695,9 +695,9 @@ pub struct Config {
     pub db_statement_cache: Option<u32>,
 
     /// How many items new to a library a scan stores before it has PostgreSQL
-    /// gather the statistics by which it plans the lists of artists, genres and
-    /// studios. A library that gets fewer in a scan has none gathered. SQLite has
-    /// no use for it. Resolved `FERROFIN_DB_STATISTICS_AFTER_ITEMS` env >
+    /// gather statistics on all of Ferrofin's tables. A library that gets fewer in
+    /// a scan has none gathered. SQLite has no use for it. Resolved
+    /// `FERROFIN_DB_STATISTICS_AFTER_ITEMS` env >
     /// `db_statistics_after_items` in `config.toml` >
     /// [`ferrofin_core::library_scan::DEFAULT_STATISTICS_AFTER_ITEMS`], clamped to
     /// [`DB_STATISTICS_AFTER_ITEMS_RANGE`] with a warning.
