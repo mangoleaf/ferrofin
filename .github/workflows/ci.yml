@@ -441,11 +441,11 @@ jobs:
     # gates' part is the Makefile's test-gates-offline target, less the round trip's tests, which
     # shell-tests-roundtrip runs.
     runs-on: ubuntu-latest
-    # About 17 minutes since the round trip's row-diff, count and second-start tests (12.5 to 13 before
-    # them, 2026-11-27; its make test-gates-offline step alone took 806 s), and about 2.5 more since its
-    # full-refresh window (2026-11-28: its bats tests a quarter longer). The lint-tests jobs take 26 to
-    # 28 minutes, so this limit adds no wall-clock time to a PR. A hung test once held it for 24 minutes (gl-920); without a limit a hang
-    # would run to GitHub's 6-hour default.
+    # This job takes about 7 minutes and shell-tests-roundtrip about 8 (one run, 2026-12-25; runners differ by
+    # about 1.8x). As one job they took 19 to 24 minutes and were once cut off at 25, until the round trip's tests
+    # moved out and stopped waiting out real poll intervals (gl-2324).
+    # The lint-tests jobs take 26 to 28 minutes, so this limit adds no wall-clock time to a PR. A hung test once
+    # held it for 24 minutes (gl-920); without a limit a hang would run to GitHub's 6-hour default.
     timeout-minutes: 25
     permissions:
       contents: read
