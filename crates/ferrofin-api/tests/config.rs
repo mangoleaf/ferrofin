@@ -597,7 +597,14 @@ async fn a_named_configuration_body_binds_member_names_exactly() {
 
 #[tokio::test]
 async fn configuration_read_returns_server_config() {
-    let (status, body) = get(full_state(), "/System/Configuration").await;
+    let (status, _) = get(full_state(), "/System/Configuration").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, body) = get(
+        admin_state_with_paths(StubPaths::default()),
+        "/System/Configuration",
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json(&body)["ServerName"], "Ferrofin");
 }

@@ -1338,6 +1338,7 @@ where
             &text,
             &playlist_path,
             &segment_container,
+            request.api_key.as_deref(),
         ))
     }
 
@@ -1605,17 +1606,86 @@ async fn count_playlist_segments(path: &Path) -> i32 {
 /// the file ffmpeg wrote, with — for fMP4 — the bare init-segment URI
 /// (`{stem}-1.mp4`, ffmpeg's `-hls_fmp4_init_filename`) rewritten to the
 /// `hls/{stem}/{stem}-1.mp4` route the segments already use via
-/// `-hls_base_url`.
-fn live_playlist_text(text: &str, playlist_path: &Path, segment_container: &str) -> String {
-    if !is_mp4_segment_container(segment_container) {
-        return text.to_owned();
+/// `-hls_base_url`. When the caller presented an `api_key`, appends
+/// `ApiKey=<token>` to every segment and `#EXT-X-MAP` URI so authenticated
+/// legacy HLS segment routes succeed for clients that cannot send auth headers
+/// on segment fetches.
+fn live_playlist_text(
+    text: &str,
+    playlist_path: &Path,
+    segment_container: &str,
+    api_key: Option<&str>,
+) -> String {
+    let routed = if is_mp4_segment_container(segment_container) {
+        let stem = playlist_path
+            .file_stem()
+            .map_or_default(|s| s.to_string_lossy().into_owned());
+        let init_file_name = format!("{stem}-1.mp4");
+        let routed_init = format!("hls/{stem}/{init_file_name}");
+        text.replace(&init_file_name, &routed_init)
+    } else {
+        text.to_owned()
+    };
+    let Some(token) = api_key.filter(|t| !t.is_empty()) else {
+        return routed;
+    };
+    let encoded = encode_query_component(token);
+    let mut out = String::with_capacity(routed.len() + 64);
+    for segment in routed.split_inclusive('\n') {
+        let (line, ending) = match segment.strip_suffix('\n') {
+            Some(stripped) => match stripped.strip_suffix('\r') {
+                Some(cr) => (cr, "\r\n"),
+                None => (stripped, "\n"),
+            },
+            None => (segment, ""),
+        };
+        if let Some(rewritten) = append_ext_x_map_api_key(line, &encoded) {
+            out.push_str(&rewritten);
+        } else if !line.trim().is_empty() && !line.starts_with('#') {
+            let trimmed = line.trim();
+            out.push_str(trimmed);
+            out.push(if trimmed.contains('?') { '&' } else { '?' });
+            out.push_str("ApiKey=");
+            out.push_str(&encoded);
+        } else {
+            out.push_str(line);
+        }
+        out.push_str(ending);
     }
-    let stem = playlist_path
-        .file_stem()
-        .map_or_default(|s| s.to_string_lossy().into_owned());
-    let init_file_name = format!("{stem}-1.mp4");
-    let routed_init = format!("hls/{stem}/{init_file_name}");
-    text.replace(&init_file_name, &routed_init)
+    out
+}
+
+/// Percent-encodes a query parameter value using RFC 3986 unreserved bytes.
+fn encode_query_component(value: &str) -> String {
+    use std::fmt::Write as _;
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
+/// Appends `ApiKey=<encoded>` to the `URI="..."` attribute of an `#EXT-X-MAP` line.
+fn append_ext_x_map_api_key(line: &str, encoded_key: &str) -> Option<String> {
+    if !line.starts_with("#EXT-X-MAP:") {
+        return None;
+    }
+    let uri_pos = line.find("URI=\"")?;
+    let uri_start = uri_pos + 5;
+    let uri_end = uri_start + line[uri_start..].find('"')?;
+    let uri = &line[uri_start..uri_end];
+    let sep = if uri.contains('?') { '&' } else { '?' };
+    let mut rewritten = String::with_capacity(line.len() + encoded_key.len() + 8);
+    rewritten.push_str(&line[..uri_end]);
+    rewritten.push(sep);
+    rewritten.push_str("ApiKey=");
+    rewritten.push_str(encoded_key);
+    rewritten.push_str(&line[uri_end..]);
+    Some(rewritten)
 }
 
 /// The on-disk path of segment `index` for `playlist` (`GetSegmentPath`).
@@ -2481,15 +2551,21 @@ mod tests {
     #[test]
     fn live_playlist_text_routes_the_fmp4_init() {
         let text = "#EXTM3U\n#EXT-X-MAP:URI=\"out-1.mp4\"\n#EXTINF:3.0,\nhls/out/out0.mp4\n";
-        let routed = live_playlist_text(text, Path::new("/c/out.m3u8"), "mp4");
+        let routed = live_playlist_text(text, Path::new("/c/out.m3u8"), "mp4", None);
         assert_eq!(
             routed,
             "#EXTM3U\n#EXT-X-MAP:URI=\"hls/out/out-1.mp4\"\n#EXTINF:3.0,\nhls/out/out0.mp4\n"
         );
-        // mpegts playlists pass through untouched.
+        // mpegts playlists pass through untouched when no api_key is present.
         assert_eq!(
-            live_playlist_text(text, Path::new("/c/out.m3u8"), "ts"),
+            live_playlist_text(text, Path::new("/c/out.m3u8"), "ts", None),
             text
+        );
+        // When an api_key is present, both init and media segment URIs carry ApiKey.
+        let authed_mp4 = live_playlist_text(text, Path::new("/c/out.m3u8"), "mp4", Some("tok+1"));
+        assert_eq!(
+            authed_mp4,
+            "#EXTM3U\n#EXT-X-MAP:URI=\"hls/out/out-1.mp4?ApiKey=tok%2B1\"\n#EXTINF:3.0,\nhls/out/out0.mp4?ApiKey=tok%2B1\n"
         );
     }
 
