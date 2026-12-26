@@ -46,6 +46,25 @@ adoption_fixtures_dir() {
   printf '%s/adoption-%s\n' "$fixtures" "${key:0:12}"
 }
 
+# adoption_no_daily_tasks <configuration directory>: before Ferrofin's first start on a copy, turn off its tasks
+# that start at a time of day (task_triggers.json: Ferrofin's own file of changed triggers, where an empty list is
+# none). A stage that ran across such a task's hour reported what the task wrote as its own change (gl-2325).
+adoption_no_daily_tasks() {
+  mkdir -p "$1" && cp "$(dirname "${BASH_SOURCE[0]}")/task_triggers.json" "$1/"
+}
+
+# adoption_check_daily_tasks < <answer of /ScheduledTasks>: a reason when a task of the running server starts at a
+# time of day, so that one adoption_no_daily_tasks does not know is noticed at any hour, or when there is no answer.
+adoption_check_daily_tasks() {
+  local daily
+  if ! daily=$(jq -er 'if type == "array" then map(select(any(.Triggers[]?; .Type == "DailyTrigger" or .Type == "WeeklyTrigger"))
+      | .Key) | join(" ") else error("no task list") end' 2>/dev/null); then
+    echo "the scheduled tasks could not be read"
+  elif [ -n "$daily" ]; then
+    echo "tasks start at a time of day: $daily; turn them off (gates/adoption/README.md, \"No task starts by the clock\")"
+  fi
+}
+
 # adoption_normalise <smoke-file> [skip-re]: the comparable form of a smoke output — item ids
 # redacted (they differ per copy), image byte counts dropped (encoders differ), ignored paths
 # and the probes skip-re matches removed.

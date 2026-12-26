@@ -203,6 +203,11 @@ auth_for() {
   printf 'Authorization: MediaBrowser Token="%s", Client="adoption", Device="adoption", DeviceId="adoption", Version="1"' "$key"
 }
 settle() { local port=$1 auth=$2 busy; for _ in $(seq 1 60); do busy=$(curl -sf "http://127.0.0.1:$port/ScheduledTasks" -H "$auth" 2>/dev/null | jq -r '[.[]|select(.State!="Idle")]|length' 2>/dev/null); [ "${busy:-1}" = 0 ] && break; sleep 2; done; sleep 5; }
+# daily_tasks_check <port> <auth>: no task of the settled server starts at a time of day (adoption_no_daily_tasks).
+daily_tasks_check() {
+  mapfile -t -O "${#why[@]}" why < <(curl -sf "http://127.0.0.1:$1/ScheduledTasks" -H "$2" | adoption_check_daily_tasks)
+  mark "after adoption" "no task starts at a time of day"
+}
 # Capture status as well as output: a failed checker must never silently pass.
 metadata_check() {
   local stage=$1 mode=$2 result log
@@ -280,10 +285,12 @@ for spec in "${FIXTURE_TABLE[@]}"; do
   case $src in *-debian) [ -n "$layout" ] || { fixture_line path FAIL "$expected" "$src" "fixture has no layout: rebuild it"; failed=1; continue; };; esac
   cp -a "$FIXTURES/$src" "$dst"; mkdir -p "$dst-cache"
   boot=(-e FERROFIN_DATA_DIR=/config -e FERROFIN_CACHE_DIR=/cache -v "$dst:/config" -v "$dst-cache:/cache")
+  config=$dst/config
   moved=()
   if [ -n "$layout" ]; then
     read -r from_data from_config <<<"$layout"
     if ! mv "$dst/config" "$dst-etc"; then fixture_line path FAIL "$expected" "$src" "fixture has no config/"; failed=1; continue; fi
+    config=$dst-etc
     boot=(-e "FERROFIN_DATA_DIR=$ADOPTION_MOVED_DATA" -e "FERROFIN_CONFIG_DIR=$ADOPTION_MOVED_CONFIG"
           -e "FERROFIN_CACHE_DIR=$ADOPTION_MOVED_CACHE" -v "$dst:$ADOPTION_MOVED_DATA"
           -v "$dst-etc:$ADOPTION_MOVED_CONFIG" -v "$dst-cache:$ADOPTION_MOVED_CACHE")
@@ -309,6 +316,7 @@ for spec in "${FIXTURE_TABLE[@]}"; do
     failed=1
     continue
   fi
+  adoption_no_daily_tasks "$config"
   # Provider failure must not erase adopted metadata. An unreachable local
   # proxy keeps providers from refilling lost values or depending on live keys.
   # HTTP probes run from the host; cached artwork and media stay available.
@@ -322,6 +330,7 @@ for spec in "${FIXTURE_TABLE[@]}"; do
   APIKEY=$(sqlite3 -readonly "file:$dst/data/jellyfin.db?mode=ro" 'SELECT AccessToken FROM ApiKeys ORDER BY DateCreated DESC LIMIT 1')
   AUTH="Authorization: MediaBrowser Token=\"$APIKEY\", Client=\"adoption\", Device=\"adoption\", DeviceId=\"adoption\", Version=\"1\""
   settle "$port" "$AUTH"
+  daily_tasks_check "$port" "$AUTH"
   docker logs "$name" > "$dst.boot.log" 2>&1
   mapfile -t -O "${#why[@]}" why < <(adoption_check_boot_log "$dst.boot.log" "$expected")
   mark "after adoption" "boot log (generation, migrations, no ERROR)"
@@ -399,6 +408,7 @@ for spec in "${MESSY_TABLE[@]}"; do
     failed=1
     continue
   fi
+  adoption_no_daily_tasks "$dst/config"
   docker run -d --name "$name" --user "$(id -u):$(id -g)" -p "127.0.0.1:$port:8096" \
     -e FERROFIN_DATA_DIR=/config -e FERROFIN_CACHE_DIR=/cache \
     -e HTTP_PROXY=http://127.0.0.1:9 -e HTTPS_PROXY=http://127.0.0.1:9 \
@@ -407,6 +417,7 @@ for spec in "${MESSY_TABLE[@]}"; do
   why=(); mark_from=0
   if wait_up "$name" "$port"; then
     settle "$port" "$(auth_for "$dst/data/jellyfin.db")"
+    daily_tasks_check "$port" "$(auth_for "$dst/data/jellyfin.db")"
   else
     why+=("never became ready")
   fi
@@ -487,6 +498,7 @@ for spec in "${SCALE_TABLE[@]}"; do
     failed=1
     continue
   fi
+  adoption_no_daily_tasks "$dst/config"
   docker run -d --name "$name" --user "$(id -u):$(id -g)" -p "127.0.0.1:$port:8096" \
     -e FERROFIN_DATA_DIR=/config -e FERROFIN_CACHE_DIR=/cache \
     -e HTTP_PROXY=http://127.0.0.1:9 -e HTTPS_PROXY=http://127.0.0.1:9 \
@@ -497,6 +509,7 @@ for spec in "${SCALE_TABLE[@]}"; do
   why=(); mark_from=0
   if wait_up "$name" "$port" "$SCALE_TIMEOUT"; then
     settle "$port" "$(auth_for "$dst/data/jellyfin.db")"
+    daily_tasks_check "$port" "$(auth_for "$dst/data/jellyfin.db")"
   else
     why+=("never became ready")
   fi
