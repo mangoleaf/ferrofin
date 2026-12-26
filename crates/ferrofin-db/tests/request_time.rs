@@ -19,6 +19,8 @@ const PAUSE: Duration = Duration::from_millis(60);
 
 const NO_BINDS: &str = "SELECT 1";
 const TWO_BINDS: &str = "SELECT 1 WHERE ?1 < ?2";
+/// PostgreSQL gets the list as one array, so its binds are not one by one.
+const A_LIST: &str = "SELECT 1 WHERE 1 IN (?1, ?2)";
 const A_WRITE: &str = r#"DELETE FROM "ActivityLogs" WHERE "Id" = ?1"#;
 
 type Work<'a> = BoxFuture<'a, Result<(), sqlx::Error>>;
@@ -57,7 +59,7 @@ async fn timed(work: impl Future<Output = ()>) -> (Duration, RequestTime) {
 async fn a_statement_waits_until_it_has_its_connection() {
     let db = test_db().await;
     let writer = db.writer();
-    let ways: [(&str, Work<'_>); 9] = [
+    let ways: [(&str, Work<'_>); 10] = [
         (
             "execute",
             async { sql::query(NO_BINDS).execute(writer).await.map(drop) }.boxed(),
@@ -85,6 +87,14 @@ async fn a_statement_waits_until_it_has_its_connection() {
             "fetch_all with binds",
             async {
                 let read = sql::query(TWO_BINDS).bind(1_i64).bind(2_i64);
+                read.fetch_all(writer).await.map(drop)
+            }
+            .boxed(),
+        ),
+        (
+            "fetch_all with a list",
+            async {
+                let read = sql::query(A_LIST).bind(1_i64).bind(2_i64);
                 read.fetch_all(writer).await.map(drop)
             }
             .boxed(),

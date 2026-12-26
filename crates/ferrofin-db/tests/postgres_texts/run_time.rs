@@ -128,18 +128,15 @@ fn ran(sources: &Sources) -> Vec<(Call, String)> {
 /// PostgreSQL's texts that ran with more than one list of types, each with a call for
 /// every list.
 fn bound_in_two_ways(ran: &[(Call, String)]) -> BTreeMap<String, String> {
-    let mut texts: BTreeMap<String, BTreeMap<&[Option<&str>], String>> = BTreeMap::new();
+    let mut texts: BTreeMap<String, BTreeMap<Vec<Option<&str>>, String>> = BTreeMap::new();
     for (call, function) in ran {
         // The test below reports a statement with no text for PostgreSQL.
-        let Ok(text) = call.on_postgres(call.text.as_deref().expect("a text")) else {
+        let Ok((text, binds)) = call.on_postgres(call.text.as_deref().expect("a text")) else {
             continue;
         };
-        let bound = format!(
-            "{}:{} {function} binds {:?}",
-            call.file, call.line, call.binds
-        );
+        let bound = format!("{}:{} {function} binds {binds:?}", call.file, call.line);
         let lists = texts.entry(text).or_default();
-        lists.entry(&call.binds).or_insert(bound);
+        lists.entry(binds).or_insert(bound);
     }
     texts.retain(|_, lists| lists.len() > 1);
     let calls = |lists: BTreeMap<_, String>| lists.into_values().collect::<Vec<_>>().join("\n    ");

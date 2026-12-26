@@ -37,11 +37,12 @@ use std::str::FromStr as _;
 
 use ferrofin_model::secret::Secret;
 use sha2::{Digest as _, Sha256};
-use sqlx::postgres::{PgConnectOptions, PgConnection};
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool};
 use sqlx::{AssertSqlSafe, ConnectOptions as _, Row as _};
 
 use crate::Database;
 use crate::postgres::{PostgresPools, PostgresSettings, schema};
+use crate::sql::{Pool, Query};
 
 /// The variable that names the PostgreSQL server for tests.
 pub const TEST_DATABASE_URL: &str = "FERROFIN_TEST_DATABASE_URL";
@@ -322,6 +323,39 @@ impl TestDatabase {
         .await
         .expect("hash the tables");
         hashes.into_iter().collect()
+    }
+}
+
+/// How PostgreSQL runs `statement`, a line for each step: the text it gets there, with
+/// its binds.
+///
+/// # Panics
+/// When `pool` is SQLite's, or PostgreSQL does not plan the statement.
+pub async fn plan(pool: &Pool, statement: Query<'_>) -> Vec<String> {
+    let statement = statement.into_postgres().expect("PostgreSQL's text");
+    let explain = AssertSqlSafe(format!("EXPLAIN (COSTS OFF) {}", statement.sql.as_str()));
+    let plan = sqlx::query_scalar_with(explain, statement.arguments);
+    plan.fetch_all(of_postgres(pool)).await.expect("a plan")
+}
+
+/// The plan PostgreSQL makes of `statement` once for all binds, a line for each step.
+///
+/// # Panics
+/// As [`plan`].
+pub async fn generic_plan(pool: &Pool, statement: Query<'_>) -> Vec<String> {
+    let statement = statement.into_postgres().expect("PostgreSQL's text");
+    let explain = statement.sql.as_str();
+    let explain = format!("EXPLAIN (GENERIC_PLAN, COSTS OFF) {explain}");
+    // As a simple query, which has no binds to miss.
+    let plan = sqlx::raw_sql(AssertSqlSafe(explain)).fetch_all(of_postgres(pool));
+    let plan = plan.await.expect("a plan");
+    plan.iter().map(|line| line.get(0)).collect()
+}
+
+fn of_postgres(pool: &Pool) -> &PgPool {
+    match pool {
+        Pool::Postgres(pool) | Pool::PostgresWriter(pool) => pool,
+        Pool::Sqlite(_) => panic!("a pool of SQLite's"),
     }
 }
 

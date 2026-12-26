@@ -53,7 +53,7 @@ mod run_time;
 
 pub use postgres::On;
 pub use query_builder::{QueryBuilder, Separated};
-pub use render::{RenderError, render};
+pub use render::{Param, RenderError, render, render_as};
 
 /// A database a statement can run on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,6 +231,13 @@ impl<'q> Binds<'q> {
 
     fn len(&self) -> usize {
         self.inline.iter().flatten().count() + self.rest.len()
+    }
+
+    fn get(&self, at: usize) -> Option<&BindValue<'q>> {
+        match self.inline.get(at) {
+            Some(value) => value.as_ref(),
+            None => self.rest.get(at - INLINE_BINDS),
+        }
     }
 
     fn into_sqlite(self) -> Result<SqliteArguments, BoxDynError> {

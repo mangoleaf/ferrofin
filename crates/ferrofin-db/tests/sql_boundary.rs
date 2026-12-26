@@ -821,6 +821,7 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
         "`sqlite_test_db`, to read its rows as text",
     ),
     ("crates/ferrofin-db/tests/postgres_entities.rs", 1, COMPARES),
+    ("crates/ferrofin-db/tests/postgres_lists.rs", 1, COMPARES),
     ("crates/ferrofin-db/tests/postgres_schema.rs", 2, COMPARES),
     ("crates/ferrofin-db/tests/postgres_shapes.rs", 1, COMPARES),
     (

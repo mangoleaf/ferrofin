@@ -6,8 +6,8 @@
 use std::fmt::Write as _;
 
 use ferrofin_db::postgres::PostgresPools;
-use ferrofin_db::sql::render;
-use ferrofin_db::test_support::postgres::{TestDatabase, TestServer};
+use ferrofin_db::sql::{self, render};
+use ferrofin_db::test_support::postgres::{TestDatabase, TestServer, plan};
 use ferrofin_db::test_support::{incompressible, sqlite_test_db};
 use sqlx::{AssertSqlSafe, Row as _, SqlitePool};
 
@@ -32,15 +32,10 @@ impl Both {
 
     /// Runs a write on both, which has to touch as many rows.
     async fn write(&self, sql: &str, args: &[&str]) {
-        let rendered = render(sql).expect("renders");
-        let mut sqlite = sqlx::query(AssertSqlSafe(sql));
-        let mut postgres = sqlx::query(AssertSqlSafe(rendered.as_str()));
-        for arg in args {
-            sqlite = sqlite.bind(*arg);
-            postgres = postgres.bind(*arg);
-        }
-        let expected = sqlite.execute(&self.sqlite).await.expect("SQLite");
-        let written = postgres.execute(&self.postgres.write).await.expect(sql);
+        let sqlite = sql::Pool::Sqlite(self.sqlite.clone());
+        let postgres = sql::Pool::PostgresWriter(self.postgres.write.clone());
+        let expected = statement(sql, args).execute(&sqlite).await.expect("SQLite");
+        let written = statement(sql, args).execute(&postgres).await.expect(sql);
         assert_eq!(
             written.rows_affected(),
             expected.rows_affected(),
@@ -50,17 +45,14 @@ impl Both {
 
     /// The `"Id"` of each row, in order, which has to be the same on both.
     async fn ids(&self, sql: &str, args: &[&str]) -> Vec<String> {
-        let rendered = render(sql).expect("renders");
-        let mut sqlite = sqlx::query(AssertSqlSafe(sql));
-        let mut postgres = sqlx::query(AssertSqlSafe(rendered.as_str()));
-        for arg in args {
-            sqlite = sqlite.bind(*arg);
-            postgres = postgres.bind(*arg);
-        }
-        let expected = sqlite.fetch_all(&self.sqlite).await.expect("SQLite");
-        let expected: Vec<String> = expected.iter().map(|row| row.get("Id")).collect();
-        let found = postgres.fetch_all(&self.postgres.read).await.expect(sql);
-        let found: Vec<String> = found.iter().map(|row| row.get("Id")).collect();
+        let [expected, found] =
+            [sql::Pool::Sqlite(self.sqlite.clone()), self.reader()].map(async |pool| {
+                let rows = statement(sql, args).fetch_all(&pool).await.expect(sql);
+                rows.iter()
+                    .map(|row| row.get("Id"))
+                    .collect::<Vec<String>>()
+            });
+        let (expected, found) = (expected.await, found.await);
         assert_eq!(found, expected, "{sql} {args:?}");
         found
     }
@@ -81,12 +73,11 @@ impl Both {
             let made = sqlx::raw_sql("ANALYZE").execute(&self.postgres.write).await;
             made.expect("ANALYZE");
         }
-        let explain = format!("EXPLAIN (COSTS OFF) {}", render(sql).expect("renders"));
-        let mut plan = sqlx::query_scalar(AssertSqlSafe(explain));
-        for arg in args {
-            plan = plan.bind(*arg);
-        }
-        plan.fetch_all(&self.postgres.read).await.expect("plan")
+        plan(&self.reader(), statement(sql, args)).await
+    }
+
+    fn reader(&self) -> sql::Pool {
+        sql::Pool::Postgres(self.postgres.read.clone())
     }
 
     /// Adds items: each one's id, sort name, presentation key, parent and primary
@@ -109,6 +100,12 @@ impl Both {
             self.write(&sql, &[]).await;
         }
     }
+}
+
+/// A statement of the server's, with texts for its binds.
+fn statement<'q>(sql: &str, args: &[&'q str]) -> sql::Query<'q> {
+    let query = sql::query(AssertSqlSafe(sql));
+    args.iter().fold(query, |query, arg| query.bind(*arg))
 }
 
 /// Numbers that look random and are the same in every run.
@@ -364,12 +361,7 @@ async fn a_path_of_any_length_is_found_by_its_index() {
         ),
     ] {
         assert_eq!(both.ids(sql, &args).await, ["P00007"]);
-        let explain = format!("EXPLAIN (COSTS OFF) {}", render(sql).expect("renders"));
-        let mut query = sqlx::query_scalar(AssertSqlSafe(explain));
-        for arg in args {
-            query = query.bind(arg);
-        }
-        let plan: Vec<String> = query.fetch_all(&both.postgres.read).await.expect("plan");
+        let plan = both.plan(sql, &args, false).await;
         assert!(
             plan.iter().any(|line| line.contains("IX_BaseItems_Path"))
                 && !plan.concat().contains("TopParentId_"),
@@ -677,6 +669,56 @@ async fn a_sort_key_starts_from_its_item() {
                 plan.iter().any(|line| line.trim() == by),
                 "{by} {analysed} {plan:#?}"
             );
+        }
+    }
+}
+
+/// The first of three folders' items: PostgreSQL reads no more of a folder than the whole
+/// list can hold, a number in the text or a bind.
+#[tokio::test]
+async fn the_first_of_several_lists_are_the_first_of_each() {
+    let Some(both) = Both::open().await else {
+        return;
+    };
+    let folders = ["F0", "F1", "F2"];
+    let item = |id: String, name: String, parent: String| {
+        [id, name, "NULL".to_owned(), parent, "NULL".to_owned()]
+    };
+    let parents = folders.map(|id| item(format!("'{id}'"), "'f'".to_owned(), "NULL".to_owned()));
+    both.add_items("folder", &parents).await;
+    // Four in a row share a name, and one in ten has none.
+    let items: Vec<_> = (0..300)
+        .map(|n| {
+            let name = if n % 10 == 0 {
+                "NULL".to_owned()
+            } else {
+                format!("'{:03}'", n / 4)
+            };
+            item(format!("'I{n:03}'"), name, format!("'F{}'", n % 3))
+        })
+        .collect();
+    both.add_items("item", &items).await;
+    let arm = |n| {
+        format!(
+            r#"SELECT bi."Id", bi."SortName" FROM "BaseItems" AS bi WHERE bi."ParentId" = ?{n}"#
+        )
+    };
+    let arms = [1, 2, 3].map(arm).join(" UNION ALL ");
+    for order in [r#""SortName", "Id""#, r#""SortName" DESC, "Id" DESC"#] {
+        let all = both
+            .ids(&format!("{arms} ORDER BY {order}"), &folders)
+            .await;
+        assert_eq!(all.len(), 300);
+        for limit in [7, 45] {
+            let sql = format!("{arms} ORDER BY {order} LIMIT {limit}");
+            assert_eq!(both.ids(&sql, &folders).await, all[..limit]);
+            let plan = both.plan(&sql, &folders, false).await.join("\n");
+            assert_eq!(plan.matches("Limit").count(), 4, "{plan}");
+            let bound = format!("{arms} ORDER BY {order} LIMIT ?4");
+            let bound = statement(&bound, &folders).bind(i64::try_from(limit).expect("a limit"));
+            let found = bound.fetch_all(&both.reader()).await.expect("PostgreSQL");
+            let found: Vec<String> = found.iter().map(|row| row.get("Id")).collect();
+            assert_eq!(found, all[..limit]);
         }
     }
 }

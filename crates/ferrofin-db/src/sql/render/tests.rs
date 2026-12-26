@@ -113,8 +113,38 @@ fn refused(sql: &str) -> String {
     "SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u CROSS JOIN v x ON x.b = u.b WHERE (u.c = t.c OR u.c = 1))",
     "SELECT 1 FROM t WHERE EXISTS (SELECT 1 FROM u JOIN v x ON x.b = u.b WHERE (u.c = t.c OR u.c = 1))"
 )]
-// As before the rule: without an `ON`, without an alias, with more than an alias,
-// and a join SQLite's text does not pin.
+// The same to a table with an index hint.
+#[case(
+    "SELECT x.a FROM u CROSS JOIN v AS x INDEXED BY i ON x.b = u.b WHERE x.c = 1",
+    "SELECT x.a FROM u CROSS JOIN LATERAL (SELECT * FROM v AS x WHERE x.b = u.b OFFSET 0) AS x WHERE x.c = 1"
+)]
+#[case(
+    "SELECT x.a FROM u CROSS JOIN v x INDEXED BY i ON x.b = u.b",
+    "SELECT x.a FROM u CROSS JOIN LATERAL (SELECT * FROM v x WHERE x.b = u.b OFFSET 0) AS x"
+)]
+// The items a folder links to, on one side of an `OR`.
+#[case(
+    r#"SELECT 1 FROM t WHERE t.a = 1 OR t."Id" IN (SELECT "ChildId" FROM u WHERE u.b = ?)"#,
+    r#"SELECT 1 FROM t WHERE t.a = 1 OR t."Id" = ANY (ARRAY(SELECT "ChildId" FROM u WHERE u.b = $1))"#
+)]
+#[case(
+    r#"SELECT 1 FROM t WHERE t."Id" IN (SELECT "ChildId" FROM u) OR t.a = 1"#,
+    r#"SELECT 1 FROM t WHERE t."Id" = ANY (ARRAY(SELECT "ChildId" FROM u)) OR t.a = 1"#
+)]
+#[case(
+    r#"SELECT 1 FROM t WHERE t.a = 1 AND t."Id" IN (SELECT "ChildId" FROM u WHERE u.b = ?)"#,
+    r#"SELECT 1 FROM t WHERE t.a = 1 AND t."Id" IN (SELECT "ChildId" FROM u WHERE u.b = $1)"#
+)]
+#[case(
+    r#"SELECT 1 FROM t WHERE t.a = 1 OR t."Id" NOT IN (SELECT "ChildId" FROM u)"#,
+    r#"SELECT 1 FROM t WHERE t.a = 1 OR t."Id" NOT IN (SELECT "ChildId" FROM u)"#
+)]
+// As before the rule: without an `ON`, without an alias, and a join SQLite's text does
+// not pin.
+#[case(
+    "SELECT v.a FROM u CROSS JOIN v INDEXED BY i ON v.b = u.b",
+    "SELECT v.a FROM u JOIN v ON v.b = u.b"
+)]
 #[case(
     r#"SELECT 1 FROM t CROSS JOIN "UserData" ud WHERE ud."ItemId" = t.b"#,
     r#"SELECT 1 FROM t CROSS JOIN "UserData" ud WHERE ud."ItemId" = t.b"#
@@ -122,10 +152,6 @@ fn refused(sql: &str) -> String {
 #[case(
     r#"SELECT 1 FROM t CROSS JOIN "UserData" ON "UserData"."ItemId" = t.b"#,
     r#"SELECT 1 FROM t JOIN "UserData" ON "UserData"."ItemId" = t.b"#
-)]
-#[case(
-    r#"SELECT 1 FROM t CROSS JOIN "UserData" ud INDEXED BY i ON ud."ItemId" = t.b"#,
-    r#"SELECT 1 FROM t JOIN "UserData" ud ON ud."ItemId" = t.b"#
 )]
 #[case(
     r#"SELECT 1 FROM t JOIN "UserData" ud ON ud."ItemId" = t.b"#,
@@ -220,7 +246,7 @@ fn refused(sql: &str) -> String {
 )]
 #[case(
     "SELECT a FROM t WHERE n IN (SELECT CAST(value AS BIGINT) FROM json_each(?1))",
-    "SELECT a FROM t WHERE n IN (SELECT CAST(value AS BIGINT) FROM ferrofin_json_each($1))"
+    "SELECT a FROM t WHERE n IN (SELECT CAST(value AS BIGINT) FROM unnest($1::text[] COLLATE \"C\") AS json_each(value))"
 )]
 #[case(
     r#"SELECT a FROM t WHERE +a IN "Page" AND b NOT IN page AND n = 1"#,
@@ -507,7 +533,7 @@ fn refused(sql: &str) -> String {
 )]
 #[case(
     "SELECT value FROM json_each(?) WHERE instr(value, ?)",
-    "SELECT value FROM ferrofin_json_each($1) WHERE strpos(value, $2)"
+    "SELECT value FROM unnest($1::text[] COLLATE \"C\") AS json_each(value) WHERE strpos(value, $2)"
 )]
 #[case(
     "SELECT substr(a, 1, 3), substr(a, length(?) + 1) FROM t",
@@ -528,7 +554,7 @@ fn refused(sql: &str) -> String {
 )]
 #[case(
     r#"SELECT 1 FROM "FerrofinLiveTvPrograms" g WHERE EXISTS (SELECT 1 FROM json_each(g."Genres") WHERE ferrofin_clean_value("value") IN (?,?)) AND g."IsNew" = 1"#,
-    r#"SELECT 1 FROM "FerrofinLiveTvPrograms" g WHERE EXISTS (SELECT 1 FROM ferrofin_json_each(g."CleanGenres") WHERE "value" IN ($1,$2)) AND g."IsNew" = TRUE"#
+    r#"SELECT 1 FROM "FerrofinLiveTvPrograms" g WHERE EXISTS (SELECT 1 FROM ferrofin_json_each(g."CleanGenres") WHERE "value" = ANY ($1)) AND g."IsNew" = TRUE"#
 )]
 fn a_statement_is_rendered(#[case] sqlite: &str, #[case] postgres: &str) {
     assert_eq!(render(sqlite).as_deref(), Ok(postgres));
