@@ -88,6 +88,26 @@ use ferrofin_util::directory_path::DirectoryPath;
 use crate::db_error::db_err;
 use crate::item_type_lookup::kind_from_type_name;
 
+/// The most chains of reads a page runs side by side, and the most folders it
+/// counts at once. 2 to 8 is sensible: each takes a connection, and a few
+/// chains take a second or third one for a moment.
+const READS_AT_ONCE: usize = 4;
+
+/// How many chains of reads a page runs side by side, by its database and the
+/// connections `idle` in the pool as it starts.
+///
+/// On PostgreSQL each read is a round trip, so a page uses the idle
+/// connections, up to [`READS_AT_ONCE`]. A page that queued many reads for a
+/// busy pool would make every other request wait for them. On SQLite a read is
+/// so short that a page gains little, and each further connection keeps a few
+/// MiB.
+fn reads_at_once(backend: sql::Backend, idle: usize) -> usize {
+    match backend {
+        sql::Backend::Sqlite => 1,
+        sql::Backend::Postgres => idle.clamp(1, READS_AT_ONCE),
+    }
+}
+
 /// How the projected rows were read, which decides what upstream had loaded
 /// on them before projecting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4142,18 +4162,10 @@ impl FerrofinDtoService {
         // (`IsVisible`, for a user, unless its caller skips the check). The
         // by-id read does not, as upstream's `GetBaseItemDto` does not, and
         // neither does the linked-children read.
-        let mut prefetched = self
-            // `GetBaseItemDto` (by id) vs `GetBaseItemDtos` (a page): only the
-            // page asks the non-virtual `CanDelete(user, allCollectionFolders)`.
-            .prefetch(
-                items,
-                options,
-                user,
-                owner_id,
-                read != RowRead::List,
-                read != RowRead::ById,
-            )
-            .await?;
+        let at_once = reads_at_once(self.db.backend(), self.db.pool().num_idle());
+        // Boxed: it holds the futures of all the page's reads.
+        let mut prefetched =
+            Box::pin(self.prefetch(items, options, user, owner_id, read, at_once)).await?;
         // Ids the page lists more than once (a playlist may repeat a track).
         // Their prefetched entries are read once per occurrence, so they keep
         // cloning while every unique id moves its entry out — see `take_or_clone`.
@@ -4285,45 +4297,84 @@ impl FerrofinDtoService {
 
     /// Bulk-loads every relation `build_dto` reads for `items` — one query per
     /// relation family for the whole page instead of one (or more) per item.
-    /// The per-item N+1 convoyed the 2-connection pool under concurrent load.
-    #[allow(clippy::too_many_lines)] // a flat sequence of independent page prefetches
+    ///
+    /// The reads make chains:
+    ///
+    /// - play state: provider ids, then user data; then the version groups, or
+    ///   those a resume needs; then the user data of the versions off the page;
+    /// - images: credited people, then their `Person` items, then which of
+    ///   those the user may see; then the image parents; then one image read
+    ///   for all of them; then the paths of the credited persons;
+    /// - owners of extras, then the counts of their extras;
+    /// - the version groups with their counts (`version_rows`, read once for
+    ///   every chain), then, each on its own: the versions the user may see,
+    ///   media streams beside attachments, trickplay;
+    /// - played counts of the page's folders, then those of each folder that
+    ///   batch left out, `at_once` at a time and into a map, so in any order;
+    /// - permissions, then what else `CanDelete` reads; they decide whether it
+    ///   reads the libraries;
+    /// - every other read is a chain of its own.
+    ///
+    /// Up to `at_once` chains run side by side ([`reads_at_once`]), so the page
+    /// takes about as long as the longest of them. With 1 they run one after
+    /// the other, but for the first two on SQLite, which saves a single client
+    /// up to a tenth of the time and opens no more connections.
+    ///
+    /// The version groups and the image parents need nothing of the reads
+    /// before them in the first two chains, and wait all the same: with more
+    /// reads at the start of a page, 16 clients on a PostgreSQL pool of 8 made
+    /// a small read of another request take up to three quarters longer.
+    ///
+    /// No read holds a connection while it waits for another one: on a small
+    /// pool it would wait for itself. Nothing is spawned, so an error, or a
+    /// client that hangs up, ends every read.
+    #[allow(clippy::too_many_lines)] // a flat list of the page's reads
     async fn prefetch(
         &self,
         items: &[BaseItemEntity],
         options: &DtoOptions,
         user: Option<&UserEntity>,
         owner_id: Option<Uuid>,
-        providers_loaded: bool,
-        list_page: bool,
+        read: RowRead,
+        at_once: usize,
     ) -> Result<Prefetched, ServiceError> {
+        use futures_util::{StreamExt as _, TryStreamExt as _};
+
+        let providers_loaded = read != RowRead::List;
+        // `GetBaseItemDto` (by id) vs `GetBaseItemDtos` (a page): only the
+        // page asks the non-virtual `CanDelete(user, allCollectionFolders)`.
+        let list_page = read != RowRead::ById;
         let ids: Vec<Uuid> = items.iter().map(row_id).collect();
-        let extra_counts = if options.contains_field(ItemFields::SpecialFeatureCount)
-            || options.contains_field(ItemFields::LocalTrailerCount)
-        {
-            let owners = self.library.get_extra_owner_ids_batch(items).await?;
-            let physical: Vec<Uuid> = owners
-                .values()
-                .flatten()
-                .copied()
-                .collect::<std::collections::HashSet<_>>()
-                .into_iter()
-                .collect();
-            let counts = self.item_counts.get_extra_counts_batch(&physical).await?;
-            owners
-                .into_iter()
-                .map(|(id, owners)| {
-                    let mut total = ExtraCounts::default();
-                    for owner in owners {
-                        if let Some(count) = counts.get(&owner) {
-                            total.special_features += count.special_features;
-                            total.local_trailers += count.local_trailers;
+        let extra_counts_fut = async {
+            let extra_counts = if options.contains_field(ItemFields::SpecialFeatureCount)
+                || options.contains_field(ItemFields::LocalTrailerCount)
+            {
+                let owners = self.library.get_extra_owner_ids_batch(items).await?;
+                let physical: Vec<Uuid> = owners
+                    .values()
+                    .flatten()
+                    .copied()
+                    .collect::<std::collections::HashSet<_>>()
+                    .into_iter()
+                    .collect();
+                let counts = self.item_counts.get_extra_counts_batch(&physical).await?;
+                owners
+                    .into_iter()
+                    .map(|(id, owners)| {
+                        let mut total = ExtraCounts::default();
+                        for owner in owners {
+                            if let Some(count) = counts.get(&owner) {
+                                total.special_features += count.special_features;
+                                total.local_trailers += count.local_trailers;
+                            }
                         }
-                    }
-                    (id, total)
-                })
-                .collect()
-        } else {
-            HashMap::new()
+                        (id, total)
+                    })
+                    .collect()
+            } else {
+                HashMap::new()
+            };
+            Ok::<_, ServiceError>(extra_counts)
         };
         let want_images =
             options.enable_images || options.contains_field(ItemFields::PrimaryImageAspectRatio);
@@ -4347,11 +4398,6 @@ impl FerrofinDtoService {
             series_ids.sort_unstable();
             series_ids.dedup();
         }
-        // User-data and the page's credits are independent; run them concurrently.
-        // Images wait for the credits, because the cast's by-name Person rows
-        // want images too and both id sets go in ONE `BaseItemImageInfos` read
-        // (this used to be two, and a random page is mostly people).
-        //
         // The page's provider ids are read first, in the user-data branch:
         // a hydrated row's user-data key derives from the same rows the DTO's
         // `ProviderIds` and `ExternalUrls` show, so the page reads them once.
@@ -4422,8 +4468,6 @@ impl FerrofinDtoService {
                 Ok(HashMap::new())
             }
         };
-        let ((user_data, provider_rows), people, locked_fields) =
-            tokio::try_join!(user_data_fut, people_fut, locked_fields_fut)?;
         // The page ids that can actually own media sources. A folder or a
         // by-name item (person, genre, studio, …) owns no stream, chapter,
         // trickplay or alternate-version row, so asking for them is four
@@ -4445,109 +4489,124 @@ impl FerrofinDtoService {
         // query for a page with no versions on it, as before; the others run
         // only when the page holds a version or a group.
         let want_sources = options.contains_field(ItemFields::MediaSources);
-        let mut versions = if want_sources && !media_ids.is_empty() {
-            let media_rows: Vec<&BaseItemEntity> = items
-                .iter()
-                .filter(|i| kinds::has_media_sources(row_kind(i)))
-                .collect();
-            crate::video_versions::VersionRows::load(
-                &DtoVersionReader {
-                    db: &self.db,
-                    media_sources: self.media_sources.as_ref(),
-                },
-                &media_rows,
-            )
-            .await?
-        } else {
-            crate::video_versions::VersionRows::default()
-        };
-        // `MediaSourceCount` needs only HOW MANY versions each page video has:
-        // the full rows above when the page asked for the sources anyway,
-        // otherwise one count over the partial `PrimaryVersionId` index — the
-        // grid pages ask for the count without the sources, and reading every
-        // alternate's 72 columns to count them was measurable there. A page
-        // item that is itself an alternate counts its PRIMARY's versions
-        // (Video.cs:255-280), so those primaries are counted too; the full
-        // read never covers them.
-        let mut alternate_counts: HashMap<Uuid, usize> = media_ids
-            .iter()
-            .map(|id| (*id, versions.version_count(*id)))
-            .filter(|(_, count)| *count > 0)
-            .collect();
-        if options.contains_field(ItemFields::MediaSourceCount) {
-            let mut count_ids: Vec<Uuid> = items
-                .iter()
-                .filter(|i| kinds::is_video(row_kind(i)))
-                .filter_map(|i| i.primary_version_id.as_deref())
-                .filter_map(|p| Uuid::parse_str(p).ok())
-                .collect();
-            if !want_sources {
-                count_ids.extend(
-                    items
+        // Read once, by whichever of the reads that need it comes first.
+        let version_groups = tokio::sync::OnceCell::new();
+        let version_rows = || {
+            version_groups.get_or_try_init(|| async {
+                let mut versions = if want_sources && !media_ids.is_empty() {
+                    let media_rows: Vec<&BaseItemEntity> = items
+                        .iter()
+                        .filter(|i| kinds::has_media_sources(row_kind(i)))
+                        .collect();
+                    crate::video_versions::VersionRows::load(
+                        &DtoVersionReader {
+                            db: &self.db,
+                            media_sources: self.media_sources.as_ref(),
+                        },
+                        &media_rows,
+                    )
+                    .await?
+                } else {
+                    crate::video_versions::VersionRows::default()
+                };
+                // `MediaSourceCount` needs only HOW MANY versions each page video has:
+                // the full rows above when the page asked for the sources anyway,
+                // otherwise one count over the partial `PrimaryVersionId` index — the
+                // grid pages ask for the count without the sources, and reading every
+                // alternate's 72 columns to count them was measurable there. A page
+                // item that is itself an alternate counts its PRIMARY's versions
+                // (Video.cs:255-280), so those primaries are counted too; the full
+                // read never covers them.
+                let mut alternate_counts: HashMap<Uuid, usize> = media_ids
+                    .iter()
+                    .map(|id| (*id, versions.version_count(*id)))
+                    .filter(|(_, count)| *count > 0)
+                    .collect();
+                if options.contains_field(ItemFields::MediaSourceCount) {
+                    let mut count_ids: Vec<Uuid> = items
                         .iter()
                         .filter(|i| kinds::is_video(row_kind(i)))
-                        .map(row_id),
-                );
-            }
-            count_ids.sort_unstable();
-            count_ids.dedup();
-            if !count_ids.is_empty() {
-                let stored: Vec<String> = count_ids.iter().copied().map(guid_to_db).collect();
-                for (primary, count) in self.db.alternate_version_counts(&stored).await? {
-                    if let (Ok(primary), Ok(count)) =
-                        (Uuid::parse_str(&primary), usize::try_from(count))
-                    {
-                        alternate_counts.insert(primary, count);
+                        .filter_map(|i| i.primary_version_id.as_deref())
+                        .filter_map(|p| Uuid::parse_str(p).ok())
+                        .collect();
+                    if !want_sources {
+                        count_ids.extend(
+                            items
+                                .iter()
+                                .filter(|i| kinds::is_video(row_kind(i)))
+                                .map(row_id),
+                        );
+                    }
+                    count_ids.sort_unstable();
+                    count_ids.dedup();
+                    if !count_ids.is_empty() {
+                        let stored: Vec<String> =
+                            count_ids.iter().copied().map(guid_to_db).collect();
+                        for (primary, count) in self.db.alternate_version_counts(&stored).await? {
+                            if let (Ok(primary), Ok(count)) =
+                                (Uuid::parse_str(&primary), usize::try_from(count))
+                            {
+                                alternate_counts.insert(primary, count);
+                            }
+                        }
                     }
                 }
-            }
-        }
-        // `MediaSourceCount` for a user counts only the versions they may see
-        // (`GetAllVersions().Count(v => v.Id == video.Id ||
-        // v.IsVisibleStandalone(user))`, DtoService.cs:1430-1444), so a page
-        // that asked for the count alone reads the groups of the videos that
-        // have versions — none on a page without them.
-        if !want_sources && user.is_some() && options.contains_field(ItemFields::MediaSourceCount) {
-            let grouped: Vec<&BaseItemEntity> = items
-                .iter()
-                .filter(|i| kinds::is_video(row_kind(i)))
-                .filter(|i| {
-                    let primary = i
-                        .primary_version_id
-                        .as_deref()
-                        .and_then(|p| Uuid::parse_str(p).ok())
-                        .unwrap_or_else(|| row_id(i));
-                    alternate_counts.get(&primary).is_some_and(|c| *c > 0)
-                })
-                .collect();
-            if !grouped.is_empty() {
-                versions = crate::video_versions::VersionRows::load(
-                    &DtoVersionReader {
-                        db: &self.db,
-                        media_sources: self.media_sources.as_ref(),
-                    },
-                    &grouped,
-                )
-                .await?;
-            }
-        }
+                // `MediaSourceCount` for a user counts only the versions they may see
+                // (`GetAllVersions().Count(v => v.Id == video.Id ||
+                // v.IsVisibleStandalone(user))`, DtoService.cs:1430-1444), so a page
+                // that asked for the count alone reads the groups of the videos that
+                // have versions — none on a page without them.
+                if !want_sources
+                    && user.is_some()
+                    && options.contains_field(ItemFields::MediaSourceCount)
+                {
+                    let grouped: Vec<&BaseItemEntity> = items
+                        .iter()
+                        .filter(|i| kinds::is_video(row_kind(i)))
+                        .filter(|i| {
+                            let primary = i
+                                .primary_version_id
+                                .as_deref()
+                                .and_then(|p| Uuid::parse_str(p).ok())
+                                .unwrap_or_else(|| row_id(i));
+                            alternate_counts.get(&primary).is_some_and(|c| *c > 0)
+                        })
+                        .collect();
+                    if !grouped.is_empty() {
+                        versions = crate::video_versions::VersionRows::load(
+                            &DtoVersionReader {
+                                db: &self.db,
+                                media_sources: self.media_sources.as_ref(),
+                            },
+                            &grouped,
+                        )
+                        .await?;
+                    }
+                }
+                Ok::<_, ServiceError>((versions, alternate_counts))
+            })
+        };
         // `GetStaticMediaSources`' per-user filter (`MediaSourceManager.cs:
         // 397-403`, `GetItemById(id, user) is not null`) and `MediaSourceCount`'s
         // `IsVisibleStandalone(user)`: the versions the user may open, as one
         // batched standalone-visibility pass over every version the page
         // reaches. Only for a user, only when the page holds a version group.
-        let version_visible = match user {
-            Some(user) if versions.ids().next().is_some() => {
-                let ids: Vec<Uuid> = versions.ids().collect();
-                Some(
-                    self.library
-                        .get_visible_item_ids(&ids, user)
-                        .await?
-                        .into_iter()
-                        .collect::<std::collections::HashSet<Uuid>>(),
-                )
-            }
-            _ => None,
+        let version_visible_fut = async {
+            let (versions, _) = version_rows().await?;
+            let version_visible = match user {
+                Some(user) if versions.ids().next().is_some() => {
+                    let ids: Vec<Uuid> = versions.ids().collect();
+                    Some(
+                        self.library
+                            .get_visible_item_ids(&ids, user)
+                            .await?
+                            .into_iter()
+                            .collect::<std::collections::HashSet<Uuid>>(),
+                    )
+                }
+                _ => None,
+            };
+            Ok::<_, ServiceError>(version_visible)
         };
         // `GetResumeUserDataBatch` (DtoService.cs:176-180): with a user and
         // user data, a page video that is no version itself takes its
@@ -4562,95 +4621,104 @@ impl FerrofinDtoService {
                 .collect(),
             _ => Vec::new(),
         };
-        let resume_versions = if resume_candidates.is_empty()
-            || want_sources
-            || options.contains_field(ItemFields::MediaSourceCount)
-        {
-            None
-        } else {
-            Some(
-                crate::video_versions::VersionRows::load(
-                    &DtoVersionReader {
-                        db: &self.db,
-                        media_sources: self.media_sources.as_ref(),
-                    },
-                    &resume_candidates,
-                )
-                .await?,
-            )
-        };
-        let groups = resume_versions.as_ref().unwrap_or(&versions);
-        // `SetAlternateVersionResumeStates` and `GetResumeUserDataBatch`: the
-        // user data of every version on or reached from the page, and only
-        // when the page holds a version group. With the sources, the version
-        // the user is part-way through leads them.
-        //
-        // Both ask `GetUserDataBatch`, which answers the page's own items from
-        // the cache the page's batch filled moments before
-        // (`UserDataManager.cs:204-207`, filled at :216 and :256;
-        // `DtoService.cs:171-180`), so a page item's data here is the page's
-        // own; only the versions off the page are read. Both use only the
-        // play state (`VersionResumeData.ApplyTo`, `SelectMostRecentlyPlayed`),
-        // which a never-written row does not have, so the read keeps just the
-        // rows the user stored.
-        let version_user_data = match user {
-            Some(user)
-                if (want_sources || !resume_candidates.is_empty())
-                    && groups.ids().next().is_some() =>
+        let resume_versions_fut = async {
+            let resume_versions = if resume_candidates.is_empty()
+                || want_sources
+                || options.contains_field(ItemFields::MediaSourceCount)
             {
-                // With the sources, every media row on the page and every
-                // version read, since a group's winner may be the queried video
-                // itself. Without them, only what `resume_user_data` reads: the
-                // whole group of each candidate that has one. A video standing
-                // alone is never asked about.
-                let mut wanted: Vec<Uuid> = if want_sources {
-                    media_ids.iter().copied().chain(groups.ids()).collect()
+                None
+            } else {
+                Some(
+                    crate::video_versions::VersionRows::load(
+                        &DtoVersionReader {
+                            db: &self.db,
+                            media_sources: self.media_sources.as_ref(),
+                        },
+                        &resume_candidates,
+                    )
+                    .await?,
+                )
+            };
+            Ok::<_, ServiceError>(resume_versions)
+        };
+        let play_state_fut = async {
+            let (user_data, provider_rows) = user_data_fut.await?;
+            let (versions, _) = version_rows().await?;
+            let resume_versions = resume_versions_fut.await?;
+            let groups = resume_versions.as_ref().unwrap_or(versions);
+            // `SetAlternateVersionResumeStates` and `GetResumeUserDataBatch`: the
+            // user data of every version on or reached from the page, and only
+            // when the page holds a version group. With the sources, the version
+            // the user is part-way through leads them.
+            //
+            // Both ask `GetUserDataBatch`, which answers the page's own items from
+            // the cache the page's batch filled moments before
+            // (`UserDataManager.cs:204-207`, filled at :216 and :256;
+            // `DtoService.cs:171-180`), so a page item's data here is the page's
+            // own; only the versions off the page are read. Both use only the
+            // play state (`VersionResumeData.ApplyTo`, `SelectMostRecentlyPlayed`),
+            // which a never-written row does not have, so the read keeps just the
+            // rows the user stored.
+            let version_user_data = match user {
+                Some(user)
+                    if (want_sources || !resume_candidates.is_empty())
+                        && groups.ids().next().is_some() =>
+                {
+                    // With the sources, every media row on the page and every
+                    // version read, since a group's winner may be the queried video
+                    // itself. Without them, only what `resume_user_data` reads: the
+                    // whole group of each candidate that has one. A video standing
+                    // alone is never asked about.
+                    let mut wanted: Vec<Uuid> = if want_sources {
+                        media_ids.iter().copied().chain(groups.ids()).collect()
+                    } else {
+                        resume_candidates
+                            .iter()
+                            .map(|item| groups.all_version_ids(item))
+                            .filter(|group| group.len() > 1)
+                            .flatten()
+                            .collect()
+                    };
+                    wanted.sort_unstable();
+                    wanted.dedup();
+                    let mut found: HashMap<Uuid, ferrofin_model::dto::UserItemDataDto> =
+                        HashMap::with_capacity(wanted.len());
+                    let mut off_page: Vec<Uuid> = Vec::new();
+                    for id in wanted {
+                        match user_data.get(&id) {
+                            Some(data) => {
+                                found.insert(id, data.clone());
+                            }
+                            None => off_page.push(id),
+                        }
+                    }
+                    if !off_page.is_empty() {
+                        found.extend(
+                            self.user_data
+                                .get_stored_user_data_batch(&off_page, parse_user_id(&user.id)?)
+                                .await?,
+                        );
+                    }
+                    found
+                }
+                _ => HashMap::new(),
+            };
+            let version_resume: HashMap<Uuid, crate::video_versions::VersionResumeData> =
+                if version_user_data.is_empty() {
+                    HashMap::new()
                 } else {
                     resume_candidates
                         .iter()
-                        .map(|item| groups.all_version_ids(item))
-                        .filter(|group| group.len() > 1)
-                        .flatten()
+                        .filter_map(|item| {
+                            crate::video_versions::resume_user_data(groups, item, |id| {
+                                version_user_data.get(&id)
+                            })
+                            .map(|resume| (row_id(item), resume))
+                        })
                         .collect()
                 };
-                wanted.sort_unstable();
-                wanted.dedup();
-                let mut found: HashMap<Uuid, ferrofin_model::dto::UserItemDataDto> =
-                    HashMap::with_capacity(wanted.len());
-                let mut off_page: Vec<Uuid> = Vec::new();
-                for id in wanted {
-                    match user_data.get(&id) {
-                        Some(data) => {
-                            found.insert(id, data.clone());
-                        }
-                        None => off_page.push(id),
-                    }
-                }
-                if !off_page.is_empty() {
-                    found.extend(
-                        self.user_data
-                            .get_stored_user_data_batch(&off_page, parse_user_id(&user.id)?)
-                            .await?,
-                    );
-                }
-                found
-            }
-            _ => HashMap::new(),
+            Ok::<_, ServiceError>((user_data, provider_rows, version_user_data, version_resume))
         };
-        let version_resume: HashMap<Uuid, crate::video_versions::VersionResumeData> =
-            if version_user_data.is_empty() {
-                HashMap::new()
-            } else {
-                resume_candidates
-                    .iter()
-                    .filter_map(|item| {
-                        crate::video_versions::resume_user_data(groups, item, |id| {
-                            version_user_data.get(&id)
-                        })
-                        .map(|resume| (row_id(item), resume))
-                    })
-                    .collect()
-            };
         // `GetStaticMediaSources(item, true, user)`'s per-user tail
         // (`MediaSourceManager.cs:397-421`, reached from `DtoService.cs:410`)
         // reads, per item, the user's remembered streams and the item's
@@ -4662,101 +4730,100 @@ impl FerrofinDtoService {
             let kind = row_kind(i);
             kinds::is_video(kind) || kinds::is_audio(kind) || is_live_tv_channel(kind)
         });
-        let (remembered_streams, series_original_languages, playback_permissions) = match user {
-            Some(user) if want_sources && sourced.clone().next().is_some() => {
-                let user_id = parse_user_id(&user.id)?;
-                let videos: Vec<&BaseItemEntity> = sourced
-                    .filter(|i| !is_live_tv_channel(row_kind(i)))
-                    .filter(|i| i.media_type.as_deref().unwrap_or("Video") == "Video")
-                    .collect();
-                let mut video_ids: Vec<Uuid> = videos.iter().map(|i| row_id(i)).collect();
-                video_ids.sort_unstable();
-                video_ids.dedup();
-                let mut series_ids: Vec<Uuid> = videos
-                    .iter()
-                    .filter(|i| i.original_language.is_none())
-                    .filter(|i| row_kind(i) == BaseItemKind::Episode)
-                    .filter_map(|i| i.series_id.as_deref())
-                    .filter_map(|id| Uuid::parse_str(id).ok())
-                    .collect();
-                series_ids.sort_unstable();
-                series_ids.dedup();
-                let remembered = async {
-                    if video_ids.is_empty() {
-                        Ok(HashMap::new())
-                    } else {
-                        self.user_data
-                            .get_stream_default_data_batch(&video_ids, user_id)
-                            .await
-                    }
-                };
-                tokio::try_join!(
-                    remembered,
-                    self.load_series_original_languages(&series_ids),
-                    self.user_data.get_playback_permissions(user_id),
-                )?
-            }
-            _ => (HashMap::new(), HashMap::new(), None),
+        let remembered_fut = async {
+            let remembered = match user {
+                Some(user) if want_sources && sourced.clone().next().is_some() => {
+                    let user_id = parse_user_id(&user.id)?;
+                    let videos: Vec<&BaseItemEntity> = sourced
+                        .filter(|i| !is_live_tv_channel(row_kind(i)))
+                        .filter(|i| i.media_type.as_deref().unwrap_or("Video") == "Video")
+                        .collect();
+                    let mut video_ids: Vec<Uuid> = videos.iter().map(|i| row_id(i)).collect();
+                    video_ids.sort_unstable();
+                    video_ids.dedup();
+                    let mut series_ids: Vec<Uuid> = videos
+                        .iter()
+                        .filter(|i| i.original_language.is_none())
+                        .filter(|i| row_kind(i) == BaseItemKind::Episode)
+                        .filter_map(|i| i.series_id.as_deref())
+                        .filter_map(|id| Uuid::parse_str(id).ok())
+                        .collect();
+                    series_ids.sort_unstable();
+                    series_ids.dedup();
+                    let remembered = async {
+                        if video_ids.is_empty() {
+                            Ok(HashMap::new())
+                        } else {
+                            self.user_data
+                                .get_stream_default_data_batch(&video_ids, user_id)
+                                .await
+                        }
+                    };
+                    tokio::try_join!(
+                        remembered,
+                        self.load_series_original_languages(&series_ids),
+                        self.user_data.get_playback_permissions(user_id),
+                    )?
+                }
+                _ => (HashMap::new(), HashMap::new(), None),
+            };
+            Ok::<_, ServiceError>(remembered)
         };
         // The heavy per-item relations, bulk-loaded once for the page when their
         // field is requested (an all-fields list DTO otherwise fans out a query
-        // per item for each — costly on the 2-connection pool).
+        // per item for each).
         let want_streams = options.contains_field(ItemFields::MediaStreams)
             || options.contains_field(ItemFields::MediaSources);
-        // Only the items that can HAVE a media source are asked for one, and an
-        // alternate version is read alongside the primary it belongs to.
-        let stream_ids: Vec<Uuid> = if media_ids.is_empty() {
-            Vec::new()
-        } else {
-            let mut ids: Vec<Uuid> = media_ids.iter().copied().chain(versions.ids()).collect();
-            ids.sort_unstable();
-            ids.dedup();
-            ids
+        let streams_fut = async {
+            let (versions, _) = version_rows().await?;
+            // Only the items that can HAVE a media source are asked for one, and an
+            // alternate version is read alongside the primary it belongs to.
+            let stream_ids: Vec<Uuid> = if media_ids.is_empty() {
+                Vec::new()
+            } else {
+                let mut ids: Vec<Uuid> = media_ids.iter().copied().chain(versions.ids()).collect();
+                ids.sort_unstable();
+                ids.dedup();
+                ids
+            };
+            // A source lists its attachments too (C# `MediaAttachments =
+            // MediaSourceManager.GetMediaAttachments(item.Id)` on every static source);
+            // both relations load concurrently so `MediaSources` costs one round-trip.
+            let want_attachments = options.contains_field(ItemFields::MediaSources);
+            tokio::try_join!(
+                async {
+                    if want_streams && !stream_ids.is_empty() {
+                        self.media_sources
+                            .get_media_streams_batch(&stream_ids)
+                            .await
+                    } else {
+                        Ok(HashMap::new())
+                    }
+                },
+                async {
+                    if want_attachments && !stream_ids.is_empty() {
+                        self.media_sources
+                            .get_media_attachments_batch(&stream_ids)
+                            .await
+                    } else {
+                        Ok(HashMap::new())
+                    }
+                }
+            )
         };
-        // A source lists its attachments too (C# `MediaAttachments =
-        // MediaSourceManager.GetMediaAttachments(item.Id)` on every static source);
-        // both relations load concurrently so `MediaSources` costs one round-trip.
-        let want_attachments = options.contains_field(ItemFields::MediaSources);
-        let (media_streams, media_attachments) = tokio::try_join!(
-            async {
-                if want_streams && !stream_ids.is_empty() {
-                    self.media_sources
-                        .get_media_streams_batch(&stream_ids)
-                        .await
-                } else {
-                    Ok(HashMap::new())
-                }
-            },
-            async {
-                if want_attachments && !stream_ids.is_empty() {
-                    self.media_sources
-                        .get_media_attachments_batch(&stream_ids)
-                        .await
-                } else {
-                    Ok(HashMap::new())
-                }
+        let series_display_order_fut = async {
+            if want_external_urls {
+                self.load_series_display_order(&series_ids).await
+            } else {
+                Ok(HashMap::new())
             }
-        )?;
-        // An id listed here is another page item's alternate, so its streams are
-        // read while projecting that item — it cannot be drained by its own.
-        let alt_referenced: std::collections::HashSet<Uuid> = versions.ids().collect();
-        let provider_ids = provider_id_maps(provider_rows);
-        let mut series_display_order: HashMap<Uuid, String> = HashMap::new();
-        // The series' ids were read with the page's own; copied apart, since
-        // projecting a series on the page takes its entry out of `provider_ids`.
-        let series_provider_ids = if want_external_urls {
-            series_display_order = self.load_series_display_order(&series_ids).await?;
-            series_ids
-                .iter()
-                .filter_map(|id| Some((*id, provider_ids.get(id)?.clone())))
-                .collect()
-        } else {
-            HashMap::new()
         };
-        let series_studios = if want_series_studio {
-            self.load_series_studios(&series_ids).await?
-        } else {
-            HashMap::new()
+        let series_studios_fut = async {
+            if want_series_studio {
+                self.load_series_studios(&series_ids).await
+            } else {
+                Ok(HashMap::new())
+            }
         };
         // A photo's album is its parent row. Collect the distinct parents of
         // the page's photos and name them in one query — none at all for a page
@@ -4769,151 +4836,164 @@ impl FerrofinDtoService {
             .collect();
         album_ids.sort_unstable();
         album_ids.dedup();
-        let photo_album_names = self.load_photo_album_names(&album_ids).await?;
         // Every credited person resolved to its by-name Person item, and the
         // ids whose images the projection will want.
-        let (person_image_ids, person_ids_by_name) = if options.contains_field(ItemFields::People) {
-            // Resolve each distinct credit NAME to its by-name Person item
-            // (C# AttachPeople: `People[].Id` is the per-name item id, the
-            // one favorites are written against — never the per-credit
-            // `Peoples` row id, which fragments a person across types).
-            // One lookup per distinct spelling, not one per credit per item,
-            // and not one per clean name: `GetPerson` reads each spelling's
-            // own item. `slot_by_name` maps every RAW spelling to its slot,
-            // so the projection can look the id up by the stored string.
-            let mut names: Vec<String> = Vec::new();
-            let mut slot_by_name: HashMap<String, usize> = HashMap::new();
-            for person in people.values().flatten() {
-                if !slot_by_name.contains_key(person.name.as_str()) {
-                    slot_by_name.insert(person.name.clone(), names.len());
-                    names.push(person.name.clone());
-                }
-            }
-            // The id is the ONLY thing this resolution needs, so it asks for the
-            // id — not the row. Materializing a full `BaseItemEntity` per
-            // credited name was the single most expensive statement on an
-            // all-fields page (hundreds of 72-column rows decoded and dropped).
-            let resolved = match self
-                .library
-                .get_named_item_ids(ferrofin_model::data::BaseItemKind::Person, &names)
-                .await
+        let images_fut = async {
+            let people = people_fut.await?;
+            let (person_image_ids, person_ids_by_name) = if options
+                .contains_field(ItemFields::People)
             {
-                Ok(resolved) => resolved,
-                Err(error) => {
-                    // C# `AttachPeople` logs each failed `GetPerson` and
-                    // leaves its credits out.
-                    tracing::error!(%error, "person lookup failed; leaving the page's credits out");
-                    Vec::new()
+                // Resolve each distinct credit NAME to its by-name Person item
+                // (C# AttachPeople: `People[].Id` is the per-name item id, the
+                // one favorites are written against — never the per-credit
+                // `Peoples` row id, which fragments a person across types).
+                // One lookup per distinct spelling, not one per credit per item,
+                // and not one per clean name: `GetPerson` reads each spelling's
+                // own item. `slot_by_name` maps every RAW spelling to its slot,
+                // so the projection can look the id up by the stored string.
+                let mut names: Vec<String> = Vec::new();
+                let mut slot_by_name: HashMap<String, usize> = HashMap::new();
+                for person in people.values().flatten() {
+                    if !slot_by_name.contains_key(person.name.as_str()) {
+                        slot_by_name.insert(person.name.clone(), names.len());
+                        names.push(person.name.clone());
+                    }
                 }
-            };
-            let mut id_by_slot: Vec<Option<Uuid>> = vec![None; names.len()];
-            let mut person_ids: Vec<Uuid> = Vec::new();
-            for (slot, resolved_id) in resolved.into_iter().enumerate() {
-                if let Some(id) = resolved_id
-                    && let Some(entry) = id_by_slot.get_mut(slot)
-                {
-                    *entry = Some(id);
-                    person_ids.push(id);
-                }
-            }
-            let mut by_name: HashMap<String, Uuid> = slot_by_name
-                .into_iter()
-                .filter_map(|(name, slot)| {
-                    id_by_slot.get(slot).copied().flatten().map(|id| (name, id))
-                })
-                .collect();
-            // C# `.Where(i => user is null || i!.IsVisible(user))`: a person the
-            // user may not see leaves the credits. `Person.IsVisible` is the
-            // parental check with the allowed tags skipped.
-            if let Some(user) = user
-                && !person_ids.is_empty()
-            {
-                // A failed check leaves the credits out, as a failed lookup
-                // does above: failing open would show persons the user may
-                // not see.
-                let allowed: std::collections::HashSet<Uuid> = match self
+                // The id is the ONLY thing this resolution needs, so it asks for the
+                // id — not the row. Materializing a full `BaseItemEntity` per
+                // credited name was the single most expensive statement on an
+                // all-fields page (hundreds of 72-column rows decoded and dropped).
+                let resolved = match self
                     .library
-                    .get_parentally_allowed_item_ids(&person_ids, user)
+                    .get_named_item_ids(ferrofin_model::data::BaseItemKind::Person, &names)
                     .await
                 {
-                    Ok(allowed) => allowed.into_iter().collect(),
+                    Ok(resolved) => resolved,
                     Err(error) => {
-                        tracing::error!(
-                            %error,
-                            "person visibility check failed; leaving the page's credits out"
-                        );
-                        std::collections::HashSet::new()
+                        // C# `AttachPeople` logs each failed `GetPerson` and
+                        // leaves its credits out.
+                        tracing::error!(%error, "person lookup failed; leaving the page's credits out");
+                        Vec::new()
                     }
                 };
-                person_ids.retain(|id| allowed.contains(id));
-                by_name.retain(|_, id| allowed.contains(id));
-            }
-            (person_ids, by_name)
-        } else {
-            (Vec::new(), HashMap::new())
-        };
+                let mut id_by_slot: Vec<Option<Uuid>> = vec![None; names.len()];
+                let mut person_ids: Vec<Uuid> = Vec::new();
+                for (slot, resolved_id) in resolved.into_iter().enumerate() {
+                    if let Some(id) = resolved_id
+                        && let Some(entry) = id_by_slot.get_mut(slot)
+                    {
+                        *entry = Some(id);
+                        person_ids.push(id);
+                    }
+                }
+                let mut by_name: HashMap<String, Uuid> = slot_by_name
+                    .into_iter()
+                    .filter_map(|(name, slot)| {
+                        id_by_slot.get(slot).copied().flatten().map(|id| (name, id))
+                    })
+                    .collect();
+                // C# `.Where(i => user is null || i!.IsVisible(user))`: a person the
+                // user may not see leaves the credits. `Person.IsVisible` is the
+                // parental check with the allowed tags skipped.
+                if let Some(user) = user
+                    && !person_ids.is_empty()
+                {
+                    // A failed check leaves the credits out, as a failed lookup
+                    // does above: failing open would show persons the user may
+                    // not see.
+                    let allowed: std::collections::HashSet<Uuid> = match self
+                        .library
+                        .get_parentally_allowed_item_ids(&person_ids, user)
+                        .await
+                    {
+                        Ok(allowed) => allowed.into_iter().collect(),
+                        Err(error) => {
+                            tracing::error!(
+                                %error,
+                                "person visibility check failed; leaving the page's credits out"
+                            );
+                            std::collections::HashSet::new()
+                        }
+                    };
+                    person_ids.retain(|id| allowed.contains(id));
+                    by_name.retain(|_, id| allowed.contains(id));
+                }
+                (person_ids, by_name)
+            } else {
+                (Vec::new(), HashMap::new())
+            };
 
-        // The parents whose images the page borrows (C# `AddInheritedImages`
-        // and the Episode/Season/Audio parent blocks) — resolved before the
-        // image read so their rows ride in the same query.
-        let image_parents = self.load_image_parents(items, options, owner_id).await?;
+            // The parents whose images the page borrows (C# `AddInheritedImages`
+            // and the Episode/Season/Audio parent blocks) — resolved before the
+            // image read so their rows ride in the same query.
+            let image_parents = self.load_image_parents(items, options, owner_id).await?;
 
-        // The one image read: the page's own rows (when images are wanted) plus
-        // every credited person's row and every image-display parent.
-        // `person_images`/`parent_images` keep their own copies because a page
-        // item drains its own entry as it projects.
-        let mut image_ids: Vec<Uuid> = if want_images { ids.clone() } else { Vec::new() };
-        image_ids.extend(person_image_ids.iter().copied());
-        image_ids.extend(image_parents.image_ids.iter().copied());
-        let fetched_images = if image_ids.is_empty() {
-            HashMap::new()
-        } else {
-            self.load_images_batch(&image_ids).await?
-        };
-        let person_images: HashMap<Uuid, Vec<ItemImageInfo>> = person_image_ids
-            .iter()
-            .filter_map(|id| fetched_images.get(id).map(|rows| (*id, rows.clone())))
-            .collect();
-        // A credit's `PrimaryImageTag` hashes the person's own `Path`
-        // (`%MetadataPath%/People/…`, expanded), which the id resolution above
-        // does not read: one narrow read of the credited persons that have a
-        // Primary image, and none when no credit is tagged.
-        let tagged_persons: Vec<String> = person_images
-            .iter()
-            .filter(|(_, images)| images.iter().any(|i| i.image_type == ImageType::Primary))
-            .map(|(id, _)| guid_to_db(*id))
-            .collect();
-        let person_paths: HashMap<Uuid, String> = if tagged_persons.is_empty() {
-            HashMap::new()
-        } else {
-            self.db
-                .image_parent_rows(&tagged_persons)
-                .await?
-                .into_iter()
-                .filter_map(|row| {
-                    let id = Uuid::parse_str(&row.id).ok()?;
-                    let path = row.path?;
-                    Some((id, self.virtual_paths.expand_cow(&path).into_owned()))
-                })
-                .collect()
-        };
-        let parent_images: HashMap<Uuid, Vec<ItemImageInfo>> = image_parents
-            .image_ids
-            .iter()
-            .filter_map(|id| fetched_images.get(id).map(|rows| (*id, rows.clone())))
-            .collect();
-        // With images switched off the page keeps none — only the cast art the
-        // People field asked for, exactly as when these were two reads.
-        let images = if want_images {
-            fetched_images
-        } else {
-            HashMap::new()
+            // The one image read: the page's own rows (when images are wanted) plus
+            // every credited person's row and every image-display parent.
+            // `person_images`/`parent_images` keep their own copies because a page
+            // item drains its own entry as it projects.
+            let mut image_ids: Vec<Uuid> = if want_images { ids.clone() } else { Vec::new() };
+            image_ids.extend(person_image_ids.iter().copied());
+            image_ids.extend(image_parents.image_ids.iter().copied());
+            let fetched_images = if image_ids.is_empty() {
+                HashMap::new()
+            } else {
+                self.load_images_batch(&image_ids).await?
+            };
+            let person_images: HashMap<Uuid, Vec<ItemImageInfo>> = person_image_ids
+                .iter()
+                .filter_map(|id| fetched_images.get(id).map(|rows| (*id, rows.clone())))
+                .collect();
+            // A credit's `PrimaryImageTag` hashes the person's own `Path`
+            // (`%MetadataPath%/People/…`, expanded), which the id resolution above
+            // does not read: one narrow read of the credited persons that have a
+            // Primary image, and none when no credit is tagged.
+            let tagged_persons: Vec<String> = person_images
+                .iter()
+                .filter(|(_, images)| images.iter().any(|i| i.image_type == ImageType::Primary))
+                .map(|(id, _)| guid_to_db(*id))
+                .collect();
+            let person_paths: HashMap<Uuid, String> = if tagged_persons.is_empty() {
+                HashMap::new()
+            } else {
+                self.db
+                    .image_parent_rows(&tagged_persons)
+                    .await?
+                    .into_iter()
+                    .filter_map(|row| {
+                        let id = Uuid::parse_str(&row.id).ok()?;
+                        let path = row.path?;
+                        Some((id, self.virtual_paths.expand_cow(&path).into_owned()))
+                    })
+                    .collect()
+            };
+            let parent_images: HashMap<Uuid, Vec<ItemImageInfo>> = image_parents
+                .image_ids
+                .iter()
+                .filter_map(|id| fetched_images.get(id).map(|rows| (*id, rows.clone())))
+                .collect();
+            // With images switched off the page keeps none — only the cast art the
+            // People field asked for, exactly as when these were two reads.
+            let images = if want_images {
+                fetched_images
+            } else {
+                HashMap::new()
+            };
+            Ok::<_, ServiceError>((
+                people,
+                person_ids_by_name,
+                image_parents,
+                person_images,
+                person_paths,
+                parent_images,
+                images,
+            ))
         };
         // Studio/genre/artist ids for every name on the page in one query. Collect
         // exactly what the attach steps resolve: studios/genres only when their
         // field is requested, artists/album-artists only for the kinds that carry
         // artist fields — so a prefetched miss never wrongly nils a real id.
-        let (by_name_ids, clean_values) = {
+        let by_names_fut = async {
             // Dedup by the RAW name first, borrowing from the rows, so each
             // distinct name is cleaned exactly once for the whole page (the
             // projection then reads those cleans back out of `clean_values`
@@ -4957,32 +5037,42 @@ impl FerrofinDtoService {
                 };
                 pairs.push((kind, clean));
             }
-            (self.resolve_by_name_ids(&pairs).await?, clean_values)
+            Ok::<_, ServiceError>((self.resolve_by_name_ids(&pairs).await?, clean_values))
         };
-        let chapters = if options.contains_field(ItemFields::Chapters) && !media_ids.is_empty() {
-            self.chapters.get_chapters_batch(&media_ids).await?
-        } else {
-            HashMap::new()
+        let chapters_fut = async {
+            if options.contains_field(ItemFields::Chapters) && !media_ids.is_empty() {
+                self.chapters.get_chapters_batch(&media_ids).await
+            } else {
+                Ok(HashMap::new())
+            }
         };
-        let (trickplay, trickplay_sources) = if options.contains_field(ItemFields::Trickplay) {
-            self.trickplay_manifests(items, want_sources.then_some(&versions))
-                .await?
-        } else {
-            (HashMap::new(), HashMap::new())
+        let trickplay_fut = async {
+            if options.contains_field(ItemFields::Trickplay) {
+                let versions = if want_sources {
+                    Some(&version_rows().await?.0)
+                } else {
+                    None
+                };
+                self.trickplay_manifests(items, versions).await
+            } else {
+                Ok((HashMap::new(), HashMap::new()))
+            }
         };
         // Child counts for the page's folders in one batch (C# prefetches the
         // same way before `AttachUserSpecificInfo`, which is user-gated).
-        let child_counts = match user {
-            Some(user) if options.contains_field(ItemFields::ChildCount) => {
-                self.child_count_batch(items, user).await?
+        let child_counts_fut = async {
+            match user {
+                Some(user) if options.contains_field(ItemFields::ChildCount) => {
+                    self.child_count_batch(items, user).await
+                }
+                _ => Ok(HashMap::new()),
             }
-            _ => HashMap::new(),
         };
         // `Folder.LinkedChildren.Length` for the three kinds whose ChildCount
         // shortcut reads it. Behind `any(...)` so an ordinary page pays nothing,
         // and behind the user gate because `AttachUserSpecificInfo` — where the
         // shortcut lives — only runs for a user.
-        let linked_child_counts = {
+        let linked_child_counts_fut = async {
             let shortcut_ids: Vec<Uuid> = if user.is_some() {
                 items
                     .iter()
@@ -5000,89 +5090,97 @@ impl FerrofinDtoService {
                 Vec::new()
             };
             if shortcut_ids.is_empty() {
-                HashMap::new()
+                Ok(HashMap::new())
             } else {
                 self.item_counts
                     .get_linked_children_count_batch(&shortcut_ids)
-                    .await?
+                    .await
             }
         };
         // Played/total leaf counts for the page's folders in one pass, so folder
         // UserData can carry UnplayedItemCount (C# AttachUserSpecificInfo folder branch).
-        let played_counts = match user {
-            Some(user) if options.enable_user_data => {
-                // The folders whose `UserData` reads the counts: v12.2 batches
-                // `SupportsUserDataFromChildren && (SupportsPlayedStatus ||
-                // RecursiveItemCount)` (DtoService.cs:207-209), the guards the
-                // fill site applies. A music artist supports no played status,
-                // so an artists page without `RecursiveItemCount` counts
-                // nothing — batched anyway, the plain `/Artists` list paid two
-                // closure counts over every artist and dropped them.
-                let counted = |i: &&BaseItemEntity| {
-                    let kind = row_kind(i);
-                    runtime_is_folder(i)
-                        && !matches!(
-                            kind,
-                            BaseItemKind::CollectionFolder | BaseItemKind::UserView
-                        )
-                        && kinds::supports_user_data_from_children(kind)
-                        && (kinds::supports_played_status(
-                            kind,
-                            parse_media_type(i.media_type.as_deref()),
-                        ) || options.contains_field(ItemFields::RecursiveItemCount))
-                };
-                let folder_ids: Vec<Uuid> = items.iter().filter(counted).map(row_id).collect();
-                // Only a page has a batch: `GetBaseItemDto` (by id) passes none
-                // (v12.2 DtoService.cs:319-321), so `AttachUserSpecificInfo`
-                // takes `GetUserDataDto` (:629-633) and the folder counts per
-                // item below.
-                let mut counts = if folder_ids.is_empty() || !list_page {
-                    HashMap::new()
-                } else {
-                    self.item_counts
-                        .get_played_and_total_count_batch(&folder_ids, user)
-                        .await?
-                };
-                // `Folder.FillUserDataDtoValues` (v12.2 Folder.cs:2032-2060)
-                // counts a folder with no batch entry (0/0 on a page, or read by
-                // id) per item, behind the same guards: through its links when
-                // it has any, else through its descendants.
-                let unbatched: Vec<Uuid> = items
-                    .iter()
-                    .filter(counted)
-                    .map(row_id)
-                    .filter(|id| !counts.contains_key(id))
-                    .collect();
-                if !unbatched.is_empty() {
-                    let linked = self
-                        .item_counts
-                        .get_linked_children_count_batch(&unbatched)
-                        .await?;
-                    let mut query = ferrofin_traits::options::InternalItemsQuery::default();
-                    query.set_user(Arc::new(user.clone()));
-                    // Resolved once for every folder below.
-                    let query = crate::query_restrictions::resolve(&self.db, &query)
-                        .await?
-                        .unwrap_or(query);
-                    for id in unbatched {
-                        if counts.contains_key(&id) {
-                            continue; // repeated on the page
-                        }
-                        let c = if linked.contains_key(&id) {
-                            self.item_counts
-                                .get_played_and_total_count_from_linked_children(&query, id)
-                                .await?
-                        } else {
-                            self.item_counts
-                                .get_played_and_total_count(&query, id)
-                                .await?
-                        };
-                        counts.insert(id, c);
+        let played_counts_fut = async {
+            let played_counts = match user {
+                Some(user) if options.enable_user_data => {
+                    // The folders whose `UserData` reads the counts: v12.2 batches
+                    // `SupportsUserDataFromChildren && (SupportsPlayedStatus ||
+                    // RecursiveItemCount)` (DtoService.cs:207-209), the guards the
+                    // fill site applies. A music artist supports no played status,
+                    // so an artists page without `RecursiveItemCount` counts
+                    // nothing — batched anyway, the plain `/Artists` list paid two
+                    // closure counts over every artist and dropped them.
+                    let counted = |i: &&BaseItemEntity| {
+                        let kind = row_kind(i);
+                        runtime_is_folder(i)
+                            && !matches!(
+                                kind,
+                                BaseItemKind::CollectionFolder | BaseItemKind::UserView
+                            )
+                            && kinds::supports_user_data_from_children(kind)
+                            && (kinds::supports_played_status(
+                                kind,
+                                parse_media_type(i.media_type.as_deref()),
+                            ) || options.contains_field(ItemFields::RecursiveItemCount))
+                    };
+                    let folder_ids: Vec<Uuid> = items.iter().filter(counted).map(row_id).collect();
+                    // Only a page has a batch: `GetBaseItemDto` (by id) passes none
+                    // (v12.2 DtoService.cs:319-321), so `AttachUserSpecificInfo`
+                    // takes `GetUserDataDto` (:629-633) and the folder counts per
+                    // item below.
+                    let mut counts = if folder_ids.is_empty() || !list_page {
+                        HashMap::new()
+                    } else {
+                        self.item_counts
+                            .get_played_and_total_count_batch(&folder_ids, user)
+                            .await?
+                    };
+                    // `Folder.FillUserDataDtoValues` (v12.2 Folder.cs:2032-2060)
+                    // counts a folder with no batch entry (0/0 on a page, or read by
+                    // id) per item, behind the same guards: through its links when
+                    // it has any, else through its descendants.
+                    let mut unbatched: Vec<Uuid> = items
+                        .iter()
+                        .filter(counted)
+                        .map(row_id)
+                        .filter(|id| !counts.contains_key(id))
+                        .collect();
+                    if !unbatched.is_empty() {
+                        let linked = self
+                            .item_counts
+                            .get_linked_children_count_batch(&unbatched)
+                            .await?;
+                        let mut query = ferrofin_traits::options::InternalItemsQuery::default();
+                        query.set_user(Arc::new(user.clone()));
+                        // Resolved once for every folder below.
+                        let query = crate::query_restrictions::resolve(&self.db, &query)
+                            .await?
+                            .unwrap_or(query);
+                        unbatched.sort_unstable();
+                        unbatched.dedup(); // repeated on the page
+                        let (query, linked) = (&query, &linked);
+                        let each = unbatched.into_iter().map(|id| async move {
+                            let c = if linked.contains_key(&id) {
+                                self.item_counts
+                                    .get_played_and_total_count_from_linked_children(query, id)
+                                    .await?
+                            } else {
+                                self.item_counts
+                                    .get_played_and_total_count(query, id)
+                                    .await?
+                            };
+                            Ok::<_, ServiceError>((id, c))
+                        });
+                        let one_by_one: Vec<_> = futures_util::stream::iter(each)
+                            .buffer_unordered(at_once)
+                            .try_collect()
+                            .await?;
+                        counts.extend(one_by_one);
                     }
+                    counts
                 }
-                counts
-            }
-            _ => HashMap::new(),
+                _ => HashMap::new(),
+            };
+            Ok::<_, ServiceError>(played_counts)
         };
         // Subtitle presence for the page's videos — C# emits `HasSubtitles` on
         // every video DTO regardless of `ItemFields`.
@@ -5091,6 +5189,162 @@ impl FerrofinDtoService {
             .filter(|i| kinds::is_video(row_kind(i)))
             .map(row_id)
             .collect();
+        let subtitled_fut = async {
+            if want_streams || video_ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            // No stream fields requested, so nothing is bulk-loaded to read.
+            self.media_sources
+                .get_item_ids_with_subtitles(&video_ids)
+                .await
+        };
+        // Lyric presence for the page's audio — `if (item is Audio audio)
+        // dto.HasLyrics = audio.GetMediaStreams().Any(s => s.Type ==
+        // MediaStreamType.Lyric);` (v10.11.8 Emby.Server.Implementations/Dto/
+        // DtoService.cs:308-311). Emitted whether or not the caller asked for
+        // stream fields, and unlike `HasSubtitles` emitted as `false` too —
+        // Ferrofin omitted the key entirely on every audio row. `AudioBook :
+        // Audio` upstream and a `MusicVideo` is a `Video`, so the predicate is
+        // `kinds::is_audio`. Same two-branch shape as `has_subtitles` — read
+        // the streams already in hand when a stream field was asked for, and
+        // fall back to the ids-only probe when none was.
+        let audio_ids: Vec<Uuid> = items
+            .iter()
+            .filter(|i| kinds::is_audio(row_kind(i)))
+            .map(row_id)
+            .collect();
+        let with_lyrics_fut = async {
+            if want_streams || audio_ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            self.media_sources
+                .get_item_ids_with_lyrics(&audio_ids)
+                .await
+        };
+        // One permissions read gates the whole page's CanDelete/CanDownload/PlayAccess
+        // (C# `BaseItem` permission methods per item), and
+        // CanDelete's other inputs are read once for the page too.
+        let permissions_fut = async {
+            let content_permissions = match user {
+                Some(user)
+                    if options.contains_field(ItemFields::CanDelete)
+                        || options.contains_field(ItemFields::CanDownload)
+                        || options.contains_field(ItemFields::PlayAccess) =>
+                {
+                    self.user_data
+                        .get_content_permissions(parse_user_id(&user.id)?)
+                        .await?
+                }
+                _ => None,
+            };
+            let delete_facts = if options.contains_field(ItemFields::CanDelete) {
+                self.delete_facts(items, user, content_permissions.clone(), list_page)
+                    .await?
+            } else {
+                crate::item_deletion::DeleteFacts::default()
+            };
+            Ok::<_, ServiceError>((content_permissions, delete_facts))
+        };
+        // Read once a page: `delete_facts` has it when `CanDelete` is asked for.
+        let active_recordings_fut = async {
+            if options.contains_field(ItemFields::CanDelete) {
+                Ok(std::collections::HashSet::new())
+            } else {
+                self.active_recordings(items).await
+            }
+        };
+        // More than one at once: all chains are joined, and each waits for a
+        // place. Else they are awaited in turn, the first two joined on SQLite.
+        let places = tokio::sync::Semaphore::new(at_once);
+        let join_two = matches!(self.db.backend(), sql::Backend::Sqlite);
+        macro_rules! run {
+            ($first:expr, $second:expr; $($chain:expr),+ $(,)?) => {
+                if at_once > 1 {
+                    run!(placed $first, $second, $($chain),+)
+                } else {
+                    let (first, second) = if join_two {
+                        tokio::try_join!($first, $second)?
+                    } else {
+                        ($first.await?, $second.await?)
+                    };
+                    (first, second, $($chain.await?),+)
+                }
+            };
+            (placed $($chain:expr),+) => {
+                tokio::try_join!($(async {
+                    let _place = places.acquire().await;
+                    $chain.await
+                }),+)?
+            };
+        }
+        let (
+            (user_data, provider_rows, version_user_data, version_resume),
+            (
+                people,
+                person_ids_by_name,
+                image_parents,
+                person_images,
+                person_paths,
+                parent_images,
+                images,
+            ),
+            locked_fields,
+            extra_counts,
+            version_visible,
+            (remembered_streams, series_original_languages, playback_permissions),
+            (media_streams, media_attachments),
+            series_display_order,
+            series_studios,
+            photo_album_names,
+            (by_name_ids, clean_values),
+            chapters,
+            (trickplay, trickplay_sources),
+            child_counts,
+            linked_child_counts,
+            played_counts,
+            subtitled,
+            with_lyrics,
+            (content_permissions, delete_facts),
+            active_recordings,
+        ) = run!(
+            play_state_fut,
+            images_fut;
+            locked_fields_fut,
+            extra_counts_fut,
+            version_visible_fut,
+            remembered_fut,
+            streams_fut,
+            series_display_order_fut,
+            series_studios_fut,
+            self.load_photo_album_names(&album_ids),
+            by_names_fut,
+            chapters_fut,
+            trickplay_fut,
+            child_counts_fut,
+            linked_child_counts_fut,
+            played_counts_fut,
+            subtitled_fut,
+            with_lyrics_fut,
+            permissions_fut,
+            active_recordings_fut,
+        );
+        let (versions, alternate_counts) = version_groups
+            .into_inner()
+            .ok_or_else(|| ServiceError::backend("the page's versions were not read"))?;
+        // An id listed here is another page item's alternate, so its streams are
+        // read while projecting that item — it cannot be drained by its own.
+        let alt_referenced: std::collections::HashSet<Uuid> = versions.ids().collect();
+        let provider_ids = provider_id_maps(provider_rows);
+        // The series' ids were read with the page's own; copied apart, since
+        // projecting a series on the page takes its entry out of `provider_ids`.
+        let series_provider_ids = if want_external_urls {
+            series_ids
+                .iter()
+                .filter_map(|id| Some((*id, provider_ids.get(id)?.clone())))
+                .collect()
+        } else {
+            HashMap::new()
+        };
         let has_subtitles: std::collections::HashSet<Uuid> = if video_ids.is_empty() {
             std::collections::HashSet::new()
         } else if want_streams {
@@ -5111,28 +5365,8 @@ impl FerrofinDtoService {
                 })
                 .collect()
         } else {
-            // No stream fields requested, so nothing was bulk-loaded to read.
-            self.media_sources
-                .get_item_ids_with_subtitles(&video_ids)
-                .await?
-                .into_iter()
-                .collect()
+            subtitled.into_iter().collect()
         };
-        // Lyric presence for the page's audio — `if (item is Audio audio)
-        // dto.HasLyrics = audio.GetMediaStreams().Any(s => s.Type ==
-        // MediaStreamType.Lyric);` (v10.11.8 Emby.Server.Implementations/Dto/
-        // DtoService.cs:308-311). Emitted whether or not the caller asked for
-        // stream fields, and unlike `HasSubtitles` emitted as `false` too —
-        // Ferrofin omitted the key entirely on every audio row. `AudioBook :
-        // Audio` upstream and a `MusicVideo` is a `Video`, so the predicate is
-        // `kinds::is_audio`. Same two-branch shape as `has_subtitles` — read
-        // the streams already in hand when a stream field was asked for, and
-        // fall back to the ids-only probe when none was.
-        let audio_ids: Vec<Uuid> = items
-            .iter()
-            .filter(|i| kinds::is_audio(row_kind(i)))
-            .map(row_id)
-            .collect();
         let has_lyrics: std::collections::HashSet<Uuid> = if audio_ids.is_empty() {
             std::collections::HashSet::new()
         } else if want_streams {
@@ -5150,38 +5384,12 @@ impl FerrofinDtoService {
                 })
                 .collect()
         } else {
-            self.media_sources
-                .get_item_ids_with_lyrics(&audio_ids)
-                .await?
-                .into_iter()
-                .collect()
+            with_lyrics.into_iter().collect()
         };
-        // One permissions read gates the whole page's CanDelete/CanDownload/PlayAccess
-        // (C# `BaseItem` permission methods per item), and
-        // CanDelete's other inputs are read once for the page too.
-        let content_permissions = match user {
-            Some(user)
-                if options.contains_field(ItemFields::CanDelete)
-                    || options.contains_field(ItemFields::CanDownload)
-                    || options.contains_field(ItemFields::PlayAccess) =>
-            {
-                self.user_data
-                    .get_content_permissions(parse_user_id(&user.id)?)
-                    .await?
-            }
-            _ => None,
-        };
-        let delete_facts = if options.contains_field(ItemFields::CanDelete) {
-            self.delete_facts(items, user, content_permissions.clone(), list_page)
-                .await?
-        } else {
-            crate::item_deletion::DeleteFacts::default()
-        };
-        // Read once a page: `delete_facts` has it when `CanDelete` is asked for.
         let active_recordings = if options.contains_field(ItemFields::CanDelete) {
             delete_facts.active_recordings.clone()
         } else {
-            self.active_recordings(items).await?
+            active_recordings
         };
         // `GetMappedPath` maps the `Path` field and the static sources through
         // the configured substitutions: read them once for the page.
@@ -5513,7 +5721,8 @@ mod tests {
             Ok(None)
         }
         /// A named item tagged `Hidden` fails the parental check; one tagged
-        /// `Fail` makes the check itself fail.
+        /// `Fail` makes the check itself fail, and one tagged `FailLookup` the
+        /// lookup by name.
         async fn get_parentally_allowed_item_ids(
             &self,
             ids: &[Uuid],
@@ -5578,6 +5787,13 @@ mod tests {
             let Some(name) = query.name.as_deref() else {
                 return Ok(vec![]);
             };
+            if self
+                .named_items
+                .iter()
+                .any(|row| row.tags.as_deref() == Some("FailLookup"))
+            {
+                return Err(ServiceError::backend("lookup unavailable"));
+            }
             let want = crate::text_util::get_clean_value(name);
             Ok(self
                 .named_items
@@ -8062,6 +8278,30 @@ mod tests {
         assert_eq!(by_id, [half, half, all_three, nothing]);
     }
 
+    /// A read that waits until its test lets it go.
+    struct HeldRead {
+        asked: std::sync::atomic::AtomicBool,
+        go: tokio::sync::Semaphore,
+    }
+
+    impl HeldRead {
+        /// Returns once the read has been asked for, and so is held.
+        async fn asked(&self) {
+            while !self.asked.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+
+    /// How many folders are being counted, the most at one time, and how many
+    /// were.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct Counting {
+        now: usize,
+        most: usize,
+        total: usize,
+    }
+
     /// An [`ItemCountService`] fake returning fixed name-item counts.
     ///
     /// `linked` is how many LINKED children every parent reports
@@ -8081,6 +8321,10 @@ mod tests {
         child_count_asks: Arc<std::sync::Mutex<Vec<Uuid>>>,
         /// Every folder id the played/total batch was asked for, in order.
         played_batch_asks: Arc<std::sync::Mutex<Vec<Uuid>>>,
+        /// When set, the extra counts wait to be let go.
+        hold_extras: Option<Arc<HeldRead>>,
+        /// The folders counted one by one.
+        counting: Arc<std::sync::Mutex<Counting>>,
     }
 
     impl Default for FakeCounts {
@@ -8091,6 +8335,8 @@ mod tests {
                 total: 4,
                 child_count_asks: Arc::default(),
                 played_batch_asks: Arc::default(),
+                hold_extras: None,
+                counting: Arc::default(),
             }
         }
     }
@@ -8101,6 +8347,10 @@ mod tests {
             &self,
             _owner_ids: &[Uuid],
         ) -> Result<HashMap<Uuid, ExtraCounts>, ServiceError> {
+            if let Some(hold) = &self.hold_extras {
+                hold.asked.store(true, std::sync::atomic::Ordering::SeqCst);
+                hold.go.acquire().await.expect("open").forget();
+            }
             Ok(HashMap::new())
         }
 
@@ -8134,6 +8384,14 @@ mod tests {
             _filter: &ferrofin_traits::options::InternalItemsQuery,
             _ancestor_id: Uuid,
         ) -> Result<ferrofin_traits::persistence::PlayedAndTotal, ServiceError> {
+            {
+                let mut counting = self.counting.lock().expect("counting");
+                counting.now += 1;
+                counting.most = counting.most.max(counting.now);
+                counting.total += 1;
+            }
+            tokio::task::yield_now().await;
+            self.counting.lock().expect("counting").now -= 1;
             Ok(ferrofin_traits::persistence::PlayedAndTotal {
                 played: self.played,
                 total: self.total,
@@ -8408,6 +8666,8 @@ mod tests {
     #[derive(Default)]
     struct RecordingChapters {
         batches: std::sync::Mutex<Vec<Vec<Uuid>>>,
+        /// When set, the read fails, once that other read is held.
+        fails_after: Option<Arc<HeldRead>>,
     }
 
     #[async_trait]
@@ -8438,6 +8698,10 @@ mod tests {
         ) -> Result<HashMap<Uuid, Vec<ChapterInfo>>, ServiceError> {
             if let Ok(mut batches) = self.batches.lock() {
                 batches.push(item_ids.to_vec());
+            }
+            if let Some(held) = &self.fails_after {
+                held.asked().await;
+                return Err(ServiceError::backend("chapters unavailable"));
             }
             Ok(HashMap::new())
         }
@@ -11062,11 +11326,10 @@ mod tests {
     async fn media_sources_move_only_the_rows_no_later_reader_needs() {
         let page = versions_page().await;
         let options = sources_and_streams();
-        let mut prefetched = page
+        let page_reads = page
             .svc
-            .prefetch(&page.rows, &options, None, None, false, true)
-            .await
-            .unwrap();
+            .prefetch(&page.rows, &options, None, None, RowRead::List, 1);
+        let mut prefetched = Box::pin(page_reads).await.unwrap();
         for item in &page.rows {
             let id = row_id(item);
             let repeated = id == page.twice;
@@ -13101,16 +13364,20 @@ mod tests {
     }
 
     /// A visibility check that fails leaves the page's credits out rather
-    /// than showing persons the user may not see.
+    /// than showing persons the user may not see, and so does a failed lookup
+    /// of the persons. The page still answers.
+    #[rstest::rstest]
+    #[case::visibility_check("Fail")]
+    #[case::person_lookup("FailLookup")]
     #[tokio::test]
-    async fn a_failed_visibility_check_leaves_the_credits_out() {
+    async fn a_failed_person_read_leaves_the_credits_out(#[case] failing: &str) {
         let db = test_db().await;
         let movie = Uuid::new_v4();
         seed_named_item(&db, movie, BaseItemKind::Movie, "M").await;
         let item = fetch_item(&db, movie).await;
         let user = crate::test_support::seed_user(&db, Uuid::new_v4()).await;
         let mut named = person_rows(&db, &["Anyone"]).await;
-        named[0].tags = Some("Fail".into());
+        named[0].tags = Some(failing.into());
         let library = Arc::new(FakeLibrary {
             people: vec![PeopleEntity {
                 id: Uuid::new_v4().to_string(),
@@ -14122,5 +14389,222 @@ mod tests {
             playlists_view_display_parent(&item),
             found.then_some(Uuid::from_u128(0xabc))
         );
+    }
+
+    /// Side by side only where a read is a round trip and the pool has
+    /// connections to spare: a busy pool is left to the other requests.
+    #[rstest::rstest]
+    #[case::sqlite(sql::Backend::Sqlite, 32, 1)]
+    #[case::busy(sql::Backend::Postgres, 0, 1)]
+    #[case::one_idle(sql::Backend::Postgres, 1, 1)]
+    #[case::two_idle(sql::Backend::Postgres, 2, 2)]
+    #[case::idle(sql::Backend::Postgres, 32, READS_AT_ONCE)]
+    fn a_page_reads_side_by_side_only_on_idle_connections(
+        #[case] backend: sql::Backend,
+        #[case] idle: usize,
+        #[case] at_once: usize,
+    ) {
+        assert_eq!(reads_at_once(backend, idle), at_once);
+    }
+
+    /// A service whose extra counts wait, with what lets them go and the
+    /// chapters it records.
+    async fn page_with_held_extras() -> (
+        FerrofinDtoService,
+        BaseItemEntity,
+        Arc<HeldRead>,
+        Arc<RecordingChapters>,
+    ) {
+        let db = test_db().await;
+        let id = Uuid::new_v4();
+        seed_named_item(&db, id, BaseItemKind::Movie, "M").await;
+        let movie = fetch_item(&db, id).await;
+        let hold = Arc::new(HeldRead {
+            asked: false.into(),
+            go: tokio::sync::Semaphore::new(0),
+        });
+        let chapters = Arc::new(RecordingChapters::default());
+        let mut svc = service_with_counts(
+            db,
+            FakeCounts {
+                hold_extras: Some(Arc::clone(&hold)),
+                ..FakeCounts::default()
+            },
+        );
+        svc.chapters = Arc::clone(&chapters) as Arc<dyn ChapterManager>;
+        (svc, movie, hold, chapters)
+    }
+
+    /// Side by side, a read that takes long holds up only the reads that need
+    /// its result: the chapters come while the extra counts are still out, and
+    /// the page is complete once those are in (gl-2331). A client that hangs
+    /// up ends the reads still out: the held one never takes its permit.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn a_held_read_does_not_hold_up_an_independent_one(#[values(false, true)] hang_up: bool) {
+        let (svc, movie, hold, chapters) = page_with_held_extras().await;
+        let (items, options) = ([movie], DtoOptions::default());
+        let mut page =
+            Box::pin(svc.prefetch(&items, &options, None, None, RowRead::ById, READS_AT_ONCE));
+        let chapters_read = async {
+            while chapters.batches.lock().expect("batches").is_empty() {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::select! {
+                _ = &mut page => panic!("the page is complete without its extra counts"),
+                () = chapters_read => {}
+            }
+        })
+        .await
+        .expect("the chapters waited for the extra counts");
+        if hang_up {
+            drop(page);
+            hold.go.add_permits(1);
+            // A few turns, in which a read left running would take the permit.
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(hold.go.available_permits(), 1, "a read outlived its page");
+        } else {
+            hold.go.add_permits(1);
+            page.await.expect("page");
+            assert_eq!(hold.go.available_permits(), 0, "the held read was let go");
+        }
+    }
+
+    /// On a busy pool the chains follow one another: while the extra counts
+    /// are out, the page asks for nothing that comes after them.
+    #[tokio::test]
+    async fn on_a_busy_pool_a_page_reads_in_turn() {
+        let (svc, movie, hold, chapters) = page_with_held_extras().await;
+        let (items, options) = ([movie], DtoOptions::default());
+        let mut page = Box::pin(svc.prefetch(&items, &options, None, None, RowRead::ById, 1));
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::select! {
+                _ = &mut page => panic!("the page is complete without its extra counts"),
+                () = hold.asked() => {}
+            }
+        })
+        .await
+        .expect("the page asks for its extra counts");
+        // Time for a read that does not wait for them to be asked for.
+        let while_held = std::time::Duration::from_millis(100);
+        assert!(tokio::time::timeout(while_held, &mut page).await.is_err());
+        assert!(chapters.batches.lock().expect("batches").is_empty());
+        hold.go.add_permits(1);
+        page.await.expect("page");
+        assert_eq!(chapters.batches.lock().expect("batches").len(), 1);
+    }
+
+    /// Side by side, a read that fails ends the page with its error at once,
+    /// without waiting for the reads still out.
+    #[tokio::test]
+    async fn a_failed_read_ends_the_page_with_its_error() {
+        let (mut svc, movie, hold, _) = page_with_held_extras().await;
+        svc.chapters = Arc::new(RecordingChapters {
+            fails_after: Some(hold),
+            ..RecordingChapters::default()
+        });
+        let (items, options) = ([movie], DtoOptions::default());
+        let page = Box::pin(svc.prefetch(&items, &options, None, None, RowRead::ById, 2));
+        let error = tokio::time::timeout(std::time::Duration::from_secs(10), page)
+            .await
+            .expect("the error waited for the extra counts")
+            .err()
+            .expect("the chapters fail");
+        assert!(
+            error.to_string().contains("chapters unavailable"),
+            "{error}"
+        );
+    }
+
+    /// The folders a page's batch leaves out are counted `at_once` at a time,
+    /// each once however often the page lists it, and each gets its numbers.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn a_page_counts_the_folders_left_out_a_few_at_a_time(
+        #[values(1, READS_AT_ONCE)] at_once: usize,
+    ) {
+        let db = test_db().await;
+        let user = seed_user(&db, Uuid::new_v4()).await;
+        let mut rows = Vec::new();
+        for n in 0..10_u128 {
+            let id = Uuid::from_u128(0x2331_0000 + n);
+            seed_folder_item(&db, id, BaseItemKind::Season, &format!("Season {n}"), None).await;
+            rows.push(fetch_item(&db, id).await);
+        }
+        rows.push(rows[0].clone());
+        // 0/0: the batch reports none of them, as the real service does.
+        let counts = FakeCounts {
+            played: 0,
+            total: 0,
+            ..FakeCounts::default()
+        };
+        let counting = Arc::clone(&counts.counting);
+        let svc = service_with_counts(db, counts);
+        let options = DtoOptions::default();
+        let page =
+            Box::pin(svc.prefetch(&rows, &options, Some(&user), None, RowRead::List, at_once))
+                .await
+                .expect("page");
+        let mut counted: Vec<Uuid> = page.played_counts.into_keys().collect();
+        counted.sort_unstable();
+        assert_eq!(counted, rows[..10].iter().map(row_id).collect::<Vec<_>>());
+        assert_eq!(
+            *counting.lock().expect("counting"),
+            Counting {
+                now: 0,
+                most: at_once,
+                total: 10
+            }
+        );
+    }
+
+    /// Many pages at once, each reading side by side, on a pool of one reader
+    /// (two on PostgreSQL): every page is answered, so none waits for a
+    /// connection another of its reads holds. And the pool serves its waiters
+    /// in turn, so a read of another request waits for the reads queued before
+    /// it, not for the pages.
+    #[tokio::test]
+    async fn pages_at_once_on_a_small_pool_answer_and_let_other_reads_through() {
+        let db = test_db().await;
+        let (series, season, episode) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        seed_folder_item(&db, series, BaseItemKind::Series, "Show", None).await;
+        seed_folder_item(&db, season, BaseItemKind::Season, "Season 1", Some(series)).await;
+        seed_child_item(&db, episode, BaseItemKind::Episode, "Pilot", season).await;
+        let user = seed_user(&db, Uuid::new_v4()).await;
+        let episode = [fetch_item(&db, episode).await];
+        let (mut svc, _tmp) = service_with_real_permissions(&db).await;
+        svc.item_counts = Arc::new(crate::FerrofinItemCountService::new(db.clone()));
+        let options = DtoOptions::default();
+
+        let answered = std::cell::Cell::new(0);
+        let mut pages = std::pin::pin!(futures_util::future::join_all((0..20).map(|_| async {
+            let read = RowRead::ById;
+            let page = svc.prefetch(&episode, &options, Some(&user), None, read, READS_AT_ONCE);
+            let page = Box::pin(page).await;
+            answered.set(answered.get() + 1);
+            page
+        })));
+        // The pages queue their first reads, then the other request its own.
+        assert!(futures_util::poll!(&mut pages).is_pending());
+        let bounded = std::time::Duration::from_secs(30);
+        tokio::time::timeout(bounded, async {
+            tokio::select! {
+                biased;
+                _ = &mut pages => panic!("the other read waited for every page"),
+                counts = db.item_counts_by_type() => {
+                    counts.expect("other read");
+                }
+            }
+        })
+        .await
+        .expect("the other read is served");
+        assert_eq!(answered.get(), 0, "it waited for whole pages");
+        for page in tokio::time::timeout(bounded, pages).await.expect("answers") {
+            assert_eq!(page.expect("page").user_data.len(), 1);
+        }
     }
 }
