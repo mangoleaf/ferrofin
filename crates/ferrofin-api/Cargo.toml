@@ -70,6 +70,8 @@ tracing-opentelemetry.workspace = true
 # Self dev-dependency so unit + integration tests build with the `test-util`
 # fakes (the composition-root deps are unavailable at this layer by design).
 ferrofin-api = { workspace = true, features = ["test-util"] }
+# `test_support::test_db`, for the test that counts a statement of `run_detached`.
+ferrofin-db = { workspace = true, features = ["test-util"] }
 async-trait.workspace = true
 serde_json.workspace = true
 serde.workspace = true

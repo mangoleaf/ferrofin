@@ -8391,9 +8391,8 @@ impl LibraryScanner {
         if let Err(err) = &gathered {
             tracing::warn!(
                 %err,
-                "could not gather statistics; until PostgreSQL's autovacuum or the \
-                 \"Optimize database\" task does, the lists of artists, genres and studios can \
-                 take seconds"
+                "could not gather statistics; lists, item pages and home rows can be slow until \
+                 PostgreSQL's autovacuum or the \"Optimize database\" task does"
             );
         }
         gathered.is_ok()

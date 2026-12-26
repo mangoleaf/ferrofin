@@ -85,6 +85,50 @@ async fn metrics_disabled_by_default_and_route_absent() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+/// Every request has both parts of its database time, and they fit in its duration:
+/// one that reads the database (the public users), one that does not (a ping) and one
+/// that matches no route.
+async fn assert_database_time(router: &axum::Router, metrics: &ferrofin_metrics::MetricsHandle) {
+    for uri in [
+        "/Users/Public",
+        "/Users/Public",
+        "/System/Ping",
+        "/no/such/path",
+    ] {
+        get(router.clone(), uri).await;
+    }
+    let out = metrics.render();
+    // What the series `name` of the endpoint add up to, over its status codes.
+    let total = |name: &str, endpoint: &str, part: &str| -> f64 {
+        out.lines()
+            .filter(|l| l.starts_with(&format!("{name}{{")))
+            .filter(|l| l.contains(&format!(r#"endpoint="{endpoint}""#)) && l.contains(part))
+            .map(|l| l.rsplit(' ').next().unwrap().parse::<f64>().unwrap())
+            .sum()
+    };
+    let parts = [r#"part="query""#, r#"part="connection_wait""#];
+    for endpoint in ["/Users/Public", "/System/Ping", ""] {
+        let requests = total("http_request_duration_seconds_count", endpoint, "");
+        let took = total("http_request_duration_seconds_sum", endpoint, "");
+        assert!(requests > 0.0, "{endpoint}\n{out}");
+        let used = parts.map(|part| {
+            let count = total(
+                "ferrofin_http_request_database_seconds_count",
+                endpoint,
+                part,
+            );
+            assert!(
+                (count - requests).abs() < 0.5,
+                "{endpoint} {part}: {count}\n{out}"
+            );
+            total("ferrofin_http_request_database_seconds_sum", endpoint, part)
+        });
+        assert!(used[0] + used[1] <= took, "{endpoint}: {used:?} of {took}");
+        let reads = endpoint == "/Users/Public";
+        assert_eq!(used[0] > 0.0, reads, "{endpoint}: {used:?}\n{out}");
+    }
+}
+
 #[tokio::test]
 async fn metrics_enabled_serves_exposition() {
     // A blocklist naming one remote subnet; the in-process requests below
@@ -108,6 +152,8 @@ async fn metrics_enabled_serves_exposition() {
         db.clone(),
         0,
     );
+
+    assert_database_time(&router, &handle).await;
 
     // Let the sampler's immediate first tick populate the mirror gauges.
     tokio::time::sleep(std::time::Duration::from_millis(250)).await;

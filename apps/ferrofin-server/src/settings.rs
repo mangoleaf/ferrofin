@@ -1068,8 +1068,8 @@ pub static SETTINGS: &[SettingSpec] = &[
         unit: Some(Unit::Items),
         default: "500",
         description: "PostgreSQL only: once a library scan has added this many items to a \
-                      library, PostgreSQL gathers statistics about the data, so that the lists of \
-                      artists, genres and studios open quickly. No effect on SQLite.",
+                      library, PostgreSQL gathers statistics about all of Ferrofin's data, so that \
+                      lists, item pages and home rows open quickly. No effect on SQLite.",
         running: |c| json!(c.db_statistics_after_items),
         ..ROW
     },

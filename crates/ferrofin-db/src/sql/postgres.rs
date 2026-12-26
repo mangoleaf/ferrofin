@@ -7,11 +7,14 @@ use std::ops::Range;
 use futures_util::stream::{self, BoxStream, StreamExt as _, TryStreamExt as _};
 use serde_json::Value;
 use sqlx::error::BoxDynError;
-use sqlx::postgres::{PgArguments, PgConnection, PgPool, PgRow, Postgres};
-use sqlx::{Arguments as _, Connection as _, Either, Error, Executor as _, SqlStr, Transaction};
+use sqlx::postgres::{PgArguments, PgConnection, PgPool, PgRow, PgStatement, Postgres};
+use sqlx::{
+    Arguments as _, Connection as _, Either, Error, Execute, Executor as _, SqlStr, Transaction,
+};
 
 use super::rendered::rendered;
 use super::{BindKind, BindValue, Binds, Param, Query, Row};
+use crate::request_time;
 
 /// Begins a transaction that holds Ferrofin's write lock until it ends, in one
 /// round trip. During a rolling update two servers write to one database, and
@@ -43,27 +46,59 @@ pub enum On<'c> {
     Tx(&'c mut PgConnection, &'c mut bool),
 }
 
-/// A statement as sqlx's PostgreSQL driver takes it: PostgreSQL's text, and the binds as
-/// that text has them.
-pub(crate) type Statement = (SqlStr, Option<PgArguments>);
+/// A statement as sqlx's PostgreSQL driver takes it.
+pub(crate) struct Statement {
+    /// PostgreSQL's text.
+    pub(crate) sql: SqlStr,
+    /// The binds as that text has them.
+    pub(crate) arguments: PgArguments,
+    /// As the [`Query`]'s.
+    waiting: Option<request_time::Waiting>,
+}
 
 impl Query<'_> {
     /// The statement with PostgreSQL's text: the one it says, or SQLite's rendered.
     pub(crate) fn into_postgres(self) -> Result<Statement, Error> {
-        let sql = if let Some(text) = self.on_postgres {
-            SqlStr::from_static(text)
+        let (sql, arrays) = if let Some(text) = self.on_postgres {
+            (SqlStr::from_static(text), None)
         } else {
             let text = rendered(&self.sql, true)?;
             if text.params.is_empty() {
-                text.sql
+                (text.sql, None)
             } else if let Some(arguments) = self.binds.with_arrays(&text.params) {
-                return Ok((text.sql, Some(arguments)));
+                (text.sql, Some(arguments))
             } else {
-                rendered(&self.sql, false)?.sql
+                (rendered(&self.sql, false)?.sql, None)
             }
         };
-        let arguments = self.binds.one_by_one().map_err(Error::Encode)?;
-        Ok((sql, Some(arguments)))
+        let arguments = match arrays {
+            Some(arguments) => arguments,
+            None => self.binds.one_by_one().map_err(Error::Encode)?,
+        };
+        Ok(Statement {
+            sql,
+            arguments,
+            waiting: self.waiting,
+        })
+    }
+}
+
+impl Execute<'_, Postgres> for Statement {
+    fn sql(self) -> SqlStr {
+        self.sql
+    }
+
+    fn statement(&self) -> Option<&PgStatement> {
+        None
+    }
+
+    fn take_arguments(&mut self) -> Result<Option<PgArguments>, BoxDynError> {
+        self.waiting = None;
+        Ok(Some(std::mem::take(&mut self.arguments)))
+    }
+
+    fn persistent(&self) -> bool {
+        true
     }
 }
 
@@ -73,8 +108,8 @@ impl On<'_> {
     /// that does not start with `SELECT` takes the lock, which costs only time;
     /// any other statement that runs in no transaction (`CREATE INDEX
     /// CONCURRENTLY`) fails until it is named here.
-    fn of(self, (sql, _): &Statement) -> Self {
-        let word = sql.as_str().trim_start().get(..6);
+    fn of(self, statement: &Statement) -> Self {
+        let word = statement.sql.as_str().trim_start().get(..6);
         let bare = word.is_some_and(|word| {
             word.eq_ignore_ascii_case("SELECT") || word.eq_ignore_ascii_case("VACUUM")
         });
@@ -339,8 +374,8 @@ mod tests {
 
     /// PostgreSQL's text, and how many parameters go with it.
     fn sent(statement: Query<'_>) -> (String, usize) {
-        let (text, binds) = statement.into_postgres().expect("rendered");
-        (text.as_str().to_owned(), binds.expect("binds").len())
+        let Statement { sql, arguments, .. } = statement.into_postgres().expect("rendered");
+        (sql.as_str().to_owned(), arguments.len())
     }
 
     #[test]

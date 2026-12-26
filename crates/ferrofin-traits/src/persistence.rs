@@ -1722,8 +1722,8 @@ pub trait ItemPersistenceService: Send + Sync {
         Ok(())
     }
 
-    /// Has PostgreSQL gather statistics on the items and their artists, genres and
-    /// studios; nothing on SQLite. The default (stub/fake services) does nothing.
+    /// Has PostgreSQL gather statistics on all of Ferrofin's tables; nothing on
+    /// SQLite. The default (stub/fake services) does nothing.
     ///
     /// # Errors
     ///

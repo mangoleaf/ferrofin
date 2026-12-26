@@ -28,8 +28,9 @@ use std::borrow::Cow;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
+use std::task::Poll;
 
-use futures_util::stream::{BoxStream, StreamExt as _, TryStreamExt as _};
+use futures_util::stream::{self, BoxStream, StreamExt as _, TryStreamExt as _};
 use sqlx::error::BoxDynError;
 use sqlx::pool::PoolConnection;
 use sqlx::postgres::{PgPool, PgRow, Postgres};
@@ -38,6 +39,8 @@ use sqlx::{
     Arguments as _, ColumnIndex, Connection as _, Decode, Error, Execute, FromRow, Row as _,
     SqlStr, Transaction, Type,
 };
+
+use crate::request_time;
 
 pub use sqlx::{AssertSqlSafe, SqlSafeStr};
 
@@ -299,6 +302,7 @@ impl Pool {
     /// Returns sqlx's error when none can be had: the pool is closed, its
     /// acquire timeout passed, or connecting failed.
     pub async fn acquire(&self) -> Result<Conn<'static>, Error> {
+        let _counted = request_time::count(true);
         match self {
             Self::Sqlite(pool) => pool.acquire().await.map(Conn::SqlitePooled),
             Self::Postgres(pool) => pool.acquire().await.map(Conn::PostgresPooled),
@@ -314,6 +318,7 @@ impl Pool {
     /// # Errors
     /// As [`Pool::acquire`], or when `BEGIN` fails.
     pub async fn begin(&self) -> Result<Tx<'static>, Error> {
+        let _counted = request_time::count(true);
         match self {
             Self::Sqlite(pool) => pool.begin().await.map(Conn::SqliteTx).map(Tx),
             Self::Postgres(pool) => pool
@@ -336,6 +341,7 @@ impl Pool {
     /// `lock_not_available`, when another process kept the lock for longer than
     /// the busy timeout.
     pub async fn begin_write(&self) -> Result<Tx<'static>, Error> {
+        let _counted = request_time::count(true);
         match self {
             Self::Sqlite(pool) => pool
                 .begin_with("BEGIN IMMEDIATE")
@@ -434,6 +440,8 @@ impl Conn<'_> {
     /// # Errors
     /// Returns sqlx's error when the statement that begins it fails.
     pub async fn begin(&mut self) -> Result<Tx<'_>, Error> {
+        // On the writer it waits for the write lock.
+        let _counted = request_time::count(matches!(self, Self::PostgresWriter(_)));
         match self {
             Self::SqlitePooled(conn) => conn.begin().await.map(Conn::SqliteTx).map(Tx),
             Self::SqliteTx(tx) => tx.begin().await.map(Conn::SqliteTx).map(Tx),
@@ -496,6 +504,7 @@ impl Tx<'_> {
     /// where SQLite undoes the statement. A savepoint keeps the rest, one that
     /// [`Conn::begin`] began: a `SAVEPOINT` sent as a statement is not seen here.
     pub async fn commit(self) -> Result<(), Error> {
+        let _counted = request_time::count(false);
         match self.0 {
             Conn::SqliteTx(tx) => tx.commit().await,
             Conn::PostgresTx { tx, failed } => postgres::commit(tx, failed).await,
@@ -511,6 +520,7 @@ impl Tx<'_> {
     /// Returns sqlx's error when `ROLLBACK` fails, and [`Error::Protocol`] when
     /// the connection was swapped for one in no transaction.
     pub async fn rollback(self) -> Result<(), Error> {
+        let _counted = request_time::count(false);
         match self.0 {
             Conn::SqliteTx(tx) => tx.rollback().await,
             Conn::PostgresTx { tx, .. } => tx.rollback().await,
@@ -641,6 +651,10 @@ pub struct Query<'q> {
     /// PostgreSQL's text, for a statement that has its own there.
     on_postgres: Option<&'static str>,
     binds: Binds<'q>,
+    /// In a request, while the statement waits for its connection. Nothing says when
+    /// a pool has given it one, but sqlx's drivers take the binds right after, so
+    /// that ends it. sqlx promises no such order: `tests/request_time.rs` checks it.
+    waiting: Option<request_time::Waiting>,
     #[cfg(debug_assertions)]
     origin: run_time::Origin,
 }
@@ -669,6 +683,7 @@ pub fn query<'q>(sql: impl SqlSafeStr) -> Query<'q> {
         sql: sql.into_sql_str(),
         on_postgres: None,
         binds: Binds::default(),
+        waiting: None,
         #[cfg(debug_assertions)]
         origin: run_time::Origin::here(),
     }
@@ -703,6 +718,7 @@ impl<'q> Execute<'q, Sqlite> for Query<'q> {
     fn take_arguments(&mut self) -> Result<Option<SqliteArguments>, BoxDynError> {
         #[cfg(debug_assertions)]
         run_time::check(self);
+        self.waiting = None;
         std::mem::take(&mut self.binds).into_sqlite().map(Some)
     }
 
@@ -753,13 +769,27 @@ impl<'q> Query<'q> {
         (self.sql, self.binds)
     }
 
+    /// Counts the statement in the time of its request until the guard is dropped,
+    /// first as waiting unless it runs on a connection that is ready for it.
+    fn count(&mut self, on: &Handle<'_>) -> Option<request_time::Open> {
+        let ready = matches!(
+            on,
+            Handle::SqliteConn(_) | Handle::Postgres(On::Conn(_) | On::Tx(..))
+        );
+        let (open, waiting) = request_time::count(!ready);
+        self.waiting = waiting;
+        open
+    }
+
     /// Runs the statement and says how many rows it changed.
     ///
     /// # Errors
     /// Returns sqlx's error when no connection can be had or the statement
     /// fails.
-    pub async fn execute<'c>(self, executor: impl Executor<'c>) -> Result<QueryResult, Error> {
-        let done = match executor.handle() {
+    pub async fn execute<'c>(mut self, executor: impl Executor<'c>) -> Result<QueryResult, Error> {
+        let on = executor.handle();
+        let _open = self.count(&on);
+        let done = match on {
             Handle::SqlitePool(pool) => sqlx::Executor::execute(pool, self).await,
             Handle::SqliteConn(conn) => sqlx::Executor::execute(conn, self).await,
             // Boxed here and below: the futures of the many calls on SQLite
@@ -806,10 +836,12 @@ impl<'q> Query<'q> {
     /// # Errors
     /// As [`Query::execute`].
     pub async fn fetch_optional<'c>(
-        self,
+        mut self,
         executor: impl Executor<'c>,
     ) -> Result<Option<Row>, Error> {
-        let row = match executor.handle() {
+        let on = executor.handle();
+        let _open = self.count(&on);
+        let row = match on {
             Handle::SqlitePool(pool) => sqlx::Executor::fetch_optional(pool, self).await,
             Handle::SqliteConn(conn) => sqlx::Executor::fetch_optional(conn, self).await,
             Handle::Postgres(on) => {
@@ -823,20 +855,40 @@ impl<'q> Query<'q> {
     /// The rows, each through `read`, in the one stream every `fetch` and
     /// `fetch_all` is.
     fn stream<'e, 'c: 'e, T: Send + 'e>(
-        self,
+        mut self,
         executor: impl Executor<'c>,
         read: impl Fn(Row) -> Result<T, Error> + Send + 'e,
     ) -> BoxStream<'e, Result<T, Error>>
     where
         'q: 'e,
     {
-        let rows = match executor.handle() {
+        let on = executor.handle();
+        let open = self.count(&on);
+        let rows = match on {
             Handle::SqlitePool(pool) => sqlx::Executor::fetch(pool, self),
             Handle::SqliteConn(conn) => sqlx::Executor::fetch(conn, self),
-            Handle::Postgres(on) => return postgres::stream(on, self, read),
+            Handle::Postgres(on) => return until_end(postgres::stream(on, self, read), open),
         };
-        rows.map(move |row| read(Row::Sqlite(row?))).boxed()
+        until_end(rows.map(move |row| read(Row::Sqlite(row?))).boxed(), open)
     }
+}
+
+/// `rows`, with `open` dropped once they end, or with the stream.
+fn until_end<'e, T: 'e>(
+    mut rows: BoxStream<'e, T>,
+    mut open: Option<request_time::Open>,
+) -> BoxStream<'e, T> {
+    if open.is_none() {
+        return rows;
+    }
+    stream::poll_fn(move |context| {
+        let row = rows.poll_next_unpin(context);
+        if let Poll::Ready(None) = row {
+            drop(open.take());
+        }
+        row
+    })
+    .boxed()
 }
 
 impl<'q, T> QueryAs<'q, T> {
