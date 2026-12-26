@@ -25,6 +25,7 @@ const READS: &[&str] = &[
     "SELECT id, substr(a, 1, n) FROM t WHERE n >= 0",
     "SELECT id, substr(a, 2, length(b)) FROM t",
     "SELECT id FROM t WHERE a LIKE b",
+    "SELECT id, +a LIKE b, NOT (+a LIKE b) FROM t WHERE +a LIKE b OR +lower(b) LIKE '%c%' OR b IS NULL",
     // Texts no column is part of sort and fold by the database's collation.
     "SELECT 'Ä' LIKE 'ä', 'K' LIKE '\u{212a}', 'aB' LIKE 'Ab', 'Ä' NOT LIKE 'ä'",
     "SELECT lower('ÄB\u{212a}İ'), upper('äbı'), 'Ä' = 'ä' COLLATE NOCASE, 'aB' = 'Ab' COLLATE NOCASE",

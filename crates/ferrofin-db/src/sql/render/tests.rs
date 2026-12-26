@@ -251,6 +251,16 @@ fn refused(sql: &str) -> String {
     r"SELECT 1 FROM t WHERE a NOT LIKE ? ESCAPE '\' AND b = 1",
     r#"SELECT 1 FROM t WHERE a COLLATE "C" NOT ILIKE $1 ESCAPE '\' AND b = 1"#
 )]
+// A `+` before `LIKE` keeps an index away on PostgreSQL too; before `NOT LIKE`, which no
+// index serves, it goes.
+#[case(
+    r#"SELECT 1 FROM t WHERE (+t."Name" LIKE ? OR +lower(t.b) LIKE ?) AND +c = 1"#,
+    r#"SELECT 1 FROM t WHERE ((t."Name" || '') COLLATE "C" ILIKE $1 ESCAPE '' OR (lower(t.b COLLATE "C") || '') COLLATE "C" ILIKE $2 ESCAPE '') AND c = 1"#
+)]
+#[case(
+    "SELECT 1 FROM t WHERE +a NOT LIKE ?",
+    r#"SELECT 1 FROM t WHERE a COLLATE "C" NOT ILIKE $1 ESCAPE ''"#
+)]
 // `COLLATE NOCASE`, on both sides whichever names it.
 #[case(
     "SELECT 1 FROM t WHERE a COLLATE NOCASE = ?",
@@ -672,6 +682,14 @@ fn a_pinned_join_ends_with_its_condition(
     "a boolean, or what may be one, in ||"
 )]
 #[case(
+    "SELECT 1 FROM \"UserData\" WHERE +\"Played\" LIKE ?",
+    "a boolean, or what may be one, in + before LIKE"
+)]
+#[case(
+    "SELECT 1 FROM t WHERE +\"CriticRating\" LIKE ?",
+    "a fraction in + before LIKE"
+)]
+#[case(
     "SELECT 1 FROM a, b WHERE \"Value\" = 1",
     "0 or 1 beside what may be a boolean"
 )]
@@ -796,6 +814,7 @@ fn a_broken_statement_does_not_panic() {
         r#"INSERT OR IGNORE INTO "UserData" AS u (a, "Played") SELECT DISTINCT max(a, b), 1 FROM t INDEXED BY i WHERE a COLLATE NOCASE IN (?) ORDER BY +a DESC LIMIT -1 RETURNING a"#,
         r#"WITH p(a) AS (SELECT CAST(count(*) AS BIGINT) FROM "BaseItems" b CROSS JOIN u ON b.rowid IS NOT u.a) UPDATE t SET "Played" = 1 WHERE a IN p AND b NOT IN () AND c BETWEEN ? AND ?"#,
         r"SELECT CASE WHEN a LIKE ? ESCAPE '\' THEN json_object('a', b) ELSE substr(a, 1, ?) END, group_concat(DISTINCT a) FROM json_each(?) j WHERE NOT EXISTS (SELECT 1) AND lower(j.value) || 'a' = ? COLLATE NOCASE GROUP BY 1",
+        "SELECT a FROM t WHERE +a LIKE ? OR + b || c LIKE ?",
         "INSERT INTO t (a) VALUES (?), (1) ON CONFLICT(a) DO UPDATE SET b = coalesce(excluded.b, b), c = c + 1 WHERE c IS NULL",
     ] {
         let words: Vec<&str> = sql.split(' ').collect();
