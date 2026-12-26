@@ -7,7 +7,7 @@
 
 /// What each Ferrofin table holds and where Jellyfin keeps the same, if
 /// anywhere, by name.
-const TABLE_NOTES: [(&str, &str); 26] = [
+const TABLE_NOTES: [(&str, &str); 27] = [
     (
         "FerrofinAdoption",
         "which Jellyfin release Ferrofin adopted the database from; nothing Jellyfin needs",
@@ -99,6 +99,10 @@ const TABLE_NOTES: [(&str, &str); 26] = [
     (
         "FerrofinPluginOfferedItems",
         "the items each WASM plugin's media analysis was offered; WASM plugins do not run on Jellyfin",
+    ),
+    (
+        "FerrofinStaleContainerFiles",
+        "the playlists and collections whose playlist.xml or collection.xml Ferrofin still had to write; Jellyfin keeps none, and the lines on those files below say what became of each",
     ),
     (
         "FerrofinUserDataRetentionKeys",

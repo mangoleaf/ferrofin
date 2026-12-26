@@ -23,11 +23,12 @@ use ferrofin_model::entities_media::PlaylistUserPermissions;
 use ferrofin_model::playlists::{
     PlaylistCreationRequest, PlaylistUpdateRequest, PlaylistUserUpdateRequest,
 };
-use ferrofin_providers::container_xml::{ContainerXmlSaver, local_file};
+use ferrofin_providers::container_xml::{self, ContainerXmlSaver, local_file};
+use ferrofin_providers::local_xml::LocalContainerXml;
 use ferrofin_providers::{LocalProviderManager, TmdbClient};
 use ferrofin_traits::collections::{CollectionManager as _, PlaylistManager as _};
 use ferrofin_traits::error::ServiceError;
-use ferrofin_traits::library::{LibraryManager, VirtualFolderManager};
+use ferrofin_traits::library::{LibraryManager, SelfWriteSlot, VirtualFolderManager};
 use ferrofin_traits::persistence::{ItemPersistenceService as _, LinkedChildrenService as _};
 use ferrofin_traits::providers::{
     ItemUpdateType, MetadataRefreshMode, MetadataRefreshOptions, ProviderManager, RefreshPriority,
@@ -57,10 +58,10 @@ pub(super) const UNHINDERED: Duration = Duration::from_millis(500);
 /// Bounds every wait: a lock taken twice would hang otherwise.
 const HUNG: Duration = Duration::from_secs(30);
 
-const OWNER: Uuid = Uuid::from_u128(0xA0);
+pub(super) const OWNER: Uuid = Uuid::from_u128(0xA0);
 /// Shares the playlist, with the right to edit, before each change.
 pub(super) const FRIEND: Uuid = Uuid::from_u128(0xF1);
-const GUEST: Uuid = Uuid::from_u128(0xF2);
+pub(super) const GUEST: Uuid = Uuid::from_u128(0xF2);
 const TRACKS: [Uuid; 3] = [
     Uuid::from_u128(0xB1),
     Uuid::from_u128(0xB2),
@@ -74,7 +75,7 @@ pub(super) fn default_refresh() -> MetadataRefreshOptions {
 
 /// "Search for missing metadata": the file is read whether or not it changed,
 /// and joined with what is stored.
-fn full_refresh() -> MetadataRefreshOptions {
+pub(super) fn full_refresh() -> MetadataRefreshOptions {
     MetadataRefreshOptions {
         metadata_refresh_mode: MetadataRefreshMode::FullRefresh,
         ..MetadataRefreshOptions::default()
@@ -105,6 +106,10 @@ pub(super) struct Lab {
     links: Arc<FerrofinLinkedChildrenService>,
     pub(super) providers: Arc<LocalProviderManager>,
     pub(super) folders: Arc<dyn VirtualFolderManager>,
+    /// The saver `providers` writes the files with.
+    pub(super) saver: Arc<ContainerXmlSaver>,
+    /// Told of each file before it is written.
+    pub(super) writes: Arc<SelfWriteSlot>,
 }
 
 impl Lab {
@@ -137,6 +142,7 @@ impl Lab {
                 .await
                 .expect("configuration"),
         );
+        let writes = Arc::new(SelfWriteSlot::default());
         let saver = ContainerXmlSaver::new(
             Arc::clone(&items),
             persistence.clone(),
@@ -145,9 +151,10 @@ impl Lab {
             Arc::clone(&folders),
             configuration,
         );
+        let saver = Arc::new(saver.with_self_writes(writes.clone()));
         let providers = Arc::new(
             LocalProviderManager::new(Vec::new())
-                .with_container_xml(Arc::new(saver))
+                .with_container_xml(saver.clone())
                 .with_image_store(persistence.clone(), root.path().join("metadata"))
                 .with_remote_images(Arc::new(TmdbClient::new()), items)
                 .with_virtual_folders(Arc::clone(&folders)),
@@ -172,10 +179,12 @@ impl Lab {
             links,
             providers,
             folders,
+            saver,
+            writes,
         }
     }
 
-    fn playlists(&self, providers: Arc<dyn ProviderManager>) -> FerrofinPlaylistManager {
+    pub(super) fn playlists(&self, providers: Arc<dyn ProviderManager>) -> FerrofinPlaylistManager {
         self.playlists_over(library_manager_over(self.db.clone()), providers)
     }
 
@@ -205,7 +214,7 @@ impl Lab {
     }
 
     /// `Mix`, open to everybody and shared with [`FRIEND`], its file written.
-    async fn playlist(&self) -> Uuid {
+    pub(super) async fn playlist(&self) -> Uuid {
         let created = self
             .playlists(self.providers.clone())
             .create_playlist(&PlaylistCreationRequest {
@@ -242,6 +251,26 @@ impl Lab {
         id
     }
 
+    /// A playlist or a box set [`in_the_library`](Self::in_the_library).
+    pub(super) async fn container_in_the_library(&self, kind: BaseItemKind) -> Uuid {
+        if kind == BaseItemKind::Playlist {
+            let id = self.playlist().await;
+            return self
+                .in_the_library(self.row(id).await, "Mix [playlist]")
+                .await;
+        }
+        let set = BaseItemEntity {
+            id: guid_to_db(Uuid::from_u128(0xC0)),
+            type_: stored_type_name(BaseItemKind::BoxSet)
+                .expect("type")
+                .to_owned(),
+            name: Some("Set".to_owned()),
+            is_folder: true,
+            ..BaseItemEntity::default()
+        };
+        self.in_the_library(set, "Set [boxset]").await
+    }
+
     pub(super) async fn row(&self, id: Uuid) -> BaseItemEntity {
         fetch_item(&self.db, id).await
     }
@@ -249,7 +278,7 @@ impl Lab {
     /// The container's file as it is, `with` applied, and dated after the
     /// container's last save, so the next refresh reads it: what a user's
     /// edit does, or a file written moments before that save's stamp.
-    async fn file_is_newer(&self, id: Uuid, with: impl FnOnce(String) -> String) {
+    pub(super) async fn file_is_newer(&self, id: Uuid, with: impl FnOnce(String) -> String) {
         let path = self.file(id).await;
         let text = with(std::fs::read_to_string(&path).expect("read"));
         std::fs::write(&path, text).expect("write");
@@ -261,11 +290,11 @@ impl Lab {
             .expect("date");
     }
 
-    async fn file(&self, id: Uuid) -> PathBuf {
+    pub(super) async fn file(&self, id: Uuid) -> PathBuf {
         local_file(&self.row(id).await).await.expect("a file").path
     }
 
-    async fn state(&self, id: Uuid) -> State {
+    pub(super) async fn state(&self, id: Uuid) -> State {
         let name = self.row(id).await.name.expect("name");
         let mut conn = self.db.pool().acquire().await.expect("connection");
         let permissions = item_data::playlist_permissions_in(&mut conn, id)
@@ -282,6 +311,43 @@ impl Lab {
                 .map(|share| (share.user_id, share.can_edit))
                 .collect(),
         }
+    }
+
+    /// What the playlist's file says ([`State`]; it never names open access).
+    pub(super) async fn file_state(&self, id: Uuid) -> State {
+        let file = self.read_file(id).await;
+        State {
+            name: file.item.item.name.expect("name"),
+            owner: file.owner_user_id.expect("owner"),
+            open: self.state(id).await.open,
+            shares: file
+                .shares
+                .iter()
+                .map(|share| (share.user_id, share.can_edit))
+                .collect(),
+        }
+    }
+
+    /// The [`TRACKS`] the container's file names, in its order.
+    async fn file_members(&self, id: Uuid) -> Vec<Uuid> {
+        let file = self.read_file(id).await;
+        file.children
+            .iter()
+            .map(|child| {
+                let path = child.path.as_deref().expect("path");
+                *TRACKS
+                    .iter()
+                    .find(|track| path == format!("/music/{track}.flac"))
+                    .expect("a track")
+            })
+            .collect()
+    }
+
+    pub(super) async fn read_file(&self, id: Uuid) -> LocalContainerXml {
+        let kind = BaseItemKind::from_stored_type_name(&self.row(id).await.type_).expect("kind");
+        container_xml::read(&self.file(id).await, kind, &[])
+            .await
+            .expect("a file that reads")
     }
 
     async fn members(&self, id: Uuid) -> Vec<Uuid> {
@@ -628,6 +694,20 @@ enum EntryChange {
     Move,
 }
 
+impl EntryChange {
+    async fn make(self, manager: &FerrofinPlaylistManager, id: Uuid) -> Result<(), ServiceError> {
+        let (playlist, first) = (id.simple().to_string(), TRACKS[0].simple().to_string());
+        match self {
+            Self::Add => {
+                let added = [TRACKS[2]];
+                manager.add_item_to_playlist(id, &added, None, OWNER).await
+            }
+            Self::Remove => manager.remove_item_from_playlist(&playlist, &[first]).await,
+            Self::Move => manager.move_item(&playlist, &first, 1, OWNER).await,
+        }
+    }
+}
+
 /// The same for the entries of a playlist in a media library, which its file
 /// also names (in the data directory the database alone does). An added or
 /// removed entry is undone here too when the change leaves writing the file to
@@ -642,27 +722,12 @@ async fn an_entry_change_whose_file_is_not_written_yet_stays(
     #[case] expected: &[usize],
 ) {
     let lab = Lab::new().await;
-    let id = lab.playlist().await;
-    let id = lab
-        .in_the_library(lab.row(id).await, "Mix [playlist]")
-        .await;
+    let id = lab.container_in_the_library(BaseItemKind::Playlist).await;
     lab.file_is_newer(id, |xml| xml).await;
     let providers = RefreshBeforeSave::new(&lab, default_refresh());
 
     let manager = lab.playlists(providers.clone());
-    let (playlist, first) = (id.simple().to_string(), TRACKS[0].simple().to_string());
-    bounded(async {
-        match change {
-            EntryChange::Add => {
-                let added = [TRACKS[2]];
-                manager.add_item_to_playlist(id, &added, None, OWNER).await
-            }
-            EntryChange::Remove => manager.remove_item_from_playlist(&playlist, &[first]).await,
-            EntryChange::Move => manager.move_item(&playlist, &first, 1, OWNER).await,
-        }
-    })
-    .await
-    .expect("change");
+    bounded(change.make(&manager, id)).await.expect("change");
     providers.settle().await;
 
     let expected: Vec<Uuid> = expected.iter().map(|track| TRACKS[*track]).collect();
@@ -674,16 +739,7 @@ async fn an_entry_change_whose_file_is_not_written_yet_stays(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_member_removed_from_a_box_set_stays_removed() {
     let lab = Lab::new().await;
-    let set = BaseItemEntity {
-        id: guid_to_db(Uuid::from_u128(0xC0)),
-        type_: stored_type_name(BaseItemKind::BoxSet)
-            .expect("type")
-            .to_owned(),
-        name: Some("Set".to_owned()),
-        is_folder: true,
-        ..BaseItemEntity::default()
-    };
-    let id = lab.in_the_library(set, "Set [boxset]").await;
+    let id = lab.container_in_the_library(BaseItemKind::BoxSet).await;
     lab.file_is_newer(id, |xml| xml).await;
     let providers = RefreshBeforeSave::new(&lab, default_refresh());
 
@@ -696,6 +752,166 @@ async fn a_member_removed_from_a_box_set_stays_removed() {
     providers.settle().await;
 
     assert_eq!(lab.members(id).await, [TRACKS[1]]);
+}
+
+/// "Replace all metadata".
+pub(super) fn replace_all() -> MetadataRefreshOptions {
+    MetadataRefreshOptions {
+        replace_all_metadata: true,
+        ..full_refresh()
+    }
+}
+
+/// `change`, committed, by a server that is killed before it writes the file
+/// (gl-2318).
+pub(super) async fn killed_before_the_file(lab: &Lab, id: Uuid, change: Change) {
+    killed(lab, id, |providers| {
+        let manager = lab.playlists(providers);
+        async move { change.make(&manager, id).await }
+    })
+    .await;
+}
+
+/// The change `make` returns, given the providers it saves through, killed as
+/// [`killed_before_the_file`] says.
+async fn killed<F>(lab: &Lab, id: Uuid, make: impl FnOnce(Arc<RefreshBeforeSave>) -> F)
+where
+    F: Future<Output = Result<(), ServiceError>> + Send + 'static,
+{
+    // The first stop is the change's lock, the second its save.
+    let providers = RefreshBeforeSave::stopping(lab, id, 2);
+    let change = tokio::spawn(make(providers.clone()));
+    providers.stopped().await;
+    change.abort();
+    assert!(change.await.expect_err("killed").is_cancelled());
+}
+
+/// A file that still says what it said before the last change is written
+/// again by the next refresh, not read.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_whose_file_was_never_written_stays(
+    #[values(
+        Change::Grant,
+        Change::Revoke,
+        Change::Close,
+        Change::Rename,
+        Change::HandOver
+    )]
+    change: Change,
+    #[values(default_refresh(), full_refresh(), replace_all())] options: MetadataRefreshOptions,
+) {
+    let lab = Lab::new().await;
+    let id = lab.playlist().await;
+    killed_before_the_file(&lab, id, change).await;
+    // Newer than the playlist's last save, so a default refresh reads it too.
+    lab.file_is_newer(id, |xml| xml).await;
+
+    lab.providers
+        .refresh_full_item(id, &options)
+        .await
+        .expect("refresh");
+
+    assert_eq!(lab.state(id).await, change.outcome());
+    assert_eq!(lab.file_state(id).await, change.outcome());
+}
+
+/// The same for the members of a container in a media library, whose file's
+/// members count.
+#[rstest]
+#[case::add(Some(EntryChange::Add), &[0, 1, 2])]
+#[case::remove(Some(EntryChange::Remove), &[1])]
+#[case::move_first(Some(EntryChange::Move), &[1, 0])]
+#[case::remove_from_a_box_set(None, &[1])]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_change_whose_file_was_never_written_stays(
+    #[case] change: Option<EntryChange>,
+    #[case] expected: &[usize],
+    #[values(default_refresh(), full_refresh())] options: MetadataRefreshOptions,
+) {
+    let lab = Lab::new().await;
+    let id = if let Some(change) = change {
+        let id = lab.container_in_the_library(BaseItemKind::Playlist).await;
+        killed(&lab, id, |providers| {
+            let manager = lab.playlists(providers);
+            async move { change.make(&manager, id).await }
+        })
+        .await;
+        id
+    } else {
+        let id = lab.container_in_the_library(BaseItemKind::BoxSet).await;
+        killed(&lab, id, |providers| {
+            let manager = lab.collections(providers);
+            async move { manager.remove_from_collection(id, &TRACKS[..1]).await }
+        })
+        .await;
+        id
+    };
+    lab.file_is_newer(id, |xml| xml).await;
+
+    lab.providers
+        .refresh_full_item(id, &options)
+        .await
+        .expect("refresh");
+
+    let expected: Vec<Uuid> = expected.iter().map(|track| TRACKS[*track]).collect();
+    assert_eq!(lab.members(id).await, expected);
+    assert_eq!(lab.file_members(id).await, expected);
+}
+
+/// A merge, a split or a deletion of versions moves the entries of one item
+/// to another, in containers nobody changed themselves.
+#[rstest]
+#[case::playlist(BaseItemKind::Playlist)]
+#[case::box_set(BaseItemKind::BoxSet)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_that_moved_to_another_version_stays_moved(
+    #[case] kind: BaseItemKind,
+    #[values(default_refresh(), full_refresh())] options: MetadataRefreshOptions,
+) {
+    let lab = Lab::new().await;
+    let id = lab.container_in_the_library(kind).await;
+    lab.links
+        .reroute_linked_children(TRACKS[0], TRACKS[2])
+        .await
+        .expect("reroute");
+    lab.file_is_newer(id, |xml| xml).await;
+
+    lab.providers
+        .refresh_full_item(id, &options)
+        .await
+        .expect("refresh");
+
+    assert_eq!(lab.members(id).await, [TRACKS[2], TRACKS[1]]);
+    assert_eq!(lab.file_members(id).await, [TRACKS[2], TRACKS[1]]);
+}
+
+/// The same while a refresh that has read the file already waits to save.
+#[rstest]
+#[case::playlist(BaseItemKind::Playlist)]
+#[case::box_set(BaseItemKind::BoxSet)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_that_moves_while_a_refresh_waits_stays_moved(#[case] kind: BaseItemKind) {
+    let lab = Lab::new().await;
+    let id = lab.container_in_the_library(kind).await;
+    lab.file_is_newer(id, |xml| xml).await;
+    let held = lab.providers.lock_item_metadata(id).await;
+    let mut refresh = tokio::spawn({
+        let providers = Arc::clone(&lab.providers);
+        async move { providers.refresh_full_item(id, &default_refresh()).await }
+    });
+    let early = tokio::time::timeout(UNHINDERED, &mut refresh).await;
+    assert!(early.is_err(), "the refresh waits for the lock");
+
+    lab.links
+        .reroute_linked_children(TRACKS[0], TRACKS[2])
+        .await
+        .expect("reroute");
+    drop(held);
+    bounded(refresh).await.expect("join").expect("refresh");
+
+    assert_eq!(lab.members(id).await, [TRACKS[2], TRACKS[1]]);
+    assert_eq!(lab.file_members(id).await, [TRACKS[2], TRACKS[1]]);
 }
 
 /// Changes, refreshes and a deletion of one playlist, all at once and with

@@ -2057,6 +2057,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
             }
         }
         item_data::sync_container_data_in(&mut tx, request.id).await?;
+        item_data::mark_file_stale_in(&mut tx, &guid_to_db(request.id)).await?;
         tx.commit().await.map_err(db_err)?;
         let refreshes = entries.as_ref().is_some_and(|entries| !entries.is_empty());
         let rated = if refreshes {
@@ -2152,6 +2153,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
         )
         .await?;
         item_data::sync_container_data_in(&mut tx, request.id).await?;
+        item_data::mark_file_stale_in(&mut tx, &guid_to_db(request.id)).await?;
         tx.commit().await.map_err(db_err)?;
         self.announce_updated(request.id).await;
         Ok(())
@@ -2176,6 +2178,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
         .await
         .map_err(db_err)?;
         item_data::sync_container_data_in(&mut tx, playlist_id).await?;
+        item_data::mark_file_stale_in(&mut tx, &guid_to_db(playlist_id)).await?;
         tx.commit().await.map_err(db_err)?;
         self.announce_updated(playlist_id).await;
         Ok(())
@@ -2440,6 +2443,8 @@ mod data_directory_tests;
 mod playlist_announcements_tests;
 #[cfg(test)]
 mod remove_playlists_tests;
+#[cfg(test)]
+mod stale_file_tests;
 
 mod saved_containers;
 
@@ -2482,7 +2487,8 @@ async fn write_entries(
 /// [`write_entries`] on a connection the caller holds, normally a writer
 /// transaction that commits more than the entries. A box set's membership
 /// changes write their rows through it too. An entry whose item row is gone
-/// is skipped ([`INSERT_ENTRIES_SQL`]).
+/// is skipped ([`INSERT_ENTRIES_SQL`]). The container's file is out of date
+/// from then on ([`item_data::mark_file_stale_in`]).
 async fn write_entries_in(
     conn: &mut sql::Conn<'_>,
     playlist_id: &str,
@@ -2512,7 +2518,7 @@ async fn write_entries_in(
             "skipped linked children whose item no longer exists"
         );
     }
-    Ok(())
+    item_data::mark_file_stale_in(conn, playlist_id).await
 }
 
 /// [`write_entries_in`]'s insert, one statement for the whole list, not one

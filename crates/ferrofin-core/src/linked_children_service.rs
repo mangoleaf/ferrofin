@@ -237,6 +237,11 @@ impl LinkedChildrenService for FerrofinLinkedChildrenService {
         .await
         .map_err(db_err)?;
 
+        // Upstream runs each parent's savers here (`RunMetadataSavers`). The
+        // parent's next refresh, scan or server start writes the file.
+        for parent in &affected {
+            crate::item_data::mark_file_stale_in(&mut tx, parent).await?;
+        }
         tx.commit().await.map_err(db_err)?;
         // No `Data` sync: 12.0 keeps membership out of `Data` (`[JsonIgnore]`).
         Ok(affected

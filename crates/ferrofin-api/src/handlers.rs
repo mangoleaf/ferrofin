@@ -3742,6 +3742,14 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              (PlaylistMetadataService.MergeData), so a share taken away in between comes back \
              and, when it replaces, one granted is lost, in the database and in the file. \
              Jellyfin bug not ported.",
+            "A playlist.xml or collection.xml that a failed write or a stopped server left \
+             older than the last change is written again from the database by the next \
+             refresh, scan or start, and not read (FerrofinStaleContainerFiles, set in the \
+             change's transaction; container_xml.rs ContainerXmlSaver::is_stale), as long as \
+             the server may write the file; an edit made in it by hand meanwhile is written \
+             over. Upstream reads it, so a share taken away comes \
+             back at the next full refresh. Jellyfin bug not ported (owner decision \
+             2026-12-25, gl-2318).",
             "In a library with no metadata saver list and SaveLocalMetadata off, \
              ReplaceAllMetadata reads an item's existing NFO, a box set's existing \
              collection.xml or a playlist folder's existing playlist.xml; upstream's \

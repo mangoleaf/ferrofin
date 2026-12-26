@@ -648,7 +648,7 @@ struct ReportInputs {
     /// the data directory, was not found.
     metadata_missing: bool,
     /// The playlists' and box sets' metadata files in Jellyfin's own folders
-    /// of the data directory, relative to it, each left out or kept.
+    /// of the data directory, relative to it, each left out, kept or emptied.
     container_files: Vec<(PathBuf, ContainerFile)>,
     /// The playlists and box sets in media libraries with a metadata file
     /// Jellyfin may read, or whose path was not found.
@@ -986,6 +986,17 @@ fn container_files(report: &mut String, inputs: &ReportInputs) {
             path.display()
         );
     }
+    for (path, _) in inputs
+        .container_files
+        .iter()
+        .filter(|(_, what)| *what == ContainerFile::Emptied)
+    {
+        let _ = writeln!(
+            report,
+            "  {}: emptied in the copy, because Ferrofin had not written the last change into it yet. Its folder's name lacks [boxset], so the file is what makes the folder a collection for Jellyfin, which writes it again from the database when it next saves the collection.",
+            path.display()
+        );
+    }
     for container in inputs.library_containers.iter().filter(|c| c.found) {
         let what = if container.kind == "playlist" {
             "the members and shares it lists back into the playlist"
@@ -998,6 +1009,12 @@ fn container_files(report: &mut String, inputs: &ReportInputs) {
             container.file.display(),
             container.kind
         );
+        if container.stale {
+            let _ = writeln!(
+                report,
+                "    It is out of date: Ferrofin has not written the last change into it yet. If its library saves into its media folders, make sure Ferrofin can write to this one, start it once, stop it and export again; otherwise that refresh may undo the change."
+            );
+        }
     }
     // A library not mounted where the export ran hides every one of them: one line.
     let unchecked: Vec<&LibraryContainer> = inputs
@@ -1747,6 +1764,10 @@ mod tests {
                     ContainerFile::Kept,
                 ),
                 (
+                    "data/collections/Old/collection.xml".into(),
+                    ContainerFile::Emptied,
+                ),
+                (
                     "data/collections/Saga [boxset]/collection.xml".into(),
                     ContainerFile::LeftOut,
                 ),
@@ -1764,16 +1785,19 @@ mod tests {
                     kind: "collection",
                     file: "/media/movies/Heist [boxset]/collection.xml".into(),
                     found: true,
+                    stale: true,
                 },
                 LibraryContainer {
                     kind: "playlist",
                     file: "/media/music/Gone [playlist]/playlist.xml".into(),
                     found: false,
+                    stale: false,
                 },
                 LibraryContainer {
                     kind: "playlist",
                     file: "/media/music/Road.xml".into(),
                     found: true,
+                    stale: false,
                 },
             ],
             layout,

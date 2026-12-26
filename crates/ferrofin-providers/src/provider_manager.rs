@@ -3084,9 +3084,12 @@ impl LocalProviderManager {
         // A box set's or playlist's local metadata provider,
         // `BoxSetXmlProvider` or `PlaylistXmlProvider`: its file, which its
         // change monitor watches.
-        let xml_file = match &self.container_xml {
-            Some(_) => crate::container_xml::local_file(&stored).await,
-            None => None,
+        // One the server still has to write is not read: it is written below.
+        let xml_file = if self.container_xml.is_none() || self.container_file_stale(&stored).await?
+        {
+            None
+        } else {
+            crate::container_xml::local_file(&stored).await
         };
         let file = FileFacts {
             local_metadata: xml_file.as_ref().map(|file| LocalMetadataFile {
@@ -3723,8 +3726,17 @@ impl LocalProviderManager {
         } else {
             ItemUpdateType::None
         };
+        // Asked again: a change may have been stored since the first time.
+        let stale = self.container_file_stale(&row).await?;
+        if decision.save || stale {
+            let written_for = if stale {
+                ItemUpdateType::MetadataEdit
+            } else {
+                update
+            };
+            self.save_metadata(item_id, written_for).await?;
+        }
         if decision.save {
-            self.save_metadata(item_id, update).await?;
             self.update_images(item_id, update).await?;
         }
         Ok(update)
@@ -6343,6 +6355,13 @@ impl ProviderManager for LocalProviderManager {
             tracing::warn!(%item_id, %error, "could not stamp the item's save time after writing its local XML metadata");
         }
         Ok(())
+    }
+
+    async fn container_file_stale(&self, item: &BaseItemEntity) -> Result<bool, ServiceError> {
+        match &self.container_xml {
+            Some(saver) => saver.is_stale(item).await,
+            None => Ok(false),
+        }
     }
 
     async fn update_to_repository(

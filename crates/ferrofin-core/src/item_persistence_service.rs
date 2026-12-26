@@ -3535,9 +3535,16 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
             .execute(&mut *tx)
             .await
             .map_err(db_err)?;
+            // A change whose `playlist.xml` is not written yet came after the
+            // file was read: it stays (gl-2318).
+            let outdated = !playlist.from_file
+                && crate::item_data::stale_file_in(&mut tx, &id)
+                    .await?
+                    .is_some();
+            let resolved = resolved.filter(|_| !outdated);
             // `PlaylistMetadataService.MergeData`'s shares, into the row the
             // playlist has by now.
-            if let Some(shares) = &playlist.shares {
+            if let Some(shares) = playlist.shares.as_ref().filter(|_| !outdated) {
                 crate::item_data::merge_playlist_shares_in(
                     &mut tx,
                     playlist.id,
@@ -3603,7 +3610,15 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         }
         // Reads before it writes: lock first (see `Database::writer`).
         let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
-        let written = write_scanned_members(&mut tx, &guid_to_db(box_set), ids, false)
+        // As for a playlist: a change its file does not hold yet stays.
+        let box_set = guid_to_db(box_set);
+        if crate::item_data::stale_file_in(&mut tx, &box_set)
+            .await?
+            .is_some()
+        {
+            return Ok(false);
+        }
+        let written = write_scanned_members(&mut tx, &box_set, ids, false)
             .await
             .map_err(db_err)?;
         tx.commit().await.map_err(db_err)?;
@@ -5057,6 +5072,45 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
             .execute(self.db.writer())
             .await
             .map_err(db_err)?;
+        Ok(())
+    }
+
+    async fn mark_container_file_stale(&self, item_id: Uuid) -> Result<(), ServiceError> {
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
+        crate::item_data::mark_file_stale_in(&mut tx, &guid_to_db(item_id)).await?;
+        tx.commit().await.map_err(db_err)
+    }
+
+    async fn stale_container_file(&self, item_id: Uuid) -> Result<Option<String>, ServiceError> {
+        let mut conn = self.db.pool().acquire().await.map_err(db_err)?;
+        crate::item_data::stale_file_in(&mut conn, &guid_to_db(item_id)).await
+    }
+
+    async fn stale_container_files(&self) -> Result<Vec<Uuid>, ServiceError> {
+        let ids: Vec<String> =
+            sql::query_scalar(r#"SELECT "ItemId" FROM "FerrofinStaleContainerFiles""#)
+                .fetch_all(self.db.pool())
+                .await
+                .map_err(db_err)?;
+        Ok(ids
+            .iter()
+            .filter_map(|id| Uuid::parse_str(id).ok())
+            .collect())
+    }
+
+    async fn clear_stale_container_file(
+        &self,
+        item_id: Uuid,
+        change: &str,
+    ) -> Result<(), ServiceError> {
+        sql::query(
+            r#"DELETE FROM "FerrofinStaleContainerFiles" WHERE "ItemId" = ?1 AND "Change" = ?2"#,
+        )
+        .bind(guid_to_db(item_id))
+        .bind(change)
+        .execute(self.db.writer())
+        .await
+        .map_err(db_err)?;
         Ok(())
     }
 

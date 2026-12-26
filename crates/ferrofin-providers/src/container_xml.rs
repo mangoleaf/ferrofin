@@ -39,6 +39,12 @@
 //!   folders" (`SaveLocalMetadata`), so nothing is written into a media
 //!   folder the library did not open to it.
 //!
+//! ACCEPTED DIVERGENCE (owner decision 2026-12-25, gl-2318): a file that a
+//! failed write, or a server stopped before it, left older than the database
+//! is written again, never read ([`ContainerXmlSaver::is_stale`]). Upstream
+//! reads it, and the next full refresh undoes the change it lacks: a user
+//! whose share was taken away has it again.
+//!
 //! ACCEPTED DIVERGENCE (upstream bug, not ported; owner decision 2026-11-24,
 //! gl-1915): a playlist FILE (`.m3u`, …) has no `<name>.xml` here: none is
 //! written and none is read. Jellyfin 12.4 writes and reads one beside it
@@ -56,7 +62,7 @@
 //! `SaveLocalMetadata` says (the override above), and for any other item
 //! `IsSaverEnabledForItem` rewrites a saver's existing file on an edit.
 //! A file left in place can be read again at a refresh until the library
-//! opts in.
+//! opts in, one that a change left out of date included.
 //!
 //! ACCEPTED DIVERGENCE (upstream bug, not ported): a playlist whose file is
 //! already there when the playlist is first refreshed (a playlist folder
@@ -259,6 +265,17 @@ fn enabled(
     own_directory || library.is_some_and(|library| library.save_local_metadata)
 }
 
+/// What [`ContainerXmlSaver::write_stale_files`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StaleFiles {
+    /// Files written.
+    pub written: usize,
+    /// Files that could not be written, which stay marked.
+    pub pending: usize,
+    /// The first of those failures, for the one warning.
+    pub first_error: Option<String>,
+}
+
 /// The registered `BoxSetXmlSaver` and `PlaylistXmlSaver`, reading the item
 /// through the repositories. One save at a time, so two concurrent updates
 /// never interleave their replacements of a file.
@@ -348,13 +365,18 @@ impl ContainerXmlSaver {
                 "BoxSet"
             },
         );
-        let own_directory = row.path.as_deref().is_some_and(|folder| {
+        let own_directory = self.in_own_directory(row);
+        Ok(enabled(kind, library, global, update, own_directory))
+    }
+
+    /// Whether the container lies in the server's own directories.
+    fn in_own_directory(&self, row: &BaseItemEntity) -> bool {
+        row.path.as_deref().is_some_and(|folder| {
             crate::image_save::in_server_directories(
                 self.configuration.application_paths().as_ref(),
                 Path::new(folder),
             )
-        });
-        Ok(enabled(kind, library, global, update, own_directory))
+        })
     }
 
     /// `ProviderManager.SaveMetadataAsync` with this saver: writes the box
@@ -380,7 +402,7 @@ impl ContainerXmlSaver {
 
     /// [`save`](Self::save) for an item whose row the caller has just read
     /// (`read`), so the savers of one save share that read: anything but a
-    /// box set or a playlist folder returns at once. It only gates: the row
+    /// box set or a playlist returns at once. It only gates: the row
     /// is read again under the lock, and that one is written.
     ///
     /// # Errors
@@ -394,33 +416,164 @@ impl ContainerXmlSaver {
         // Every item's metadata save comes here: only a box set's or a
         // playlist's waits on the lock, and reads its row again under it, so
         // the last writer writes the newest row.
-        if update == ItemUpdateType::None || xml_path(read).is_none() {
+        if update == ItemUpdateType::None || container_kind(read).is_none() {
             return Ok(false);
         }
+        self.reach_folder(read).await?;
+        Ok(self.write(item_id, update).await?.is_some())
+    }
+
+    /// Asks for the media folder of a file that is
+    /// [out of date](Self::is_stale), before the lock: one on a network share
+    /// that does not answer holds up this save, not every other. One that is
+    /// not there, as of a library that is not mounted, is an error: it is not
+    /// made under the mount point, and the mark stays until it is back.
+    async fn reach_folder(&self, row: &BaseItemEntity) -> Result<(), ServiceError> {
+        if let Some(folder) = &row.path
+            && !self.in_own_directory(row)
+            && self.is_stale(row).await?
+        {
+            tokio::fs::metadata(folder)
+                .await
+                .map_err(|err| ServiceError::backend(format!("{folder}: {err}")))?;
+        }
+        Ok(())
+    }
+
+    /// Whether `row`'s file is out of date and this saver's to write
+    /// ([`ItemPersistenceService::stale_container_file`], gl-2318). A mark
+    /// counts only while the server may write the file: any other, of a
+    /// library that no longer saves into its folders or a container without a
+    /// file, is cleared here, and the file is read again.
+    ///
+    /// # Errors
+    /// A repository, library or configuration read that failed.
+    pub async fn is_stale(&self, row: &BaseItemEntity) -> Result<bool, ServiceError> {
+        let (Some(_), Ok(item_id)) = (container_kind(row), Uuid::parse_str(&row.id)) else {
+            return Ok(false);
+        };
+        match self.persistence.stale_container_file(item_id).await? {
+            Some(change) => self.counts(row, item_id, &change).await,
+            None => Ok(false),
+        }
+    }
+
+    /// Whether the mark `change` of `row` counts; clears one that does not.
+    async fn counts(
+        &self,
+        row: &BaseItemEntity,
+        item_id: Uuid,
+        change: &str,
+    ) -> Result<bool, ServiceError> {
+        let update = ItemUpdateType::MetadataEdit;
+        let counts = self.is_enabled_for(row, update).await?;
+        if !counts {
+            self.persistence
+                .clear_stale_container_file(item_id, change)
+                .await?;
+        }
+        Ok(counts)
+    }
+
+    /// Writes every file that is [out of date](Self::is_stale): for the
+    /// server's start, after one that stopped before it wrote them. A file that
+    /// cannot be written stays marked, for its next change, refresh or scan and
+    /// the next start, as do those behind one whose folder never answers.
+    ///
+    /// # Errors
+    /// The marks could not be read.
+    pub async fn write_stale_files(&self) -> Result<StaleFiles, ServiceError> {
+        let mut did = StaleFiles::default();
+        for item_id in self.persistence.stale_container_files().await? {
+            match self.write_at_start(item_id).await {
+                Ok(true) => did.written += 1,
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::debug!(%item_id, %err, "could not write an out-of-date local XML metadata file");
+                    did.pending += 1;
+                    did.first_error
+                        .get_or_insert_with(|| format!("{item_id}: {err}"));
+                }
+            }
+        }
+        Ok(did)
+    }
+
+    /// [`write`](Self::write)s the item's file at the server's start, and once
+    /// more when the item changed meanwhile. In a rolling update the previous
+    /// version changes a container without a mark and writes its file beside
+    /// this one: a text read before that change must not stay over its file.
+    /// Only a second such change, during the second write, can still be lost
+    /// from the file.
+    async fn write_at_start(&self, item_id: Uuid) -> Result<bool, ServiceError> {
+        if let Some(row) = self.items.retrieve_item(item_id).await? {
+            self.reach_folder(&row).await?;
+        }
+        let update = ItemUpdateType::MetadataEdit;
+        let Some(written) = self.write(item_id, update).await? else {
+            return Ok(false);
+        };
+        if let Some(row) = self.items.retrieve_item(item_id).await?
+            && self.xml(item_id, row).await? != written
+        {
+            // The previous version marks nothing: if this write fails, the
+            // mark set here stays.
+            self.persistence.mark_container_file_stale(item_id).await?;
+            self.write(item_id, update).await?;
+        }
+        // As every save of the file is stamped (`save`).
+        self.persistence.touch_item_updated(item_id).await?;
+        Ok(true)
+    }
+
+    /// Writes the item's file when the saver
+    /// [is enabled](Self::is_enabled_for) for it, and clears the mark of the
+    /// change it now holds. The text written.
+    async fn write(
+        &self,
+        item_id: Uuid,
+        update: ItemUpdateType,
+    ) -> Result<Option<String>, ServiceError> {
         let _guard = self.lock.lock().await;
+        // Read before the row: a change stored after that has a mark of its
+        // own, which stays.
+        let change = self.persistence.stale_container_file(item_id).await?;
         let Some(row) = self.items.retrieve_item(item_id).await? else {
-            return Ok(false);
+            return Ok(None);
         };
-        let (Some(path), Some(kind)) = (xml_path(&row), container_kind(&row)) else {
-            return Ok(false);
+        let enabled = self.is_enabled_for(&row, update).await?;
+        let Some(path) = xml_path(&row).filter(|_| enabled) else {
+            if let Some(change) = &change {
+                self.counts(&row, item_id, change).await?;
+            }
+            return Ok(None);
         };
-        if !self.is_enabled_for(&row, update).await? {
-            return Ok(false);
-        }
-        let document = self.document(item_id, row).await?;
-        let xml = if kind == BaseItemKind::Playlist {
-            crate::local_xml::save_playlist_xml(&document)
-        } else {
-            crate::local_xml::save_collection_xml(&document)
-        };
+        let xml = self.xml(item_id, row).await?;
         let _write = SelfWrite::begin(self.self_writes.as_ref(), path.to_string_lossy());
+        let text = xml.clone();
         tokio::task::spawn_blocking(move || {
-            ferrofin_util::file_helper::atomic_write_media(&path, xml.as_bytes())
+            ferrofin_util::file_helper::atomic_write_media(&path, text.as_bytes())
         })
         .await
         .map_err(|err| ServiceError::backend(err.to_string()))?
         .map_err(|err| ServiceError::backend(format!("write local XML metadata: {err}")))?;
-        Ok(true)
+        if let Some(change) = change {
+            self.persistence
+                .clear_stale_container_file(item_id, &change)
+                .await?;
+        }
+        Ok(Some(xml))
+    }
+
+    /// The text of the item's file, from its [`document`](Self::document).
+    async fn xml(&self, item_id: Uuid, row: BaseItemEntity) -> Result<String, ServiceError> {
+        let kind = container_kind(&row);
+        let document = self.document(item_id, row).await?;
+        Ok(if kind == Some(BaseItemKind::Playlist) {
+            crate::local_xml::save_playlist_xml(&document)
+        } else {
+            crate::local_xml::save_collection_xml(&document)
+        })
     }
 
     /// The item as `BaseXmlSaver` writes it: its row, provider ids, locked
