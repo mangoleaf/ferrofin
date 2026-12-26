@@ -52,9 +52,10 @@ publish-results:
 	python3 gates/publish.py readme
 
 # The gates' own tests, which need no docker, server or fixtures: shellcheck, the bats tests and the
-# standard-library Python tests of every gate. GitHub's CI runs the two parts in a job each. On one machine
-# they run one after the other, even under make -j: parity's tests pick free ports before their servers bind
-# them, and the round trip's many connections could take one.
+# standard-library Python tests of every gate. GitHub's CI runs test-gates-offline-rest and
+# test-gates-offline-roundtrip in a job each. On one machine they run one after the other, even under
+# make -j: parity's tests pick free ports before their servers bind them, and the round trip's many
+# connections could take one.
 GATE_SCRIPTS = gates/lib.sh gates/isolation.sh gates/postgres.sh gates/run gates/verify/run.sh gates/verify/lib.sh gates/verify/scan-behaviour.sh gates/bench/run.sh \
 	gates/adoption/lib.sh gates/adoption/run.sh gates/adoption/smoke.sh gates/adoption/build-fixtures.sh \
 	gates/parity/lib.sh gates/parity/run.sh gates/parity/reset.sh gates/bench/testdata/build.sh \
