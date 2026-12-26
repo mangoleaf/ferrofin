@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
 from unittest import mock
@@ -101,6 +102,24 @@ class Suite(unittest.TestCase):
         self.assertIn("x bad\n    fails on PostgreSQL: crates/x/src/a.rs:3:5: "
                       "no such function: julianday\n", out)
         self.assertIn("Fix a test that fails", out)
+
+    def test_the_verdict_is_kept_in_a_file_for_a_log_that_is_cut_off(self):
+        self.tests("good", "bad")
+        kept = self.root / suite.VERDICT
+        for bad, nextest, status in (
+                (case("bad", PANIC), 100, 1), (case("bad"), 0, 0),
+                (case("bad"), 101, 2), ("<cut off", 0, 2)):  # these two cannot be judged
+            self.results(case("good"), bad, code=nextest)
+            code, out = self.run_suite()
+            self.assertEqual(code, status)
+            self.assertEqual(kept.read_text(), out)
+        # nextest wrote nothing at all, as when the tests do not compile
+        (self.root / "bin/cargo").write_text(CARGO.replace("mkdir -p", ": mkdir -p"))
+        (self.root / "junit.xml").unlink()
+        shutil.rmtree(self.root / "target")
+        code, out = self.run_suite()
+        self.assertEqual(code, 2)
+        self.assertEqual(kept.read_text(), out)
 
     def test_a_test_that_could_not_start_fails(self):
         self.tests("good", "bad")

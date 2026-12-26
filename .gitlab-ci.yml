@@ -47,6 +47,9 @@ workflow:
 # ci:web-$JELLYFIN_WEB_VERSION; the service image pulls it via WEB_IMAGE.
 variables:
   JELLYFIN_WEB_VERSION: "12.4"
+  # GitLab keeps 4 MiB of a job's log. A line for each of 25,000 tests that pass filled it before the
+  # last failures and the summary, so nextest names only the tests that fail or are slow.
+  NEXTEST_STATUS_LEVEL: slow
 
 # ---------------------------------------------------------------------------
 # request-release — the manual release GATE. It has NO needs and lives in .pre,
@@ -428,6 +431,12 @@ postgres:
   script:
     - scripts/libjpeg-turbo.sh   # the libjpeg-turbo the workspace links (see lint)
     - scripts/postgres-suite.py --locked --workspace
+  # What each test said and the suite's verdict, for when many failures fill the log all the same. Not as
+  # `reports: junit`: the file has the tests on ci/postgres-sqlite-only.txt too, which may fail.
+  artifacts:
+    when: always
+    paths: [target/nextest/postgres/]
+    expire_in: 1 week
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
       interruptible: true

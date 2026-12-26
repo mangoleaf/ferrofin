@@ -11,7 +11,8 @@ ci/postgres-sqlite-only.txt lists the tests of SQLite itself, whose result here 
 not read: one per line, `<binary id> <test name>  # <reason>`, sorted. `*` stands for any text.
 
 Every test nextest selects must have a result: a run that crashed or stopped early fails. Exit 1
-with what is wrong, or 2 when the run cannot be judged.
+with what is wrong, or 2 when the run cannot be judged. target/nextest/postgres/ keeps nextest's
+results (junit.xml) and what this script says about them (verdict.txt).
 """
 from fnmatch import fnmatchcase
 import json
@@ -26,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SQLITE_ONLY = Path("ci/postgres-sqlite-only.txt")
 # nextest writes it below the workspace, wherever the target directory is.
 JUNIT = Path("target/nextest/postgres/junit.xml")
+VERDICT = JUNIT.with_name("verdict.txt")
 # The tests written for PostgreSQL alone: a whole run with fewer has lost some, to a rename for example.
 NEED_A_SERVER = 140  # 2026-12 has 173
 
@@ -110,6 +112,15 @@ def compare(every, selected, results, sqlite_only, whole):
     return sorted(problems)
 
 
+def conclude(root, status, *said):
+    """Print what came of nextest's run, and keep it: a CI log that is cut off loses its end."""
+    text = "\n".join(said) + "\n"
+    print(text, end="")
+    (root / VERDICT).parent.mkdir(parents=True, exist_ok=True)
+    (root / VERDICT).write_text(text)
+    return status
+
+
 def main(arguments, root=ROOT):
     if not os.environ.get("FERROFIN_TEST_DATABASE_URL"):
         print("FERROFIN_TEST_DATABASE_URL is not set: the tests would run on SQLite")
@@ -138,33 +149,31 @@ def main(arguments, root=ROOT):
         return 2
 
     junit = root / JUNIT
-    junit.unlink(missing_ok=True)  # an earlier run's result is not this run's
+    for earlier in (junit, root / VERDICT):  # an earlier run's result is not this run's
+        earlier.unlink(missing_ok=True)
     code = subprocess.run(["cargo", "nextest", "run", *arguments], cwd=root).returncode
     if not junit.exists():
-        print(f"cargo nextest run broke off ({code}): it wrote no {junit}")
-        return 2
+        return conclude(root, 2, f"cargo nextest run broke off ({code}): it wrote no {junit}")
     try:
         results = parse_results(junit.read_bytes())
     except ET.ParseError as error:
-        print(f"cargo nextest run broke off ({code}): {junit}: {error}")
-        return 2
+        return conclude(root, 2, f"cargo nextest run broke off ({code}): {junit}: {error}")
     failed = sum(said is not None for said in results.values())
     # nextest exits with 100 when a test failed and 0 when none did.
     if code != (100 if failed else 0):
-        print(f"cargo nextest run exited with {code}, and its results hold {failed} failure(s)")
-        return 2
+        return conclude(root, 2, f"cargo nextest run exited with {code}, and its results hold "
+                                 f"{failed} failure(s)")
 
     problems = compare(every, selected, results, sqlite_only, whole)
-    for (binary, name), problem in problems:
-        print(f"{binary} {name}\n    {problem}")
+    said = [f"{binary} {name}\n    {problem}" for (binary, name), problem in problems]
     if any(problem.startswith("fails") for _, problem in problems):
-        print(f"\nFix a test that fails (nextest's output above has all it said). Only a test of "
-              f"SQLite itself goes on {SQLITE_ONLY}, with the reason.")
+        said.append(f"\nFix a test that fails (nextest's output and {JUNIT.name} have all it said). "
+                    f"Only a test of SQLite itself goes on {SQLITE_ONLY}, with the reason.")
     not_read = sum(is_sqlite_only(test, sqlite_only) for test in results)
-    print(f"\n{len(selected)} tests, {len(results)} results ({not_read} on the SQLite-only list, not "
-          f"read), {sum(map(needs_a_server, results))} need a server, {failed} failed: "
-          f"{len(problems)} problem(s)")
-    return 1 if problems else 0
+    said.append(f"\n{len(selected)} tests, {len(results)} results ({not_read} on the SQLite-only list, "
+                f"not read), {sum(map(needs_a_server, results))} need a server, {failed} failed: "
+                f"{len(problems)} problem(s)")
+    return conclude(root, 1 if problems else 0, *said)
 
 
 if __name__ == "__main__":
