@@ -2185,16 +2185,39 @@ fn append_name_predicates(
     }
 
     if let Some(contains) = non_blank(filter.name_contains.as_ref()) {
-        let clean = format!("%{}%", get_clean_value(contains).trim_matches('%'));
-        qb.push(r#" AND (bi."CleanName" LIKE "#)
-            .push_bind(clean)
+        let clean = get_clean_value(contains);
+        let original = lower_invariant(contains);
+        qb.push(" AND (")
+            .push(trigram_pin([&clean, &original]))
+            .push(r#"bi."CleanName" LIKE "#)
+            .push_bind(format!("%{}%", clean.trim_matches('%')))
             .push(r#" OR ferrofin_lower_invariant(bi."OriginalTitle") LIKE "#)
-            .push_bind(format!("%{}%", lower_invariant(contains).trim_matches('%')))
+            .push_bind(format!("%{}%", original.trim_matches('%')))
             .push(")");
     }
 
     if filter.collapse_box_set_items != Some(true) {
         append_name_ranges(qb, filter);
+    }
+}
+
+/// The plan pin of a predicate that looks for `terms` in the names of an item, one
+/// `LIKE` for each: a `+` for the first of them. PostgreSQL's index of the names
+/// (`ferrofin_db`'s `postgres::search_index`) finds a term by the groups of three
+/// letters in it. For a term that has none it reads the whole index, which takes longer
+/// than reading the items, and one `LIKE` that no index serves keeps it from that.
+///
+/// Letters and digits of ASCII, because in a database of the locale `C` the index holds
+/// no others.
+fn trigram_pin<'a>(terms: impl IntoIterator<Item = &'a String>) -> &'static str {
+    let has_trigram = |term: &String| {
+        let mut threes = term.as_bytes().windows(3);
+        threes.any(|three| three.iter().all(u8::is_ascii_alphanumeric))
+    };
+    if terms.into_iter().all(has_trigram) {
+        ""
+    } else {
+        "+"
     }
 }
 
@@ -2231,22 +2254,28 @@ pub(crate) fn push_search_term(qb: &mut QueryBuilder<'_>, term: &str, provider_s
     let stripped = provider_search.then(|| remove_diacritics(raw));
     let clean = get_clean_value(stripped.as_deref().unwrap_or(raw));
     let original = lower_invariant(raw);
-    qb.push(r#" AND (bi."CleanName" LIKE "#)
+    let stripped = stripped.as_deref();
+    let stripped_lower = stripped
+        .map(lower_invariant)
+        .filter(|lower| *lower != original);
+    let shape = stripped
+        .map(create_sort_name)
+        .filter(|shape| !shape.trim().is_empty());
+    let terms = [&clean, &original].into_iter();
+    qb.push(" AND (")
+        .push(trigram_pin(terms.chain(&stripped_lower).chain(&shape)))
+        .push(r#"bi."CleanName" LIKE "#)
         .push_bind(format!("%{clean}%"))
         .push(r#" OR (bi."OriginalTitle" IS NOT NULL AND ferrofin_lower_invariant(bi."OriginalTitle") LIKE "#)
         .push_bind(format!("%{original}%"))
         .push(")");
-    if let Some(stripped) = stripped.as_deref() {
-        let stripped_lower = lower_invariant(stripped);
-        if stripped_lower != original {
-            qb.push(r#" OR ferrofin_lower_invariant(bi."OriginalTitle") LIKE "#)
-                .push_bind(format!("%{stripped_lower}%"));
-        }
-        let shape = create_sort_name(stripped);
-        if !shape.trim().is_empty() {
-            qb.push(r#" OR bi."SortName" LIKE "#)
-                .push_bind(format!("%{shape}%"));
-        }
+    if let Some(lower) = stripped_lower {
+        qb.push(r#" OR ferrofin_lower_invariant(bi."OriginalTitle") LIKE "#)
+            .push_bind(format!("%{lower}%"));
+    }
+    if let Some(shape) = shape {
+        qb.push(r#" OR bi."SortName" LIKE "#)
+            .push_bind(format!("%{shape}%"));
     }
     qb.push(")");
 }
@@ -4964,6 +4993,57 @@ mod tests {
         );
     }
 
+    /// The `+` that keeps PostgreSQL from its index for a term of two letters
+    /// ([`super::trigram_pin`]) changes no plan of SQLite.
+    #[tokio::test]
+    async fn a_short_term_is_searched_by_the_plan_of_a_long_one() {
+        let db = crate::test_support::test_db().await;
+        let mut plans = Vec::new();
+        for (term, pinned) in [("crimson", false), ("cr", true)] {
+            let provider = ferrofin_traits::library::SearchProviderQuery {
+                search_term: term.to_owned(),
+                include_item_types: vec![BaseItemKind::Movie],
+                ..Default::default()
+            };
+            let browse = InternalItemsQuery {
+                include_item_types: vec![BaseItemKind::Movie],
+                top_parent_ids: vec![uuid::Uuid::from_u128(0x8691)],
+                ..InternalItemsQuery::default()
+            };
+            let searched = InternalItemsQuery {
+                search_term: Some(term.to_owned()),
+                ..browse.clone()
+            };
+            let named = InternalItemsQuery {
+                name_contains: Some(term.to_owned()),
+                ..browse.clone()
+            };
+            let mut steps = Vec::new();
+            for query in [
+                super::build_search_provider_query(&provider, term, Some(&browse), 100),
+                super::build_query(&searched, super::QueryShape::FullRows),
+                super::build_query(&named, super::QueryShape::FullRows),
+            ] {
+                let sql = query.sql().to_owned();
+                assert_eq!(sql.contains(r#"(+bi."CleanName" LIKE"#), pinned, "{sql}");
+                let explain = format!("EXPLAIN QUERY PLAN {sql}");
+                let (_, args) = query.build().into_parts();
+                let rows = QueryBuilder::with_arguments(explain, args)
+                    .build()
+                    .fetch_all(db.pool())
+                    .await
+                    .expect("explain query plan");
+                steps.push(
+                    rows.iter()
+                        .map(|row| row.get::<String, _>("detail"))
+                        .collect::<Vec<_>>(),
+                );
+            }
+            plans.push(steps);
+        }
+        assert_eq!(plans[0], plans[1]);
+    }
+
     /// The search provider's statement for `query` in `access`' scope, explained.
     async fn provider_plan(
         query: &ferrofin_traits::library::SearchProviderQuery,
@@ -5084,6 +5164,80 @@ mod tests {
         found.sort_unstable();
         assert_eq!(found, seeks, "{plan:#?}");
         assert!(!plan.iter().any(|d| d.starts_with("SCAN bi")), "{plan:#?}");
+    }
+
+    mod postgres {
+        use ferrofin_db::test_support::postgres::TestServer;
+
+        use super::*;
+
+        /// PostgreSQL finds a term through its index of the names, but reads the items
+        /// for a term, or a sort name made of it, without three letters in a row.
+        #[tokio::test]
+        async fn a_search_reads_the_index_of_the_names() {
+            let Some(server) = TestServer::from_env() else {
+                return;
+            };
+            let database = server.migrated().await;
+            database
+                .execute(
+                    r#"INSERT INTO "BaseItems" ("Id", "Type", "Name", "CleanName", "SortName", "TopParentId",
+                           "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem")
+                       SELECT gen_random_uuid()::text, 'MediaBrowser.Controller.Entities.Movies.Movie', md5(n::text),
+                           md5(n::text), md5(n::text), 'library', false, false, false, true, false, false, false
+                       FROM generate_series(1, 5000) AS n;
+                       ANALYZE "BaseItems""#,
+                )
+                .await;
+            database
+                .open()
+                .await
+                .build_search_index()
+                .await
+                .expect("the index");
+            for (term, by_index) in [
+                ("crimson", true),
+                ("élodie", true),
+                ("a crimson b", true),
+                ("cr", false),
+                ("é", false),
+                ("%_", false),
+                ("the cr", false),
+            ] {
+                let provider = ferrofin_traits::library::SearchProviderQuery {
+                    search_term: term.to_owned(),
+                    include_item_types: vec![BaseItemKind::Movie],
+                    ..Default::default()
+                };
+                let searched = InternalItemsQuery {
+                    search_term: Some(term.to_owned()),
+                    ..InternalItemsQuery::default()
+                };
+                let named = InternalItemsQuery {
+                    name_contains: Some(term.to_owned()),
+                    ..InternalItemsQuery::default()
+                };
+                for (statement, query) in [
+                    (
+                        "provider",
+                        super::super::build_search_provider_query(&provider, term, None, 100),
+                    ),
+                    ("searchTerm", build_query(&searched, QueryShape::FullRows)),
+                    ("nameContains", build_query(&named, QueryShape::FullRows)),
+                ] {
+                    // Only a provider's search has a sort name.
+                    let by_index = by_index || (term == "the cr" && statement != "provider");
+                    let plan = database.plan(query.sql()).await;
+                    assert_eq!(
+                        plan.contains(
+                            "Bitmap Index Scan on \"FerrofinIX_BaseItems_Search_Trigram\""
+                        ),
+                        by_index,
+                        "{statement} of {term:?}: {plan}"
+                    );
+                }
+            }
+        }
     }
 
     /// The candidates of a hint search are read back by id, whatever scope the
