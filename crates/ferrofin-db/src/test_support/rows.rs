@@ -109,6 +109,10 @@ pub async fn every_row(db: &Database, steps: &[DateTime<Utc>]) -> Rows {
             let label = format!("image {} {}", row["ItemId"], row["Path"]);
             (row["Id"].clone(), label)
         }))
+        .chain(all["FerrofinStaleContainerFiles"].iter().map(|row| {
+            let label = format!("change of {}", row["ItemId"]);
+            (row["Change"].clone(), label)
+        }))
         .collect();
     let snapshots: BTreeMap<String, String> = all["FerrofinUserDataRetentionSnapshots"]
         .iter()
