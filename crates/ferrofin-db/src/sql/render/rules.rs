@@ -55,7 +55,7 @@ pub(super) fn apply(statement: &mut Statement<'_>) -> Result<(), Refusal> {
     }
     sort_keys(statement, &mut folded)?;
     // Before the next two: what a rule adds at the end goes after what is there.
-    planner_pins(statement);
+    planner_pins(statement)?;
     list_order(statement);
     conflicts_ignored(statement)?;
     if (0..statement.len()).any(|at| statement.word(at, "COLLATE") && !folded.contains(&at)) {
@@ -1344,8 +1344,14 @@ fn carries_items(statement: &Statement<'_>, source: Source<'_>, depth: usize) ->
     })
 }
 
-/// What only steers SQLite's planner: a unary `+`, `INDEXED BY`, `NOT INDEXED`,
-/// and the `CROSS` of a join that has an `ON`, which PostgreSQL takes none with.
+/// What steers SQLite's planner: a unary `+`, `INDEXED BY`, `NOT INDEXED`, and the
+/// `CROSS` of a join that has an `ON`, which PostgreSQL takes none with. All of it goes,
+/// with three exceptions.
+///
+/// The `+` of `+a LIKE ?` becomes `(a || '')`, which no index of `a` serves; what `||`
+/// refuses is refused here too. Without it PostgreSQL could take a trigram index of `a`
+/// for any pattern, and for one without three letters or digits in a row it then reads
+/// the whole index and the table. `NOT LIKE` needs no pin, as no index serves it.
 ///
 /// Two kinds of `CROSS JOIN` keep their order ([`joined_row_by_row`]). One to
 /// `"UserData"`: for each item, such a statement reads the user's rows of that item's
@@ -1353,10 +1359,16 @@ fn carries_items(statement: &Statement<'_>, source: Source<'_>, depth: usize) ->
 /// just been filled. It then reads all of the user's rows for each item. And one in a
 /// subquery that runs for each row around it ([`refers_outward`]): it starts from that
 /// row's few rows, where PostgreSQL starts from every value of a type or every item.
-fn planner_pins(statement: &mut Statement<'_>) {
+fn planner_pins(statement: &mut Statement<'_>) -> Result<(), Refusal> {
     for at in 0..statement.len() {
         if statement.symbol(at, "+") && is_unary(statement, at) {
             statement.drop(at..at + 1);
+            let operand = statement.operand_from(at + 1);
+            if statement.word(operand.end, "LIKE") {
+                refuse_boolean(statement, operand.clone(), "+ before LIKE")?;
+                refuse_fraction(statement, operand.clone(), "+ before LIKE")?;
+                statement.wrap(operand, "(", " || '')");
+            }
         } else if statement.word(at, "INDEXED") {
             if statement.word(at + 1, "BY") {
                 statement.drop(at..at + 3);
@@ -1374,6 +1386,7 @@ fn planner_pins(statement: &mut Statement<'_>) {
             }
         }
     }
+    Ok(())
 }
 
 /// Whether a query names a source of a query around it, from its `WHERE` on, where `from`
