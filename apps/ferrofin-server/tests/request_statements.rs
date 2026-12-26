@@ -77,6 +77,9 @@
 //!   (`Person.IsVisible`), so for a user with neither, asking for `People`
 //!   reads no person's row; with either, the rows are read and the person
 //!   carrying the tag or the rating leaves the credits.
+//! - Item pages and list pages, for the administrator, a user with a blocked
+//!   tag and an API key (gl-2331): how many statements each page runs. Many of
+//!   them at once, on a pool of one or two readers, answer as each does alone.
 
 use std::sync::Mutex;
 
@@ -137,6 +140,9 @@ const PLAYLIST_SPAN: &str = "gl1492_playlist_read";
 /// The span the recorded pages with and without credits run in.
 const PEOPLE_SPAN: &str = "gl2182_people_request";
 
+/// The span the recorded pages with many fields run in.
+const PAGE_SPAN: &str = "gl2331_page_request";
+
 /// The statements recorded inside each test's span, in order, tagged with the
 /// span: `cargo test` runs a binary's tests on threads of one process.
 static STATEMENTS: Mutex<Vec<(&'static str, String)>> = Mutex::new(Vec::new());
@@ -169,6 +175,7 @@ where
                     UNSCOPED_SPAN,
                     PLAYLIST_SPAN,
                     PEOPLE_SPAN,
+                    PAGE_SPAN,
                 ]
                 .into_iter()
                 .find(|name| span.name() == *name)
@@ -240,6 +247,11 @@ struct Harness {
 /// Boots the composition root over a temp DB and seeds the admin, with a
 /// movies directory holding `files` (paths under it).
 async fn boot(files: &[&str]) -> Harness {
+    boot_with_readers(files, None).await
+}
+
+/// [`boot`] with a reader pool of `readers` connections (`FERROFIN_DB_POOL`).
+async fn boot_with_readers(files: &[&str], readers: Option<u32>) -> Harness {
     let temp = tempfile::tempdir().expect("temp dir");
     std::fs::create_dir_all(temp.path().join("config")).expect("config dir");
     let config = Config {
@@ -255,7 +267,7 @@ async fn boot(files: &[&str]) -> Harness {
         std::fs::write(path, [0u8; 1024]).expect("movie file");
     }
     std::fs::create_dir_all(&config.data_dir).expect("data dir");
-    let db = Database::connect(&config.database_url())
+    let db = Database::connect_tuned(&config.database_url(), readers, None)
         .await
         .expect("open db");
     db.run_migrations().await.expect("migrations");
@@ -1900,6 +1912,145 @@ async fn a_page_s_credits_read_no_person_row_without_a_parental_limit() {
                 with > without,
                 "a limit: the credits' rows are read: {statements:#?}"
             );
+        }
+    }
+}
+
+/// The films [`many_pages`] lists: one with a cast, one in two versions.
+const PAGE_FILMS: [&str; 3] = [
+    "Heat (1995) [tmdbid-949]/Heat (1995).mkv",
+    "Ronin (1998)/Ronin (1998) - 1080p.mkv",
+    "Ronin (1998)/Ronin (1998) - 2160p.mkv",
+];
+
+/// Scans [`PAGE_FILMS`] and a show, and returns what to ask for, each a name,
+/// an authorization header and a URI: the page of every item, a list with many
+/// fields and one with none, for the administrator and for a user with a
+/// blocked tag, and the lists for an API key, which has no user.
+async fn many_pages(harness: &Harness, router: &axum::Router) -> Vec<(String, String, String)> {
+    std::fs::write(
+        std::path::Path::new(&harness.movies_dir).join("Heat (1995) [tmdbid-949]/movie.nfo"),
+        "<movie><title>Heat</title><genre>Crime</genre><studio>Regency</studio>\
+         <actor><name>Ada</name><type>Actor</type></actor>\
+         <actor><name>Ben</name><type>Actor</type></actor></movie>",
+    )
+    .expect("nfo");
+    let (admin, admin_id) = sign_in_and_scan(harness, router).await;
+    scan_a_show(harness, router, &admin, &admin_id).await;
+    let blocked = ("BlockedTags", serde_json::json!(["private"]));
+    let (limited, limited_id) = limited_user(router, &admin, "limited", blocked).await;
+    let (status, _) = send(router, &admin, "POST", "/Auth/Keys?app=pages", None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, keys) = send(router, &admin, "GET", "/Auth/Keys", None).await;
+    let key = keys["Items"][0]["AccessToken"].as_str().expect("the key");
+    let key = format!(r#"MediaBrowser Token="{key}""#);
+
+    let plain =
+        "/Items?recursive=true&includeItemTypes=Movie,Series,Season,Episode&sortBy=SortName";
+    let many = format!(
+        "{plain}&fields=People,MediaSources,MediaSourceCount,Chapters,Trickplay,ProviderIds,\
+         ExternalUrls,Genres,Studios,SeriesStudio,ChildCount,RecursiveItemCount,\
+         SpecialFeatureCount,CanDelete,CanDownload,Settings,Path,PrimaryImageAspectRatio"
+    );
+    let (status, all) = send(router, &admin, "GET", plain, None).await;
+    assert_eq!(status, StatusCode::OK, "{plain}: {all}");
+    let items = all["Items"].as_array().expect("items");
+    let mut pages = Vec::new();
+    for (who, header, id) in [
+        ("administrator", &admin, &admin_id),
+        ("limited", &limited, &limited_id),
+    ] {
+        for item in items {
+            pages.push((
+                format!("{who}: {}", item["Name"].as_str().expect("name")),
+                header.clone(),
+                format!("/Items/{}?userId={id}", item["Id"].as_str().expect("id")),
+            ));
+        }
+        for (name, list) in [("many fields", many.as_str()), ("no field", plain)] {
+            let uri = format!("{list}&userId={id}");
+            pages.push((format!("{who}: {name}"), header.clone(), uri));
+        }
+    }
+    pages.push(("API key: many fields".into(), key.clone(), many));
+    pages.push(("API key: no field".into(), key, plain.into()));
+    pages
+}
+
+/// A page makes each of its reads once (gl-2331): the numbers are those of the
+/// code before its reads were made into chains. This is SQLite, where most of
+/// the chains follow one another. A change that saves or adds a statement
+/// changes its number here.
+#[tokio::test]
+async fn a_page_makes_each_of_its_reads_once() {
+    record_statements();
+    let harness = boot(&PAGE_FILMS).await;
+    let router = ferrofin_api::create_router(harness.wired.state.clone());
+    let pages = many_pages(&harness, &router).await;
+    let mut counts = Vec::new();
+    for (name, header, uri) in &pages {
+        // Warm: the policy and library caches the recorded request finds.
+        let (status, warm) = send(&router, header, "GET", uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{name}: {warm}");
+        clear_statements(PAGE_SPAN);
+        let (status, body) = send(&router, header, "GET", uri, None)
+            .instrument(tracing::info_span!(PAGE_SPAN))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{name}: {body}");
+        assert_eq!(body, warm, "{name} answers as the warm request");
+        let mut statements = statements_in(PAGE_SPAN);
+        // A read that finds every open connection in use may open another.
+        statements.retain(|statement| !statement.contains("PRAGMA journal_mode"));
+        println!("{name}: {statements:#?}");
+        counts.push((name.as_str(), statements.len()));
+    }
+    let expected = [
+        ("administrator: Season 1", 20),
+        ("administrator: Show S01E01", 19),
+        ("administrator: Heat", 18),
+        ("administrator: Ronin (1998)", 19),
+        ("administrator: Show", 16),
+        ("administrator: many fields", 35),
+        ("administrator: no field", 14),
+        ("limited: Season 1", 20),
+        ("limited: Show S01E01", 19),
+        ("limited: Heat", 19),
+        ("limited: Ronin (1998)", 19),
+        ("limited: Show", 16),
+        ("limited: many fields", 36),
+        ("limited: no field", 14),
+        ("API key: many fields", 19),
+        ("API key: no field", 5),
+    ];
+    assert_eq!(counts, expected);
+}
+
+/// No read of a page holds a connection while it waits for another read, so a
+/// page cannot wait for itself, nor pages for each other. On a pool of one
+/// reader, and of two, many pages at once answer, each as it does alone.
+#[tokio::test]
+async fn pages_at_once_on_a_small_pool_answer_as_each_does_alone() {
+    for readers in [1, 2] {
+        let harness = boot_with_readers(&PAGE_FILMS, Some(readers)).await;
+        let router = ferrofin_api::create_router(harness.wired.state.clone());
+        let pages = many_pages(&harness, &router).await;
+        let ask = |(_, header, uri): &(String, String, String)| {
+            let (router, header, uri) = (router.clone(), header.clone(), uri.clone());
+            async move { send(&router, &header, "GET", &uri, None).await }
+        };
+        let mut alone = Vec::new();
+        for page in &pages {
+            alone.push(ask(page).await);
+        }
+        let at_once = futures_util::future::join_all((0..5).flat_map(|_| pages.iter().map(ask)));
+        let answers = tokio::time::timeout(std::time::Duration::from_secs(60), at_once)
+            .await
+            .unwrap_or_else(|_| panic!("the pages wait for each other on {readers} readers"));
+        for (n, answer) in answers.iter().enumerate() {
+            let n = n % pages.len();
+            let name = &pages[n].0;
+            assert_eq!(alone[n].0, StatusCode::OK, "{name}: {}", alone[n].1);
+            assert_eq!(answer, &alone[n], "{name} on {readers} readers");
         }
     }
 }
