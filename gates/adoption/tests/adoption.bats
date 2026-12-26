@@ -451,6 +451,30 @@ print(*sorted({c.value for c in ast.walk(fn) if isinstance(c, ast.Constant) and 
   grep -qF '[ "${#moved[@]}" = 0 ] || move_check "$stage"' "$ADOPTION/run.sh"
 }
 
+@test "adoption_no_daily_tasks: Ferrofin's three daily tasks get no trigger" {
+  mkdir config
+  adoption_no_daily_tasks config
+  [ "$(jq -c . config/task_triggers.json)" = \
+    '{"IntroSkipperDetectSegmentsTask":[],"RefreshChapterImages":[],"RefreshTrickplayImages":[]}' ]
+}
+
+@test "adoption_check_daily_tasks: a reason naming each task with a daily or weekly trigger, and for no answer" {
+  quiet='{"Key":"None"},{"Key":"Cleared","Triggers":[]},{"Key":"Interval","Triggers":[{"Type":"IntervalTrigger"},{"Type":"StartupTrigger"}]}'
+  run adoption_check_daily_tasks <<<"[$quiet]"
+  [ "$status" -eq 0 ] && [ -z "$output" ]
+  run adoption_check_daily_tasks <<<"[$quiet,{\"Key\":\"Nightly\",\"Triggers\":[{\"Type\":\"IntervalTrigger\"},{\"Type\":\"DailyTrigger\"}]},{\"Key\":\"Weekly\",\"Triggers\":[{\"Type\":\"WeeklyTrigger\"}]}]"
+  [[ "$output" == "tasks start at a time of day: Nightly Weekly"* ]]
+  for answer in '' 'not json' '{}'; do
+    run adoption_check_daily_tasks <<<"$answer"
+    [ "$output" = "the scheduled tasks could not be read" ]
+  done
+}
+
+@test "run.sh: each server gets its trigger file before it starts, and is checked once it has settled" {
+  steps=$(grep -oE '^ *(adoption_no_daily_tasks|docker run -d|daily_tasks_check) ' "$ADOPTION/run.sh" | sed 's/^ *//; s/ .*//')
+  [ "$steps" = "$(printf 'adoption_no_daily_tasks\ndocker\ndaily_tasks_check\n%.0s' 1 2 3)" ]
+}
+
 @test "adoption_fixture_layout: a fixture's two directories, nothing without one, a refusal for a broken one" {
   mkdir f
   run adoption_fixture_layout f

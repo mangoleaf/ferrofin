@@ -1889,6 +1889,11 @@ impl FfmpegService for FakeFfmpeg {
 mod tests {
     use super::*;
 
+    /// A limit that only a run made to hang reaches. The fakes need a few
+    /// milliseconds, but a disk busy with other writes held them up for 2.9 s.
+    #[cfg(unix)]
+    const HANG_LIMIT: Duration = Duration::from_secs(5);
+
     #[rstest::rstest]
     #[case("BelowNormal", 10)]
     #[case("idle", 19)]
@@ -3000,7 +3005,7 @@ mod tests {
         let pid_file = dir.path().join("pid");
         let script = format!("echo $$ > '{}'; exec sleep 30", pid_file.display());
         let options = ProcessOptions {
-            timeout: Some(Duration::from_millis(500)),
+            timeout: Some(HANG_LIMIT),
             ..ProcessOptions::default()
         };
         let started = std::time::Instant::now();
@@ -3504,7 +3509,7 @@ mod tests {
         warm_up(std::path::Path::new(&script), std::path::Path::new(&log));
         let ffmpeg = Ffmpeg::new(script, "ffprobe").with_hardware_decode(Arc::new(nvenc()));
         let options = ProcessOptions {
-            timeout: Some(Duration::from_millis(500)),
+            timeout: Some(HANG_LIMIT),
             ..ProcessOptions::default().with_hardware_decoding(true)
         };
         let intervals = ffmpeg
@@ -3707,6 +3712,7 @@ mod tests {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         warm_up(&script, &runs);
         let options = ProcessOptions {
+            // Short: the test passes whatever the fake wrote before it was killed.
             timeout: Some(Duration::from_millis(500)),
             ..ProcessOptions::default()
         };
@@ -3741,7 +3747,7 @@ mod tests {
     /// Runs the fake ffmpeg `script` once with no arguments, outside any time
     /// limit, then deletes the `log` its run wrote. macOS checks an executable
     /// file the first time it runs, which took 110 to 460 ms for a new script
-    /// on an M2 Pro, and more with the suite running beside it: a 500 ms limit
+    /// on an M2 Pro, and more with the suite running beside it: a short limit
     /// could run out before the script had logged its arguments. Later runs of
     /// the same file take a few milliseconds, so the timed runs time the
     /// script alone.
@@ -3855,7 +3861,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let ffmpeg = ffmpeg_script(dir.path(), "*'-frames:v 0'*) exec sleep 30 ;;");
         let options = ProcessOptions {
-            timeout: Some(Duration::from_millis(500)),
+            timeout: Some(HANG_LIMIT),
             ..ProcessOptions::default().with_hardware_decoding(hardware)
         };
         let err = run_scan(&ffmpeg, which, options)

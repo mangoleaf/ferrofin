@@ -659,6 +659,7 @@ def _run_matrix(root, image, only, port, recorder):
         with server(image, work, root / "media", "synthetic-adoption", port, ferrofin=True) as api:
             api = api.login(USERS[0])
             api.idle()
+            metadata.require_no_daily_tasks(api.get("/ScheduledTasks"))
             # Configure an invented key so a mistaken subtitle search really
             # reaches the provider request counter. Providers remain offline.
             api.post("/Plugins/4b9ed42f518548b598036ff2989014c4/Configuration",
