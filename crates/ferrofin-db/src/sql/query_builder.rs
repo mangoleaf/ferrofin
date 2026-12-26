@@ -14,6 +14,7 @@ use super::{AssertSqlSafe, Backend, Bind, Binds, Query, QueryAs, QueryScalar, Sq
 /// so what is bound by reference has to outlive the builder (`'q`), as in
 /// [`Query`]. `build` and its kind take the builder, so nothing can be pushed
 /// after them and there is no `reset`. [`sql`](Self::sql) lends the text.
+#[derive(Clone)]
 pub struct QueryBuilder<'q> {
     sql: String,
     binds: Binds<'q>,
