@@ -572,3 +572,43 @@ async fn a_probed_multi_episode_file_looks_up_the_items_range_not_its_nfos() {
         "the stored range"
     );
 }
+
+/// A probed new episode named by its date takes the air date and year of its
+/// NFO, and the file name's where it has none, as upstream's first refresh
+/// merges what the readers answered over what the file name gave.
+#[tokio::test]
+async fn a_probed_new_episode_named_by_its_date_takes_its_nfos_air_date() {
+    let (base, _) = spawn_tmdb();
+    let tmp = tempfile::tempdir().expect("tmp");
+    let probes = Arc::new(AtomicUsize::new(0));
+    let probe = Arc::new(Probe(Arc::clone(&probes)));
+    let (_db, items, scanner, file) =
+        multi_episode_library(tmp.path(), &base, None, Some(probe)).await;
+    let named = file.with_file_name("GoT 2011-04-20.mkv");
+    let dated = file.with_file_name("GoT 2011-04-21.mkv");
+    for path in [&named, &dated] {
+        std::fs::write(path, b"").expect("write");
+    }
+    std::fs::write(
+        dated.with_extension("nfo"),
+        "<episodedetails><aired>2012-01-02</aired></episodedetails>",
+    )
+    .expect("write nfo");
+
+    scanner.scan_all().await.expect("first");
+    assert_eq!(
+        probes.load(Ordering::SeqCst),
+        3,
+        "the new files were probed"
+    );
+    for (path, date, year) in [(&named, "2011-04-20", 2011), (&dated, "2012-01-02", 2012)] {
+        let id = derive_item_id(BaseItemKind::Episode, &path.to_string_lossy()).expect("id");
+        let row = items.retrieve_item(id).await.expect("read").expect("row");
+        assert_eq!(
+            row.premiere_date.map(|date| date.date_naive().to_string()),
+            Some(date.to_owned()),
+            "{path:?}"
+        );
+        assert_eq!(row.production_year, Some(year), "{path:?}");
+    }
+}

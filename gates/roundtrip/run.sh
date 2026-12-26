@@ -250,7 +250,7 @@ for spec in "${SELECTED[@]}"; do
       -e XDG_CACHE_HOME="$RT_DEBIAN_CACHE")   # the image points it at /cache, as the adoption gate's Debian fixture
   fi
   for needed in "$fixture" "$first_start.server.log" "$media"; do
-    [ "$needed" != - ] && [ ! -e "$FIXTURES/$needed" ] || continue   # "-": the native route's source is built here
+    if [ "$needed" = - ] || [ -e "$FIXTURES/$needed" ]; then continue; fi   # "-": the native route's source is built here
     printf '%-5s %-14s %s\n' FAIL "$route" "fixture $needed missing: build the fixtures again into a new directory (gates/adoption/build-fixtures.sh)"
     record_detail row "$WORK" "$route" "$kind" "$generation" FAIL "fixture $needed missing"; failed=1; continue 2
   done
