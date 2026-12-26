@@ -19,6 +19,7 @@ pub struct QueryBuilder<'q> {
     sql: String,
     binds: Binds<'q>,
     plan_each_time: bool,
+    without_arrays: bool,
 }
 
 impl<'q> QueryBuilder<'q> {
@@ -34,6 +35,7 @@ impl<'q> QueryBuilder<'q> {
             sql: init.into(),
             binds,
             plan_each_time: false,
+            without_arrays: false,
         }
     }
 
@@ -46,6 +48,18 @@ impl<'q> QueryBuilder<'q> {
     /// SQLite, whose plans do not depend on the binds.
     pub fn plan_each_time(&mut self) -> &mut Self {
         self.plan_each_time = true;
+        self
+    }
+
+    /// Has PostgreSQL bind the values of each list one by one (`IN ($1, $2)`), where it
+    /// would bind the list as one array (`= ANY ($1)`).
+    ///
+    /// For a statement that is slower with an array. PostgreSQL makes the plan for any binds
+    /// without knowing them, and expects ten values in an array, however many it will hold.
+    /// With few, that plan looks more costly than it is, and the connection does not settle on
+    /// it. Values bound one by one are counted. Changes nothing on SQLite, which has no arrays.
+    pub fn lists_without_arrays(&mut self) -> &mut Self {
+        self.without_arrays = true;
         self
     }
 
@@ -114,6 +128,7 @@ impl<'q> QueryBuilder<'q> {
             on_postgres: None,
             binds: self.binds,
             plan_each_time: self.plan_each_time,
+            without_arrays: self.without_arrays,
             waiting: None,
             #[cfg(debug_assertions)]
             origin: super::run_time::Origin::here(),
