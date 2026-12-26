@@ -61,6 +61,16 @@ struct FolderChildRow {
     item: BaseItemEntity,
     #[sqlx(rename = "_FolderLinked")]
     linked: bool,
+    /// The place of the row's physical folder among the parent's; `None` for a linked row.
+    #[sqlx(rename = "_FolderBucket")]
+    bucket: Option<i64>,
+    /// The place of the row's first link; `None` without one.
+    #[sqlx(rename = "_FolderPosition")]
+    position: Option<i64>,
+    /// The row's place in the order they were stored in: SQLite's `rowid`, PostgreSQL's
+    /// `"FerrofinSeq"`.
+    #[sqlx(rename = "_FolderStored")]
+    stored: i64,
 }
 
 /// A row of [`QueryShape::EpisodeOrder`], which
@@ -4640,21 +4650,28 @@ impl ItemRepository for FerrofinItemRepository {
             &scope.parent_physical_folder_ids,
             query.user.is_some(),
         );
-        builder
+        let mut rows = builder
             .build_query_as::<FolderChildRow>()
             .fetch_all(self.db.pool())
             .await
-            .map_err(db_err)
-            .map(|rows| {
-                rows.into_iter()
-                    .filter_map(|row| {
-                        Some(FolderChild {
-                            item: self.mapped(row.item)?,
-                            linked: row.linked,
-                        })
-                    })
-                    .collect()
+            .map_err(db_err)?;
+        // The physical children by folder and `SortName`, then the linked ones by their links.
+        // Physical children with the same name: those without a link first, then by link, then
+        // as they were stored. As in both databases, a name compares by its bytes and a missing
+        // value comes first.
+        rows.sort_by_cached_key(|row| {
+            let sort_name = (!row.linked).then(|| row.item.sort_name.clone());
+            (row.linked, row.bucket, sort_name, row.position, row.stored)
+        });
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                Some(FolderChild {
+                    item: self.mapped(row.item)?,
+                    linked: row.linked,
+                })
             })
+            .collect())
     }
 
     async fn get_item_id_clean_names(
@@ -6062,6 +6079,8 @@ mod tests {
                     .any(|step| step.starts_with("SCAN") && step != "SCAN linked"),
                 "{plan}"
             );
+            // `get_folder_children` sorts the rows (gl-2340).
+            assert!(!plan.contains("ORDER BY"), "{plan}");
         }
     }
 
@@ -19595,6 +19614,10 @@ mod linked_library_scope_tests;
 #[cfg(test)]
 #[path = "item_repository/folder_sort_key_tests.rs"]
 mod folder_sort_key_tests;
+
+#[cfg(test)]
+#[path = "item_repository/folder_children_order_tests.rs"]
+mod folder_children_order_tests;
 
 #[cfg(test)]
 #[path = "item_repository/folder_sql_order_tests.rs"]
