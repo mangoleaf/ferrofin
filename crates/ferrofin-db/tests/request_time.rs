@@ -59,7 +59,7 @@ async fn timed(work: impl Future<Output = ()>) -> (Duration, RequestTime) {
 async fn a_statement_waits_until_it_has_its_connection() {
     let db = test_db().await;
     let writer = db.writer();
-    let ways: [(&str, Work<'_>); 10] = [
+    let ways: [(&str, Work<'_>); 11] = [
         (
             "execute",
             async { sql::query(NO_BINDS).execute(writer).await.map(drop) }.boxed(),
@@ -96,6 +96,15 @@ async fn a_statement_waits_until_it_has_its_connection() {
             async {
                 let read = sql::query(A_LIST).bind(1_i64).bind(2_i64);
                 read.fetch_all(writer).await.map(drop)
+            }
+            .boxed(),
+        ),
+        (
+            "fetch_all planned each time",
+            async {
+                let mut read = sql::QueryBuilder::new("SELECT 1 WHERE 1 = ");
+                read.push_bind(1_i64).plan_each_time();
+                read.build().fetch_all(writer).await.map(drop)
             }
             .boxed(),
         ),

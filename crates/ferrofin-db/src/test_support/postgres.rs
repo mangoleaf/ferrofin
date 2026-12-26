@@ -38,7 +38,7 @@ use std::str::FromStr as _;
 use ferrofin_model::secret::Secret;
 use sha2::{Digest as _, Sha256};
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool};
-use sqlx::{AssertSqlSafe, ConnectOptions as _, Row as _};
+use sqlx::{AssertSqlSafe, ConnectOptions as _, Executor as _, Row as _};
 
 use crate::Database;
 use crate::postgres::{PostgresPools, PostgresSettings, schema};
@@ -350,6 +350,31 @@ pub async fn generic_plan(pool: &Pool, statement: Query<'_>) -> Vec<String> {
     let plan = sqlx::raw_sql(AssertSqlSafe(explain)).fetch_all(of_postgres(pool));
     let plan = plan.await.expect("a plan");
     plan.iter().map(|line| line.get(0)).collect()
+}
+
+/// How many of eight runs of a statement on one connection used the plan PostgreSQL keeps
+/// for any binds: as Ferrofin sends the statement, and with the connection made to keep it.
+/// It plans the first five for their binds. A statement the connection does not keep leaves
+/// nothing to count, so the second number shows that PostgreSQL would use such a plan.
+///
+/// # Panics
+/// When `pool` is SQLite's, or the statement fails.
+pub async fn runs_with_kept_plan<'q>(pool: &Pool, statement: impl Fn() -> Query<'q>) -> (i64, i64) {
+    let sql = "SELECT COALESCE(sum(generic_plans), 0)::bigint FROM pg_prepared_statements WHERE statement = $1";
+    let run = || statement().into_postgres().expect("PostgreSQL's text");
+    let text = run().sql;
+    let count = || sqlx::query_scalar(sql).bind(text.as_str());
+    let mut conn = of_postgres(pool).acquire().await.expect("a connection");
+    for _ in 0..8 {
+        conn.fetch_all(run()).await.expect("the rows");
+    }
+    let as_sent = count().fetch_one(&mut *conn).await.expect("a number");
+    for _ in 0..8 {
+        let kept = sqlx::query_with(AssertSqlSafe(text.as_str()), run().arguments);
+        conn.fetch_all(kept).await.expect("the rows");
+    }
+    let kept = count().fetch_one(&mut *conn).await.expect("a number");
+    (as_sent, kept)
 }
 
 fn of_postgres(pool: &Pool) -> &PgPool {
