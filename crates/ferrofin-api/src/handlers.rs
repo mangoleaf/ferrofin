@@ -2625,7 +2625,7 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    (GetAllDescendantIds) and MediaBrowser.Controller/Entities/Folder.cs \
                    (IsPlayed). And the played state of a folder's played/total counts \
                    (UnplayedItemCount, PlayedPercentage, Played): item_count_service.rs \
-                   get_played_and_total_count_batch (folder_played_count_query, and \
+                   get_played_and_total_count_batch (folder_leaf_counts_query, and \
                    WHOLE_SERVER_PLAYED_COUNT_SQL for the AggregateFolder), \
                    get_played_and_total_count and \
                    get_played_and_total_count_from_linked_children (translate_query.rs \
