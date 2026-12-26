@@ -6,6 +6,7 @@
 
 use std::ops::Range;
 
+use super::arrays::{Param, arrays, listed_ids, to_any};
 use super::names;
 use super::pages::{columns_beside_min, joined_pages, listed_groups};
 use super::recursive::recursive_queries;
@@ -15,11 +16,24 @@ use super::update_or_ignore::update_or_ignore;
 
 type Refusal = String;
 
-/// Runs every rule, one that edits inside an operand before one that wraps it.
-pub(super) fn apply(statement: &mut Statement<'_>) -> Result<(), Refusal> {
+/// Runs every rule, one that edits inside an operand before one that wraps it. With
+/// `as_arrays` its lists are bound as arrays, and it returns what [`arrays`] does.
+pub(super) fn apply(statement: &mut Statement<'_>, as_arrays: bool) -> Result<Vec<Param>, Refusal> {
     let comparisons = statement.comparisons()?;
     words(statement)?;
-    placeholders(statement)?;
+    let numbers = placeholders(statement)?;
+    let params = if as_arrays {
+        arrays(statement, &comparisons, &numbers)
+    } else {
+        Vec::new()
+    };
+    if params.is_empty() {
+        for (at, number) in numbers {
+            statement.replace(at, &format!("${number}"));
+        }
+    }
+    // In either text: it binds nothing.
+    listed_ids(statement);
     inserts(statement)?;
     symbols(statement)?;
     functions(statement)?;
@@ -65,7 +79,8 @@ pub(super) fn apply(statement: &mut Statement<'_>) -> Result<(), Refusal> {
     // Last, because these copy, replace or add to what the other rules have written.
     recursive_queries(statement)?;
     columns_beside_min(statement)?;
-    joined_pages(statement)
+    joined_pages(statement)?;
+    Ok(params)
 }
 
 /// Function names, the words nothing here may hold, and the names PostgreSQL
@@ -117,14 +132,16 @@ fn words(statement: &mut Statement<'_>) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// `?` and `?5` become `$N`, a bare `?` one above the highest number before it.
+/// Where each placeholder is, with its number: that of `?5`, and for a bare `?` one above
+/// the highest before it.
 ///
 /// That is SQLite's number for it, but sqlx's SQLite driver binds by another: it
 /// counts the parameters that have none of their own. The two agree while every
 /// bare `?` comes below the numbered ones (`?, ?, ?3`). Where they do not
 /// (`?5, ?2, ?`), SQLite runs with another value than `$6` would have, so the
 /// statement is refused.
-fn placeholders(statement: &mut Statement<'_>) -> Result<(), Refusal> {
+fn placeholders(statement: &Statement<'_>) -> Result<Vec<(usize, usize)>, Refusal> {
+    let mut numbers = Vec::new();
     let (mut highest, mut bare) = (0_usize, 0);
     for at in 0..statement.len() {
         if !statement.is(at, Kind::Placeholder) {
@@ -144,9 +161,9 @@ fn placeholders(statement: &mut Statement<'_>) -> Result<(), Refusal> {
             number.ok_or_else(|| format!("the placeholder ?{digits}"))?
         };
         highest = highest.max(number);
-        statement.replace(at, &format!("${number}"));
+        numbers.push((at, number));
     }
-    Ok(())
+    Ok(numbers)
 }
 
 /// The operators that mean the same on both, and `||` only where it binds the
@@ -951,12 +968,7 @@ fn empty_list(statement: &mut Statement<'_>, comparison: &Comparison) {
     if comparison.right.len() > 2 {
         return;
     }
-    if comparison.left.end < comparison.at {
-        statement.replace(comparison.at - 1, "<>");
-        statement.replace(comparison.at, "ALL");
-    } else {
-        statement.replace(comparison.at, "= ANY");
-    }
+    to_any(statement, comparison);
     statement.replace(comparison.right.start, "('{}'");
 }
 

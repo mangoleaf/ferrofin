@@ -27,7 +27,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use ferrofin_db::sql::{RenderError, render};
+use ferrofin_db::sql::{Param, RenderError, render_as};
 use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
 
 #[path = "postgres_texts/prepare.rs"]
@@ -264,13 +264,45 @@ struct Call {
     binds: Vec<Option<&'static str>>,
 }
 
+/// A text of PostgreSQL's, with the type of each value it takes, `None` where the
+/// source does not say.
+type OnPostgres = (String, Vec<Option<&'static str>>);
+
 impl Call {
-    /// The text PostgreSQL runs for `text`, SQLite's.
-    fn on_postgres(&self, text: &str) -> Result<String, RenderError> {
+    /// What PostgreSQL runs for `text`, SQLite's.
+    fn on_postgres(&self, text: &str) -> Result<OnPostgres, RenderError> {
         match &self.by_hand {
-            Some(by_hand) => Ok(by_hand.clone()),
-            None => render(text),
+            Some(by_hand) => Ok((by_hand.clone(), self.binds.clone())),
+            None => self.rendered(text),
         }
+    }
+
+    /// What the renderer makes of `text`.
+    fn rendered(&self, text: &str) -> Result<OnPostgres, RenderError> {
+        let (postgres, params) = render_as(text, true)?;
+        if params.is_empty() {
+            return Ok((postgres, self.binds.clone()));
+        }
+        let kind = |at: usize| self.binds.get(at).copied().flatten();
+        let mut kinds = Vec::new();
+        for param in params {
+            kinds.push(match param {
+                Param::Value(at) => kind(at),
+                Param::Json(_) => Some("text[]"),
+                Param::Values(list) => {
+                    let mut known: Vec<_> = list.filter_map(kind).collect();
+                    known.dedup();
+                    match known[..] {
+                        [] => None,
+                        ["text"] => Some("text[]"),
+                        ["bigint"] => Some("bigint[]"),
+                        // No array is made of other types, or of several.
+                        _ => return Ok((render_as(text, false)?.0, self.binds.clone())),
+                    }
+                }
+            });
+        }
+        Ok((postgres, kinds))
     }
 }
 
@@ -1103,7 +1135,7 @@ fn every_statement_is_rendered_as_the_snapshot_says() {
             lines.push(format!("\n# {file}"));
         }
         match call.on_postgres(text) {
-            Ok(postgres) if seen.insert((text, &call.by_hand)) => {
+            Ok((postgres, _)) if seen.insert((text, &call.by_hand)) => {
                 lines.push(match &call.by_hand {
                     Some(by_hand) => format!("(by hand) {}", one_line(by_hand)),
                     None => postgres,

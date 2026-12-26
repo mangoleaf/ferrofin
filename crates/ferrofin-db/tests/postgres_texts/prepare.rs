@@ -1,7 +1,6 @@
 //! Whether PostgreSQL takes each rendered text, with the types of the values its
 //! call binds, and answers with the types the call reads.
 
-use ferrofin_db::sql::render;
 use ferrofin_db::test_support::postgres::TestServer;
 use proc_macro2::{Delimiter, Group, TokenTree};
 use sqlx::postgres::{PgColumn, PgConnection, PgDatabaseError, PgErrorPosition, PgTypeInfo};
@@ -9,7 +8,7 @@ use sqlx::{
     Column as _, Connection as _, Executor as _, SqlSafeStr as _, Statement as _, TypeInfo as _,
 };
 
-use super::{Call, Sources, calls_in, group, is_ident, is_punct, one_line, report};
+use super::{Call, OnPostgres, Sources, calls_in, group, is_ident, is_punct, one_line, report};
 
 /// A `struct` that sqlx reads a row into, or a `type` that may stand for one.
 pub(super) struct RowType {
@@ -360,12 +359,12 @@ pub(super) async fn check(
     connection: &mut PgConnection,
     row_types: &[RowType],
     call: &Call,
-    postgres: &str,
+    (postgres, binds): &OnPostgres,
 ) -> Result<Option<String>, String> {
     // The statement cache goes by the text alone.
     let cleared = connection.clear_cached_statements().await;
     cleared.expect("forget the last statement");
-    let columns = prepare(connection, postgres, &call.binds).await?;
+    let columns = prepare(connection, postgres, binds).await?;
     if call.result.is_empty() {
         return Ok(None);
     }
@@ -405,7 +404,7 @@ async fn every_statement_prepares_and_reads_as_its_type() {
             continue;
         };
         if call.by_hand.is_some()
-            && let Ok(rendered) = render(text)
+            && let Ok(rendered) = call.rendered(text)
             && let Ok(None) = check(&mut connection, &row_types, &call, &rendered).await
         {
             needless.push(format!("{}:{}: {}", call.file, call.line, one_line(text)));
@@ -522,7 +521,8 @@ async fn a_wrong_type_fails_the_check() {
     );
     let mut answers = Vec::new();
     for call in &calls {
-        let text = call.text.as_deref().and_then(|text| render(text).ok());
+        let text = call.text.as_deref();
+        let text = text.and_then(|text| call.rendered(text).ok());
         let text = text.expect("rendered");
         answers.push(match check(&mut connection, &[], call, &text).await {
             Ok(None) => "passes".to_owned(),

@@ -42,6 +42,7 @@ use sqlx::{AssertSqlSafe, ConnectOptions as _};
 
 use crate::Database;
 use crate::postgres::{PostgresPools, PostgresSettings, schema};
+use crate::sql::{Pool, Query};
 
 /// The variable that names the PostgreSQL server for tests.
 pub const TEST_DATABASE_URL: &str = "FERROFIN_TEST_DATABASE_URL";
@@ -297,6 +298,21 @@ impl TestDatabase {
         .expect("hash the tables");
         hashes.into_iter().collect()
     }
+}
+
+/// How PostgreSQL runs `statement`, a line for each step: the text it gets there, with
+/// its binds.
+///
+/// # Panics
+/// When `pool` is SQLite's, or PostgreSQL does not plan the statement.
+pub async fn plan(pool: &Pool, statement: Query<'_>) -> Vec<String> {
+    let (Pool::Postgres(pool) | Pool::PostgresWriter(pool)) = pool else {
+        panic!("a pool of SQLite's");
+    };
+    let (text, binds) = statement.into_postgres().expect("PostgreSQL's text");
+    let explain = AssertSqlSafe(format!("EXPLAIN (COSTS OFF) {}", text.as_str()));
+    let plan = sqlx::query_scalar_with(explain, binds.unwrap_or_default());
+    plan.fetch_all(pool).await.expect("a plan")
 }
 
 /// What the template is made of, for its name: a changed schema, or an edit of a

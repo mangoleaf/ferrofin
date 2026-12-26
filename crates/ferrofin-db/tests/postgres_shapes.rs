@@ -6,8 +6,8 @@
 use std::fmt::Write as _;
 
 use ferrofin_db::postgres::PostgresPools;
-use ferrofin_db::sql::render;
-use ferrofin_db::test_support::postgres::{TestDatabase, TestServer};
+use ferrofin_db::sql::{self, render};
+use ferrofin_db::test_support::postgres::{TestDatabase, TestServer, plan};
 use ferrofin_db::test_support::{incompressible, sqlite_test_db};
 use sqlx::{AssertSqlSafe, Row as _, SqlitePool};
 
@@ -32,15 +32,10 @@ impl Both {
 
     /// Runs a write on both, which has to touch as many rows.
     async fn write(&self, sql: &str, args: &[&str]) {
-        let rendered = render(sql).expect("renders");
-        let mut sqlite = sqlx::query(AssertSqlSafe(sql));
-        let mut postgres = sqlx::query(AssertSqlSafe(rendered.as_str()));
-        for arg in args {
-            sqlite = sqlite.bind(*arg);
-            postgres = postgres.bind(*arg);
-        }
-        let expected = sqlite.execute(&self.sqlite).await.expect("SQLite");
-        let written = postgres.execute(&self.postgres.write).await.expect(sql);
+        let sqlite = sql::Pool::Sqlite(self.sqlite.clone());
+        let postgres = sql::Pool::PostgresWriter(self.postgres.write.clone());
+        let expected = statement(sql, args).execute(&sqlite).await.expect("SQLite");
+        let written = statement(sql, args).execute(&postgres).await.expect(sql);
         assert_eq!(
             written.rows_affected(),
             expected.rows_affected(),
@@ -50,17 +45,14 @@ impl Both {
 
     /// The `"Id"` of each row, in order, which has to be the same on both.
     async fn ids(&self, sql: &str, args: &[&str]) -> Vec<String> {
-        let rendered = render(sql).expect("renders");
-        let mut sqlite = sqlx::query(AssertSqlSafe(sql));
-        let mut postgres = sqlx::query(AssertSqlSafe(rendered.as_str()));
-        for arg in args {
-            sqlite = sqlite.bind(*arg);
-            postgres = postgres.bind(*arg);
-        }
-        let expected = sqlite.fetch_all(&self.sqlite).await.expect("SQLite");
-        let expected: Vec<String> = expected.iter().map(|row| row.get("Id")).collect();
-        let found = postgres.fetch_all(&self.postgres.read).await.expect(sql);
-        let found: Vec<String> = found.iter().map(|row| row.get("Id")).collect();
+        let [expected, found] =
+            [sql::Pool::Sqlite(self.sqlite.clone()), self.reader()].map(async |pool| {
+                let rows = statement(sql, args).fetch_all(&pool).await.expect(sql);
+                rows.iter()
+                    .map(|row| row.get("Id"))
+                    .collect::<Vec<String>>()
+            });
+        let (expected, found) = (expected.await, found.await);
         assert_eq!(found, expected, "{sql} {args:?}");
         found
     }
@@ -81,12 +73,11 @@ impl Both {
             let made = sqlx::raw_sql("ANALYZE").execute(&self.postgres.write).await;
             made.expect("ANALYZE");
         }
-        let explain = format!("EXPLAIN (COSTS OFF) {}", render(sql).expect("renders"));
-        let mut plan = sqlx::query_scalar(AssertSqlSafe(explain));
-        for arg in args {
-            plan = plan.bind(*arg);
-        }
-        plan.fetch_all(&self.postgres.read).await.expect("plan")
+        plan(&self.reader(), statement(sql, args)).await
+    }
+
+    fn reader(&self) -> sql::Pool {
+        sql::Pool::Postgres(self.postgres.read.clone())
     }
 
     /// Adds items: each one's id, sort name, presentation key, parent and primary
@@ -109,6 +100,12 @@ impl Both {
             self.write(&sql, &[]).await;
         }
     }
+}
+
+/// A statement of the server's, with texts for its binds.
+fn statement<'q>(sql: &str, args: &[&'q str]) -> sql::Query<'q> {
+    let query = sql::query(AssertSqlSafe(sql));
+    args.iter().fold(query, |query, arg| query.bind(*arg))
 }
 
 /// Numbers that look random and are the same in every run.
@@ -364,12 +361,7 @@ async fn a_path_of_any_length_is_found_by_its_index() {
         ),
     ] {
         assert_eq!(both.ids(sql, &args).await, ["P00007"]);
-        let explain = format!("EXPLAIN (COSTS OFF) {}", render(sql).expect("renders"));
-        let mut query = sqlx::query_scalar(AssertSqlSafe(explain));
-        for arg in args {
-            query = query.bind(arg);
-        }
-        let plan: Vec<String> = query.fetch_all(&both.postgres.read).await.expect("plan");
+        let plan = both.plan(sql, &args, false).await;
         assert!(
             plan.iter().any(|line| line.contains("IX_BaseItems_Path"))
                 && !plan.concat().contains("TopParentId_"),

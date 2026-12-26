@@ -220,7 +220,7 @@ fn refused(sql: &str) -> String {
 )]
 #[case(
     "SELECT a FROM t WHERE n IN (SELECT CAST(value AS BIGINT) FROM json_each(?1))",
-    "SELECT a FROM t WHERE n IN (SELECT CAST(value AS BIGINT) FROM ferrofin_json_each($1))"
+    "SELECT a FROM t WHERE n IN (SELECT CAST(value AS BIGINT) FROM unnest($1::text[] COLLATE \"C\") AS json_each(value))"
 )]
 #[case(
     r#"SELECT a FROM t WHERE +a IN "Page" AND b NOT IN page AND n = 1"#,
@@ -507,7 +507,7 @@ fn refused(sql: &str) -> String {
 )]
 #[case(
     "SELECT value FROM json_each(?) WHERE instr(value, ?)",
-    "SELECT value FROM ferrofin_json_each($1) WHERE strpos(value, $2)"
+    "SELECT value FROM unnest($1::text[] COLLATE \"C\") AS json_each(value) WHERE strpos(value, $2)"
 )]
 #[case(
     "SELECT substr(a, 1, 3), substr(a, length(?) + 1) FROM t",
@@ -528,7 +528,7 @@ fn refused(sql: &str) -> String {
 )]
 #[case(
     r#"SELECT 1 FROM "FerrofinLiveTvPrograms" g WHERE EXISTS (SELECT 1 FROM json_each(g."Genres") WHERE ferrofin_clean_value("value") IN (?,?)) AND g."IsNew" = 1"#,
-    r#"SELECT 1 FROM "FerrofinLiveTvPrograms" g WHERE EXISTS (SELECT 1 FROM ferrofin_json_each(g."CleanGenres") WHERE "value" IN ($1,$2)) AND g."IsNew" = TRUE"#
+    r#"SELECT 1 FROM "FerrofinLiveTvPrograms" g WHERE EXISTS (SELECT 1 FROM ferrofin_json_each(g."CleanGenres") WHERE "value" = ANY ($1)) AND g."IsNew" = TRUE"#
 )]
 fn a_statement_is_rendered(#[case] sqlite: &str, #[case] postgres: &str) {
     assert_eq!(render(sqlite).as_deref(), Ok(postgres));
