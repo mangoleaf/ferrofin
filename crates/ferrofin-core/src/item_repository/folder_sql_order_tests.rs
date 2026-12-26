@@ -9,6 +9,7 @@ use crate::latest_tv_repository::explain;
 use crate::test_support::{
     fetch_item, save_item, seed_folder_item, seed_named_item, seed_user_with_defaults, test_db,
 };
+use crate::translate_query::build_query;
 use ferrofin_db::test_support::is_sqlite;
 use ferrofin_model::dto::SortOrder;
 use ferrofin_model::live_tv::ItemSortBy;

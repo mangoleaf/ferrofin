@@ -18,6 +18,7 @@ use super::{AssertSqlSafe, Backend, Bind, Binds, Query, QueryAs, QueryScalar, Sq
 pub struct QueryBuilder<'q> {
     sql: String,
     binds: Binds<'q>,
+    plan_each_time: bool,
 }
 
 impl<'q> QueryBuilder<'q> {
@@ -32,7 +33,20 @@ impl<'q> QueryBuilder<'q> {
         Self {
             sql: init.into(),
             binds,
+            plan_each_time: false,
         }
+    }
+
+    /// Has PostgreSQL plan the statement for its binds at every run. Otherwise it does so in
+    /// a connection's first five runs only, and may then keep one plan for any binds.
+    ///
+    /// For a statement that such a plan makes much slower: one that binds a value with far
+    /// more rows than most, such as a library among folders. The connection does not keep it,
+    /// so each run also parses and plans it, in a round trip of its own. Changes nothing on
+    /// SQLite, whose plans do not depend on the binds.
+    pub fn plan_each_time(&mut self) -> &mut Self {
+        self.plan_each_time = true;
+        self
     }
 
     /// The backend the statement is built for, for a fragment whose shape
@@ -99,6 +113,7 @@ impl<'q> QueryBuilder<'q> {
             sql: AssertSqlSafe(self.sql).into_sql_str(),
             on_postgres: None,
             binds: self.binds,
+            plan_each_time: self.plan_each_time,
             waiting: None,
             #[cfg(debug_assertions)]
             origin: super::run_time::Origin::here(),
