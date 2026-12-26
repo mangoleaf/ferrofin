@@ -672,6 +672,8 @@ pub struct Query<'q> {
     /// PostgreSQL's text, for a statement that has its own there.
     on_postgres: Option<&'static str>,
     binds: Binds<'q>,
+    /// [`QueryBuilder::plan_each_time`].
+    plan_each_time: bool,
     /// In a request, while the statement waits for its connection. Nothing says when
     /// a pool has given it one, but sqlx's drivers take the binds right after, so
     /// that ends it. sqlx promises no such order: `tests/request_time.rs` checks it.
@@ -704,6 +706,7 @@ pub fn query<'q>(sql: impl SqlSafeStr) -> Query<'q> {
         sql: sql.into_sql_str(),
         on_postgres: None,
         binds: Binds::default(),
+        plan_each_time: false,
         waiting: None,
         #[cfg(debug_assertions)]
         origin: run_time::Origin::here(),
@@ -783,10 +786,12 @@ impl<'q> Query<'q> {
 
     /// The statement's text and its binds, for a [`QueryBuilder`] that goes on
     /// from them ([`QueryBuilder::with_arguments`]). A text of
-    /// [`Query::on_postgres`] would be lost, which a debug build refuses.
+    /// [`Query::on_postgres`] or a [`QueryBuilder::plan_each_time`] would be lost, which a
+    /// debug build refuses.
     #[must_use]
     pub fn into_parts(self) -> (SqlStr, Binds<'q>) {
         debug_assert!(self.on_postgres.is_none(), "{:?}", self.on_postgres);
+        debug_assert!(!self.plan_each_time, "plan_each_time would be lost");
         (self.sql, self.binds)
     }
 
