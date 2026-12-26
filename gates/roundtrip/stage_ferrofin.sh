@@ -66,7 +66,7 @@ ferrofin_stop() {
 
 # ferrofin_stage: status 0 when the copy is ready for the export; 1 (with the reasons in why[]) when not.
 ferrofin_stage() {
-  local name cid url=''
+  local name cid url='' ferrofin_config=$dst/ferrofin/config
   if [ "$kind" = native ]; then
     mkdir -p "$dst/ferrofin/data" "$dst/ferrofin-cache" || { why+=("cannot create its empty directory"); mark Ferrofin ready; return 1; }
   elif ! { cp -a "$FIXTURES/$fixture" "$dst/ferrofin" && mkdir -p "$dst/ferrofin-cache"; }; then
@@ -79,6 +79,8 @@ ferrofin_stage() {
   if [ "$config_at" != - ] && ! mv "$dst/ferrofin/config" "$dst/ferrofin-config"; then
     why+=("$fixture has no config/ to run at $config_at"); mark Ferrofin ready; return 1
   fi
+  [ "$config_at" = - ] || ferrofin_config=$dst/ferrofin-config
+  adoption_no_daily_tasks "$ferrofin_config"   # the route's later starts, on PostgreSQL too, read the same file
   if [ -n "$database" ]; then
     postgres_start
     [ "${#why[@]}" = 0 ] || return 1

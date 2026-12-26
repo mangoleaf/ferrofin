@@ -143,6 +143,9 @@ def server(image, config, media, name, port, ferrofin=False, layout=None):
                "-e", "HTTPS_PROXY=http://127.0.0.1:9", "-e", "NO_PROXY=127.0.0.1,localhost"]
     if ferrofin:
         command += ["-e", "FERROFIN_DATA_DIR=/config", "-e", "FERROFIN_CACHE_DIR=/cache", "-e", "FERROFIN_ENABLE_METRICS=true"]
+        # As lib.sh adoption_no_daily_tasks: no task that starts at a time of day.
+        (config / "config").mkdir(exist_ok=True)
+        shutil.copy(Path(__file__).with_name("task_triggers.json"), config / "config")
     subprocess.run(command + [image], check=True, stdout=subprocess.DEVNULL)
     try:
         api = Api(f"http://127.0.0.1:{port}")

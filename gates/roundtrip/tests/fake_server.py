@@ -6,7 +6,8 @@ test_usage.py serves a Stub in process. roundtrip.bats's fake docker starts one 
 
     fake_server.py copy DIR                               a data directory: data/jellyfin.db with an API key and an
                                                           administrator with a web session
-    fake_server.py serve PORT_FILE ROLE CONFIG BEHAVIOUR  serve on a free loopback port, written to PORT_FILE once
+    fake_server.py serve PORT_FILE ROLE CONFIG BEHAVIOUR SETTINGS
+                                                          serve on a free loopback port, written to PORT_FILE once
                                                           listening; the state lives in CONFIG/fake-state.json, so a
                                                           copy of CONFIG answers as its source did. BEHAVIOUR "ok";
                                                           "start-failed": every request 503, as Jellyfin's setup server
@@ -25,6 +26,8 @@ test_usage.py serves a Stub in process. roundtrip.bats's fake docker starts one 
                                                           that rewrites an inherited score would; "exits": the server
                                                           stops (status 3)
                                                           as soon as its port is written. ROLE names the product.
+                                                          SETTINGS, its configuration directory, holds the triggers of
+                                                          its daily tasks (daily_tasks)
     fake_server.py export OUT                             what the export does to the copy it wrote to OUT: drops the
                                                           tables of Ferrofin's from OUT/data/jellyfin.db and lists each
                                                           in OUT's loss report. FAKE_EXPORT=unreported leaves them out
@@ -98,6 +101,11 @@ SCHEMA = Path(__file__).resolve().parents[3] / "crates" / "ferrofin-db" / "tests
 LOSS_REPORT = "ferrofin-export-report.txt"
 #: The id of the RefreshGuide task.
 GUIDE_TASK = "6c5d7b3a2e1f4a0b9c8d7e6f5a4b3c2d"
+#: The tasks each server starts at a time of day unless its configuration directory says otherwise: Ferrofin's by the
+#: key its task_triggers.json has it under, Jellyfin's by the file of ScheduledTasks/ that holds its triggers.
+DAILY = {"Ferrofin": ("IntroSkipperDetectSegmentsTask", "RefreshChapterImages", "RefreshTrickplayImages"),
+         "Jellyfin Server": {"RefreshChapterImages": "4e6637c8-32ed-644d-1af3-370a2506e80a.js",
+                             "RefreshTrickplayImages": "64f5f44c-d30d-c273-cb98-90205473bbcc.js"}}
 #: A library's folder row's type.
 LIBRARY = "MediaBrowser.Controller.Entities.CollectionFolder"
 
@@ -136,7 +144,9 @@ class Stub:
     """fail: a path prefix answered 500. drop: a path prefix (or, ending in $, a whole path; after "POST " or
     "DELETE ", that method's only) answered 200 but not kept (a write that was lost)."""
 
-    def __init__(self, fail="", drop="", state=None, product="Jellyfin Server", behaviour="ok", db=None, backups=None):
+    def __init__(self, fail="", drop="", state=None, product="Jellyfin Server", behaviour="ok", db=None, backups=None,
+                 settings=None):
+        self.settings = settings
         self.fail, self.drop, self.state, self.product, self.behaviour = fail, drop, state, product, behaviour
         self.db = db or (state.parent / "data" / "jellyfin.db" if state else None)
         self.backups = backups   # the directory of its backups
@@ -184,6 +194,19 @@ class Stub:
         if key in (PRIVATE, SHARED):   # SHARED's audio entries play no part here
             return ["Playlist", PRIVATE_NAME, PRIVATE, self.private] if key == PRIVATE else ["Playlist", SHARED_NAME, SHARED, []]
         return next((c for c in self.collections if c[2] == key), None)
+
+    def daily_tasks(self):
+        """The product's DAILY tasks, each with a daily trigger unless the configuration directory lists its own."""
+        if self.settings is None:   # a stub of no container has none
+            return []
+        daily = [{"Type": "DailyTrigger", "TimeOfDayTicks": 0}]
+        if self.product == "Ferrofin":
+            file = self.settings / "task_triggers.json"
+            saved = json.loads(file.read_text()) if file.exists() else {}
+        else:
+            files = {key: self.settings / "ScheduledTasks" / name for key, name in DAILY[self.product].items()}
+            saved = {key: json.loads(file.read_text()) for key, file in files.items() if file.exists()}
+        return [{"Key": key, "State": "Idle", "Triggers": saved.get(key, daily)} for key in DAILY[self.product]]
 
     def guide_task(self):
         return {"Key": "RefreshGuide", "Id": GUIDE_TASK, "State": "Idle",
@@ -250,7 +273,7 @@ class Stub:
         if path == "/ScheduledTasks":
             return 200, [{"Key": "RefreshLibrary", "State": "Idle",
                           "LastExecutionResult": {"Status": "Completed", "EndTimeUtc": str(self.refreshes)}},
-                         self.guide_task()]
+                         self.guide_task(), *self.daily_tasks()]
         if parts[0] == "Playlists" and len(parts) == 3 and parts[2] == "Users":
             if parts[1] != SHARED:
                 return 403, None
@@ -589,10 +612,10 @@ def main(argv):
     if len(argv) == 2 and argv[0] == "export":
         export(Path(argv[1]), os.environ.get("FAKE_EXPORT", ""))
         return 0
-    if len(argv) == 5 and argv[0] == "serve":
-        port_file, role, config, behaviour = argv[1:]
+    if len(argv) == 6 and argv[0] == "serve":
+        port_file, role, config, behaviour, settings = argv[1:]
         product = "Jellyfin Server" if role == "jellyfin" else "Ferrofin"
-        httpd = server(Stub(state=Path(config) / STATE, product=product, behaviour=behaviour,
+        httpd = server(Stub(state=Path(config) / STATE, product=product, behaviour=behaviour, settings=Path(settings),
                             backups=Path(os.environ.get("FAKE_DATA_DIR") or config) / "data" / "backups"))
         partial = Path(f"{port_file}.partial")
         partial.write_text(str(httpd.server_port))
