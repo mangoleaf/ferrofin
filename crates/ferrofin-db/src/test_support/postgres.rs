@@ -281,15 +281,30 @@ impl TestDatabase {
         Database::on_postgres(self.connect().await)
     }
 
-    /// Runs statements of PostgreSQL's own, such as one that fills a table from
-    /// `generate_series`.
+    /// Runs statements written for PostgreSQL.
     ///
     /// # Panics
-    /// When one of them fails.
-    pub async fn run(&self, statements: &'static str) {
-        let write = self.connect().await.write;
-        let ran = sqlx::raw_sql(statements).execute(&write).await;
-        ran.expect(statements);
+    /// When one fails.
+    pub async fn execute(&self, sql: &str) {
+        let done = sqlx::raw_sql(AssertSqlSafe(sql))
+            .execute(&self.connect().await.write)
+            .await;
+        done.expect(sql);
+    }
+
+    /// How PostgreSQL runs a statement written for SQLite, whatever is bound to it.
+    ///
+    /// # Panics
+    /// When it has no such statement.
+    pub async fn plan(&self, sql: &str) -> String {
+        let sql = crate::sql::render(sql).expect("PostgreSQL's text");
+        let explain = format!("EXPLAIN (GENERIC_PLAN, COSTS OFF) {sql}");
+        let steps = sqlx::raw_sql(AssertSqlSafe(explain))
+            .fetch_all(&self.connect().await.read)
+            .await
+            .expect("a plan");
+        let steps: Vec<String> = steps.iter().map(|step| step.get(0)).collect();
+        steps.join("\n")
     }
 
     /// Every table with a hash of its rows, to see what a server wrote. Two
