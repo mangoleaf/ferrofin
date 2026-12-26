@@ -2834,9 +2834,6 @@ mod tests {
         ) -> Result<std::collections::HashMap<Uuid, Vec<Uuid>>, ServiceError> {
             self.0.get_extra_owner_ids_batch(items).await
         }
-        async fn item_exists(&self, id: Uuid) -> Result<bool, ServiceError> {
-            self.0.item_exists(id).await
-        }
         async fn get_item_images(
             &self,
             item_id: Uuid,

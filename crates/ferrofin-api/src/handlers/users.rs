@@ -37,12 +37,13 @@
 //!   `UserDto` it builds, and the authentication result takes it from the
 //!   session.
 //! - A refused login answers as upstream's `ExceptionMiddleware` does, with no
-//!   reason in the body (`login_failure`).
+//!   reason in the body: it would tell a caller which usernames exist and name
+//!   a disabled account.
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::handler::Handler;
+use axum::http::StatusCode;
 use axum::http::request::Parts;
-use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -62,13 +63,12 @@ use crate::auth::{
     AuthenticatedIdentity, RequireAdmin, RequireAuth, RequireAuthIgnoringSchedule,
     is_administrator_identity,
 };
-use crate::error::ApiError;
+use crate::error::{ApiError, ProblemStatus};
 use crate::extract::{
-    DotnetGuid, JsonBody, ProblemDetails, Query, RequiredString, anonymous_body_limit,
+    DotnetGuid, JsonBody, Path, ProblemDetails, Query, RequiredString, anonymous_body_limit,
     body_parameter,
 };
 use crate::handlers::items::user_uuid;
-use crate::panic_boundary::ERROR_BODY;
 use crate::state::AppState;
 
 /// The `AuthenticateByName` request body.
@@ -204,14 +204,16 @@ pub(crate) async fn user_policy(
 
 /// Ports C# `RequestHelpers.AssertCanUpdateUser`: the caller may update `target`
 /// when the caller is an administrator, or when the caller *is* the target.
+/// Anyone else gets the `403` with `refusal`, which each action words its own way.
 pub(crate) async fn assert_can_update_user(
     state: &AppState,
     auth: &AuthorizationInfo,
     target: &UserEntity,
+    refusal: &str,
 ) -> Result<(), ApiError> {
     let target_id = Uuid::parse_str(&target.id).ok().filter(|id| !id.is_nil());
     if target_id.is_none() {
-        return Err(ApiError::Forbidden("user update not allowed".to_owned()));
+        return Err(ApiError::Forbidden(refusal.to_owned()));
     }
     // API keys carry the administrator role upstream. Validate the target
     // first so a corrupt stored id never becomes the anonymous/nil caller.
@@ -228,7 +230,7 @@ pub(crate) async fn assert_can_update_user(
     if target_id == Some(auth.user_id()) && target.enable_user_preference_access {
         return Ok(());
     }
-    Err(ApiError::Forbidden("user update not allowed".to_owned()))
+    Err(ApiError::Forbidden(refusal.to_owned()))
 }
 
 /// Writes a dashboard activity-log entry (best-effort — the feed must never
@@ -289,7 +291,7 @@ async fn authenticate_by_id(
 ) -> Result<Response, ApiError> {
     // `GetUserById(Guid.Empty)` throws `ArgumentException`: a `400`.
     if user_id.is_nil() {
-        return Err(ApiError::BadRequest("Guid can't be empty".to_owned()));
+        return Err(ServiceError::invalid_input("Guid can't be empty").into());
     }
     let Some(user) = state.users.get_user_by_id(user_id).await? else {
         return Err(ApiError::NotFound("User not found".to_owned()));
@@ -299,29 +301,6 @@ async fn authenticate_by_id(
         pw: query.pw,
     };
     Box::pin(authenticate(&state, &parts, body)).await
-}
-
-/// Answers a failed login: a `401` or `403` as upstream's `ExceptionMiddleware`
-/// answers an `AuthenticationException` or a `SecurityException` outside
-/// Development, with the status, `text/plain` and [`ERROR_BODY`].
-///
-/// The reason stays out of the body, which would otherwise tell a caller which
-/// usernames exist and name a disabled account. jellyfin-web and the Kotlin SDK
-/// read only the status: `401` is bad credentials, `403` an account that may
-/// not sign in. The core logs each refused login with its `reason`, at `warn`,
-/// or at `debug` for an attempt its login backoff refused; the debug line here
-/// adds the text, and is the only record of Quick Connect being off.
-///
-/// Every other failure is the caller's to answer as before, so a login's `400`
-/// or `500` keeps the shared [`ApiError`] body.
-fn login_failure(error: ServiceError) -> Result<Response, ApiError> {
-    let error = ApiError::from(error);
-    let status = error.status();
-    if status != StatusCode::UNAUTHORIZED && status != StatusCode::FORBIDDEN {
-        return Err(error);
-    }
-    tracing::debug!(%status, %error, "login refused");
-    Ok((status, [(header::CONTENT_TYPE, "text/plain")], ERROR_BODY).into_response())
 }
 
 /// `UserController.AuthenticateUserByName`'s body, shared by both login routes.
@@ -371,7 +350,7 @@ async fn authenticate(
                 },
             )
             .await;
-            return login_failure(e);
+            return Err(e.into());
         }
     };
     // The `AuthenticationSucceeded` entry is NOT written here: C# raises it from
@@ -413,7 +392,7 @@ async fn authenticate_with_quick_connect(
         .await
     {
         Ok(result) => result,
-        Err(e) => return login_failure(e),
+        Err(e) => return Err(e.into()),
     };
     // Upstream answers the `User` it snapshotted when the code was authorized,
     // up to 10 minutes stale; Ferrofin builds it now (Jellyfin bug not ported),
@@ -438,7 +417,7 @@ async fn quick_connect_user(state: &AppState, user_id: Uuid) -> Option<UserDto> 
     };
     match built {
         Ok(user) => Some(user),
-        Err(ApiError::NotFound(_)) => None,
+        Err(ApiError::Problem(ProblemStatus::NotFound)) => None,
         Err(error) => {
             tracing::warn!(%user_id, %error, "quick connect answered the authorize-time user");
             None
@@ -626,7 +605,15 @@ async fn get_user_by_id(
     RequireAuthIgnoringSchedule(auth): RequireAuthIgnoringSchedule,
     Path(DotnetGuid(user_id)): Path<DotnetGuid>,
 ) -> Result<Json<UserDto>, ApiError> {
-    let user = load_user(&state, user_id).await?;
+    // `NotFound("User not found")`, where every other action is `NotFound()`.
+    let user = load_user(&state, user_id)
+        .await
+        .map_err(|error| match error {
+            ApiError::Problem(ProblemStatus::NotFound) => {
+                ApiError::NotFound("User not found".to_owned())
+            }
+            error => error,
+        })?;
     let mut dto = state.users.get_user_dto(&user, None).await?;
     strip_other_accounts(&state, Some(&auth), std::slice::from_mut(&mut dto)).await?;
     Ok(Json(dto))
@@ -772,7 +759,7 @@ async fn update_user(
     }
     let user_id = query.user_id.unwrap_or_else(|| auth.user_id());
     let user = load_user(&state, user_id).await?;
-    assert_can_update_user(&state, &auth, &user).await?;
+    assert_can_update_user(&state, &auth, &user, "User update not allowed.").await?;
 
     // C# renames whenever `updateUser.Name` differs from the stored name, so a
     // missing or null name reaches `RenameUser` too, and its
@@ -840,7 +827,12 @@ async fn update_user_policy(
     let saved = state
         .users
         .update_policy_guarded(user_id, &new_policy)
-        .await?;
+        .await
+        .map_err(|error| match error {
+            // `StatusCode(403, …)` with the guard's message.
+            ServiceError::Forbidden(refusal) => ApiError::Forbidden(refusal),
+            error => error.into(),
+        })?;
     if saved.newly_disabled {
         state.sessions.revoke_user_tokens(user_id, "").await?;
     }
@@ -899,7 +891,13 @@ async fn update_user_configuration(
 ) -> Result<StatusCode, ApiError> {
     let user_id = query.user_id.unwrap_or_else(|| auth.user_id());
     let user = load_user(&state, user_id).await?;
-    assert_can_update_user(&state, &auth, &user).await?;
+    assert_can_update_user(
+        &state,
+        &auth,
+        &user,
+        "User configuration update not allowed",
+    )
+    .await?;
     // `UpdateConfigurationAsync` raises no event, so nothing is pushed.
     state.users.update_configuration(user_id, &config).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -932,7 +930,13 @@ async fn update_user_password(
 ) -> Result<StatusCode, ApiError> {
     let user_id = query.user_id.unwrap_or_else(|| auth.user_id());
     let user = load_user(&state, user_id).await?;
-    assert_can_update_user(&state, &auth, &user).await?;
+    assert_can_update_user(
+        &state,
+        &auth,
+        &user,
+        "User is not allowed to update the password.",
+    )
+    .await?;
 
     let caller_is_admin = auth.is_api_key
         || match &auth.user {
@@ -945,7 +949,7 @@ async fn update_user_password(
         // Anyone else changes or removes the password with the current one.
         if !caller_is_admin {
             return Err(ApiError::Forbidden(
-                "only an administrator may reset a password".to_owned(),
+                "User is not allowed to update the password.".to_owned(),
             ));
         }
         state.users.reset_password(user_id).await?;
@@ -965,7 +969,7 @@ async fn update_user_password(
                 .await?;
             if ok.is_none() {
                 return Err(ApiError::Forbidden(
-                    "invalid user or password entered".to_owned(),
+                    "Invalid user or password entered.".to_owned(),
                 ));
             }
         }
@@ -1089,13 +1093,13 @@ async fn get_current_user(
     RequireAuth(auth): RequireAuth,
 ) -> Result<Json<UserDto>, ApiError> {
     if auth.user_id().is_nil() {
-        return Err(ApiError::BadRequest("no user for token".to_owned()));
+        return Err(ApiError::Problem(ProblemStatus::BadRequest));
     }
     // The auth layer already loaded this row — no re-fetch.
     let user = auth
         .user
         .as_ref()
-        .ok_or_else(|| ApiError::BadRequest("no user for token".to_owned()))?;
+        .ok_or(ApiError::Problem(ProblemStatus::BadRequest))?;
     Ok(Json(state.users.get_user_dto(user, None).await?))
 }
 
@@ -1104,13 +1108,13 @@ async fn get_current_user(
 /// key's `userId ?? User.GetUserId()` is that empty id.
 async fn load_user(state: &AppState, user_id: Uuid) -> Result<UserEntity, ApiError> {
     if user_id.is_nil() {
-        return Err(ApiError::BadRequest("Guid can't be empty".to_owned()));
+        return Err(ServiceError::invalid_input("Guid can't be empty").into());
     }
     state
         .users
         .get_user_by_id(user_id)
         .await?
-        .ok_or_else(|| ApiError::NotFound("user not found".to_owned()))
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))
 }
 
 /// `POST /Users/{userId}` — path-scoped form of `POST /Users` (update user).
@@ -1205,57 +1209,4 @@ crate::query::query_parameters! {
     UserIdQuery {} => [("post", "/Users"), ("post", "/Users/Configuration"), ("post", "/Users/Password"), ("post", "/UserImage"), ("delete", "/UserImage")];
     GetUsersQuery {} => [("get", "/Users")];
     AuthenticateByIdQuery {} => [];
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{ApiError, ERROR_BODY, ServiceError, StatusCode, header, login_failure};
-
-    /// `ExceptionMiddleware`'s answer, whatever the failure says. The server's
-    /// `login_failures` test drives the real refusals; a remote-access one needs
-    /// a client outside the local network, so its error is pinned here.
-    #[rstest::rstest]
-    #[case::bad_credentials(
-        ServiceError::unauthorized("Invalid username or password entered."),
-        StatusCode::UNAUTHORIZED
-    )]
-    #[case::remote_access(
-        ServiceError::Forbidden("remote access is not permitted for this user".to_owned()),
-        StatusCode::FORBIDDEN
-    )]
-    #[tokio::test]
-    async fn login_failure_answers_the_status_and_the_plain_body(
-        #[case] error: ServiceError,
-        #[case] status: StatusCode,
-    ) {
-        let response = login_failure(error).expect("a refusal is answered here");
-        assert_eq!(response.status(), status);
-        assert_eq!(
-            response.headers().get(header::CONTENT_TYPE).unwrap(),
-            "text/plain"
-        );
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("body");
-        assert_eq!(body, ERROR_BODY);
-    }
-
-    /// Only a `401` or `403` is a refused login; the rest keep the shared body.
-    #[rstest::rstest]
-    #[case::invalid_input(
-        ServiceError::invalid_input("app is required"),
-        "invalid input: app is required"
-    )]
-    #[case::not_found(
-        ServiceError::not_found("unable to find request"),
-        "not found: unable to find request"
-    )]
-    #[case::backend(ServiceError::backend("disk"), "backend error: disk")]
-    fn login_failure_leaves_other_errors_to_the_caller(
-        #[case] error: ServiceError,
-        #[case] message: &str,
-    ) {
-        let error: ApiError = login_failure(error).expect_err("not a refused login");
-        assert_eq!(error.to_string(), message);
-    }
 }

@@ -17,6 +17,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use ferrofin_model::quick_connect::QuickConnectResult;
 use ferrofin_model::secret::Secret;
+use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::options::AuthorizationInfo;
 use serde::Deserialize;
 use uuid::Uuid;
@@ -61,6 +62,16 @@ fn auth_info(parts: &Parts) -> AuthorizationInfo {
         .unwrap_or_default()
 }
 
+/// The actions' `catch (AuthenticationException)`: Quick Connect is off.
+fn refused(error: ServiceError) -> ApiError {
+    match error {
+        ServiceError::Unauthorized(_) => {
+            ApiError::Unauthorized("Quick connect is disabled".to_owned())
+        }
+        error => error.into(),
+    }
+}
+
 /// `GET /QuickConnect/Enabled` — whether Quick Connect is active.
 ///
 /// Port of `QuickConnectController.GetQuickConnectEnabled`.
@@ -92,7 +103,13 @@ async fn initiate(
     parts: Parts,
 ) -> Result<Json<QuickConnectResult>, ApiError> {
     let auth = auth_info(&parts);
-    Ok(Json(state.quick_connect.try_connect(&auth).await?))
+    Ok(Json(
+        state
+            .quick_connect
+            .try_connect(&auth)
+            .await
+            .map_err(refused)?,
+    ))
 }
 
 /// `GET /QuickConnect/Connect` — poll a request's status by its secret.
@@ -116,7 +133,11 @@ async fn connect(
         state
             .quick_connect
             .check_request_status(query.secret.expose())
-            .await?,
+            .await
+            .map_err(|error| match error {
+                ServiceError::NotFound(_) => ApiError::NotFound("Unknown secret".to_owned()),
+                error => refused(error),
+            })?,
     ))
 }
 
@@ -151,7 +172,8 @@ async fn authorize(
         state
             .quick_connect
             .authorize_request(user_id, &query.code)
-            .await?,
+            .await
+            .map_err(refused)?,
     ))
 }
 

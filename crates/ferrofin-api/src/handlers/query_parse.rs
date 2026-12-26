@@ -108,7 +108,7 @@ pub(crate) fn parse_csv_uuids(raw: Option<&str>) -> Result<Vec<Uuid>, ApiError> 
         .filter(|s| !s.is_empty())
         .map(|token| {
             DotnetGuid::parse(token)
-                .map_err(|_| ApiError::BadRequest(format!("invalid id {token:?}")))
+                .ok_or_else(|| ApiError::BadRequest(format!("invalid id {token:?}")))
         })
         .collect()
 }
@@ -158,7 +158,7 @@ where
         None | Some("") => Ok(None),
         Some(value) => DotnetGuid::parse(value)
             .map(Some)
-            .map_err(serde::de::Error::custom),
+            .ok_or_else(|| serde::de::Error::custom("not a GUID")),
     }
 }
 

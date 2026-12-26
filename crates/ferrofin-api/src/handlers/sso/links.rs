@@ -26,7 +26,6 @@ use ferrofin_model::secret::Secret;
 use ferrofin_model::sso::{
     OidcAdminLink, OidcLinkRequest, OidcLinkStart, OidcLinkStartRequest, OidcUserLinks,
 };
-use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::sso::{OidcLinkAt, OidcPacedRoute};
 use uuid::Uuid;
 
@@ -69,7 +68,7 @@ fn caller(auth: Result<RequireAuth, ApiError>) -> Result<Uuid, ApiError> {
 )]
 async fn link_page(State(state): State<AppState>) -> Result<Response, ApiError> {
     let sso = configured_service(&state).await?;
-    browser_reply(sso.oidc_link_page().await?)
+    browser_reply(sso.oidc_link_page().await.map_err(ApiError::with_message)?)
 }
 
 /// `GET /sso/links` — the caller's links (provider key and name, issuer and
@@ -92,7 +91,9 @@ async fn my_links(
 ) -> Result<Json<OidcUserLinks>, ApiError> {
     let sso = configured_service(&state).await?;
     let user = caller(auth)?;
-    Ok(Json(sso.oidc_links(user).await?))
+    Ok(Json(
+        sso.oidc_links(user).await.map_err(ApiError::with_message)?,
+    ))
 }
 
 /// `POST /sso/oidc/{provider}/link` — starts a link of the caller's account
@@ -142,7 +143,8 @@ async fn start_link(
     };
     let mut reply = sso
         .start_oidc_link(&provider, user, &request.password, &session, client)
-        .await?;
+        .await
+        .map_err(ApiError::with_message)?;
     let Some(url) = reply.location.take() else {
         // Not started: the page that says why.
         return browser_reply(reply);
@@ -176,7 +178,8 @@ async fn remove_my_link(
     let user = caller(auth)?;
     let provider = sign_in_provider(provider)?;
     sso.remove_oidc_link(user, user, OidcLinkAt::Provider(&provider))
-        .await?;
+        .await
+        .map_err(ApiError::with_message)?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -199,7 +202,9 @@ async fn all_links(
 ) -> Result<Json<Vec<OidcAdminLink>>, ApiError> {
     let sso = enabled_service(&state).await?;
     admin?;
-    Ok(Json(sso.all_oidc_links().await?))
+    Ok(Json(
+        sso.all_oidc_links().await.map_err(ApiError::with_message)?,
+    ))
 }
 
 /// `POST /sso/admin/links` — links an account to a subject at a provider,
@@ -239,7 +244,8 @@ async fn add_link(
             &request.provider,
             &request.subject,
         )
-        .await?;
+        .await
+        .map_err(ApiError::with_message)?;
     Ok(Json(link).into_response())
 }
 
@@ -295,17 +301,19 @@ async fn remove_link(
     };
     let user = query
         .user_id
-        .ok_or_else(|| ServiceError::invalid_input("userId is required"))?;
+        .ok_or_else(|| ApiError::BadRequest("userId is required".to_owned()))?;
     let at = match (query.provider.as_deref(), query.issuer.as_deref()) {
         (Some(provider), None) => OidcLinkAt::Provider(provider),
         (None, Some(issuer)) => OidcLinkAt::Issuer(issuer),
         _ => {
-            return Err(
-                ServiceError::invalid_input("name the link by its provider or its issuer").into(),
-            );
+            return Err(ApiError::BadRequest(
+                "name the link by its provider or its issuer".to_owned(),
+            ));
         }
     };
-    sso.remove_oidc_link(admin.user_id(), user, at).await?;
+    sso.remove_oidc_link(admin.user_id(), user, at)
+        .await
+        .map_err(ApiError::with_message)?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

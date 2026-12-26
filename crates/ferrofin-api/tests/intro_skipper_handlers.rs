@@ -2300,7 +2300,7 @@ async fn the_plural_segments_api_edits_an_episode_by_segment_id() {
         ),
         (
             r#"{"Type":999,"Start":10,"End":20}"#,
-            r#""Unknown segment type '999'.""#,
+            r#""Unknown segment type \u0027999\u0027.""#,
         ),
     ] {
         let (status, body) = send(
@@ -2574,7 +2574,7 @@ async fn the_editor_image_is_replaced_under_its_revision() {
             Some(read.clone()),
             r#"[{"StartTicks":0,"EndTicks":1}]"#.to_owned(),
             StatusCode::BAD_REQUEST,
-            r#""Unknown segment type 'Unknown'.""#,
+            r#""Unknown segment type \u0027Unknown\u0027.""#,
         ),
         (
             Some(read.clone()),
@@ -2671,7 +2671,7 @@ async fn the_editor_delete_reaches_the_segment_its_id_names() {
         (
             StatusCode::BAD_REQUEST,
             format!(
-                r#""Segment '{}' is Intro, not the requested type 'Outro'.""#,
+                r#""Segment \u0027{}\u0027 is Intro, not the requested type \u0027Outro\u0027.""#,
                 id.hyphenated()
             )
         )
@@ -2809,7 +2809,7 @@ async fn editor_posts_one_row_at_a_time_keep_every_row() {
         ),
         (
             r#"{"StartTicks":0,"EndTicks":10}"#,
-            r#""Unknown segment type 'Unknown'.""#,
+            r#""Unknown segment type \u0027Unknown\u0027.""#,
         ),
     ] {
         let (status, body) = post_editor_segment(&app, a, body).await;
@@ -3235,7 +3235,7 @@ async fn an_editor_delete_of_another_type_is_refused(
         (
             StatusCode::BAD_REQUEST,
             format!(
-                r#""Segment '{}' is {named}, not the requested type 'Intro'.""#,
+                r#""Segment \u0027{}\u0027 is {named}, not the requested type \u0027Intro\u0027.""#,
                 id.hyphenated()
             )
         )

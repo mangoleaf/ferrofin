@@ -49,7 +49,13 @@ async fn get_settings(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
 ) -> Result<Json<ServerSettingsDto>, ApiError> {
-    Ok(Json(state.server_settings.snapshot().await?))
+    Ok(Json(
+        state
+            .server_settings
+            .snapshot()
+            .await
+            .map_err(ApiError::with_message)?,
+    ))
 }
 
 /// `POST /Ferrofin/Settings` — saves the settings page's changes to
@@ -74,7 +80,13 @@ async fn update_settings(
     RequireAdmin(_auth): RequireAdmin,
     JsonBody(update): JsonBody<ServerSettingsUpdateDto>,
 ) -> Result<Json<ServerSettingsUpdateResultDto>, ApiError> {
-    Ok(Json(state.server_settings.update(update).await?))
+    Ok(Json(
+        state
+            .server_settings
+            .update(update)
+            .await
+            .map_err(ApiError::with_message)?,
+    ))
 }
 
 /// Registers the Ferrofin settings routes onto `router`.

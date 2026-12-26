@@ -38,7 +38,7 @@ use ferrofin_traits::error::ServiceError;
 use uuid::Uuid;
 
 use crate::auth::FirstTimeSetupOrElevated;
-use crate::error::ApiError;
+use crate::error::{ApiError, ProblemStatus};
 use crate::extract::{JsonBody, Query};
 use crate::handlers::query_parse::parse_csv_strings;
 use crate::state::AppState;
@@ -194,9 +194,10 @@ async fn add_virtual_folder(
 ) -> Result<StatusCode, ApiError> {
     let name = query.name.unwrap_or_default();
     if name.trim().is_empty() || name.trim() != name || name.contains('\n') {
-        return Err(ApiError::BadRequest(
+        return Err(ServiceError::invalid_input(
             "Library name cannot be empty or have leading/trailing spaces.".to_owned(),
-        ));
+        )
+        .into());
     }
 
     let mut options = body
@@ -316,10 +317,10 @@ async fn rename_virtual_folder(
     let name = query.name.unwrap_or_default();
     let new_name = query.new_name.unwrap_or_default();
     if name.trim().is_empty() {
-        return Err(ApiError::BadRequest("name must not be empty".to_owned()));
+        return Err(ServiceError::invalid_input("name must not be empty").into());
     }
     if new_name.trim().is_empty() {
-        return Err(ApiError::BadRequest("newName must not be empty".to_owned()));
+        return Err(ServiceError::invalid_input("newName must not be empty").into());
     }
     let renamed = state
         .virtual_folders
@@ -341,7 +342,13 @@ async fn rename_virtual_folder(
     } else {
         None
     };
-    finish_structure_change(&state, query.refresh_library, scope, renamed).await?;
+    finish_structure_change(&state, query.refresh_library, scope, renamed)
+        .await
+        .map_err(|error| match error {
+            // The three refusals upstream answers with a message.
+            ApiError::Service(refused) => ApiError::with_message(refused),
+            error => error,
+        })?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -399,17 +406,19 @@ async fn add_media_path(
 ) -> Result<StatusCode, ApiError> {
     let name = body.name.unwrap_or_default();
     if name.trim().is_empty() {
-        return Err(ApiError::BadRequest(
+        return Err(ServiceError::invalid_input(
             "The name of the library may not be empty.".to_owned(),
-        ));
+        )
+        .into());
     }
     let path_info = match (body.path_info, body.path) {
         (Some(info), _) => info,
         (None, Some(path)) => MediaPathInfo { path },
         (None, None) => {
-            return Err(ApiError::BadRequest(
+            return Err(ServiceError::invalid_input(
                 "PathInfo and Path can't both be null.".to_owned(),
-            ));
+            )
+            .into());
         }
     };
     let added = state
@@ -453,13 +462,13 @@ async fn update_media_path(
 ) -> Result<StatusCode, ApiError> {
     let name = body.name.unwrap_or_default();
     if name.trim().is_empty() {
-        return Err(ApiError::BadRequest(
-            "Name must not be null or empty".to_owned(),
-        ));
+        return Err(
+            ServiceError::invalid_input("Name must not be null or empty".to_owned()).into(),
+        );
     }
     let path_info = body
         .path_info
-        .ok_or_else(|| ApiError::BadRequest("PathInfo must not be null".to_owned()))?;
+        .ok_or_else(|| ServiceError::invalid_input("PathInfo must not be null"))?;
     state
         .virtual_folders
         .update_media_path(&name, &path_info)
@@ -492,10 +501,10 @@ async fn remove_media_path(
     let name = query.name.unwrap_or_default();
     let path = query.path.unwrap_or_default();
     if name.trim().is_empty() {
-        return Err(ApiError::BadRequest("name must not be empty".to_owned()));
+        return Err(ServiceError::invalid_input("name must not be empty").into());
     }
     if path.trim().is_empty() {
-        return Err(ApiError::BadRequest("path must not be empty".to_owned()));
+        return Err(ServiceError::invalid_input("path must not be empty").into());
     }
     let removed = state.virtual_folders.remove_media_path(&name, &path).await;
     finish_structure_change(&state, query.refresh_library, None, removed).await?;
@@ -569,7 +578,7 @@ async fn update_library_options(
         let id = body
             .id
             .filter(|id| !id.is_nil())
-            .ok_or_else(|| ApiError::BadRequest("Guid can't be empty".to_owned()))?;
+            .ok_or_else(|| ServiceError::invalid_input("Guid can't be empty"))?;
         state
             .virtual_folders
             .get_virtual_folders()
@@ -577,7 +586,7 @@ async fn update_library_options(
             .into_iter()
             .find(|f| f.item_id.as_deref().and_then(|s| Uuid::parse_str(s).ok()) == Some(id))
             .and_then(|f| f.name)
-            .ok_or_else(|| ApiError::NotFound(format!("library {id}")))?
+            .ok_or(ApiError::Problem(ProblemStatus::NotFound))?
     };
     // After the lookup, as upstream's `request.LibraryOptions!` dereference: a
     // missing or null `LibraryOptions` is refused and nothing is written, never

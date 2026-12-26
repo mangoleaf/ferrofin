@@ -16,12 +16,14 @@ use chrono::{DateTime, Utc};
 use ferrofin_model::activity::{ActivityLogEntry, LogLevel};
 use ferrofin_model::querying::QueryResult;
 use ferrofin_traits::activity::{ActivityLogQuery, ActivityLogSortBy, SortOrder};
+use serde::Deserialize as _;
 use uuid::Uuid;
 
 use crate::auth::RequireAdmin;
 use crate::error::ApiError;
-use crate::extract::Query;
-use crate::handlers::query_parse::get_order_by;
+use crate::extract::{ProblemDetails, Query};
+use crate::handlers::query_parse::{defined_enum, get_order_by};
+use crate::query::value::{UNDEFINED_ENUM, Value};
 use crate::query::{ENUM_DEFAULT, collection_values};
 use crate::state::AppState;
 
@@ -81,43 +83,55 @@ struct GetLogEntriesQuery {
 
 /// Binds one `[FromQuery] T[]` member the way `ArrayModelBinder` +
 /// `EnumTypeModelBinder` do: each of its [`collection_values`] is an enum name
-/// in any case or its C# value; an empty, unknown or undefined one is a 400.
+/// in any case or its C# value; every empty, unknown or undefined one is named
+/// in the model-state `400`.
 ///
 /// One divergence: upstream binds a single `sortBy=Name,Type` with
 /// `Enum.Parse`'s bitwise OR (`Type`), contradicting its own documented
 /// `SortBy=Name,Type` format; here it is the documented two keys.
-fn parse_enum_array<T: serde::de::DeserializeOwned>(
+fn parse_enum_array<T>(
     key: &str,
     pairs: &[(String, String)],
-) -> Result<Vec<T>, ApiError> {
-    collection_values(pairs, key)
-        .into_iter()
-        .flat_map(|value| value.unwrap_or(ENUM_DEFAULT).split(','))
-        .map(|value| {
-            T::deserialize(crate::query::value::Value::nullable(value)).map_err(|_| {
-                ApiError::BadRequest(format!("{key}: The value '{value}' is not valid."))
-            })
-        })
-        .collect()
+    bind: impl Fn(Value<'static>) -> Result<T, serde_urlencoded::de::Error>,
+) -> Result<Vec<T>, ProblemDetails> {
+    let mut bound = Vec::new();
+    let mut complaints = Vec::new();
+    for value in collection_values(pairs, key) {
+        let value = value.unwrap_or(ENUM_DEFAULT);
+        let parts: Result<Vec<T>, _> = value
+            .split(',')
+            .map(|part| bind(Value::nullable(part.to_owned())))
+            .collect();
+        match parts {
+            Ok(parts) => bound.extend(parts),
+            Err(error) if value.trim().is_empty() || error.to_string() == UNDEFINED_ENUM => {
+                complaints.push(format!("The value '{value}' is invalid."));
+            }
+            Err(_) => complaints.push(format!("The value '{value}' is not valid.")),
+        }
+    }
+    if complaints.is_empty() {
+        return Ok(bound);
+    }
+    Err(ProblemDetails {
+        errors: Some([(key.to_owned(), complaints)].into()),
+        ..ProblemDetails::member_validation(key, "")
+    })
 }
 
 /// Binds `sortBy` / `sortOrder` strictly, then pairs them with
 /// [`get_order_by`] (`RequestHelpers.GetOrderBy`).
 fn build_order_by(
     pairs: &[(String, String)],
-) -> Result<Vec<(ActivityLogSortBy, SortOrder)>, ApiError> {
-    let keys: Vec<ActivityLogSortBy> = parse_enum_array("sortBy", pairs)?;
-    let orders = parse_enum_array::<ferrofin_model::dto::SortOrder>("sortOrder", pairs)?
-        .into_iter()
-        .map(|order| match order {
-            ferrofin_model::dto::SortOrder::Ascending => Ok(SortOrder::Ascending),
-            ferrofin_model::dto::SortOrder::Descending => Ok(SortOrder::Descending),
-            // `EnumTypeModelBinder` refuses a value no member has.
-            ferrofin_model::dto::SortOrder::Unrecognized(value) => Err(ApiError::BadRequest(
-                format!("sortOrder: The value '{value}' is invalid."),
-            )),
+) -> Result<Vec<(ActivityLogSortBy, SortOrder)>, ProblemDetails> {
+    let keys = parse_enum_array("sortBy", pairs, ActivityLogSortBy::deserialize)?;
+    let orders = parse_enum_array("sortOrder", pairs, |value| {
+        // `defined_enum` refuses a value no member has.
+        defined_enum(value).map(|order| match order {
+            ferrofin_model::dto::SortOrder::Descending => SortOrder::Descending,
+            _ => SortOrder::Ascending,
         })
-        .collect::<Result<Vec<_>, _>>()?;
+    })?;
     Ok(get_order_by(keys, &orders))
 }
 

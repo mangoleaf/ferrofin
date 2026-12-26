@@ -21,7 +21,7 @@
 //! list — not [`DtoOptions::default`], which is Jellyfin's *parameterless*
 //! constructor with all 47 fields on.
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
 use ferrofin_db::entities::base_items::BaseItemEntity;
@@ -32,8 +32,8 @@ use ferrofin_traits::options::DtoOptions;
 use uuid::Uuid;
 
 use crate::auth::RequireAuth;
-use crate::error::ApiError;
-use crate::extract::{DotnetGuid, Query, RequiredRouteString, RouteParameter};
+use crate::error::{ApiError, ProblemStatus};
+use crate::extract::{DotnetGuid, Path, Query, RequiredRouteString, RouteParameter};
 use crate::handlers::by_name::additional_dto_options;
 use crate::handlers::items::resolve_user_opt;
 use crate::state::AppState;
@@ -158,11 +158,11 @@ async fn instant_mix_from_item(
         .library
         .get_item_by_id_for_user(item_id, user.as_deref())
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("item {item_id}")))?;
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
     if let Some(kind) = require_kind
         && !crate::handlers::user_library::type_name_matches(&entity.type_, kind)
     {
-        return Err(ApiError::NotFound(format!("item {item_id}")));
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
     }
     let user_uuid = user.as_ref().and_then(|u| Uuid::parse_str(&u.id).ok());
     let options = query.dto_options();
@@ -336,9 +336,7 @@ async fn from_artist_by_id(
     Query(seed): Query<InstantMixIdQuery>,
     Query(query): Query<InstantMixQuery>,
 ) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
-    let id = seed
-        .id
-        .ok_or_else(|| ApiError::BadRequest("missing id".to_owned()))?;
+    let id = seed.id.ok_or_else(|| crate::query::missing_value("id"))?;
     instant_mix_from_item(&state, &auth, id, &query, None).await
 }
 
@@ -359,9 +357,7 @@ async fn from_music_genre_by_id(
     Query(seed): Query<InstantMixIdQuery>,
     Query(query): Query<InstantMixQuery>,
 ) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
-    let id = seed
-        .id
-        .ok_or_else(|| ApiError::BadRequest("missing id".to_owned()))?;
+    let id = seed.id.ok_or_else(|| crate::query::missing_value("id"))?;
     instant_mix_from_item(&state, &auth, id, &query, None).await
 }
 

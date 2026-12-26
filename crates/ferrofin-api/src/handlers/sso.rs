@@ -65,18 +65,17 @@ pub(crate) mod links;
 /// The wired Single Sign-On service, or the `404` a server without the
 /// plugin answers.
 fn wired_service(state: &AppState) -> Result<Arc<dyn SsoManager>, ApiError> {
-    state.sso.clone().ok_or_else(|| {
-        ApiError::from(ServiceError::not_found(
-            "the Single Sign-On plugin is not available",
-        ))
-    })
+    state
+        .sso
+        .clone()
+        .ok_or_else(|| ApiError::NotFound("the Single Sign-On plugin is not available".to_owned()))
 }
 
 /// The wired Single Sign-On service while its plugin is enabled, or the `404`
 /// a server without the plugin answers.
 async fn enabled_service(state: &AppState) -> Result<Arc<dyn SsoManager>, ApiError> {
     let sso = wired_service(state)?;
-    sso.ensure_enabled().await?;
+    sso.ensure_enabled().await.map_err(ApiError::with_message)?;
     Ok(sso)
 }
 
@@ -85,7 +84,9 @@ async fn enabled_service(state: &AppState) -> Result<Arc<dyn SsoManager>, ApiErr
 /// which add the first provider, waits for one (B1).
 async fn configured_service(state: &AppState) -> Result<Arc<dyn SsoManager>, ApiError> {
     let sso = wired_service(state)?;
-    sso.ensure_configured().await?;
+    sso.ensure_configured()
+        .await
+        .map_err(ApiError::with_message)?;
     Ok(sso)
 }
 
@@ -110,7 +111,9 @@ async fn list_oidc_providers(
 ) -> Result<Json<OidcProviderList>, ApiError> {
     let sso = enabled_service(&state).await?;
     admin?;
-    Ok(Json(sso.oidc_providers().await?))
+    Ok(Json(
+        sso.oidc_providers().await.map_err(ApiError::with_message)?,
+    ))
 }
 
 /// `PUT /sso/admin/oidc/providers/{provider}` — creates the provider
@@ -154,10 +157,17 @@ async fn save_oidc_provider(
         Ok(JsonBody(settings)) => settings,
         Err(problem) => return Ok(problem.into_response()),
     };
-    let mut saved = sso.save_oidc_provider(&provider, settings).await?;
+    let mut saved = sso
+        .save_oidc_provider(&provider, settings)
+        .await
+        .map_err(ApiError::with_message)?;
     // Saved, then tested, as LDAP's connection test saves before it binds: a
     // failed test is in the answer, never its status.
-    saved.discovery = Some(sso.test_oidc_provider(&saved.provider).await?);
+    saved.discovery = Some(
+        sso.test_oidc_provider(&saved.provider)
+            .await
+            .map_err(ApiError::with_message)?,
+    );
     Ok(Json(saved).into_response())
 }
 
@@ -186,7 +196,9 @@ async fn delete_oidc_provider(
         Ok(path) => path,
         Err(rejection) => return Ok(rejection.into_response()),
     };
-    sso.delete_oidc_provider(&provider).await?;
+    sso.delete_oidc_provider(&provider)
+        .await
+        .map_err(ApiError::with_message)?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -195,7 +207,7 @@ async fn delete_oidc_provider(
 fn sign_in_provider(provider: Result<Path<String>, PathRejection>) -> Result<String, ApiError> {
     provider
         .map(|Path(provider)| provider)
-        .map_err(|_| ServiceError::not_found("no such OIDC provider").into())
+        .map_err(|_| ApiError::NotFound("no such OIDC provider".to_owned()))
 }
 
 /// `reply` as the browser gets it. No answer may be cached: each holds a
@@ -259,7 +271,10 @@ async fn flow_cookie(
     if !headers.contains_key(header::COOKIE) {
         return Ok(None);
     }
-    let wanted = sso.flow_cookie_name().await?;
+    let wanted = sso
+        .flow_cookie_name()
+        .await
+        .map_err(ApiError::with_message)?;
     Ok(headers
         .get_all(header::COOKIE)
         .iter()
@@ -311,11 +326,14 @@ async fn start_oidc_sign_in(
         .map(|(_, value)| value.into_owned())
         .min_by_key(String::is_empty);
     browser_reply(match quick_connect {
-        Some(value) => {
-            sso.start_oidc_quick_connect(&provider, client, &value)
-                .await?
-        }
-        None => sso.start_oidc_sign_in(&provider, client).await?,
+        Some(value) => sso
+            .start_oidc_quick_connect(&provider, client, &value)
+            .await
+            .map_err(ApiError::with_message)?,
+        None => sso
+            .start_oidc_sign_in(&provider, client)
+            .await
+            .map_err(ApiError::with_message)?,
     })
 }
 
@@ -386,7 +404,11 @@ async fn finish_oidc_sign_in(
         error: once("error"),
         flow_cookie: flow_cookie(sso.as_ref(), &parts.headers).await?,
     };
-    browser_reply(sso.finish_oidc_sign_in(&provider, client, callback).await?)
+    browser_reply(
+        sso.finish_oidc_sign_in(&provider, client, callback)
+            .await
+            .map_err(ApiError::with_message)?,
+    )
 }
 
 /// `POST /sso/oidc/exchange` — swaps the one-time code of a completion page
@@ -440,7 +462,8 @@ async fn exchange_oidc_sign_in(
     let cookie = flow_cookie(sso.as_ref(), &parts.headers).await?;
     let reply = sso
         .exchange_oidc_sign_in(request.code, cookie, session)
-        .await?;
+        .await
+        .map_err(ApiError::with_message)?;
     let mut response = match reply.outcome {
         Ok(result) => Json(super::users::authentication_result(result)).into_response(),
         Err(refusal) => {
@@ -475,7 +498,11 @@ async fn exchange_oidc_sign_in(
 )]
 async fn quick_connect_page(State(state): State<AppState>) -> Result<Response, ApiError> {
     let sso = configured_service(&state).await?;
-    browser_reply(sso.quick_connect_page().await?)
+    browser_reply(
+        sso.quick_connect_page()
+            .await
+            .map_err(ApiError::with_message)?,
+    )
 }
 
 /// `POST /sso/quickconnect` — the confirmation page's form: approves the
@@ -521,7 +548,8 @@ async fn confirm_quick_connect(
     let cookie = flow_cookie(sso.as_ref(), &parts.headers).await?;
     browser_reply(
         sso.confirm_oidc_quick_connect(confirmation, field("code"), cookie, client)
-            .await?,
+            .await
+            .map_err(ApiError::with_message)?,
     )
 }
 

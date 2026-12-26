@@ -28,7 +28,7 @@
 //! [`LibraryManager::update_people`](ferrofin_traits::library::LibraryManager::update_people),
 //! so the metadata savers that follow read them.
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::get;
 use axum::routing::post;
@@ -38,6 +38,7 @@ use ferrofin_db::entities::base_items::{BaseItemEntity, PeopleEntity};
 use ferrofin_model::data::{BaseItemKind, CollectionType, PersonKind};
 use ferrofin_model::dto::{DayOfWeek, MetadataEditorInfo, NameGuidPair, NameValuePair};
 use ferrofin_model::entities::{MetadataField, SeriesStatus, Video3DFormat};
+use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::options::InternalItemsQuery;
 use ferrofin_traits::providers::{MetadataRefreshMode, MetadataRefreshOptions};
 use ferrofin_util::finite::finite_or_none;
@@ -47,8 +48,8 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::auth::RequireAdmin;
-use crate::error::ApiError;
-use crate::extract::{DotnetGuid, JsonBody, Query};
+use crate::error::{ApiError, ProblemStatus};
+use crate::extract::{DotnetGuid, JsonBody, Path, Query};
 use crate::state::AppState;
 
 /// `POST /Items/{itemId}` — applies an edited item and persists it.
@@ -74,7 +75,7 @@ pub(crate) async fn update_item(
     JsonBody(request): JsonBody<Box<UpdateItemRequest>>,
 ) -> Result<StatusCode, ApiError> {
     if item_id.is_nil() {
-        return Err(ApiError::BadRequest("Guid can't be empty".to_owned()));
+        return Err(ServiceError::invalid_input("Guid can't be empty").into());
     }
     // Upstream edits the cached item a running refresh also holds, so that
     // refresh's save carries the edit. Here each loads its own row: wait out
@@ -86,7 +87,7 @@ pub(crate) async fn update_item(
         .library
         .get_item_by_id_for_user(item_id, auth.user.as_deref())
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("item {item_id}")))?;
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
     // `var isLockedChanged = item.IsLocked != (request.LockData ?? false)`.
     let lock_changed = item.is_locked != request.lock_data.unwrap_or(false);
     let current_tags = split_list(item.tags.as_deref());
@@ -107,7 +108,7 @@ pub(crate) async fn update_item(
     // after `UpdatePeople` and the series' cascade, leaving the cast, the
     // seasons and the episodes written; here nothing is.
     if is_series {
-        parse_series_status(request.status.as_deref()).map_err(ApiError::BadRequest)?;
+        parse_series_status(request.status.as_deref()).map_err(ServiceError::InvalidInput)?;
     }
     // "Do this first so that metadata savers can pull the updates from the
     // database" (`ItemUpdateController.cs:93-103`).
@@ -1071,7 +1072,7 @@ async fn update_item_content_type(
     Query(query): Query<ContentTypeQuery>,
 ) -> Result<StatusCode, ApiError> {
     if item_id.is_nil() {
-        return Err(ApiError::BadRequest("Guid can't be empty".to_owned()));
+        return Err(ServiceError::invalid_input("Guid can't be empty").into());
     }
     // The synchronous action finishes for a client that hangs up.
     crate::handlers::run_detached(async move {
@@ -1079,7 +1080,7 @@ async fn update_item_content_type(
             .library
             .get_item_by_id_for_user(item_id, auth.user.as_deref())
             .await?
-            .ok_or_else(|| ApiError::NotFound(format!("item {item_id}")))?;
+            .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
         let folder = state.library.containing_folder_path(&item).await;
         state
             .config
@@ -1168,13 +1169,13 @@ async fn refresh_item(
     Query(query): Query<RefreshQuery>,
 ) -> Result<StatusCode, ApiError> {
     if item_id.is_nil() {
-        return Err(ApiError::BadRequest("Guid can't be empty".to_owned()));
+        return Err(ServiceError::invalid_input("Guid can't be empty").into());
     }
     let item = state
         .library
         .get_item_by_id_for_user(item_id, auth.user.as_deref())
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("item {item_id}")))?;
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
 
     let metadata_refresh_mode = query
         .metadata_refresh_mode
@@ -1246,7 +1247,7 @@ async fn get_metadata_editor(
         .library
         .get_item_by_id_for_user(item_id, auth.user.as_deref())
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("item {item_id}")))?;
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
 
     let external_id_infos = state.providers.get_external_id_infos(item_id).await?;
 

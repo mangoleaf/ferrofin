@@ -36,7 +36,6 @@ use ferrofin_model::ldap::{
     LdapFilterResponse, LdapTestErrorResponse, ServerConnectionInfo, ServerTestResponse,
     UserFilterInfo, UserSearchAttributes, UserSearchResponse,
 };
-use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::ldap::{LdapManager, LdapTestAnswer};
 use serde::Serialize;
 
@@ -45,13 +44,15 @@ use crate::error::ApiError;
 use crate::extract::{JsonBody, ProblemDetails};
 use crate::state::AppState;
 
-/// Resolves the wired LDAP-Auth service, or the `404` an absent plugin
-/// controller produces.
-fn service(state: &AppState) -> Result<Arc<dyn LdapManager>, ApiError> {
-    state
+/// Resolves the wired LDAP-Auth service, or the `404` an absent or disabled
+/// plugin's controller produces.
+async fn service(state: &AppState) -> Result<Arc<dyn LdapManager>, ApiError> {
+    let ldap = state
         .ldap
         .clone()
-        .ok_or_else(|| ServiceError::not_found("the LDAP-Auth plugin is not available").into())
+        .ok_or(ApiError::NoRoute("the LDAP-Auth plugin is not available"))?;
+    ldap.ensure_enabled().await.map_err(ApiError::plugin_gone)?;
+    Ok(ldap)
 }
 
 /// `POST /Ldap/TestServerBind` — saves the connection settings into the
@@ -80,8 +81,7 @@ async fn test_server_bind(
     RequireAdmin(_auth): RequireAdmin,
     body: Result<JsonBody<ServerConnectionInfo>, ProblemDetails>,
 ) -> Result<Response, ApiError> {
-    let ldap = service(&state)?;
-    ldap.ensure_enabled().await?;
+    let ldap = service(&state).await?;
     let connection = match body {
         Ok(JsonBody(connection)) => connection,
         Err(problem) => return Ok(problem.into_response()),
@@ -120,8 +120,7 @@ async fn test_ldap_filters(
     RequireAdmin(_auth): RequireAdmin,
     body: Result<JsonBody<UserFilterInfo>, ProblemDetails>,
 ) -> Result<Response, ApiError> {
-    let ldap = service(&state)?;
-    ldap.ensure_enabled().await?;
+    let ldap = service(&state).await?;
     let filters = match body {
         Ok(JsonBody(filters)) => filters,
         Err(problem) => return Ok(problem.into_response()),
@@ -156,8 +155,7 @@ async fn ldap_user_search(
     RequireAdmin(_auth): RequireAdmin,
     body: Result<JsonBody<UserSearchAttributes>, ProblemDetails>,
 ) -> Result<Response, ApiError> {
-    let ldap = service(&state)?;
-    ldap.ensure_enabled().await?;
+    let ldap = service(&state).await?;
     let search = match body {
         Ok(JsonBody(search)) => search,
         Err(problem) => return Ok(problem.into_response()),

@@ -21,7 +21,7 @@
 //! path through the library scan (its own path, or a folder's subtree), any
 //! other through the provider manager.
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use ferrofin_model::data::BaseItemKind;
@@ -30,14 +30,15 @@ use ferrofin_model::providers::{
     MusicVideoInfo, PersonLookupInfo, RemoteSearchQuery, RemoteSearchResult, SeriesInfo, SongInfo,
     TrailerInfo,
 };
+use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::providers::{
     MetadataRefreshMode, MetadataRefreshOptions, RemoteSearchRequest,
 };
 use serde::Deserialize;
 
 use crate::auth::{RequireAdminWithDefault, RequireAuth};
-use crate::error::ApiError;
-use crate::extract::{DotnetGuid, JsonBody, Query};
+use crate::error::{ApiError, ProblemStatus};
+use crate::extract::{DotnetGuid, JsonBody, Path, Query};
 use crate::state::AppState;
 
 /// `GET /Items/{itemId}/ExternalIdInfos` — the item's external-id descriptors.
@@ -68,7 +69,7 @@ async fn get_external_id_infos(
         .await?
         .is_none()
     {
-        return Err(ApiError::NotFound(format!("item {item_id}")));
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
     }
     let infos = state.providers.get_external_id_infos(item_id).await?;
     Ok(Json(infos))
@@ -318,14 +319,14 @@ async fn apply_search_criteria(
 ) -> Result<axum::http::StatusCode, ApiError> {
     // `GetItemById(Guid.Empty)` throws `ArgumentException`, a 400.
     if item_id.is_nil() {
-        return Err(ApiError::BadRequest("Guid can't be empty".to_owned()));
+        return Err(ServiceError::invalid_input("Guid can't be empty").into());
     }
     let Some(item) = state
         .library
         .get_item_by_id_for_user(item_id, auth.user.as_deref())
         .await?
     else {
-        return Err(ApiError::NotFound(format!("item {item_id}")));
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
     };
     tracing::info!(
         %item_id,

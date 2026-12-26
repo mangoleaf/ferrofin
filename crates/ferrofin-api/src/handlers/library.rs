@@ -36,7 +36,7 @@
 //! - `GET /Items/{itemId}/ThemeMedia`'s soundtrack branch (no soundtrack
 //!   provider is ported — it is returned empty, exactly as C#).
 
-use axum::extract::{Path, Request, State};
+use axum::extract::{Request, State};
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -47,12 +47,13 @@ use ferrofin_model::dto::BaseItemDto;
 use ferrofin_model::entities::ExtraType;
 use ferrofin_model::entities_media::MetadataProvider;
 use ferrofin_model::querying::{AllThemeMediaResult, QueryResult, ThemeMediaResult};
+use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::options::{DtoOptions, InternalItemsQuery};
 use uuid::Uuid;
 
 use crate::auth::{FirstTimeSetupOrAuth, RequireAdmin, RequireAuth};
-use crate::error::ApiError;
-use crate::extract::{DotnetGuid, JsonBody, Query};
+use crate::error::{ApiError, ProblemStatus};
+use crate::extract::{DotnetGuid, JsonBody, Path, Query};
 use crate::handlers::items::resolve_user_opt;
 use crate::handlers::query_parse::{parse_csv_enums_lenient, parse_order_by};
 use crate::handlers::streaming::{physical_file_path, serve_physical_file};
@@ -106,13 +107,13 @@ async fn theme_media(
             .library
             .get_user_root_folder()
             .await?
-            .ok_or_else(|| ApiError::NotFound("user root folder".to_owned()))?
+            .ok_or_else(|| ServiceError::not_found("user root folder"))?
     } else {
         state
             .library
             .get_item_by_id_for_user(item_id, user.as_deref())
             .await?
-            .ok_or_else(|| ApiError::NotFound(format!("item {item_id}")))?
+            .ok_or(ApiError::Problem(ProblemStatus::NotFound))?
     };
 
     let order_by = parse_order_by(query.sort_by.as_deref(), query.sort_order.as_deref());
@@ -329,7 +330,7 @@ async fn get_item_collections(
 ) -> Result<Json<QueryResult<BaseItemDto>>, ApiError> {
     use ferrofin_util::string_extensions::compare_ordinal_ignore_case;
     let Some(user) = resolve_user_opt(&state, &auth, query.user_id).await? else {
-        return Err(ApiError::Unauthorized("user context missing".to_owned()));
+        return Err(ApiError::Problem(ProblemStatus::Unauthorized));
     };
     if state
         .library
@@ -337,7 +338,7 @@ async fn get_item_collections(
         .await?
         .is_none()
     {
-        return Err(ApiError::NotFound(format!("item {item_id}")));
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
     }
     let mut collections = state
         .collections
@@ -410,12 +411,12 @@ async fn get_file(
         .library
         .get_item_by_id_for_user(item_id, auth.user.as_deref())
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("item {item_id}")))?;
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
     // An empty path is MimeTypes.GetMimeType's ArgumentException, a 400.
     let path = item
         .path
         .filter(|p| !p.is_empty())
-        .ok_or_else(|| ApiError::BadRequest(format!("item {item_id} has no file")))?;
+        .ok_or_else(|| ServiceError::invalid_input(format!("item {item_id} has no file")))?;
     serve_physical_file(&physical_file_path(path).await?, request).await
 }
 
@@ -892,7 +893,7 @@ async fn post_updated_media(
         let path = update
             .path
             .filter(|p| !p.is_empty())
-            .ok_or_else(|| ApiError::BadRequest("Item path can't be null.".to_owned()))?;
+            .ok_or_else(|| ServiceError::invalid_input("Item path can't be null."))?;
         let _ = update.update_type; // Accepted for parity; the monitor ignores it.
         state.library_monitor.report_webhook_change(&path).await?;
     }
