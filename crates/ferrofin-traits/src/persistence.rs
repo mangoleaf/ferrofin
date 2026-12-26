@@ -428,7 +428,7 @@ pub trait ItemRepository: Send + Sync {
         &self,
         _query: &crate::library::SearchProviderQuery,
         _user: Option<&UserEntity>,
-    ) -> Result<Vec<crate::library::SearchResult>, ServiceError> {
+    ) -> Result<crate::library::SearchResults, ServiceError> {
         Err(ServiceError::backend(
             "search candidates are not implemented",
         ))
