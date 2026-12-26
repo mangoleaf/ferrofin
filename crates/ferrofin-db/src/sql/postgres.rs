@@ -207,6 +207,7 @@ impl<'q> Execute<'q, Postgres> for Query<'q> {
     }
 
     fn take_arguments(&mut self) -> Result<Option<PgArguments>, BoxDynError> {
+        self.waiting = None;
         std::mem::take(&mut self.binds).into_postgres().map(Some)
     }
 
