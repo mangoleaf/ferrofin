@@ -1,15 +1,16 @@
 //! What PostgreSQL reads for the statements whose text tells it how: lists of names beside
-//! 20,000 artists, a folder's children, what a user can resume, and a library's newest rows.
+//! 20,000 artists, a folder's children, what a user can resume, a library's newest rows, and a search.
 //! Without that text each of these plans is another one, with the statement's binds or with any.
 //!
 //! Needs the server that `FERROFIN_TEST_DATABASE_URL` names, and returns early without it.
 
 use ferrofin_db::test_support::postgres::{TestDatabase, TestServer, generic_plan, plan};
 use ferrofin_model::data::MediaType;
+use ferrofin_traits::library::SearchProviderQuery;
 
 use super::*;
 use crate::test_support::seed_user_with_defaults;
-use crate::translate_query::build_query;
+use crate::translate_query::{DEFAULT_SEARCH_LIMIT, build_query, build_search_provider_query};
 
 const MUSIC: Uuid = Uuid::from_u128(0x2332_0001);
 const VINYL: Uuid = Uuid::from_u128(0x2332_0002);
@@ -20,7 +21,7 @@ const USER: Uuid = Uuid::from_u128(0x2332_0009);
 /// 20,000 tracks in one library and 20 in another, each with an artist of its own, one of
 /// 40 genres and one of 300 studios. And 5,000 films in each of two libraries, all watched in
 /// the first, half of them not to the end. Each item has a date of its own and is of one of
-/// 256 shows.
+/// 256 shows. One of 2,000 people is in each film of the first library.
 const FILL: &str = r#"
    WITH items (id, type, name, top, media) AS (
      SELECT '00000000-0000-0000-0000-00002332000' || n, 'Folder', 'library' || n, NULL, NULL FROM generate_series(1, 4) AS n
@@ -41,6 +42,9 @@ const FILL: &str = r#"
    INSERT INTO "UserData" ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount", "PlaybackPositionTicks", "Played")
    SELECT upper(md5('film' || n)::uuid::text), '00000000-0000-0000-0000-000023320009', 'film' || n, false, 1, n % 2, n % 2 = 0
    FROM generate_series(1, 5000) AS n;
+   INSERT INTO "Peoples" ("Id", "Name") SELECT 'person' || n, 'person' || n FROM generate_series(1, 2000) AS n;
+   INSERT INTO "PeopleBaseItemMap" ("ItemId", "PeopleId", "Role")
+   SELECT upper(md5('film' || n)::uuid::text), 'person' || (1 + n % 2000), '' FROM generate_series(1, 5000) AS n;
    UPDATE "BaseItems" SET "DateCreated" = "Id", "SeriesName" = substr("Id", 1, 2);
    ANALYZE"#;
 
@@ -185,5 +189,33 @@ async fn the_newest_rows_are_read_in_order() {
                 && line.contains("_IsVirtualItem_DateCreated")
         });
         assert_eq!(walks.count(), 2, "one a library: {plan}");
+    }
+}
+
+#[tokio::test]
+async fn a_search_tests_the_names_it_finds() {
+    let Some((db, _, _held)) = filled().await else {
+        return;
+    };
+    // A user who may not see every library, so a studio needs an item in one of theirs.
+    let access = InternalItemsQuery {
+        user_has_content_restrictions: true,
+        include_items_by_name: Some(true),
+        top_parent_ids: vec![MUSIC, VINYL, FILMS],
+        ..InternalItemsQuery::default()
+    };
+    // A term that many names have: for a rare one PostgreSQL looks the names up by itself.
+    let query = SearchProviderQuery {
+        search_term: "a".to_owned(),
+        ..SearchProviderQuery::default()
+    };
+    let search = || build_search_provider_query(&query, "a", Some(&access), DEFAULT_SEARCH_LIMIT);
+    for plan in plans(&db, search).await {
+        // One lookup for each kind: people by their name, the others by the clean one.
+        let lookups = plan.lines().filter(|line| {
+            line.contains("Index Cond")
+                && (line.contains(r#"= bi."Name")"#) || line.contains(r#"= bi."CleanName")"#))
+        });
+        assert_eq!(lookups.count(), 5, "{plan}");
     }
 }
