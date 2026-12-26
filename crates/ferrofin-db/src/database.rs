@@ -930,7 +930,7 @@ impl Database {
         ids: &[String],
     ) -> Result<Vec<(String, String, String)>> {
         let mut out = Vec::new();
-        for chunk in crate::padded_in_chunks(ids) {
+        for chunk in crate::padded_in_chunks(ids, self.backend().list_max()) {
             let placeholders = crate::numbered_placeholders(1..=chunk.len());
             let sql = format!(
                 r#"SELECT "ItemId", "ProviderId", "ProviderValue" FROM "BaseItemProviders"
@@ -957,7 +957,7 @@ impl Database {
     /// Returns an error if the query fails.
     pub async fn item_data_blobs(&self, ids: &[String]) -> Result<Vec<(String, String)>> {
         let mut out = Vec::with_capacity(ids.len());
-        for chunk in crate::padded_in_chunks(ids) {
+        for chunk in crate::padded_in_chunks(ids, self.backend().list_max()) {
             let placeholders = crate::numbered_placeholders(1..=chunk.len());
             let sql = format!(
                 r#"SELECT "Id", "Data" FROM "BaseItems"
@@ -985,7 +985,7 @@ impl Database {
     /// Returns an error if the query fails.
     pub async fn item_studios(&self, ids: &[String]) -> Result<Vec<(String, String)>> {
         let mut out = Vec::with_capacity(ids.len());
-        for chunk in crate::padded_in_chunks(ids) {
+        for chunk in crate::padded_in_chunks(ids, self.backend().list_max()) {
             let placeholders = crate::numbered_placeholders(1..=chunk.len());
             let sql = format!(
                 r#"SELECT "Id", "Studios" FROM "BaseItems"
@@ -1013,7 +1013,7 @@ impl Database {
     /// Returns an error if the query fails.
     pub async fn item_original_languages(&self, ids: &[String]) -> Result<Vec<(String, String)>> {
         let mut out = Vec::with_capacity(ids.len());
-        for chunk in crate::padded_in_chunks(ids) {
+        for chunk in crate::padded_in_chunks(ids, self.backend().list_max()) {
             let placeholders = crate::numbered_placeholders(1..=chunk.len());
             let sql = format!(
                 r#"SELECT "Id", "OriginalLanguage" FROM "BaseItems"
@@ -1045,7 +1045,7 @@ impl Database {
         primary_ids: &[String],
     ) -> Result<Vec<(String, i64)>> {
         let mut out = Vec::new();
-        for chunk in crate::padded_in_chunks(primary_ids) {
+        for chunk in crate::padded_in_chunks(primary_ids, self.backend().list_max()) {
             let placeholders = crate::numbered_placeholders(1..=chunk.len());
             // The seeded placeholder row is excluded exactly as the full-row
             // read (`get_items_by_primary_version_batch`) excludes it.
@@ -1077,7 +1077,7 @@ impl Database {
     /// Returns an error if the query fails.
     pub async fn image_parent_rows(&self, ids: &[String]) -> Result<Vec<ImageParentRow>> {
         let mut out = Vec::with_capacity(ids.len());
-        for chunk in crate::padded_in_chunks(ids) {
+        for chunk in crate::padded_in_chunks(ids, self.backend().list_max()) {
             let placeholders = crate::numbered_placeholders(1..=chunk.len());
             let sql = format!(
                 r#"SELECT "Id", "Type", "ParentId", "OwnerId", "SeriesId", "SeasonId",
@@ -1132,7 +1132,7 @@ impl Database {
     /// Returns an error if the query fails.
     pub async fn photo_album_names(&self, ids: &[String]) -> Result<Vec<(String, String)>> {
         let mut out = Vec::with_capacity(ids.len());
-        for chunk in crate::padded_in_chunks(ids) {
+        for chunk in crate::padded_in_chunks(ids, self.backend().list_max()) {
             let placeholders = crate::numbered_placeholders(1..=chunk.len());
             let sql = format!(
                 r#"SELECT "Id", "Name" FROM "BaseItems"
@@ -1159,7 +1159,7 @@ impl Database {
     /// Returns an error if the query fails.
     pub async fn playlist_owners(&self, ids: &[String]) -> Result<Vec<(String, String)>> {
         let mut out = Vec::with_capacity(ids.len());
-        for chunk in crate::padded_in_chunks(ids) {
+        for chunk in crate::padded_in_chunks(ids, self.backend().list_max()) {
             let placeholders = crate::numbered_placeholders(1..=chunk.len());
             let sql = format!(
                 r#"SELECT "PlaylistId", "OwnerUserId" FROM "FerrofinPlaylists"

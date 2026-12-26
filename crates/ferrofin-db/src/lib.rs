@@ -46,7 +46,7 @@ pub use database::{
 /// How many ids one unpadded `IN (…)` query binds at a time, and the most
 /// parameters one multi-row insert binds (`BATCH_BIND_CHUNK / columns` rows a
 /// statement). The request-path reads pad their lists instead and chunk by
-/// [`PADDED_LIST_MAX`].
+/// [`list_max`](sql::Backend::list_max).
 ///
 /// SQLite's own ceiling is far higher: sqlx links the bundled SQLite
 /// (`libsqlite3-sys`'s `bundled` feature), which keeps the default

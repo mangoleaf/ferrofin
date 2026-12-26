@@ -107,7 +107,7 @@ impl FerrofinMediaStreamRepository {
         item_ids: &[Uuid],
     ) -> Result<Vec<Uuid>, ServiceError> {
         let mut matching = Vec::new();
-        for chunk in ferrofin_db::padded_in_chunks(item_ids) {
+        for chunk in ferrofin_db::padded_in_chunks(item_ids, self.db.backend().list_max()) {
             let sql = stream_type_probe_sql(chunk.len());
             let mut query = sql::query_scalar::<String>(sql::AssertSqlSafe(sql))
                 .bind(i64::from(media_stream_type_disc(stream_type)));
@@ -181,7 +181,7 @@ impl MediaStreamRepository for FerrofinMediaStreamRepository {
             return Ok(map);
         }
         // One query for the whole page; rows arrive in per-item StreamIndex order.
-        for chunk in ferrofin_db::padded_in_chunks(item_ids) {
+        for chunk in ferrofin_db::padded_in_chunks(item_ids, self.db.backend().list_max()) {
             let ph = ferrofin_db::numbered_placeholders(1..=chunk.len());
             let sql = format!(
                 r#"SELECT * FROM "MediaStreamInfos" WHERE "ItemId" IN ({ph})

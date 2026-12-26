@@ -86,7 +86,8 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-/// Items on the page: 500 ids, a long unpaged page (two padded read chunks).
+/// Items on the page: 500 ids, a long unpaged page (two padded read chunks on
+/// SQLite, one on PostgreSQL).
 const ITEMS: usize = 500;
 
 /// The TMDB id every movie on the page carries, which leads its keys.

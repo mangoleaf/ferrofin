@@ -356,7 +356,7 @@ impl FerrofinPeopleRepository {
     /// a changed id setting). Without the identity seam, only the exact name
     /// is the same person. `None` where none is stored, or the name is blank.
     ///
-    /// Two reads for the whole list (one each up to 256 ids or names): the
+    /// Two reads for the whole list (each in chunks of ids or names): the
     /// derived ids, then the rows sharing a clean name with the ones none of
     /// them matched (every name deriving one id shares its clean name).
     async fn stored_person_item_ids(
@@ -379,7 +379,7 @@ impl FerrofinPeopleRepository {
         // `padded_in_chunks` binds each distinct id once.
         let ids: Vec<&String> = candidates.iter().flatten().collect();
         let mut stored: HashSet<String> = HashSet::new();
-        for binds in ferrofin_db::padded_in_chunks(&ids) {
+        for binds in ferrofin_db::padded_in_chunks(&ids, conn.backend().list_max()) {
             let mut query = sql::query_scalar::<String>(sql::AssertSqlSafe(
                 person_items_by_ids_sql(binds.len()),
             ))
@@ -402,7 +402,7 @@ impl FerrofinPeopleRepository {
             .collect();
         // `(CleanName, Name, Id)`, each clean name's rows by `SortName`, `Id`.
         let mut rows: Vec<(String, Option<String>, String)> = Vec::new();
-        for binds in ferrofin_db::padded_in_chunks(&missing) {
+        for binds in ferrofin_db::padded_in_chunks(&missing, conn.backend().list_max()) {
             let mut query = sql::query_as::<(String, Option<String>, String)>(sql::AssertSqlSafe(
                 person_items_by_clean_names_sql(binds.len()),
             ))
@@ -788,7 +788,7 @@ impl FerrofinPeopleRepository {
     /// [`insert_person_item`], then a biography read: three statements or
     /// more per person. Here it is the reads of
     /// [`stored_person_item_ids`](Self::stored_person_item_ids) and the
-    /// biography read (each one statement up to 256 people) and an insert of
+    /// biography read (each in chunks of the people) and an insert of
     /// the new items in power-of-two runs (gl-1181). And the answers stay the
     /// ones the sequence gave: a person whose name derives the id of an item an
     /// earlier person of the list creates takes that item, as the earlier
@@ -1203,14 +1203,14 @@ fn overviews_by_ids_sql(count: usize) -> String {
 }
 
 /// The `Overview` of each stored item among `ids`, keyed by id (`None` when
-/// it has no biography, no entry when it is not stored), in one statement up
-/// to 256 ids (gl-1181).
+/// it has no biography, no entry when it is not stored), in one statement for a
+/// chunk of ids (gl-1181).
 async fn overviews_by_ids(
     conn: &mut sql::Conn<'_>,
     ids: &[String],
 ) -> Result<HashMap<String, Option<String>>, ServiceError> {
     let mut stored = HashMap::with_capacity(ids.len());
-    for binds in ferrofin_db::padded_in_chunks(ids) {
+    for binds in ferrofin_db::padded_in_chunks(ids, conn.backend().list_max()) {
         let mut query = sql::query_as::<(String, Option<String>)>(sql::AssertSqlSafe(
             overviews_by_ids_sql(binds.len()),
         ));
@@ -1244,7 +1244,8 @@ async fn peoples_rows_for_write(
     // The lowest stored `Id` per name, folded as `NOCASE` folds it, and type.
     let mut stored: HashMap<(String, Option<String>), String> = HashMap::new();
     let names: Vec<&str> = persons.iter().map(|person| person.name.trim()).collect();
-    for binds in ferrofin_db::padded_in_chunks(&names) {
+    // Under `COLLATE NOCASE`: PostgreSQL gets no array.
+    for binds in ferrofin_db::padded_in_chunks(&names, ferrofin_db::PADDED_LIST_MAX) {
         let mut query = sql::query_as::<(String, String, Option<String>)>(sql::AssertSqlSafe(
             peoples_by_names_sql(binds.len()),
         ));
@@ -1766,7 +1767,7 @@ impl FerrofinPeopleRepository {
     /// biography state. `None` when one of them has no item yet, which only
     /// the write path creates.
     ///
-    /// A few reads for the whole cast (each one statement up to 256 people),
+    /// A few reads for the whole cast (each in chunks of the people),
     /// [`stored_person_item_ids`](Self::stored_person_item_ids) and the
     /// biographies, as the write path reads them (gl-1194), not two per
     /// person; without the identity seam, only the biographies.
@@ -2020,7 +2021,7 @@ impl PeopleRepository for FerrofinPeopleRepository {
         if item_ids.is_empty() {
             return Ok(out);
         }
-        for chunk in ferrofin_db::padded_in_chunks(item_ids) {
+        for chunk in ferrofin_db::padded_in_chunks(item_ids, self.db.backend().list_max()) {
             let mut qb = QueryBuilder::new(
                 // The role is read back VERBATIM, as in `credits_of`:
                 // `UpdatePeople` normalizes a null role to
@@ -5484,14 +5485,16 @@ mod tests {
         }
     }
 
-    /// A cast larger than one statement's rows is written whole and in
-    /// credit order (gl-1181): every credit, person and person item, and the
-    /// written people are the cast's items in its order. An unchanged
-    /// re-credit reads the same people back (gl-1194).
+    /// A cast larger than one statement's rows and one read's names is written
+    /// whole and in credit order (gl-1181): every credit, person and person
+    /// item, and the written people are the cast's items in its order. An
+    /// unchanged re-credit reads the same people back (gl-1194).
     #[tokio::test]
     async fn a_large_cast_is_written_whole_and_in_order() {
         let (db, item, repo) = people_lab(true).await;
-        let names: Vec<String> = Vec::from_fn(300, |i| format!("Cast Member {i:03}"));
+        let names: Vec<String> = Vec::from_fn(db.backend().list_max() + 1, |i| {
+            format!("Cast Member {i:04}")
+        });
         let cast: Vec<PeopleEntity> = names.iter().map(|n| person(n, "Actor")).collect();
         let written = repo.update_people(item, &cast).await.expect("update");
         let credits: Vec<(String, i64)> = sql::query_as(

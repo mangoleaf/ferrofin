@@ -44,6 +44,8 @@ use crate::request_time;
 
 pub use sqlx::{AssertSqlSafe, SqlSafeStr};
 
+use crate::PADDED_LIST_MAX;
+
 mod postgres;
 mod query_builder;
 mod render;
@@ -73,12 +75,31 @@ pub(crate) const INDEX_ENTRY_LIMIT: usize = 2704;
 /// length and alignment of each column.
 const INDEXED_TEXT_LIMIT: usize = INDEX_ENTRY_LIMIT - 104;
 
+/// The longest list one read asks for on PostgreSQL, where a list is one array. 256 to
+/// 4,096 is sensible: a longer one saves few round trips more, and the rows of all its
+/// values are in memory at once.
+const ARRAY_LIST_MAX: usize = 2_048;
+
 impl Backend {
     /// How many bytes of text one entry of an index can hold, all its columns
     /// together; `None` where any fits. A row with more is refused whole.
     #[must_use]
     pub fn indexed_text_limit(self) -> Option<usize> {
         (self == Self::Postgres).then_some(INDEXED_TEXT_LIMIT)
+    }
+
+    /// How many values one `IN (…)` read of a long list asks for
+    /// ([`padded_in_chunks`](crate::padded_in_chunks)): [`PADDED_LIST_MAX`] on SQLite, which
+    /// binds each, more on PostgreSQL, which binds one array.
+    ///
+    /// A list that no array holds, one of rows (`VALUES (?), …`) or one compared under a
+    /// `COLLATE`, binds each value there too and gains nothing: it takes [`PADDED_LIST_MAX`].
+    #[must_use]
+    pub fn list_max(self) -> usize {
+        match self {
+            Self::Sqlite => PADDED_LIST_MAX,
+            Self::Postgres => ARRAY_LIST_MAX,
+        }
     }
 }
 

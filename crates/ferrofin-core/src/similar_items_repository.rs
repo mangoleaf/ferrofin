@@ -162,7 +162,8 @@ impl SimilarItemsRepository {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
-        for chunk in ferrofin_db::padded_in_chunks(values) {
+        // Under `COLLATE NOCASE`: PostgreSQL gets no array.
+        for chunk in ferrofin_db::padded_in_chunks(values, ferrofin_db::PADDED_LIST_MAX) {
             let placeholders = ferrofin_db::numbered_placeholders(2..=chunk.len() + 1);
             let sql = format!(
                 // COLLATE binds to the whole comparison, so it must sit on the
@@ -325,7 +326,7 @@ impl SimilarItemsRepository {
         let mut out = std::collections::HashMap::new();
         // The client's `ItemLimit` is unbounded, so the ids are chunked like
         // every other bound list in this file.
-        for chunk in ferrofin_db::padded_in_chunks(item_ids) {
+        for chunk in ferrofin_db::padded_in_chunks(item_ids, self.db.backend().list_max()) {
             let placeholders = vec!["?"; chunk.len()].join(",");
             let sql = format!(
                 r#"SELECT "ItemId", "ProviderValue" FROM "BaseItemProviders"

@@ -2007,7 +2007,7 @@ impl FerrofinItemRepository {
     /// adjacency window ([`Self::rows_in_order`]) read them.
     async fn stored_rows(&self, ids: &[Uuid]) -> Result<Vec<BaseItemEntity>, ServiceError> {
         let mut rows = Vec::new();
-        for chunk in ferrofin_db::padded_in_chunks(ids) {
+        for chunk in ferrofin_db::padded_in_chunks(ids, self.db.backend().list_max()) {
             let sql = format!(
                 r#"SELECT * FROM "BaseItems" WHERE "Id" IN ({})"#,
                 placeholders(chunk.len())
@@ -2620,7 +2620,7 @@ impl FerrofinItemRepository {
         // SQLite's variable cap. Each name's counts are computed entirely within
         // its own chunk (the grouping key is the name), so merging is exact.
         let mut counts = HashMap::new();
-        for chunk in page_clean_names.chunks(ferrofin_db::PADDED_LIST_MAX) {
+        for chunk in page_clean_names.chunks(self.db.backend().list_max()) {
             counts.extend(
                 self.item_counts_by_clean_name(scope, value_types, chunk)
                     .await?,
@@ -3162,7 +3162,7 @@ pub(crate) async fn physical_folders_by_view(
     let mut by_view = HashMap::new();
     // Chunked: a count batch passes a whole unpaged page, which can exceed
     // SQLite's bind limit.
-    for chunk in ids.chunks(ferrofin_db::PADDED_LIST_MAX) {
+    for chunk in ids.chunks(db.backend().list_max()) {
         let mut qb = QueryBuilder::new(
             // `+"Type"`: the id list is the selective side; see `append_type_filters`.
             r#"SELECT "Id", "Data" FROM "BaseItems" WHERE "Data" IS NOT NULL AND +"Type" = "#,
@@ -4819,7 +4819,7 @@ impl ItemRepository for FerrofinItemRepository {
         primary_ids: &[Uuid],
     ) -> Result<HashMap<Uuid, Vec<BaseItemEntity>>, ServiceError> {
         let mut map: HashMap<Uuid, Vec<BaseItemEntity>> = HashMap::new();
-        for chunk in ferrofin_db::padded_in_chunks(primary_ids) {
+        for chunk in ferrofin_db::padded_in_chunks(primary_ids, self.db.backend().list_max()) {
             let sql = format!(
                 r#"SELECT * FROM "BaseItems"
                    WHERE "PrimaryVersionId" IN ({}) AND "Id" <> ?{}
@@ -4901,7 +4901,7 @@ impl ItemRepository for FerrofinItemRepository {
     ) -> Result<std::collections::HashMap<Uuid, Vec<ItemImageInfo>>, ServiceError> {
         let mut map: std::collections::HashMap<Uuid, Vec<ItemImageInfo>> =
             std::collections::HashMap::with_capacity(item_ids.len());
-        for chunk in ferrofin_db::padded_in_chunks(item_ids) {
+        for chunk in ferrofin_db::padded_in_chunks(item_ids, self.db.backend().list_max()) {
             let placeholders = ferrofin_db::numbered_placeholders(1..=chunk.len());
             let mut query = sql::query_as::<BaseItemImageInfoEntity>(sql::AssertSqlSafe(
                 images_of_items_sql(&placeholders),
@@ -5702,7 +5702,7 @@ pub(crate) async fn select_item_rows_on(
     ids: &[Uuid],
 ) -> Result<Vec<BaseItemEntity>, ServiceError> {
     let mut rows = Vec::new();
-    for chunk in ferrofin_db::padded_in_chunks(ids) {
+    for chunk in ferrofin_db::padded_in_chunks(ids, conn.backend().list_max()) {
         let marks = ferrofin_db::numbered_placeholders(1..=chunk.len());
         // The rows of one value in the order they were added, as the column's
         // index yields them.
@@ -5753,7 +5753,7 @@ pub(crate) async fn rows_by_primary_flagged(
     primary_ids: &[Uuid],
 ) -> Result<HashMap<Uuid, Vec<(BaseItemEntity, bool)>>, ServiceError> {
     let mut map: HashMap<Uuid, Vec<(BaseItemEntity, bool)>> = HashMap::new();
-    for chunk in ferrofin_db::padded_in_chunks(primary_ids) {
+    for chunk in ferrofin_db::padded_in_chunks(primary_ids, db.backend().list_max()) {
         let sql = rows_by_primary_flagged_sql(chunk.len());
         let mut query = sql::query_as::<FlaggedRow>(sql::AssertSqlSafe(sql));
         for id in chunk {
@@ -5887,7 +5887,7 @@ mod tests {
         }
         // gl-1678: an id repeated past one IN chunk still reads its rows once.
         let mut repeated = vec![first];
-        repeated.extend((0..ferrofin_db::PADDED_LIST_MAX).map(|_| Uuid::new_v4()));
+        repeated.extend((0..db.backend().list_max()).map(|_| Uuid::new_v4()));
         repeated.push(first);
         let once = repo.get_image_infos_batch(&repeated).await.unwrap();
         assert_eq!(once[&first].len(), 3);
@@ -19383,7 +19383,7 @@ pub(crate) async fn item_ids_by_clean_name(
     cleans: &[&String],
 ) -> Result<HashMap<String, Uuid>, ServiceError> {
     let mut ids: HashMap<String, Uuid> = HashMap::new();
-    for chunk in ferrofin_db::padded_in_chunks(cleans) {
+    for chunk in ferrofin_db::padded_in_chunks(cleans, db.backend().list_max()) {
         let sql = item_ids_by_clean_name_sql(chunk.len());
         let mut query = sql::query_as::<(String, String)>(sql::AssertSqlSafe(sql)).bind(type_name);
         for clean in chunk {
@@ -19460,7 +19460,8 @@ pub(crate) async fn by_name_ids_by_clean_name(
     // (gl-1403). A repeated key returns its row again; the map keeps one.
     // Three binds a key: a full chunk binds 768, above `BATCH_BIND_CHUNK` on
     // purpose (padded shapes, gl-1403) and far under SQLite's 32,766 limit.
-    for chunk in ferrofin_db::padded_in_chunks(keys) {
+    // PostgreSQL gets no array of rows, so no longer list either.
+    for chunk in ferrofin_db::padded_in_chunks(keys, ferrofin_db::PADDED_LIST_MAX) {
         let mut query = sql::query_as::<(String, String, Option<String>)>(sql::AssertSqlSafe(
             by_name_ids_sql(chunk.len(), value_fallback),
         ));

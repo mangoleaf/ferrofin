@@ -7,6 +7,10 @@
 use ferrofin_db::test_support::postgres::{TestDatabase, TestServer};
 use ferrofin_db::test_support::sqlite_test_db;
 use ferrofin_db::{Database, sql};
+use sql_statements::{record_statements, statements_of};
+
+#[path = "../../ferrofin-core/tests/sql_statements/mod.rs"]
+mod sql_statements;
 
 const UPPER: &str = "3F154489-9B02-41F1-2D59-48969679455B";
 const LOWER: &str = "3f154489-9b02-41f1-2d59-48969679455b";
@@ -168,13 +172,13 @@ async fn a_list_of_binds_is_read_alike() {
     let Some((both, _held)) = both().await else {
         return;
     };
-    let long: Vec<String> = (0..700).map(|n| format!("x{n}")).collect();
+    let long: Vec<String> = (0..3_000).map(|n| format!("x{n}")).collect();
     let long: Vec<_> = ["A"]
         .into_iter()
         .chain(long.iter().map(String::as_str))
         .map(Some)
         .collect();
-    let texts: [&[Option<&str>]; 10] = [
+    let texts: [&[Option<&str>]; 11] = [
         &[],
         &[Some("A")],
         &[Some("A"), Some("A")],
@@ -184,6 +188,7 @@ async fn a_list_of_binds_is_read_alike() {
         &[None, None],
         &[Some(UPPER), Some(LOWER), Some("x")],
         &[Some(r#"ä\"'"#), Some(""), Some("1")],
+        &long[..300],
         &long,
     ];
     for list in texts {
@@ -241,5 +246,48 @@ async fn a_place_can_be_in_a_list_and_beside_it() {
             sql::query_scalar(sql).bind("A").bind("b").bind("a")
         });
         assert_eq!(found.await.len(), count, "{sql}");
+    }
+}
+
+/// A long list is read in blocks, each as long as its own database takes
+/// ([`list_max`](sql::Backend::list_max)), also with one of each open.
+#[tokio::test]
+async fn a_long_list_is_read_in_blocks() {
+    let Some((both, _held)) = both().await else {
+        return;
+    };
+    record_statements();
+    let ids: Vec<String> = (0..2_049).map(|n| format!("id {n:04}")).collect();
+    // The first and the last of a block of either.
+    let stored = [0, 255, 256, 2_047, 2_048].map(|n: usize| ids[n].clone());
+    for db in &both {
+        for id in &stored {
+            let insert = sql::query(
+                r#"INSERT INTO "BaseItems" ("Id", "IsFolder", "IsInMixedFolder", "IsLocked",
+                       "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem", "Type", "Data")
+                   VALUES (?1, 0, 0, 0, 0, 0, 0, 0, 'Movie', '{}')"#,
+            );
+            insert.bind(id).execute(db.writer()).await.expect("an item");
+        }
+    }
+    for (length, blocks) in [
+        (256, [1, 1]),
+        (257, [2, 1]),
+        (2_048, [8, 1]),
+        (2_049, [9, 2]),
+    ] {
+        for (db, blocks) in both.iter().zip(blocks) {
+            let (rows, statements) = statements_of(db.item_data_blobs(&ids[..length])).await;
+            let mut found: Vec<_> = rows.expect("rows").into_iter().map(|(id, _)| id).collect();
+            found.sort_unstable();
+            let wanted = stored.iter().filter(|id| ids[..length].contains(id));
+            assert!(found.iter().eq(wanted), "{length} ids: {found:?}");
+            assert_eq!(
+                statements.len(),
+                blocks,
+                "{length} ids on {:?}",
+                db.backend()
+            );
+        }
     }
 }

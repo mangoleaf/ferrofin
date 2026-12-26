@@ -452,7 +452,7 @@ impl FerrofinItemCountService {
             .collect();
 
         let mut by_name: HashMap<String, HashMap<String, i32>> = HashMap::new();
-        for chunk in ferrofin_db::padded_in_chunks(&distinct_names) {
+        for chunk in ferrofin_db::padded_in_chunks(&distinct_names, self.db.backend().list_max()) {
             let sql = people_name_counts_sql(chunk.len(), type_names.len());
 
             let mut query = sql::query(sql::AssertSqlSafe(sql));
@@ -523,7 +523,7 @@ impl FerrofinItemCountService {
             .collect();
 
         let mut by_year: HashMap<i64, HashMap<String, i32>> = HashMap::new();
-        for chunk in ferrofin_db::padded_in_chunks(&distinct_years) {
+        for chunk in ferrofin_db::padded_in_chunks(&distinct_years, self.db.backend().list_max()) {
             let sql = production_year_counts_sql(chunk.len(), type_names.len());
             let mut query = sql::query(sql::AssertSqlSafe(sql));
             for year in chunk {
@@ -567,7 +567,7 @@ impl FerrofinItemCountService {
         access_filter: &InternalItemsQuery,
     ) -> Result<HashMap<String, TaggedSeriesEpisodes>, ServiceError> {
         let mut out = HashMap::new();
-        for chunk in cleans.chunks(ferrofin_db::PADDED_LIST_MAX) {
+        for chunk in cleans.chunks(self.db.backend().list_max()) {
             let qb = tagged_series_episodes_query(chunk, value_types, access_filter);
             for (clean, of_tagged, tagged_of_tagged) in qb
                 .build_query_as::<(String, i64, i64)>()
@@ -679,7 +679,7 @@ impl ItemCountService for FerrofinItemCountService {
         owner_ids: &[Uuid],
     ) -> Result<HashMap<Uuid, ExtraCounts>, ServiceError> {
         let mut counts = HashMap::new();
-        for chunk in ferrofin_db::padded_in_chunks(owner_ids) {
+        for chunk in ferrofin_db::padded_in_chunks(owner_ids, self.db.backend().list_max()) {
             let sql = extra_counts_sql(chunk.len());
             let mut query = sql::query_as::<(String, i64, i64)>(sql::AssertSqlSafe(sql));
             for id in chunk {
@@ -871,7 +871,7 @@ impl ItemCountService for FerrofinItemCountService {
             .into_iter()
             .collect();
         let mut by_clean: HashMap<String, HashMap<String, i32>> = HashMap::new();
-        for chunk in ferrofin_db::padded_in_chunks(&distinct_cleans) {
+        for chunk in ferrofin_db::padded_in_chunks(&distinct_cleans, self.db.backend().list_max()) {
             let sql = item_value_counts_sql(chunk.len(), type_names.len(), value_types);
 
             let mut query = sql::query(sql::AssertSqlSafe(sql));
@@ -1176,7 +1176,7 @@ impl ItemCountService for FerrofinItemCountService {
         // limit (32,766). `restrict_count_query` adds only the parental binds,
         // about four per tag in the user's tag policy plus a few tens, so a
         // chunk overflows only past ~8,000 tags on one user.
-        for chunk in ferrofin_db::padded_in_chunks(&ids) {
+        for chunk in ferrofin_db::padded_in_chunks(&ids, self.db.backend().list_max()) {
             let n = chunk.len();
             for (sql, into) in [
                 (
@@ -1251,7 +1251,7 @@ impl ItemCountService for FerrofinItemCountService {
         let ids: Vec<String> = parent_ids.iter().copied().map(guid_to_db).collect();
         let mut grouped: HashMap<String, i64> = HashMap::new();
         // Chunked: an unpaged page can hold more parents than SQLite's bind limit.
-        for chunk in ferrofin_db::padded_in_chunks(&ids) {
+        for chunk in ferrofin_db::padded_in_chunks(&ids, self.db.backend().list_max()) {
             let mut sql = String::from(
                 r#"SELECT "ParentId", COUNT(*) FROM "LinkedChildren" WHERE "ParentId" IN ("#,
             );
@@ -1302,7 +1302,7 @@ impl FerrofinItemCountService {
         members.sort_unstable();
         members.dedup();
         let mut keys_by_member: HashMap<String, Vec<String>> = HashMap::new();
-        for chunk in ferrofin_db::padded_in_chunks(&members) {
+        for chunk in ferrofin_db::padded_in_chunks(&members, self.db.backend().list_max()) {
             for child_of in [ChildOf::Parent, ChildOf::Season] {
                 let sql = merged_children_sql(
                     child_of,
@@ -1829,10 +1829,10 @@ mod tests {
         let svc = FerrofinItemCountService::new(db.clone());
         assert!(svc.get_extra_counts_batch(&[]).await.unwrap().is_empty());
         // Distinct fillers, so the list still spans two chunks once deduplicated.
-        let mut owners: Vec<Uuid> =
-            Vec::from_fn(ferrofin_db::BATCH_BIND_CHUNK + 1, |_| Uuid::new_v4());
+        let chunk = db.backend().list_max();
+        let mut owners: Vec<Uuid> = Vec::from_fn(chunk + 2, |_| Uuid::new_v4());
         owners[0] = owner;
-        owners[ferrofin_db::BATCH_BIND_CHUNK] = owner;
+        owners[chunk + 1] = owner;
         let counts = svc.get_extra_counts_batch(&owners).await.unwrap();
         assert_eq!(counts.len(), 1);
         assert_eq!(
@@ -3785,20 +3785,18 @@ mod tests {
     }
 
     /// The by-name count path reads its names in padded chunks of
-    /// [`ferrofin_db::PADDED_LIST_MAX`]. Seeding one more distinct by-name row
+    /// [`list_max`](ferrofin_db::sql::Backend::list_max). Seeding one more distinct by-name row
     /// than that crosses a chunk boundary in the count query; an off-by-one
     /// there silently drops the tail's counts. Which names land in the tail
     /// chunk is up to a `HashSet`, so every genre is checked.
     #[tokio::test]
     async fn name_item_counts_span_the_chunk_boundary() {
-        /// One past the padded `IN`-chunk size of the by-name count path.
-        const N: u128 = ferrofin_db::PADDED_LIST_MAX as u128 + 1;
-
         let db = test_db().await;
         let service = svc(&db);
 
-        let mut genre_ids = Vec::with_capacity(N as usize);
-        for i in 0..N {
+        // One past the chunk.
+        let mut genre_ids = Vec::new();
+        for i in 0..=db.backend().list_max() as u128 {
             let name = format!("Genre{i}");
             let genre = Uuid::from_u128(0x10_0000 + i);
             seed_named_item(&db, genre, BaseItemKind::Genre, &name).await;
@@ -3821,7 +3819,7 @@ mod tests {
             .await
             .expect("chunked counts");
 
-        assert_eq!(counts.len(), N as usize);
+        assert_eq!(counts.len(), genre_ids.len());
         for (i, id) in genre_ids.iter().enumerate() {
             assert_eq!(counts[id].movie_count, 1, "genre #{i} counted");
         }

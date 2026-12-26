@@ -350,7 +350,7 @@ async fn count_children(
     ids: &[Uuid],
 ) -> Result<HashMap<Uuid, i64>, ServiceError> {
     let mut counts = HashMap::new();
-    for chunk in ids.chunks(ferrofin_db::PADDED_LIST_MAX) {
+    for chunk in ids.chunks(db.backend().list_max()) {
         let rows: Vec<(String, i64)> = count_children_query(column, kind, chunk)
             .build_query_as()
             .fetch_all(db.pool())
@@ -387,7 +387,7 @@ async fn allowed_ids(
     ids: &[Uuid],
 ) -> Result<HashSet<Uuid>, ServiceError> {
     let mut allowed = HashSet::new();
-    for chunk in ferrofin_db::padded_in_chunks(ids) {
+    for chunk in ferrofin_db::padded_in_chunks(ids, db.backend().list_max()) {
         let mut qb =
             QueryBuilder::new(r#"SELECT bi."Id" FROM "BaseItems" AS bi WHERE bi."Id" IN ("#);
         let mut list = qb.separated(", ");

@@ -137,18 +137,22 @@ async fn a_statement_waits_until_it_has_its_connection() {
 #[tokio::test]
 async fn a_statement_that_runs_is_not_waiting() {
     let db = test_db().await;
+    // The writer has one connection, already open. sqlx gives a connection back in a task
+    // of its own, so the readers' pool has none right after a statement and opens another,
+    // which can take longer than the statement.
+    let writer = db.writer();
     let ways: [(&str, Work<'_>); 3] = [
         (
             "execute",
-            async { slow().execute(db.pool()).await.map(drop) }.boxed(),
+            async { slow().execute(writer).await.map(drop) }.boxed(),
         ),
         (
             "fetch_optional",
-            async { slow().fetch_optional(db.pool()).await.map(drop) }.boxed(),
+            async { slow().fetch_optional(writer).await.map(drop) }.boxed(),
         ),
         (
             "fetch_all",
-            async { slow().fetch_all(db.pool()).await.map(drop) }.boxed(),
+            async { slow().fetch_all(writer).await.map(drop) }.boxed(),
         ),
     ];
     for (way, work) in ways {

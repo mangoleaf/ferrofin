@@ -117,7 +117,7 @@ pub(crate) async fn linked_children(
     parent_ids: &[Uuid],
 ) -> Result<Vec<(String, String)>, ServiceError> {
     let mut pairs = Vec::new();
-    for chunk in ferrofin_db::padded_in_chunks(parent_ids) {
+    for chunk in ferrofin_db::padded_in_chunks(parent_ids, db.backend().list_max()) {
         let mut query = sql::QueryBuilder::new(
             r#"SELECT "ParentId", "ChildId" FROM "LinkedChildren" WHERE "ParentId" IN ("#,
         );
@@ -160,7 +160,7 @@ pub(crate) async fn playlist_access(
     playlist_ids: &[Uuid],
 ) -> Result<Vec<(String, Option<String>, bool, bool)>, ServiceError> {
     let mut access = Vec::new();
-    for chunk in ferrofin_db::padded_in_chunks(playlist_ids) {
+    for chunk in ferrofin_db::padded_in_chunks(playlist_ids, db.backend().list_max()) {
         let mut query = sql::QueryBuilder::new(
             r#"SELECT p."PlaylistId", p."OwnerUserId", p."OpenAccess",
             EXISTS(SELECT 1 FROM "FerrofinPlaylistShares" s WHERE s."PlaylistId" = p."PlaylistId" AND s."UserId" = "#,
