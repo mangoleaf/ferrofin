@@ -160,6 +160,7 @@ ferrofin-core translate_query::tests::a_resume_query_by_media_type_starts_from_t
 ferrofin-core translate_query::tests::a_resume_query_without_a_media_type_starts_from_the_users_history  # query plan
 ferrofin-core translate_query::tests::a_search_probes_type_and_library_not_the_virtual_item_index  # query plan
 ferrofin-core translate_query::tests::a_searchs_candidates_are_read_back_by_id::*  # query plan
+ferrofin-core translate_query::tests::a_short_term_is_searched_by_the_plan_of_a_long_one  # query plan
 ferrofin-core translate_query::tests::a_typed_search_provider_statement_seeks_type_and_library::*  # query plan
 ferrofin-core translate_query::tests::an_id_list_tests_the_played_state_row_by_row  # query plan
 ferrofin-core translate_query::tests::an_untyped_search_provider_statement_seeks_the_libraries::*  # query plan

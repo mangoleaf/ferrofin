@@ -63,8 +63,8 @@ or let the Helm chart provision all three for a Grafana dashboard sidecar
   **saturation** (CPU %, memory, DB pool in-use). Start here.
 - **`grafana-deep-dive.json`** (uid `ferrofin-deep-dive`) — drill-down with a `controller`
   filter variable: a latency heatmap, top endpoints by rate and by p95, status-code and
-  error breakdowns, full DB-pool detail, process/tokio-runtime internals, and
-  playback/library panels.
+  error breakdowns, full DB-pool detail, how much of a request's time the database takes
+  (overall and by endpoint), process/tokio-runtime internals, and playback/library panels.
 - **`grafana-library-scans.json`** (uid `ferrofin-library-scans`) — library scans,
   their ffprobe runs and metadata-provider traffic; see
   [Library scans dashboard](#library-scans-dashboard). Golden Signals carries a
@@ -161,6 +161,7 @@ any other token (prometheus-net copies the raw method; Ferrofin bounds it).
 
 | Metric | Type | Labels | Source |
 |---|---|---|---|
+| `ferrofin_http_request_database_seconds` | histogram | `part` (`query`/`connection_wait`), `method`, `controller`, `action`, `endpoint` | how long each request used the database ([below](#database-time-of-a-request)) |
 | `ferrofin_sessions_active` | gauge | — | session snapshot |
 | `ferrofin_playback_streams_active` | gauge | — | sessions with a now-playing item |
 | `ferrofin_playback_streams` | gauge | `method` (`Transcode`/`DirectStream`/`DirectPlay`) | playing sessions by play method |
@@ -173,6 +174,36 @@ any other token (prometheus-net copies the raw method; Ferrofin bounds it).
 | `ferrofin_tokio_alive_tasks` | gauge | — | tokio runtime alive-task count |
 
 `ferrofin_tokio_*` is the honest analogue of `dotnet_threadpool_*`.
+
+### Database time of a request
+
+`ferrofin_http_request_database_seconds` splits the duration of a request, on SQLite and on
+PostgreSQL. Both parts are wall-clock time of the request and never overlap: queries that run
+side by side count once, so `query` plus `connection_wait` is at most
+`http_request_duration_seconds`, and the rest is Ferrofin's own work.
+
+| `part` | The time in which | A high value means |
+|---|---|---|
+| `query` | at least one statement of the request ran, `COMMIT` and `ROLLBACK` included. A read whose rows are handled one by one counts until its last row, with the time Ferrofin takes over each. On PostgreSQL the network is part of it. | a slow database, or a request that asks it too much |
+| `connection_wait` | none ran and at least one waited for a connection: for a free one, for a new one to open, or for the check of one that was idle (PostgreSQL). A transaction that needs a connection first counts here until it has begun, with the wait for the write lock and the `BEGIN`. | too few connections (`FERROFIN_DB_POOL`), or a long write that others wait for |
+
+- Every request records both parts, a zero included, so `_count` of each part is the number of
+  requests. The labels are those of `http_request_duration_seconds` without `code` and `page`. The
+  buckets are too, with 0.125, 0.25 and 0.5 ms below them, because a query on SQLite takes a
+  fraction of a millisecond.
+- As for the request's duration, the request ends when its response starts: a body streamed
+  later is in neither.
+- Only the request's own work counts, not what goes on without it: scans, scheduled tasks and
+  queued refreshes, even when a request started them. Two things are not counted although a
+  request waits for them: the copy of the database that a backup makes, and the queries that a
+  WASM plugin makes for its own web pages.
+
+The share of the requests' time spent in queries, by endpoint:
+
+```promql
+sum by (endpoint) (rate(ferrofin_http_request_database_seconds_sum{part="query"}[5m]))
+  / sum by (endpoint) (rate(http_request_duration_seconds_sum[5m]))
+```
 
 ### Library scans, ffprobe and metadata providers (ferrofin-specific)
 

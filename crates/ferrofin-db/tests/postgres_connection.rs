@@ -222,18 +222,20 @@ async fn has_users_waits_for_a_copy_that_is_running() {
     }
 }
 
-/// The tables whose statistics were gathered by hand, not by autovacuum.
-async fn analyzed(pool: &PgPool) -> Vec<String> {
+/// The tables that no `ANALYZE` was run on; autovacuum's own does not count.
+async fn not_analyzed(pool: &PgPool) -> Vec<String> {
     sqlx::query_scalar(
-        "SELECT relname::text FROM pg_stat_user_tables WHERE last_analyze IS NOT NULL ORDER BY 1",
+        "SELECT schemaname || '.' || relname FROM pg_stat_user_tables
+         WHERE last_analyze IS NULL ORDER BY 1",
     )
     .fetch_all(pool)
     .await
     .expect("statistics")
 }
 
-/// Gathering statistics waits neither for the one writer nor for a table that
-/// autovacuum, or another server's `ANALYZE`, is at work on: that one is skipped.
+/// Statistics are gathered on every table in Ferrofin's schema and on no other. Gathering
+/// them waits neither for the one writer nor for a table that autovacuum, or another
+/// server's `ANALYZE`, is at work on: that one is skipped.
 #[tokio::test]
 async fn gathering_statistics_waits_for_nobody() {
     let Some(server) = TestServer::from_env() else {
@@ -242,6 +244,10 @@ async fn gathering_statistics_waits_for_nobody() {
     let database = server.migrated().await;
     let db = database.open().await;
     let pools = database.connect().await;
+    sqlx::raw_sql("CREATE SCHEMA other; CREATE TABLE other.notes AS SELECT 1 AS n")
+        .execute(&pools.write)
+        .await
+        .expect("another program's table");
     let writing = db.writer().begin_write().await.expect("a write");
     // The lock that ANALYZE and VACUUM take.
     let mut other = pools.read.begin().await.expect("a transaction");
@@ -256,13 +262,57 @@ async fn gathering_statistics_waits_for_nobody() {
         .await
         .expect("it did not wait")
         .expect("statistics");
-    assert_eq!(analyzed(&pools.write).await, ["BaseItems", "ItemValuesMap"]);
+    let left_out = not_analyzed(&pools.write).await;
+    assert_eq!(left_out, ["other.notes", "public.ItemValues"]);
 
     other.rollback().await.expect("the lock's end");
     db.gather_statistics().await.expect("statistics");
-    let all = ["BaseItems", "ItemValues", "ItemValuesMap"];
-    assert_eq!(analyzed(&pools.write).await, all);
+    assert_eq!(not_analyzed(&pools.write).await, ["other.notes"]);
     writing.rollback().await.expect("rollback");
+}
+
+/// A table in Ferrofin's schema that its role may not analyze, because it owns neither
+/// that table nor the database, is left out with a warning; the others are not.
+#[tokio::test]
+async fn gathering_statistics_skips_a_table_of_another_role() {
+    let Some(server) = TestServer::from_env() else {
+        return;
+    };
+    let mut database = server.migrated().await;
+    let admin = database.connect().await.write;
+    let role = format!("{}_owner", database.settings.name);
+    // The other table is named so that it comes first in the list.
+    let setup = format!(
+        r#"CREATE ROLE "{role}" LOGIN PASSWORD 'owner-password';
+           GRANT CREATE ON SCHEMA public TO "{role}";
+           DO $$ DECLARE t regclass; BEGIN
+               FOR t IN SELECT relid FROM pg_stat_user_tables LOOP
+                   EXECUTE format('ALTER TABLE %s OWNER TO "{role}"', t);
+               END LOOP;
+           END $$;
+           CREATE TABLE "0" AS SELECT 1 AS n"#
+    );
+    sqlx::raw_sql(AssertSqlSafe(setup))
+        .execute(&admin)
+        .await
+        .expect("Ferrofin's tables and another");
+    database.settings.user.clone_from(&role);
+    database.settings.password = Some(Secret::new("owner-password"));
+    let db = database.open().await;
+
+    let gathered = db.gather_statistics().await;
+    let left_out = not_analyzed(&admin).await;
+
+    db.close().await;
+    let cleanup = format!(
+        r#"REASSIGN OWNED BY "{role}" TO CURRENT_USER; DROP OWNED BY "{role}"; DROP ROLE "{role}""#
+    );
+    sqlx::raw_sql(AssertSqlSafe(cleanup))
+        .execute(&admin)
+        .await
+        .expect("drop the role");
+    gathered.expect("statistics");
+    assert_eq!(left_out, ["public.0"]);
 }
 
 /// The maintenance task's work: every table of Ferrofin's own is vacuumed and

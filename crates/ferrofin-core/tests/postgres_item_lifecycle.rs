@@ -1270,9 +1270,9 @@ async fn a_path_of_4000_bytes_is_scanned() {
 }
 
 /// A scan has PostgreSQL gather statistics once it has stored as many items new to a
-/// library as the setting says, a library added again included: without them the
-/// lists of artists, genres and studios take seconds. With fewer it does not, nor for
-/// items stored before. A failure costs a scan one warning, and it goes on.
+/// library as the setting says, a library added again included, and on every table:
+/// without them lists take seconds. With fewer it does not, nor for items stored before.
+/// A failure costs a scan one warning, and it goes on.
 #[tokio::test]
 async fn a_scan_that_fills_a_library_gathers_statistics() {
     let Some(server) = TestServer::from_env() else {
@@ -1317,13 +1317,12 @@ async fn a_scan_that_fills_a_library_gathers_statistics() {
         drop(logging);
         let photos = libraries.iter().map(|(_, photos)| photos).sum();
         assert!(outcome.created >= photos, "{outcome:?}");
-        let gathered: Vec<i64> = sql::query_scalar(
-            "SELECT analyze_count FROM pg_stat_user_tables
-             WHERE relname IN ('BaseItems', 'ItemValues', 'ItemValuesMap')",
-        )
-        .fetch_all(db.pool())
-        .await
-        .expect("PostgreSQL's counters");
+        // One number when every table was analyzed as often as the others.
+        let gathered: Vec<i64> =
+            sql::query_scalar("SELECT DISTINCT analyze_count FROM pg_stat_user_tables ORDER BY 1")
+                .fetch_all(db.pool())
+                .await
+                .expect("PostgreSQL's counters");
         let log = std::fs::read_to_string(&log).expect("the log");
         let failed = log.matches("could not gather statistics").count();
         (outcome.updated, (gathered, failed))
@@ -1332,28 +1331,31 @@ async fn a_scan_that_fills_a_library_gathers_statistics() {
     // Off, because a table that autovacuum is at work on is skipped, and not counted.
     run_ddl(
         &db,
-        r#"ALTER TABLE "BaseItems" SET (autovacuum_enabled = false);
-           ALTER TABLE "ItemValues" SET (autovacuum_enabled = false);
-           ALTER TABLE "ItemValuesMap" SET (autovacuum_enabled = false)"#,
+        "DO $$ DECLARE t regclass; BEGIN
+             FOR t IN SELECT relid FROM pg_stat_user_tables LOOP
+                 EXECUTE format('ALTER TABLE %s SET (autovacuum_enabled = false)', t);
+             END LOOP;
+         END $$",
     )
     .await;
     let small = [("Small", 99), ("Small too", 99)];
-    assert_eq!(scan(&small).await.1, (vec![0; 3], 0));
+    assert_eq!(scan(&small).await.1, (vec![0], 0));
     let large = [("Large", 100), ("Large too", 100)];
-    assert_eq!(scan(&large).await.1, (vec![2; 3], 0), "each library");
+    assert_eq!(scan(&large).await.1, (vec![2], 0), "each library");
     for n in 0..100 {
         std::fs::write(tmp.path().join(format!("Large/{n}.jpg")), "changed").expect("a file");
     }
     let (saved_again, gathered) = scan(&[]).await;
     assert!(saved_again >= 100, "{saved_again}");
-    assert_eq!(gathered, (vec![2; 3], 0), "nothing new");
+    assert_eq!(gathered, (vec![2], 0), "nothing new");
     folders
         .remove_virtual_folder("Large")
         .await
         .expect("the library goes");
-    assert_eq!(scan(&[("Large", 100)]).await.1, (vec![3; 3], 0));
+    assert_eq!(scan(&[("Large", 100)]).await.1, (vec![3], 0));
 
-    // ANALYZE computes the expression, which fails; no write does.
+    // ANALYZE computes the expression, which fails; no write does. The tables whose names
+    // come before `BaseItems` were done by then.
     run_ddl(
         &db,
         r#"CREATE FUNCTION breaks(id text) RETURNS text IMMUTABLE LANGUAGE plpgsql
@@ -1362,5 +1364,5 @@ async fn a_scan_that_fills_a_library_gathers_statistics() {
     )
     .await;
     let broken = [("Broken", 100), ("Broken too", 100)];
-    assert_eq!(scan(&broken).await.1, (vec![3; 3], 1));
+    assert_eq!(scan(&broken).await.1, (vec![3, 4], 1));
 }

@@ -1453,12 +1453,7 @@ impl Database {
             sqlx::Connection::close(conn).await?;
             return Ok(());
         }
-        let tables: Vec<String> = sqlx::query_scalar(
-            "SELECT format('%I.%I', schemaname, tablename) FROM pg_tables
-             WHERE schemaname = current_schema() ORDER BY 1",
-        )
-        .fetch_all(&mut conn)
-        .await?;
+        let tables = own_tables(&mut conn).await?;
         let total = f64::from(u32::try_from(tables.len()).unwrap_or(u32::MAX));
         for (done, table) in (1_u32..).zip(&tables) {
             sqlx::query(sqlx::AssertSqlSafe(format!("VACUUM (ANALYZE) {table}")))
@@ -1470,19 +1465,23 @@ impl Database {
         Ok(())
     }
 
-    /// Has PostgreSQL gather statistics (`ANALYZE`) on the tables that the lists of
-    /// artists, genres and studios read. While its statistics do not know a library's
-    /// items, PostgreSQL expects a handful, and tries every name on every item: a list
-    /// takes seconds. Autovacuum gathers them a minute or more after the rows came,
-    /// and leaves a library out that is small beside the rest of the database.
+    /// Has PostgreSQL gather statistics (`ANALYZE`) on each table in Ferrofin's schema,
+    /// the ones [`Database::optimize`] vacuums. While its statistics do not know a
+    /// library's items, PostgreSQL expects a handful, and the list of artists tries
+    /// every name on every item: it takes seconds. One table without statistics is
+    /// enough for a plan that reads all of it for every row. Autovacuum gathers them a
+    /// minute or more after the rows came, and leaves a library out that is small
+    /// beside the rest of the database.
     ///
     /// It has a connection of its own and takes no lock that a write waits for. A
-    /// table that autovacuum or another server is at work on is skipped. On SQLite it
-    /// does nothing: Ferrofin's query plans count on SQLite having no statistics.
+    /// table that autovacuum or another server is at work on is skipped, and so is one
+    /// that Ferrofin's role may not analyze. On SQLite it does nothing: Ferrofin's query
+    /// plans count on SQLite having no statistics.
     ///
     /// # Errors
-    /// As [`Database::optimize`].
+    /// As [`Database::optimize`]. A table that fails leaves out the ones after it.
     pub async fn gather_statistics(&self) -> Result<()> {
+        use sqlx::ConnectOptions as _;
         let (Pool::Postgres(writer) | Pool::PostgresWriter(writer)) = &self.writer else {
             return Ok(());
         };
@@ -1490,16 +1489,45 @@ impl Database {
             return Err(sqlx::Error::PoolClosed.into());
         }
         let started = std::time::Instant::now();
-        let mut conn = crate::postgres::open(&writer.connect_options()).await?;
-        sqlx::query(r#"ANALYZE (SKIP_LOCKED) "BaseItems", "ItemValues", "ItemValuesMap""#)
+        // sqlx warns of any statement slower than a second. On a large library this one
+        // is, and nothing is wrong; the info line at the end has its time.
+        let options = (*writer.connect_options()).clone();
+        let mut conn = crate::postgres::open(&options.disable_statement_logging()).await?;
+        let tables = own_tables(&mut conn).await?.join(", ");
+        // Without a name it would take every table of the database.
+        if !tables.is_empty() {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "ANALYZE (SKIP_LOCKED) {tables}"
+            )))
             .execute(&mut conn)
             .await?;
+        }
         sqlx::Connection::close(conn).await?;
         tracing::info!(
             elapsed_ms = started.elapsed().as_millis(),
-            "ANALYZE of the library's tables finished"
+            "ANALYZE of Ferrofin's tables finished"
         );
         Ok(())
+    }
+
+    /// Makes the index that a search reads on PostgreSQL, unless it is there. Where
+    /// this user may not, the log says what an administrator has to run, and a search
+    /// reads every title. On SQLite it does nothing.
+    ///
+    /// It has a connection of its own, blocks neither reads nor writes, and ends when
+    /// [`Database::close`] runs; the next start then makes the index. It can take long,
+    /// because it waits for older transactions, so no start waits for it.
+    ///
+    /// # Errors
+    /// As [`Database::optimize`].
+    pub async fn build_search_index(&self) -> Result<()> {
+        let (Pool::Postgres(pool) | Pool::PostgresWriter(pool)) = &self.pool else {
+            return Ok(());
+        };
+        let options = pool.connect_options();
+        let build = crate::postgres::search_index::build(&options);
+        // The outer error says that the pool was closed first.
+        pool.close_event().do_until(build).await.unwrap_or(Ok(()))
     }
 
     /// Whether [`Database::close`] has run.
@@ -2691,6 +2719,18 @@ async fn drop_planner_statistics(conn: &mut sqlx::SqliteConnection) -> Result<bo
             .await?;
     }
     Ok(present > 0)
+}
+
+/// Every table in Ferrofin's schema on PostgreSQL by name, quoted for a statement's
+/// text. The first start refuses a schema that holds tables it did not create; one that
+/// something else adds later is in the list.
+async fn own_tables(conn: &mut sqlx::PgConnection) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT format('%I.%I', schemaname, tablename) FROM pg_tables
+         WHERE schemaname = current_schema() ORDER BY 1",
+    )
+    .fetch_all(conn)
+    .await?)
 }
 
 /// How many prepared statements each pooled connection keeps when the

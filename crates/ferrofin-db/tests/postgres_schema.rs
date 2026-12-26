@@ -390,6 +390,8 @@ fn without_postgres_own(mut postgres: Schema) -> Schema {
     postgres
 }
 
+/// PostgreSQL's index of the titles is not in it: no migration makes it, a start does,
+/// where it may (`postgres_search_index.rs`).
 #[tokio::test]
 async fn both_databases_have_the_same_schema() {
     let Some(server) = TestServer::from_env() else {

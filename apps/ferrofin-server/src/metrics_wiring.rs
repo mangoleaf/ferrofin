@@ -2,7 +2,7 @@
 //!
 //! This module is the ONLY place that knows about `ferrofin-metrics`: nothing in
 //! `ferrofin-api`/`ferrofin-core` changes. [`mount`] adds the `/metrics` route + the
-//! HTTP tracking layer; [`register_gauges`] registers the async-sourced gauges
+//! HTTP tracking layers; [`register_gauges`] registers the async-sourced gauges
 //! (once per process — OTel instruments are process-global) and
 //! [`spawn_sampler`] drives their background mirror updates for one server
 //! lifetime; [`install_subsystem_instruments`] creates the instruments the
@@ -84,6 +84,9 @@ const UPTIME_SECONDS: &str = "ferrofin_uptime_seconds";
 /// second router's, and merged the other way round turning metrics on dropped
 /// every layer from a 404. The gate is a `route_layer`, so it covers the
 /// `/metrics` route and not the method router's `405`, as before.
+///
+/// Inside the tracking layer, `database_time` tells it how long each request
+/// used the database.
 pub fn mount(router: Router, metrics: &MetricsHandle, state: &ferrofin_api::AppState) -> Router {
     let gated = metrics
         .router()
@@ -97,7 +100,23 @@ pub fn mount(router: Router, metrics: &MetricsHandle, state: &ferrofin_api::AppS
         ));
     ferrofin_api::startup_layers(gated, state)
         .merge(router)
+        .layer(axum::middleware::from_fn(database_time))
         .layer(axum::middleware::from_fn(ferrofin_metrics::track_http))
+}
+
+/// Clocks how long the request uses the database, for the tracking layer.
+async fn database_time(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let (mut response, time) = ferrofin_db::request_time::measure(next.run(request)).await;
+    response
+        .extensions_mut()
+        .insert(ferrofin_metrics::DatabaseTime {
+            query: time.query,
+            connection_wait: time.connection_wait,
+        });
+    response
 }
 
 /// The sampler-fed gauges' mirror cells/maps. Registered ONCE per process by

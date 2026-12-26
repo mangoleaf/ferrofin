@@ -4,10 +4,12 @@
 
 use std::time::{Duration, Instant};
 
+use ferrofin_db::request_time::measure;
 use ferrofin_db::test_support::postgres::{TestDatabase, TestServer};
 use ferrofin_db::test_support::sqlite_test_db;
 use ferrofin_db::{Database, DbError, sql};
 use futures_util::TryStreamExt as _;
+use futures_util::future::{BoxFuture, FutureExt as _};
 
 /// The statements here are written in PostgreSQL's own spelling.
 fn query<'q>(text: &'static str) -> sql::Query<'q> {
@@ -74,6 +76,62 @@ const COUNTER: &[&str] = &[
     "CREATE TABLE counter (n BIGINT NOT NULL)",
     "INSERT INTO counter VALUES (0)",
 ];
+
+/// For a request, the wait for the write lock is one for a connection it can use,
+/// whichever way it writes.
+#[tokio::test]
+async fn a_wait_for_the_write_lock_is_not_a_query() {
+    const PAUSE: Duration = Duration::from_millis(60);
+    const WRITE: &str = "UPDATE counter SET n = n + 1";
+    let Some((_database, one, other)) = two_servers(COUNTER).await else {
+        return;
+    };
+    let writer = other.writer();
+    let ways: [(&str, BoxFuture<'_, Result<(), sqlx::Error>>); 5] = [
+        (
+            "a bare write",
+            async { query(WRITE).execute(writer).await.map(drop) }.boxed(),
+        ),
+        (
+            "a bare write that answers",
+            async {
+                let write = query_scalar::<i64>("UPDATE counter SET n = n + 1 RETURNING n");
+                write.fetch_all(writer).await.map(drop)
+            }
+            .boxed(),
+        ),
+        (
+            "a bare write on a connection",
+            async {
+                let mut conn = writer.acquire().await?;
+                query(WRITE).execute(&mut conn).await.map(drop)
+            }
+            .boxed(),
+        ),
+        (
+            "a transaction",
+            async { writer.begin_write().await?.rollback().await }.boxed(),
+        ),
+        (
+            "a transaction on a connection",
+            async { writer.acquire().await?.begin().await?.rollback().await }.boxed(),
+        ),
+    ];
+    for (way, work) in ways {
+        let tx = one.writer().begin_write().await.expect("begin");
+        let release = async {
+            let waited = waits_for_the_lock(&one).await;
+            tokio::time::sleep(PAUSE).await;
+            tx.rollback().await.expect("rollback");
+            waited
+        };
+        let ((done, time), waited) = tokio::join!(measure(work), release);
+        done.unwrap_or_else(|error| panic!("{way}: {error}"));
+        assert!(waited, "{way} did not wait");
+        // The two never overlap, so none of the wait is in `query`.
+        assert!(time.connection_wait >= PAUSE, "{way}: {time:?}");
+    }
+}
 
 /// Two servers read a row and write what they made of it, many times at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -284,13 +342,19 @@ async fn a_connection_that_died_idle_is_replaced() {
     let Some((_database, one, other)) = two_servers(COUNTER).await else {
         return;
     };
+    let mut waited = false;
     for pool in [one.pool(), one.writer()] {
         let died = session(pool).await;
         terminate(&other, died).await;
         // Longer than `PING_AFTER_IDLE`.
         tokio::time::sleep(Duration::from_millis(1100)).await;
-        assert_ne!(session(pool).await, died);
+        let (replaced, time) = measure(session(pool)).await;
+        assert_ne!(replaced, died);
+        waited |= time.connection_wait > time.query;
     }
+    // For a request, the ping and the new connection are a wait. They take longer than
+    // the one read, but a busy machine can stop either: one of the two times will do.
+    assert!(waited);
 }
 
 /// The writer's connection cut off in use fails that write, and the next one
