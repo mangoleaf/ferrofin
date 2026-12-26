@@ -82,31 +82,19 @@ async fn route_and_query_ids_bind_like_dotnet_guid_parse(
             "query {spelling:?}"
         );
     } else {
-        // A route id keeps axum's rejection (gl-1672).
-        assert_eq!(route_status, StatusCode::BAD_REQUEST, "route {spelling:?}");
-        assert!(
-            route_body.starts_with("Invalid URL: Cannot parse `userId` with value"),
-            "route {spelling:?}: {route_body}"
-        );
-        // A spelling `Uuid::parse_str` refuses too keeps, word for word, the
-        // body it had when ids were parsed that way.
-        if let Err(error) = Uuid::parse_str(spelling) {
+        // The model state's complaint (`/Items?userId=garbage` and
+        // `/Users/garbage` on 12.4).
+        for (from, status, body) in [
+            ("route", route_status, route_body),
+            ("query", query_status, query_body),
+        ] {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{from} {spelling:?}");
             assert_eq!(
-                route_body,
-                format!(
-                    "Invalid URL: Cannot parse `userId` with value `{spelling}`: \
-                     UUID parsing failed: {error}"
-                )
+                ferrofin_api::test_support::query_problem_errors(&body),
+                serde_json::json!({ "userId": [format!("The value '{spelling}' is not valid.")] }),
+                "{from} {spelling:?}"
             );
         }
-        // A query id is the model state's complaint (`/Items?userId=garbage`
-        // on 12.4).
-        assert_eq!(query_status, StatusCode::BAD_REQUEST, "query {spelling:?}");
-        assert_eq!(
-            ferrofin_api::test_support::query_problem_errors(&query_body),
-            serde_json::json!({ "userId": [format!("The value '{spelling}' is not valid.")] }),
-            "query {spelling:?}"
-        );
     }
 }
 
@@ -201,21 +189,22 @@ async fn send(router: &Router, method: &str, uri: &str) -> (StatusCode, String) 
     (status, String::from_utf8_lossy(&body).into_owned())
 }
 
-/// Whether the answer is the binder refusing parameter `name` sent as `value`:
-/// axum's path rejection (keyed by the router's own name for the segment,
-/// which can differ from the contract's), the query binder's problem document
-/// (keyed by the contract's name), or `parse_csv_uuids`' for an id list.
-fn refuses(name: &str, value: &str, (status, body): &(StatusCode, String)) -> bool {
-    let query = serde_json::from_str::<Value>(body).is_ok_and(|document| {
-        document["errors"][name]
-            == serde_json::json!([format!("The value '{value}' is not valid.")])
+/// Whether the answer is the binder refusing a parameter sent as `value`: its
+/// problem document, keyed by `name` for a query value and by the router's own
+/// name for a route segment, which can differ from the contract's; or
+/// `parse_csv_uuids`' for an id list.
+fn refuses(name: Option<&str>, value: &str, (status, body): &(StatusCode, String)) -> bool {
+    let complaint = serde_json::json!([format!("The value '{value}' is not valid.")]);
+    let bound = serde_json::from_str::<Value>(body).is_ok_and(|document| {
+        let errors = &document["errors"];
+        match name {
+            Some(name) => errors[name] == complaint,
+            None => errors
+                .as_object()
+                .is_some_and(|errors| errors.values().any(|error| *error == complaint)),
+        }
     });
-    let body = body.to_ascii_lowercase();
-    *status == StatusCode::BAD_REQUEST
-        && ((body.starts_with("invalid url: cannot parse `")
-            && body.contains(&format!("` with value `{}`", value.to_ascii_lowercase())))
-            || query
-            || body.contains("invalid id"))
+    *status == StatusCode::BAD_REQUEST && (bound || body.contains("invalid id"))
 }
 
 /// The routes, as `(METHOD, contract path)`, whose id is a `{name:guid}` route
@@ -281,13 +270,14 @@ async fn every_contract_guid_parameter_binds_like_dotnet_guid_parse() {
                 let p_answer = send(&router, &method, &probe(&accepted)).await;
                 let urn_answer = send(&router, &method, &probe(&refused)).await;
                 let no_route = (StatusCode::NOT_FOUND, String::new());
+                let key = is_query.then_some(name);
                 let (took, refused_urn) =
                     if GUID_CONSTRAINED_ROUTES.contains(&(method.as_str(), path)) {
                         (p_answer != no_route, urn_answer == no_route)
                     } else {
                         (
-                            !refuses(name, &accepted, &p_answer),
-                            refuses(name, &refused, &urn_answer),
+                            !refuses(key, &accepted, &p_answer),
+                            refuses(key, &refused, &urn_answer),
                         )
                     };
                 if is_query && took && !refused_urn {

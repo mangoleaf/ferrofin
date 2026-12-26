@@ -69,7 +69,7 @@ async fn create_key(
 ) -> Result<StatusCode, ApiError> {
     let app = match query.app.as_deref() {
         Some(app) if !app.is_empty() => app,
-        _ => return Err(ApiError::BadRequest("missing required 'app'".to_owned())),
+        _ => return Err(crate::query::missing_value("app").into()),
     };
     state.api_keys.create_api_key(app).await?;
     Ok(StatusCode::NO_CONTENT)

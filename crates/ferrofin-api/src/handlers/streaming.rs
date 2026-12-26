@@ -17,6 +17,7 @@ use axum::response::Response;
 use chrono::{DateTime, Utc};
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_model::entities::VideoType;
+use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::filesystem::OpenedFile;
 use ferrofin_traits::media_encoding::HlsStreamRequest;
 use ferrofin_traits::options::AuthorizationInfo;
@@ -100,7 +101,7 @@ pub(crate) async fn require_streamable_item(
     let client = state.client_address_of(extensions, headers);
     user_authorization(auth, client, state, true).await?;
     if matches!(row_access(state, item_id, user).await?, RowAccess::Hidden) {
-        return Err(ApiError::NotFound(format!("item {item_id}")));
+        return Err(ServiceError::not_found(format!("item {item_id}")).into());
     }
     // `GetStaticMediaSources(item, …, user)` keeps a hidden version out of
     // `PlaybackInfo`; the stream routes pick by id from the userless list. An id
@@ -110,7 +111,7 @@ pub(crate) async fn require_streamable_item(
         .filter(|version| *version != item_id)
         && matches!(row_access(state, version, user).await?, RowAccess::Hidden)
     {
-        return Err(ApiError::NotFound(format!("media source {version}")));
+        return Err(ServiceError::not_found(format!("media source {version}")).into());
     }
     Ok(())
 }
@@ -185,7 +186,7 @@ pub(crate) async fn static_source(
         (Some(path), Some(protocol)) if !path.is_empty() => (path, protocol),
         _ => (
             source.path.ok_or_else(|| {
-                ApiError::NotFound(format!("no direct stream for item {item_id}"))
+                ServiceError::not_found(format!("no direct stream for item {item_id}"))
             })?,
             source.protocol,
         ),
@@ -434,7 +435,7 @@ async fn serve_remote_static(
     let body = Body::from_stream(response.bytes_stream());
     builder
         .body(body)
-        .map_err(|error| ApiError::BadRequest(error.to_string()))
+        .map_err(|error| ServiceError::invalid_input(error.to_string()).into())
 }
 
 /// Serves the file at `path` for `request` **with range processing disabled**.
@@ -505,7 +506,7 @@ pub(crate) async fn physical_file_path(path: String) -> Result<String, ApiError>
     };
     if is_dir {
         // A static message: the body must not carry the on-disk path.
-        return Err(ApiError::NotFound("not a file".to_owned()));
+        return Err(ServiceError::not_found("not a file").into());
     }
     Ok(target.unwrap_or(path))
 }
@@ -741,7 +742,7 @@ pub(crate) fn opened_file_response(
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CONTENT_LENGTH, length)
         .body(Body::from_stream(chunks))
-        .map_err(|error| ApiError::BadRequest(error.to_string()))
+        .map_err(|error| ServiceError::invalid_input(error.to_string()).into())
 }
 
 /// `FileResultExecutorBase.GetPreconditionState` for a `PhysicalFile`, which
@@ -842,7 +843,7 @@ pub(crate) async fn serve_growing_transcode(
     }
     let file = tokio::fs::File::open(path)
         .await
-        .map_err(|error| ApiError::NotFound(error.to_string()))?;
+        .map_err(|error| ServiceError::not_found(error.to_string()))?;
     let body = Body::from_stream(futures_util::stream::unfold(
         (file, completion, false),
         |(mut file, completion, failed)| async move {

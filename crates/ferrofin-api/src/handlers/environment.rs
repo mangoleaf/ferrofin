@@ -81,7 +81,7 @@ async fn get_directory_contents(
     let path = query
         .path
         .filter(|p| !p.trim().is_empty())
-        .ok_or_else(|| ApiError::BadRequest("missing required 'path'".to_owned()))?;
+        .ok_or_else(|| crate::query::missing_value("path"))?;
 
     // Guard against a bare UNC-root path (`\\x`) as the C# does.
     if path.starts_with(UNC_START_PREFIX) && path.rfind(UNC_SEPARATOR) == Some(1) {
@@ -246,7 +246,7 @@ async fn get_parent_path(
     let path = query
         .path
         .filter(|p| !p.is_empty())
-        .ok_or_else(|| ApiError::BadRequest("missing required 'path'".to_owned()))?;
+        .ok_or_else(|| crate::query::missing_value("path"))?;
 
     let mut parent = get_directory_name(&path, PathRules::HOST);
     if parent.as_deref().is_none_or(str::is_empty)

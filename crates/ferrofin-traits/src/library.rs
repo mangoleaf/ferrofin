@@ -496,16 +496,6 @@ pub trait LibraryManager: Send + Sync {
             .collect())
     }
 
-    /// Whether an item with `id` exists.
-    ///
-    /// Semantically `get_item_by_id(id).is_some()` — which is the default — but
-    /// the concrete manager answers it with an existence probe rather than
-    /// decoding the whole row, so the "item must exist" `404` gate on the image
-    /// routes does not pay for a full `BaseItems` read it then discards.
-    async fn item_exists(&self, id: Uuid) -> Result<bool, ServiceError> {
-        Ok(self.get_item_by_id(id).await?.is_some())
-    }
-
     /// Gets the image rows attached to an item.
     ///
     /// Port of the `BaseItem.ImageInfos` accessor the image controllers read
@@ -1813,13 +1803,13 @@ pub struct PolicyGuardState {
 #[must_use]
 pub fn policy_update_refusal(state: PolicyGuardState, policy: &UserPolicy) -> Option<&'static str> {
     if !policy.is_administrator && state.was_administrator && state.administrators == 1 {
-        return Some("there must be at least one user in the system with administrative access");
+        return Some("There must be at least one user in the system with administrative access.");
     }
     if policy.is_disabled && state.was_administrator {
-        return Some("administrators cannot be disabled");
+        return Some("Administrators cannot be disabled.");
     }
     if policy.is_disabled && !state.was_disabled && state.enabled_users == 1 {
-        return Some("there must be at least one enabled user in the system");
+        return Some("There must be at least one enabled user in the system.");
     }
     None
 }
@@ -4033,7 +4023,7 @@ mod tests {
             super::policy_update_refusal(guard_state(true, false, 1, 3), &policy(false, false));
         assert_eq!(
             refusal,
-            Some("there must be at least one user in the system with administrative access")
+            Some("There must be at least one user in the system with administrative access.")
         );
         assert_eq!(
             super::policy_update_refusal(guard_state(true, false, 2, 3), &policy(false, false)),
@@ -4057,7 +4047,7 @@ mod tests {
                     guard_state(true, false, 2, 3),
                     &policy(new_admin, true)
                 ),
-                Some("administrators cannot be disabled"),
+                Some("Administrators cannot be disabled."),
                 "new IsAdministrator {new_admin}"
             );
         }
@@ -4072,7 +4062,7 @@ mod tests {
     fn the_last_enabled_user_cannot_be_disabled() {
         assert_eq!(
             super::policy_update_refusal(guard_state(false, false, 1, 1), &policy(false, true)),
-            Some("there must be at least one enabled user in the system")
+            Some("There must be at least one enabled user in the system.")
         );
         assert_eq!(
             super::policy_update_refusal(guard_state(false, false, 1, 2), &policy(false, true)),

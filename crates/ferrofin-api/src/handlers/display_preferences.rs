@@ -158,7 +158,7 @@ async fn get_display_preferences(
     let client = params
         .client
         .filter(|c| !c.is_empty())
-        .ok_or_else(|| ApiError::BadRequest("missing required 'client'".to_owned()))?;
+        .ok_or_else(|| crate::query::missing_value("client"))?;
     let item_id = resolve_item_id(&display_preferences_id);
 
     // The three reads are independent (each keyed by user, item and client),
@@ -272,7 +272,7 @@ async fn update_display_preferences(
     let client = params
         .client
         .filter(|c| !c.is_empty())
-        .ok_or_else(|| ApiError::BadRequest("missing required 'client'".to_owned()))?;
+        .ok_or_else(|| crate::query::missing_value("client"))?;
     let item_id = resolve_item_id(&display_preferences_id);
 
     let mut prefs: DisplayPreferencesEntity = state
@@ -291,8 +291,11 @@ async fn update_display_preferences(
     // else `Stable`. `Enum.Parse` keeps an unnamed integer, and throws
     // `ArgumentException` (a 400) for anything it cannot read.
     prefs.chromecast_version = match take_pref(&mut dto.custom_prefs, "chromecastVersion") {
-        Some(v) if !v.is_empty() => enum_try_parse(&v, ChromecastVersion::ALL)
-            .ok_or_else(|| ApiError::BadRequest(format!("Requested value '{v}' was not found.")))?,
+        Some(v) if !v.is_empty() => {
+            enum_try_parse(&v, ChromecastVersion::ALL).ok_or_else(|| {
+                ServiceError::invalid_input(format!("Requested value '{v}' was not found."))
+            })?
+        }
         _ => 0,
     };
     prefs.enable_next_video_info_overlay =

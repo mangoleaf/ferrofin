@@ -35,6 +35,7 @@ use crate::error::ApiError;
 use crate::extract::{JsonBody, JsonValueBody, RequiredRouteString, RouteParameter};
 use crate::handlers::branding::strip_login_buttons;
 use crate::state::AppState;
+use ferrofin_traits::error::ServiceError;
 
 /// The on-disk file backing a persisted named configuration, or `None` when
 /// `key` is not one Ferrofin stores in a file.
@@ -201,9 +202,9 @@ async fn get_named_configuration(
         return encoding_response(&state.config.get_encoding_options().await?).map(Json);
     }
     let Some(mut value) = state.config.get_named_configuration(&key).await? else {
-        return Err(ApiError::NotFound(format!(
-            "Configuration with key {key} not found."
-        )));
+        return Err(
+            ServiceError::not_found(format!("Configuration with key {key} not found.")).into(),
+        );
     };
     // `livetv` merges the persisted scalars (recording paths, padding) with the
     // canonical tuner/provider rows the Live TV manager keeps in SQLite — the
@@ -384,9 +385,9 @@ fn encoding_response(
     .iter()
     .any(|value| !value.is_finite())
     {
-        return Err(ApiError::BadRequest(
-            "Non-finite numbers cannot be written as JSON.".into(),
-        ));
+        return Err(
+            ServiceError::invalid_input("Non-finite numbers cannot be written as JSON.").into(),
+        );
     }
     serde_json::to_value(options).map_err(|error| configuration_error(&error))
 }
@@ -478,7 +479,7 @@ pub(crate) async fn save_named_configuration(
 ) -> Result<(), ApiError> {
     use ferrofin_traits::error::ServiceError;
     let path = named_config_file(&state, &key)
-        .ok_or_else(|| ApiError::BadRequest("invalid configuration key".to_owned()))?;
+        .ok_or_else(|| ServiceError::invalid_input("invalid configuration key"))?;
     let save = state.configuration_write_lock.lock().await;
     // Parse everything needed by the live consumer before replacing the file.
     let network = if key.eq_ignore_ascii_case("network") {

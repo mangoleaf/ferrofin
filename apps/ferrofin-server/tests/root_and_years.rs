@@ -101,7 +101,9 @@ async fn body_json(response: axum::response::Response) -> serde_json::Value {
     if bytes.is_empty() {
         return serde_json::Value::Null;
     }
-    serde_json::from_slice(&bytes).expect("valid JSON body")
+    // A refusal Jellyfin throws answers plain text.
+    serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).into_owned().into())
 }
 
 /// Sends `method uri` with the session token; returns status + JSON body.

@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use axum::body::{Body, HttpBody};
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::request::Parts;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -34,8 +34,8 @@ use futures_util::StreamExt;
 use uuid::Uuid;
 
 use crate::auth::RequireAuth;
-use crate::error::ApiError;
-use crate::extract::{DotnetGuid, JsonBody, Query};
+use crate::error::{ApiError, ProblemStatus};
+use crate::extract::{DotnetGuid, JsonBody, Path, ProblemDetails, Query};
 use crate::handlers::items::{
     effective_user_id, require_visible_item, resolve_user_opt, user_uuid,
 };
@@ -388,7 +388,7 @@ async fn playback_info(
         .get_item_by_id_for_user(item_id, user.as_deref())
         .await?;
     if item.is_none() {
-        return Err(ApiError::NotFound(format!("item {item_id}")));
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
     }
     let resolved_user_id = match &user {
         Some(user) => user_uuid(user)?,
@@ -573,7 +573,7 @@ async fn open_media_source(
             .library
             .get_item_by_id(request.item_id)
             .await?
-            .ok_or_else(|| ApiError::NotFound(format!("item {}", request.item_id)))?;
+            .ok_or_else(|| ServiceError::not_found(format!("item {}", request.item_id)))?;
         let user = resolve_user_opt(state, auth, Some(request.user_id)).await?;
         let negotiation = PlaybackRequest {
             user_id: Some(request.user_id),
@@ -850,9 +850,9 @@ async fn playback_policy(
     // initial visibility lookup allowed a userless/API-key request.
     let user = user.ok_or_else(|| {
         if resolved_user_id.is_nil() {
-            ApiError::BadRequest("Guid can't be empty".to_owned())
+            ServiceError::invalid_input("Guid can't be empty")
         } else {
-            ApiError::NotFound(format!("user {resolved_user_id}"))
+            ServiceError::not_found(format!("user {resolved_user_id}"))
         }
     })?;
     if resolved_user_id == auth.user_id()
@@ -863,7 +863,7 @@ async fn playback_policy(
     crate::handlers::users::user_policy(state, user)
         .await?
         .map(std::sync::Arc::new)
-        .ok_or_else(|| ApiError::Forbidden("user policy required".to_owned()))
+        .ok_or_else(|| ServiceError::Forbidden("user policy required".to_owned()).into())
 }
 
 /// MediaInfoHelper.GetMaxBitrate: a positive user override replaces the server
@@ -980,7 +980,7 @@ fn optimal_stream(
     };
     stream.map_err(|error| {
         if error.is_invalid_argument() {
-            ApiError::BadRequest(error.to_string())
+            ServiceError::invalid_input(error.to_string()).into()
         } else {
             ServiceError::backend(error.to_string()).into()
         }
@@ -1767,9 +1767,11 @@ async fn get_bitrate_test(
 ) -> Result<Response, ApiError> {
     let size = query.size.unwrap_or(DEFAULT_BITRATE_TEST_SIZE);
     if size == 0 || size > MAX_BITRATE_TEST_SIZE {
-        return Err(ApiError::BadRequest(format!(
-            "size must be between 1 and {MAX_BITRATE_TEST_SIZE}"
-        )));
+        return Err(ProblemDetails::member_validation(
+            "size",
+            format!("The requested size must be greater than or equal to 1 and less than or equal to {MAX_BITRATE_TEST_SIZE}"),
+        )
+        .into());
     }
     let mut body = vec![0_u8; size];
     rand::fill(&mut body[..]);

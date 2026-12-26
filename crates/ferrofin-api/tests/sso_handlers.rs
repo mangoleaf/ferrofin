@@ -751,10 +751,7 @@ async fn a_refused_setting_is_a_bad_request_naming_it() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        json(&body)["error"],
-        "invalid input: the provider name is required"
-    );
+    assert_eq!(json(&body), "the provider name is required");
     assert!(fake.tested().is_empty(), "a refused provider is not tested");
 }
 
@@ -1703,7 +1700,7 @@ async fn an_admin_lists_adds_and_removes_any_link() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert!(
-        json(&body)["error"]
+        json(&body)
             .as_str()
             .is_some_and(|e| e.contains("remove that link first"))
     );

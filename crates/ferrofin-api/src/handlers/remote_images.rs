@@ -12,7 +12,7 @@
 //!
 //! [`ProviderManager`]: ferrofin_traits::providers::ProviderManager
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -20,11 +20,12 @@ use ferrofin_model::entities::ImageType;
 use ferrofin_model::providers::{
     ImageProviderInfo, RemoteImageInfo, RemoteImageQuery, RemoteImageResult,
 };
+use ferrofin_traits::error::ServiceError;
 use uuid::Uuid;
 
 use crate::auth::{RequireAdmin, RequireAuth};
-use crate::error::ApiError;
-use crate::extract::{DotnetGuid, Query};
+use crate::error::{ApiError, ProblemStatus};
+use crate::extract::{DotnetGuid, Path, Query};
 use crate::state::AppState;
 
 /// Query parameters for `GET /Items/{itemId}/RemoteImages`.
@@ -182,7 +183,7 @@ async fn download_remote_image(
     require_item(&state, item_id, &auth).await?;
     let url = query
         .image_url
-        .ok_or_else(|| ApiError::BadRequest("imageUrl is required".to_owned()))?;
+        .ok_or_else(|| ServiceError::invalid_input("imageUrl is required"))?;
 
     state
         .providers
@@ -201,7 +202,7 @@ async fn require_item(
         .library
         .get_item_by_id_for_user(item_id, auth.user.as_deref())
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("item {item_id}")))?;
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
     Ok(())
 }
 

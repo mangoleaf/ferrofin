@@ -581,6 +581,10 @@ async fn create_user(
         .unwrap();
     let response = router.clone().oneshot(request).await.unwrap();
     let status = response.status();
+    if status != StatusCode::OK {
+        let body = String::from_utf8(body_bytes(response).await).expect("text body");
+        return (status, body.into());
+    }
     (status, body_json(response).await)
 }
 
@@ -609,13 +613,7 @@ async fn usernames_are_keyed_invariant_uppercase_and_legacy_auth_is_off() {
     for variant in ["MÜNCHEN", "München", "mÜnchen"] {
         let (status, body) = create_user(&router, &auth_header, variant).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{variant}: {body}");
-        // The body is Jellyfin's ArgumentException text (behind the API's
-        // "invalid input" status prefix), not a unique-constraint message.
-        let error = body["error"].as_str().unwrap_or_default();
-        assert!(
-            error.ends_with(&format!("A user with the name '{variant}' already exists.")),
-            "{variant}: {error}"
-        );
+        assert_eq!(body, "Error processing request.");
     }
     // The stored key is the invariant uppercase, and by-name lookup — what
     // `AuthenticateByName` re-finds the user with — matches it under any casing.

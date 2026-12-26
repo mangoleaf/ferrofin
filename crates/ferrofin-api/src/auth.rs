@@ -36,6 +36,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, Request, header};
 use axum::middleware::Next;
 use axum::response::Response;
+use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::net::RequestContext;
 use ferrofin_traits::options::AuthorizationInfo;
 
@@ -174,9 +175,21 @@ async fn authenticated_info(
         parts.uri.query(),
         Some(state.client_address(parts).to_string()),
     );
-    let info = state.auth_service().authenticate(&ctx).await?;
+    // `CustomAuthenticationHandler` fails for a `SecurityException` as for an
+    // `AuthenticationException`: the challenge either way.
+    let info = state
+        .auth_service()
+        .authenticate(&ctx)
+        .await
+        .map_err(|error| match error {
+            ServiceError::Unauthorized(_) | ServiceError::Forbidden(_) => {
+                tracing::debug!(%error, "credentials refused");
+                ApiError::Unauthenticated("invalid credentials")
+            }
+            error => error.into(),
+        })?;
     if !info.is_authenticated {
-        return Err(ApiError::Unauthorized("invalid credentials".to_owned()));
+        return Err(ApiError::Unauthenticated("invalid credentials"));
     }
     Ok(info)
 }
@@ -228,7 +241,7 @@ pub(crate) async fn user_authorization(
     validate_schedule: bool,
 ) -> Result<std::sync::Arc<ferrofin_model::users::UserPolicy>, ApiError> {
     if info.user_id().is_nil() {
-        return Err(ApiError::Forbidden("user identity required".to_owned()));
+        return Err(ApiError::Denied("user identity required"));
     }
     let policy = match (&info.user_policy, &info.user) {
         (Some(policy), _) => Some(std::sync::Arc::clone(policy)),
@@ -237,22 +250,20 @@ pub(crate) async fn user_authorization(
             .map(std::sync::Arc::new),
         (None, None) => None,
     }
-    .ok_or_else(|| ApiError::Forbidden("user policy required".to_owned()))?;
+    .ok_or_else(|| ApiError::Denied("user policy required"))?;
     if policy.is_disabled {
-        return Err(ApiError::Unauthorized("account disabled".to_owned()));
+        return Err(ApiError::Unauthenticated("account disabled"));
     }
     if !state.is_in_local_network(client) && !policy.enable_remote_access {
-        return Err(ApiError::Forbidden(
-            "remote access is not permitted for this user".to_owned(),
+        return Err(ApiError::Denied(
+            "remote access is not permitted for this user",
         ));
     }
     if !policy.is_administrator
         && validate_schedule
         && !parental_schedule_allows(&policy.access_schedules, chrono::Local::now())
     {
-        return Err(ApiError::Forbidden(
-            "outside this user's access schedule".to_owned(),
-        ));
+        return Err(ApiError::Denied("outside this user's access schedule"));
     }
     Ok(policy)
 }
@@ -336,9 +347,7 @@ impl FromRequestParts<AppState> for RequireAdmin {
         if is_administrator_identity(state, &info).await? {
             return Ok(Self(info));
         }
-        Err(ApiError::Forbidden(
-            "administrator access required".to_owned(),
-        ))
+        Err(ApiError::Denied("administrator access required"))
     }
 }
 
@@ -522,7 +531,7 @@ async fn require_user_permission(
         .user_policy
         .as_deref()
         .cloned()
-        .ok_or_else(|| ApiError::Forbidden("user permission required".to_owned()))?;
+        .ok_or_else(|| ApiError::Denied("user permission required"))?;
     if policy.is_administrator {
         return Ok((info, Some(policy)));
     }
@@ -530,7 +539,7 @@ async fn require_user_permission(
     if permission(&policy) {
         return Ok((info, Some(policy)));
     }
-    Err(ApiError::Forbidden("user permission required".to_owned()))
+    Err(ApiError::Denied("user permission required"))
 }
 
 /// Whether `now` falls inside any of `schedules`, or there are none — C#

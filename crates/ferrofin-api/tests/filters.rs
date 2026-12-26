@@ -1178,17 +1178,7 @@ async fn items_filters_refuses_an_unknown_parent() {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{unknown}");
-        // `GetItemById` throws "Guid can't be empty" for the zero id.
-        let message = if unknown.is_nil() {
-            "Guid can't be empty"
-        } else {
-            "Invalid parent id"
-        };
-        assert!(
-            String::from_utf8_lossy(&body).contains(message),
-            "{}",
-            String::from_utf8_lossy(&body)
-        );
+        assert_eq!(body, *b"Error processing request.");
         assert!(
             library.last_legacy_query.lock().expect("lock").is_none(),
             "{unknown}: nothing is aggregated for an unknown parent"

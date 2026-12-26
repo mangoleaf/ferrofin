@@ -20,7 +20,7 @@
 //!   report's kill go to the same runtime (`PingTranscodingJob`,
 //!   `KillTranscodingJobs`) before the report reaches the `SessionManager`.
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Json, Router};
@@ -31,8 +31,8 @@ use ferrofin_model::session::{
 use uuid::Uuid;
 
 use crate::auth::RequireAuth;
-use crate::error::ApiError;
-use crate::extract::{DotnetGuid, JsonBody, Query};
+use crate::error::{ApiError, ProblemStatus};
+use crate::extract::{DotnetGuid, JsonBody, Path, Query};
 use crate::handlers::items::{resolve_user, user_uuid};
 use crate::handlers::session_ctx::{current_session_id, user_session};
 use crate::state::AppState;
@@ -597,7 +597,7 @@ async fn assert_item_exists(
         .library
         .get_item_by_id_for_user(item_id, Some(user))
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("item {item_id}")))?;
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
     Ok(())
 }
 
@@ -632,7 +632,7 @@ async fn update_played_status(
             .users
             .get_user_by_id(guest.user_id)
             .await?
-            .ok_or_else(|| ApiError::NotFound(format!("user {}", guest.user_id)))?;
+            .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
         mark(guest.user_id).await?;
     }
     Ok(dto)

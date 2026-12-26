@@ -24,7 +24,6 @@ use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Router, extract::State};
 
-use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::merge_versions::MergeVersionsManager;
 
 use crate::auth::RequireAdmin;
@@ -34,10 +33,9 @@ use crate::state::AppState;
 /// Resolves the wired Merge Versions service, or the `404` an absent plugin
 /// controller produces.
 fn service(state: &AppState) -> Result<Arc<dyn MergeVersionsManager>, ApiError> {
-    state
-        .merge_versions
-        .clone()
-        .ok_or_else(|| ServiceError::not_found("the Merge Versions plugin is not available").into())
+    state.merge_versions.clone().ok_or(ApiError::NoRoute(
+        "the Merge Versions plugin is not available",
+    ))
 }
 
 /// `POST /MergeVersions/MergeMovies` — merge every duplicate movie version.
@@ -59,7 +57,10 @@ async fn merge_movies(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
 ) -> Result<StatusCode, ApiError> {
-    service(&state)?.merge_movies(None).await?;
+    service(&state)?
+        .merge_movies(None)
+        .await
+        .map_err(ApiError::plugin_gone)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -82,7 +83,10 @@ async fn split_movies(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
 ) -> Result<StatusCode, ApiError> {
-    service(&state)?.split_movies(None).await?;
+    service(&state)?
+        .split_movies(None)
+        .await
+        .map_err(ApiError::plugin_gone)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -105,7 +109,10 @@ async fn merge_episodes(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
 ) -> Result<StatusCode, ApiError> {
-    service(&state)?.merge_episodes(None).await?;
+    service(&state)?
+        .merge_episodes(None)
+        .await
+        .map_err(ApiError::plugin_gone)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -128,7 +135,10 @@ async fn split_episodes(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
 ) -> Result<StatusCode, ApiError> {
-    service(&state)?.split_episodes(None).await?;
+    service(&state)?
+        .split_episodes(None)
+        .await
+        .map_err(ApiError::plugin_gone)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

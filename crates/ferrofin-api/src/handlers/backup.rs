@@ -25,8 +25,9 @@ use ferrofin_traits::error::ServiceError;
 use serde::Deserialize;
 
 use crate::auth::RequireAdmin;
-use crate::error::ApiError;
-use crate::extract::{JsonBody, Query};
+use crate::error::{ApiError, ProblemStatus};
+use crate::extract::{JsonBody, ProblemDetails, Query, RequiredString, body_parameter};
+use crate::query::{collection_values, missing_value};
 use crate::state::AppState;
 
 /// The `POST /Backup/Restore` body. Port of `BackupRestoreRequestDto`.
@@ -35,7 +36,7 @@ use crate::state::AppState;
 struct BackupRestoreRequest {
     /// The archive file name (must be present in the backups directory).
     #[serde(default)]
-    archive_file_name: Option<String>,
+    archive_file_name: RequiredString,
 }
 
 /// The backup service, or a `500` on a state the host wired none into.
@@ -47,11 +48,15 @@ fn backups(state: &AppState) -> Result<&dyn BackupService, ApiError> {
 }
 
 /// Answers a [`BackupError`]: a create already running is the contract's
-/// `503`, an archive the engine cannot restore a `400` with the reason.
+/// `503`, an archive the engine cannot restore a `400` with the reason
+/// (Ferrofin's own refusal), and a file that is not there `NotFound()`.
 fn api_error(error: BackupError) -> ApiError {
     match error {
         BackupError::InProgress => ApiError::ServiceUnavailable(error.to_string()),
         BackupError::Unrestorable(reason) => ApiError::BadRequest(reason),
+        BackupError::Service(ServiceError::NotFound(_)) => {
+            ApiError::Problem(ProblemStatus::NotFound)
+        }
         BackupError::Service(error) => error.into(),
     }
 }
@@ -106,10 +111,19 @@ async fn get_backup_manifest(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
     Query(query): Query<ManifestQuery>,
+    Query(pairs): Query<Vec<(String, String)>>,
 ) -> Result<Response, ApiError> {
-    let path = query
-        .path
-        .ok_or_else(|| ApiError::BadRequest("missing 'path'".to_owned()))?;
+    let path = query.path.ok_or_else(|| {
+        // `[BindRequired]` words an absent value its own way.
+        if collection_values(&pairs, "path").is_empty() {
+            ProblemDetails::member_validation(
+                "path",
+                "A value for the 'path' parameter or property was not provided.",
+            )
+        } else {
+            missing_value("path")
+        }
+    })?;
     let manifest = backups(&state)?
         .get_backup_manifest(&path)
         .await
@@ -163,13 +177,20 @@ async fn create_backup(
 async fn restore_backup(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
+    method: axum::http::Method,
+    route: Option<axum::extract::MatchedPath>,
     JsonBody(body): JsonBody<BackupRestoreRequest>,
 ) -> Result<StatusCode, ApiError> {
     // An empty name is upstream's `GetFullPath("")` `ArgumentException`, a 400.
     let requested = body
         .archive_file_name
+        .sent(
+            "MediaBrowser.Controller.SystemBackupService.BackupRestoreRequestDto",
+            "ArchiveFileName",
+            || body_parameter(&method, route.as_ref()),
+        )?
         .filter(|n| !n.is_empty())
-        .ok_or_else(|| ApiError::BadRequest("missing 'ArchiveFileName'".to_owned()))?;
+        .ok_or_else(|| ServiceError::invalid_input("missing 'ArchiveFileName'"))?;
     backups(&state)?
         .schedule_restore(&requested)
         .await
@@ -289,6 +310,9 @@ mod tests {
     /// another create running.
     struct FakeBackups;
 
+    /// `NotFound()`'s answer, without its `traceId`.
+    const NOT_FOUND: &str = r#"{"type":"https://tools.ietf.org/html/rfc9110#section-15.5.5","title":"Not Found","status":404}"#;
+
     /// The not-found answer for `name`, as the service gives it.
     fn missing<T>(name: &str) -> Result<T, BackupError> {
         Err(ServiceError::not_found(format!("backup {name}")).into())
@@ -358,7 +382,7 @@ mod tests {
                 "/Backup/Manifest?path=a/../nope.zip",
                 None,
                 404,
-                r#"{"error":"not found: backup a/../nope.zip"}"#.to_owned(),
+                NOT_FOUND.to_owned(),
             ),
             (
                 "POST",
@@ -372,7 +396,7 @@ mod tests {
                 "/Backup/Create",
                 Some(r#"{"Metadata":true}"#),
                 503,
-                r#"{"error":"internal server error"}"#.to_owned(),
+                format!("\"{}\"", BackupError::InProgress),
             ),
             (
                 "POST",
@@ -386,19 +410,22 @@ mod tests {
                 "/Backup/Restore",
                 Some(r#"{"ArchiveFileName":"foreign.zip"}"#),
                 400,
-                r#"{"error":"bad request: backup foreign.zip is not a Ferrofin 1.0.0 archive"}"#
-                    .to_owned(),
+                r#""backup foreign.zip is not a Ferrofin 1.0.0 archive""#.to_owned(),
             ),
             (
                 "POST",
                 "/Backup/Restore",
                 Some(r#"{"ArchiveFileName":"nope.zip"}"#),
                 404,
-                r#"{"error":"not found: backup nope.zip"}"#.to_owned(),
+                NOT_FOUND.to_owned(),
             ),
         ] {
             let state = elevated_fake_state().with_backup(Arc::new(FakeBackups));
             let (got, text) = send(state, method, uri, body).await;
+            let text = match text.split_once(r#","traceId":""#) {
+                Some((document, _)) => format!("{document}}}"),
+                None => text,
+            };
             assert_eq!((got, text), (status, answer), "{method} {uri} {body:?}");
         }
     }

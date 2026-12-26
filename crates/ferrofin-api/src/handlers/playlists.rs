@@ -28,7 +28,7 @@
 //! `404` (the C# `GetPlaylistForUser` null). Playlists predating owner tracking
 //! grant owner-equivalent access to every caller (back-compat).
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -48,7 +48,7 @@ use uuid::Uuid;
 use crate::auth::RequireAuth;
 use crate::error::{ApiError, ProblemStatus};
 use crate::extract::{
-    DotnetGuid, JsonBody, ProblemDetails, Query, RequiredRouteString, RouteParameter,
+    DotnetGuid, JsonBody, Path, ProblemDetails, Query, RequiredRouteString, RouteParameter,
     blank_route_values,
 };
 use crate::handlers::items::effective_user_id;
@@ -56,13 +56,22 @@ use crate::handlers::query_parse::{parse_csv_strings, parse_csv_uuids};
 use crate::state::AppState;
 
 /// Gates an edit action: owner or a `CanEdit` share passes, anything else is the
+/// `NotFound("Playlist not found")`, the actions' answer for an id that names
+/// no playlist the caller may see.
+fn not_found(error: ServiceError) -> ApiError {
+    match error {
+        ServiceError::NotFound(_) => ApiError::NotFound("Playlist not found".to_owned()),
+        error => error.into(),
+    }
+}
+
 /// C# `Forbid()` → `403`.
 fn require_edit(access: PlaylistAccess) -> Result<PlaylistAccess, ApiError> {
     if access.level.can_edit() {
         Ok(access)
     } else {
-        Err(ApiError::Forbidden(
-            "playlist edit requires the owner or a CanEdit share".to_owned(),
+        Err(ApiError::Denied(
+            "playlist edit requires the owner or a CanEdit share",
         ))
     }
 }
@@ -168,7 +177,8 @@ async fn get_playlist(
     let access = state
         .playlists
         .get_playlist_access(playlist_id, user_id)
-        .await?;
+        .await
+        .map_err(not_found)?;
     // `GetManageableItems().Select(t => t.Item2.Id)`: the ids alone, no row.
     let item_ids = state.playlists.get_playlist_item_ids(playlist_id).await?;
     Ok(Json(PlaylistDto {
@@ -205,7 +215,8 @@ async fn update_playlist(
         state
             .playlists
             .get_playlist_access(playlist_id, calling_user_id)
-            .await?,
+            .await
+            .map_err(not_found)?,
     )?;
     let request = PlaylistUpdateRequest {
         id: playlist_id,
@@ -287,7 +298,8 @@ async fn get_playlist_items(
     let mut members = state
         .playlists
         .get_playlist_items(playlist_id, calling_user_id)
-        .await?;
+        .await
+        .map_err(not_found)?;
     // `GetManageableItems().Where(i => i.Item2.IsVisible(user))`: a member
     // the caller may not see is out of the page and the count, checked on the
     // rows just read, once per distinct member. Divergence (gl-1092): the
@@ -411,7 +423,8 @@ async fn add_item_to_playlist(
         state
             .playlists
             .get_playlist_access(playlist_id, user_id)
-            .await?,
+            .await
+            .map_err(not_found)?,
     )?;
     let ids = parse_csv_uuids(query.ids.as_deref())?;
     state
@@ -470,7 +483,8 @@ async fn remove_item_from_playlist(
             state
                 .playlists
                 .get_playlist_access(playlist_id, calling_user_id)
-                .await?,
+                .await
+                .map_err(not_found)?,
         )?;
     }
     let entry_ids = parse_csv_strings(query.entry_ids.as_deref());
@@ -519,7 +533,7 @@ async fn move_item(
 ) -> Result<Response, ApiError> {
     let values: Vec<&str> = raw.iter().map(|(_, value)| value).collect();
     let [playlist_id, item_id, new_index] = values.as_slice() else {
-        return Err(ApiError::BadRequest("missing path parameters".to_owned()));
+        return Err(ServiceError::invalid_input("missing path parameters").into());
     };
     if let Some(rejection) =
         blank_route_values([("playlistId", *playlist_id), ("itemId", *item_id)])
@@ -530,12 +544,13 @@ async fn move_item(
     let calling_user_id = auth.user_id();
     // `Guid.Parse(playlistId)` here, and `new Guid(playlistId)` in `MoveItemAsync`.
     let playlist_uuid = DotnetGuid::parse(playlist_id)
-        .map_err(|_| ApiError::BadRequest(format!("invalid id {playlist_id:?}")))?;
+        .ok_or_else(|| ServiceError::invalid_input(format!("invalid id {playlist_id:?}")))?;
     require_edit(
         state
             .playlists
             .get_playlist_access(playlist_uuid, calling_user_id)
-            .await?,
+            .await
+            .map_err(not_found)?,
     )?;
     state
         .playlists
@@ -573,11 +588,10 @@ async fn get_playlist_users(
     let access = state
         .playlists
         .get_playlist_access(playlist_id, auth.user_id())
-        .await?;
+        .await
+        .map_err(not_found)?;
     if access.level != PlaylistAccessLevel::Owner {
-        return Err(ApiError::Forbidden(
-            "only the playlist owner may list shares".to_owned(),
-        ));
+        return Err(ApiError::Denied("only the playlist owner may list shares"));
     }
     Ok(Json(
         state.playlists.get_playlist_shares(playlist_id).await?,
@@ -614,7 +628,8 @@ async fn get_playlist_user(
     let access = state
         .playlists
         .get_playlist_access(playlist_id, calling_user_id)
-        .await?;
+        .await
+        .map_err(not_found)?;
     // C# quirk, ported faithfully: the owner's early-return reports the *caller's*
     // permission regardless of which user was asked about.
     if access.level == PlaylistAccessLevel::Owner {
@@ -625,8 +640,8 @@ async fn get_playlist_user(
         .iter()
         .any(|s| s.can_edit && s.user_id == calling_user_id);
     if !caller_can_edit && user_id != calling_user_id {
-        return Err(ApiError::Forbidden(
-            "not permitted to view this user's playlist permission".to_owned(),
+        return Err(ApiError::Denied(
+            "not permitted to view this user's playlist permission",
         ));
     }
     shares
@@ -680,10 +695,11 @@ async fn update_playlist_user(
     let access = state
         .playlists
         .get_playlist_access(playlist_id, auth.user_id())
-        .await?;
+        .await
+        .map_err(not_found)?;
     if access.level != PlaylistAccessLevel::Owner {
-        return Err(ApiError::Forbidden(
-            "only the playlist owner may modify shares".to_owned(),
+        return Err(ApiError::Denied(
+            "only the playlist owner may modify shares",
         ));
     }
     let request = PlaylistUserUpdateRequest {
@@ -725,7 +741,8 @@ async fn remove_user_from_playlist(
         state
             .playlists
             .get_playlist_access(playlist_id, calling_user_id)
-            .await?,
+            .await
+            .map_err(not_found)?,
     )?;
     let share = state
         .playlists

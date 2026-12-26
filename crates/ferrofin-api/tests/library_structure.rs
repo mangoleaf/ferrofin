@@ -532,7 +532,7 @@ async fn update_library_options_by_name_and_missing_is_404() {
 
 /// `POST /Library/VirtualFolders/LibraryOptions` with `body`, returning the status
 /// and the JSON body.
-async fn post_options_body(router: &axum::Router, body: String) -> (StatusCode, serde_json::Value) {
+async fn post_options_body(router: &axum::Router, body: String) -> (StatusCode, String) {
     let res = router
         .clone()
         .oneshot(
@@ -547,7 +547,10 @@ async fn post_options_body(router: &axum::Router, body: String) -> (StatusCode, 
         .await
         .unwrap();
     let status = res.status();
-    (status, json_body(res).await)
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, String::from_utf8(body.to_vec()).unwrap())
 }
 
 /// A body without `LibraryOptions`, or with `"LibraryOptions": null`, is refused
@@ -581,11 +584,7 @@ async fn update_library_options_without_options_is_400_and_writes_nothing() {
     ] {
         let (status, error) = post_options_body(&router, body.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert_eq!(
-            error,
-            serde_json::json!({"error": "bad request: LibraryOptions must not be null"}),
-            "{body}"
-        );
+        assert_eq!(error, r#""LibraryOptions must not be null""#, "{body}");
         assert_eq!(
             folders(&router).await,
             before,
@@ -627,11 +626,7 @@ async fn update_library_options_without_an_id_is_400_and_writes_nothing() {
     ] {
         let (status, error) = post_options_body(&router, body.to_owned()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert_eq!(
-            error,
-            serde_json::json!({"error": "bad request: Guid can't be empty"}),
-            "{body}"
-        );
+        assert_eq!(error, "Error processing request.", "{body}");
         assert_eq!(folders(&router).await, before, "{body}");
     }
 }

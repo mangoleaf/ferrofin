@@ -105,10 +105,7 @@ async fn get_music_genre(
     //
     // `NotFound()` takes NO argument on either tree, so ASP.NET fills the body
     // from `ApiBehaviorOptions.ClientErrorMapping` — an RFC 9110
-    // `ProblemDetails`, not a message. `ApiError::Problem` is that body;
-    // `ApiError::NotFound` would have written Ferrofin's own `{"error": …}`
-    // shape, which is a real wire divergence the parity harness could not see
-    // while it discarded every non-200 body.
+    // `ProblemDetails`, not a message.
     let item = resolve_by_name_or_slug(&state, BaseItemKind::MusicGenre, &genre_name)
         .await?
         .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;

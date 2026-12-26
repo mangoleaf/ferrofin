@@ -22,13 +22,12 @@
 
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use ferrofin_model::tasks::{TaskInfo, TaskTriggerInfo};
 
 use crate::auth::RequireAdmin;
-use crate::error::ApiError;
+use crate::error::{ApiError, ProblemStatus};
 use crate::extract::{JsonSeqBody, Query, RequiredRouteString, RouteParameter};
 use crate::state::AppState;
 
@@ -107,7 +106,7 @@ async fn get_task(
         .tasks
         .get_task(&task_id)
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("scheduled task {task_id}")))?;
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
     Ok(Json(task))
 }
 
@@ -134,13 +133,11 @@ async fn start_task(
     RequireAdmin(_auth): RequireAdmin,
     RequiredRouteString(task_id, _): RequiredRouteString<TaskId>,
 ) -> Result<StatusCode, ApiError> {
-    // Mirror the C# 404-before-run: report a missing task as `404` rather than
-    // the registry's `NotFound`-mapped `404` from `start_task` (same status, but
-    // this keeps the "not found" wording aligned with `GetTask`).
-    if state.tasks.get_task(&task_id).await?.is_none() {
-        return Err(ApiError::NotFound(format!("scheduled task {task_id}")));
-    }
-    state.tasks.start_task(&task_id).await?;
+    state
+        .tasks
+        .start_task(&task_id)
+        .await
+        .map_err(ApiError::with_problem)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -165,7 +162,11 @@ async fn stop_task(
     RequireAdmin(_auth): RequireAdmin,
     RequiredRouteString(task_id, _): RequiredRouteString<TaskId>,
 ) -> Result<StatusCode, ApiError> {
-    state.tasks.cancel_task(&task_id).await?;
+    state
+        .tasks
+        .cancel_task(&task_id)
+        .await
+        .map_err(ApiError::with_problem)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -193,19 +194,15 @@ async fn update_task_triggers(
     RequireAdmin(_auth): RequireAdmin,
     RequiredRouteString(task_id, _): RequiredRouteString<TaskId>,
     JsonSeqBody(triggers): JsonSeqBody<Vec<Option<TaskTriggerInfo>>>,
-) -> Response {
+) -> Result<StatusCode, ApiError> {
     // The `Triggers` setter drops `null` entries ("bad user input").
     let triggers: Vec<TaskTriggerInfo> = triggers.into_iter().flatten().collect();
-    match state.tasks.update_triggers(&task_id, &triggers).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        // `NotFound()` is an action result, not a throw.
-        Err(error @ ferrofin_traits::error::ServiceError::NotFound(_)) => {
-            ApiError::from(error).into_response()
-        }
-        // `GetTrigger`'s `ArgumentException` and a failed `SaveTriggers` are
-        // throws, answered by `ExceptionMiddleware`.
-        Err(error) => ApiError::from(error).into_exception_response(),
-    }
+    state
+        .tasks
+        .update_triggers(&task_id, &triggers)
+        .await
+        .map_err(ApiError::with_problem)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Registers this controller's real routes onto `router`.

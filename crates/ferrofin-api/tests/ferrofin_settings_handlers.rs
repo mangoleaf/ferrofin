@@ -470,7 +470,7 @@ async fn a_refused_change_is_a_bad_request_that_quotes_no_value() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let body: serde_json::Value =
         serde_json::from_str(&body_string(resp).await).expect("json body");
-    let error = body["error"].as_str().expect("an error message");
+    let error = body.as_str().expect("an error message");
     assert!(error.contains("omdb_api_key"), "{error}");
     assert!(error.contains("FERROFIN_OMDB_KEY"), "{error}");
     assert!(!body.to_string().contains(SECRET), "{body}");

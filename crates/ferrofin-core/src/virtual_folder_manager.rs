@@ -1673,9 +1673,9 @@ impl FerrofinVirtualFolderManager {
             {
                 Ok(folder_path)
             }
-            _ => Err(ServiceError::not_found(format!(
-                "the media collection {name} does not exist"
-            ))),
+            _ => Err(ServiceError::not_found(
+                "The media collection does not exist.",
+            )),
         }
     }
 }
@@ -2099,7 +2099,7 @@ impl VirtualFolderManager for FerrofinVirtualFolderManager {
         // Both names are caller supplied: confine them to the root, the new one
         // first (`400`), then the current one (`404`), in upstream's order.
         let target = child_path(&self.root, new_name).ok_or_else(|| {
-            ServiceError::invalid_input("the new name is not a valid library name")
+            ServiceError::invalid_input("The new name is not a valid library name.")
         })?;
         let current = self.require_folder(name).await?;
 
@@ -2118,9 +2118,9 @@ impl VirtualFolderManager for FerrofinVirtualFolderManager {
             tokio::fs::try_exists(&target).await.unwrap_or(false)
         };
         if taken {
+            // Upstream's message has the folder's path; the answer carries this one.
             return Err(ServiceError::conflict(format!(
-                "the media library already exists at {}.",
-                target.display()
+                "The media library already exists at {new_name}."
             )));
         }
 
