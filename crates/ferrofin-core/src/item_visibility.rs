@@ -2589,6 +2589,67 @@ mod tests {
         );
     }
 
+    /// A playlist only the hierarchy walk finds, here as an item's parent, has its access checked
+    /// like one the caller asks about: the permission row decides, not what the item's `Data` says.
+    #[tokio::test]
+    async fn a_playlist_found_by_the_walk_has_its_access_checked() {
+        let mut f = Fixture::new().await;
+        let me = uuid(Some(&f.user.id)).unwrap();
+        let mut playlists = Vec::new();
+        for (id, name) in [(0x2331, "theirs"), (0x2332, "mine")] {
+            let path = format!("/server/data/playlists/{name}");
+            let mut row = f.item(id, BaseItemKind::Playlist, Some(&path), None).await;
+            row.data = Some(serde_json::json!({ "OpenAccess": name == "theirs" }).to_string());
+            f.save(&row).await;
+            let owner = if name == "mine" {
+                me
+            } else {
+                Uuid::from_u128(0x9001)
+            };
+            crate::item_data::seed_playlist_owner(&f.db, Uuid::from_u128(id), owner).await;
+            playlists.push(row);
+        }
+        let [theirs, mine] = playlists.try_into().expect("two playlists");
+        let member = f
+            .item(0x2333, BaseItemKind::Movie, None, Some(&theirs))
+            .await;
+        let own = f.item(0x2334, BaseItemKind::Movie, None, Some(&mine)).await;
+        assert!(!f.visible(&member).await, "not shared with the user");
+        assert!(f.visible(&own).await, "their own");
+
+        // Beside a playlist the caller asks about.
+        let rows = [mine, member.clone(), theirs.clone()];
+        let visible =
+            async |rows: &[BaseItemEntity]| f.service.visible(rows, &f.user, true).await.unwrap();
+        assert_eq!(visible(&rows[..2]).await, [true, false]);
+        assert_eq!(visible(&rows).await, [true, false, false]);
+
+        let mut conn = f.db.writer().acquire().await.unwrap();
+        crate::item_data::share_playlist_in(&mut conn, row_id(&theirs), me, false)
+            .await
+            .unwrap();
+        drop(conn);
+        assert_eq!(visible(&rows[..2]).await, [true, true], "shared now");
+
+        // With a rating limit its members count too, though only the walk found it.
+        f.user.max_parental_rating_score = Some(13);
+        for (order, rating, allowed) in [(0, "R", false), (1, "G", true)] {
+            let id = 0x2335 + u128::try_from(order).unwrap();
+            let mut movie = f.item(id, BaseItemKind::Movie, None, None).await;
+            movie.official_rating = Some(rating.to_owned());
+            f.save(&movie).await;
+            crate::FerrofinLinkedChildrenService::new(f.db.clone())
+                .upsert_linked_child(row_id(&theirs), row_id(&movie), order)
+                .await
+                .unwrap();
+            assert_eq!(
+                f.visible(&member).await,
+                allowed,
+                "with a film rated {rating}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn metadata_scores_follow_parent_country_custom_rating_and_clear_unknowns() {
         let f = Fixture::new().await;

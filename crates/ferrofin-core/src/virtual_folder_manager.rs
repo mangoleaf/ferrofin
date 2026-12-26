@@ -318,9 +318,9 @@ pub struct FerrofinVirtualFolderManager {
     /// [`item_type_lookup::IdDerivation`]).
     id_derivation: item_type_lookup::IdDerivation,
     /// `CollectionFolder` ids whose parent link to the `UserRootFolder` has
-    /// been verified (or written) in this process. The self-heal runs on
-    /// every listing, which is a hot read path; once a row is known to be
-    /// parented the two extra probes (root exists, parent set) are skipped.
+    /// been verified (or written) in this process. A listing is a hot read
+    /// path: it skips the self-heal of a library whose row is stored and known
+    /// to be parented.
     parented: Arc<std::sync::Mutex<std::collections::HashSet<uuid::Uuid>>>,
     /// Written by each library-structure change for its whole run, and tried
     /// for reading by the listing's self-heal, which skips a listing's heals
@@ -758,8 +758,9 @@ impl FerrofinVirtualFolderManager {
 
     /// Upserts the library's `CollectionFolder` row for `folder_path` when it is
     /// missing (idempotent). No-op without an item store wired. This is the single
-    /// place the row is created — on add and, self-healingly, on every
-    /// [`get_virtual_folders`](VirtualFolderManager::get_virtual_folders) read — so
+    /// place the row is created — on add and, self-healingly, on a
+    /// [`get_virtual_folders`](VirtualFolderManager::get_virtual_folders) read that
+    /// misses it — so
     /// the projected `ItemId` always backs a real row and children can parent to it
     /// without a foreign-key failure.
     ///
@@ -1750,20 +1751,44 @@ impl FerrofinVirtualFolderManager {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(Self::io_err("read user-views root", &e)),
         };
-        let mut folders = Vec::new();
+        let mut paths = Vec::new();
         while let Some(entry) = dir
             .next_entry()
             .await
             .map_err(|e| Self::io_err("iterate user-views root", &e))?
         {
-            let path = entry.path();
             // A directory, or a symbolic link to one, as
             // `Directory.EnumerateDirectories` classifies a link by its target
             // (a dangling link is not one). The root is read one level deep, so
             // a link that leads back up needs no loop guard.
-            if !Self::is_directory(&entry).await {
-                continue;
+            if Self::is_directory(&entry).await {
+                paths.push(entry.path());
             }
+        }
+        // Every library's row and images in one read each. A failed read of the
+        // rows finds none, so the heal below looks at each library itself.
+        let ids: Vec<uuid::Uuid> = paths
+            .iter()
+            .filter_map(|path| self.collection_folder_id(path))
+            .collect();
+        let (rows, images) = match &self.items {
+            Some(items) => (
+                items.retrieve_items(&ids).await.unwrap_or_default(),
+                items.get_image_infos_batch(&ids).await.unwrap_or_default(),
+            ),
+            None => Default::default(),
+        };
+        let stored: std::collections::HashSet<String> =
+            rows.into_iter().map(|row| row.id).collect();
+
+        let mut folders = Vec::new();
+        for path in paths {
+            let library_id = self.collection_folder_id(&path);
+            // Then `ensure_collection_folder` would find nothing to do.
+            let stored_and_parented = library_id.is_some_and(|id| {
+                stored.contains(&guid_to_db(id))
+                    && self.parented.lock().is_ok_and(|set| set.contains(&id))
+            });
             let name = path.file_name().and_then(|s| s.to_str()).map(str::to_owned);
             // Self-heal: the projected ItemId is deterministic and returned even
             // when no row backs it (e.g. a library created before CollectionFolder
@@ -1775,7 +1800,8 @@ impl FerrofinVirtualFolderManager {
             // while a structure change is under way (it may be building this
             // folder, and writes its row itself): a later listing heals what
             // this one skips.
-            if let Some(name) = name.as_deref()
+            if !stored_and_parented
+                && let Some(name) = name.as_deref()
                 && let Ok(_no_change) = self.structure_change.try_read()
                 && let Err(error) = self.ensure_collection_folder(&path, name).await
             {
@@ -1786,22 +1812,16 @@ impl FerrofinVirtualFolderManager {
                     "could not heal the library's CollectionFolder row; listing it anyway"
                 );
             }
-            let library_id = self.collection_folder_id(&path);
             let locations = self.resolve_locations(&path).await?;
-            let primary_image_item_id = match (library_id, self.items.as_ref()) {
-                (Some(id), Some(repo)) => {
-                    let images = repo.get_image_infos(id).await.unwrap_or_default();
-                    if images
-                        .iter()
-                        .any(|i| i.image_type == ferrofin_model::entities::ImageType::Primary)
-                    {
-                        Some(id.simple().to_string())
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
+            let primary_image_item_id = library_id
+                .filter(|id| {
+                    images.get(id).is_some_and(|images| {
+                        images
+                            .iter()
+                            .any(|i| i.image_type == ferrofin_model::entities::ImageType::Primary)
+                    })
+                })
+                .map(|id| id.simple().to_string());
             folders.push(VirtualFolderInfo {
                 name,
                 locations,

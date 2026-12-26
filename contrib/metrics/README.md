@@ -185,7 +185,7 @@ side by side count once, so `query` plus `connection_wait` is at most
 | `part` | The time in which | A high value means |
 |---|---|---|
 | `query` | at least one statement of the request ran, `COMMIT` and `ROLLBACK` included. A read whose rows are handled one by one counts until its last row, with the time Ferrofin takes over each. On PostgreSQL the network is part of it. | a slow database, or a request that asks it too much |
-| `connection_wait` | none ran and at least one waited for a connection: for a free one, for a new one to open, or for the check of one that was idle (PostgreSQL). A transaction that needs a connection first counts here until it has begun, with the wait for the write lock and the `BEGIN`. | too few connections (`FERROFIN_DB_POOL`), or a long write that others wait for |
+| `connection_wait` | none ran and at least one waited for a connection: for a free one, for a new one to open, or for the check of one that was idle (PostgreSQL). A transaction that needs a connection first counts here until it has begun, with the wait for the write lock and the `BEGIN`. On PostgreSQL, preparing a statement's text and values before it asks for a connection counts here too. | too few connections (`FERROFIN_DB_POOL`), or a long write that others wait for |
 
 - Every request records both parts, a zero included, so `_count` of each part is the number of
   requests. The labels are those of `http_request_duration_seconds` without `code` and `page`. The
