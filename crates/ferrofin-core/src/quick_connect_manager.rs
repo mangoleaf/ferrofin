@@ -23,18 +23,21 @@
 //! Two accepted divergences harden the anonymous `POST /QuickConnect/Initiate`.
 //! First, a drawn code that a pending request already holds is drawn again,
 //! where C# `_currentRequests[code] = result` overwrites the other device's
-//! request. Second, each remote IP keeps at most a configured number of
-//! unauthorized requests (`FERROFIN_QUICK_CONNECT_PENDING_PER_IP`), and the
-//! next Initiate drops that IP's oldest one. C# has no cap, so a flood grows the
-//! map toward the whole code space.
+//! request. Second, each remote IP and the server as a whole keep at most a
+//! configured number of unauthorized requests
+//! (`FERROFIN_QUICK_CONNECT_PENDING_PER_IP`,
+//! `FERROFIN_QUICK_CONNECT_PENDING_TOTAL`), and the next Initiate drops that
+//! IP's, or the server's, oldest one. C# has no cap.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
 use ferrofin_common::cryptography::constant_time_eq;
 use ferrofin_model::quick_connect::QuickConnectResult;
+use ferrofin_util::address_key::address_key;
 use uuid::Uuid;
 
 use ferrofin_traits::configuration::ServerConfigurationManager;
@@ -58,11 +61,17 @@ const SECRET_BYTES: usize = 32;
 /// sets no `quick_connect_pending_per_ip` (a Ferrofin setting; C# has no cap).
 pub const DEFAULT_PENDING_PER_IP: usize = 10;
 
-/// A pending request plus the remote IP that initiated it, for the per-IP cap.
-/// The IP stays out of [`QuickConnectResult`], which is the wire DTO.
+/// Unauthorized requests the server holds at once, from every IP together,
+/// when the server config sets no `quick_connect_pending_total` (a Ferrofin
+/// setting; C# has no cap).
+pub const DEFAULT_PENDING_TOTAL: usize = 128;
+
+/// A pending request plus the [`address_key`] of the remote IP that initiated
+/// it, for the per-IP cap (`None`: no address, or one that does not parse). It
+/// stays out of [`QuickConnectResult`], which is the wire DTO.
 struct PendingRequest {
     result: QuickConnectResult,
-    remote_ip: Option<String>,
+    address: Option<IpAddr>,
 }
 
 /// How many distinct `CODE_LENGTH`-digit codes [`FerrofinQuickConnect::generate_code`] draws from.
@@ -85,25 +94,27 @@ fn draw_free_code(
     }
 }
 
-/// Drops `remote_ip`'s oldest unauthorized requests until it holds fewer than
-/// `limit`, so the request about to be added stays within it. Authorized
-/// requests are kept: their device is still collecting its session.
-// ponytail: O(n) scan per Initiate, the same ceiling as the status poll; index by IP if n grows.
+/// Drops the oldest unauthorized requests `counted` picks until fewer than
+/// `limit` are left, so the request about to be added stays within it.
+/// Authorized requests are kept: their device is still collecting its session.
+// ponytail: O(n) scan per Initiate, bounded by the total cap, as the status poll is.
 fn make_room(
     requests: &mut HashMap<String, PendingRequest>,
-    remote_ip: Option<&str>,
     limit: usize,
+    counted: impl Fn(&PendingRequest) -> bool,
 ) {
-    let mut own: Vec<_> = requests
-        .iter()
-        .filter(|(_, p)| !p.result.authenticated && p.remote_ip.as_deref() == remote_ip)
-        .map(|(code, p)| (p.result.date_added, code.clone()))
-        .collect();
-    if own.len() < limit {
+    let counted = |p: &PendingRequest| !p.result.authenticated && counted(p);
+    let held = requests.values().filter(|p| counted(p)).count();
+    if held < limit {
         return;
     }
-    own.sort_unstable();
-    for (_, code) in &own[..=own.len() - limit] {
+    let mut oldest: Vec<_> = requests
+        .iter()
+        .filter(|(_, p)| counted(p))
+        .map(|(code, p)| (p.result.date_added, code.clone()))
+        .collect();
+    oldest.sort_unstable();
+    for (_, code) in &oldest[..=held - limit] {
         requests.remove(code);
     }
 }
@@ -125,6 +136,8 @@ pub struct FerrofinQuickConnect {
     authorized_secrets: Mutex<HashMap<String, AuthorizedSecret>>,
     /// Unauthorized requests one remote IP may hold at once.
     pending_per_ip: usize,
+    /// Unauthorized requests the server holds at once.
+    pending_total: usize,
 }
 
 impl std::fmt::Debug for FerrofinQuickConnect {
@@ -136,33 +149,33 @@ impl std::fmt::Debug for FerrofinQuickConnect {
 
 impl FerrofinQuickConnect {
     /// Creates a Quick Connect manager from its injected collaborators, with
-    /// the [`DEFAULT_PENDING_PER_IP`] cap.
+    /// the [`DEFAULT_PENDING_PER_IP`] and [`DEFAULT_PENDING_TOTAL`] caps.
     #[must_use]
     pub fn new(
         configuration_manager: Arc<dyn ServerConfigurationManager>,
         session_manager: Arc<dyn SessionManager>,
     ) -> Self {
-        Self::with_pending_per_ip(configuration_manager, session_manager, 0)
+        Self::with_pending_limits(configuration_manager, session_manager, 0, 0)
     }
 
     /// Like [`Self::new`], with each remote IP holding at most
-    /// `pending_per_ip` unauthorized requests (`0` = [`DEFAULT_PENDING_PER_IP`]).
+    /// `pending_per_ip` unauthorized requests (`0` = [`DEFAULT_PENDING_PER_IP`])
+    /// and the server `pending_total` (`0` = [`DEFAULT_PENDING_TOTAL`]).
     #[must_use]
-    pub fn with_pending_per_ip(
+    pub fn with_pending_limits(
         configuration_manager: Arc<dyn ServerConfigurationManager>,
         session_manager: Arc<dyn SessionManager>,
         pending_per_ip: usize,
+        pending_total: usize,
     ) -> Self {
+        let or_default = |limit, default| if limit == 0 { default } else { limit };
         Self {
             configuration_manager,
             session_manager,
             current_requests: Mutex::new(HashMap::new()),
             authorized_secrets: Mutex::new(HashMap::new()),
-            pending_per_ip: if pending_per_ip == 0 {
-                DEFAULT_PENDING_PER_IP
-            } else {
-                pending_per_ip
-            },
+            pending_per_ip: or_default(pending_per_ip, DEFAULT_PENDING_PER_IP),
+            pending_total: or_default(pending_total, DEFAULT_PENDING_TOTAL),
         }
     }
 
@@ -256,12 +269,18 @@ impl QuickConnect for FerrofinQuickConnect {
         self.assert_active().await?;
         self.expire_stale();
 
-        let remote_ip = authorization_info.remote_endpoint.clone();
+        let address = authorization_info
+            .remote_endpoint
+            .as_deref()
+            .and_then(|ip| ip.parse().ok())
+            .map(address_key);
         let mut requests = self
             .current_requests
             .lock()
             .map_err(|_| ServiceError::backend("quick connect state poisoned"))?;
-        make_room(&mut requests, remote_ip.as_deref(), self.pending_per_ip);
+        // The IP's own first: past both caps it loses its oldest, not another IP's too.
+        make_room(&mut requests, self.pending_per_ip, |p| p.address == address);
+        make_room(&mut requests, self.pending_total, |_| true);
         let code = draw_free_code(&requests, Self::generate_code)
             .ok_or_else(|| ServiceError::backend("every quick connect code is in use"))?;
 
@@ -279,7 +298,7 @@ impl QuickConnect for FerrofinQuickConnect {
             result.code.clone(),
             PendingRequest {
                 result: result.clone(),
-                remote_ip,
+                address,
             },
         );
         Ok(result)
@@ -295,8 +314,8 @@ impl QuickConnect for FerrofinQuickConnect {
             .map_err(|_| ServiceError::backend("quick connect state poisoned"))?;
         // Constant-time, so the anonymous poll's timing says nothing about how much of a
         // guess matched (upstream's `Secret == secret` is a plain ordinal compare).
-        // ponytail: O(n) secret scan under the lock, bounded per IP by the pending cap but
-        // not across addresses (gl-1379); add a secret→code index if the map ever grows large.
+        // ponytail: O(n) secret scan under the lock, bounded by the total cap; add a
+        // secret→code index if that is ever set high enough to show.
         requests
             .values()
             .find(|p| constant_time_eq(p.result.secret.expose().as_bytes(), secret.as_bytes()))
@@ -973,7 +992,7 @@ mod tests {
             taken.code.clone(),
             PendingRequest {
                 result: taken,
-                remote_ip: None,
+                address: None,
             },
         );
         let mut draws = ["123456", "123456", "654321"].into_iter();
@@ -987,10 +1006,11 @@ mod tests {
     /// request or an authorized one is touched.
     #[tokio::test]
     async fn an_ip_over_its_pending_limit_loses_its_oldest_request() {
-        let mgr = FerrofinQuickConnect::with_pending_per_ip(
+        let mgr = FerrofinQuickConnect::with_pending_limits(
             Arc::new(FixedConfig { enabled: true }),
             Arc::new(FakeSessionManager::default()),
             2,
+            0,
         );
         let authorized = mgr.try_connect(&auth_from("10.0.0.1")).await.expect("a0");
         mgr.authorize_request(Uuid::new_v4(), &authorized.code)
@@ -1010,9 +1030,10 @@ mod tests {
 
     #[tokio::test]
     async fn the_default_pending_limit_applies_when_none_is_configured() {
-        let mgr = FerrofinQuickConnect::with_pending_per_ip(
+        let mgr = FerrofinQuickConnect::with_pending_limits(
             Arc::new(FixedConfig { enabled: true }),
             Arc::new(FakeSessionManager::default()),
+            0,
             0,
         );
         let mut sent = Vec::new();
@@ -1025,5 +1046,85 @@ mod tests {
         }
         assert!(!is_pending(&mgr, &sent[0]).await);
         assert!(is_pending(&mgr, &sent[1]).await);
+    }
+
+    /// The addresses of one IPv6 /64 share one budget, since a host usually
+    /// holds the whole /64; another /64 keeps its own.
+    #[tokio::test]
+    async fn an_ipv6_client_is_counted_by_its_64() {
+        let mgr = FerrofinQuickConnect::with_pending_limits(
+            Arc::new(FixedConfig { enabled: true }),
+            Arc::new(FakeSessionManager::default()),
+            2,
+            0,
+        );
+        let other = mgr.try_connect(&auth_from("2001:db8:1:3::1")).await;
+        let other = other.expect("another /64");
+        let mut sent = Vec::new();
+        for host in 1..=3 {
+            let auth = auth_from(&format!("2001:db8:1:2::{host}"));
+            sent.push(mgr.try_connect(&auth).await.expect("connect"));
+        }
+        assert!(
+            !is_pending(&mgr, &sent[0]).await,
+            "the /64's oldest evicted"
+        );
+        assert!(is_pending(&mgr, &sent[1]).await);
+        assert!(is_pending(&mgr, &sent[2]).await);
+        assert!(is_pending(&mgr, &other).await, "another /64 untouched");
+    }
+
+    /// The server holds at most 128 unauthorized requests by default, however
+    /// many addresses they come from. The next Initiate still succeeds and
+    /// drops the oldest, never an authorized request.
+    #[tokio::test]
+    async fn the_server_over_its_pending_limit_loses_the_oldest_request() {
+        let mgr = FerrofinQuickConnect::new(
+            Arc::new(FixedConfig { enabled: true }),
+            Arc::new(FakeSessionManager::default()),
+        );
+        let authorized = mgr.try_connect(&auth_from("10.0.1.0")).await.expect("a");
+        mgr.authorize_request(Uuid::new_v4(), &authorized.code)
+            .await
+            .expect("authorize");
+        let mut sent = Vec::new();
+        for host in 0..=128 {
+            let auth = auth_from(&format!("10.0.0.{host}"));
+            sent.push(mgr.try_connect(&auth).await.expect("connect"));
+        }
+        assert!(!is_pending(&mgr, &sent[0]).await, "oldest evicted");
+        for request in &sent[1..] {
+            assert!(is_pending(&mgr, request).await, "{}", request.code);
+        }
+        assert!(is_pending(&mgr, &authorized).await, "authorized untouched");
+    }
+
+    /// An IP past its own limit while the server is at its limit loses its
+    /// oldest request, and no other IP loses one. An IP allowed more than the
+    /// server holds is stopped by the server's limit.
+    #[rstest::rstest]
+    #[case::the_ips_limit_first(2, 3, &[true, false, true, true])]
+    #[case::the_servers_limit(5, 3, &[false, true, true, true])]
+    #[tokio::test]
+    async fn both_pending_limits_hold_together(
+        #[case] per_ip: usize,
+        #[case] total: usize,
+        #[case] kept: &[bool],
+    ) {
+        let mgr = FerrofinQuickConnect::with_pending_limits(
+            Arc::new(FixedConfig { enabled: true }),
+            Arc::new(FakeSessionManager::default()),
+            per_ip,
+            total,
+        );
+        let mut sent = Vec::new();
+        for ip in ["10.0.0.2", "10.0.0.1", "10.0.0.1", "10.0.0.1"] {
+            sent.push(mgr.try_connect(&auth_from(ip)).await.expect("connect"));
+        }
+        let mut pending = Vec::new();
+        for request in &sent {
+            pending.push(is_pending(&mgr, request).await);
+        }
+        assert_eq!(pending, kept);
     }
 }

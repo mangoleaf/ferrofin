@@ -583,6 +583,24 @@ fn can_download_file(item: &BaseItemEntity, kind: BaseItemKind) -> bool {
     )
 }
 
+/// One source of `DtoService.NormalizeMediaSourceContainers`
+/// (`DtoService.cs:467-505`): a list of probed containers becomes the file's
+/// extension when it names it, else its first entry.
+fn normalize_media_source_container(source: &mut ferrofin_model::dto::MediaSourceInfo) {
+    let Some(containers) = source.container.as_deref().filter(|c| c.contains(',')) else {
+        return;
+    };
+    let extension = source
+        .path
+        .as_deref()
+        .and_then(|path| std::path::Path::new(path).extension()?.to_str())
+        .filter(|ext| containers.split(',').any(|c| c.eq_ignore_ascii_case(ext)));
+    let container = extension
+        .or_else(|| containers.split(',').next())
+        .map(str::to_owned);
+    source.container = container;
+}
+
 /// Whether this kind is a Live TV channel (C# `item is LiveTvChannel`). Both
 /// spellings appear because `kind_from_type_name` maps the stored type name to
 /// `LiveTvChannel` while callers may hand a `TvChannel` row directly.
@@ -1323,11 +1341,6 @@ pub struct FerrofinDtoService {
     /// the static media sources go through (`DtoService.GetMappedPath`).
     /// Without it, paths are served as stored.
     configuration: Option<Arc<dyn ferrofin_traits::configuration::ServerConfigurationManager>>,
-    /// The localization the per-user default-stream selection normalizes
-    /// languages through (`MediaSourceManager.NormalizeLanguage`) — the same
-    /// one the media-source manager holds, so the item DTO and `PlaybackInfo`
-    /// select alike. `None` (unit tests) compares languages as given.
-    localization: Option<Arc<dyn ferrofin_traits::localization::LocalizationManager>>,
 }
 
 impl std::fmt::Debug for FerrofinDtoService {
@@ -1371,7 +1384,6 @@ impl FerrofinDtoService {
             by_name_identity: None,
             musicbrainz_server: ferrofin_providers::musicbrainz::DEFAULT_BASE_URL.to_owned(),
             live_tv: Arc::new(OnceLock::new()),
-            localization: None,
             configuration: None,
         }
     }
@@ -1394,18 +1406,6 @@ impl FerrofinDtoService {
         configuration: Arc<dyn ferrofin_traits::configuration::ServerConfigurationManager>,
     ) -> Self {
         self.configuration = Some(configuration);
-        self
-    }
-
-    /// Installs the localization the `MediaSources`' default-stream selection
-    /// normalizes languages through. Called once by the composition root,
-    /// with the media-source manager's.
-    #[must_use]
-    pub fn with_localization(
-        mut self,
-        localization: Arc<dyn ferrofin_traits::localization::LocalizationManager>,
-    ) -> Self {
-        self.localization = Some(localization);
         self
     }
 
@@ -2556,10 +2556,7 @@ impl FerrofinDtoService {
             // channel, as `PlaybackInfo` reads it.
             if let Some(user) = user {
                 let media_type = item.media_type.as_deref();
-                crate::media_source_manager::StreamDefaults {
-                    localization: self.localization.as_deref(),
-                }
-                .apply(
+                crate::media_source_manager::StreamDefaults::apply(
                     media_type,
                     &mut source,
                     user,
@@ -2607,6 +2604,7 @@ impl FerrofinDtoService {
                     source,
                     &prefetched.path_substitutions,
                 );
+                normalize_media_source_container(source);
             }
             // A version the user may not open is no source for them; the item
             // itself always is (`MediaSourceManager.cs:397-403`).
@@ -2622,9 +2620,6 @@ impl FerrofinDtoService {
             // each source gets the user's default audio and subtitle streams
             // and subtitle scores, then the policy's `Supports*` flags.
             if let Some(user) = user {
-                let defaults = crate::media_source_manager::StreamDefaults {
-                    localization: self.localization.as_deref(),
-                };
                 let remembered = prefetched
                     .remembered_streams
                     .get(&item_id)
@@ -2643,7 +2638,13 @@ impl FerrofinDtoService {
                 });
                 let media_type = item.media_type.as_deref();
                 for source in &mut sources {
-                    defaults.apply(media_type, source, user, remembered, original_language);
+                    crate::media_source_manager::StreamDefaults::apply(
+                        media_type,
+                        source,
+                        user,
+                        remembered,
+                        original_language,
+                    );
                     if let Some(permissions) = prefetched.playback_permissions {
                         permissions.apply(media_type, source);
                     }
@@ -5991,6 +5992,45 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(dto.path.as_deref(), Some("http://origin/stream"));
+    }
+
+    /// `DtoService.NormalizeMediaSourceContainers`: an item's source names one
+    /// container, the file's extension (as written) when the probed list holds
+    /// it, else the list's first entry; the item's own `Container` keeps the
+    /// list. Every value is what a stock Jellyfin 12.4 answers for such a file.
+    #[rstest::rstest]
+    #[case::mp4("/m/a.mp4", "mov,mp4,m4a,3gp,3g2,mj2", "mp4")]
+    #[case::upper_case("/m/a.MP4", "mov,mp4,m4a,3gp,3g2,mj2", "MP4")]
+    #[case::m4v("/m/a.m4v", "mov,mp4,m4a,3gp,3g2,mj2", "mov")]
+    #[case::webm("/m/a.webm", "mkv,webm", "webm")]
+    #[case::webm_codecs("/m/a.mkv", "mkv,webm", "mkv")]
+    #[case::mislabelled("/m/a.mp4", "mkv", "mkv")]
+    #[case::ogv("/m/a.ogv", "ogg", "ogg")]
+    #[case::no_extension("/m/a", "mkv,webm", "mkv")]
+    #[tokio::test]
+    async fn an_items_source_names_one_container(
+        #[case] path: &str,
+        #[case] probed: &str,
+        #[case] container: &str,
+    ) {
+        let db = test_db().await;
+        let svc = service(db.clone());
+        let id = Uuid::new_v4();
+        crate::test_support::seed_video_item(&db, id, BaseItemKind::Movie).await;
+        let mut movie = fetch_item(&db, id).await;
+        movie.path = Some(path.to_owned());
+        movie.data = Some(serde_json::json!({ "Container": probed }).to_string());
+        let options = DtoOptions {
+            fields: vec![ItemFields::MediaSources],
+            ..DtoOptions::default()
+        };
+        let dto = svc
+            .get_base_item_dto(&movie, &options, None, None)
+            .await
+            .unwrap();
+        let sources = dto.media_sources.expect("sources");
+        assert_eq!(sources[0].container.as_deref(), Some(container));
+        assert_eq!(dto.container.as_deref(), Some(probed));
     }
 
     /// gl-848: `BaseItemMapper.Map` expands the stored `Path`

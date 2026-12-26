@@ -20,6 +20,7 @@ use ferrofin_db::export::{
 };
 
 use crate::config::Config;
+use crate::settings::save;
 
 pub mod plugins;
 
@@ -77,8 +78,9 @@ const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// read without end.
 const PROBE_ANSWER_LIMIT: usize = 64 * 1024;
 
-/// Jellyfin's backups directory under the output (`{DataPath}/backups`).
-const JELLYFIN_BACKUPS: &str = "data/backups";
+/// The backups directory in the data directory, Jellyfin's too
+/// (`{DataPath}/backups`).
+const BACKUPS: &str = "data/backups";
 
 /// Where Ferrofin keeps its scheduled tasks' last results, relative to its
 /// data directory.
@@ -96,8 +98,8 @@ const SYSTEM_DOCUMENT: &str = "system.json";
 ///
 /// Before anything is written, the export refuses to run when completing it
 /// would be unsafe or meaningless ([`ferrofin_db::export::refuse_unsafe`], a
-/// server for this data directory answering on its port), and reads the
-/// configuration, so a directory Ferrofin never served (it has none) is refused
+/// server for this data directory answering on its port), lists the backups, and
+/// reads the configuration, so a directory Ferrofin never served (it has none) is refused
 /// too; then it prints the preflight, the size of each class of file it
 /// copies and the free space. The export is then written into `<out>.partial`
 /// and renamed to `out` whole once complete; a failed one removes it, so it
@@ -106,11 +108,11 @@ const SYSTEM_DOCUMENT: &str = "system.json";
 ///
 /// # Errors
 /// Returns the refusal, or the export's error with the source and output
-/// named, when a file cannot be copied, the database snapshot fails or the
-/// staged database fails its checks, the source changed while it was
-/// exported, the configuration cannot be written, or the loss report cannot
-/// be gathered (the exported database, the backups directory or the
-/// scheduled-task files cannot be read) or written.
+/// named, when the backups cannot be listed, a file cannot be copied, the
+/// database snapshot fails or the staged database fails its checks, the source
+/// changed while it was exported, the configuration cannot be written, or the
+/// loss report cannot be gathered (the exported database or the scheduled-task
+/// files cannot be read) or written.
 pub async fn run(config: &Config, args: &ExportJellyfinArgs) -> anyhow::Result<()> {
     log_warnings_to_stderr();
     let (source, out) = (&config.data_dir, &args.out);
@@ -121,26 +123,14 @@ pub async fn run(config: &Config, args: &ExportJellyfinArgs) -> anyhow::Result<(
             out.display()
         )
     };
-    let dirs = source_dirs(config);
+    let not_copied = NotCopied::of(config).with_context(nothing_written)?;
+    let dirs = source_dirs(config, &not_copied);
     let layout = args.layout.layout();
     let preflight = ferrofin_db::export::refuse_unsafe(&dirs, layout, &config.database_path(), out)
         .await
         .with_context(nothing_written)?;
     let target = preflight.target.clone();
-    // Where the server would listen and mount: the Networking page's saved
-    // port and base URL outrank `config.toml`'s, and a flag or variable
-    // outranks both.
-    let saved =
-        crate::state::load_network_configuration(&crate::bootstrap::application_paths(config))
-            .await;
-    let port = crate::listen::ports(config, &saved).0;
-    let base_url = crate::base_url::resolve(&config.base_url, config.base_url_from_env, &saved);
-    let probed = config.clone();
-    tokio::task::spawn_blocking(move || refuse_running_server(&probed, port, &base_url))
-        .await
-        .context("the check for a running server did not finish")
-        .and_then(|refused| refused)
-        .with_context(nothing_written)?;
+    refuse_running(config).await.with_context(nothing_written)?;
     let (mut configuration, libraries) = read_configuration(config)
         .await
         .with_context(nothing_written)?;
@@ -162,7 +152,14 @@ pub async fn run(config: &Config, args: &ExportJellyfinArgs) -> anyhow::Result<(
         let libraries = library_options(config, &summary, libraries).await?;
         configuration.files.extend(libraries.files);
         configuration.not_exported.extend(libraries.not_exported);
-        let mut inputs = report_inputs(config, args.layout, &dirs, &summary, &partial).await?;
+        let mut inputs = report_inputs(
+            config,
+            args.layout,
+            (&dirs, &not_copied),
+            &summary,
+            &partial,
+        )
+        .await?;
         live_tv_and_plugins(config, &summary, &partial, &mut configuration, &mut inputs).await?;
         write_configuration(&configuration, &partial).await?;
         let report = loss_report(&summary.edits, &configuration, &inputs);
@@ -212,6 +209,23 @@ pub async fn run(config: &Config, args: &ExportJellyfinArgs) -> anyhow::Result<(
     print_paths(config, args.layout, &target, &summary);
     print!("\n{report}");
     Ok(())
+}
+
+/// Refuses to work on `config`'s data directory while its server answers where
+/// it would listen ([`refuse_running_server`]).
+async fn refuse_running(config: &Config) -> anyhow::Result<()> {
+    // The Networking page's saved port and base URL outrank `config.toml`'s,
+    // and a flag or variable outranks both.
+    let saved =
+        crate::state::load_network_configuration(&crate::bootstrap::application_paths(config))
+            .await;
+    let port = crate::listen::ports(config, &saved).0;
+    let base_url = crate::base_url::resolve(&config.base_url, config.base_url_from_env, &saved);
+    let probed = config.clone();
+    tokio::task::spawn_blocking(move || refuse_running_server(&probed, port, &base_url))
+        .await
+        .context("the check for a running server did not finish")
+        .and_then(|refused| refused)
 }
 
 /// Reads Ferrofin's configuration as the files Jellyfin reads: the six
@@ -278,8 +292,10 @@ async fn library_options(
 /// and web client directories, which hold nothing Jellyfin reads, and its own
 /// files Jellyfin does not read: the configuration the export writes as
 /// Jellyfin's XML, which a later adoption by Ferrofin would read over the XML
-/// Jellyfin kept, and the scheduled tasks' last results.
-fn source_dirs(config: &Config) -> SourceDirs {
+/// Jellyfin kept, every plugin's settings, the scheduled tasks' last results,
+/// the bootstrap file, which can hold passwords, the copies of the database,
+/// Ferrofin's backups, and what a process that was killed left of any of them.
+fn source_dirs(config: &Config, not_copied: &NotCopied) -> SourceDirs {
     SourceDirs {
         program_data: config.data_dir.clone(),
         config: config.config_dir.clone(),
@@ -292,10 +308,68 @@ fn source_dirs(config: &Config) -> SourceDirs {
         ],
         not_needed_files: config_export::exported_sources(&config.config_dir)
             .into_iter()
-            .chain(plugins::exported_sources(config))
-            .chain([config.data_dir.join(TASK_RESULTS)])
+            .chain(plugins::settings_files(config))
+            .chain([
+                config.data_dir.join(TASK_RESULTS),
+                config.data_dir.join(crate::config::CONFIG_FILE_NAME),
+                config.config_file.clone(),
+            ])
+            .chain(database_snapshots(config))
+            .chain(not_copied.leftovers.iter().cloned())
+            .chain(not_copied.backups.iter().cloned())
             .collect(),
     }
+}
+
+/// The copies of the database Ferrofin's starts took before they changed it
+/// (`jellyfin.db.pre-ferrofin`, `<database>.pre-0044`), in either directory that
+/// holds one. In name order.
+fn database_snapshots(config: &Config) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = [config.data_dir.clone(), config.data_dir.join("data")]
+        .iter()
+        // The copy itself reports a directory that cannot be listed.
+        .filter_map(|dir| std::fs::read_dir(dir).ok())
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| is_database_snapshot(path))
+        .collect();
+    found.sort();
+    found
+}
+
+/// What of the data directory's own files the export leaves out and counts.
+struct NotCopied {
+    /// What a backup, a restore or a save left when it was killed.
+    leftovers: Vec<PathBuf>,
+    /// The backup archives that Jellyfin cannot restore.
+    backups: Vec<PathBuf>,
+}
+
+impl NotCopied {
+    /// Those of the server `config` describes, unless its backups cannot be listed.
+    fn of(config: &Config) -> anyhow::Result<Self> {
+        let mut leftovers = ferrofin_core::backup::leftovers(&crate::boot_tree_roots(config));
+        leftovers.extend(save::leftovers(&config.config_file));
+        leftovers.extend(save::leftovers(
+            &config.data_dir.join(crate::config::CONFIG_FILE_NAME),
+        ));
+        // Both can be the same file.
+        leftovers.sort();
+        leftovers.dedup();
+        let backups = config.data_dir.join(BACKUPS);
+        let backups = ferrofin_core::backup::archives_jellyfin_cannot_restore(&backups)
+            .with_context(|| format!("could not list the backups in {}", backups.display()))?;
+        Ok(Self { leftovers, backups })
+    }
+}
+
+/// Whether `path` is named as a copy of the database a start of Ferrofin took.
+fn is_database_snapshot(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.split_once(".db.pre-"))
+        .is_some_and(|(database, _)| ["ferrofin", "jellyfin"].contains(&database))
 }
 
 /// Whether the metadata directory the server's settings name, outside its
@@ -456,13 +530,16 @@ fn print_summary(
 struct ReportInputs {
     /// The size of the exported database, in bytes.
     database_bytes: u64,
-    /// The backup archives in the output that Jellyfin cannot restore.
+    /// How many backup archives were left out because Jellyfin cannot restore them.
     backups: usize,
     /// Whether the source keeps scheduled-task state Jellyfin does not read.
     task_state: bool,
-    /// The directories of the data directory left out of the copy, relative
-    /// to it, each with why.
+    /// The directories and database copies of the data directory left out of
+    /// the copy, relative to it, each with why.
     left_out: Vec<(PathBuf, &'static str)>,
+    /// How many files were left out because a process that was killed left them
+    /// ([`NotCopied::leftovers`]).
+    leftovers: usize,
     /// Whether the database's root and library rows name another data
     /// directory than the one exported.
     ran_elsewhere: bool,
@@ -488,13 +565,13 @@ struct ReportInputs {
 }
 
 /// Reads what the loss report needs from the files: the size of
-/// the database exported into `partial`, the backups copied there, whether
-/// `config`'s directories keep scheduled-task state, and how the export laid
-/// out `dirs` (`summary`) in `layout`.
+/// the database exported into `partial`, how much of the source is `not_copied`,
+/// whether `config`'s directories keep scheduled-task state, and how the export
+/// laid out `dirs` (`summary`) in `layout`.
 async fn report_inputs(
     config: &Config,
     layout: ExportLayout,
-    dirs: &SourceDirs,
+    (dirs, not_copied): (&SourceDirs, &NotCopied),
     summary: &ExportSummary,
     partial: &Path,
 ) -> anyhow::Result<ReportInputs> {
@@ -503,13 +580,6 @@ async fn report_inputs(
         .await
         .with_context(|| format!("could not read {}", database.display()))?
         .len();
-    let dir = partial.join(JELLYFIN_BACKUPS);
-    let backups = tokio::task::spawn_blocking(move || {
-        ferrofin_core::backup::archives_jellyfin_cannot_restore(&dir)
-            .with_context(|| format!("could not list the backups in {}", dir.display()))
-    })
-    .await
-    .context("the backups' listing did not finish")??;
     let mut task_state = false;
     for file in [
         config.config_dir.join("task_triggers.json"),
@@ -532,12 +602,31 @@ async fn report_inputs(
             };
             (dir.clone(), why)
         })
+        .chain(
+            dirs.not_needed_files
+                .iter()
+                .filter(|file| is_database_snapshot(file))
+                .map(|file| {
+                    (
+                        file.strip_prefix(&config.data_dir)
+                            .unwrap_or(file)
+                            .to_owned(),
+                        "a copy of the database from before Ferrofin changed it, which stays in Ferrofin's data directory",
+                    )
+                }),
+        )
         .collect();
+    let copied = [&dirs.program_data, &dirs.config, &dirs.metadata];
     Ok(ReportInputs {
         database_bytes,
-        backups,
+        backups: not_copied.backups.len(),
         task_state,
         left_out,
+        leftovers: not_copied
+            .leftovers
+            .iter()
+            .filter(|path| copied.iter().any(|dir| path.starts_with(dir)))
+            .count(),
         ran_elsewhere: !ran_elsewhere(config, summary).is_empty(),
         metadata_missing: metadata_missing(config, dirs),
         container_files: summary.container_files.clone(),
@@ -661,10 +750,10 @@ fn loss_report(
         );
     }
     report.push_str(
-        "  Settings given to Ferrofin in config.toml, FERROFIN_* environment variables or command-line flags are not exported, but for the MusicBrainz server and the Studio Images repository, which outrank those plugins' own settings and are written into them.\n",
+        "  Settings given to Ferrofin in config.toml, FERROFIN_* environment variables or command-line flags are not exported, but for the MusicBrainz server and the Studio Images repository, which outrank those plugins' own settings and are written into them. Ferrofin's configuration file (config.toml) is left out of the copy.\n",
     );
     report.push_str(
-        "  Ferrofin's own files for the documents and plugin settings written as XML (system.json, the named documents beside it, a written plugin's config.json) are left out of the copy",
+        "  Ferrofin's own files for the documents written as XML (system.json and the named documents beside it) and for every plugin's settings (config.json and private.json) are left out of the copy",
     );
     // Only a list above can be pointed at (gl-2052).
     report.push_str(if configuration.not_exported.is_empty() {
@@ -677,9 +766,7 @@ fn loss_report(
     plugin_lines(&mut report, &inputs.plugins, inputs.layout);
 
     report.push_str("\nFiles and stored paths:\n");
-    for (dir, why) in &inputs.left_out {
-        let _ = writeln!(report, "  {}: left out of the copy; {why}.", dir.display());
-    }
+    left_out(&mut report, inputs);
     if inputs.metadata_missing {
         report.push_str(
             "  The metadata directory the server's settings name was not found where the export ran, so the output's metadata holds none of it: every image and folder Jellyfin looks for there through %MetadataPath% is missing. Export again where that directory is reachable at the path the settings give.\n",
@@ -700,6 +787,7 @@ fn loss_report(
     }
     container_files(&mut report, inputs);
     if inputs.left_out.is_empty()
+        && inputs.leftovers == 0
         && !inputs.metadata_missing
         && !inputs.ran_elsewhere
         && kept.is_empty()
@@ -713,7 +801,7 @@ fn loss_report(
     if inputs.backups > 0 {
         let _ = writeln!(
             report,
-            "  {} in {JELLYFIN_BACKUPS} made by Ferrofin, which Jellyfin cannot restore.",
+            "  {} in {BACKUPS} made by Ferrofin: left out of the copy; those Jellyfin made are copied. Jellyfin cannot restore Ferrofin's backups, and they can hold a whole database and Ferrofin's settings, with password hashes, tokens and passwords. They stay in Ferrofin's data directory: whoever deletes that directory deletes them.",
             count(inputs.backups as u64, "backup archive", "backup archives")
         );
     }
@@ -726,6 +814,22 @@ fn loss_report(
         report.push_str("  None.\n");
     }
     report
+}
+
+/// The loss report's lines on what was left out of the copy.
+fn left_out(report: &mut String, inputs: &ReportInputs) {
+    use std::fmt::Write as _;
+
+    for (dir, why) in &inputs.left_out {
+        let _ = writeln!(report, "  {}: left out of the copy; {why}.", dir.display());
+    }
+    if inputs.leftovers > 0 {
+        let _ = writeln!(
+            report,
+            "  {} of unfinished backups, restores and saves: left out of the copy, because one can hold a copy of the database or of Ferrofin's settings.",
+            count(inputs.leftovers as u64, "leftover", "leftovers")
+        );
+    }
 }
 
 /// The loss report's lines on the playlists' and box sets' metadata files
@@ -964,7 +1068,7 @@ fn plugin_lines(report: &mut String, plugins: &plugins::PluginsExport, layout: E
     if !plugins.without_counterpart.is_empty() {
         let _ = writeln!(
             report,
-            "  No Jellyfin counterpart, so their settings are not carried: {}.",
+            "  No Jellyfin counterpart, so nothing in Jellyfin would read their settings or the data they stored, which can hold passwords and keys, and both are left out of the copy: {}.",
             plugins.without_counterpart.join(", ")
         );
     }
@@ -1450,6 +1554,7 @@ mod tests {
                     "not the directory the server's settings name for it",
                 ),
             ],
+            leftovers: 2,
             ran_elsewhere: true,
             metadata_missing: true,
             container_files: vec![
@@ -1522,7 +1627,7 @@ mod tests {
         assert!(!report.contains("indexes"), "{report}");
         // No setting is listed, so the report points at none (gl-2052).
         assert!(
-            report.contains("a written plugin's config.json) are left out of the copy.\n"),
+            report.contains("settings (config.json and private.json) are left out of the copy.\n"),
             "{report}"
         );
         assert!(!report.contains("listed above"), "{report}");

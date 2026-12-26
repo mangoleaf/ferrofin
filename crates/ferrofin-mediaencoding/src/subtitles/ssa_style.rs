@@ -5,13 +5,22 @@
 //! `GetSsaColorString`) that the SSA and TTML writers use to carry a source ASS
 //! script's styles over.
 
-use super::dotnet::{
-    Color, Decimal, color_from_html, eq_ordinal_ignore_case, hex_number_try_parse, int_try_parse,
-};
+use std::collections::HashMap;
+
+use ferrofin_util::string_extensions::ordinal_ignore_case_key;
+
+use super::dotnet::{Color, Decimal, color_from_html, hex_number_try_parse, int_try_parse};
 use super::libse_text::split_to_lines;
 
 /// `SsaStyle.DefaultAssStyleFormat`.
 pub const DEFAULT_ASS_STYLE_FORMAT: &str = "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding";
+
+/// The most text a conversion may write by repeating what its source says once: copies
+/// of one style's fields here, and what the class tags of a WebVTT cue write
+/// ([`super::webvtt_to_assa`]). libse has no limit, so a crafted file of a few megabytes
+/// makes it write gigabytes. A film's captions tagged word by word repeat a few million
+/// characters. Past the limit a style is the default one, and class tags write nothing.
+pub(super) const MAX_REPEATED_TEXT: usize = 32 * 1024 * 1024;
 
 /// An SSA/ASS style (`SsaStyle`).
 #[derive(Debug, Clone, PartialEq)]
@@ -159,12 +168,30 @@ pub fn styles_from_header(header: &str) -> Vec<String> {
         .collect()
 }
 
-/// `AdvancedSubStationAlpha.GetSsaStyle(styleName, header)`: the named style, its
-/// columns read by the header's last `Format:` line before it; a style the header
-/// does not define is the default style under that name.
+/// `style` under `name`, or the default style when its text no longer fits in `room`.
+fn copy_style(style: &SsaStyle, name: String, room: &mut usize) -> SsaStyle {
+    let text = style.font_name.len() + style.alignment.len() + style.border_style.len();
+    let fields = match room.checked_sub(text) {
+        Some(left) => {
+            *room = left;
+            style.clone()
+        }
+        None => SsaStyle::default(),
+    };
+    SsaStyle { name, ..fields }
+}
+
+/// `AdvancedSubStationAlpha.GetSsaStylesFromHeader`: a style for each name of
+/// [`styles_from_header`], its columns read by the header's last `Format:` line before it.
+///
+/// Port of `GetSsaStyle(styleName, header)` over those names. libse walks the header
+/// again for each name, up to the first style line it matches (case ignored); one walk
+/// that remembers the first line of each name finds the same. A column a line leaves out
+/// or cannot parse keeps the value of the line before. The copies are held to
+/// `MAX_REPEATED_TEXT`.
 #[must_use]
 #[allow(clippy::too_many_lines)] // libse's one-loop `GetSsaStyle`, kept in its order
-pub fn ssa_style_from_header(style_name: &str, header: &str) -> SsaStyle {
+pub fn ssa_styles_from_header(header: &str) -> Vec<SsaStyle> {
     #[derive(Default)]
     struct Columns {
         name: Option<usize>,
@@ -192,11 +219,12 @@ pub fn ssa_style_from_header(style_name: &str, header: &str) -> SsaStyle {
         border_style: Option<usize>,
     }
 
+    let names = styles_from_header(header);
+    // What is left of the limit for the styles kept by name and for those returned.
+    let (mut kept, mut returned) = (MAX_REPEATED_TEXT, MAX_REPEATED_TEXT);
+    let mut first_of_name: HashMap<String, SsaStyle> = HashMap::new();
     let mut columns = Columns::default();
-    let mut style = SsaStyle {
-        name: style_name.to_owned(),
-        ..SsaStyle::default()
-    };
+    let mut style = SsaStyle::default();
     for line in split_to_lines(header) {
         let s = line.trim().to_lowercase();
         if s.starts_with("format:") {
@@ -234,6 +262,7 @@ pub fn ssa_style_from_header(style_name: &str, header: &str) -> SsaStyle {
                 }
             }
         } else if s.replace(' ', "").starts_with("style:") {
+            let mut sets_name = false;
             if line.chars().count() > 10 {
                 for (i, raw) in line.get(6..).unwrap_or("").split(',').enumerate() {
                     let f = raw.trim();
@@ -242,6 +271,7 @@ pub fn ssa_style_from_header(style_name: &str, header: &str) -> SsaStyle {
                     // The first column that matches wins, as in libse's if/else chain.
                     if at(columns.name) {
                         f.clone_into(&mut style.name);
+                        sets_name = true;
                     } else if at(columns.font_name) {
                         f.clone_into(&mut style.font_name);
                     } else if at(columns.font_size) {
@@ -309,18 +339,41 @@ pub fn ssa_style_from_header(style_name: &str, header: &str) -> SsaStyle {
                     }
                 }
             }
-            if eq_ordinal_ignore_case(style_name, &style.name)
-                || (eq_ordinal_ignore_case(style_name, "*Default")
-                    && eq_ordinal_ignore_case(&style.name, "Default"))
-            {
-                return style;
+            if !sets_name {
+                if first_of_name.is_empty() {
+                    // libse starts from a style that has the name it looks for, so while no
+                    // line has set another one, the first line matches every name.
+                    return names
+                        .into_iter()
+                        .map(|name| copy_style(&style, name, &mut returned))
+                        .collect();
+                }
+                continue;
             }
+            let key = ordinal_ignore_case_key(&style.name);
+            if key == "DEFAULT" {
+                // `*Default` finds a style named `Default` too.
+                first_of_name
+                    .entry(format!("*{key}"))
+                    .or_insert_with(|| copy_style(&style, style.name.clone(), &mut kept));
+            }
+            first_of_name
+                .entry(key)
+                .or_insert_with(|| copy_style(&style, style.name.clone(), &mut kept));
         }
     }
-    SsaStyle {
-        name: style_name.to_owned(),
-        ..SsaStyle::default()
-    }
+    names
+        .into_iter()
+        .map(
+            |name| match first_of_name.get(&ordinal_ignore_case_key(&name)) {
+                Some(found) => copy_style(found, found.name.clone(), &mut returned),
+                None => SsaStyle {
+                    name,
+                    ..SsaStyle::default()
+                },
+            },
+        )
+        .collect()
 }
 
 /// `AdvancedSubStationAlpha.GetSsaColor`: `&HBBGGRR&`, `&HAABBGGRR&` (alpha

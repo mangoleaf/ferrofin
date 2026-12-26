@@ -151,7 +151,7 @@ pub async fn refuse_unsafe(
         }
         let real = std::fs::canonicalize(&database).map_err(failed(&database))?;
         refusal::not_in_use(&real)?;
-        refusal::reach(&trees, (&database, &real), target)
+        refusal::reach(&trees, (&database, &real), &dirs.not_needed_files, target)
     })
     .await
 }
@@ -372,10 +372,10 @@ pub async fn export_data_dir(
     let (companions_before, copied, skip) = blocking(move || {
         // The data directory's walk leaves directories out; the others' do not.
         let skip = (
-            tree::Skip::new(skipped.clone())?
+            tree::Skip::new(skipped.clone())
                 .leaving_out(left_out)
                 .with_containers(),
-            tree::Skip::new(skipped)?,
+            tree::Skip::new(skipped),
         );
         let companions = tree::digest_files(&files)?;
         let copied = tree::walk_all(&copied_trees, Some(&to), &skip.0, &skip.1)?;

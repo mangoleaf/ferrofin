@@ -2,7 +2,8 @@
 //! `LibraryManager.DeleteItem` (`LibraryManager.cs:421-625`) with the file
 //! deletion `DELETE /Items/{itemId}` asks for, over real repositories and
 //! real files in a temp dir. Each test pins upstream's behaviour, surprises
-//! included (owner decision 2026-10-04: match Jellyfin exactly).
+//! included (owner decision 2026-10-04: match Jellyfin exactly), but for the
+//! divergences its own comment names.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -281,6 +282,72 @@ async fn a_movie_in_its_own_folder_takes_the_whole_folder() {
     assert!(!exists(&f, trailer).await, "the owned extra's row goes too");
     assert!(!metadata.exists(), "the internal metadata folder goes too");
     assert!(!art.exists(), "and Ferrofin's art folder");
+}
+
+/// `manager` while Live TV writes to `path`.
+fn recording_to(manager: FerrofinLibraryManager, path: &Path) -> FerrofinLibraryManager {
+    let paths = vec![path.to_string_lossy().into_owned()];
+    manager.with_recording_paths(Arc::new(move || paths.clone()))
+}
+
+/// A series goes with everything in its folder, a recording in progress
+/// included, as upstream's does: only a video's delete spares one.
+#[tokio::test]
+async fn a_series_takes_the_recording_in_progress_in_its_folder() {
+    let mut f = fixture().await;
+    let folder = f.library.join("Show");
+    let recording = folder.join("Season 1/Show S01E02.ts");
+    touch(&recording);
+    f.manager = recording_to(f.manager, &recording);
+    let series = row(&f.db, BaseItemKind::Series, Some(&folder), |_| {}).await;
+
+    f.manager
+        .delete_item(series, &with_files())
+        .await
+        .expect("delete");
+
+    assert!(!folder.exists());
+}
+
+/// A recording in progress survives the delete of the video beside it, which
+/// takes that video's own file and sidecars alone (gl-1693). One in another
+/// folder, whose name starts the same, changes nothing.
+#[rstest::rstest]
+#[case::beside_it("News/News 2026_11_11.ts", &["News 2026_11_11.ts", "folder.jpg"])]
+#[case::below_it("News/Late/News 2026_11_11.ts", &["Late", "folder.jpg"])]
+#[case::in_another_folder("News at Ten/News 2026_11_11.ts", &[])]
+#[tokio::test]
+async fn a_recording_in_progress_is_not_deleted_with_the_video_beside_it(
+    #[case] recording: &str,
+    #[case] left: &[&str],
+) {
+    let mut f = fixture().await;
+    let folder = f.library.join("News");
+    let old = folder.join("News 2026_11_10.ts");
+    let recording = f.library.join(recording);
+    for path in [
+        &old,
+        &recording,
+        &folder.join("News 2026_11_10.nfo"),
+        &folder.join("folder.jpg"),
+    ] {
+        touch(path);
+    }
+    f.manager = recording_to(f.manager, &recording);
+    let video = row(&f.db, BaseItemKind::Video, Some(&old), |_| {}).await;
+
+    f.manager
+        .delete_item(video, &with_files())
+        .await
+        .expect("delete");
+
+    assert!(!exists(&f, video).await);
+    assert!(recording.exists(), "the recording in progress stays");
+    if left.is_empty() {
+        assert!(!folder.exists(), "the video's whole folder is deleted");
+    } else {
+        assert_eq!(names(&folder), left);
+    }
 }
 
 /// Upstream resolves a suffix extra beside its film with `IsInMixedFolder =
@@ -798,6 +865,42 @@ async fn deleting_a_version_reroutes_it_to_its_primary() {
     assert_eq!(links_of(&f.db, g.primary).await, vec![(g.first, 2)]);
     for kept in [g.primary, g.first, g.part, g.trailer] {
         assert!(exists(&f, kept).await);
+    }
+}
+
+/// `DeleteItem` saves the videos whose version group it changes
+/// (`UpdateToRepositoryAsync(MetadataEdit)`, `LibraryManager.cs:524, 535,
+/// 550`), so their Etags move: the primary of a deleted version, and with a
+/// deleted primary the promoted version and the ones under it.
+#[tokio::test]
+async fn a_delete_saves_the_videos_whose_version_group_changed() {
+    let f = fixture().await;
+    let g = version_group(&f).await;
+    for (deleted, saved, unsaved) in [
+        (
+            g.merged,
+            vec![g.primary],
+            vec![g.first, g.second, g.part, g.trailer],
+        ),
+        (g.primary, vec![g.first, g.second], vec![]),
+    ] {
+        let mut before = Vec::new();
+        for (ids, moved) in [(saved, true), (unsaved, false)] {
+            for id in ids {
+                let row = crate::test_support::fetch_item(&f.db, id).await;
+                before.push((id, moved, row.date_last_saved));
+            }
+        }
+
+        f.manager
+            .delete_item(deleted, &DeleteOptions::default())
+            .await
+            .expect("delete");
+
+        for (id, moved, date) in before {
+            let row = crate::test_support::fetch_item(&f.db, id).await;
+            assert_eq!(row.date_last_saved != date, moved, "{deleted}: {id}");
+        }
     }
 }
 

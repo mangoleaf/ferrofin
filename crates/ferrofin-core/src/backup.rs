@@ -39,6 +39,8 @@ use ferrofin_traits::backup::{BackupError, BackupService};
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::library::LibraryManager;
 use ferrofin_traits::system::{ServerApplicationPaths, SystemManager};
+use ferrofin_util::directory_path::RESTORE_STAGING_SUFFIX;
+use ferrofin_util::file_helper::is_unfinished_write;
 
 use crate::system_manager::LifecycleController;
 
@@ -179,6 +181,9 @@ static BACKUP_IN_FLIGHT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_
 /// The subdirectory of the data path that holds the backup archives.
 const BACKUPS_DIR: &str = "backups";
 
+/// The name prefix of every archive.
+const ARCHIVE_PREFIX: &str = "ferrofin-backup-";
+
 /// The name prefix of the database snapshot a create zips into its archive.
 const SNAPSHOT_PREFIX: &str = ".snapshot-";
 
@@ -310,44 +315,60 @@ fn manifest_or_warn(archive: &Path) -> Option<BackupManifest> {
     })
 }
 
-/// The manifest of every `.zip` in `dir`, in the order the directory lists
-/// them: `EnumerateBackups` over `Directory.EnumerateFiles(path, "*.zip")`,
-/// so files only, the extension matched case-sensitively, and unsorted. A
-/// missing directory is empty, one that cannot be read an error (upstream
-/// throws), and an archive without a readable manifest is left out. Pure over
-/// the path so it is unit-testable and shared by the service.
+/// The manifest of every archive in `dir` ([`archives_in`]): `EnumerateBackups`.
+/// An archive without a readable manifest is left out. Pure over the path so it is
+/// unit-testable and shared by the service.
 fn list_backups_in(dir: &Path) -> std::io::Result<Vec<BackupManifest>> {
+    let archives = archives_in(dir)?;
+    Ok(archives
+        .iter()
+        .filter_map(|path| manifest_or_warn(path))
+        .collect())
+}
+
+/// Every `.zip` in `dir`, in the order the directory lists them:
+/// `Directory.EnumerateFiles(path, "*.zip")`, so files only, the extension matched
+/// case-sensitively, and unsorted. A missing directory is empty, one that cannot be
+/// read an error (upstream throws).
+fn archives_in(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     if !dir.is_dir() {
         return Ok(Vec::new());
     }
     let unreadable =
         |e: std::io::Error| std::io::Error::new(e.kind(), format!("{}: {e}", dir.display()));
-    let mut manifests = Vec::new();
+    let mut archives = Vec::new();
     for entry in std::fs::read_dir(dir).map_err(unreadable)? {
         let path = entry.map_err(unreadable)?.path();
         if path.as_os_str().as_encoded_bytes().ends_with(b".zip") && path.is_file() {
-            manifests.extend(manifest_or_warn(&path));
+            archives.push(path);
         }
     }
-    Ok(manifests)
+    Ok(archives)
 }
 
 /// Jellyfin's backup engine version (`BackupService._backupEngineVersion`),
 /// the only one its restore accepts.
 const JELLYFIN_BACKUP_ENGINE_VERSION: &str = "0.2.0";
 
-/// How many archives in the backups directory `dir` Jellyfin cannot restore,
-/// for the export's loss report: those with a manifest whose engine version
-/// is not Jellyfin's (`RestoreBackupAsync` refuses them), which is every one
-/// Ferrofin wrote. An archive Jellyfin wrote before adoption is not counted.
+/// The archives in the backups directory `dir` that the export to Jellyfin leaves
+/// out: those with a manifest whose engine version is not Jellyfin's
+/// (`RestoreBackupAsync` refuses them), which is every one Ferrofin wrote, and those
+/// with a name Ferrofin gives, whose manifest may not be readable. An archive
+/// Jellyfin wrote before adoption is not one of them.
 ///
 /// # Errors
 /// When `dir` exists and cannot be read.
-pub fn archives_jellyfin_cannot_restore(dir: &Path) -> std::io::Result<usize> {
-    Ok(list_backups_in(dir)?
-        .iter()
-        .filter(|manifest| manifest.backup_engine_version != JELLYFIN_BACKUP_ENGINE_VERSION)
-        .count())
+pub fn archives_jellyfin_cannot_restore(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut found = archives_in(dir)?;
+    found.retain(|path| {
+        path.file_name().is_some_and(|name| {
+            name.as_encoded_bytes()
+                .starts_with(ARCHIVE_PREFIX.as_bytes())
+        }) || manifest_or_warn(path).is_some_and(|manifest| {
+            manifest.backup_engine_version != JELLYFIN_BACKUP_ENGINE_VERSION
+        })
+    });
+    Ok(found)
 }
 
 /// The file name `BackupController.SanitizePath` keeps of a requested archive:
@@ -637,6 +658,14 @@ impl Drop for ScratchFile {
 /// Only sound under [`BACKUP_IN_FLIGHT`], which no other create holds: a
 /// create keeps it until its job has run, even when its caller went away.
 fn sweep_scratch_files(dir: &Path) {
+    for file in scratch_files(dir) {
+        drop(ScratchFile(file));
+    }
+}
+
+/// The snapshots, and the archives still being written, in `dir`.
+fn scratch_files(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
@@ -646,18 +675,52 @@ fn sweep_scratch_files(dir: &Path) {
             && Path::new(name)
                 .extension()
                 .is_some_and(|x| x.eq_ignore_ascii_case("db")))
-            || (name.starts_with("ferrofin-backup-") && name.ends_with(PARTIAL_SUFFIX));
+            || (name.starts_with(ARCHIVE_PREFIX) && name.ends_with(PARTIAL_SUFFIX));
         if scratch && entry.file_type().is_ok_and(|t| t.is_file()) {
+            found.push(entry.path());
+        }
+    }
+    found
+}
+
+/// The files a server that was killed left on the disk while it made a backup,
+/// restored one or replaced a file. Such a file can be a copy of the database or of a
+/// settings file, so the export to Jellyfin leaves them out.
+#[must_use]
+pub fn leftovers(roots: &TreeRoots) -> Vec<PathBuf> {
+    fn find(dir: &Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let path = entry.path();
-            if let Err(error) = std::fs::remove_file(&path) {
-                tracing::warn!(
-                    path = %path.display(),
-                    %error,
-                    "could not remove a stale backup scratch file"
-                );
+            let name = path.as_os_str().as_encoded_bytes();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                find(&path, found);
+            } else if name.ends_with(RESTORE_STAGING_SUFFIX.as_bytes())
+                || is_unfinished_write(&path)
+            {
+                found.push(path);
             }
         }
     }
+    let mut found = Vec::new();
+    for (_, root) in roots.trees() {
+        find(root, &mut found);
+    }
+    for file in [&roots.task_results, &roots.database] {
+        let staged = staging_path(file);
+        found.extend(staged.symlink_metadata().is_ok().then_some(staged));
+    }
+    // Beside the trees, `atomic_write` writes the password resets and the WASM plugins.
+    for dir in [&roots.program_data, &roots.program_data.join("plugins")] {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        found.extend(
+            entries
+                .map(|entry| entry.path())
+                .filter(|path| is_unfinished_write(path)),
+        );
+    }
+    let backups = roots.program_data.join("data").join(BACKUPS_DIR);
+    found.extend(scratch_files(&backups));
+    found
 }
 
 /// Runs a blocking filesystem job on tokio's blocking pool, mapping a lost pool
@@ -696,12 +759,12 @@ fn write_backup(
 ) -> std::io::Result<BackupManifest> {
     std::fs::create_dir_all(backups_dir)?;
     let stamp = now.format("%Y%m%d-%H%M%S");
-    let mut file_name = format!("ferrofin-backup-{stamp}.zip");
+    let mut file_name = format!("{ARCHIVE_PREFIX}{stamp}.zip");
     for n in 1.. {
         if !backups_dir.join(&file_name).exists() {
             break;
         }
-        file_name = format!("ferrofin-backup-{stamp}-{n}.zip");
+        file_name = format!("{ARCHIVE_PREFIX}{stamp}-{n}.zip");
     }
     let archive_path = backups_dir.join(&file_name);
     let manifest = BackupManifest {
@@ -841,7 +904,9 @@ pub fn restore_pending(roots: &TreeRoots) -> bool {
 /// included, is never retried by every boot. One deliberate difference from
 /// Jellyfin, whose pending path is in-memory and dies with the process: the
 /// marker is durable, so a restore scheduled right before a crash still
-/// applies on the next boot (logged).
+/// applies on the next boot (logged). A restore that was killed while it extracted
+/// the archive leaves its `.restore-tmp` files, and with nothing pending a boot
+/// only warns of them.
 ///
 /// # Errors
 ///
@@ -854,6 +919,13 @@ pub fn apply_pending_restore(roots: &TreeRoots) -> Result<Option<PathBuf>, Resto
     let dir = roots.program_data.join("data").join(BACKUPS_DIR);
     let marker = dir.join(RESTORE_PENDING_FILE);
     let Ok(name) = std::fs::read_to_string(&marker) else {
+        if let Some(left) = left_by_killed_restore(roots) {
+            tracing::warn!(
+                path = %left.display(),
+                "a restore was stopped before it was done: restore the backup again, or remove \
+                 the `.restore-tmp` files it left"
+            );
+        }
         return Ok(None);
     };
     let untouched = |archive: Option<PathBuf>, error: std::io::Error| RestoreFailure {
@@ -896,16 +968,24 @@ pub fn apply_pending_restore(roots: &TreeRoots) -> Result<Option<PathBuf>, Resto
     Ok(Some(archive))
 }
 
-/// The name suffix of a restored file not moved into place yet. It sits
-/// beside its destination, so the move is a rename within one directory.
-const RESTORE_STAGING_SUFFIX: &str = ".restore-tmp";
-
 /// A restore's extracted files, each named after the path it replaces plus
 /// [`RESTORE_STAGING_SUFFIX`]. Dropping it removes every one not moved into
 /// place.
 type StagedRestore = Vec<ScratchFile>;
 
-/// Where `dest` is extracted before the move.
+/// Finds what a restore extracted and did not move into place, because the process
+/// was killed. It looks only for the two files that say so in nearly every case:
+/// the database, which goes first, and `system.json`. A restore killed in the
+/// moment in which it moves the files can leave others.
+fn left_by_killed_restore(roots: &TreeRoots) -> Option<PathBuf> {
+    [roots.database.clone(), roots.config.join("system.json")]
+        .iter()
+        .map(|file| staging_path(file))
+        .find(|staged| staged.exists())
+}
+
+/// Where `dest` is extracted before the move: beside it, so the move is a rename
+/// within one directory.
 fn staging_path(dest: &Path) -> PathBuf {
     let mut name = dest.as_os_str().to_owned();
     name.push(RESTORE_STAGING_SUFFIX);
@@ -935,7 +1015,8 @@ fn restore_archive(archive_path: &Path, roots: &TreeRoots) -> std::io::Result<()
 /// within 12 bytes of the filesystem's limit fails the restore. The list of
 /// staged paths stays in memory until the move, one path per restored file. A
 /// process killed during a restore leaves its staged files behind; restoring
-/// the same archive again overwrites and moves them.
+/// the same archive again overwrites and moves them, and until then a start warns
+/// of them ([`left_by_killed_restore`]).
 fn stage_archive(archive_path: &Path, roots: &TreeRoots) -> std::io::Result<StagedRestore> {
     let file = std::fs::File::open(archive_path)?;
     let mut zip = zip::ZipArchive::new(file).map_err(std::io::Error::other)?;
@@ -983,6 +1064,14 @@ fn stage_archive(archive_path: &Path, roots: &TreeRoots) -> std::io::Result<Stag
                     .filter(|rest| !rest.as_os_str().is_empty()) // a file named as the tree
                     .map(|rest| (prefix, root, rest))
             }) {
+                // Every start puts an empty file such as `.jellyfin-config` directly
+                // into the directories it checks. A restore has no use for it. Left
+                // under its staged name by a killed one, it does no harm here, but an
+                // earlier version takes it for a marker and does not start.
+                let directly = rest.components().count() == 1;
+                if directly && rest.to_string_lossy().starts_with(".jellyfin-") {
+                    continue;
+                }
                 (root.join(rest), prefix == "config")
             } else {
                 continue;
@@ -1237,6 +1326,52 @@ mod tests {
         assert!(!nameless.partially_applied);
         assert!(nameless.archive.is_none());
         assert!(nameless.to_string().starts_with("restoring a backup:"));
+    }
+
+    /// A start warns of a killed restore by the first file that tells of it.
+    #[test]
+    fn a_killed_restore_is_known_by_the_configuration_it_left() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config");
+        let roots = TreeRoots::defaults(tmp.path(), &config, &tmp.path().join("ferrofin.db"));
+        assert_eq!(super::left_by_killed_restore(&roots), None);
+        let staged = config.join("system.json.restore-tmp");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(&staged, b"{}").unwrap();
+        assert_eq!(super::left_by_killed_restore(&roots), Some(staged));
+    }
+
+    /// The files that mark the server's directories are not extracted: one left
+    /// beside the real one by a killed restore would stop every start of an earlier
+    /// version. A shortcut to a media folder whose name begins like theirs is.
+    #[test]
+    fn a_restore_extracts_no_directory_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let at = |file: &str| tmp.path().join(file);
+        let roots = TreeRoots::defaults(tmp.path(), &at("config"), &at("ferrofin.db"));
+        let shortcut = at("root/default/Movies/.jellyfin-old.mblink");
+        for file in [
+            at("config/.jellyfin-config"),
+            at("root/.jellyfin-root"),
+            shortcut.clone(),
+        ] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"").unwrap();
+        }
+        let options = BackupOptions {
+            database: false,
+            ..BackupOptions::default()
+        };
+        let now = chrono::Utc::now();
+        let manifest =
+            super::write_backup(&at("backups"), &roots, options, now, None, TEST_VERSION).unwrap();
+
+        let staged = super::stage_archive(Path::new(&manifest.path), &roots).unwrap();
+        assert_eq!(
+            staged_leftovers(tmp.path()),
+            [super::staging_path(&shortcut)]
+        );
+        drop(staged);
     }
 
     /// The staged files ([`super::RESTORE_STAGING_SUFFIX`]) anywhere under `dir`.
@@ -1669,17 +1804,26 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        // Jellyfin would restore none of Ferrofin's archives, and one of its
-        // own that the directory kept from before adoption.
+        // Jellyfin would restore none of Ferrofin's archives, renamed or damaged
+        // ones either, and one of its own that the directory kept from before
+        // adoption.
         std::fs::copy(&foreign, backups.join("jellyfin-backup.zip")).unwrap();
-        assert_eq!(list_backups_in(&backups).unwrap().len(), 3);
-        assert_eq!(
-            super::archives_jellyfin_cannot_restore(&backups).unwrap(),
-            2
-        );
+        std::fs::copy(&m2.path, backups.join("renamed.zip")).unwrap();
+        std::fs::write(backups.join("ferrofin-backup-damaged.zip"), b"DB").unwrap();
+        assert_eq!(list_backups_in(&backups).unwrap().len(), 4);
+        let mut found = super::archives_jellyfin_cannot_restore(&backups).unwrap();
+        found.sort();
+        let mut expected = vec![
+            PathBuf::from(&manifest.path),
+            PathBuf::from(&m2.path),
+            backups.join("ferrofin-backup-damaged.zip"),
+            backups.join("renamed.zip"),
+        ];
+        expected.sort();
+        assert_eq!(found, expected);
         assert_eq!(
             super::archives_jellyfin_cannot_restore(&tmp.path().join("nope")).unwrap(),
-            0
+            Vec::<PathBuf>::new()
         );
     }
 

@@ -1,28 +1,25 @@
 //! [`FerrofinSearchManager`] — the concrete [`SearchManager`].
 //!
-//! Port of `Emby.Server.Implementations.Library.SearchEngine` (10.11.8). The C#
-//! engine does **no** ranking of its own: it folds the `include*` category
-//! toggles into one `IncludeItemTypes`/`ExcludeItemTypes` pair, hands the term
-//! to the repository as `InternalItemsQuery.SearchTerm`, and lets
-//! `BaseItemRepository.ApplyOrder` rank by match quality *inside the SQL* — so
-//! the query's `LIMIT` keeps the best matches. This port does the same: the
-//! category folding lives here, the relevance `ORDER BY` lives in
-//! [`translate_query`](crate::translate_query), and paging is applied to the
-//! ranked window afterwards exactly as `SearchEngine.GetSearchHints` does.
+//! Port of v12.4 `Emby.Server.Implementations.Library.Search.SearchManager`.
+//! Both of its searches start from the search providers' candidates, which
+//! only the database provider (`SqlSearchProvider`,
+//! [`ItemRepository::search_provider_candidates`]) supplies, scored in SQL and
+//! cut to the candidate window there:
 //!
-//! [`SearchManager::get_search_results`] is v12.4's
-//! `SearchManager.GetSearchResultsAsync`: the search providers' candidates for
-//! `GET /Items`, which only the database provider (`SqlSearchProvider`,
-//! [`ItemRepository::search_provider_candidates`]) supplies.
+//! - [`SearchManager::get_search_results`] (`GetSearchResultsAsync`) returns
+//!   them, for `GET /Items`;
+//! - [`SearchManager::get_search_hints`] (`GetSearchHintsAsync`, for
+//!   `GET /Search/Hints`) folds the `include*` category toggles into the
+//!   kinds it asks for, reads the candidates back by id, orders them by score
+//!   and only then counts and pages them.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::entities::users::UserEntity;
 use ferrofin_model::data::{BaseItemKind, MediaType};
-use ferrofin_model::dto::SortOrder;
 use ferrofin_model::entities::ImageType;
-use ferrofin_model::live_tv::ItemSortBy;
 use ferrofin_model::querying::QueryResult;
 use ferrofin_model::search::{SearchHint, SearchQuery};
 use ferrofin_traits::drawing::ImageProcessor;
@@ -91,131 +88,146 @@ impl FerrofinSearchManager {
         self
     }
 
-    /// Translates a [`SearchQuery`] into the item query that backs it.
-    ///
-    /// Line-for-line port of `SearchEngine.GetSearchHints`'s query building.
-    /// Each category toggle is a two-sided rule: enabled *and* compatible with
-    /// the caller's `IncludeItemTypes` means the kind is only force-*included*
-    /// when media itself is off (a media search already covers it), while a
-    /// disabled — or incompatible — category force-*excludes* the kind.
-    /// `Year`/`Folder`/`CollectionFolder` are always excluded, and a non-empty
-    /// include set wins outright: C# clears the exclusions and the media types.
-    ///
-    /// Note what is *not* set: no `start_index` (upstream pages the ranked
-    /// window after the query, not with `OFFSET`) and `search_term` rather than
-    /// `name_contains`, because only `search_term` earns the relevance
-    /// `ORDER BY`.
-    fn to_item_query(
-        query: &SearchQuery,
-        user: Option<std::sync::Arc<ferrofin_db::entities::users::UserEntity>>,
-    ) -> InternalItemsQuery {
-        /// C# `SearchEngine.AddIfMissing`.
-        fn add_if_missing(list: &mut Vec<BaseItemKind>, kind: BaseItemKind) {
-            if !list.contains(&kind) {
-                list.push(kind);
-            }
-        }
-
+    /// The kinds a hint search leaves out: v12.4
+    /// `SearchManager.BuildExcludeItemTypes`. The request's own, then `Year`,
+    /// `Folder` and `CollectionFolder`, then the kinds of every category the
+    /// request turns off.
+    fn exclude_item_types(query: &SearchQuery) -> Vec<BaseItemKind> {
         let mut exclude = query.exclude_item_types.clone();
-        let mut include = query.include_item_types.clone();
-
-        exclude.push(BaseItemKind::Year);
-        exclude.push(BaseItemKind::Folder);
-
-        // One `category` block per C# `if (query.IncludeX && (…)) … else …`.
-        // `probe` is the kind the C# condition tests for membership; `kinds` is
-        // what the branch then adds — they differ only for genres, where the
-        // test is `Contains(Genre)` but both `Genre` and `MusicGenre` move.
-        let mut category = |enabled: bool, probe: BaseItemKind, kinds: &[BaseItemKind]| {
-            if enabled && (include.is_empty() || include.contains(&probe)) {
-                if !query.include_media {
-                    for kind in kinds {
-                        add_if_missing(&mut include, *kind);
-                    }
-                }
-            } else {
-                for kind in kinds {
-                    add_if_missing(&mut exclude, *kind);
-                }
-            }
-        };
-        category(
-            query.include_genres,
-            BaseItemKind::Genre,
-            &[BaseItemKind::Genre, BaseItemKind::MusicGenre],
-        );
-        category(
-            query.include_people,
-            BaseItemKind::Person,
-            &[BaseItemKind::Person],
-        );
-        category(
-            query.include_studios,
-            BaseItemKind::Studio,
-            &[BaseItemKind::Studio],
-        );
-        category(
-            query.include_artists,
-            BaseItemKind::MusicArtist,
-            &[BaseItemKind::MusicArtist],
-        );
-
-        add_if_missing(&mut exclude, BaseItemKind::CollectionFolder);
-        add_if_missing(&mut exclude, BaseItemKind::Folder);
-
-        let mut media_types = query.media_types.clone();
-        if !include.is_empty() {
-            exclude.clear();
-            media_types.clear();
+        exclude.extend([
+            BaseItemKind::Year,
+            BaseItemKind::Folder,
+            BaseItemKind::CollectionFolder,
+        ]);
+        if !query.include_genres {
+            add_if_missing(&mut exclude, BaseItemKind::Genre);
+            add_if_missing(&mut exclude, BaseItemKind::MusicGenre);
         }
+        if !query.include_people {
+            add_if_missing(&mut exclude, BaseItemKind::Person);
+        }
+        if !query.include_studios {
+            add_if_missing(&mut exclude, BaseItemKind::Studio);
+        }
+        if !query.include_artists {
+            add_if_missing(&mut exclude, BaseItemKind::MusicArtist);
+        }
+        exclude
+    }
 
+    /// The kinds a hint search keeps to: v12.4
+    /// `SearchManager.BuildIncludeItemTypes`. A search that includes media
+    /// keeps the request's kinds as they are. Otherwise each category the
+    /// request turns on adds its kinds when the list is empty or names them,
+    /// read as the list grows (`IsEmptyOrContains`), as upstream reads it: once
+    /// genres are added, people are only added if the request named them.
+    fn include_item_types(query: &SearchQuery) -> Vec<BaseItemKind> {
+        fn empty_or_contains(list: &[BaseItemKind], kind: BaseItemKind) -> bool {
+            list.is_empty() || list.contains(&kind)
+        }
+        let mut include = query.include_item_types.clone();
+        if query.include_media {
+            return include;
+        }
+        if query.include_genres && empty_or_contains(&include, BaseItemKind::Genre) {
+            add_if_missing(&mut include, BaseItemKind::Genre);
+            add_if_missing(&mut include, BaseItemKind::MusicGenre);
+        }
+        if query.include_people && empty_or_contains(&include, BaseItemKind::Person) {
+            add_if_missing(&mut include, BaseItemKind::Person);
+        }
+        if query.include_studios && empty_or_contains(&include, BaseItemKind::Studio) {
+            add_if_missing(&mut include, BaseItemKind::Studio);
+        }
+        if query.include_artists && empty_or_contains(&include, BaseItemKind::MusicArtist) {
+            add_if_missing(&mut include, BaseItemKind::MusicArtist);
+        }
+        include
+    }
+
+    /// What a hint search asks the search providers: v12.4
+    /// `SearchManager.BuildProviderQuery`. The included kinds lose the excluded
+    /// ones; the request's `Limit` is the candidate window (the providers take
+    /// `Limit ?? 100`), so a later `StartIndex` pages inside it.
+    fn provider_query(
+        query: &SearchQuery,
+        include: &[BaseItemKind],
+        exclude: &[BaseItemKind],
+    ) -> SearchProviderQuery {
+        let mut include_item_types = include.to_vec();
+        include_item_types.retain(|kind| !exclude.contains(kind));
+        SearchProviderQuery {
+            search_term: query.search_term.clone(),
+            user_id: Some(query.user_id).filter(|id| !id.is_nil()),
+            include_item_types,
+            exclude_item_types: exclude.to_vec(),
+            media_types: query.media_types.clone(),
+            limit: query.limit,
+            parent_id: query.parent_id,
+        }
+    }
+
+    /// The item query that reads the candidates back: `GetSearchHintsAsync`'s
+    /// `InternalItemsQuery(user)`, by the candidates' ids, with the kinds as
+    /// built (not the provider's narrower include list), no term, no order (so
+    /// the repository's `SortName`) and no paging.
+    ///
+    /// Upstream sends a search for `MusicArtist` alone through
+    /// `GetAllArtists` instead, which applies the ids to the items that carry
+    /// an artist, not to the artist rows, so it answers nothing; here the
+    /// artist rows are read as every other kind is (`/Search/Hints` row).
+    fn item_query(
+        query: &SearchQuery,
+        user: Option<Arc<UserEntity>>,
+        include: Vec<BaseItemKind>,
+        exclude: Vec<BaseItemKind>,
+        item_ids: Vec<Uuid>,
+    ) -> InternalItemsQuery {
         InternalItemsQuery {
-            // C# `new InternalItemsQuery(user)`. This is what applies
-            // `TopParentIds` (the user's enabled libraries) and the visibility
-            // filters; an unscoped search returns rows — the `UserRootFolder`
-            // among them — that `/Items` correctly hides from the same user.
             user,
-            search_term: if query.search_term.is_empty() {
-                None
-            } else {
-                Some(query.search_term.clone())
-            },
-            // v12.4 SearchManager.GetSearchHintsAsync asks SqlSearchProvider.
-            provider_search: true,
+            item_ids,
             include_item_types: include,
             exclude_item_types: exclude,
-            media_types,
+            media_types: query.media_types.clone(),
             include_items_by_name: Some(query.parent_id.is_none()),
             parent_id: query.parent_id.unwrap_or_default(),
-            limit: query.limit,
-            order_by: vec![(ItemSortBy::SortName, SortOrder::Ascending)],
-            is_movie: query.is_movie,
-            is_series: query.is_series,
-            is_news: query.is_news,
-            is_kids: query.is_kids,
-            is_sports: query.is_sports,
             recursive: true,
+            is_kids: query.is_kids,
+            is_movie: query.is_movie,
+            is_news: query.is_news,
+            is_series: query.is_series,
+            is_sports: query.is_sports,
             ..Default::default()
         }
     }
 
-    /// Runs the item query behind the search and returns the matching rows.
-    async fn matching_items(
+    /// The user a query names (`_userManager.GetUserById`): `None` for the nil
+    /// id and for an id no user has.
+    async fn user(&self, id: Uuid) -> Result<Option<UserEntity>, ServiceError> {
+        if id.is_nil() {
+            return Ok(None);
+        }
+        self.users.get_user_by_id(id).await
+    }
+
+    /// `GetSearchResultsAsync` for an already resolved user: the database
+    /// provider's candidates. No external provider is registered, so the
+    /// internal results are the answer: `CollectFromProvidersAsync` keeps each
+    /// id's best score and takes `Limit ?? 100` of them in score order, which
+    /// one provider's results already are. A provider that throws is logged
+    /// and contributes nothing.
+    async fn candidates(
         &self,
-        query: &SearchQuery,
-    ) -> Result<Vec<BaseItemEntity>, ServiceError> {
-        // C# `if (!query.UserId.IsEmpty()) user = _userManager.GetUserById(...)`.
-        let user = if query.user_id.is_nil() {
-            None
-        } else {
-            self.users
-                .get_user_by_id(query.user_id)
-                .await?
-                .map(std::sync::Arc::new)
-        };
-        self.items
-            .get_item_list(&Self::to_item_query(query, user))
-            .await
+        query: &SearchProviderQuery,
+        user: Option<&UserEntity>,
+    ) -> Vec<SearchResult> {
+        match self.items.search_provider_candidates(query, user).await {
+            Ok(results) => results,
+            Err(error) => {
+                tracing::warn!(error = %error, "the database search provider failed");
+                Vec::new()
+            }
+        }
     }
 
     /// `ChannelName`: the name of the item a hint's `ChannelId` names (C#
@@ -368,18 +380,11 @@ impl FerrofinSearchManager {
     }
 }
 
-/// Whether v12.4 `SqlSearchProvider.SearchAsync` returns no candidate for
-/// `term` before querying (`SqlSearchProvider.cs:89-99`): a non-blank term that
-/// is empty once trimmed and stripped of its diacritics, or once cleaned. A
-/// blank one is refused before that (`ThrowIfNullOrWhiteSpace`) and is left to
-/// the caller.
-fn finds_no_candidate(term: &str) -> bool {
-    let trimmed = term.trim();
-    if trimmed.is_empty() {
-        return false;
+/// C# `SearchManager.AddIfMissing`.
+fn add_if_missing(list: &mut Vec<BaseItemKind>, kind: BaseItemKind) {
+    if !list.contains(&kind) {
+        list.push(kind);
     }
-    let raw = ferrofin_util::string_extensions::remove_diacritics(trimmed);
-    raw.is_empty() || crate::text_util::get_clean_value(&raw).is_empty()
 }
 
 /// A row's parent id, when it has one.
@@ -584,7 +589,18 @@ fn to_hint(
             None
         },
         end_date: item.end_date,
-        series: item.series_name.clone(),
+        // `case IHasSeries hasSeries: result.Series = hasSeries.SeriesName`: an
+        // Episode, Season, Book or AudioBook. A LiveTvProgram stores a
+        // `SeriesName` too, but is no `IHasSeries`, so its hint has none.
+        series: matches!(
+            kind,
+            BaseItemKind::Episode
+                | BaseItemKind::Season
+                | BaseItemKind::Book
+                | BaseItemKind::AudioBook
+        )
+        .then(|| item.series_name.clone())
+        .flatten(),
         // `case Series series: result.Status = series.Status.Value.ToString()`.
         status: if kind == BaseItemKind::Series {
             crate::item_data::read_series_status(item.data.as_deref())
@@ -639,30 +655,59 @@ fn split_multi(stored: Option<&str>) -> Vec<String> {
 
 #[async_trait]
 impl SearchManager for FerrofinSearchManager {
+    /// v12.4 `SearchManager.GetSearchHintsAsync`: the search providers'
+    /// candidates, read back by id, ordered by score, then counted and paged.
     async fn get_search_hints(
         &self,
         query: &SearchQuery,
     ) -> Result<QueryResult<SearchHint>, ServiceError> {
-        // v12.4 `SqlSearchProvider.SearchAsync` finds no candidate for a term
-        // that is empty once trimmed and stripped of its diacritics, or once
-        // cleaned (punctuation only: "!!!", "-"), and `GetSearchHintsAsync`
-        // then answers `new QueryResult<SearchHintInfo>()`. The repository's
-        // `CleanName LIKE '%%'` would match every row instead.
-        if finds_no_candidate(&query.search_term) {
+        let exclude = Self::exclude_item_types(query);
+        let include = Self::include_item_types(query);
+        let user = self.user(query.user_id).await?;
+        let candidates = self
+            .candidates(
+                &Self::provider_query(query, &include, &exclude),
+                user.as_ref(),
+            )
+            .await;
+        // `if (candidates.Count == 0) return new QueryResult<SearchHintInfo>();`
+        if candidates.is_empty() {
             return Ok(QueryResult::new(None, Some(0), Vec::new()));
         }
-        // The repository already returned the rows in relevance order, capped at
-        // `limit`. C# `SearchEngine.GetSearchHints` counts *that* window (its
-        // `TotalRecordCount` is the size of the ranked page, not of the whole
-        // match set) and only then applies `StartIndex`/`Limit` to it.
-        let items = self.matching_items(query).await?;
+        let scores: std::collections::HashMap<Uuid, f32> = candidates
+            .iter()
+            .map(|candidate| (candidate.item_id, candidate.score))
+            .collect();
+        let ids = candidates
+            .iter()
+            .map(|candidate| candidate.item_id)
+            .collect();
+        let mut items = self
+            .items
+            .get_item_list(&Self::item_query(
+                query,
+                user.map(Arc::new),
+                include,
+                exclude,
+                ids,
+            ))
+            .await?;
+        // `OrderByDescending(hint => candidateScores.GetValueOrDefault(id, 0f))`:
+        // a stable sort, so rows of one score keep the repository's order.
+        let score = |row: &BaseItemEntity| {
+            Uuid::parse_str(&row.id)
+                .ok()
+                .and_then(|id| scores.get(&id).copied())
+                .unwrap_or(0.0)
+        };
+        items.sort_by(|a, b| score(b).total_cmp(&score(a)));
         let albums = self.album_parents(&items).await?;
         let mut hints: Vec<SearchHint> = items
             .iter()
             .filter_map(|item| to_hint(item, &albums))
             .collect();
+        // The total counts every row, then `StartIndex` and `Limit` page them.
         let total = i32::try_from(hints.len()).unwrap_or(i32::MAX);
-
         if let Some(start) = query.start_index {
             let start = usize::try_from(start).unwrap_or(0).min(hints.len());
             hints.drain(..start);
@@ -682,26 +727,8 @@ impl SearchManager for FerrofinSearchManager {
     ) -> Result<Vec<SearchResult>, ServiceError> {
         // `SqlSearchProvider.ApplyUserAccessFilter`: a user id no user has
         // filters nothing.
-        let user = match query.user_id.filter(|id| !id.is_nil()) {
-            Some(id) => self.users.get_user_by_id(id).await?,
-            None => None,
-        };
-        // No external provider is registered, so the internal results are
-        // the answer: `CollectFromProvidersAsync` keeps each id's best score
-        // and takes `Limit ?? 100` of them in score order, which one
-        // provider's results already are. A provider that throws is logged
-        // and contributes nothing.
-        match self
-            .items
-            .search_provider_candidates(query, user.as_ref())
-            .await
-        {
-            Ok(results) => Ok(results),
-            Err(error) => {
-                tracing::warn!(error = %error, "the database search provider failed");
-                Ok(Vec::new())
-            }
-        }
+        let user = self.user(query.user_id.unwrap_or_default()).await?;
+        Ok(self.candidates(query, user.as_ref()).await)
     }
 }
 
@@ -807,6 +834,33 @@ mod tests {
         assert!(hint.artists.is_empty(), "{:?}", hint.artists);
         assert_eq!(hint.album, None);
         assert_eq!(hint.is_folder, None, "Genre : BaseItem, not Folder");
+    }
+
+    /// `case IHasSeries hasSeries: result.Series = hasSeries.SeriesName`: only
+    /// the four `IHasSeries` kinds name their series. A programme stores a
+    /// `SeriesName` but takes the `LiveTvProgram` arm, which sets `StartDate`.
+    #[rstest::rstest]
+    #[case::episode("TV.Episode", true)]
+    #[case::season("TV.Season", true)]
+    #[case::book("Book", true)]
+    #[case::audio_book("AudioBook", true)]
+    #[case::program("LiveTv.LiveTvProgram", false)]
+    #[case::movie("Movies.Movie", false)]
+    fn only_a_has_series_kind_names_its_series(#[case] type_: &str, #[case] named: bool) {
+        let type_ = if type_.starts_with("LiveTv.") {
+            format!("MediaBrowser.Controller.{type_}")
+        } else {
+            format!("MediaBrowser.Controller.Entities.{type_}")
+        };
+        let row = BaseItemEntity {
+            id: Uuid::from_u128(0x311).to_string().to_uppercase(),
+            type_,
+            name: Some("Part One".to_owned()),
+            series_name: Some("The Show".to_owned()),
+            ..Default::default()
+        };
+        let hint = to_hint(&row, &std::collections::HashMap::new()).expect("hint");
+        assert_eq!(hint.series.is_some(), named, "{:?}", hint.type_);
     }
 
     fn manager(db: &Database) -> FerrofinSearchManager {
@@ -953,11 +1007,6 @@ mod tests {
             assert!(result.items.is_empty(), "{term:?}: {:?}", result.items);
             assert_eq!(result.total_record_count, 0, "{term:?}");
         }
-        // A term that strips to a space cleans to that space (`GetCleanValue`
-        // keeps whitespace), so upstream searches with it (gl-2209).
-        for term in ["¡ ¿", "\u{FFFD} \u{FFFD}"] {
-            assert!(!finds_no_candidate(term), "{term:?}");
-        }
         let pilot = mgr
             .get_search_hints(&SearchQuery {
                 search_term: "pilot".to_owned(),
@@ -1030,15 +1079,118 @@ mod tests {
         assert_eq!(show[0].status.as_deref(), Some("Ended"));
     }
 
-    /// v12.4 `GetSearchHintsAsync` takes its candidates from `SqlSearchProvider`, so a
-    /// hint search matches `SortName` too (gl-2065).
+    /// The default hint search: every kind but the three folder kinds, media
+    /// included, so the request's kinds are kept as they are (none).
     #[test]
-    fn hints_search_as_the_search_provider() {
+    fn a_default_hint_search_excludes_only_the_folder_kinds() {
+        let query = SearchQuery::default();
+        assert_eq!(
+            FerrofinSearchManager::exclude_item_types(&query),
+            [
+                BaseItemKind::Year,
+                BaseItemKind::Folder,
+                BaseItemKind::CollectionFolder
+            ]
+        );
+        let include = FerrofinSearchManager::include_item_types(&query);
+        assert!(include.is_empty(), "{include:?}");
+    }
+
+    /// `BuildExcludeItemTypes` / `BuildIncludeItemTypes`, with media off: each
+    /// category the request turns on adds its kinds while the list is empty or
+    /// names them, read as it grows, so genres crowd out the rest; a category
+    /// turned off is excluded.
+    #[rstest::rstest]
+    #[case::every_category(true, true, true, true, &[], &[BaseItemKind::Genre, BaseItemKind::MusicGenre])]
+    #[case::people_once_genres_are_off(false, true, true, true, &[], &[BaseItemKind::Person])]
+    #[case::artists_alone(false, false, false, true, &[], &[BaseItemKind::MusicArtist])]
+    #[case::a_named_kind_keeps_out_the_others(true, true, true, true, &[BaseItemKind::Person], &[BaseItemKind::Person])]
+    #[case::a_named_media_kind_adds_none(true, true, true, true, &[BaseItemKind::Movie], &[BaseItemKind::Movie])]
+    #[case::nothing_turned_on(false, false, false, false, &[], &[])]
+    fn categories_fold_into_kinds_as_upstream(
+        #[case] genres: bool,
+        #[case] people: bool,
+        #[case] studios: bool,
+        #[case] artists: bool,
+        #[case] requested: &[BaseItemKind],
+        #[case] included: &[BaseItemKind],
+    ) {
         let query = SearchQuery {
-            search_term: "spiderman".to_owned(),
-            ..Default::default()
+            include_media: false,
+            include_genres: genres,
+            include_people: people,
+            include_studios: studios,
+            include_artists: artists,
+            include_item_types: requested.to_vec(),
+            ..SearchQuery::default()
         };
-        assert!(FerrofinSearchManager::to_item_query(&query, None).provider_search);
+        assert_eq!(FerrofinSearchManager::include_item_types(&query), included);
+        let exclude = FerrofinSearchManager::exclude_item_types(&query);
+        for (on, kinds) in [
+            (genres, &[BaseItemKind::Genre, BaseItemKind::MusicGenre][..]),
+            (people, &[BaseItemKind::Person][..]),
+            (studios, &[BaseItemKind::Studio][..]),
+            (artists, &[BaseItemKind::MusicArtist][..]),
+        ] {
+            for kind in kinds {
+                assert_eq!(exclude.contains(kind), !on, "{kind:?} in {exclude:?}");
+            }
+        }
+    }
+
+    /// `BuildProviderQuery`: the providers get the included kinds less the
+    /// excluded ones, the request's limit as their window, its parent, and the
+    /// user unless it is the nil id; the item query keeps both lists whole.
+    #[test]
+    fn the_providers_are_asked_for_the_included_kinds_less_the_excluded() {
+        let user = Uuid::from_u128(0x77);
+        let parent = Uuid::from_u128(0x78);
+        let query = SearchQuery {
+            user_id: user,
+            search_term: "heat".to_owned(),
+            limit: Some(7),
+            include_genres: false,
+            include_item_types: vec![BaseItemKind::Genre, BaseItemKind::Movie],
+            media_types: vec![MediaType::Video],
+            parent_id: Some(parent),
+            ..SearchQuery::default()
+        };
+        let include = FerrofinSearchManager::include_item_types(&query);
+        let exclude = FerrofinSearchManager::exclude_item_types(&query);
+        let asked = FerrofinSearchManager::provider_query(&query, &include, &exclude);
+        assert_eq!(asked.include_item_types, [BaseItemKind::Movie]);
+        assert_eq!(asked.exclude_item_types, exclude);
+        assert_eq!(asked.limit, Some(7));
+        assert_eq!(asked.parent_id, Some(parent));
+        assert_eq!(asked.user_id, Some(user));
+        assert_eq!(asked.media_types, [MediaType::Video]);
+        assert_eq!(asked.search_term, "heat");
+
+        let ids = vec![Uuid::from_u128(0x79)];
+        let read = FerrofinSearchManager::item_query(&query, None, include, exclude, ids.clone());
+        assert_eq!(read.item_ids, ids);
+        assert_eq!(
+            read.include_item_types,
+            [BaseItemKind::Genre, BaseItemKind::Movie]
+        );
+        assert_eq!(read.search_term, None, "the candidates are the match");
+        assert!(read.order_by.is_empty(), "the repository's SortName");
+        assert_eq!(read.limit, None);
+        assert_eq!(
+            read.include_items_by_name,
+            Some(false),
+            "a parent scopes it"
+        );
+        assert_eq!(read.parent_id, parent);
+        assert!(read.recursive);
+
+        let anyone = SearchQuery {
+            search_term: "heat".to_owned(),
+            ..SearchQuery::default()
+        };
+        let asked = FerrofinSearchManager::provider_query(&anyone, &[], &[]);
+        assert_eq!(asked.user_id, None, "the nil user scopes nothing");
+        assert_eq!(asked.limit, None, "the providers' 100");
     }
 
     #[tokio::test]
@@ -1070,19 +1222,41 @@ mod tests {
         set_clean_name(db, id, name).await;
     }
 
-    /// The four relevance tiers, seeded in an order that is deliberately the
-    /// *reverse* of the ranked one. Every helper row leaves `SortName` NULL, so
-    /// SQLite's fallback ordering is insertion order — which is what a
-    /// rank-after-the-fact implementation would surface.
+    /// The provider's four score tiers (`SqlSearchProvider.SearchAsync`),
+    /// seeded in the reverse of their rank, each with the `SortName` a scan
+    /// writes: the whole `CleanName` (100), its prefix (80), the term and a
+    /// space anywhere else (75), and the term anywhere else (50).
     async fn seed_relevance_tiers(db: &Database) {
-        seed(db, 0x201, BaseItemKind::Movie, "Zebra Action").await; // contains
-        seed(db, 0x202, BaseItemKind::Movie, "Actionable").await; // prefix
-        seed(db, 0x203, BaseItemKind::Movie, "Action Figures").await; // word prefix
-        seed(db, 0x204, BaseItemKind::Movie, "Action").await; // exact
+        for (id, name) in [
+            (0x201, "Zebra Action"),
+            (0x202, "Big Action Hero"),
+            (0x203, "Actionable"),
+            (0x204, "Action"),
+        ] {
+            seed_sorted(db, id, name).await;
+        }
+    }
+
+    /// A movie named `name`, with the `CleanName` and `SortName` a scan writes.
+    async fn seed_sorted(db: &Database, id: u128, name: &str) {
+        seed(db, id, BaseItemKind::Movie, name).await;
+        update_item(db, Uuid::from_u128(id), |row| {
+            row.sort_name = Some(name.to_lowercase());
+        })
+        .await;
+    }
+
+    /// The hints' names, in order.
+    fn hint_names(result: &QueryResult<SearchHint>) -> Vec<&str> {
+        result
+            .items
+            .iter()
+            .map(|h| h.name.as_deref().unwrap_or_default())
+            .collect()
     }
 
     #[tokio::test]
-    async fn hints_rank_exact_then_word_prefix_then_prefix_then_contains() {
+    async fn hints_rank_by_the_providers_score() {
         let db = test_db().await;
         seed_relevance_tiers(&db).await;
         let mgr = manager(&db);
@@ -1095,22 +1269,46 @@ mod tests {
             .await
             .expect("hints");
 
-        let names: Vec<_> = result
-            .items
-            .iter()
-            .map(|h| h.name.as_deref().unwrap_or_default())
-            .collect();
         assert_eq!(
-            names,
-            ["Action", "Action Figures", "Actionable", "Zebra Action"]
+            hint_names(&result),
+            ["Action", "Actionable", "Big Action Hero", "Zebra Action"]
         );
+    }
+
+    /// Rows of one score come in the repository's `SortName` order (the sort
+    /// by score is stable), while the candidate window cuts ties by `Id`.
+    #[tokio::test]
+    async fn hints_of_one_score_keep_the_sort_name_order() {
+        let db = test_db().await;
+        // Both start with the term (80); the lower id sorts last by name.
+        seed_sorted(&db, 0x211, "Heatwave").await;
+        seed_sorted(&db, 0x212, "Heat Check").await;
+        seed_sorted(&db, 0x213, "Heater").await;
+        let mgr = manager(&db);
+        let hints = |limit: Option<i32>| {
+            let query = SearchQuery {
+                search_term: "heat".to_owned(),
+                limit,
+                ..Default::default()
+            };
+            let mgr = &mgr;
+            async move { mgr.get_search_hints(&query).await.expect("hints") }
+        };
+
+        let all = hints(None).await;
+        assert_eq!(hint_names(&all), ["Heat Check", "Heater", "Heatwave"]);
+
+        // The window keeps the two lowest ids, then they sort by name.
+        let two = hints(Some(2)).await;
+        assert_eq!(hint_names(&two), ["Heat Check", "Heatwave"]);
+        assert_eq!(two.total_record_count, 2);
     }
 
     #[tokio::test]
     async fn limit_keeps_the_best_matches_not_the_first_rows() {
         // The regression this guards: ranking after a `LIMIT` returns whichever
         // rows the database happened to hand back, so the two best matches here
-        // ("Action", "Action Figures") never reach the client at all.
+        // ("Action", "Actionable") never reach the client at all.
         let db = test_db().await;
         seed_relevance_tiers(&db).await;
         let mgr = manager(&db);
@@ -1124,13 +1322,8 @@ mod tests {
             .await
             .expect("hints");
 
-        let names: Vec<_> = result
-            .items
-            .iter()
-            .map(|h| h.name.as_deref().unwrap_or_default())
-            .collect();
-        assert_eq!(names, ["Action", "Action Figures"]);
-        // C# counts the ranked window, so the total tracks the limited page.
+        assert_eq!(hint_names(&result), ["Action", "Actionable"]);
+        // Upstream counts the candidates it read back: the window, not every match.
         assert_eq!(result.total_record_count, 2);
     }
 
@@ -1149,14 +1342,137 @@ mod tests {
             .await
             .expect("hints");
 
-        let names: Vec<_> = result
-            .items
-            .iter()
-            .map(|h| h.name.as_deref().unwrap_or_default())
-            .collect();
-        assert_eq!(names, ["Action Figures", "Actionable", "Zebra Action"]);
+        assert_eq!(
+            hint_names(&result),
+            ["Actionable", "Big Action Hero", "Zebra Action"]
+        );
         // `TotalRecordCount` is counted before `StartIndex` trims the window.
         assert_eq!(result.total_record_count, 4);
+    }
+
+    /// The request's `Limit` is also the candidate window (`BuildProviderQuery`),
+    /// so `StartIndex` pages inside it: the second page of two is empty, as
+    /// upstream answers it.
+    #[tokio::test]
+    async fn start_index_pages_inside_the_limits_window() {
+        let db = test_db().await;
+        seed_relevance_tiers(&db).await;
+        let mgr = manager(&db);
+        let page = |start: i32| {
+            let query = SearchQuery {
+                search_term: "action".to_owned(),
+                start_index: Some(start),
+                limit: Some(2),
+                ..Default::default()
+            };
+            let mgr = &mgr;
+            async move { mgr.get_search_hints(&query).await.expect("hints") }
+        };
+
+        let first = page(1).await;
+        assert_eq!(hint_names(&first), ["Actionable"]);
+        assert_eq!(first.total_record_count, 2);
+        let second = page(2).await;
+        assert!(second.items.is_empty(), "{:?}", hint_names(&second));
+        assert_eq!(second.total_record_count, 2);
+    }
+
+    /// With no `Limit`, the providers take 100 candidates
+    /// (`CollectFromProvidersAsync`'s `Limit ?? 100`), and the total counts them.
+    #[tokio::test]
+    async fn a_search_without_a_limit_answers_at_most_100_hints() {
+        let db = test_db().await;
+        for n in 0..105u128 {
+            seed(
+                &db,
+                0x1000 + n,
+                BaseItemKind::Movie,
+                &format!("Probe {n:03}"),
+            )
+            .await;
+        }
+        let result = manager(&db)
+            .get_search_hints(&SearchQuery {
+                search_term: "probe".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .expect("hints");
+        assert_eq!(result.items.len(), 100);
+        assert_eq!(result.total_record_count, 100);
+    }
+
+    /// Without the visibility rules, nothing can tell a private playlist from a
+    /// shared one, so the provider of a user's search that finds a playlist
+    /// fails (and contributes nothing, as upstream's does when it throws). A
+    /// search that finds none needs no rules, nor does one with no user.
+    #[tokio::test]
+    async fn a_users_search_that_finds_a_playlist_needs_the_visibility_rules() {
+        let db = test_db().await;
+        let id = Uuid::from_u128;
+        let (movie, playlist) = (id(0x81), id(0x82));
+        seed_titled(&db, movie, BaseItemKind::Movie, "Earth Movie").await;
+        seed_titled(&db, playlist, BaseItemKind::Playlist, "Earth List").await;
+        seed_library_over(&db, &[movie, playlist]).await;
+        let viewer = id(0x83);
+        seed_user_with_defaults(&db, viewer).await;
+        let mgr = manager(&db);
+        let search = |term: &str| SearchQuery {
+            user_id: viewer,
+            search_term: term.to_owned(),
+            ..Default::default()
+        };
+
+        let found = mgr
+            .get_search_hints(&search("earth"))
+            .await
+            .expect("a provider that fails is no error");
+        assert!(found.items.is_empty(), "{:?}", found.items);
+        let userless = mgr
+            .get_search_hints(&SearchQuery {
+                user_id: Uuid::nil(),
+                ..search("earth")
+            })
+            .await
+            .expect("no user to judge for");
+        assert_eq!(userless.items.len(), 2, "{:?}", userless.items);
+        let movies = mgr
+            .get_search_hints(&search("earth movie"))
+            .await
+            .expect("no playlist to judge");
+        assert_eq!(
+            movies.items.iter().map(|h| h.id).collect::<Vec<_>>(),
+            [movie]
+        );
+    }
+
+    /// A search for artists alone (media off, only artists on) lists the artist
+    /// rows. Upstream reads them through `GetAllArtists`, which matches the
+    /// candidate ids against the items that carry an artist and so answers
+    /// nothing; that bug is not ported.
+    #[tokio::test]
+    async fn an_artist_only_search_lists_the_artists() {
+        use crate::test_support::seed_folder_item;
+
+        let db = test_db().await;
+        seed(&db, 0x601, BaseItemKind::Movie, "Echo").await;
+        let artist = Uuid::from_u128(0x602);
+        seed_folder_item(&db, artist, BaseItemKind::MusicArtist, "Echo", None).await;
+        set_clean_name(&db, artist, "Echo").await;
+
+        let result = manager(&db)
+            .get_search_hints(&SearchQuery {
+                search_term: "echo".to_owned(),
+                include_media: false,
+                include_genres: false,
+                include_people: false,
+                include_studios: false,
+                ..Default::default()
+            })
+            .await
+            .expect("hints");
+        let ids: Vec<Uuid> = result.items.iter().map(|h| h.id).collect();
+        assert_eq!(ids, [artist]);
     }
 
     #[tokio::test]

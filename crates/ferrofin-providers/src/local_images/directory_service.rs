@@ -14,6 +14,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use ferrofin_util::file_helper::link_target;
+
 use crate::container_types::FileSystemMetadata;
 
 /// The image extensions the local-image providers recognise.
@@ -52,6 +54,46 @@ pub fn is_supported_image_extension(extension: &str) -> bool {
         .any(|e| e.eq_ignore_ascii_case(extension))
 }
 
+/// The file at `path`, when an NFO may name it as artwork: the one check
+/// between a path in an NFO's `<thumb>` and an image row, whose file
+/// `GET /Items/{id}/Images/{type}` serves without a sign-in.
+///
+/// Upstream takes any file that exists (`BaseNfoParser.FetchThumbNode` →
+/// `IDirectoryService.GetFile`), and that route then serves it.
+/// Accepted divergence (owner decision 2026-12-23): only an existing regular
+/// file whose extension is in [`SUPPORTED_IMAGE_EXTENSIONS`], and for a
+/// symbolic link the file it ends at must have one too. The path must be
+/// absolute; a `file:` URI is not one, as upstream looks the URI up as a path
+/// and never finds it. Its `.` and `..` are resolved, as `FileInfo.FullName`
+/// has them: callers decide by a path's first folders which files the server
+/// may move or delete.
+///
+/// A path that is no image name costs no filesystem call, any other one stat
+/// (a link, its resolution and a second one).
+#[must_use]
+pub fn nfo_image_file(path: &str) -> Option<FileSystemMetadata> {
+    let named_as_image = |path: &Path| {
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| is_supported_image_extension(&format!(".{extension}")))
+    };
+    let path = ferrofin_util::path_helper::get_full_path(path);
+    if !path.is_absolute() || !named_as_image(&path) {
+        return None;
+    }
+    let mut metadata = std::fs::symlink_metadata(&path).ok()?;
+    if metadata.is_symlink() {
+        let target = std::fs::canonicalize(&path).ok()?;
+        if !named_as_image(&target) {
+            return None;
+        }
+        metadata = std::fs::metadata(target).ok()?;
+    }
+    metadata
+        .is_file()
+        .then(|| fs_metadata_from(&path, &metadata))
+}
+
 /// The directory seam the local-image providers scan through and the NFO
 /// parser resolves local artwork paths with.
 ///
@@ -62,7 +104,10 @@ pub fn is_supported_image_extension(extension: &str) -> bool {
 /// `Directory.Exists` check and treat a missing directory as "no images");
 /// [`get_file`](Self::get_file) answers `None` for any path it cannot resolve.
 pub trait DirectoryService: Send + Sync {
-    /// Lists every entry (files *and* subdirectories) directly under `path`.
+    /// Lists the entries directly under `path`: every subdirectory and every
+    /// file with a [supported image extension](is_supported_image_extension).
+    /// Other files may be missing: the local image providers read none, and
+    /// the scan's cache leaves them out of the listings it holds.
     ///
     /// Port of `IDirectoryService.GetFileSystemEntries(path)`, which returns
     /// the cached array itself: a memoizing implementation hands out the
@@ -70,27 +115,15 @@ pub trait DirectoryService: Send + Sync {
     /// does not exist or is not a directory.
     fn file_system_entries(&self, path: &str) -> Arc<[FileSystemMetadata]>;
 
-    /// Lists the files (not subdirectories) directly under `path`.
-    ///
-    /// Port of `IDirectoryService.GetFiles(path)`. Returns an empty list when
-    /// `path` does not exist or is not a directory.
-    fn files(&self, path: &str) -> Vec<FileSystemMetadata> {
-        self.file_system_entries(path)
-            .iter()
-            .filter(|e| !e.is_directory)
-            .cloned()
-            .collect()
-    }
-
     /// Returns the file (not a directory) at `path`, or `None` when nothing is
     /// there.
     ///
     /// Port of `IDirectoryService.GetFile(path)`. Upstream stats the path, as
     /// [`FsDirectoryService`] does. This default looks the file up in its
     /// folder's listing instead, so it answers with what the listing holds: a
-    /// link as the listing classifies it, the metadata it carries (the scan's
-    /// cache stats image files only), and a file created after the folder was
-    /// listed only once the listing is refreshed.
+    /// link as the listing classifies it, image files only from the scan's
+    /// cache, and a file created after the folder was listed only once the
+    /// listing is refreshed.
     fn get_file(&self, path: &str) -> Option<FileSystemMetadata> {
         let path = Path::new(path);
         let name = path.file_name()?.to_str()?;
@@ -99,18 +132,6 @@ pub trait DirectoryService: Send + Sync {
             .iter()
             .find(|e| !e.is_directory && e.name == name)
             .cloned()
-    }
-
-    /// Lists the subdirectories directly under `path`.
-    ///
-    /// Port of `IDirectoryService.GetDirectories(path)`. Returns an empty list
-    /// when `path` does not exist or is not a directory.
-    fn directories(&self, path: &str) -> Vec<FileSystemMetadata> {
-        self.file_system_entries(path)
-            .iter()
-            .filter(|e| e.is_directory)
-            .cloned()
-            .collect()
     }
 
     /// Lists the image files under `path`, filtered to
@@ -146,8 +167,9 @@ pub trait DirectoryService: Send + Sync {
 /// the instance**, exactly like the upstream `DirectoryService._cache`
 /// (`ConcurrentDictionary<string, FileSystemMetadata[]>`). The memo is the
 /// reason that class exists: every lookup of a folder within the instance's
-/// lifetime shares one `readdir` sweep (plus a `stat` per entry), so a caller
-/// that looks a folder up more than once lists it once. A missing directory
+/// lifetime shares one `readdir` sweep (plus a `stat` per entry, and a link's
+/// [`link_target`]), so a caller that looks a folder up more than once lists
+/// it once. A missing directory
 /// memoizes as an empty listing, matching the upstream
 /// `DirectoryNotFoundException → []` branch.
 ///
@@ -170,7 +192,9 @@ impl FsDirectoryService {
         Self::default()
     }
 
-    /// Reads `path` off disk (the uncached listing).
+    /// Reads `path` off disk (the uncached listing). A link lists as its
+    /// [`link_target`], as in the scan's own listing; one without a target is
+    /// a file of no length that does not exist (`GetFileSystemMetadata`).
     fn read_entries(path: &str) -> Vec<FileSystemMetadata> {
         let Ok(read_dir) = std::fs::read_dir(path) else {
             return Vec::new();
@@ -182,7 +206,18 @@ impl FsDirectoryService {
                 continue;
             };
             let full_path = entry.path();
-            out.push(fs_metadata_from(&full_path, &metadata));
+            out.push(if metadata.is_symlink() {
+                link_target(&full_path).map_or_else(
+                    |_| FileSystemMetadata {
+                        exists: false,
+                        length: 0,
+                        ..fs_metadata_from(&full_path, &metadata)
+                    },
+                    |target| fs_metadata_from(&full_path, &target),
+                )
+            } else {
+                fs_metadata_from(&full_path, &metadata)
+            });
         }
         out
     }

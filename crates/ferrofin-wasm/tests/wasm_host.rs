@@ -575,6 +575,11 @@ async fn run_task_ok_and_guest_error_round_trip() {
         err.to_string().contains('0'),
         "count task reports 0 events seen, got: {err}"
     );
+
+    // A run stopped before its guest call makes none.
+    progress.cancel_token().cancel();
+    task.execute(&progress).await.expect("not called");
+    assert!(progress.was_stopped());
 }
 
 #[tokio::test]
@@ -1205,6 +1210,51 @@ async fn queued_calls_are_timed_from_when_they_start_running() {
     plugin.run_task_for_test("ok".to_owned()).await.unwrap();
 }
 
+/// gl-2005: a stopped task does not wait for a call queued behind another,
+/// and a queued call nobody waits for never reaches the guest.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_call_whose_task_was_stopped_is_not_made() {
+    let dir = tempfile::tempdir().unwrap();
+    // `nap!` sleeps 900 ms on a WASI clock.
+    let wat = clock_sleeper_wat().replace("(i64.const 10000000)", "(i64.const 900000000)");
+    write_fixture(dir.path(), "napper", &wat);
+    let host = tokio::task::spawn_blocking({
+        let dir = dir.path().to_path_buf();
+        move || WasmPluginHost::load(&dir, &WasmSettings::default())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let plugin = Arc::clone(&host.plugins()[0]);
+    let task = Arc::clone(&host.scheduled_tasks(&manager())[0]);
+    let moment = std::time::Duration::from_millis(20);
+    let started = std::time::Instant::now();
+    let running = plugin.run_task_for_test("nap!".to_owned());
+    tokio::pin!(running);
+    let waited = tokio::time::timeout(moment, &mut running).await;
+    assert!(waited.is_err(), "the first nap runs");
+
+    let progress = ferrofin_core::TaskProgress::default();
+    let stop = async {
+        tokio::time::sleep(moment).await;
+        progress.cancel_token().cancel();
+    };
+    let (stopped, ()) = tokio::join!(task.execute(&progress), stop);
+    stopped.expect("not the error its guest call answers with");
+    assert!(progress.was_stopped());
+
+    // Each queued, then dropped: five naps would take 4.5 s.
+    for _ in 0..5 {
+        let nap = plugin.run_task_for_test("nap!".to_owned());
+        let waited = tokio::time::timeout(moment, nap).await;
+        assert!(waited.is_err(), "the nap was queued behind the running one");
+    }
+    running.await.unwrap();
+    plugin.run_task_for_test("ok".to_owned()).await.unwrap();
+    let elapsed = started.elapsed();
+    assert!(elapsed < std::time::Duration::from_secs(3), "{elapsed:?}");
+}
+
 /// gl-600: boot loads each plugin under the watch, so a guest stuck in a
 /// host function while loading is skipped instead of holding up boot.
 #[cfg(unix)]
@@ -1263,6 +1313,7 @@ async fn metadata_lookup_flows_through_the_adapter_and_caches_the_gate() {
     };
 
     // Unarmed collaborators: inert, not an error.
+    assert!(!providers[0].is_enabled().await);
     assert!(providers[0].lookup(&lookup).await.unwrap().is_none());
 
     // Armed: the fixture's metadata-lookup answers ok(none); the second call
@@ -1286,6 +1337,7 @@ async fn metadata_lookup_flows_through_the_adapter_and_caches_the_gate() {
         media_segments: std::sync::Arc::new(common::RecordingSegments::default()),
         plugins: manager(),
     });
+    assert!(providers[0].is_enabled().await);
     assert!(providers[0].lookup(&lookup).await.unwrap().is_none());
     assert!(providers[0].lookup(&lookup).await.unwrap().is_none());
 
@@ -1654,6 +1706,8 @@ async fn analysis_driver_skips_disabled_plugins() {
     task.execute(&ferrofin_core::TaskProgress::default())
         .await
         .expect("pass succeeds");
+    // Nor is its metadata source a fetcher the library options offer.
+    assert!(!host.metadata_providers()[0].is_enabled().await);
     // Disabled plugin: never offered, so nothing recorded either.
     assert_eq!(offers(&host).await, 0);
     assert_eq!(offered_to(&db, plugin_id).await, Vec::<uuid::Uuid>::new());
@@ -2436,6 +2490,126 @@ fn policy_writer_wat() -> String {
         .replace("(func (export \"scan-media\") (param i32) (result i32)",
             "(func (export \"scan-media\") (param i32) (result i32) (global.set $events (i32.add (global.get $events) (i32.const 1))) (call $write (i32.load (local.get 0)) (i32.load (i32.add (local.get 0) (i32.const 4))) (i32.const 0) (i32.const 0) (i32.const 2048))")
         .replace("(component", &format!("(component{prelude}"))
+}
+
+/// gl-1653: an uninstall made while the plugin's analysis runs leaves nothing
+/// a new install would start from. The guest's segment write has passed the
+/// host's check when the uninstall runs, and the pass records the page it
+/// offered after the uninstall forgot the plugin's offers. A write made later
+/// by another holder of the plugin's segment cache leaves nothing either.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_uninstall_during_an_analysis_leaves_nothing_behind() {
+    use ferrofin_traits::media_segments::MediaSegmentProvider;
+    use ferrofin_traits::persistence::ItemPersistenceService;
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture(dir.path(), "policy-writer", &policy_writer_wat());
+    let db = ferrofin_db::Database::connect_in_memory().await.unwrap();
+    db.run_migrations().await.unwrap();
+    let item = uuid::Uuid::new_v4();
+    ferrofin_core::FerrofinItemPersistenceService::new(db.clone())
+        .save_items(&[dated_movie(item, &dir.path().join("a.mkv"), Some(1))])
+        .await
+        .unwrap();
+    let load_dir = dir.path().to_path_buf();
+    let host = tokio::task::spawn_blocking(move || {
+        WasmPluginHost::load(&load_dir, &WasmSettings::default())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let id = host.plugins()[0].descriptor.id;
+    let plugins: Arc<dyn PluginManager> = Arc::new(
+        common::installed_plugins(dir.path(), host.registered_plugins())
+            .with_offered_items(offered_store(&db)),
+    );
+    let mut collaborators = analysis_collaborators(db_library(&db));
+    collaborators.plugins = Arc::clone(&plugins);
+    collaborators.media_segments = Arc::new(common::RecordingSegments {
+        uninstalls: Some((Arc::clone(&plugins), id)),
+        ..Default::default()
+    });
+    host.set_runtime_collaborators(collaborators);
+    let task = host.analysis_task(&plugins, offered_store(&db)).unwrap();
+    task.execute(&ferrofin_core::TaskProgress::default())
+        .await
+        .unwrap();
+
+    assert!(plugins.get_plugin(id).await.unwrap().is_none());
+    let segments = dir.path().join(format!("{id}.segments"));
+    assert!(!segments.exists(), "the segment cache is back");
+    assert_eq!(
+        offered_to(&db, id).await,
+        Vec::<uuid::Uuid>::new(),
+        "installed again, the plugin is offered the whole library"
+    );
+    ferrofin_core::CachedMediaSegmentProvider::new(
+        "Hello".to_owned(),
+        id,
+        plugins,
+        Vec::new(),
+        segments.clone(),
+    )
+    .cache_segments(item, &[])
+    .await
+    .expect("the cache is gone, which fails nobody");
+    assert!(!segments.exists(), "a later write put the cache back");
+}
+
+/// gl-2005: a stop ends the analysis at the item it is on. What the pass had
+/// offered is recorded, that item and the later ones are not, and a run
+/// started at once offers exactly those.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_analysis_keeps_its_offers_and_the_next_run_goes_on() {
+    use ferrofin_traits::persistence::ItemPersistenceService;
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture(dir.path(), "policy-writer", &policy_writer_wat());
+    let db = ferrofin_db::Database::connect_in_memory().await.unwrap();
+    db.run_migrations().await.unwrap();
+    let items: Vec<uuid::Uuid> = (0..4).map(|_| uuid::Uuid::new_v4()).collect();
+    let rows: Vec<_> = (1..)
+        .zip(&items)
+        .map(|(day, &id)| dated_movie(id, &dir.path().join(format!("{day}.mkv")), Some(day)))
+        .collect();
+    ferrofin_core::FerrofinItemPersistenceService::new(db.clone())
+        .save_items(&rows)
+        .await
+        .unwrap();
+    let load_dir = dir.path().to_path_buf();
+    let host = tokio::task::spawn_blocking(move || {
+        WasmPluginHost::load(&load_dir, &WasmSettings::default())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let id = host.plugins()[0].descriptor.id;
+    let stopped = ferrofin_core::TaskProgress::default();
+    let segments = Arc::new(common::RecordingSegments {
+        stops: Some((stopped.clone(), 2)),
+        ..Default::default()
+    });
+    let mut collaborators = analysis_collaborators(db_library(&db));
+    collaborators.media_segments = Arc::clone(&segments) as _;
+    host.set_runtime_collaborators(collaborators);
+    let task = host.analysis_task(&manager(), offered_store(&db)).unwrap();
+    let analysed = || -> Vec<uuid::Uuid> {
+        // Each write first deletes the plugin's rows of the item.
+        let written = segments.deleted.lock().unwrap();
+        written.iter().map(|(item, _)| *item).collect()
+    };
+
+    task.execute(&stopped).await.unwrap();
+    assert!(stopped.was_stopped(), "recorded as cancelled");
+    assert_eq!(offered_to(&db, id).await, items[..1]);
+
+    let next = ferrofin_core::TaskProgress::default();
+    task.execute(&next).await.unwrap();
+    assert!(!next.was_stopped());
+    let mut all = items.clone();
+    all.sort_unstable();
+    assert_eq!(offered_to(&db, id).await, all);
+    // The call the stop left was finished, and its item offered once more.
+    let expected = [items[0], items[1], items[1], items[2], items[3]];
+    assert_eq!(analysed(), expected);
 }
 
 #[tokio::test(flavor = "multi_thread")]

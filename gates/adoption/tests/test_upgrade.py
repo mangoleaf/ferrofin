@@ -250,6 +250,9 @@ class FlowApi:
     def idle(self):
         pass
 
+    def get(self, path):
+        return []   # /ScheduledTasks
+
     def scan(self, timeout, interval):
         self.events.append("scan")
 

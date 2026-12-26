@@ -88,7 +88,9 @@ pub struct TranscodingJobHandle {
     pub job_type: TranscodingJobType,
     /// The id of the device the job is streaming to, if known.
     pub device_id: Option<String>,
-    /// The live stream the job reads, if any (C# `TranscodingJob.LiveStreamId`).
+    /// The live stream the job's client opened and named, if any (C#
+    /// `TranscodingJob.LiveStreamId`). `None` for one the server opened for the
+    /// job, which the job closes itself.
     ///
     /// Teardown closes it when no session still needs it, so a client that
     /// vanishes without a `PlaybackStopped` does not hold a tuner open.
@@ -672,6 +674,9 @@ fn _assert_object_safe_attachment_extractor(_: &dyn AttachmentExtractor) {}
 pub struct HlsStreamRequest {
     /// The item being streamed (`itemId`).
     pub item_id: Uuid,
+    /// The legacy `params` key as sent, until the handler has put its values
+    /// in the fields they name; `None` on every request the managers receive.
+    pub params: Option<String>,
     /// The chosen media source id (`mediaSourceId`), if the client pinned one.
     pub media_source_id: Option<String>,
     /// The open live stream this transcode reads (`liveStreamId`).
@@ -682,6 +687,11 @@ pub struct HlsStreamRequest {
     /// buffered copy the tuner is filling — not the tuner URL, which would open
     /// a second connection to it.
     pub live_stream_id: Option<String>,
+    /// The live stream the server opened for this start, whose source it reads
+    /// (`TranscodeManager.AcquireResources`). Never the client's: upstream puts
+    /// it on `StreamState.MediaSource` and leaves `Request.LiveStreamId` blank,
+    /// so neither the output's name nor the copy decision goes by it.
+    pub opened_live_stream_id: Option<String>,
     /// The playback-session id this stream belongs to (`playSessionId`).
     pub play_session_id: Option<String>,
     /// The requesting device id (`deviceId`) — the kill/keep-alive scope.
@@ -736,6 +746,21 @@ pub struct HlsStreamRequest {
     pub allow_video_stream_copy: bool,
     /// Whether `-c:a copy` is permitted (`allowAudioStreamCopy`; default true).
     pub allow_audio_stream_copy: bool,
+    /// Whether a video request may copy an audio stream that fits it
+    /// (`enableAutoStreamCopy`; default true).
+    pub enable_auto_stream_copy: bool,
+    /// Whether an H.264 video that is not in AVC form is re-encoded
+    /// (`requireAvc`; default false).
+    pub require_avc: bool,
+    /// Whether an anamorphic video is re-encoded (`requireNonAnamorphic`;
+    /// default false).
+    pub require_non_anamorphic: bool,
+    /// Whether a progressive video keeps the source's timestamps
+    /// (`copyTimestamps`; default false).
+    pub copy_timestamps: bool,
+    /// Whether a progressive MPEG-TS video is written with the 192-byte
+    /// packets of a Blu-ray (`enableMpegtsM2TsMode`; default false).
+    pub enable_mpegts_m2ts_mode: bool,
     /// Whether the audio may be encoded VBR when the server's encoding options
     /// enable it (`enableAudioVbrEncoding`; default true).
     pub enable_audio_vbr_encoding: bool,
@@ -839,9 +864,11 @@ impl Default for HlsStreamRequest {
     fn default() -> Self {
         Self {
             item_id: Uuid::nil(),
+            params: None,
             user_id: None,
             media_source_id: None,
             live_stream_id: None,
+            opened_live_stream_id: None,
             play_session_id: None,
             device_id: None,
             segment_container: None,
@@ -866,6 +893,11 @@ impl Default for HlsStreamRequest {
             // (the C# request DTO defaults both to true).
             allow_video_stream_copy: true,
             allow_audio_stream_copy: true,
+            enable_auto_stream_copy: true,
+            require_avc: false,
+            require_non_anamorphic: false,
+            copy_timestamps: false,
+            enable_mpegts_m2ts_mode: false,
             enable_audio_vbr_encoding: true,
             is_static: false,
             start_time_ticks: None,

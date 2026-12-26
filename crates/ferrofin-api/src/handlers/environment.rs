@@ -15,7 +15,6 @@
 //! blocking pool: a path on a hung network mount must cost a thread of its
 //! own, not a runtime worker.
 
-use std::path::Path as StdPath;
 use std::sync::Arc;
 
 use axum::extract::State;
@@ -27,6 +26,7 @@ use ferrofin_model::io::{FileSystemEntryInfo, FileSystemEntryType};
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::filesystem::FileSystem;
 use ferrofin_util::current_culture;
+use ferrofin_util::dotnet_path::{PathRules, get_directory_name};
 use ferrofin_util::path_helper::get_full_path;
 
 use crate::auth::FirstTimeSetupOrElevated;
@@ -226,8 +226,12 @@ struct ParentPathQuery {
 
 /// `GET /Environment/ParentPath` — the parent directory of a path.
 ///
-/// Port of `EnvironmentController.GetParentPath`: returns `Path.GetDirectoryName`,
-/// with a UNC-share fallback. A path with no parent yields JSON `null`.
+/// Port of `EnvironmentController.GetParentPath`: `Path.GetDirectoryName` under
+/// the host's rules (`/a/b/` is `/a/b`; a bare name is `""`), and when that is
+/// null or empty, a path starting with `\` cut at its last `\` (null when
+/// nothing but `\` and white space is left). A null answer is `200` with
+/// `null`: Jellyfin's JSON formatters come before ASP.NET's
+/// `HttpNoContentOutputFormatter`, which would make it a 204.
 #[utoipa::path(
     get,
     path = "/Environment/ParentPath",
@@ -244,25 +248,19 @@ async fn get_parent_path(
         .filter(|p| !p.is_empty())
         .ok_or_else(|| ApiError::BadRequest("missing required 'path'".to_owned()))?;
 
-    let mut parent = StdPath::new(&path)
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(|p| p.to_string_lossy().into_owned());
-
-    if parent.is_none() {
-        // UNC-share fallback (C#): split at the last separator if it is a UNC path.
-        if let Some(index) = path.rfind(UNC_SEPARATOR)
-            && path.starts_with(UNC_SEPARATOR)
-        {
-            let candidate = &path[..index];
-            if !candidate
-                .trim_start_matches(UNC_SEPARATOR)
-                .trim()
-                .is_empty()
-            {
-                parent = Some(candidate.to_owned());
-            }
-        }
+    let mut parent = get_directory_name(&path, PathRules::HOST);
+    if parent.as_deref().is_none_or(str::is_empty)
+        && let Some(index) = path.rfind(UNC_SEPARATOR)
+        && path.starts_with(UNC_SEPARATOR)
+    {
+        // Upstream's UNC-share fallback; null when only `\` and white space
+        // are left.
+        let candidate = &path[..index];
+        parent = (!candidate
+            .trim_start_matches(UNC_SEPARATOR)
+            .trim()
+            .is_empty())
+        .then(|| candidate.to_owned());
     }
 
     Ok(Json(parent))

@@ -8,15 +8,26 @@
 //!   password's lowercase SHA1 hex, the account's lineups and adding one to it.
 //! - **Lineups and channels:** [`SchedulesDirect::get_lineups`] (a postal
 //!   code's headends) and [`SchedulesDirect::get_channels`] (a lineup's
-//!   station map).
-//! - **Guide:** [`SchedulesDirect::get_programs`] (schedules, program
-//!   details, artwork in 500-id batches).
-//! - **Errors:** the per-code table of `Request<T>` ([`SdErrorCode`]):
-//!   - permanent account errors disable SD until the provider is saved again;
-//!   - transient login errors back off for [`LOGIN_BACKOFF_MINUTES`];
+//!   station map, downloaded again when `/status` says it changed).
+//! - **Guide:** [`SchedulesDirect::get_programs`] (the days `/schedules/md5`
+//!   says changed and their program details, the others from the `cache`
+//!   module; artwork in 500-id batches).
+//! - **Errors:** the per-code table ([`SdErrorCode`]), as
+//!   jellyfin/jellyfin#18048 has it, which is in no release yet:
+//!   - permanent account errors, and too many addresses (4010), disable SD
+//!     until the provider is saved again;
+//!   - an offline service is left alone for [`OFFLINE_BACKOFF_MINUTES`], and
+//!     `/status` is asked before any data;
+//!   - transient login errors back off for [`LOGIN_BACKOFF_MINUTES`], too many
+//!     logins (4009) for [`MAX_LOGINS_BACKOFF_HOURS`];
 //!   - the image and metadata daily limits are persisted under the cache dir
 //!     and end at 00:00 UTC;
-//!   - an expired token (or a bare `403`) is refreshed once.
+//!   - a rejected token (or a bare `403`) is replaced once.
+//! - **Images:** [`SchedulesDirectImages`], which every image download asks
+//!   and reports to, so that neither the daily limit nor an image SD said does
+//!   not exist is run into again: SD locks an account that goes on asking.
+//!   As upstream, an offline service or a login back-off does not stop an
+//!   image, but the code of a refused one goes through the table above.
 //! - **Countries:** [`SchedulesDirect::get_available_countries`] backs
 //!   `GET /LiveTv/ListingProviders/SchedulesDirect/Countries`, which the
 //!   dashboard's SD page calls before any credentials exist. The document is
@@ -27,19 +38,24 @@
 //! Credentials go only to [`API_URL`]. The password, its hash and the token
 //! are never logged (upstream logs the token at info; that is not copied).
 
+mod cache;
 mod dto;
 mod guide;
 
 #[cfg(test)]
-mod client_tests;
+mod cache_tests;
+#[cfg(test)]
+pub(crate) mod client_tests;
+#[cfg(test)]
+mod image_tests;
 
 pub use dto::SdErrorCode;
 pub use guide::SdProgram;
 
 use ferrofin_util::directory_path::DirectoryPath;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, NaiveDate, Utc};
@@ -48,6 +64,9 @@ use serde::de::DeserializeOwned;
 use ferrofin_model::dto::NameIdPair;
 use ferrofin_model::live_tv::ListingsProviderInfo;
 use ferrofin_traits::error::ServiceError;
+use ferrofin_traits::stubs::{
+    ImageDownloadFailureAction, SchedulesDirectImages, is_schedules_direct_url,
+};
 
 use crate::error::LiveTvError;
 use crate::fetch::{RequestMethod, SourceFetcher, SourceRequest};
@@ -63,13 +82,35 @@ pub const PROVIDER_TYPE: &str = "SchedulesDirect";
 /// The provider's display `Name` (`SchedulesDirect.Name`).
 pub const PROVIDER_NAME: &str = "Schedules Direct";
 
-/// How long a transient login error (SD codes 3000, 3001, 4004, or an
-/// unexplained `4xx` from `/token`) keeps SD from being asked again.
+/// How long a transient login error (SD codes 3001, 4004, or an unexplained
+/// refusal from `/token`) keeps SD from being asked again.
 ///
 /// Upstream hard-codes 30 minutes (`GetToken`, `Request<T>`). It is not part
 /// of SD's API contract, so it is a candidate setting for the owner; it stays
 /// upstream's value until decided.
 pub const LOGIN_BACKOFF_MINUTES: i64 = 30;
+
+/// How long too many logins (4009) keep SD from being asked again.
+///
+/// Upstream's `MaxLoginsBackoffHours` (jellyfin/jellyfin#18048): SD support says
+/// the count clears 24 hours after the first login, so 24 hours from the
+/// refusal is always past it. A shorter wait logs in too early.
+pub const MAX_LOGINS_BACKOFF_HOURS: i64 = 24;
+
+/// How long SD is left alone once it says it is offline: the hour its API
+/// contract asks for (`OfflineBackoffMinutes`, jellyfin/jellyfin#18048).
+pub const OFFLINE_BACKOFF_MINUTES: i64 = 60;
+
+/// How long one `/status` answer counts, so that a guide refresh, which asks
+/// before every station, sends one.
+///
+/// Upstream's `StatusCacheMinutes` (jellyfin/jellyfin#18048), not a setting
+/// (owner decision on gl-2137).
+pub const STATUS_CACHE_MINUTES: i64 = 10;
+
+/// How long before the subscription ends the log starts to say so
+/// (`IsSystemOnline`, jellyfin/jellyfin#18048).
+const EXPIRY_WARNING_DAYS: i64 = 7;
 
 /// How long a token is reused before the next login.
 ///
@@ -80,6 +121,28 @@ pub const TOKEN_REUSE_HOURS: i64 = 20;
 
 /// The image daily-limit marker under the cache dir (`sd-image-limit.txt`).
 const IMAGE_LIMIT_FILE: &str = "sd-image-limit.txt";
+
+/// The images Schedules Direct said do not exist, under the cache dir
+/// (`sd-rejected-images.txt`): one `yyyy-MM-dd<TAB>uri` a line.
+const REJECTED_IMAGES_FILE: &str = "sd-rejected-images.txt";
+
+/// How much of [`REJECTED_IMAGES_FILE`] is read: far more than
+/// [`MAX_REJECTED_IMAGE_URIS`] lines take, so only a damaged file is cut.
+const REJECTED_IMAGES_FILE_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+/// How many image downloads in a row may fail with nothing saying why before
+/// they stop until SD resets (`MaxConsecutiveImageFailures`). Upstream's
+/// hardcoded value, a candidate setting awaiting the owner's decision, like
+/// the two below (gl-2135).
+const MAX_CONSECUTIVE_IMAGE_FAILURES: u32 = 10;
+
+/// How many images SD said do not exist are remembered
+/// (`MaxRejectedImageUris`).
+const MAX_REJECTED_IMAGE_URIS: usize = 10_000;
+
+/// How long such an image is remembered (`RejectedImageUriMaxAgeDays`): an
+/// older one is dropped when the list is loaded.
+const REJECTED_IMAGE_URI_MAX_AGE_DAYS: i64 = 30;
 
 /// The metadata daily-limit marker under the cache dir (`sd-metadata-limit.txt`).
 const METADATA_LIMIT_FILE: &str = "sd-metadata-limit.txt";
@@ -115,9 +178,17 @@ struct SdState {
     account: Mutex<AccountState>,
     /// `_tokenLock`: one login at a time.
     token_lock: tokio::sync::Mutex<()>,
+    /// `_statusLock`: one status check at a time.
+    status_lock: tokio::sync::Mutex<()>,
     /// `_imageLimitHitDate`/`_metadataLimitHitDate`, read from their files the
     /// first time they are needed (upstream reads them in its constructor).
     limits: Mutex<DailyLimits>,
+    /// `_rejectedImageUris`: the [`image_key`] of every image SD said does not
+    /// exist, read from its file the first time it is needed.
+    rejected_images: OnceLock<Mutex<HashSet<String>>>,
+    /// `_scheduleRetryTimes`: `station|date` → when SD, which is still building
+    /// that day, may be asked for it again.
+    queued_days: Mutex<HashMap<String, DateTime<Utc>>>,
 }
 
 /// The account half of [`SdState`].
@@ -125,11 +196,50 @@ struct SdState {
 struct AccountState {
     /// `_tokens`: username (ordinal) → the token and when it was issued.
     tokens: HashMap<String, (String, DateTime<Utc>)>,
-    /// `_lastErrorResponseTicks`: when the last transient login error came.
-    last_error: Option<DateTime<Utc>>,
+    /// `_loginBackoffUntilTicks`: no login before this.
+    login_after: Option<DateTime<Utc>>,
+    /// `_offlineUntilTicks`: SD said it is offline, and is asked nothing before
+    /// this.
+    offline_until: Option<DateTime<Utc>>,
+    /// When `/status` was last asked, whatever came back.
+    status_checked: Option<DateTime<Utc>>,
+    /// The lineups that `/status` listed; none after a check that failed.
+    lineups: Vec<dto::StatusLineupDto>,
     /// `_accountError`: a permanent account error disables SD until the
     /// provider is saved again (or the server restarts).
     account_error: bool,
+}
+
+impl AccountState {
+    /// `BackOffLogins`. The later deadline stays, so an unexplained refusal
+    /// cannot shorten the wait of a 4009.
+    fn back_off_logins(&mut self, wait: chrono::Duration) {
+        self.tokens.clear();
+        self.login_after = self.login_after.max(Some(Utc::now() + wait));
+    }
+
+    fn set_offline(&mut self) {
+        self.offline_until = Some(Utc::now() + chrono::Duration::minutes(OFFLINE_BACKOFF_MINUTES));
+    }
+
+    /// `IsOfflineBackoffActive`.
+    fn is_offline(&self) -> bool {
+        self.offline_until.is_some_and(|until| Utc::now() < until)
+    }
+
+    /// Why no token may be asked for or used at the moment, in words for the
+    /// administrator.
+    fn refusal(&self) -> Option<&'static str> {
+        if self.account_error {
+            Some("the account was refused; once that is resolved, save the listings provider again")
+        } else if self.is_offline() {
+            Some("the service is offline")
+        } else if self.login_after.is_some_and(|until| Utc::now() < until) {
+            Some("an earlier request was refused; waiting before the next login")
+        } else {
+            None
+        }
+    }
 }
 
 /// The two daily limits, as the UTC day each was hit.
@@ -139,6 +249,9 @@ struct DailyLimits {
     loaded: bool,
     image: Option<NaiveDate>,
     metadata: Option<NaiveDate>,
+    /// `_consecutiveImageFailures`: the image downloads in a row that failed
+    /// with nothing saying why.
+    image_failures: u32,
 }
 
 /// One station of a lineup: the `ChannelInfo` fields `GetChannels` fills.
@@ -160,7 +273,14 @@ pub struct SdChannel {
 #[derive(Debug)]
 enum SdError {
     /// `HttpRequestException` carrying the response's status (`Request<T>`).
-    Status { status: u16, url: String },
+    Status {
+        status: u16,
+        /// The code the body carried, when it named one.
+        code: Option<i64>,
+        /// When the body said to ask again.
+        retry_time: Option<DateTime<Utc>>,
+        url: String,
+    },
     /// A transport failure or an unreadable response.
     Backend(ServiceError),
     /// `AuthenticationException` (HTTP `401`).
@@ -172,8 +292,11 @@ enum SdError {
 impl From<SdError> for ServiceError {
     fn from(error: SdError) -> Self {
         match error {
-            SdError::Status { status, url } => {
-                ServiceError::backend(format!("Schedules Direct {url}: HTTP {status}"))
+            SdError::Status {
+                status, code, url, ..
+            } => {
+                let code = code.map_or_default(|code| format!(", code {code}"));
+                ServiceError::backend(format!("Schedules Direct {url}: HTTP {status}{code}"))
             }
             SdError::Backend(error) => error,
             SdError::Auth(message) => ServiceError::Unauthorized(message),
@@ -200,13 +323,34 @@ fn ascii_bytes(text: &str) -> Vec<u8> {
         .collect()
 }
 
-/// The SD error code a failed response's body names, when the table defines it.
-fn sd_error_code(body: &[u8]) -> Option<SdErrorCode> {
-    serde_json::from_slice::<serde_json::Value>(body)
-        .ok()?
-        .get("code")?
-        .as_i64()
-        .and_then(SdErrorCode::from_code)
+/// `TryGetErrorCode` (jellyfin/jellyfin#18048): the error a reply's body
+/// carries, if any. Only an object can carry one, which spares reading a large
+/// array twice.
+fn sd_error(body: &[u8]) -> dto::ErrorDto {
+    if !body.trim_ascii_start().starts_with(b"{") {
+        return dto::ErrorDto::default();
+    }
+    serde_json::from_slice(body).unwrap_or_default()
+}
+
+/// `GetImageKey`: what names an SD image whatever token its URL carries, so
+/// that a `uri` from the guide and the URL made from it are the same image.
+fn image_key(uri_or_url: &str) -> &str {
+    const SEGMENT: &str = "/image/";
+    let start = uri_or_url
+        .to_ascii_lowercase()
+        .find(SEGMENT)
+        .map_or(0, |at| at + SEGMENT.len());
+    let key = &uri_or_url[start..];
+    key.split_once('?').map_or(key, |(key, _)| key)
+}
+
+/// A `null` where SD owes guide data. It is not "no airings": the guide
+/// refresh would delete the stored ones.
+fn null_reply(path: &str) -> SdError {
+    SdError::Backend(ServiceError::backend(format!(
+        "Schedules Direct {path}: null reply"
+    )))
 }
 
 impl std::fmt::Debug for SchedulesDirect {
@@ -371,10 +515,10 @@ impl SchedulesDirect {
     /// runs before it stores the provider.
     ///
     /// Saving is the user's explicit retry, so the error state is reset first
-    /// (`ResetErrorState`): the account error, the login back-off and this
-    /// user's cached token. Then `validate_login` logs in, and
-    /// `validate_listings` adds the chosen lineup to the account when it is not
-    /// already on it.
+    /// (`ResetErrorState`): the account error, the back-offs and this user's
+    /// cached token. Then `validate_login` logs in, and `validate_listings`
+    /// adds the chosen lineup to the account when it is not already on it. Both
+    /// fail while SD says it is offline.
     ///
     /// # Errors
     ///
@@ -398,16 +542,12 @@ impl SchedulesDirect {
                     .map(ferrofin_model::secret::Secret::expose),
                 "Password",
             )?;
-            if self
-                .get_token(info)
-                .await?
-                .is_none_or(|token| token.trim().is_empty())
-            {
-                return Err(SdError::Auth(
-                    "Could not authenticate with Schedules Direct".to_owned(),
-                )
-                .into());
-            }
+        }
+        if (validate_login || validate_listings)
+            && self.data_token(info).await?.is_none()
+            && (validate_login || self.account().refusal().is_some())
+        {
+            return Err(self.no_token_error());
         }
 
         if validate_listings {
@@ -429,22 +569,16 @@ impl SchedulesDirect {
     /// # Errors
     ///
     /// A login that yields no token is [`ServiceError::Unauthorized`], since an
-    /// empty list would read as "no lineups here" (upstream issue 17928); a
-    /// failed request is a backend error.
+    /// empty list would read as "no lineups here" (upstream issue 17928); an
+    /// offline SD or a failed request is a backend error.
     pub async fn get_lineups(
         &self,
         info: &ListingsProviderInfo,
         country: Option<&str>,
         location: Option<&str>,
     ) -> Result<Vec<NameIdPair>, ServiceError> {
-        let Some(token) = self
-            .get_token(info)
-            .await?
-            .filter(|token| !token.trim().is_empty())
-        else {
-            return Err(
-                SdError::Auth("Could not authenticate with Schedules Direct".to_owned()).into(),
-            );
+        let Some(token) = self.data_token(info).await? else {
+            return Err(self.no_token_error());
         };
 
         let country = country.unwrap_or_default();
@@ -502,15 +636,15 @@ impl SchedulesDirect {
     /// number, else its channel, else `atscMajor.atscMinor`, with leading zeros
     /// trimmed (`GetChannelNumber`), and named by its station (or its number).
     ///
-    /// `Ok(None)` is "SD gave no token": an earlier account error, the login
-    /// back-off, or no credentials. Upstream answers `[]` there; the caller
-    /// decides whether that is "no channels" (the mapping dialog) or "SD is
-    /// unavailable" (the guide refresh, which then keeps the stored guide). A
-    /// provider without a lineup id has no channels (`Ok(Some([]))`).
+    /// `Ok(None)` is "SD must not be asked": an earlier account error, a
+    /// back-off, an offline service, or no credentials. v12.4 answers `[]`
+    /// there; here the mapping dialog fails with the reason and the guide
+    /// refresh keeps the stored guide. A provider without a lineup id has no
+    /// channels (`Ok(Some([]))`).
     ///
     /// # Errors
     ///
-    /// A failed SD request.
+    /// A failed SD request, or a `null` reply.
     pub async fn get_channels(
         &self,
         info: &ListingsProviderInfo,
@@ -518,24 +652,12 @@ impl SchedulesDirect {
         let Some(listings_id) = info.listings_id.as_deref().filter(|id| !id.is_empty()) else {
             return Ok(Some(Vec::new()));
         };
-        let Some(token) = self.get_token(info).await?.filter(|t| !t.is_empty()) else {
+        let Some(token) = self.data_token(info).await? else {
             return Ok(None);
         };
 
-        let Some(root) = self
-            .request::<dto::ChannelDto>(
-                SdRequest::new(
-                    RequestMethod::Get,
-                    &format!("/lineups/{listings_id}"),
-                    Some(&token),
-                ),
-                true,
-                Some(info),
-            )
-            .await?
-        else {
-            return Ok(Some(Vec::new()));
-        };
+        self.prune_cache().await;
+        let root = self.lineup(info, listings_id, &token).await?;
         tracing::debug!(
             channels = root.map.len(),
             "found the lineup's channels on Schedules Direct"
@@ -572,19 +694,70 @@ impl SchedulesDirect {
         ))
     }
 
+    /// Port of `GetLineup` (jellyfin/jellyfin#18048): the lineup's channel map,
+    /// from the cache while `/status` gives it the date it was stored under.
+    async fn lineup(
+        &self,
+        info: &ListingsProviderInfo,
+        listings_id: &str,
+        token: &str,
+    ) -> Result<dto::ChannelDto, SdError> {
+        let status = {
+            let account = self.account();
+            let mut lineups = account.lineups.iter();
+            lineups
+                .find(|lineup| {
+                    let id = lineup.lineup.as_deref().or(lineup.id.as_deref());
+                    id.is_some_and(|id| eq_ordinal_ignore_case(id, listings_id))
+                })
+                .cloned()
+                .unwrap_or_default()
+        };
+        if status.is_deleted == Some(true) {
+            tracing::warn!(
+                lineup = listings_id,
+                "Schedules Direct no longer has this lineup: pick a new one for the listings provider"
+            );
+        }
+        if status.modified.is_some()
+            && let Some(cached) = self.cached_lineup(listings_id).await
+            && Some(&cached.modified) == status.modified.as_ref()
+        {
+            return Ok(cached.lineup);
+        }
+
+        let path = format!("/lineups/{listings_id}");
+        let request = SdRequest::new(RequestMethod::Get, &path, Some(token));
+        let lineup = self
+            .request::<dto::ChannelDto>(request, true, Some(info))
+            .await?
+            .ok_or_else(|| null_reply("/lineups"))?;
+        // An empty map would leave the guide without a station until the date changes.
+        let Some(modified) = status.modified.filter(|_| !lineup.map.is_empty()) else {
+            return Ok(lineup);
+        };
+        let cached = cache::CachedLineup { modified, lineup };
+        self.cache_lineup(listings_id, &cached).await;
+        Ok(cached.lineup)
+    }
+
     /// Whether the image daily limit is in force (`IsImageDailyLimitActive`).
     ///
     /// A limit hit on an earlier UTC day has expired: it is cleared and its
-    /// marker file deleted. Guide image pre-caching consults this to skip SD
-    /// artwork until SD resets (`GuideManager.PreCacheImages`).
+    /// marker file deleted, and the count of unexplained failures starts again.
     #[must_use]
     pub fn is_image_daily_limit_active(&self) -> bool {
         let mut limits = self.limits();
-        Self::limit_active(&mut limits.image, &self.cache_dir.join(IMAGE_LIMIT_FILE))
+        let was_hit = limits.image.is_some();
+        let active = Self::limit_active(&mut limits.image, &self.cache_dir.join(IMAGE_LIMIT_FILE));
+        if was_hit && !active {
+            limits.image_failures = 0;
+        }
+        active
     }
 
     /// Whether the metadata daily limit is in force (`IsMetadataLimitActive`).
-    fn is_metadata_limit_active(&self) -> bool {
+    pub(crate) fn is_metadata_limit_active(&self) -> bool {
         let mut limits = self.limits();
         Self::limit_active(
             &mut limits.metadata,
@@ -632,6 +805,7 @@ impl SchedulesDirect {
                 loaded: true,
                 image: load_daily_limit_date(&self.cache_dir.join(IMAGE_LIMIT_FILE)),
                 metadata: load_daily_limit_date(&self.cache_dir.join(METADATA_LIMIT_FILE)),
+                image_failures: 0,
             };
         }
         limits
@@ -649,13 +823,64 @@ impl SchedulesDirect {
         }
     }
 
-    /// `ResetErrorState`: the account error, the login back-off, and the
-    /// cached token of the account being saved (the other accounts' tokens stay
-    /// valid).
+    /// `_rejectedImageUris`, read from its file on first use
+    /// (`LoadRejectedImageUris`, which upstream runs in its constructor).
+    fn rejected_images(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.state
+            .rejected_images
+            .get_or_init(|| {
+                Mutex::new(load_rejected_images(
+                    &self.cache_dir.join(REJECTED_IMAGES_FILE),
+                ))
+            })
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether SD said the image at `uri_or_url` does not exist.
+    fn is_rejected_image(&self, uri_or_url: &str) -> bool {
+        self.rejected_images().contains(image_key(uri_or_url))
+    }
+
+    /// `RejectImageUri`: remembers that SD has no image at `url`, across a
+    /// restart too.
+    fn reject_image(&self, url: &str) {
+        let key = image_key(url);
+        if key.is_empty() {
+            return;
+        }
+        let mut rejected = self.rejected_images();
+        // At the cap it stops learning. Forgetting would offer every bad image
+        // again at once, the burst that gets an account blocked.
+        if rejected.len() >= MAX_REJECTED_IMAGE_URIS || !rejected.insert(key.to_owned()) {
+            return;
+        }
+        let path = self.cache_dir.join(REJECTED_IMAGES_FILE);
+        let line = format!("{}\t{key}\n", Utc::now().format("%Y-%m-%d"));
+        let written = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+            })
+            .and_then(|mut file| std::io::Write::write_all(&mut file, line.as_bytes()));
+        if let Err(error) = written {
+            tracing::warn!(path = %path.display(), %error, "could not persist an image Schedules Direct rejected");
+        }
+    }
+
+    /// `ResetErrorState`: the account error, the back-offs, the last status
+    /// check, and the cached token of the account being saved (the other
+    /// accounts' tokens stay valid).
     fn reset_error_state(&self, info: &ListingsProviderInfo) {
         let mut account = self.account();
         account.account_error = false;
-        account.last_error = None;
+        account.login_after = None;
+        account.offline_until = None;
+        account.status_checked = None;
         if let Some(username) = info.username.as_deref().filter(|u| !u.trim().is_empty()) {
             account.tokens.remove(username);
         }
@@ -672,9 +897,8 @@ impl SchedulesDirect {
     /// fresh login.
     ///
     /// `Ok(None)` when there are no credentials, after a permanent account
-    /// error, or within [`LOGIN_BACKOFF_MINUTES`] of a transient login error.
-    /// A login rejected with a `4xx` that no SD code already explained starts
-    /// the back-off too.
+    /// error, during a login back-off, or while SD is offline. A refused login
+    /// that no SD code already explained starts the back-off too.
     async fn get_token(&self, info: &ListingsProviderInfo) -> Result<Option<String>, SdError> {
         let Some(username) = info.username.as_deref().filter(|u| !u.trim().is_empty()) else {
             return Ok(None);
@@ -688,37 +912,21 @@ impl SchedulesDirect {
             return Ok(None);
         };
 
-        let now = Utc::now();
+        // Held from the check on: a caller that waited for another's login
+        // finds its token, or the refusal that stopped it. Upstream logs in
+        // again, and logins are what SD's 4009 ban counts.
+        let _login = self.state.token_lock.lock().await;
         {
             let account = self.account();
-            if account.account_error {
-                tracing::debug!(
-                    "skipping a Schedules Direct request after an account error; save the listings provider again to retry"
-                );
-                return Ok(None);
-            }
-            if account
-                .last_error
-                .is_some_and(|at| now - at < chrono::Duration::minutes(LOGIN_BACKOFF_MINUTES))
-            {
-                tracing::debug!("skipping a Schedules Direct request during the login back-off");
+            if let Some(reason) = account.refusal() {
+                tracing::debug!(reason, "skipping a Schedules Direct request");
                 return Ok(None);
             }
             if let Some((token, issued)) = account.tokens.get(username)
-                && now - *issued < chrono::Duration::hours(TOKEN_REUSE_HOURS)
+                && Utc::now() - *issued < chrono::Duration::hours(TOKEN_REUSE_HOURS)
             {
                 return Ok(Some(token.clone()));
             }
-        }
-
-        let _login = self.state.token_lock.lock().await;
-        // Another caller may have logged in while this one waited for the
-        // lock. Upstream logs in again; reusing that token spares SD a login,
-        // and repeated logins are what SD's 4009 ban counts.
-        if let Some((token, issued)) = self.account().tokens.get(username)
-            && Utc::now() - *issued < chrono::Duration::hours(TOKEN_REUSE_HOURS)
-        {
-            return Ok(Some(token.clone()));
         }
         match self.get_token_internal(username, password).await {
             Ok(token) => {
@@ -730,18 +938,116 @@ impl SchedulesDirect {
                 Ok(token)
             }
             Err(error) => {
+                // Below 500 is a `4xx`, or a refusal inside a `200`.
                 if let SdError::Status { status, .. } = &error
-                    && (400..500).contains(status)
+                    && *status < 500
                 {
                     let mut account = self.account();
                     if !account.account_error {
-                        account.tokens.clear();
-                        account.last_error = Some(Utc::now());
+                        account.back_off_logins(chrono::Duration::minutes(LOGIN_BACKOFF_MINUTES));
                     }
                 }
                 Err(error)
             }
         }
+    }
+
+    /// A token to ask for data with, once SD says it is online: the spec puts
+    /// the status check ahead of all processing. `Ok(None)` is "SD must not be
+    /// asked".
+    async fn data_token(&self, info: &ListingsProviderInfo) -> Result<Option<String>, SdError> {
+        let usable = |token: Option<String>| token.filter(|token| !token.trim().is_empty());
+        let Some(token) = usable(self.get_token(info).await?) else {
+            return Ok(None);
+        };
+        if !self.is_system_online(info, &token).await {
+            return Ok(None);
+        }
+        // The check may have replaced the token, or learned that the account
+        // is refused.
+        Ok(usable(self.get_token(info).await?))
+    }
+
+    /// Port of `IsSystemOnline`/`GetStatus` (jellyfin/jellyfin#18048): asks
+    /// `/status` once per [`STATUS_CACHE_MINUTES`]. A check that fails counts as
+    /// one, and does not stop SD from being asked for data.
+    async fn is_system_online(&self, info: &ListingsProviderInfo, token: &str) -> bool {
+        let _check = self.state.status_lock.lock().await;
+        {
+            let account = self.account();
+            let checked = account.status_checked.is_some_and(|at| {
+                Utc::now() - at < chrono::Duration::minutes(STATUS_CACHE_MINUTES)
+            });
+            if checked || account.is_offline() {
+                return !account.is_offline();
+            }
+        }
+        let status = self
+            .request::<dto::StatusDto>(
+                SdRequest::new(RequestMethod::Get, "/status", Some(token)),
+                true,
+                Some(info),
+            )
+            .await;
+        let mut account = self.account();
+        account.status_checked = Some(Utc::now());
+        account.lineups = Vec::new();
+        match status {
+            Ok(status) => {
+                let status = status.unwrap_or_default();
+                account.lineups = status.lineups;
+                let expires = status.account.and_then(|account| account.expires);
+                if let Some(expires) = expires
+                    && expires < Utc::now() + chrono::Duration::days(EXPIRY_WARNING_DAYS)
+                {
+                    tracing::warn!(%expires, "the Schedules Direct subscription ends soon or has ended");
+                }
+                // The spec gives the entries no order, so any of them can be
+                // the one that takes the service down.
+                if let Some(offline) = status.system_status.iter().find(|entry| {
+                    (entry.status.as_deref()).is_some_and(|s| s.eq_ignore_ascii_case("offline"))
+                }) {
+                    tracing::warn!(
+                        sd_message = ?offline.message,
+                        minutes = OFFLINE_BACKOFF_MINUTES,
+                        "Schedules Direct says it is offline: backing off"
+                    );
+                    account.set_offline();
+                }
+            }
+            // What SD must not be asked after was logged where it was read.
+            Err(_) if account.refusal().is_some() => {}
+            Err(error) => {
+                let error = ServiceError::from(error);
+                tracing::warn!(%error, "could not check the Schedules Direct status");
+            }
+        }
+        !account.is_offline()
+    }
+
+    /// What a missing [`Self::data_token`] is to a user who is waiting for the
+    /// answer.
+    pub(crate) fn no_token_error(&self) -> ServiceError {
+        let account = self.account();
+        if account.is_offline() {
+            return ServiceError::backend(
+                "Schedules Direct reports that the service is offline. Try again later.",
+            );
+        }
+        let reason = account.refusal().map_or_default(|why| format!(": {why}"));
+        ServiceError::Unauthorized(format!(
+            "Could not authenticate with Schedules Direct{reason}"
+        ))
+    }
+
+    /// Why SD is not asked for guide data at the moment, for the log of a
+    /// refresh that kept the stored guide.
+    pub(crate) fn unavailable_reason(&self) -> Option<&'static str> {
+        let refusal = self.account().refusal();
+        refusal.or_else(|| {
+            self.is_metadata_limit_active()
+                .then_some("a limit was reached; waiting for 00:00 UTC")
+        })
     }
 
     /// Port of `GetTokenInternal`: `POST /token` with the password's lowercase
@@ -784,25 +1090,33 @@ impl SchedulesDirect {
     /// Port of `Request<T>`: sends `request` and reads a `2xx` body as `T`
     /// (`null` is `None`).
     ///
-    /// A failed response's SD code drives the error table: permanent account
-    /// errors disable SD, transient login errors start the back-off, the
-    /// login-attempt bans set both daily limits, the image and schedule limits
-    /// set theirs. Otherwise, with `enable_retry`, an expired token (or a `403`
-    /// with no SD code) is refreshed and the request sent once more.
+    /// SD sends some refusals as a `200` whose body is an object with a
+    /// non-zero `code` (jellyfin/jellyfin#18048, merged after v12.4). Those
+    /// fail like any other status, or they would read as an empty `T`.
+    ///
+    /// A failed response's SD code drives the error table
+    /// ([`Self::apply_error_code`]). Otherwise, with `enable_retry`, a rejected
+    /// token (or a `403` with no SD code) is replaced and the request sent once
+    /// more. A `403` whose code the table does not define is not about the
+    /// token.
     async fn request<T: DeserializeOwned>(
         &self,
         mut request: SdRequest,
         mut enable_retry: bool,
         info: Option<&ListingsProviderInfo>,
     ) -> Result<Option<T>, SdError> {
-        use SdErrorCode as C;
         loop {
             let response = self
                 .fetcher
                 .send(request.to_source())
                 .await
                 .map_err(SdError::Backend)?;
-            if response.is_success() {
+            let dto::ErrorDto {
+                code,
+                message,
+                retry_time,
+            } = sd_error(&response.body);
+            if response.is_success() && code.is_none() {
                 return serde_json::from_slice::<Option<T>>(&response.body).map_err(|e| {
                     SdError::Backend(ServiceError::backend(format!(
                         "Schedules Direct {}: unreadable response: {e}",
@@ -812,83 +1126,127 @@ impl SchedulesDirect {
             }
 
             let status = response.status;
-            let code = sd_error_code(&response.body);
+            let known = code.and_then(SdErrorCode::from_code);
             tracing::debug!(
                 url = %request.url,
                 status,
-                sd_code = code.map(SdErrorCode::code),
+                sd_code = code,
+                sd_message = ?message,
                 "Schedules Direct request failed"
             );
 
-            match code {
-                Some(
-                    C::AccountExpired
-                    | C::InvalidHash
-                    | C::InvalidUser
-                    | C::AccountLocked
-                    | C::AppLocked
-                    | C::AccountInactive,
-                ) => {
-                    tracing::warn!(
-                        sd_code = code.map(SdErrorCode::code),
-                        "Schedules Direct account error: disabled until the listings provider is saved again"
-                    );
+            let refused = SdError::Status {
+                status,
+                code,
+                retry_time,
+                url: request.url.clone(),
+            };
+            if !known.is_some_and(|code| self.apply_error_code(code))
+                && enable_retry
+                && status < 500
+                && (known.is_some_and(SdErrorCode::is_token_error)
+                    || (status == 403 && code.is_none()))
+            {
+                // Only the token this request sent: one that another request
+                // already replaced costs no second login.
+                self.account()
+                    .tokens
+                    .retain(|_, (token, _)| Some(&*token) != request.token.as_ref());
+                request.token = match info {
+                    // Boxed: `get_token` logs in through this function.
+                    Some(info) => Box::pin(self.get_token(info)).await?,
+                    None => None,
+                };
+                if request.token.is_none() {
+                    return Err(refused);
+                }
+                enable_retry = false;
+                continue;
+            }
+            return Err(refused);
+        }
+    }
+
+    /// What each SD code stops, wherever it was reported: `ApplyErrorCode` of
+    /// jellyfin/jellyfin#18048. `false` when it has no rule for `code`.
+    fn apply_error_code(&self, code: SdErrorCode) -> bool {
+        use SdErrorCode as C;
+        let sd_code = code.code();
+        match code {
+            C::AccountExpired
+            | C::InvalidHash
+            | C::InvalidUser
+            | C::AccountLocked
+            | C::AppLocked
+            | C::AccountInactive => {
+                tracing::warn!(
+                    sd_code,
+                    "Schedules Direct account error: disabled until the listings provider is saved again"
+                );
+                let mut account = self.account();
+                account.tokens.clear();
+                account.account_error = true;
+            }
+            C::ServiceOffline => {
+                tracing::warn!(
+                    sd_code,
+                    minutes = OFFLINE_BACKOFF_MINUTES,
+                    "Schedules Direct is offline: backing off"
+                );
+                let mut account = self.account();
+                account.tokens.clear();
+                account.set_offline();
+            }
+            C::ServiceBusy | C::AccountTempLock => {
+                tracing::warn!(
+                    sd_code,
+                    minutes = LOGIN_BACKOFF_MINUTES,
+                    "Schedules Direct transient error: backing off"
+                );
+                self.account()
+                    .back_off_logins(chrono::Duration::minutes(LOGIN_BACKOFF_MINUTES));
+            }
+            C::MaxLoginAttempts => {
+                tracing::warn!(
+                    sd_code,
+                    hours = MAX_LOGINS_BACKOFF_HOURS,
+                    "Schedules Direct login limit: backing off"
+                );
+                self.account()
+                    .back_off_logins(chrono::Duration::hours(MAX_LOGINS_BACKOFF_HOURS));
+                self.set_image_limit_hit();
+                self.set_metadata_limit_hit();
+            }
+            C::MaxIpAttempts => {
+                tracing::warn!(
+                    sd_code,
+                    "Schedules Direct was used from too many addresses: disabled until the listings provider is saved again; Schedules Direct support has to clear it"
+                );
+                {
                     let mut account = self.account();
                     account.tokens.clear();
                     account.account_error = true;
                 }
-                Some(C::ServiceOffline | C::ServiceBusy | C::AccountTempLock) => {
-                    tracing::warn!(
-                        sd_code = code.map(SdErrorCode::code),
-                        minutes = LOGIN_BACKOFF_MINUTES,
-                        "Schedules Direct transient error: backing off"
-                    );
-                    let mut account = self.account();
-                    account.tokens.clear();
-                    account.last_error = Some(Utc::now());
-                }
-                Some(C::MaxLoginAttempts | C::MaxIpAttempts) => {
-                    tracing::warn!(
-                        sd_code = code.map(SdErrorCode::code),
-                        "Schedules Direct login limit: no images or metadata until SD resets at 00:00 UTC"
-                    );
-                    self.set_image_limit_hit();
-                    self.set_metadata_limit_hit();
-                }
-                Some(C::MaxImageDownloads | C::MaxImageDownloadsTrial) => {
-                    tracing::warn!(
-                        sd_code = code.map(SdErrorCode::code),
-                        "Schedules Direct image download limit: no images until SD resets at 00:00 UTC"
-                    );
-                    self.set_image_limit_hit();
-                }
-                Some(C::MaxScheduleRequests) => {
-                    tracing::warn!(
-                        sd_code = code.map(SdErrorCode::code),
-                        "Schedules Direct metadata limit: no guide data until SD resets at 00:00 UTC"
-                    );
-                    self.set_metadata_limit_hit();
-                }
-                _ if enable_retry
-                    && status < 500
-                    && (code == Some(C::TokenExpired) || (status == 403 && code.is_none())) =>
-                {
-                    self.account().tokens.clear();
-                    request.token = match info {
-                        // Boxed: `get_token` logs in through this function.
-                        Some(info) => Box::pin(self.get_token(info)).await?,
-                        None => None,
-                    };
-                    enable_retry = false;
-                    continue;
-                }
-                _ => {}
+                self.set_image_limit_hit();
+                self.set_metadata_limit_hit();
             }
-            return Err(SdError::Status {
-                status,
-                url: request.url,
-            });
+            C::MaxImageDownloads | C::MaxImageDownloadsTrial | C::MaxInvalidImages => {
+                tracing::warn!(
+                    sd_code,
+                    "Schedules Direct image download limit: no images until SD resets at 00:00 UTC"
+                );
+                self.set_image_limit_hit();
+            }
+            // Stops further lineup changes, not guide data.
+            C::MaxLineupChanges => {
+                tracing::warn!(
+                    sd_code,
+                    "Schedules Direct lineup change limit: no lineup can be added until SD resets at 00:00 UTC"
+                );
+            }
+            _ => return false,
         }
+        true
     }
 
     /// Port of `HasLineup`: whether the account already has `ListingsId`.
@@ -921,9 +1279,8 @@ impl SchedulesDirect {
 
     /// Port of `AddLineupToAccount`: `PUT /lineups/{ListingsId}`.
     ///
-    /// A refusal is logged, not raised, as upstream does: the provider is
-    /// still saved, and the account page on schedulesdirect.org is where the
-    /// lineup can be added by hand.
+    /// A refusal fails the save (jellyfin/jellyfin#18048; v12.4 only logs it):
+    /// the provider would be left without a lineup and no sign of why.
     async fn add_lineup_to_account(&self, info: &ListingsProviderInfo) -> Result<(), SdError> {
         let token = self.get_token(info).await?;
         require(token.as_deref(), "token")?;
@@ -935,29 +1292,97 @@ impl SchedulesDirect {
         );
 
         // `ResponseHeadersRead`: a success ends at its headers; only a
-        // refusal's body is read, to be logged.
+        // refusal's body is read, for its code.
+        let request = SdRequest::new(
+            RequestMethod::Put,
+            &format!("/lineups/{listings_id}"),
+            token.as_deref(),
+        );
         let response = self
             .fetcher
-            .send(
-                SdRequest::new(
-                    RequestMethod::Put,
-                    &format!("/lineups/{listings_id}"),
-                    token.as_deref(),
-                )
-                .to_source()
-                .headers_only(),
-            )
+            .send(request.to_source().headers_only())
             .await
             .map_err(SdError::Backend)?;
-        if !response.is_success() {
-            tracing::warn!(
-                lineup = listings_id,
-                status = response.status,
-                response = %String::from_utf8_lossy(&response.body),
-                "Schedules Direct refused to add the lineup to the account"
-            );
+        if response.is_success() {
+            return Ok(());
         }
-        Ok(())
+        let dto::ErrorDto { code, message, .. } = sd_error(&response.body);
+        tracing::debug!(
+            lineup = listings_id,
+            status = response.status,
+            sd_code = code,
+            sd_message = ?message,
+            "Schedules Direct refused to add the lineup to the account"
+        );
+        if let Some(code) = code.and_then(SdErrorCode::from_code) {
+            self.apply_error_code(code);
+        }
+        Err(SdError::Status {
+            status: response.status,
+            code,
+            retry_time: None,
+            url: request.url,
+        })
+    }
+}
+
+impl SchedulesDirectImages for SchedulesDirect {
+    fn can_download_image(&self, image_url: &str) -> bool {
+        !is_schedules_direct_url(image_url)
+            || !(self.is_image_daily_limit_active() || self.is_rejected_image(image_url))
+    }
+
+    fn report_image_download_success(&self, image_url: &str) {
+        if is_schedules_direct_url(image_url) {
+            self.limits().image_failures = 0;
+        }
+    }
+
+    fn report_image_download_failure(
+        &self,
+        image_url: &str,
+        status: Option<u16>,
+        body: &[u8],
+    ) -> ImageDownloadFailureAction {
+        if !is_schedules_direct_url(image_url) {
+            return ImageDownloadFailureAction::None;
+        }
+        let Some(code) = sd_error(body).code else {
+            let failures = {
+                let mut limits = self.limits();
+                limits.image_failures += 1;
+                limits.image_failures
+            };
+            // The account may already be refused, so a short streak ends it.
+            if failures == MAX_CONSECUTIVE_IMAGE_FAILURES {
+                tracing::warn!(
+                    failures,
+                    status,
+                    "Schedules Direct images keep failing with no reason given: no images until SD resets at 00:00 UTC"
+                );
+                self.set_image_limit_hit();
+            }
+            return ImageDownloadFailureAction::None;
+        };
+        self.limits().image_failures = 0;
+        let Some(code) = SdErrorCode::from_code(code) else {
+            return ImageDownloadFailureAction::None;
+        };
+        self.apply_error_code(code);
+        match code {
+            SdErrorCode::ImageNotFound => self.reject_image(image_url),
+            // This image is not necessarily one of the invalid ones, so it is
+            // not remembered as one.
+            SdErrorCode::MaxInvalidImages => {}
+            // The next refresh puts a working token in the URL. Only the token
+            // in this URL was rejected: one issued since costs no second login.
+            code if code.is_token_error() => self
+                .account()
+                .tokens
+                .retain(|_, (token, _)| !image_url.contains(token.as_str())),
+            _ => return ImageDownloadFailureAction::None,
+        }
+        ImageDownloadFailureAction::RemoveImage
     }
 }
 
@@ -1017,6 +1442,49 @@ fn load_daily_limit_date(path: &Path) -> Option<NaiveDate> {
         return None;
     }
     Some(day)
+}
+
+/// `LoadRejectedImageUris`: the images rejected in the last
+/// [`REJECTED_IMAGE_URI_MAX_AGE_DAYS`], at most [`MAX_REJECTED_IMAGE_URIS`]. A
+/// file holding anything else (an older line, a repeated or damaged one) is
+/// rewritten without it.
+fn load_rejected_images(path: &Path) -> HashSet<String> {
+    let mut rejected = HashSet::new();
+    let mut bytes = Vec::new();
+    let read = std::fs::File::open(path).and_then(|file| {
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(file, REJECTED_IMAGES_FILE_MAX_BYTES),
+            &mut bytes,
+        )
+    });
+    match read {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return rejected,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "could not read the images Schedules Direct rejected");
+            return rejected;
+        }
+    }
+    let oldest = Utc::now().date_naive() - chrono::Duration::days(REJECTED_IMAGE_URI_MAX_AGE_DAYS);
+    let mut kept = String::new();
+    for line in String::from_utf8_lossy(&bytes).lines() {
+        let Some((day, key)) = line.split_once('\t') else {
+            continue;
+        };
+        if NaiveDate::parse_from_str(day, "%Y-%m-%d").is_ok_and(|day| day >= oldest)
+            && rejected.len() < MAX_REJECTED_IMAGE_URIS
+            && rejected.insert(key.to_owned())
+        {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    if kept.as_bytes() != bytes
+        && let Err(error) = ferrofin_util::file_helper::atomic_write(path, kept.as_bytes())
+    {
+        tracing::warn!(path = %path.display(), %error, "could not rewrite the images Schedules Direct rejected");
+    }
+    rejected
 }
 
 /// Whether the on-disk cache file at `path` exists and was written less than

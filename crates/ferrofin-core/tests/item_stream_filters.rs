@@ -518,6 +518,19 @@ async fn has_no_audio_track_with_language_excludes_an_item_whose_alternate_versi
     assert!(!found.contains(&VERSIONED_MOVIE));
 }
 
+/// `HasNoAudioTrackWithLanguage_VariantExcludesAnItemWithItsBaseCode`
+/// (`BaseItemRepositoryStreamFilterTests.cs:187-201` at `060233101d`): ffprobe
+/// tags a fr-CA track as the base code, so a `fr-ca` setting has to see it.
+#[tokio::test]
+async fn has_no_audio_track_with_language_variant_excludes_an_item_with_its_base_code() {
+    let db = seeded().await;
+    let found = ids_without(&db, |q| {
+        q.has_no_audio_track_with_language = Some("fr-ca".to_owned());
+    })
+    .await;
+    assert!(!found.contains(&VERSIONED_MOVIE));
+}
+
 /// `HasChapterImages_MatchesAnItemWhoseAlternateVersionCarriesThem`
 /// (`BaseItemRepositoryStreamFilterTests.cs:185-189`).
 #[tokio::test]
@@ -1381,11 +1394,22 @@ async fn absence_and_chapter_filter_plans_keep_the_browse_steps() {
             .collect()
     };
     let unfiltered = bi_steps(&plan_of(&db, &plain).await);
-    let streams: [fn(&mut InternalItemsQuery); 4] = [
+    // `eng` binds one code, `fr-ca` the four its tracks can carry.
+    let streams: [fn(&mut InternalItemsQuery); 5] = [
         |q| q.has_no_audio_track_with_language = Some("eng".to_owned()),
         |q| q.has_no_internal_subtitle_track_with_language = Some("eng".to_owned()),
         |q| q.has_no_external_subtitle_track_with_language = Some("eng".to_owned()),
         |q| q.has_no_subtitle_track_with_language = Some("eng".to_owned()),
+        |q| {
+            for language in [
+                &mut q.has_no_audio_track_with_language,
+                &mut q.has_no_internal_subtitle_track_with_language,
+                &mut q.has_no_external_subtitle_track_with_language,
+                &mut q.has_no_subtitle_track_with_language,
+            ] {
+                *language = Some("fr-ca".to_owned());
+            }
+        },
     ];
     for set in streams {
         let mut filter = plain.clone();

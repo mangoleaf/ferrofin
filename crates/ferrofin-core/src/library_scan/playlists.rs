@@ -6,11 +6,25 @@
 //!
 //! A folder's `playlist.xml` is read with the item's other local readers
 //! ([`read_folder_xml`]), its fields merged as an NFO's are; its members and
-//! shares are merged once the walk has saved every row
-//! ([`LibraryScanner::sync_playlists`]), by `PlaylistMetadataService.
+//! shares are merged once the row is saved
+//! ([`LibraryScanner::read_playlist`]), by `PlaylistMetadataService.
 //! MergeData`'s rule (`ferrofin_providers::container_xml`), and only then is
 //! the file written back, where the library lets its saver write
 //! (`PlaylistXmlSaver`).
+//!
+//! An entry that names no stored item is dropped, and an unchanged file is
+//! not read again, so a playlist is read only once everything the scan is to
+//! store is stored: the walk comes to the playlists last, and a refresh it
+//! serves before that leaves it a playlist that names something not stored
+//! yet ([`LibraryScanner::leaves_playlist`]). It is stamped as refreshed once
+//! its members are written. So however a scan ends early, each playlist was
+//! read whole, or is read by the next scan.
+//!
+//! TODO(gl-2290, open work item): a folder's refresh run by itself, or the
+//! scan of one library, still drops an entry that names an item of another
+//! folder or library no scan has stored yet, and the scan that stores it does
+//! not read the playlist again. Fix path: remember such entries with the
+//! playlist, and add them once their items are stored.
 //!
 //! ACCEPTED DIVERGENCE (upstream bug, not ported): where Jellyfin 12.2 saves
 //! a playlist's XML metadata — a library whose metadata savers are unset, as
@@ -58,18 +72,24 @@
 
 use std::path::Path;
 
+use chrono::{DateTime, Utc};
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
 use ferrofin_model::entities_media::PlaylistUserPermissions;
 use ferrofin_model::entities_media::VirtualFolderInfo;
 use ferrofin_model::io::{FileSystemEntryInfo, FileSystemEntryType};
+use ferrofin_traits::error::ServiceError;
+use ferrofin_traits::library::ScanTarget;
 use ferrofin_traits::persistence::{PlaylistMember, ScannedPlaylist};
 use ferrofin_traits::providers::{MetadataRefreshMode, MetadataRefreshOptions};
 use unicode_normalization::UnicodeNormalization as _;
 use uuid::Uuid;
 
-use super::{LibraryScanner, LocalNfo, PlanCtx, Planned, entry_name, file_stem};
+use super::{
+    LaneRefresh, LibraryScanner, LocalNfo, PlanCtx, Planned, PriorityLane, ScanPasses, ScanRun,
+    entry_name, file_stem, lock_late, off_runtime,
+};
 
 /// `PlaylistResolver`'s directory marker, matched case-insensitively.
 const FOLDER_MARKER: &str = "[playlist]";
@@ -140,6 +160,11 @@ pub(super) struct DuePlaylist {
     /// A folder's `playlist.xml`, when the item's refresh read it; `None`
     /// for a file, whose entries are read here.
     pub(super) xml: Option<PlaylistXmlRead>,
+    /// The `DateLastRefreshed` it is owed once its members are written.
+    pub(super) stamp: Option<DateTime<Utc>>,
+    /// The edits recorded before its stored row was read
+    /// ([`PriorityLane::edit_mark`]).
+    pub(super) edit_mark: u64,
 }
 
 /// Whether a refresh with `options` replaces a playlist's members with what
@@ -229,7 +254,7 @@ pub(super) async fn read_folder_xml(entity: &mut BaseItemEntity) -> Option<Local
         found: true,
         is_locked: local.item.is_locked,
         locked_fields: local.locked_fields,
-        remote_images: Vec::new(),
+        artwork: super::artwork::NfoArtwork::default(),
         playlist: Some(PlaylistXmlRead {
             members: xml
                 .children
@@ -402,89 +427,170 @@ impl LibraryScanner {
         true
     }
 
-    /// Runs the local readers of every playlist file in `due`, takes what
-    /// each folder's `playlist.xml` gave, and writes the members and shares,
-    /// with each one's ownership row
-    /// ([`ItemPersistenceService::sync_scanned_playlists`]). Once the walk
-    /// has saved every row, so each entry finds its item. Best-effort, as
-    /// the version links are: a failure is logged and the next refresh of
-    /// the playlist retries. Returns whether they were written.
+    /// Runs the local reader of the playlist file `due`, or takes what its
+    /// folder's `playlist.xml` gave, and writes the members and shares with
+    /// its ownership row ([`sync_scanned_playlists`]), then its stamp. Then
+    /// the folder's `playlist.xml` is written back: that refresh is a
+    /// `MetadataImport`, which `PlaylistXmlSaver` writes, where the library
+    /// lets it.
     ///
-    /// [`ItemPersistenceService::sync_scanned_playlists`]: ferrofin_traits::persistence::ItemPersistenceService::sync_scanned_playlists
-    pub(super) async fn sync_playlists(
+    /// `playlist.xml` is merged under the playlist's metadata lock, which
+    /// every change of a playlist holds until its file is written. A playlist
+    /// changed over the API since the file was read keeps that change: the
+    /// file would undo it, and give a user whose share was taken away their
+    /// access back.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Backend`] on a storage failure, which leaves the
+    /// playlist unstamped, for the next scan to read again. So does a process
+    /// that ends between the two writes, though the members are stored then.
+    ///
+    /// [`sync_scanned_playlists`]: ferrofin_traits::persistence::ItemPersistenceService::sync_scanned_playlists
+    pub(super) async fn read_playlist(
         &self,
-        due: &[DuePlaylist],
+        due: DuePlaylist,
         folders: &[VirtualFolderInfo],
-    ) -> bool {
-        if due.is_empty() {
-            return true;
-        }
-        let roots = member_roots(folders);
-        // A folder's `playlist.xml` was read with the item; a file's entries
-        // are read here, off the runtime.
-        let mut playlists: Vec<ScannedPlaylist> = due
-            .iter()
-            .filter_map(|p| {
-                let xml = p.xml.as_ref()?;
-                Some(ScannedPlaylist {
-                    id: p.id,
-                    members: Some(xml.members.clone()),
-                    from_file: false,
-                    replace: p.replace,
-                    shares: Some(xml.shares.clone()),
-                })
-            })
-            .collect();
-        let files: Vec<(Uuid, String, bool)> = due
-            .iter()
-            .filter(|p| p.xml.is_none())
-            .map(|p| (p.id, p.path.clone(), p.replace))
-            .collect();
-        match tokio::task::spawn_blocking(move || {
-            files
-                .into_iter()
-                .map(|(id, path, replace)| ScannedPlaylist {
-                    id,
-                    members: read_members(&path, &roots),
-                    from_file: is_file_playlist(&path),
-                    replace,
-                    shares: None,
-                })
-                .collect::<Vec<_>>()
-        })
-        .await
-        {
-            Ok(read) => playlists.extend(read),
-            Err(err) => {
-                tracing::warn!(%err, "could not read the playlists' files; the next refresh retries");
-                return false;
+        edits: Option<&dyn PriorityLane>,
+    ) -> Result<(), ServiceError> {
+        let from_xml = due.xml.is_some();
+        let _metadata = match &self.metadata_savers {
+            Some(providers) if from_xml => Some(providers.lock_item_metadata(due.id).await),
+            _ => None,
+        };
+        if from_xml && edits.is_some_and(|lane| lane.edited_since(due.id, due.edit_mark)) {
+            tracing::debug!(item_id = %due.id, "playlist changed during its refresh: its playlist.xml is left unread");
+            if due.stamp.is_some() {
+                self.persistence
+                    .set_date_last_refreshed(due.id, due.stamp)
+                    .await?;
             }
+            return Ok(());
         }
-        if let Err(err) = self.persistence.sync_scanned_playlists(&playlists).await {
-            tracing::warn!(
-                %err,
-                playlists = playlists.len(),
-                "could not write the playlists' members and shares; the next refresh retries"
-            );
-            return false;
+        let (members, shares, from_file) = match due.xml {
+            Some(xml) => (Some(xml.members), Some(xml.shares), false),
+            None => off_runtime(|| {
+                let members = read_members(&due.path, &member_roots(folders));
+                (members, None, is_file_playlist(&due.path))
+            }),
+        };
+        self.persistence
+            .sync_scanned_playlists(&[ScannedPlaylist {
+                id: due.id,
+                members,
+                from_file,
+                replace: due.replace,
+                shares,
+            }])
+            .await?;
+        if due.stamp.is_some() {
+            self.persistence
+                .set_date_last_refreshed(due.id, due.stamp)
+                .await?;
         }
-        true
-    }
-
-    /// Writes back the `playlist.xml` of each folder in `due` whose file the
-    /// walk read, once [`Self::sync_playlists`] merged its members and shares:
-    /// that refresh is a `MetadataImport`, which `PlaylistXmlSaver` writes,
-    /// where the library lets it. Only after a walk that saved every row: a
-    /// stopped one has not stored every member yet, and the file would lose
-    /// the rest.
-    pub(super) async fn save_playlist_files(&self, due: &[DuePlaylist]) {
-        for playlist in due.iter().filter(|playlist| playlist.xml.is_some()) {
+        if from_xml {
             self.save_metadata_sidecars(
-                playlist.id,
+                due.id,
                 ferrofin_traits::providers::ItemUpdateType::MetadataImport,
             )
             .await;
         }
+        Ok(())
+    }
+
+    /// Whether `run` leaves the playlist `item`, whose readers are due, as it
+    /// is, since it names something not stored that is still to come: from
+    /// the rest of the scan serving `run`, which then refreshes the playlist
+    /// itself ([`ScanRun::late`]), or, in a walk that left a folder
+    /// `unfinished`, from the next scan. It loses its stamp, so the next scan
+    /// reads it whatever becomes of this one. A playlist whose names cannot
+    /// be looked up is left too.
+    pub(super) async fn leaves_playlist(
+        &self,
+        item: &Planned,
+        entity: &BaseItemEntity,
+        folders: &[VirtualFolderInfo],
+        run: ScanRun<'_>,
+        unfinished: bool,
+    ) -> bool {
+        let late = run
+            .late
+            .filter(|late| run.touched.is_some() && lock_late(late).is_some());
+        let Some(path) = item.entity.path.clone() else {
+            return false;
+        };
+        if late.is_none() && !unfinished {
+            return false;
+        }
+        match self.names_unstored(&path, entity, folders).await {
+            Ok(false) => return false,
+            Ok(true) => {
+                tracing::debug!(item_id = %item.id, "playlist names an item not stored yet");
+            }
+            Err(err) => {
+                tracing::warn!(%err, item_id = %item.id, "could not look up what a playlist names");
+            }
+        }
+        if let Err(err) = self
+            .persistence
+            .set_date_last_refreshed(item.id, None)
+            .await
+        {
+            tracing::warn!(%err, item_id = %item.id, "could not mark a playlist to be read again");
+        }
+        if let Some(late) = late
+            && let Some(late) = &mut *lock_late(late)
+        {
+            late.push(LaneRefresh {
+                target: ScanTarget::Items(vec![path]),
+                options: run.options.clone(),
+                ancestors: run.ancestors.clone(),
+                passes: ScanPasses::Touched,
+                cancel: run.cancel.clone(),
+                key: 0,
+            });
+        }
+        true
+    }
+
+    /// Whether the playlist at `path` has an entry no stored item answers to
+    /// (the lookup of [`sync_scanned_playlists`], by path, else by id) but one
+    /// may yet: a file on disk, or an id alone.
+    ///
+    /// [`sync_scanned_playlists`]: ferrofin_traits::persistence::ItemPersistenceService::sync_scanned_playlists
+    async fn names_unstored(
+        &self,
+        path: &str,
+        entity: &BaseItemEntity,
+        folders: &[VirtualFolderInfo],
+    ) -> Result<bool, ServiceError> {
+        let mut members =
+            off_runtime(|| read_members(path, &member_roots(folders))).unwrap_or_default();
+        if let Some(xml) = read_folder_xml(&mut entity.clone()).await {
+            members.extend(xml.playlist.map_or_default(|xml| xml.members));
+        }
+        let paths: Vec<String> = members.iter().filter_map(|m| m.path.clone()).collect();
+        // A store that cannot answer has nothing to come.
+        let Some(stored) = self.persistence.items_at_paths(&paths).await? else {
+            return Ok(false);
+        };
+        let stored: std::collections::HashSet<String> =
+            stored.into_iter().filter_map(|row| row.path).collect();
+        for PlaylistMember { path, item_id } in members {
+            let to_come = match &path {
+                Some(path) => !stored.contains(path) && off_runtime(|| Path::new(path).exists()),
+                None => item_id.is_some(),
+            };
+            if to_come
+                && match item_id {
+                    Some(id) => !self.persistence.item_exists(id).await?,
+                    None => true,
+                }
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 

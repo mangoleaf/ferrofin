@@ -40,6 +40,7 @@
 //!   reason in the body (`login_failure`).
 
 use axum::extract::{Path, State};
+use axum::handler::Handler;
 use axum::http::request::Parts;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -62,7 +63,10 @@ use crate::auth::{
     is_administrator_identity,
 };
 use crate::error::ApiError;
-use crate::extract::{DotnetGuid, JsonBody, ProblemDetails, Query, RequiredString, body_parameter};
+use crate::extract::{
+    DotnetGuid, JsonBody, ProblemDetails, Query, RequiredString, anonymous_body_limit,
+    body_parameter,
+};
 use crate::handlers::items::user_uuid;
 use crate::panic_boundary::ERROR_BODY;
 use crate::state::AppState;
@@ -946,9 +950,9 @@ async fn update_user_password(
         }
         state.users.reset_password(user_id).await?;
     } else {
-        // A non-admin caller (or one changing their own explicit-userId account)
-        // must prove the current password.
-        let updating_self = query.user_id.is_some_and(|id| id == auth.user_id());
+        // Upstream tests the query's `userId`, so it skips the check when that
+        // is absent. An API key has no user id, so it never counts as self.
+        let updating_self = user_id == auth.user_id();
         if !caller_is_admin || updating_self {
             let ok = state
                 .users
@@ -1157,11 +1161,14 @@ async fn update_user_password_for_user(
 /// Registers this controller's real routes onto `router`.
 pub fn register(router: Router<AppState>) -> Router<AppState> {
     router
-        .route("/Users/AuthenticateByName", post(authenticate_by_name))
+        .route(
+            "/Users/AuthenticateByName",
+            post(authenticate_by_name.layer(anonymous_body_limit())),
+        )
         .route("/Users/{userId}/Authenticate", post(authenticate_by_id))
         .route(
             "/Users/AuthenticateWithQuickConnect",
-            post(authenticate_with_quick_connect),
+            post(authenticate_with_quick_connect.layer(anonymous_body_limit())),
         )
         .route("/Users", get(get_users).post(update_user))
         .route("/Users/Public", get(get_public_users))
@@ -1183,8 +1190,14 @@ pub fn register(router: Router<AppState>) -> Router<AppState> {
         )
         .route("/Users/Configuration", post(update_user_configuration))
         .route("/Users/Password", post(update_user_password))
-        .route("/Users/ForgotPassword", post(forgot_password))
-        .route("/Users/ForgotPassword/Pin", post(forgot_password_pin))
+        .route(
+            "/Users/ForgotPassword",
+            post(forgot_password.layer(anonymous_body_limit())),
+        )
+        .route(
+            "/Users/ForgotPassword/Pin",
+            post(forgot_password_pin.layer(anonymous_body_limit())),
+        )
         .route("/Users/Me", get(get_current_user))
 }
 
