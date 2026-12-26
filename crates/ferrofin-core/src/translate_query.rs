@@ -5380,7 +5380,8 @@ mod tests {
         use super::*;
 
         /// PostgreSQL finds a term through its index of the names, but reads the items
-        /// for a term, or a sort name made of it, without three letters in a row.
+        /// for a term, or a sort name made of it, without three letters in a row. A search
+        /// left with virtual rows reads those alone for such a term (gl-2240).
         #[tokio::test]
         async fn a_search_reads_the_index_of_the_names() {
             let Some(server) = TestServer::from_env() else {
@@ -5392,17 +5393,16 @@ mod tests {
                     r#"INSERT INTO "BaseItems" ("Id", "Type", "Name", "CleanName", "SortName", "TopParentId",
                            "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem")
                        SELECT gen_random_uuid()::text, 'MediaBrowser.Controller.Entities.Movies.Movie', md5(n::text),
-                           md5(n::text), md5(n::text), 'library', false, false, false, true, false, false, false
+                           md5(n::text), md5(n::text), '00000000-0000-0000-0000-000000008691', false, false, false,
+                           true, false, false, n % 10 = 0
                        FROM generate_series(1, 5000) AS n;
                        ANALYZE "BaseItems""#,
                 )
                 .await;
-            database
-                .open()
-                .await
-                .build_search_index()
-                .await
-                .expect("the index");
+            let db = database.open().await;
+            db.build_search_index().await.expect("the index");
+            let user = crate::test_support::seed_user(&db, uuid::Uuid::from_u128(0x71D1)).await;
+            let user = std::sync::Arc::new(user);
             for (term, by_index) in [
                 ("crimson", true),
                 ("élodie", true),
@@ -5425,6 +5425,13 @@ mod tests {
                     name_contains: Some(term.to_owned()),
                     ..InternalItemsQuery::default()
                 };
+                let left_with_virtual = InternalItemsQuery {
+                    user: Some(std::sync::Arc::clone(&user)),
+                    include_item_types: vec![BaseItemKind::Movie],
+                    top_parent_ids: vec![uuid::Uuid::from_u128(0x8691)],
+                    search_only_virtual: true,
+                    ..searched.clone()
+                };
                 for (statement, query) in [
                     (
                         "provider",
@@ -5432,6 +5439,10 @@ mod tests {
                     ),
                     ("searchTerm", build_query(&searched, QueryShape::FullRows)),
                     ("nameContains", build_query(&named, QueryShape::FullRows)),
+                    (
+                        "left with virtual rows",
+                        build_query(&left_with_virtual, QueryShape::FullRows),
+                    ),
                 ] {
                     // Only a provider's search has a sort name.
                     let by_index = by_index || (term == "the cr" && statement != "provider");
@@ -5443,6 +5454,11 @@ mod tests {
                         by_index,
                         "{statement} of {term:?}: {plan}"
                     );
+                    if statement == "left with virtual rows" && !by_index {
+                        let seek = r#"("IsVirtualItem" = true)"#;
+                        let mut seeks = plan.lines().filter(|step| step.contains("Index Cond"));
+                        assert!(seeks.any(|step| step.contains(seek)), "{term:?}: {plan}");
+                    }
                 }
             }
         }
