@@ -2408,55 +2408,39 @@ fn build_box_set_query(filter: &InternalItemsQuery, shape: QueryShape) -> QueryB
         qb.push(r#"bi."Id" <> "#).push_bind(PLACEHOLDER_ID);
         append_predicates(&mut qb, filter);
     }
+    let box_set = stored_type_name(BaseItemKind::BoxSet).expect("box set type");
+    // The candidates are read once: SQLite writes a list out again wherever it is
+    // read, and refuses a statement that has opened 1,000 tables (gl-2342).
+    // `collapsed_ids` names a set once for each of its members, so it is only read
+    // with `IN`.
     qb.push(
-        r#"), collapsible_ids AS MATERIALIZED (
-        SELECT bi."Id" FROM "BaseItems" bi JOIN candidate_ids c ON c."Id" = bi."Id" WHERE "#,
-    );
-    let all_types = filter.collapse_box_set_item_types.is_empty();
-    if all_types {
-        qb.push("1 = 1");
-    } else {
-        let types: Vec<_> = filter
-            .collapse_box_set_item_types
-            .iter()
-            .filter_map(|kind| stored_type_name(*kind))
-            .collect();
-        if types.is_empty() {
-            qb.push("0 = 1");
-        } else {
-            qb.push(r#"bi."Type" IN ("#);
-            let mut separated = qb.separated(", ");
-            for kind in types {
-                separated.push_bind(kind);
-            }
-            qb.push(")");
-        }
-    }
-    qb.push(
-        r#"), box_set_links AS MATERIALIZED (
-        SELECT DISTINCT lc."ChildId", lc."ParentId" FROM "LinkedChildren" lc
-        JOIN "BaseItems" parent ON parent."Id" = lc."ParentId"
-        JOIN candidate_ids c ON c."Id" = lc."ChildId"
-        WHERE lc."ChildType" = 0 AND parent."Type" = "#,
+        r#"), collapsed_ids AS MATERIALIZED (
+        SELECT COALESCE(link."ParentId", bi."Id") AS "Id" FROM candidate_ids c
+        JOIN "BaseItems" bi ON bi."Id" = c."Id"
+        LEFT JOIN "LinkedChildren" link ON link."ChildId" = bi."Id" AND link."ChildType" = 0
+            AND EXISTS (SELECT 1 FROM "BaseItems" parent
+                WHERE parent."Id" = link."ParentId" AND parent."Type" = "#,
     )
-    .push_bind(stored_type_name(BaseItemKind::BoxSet).expect("box set type"));
-    qb.push(
-        r#"), collapsed_ids AS (
-        SELECT bi."Id" FROM "BaseItems" bi JOIN candidate_ids c ON c."Id" = bi."Id" WHERE "#,
-    );
+    .push_bind(box_set)
+    .push(")");
+    let types: Vec<_> = filter
+        .collapse_box_set_item_types
+        .iter()
+        .filter_map(|kind| stored_type_name(*kind))
+        .collect();
+    let all_types = filter.collapse_box_set_item_types.is_empty();
     if !all_types {
-        qb.push(r#"bi."Id" NOT IN (SELECT "Id" FROM collapsible_ids) OR ("#);
+        qb.push(" AND ");
+        push_in_list(&mut qb, r#"bi."Type""#, &types);
     }
-    qb.push(r#"bi."Type" <> "#)
-        .push_bind(stored_type_name(BaseItemKind::BoxSet).expect("box set type"))
-        .push(r#" AND bi."Id" NOT IN (SELECT "ChildId" FROM box_set_links)"#);
+    qb.push(r#" WHERE link."ParentId" IS NOT NULL OR bi."Type" <> "#)
+        .push_bind(box_set);
     if !all_types {
+        qb.push(" OR NOT (");
+        push_in_list(&mut qb, r#"bi."Type""#, &types);
         qb.push(")");
     }
-    qb.push(
-        r#" UNION SELECT links."ParentId" FROM box_set_links links
-        JOIN collapsible_ids c ON c."Id" = links."ChildId") "#,
-    );
+    qb.push(") ");
     qb.push(match shape {
         QueryShape::FullRows | QueryShape::CountedRows => "SELECT bi.*",
         QueryShape::IdsOnly => r#"SELECT bi."Id""#,
