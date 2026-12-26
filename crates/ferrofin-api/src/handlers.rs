@@ -79,10 +79,11 @@ pub(crate) async fn run_item_refresh(state: &AppState, item_id: Uuid) -> Result<
 /// Runs work a handler awaits on a task of its own, so a client that hangs up
 /// does not stop it: upstream passes `CancellationToken.None`, or no token,
 /// and never reads `RequestAborted`. The task keeps the request's span (the
-/// request awaits it, LOGGING.md §4) and its culture, which a spawned task
-/// does not inherit (.NET's `ExecutionContext` flows it). Once the client has
-/// gone, no answer carries the work's error, so the task logs it as the
-/// error boundary would have (LOGGING.md §2).
+/// request awaits it, LOGGING.md §4), its culture, which a spawned task
+/// does not inherit (.NET's `ExecutionContext` flows it), and the clock of the
+/// time it uses the database. Once the client has gone, no answer carries the
+/// work's error, so the task logs it as the error boundary would have
+/// (LOGGING.md §2).
 pub(crate) async fn run_detached<T, E>(
     work: impl std::future::Future<Output = Result<T, E>> + Send + 'static,
 ) -> Result<T, ApiError>
@@ -92,14 +93,15 @@ where
 {
     let (answer, answered) = tokio::sync::oneshot::channel();
     let culture = ferrofin_util::current_culture::capture();
+    let work = ferrofin_util::current_culture::scope(culture, async move {
+        if let Err(Err(error)) = answer.send(work.await.map_err(Into::into)) {
+            // The client has gone: building its answer logs a 5xx once, as
+            // the error boundary does for a client still connected.
+            drop(axum::response::IntoResponse::into_response(error));
+        }
+    });
     tokio::spawn(tracing::Instrument::in_current_span(
-        ferrofin_util::current_culture::scope(culture, async move {
-            if let Err(Err(error)) = answer.send(work.await.map_err(Into::into)) {
-                // The client has gone: building its answer logs a 5xx once, as
-                // the error boundary does for a client still connected.
-                drop(axum::response::IntoResponse::into_response(error));
-            }
-        }),
+        ferrofin_db::request_time::inherited(work),
     ));
     // No answer: the work panicked, which the panic hook logged (LOGGING.md §7),
     // or the shutdown dropped it.
@@ -13200,5 +13202,18 @@ mod tests {
         .await
         .expect("ran");
         assert_eq!(seen, (Some("http_request"), "sv".to_owned()));
+    }
+
+    /// The request awaits it, so its statements are the request's.
+    #[tokio::test]
+    async fn detached_work_counts_as_the_requests_database_time() {
+        let db = ferrofin_db::test_support::test_db().await;
+        let request = run_detached(async move {
+            let answer = db.can_connect().await;
+            answer.map_err(|error| crate::error::ApiError::ServiceUnavailable(error.to_string()))
+        });
+        let (answer, time) = ferrofin_db::request_time::measure(request).await;
+        answer.expect("ran");
+        assert!(time.query > std::time::Duration::ZERO, "{time:?}");
     }
 }

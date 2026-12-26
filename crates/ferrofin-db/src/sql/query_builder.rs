@@ -98,6 +98,7 @@ impl<'q> QueryBuilder<'q> {
             sql: AssertSqlSafe(self.sql).into_sql_str(),
             on_postgres: None,
             binds: self.binds,
+            waiting: None,
             #[cfg(debug_assertions)]
             origin: super::run_time::Origin::here(),
         }

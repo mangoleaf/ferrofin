@@ -2178,12 +2178,15 @@ impl MediaSourceManager for FerrofinMediaSourceManager {
                 Ok::<_, ServiceError>((source, HeldLiveStream::of(Arc::new(this), live_id)))
             };
             let (answer, opened) = tokio::sync::oneshot::channel();
-            tokio::spawn(tracing::Instrument::in_current_span(async move {
+            let opening = async move {
                 if let Err(Err(error)) = answer.send(opening.await) {
                     // Nobody waits for it any more, so nobody else logs it.
                     tracing::warn!(item_id = %channel_id, %error, "a live stream its viewer left did not open");
                 }
-            }));
+            };
+            tokio::spawn(tracing::Instrument::in_current_span(
+                ferrofin_db::request_time::inherited(opening),
+            ));
             let (mut source, held) = opened
                 .await
                 .map_err(|_| ServiceError::backend("opening the live stream was stopped"))??;
