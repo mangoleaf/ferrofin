@@ -52,6 +52,8 @@ pub(crate) struct Statement {
     pub(crate) sql: SqlStr,
     /// The binds as that text has them.
     pub(crate) arguments: PgArguments,
+    /// Whether the connection keeps it, and with it a plan for any binds.
+    kept: bool,
     /// The [`Query`]'s. It ends when the driver takes `arguments`.
     waiting: Option<request_time::Waiting>,
 }
@@ -78,6 +80,7 @@ impl Query<'_> {
         Ok(Statement {
             sql,
             arguments,
+            kept: !self.plan_each_time,
             waiting: self.waiting,
         })
     }
@@ -98,7 +101,7 @@ impl Execute<'_, Postgres> for Statement {
     }
 
     fn persistent(&self) -> bool {
-        true
+        self.kept
     }
 }
 

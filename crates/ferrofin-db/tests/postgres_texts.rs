@@ -149,6 +149,8 @@ const NO_CALL_FOUND: &[(&str, &str, &str)] = &[
         r#"WITH closure_roots("Id") AS (SELECT value …"#,
         PIECE,
     ),
+    (ITEM_QUERY, "WITH", PIECE),
+    (ITEM_QUERY, "WITH candidate_ids AS MATERIALIZED ( …", PIECE),
     (ITEM_QUERY, "WITH movie_reps AS MATERIALIZED …", PIECE),
     (ITEM_QUERY, "WITH page_reps AS MATERIALIZED (", PIECE),
     (
