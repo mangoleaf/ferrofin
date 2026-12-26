@@ -548,10 +548,10 @@ shell-tests:
   before_script:
     # Adoption checks invoke Python, with Pillow to validate preserved artwork and PyICU for the
     # CleanValue check. The gates' scripts need findmnt (the network-filesystem refusal), GNU
-    # coreutils (realpath -m, tail --pid, truncate's size suffixes) and taskset (util-linux-misc: the
-    # parity runner's CPU pin), which the Alpine image lacks; GitHub's Ubuntu runner has them. make
-    # runs the Makefile's test-gates-offline.
-    - apk add --no-cache bash bats shellcheck sqlite git jq curl python3 py3-pillow py3-yaml py3-icu findmnt coreutils util-linux-misc py3-pip make tini
+    # coreutils (realpath -m, tail --pid, truncate's size suffixes), GNU diff (BusyBox's prints only the
+    # unified format) and taskset (util-linux-misc: the parity runner's CPU pin), which the Alpine image
+    # lacks; GitHub's Ubuntu runner has them. make runs the Makefile's test-gates-offline.
+    - apk add --no-cache bash bats shellcheck sqlite git jq curl python3 py3-pillow py3-yaml py3-icu findmnt coreutils diffutils util-linux-misc py3-pip make tini
     # scripts/tests/git-cliff.bats runs git-cliff; the version is mise.toml's and release.yml's
     # (Alpine's PEP 668 marker needs --break-system-packages in this throwaway container).
     - pip install --break-system-packages git-cliff==2.14.2

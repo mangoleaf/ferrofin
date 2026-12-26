@@ -64,8 +64,8 @@ const SERVERS_END: Duration = Duration::from_secs(5);
 
 /// Takes the limits off that a provider or an administrator may have set for
 /// short requests: a copy is one long transaction, which waits for the other
-/// database in between.
-const NO_LIMITS: &str = "SET statement_timeout = 0; SET transaction_timeout = 0;
+/// database in between, and building an index is one long statement.
+pub(crate) const NO_LIMITS: &str = "SET statement_timeout = 0; SET transaction_timeout = 0;
      SET idle_in_transaction_session_timeout = 0";
 
 /// Jellyfin's two bookkeeping tables, which only a database that came from
@@ -489,7 +489,8 @@ async fn refuse_servers(conn: &mut PgConnection, wait: Duration) -> Result<()> {
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(refused(
-                "a Ferrofin server is running on the PostgreSQL database; stop it, then try again"
+                "a Ferrofin server is running on the PostgreSQL database; stop it, then try again. \
+                 If you have just stopped it, try again in a moment"
                     .to_owned(),
             ));
         }

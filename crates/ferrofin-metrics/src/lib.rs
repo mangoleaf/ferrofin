@@ -30,19 +30,21 @@ mod router;
 
 pub use error::MetricsError;
 pub use gauges::{GaugeCell, GaugeMap};
-pub use http::track_http;
+pub use http::{DatabaseTime, track_http};
 pub use init::{MetricsHandle, init};
 pub use labels::RouteLabels;
 
 /// Every metric name this crate's own instruments expose (the `http_*` and
-/// `process_*` parity families plus `ferrofin_tokio_*`), for the dashboard
-/// lint test. The integration test asserts each one renders: all of them on
-/// Linux, and elsewhere all but the `process_*` metrics that read `/proc`,
-/// which only Linux registers (`process_cpu_count` registers everywhere).
+/// `process_*` parity families, the database's part of a request and
+/// `ferrofin_tokio_*`), for the dashboard lint test. The integration test asserts
+/// each one renders: all of them on Linux, and elsewhere all but the `process_*`
+/// metrics that read `/proc`, which only Linux registers (`process_cpu_count`
+/// registers everywhere).
 pub const METRIC_NAMES: &[&str] = &[
     "http_requests_received_total",
     "http_requests_in_progress",
     "http_request_duration_seconds",
+    "ferrofin_http_request_database_seconds",
     "process_cpu_seconds_total",
     "process_start_time_seconds",
     "process_open_handles",

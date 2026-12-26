@@ -96,6 +96,7 @@ async fn a_backup_restores_every_table(#[case] generation: Option<&str>) {
         Some(generation) => adopted(dir.path(), &tables, generation).await,
     };
     let database = filled(&server, &source).await;
+    make_search_index(&database).await;
     alter_postgres(
         &database.settings,
         "CREATE TABLE theirs (a int); INSERT INTO theirs VALUES (1)",
@@ -117,6 +118,7 @@ async fn a_backup_restores_every_table(#[case] generation: Option<&str>) {
         .expect("restore");
     assert_eq!(database.table_hashes().await, before);
     assert_new_rows_come_last(&database.settings).await;
+    assert_search_index(&database.settings).await;
 
     // The other kind of install's rows, bookkeeping included, give way as well.
     let other = tempfile::tempdir().expect("tempdir");

@@ -46,7 +46,7 @@ async fn filled() -> Option<(Database, UserEntity, TestDatabase)> {
     let held = TestServer::from_env()?.migrated().await;
     let db = held.open().await;
     let user = seed_user_with_defaults(&db, USER).await;
-    held.run(FILL).await;
+    held.execute(FILL).await;
     Some((db, user, held))
 }
 

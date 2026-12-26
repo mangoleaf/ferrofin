@@ -1568,17 +1568,19 @@ async fn refresh_on_demand_if_needed(
         item_id = %item_id,
         trigger = "item_page"
     );
+    let refresh = async move {
+        let _claim = claim;
+        let refreshed = providers.refresh_single_item(item_id, &options).await;
+        // A provider's failure is counted inside the refresh, not
+        // returned, so an error here is the store's: the queued
+        // refresh's `warn!` ("queued metadata refresh failed").
+        if let Err(Err(error)) = outcome.send(refreshed) {
+            tracing::warn!(%error, "on-demand person refresh failed");
+        }
+    };
+    // In the request's database time all the same: the page waits for it.
     tokio::spawn(tracing::Instrument::instrument(
-        async move {
-            let _claim = claim;
-            let refreshed = providers.refresh_single_item(item_id, &options).await;
-            // A provider's failure is counted inside the refresh, not
-            // returned, so an error here is the store's: the queued
-            // refresh's `warn!` ("queued metadata refresh failed").
-            if let Err(Err(error)) = outcome.send(refreshed) {
-                tracing::warn!(%error, "on-demand person refresh failed");
-            }
-        },
+        ferrofin_db::request_time::inherited(refresh),
         span,
     ));
     match tokio::time::timeout(REFRESH_ON_DEMAND_TIMEOUT, waiting).await {

@@ -5671,15 +5671,16 @@ impl LiveTvManager for FerrofinLiveTvManager {
             }
             current => current,
         };
+        let sync = async move {
+            let _one_pass = manager.recording_folders_lock.lock().await;
+            // `CreateRecordingFolders`' catch-all: nothing here fails a guide
+            // refresh, a recording or a configuration save.
+            if let Err(error) = manager.sync_recording_folders(library.as_ref()).await {
+                tracing::error!(%error, "live tv: error creating the recording folders");
+            }
+        };
         let pass = tokio::spawn(tracing::Instrument::instrument(
-            async move {
-                let _one_pass = manager.recording_folders_lock.lock().await;
-                // `CreateRecordingFolders`' catch-all: nothing here fails a guide
-                // refresh, a recording or a configuration save.
-                if let Err(error) = manager.sync_recording_folders(library.as_ref()).await {
-                    tracing::error!(%error, "live tv: error creating the recording folders");
-                }
-            },
+            ferrofin_db::request_time::inherited(sync),
             span,
         ));
         if let Err(error) = pass.await {

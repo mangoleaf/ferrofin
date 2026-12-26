@@ -281,15 +281,30 @@ impl TestDatabase {
         Database::on_postgres(self.connect().await)
     }
 
-    /// Runs statements of PostgreSQL's own, such as one that fills a table from
-    /// `generate_series`.
+    /// Runs statements written for PostgreSQL.
     ///
     /// # Panics
-    /// When one of them fails.
-    pub async fn run(&self, statements: &'static str) {
-        let write = self.connect().await.write;
-        let ran = sqlx::raw_sql(statements).execute(&write).await;
-        ran.expect(statements);
+    /// When one fails.
+    pub async fn execute(&self, sql: &str) {
+        let done = sqlx::raw_sql(AssertSqlSafe(sql))
+            .execute(&self.connect().await.write)
+            .await;
+        done.expect(sql);
+    }
+
+    /// How PostgreSQL runs a statement written for SQLite, whatever is bound to it.
+    ///
+    /// # Panics
+    /// When it has no such statement.
+    pub async fn plan(&self, sql: &str) -> String {
+        let sql = crate::sql::render(sql).expect("PostgreSQL's text");
+        let explain = format!("EXPLAIN (GENERIC_PLAN, COSTS OFF) {sql}");
+        let steps = sqlx::raw_sql(AssertSqlSafe(explain))
+            .fetch_all(&self.connect().await.read)
+            .await
+            .expect("a plan");
+        let steps: Vec<String> = steps.iter().map(|step| step.get(0)).collect();
+        steps.join("\n")
     }
 
     /// Every table with a hash of its rows, to see what a server wrote. Two
@@ -317,9 +332,9 @@ impl TestDatabase {
 /// # Panics
 /// When `pool` is SQLite's, or PostgreSQL does not plan the statement.
 pub async fn plan(pool: &Pool, statement: Query<'_>) -> Vec<String> {
-    let (text, binds) = statement.into_postgres().expect("PostgreSQL's text");
-    let explain = AssertSqlSafe(format!("EXPLAIN (COSTS OFF) {}", text.as_str()));
-    let plan = sqlx::query_scalar_with(explain, binds.unwrap_or_default());
+    let statement = statement.into_postgres().expect("PostgreSQL's text");
+    let explain = AssertSqlSafe(format!("EXPLAIN (COSTS OFF) {}", statement.sql.as_str()));
+    let plan = sqlx::query_scalar_with(explain, statement.arguments);
     plan.fetch_all(of_postgres(pool)).await.expect("a plan")
 }
 
@@ -328,8 +343,9 @@ pub async fn plan(pool: &Pool, statement: Query<'_>) -> Vec<String> {
 /// # Panics
 /// As [`plan`].
 pub async fn generic_plan(pool: &Pool, statement: Query<'_>) -> Vec<String> {
-    let (text, _) = statement.into_postgres().expect("PostgreSQL's text");
-    let explain = format!("EXPLAIN (GENERIC_PLAN, COSTS OFF) {}", text.as_str());
+    let statement = statement.into_postgres().expect("PostgreSQL's text");
+    let explain = statement.sql.as_str();
+    let explain = format!("EXPLAIN (GENERIC_PLAN, COSTS OFF) {explain}");
     // As a simple query, which has no binds to miss.
     let plan = sqlx::raw_sql(AssertSqlSafe(explain)).fetch_all(of_postgres(pool));
     let plan = plan.await.expect("a plan");

@@ -614,7 +614,27 @@ pub async fn open_database(config: &Config) -> anyhow::Result<Database> {
     }
     crate::last_backend::record(config);
     spawn_pool_sampler(&db);
+    if db.backend() == ferrofin_db::sql::Backend::Postgres {
+        spawn_search_index(&db);
+    }
     Ok(db)
+}
+
+/// Makes the index that search reads on PostgreSQL ([`Database::build_search_index`]) while
+/// the start goes on. The task ends with the pools of its server lifetime.
+fn spawn_search_index(db: &Database) {
+    let db = db.clone();
+    let build = async move {
+        if let Err(error) = db.build_search_index().await {
+            tracing::warn!(
+                %error,
+                "could not make the index that search reads on PostgreSQL; search works without \
+                 it, and the next start tries again"
+            );
+        }
+    };
+    let span = tracing::info_span!(parent: None, "search_index", trigger = "startup");
+    tokio::spawn(tracing::Instrument::instrument(build, span));
 }
 
 /// Samples the connection pool every 5 s at `debug` level (`RUST_LOG=
