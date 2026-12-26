@@ -166,7 +166,7 @@ pub enum QueryShape {
 
 /// [`push_group_head`]'s representative of a group, for statements built
 /// with `concat!`. PostgreSQL's text knows a list of them by the name `"rep"`
-/// (`listed_groups` in `ferrofin_db::sql::render`).
+/// (`array_of_ids` in `ferrofin_db::sql::render`).
 macro_rules! group_representative {
     () => {
         r#"SELECT COALESCE(MIN(CASE WHEN bi."PrimaryVersionId" IS NULL THEN bi."Id" END), MIN(bi."Id")) AS "rep""#

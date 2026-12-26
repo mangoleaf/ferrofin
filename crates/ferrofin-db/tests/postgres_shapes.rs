@@ -672,3 +672,53 @@ async fn a_sort_key_starts_from_its_item() {
         }
     }
 }
+
+/// The first of three folders' items: PostgreSQL reads no more of a folder than the whole
+/// list can hold, a number in the text or a bind.
+#[tokio::test]
+async fn the_first_of_several_lists_are_the_first_of_each() {
+    let Some(both) = Both::open().await else {
+        return;
+    };
+    let folders = ["F0", "F1", "F2"];
+    let item = |id: String, name: String, parent: String| {
+        [id, name, "NULL".to_owned(), parent, "NULL".to_owned()]
+    };
+    let parents = folders.map(|id| item(format!("'{id}'"), "'f'".to_owned(), "NULL".to_owned()));
+    both.add_items("folder", &parents).await;
+    // Four in a row share a name, and one in ten has none.
+    let items: Vec<_> = (0..300)
+        .map(|n| {
+            let name = if n % 10 == 0 {
+                "NULL".to_owned()
+            } else {
+                format!("'{:03}'", n / 4)
+            };
+            item(format!("'I{n:03}'"), name, format!("'F{}'", n % 3))
+        })
+        .collect();
+    both.add_items("item", &items).await;
+    let arm = |n| {
+        format!(
+            r#"SELECT bi."Id", bi."SortName" FROM "BaseItems" AS bi WHERE bi."ParentId" = ?{n}"#
+        )
+    };
+    let arms = [1, 2, 3].map(arm).join(" UNION ALL ");
+    for order in [r#""SortName", "Id""#, r#""SortName" DESC, "Id" DESC"#] {
+        let all = both
+            .ids(&format!("{arms} ORDER BY {order}"), &folders)
+            .await;
+        assert_eq!(all.len(), 300);
+        for limit in [7, 45] {
+            let sql = format!("{arms} ORDER BY {order} LIMIT {limit}");
+            assert_eq!(both.ids(&sql, &folders).await, all[..limit]);
+            let plan = both.plan(&sql, &folders, false).await.join("\n");
+            assert_eq!(plan.matches("Limit").count(), 4, "{plan}");
+            let bound = format!("{arms} ORDER BY {order} LIMIT ?4");
+            let bound = statement(&bound, &folders).bind(i64::try_from(limit).expect("a limit"));
+            let found = bound.fetch_all(&both.reader()).await.expect("PostgreSQL");
+            let found: Vec<String> = found.iter().map(|row| row.get("Id")).collect();
+            assert_eq!(found, all[..limit]);
+        }
+    }
+}

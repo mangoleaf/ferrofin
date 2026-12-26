@@ -109,6 +109,11 @@ const NO_CALL_FOUND: &[(&str, &str, &str)] = &[
         r#"SELECT * FROM "MediaSegments" WHERE "ItemId" = ?1 ORDER BY "StartTicks""#,
         WHOLE,
     ),
+    (
+        "crates/ferrofin-core/src/item_repository/postgres_plan_tests.rs",
+        "WITH items (id, type, name, top, media) AS ( …",
+        SQLX,
+    ),
     (ITEM_QUERY, "SELECT bi.*", PIECE),
     (
         ITEM_QUERY,

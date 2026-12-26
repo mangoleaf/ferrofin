@@ -160,6 +160,7 @@ async fn tagged_series_statement_matches_the_statement_before() {
             media_types: &[],
             ancestors: &[],
             top_parents,
+            libraries: ScopedLibraries::Other,
         };
         let raw_counts: Vec<(String, String, Option<String>, i64)> =
             raw_counts_statement(&scope, &clean_names)
@@ -233,6 +234,7 @@ async fn tagged_series_statement_walks_series_then_their_map_rows() {
                 media_types: &[],
                 ancestors,
                 top_parents,
+                libraries: ScopedLibraries::Other,
             };
             let plan: Vec<String> = explain(&db, tagged_series_statement(&scope, &clean_names))
                 .await

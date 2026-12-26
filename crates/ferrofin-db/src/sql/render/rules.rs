@@ -8,7 +8,7 @@ use std::ops::Range;
 
 use super::arrays::{Param, arrays, listed_ids, to_any};
 use super::names;
-use super::pages::{columns_beside_min, joined_pages, listed_groups};
+use super::pages::{array_of_ids, columns_beside_min, first_of_each_arm, joined_pages};
 use super::recursive::recursive_queries;
 use super::statement::{Comparison, Operator, Source, Statement};
 use super::token::Kind;
@@ -50,7 +50,7 @@ pub(super) fn apply(statement: &mut Statement<'_>, as_arrays: bool) -> Result<Ve
             Operator::Like => like(statement, comparison),
             Operator::In => {
                 empty_list(statement, comparison);
-                listed_groups(statement, comparison);
+                array_of_ids(statement, comparison);
             }
             Operator::InTable => {
                 statement.wrap(comparison.right.clone(), "(SELECT * FROM ", ")");
@@ -80,6 +80,7 @@ pub(super) fn apply(statement: &mut Statement<'_>, as_arrays: bool) -> Result<Ve
     recursive_queries(statement)?;
     columns_beside_min(statement)?;
     joined_pages(statement)?;
+    first_of_each_arm(statement);
     Ok(params)
 }
 
@@ -1358,19 +1359,23 @@ fn carries_items(statement: &Statement<'_>, source: Source<'_>, depth: usize) ->
 
 /// What steers SQLite's planner: a unary `+`, `INDEXED BY`, `NOT INDEXED`, and the
 /// `CROSS` of a join that has an `ON`, which PostgreSQL takes none with. All of it goes,
-/// with three exceptions.
+/// but for what is below.
 ///
 /// The `+` of `+a LIKE ?` becomes `(a || '')`, which no index of `a` serves; what `||`
 /// refuses is refused here too. Without it PostgreSQL could take a trigram index of `a`
 /// for any pattern, and for one without three letters or digits in a row it then reads
 /// the whole index and the table. `NOT LIKE` needs no pin, as no index serves it.
 ///
-/// Two kinds of `CROSS JOIN` keep their order ([`joined_row_by_row`]). One to
-/// `"UserData"`: for each item, such a statement reads the user's rows of that item's
-/// few versions. PostgreSQL joins by its statistics, and has none of a table that has
-/// just been filled. It then reads all of the user's rows for each item. And one in a
-/// subquery that runs for each row around it ([`refers_outward`]): it starts from that
-/// row's few rows, where PostgreSQL starts from every value of a type or every item.
+/// Three kinds of `CROSS JOIN` keep their order ([`joined_row_by_row`]):
+/// - One to `"UserData"`: for each item, such a statement reads the user's rows of that
+///   item's few versions. PostgreSQL joins by its statistics, and has none of a table that
+///   has just been filled. It then reads all of the user's rows for each item.
+/// - One in a subquery that runs for each row around it ([`refers_outward`]): it starts
+///   from that row's few rows, where PostgreSQL starts from every value of a type or every
+///   item.
+/// - One to a table `INDEXED BY` an index: for each row before it, the index finds the few
+///   rows that go with it. For a user who has played much, PostgreSQL reads and hashes
+///   every item of the libraries instead.
 fn planner_pins(statement: &mut Statement<'_>) -> Result<(), Refusal> {
     for at in 0..statement.len() {
         if statement.symbol(at, "+") && is_unary(statement, at) {
@@ -1391,7 +1396,8 @@ fn planner_pins(statement: &mut Statement<'_>) -> Result<(), Refusal> {
             && let Some(on) = join_condition(statement, at + 1)
         {
             let looked_up = (statement.name(at + 2) == Some("UserData")
-                || refers_outward(statement, on.end))
+                || refers_outward(statement, on.end)
+                || is_indexed_by(statement, on.start))
                 && joined_row_by_row(statement, at + 1, on);
             if !looked_up {
                 statement.drop(at..at + 1);
@@ -1399,6 +1405,11 @@ fn planner_pins(statement: &mut Statement<'_>) -> Result<(), Refusal> {
         }
     }
     Ok(())
+}
+
+/// Whether `INDEXED BY …` stands before the `ON` at `on`.
+fn is_indexed_by(statement: &Statement<'_>, on: usize) -> bool {
+    on > 3 && statement.word(on - 3, "INDEXED") && statement.word(on - 2, "BY")
 }
 
 /// Whether a query names a source of a query around it, from its `WHERE` on, where `from`
@@ -1417,19 +1428,24 @@ fn refers_outward(statement: &Statement<'_>, from: usize) -> bool {
         })
 }
 
-/// Rewrites `t [AS] x ON c` after the `JOIN` at `join` as `LATERAL (SELECT * FROM t x
+/// Rewrites `t [AS] x [INDEXED BY i] ON c` after the `JOIN` at `join` as `LATERAL (SELECT * FROM t x
 /// WHERE c OFFSET 0) AS x`. PostgreSQL then reads `t` once for each row before it,
 /// whatever its planner expects. `on` is what [`join_condition`] found.
 ///
 /// `OFFSET 0` stops PostgreSQL from folding the subquery into the query around it. It
 /// also keeps the `WHERE` after the join out of it, so what limits the rows belongs in
-/// `c`. Returns `false`, with nothing changed, when `t` has no alias, or an index hint.
+/// `c`. Returns `false`, with nothing changed, when `t` has no alias.
 pub(super) fn joined_row_by_row(
     statement: &mut Statement<'_>,
     join: usize,
     on: Range<usize>,
 ) -> bool {
-    let (table, alias) = (join + 1, on.start - 1);
+    let hint = if is_indexed_by(statement, on.start) {
+        3
+    } else {
+        0
+    };
+    let (table, alias) = (join + 1, on.start - 1 - hint);
     let has_as = alias == table + 2 && statement.word(table + 1, "AS");
     if alias != table + 1 && !has_as {
         return false;

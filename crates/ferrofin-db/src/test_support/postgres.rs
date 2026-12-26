@@ -37,8 +37,8 @@ use std::str::FromStr as _;
 
 use ferrofin_model::secret::Secret;
 use sha2::{Digest as _, Sha256};
-use sqlx::postgres::{PgConnectOptions, PgConnection};
-use sqlx::{AssertSqlSafe, ConnectOptions as _};
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgPool};
+use sqlx::{AssertSqlSafe, ConnectOptions as _, Row as _};
 
 use crate::Database;
 use crate::postgres::{PostgresPools, PostgresSettings, schema};
@@ -281,6 +281,17 @@ impl TestDatabase {
         Database::on_postgres(self.connect().await)
     }
 
+    /// Runs statements of PostgreSQL's own, such as one that fills a table from
+    /// `generate_series`.
+    ///
+    /// # Panics
+    /// When one of them fails.
+    pub async fn run(&self, statements: &'static str) {
+        let write = self.connect().await.write;
+        let ran = sqlx::raw_sql(statements).execute(&write).await;
+        ran.expect(statements);
+    }
+
     /// Every table with a hash of its rows, to see what a server wrote. Two
     /// databases with the same rows have the same hashes.
     ///
@@ -306,13 +317,30 @@ impl TestDatabase {
 /// # Panics
 /// When `pool` is SQLite's, or PostgreSQL does not plan the statement.
 pub async fn plan(pool: &Pool, statement: Query<'_>) -> Vec<String> {
-    let (Pool::Postgres(pool) | Pool::PostgresWriter(pool)) = pool else {
-        panic!("a pool of SQLite's");
-    };
     let (text, binds) = statement.into_postgres().expect("PostgreSQL's text");
     let explain = AssertSqlSafe(format!("EXPLAIN (COSTS OFF) {}", text.as_str()));
     let plan = sqlx::query_scalar_with(explain, binds.unwrap_or_default());
-    plan.fetch_all(pool).await.expect("a plan")
+    plan.fetch_all(of_postgres(pool)).await.expect("a plan")
+}
+
+/// The plan PostgreSQL makes of `statement` once for all binds, a line for each step.
+///
+/// # Panics
+/// As [`plan`].
+pub async fn generic_plan(pool: &Pool, statement: Query<'_>) -> Vec<String> {
+    let (text, _) = statement.into_postgres().expect("PostgreSQL's text");
+    let explain = format!("EXPLAIN (GENERIC_PLAN, COSTS OFF) {}", text.as_str());
+    // As a simple query, which has no binds to miss.
+    let plan = sqlx::raw_sql(AssertSqlSafe(explain)).fetch_all(of_postgres(pool));
+    let plan = plan.await.expect("a plan");
+    plan.iter().map(|line| line.get(0)).collect()
+}
+
+fn of_postgres(pool: &Pool) -> &PgPool {
+    match pool {
+        Pool::Postgres(pool) | Pool::PostgresWriter(pool) => pool,
+        Pool::Sqlite(_) => panic!("a pool of SQLite's"),
+    }
 }
 
 /// What the template is made of, for its name: a changed schema, or an edit of a
