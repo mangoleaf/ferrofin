@@ -6326,6 +6326,83 @@ mod tests {
         );
     }
 
+    /// SQLite refuses a statement that has opened 1,000 tables, and writes a list
+    /// out again wherever it is read. A collapse of the favourites that a user under
+    /// every parental restriction has played and can resume stays below that
+    /// (gl-2342).
+    #[tokio::test]
+    async fn a_restricted_users_collapse_opens_few_enough_tables() {
+        let db = test_db().await;
+        let (library, movie, set) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let kind = BaseItemKind::CollectionFolder;
+        seed_folder_item(&db, library, kind, "Library", None).await;
+        seed_top_parented_item(&db, movie, BaseItemKind::Movie, "Movie", library).await;
+        seed_folder_item(&db, set, BaseItemKind::BoxSet, "Set", None).await;
+        sql::query(r#"INSERT INTO "LinkedChildren" ("ParentId", "ChildId", "ChildType", "SortOrder") VALUES (?, ?, 0, 0)"#)
+            .bind(guid_to_db(set))
+            .bind(guid_to_db(movie))
+            .execute(db.writer())
+            .await
+            .expect("link");
+        seed_item_value(&db, movie, ItemValueType::Tags, "allowed").await;
+        let mut user = seed_user(&db, Uuid::new_v4()).await;
+        user.max_parental_rating_score = Some(10);
+        let user_id = Uuid::parse_str(&user.id).expect("user id");
+        seed_user_data(&db, user_id, movie, true, None).await;
+        sql::query(r#"UPDATE "UserData" SET "PlaybackPositionTicks" = 1, "IsFavorite" = 1"#)
+            .execute(db.writer())
+            .await
+            .expect("progress");
+        let query = InternalItemsQuery {
+            user: Some(Arc::new(user)),
+            user_has_content_restrictions: true,
+            exclude_inherited_tags: vec!["blocked".to_owned()],
+            include_inherited_tags: vec!["allowed".to_owned()],
+            top_parent_ids: vec![library, Uuid::new_v4()],
+            is_played: Some(true),
+            is_resumable: Some(true),
+            is_favorite: Some(true),
+            collapse_box_set_items: Some(true),
+            limit: Some(25),
+            ..Default::default()
+        };
+        for types in [Vec::new(), vec![BaseItemKind::Movie]] {
+            for (is_played, expected) in [(true, vec![guid_to_db(set)]), (false, Vec::new())] {
+                let page = repo(&db)
+                    .get_items(&InternalItemsQuery {
+                        is_played: Some(is_played),
+                        collapse_box_set_item_types: types.clone(),
+                        ..query.clone()
+                    })
+                    .await
+                    .expect("few enough tables");
+                let ids: Vec<String> = page.items.into_iter().map(|item| item.id).collect();
+                assert_eq!(ids, expected, "{types:?}, played {is_played}");
+            }
+        }
+        // With the other boxes for films in the web client's filter dialog ticked as well.
+        let page = repo(&db)
+            .get_items(&InternalItemsQuery {
+                has_subtitles: Some(true),
+                has_trailer: Some(true),
+                has_special_feature: Some(true),
+                has_theme_song: Some(true),
+                has_theme_video: Some(true),
+                is_hd: Some(true),
+                is_4k: Some(true),
+                is_3d: Some(true),
+                video_types: vec![ferrofin_model::entities::VideoType::BluRay],
+                genres: vec!["Drama".to_owned()],
+                official_ratings: vec!["PG".to_owned()],
+                tags: vec!["allowed".to_owned()],
+                years: vec![2001],
+                ..query
+            })
+            .await
+            .expect("few enough tables");
+        assert!(page.items.is_empty(), "{:?}", page.items);
+    }
+
     #[rstest::rstest]
     #[case("own")]
     #[case("series")]
