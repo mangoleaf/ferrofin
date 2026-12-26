@@ -419,29 +419,16 @@ impl NextUpService for FerrofinNextUpService {
 
         // Series (by presentation key) whose most-recently-played episode within
         // the requested libraries (and box set) is at/after the cutoff, newest first.
-        let top_parents = ferrofin_db::padded_in_list(&top_parents);
-        let sql = next_up_series_keys_sql(
-            top_parents.len(),
-            descendants.is_some(),
-            filter.limit.is_some(),
+        let query = series_keys_query(
+            &user.id,
+            episode_type,
+            &top_parents,
+            descendants.as_ref(),
+            date_cutoff,
+            filter.limit,
         );
-        let mut query = sql::query_scalar::<String>(sql::AssertSqlSafe(sql))
-            .bind(&user.id)
-            .bind(episode_type)
-            .bind(PLACEHOLDER_ID);
-        for id in top_parents {
-            query = query.bind(guid_to_db(*id));
-        }
-        for bind in descendants.iter().flat_map(linked_descendant_binds) {
-            query = query.bind(bind);
-        }
-        query = query.bind(datetime_to_db(date_cutoff));
-        if let Some(limit) = filter.limit {
-            // C# `Take(n)` with `n <= 0` yields nothing; SQLite reads a
-            // negative `LIMIT` as "no limit".
-            query = query.bind(i64::from(limit.max(0)));
-        }
-        query.fetch_all(self.db.pool()).await.map_err(db_err)
+        let keys = query.build_query_scalar().fetch_all(self.db.pool());
+        keys.await.map_err(db_err)
     }
 
     // `NextUpService.GetNextUpEpisodesBatch`'s one flow, in its order.
@@ -1205,6 +1192,44 @@ fn first_after(positions: &[EpisodePos], after: Option<(i64, i64)>) -> Option<Ep
         .filter(|p| after.is_none_or(|pos| sort_key(p.season, p.episode) > pos))
         .min_by_key(|p| (sort_key(p.season, p.episode), p.id))
         .copied()
+}
+
+/// The statement of [`next_up_series_keys_sql`] with its binds.
+fn series_keys_query(
+    user_id: &str,
+    episode_type: &str,
+    top_parents: &[Uuid],
+    descendants: Option<&DescendantQueryRoots>,
+    date_cutoff: DateTime<Utc>,
+    limit: Option<i32>,
+) -> QueryBuilder<'static> {
+    let top_parents = ferrofin_db::padded_in_list(top_parents);
+    let sql = next_up_series_keys_sql(top_parents.len(), descendants.is_some(), limit.is_some());
+    let mut query = sql::query(sql::AssertSqlSafe(sql))
+        .bind(user_id.to_owned())
+        .bind(episode_type.to_owned())
+        .bind(PLACEHOLDER_ID);
+    for id in top_parents {
+        query = query.bind(guid_to_db(*id));
+    }
+    for bind in descendants.into_iter().flat_map(linked_descendant_binds) {
+        query = query.bind(bind);
+    }
+    query = query.bind(datetime_to_db(date_cutoff));
+    if let Some(limit) = limit {
+        // C# `Take(n)` with `n <= 0` yields nothing; SQLite reads a
+        // negative `LIMIT` as "no limit".
+        query = query.bind(i64::from(limit.max(0)));
+    }
+    let (sql, binds) = query.into_parts();
+    let mut query = QueryBuilder::with_arguments(sql.as_str(), binds);
+    if descendants.is_none() {
+        // After five runs PostgreSQL may keep a plan made for no particular user, which reads
+        // whole tables: with ten items played the statement then takes 2.3 ms, not 0.3
+        // (gl-2347). In a collection the user's own plan is no better, and costs its planning.
+        query.plan_each_time();
+    }
+    query
 }
 
 /// The series-keys aggregate for next-up, with `parents` bound `TopParentId`
@@ -3336,6 +3361,38 @@ mod tests {
             let episodes =
                 || super::super::projection_query("Episode", "user", &keys, &access, false).build();
             assert_eq!(runs_with_kept_plan(db.pool(), episodes).await, (0, 3));
+        }
+
+        #[tokio::test]
+        async fn the_series_of_a_user_are_always_planned_for_them() {
+            let Some(server) = TestServer::from_env() else {
+                return;
+            };
+            let database = server.migrated().await;
+            // For a user who has watched the whole library, PostgreSQL finds the plan for any
+            // user no more costly than theirs.
+            let fill = r#"
+                SET session_replication_role = replica;
+                INSERT INTO "BaseItems" ("Id", "Type", "SeriesPresentationUniqueKey", "TopParentId",
+                  "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat", "IsSeries",
+                  "IsVirtualItem")
+                SELECT 'episode' || n, 'Episode', 'series' || n % 100,
+                  '00000000-0000-0000-0000-000000002347', false, false, false, false, false, false,
+                  false FROM generate_series(1, 4000) AS n;
+                INSERT INTO "UserData" ("ItemId", "UserId", "CustomDataKey", "IsFavorite",
+                  "PlayCount", "PlaybackPositionTicks", "Played", "LastPlayedDate")
+                SELECT 'episode' || n, 'user', 'key', false, 1, 0, true, '2026-01-01 00:00:00'
+                FROM generate_series(1, 4000) AS n;
+                ANALYZE"#;
+            database.execute(fill).await;
+            let db = database.open().await;
+            let keys = || {
+                let library = [Uuid::from_u128(0x2347)];
+                let since = DateTime::UNIX_EPOCH;
+                super::super::series_keys_query("user", "Episode", &library, None, since, None)
+                    .build()
+            };
+            assert_eq!(runs_with_kept_plan(db.pool(), keys).await, (0, 3));
         }
     }
 }
