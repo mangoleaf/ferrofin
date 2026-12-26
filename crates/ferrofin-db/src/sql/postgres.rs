@@ -64,7 +64,7 @@ impl Query<'_> {
         let (sql, arrays) = if let Some(text) = self.on_postgres {
             (SqlStr::from_static(text), None)
         } else {
-            let text = rendered(&self.sql, true)?;
+            let text = rendered(&self.sql, !self.without_arrays)?;
             if text.params.is_empty() {
                 (text.sql, None)
             } else if let Some(arguments) = self.binds.with_arrays(&text.params) {
@@ -372,7 +372,7 @@ fn without_nul(text: Cow<'_, str>) -> Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{AssertSqlSafe, query};
+    use super::super::{AssertSqlSafe, QueryBuilder, query};
     use super::*;
 
     /// PostgreSQL's text, and how many parameters go with it.
@@ -398,6 +398,17 @@ mod tests {
             assert!(text.starts_with("SELECT a FROM t WHERE a IN ($1, $2"));
             assert_eq!(parameters, count);
         }
+    }
+
+    #[test]
+    fn a_statement_can_say_that_its_lists_are_no_arrays() {
+        let mut list = QueryBuilder::new("SELECT a FROM t WHERE a IN (");
+        list.push_bind("x").push(", ").push_bind("y").push(")");
+        let as_array = "SELECT a FROM t WHERE a = ANY ($1)".to_owned();
+        assert_eq!(sent(list.clone().build()), (as_array, 1));
+        list.lists_without_arrays();
+        let one_by_one = "SELECT a FROM t WHERE a IN ($1, $2)".to_owned();
+        assert_eq!(sent(list.build()), (one_by_one, 2));
     }
 
     #[test]

@@ -17,7 +17,8 @@ const LONGEST_KEPT: usize = KEPT_BYTES / 32;
 /// The texts made so far, for every connection of the process.
 static TEXTS: LazyLock<Texts> = LazyLock::new(Texts::default);
 
-/// The texts of the statements that ran with a list no array can hold.
+/// The texts of the statements that ran with a list no array can hold, and of those that
+/// want none ([`QueryBuilder::lists_without_arrays`](super::QueryBuilder::lists_without_arrays)).
 static WITHOUT_ARRAYS: LazyLock<Texts> = LazyLock::new(Texts::default);
 
 /// PostgreSQL's text of a statement, and what [`render_as`] says its parameters are.

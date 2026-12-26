@@ -47,7 +47,7 @@ fn person_sort_name(name: &str) -> String {
 use uuid::Uuid;
 
 use ferrofin_traits::error::ServiceError;
-use ferrofin_traits::options::InternalPeopleQuery;
+use ferrofin_traits::options::{InternalItemsQuery, InternalPeopleQuery};
 use ferrofin_traits::persistence::{PeopleRepository, PersonMetadata, WrittenPerson};
 
 use crate::db_error::db_err;
@@ -1339,6 +1339,13 @@ fn push_predicates(qb: &mut QueryBuilder<'_>, filter: &InternalPeopleQuery, alia
         qb.push(")");
     }
     if let Some(parent) = filter.parent_id {
+        // `/Persons` runs this on PostgreSQL only for a user limited to libraries alone
+        // ([`listed_folder`]). After a few runs the connection may keep one plan for any
+        // binds. It is not planned every run, because that is faster for the largest
+        // libraries only, and slower for the others (gl-2346). In an array, the user's
+        // libraries would make that one plan seem more costly than it is, so the connection
+        // would keep it less often.
+        qb.lists_without_arrays();
         qb.push(format!(
             r#" AND EXISTS (SELECT 1 FROM "PeopleBaseItemMap" mp
                 JOIN "AncestorIds" a ON a."ItemId" = mp."ItemId"
@@ -1346,9 +1353,6 @@ fn push_predicates(qb: &mut QueryBuilder<'_>, filter: &InternalPeopleQuery, alia
         ));
         qb.push_bind(guid_to_db(parent));
         qb.push(")");
-        // A library has nearly every item below it, most folders have a few. A plan for any
-        // folder expects a few, and goes through a library's items one by one.
-        qb.plan_each_time();
     }
     if !filter.appears_in_item_id.is_nil() {
         qb.push(" AND ");
@@ -1456,28 +1460,34 @@ fn push_predicates(qb: &mut QueryBuilder<'_>, filter: &InternalPeopleQuery, alia
 /// (`IX_BaseItems_TopParentId_Id`) to their credits (the map's primary key).
 fn open_query(filter: &InternalPeopleQuery) -> QueryBuilder<'static> {
     let mut qb = QueryBuilder::new("");
-    let Some(access) = &filter.access_filter else {
-        return qb;
-    };
+    if let Some(access) = &filter.access_filter {
+        qb.push("WITH ");
+        push_accessible_people(&mut qb, access, "1 = 1");
+        qb.push(" ");
+    }
+    qb
+}
+
+/// `AccessiblePeople` ([`open_query`]), empty unless `condition` holds.
+fn push_accessible_people(qb: &mut QueryBuilder<'_>, access: &InternalItemsQuery, condition: &str) {
     debug_assert!(
         access.include_owned_items,
         "the people access filter always admits owned items"
     );
-    qb.push(
-        r#"WITH "AccessiblePeople" AS MATERIALIZED (SELECT acm."PeopleId" FROM "BaseItems" aci
-            CROSS JOIN "PeopleBaseItemMap" acm ON acm."ItemId" = aci."Id" WHERE 1 = 1"#,
-    );
+    qb.push(format!(
+        r#""AccessiblePeople" AS MATERIALIZED (SELECT acm."PeopleId" FROM "BaseItems" aci
+            CROSS JOIN "PeopleBaseItemMap" acm ON acm."ItemId" = aci."Id" WHERE {condition}"#
+    ));
     if !access.top_parent_ids.is_empty() {
         qb.push(" AND ");
         crate::translate_query::push_in_list(
-            &mut qb,
+            qb,
             r#"aci."TopParentId""#,
             &crate::translate_query::to_guid_strings(&access.top_parent_ids),
         );
     }
-    crate::translate_query::append_parental_restrictions(&mut qb, access, "aci");
-    qb.push(") ");
-    qb
+    crate::translate_query::append_parental_restrictions(qb, access, "aci");
+    qb.push(")");
 }
 
 /// The access filter on the `Peoples` row aliased `alias`: one of the
@@ -1653,6 +1663,86 @@ fn by_name_page_query(filter: &InternalPeopleQuery) -> QueryBuilder<'static> {
     );
     push_predicates(&mut qb, filter, "p");
     push_dedup_predicate(&mut qb, filter);
+    push_name_page(&mut qb, filter);
+    qb
+}
+
+/// The folder whose people [`people_below`] lists: on PostgreSQL, for a user who may see
+/// everything, or who has an age limit, a tag rule or a block on unrated items. For one
+/// limited to libraries alone no form was as quick everywhere as the one SQLite runs
+/// (gl-2346).
+fn listed_folder(backend: sql::Backend, filter: &InternalPeopleQuery) -> Option<Uuid> {
+    let access = filter.access_filter.as_ref();
+    let by_folder = access.is_none_or(crate::translate_query::has_parental_restrictions);
+    filter
+        .parent_id
+        .filter(|_| backend == sql::Backend::Postgres && by_folder)
+}
+
+/// The people credited on an item below `parent`, one row for each name: those of
+/// [`by_name_page_query`], in the form for PostgreSQL ([`listed_folder`]). `cols` is the
+/// select list, over the row `p`.
+///
+/// It goes from the folder's items to their credits, to the people and to their names, each
+/// by index (the `INDEXED BY` pins have PostgreSQL look up one row at a time), so a folder
+/// costs what it holds. Left to join as it sees fit, PostgreSQL expects a music library to
+/// have as many people as a film library of its size, and reads every item of the server for
+/// the few there are (gl-2346). The lowest id of a name is chosen after every predicate, as
+/// in [`push_dedup_predicate`].
+///
+/// Under an access filter the people below the folder and those the user may see
+/// (`"AccessiblePeople"`) are put in one list, and whoever is in it twice is listed. As a
+/// join of the two, PostgreSQL may read all of one for each row of the other. The second
+/// costs what the server holds, so it is read only for a folder with people.
+///
+/// SQLite keeps the other form: its walk by name is quicker for the largest folders.
+fn people_below(filter: &InternalPeopleQuery, parent: Uuid, cols: &str) -> QueryBuilder<'static> {
+    let below = match filter.access_filter {
+        Some(_) => "here",
+        None => "credited",
+    };
+    let mut qb = QueryBuilder::new(format!(
+        r#"WITH {below} AS MATERIALIZED (SELECT DISTINCT mp."PeopleId" FROM "AncestorIds" a
+            CROSS JOIN "PeopleBaseItemMap" mp INDEXED BY "sqlite_autoindex_PeopleBaseItemMap_1"
+            ON mp."ItemId" = a."ItemId" WHERE a."ParentItemId" = "#
+    ));
+    qb.push_bind(guid_to_db(parent));
+    qb.push(")");
+    if let Some(access) = &filter.access_filter {
+        qb.push(", ");
+        push_accessible_people(&mut qb, access, "EXISTS (SELECT 1 FROM here)");
+        qb.push(
+            r#", credited AS MATERIALIZED (SELECT "PeopleId" FROM (SELECT "PeopleId" FROM here
+                UNION ALL SELECT DISTINCT "PeopleId" FROM "AccessiblePeople") AS people
+            GROUP BY "PeopleId" HAVING COUNT(*) = 2)"#,
+        );
+    }
+    qb.push(format!(
+        r#" SELECT {cols} FROM (SELECT p."Id", p."Name", p."PersonType",
+                ROW_NUMBER() OVER (PARTITION BY lower(p."Name") ORDER BY p."Id") AS "Place"
+            FROM credited CROSS JOIN "Peoples" p INDEXED BY "sqlite_autoindex_Peoples_1"
+            ON p."Id" = credited."PeopleId" WHERE 1 = 1"#
+    ));
+    let of_the_person = InternalPeopleQuery {
+        parent_id: None,
+        access_filter: None,
+        ..filter.clone()
+    };
+    push_predicates(&mut qb, &of_the_person, "p");
+    qb.push(r#") AS p WHERE p."Place" = 1"#);
+    qb
+}
+
+/// A page of [`people_below`], with the total of [`by_name_page_query`]'s narrowed listing.
+fn folder_page_query(filter: &InternalPeopleQuery, parent: Uuid) -> QueryBuilder<'static> {
+    let cols = format!(r#"p."Id", p."Name", p."PersonType", {TOTAL_FILTERED_WINDOW}"#);
+    let mut qb = people_below(filter, parent, &cols);
+    push_name_page(&mut qb, filter);
+    qb
+}
+
+/// The order and the page of a by-name listing.
+fn push_name_page(qb: &mut QueryBuilder<'_>, filter: &InternalPeopleQuery) {
     // Upstream orders by `Name.ToLower()`, which EF sends to SQLite as
     // `lower("Name")`. In the e_sqlite3 Jellyfin bundles (no ICU) that folds
     // ASCII only before a byte comparison, the same order `NOCASE` gives on
@@ -1668,7 +1758,6 @@ fn by_name_page_query(filter: &InternalPeopleQuery) -> QueryBuilder<'static> {
             qb.push_bind(i64::from(start));
         }
     }
-    qb
 }
 
 impl FerrofinPeopleRepository {
@@ -1865,9 +1954,14 @@ impl FerrofinPeopleRepository {
                 .await
                 .map_err(db_err);
         }
-        let mut qb = base_query("COUNT(*)", filter);
-        push_predicates(&mut qb, filter, "p");
-        push_dedup_predicate(&mut qb, filter);
+        let qb = if let Some(parent) = listed_folder(self.db.backend(), filter) {
+            people_below(filter, parent, "COUNT(*)")
+        } else {
+            let mut qb = base_query("COUNT(*)", filter);
+            push_predicates(&mut qb, filter, "p");
+            push_dedup_predicate(&mut qb, filter);
+            qb
+        };
         let count: i64 = qb
             .build_query_scalar()
             .fetch_one(self.db.pool())
@@ -1913,7 +2007,11 @@ impl FerrofinPeopleRepository {
     ) -> Result<QueryResult<PeopleEntity>, ServiceError> {
         // Single query: the total travels alongside each data row, so a page
         // costs one pool acquire and one statement.
-        let qb = by_name_page_query(filter);
+        let qb = if let Some(parent) = listed_folder(self.db.backend(), filter) {
+            folder_page_query(filter, parent)
+        } else {
+            by_name_page_query(filter)
+        };
         let start = filter.start_index.unwrap_or(0);
         let rows = qb
             .build_query_as::<PeopleWithCount>()
@@ -2298,11 +2396,13 @@ mod tests {
         partition_credits_by_person_id,
     };
     use crate::test_support::{seed_item, seed_named_item, test_db};
+    use ferrofin_db::Database;
     use ferrofin_db::entities::base_items::PeopleEntity;
+    use ferrofin_db::enums::ItemValueType;
     use ferrofin_db::sql;
     use ferrofin_db::store::guid_to_db;
-    use ferrofin_model::data::BaseItemKind;
-    use ferrofin_traits::options::InternalPeopleQuery;
+    use ferrofin_model::data::{BaseItemKind, UnratedItem};
+    use ferrofin_traits::options::{InternalItemsQuery, InternalPeopleQuery};
     use ferrofin_traits::persistence::{PeopleRepository, PersonMetadata};
     use uuid::Uuid;
 
@@ -5261,6 +5361,282 @@ mod tests {
         }
     }
 
+    /// Credits the person `row` on `item`.
+    async fn add_credit(db: &Database, item: Uuid, row: Uuid) {
+        sql::query(
+            r#"INSERT INTO "PeopleBaseItemMap" ("ItemId", "PeopleId", "Role") VALUES (?1, ?2, '')"#,
+        )
+        .bind(guid_to_db(item))
+        .bind(guid_to_db(row))
+        .execute(db.writer())
+        .await
+        .expect("credit");
+    }
+
+    /// Puts `item` below `folder`.
+    async fn put_below(db: &Database, item: Uuid, folder: Uuid) {
+        sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+            .bind(guid_to_db(item))
+            .bind(guid_to_db(folder))
+            .execute(db.writer())
+            .await
+            .expect("ancestor");
+    }
+
+    /// Gives `item` a parental rating.
+    async fn rate(db: &Database, item: Uuid, score: i64) {
+        sql::query(r#"UPDATE "BaseItems" SET "InheritedParentalRatingValue" = ?1 WHERE "Id" = ?2"#)
+            .bind(score)
+            .bind(guid_to_db(item))
+            .execute(db.writer())
+            .await
+            .expect("rating");
+    }
+
+    /// The access filter of a user who sees `libraries`, with an age limit.
+    fn access(libraries: &[Uuid], age: Option<i32>) -> InternalItemsQuery {
+        InternalItemsQuery {
+            top_parent_ids: libraries.to_vec(),
+            include_owned_items: true,
+            max_parental_rating: age
+                .map(|age| ferrofin_model::entities_media::ParentalRatingScore::new(age, None)),
+            ..InternalItemsQuery::default()
+        }
+    }
+
+    /// The id, name and type of a person, and the total.
+    type PersonRow = (String, String, Option<String>, i64);
+
+    async fn people(db: &Database, page: sql::QueryBuilder<'_>) -> Vec<PersonRow> {
+        let rows = page.build_query_as().fetch_all(db.pool()).await;
+        rows.expect("a page")
+    }
+
+    /// A page of a folder's people, in the form for PostgreSQL
+    /// ([`people_below`](super::people_below)) and in the other one: the same rows, order and
+    /// total. The first form's count, which runs past the last row, is the length of the
+    /// other's whole list. Either database runs both.
+    async fn page_in_both_forms(
+        db: &Database,
+        filter: &InternalPeopleQuery,
+        folder: Uuid,
+    ) -> Vec<PersonRow> {
+        let page = people(db, super::by_name_page_query(filter)).await;
+        let same = people(db, super::folder_page_query(filter, folder)).await;
+        assert_eq!(page, same, "{filter:?}");
+        let count = super::people_below(filter, folder, "COUNT(*)");
+        let count = count.build_query_scalar::<i64>().fetch_one(db.pool()).await;
+        let everybody = InternalPeopleQuery {
+            limit: 0,
+            start_index: None,
+            ..filter.clone()
+        };
+        let everybody = people(db, super::by_name_page_query(&everybody)).await;
+        let count = usize::try_from(count.expect("a count"));
+        assert_eq!(count, Ok(everybody.len()), "{filter:?}");
+        page
+    }
+
+    /// Whatever narrows the listing of a folder's people, its two forms agree.
+    #[tokio::test]
+    async fn a_folders_people_are_the_same_in_both_forms() {
+        use crate::test_support::seed_top_parented_item;
+        let db = test_db().await;
+        let (folder, open, closed) = (
+            Uuid::from_u128(0x9701),
+            Uuid::from_u128(0x9702),
+            Uuid::from_u128(0x9703),
+        );
+        let user = Uuid::from_u128(0x9704);
+        crate::test_support::seed_named_user(&db, user, "user").await;
+        let film = |n: u128| Uuid::from_u128(0x9710 + n);
+        for (n, library) in [(0, open), (1, closed), (2, open)] {
+            seed_top_parented_item(&db, film(n), BaseItemKind::Movie, "Film", library).await;
+        }
+        // The first two films are below the folder. One name has several rows, the lowest of
+        // them outside the folder, in the closed library or without an item.
+        let credits: [(&str, &str, &[u128]); 10] = [
+            ("ann lee", "Writer", &[2]),
+            ("Ann Lee", "Director", &[1]),
+            ("ANN LEE", "Actor", &[0, 1]),
+            ("Bob", "Actor", &[0]),
+            ("bob", "Director", &[0, 2]),
+            ("Cid", "Actor", &[1, 2]),
+            ("Dan", "Actor", &[2]),
+            ("Émile", "Actor", &[0]),
+            ("émile", "Writer", &[1]),
+            ("No Item", "Actor", &[0]),
+        ];
+        for (n, (name, person_type, films)) in (1u128..).zip(credits) {
+            let row = Uuid::from_u128(0x9720 + n);
+            super::seed_people_row(&db, row, name, person_type).await;
+            for of in films {
+                add_credit(&db, film(*of), row).await;
+            }
+            if name != "No Item" && name != "Bob" {
+                let item = Uuid::from_u128(0x9730 + n);
+                seed_named_item(&db, item, BaseItemKind::Person, name).await;
+                crate::test_support::seed_user_data(&db, user, item, false, None).await;
+            }
+        }
+        sql::query(r#"UPDATE "UserData" SET "IsFavorite" = 1 WHERE "ItemId" = ?1"#)
+            .bind(guid_to_db(Uuid::from_u128(0x9733)))
+            .execute(db.writer())
+            .await
+            .expect("a favourite");
+        seed_item(&db, folder, BaseItemKind::Folder).await;
+        for n in 0..2 {
+            put_below(&db, film(n), folder).await;
+        }
+        rate(&db, film(0), 15).await;
+        let actors = || vec!["Actor".to_owned()];
+        let narrow: [&dyn Fn(&mut InternalPeopleQuery); 10] = [
+            &|_| {},
+            &|filter| filter.person_types = actors(),
+            &|filter| filter.exclude_person_types = actors(),
+            &|filter| filter.name_starts_with = Some("a".to_owned()),
+            &|filter| filter.name_contains = Some("i".to_owned()),
+            &|filter| filter.name_starts_with_or_greater = Some("bob".to_owned()),
+            &|filter| filter.name_less_than = Some("cid".to_owned()),
+            &|filter| (filter.user_id, filter.is_favorite) = (Some(user), Some(true)),
+            &|filter| (filter.user_id, filter.is_favorite) = (Some(user), Some(false)),
+            &|filter| filter.appears_in_item_id = film(2),
+        ];
+        let limited = access(&[open], None);
+        let rated = access(&[open], Some(10));
+        let mut found = 0;
+        for narrow in narrow {
+            for (must_have_item, access_filter, limit, start_index) in [
+                (false, None, 0, None),
+                (true, None, 0, None),
+                (true, Some(&limited), 0, None),
+                (false, Some(&limited), 2, Some(1)),
+                (true, Some(&rated), 0, None),
+                (false, Some(&rated), 2, Some(1)),
+            ] {
+                let mut filter = InternalPeopleQuery {
+                    parent_id: Some(folder),
+                    must_have_item,
+                    access_filter: access_filter.cloned(),
+                    limit,
+                    start_index,
+                    ..InternalPeopleQuery::default()
+                };
+                narrow(&mut filter);
+                found += page_in_both_forms(&db, &filter, folder).await.len();
+            }
+        }
+        assert_eq!(found, 113, "rows");
+    }
+
+    /// The user may see the folder, but not every item in it. Whoever is credited there on a
+    /// hidden item alone is listed only with another credit, on an item the user may see
+    /// elsewhere. That holds whatever hides the item, and in each form of the statement.
+    #[tokio::test]
+    async fn a_folder_lists_nobody_for_a_hidden_item() {
+        use crate::test_support::{seed_item_value, seed_top_parented_item};
+        type Limit = fn(&mut InternalItemsQuery);
+        let db = test_db().await;
+        let id = |n: u128| Uuid::from_u128(0x9800 + n);
+        let (folder, open, closed, elsewhere) = (id(1), id(2), id(3), id(4));
+        seed_item(&db, folder, BaseItemKind::Folder).await;
+        // Each film has a person of its name. The one elsewhere has two.
+        let films: [(&str, Uuid, Option<i64>, &[&str]); 7] = [
+            ("Elsewhere", open, Some(10), &["kids"]),
+            ("Closed", closed, Some(10), &["kids"]),
+            ("Gore", open, Some(10), &["kids", "gore"]),
+            ("No Tag", open, Some(10), &[]),
+            ("Rated", open, Some(18), &["kids"]),
+            ("Shown", open, Some(10), &["kids"]),
+            ("Unrated", open, None, &["kids"]),
+        ];
+        for (n, (name, library, rating, tags)) in (4..).zip(films) {
+            let (film, row) = (id(n), id(n + 0x20));
+            seed_top_parented_item(&db, film, BaseItemKind::Movie, name, library).await;
+            super::seed_people_row(&db, row, name, "Actor").await;
+            seed_named_item(&db, id(n + 0x40), BaseItemKind::Person, name).await;
+            add_credit(&db, film, row).await;
+            if film != elsewhere {
+                put_below(&db, film, folder).await;
+            }
+            if let Some(rating) = rating {
+                rate(&db, film, rating).await;
+            }
+            for tag in tags {
+                seed_item_value(&db, film, ItemValueType::Tags, tag).await;
+            }
+        }
+        let both = id(0x60);
+        super::seed_people_row(&db, both, "Closed And Elsewhere", "Actor").await;
+        seed_named_item(&db, id(0x61), BaseItemKind::Person, "Closed And Elsewhere").await;
+        add_credit(&db, id(5), both).await;
+        add_credit(&db, elsewhere, both).await;
+
+        let all = [
+            "Closed",
+            "Closed And Elsewhere",
+            "Gore",
+            "No Tag",
+            "Rated",
+            "Shown",
+            "Unrated",
+        ];
+        let age: Limit = |access| {
+            let twelve = ferrofin_model::entities_media::ParentalRatingScore::new(12, None);
+            access.max_parental_rating = Some(twelve);
+        };
+        let blocked: Limit = |access| access.exclude_inherited_tags = vec!["gore".to_owned()];
+        let required: Limit = |access| access.include_inherited_tags = vec!["kids".to_owned()];
+        let unrated: Limit = |access| access.block_unrated_items = vec![UnratedItem::Movie];
+        let libraries = Some(access(&[open], None));
+        let repo = FerrofinPeopleRepository::new(db.clone());
+        // Whom the user's limits hide, and whether PostgreSQL starts from the folder for them.
+        for (access_filter, limits, hidden, by_folder) in [
+            (&None, &[][..], &[][..], true),
+            (&libraries, &[], &["Closed"], false),
+            (&libraries, &[age], &["Closed", "Rated"], true),
+            (&libraries, &[blocked], &["Closed", "Gore"], true),
+            (&libraries, &[required], &["Closed", "No Tag"], true),
+            (&libraries, &[unrated], &["Closed", "Unrated"], true),
+            (
+                &libraries,
+                &[age, blocked, required, unrated],
+                &["Closed", "Gore", "No Tag", "Rated", "Unrated"],
+                true,
+            ),
+            (&Some(access(&[], None)), &[age], &["Rated"], true),
+        ] {
+            let mut access_filter = access_filter.clone();
+            for limit in limits {
+                access_filter.iter_mut().for_each(limit);
+            }
+            let filter = InternalPeopleQuery {
+                parent_id: Some(folder),
+                must_have_item: true,
+                limit: 100,
+                access_filter,
+                ..InternalPeopleQuery::default()
+            };
+            let form = |backend| super::listed_folder(backend, &filter);
+            assert_eq!(form(sql::Backend::Postgres), by_folder.then_some(folder));
+            assert_eq!(form(sql::Backend::Sqlite), None);
+            let page = repo.get_people(&filter).await.expect("a page");
+            let names: Vec<_> = page
+                .items
+                .iter()
+                .map(|person| person.name.as_str())
+                .collect();
+            let listed: Vec<_> = all
+                .into_iter()
+                .filter(|name| !hidden.contains(name))
+                .collect();
+            assert_eq!(names, listed, "{hidden:?} hidden");
+            assert_eq!(usize::try_from(page.total_record_count), Ok(listed.len()));
+            let rows = page_in_both_forms(&db, &filter, folder).await;
+            assert!(rows.iter().map(|row| &row.1).eq(&listed), "{rows:?}");
+        }
+    }
+
     /// The narrowed listings keep their plan once the predicates also run
     /// inside the dedup sub-select: the dedup is still a covering seek on
     /// `FerrofinIX_Peoples_NameNoCase_Cover` (never a scan), and the only sort is
@@ -5722,41 +6098,120 @@ mod tests {
     }
 
     mod postgres {
-        use ferrofin_db::test_support::postgres::{TestServer, runs_with_kept_plan};
+        use ferrofin_db::test_support::postgres::{
+            TestServer, generic_plan, plan, runs_with_kept_plan,
+        };
 
         use super::*;
 
+        const FILMS: Uuid = Uuid::from_u128(0x2346_0001);
+        const MUSIC: Uuid = Uuid::from_u128(0x2346_0002);
+        const FOLDER: Uuid = Uuid::from_u128(0x2346_0003);
+        const NOBODY: Uuid = Uuid::from_u128(0x2346_0004);
+
+        /// 12,000 people, each with an item, five of them in each of 3,000 films, and 40 of
+        /// them the only people of 1,800 tracks. 60 of the films are in a folder of their own,
+        /// and one folder has 60 items without credits. An age limit hides 19 of 20 films.
+        const FILL: &str = r#"SET session_replication_role = replica;
+            INSERT INTO "BaseItems" ("Id", "Type", "Name", "TopParentId", "InheritedParentalRatingValue", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem")
+            SELECT kind || n, 'MediaBrowser.Controller.Entities.' || type, kind || ' ' || n, '00000000-0000-0000-0000-00002346000' || top,
+              CASE WHEN kind = 'film' AND n % 20 > 0 THEN 18 END, false, false, false, false, false, false, false
+            FROM (VALUES ('person', 'Person', NULL, 12000), ('film', 'Movies.Movie', 1, 3000), ('track', 'Audio.Audio', 2, 1800)) AS kinds (kind, type, top, many),
+              generate_series(1, many) AS n;
+            INSERT INTO "Peoples" ("Id", "Name", "PersonType")
+            SELECT 'credit' || n, 'person ' || n, 'Actor' FROM generate_series(1, 12000) AS n;
+            INSERT INTO "PeopleBaseItemMap" ("ItemId", "PeopleId", "Role")
+            SELECT 'film' || n, 'credit' || (n * 5 + credit) % 12000 + 1, '' FROM generate_series(1, 3000) AS n, generate_series(1, 5) AS credit
+            UNION ALL SELECT 'track' || n, 'credit' || n % 40 + 1, '' FROM generate_series(1, 1800) AS n;
+            INSERT INTO "AncestorIds" ("ItemId", "ParentItemId")
+            SELECT kind || n, '00000000-0000-0000-0000-00002346000' || folder
+            FROM (VALUES ('film', 1, 3000), ('track', 2, 1800), ('film', 3, 60), ('person', 4, 60)) AS folders (kind, folder, many), generate_series(1, many) AS n;
+            ANALYZE"#;
+
+        /// Free to join as it likes, PostgreSQL reads every item of the server for the names of
+        /// the 40 people of the tracks, as it expects as many there as below films. And it goes
+        /// through the list of everybody a user may see again for each person of a folder.
         #[tokio::test]
-        async fn the_people_of_a_library_are_always_planned_for_it() {
+        async fn a_folder_costs_the_people_it_has() {
             let Some(server) = TestServer::from_env() else {
                 return;
             };
             let database = server.migrated().await;
-            // A library of 6,000 films, 500 folders of two, and four people in each film.
-            let library = Uuid::from_u128(1);
-            let fill = format!(
-                r#"SET session_replication_role = replica;
-                INSERT INTO "Peoples" ("Id", "Name", "PersonType")
-                SELECT 'person' || n, 'Person ' || n, 'Actor' FROM generate_series(1, 3000) AS n;
-                INSERT INTO "PeopleBaseItemMap" ("ItemId", "PeopleId", "Role")
-                SELECT 'film' || n, 'person' || (n * credit) % 3000 + 1, credit::text
-                FROM generate_series(1, 6000) AS n, generate_series(1, 4) AS credit;
-                INSERT INTO "AncestorIds" ("ItemId", "ParentItemId")
-                SELECT 'film' || n, '{}' FROM generate_series(1, 6000) AS n
-                UNION ALL
-                SELECT 'film' || n, 'folder' || n % 500 FROM generate_series(1, 1000) AS n;
-                ANALYZE"#,
-                guid_to_db(library)
-            );
-            database.execute(&fill).await;
-            let filter = InternalPeopleQuery {
-                parent_id: Some(library),
+            database.execute(FILL).await;
+            let db = database.open().await;
+            let repo = FerrofinPeopleRepository::new(db.clone());
+            for (folder, is_limited, people) in [
+                (FILMS, false, 12_000),
+                (MUSIC, false, 40),
+                (FOLDER, false, 300),
+                (NOBODY, false, 0),
+                (FILMS, true, 635),
+                (MUSIC, true, 40),
+                (FOLDER, true, 49),
+                (NOBODY, true, 0),
+            ] {
+                let filter = InternalPeopleQuery {
+                    parent_id: Some(folder),
+                    must_have_item: true,
+                    limit: 100,
+                    access_filter: is_limited.then(|| access(&[FILMS, MUSIC], Some(10))),
+                    ..InternalPeopleQuery::default()
+                };
+                let page = || super::super::folder_page_query(&filter, folder).build();
+                let of_these = plan(db.pool(), page()).await.join("\n");
+                let of_any = generic_plan(db.pool(), page()).await.join("\n");
+                let libraries = r#""TopParentId" = ANY ($"#;
+                assert_eq!(of_any.contains(libraries), is_limited, "{of_any}");
+                for plan in [of_these, of_any] {
+                    for whole in [r#"Seq Scan on "BaseItems" b"#, r#"Seq Scan on "Peoples""#] {
+                        assert!(!plan.contains(whole), "{plan}");
+                    }
+                    // Everybody the user may see: once, and only for a folder with people.
+                    let once = usize::from(is_limited);
+                    for part in [r#"CTE Scan on "AccessiblePeople""#, "One-Time Filter"] {
+                        assert_eq!(plan.matches(part).count(), once, "{plan}");
+                    }
+                }
+                for start_index in [None, Some(20_000)] {
+                    let filter = InternalPeopleQuery {
+                        start_index,
+                        ..filter.clone()
+                    };
+                    let page = repo.get_people(&filter).await.expect("a page");
+                    assert_eq!(page.total_record_count, people, "{filter:?}");
+                }
+            }
+        }
+
+        /// Users limited to libraries alone keep SQLite's form, with one value for each library
+        /// and, after five runs, the plan for any user where PostgreSQL finds it cheaper
+        /// (gl-2346).
+        #[tokio::test]
+        async fn libraries_alone_are_bound_one_by_one() {
+            let Some(server) = TestServer::from_env() else {
+                return;
+            };
+            let database = server.migrated().await;
+            database.execute(FILL).await;
+            let db = database.open().await;
+            let repo = FerrofinPeopleRepository::new(db.clone());
+            let below = |folder| InternalPeopleQuery {
+                parent_id: Some(folder),
+                must_have_item: true,
                 limit: 100,
+                access_filter: Some(access(&[FILMS, MUSIC], None)),
                 ..InternalPeopleQuery::default()
             };
-            let db = database.open().await;
-            let page = || super::super::by_name_page_query(&filter).build();
-            assert_eq!(runs_with_kept_plan(db.pool(), page).await, (0, 3));
+            for (folder, people) in [(FILMS, 12_000), (MUSIC, 40), (FOLDER, 300), (NOBODY, 0)] {
+                let page = repo.get_people(&below(folder)).await.expect("a page");
+                assert_eq!(page.total_record_count, people, "{folder}");
+            }
+            let films = below(FILMS);
+            let page = || super::super::by_name_page_query(&films).build();
+            let of_any = generic_plan(db.pool(), page()).await.join("\n");
+            assert!(of_any.contains("ANY (ARRAY[$1, $2])"), "{of_any}");
+            let (as_sent, _) = runs_with_kept_plan(db.pool(), page).await;
+            assert_ne!(as_sent, 0, "no run used the plan for any user");
         }
     }
 }

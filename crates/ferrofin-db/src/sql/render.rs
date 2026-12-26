@@ -63,7 +63,8 @@ pub fn render(sql: &str) -> Result<String, RenderError> {
 
 /// [`render()`], and what each parameter of the text is made of: nothing when they are
 /// the binds. Without `as_arrays` they always are: that text runs when a list has a value
-/// no array can hold.
+/// no array can hold, and for a statement that says so
+/// ([`QueryBuilder::lists_without_arrays`](super::QueryBuilder::lists_without_arrays)).
 ///
 /// # Errors
 /// As [`render()`], the same for both.
