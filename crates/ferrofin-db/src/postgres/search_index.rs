@@ -105,19 +105,12 @@ async fn make(conn: &mut PgConnection, replace: bool) -> Result<()> {
     }
     // The three are what `translate_query::push_search_term` compares, as PostgreSQL's
     // text has them; of any other expression the planner does not take the index.
-    //
-    // A write adds its titles to a list, which every search reads whole, and the write that
-    // makes the list longer than the limit moves them all into the index. With PostgreSQL's
-    // limit of 4 MB a scan of a few thousand items leaves a list so long that PostgreSQL
-    // reads every item instead of the index. Without a list the first scan writes three times
-    // as much to PostgreSQL's log. With 256 kB a search takes a tenth of a millisecond longer,
-    // and only a library of a few thousand items is at times still read whole, in 3 to 4 ms.
     let gin_trgm_ops = format!("{}.gin_trgm_ops", schema(conn).await?);
     let create = format!(
         "CREATE INDEX CONCURRENTLY \"{NAME}\" ON \"BaseItems\" USING gin \
          (\"CleanName\" {gin_trgm_ops}, \
          ferrofin_lower_invariant(\"OriginalTitle\") {gin_trgm_ops}, \
-         \"SortName\" {gin_trgm_ops}) WITH (gin_pending_list_limit = 256)"
+         \"SortName\" {gin_trgm_ops})"
     );
     if run(conn, &create).await? {
         tracing::info!(

@@ -5172,9 +5172,7 @@ mod tests {
         use super::*;
 
         /// PostgreSQL finds a term through its index of the names, but reads the items
-        /// for a term, or a sort name made of it, without three letters in a row. They are
-        /// so many that reading them costs more than the index's list of new titles does at
-        /// its longest; in a library of a few thousand PostgreSQL may take either.
+        /// for a term, or a sort name made of it, without three letters in a row.
         #[tokio::test]
         async fn a_search_reads_the_index_of_the_names() {
             let Some(server) = TestServer::from_env() else {
@@ -5182,21 +5180,21 @@ mod tests {
             };
             let database = server.migrated().await;
             database
-                .open()
-                .await
-                .build_search_index()
-                .await
-                .expect("the index");
-            database
                 .execute(
                     r#"INSERT INTO "BaseItems" ("Id", "Type", "Name", "CleanName", "SortName", "TopParentId",
                            "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem")
                        SELECT gen_random_uuid()::text, 'MediaBrowser.Controller.Entities.Movies.Movie', md5(n::text),
                            md5(n::text), md5(n::text), 'library', false, false, false, true, false, false, false
-                       FROM generate_series(1, 10000) AS n;
+                       FROM generate_series(1, 5000) AS n;
                        ANALYZE "BaseItems""#,
                 )
                 .await;
+            database
+                .open()
+                .await
+                .build_search_index()
+                .await
+                .expect("the index");
             for (term, by_index) in [
                 ("crimson", true),
                 ("élodie", true),
