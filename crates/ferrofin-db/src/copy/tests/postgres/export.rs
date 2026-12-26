@@ -89,6 +89,7 @@ async fn it_is_the_export_of_the_same_rows_in_a_file(#[case] generation: Option<
     sqlite_to_postgres(&source, &target.settings, BUILD)
         .await
         .expect("to PostgreSQL");
+    make_search_index(&target).await;
     let dirs = data_dir(dir.path());
     let database = dirs.program_data.join("ferrofin.db");
     std::fs::copy(&source, &database).expect("copy");

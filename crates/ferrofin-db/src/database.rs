@@ -1510,6 +1510,26 @@ impl Database {
         Ok(())
     }
 
+    /// Makes the index that a search reads on PostgreSQL, unless it is there. Where
+    /// this user may not, the log says what an administrator has to run, and a search
+    /// reads every title. On SQLite it does nothing.
+    ///
+    /// It has a connection of its own, blocks neither reads nor writes, and ends when
+    /// [`Database::close`] runs; the next start then makes the index. It can take long,
+    /// because it waits for older transactions, so no start waits for it.
+    ///
+    /// # Errors
+    /// As [`Database::optimize`].
+    pub async fn build_search_index(&self) -> Result<()> {
+        let (Pool::Postgres(pool) | Pool::PostgresWriter(pool)) = &self.pool else {
+            return Ok(());
+        };
+        let options = pool.connect_options();
+        let build = crate::postgres::search_index::build(&options);
+        // The outer error says that the pool was closed first.
+        pool.close_event().do_until(build).await.unwrap_or(Ok(()))
+    }
+
     /// Whether [`Database::close`] has run.
     #[must_use]
     pub fn is_closed(&self) -> bool {

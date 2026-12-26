@@ -38,7 +38,7 @@ use std::str::FromStr as _;
 use ferrofin_model::secret::Secret;
 use sha2::{Digest as _, Sha256};
 use sqlx::postgres::{PgConnectOptions, PgConnection};
-use sqlx::{AssertSqlSafe, ConnectOptions as _};
+use sqlx::{AssertSqlSafe, ConnectOptions as _, Row as _};
 
 use crate::Database;
 use crate::postgres::{PostgresPools, PostgresSettings, schema};
@@ -278,6 +278,32 @@ impl TestDatabase {
     /// When it cannot be opened.
     pub async fn open(&self) -> Database {
         Database::on_postgres(self.connect().await)
+    }
+
+    /// Runs statements written for PostgreSQL.
+    ///
+    /// # Panics
+    /// When one fails.
+    pub async fn execute(&self, sql: &str) {
+        let done = sqlx::raw_sql(AssertSqlSafe(sql))
+            .execute(&self.connect().await.write)
+            .await;
+        done.expect(sql);
+    }
+
+    /// How PostgreSQL runs a statement written for SQLite, whatever is bound to it.
+    ///
+    /// # Panics
+    /// When it has no such statement.
+    pub async fn plan(&self, sql: &str) -> String {
+        let sql = crate::sql::render(sql).expect("PostgreSQL's text");
+        let explain = format!("EXPLAIN (GENERIC_PLAN, COSTS OFF) {sql}");
+        let steps = sqlx::raw_sql(AssertSqlSafe(explain))
+            .fetch_all(&self.connect().await.read)
+            .await
+            .expect("a plan");
+        let steps: Vec<String> = steps.iter().map(|step| step.get(0)).collect();
+        steps.join("\n")
     }
 
     /// Every table with a hash of its rows, to see what a server wrote. Two

@@ -1,6 +1,6 @@
 //! A server on a PostgreSQL database of its own, over real HTTP: the first boot
-//! on an empty one, the wizard, and the boot after it; and a boot with a wrong
-//! password.
+//! on an empty one, the wizard, and the boot after it; a boot whose user may not
+//! create an extension; and a boot with a wrong password.
 //!
 //! Every test creates its database itself, so none of them starts on the
 //! migrated one the other server tests get.
@@ -198,6 +198,87 @@ async fn an_empty_database_is_set_up_and_serves_again() {
     );
 }
 
+/// What the server of `config` has logged.
+fn logged(config: &Config) -> String {
+    std::fs::read_dir(config.data_dir.join("log"))
+        .expect("the log folder")
+        .map(|file| std::fs::read_to_string(file.expect("a file").path()).expect("a log"))
+        .collect()
+}
+
+/// A user with rights on the schema alone may not create the extension that the index of
+/// a search needs: the server starts, says once what to run, and a search answers. Once
+/// an administrator ran it, a start makes the index.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_makes_the_index_of_a_search_once_it_may() {
+    let Some(server) = TestServer::from_env() else {
+        return;
+    };
+    let database = server.create("").await;
+    let role = format!("{}_role", database.settings.name);
+    database
+        .execute(&format!(
+            "CREATE ROLE \"{role}\" LOGIN PASSWORD 'role-password';
+             GRANT ALL ON SCHEMA public TO \"{role}\""
+        ))
+        .await;
+    let settings = settings_of(&PostgresSettings {
+        user: role.clone(),
+        password: Some(Secret::new("role-password")),
+        ..database.settings.clone()
+    });
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let config = Config::test_stub(tmp.path());
+
+    let server = Server::boot(tmp.path(), settings.clone()).await;
+    let session = server.sign_in(SEEDED).await;
+    tokio::time::timeout(REQUEST_TIMEOUT, async {
+        while !logged(&config).contains("search works without its index") {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the log says that there is no index");
+    let search = format!("{}/Items?searchTerm=nothing&recursive=true", server.base);
+    let search = server.client.get(search).header("Authorization", &session);
+    assert_eq!(server.call(search).await["TotalRecordCount"], json!(0));
+    server.stop(&session).await;
+    let log = logged(&config);
+    let lines: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("pg_trgm"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains("INFO") && lines[0].contains("CREATE EXTENSION IF NOT EXISTS pg_trgm"),
+        "{lines:?}"
+    );
+
+    database.execute("CREATE EXTENSION pg_trgm").await;
+    let server = Server::boot(tmp.path(), settings).await;
+    let session = server.sign_in(SEEDED).await;
+    // It commits before each look, because the build waits for older transactions.
+    database
+        .execute(
+            "DO $$ BEGIN
+                 FOR try IN 1..400 LOOP
+                     IF EXISTS (SELECT 1 FROM pg_index WHERE indisvalid
+                         AND indexrelid = to_regclass('\"FerrofinIX_BaseItems_Search_Trigram\"')) THEN
+                         RETURN;
+                     END IF;
+                     PERFORM pg_sleep(0.05);
+                     COMMIT;
+                 END LOOP;
+                 RAISE 'the start made no index';
+             END $$",
+        )
+        .await;
+    server.stop(&session).await;
+    database
+        .execute(&format!("DROP OWNED BY \"{role}\"; DROP ROLE \"{role}\""))
+        .await;
+}
+
 /// A wrong password stops the start. Neither the error nor the log, at its most
 /// verbose, holds the password or a connection URL, which would hold it too.
 #[tokio::test]
@@ -214,17 +295,14 @@ async fn a_wrong_password_is_in_no_error_and_no_log_line() {
         ..Config::test_stub(tmp.path())
     };
     config.database.password = Some(Secret::new(WRONG));
-    let log = config.data_dir.join("log");
-    let error = tokio::time::timeout(REQUEST_TIMEOUT, Box::pin(ferrofin_server::run(config)))
+    let start = Box::pin(ferrofin_server::run(config.clone()));
+    let error = tokio::time::timeout(REQUEST_TIMEOUT, start)
         .await
         .expect("a start without its database stops")
         .expect_err("the server refuses the password");
     let error = format!("{error:#}\n{error:?}");
     assert!(error.contains("refused the password"), "{error}");
-    let logged: String = std::fs::read_dir(log)
-        .expect("the log folder")
-        .map(|file| std::fs::read_to_string(file.expect("a file").path()).expect("a log"))
-        .collect();
+    let logged = logged(&config);
     assert!(logged.contains("refused the password"), "{logged}");
     for text in [&error, &logged] {
         assert!(!text.contains(WRONG), "{text}");
