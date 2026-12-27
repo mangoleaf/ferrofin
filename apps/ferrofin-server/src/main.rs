@@ -41,5 +41,8 @@ async fn main() -> anyhow::Result<()> {
     }
     // Box the top-level server future onto the heap: it is large, and keeping
     // it in the stack frame trips `clippy::large_futures` for this entry await.
-    Box::pin(ferrofin_server::run_reloading(config, move || Config::load(cli.clone()))).await
+    Box::pin(ferrofin_server::run_reloading(config, move || {
+        Config::load(cli.clone())
+    }))
+    .await
 }
