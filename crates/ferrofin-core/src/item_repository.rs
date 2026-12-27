@@ -19616,6 +19616,10 @@ mod few_items_tests;
 mod ancestor_plan_tests;
 
 #[cfg(test)]
+#[path = "item_repository/tag_plan_tests.rs"]
+mod tag_plan_tests;
+
+#[cfg(test)]
 #[path = "item_repository/linked_library_scope_tests.rs"]
 mod linked_library_scope_tests;
 
