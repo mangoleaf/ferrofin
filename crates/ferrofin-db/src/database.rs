@@ -124,6 +124,12 @@ pub struct Database {
     /// Lets [`Database::run_migrations`] snapshot the file before a
     /// table-rebuild migration.
     file_path: Option<std::path::PathBuf>,
+    /// For an in-memory handle, one open connection held for the handle's
+    /// lifetime (`None` when file-backed). `sqlite::memory:` is a shared-cache
+    /// database that exists only while a connection to it is open, so this
+    /// keeps the schema alive when a pooled connection is discarded and
+    /// replaced (a query dropped mid-statement on cancellation). Never queried.
+    _mem_keeper: Option<Arc<tokio::sync::Mutex<sqlx::sqlite::SqliteConnection>>>,
 }
 
 /// The writer pool's options: one connection, which hands its automatic
@@ -292,29 +298,38 @@ impl Database {
         Self::connect_with(read_options, write_options, pool_size, file_path).await
     }
 
-    /// Opens a pool against a fresh, private in-memory SQLite database.
+    /// Opens a pool against a fresh, isolated in-memory SQLite database, kept
+    /// alive for the handle's lifetime. Intended for tests.
     ///
-    /// Uses a single-connection pool so the in-memory database persists for
-    /// the lifetime of the handle (a multi-connection pool would give each
-    /// connection its own empty database). Intended for tests.
+    /// `sqlite::memory:` is a uniquely-named shared-cache database (sqlx gives
+    /// each parsed options its own `file:sqlx-in-memory-N` name), which exists
+    /// only while a connection to it is open. One connection is therefore held
+    /// open for the handle's lifetime so the schema survives a pooled
+    /// connection being discarded and replaced — sqlx discards a connection
+    /// whose query future was dropped mid-statement (a cancelled operation),
+    /// and the replacement would otherwise open a fresh, empty database.
     ///
     /// # Errors
-    /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the pool cannot be
-    /// opened.
+    /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if a connection or the
+    /// pool cannot be opened.
     pub async fn connect_in_memory() -> Result<Self> {
-        // Same process-wide setup as the file-backed path: without it this
-        // pool's connection would have no `ferrofin_random()` and every
-        // random-ordered query would fail with "no such function".
+        use sqlx::ConnectOptions;
+        // Same process-wide setup as the file-backed path: without it a
+        // connection would have no `ferrofin_random()` and every random-ordered
+        // query would fail with "no such function".
         init_sqlite();
         let options = SqliteConnectOptions::from_str("sqlite::memory:")?
             .foreign_keys(true)
             .statement_cache_capacity(DEFAULT_STATEMENT_CACHE_CAPACITY);
+        // The keeper is never queried; it only holds the shared-cache database
+        // open so a replacement pool connection still finds the schema.
+        let keeper = options.clone().connect().await?;
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(options)
             .await?;
-        // Reader and writer are the SAME 1-connection pool: a second pool
-        // would open its own, empty in-memory database.
+        // Reader and writer are the SAME 1-connection pool; the shared cache
+        // keeps the keeper and any replacement connection on one database.
         // An in-memory database has no WAL, so nothing checkpoints on it.
         let writer = pool.clone();
         let snapshotter = pool.clone();
@@ -328,6 +343,7 @@ impl Database {
             maintenance: Arc::default(),
             rows: Arc::new(crate::row_cache::RowCache::new()),
             file_path: None,
+            _mem_keeper: Some(Arc::new(tokio::sync::Mutex::new(keeper))),
         })
     }
 
@@ -398,6 +414,7 @@ impl Database {
             maintenance: Arc::default(),
             rows: Arc::new(crate::row_cache::RowCache::new()),
             file_path,
+            _mem_keeper: None,
         })
     }
 
@@ -3947,6 +3964,44 @@ mod tests {
             .await
             .expect("count");
         assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn in_memory_schema_survives_a_replaced_connection() {
+        let db = Database::connect_in_memory()
+            .await
+            .expect("in-memory connect");
+        db.run_migrations().await.expect("migrations apply");
+        // Discard the pool's only connection, as sqlx does when a query future
+        // is dropped mid-statement (a cancelled operation): detach it from the
+        // pool and close it fully, so the next acquire must open a fresh
+        // connection. `close().await` waits for the worker to release the
+        // SQLite handle, so the database would be gone by then without the
+        // keeper holding the shared cache open; the next query would see "no
+        // such table".
+        {
+            use sqlx::Connection as _;
+            let conn = db.pool().acquire().await.expect("acquire");
+            conn.detach().close().await.expect("close");
+        }
+        // A brand-new pooled connection must still find the migrated schema.
+        sqlx::query(r#"SELECT COUNT(*) FROM "BaseItems""#)
+            .fetch_one(db.pool())
+            .await
+            .expect("BaseItems still exists after the connection was replaced");
+    }
+
+    #[tokio::test]
+    async fn in_memory_handles_are_isolated() {
+        let a = Database::connect_in_memory().await.expect("a connect");
+        let b = Database::connect_in_memory().await.expect("b connect");
+        a.run_migrations().await.expect("a migrations");
+        // b has its own uniquely-named database: a's migrated tables are absent
+        // there, so the two handles never share a shared-cache database.
+        let on_b = sqlx::query(r#"SELECT 1 FROM "BaseItems""#)
+            .fetch_optional(b.pool())
+            .await;
+        assert!(on_b.is_err(), "handles must not share a database: {on_b:?}");
     }
 
     #[tokio::test]
