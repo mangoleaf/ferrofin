@@ -3857,7 +3857,16 @@ mod tests {
             order_by: vec![(IndexNumber, Ascending)],
             ..any.clone()
         };
-        for query in [shown, any, first] {
+        let in_scope = queue::below(
+            &[SHOW, SERIES, SEASON],
+            &InternalItemsQuery {
+                include_item_types: vec![BaseItemKind::Episode, BaseItemKind::Movie],
+                recursive: true,
+                is_virtual_item: Some(false),
+                ..InternalItemsQuery::default()
+            },
+        );
+        for query in [shown, any, first, in_scope] {
             let (sql, binds) = build_query(&query, QueryShape::FullRows)
                 .build()
                 .into_parts();

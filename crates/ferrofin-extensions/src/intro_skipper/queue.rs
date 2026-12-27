@@ -243,17 +243,21 @@ async fn restriction(
     let ancestors: Vec<Uuid> = ancestors.into_iter().collect();
     let mut keep: HashSet<Uuid> = only.into_iter().collect();
     for chunk in ancestors.chunks(ferrofin_db::BATCH_BIND_CHUNK) {
-        keep.extend(
-            library
-                .get_item_ids(&InternalItemsQuery {
-                    ancestor_ids: chunk.to_vec(),
-                    order_by: Vec::new(),
-                    ..query.clone()
-                })
-                .await?,
-        );
+        keep.extend(library.get_item_ids(&below(chunk, query)).await?);
     }
     Ok(keep)
+}
+
+/// What `query` finds below `ancestors`, in no order that matters. It is read
+/// by id: the test per item probed every ancestor for every item, 115 million
+/// SQLite steps for 500 series in a library of 28,000 episodes (gl-2242).
+pub(super) fn below(ancestors: &[Uuid], query: &InternalItemsQuery) -> InternalItemsQuery {
+    InternalItemsQuery {
+        ancestor_ids: ancestors.to_vec(),
+        drive_from_parent_subtree: true,
+        order_by: Vec::new(),
+        ..query.clone()
+    }
 }
 
 /// Whether `item`'s file lives under one of the folder's locations
