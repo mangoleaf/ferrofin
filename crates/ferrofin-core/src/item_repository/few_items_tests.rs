@@ -12,6 +12,7 @@ use ferrofin_db::sql::Backend;
 use ferrofin_model::data::MediaType;
 use ferrofin_model::dto::SortOrder;
 use ferrofin_model::live_tv::ItemSortBy;
+use ferrofin_traits::persistence::ItemPersistenceService as _;
 
 const SCOPE: Uuid = Uuid::from_u128(0x2144_0001);
 const LIBRARY: Uuid = Uuid::from_u128(0x2144_0002);
@@ -319,33 +320,34 @@ async fn an_artists_songs_that_tie_keep_their_order() {
     }
 }
 
-/// Under every sort and plain filter, songs that tie come as the test per item lists them. An
+/// Under these sorts and filters, songs that tie come as the test per item lists them. An
 /// exclusion that matches nothing makes the statement do that.
 #[tokio::test]
-async fn under_every_sort_songs_that_tie_keep_their_order() {
+async fn songs_that_tie_keep_their_order_under_each_sort_and_filter() {
     let db = test_db().await;
     let user = Arc::new(seed_user_with_defaults(&db, USER).await);
     seed_music_artist_item(&db, SCOPE, "Band").await;
-    // The keys (the ids), the dates and the track numbers each have an order of their own.
+    let persistence = crate::FerrofinItemPersistenceService::new(db.clone());
+    // The keys (the ids), the dates and the track numbers each have an order of their own. Most
+    // track numbers belong to two songs.
     for n in 0..7_u8 {
         let song = Uuid::from_u128(0x2144_0100 - u128::from(n));
         let library = if n % 2 == 0 { LIBRARY } else { OTHER_LIBRARY };
         seed_top_parented_item(&db, song, BaseItemKind::Audio, "Intro", library).await;
         seed_item_value(&db, song, ItemValueType::Artist, "Band").await;
-        sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
-            .bind(guid_to_db(song))
-            .bind(guid_to_db(SCOPE))
-            .execute(db.writer())
-            .await
-            .expect("ancestor");
         let mut row = fetch_item(&db, song).await;
         // A song's own sort name starts with its numbers, so that no two would tie.
         row.forced_sort_name = Some("Intro".to_owned());
         row.date_created =
             Some(chrono::DateTime::UNIX_EPOCH + chrono::Days::new(u64::from(n * 5 % 7)));
         row.parent_index_number = Some(1);
-        row.index_number = Some(i64::from(n * 3 % 7));
+        row.index_number = Some(i64::from(n * 3 % 7 / 2));
+        row.media_type = Some("Audio".to_owned());
         save_item(&db, &row).await;
+        persistence
+            .set_ancestors(song, &[SCOPE])
+            .await
+            .expect("ancestors");
     }
     let [by_artist, ..] = credited();
     let scopes = [
@@ -364,31 +366,33 @@ async fn under_every_sort_songs_that_tie_keep_their_order() {
         numbers[..1].to_vec(),
         numbers.to_vec(),
     ];
-    let filters = [
-        (None, None, None),
-        (Some(false), None, None),
-        (None, Some(false), None),
-        (None, None, Some(false)),
+    // The first three are read by id where the sort keeps the ties, the others never are.
+    let filters: [(&str, fn(&mut InternalItemsQuery)); 6] = [
+        ("no filter", |_| {}),
+        ("not played", |query| query.is_played = Some(false)),
+        ("audio", |query| query.media_types = vec![MediaType::Audio]),
+        ("files", |query| query.is_folder = Some(false)),
+        ("not missing", |query| query.is_missing = Some(false)),
+        ("not virtual", |query| query.is_virtual_item = Some(false)),
     ];
     for (scope, libraries, count) in scopes {
         for keys in &orders {
-            for (is_folder, is_missing, is_virtual_item) in filters {
+            for (name, narrow) in filters {
                 let listed = async |exclude_item_ids: Vec<Uuid>| {
+                    let mut query = InternalItemsQuery {
+                        user: Some(Arc::clone(&user)),
+                        include_item_types: vec![BaseItemKind::Audio],
+                        top_parent_ids: libraries.clone(),
+                        order_by: keys
+                            .iter()
+                            .map(|key| (*key, SortOrder::Ascending))
+                            .collect(),
+                        exclude_item_ids,
+                        ..scope.clone()
+                    };
+                    narrow(&mut query);
                     item_repository_over(db.clone())
-                        .get_item_ids(&InternalItemsQuery {
-                            user: Some(Arc::clone(&user)),
-                            include_item_types: vec![BaseItemKind::Audio],
-                            top_parent_ids: libraries.clone(),
-                            order_by: keys
-                                .iter()
-                                .map(|key| (*key, SortOrder::Ascending))
-                                .collect(),
-                            is_folder,
-                            is_missing,
-                            is_virtual_item,
-                            exclude_item_ids,
-                            ..scope.clone()
-                        })
+                        .get_item_ids(&query)
                         .await
                         .expect("songs")
                 };
@@ -397,7 +401,7 @@ async fn under_every_sort_songs_that_tie_keep_their_order() {
                 assert_eq!(
                     songs,
                     listed(vec![USER]).await,
-                    "by {keys:?} in {libraries:?}: {is_folder:?} {is_missing:?} {is_virtual_item:?}"
+                    "by {keys:?} in {libraries:?}, {name}"
                 );
             }
         }

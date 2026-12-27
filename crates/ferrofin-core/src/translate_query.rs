@@ -241,15 +241,16 @@ pub(crate) fn group_by_presentation_unique_key(filter: &InternalItemsQuery) -> b
 /// songs, 62 ms against 1 with 32,000 tracks (gl-2144). PostgreSQL plans the
 /// test per item as the same semi-join, so its statement stays as it is.
 ///
-/// Plain: no filter but the kinds, audio or video, files only, not missing or
-/// virtual, and the played state. Any other filter may find a few rows by an
-/// index of its own, where the scope can hold thousands: the favourites of a
-/// series of 6,000 episodes would go from 37,000 SQLite steps to 137,000. The
-/// other scopes keep the test per item for the same reason: a folder's subtree
-/// (an artist's tracks in it too), a genre, a studio, and an artist's items of
-/// other kinds (the album artist of the compilations has thousands of tracks to
-/// read for a few hundred albums). So do rows that are neither grouped, and so
-/// tie by id, nor listed as [`lists_songs_or_albums_as_stored`] says.
+/// Plain: no filter that [`InternalItemsQuery::has_filters`] counts but the
+/// kinds, the credited artists, audio or video, files only, not missing or
+/// virtual, and the played state. Any other may find a few rows by an index of
+/// its own, where the scope can hold thousands: the favourites of a series of
+/// 6,000 episodes would go from 37,000 SQLite steps to 137,000. The other scopes
+/// keep the test per item for the same reason: a folder's subtree (an artist's
+/// tracks in it too), a genre, a studio, and an artist's items of other kinds
+/// (the album artist of the compilations has thousands of tracks to read for a
+/// few hundred albums). So do rows that are neither grouped, and so tie by id,
+/// nor listed as [`lists_songs_or_albums_as_stored`] says.
 fn scope_holds_few(filter: &InternalItemsQuery) -> bool {
     let kinds = &filter.include_item_types;
     let below_few = filter.recursive
