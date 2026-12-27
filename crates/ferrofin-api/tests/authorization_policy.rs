@@ -93,8 +93,9 @@ type Exception = (
     &'static str,
 );
 
-/// The anonymous stream routes that hold a named user to its account rules.
-const USER_HELD_STREAMS: &[(&str, &str)] = &[
+/// Stream routes hardened to require authentication (default policy; Live TV
+/// routes also permit direct unproxied loopback for the server's own ffmpeg).
+const AUTHENTICATED_STREAMS: &[(&str, &str)] = &[
     ("GET", "/Audio/{itemId}/stream"),
     ("GET", "/Audio/{itemId}/stream.{container}"),
     ("HEAD", "/Audio/{itemId}/stream"),
@@ -103,6 +104,22 @@ const USER_HELD_STREAMS: &[(&str, &str)] = &[
     ("GET", "/Videos/{itemId}/stream.{container}"),
     ("HEAD", "/Videos/{itemId}/stream"),
     ("HEAD", "/Videos/{itemId}/stream.{container}"),
+    (
+        "GET",
+        "/Videos/{itemId}/hls/{playlistId}/{segmentId}.{segmentContainer}",
+    ),
+    ("GET", "/Audio/{itemId}/hls/{segmentId}/stream.aac"),
+    ("GET", "/Audio/{itemId}/hls/{segmentId}/stream.mp3"),
+    ("GET", "/LiveTv/LiveRecordings/{recordingId}/stream"),
+    (
+        "GET",
+        "/LiveTv/LiveStreamFiles/{streamId}/stream.{container}",
+    ),
+];
+
+/// The remaining anonymous media routes that still hold a named user to its
+/// account rules.
+const USER_HELD_STREAMS: &[(&str, &str)] = &[
     (
         "GET",
         "/Videos/{routeItemId}/{routeMediaSourceId}/Subtitles/{routeIndex}/Stream.{routeFormat}",
@@ -117,27 +134,51 @@ const USER_HELD_STREAMS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Non-administrator signed-in callers refused when a route is elevated from
+/// `DefaultAuthorization` to `RequireAdminWithDefault`.
+const NON_ADMIN_SIGNED_IN: &[&str] = &[
+    "user",
+    "LiveTvAccess",
+    "LiveTvManagement",
+    "SubtitleManagement",
+    "LyricManagement",
+    "CollectionManagement",
+    "Download",
+    "SyncPlay joiner",
+    "SyncPlay member without access",
+    "permitted",
+];
+
 /// Answers that differ from what the policy predicts. Every pair must still
 /// occur with that answer: a stale entry fails the test.
 const EXCEPTIONS: &[Exception] = &[
     (
-        &[
-            ("GET", "/Audio/{itemId}/stream"),
-            ("GET", "/Audio/{itemId}/stream.{container}"),
-            ("GET", "/Videos/{itemId}/stream"),
-            ("GET", "/Videos/{itemId}/stream.{container}"),
-        ],
+        AUTHENTICATED_STREAMS,
         &["anonymous"],
         Outcome::Unauthorized,
-        "Stricter by owner decision (gl-1089): a GET that would start a transcode \
-         needs a caller; upstream's stream actions are anonymous",
+        "Stricter security hardening (jellyfin#13984 / #16664): direct, legacy HLS, \
+         and Live TV media streams require authentication",
+    ),
+    (
+        AUTHENTICATED_STREAMS,
+        &["out of schedule", "remote admin"],
+        Outcome::Forbidden,
+        "Stricter security hardening (jellyfin#13984 / #16664): authenticated media \
+         streams enforce the default authorization policy",
     ),
     (
         USER_HELD_STREAMS,
         &["out of schedule", "remote admin"],
         Outcome::Forbidden,
         "Stricter by owner decision (gl-1090): a request naming a user is held to \
-         that user's account rules on the anonymous stream routes",
+         that user's account rules on the anonymous subtitle/attachment routes",
+    ),
+    (
+        &[("GET", "/System/Configuration")],
+        NON_ADMIN_SIGNED_IN,
+        Outcome::Forbidden,
+        "Stricter security hardening (jellyfin#13987 / #16664): full server \
+         configuration requires administrator elevation",
     ),
 ];
 

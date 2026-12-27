@@ -272,6 +272,42 @@ impl FromRequestParts<AppState> for RequireAuth {
     }
 }
 
+/// Authenticated caller under the default policy, or a direct loopback peer
+/// with no proxy forwarding headers and no supplied credentials.
+///
+/// Used by internal Live TV stream endpoints (`/LiveTv/LiveRecordings/...`,
+/// `/LiveTv/LiveStreamFiles/...`) that the server's own `ffmpeg` reads over
+/// `127.0.0.1` without a token, while requiring authentication for all
+/// external or proxied requests.
+#[derive(Debug, Clone)]
+pub struct RequireAuthOrLoopback(pub Option<AuthorizationInfo>);
+
+impl FromRequestParts<AppState> for RequireAuthOrLoopback {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let is_direct_loopback = parts
+            .extensions
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .is_some_and(|ci| crate::state::normalize_ip(ci.0.ip()).is_loopback());
+        let has_proxy_headers = parts.headers.contains_key("x-forwarded-for")
+            || parts.headers.contains_key("forwarded")
+            || parts.headers.contains_key("x-real-ip");
+        let has_credentials = parts
+            .extensions
+            .get::<AuthorizationInfo>()
+            .is_some_and(|info| info.token.is_some() || info.user.is_some() || info.is_api_key);
+        if is_direct_loopback && !has_proxy_headers && !has_credentials {
+            return Ok(Self(None));
+        }
+        let RequireAuth(info) = RequireAuth::from_request_parts(parts, state).await?;
+        Ok(Self(Some(info)))
+    }
+}
+
 /// Default authorization with the schedule exemption used by GetUserById.
 /// Remote-access restrictions still apply.
 #[derive(Debug, Clone)]

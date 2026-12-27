@@ -68,7 +68,8 @@ pub(crate) fn named_config_file(state: &AppState, key: &str) -> Option<std::path
 
 /// `GET /System/Configuration` — the current server configuration.
 ///
-/// Port of `ConfigurationController.GetConfiguration`.
+/// Port of `ConfigurationController.GetConfiguration`, hardened to require
+/// administrator elevation (`RequireAdminWithDefault`).
 #[utoipa::path(
     get,
     path = "/System/Configuration",
@@ -77,7 +78,7 @@ pub(crate) fn named_config_file(state: &AppState, key: &str) -> Option<std::path
 )]
 async fn get_configuration(
     State(state): State<AppState>,
-    _auth: RequireAuth,
+    _auth: RequireAdminWithDefault,
 ) -> Result<Json<ServerConfiguration>, ApiError> {
     // The seam hands out a shared handle; this endpoint owns its response body,
     // so it is one of the few callers that deep-clones the document.

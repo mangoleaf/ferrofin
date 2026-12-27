@@ -39,18 +39,17 @@ const LIVETV_PROMOTED: &[(Method, &str, StatusCode)] = &[
         "/LiveTv/ListingProviders/SchedulesDirect/Countries",
         StatusCode::UNAUTHORIZED,
     ),
-    // Anonymous upstream (the server's own ffmpeg reads it): no such
-    // recording is in progress, so 404 — not 401.
+    // Hardened: external/unauthenticated callers get 401; only direct
+    // unproxied loopback (the server's own ffmpeg) may read without a token.
     (
         Method::GET,
         "/LiveTv/LiveRecordings/recording-1/stream",
-        StatusCode::NOT_FOUND,
+        StatusCode::UNAUTHORIZED,
     ),
-    // Anonymous upstream: no such stream is open, so 404 — not 401.
     (
         Method::GET,
         "/LiveTv/LiveStreamFiles/stream-1/stream.mp4",
-        StatusCode::NOT_FOUND,
+        StatusCode::UNAUTHORIZED,
     ),
     (
         Method::GET,
@@ -96,4 +95,40 @@ fn all_livetv_ops_are_now_real() {
         5,
         "the last 5 LiveTv stubs were promoted to real handlers; probe table drifted"
     );
+}
+
+#[tokio::test]
+async fn livetv_stream_routes_allow_direct_loopback_but_reject_proxied_or_remote() {
+    let router = create_router(fake_state());
+    let loopback =
+        axum::extract::ConnectInfo("127.0.0.1:43210".parse::<std::net::SocketAddr>().unwrap());
+    let remote =
+        axum::extract::ConnectInfo("203.0.113.5:43210".parse::<std::net::SocketAddr>().unwrap());
+
+    for uri in [
+        "/LiveTv/LiveRecordings/recording-1/stream",
+        "/LiveTv/LiveStreamFiles/stream-1/stream.mp4",
+    ] {
+        // Direct loopback with no proxy headers passes auth (reaches handler -> 404).
+        let mut req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        req.extensions_mut().insert(loopback);
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "loopback {uri}");
+
+        // Loopback with X-Forwarded-For (reverse proxy on host) must still require auth.
+        let mut req = Request::builder()
+            .uri(uri)
+            .header("X-Forwarded-For", "198.51.100.10")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(loopback);
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "proxied {uri}");
+
+        // Remote peer without credentials must be rejected with 401.
+        let mut req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        req.extensions_mut().insert(remote);
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "remote {uri}");
+    }
 }
