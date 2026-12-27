@@ -44,12 +44,12 @@ the clients that connect to it, and the server code it ports. Thank you.
 
 ## Why Ferrofin
 
-<!-- The numbers are v1.6.1's (docs/results/v1.6.1/summary.json). Until gates/publish.py
+<!-- The numbers are v1.6.3's (docs/results/v1.6.3/summary.json). Until gates/publish.py
      generates this line, update it with each release's results. -->
 - **Faster and lighter than Jellyfin, measured every release.** On the same machine and
-  library, v1.6.1 starts 13× faster than Jellyfin 12.4, answers the playback, detail, home,
-  series and movies screens 3.6–9.7× faster and search 1.9× faster at 5 screens a second, and
-  uses about a third of the memory. Every release is measured the same way before it ships:
+  library, v1.6.3 starts 13× faster than Jellyfin 12.4, answers the playback, detail, home,
+  series and movies screens 3.6–10× faster and search 2× faster at 5 screens a second, and
+  uses less than a third of the memory. Every release is measured the same way before it ships:
   [Results](#results) has the graphs, and each release's own page lists every cell, the withheld
   ones included.
 - **Drop-in, and your data comes first.** Same API, same database format (pinned to Jellyfin
@@ -285,42 +285,42 @@ details are in [`docs/UPGRADING.md`](docs/UPGRADING.md).
 <!-- BEGIN GENERATED RESULTS — do not edit by hand. Regenerate with: make publish-results (gates/publish.py) -->
 ### Speed and memory against Jellyfin
 
-Ferrofin **v1.6.1** against **Jellyfin 12.4.0**: the median of 3 runs on one host (32 cores, 125 GiB), each server alone in its container, over the same library (3,001 movies, 250 series, 7,490 episodes, 50 HDR videos), 2026-12-23. One host and one library: other hardware and libraries give other numbers.
+Ferrofin **v1.6.3** against **Jellyfin 12.4.0**: the median of 3 runs on one host (32 cores, 125 GiB), each server alone in its container, over the same library (3,001 movies, 250 series, 7,490 episodes, 50 HDR videos), 2026-12-27. One host and one library: other hardware and libraries give other numbers.
 
-**13.2× faster cold start** · **1.9–9.7× the speed on 6 screens at 5 screens/s** · **3.3× lighter peak memory under load** · **2.9× lighter idle memory**
+**13.0× faster cold start** · **2.0–10.0× the speed on 6 screens at 5 screens/s** · **3.5× lighter peak memory under load** · **3.4× lighter idle memory**
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/results/v1.6.1/screens-loaded-dark.svg">
-  <img alt="Screens at 5 screens/s (loaded): p50 latency: Ferrofin against Jellyfin 12.4.0 on 6 comparable cells, as fast or faster on 6; from 1.9× faster to 9.7× faster." src="docs/results/v1.6.1/screens-loaded.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/results/v1.6.3/screens-loaded-dark.svg">
+  <img alt="Screens at 5 screens/s (loaded): p50 latency: Ferrofin against Jellyfin 12.4.0 on 6 comparable cells, as fast or faster on 6; from 2.0× faster to 10.0× faster." src="docs/results/v1.6.3/screens-loaded.svg">
 </picture>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/results/v1.6.1/startup-dark.svg">
-  <img alt="Time to first screen: speed-up: Ferrofin against Jellyfin 12.4.0 on 3 comparable cells, as fast or faster on 3; from 2.5× faster to 13.2× faster." src="docs/results/v1.6.1/startup.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/results/v1.6.3/startup-dark.svg">
+  <img alt="Time to first screen: speed-up: Ferrofin against Jellyfin 12.4.0 on 3 comparable cells, as fast or faster on 3; from 2.4× faster to 13.0× faster." src="docs/results/v1.6.3/startup.svg">
 </picture>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/results/v1.6.1/memory-dark.svg">
-  <img alt="Memory: Ferrofin against Jellyfin 12.4.0 on 2 comparable cells, as fast or faster on 2; from 2.9× lighter to 3.3× lighter." src="docs/results/v1.6.1/memory.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/results/v1.6.3/memory-dark.svg">
+  <img alt="Memory: Ferrofin against Jellyfin 12.4.0 on 2 comparable cells, as fast or faster on 2; from 3.4× lighter to 3.5× lighter." src="docs/results/v1.6.3/memory.svg">
 </picture>
 
-Measured from commit `b5537d736`. Every graph and table, the withheld cells and the sources: [docs/results/v1.6.1/README.md](docs/results/v1.6.1/README.md); every number with its range: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+Measured from commit `1ba06b35c`. Every graph and table, the withheld cells and the sources: [docs/results/v1.6.3/README.md](docs/results/v1.6.3/README.md); every number with its range: [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 ### Adopting an existing Jellyfin database
 
-Each supported Jellyfin version and upgrade route, adopted in place by Ferrofin **v1.6.1** (commit `b5537d736c06`, 2026-12-23): **21 of 21 passed**. See [Migrating from Jellyfin](#migrating-from-jellyfin). Every route: [docs/results/v1.6.1/README.md](docs/results/v1.6.1/README.md).
+Each supported Jellyfin version and upgrade route, adopted in place by Ferrofin **v1.6.3** (commit `1ba06b35c5c7`, 2026-12-27): **21 of 21 passed**. See [Migrating from Jellyfin](#migrating-from-jellyfin). Every route: [docs/results/v1.6.3/README.md](docs/results/v1.6.3/README.md).
 
 ### Answering like Jellyfin
 
-The parity gate replays the **2,353** requests jellyfin-web makes against Jellyfin 12.4.0 and Ferrofin **v1.6.1** (commit `b5537d736`, 2026-12-23) and compares the answers. Of the 2,311 it could compare, **2,218 are identical**, **1 holds the same answer in another order** (each order recorded in the ledger), and **84 are known differences**, each recorded in the parity ledger with the issue that tracks it, or the parity row that accepts it; **0 are filed as issues** and **8 are new**. 42 were not compared because Jellyfin itself failed them. Every API area: [docs/results/v1.6.1/README.md](docs/results/v1.6.1/README.md).
+The parity gate replays the **2,353** requests jellyfin-web makes against Jellyfin 12.4.0 and Ferrofin **v1.6.3** (commit `1ba06b35c`, 2026-12-27) and compares the answers. Of the 2,311 it could compare, **2,282 are identical**, **1 holds the same answer in another order** (each order recorded in the ledger), and **25 are known differences**, each recorded in the parity ledger with the issue that tracks it, or the parity row that accepts it; **0 are filed as issues** and **3 are new**. 42 were not compared because Jellyfin itself failed them. Every API area: [docs/results/v1.6.3/README.md](docs/results/v1.6.3/README.md).
 
 ### Release over release
 
-The same headline numbers for every release published so far (v1.4.0, v1.5.0, v1.6.0, v1.6.1), each against the Jellyfin release it was measured with. Only releases measured on the same host class and fixture are joined by a line.
+The same headline numbers for every release published so far (v1.4.0, v1.5.0, v1.6.0, v1.6.1, v1.6.3), each against the Jellyfin release it was measured with. Only releases measured on the same host class and fixture are joined by a line.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/results/history-dark.svg">
-  <img alt="Release over release: 4 releases, v1.4.0 to v1.6.1, on 1 host and fixture series; the latest, v1.6.1 against Jellyfin 12.4.0: cold start 252 ms vs 3326 ms, screens at 5 screens/s 6 ms vs 34 ms, peak memory under load 141 MiB vs 461 MiB, idle memory 97.4 MiB vs 279 MiB." src="docs/results/history.svg">
+  <img alt="Release over release: 5 releases, v1.4.0 to v1.6.3, on 1 host and fixture series; the latest, v1.6.3 against Jellyfin 12.4.0: cold start 261 ms vs 3381 ms, screens at 5 screens/s 6 ms vs 34 ms, peak memory under load 147 MiB vs 517 MiB, idle memory 98.5 MiB vs 337 MiB." src="docs/results/history.svg">
 </picture>
 
 <!-- END GENERATED RESULTS -->
