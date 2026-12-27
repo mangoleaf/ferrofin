@@ -12,7 +12,7 @@
 //! the file written back, where the library lets its saver write
 //! (`PlaylistXmlSaver`).
 //!
-//! An entry that names no stored item is dropped, and an unchanged file is
+//! An entry that names no stored item is no member, and an unchanged file is
 //! not read again, so a playlist is read only once everything the scan is to
 //! store is stored: the walk comes to the playlists last, and a refresh it
 //! serves before that leaves it a playlist that names something not stored
@@ -20,11 +20,13 @@
 //! its members are written. So however a scan ends early, each playlist was
 //! read whole, or is read by the next scan.
 //!
-//! TODO(gl-2290, open work item): a folder's refresh run by itself, or the
-//! scan of one library, still drops an entry that names an item of another
-//! folder or library no scan has stored yet, and the scan that stores it does
-//! not read the playlist again. Fix path: remember such entries with the
-//! playlist, and add them once their items are stored.
+//! What a later scan stores (another library's or folder's items, a file
+//! copied in after the playlist) joins the playlist then
+//! ([`LibraryScanner::add_missing_entries`], gl-2290): the playlist keeps the
+//! entries that named nothing ([`crate::missing_entries_repository`]), and a scan that
+//! comes to it looks those up without reading its file. A scan of only the
+//! library or folder that stores them does not come to it: the next scan that
+//! does adds them.
 //!
 //! ACCEPTED DIVERGENCE (upstream bug, not ported): where Jellyfin 12.2 saves
 //! a playlist's XML metadata — a library whose metadata savers are unset, as
@@ -83,13 +85,13 @@ use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::library::ScanTarget;
 use ferrofin_traits::persistence::{PlaylistMember, ScannedPlaylist};
 use ferrofin_traits::providers::{MetadataRefreshMode, MetadataRefreshOptions};
-use unicode_normalization::UnicodeNormalization as _;
 use uuid::Uuid;
 
 use super::{
     LaneRefresh, LibraryScanner, LocalNfo, PlanCtx, Planned, PriorityLane, ScanPasses, ScanRun,
     entry_name, file_stem, lock_late, off_runtime,
 };
+use crate::missing_entries_repository as missing_entries;
 
 /// `PlaylistResolver`'s directory marker, matched case-insensitively.
 const FOLDER_MARKER: &str = "[playlist]";
@@ -265,6 +267,7 @@ pub(super) async fn read_folder_xml(entity: &mut BaseItemEntity) -> Option<Local
                         .as_deref()
                         .and_then(|id| Uuid::parse_str(id).ok()),
                     path: child.path,
+                    not_found: false,
                 })
                 .collect(),
             shares: xml.shares,
@@ -284,22 +287,22 @@ fn is_file_playlist(path: &str) -> bool {
 /// members as they are. A folder's members are its `playlist.xml`'s
 /// ([`read_folder_xml`]).
 fn read_members(path: &str, roots: &[String]) -> Option<Vec<PlaylistMember>> {
-    // Only entries that resolve — none is no metadata.
     if !is_file_playlist(path) || !is_playlist_file(path) {
         return None;
     }
     let bytes = std::fs::read(path).ok()?;
     let entries =
         ferrofin_providers::read_playlist_file(path, &ferrofin_providers::decode_playlist(&bytes));
-    let members: Vec<PlaylistMember> = entries
-        .iter()
-        .filter_map(|entry| member_path(&entry.to_string_lossy(), roots))
-        .map(|path| PlaylistMember {
+    let member = |entry: &std::path::PathBuf| {
+        let entry = entry.to_string_lossy();
+        let found = member_path(&entry, roots);
+        PlaylistMember {
             item_id: None,
-            path: Some(path),
-        })
-        .collect();
-    (!members.is_empty()).then_some(members)
+            not_found: found.is_none(),
+            path: Some(found.unwrap_or_else(|| entry.into_owned())),
+        }
+    };
+    Some(entries.iter().map(member).collect())
 }
 
 /// `PlaylistItemsProvider.TryResolvePlaylistItem`'s file half: the entry when
@@ -307,14 +310,9 @@ fn read_members(path: &str, roots: &[String]) -> Option<Vec<PlaylistMember>> {
 /// (`TryNormalizePath`) — and lies under a library location (an
 /// `OrdinalIgnoreCase` prefix test); the item lookup is the store's.
 fn member_path(entry: &str, roots: &[String]) -> Option<String> {
-    let exists = |path: &str| Path::new(path).is_file();
-    let path = if exists(entry) {
-        entry.to_owned()
-    } else {
-        [entry.nfc().collect::<String>(), entry.nfd().collect()]
-            .into_iter()
-            .find(|form| form != entry && exists(form))?
-    };
+    let path = missing_entries::forms(entry)
+        .into_iter()
+        .find(|form| Path::new(form).is_file())?;
     let upper = ferrofin_util::string_extensions::ordinal_ignore_case_key(&path);
     roots
         .iter()
@@ -434,7 +432,7 @@ impl LibraryScanner {
     /// `MetadataImport`, which `PlaylistXmlSaver` writes, where the library
     /// lets it.
     ///
-    /// `playlist.xml` is merged under the playlist's metadata lock, which
+    /// The file is merged under the playlist's metadata lock, which
     /// every change of a playlist holds until its file is written. A playlist
     /// changed over the API since the file was read keeps that change: the
     /// file would undo it, and give a user whose share was taken away their
@@ -454,10 +452,7 @@ impl LibraryScanner {
         edits: Option<&dyn PriorityLane>,
     ) -> Result<(), ServiceError> {
         let from_xml = due.xml.is_some();
-        let _metadata = match &self.metadata_savers {
-            Some(providers) if from_xml => Some(providers.lock_item_metadata(due.id).await),
-            _ => None,
-        };
+        let _metadata = self.lock_playlist(due.id).await;
         if from_xml && edits.is_some_and(|lane| lane.edited_since(due.id, due.edit_mark)) {
             tracing::debug!(item_id = %due.id, "playlist changed during its refresh: its playlist.xml is left unread");
             if due.stamp.is_some() {
@@ -496,6 +491,90 @@ impl LibraryScanner {
             .await;
         }
         Ok(())
+    }
+
+    /// The metadata lock of `playlist`. An edit saves the whole row it read
+    /// under it, so what is written to the row's `Data` waits for the edit.
+    async fn lock_playlist(&self, playlist: Uuid) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let providers = self.metadata_savers.as_ref()?;
+        Some(providers.lock_item_metadata(playlist).await)
+    }
+
+    /// Adds to the playlist `item`, whose readers are not due, the entries of
+    /// its file that named nothing stored when it was read and do now, each at
+    /// its place in the file ([`missing_entries`]). A playlist whose row
+    /// (`stored`) keeps none costs nothing; the others cost one batch of path
+    /// lookups, and one for each entry known by its id alone, and no file is
+    /// opened: most of what is still missing never becomes an item. A locked
+    /// playlist is left as it is, as by the readers. Whether any was added.
+    ///
+    /// The playlist is saved as of `scan_start`, before the scan looked at the
+    /// file: a change made to it since is newer than that, and read by the next
+    /// scan.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Backend`] on a storage failure.
+    pub(super) async fn add_missing_entries(
+        &self,
+        item: &Planned,
+        stored: Option<&BaseItemEntity>,
+        folders: &[VirtualFolderInfo],
+        scan_start: DateTime<Utc>,
+    ) -> Result<bool, ServiceError> {
+        let Some(playlist) = item.entity.path.as_deref() else {
+            return Ok(false);
+        };
+        if !stored.is_some_and(|row| missing_entries::any(row.data.as_deref())) {
+            return Ok(false);
+        }
+        let from_file = is_file_playlist(playlist);
+        let missing = self.persistence.missing_playlist_entries(item.id).await?;
+        // The names a file's entry counts under; a `playlist.xml`'s is as
+        // written (`FindByPath`).
+        let names = |path: &str| {
+            if from_file {
+                missing_entries::forms(path)
+            } else {
+                vec![path.to_owned()]
+            }
+        };
+        let paths: Vec<String> = missing
+            .iter()
+            .filter_map(|(_, entry)| entry.path.as_deref())
+            .flat_map(names)
+            .collect();
+        let rows = self.persistence.items_at_paths(&paths).await?;
+        let stored: std::collections::HashSet<String> = rows
+            .into_iter()
+            .flatten()
+            .filter_map(|row| row.path)
+            .collect();
+        let roots = member_roots(folders);
+        let found: Vec<(PlaylistMember, Option<String>)> = missing
+            .into_iter()
+            .filter_map(|(_, entry)| {
+                let path = entry
+                    .path
+                    .as_deref()
+                    .filter(|path| names(path).iter().any(|name| stored.contains(name)))
+                    .and_then(|path| {
+                        if from_file {
+                            off_runtime(|| member_path(path, &roots))
+                        } else {
+                            Some(path.to_owned())
+                        }
+                    });
+                (path.is_some() || entry.item_id.is_some()).then_some((entry, path))
+            })
+            .collect();
+        if found.is_empty() {
+            return Ok(false);
+        }
+        let _metadata = self.lock_playlist(item.id).await;
+        self.persistence
+            .add_missing_playlist_entries(item.id, &found, scan_start)
+            .await
     }
 
     /// Whether `run` leaves the playlist `item`, whose readers are due, as it
@@ -576,7 +655,7 @@ impl LibraryScanner {
         };
         let stored: std::collections::HashSet<String> =
             stored.into_iter().filter_map(|row| row.path).collect();
-        for PlaylistMember { path, item_id } in members {
+        for PlaylistMember { path, item_id, .. } in members.into_iter().filter(|m| !m.not_found) {
             let to_come = match &path {
                 Some(path) => !stored.contains(path) && off_runtime(|| Path::new(path).exists()),
                 None => item_id.is_some(),
@@ -705,17 +784,26 @@ mod tests {
         )
         .expect("write");
         let roots = vec![root];
-        let member = PlaylistMember {
+        let member = |path: String, not_found| PlaylistMember {
             item_id: None,
-            path: Some(track),
+            path: Some(path),
+            not_found,
         };
+        let missing = member(format!("{}/missing.mp3", roots[0]), true);
         assert_eq!(
             read_members(&m3u, &roots),
-            Some(vec![member.clone(), member])
+            Some(vec![
+                member(track.clone(), false),
+                missing.clone(),
+                member(track.clone(), false)
+            ])
         );
-        // Nothing that resolves is no metadata.
-        std::fs::write(&m3u, "missing.mp3\n").expect("write");
-        assert_eq!(read_members(&m3u, &roots), None);
+        // A file outside every library names nothing either.
+        std::fs::write(&m3u, "a.mp3\nmissing.mp3\n").expect("write");
+        assert_eq!(
+            read_members(&m3u, &[]),
+            Some(vec![member(track, true), missing])
+        );
     }
 
     /// `PlaylistXmlProvider` in the scan: the whole `BaseItemXmlParser` set.
@@ -773,12 +861,12 @@ mod tests {
             xml.members,
             vec![
                 PlaylistMember {
-                    item_id: None,
-                    path: Some("/m/a.mp3".to_owned())
+                    path: Some("/m/a.mp3".to_owned()),
+                    ..PlaylistMember::default()
                 },
                 PlaylistMember {
                     item_id: Some(id),
-                    path: None
+                    ..PlaylistMember::default()
                 },
             ]
         );

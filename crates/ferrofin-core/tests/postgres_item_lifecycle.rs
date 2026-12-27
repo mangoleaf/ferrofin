@@ -219,7 +219,7 @@ fn image(kind: ImageType, path: &str) -> ItemImageInfo {
 fn member(n: u128) -> PlaylistMember {
     PlaylistMember {
         item_id: Some(id(n)),
-        path: None,
+        ..PlaylistMember::default()
     }
 }
 
@@ -1172,8 +1172,8 @@ async fn a_lookup_that_finds_several_rows() {
         .expect("films");
     store.touch_item_updated(id(63)).await.expect("touched");
     let by_path = PlaylistMember {
-        item_id: None,
         path: Some("/media/films/Film.mkv".to_owned()),
+        ..PlaylistMember::default()
     };
     store
         .sync_scanned_playlists(&[ScannedPlaylist {

@@ -3628,6 +3628,7 @@ impl LocalProviderManager {
                                     .as_deref()
                                     .and_then(|id| Uuid::parse_str(id).ok()),
                                 path: child.path.clone(),
+                                not_found: false,
                             })
                             .collect::<Vec<_>>(),
                     )

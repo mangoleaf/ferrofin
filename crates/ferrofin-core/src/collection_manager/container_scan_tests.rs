@@ -135,14 +135,19 @@ impl Lab {
     /// The library manager over a real scanner of the media library, which
     /// locks and saves through `providers`.
     fn scanning(&self, providers: Arc<dyn ProviderManager>) -> Arc<FerrofinLibraryManager> {
-        let scanner = LibraryScanner::new(
+        let scanner = Arc::new(self.scanner(providers));
+        Arc::new(concrete_library_manager_over(self.db.clone()).with_scanner(scanner))
+    }
+
+    /// The scanner of [`scanning`](Self::scanning).
+    pub(super) fn scanner(&self, providers: Arc<dyn ProviderManager>) -> LibraryScanner {
+        LibraryScanner::new(
             Arc::clone(&self.folders),
             Arc::new(FerrofinFileSystem::new()),
             self.persistence.clone(),
         )
         .with_items(item_repository_over(self.db.clone()))
-        .with_metadata_savers(providers);
-        Arc::new(concrete_library_manager_over(self.db.clone()).with_scanner(Arc::new(scanner)))
+        .with_metadata_savers(providers)
     }
 }
 

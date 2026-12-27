@@ -197,9 +197,26 @@ async fn stored(db: &Database) -> Vec<String> {
     rows
 }
 
+fn without_gone_entries(row: String) -> String {
+    let Some((item, Ok(mut data))) = row
+        .split_once(" data=")
+        .map(|(item, data)| (item, serde_json::from_str::<serde_json::Value>(data)))
+    else {
+        return row;
+    };
+    let gone = |entry: &serde_json::Value| !Path::new(entry["Path"].as_str().unwrap()).exists();
+    let fields = data.as_object_mut().expect("an object");
+    let missing = fields.get("FerrofinMissingEntries");
+    if missing.is_some_and(|entries| entries.as_array().unwrap().iter().all(gone)) {
+        fields.remove("FerrofinMissingEntries");
+    }
+    format!("{item} data={data}")
+}
+
 /// Every stored item with what ties it to the others, and every link. A
 /// local version whose file is gone is left out: no scan removes its row, so
-/// it stands wherever the walk stored it first.
+/// it stands wherever the walk stored it first. So is a playlist's entry whose
+/// file is gone: only a playlist read since then remembers it (gl-2290).
 async fn stored_in_part(db: &Database) -> Vec<String> {
     let rows: Vec<(String, Option<String>, bool)> = sql::query_as(
         r#"SELECT "Type" || ' ' || COALESCE("Path", '-') || ' ' || COALESCE("Name", '-')
@@ -221,7 +238,7 @@ async fn stored_in_part(db: &Database) -> Vec<String> {
         .filter(|(_, path, version)| {
             !version || path.as_deref().is_some_and(|path| Path::new(path).exists())
         })
-        .map(|(row, _, _)| row)
+        .map(|(row, _, _)| without_gone_entries(row))
         .collect();
     let links: Vec<String> = sql::query_scalar(
         r#"SELECT 'link ' || "ParentId" || ' > ' || "ChildId" || ' ' || "ChildType"
