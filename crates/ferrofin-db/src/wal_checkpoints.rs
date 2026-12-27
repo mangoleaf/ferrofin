@@ -141,7 +141,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use crate::{Database, sql};
+    use crate::{Database, SqliteTuning, sql};
 
     /// The checkpoint sequence number in the WAL file's header (offset 12,
     /// big-endian, SQLite's documented WAL format). It goes up each time the
@@ -157,8 +157,12 @@ mod tests {
     }
 
     async fn file_db(dir: &std::path::Path) -> Database {
+        tuned_db(dir, SqliteTuning::default()).await
+    }
+
+    async fn tuned_db(dir: &std::path::Path, tuning: SqliteTuning) -> Database {
         let url = format!("sqlite://{}", dir.join("live.db").display());
-        let db = Database::connect_sized(&url, Some(1))
+        let db = Database::connect_tuned(&url, Some(1), None, tuning)
             .await
             .expect("file connect");
         sql::query("CREATE TABLE filler (data BLOB)")
@@ -264,6 +268,43 @@ mod tests {
         })
         .await;
         assert!(restarted.is_ok(), "no checkpoint ran in the background");
+    }
+
+    /// A burst takes the log past its size limit, and a checkpoint leaves the
+    /// file as long as it was. The first commit after that starts the log over
+    /// and cuts the file back to the limit (gl-297).
+    #[tokio::test]
+    async fn the_log_is_cut_back_to_its_limit_when_it_starts_over() {
+        const MIB: u64 = 1024 * 1024;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tuning = SqliteTuning {
+            journal_size_limit_mib: 1,
+            ..SqliteTuning::default()
+        };
+        let db = tuned_db(dir.path(), tuning).await;
+        let parts = db.backend.sqlite().expect("SQLite");
+        let log = || {
+            std::fs::metadata(dir.path().join("live.db-wal"))
+                .expect("the WAL")
+                .len()
+        };
+        // The task checkpoints nothing meanwhile, so only this test does.
+        let _turn = parts.checkpoints.turn.lock().await;
+
+        write_frames(&db, 1_024).await;
+        let burst = log();
+        assert!(burst > 4 * MIB, "the burst goes past the limit: {burst}");
+        sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
+            .execute(&parts.checkpointer)
+            .await
+            .expect("checkpoint");
+        assert_eq!(log(), burst, "a checkpoint does not shorten the file");
+
+        sql::query("INSERT INTO filler VALUES (1)")
+            .execute(db.writer())
+            .await
+            .expect("insert");
+        assert_eq!(log(), MIB, "the log kept the size of the burst");
     }
 
     /// The optimization task's truncating checkpoint takes the checkpoint turn,

@@ -9553,8 +9553,9 @@ async fn rewrite_paths(
     rewrites: &[(usize, i64, String, String)],
 ) -> Result<u64, ServiceError> {
     // One statement per column, not per row, keeps the write lock short (the
-    // other version waits 30 s for it): each column's rewrites go into a
-    // temporary table keyed by rowid, and the column is updated from it.
+    // other version waits for it only through its busy timeout): each column's
+    // rewrites go into a temporary table keyed by rowid, and the column is
+    // updated from it.
     let mut tx = db.writer().begin_write().await.map_err(db_err)?;
     sql::query(
         r#"CREATE TEMP TABLE "FerrofinPathRebase"

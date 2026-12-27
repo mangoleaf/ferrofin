@@ -45,6 +45,12 @@
 //! reads it, and the next full refresh undoes the change it lacks: a user
 //! whose share was taken away has it again.
 //!
+//! ACCEPTED DIVERGENCE (gl-2290): an entry of a `playlist.xml` that names no
+//! stored item (its library is not added or not scanned yet) is written back
+//! where it was, and joins the playlist once its item is stored. Upstream
+//! drops it when it reads the file and writes the file without it, so the
+//! entry is lost for good.
+//!
 //! ACCEPTED DIVERGENCE (upstream bug, not ported; owner decision 2026-11-24,
 //! gl-1915): a playlist FILE (`.m3u`, …) has no `<name>.xml` here: none is
 //! written and none is read. Jellyfin 12.4 writes and reads one beside it
@@ -579,7 +585,8 @@ impl ContainerXmlSaver {
     /// The item as `BaseXmlSaver` writes it: its row, provider ids, locked
     /// fields and people, and its manual links with the path each resolves
     /// to (`AddLinkedChildren`); a playlist's owner, shares and media type
-    /// besides, the owner and shares from its permission rows.
+    /// besides, the owner and shares from its permission rows, and the entries
+    /// of its file that name no stored item, each in its place.
     async fn document(
         &self,
         item_id: Uuid,
@@ -609,13 +616,23 @@ impl ContainerXmlSaver {
                 paths.insert(id, child.path);
             }
         }
-        let children = links
+        let mut children: Vec<LocalLinkedChild> = links
             .iter()
             .map(|id| LocalLinkedChild {
                 path: paths.get(id).cloned().flatten(),
                 item_id: None,
             })
             .collect();
+        // The last first, so that each finds the members in front of it where
+        // they were counted.
+        let missing = self.persistence.missing_playlist_entries(item_id).await?;
+        for (place, entry) in missing.into_iter().rev() {
+            let entry = LocalLinkedChild {
+                path: entry.path,
+                item_id: entry.item_id.map(|id| id.simple().to_string()),
+            };
+            children.insert(place.min(children.len()), entry);
+        }
         let mut document = LocalContainerXml {
             children,
             ..LocalContainerXml::default()

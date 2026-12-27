@@ -792,7 +792,8 @@ fn present(value: Option<&String>) -> Option<&str> {
 }
 
 /// `AddLinkedChildren`: nothing without a manual link, else the list with the
-/// path of each link that resolved to one.
+/// path of each link that resolved to one. An entry known by its id alone,
+/// which upstream never writes, keeps it: a playlist's file named it so.
 fn write_linked_children(
     writer: &mut NfoWriter,
     children: &[LocalLinkedChild],
@@ -802,19 +803,21 @@ fn write_linked_children(
     if children.is_empty() {
         return;
     }
-    let paths: Vec<&str> = children
+    let links: Vec<(&str, &str)> = children
         .iter()
-        .filter_map(|child| child.path.as_deref())
-        .filter(|path| !path.trim().is_empty())
+        .filter_map(|child| match child.path.as_deref() {
+            Some(path) if !path.trim().is_empty() => Some(("Path", path)),
+            _ => Some(("ItemId", child.item_id.as_deref()?)),
+        })
         .collect();
-    if paths.is_empty() {
+    if links.is_empty() {
         writer.element(list_element, "");
         return;
     }
     writer.start_element(list_element);
-    for path in paths {
+    for (element, value) in links {
         writer.start_element(item_element);
-        writer.element("Path", path);
+        writer.element(element, value);
         writer.end_element(item_element);
     }
     writer.end_element(list_element);
@@ -1482,9 +1485,10 @@ mod tests {
             ),
             "{xml}"
         );
-        // Only `<Path>` is written (C# `AddLinkedChildren` resolves ids to
-        // paths), so an id does not survive the round trip — the reader still
-        // accepts one, because a Jellyfin-written file may carry it.
+        // Only `<Path>` is written for a link that has one (C#
+        // `AddLinkedChildren` resolves ids to paths), so its id does not
+        // survive the round trip — the reader still accepts one, because a
+        // Jellyfin-written file may carry it.
         let reparsed = parse_container_xml(&xml, BaseItemKind::Playlist, &[]).expect("reparse");
         assert_eq!(
             reparsed.children,

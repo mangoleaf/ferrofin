@@ -3630,9 +3630,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    replaceData or none stored, else the file's first, DistinctBy UserId), \
                    written with the playlist's row and before its stamp (read_playlist), the \
                    walk coming to the playlists last, so that in a scan of every library \
-                   each entry finds its item as it does after ValidateSubFolders (an entry \
-                   whose item is in a library or folder no scan has stored yet is dropped, as \
-                   by TryResolvePlaylistItem, and not added later: gl-2290); \
+                   each entry finds its item as it does after ValidateSubFolders (one whose \
+                   item no scan has stored yet is no member, as by TryResolvePlaylistItem, and \
+                   joins later: missing_entries_repository.rs, gl-2290); \
                    OwnerUserId is read and merged nowhere, as upstream. The credits a refresh \
                    settles are saved only for a kind that supports people (SaveItemAsync's \
                    SupportsPeople check, repeated by LibraryManager.UpdatePeopleAsync): kinds.rs \
@@ -3831,6 +3831,15 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              its path, where upstream's AddLinkedChildren writes only links carrying an \
              item id, an empty <PlaylistItems /> right after a refresh read the members by \
              path. Both measured on Jellyfin 12.4.0; Jellyfin bugs not ported.",
+            "An entry of a playlist's file that names no stored item (its library is not added \
+             or not scanned yet, its file is not there yet) is remembered with its place \
+             (missing_entries_repository.rs, a key of Ferrofin's own in the playlist's Data): the \
+             playlist.xml written keeps it, and the next scan that comes to the playlist once \
+             the item is stored adds it there, whatever members were moved or removed by hand \
+             since (not to a locked playlist, nor once the whole list was replaced by another). \
+             Upstream's PlaylistItemsProvider drops it, reads the file again only when \
+             it changes or on a full refresh, and writes the playlist.xml without it, so the \
+             entry is lost for good (gl-2290).",
             "A playlist FILE's <name>.xml sidecar (PlaylistXmlSaver.GetSavePath) is neither \
              written nor read: upstream writes it with no members and then reads it before \
              the playlist file, which empties the playlist. Jellyfin bug not ported, and \

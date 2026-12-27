@@ -382,6 +382,13 @@ Wired and working, with a documented limitation or lighter verification:
   `<name>.xml` sidecar it writes beside a playlist file hides the file's entries and the
   playlist stays empty; Ferrofin always reads the entries and neither
   reads nor writes that sidecar.
+- **A playlist's file may name tracks the server does not have yet** (a library added later, a
+  file copied in after the playlist). Ferrofin remembers such an entry: it stays in the
+  `playlist.xml` Ferrofin writes, and a scan of the playlist's library adds it, at its place in
+  the file, once the track is stored. Members removed or moved by hand stay removed or moved,
+  and a playlist whose metadata is locked is left as it is. Jellyfin drops the entry when it reads
+  the file, and from a `playlist.xml` it writes back. For a playlist an earlier Ferrofin version
+  read, this starts when its file changes or the playlist gets a full refresh.
 - **A playlist folder's `playlist.xml`** is read as Jellyfin reads it, when it changes or on a
   full refresh: its title, overview, lock, locked fields, genres, studios, tags, dates and
   ratings, its media type, its shares (who may see and edit the playlist) and, for a folder in

@@ -4,7 +4,7 @@
 //! around an in-process restart.
 
 use ferrofin_db::entities::display_preferences::HomeSectionEntity;
-use ferrofin_db::{Database, sql};
+use ferrofin_db::{Database, SqliteTuning, sql};
 
 /// A migrated in-memory database.
 async fn memory_db() -> Database {
@@ -393,7 +393,7 @@ async fn an_in_list_read_prepares_one_statement_per_padded_length() {
 async fn pooled_connections_keep_the_configured_statement_cache() {
     let dir = tempfile::tempdir().expect("tempdir");
     let url = format!("sqlite://{}", dir.path().join("cache.db").display());
-    let db = Database::connect_tuned(&url, Some(1), Some(120))
+    let db = Database::connect_tuned(&url, Some(1), Some(120), SqliteTuning::default())
         .await
         .expect("file connect");
     let mut reader = db.pool().acquire().await.expect("reader");
