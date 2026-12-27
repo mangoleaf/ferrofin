@@ -89,12 +89,12 @@ async fn the_folders_of_a_few_items_are_looked_up() {
     }
 }
 
-/// Whether an item has the media type a resume query names is an index lookup. Where none has,
-/// reading the table for one reads all of it, and so does, before PostgreSQL 18, an index that
-/// begins with another column.
+/// Whether the library holds what a resume query names, or any show, is an index lookup for
+/// each kind and media type. Where it holds none, reading the table for one reads all of it,
+/// and so does, before PostgreSQL 18, an index that begins with another column.
 #[tokio::test]
 async fn an_item_a_resume_query_names_is_looked_up() {
-    use ferrofin_model::data::MediaType;
+    use ferrofin_model::data::{BaseItemKind, MediaType};
     let Some(server) = TestServer::from_env() else {
         return;
     };
@@ -113,19 +113,26 @@ async fn an_item_a_resume_query_names_is_looked_up() {
     held.execute("VACUUM ANALYZE").await;
     let version = held.server_version_num().await;
 
-    let resume = |media_types| InternalItemsQuery {
+    let resume = |include_item_types, media_types| InternalItemsQuery {
         user: Some(user.clone()),
         is_resumable: Some(true),
         recursive: true,
+        include_item_types,
         media_types,
         limit: Some(12),
         ..InternalItemsQuery::default()
     };
     for filter in [
-        resume(vec![MediaType::Book]),
-        resume(vec![MediaType::Photo, MediaType::Book]),
+        resume(vec![BaseItemKind::Trailer], vec![]),
+        resume(vec![BaseItemKind::Movie, BaseItemKind::Video], vec![]),
+        resume(vec![], vec![MediaType::Book]),
+        resume(vec![], vec![]),
+        InternalItemsQuery {
+            top_parent_ids: vec![folder(500)],
+            ..resume(vec![], vec![])
+        },
     ] {
-        let case = format!("{:?}", filter.media_types);
+        let case = format!("{:?} {:?}", filter.include_item_types, filter.media_types);
         let statement = || build_query(&filter, QueryShape::FullRows);
         let of_these = plan(db.pool(), statement().build()).await;
         let of_any = generic_plan(db.pool(), statement().build()).await;
@@ -144,6 +151,15 @@ async fn an_item_a_resume_query_names_is_looked_up() {
                 && version < 180_000
                 && text.contains("IX_BaseItems_TopParentId_");
             assert!(!by_another, "{case}, {binds}\n{text}");
+            // The played items are read after that lookup, so not at all when it finds nothing.
+            if filter.include_item_types.is_empty() && filter.media_types.is_empty() {
+                let at = |table: &str| lines.iter().position(|line| line.contains(table));
+                let played = at(r#" on "BaseItems" v2"#);
+                assert!(
+                    played.is_some() && at(r#" on "BaseItems" m"#) < played,
+                    "{case}, {binds}\n{text}"
+                );
+            }
         }
     }
 }
