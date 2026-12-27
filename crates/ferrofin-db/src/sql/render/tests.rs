@@ -139,6 +139,23 @@ fn refused(sql: &str) -> String {
     r#"SELECT 1 FROM t WHERE t.a = 1 OR t."Id" NOT IN (SELECT "ChildId" FROM u)"#,
     r#"SELECT 1 FROM t WHERE t.a = 1 OR t."Id" NOT IN (SELECT "ChildId" FROM u)"#
 )]
+// The items a tag reaches, by themselves and below a tagged folder.
+#[case(
+    r#"SELECT 1 FROM t WHERE (t.a IS NULL OR t.a NOT IN (SELECT tag_parent."ItemId" FROM v tag_parent WHERE tag_parent."ParentItemId" IN (SELECT tag_map."ItemId" FROM u tag_map)))"#,
+    r#"SELECT 1 FROM t WHERE (t.a IS NULL OR NULLIF(t.a NOT IN (SELECT unnest(ARRAY(SELECT tag_parent."ItemId" FROM v tag_parent WHERE tag_parent."ParentItemId" = ANY (ARRAY(SELECT tag_map."ItemId" FROM u tag_map))))), false) IS NOT NULL)"#
+)]
+#[case(
+    r#"SELECT 1 FROM t WHERE t."Id" NOT IN (SELECT tag_map."ItemId" FROM u tag_map WHERE tag_map.b = ?)"#,
+    r#"SELECT 1 FROM t WHERE NULLIF(t."Id" NOT IN (SELECT unnest(ARRAY(SELECT tag_map."ItemId" FROM u tag_map WHERE tag_map.b = $1))), false) IS NOT NULL"#
+)]
+#[case(
+    r#"SELECT 1 FROM t WHERE t.a = 1 OR t."Id" IN (SELECT tag_parent."ItemId" FROM v tag_parent WHERE tag_parent."ParentItemId" IN (SELECT tag_map."ItemId" FROM u tag_map))"#,
+    r#"SELECT 1 FROM t WHERE t.a = 1 OR t."Id" IN (SELECT unnest(ARRAY(SELECT tag_parent."ItemId" FROM v tag_parent WHERE tag_parent."ParentItemId" = ANY (ARRAY(SELECT tag_map."ItemId" FROM u tag_map)))))"#
+)]
+#[case(
+    r#"SELECT 1 FROM t WHERE t."Id" NOT IN (SELECT u."ItemId" FROM u)"#,
+    r#"SELECT 1 FROM t WHERE t."Id" NOT IN (SELECT u."ItemId" FROM u)"#
+)]
 // As before the rule: without an `ON`, without an alias, and a join SQLite's text does
 // not pin.
 #[case(
