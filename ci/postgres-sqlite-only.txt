@@ -118,6 +118,7 @@ ferrofin-core item_persistence_service::tests::the_library_read_seeks_by_top_par
 ferrofin-core item_persistence_service::tests::the_parent_ancestor_writes_walk_the_chain_once  # query plan
 ferrofin-core item_persistence_service::tests::the_path_scoped_reads_seek_by_path  # query plan
 ferrofin-core item_repository::by_name_count_tests::tagged_series_statement_walks_series_then_their_map_rows  # query plan
+ferrofin-core item_repository::few_items_tests::a_scopes_few_items_are_reached_by_id  # query plan
 ferrofin-core item_repository::folder_sql_order_tests::reading_only_the_ids_keeps_the_full_row_plan  # query plan
 ferrofin-core item_repository::query_filter_facet_tests::genres_and_tags_statement_walks_items_then_map_then_values  # query plan
 ferrofin-core item_repository::tests::an_audio_walk_below_a_descendant_seed_reads_the_set_once  # query plan

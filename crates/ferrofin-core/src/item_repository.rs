@@ -19608,6 +19608,10 @@ mod played_state_tests;
 mod is_airing_tests;
 
 #[cfg(test)]
+#[path = "item_repository/few_items_tests.rs"]
+mod few_items_tests;
+
+#[cfg(test)]
 #[path = "item_repository/ancestor_plan_tests.rs"]
 mod ancestor_plan_tests;
 

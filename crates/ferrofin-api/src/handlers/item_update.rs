@@ -726,6 +726,7 @@ async fn recursive_children(
         .get_item_list(&InternalItemsQuery {
             ancestor_ids: vec![folder],
             recursive: true,
+            drive_from_parent_subtree: true,
             ..InternalItemsQuery::default()
         })
         .await?;
@@ -844,6 +845,7 @@ async fn season_episodes_of(
             ancestor_ids: vec![season],
             include_item_types: vec![BaseItemKind::Episode],
             recursive: true,
+            drive_from_parent_subtree: true,
             ..InternalItemsQuery::default()
         })
         .await?)
