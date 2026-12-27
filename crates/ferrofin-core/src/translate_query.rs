@@ -1828,18 +1828,25 @@ fn append_predicates_with(
 /// closure roots (two `AncestorIds` levels) and the link roots' linked
 /// children. The browse ([`append_linked_descendant_predicate`]) and the Next
 /// Up keys statement (`next_up_service::next_up_series_keys_sql`) share it.
+///
+/// `CROSS JOIN … INDEXED BY` is a plan pin, and both parts of it are needed: on
+/// PostgreSQL it becomes one lookup for each folder. As a plain join, a plan made
+/// for no particular folders reads all of `AncestorIds`. SQLite looks each folder
+/// up either way.
 pub(crate) const LINKED_DESCENDANT_IDS: [&str; 3] = [
     r#"WITH
         closure_roots("Id") AS (SELECT value FROM json_each("#,
     r#")), link_roots("Id") AS (SELECT value FROM json_each("#,
     r#")), closure_direct("Id") AS (
-            SELECT a."ItemId" FROM "AncestorIds" a
-            JOIN closure_roots root ON root."Id" = a."ParentItemId"
+            SELECT a."ItemId" FROM closure_roots root
+            CROSS JOIN "AncestorIds" a INDEXED BY "IX_AncestorIds_ParentItemId"
+            ON a."ParentItemId" = root."Id"
         ), all_descendants("Id") AS (
             SELECT "Id" FROM closure_direct
             UNION
-            SELECT a."ItemId" FROM "AncestorIds" a
-            JOIN closure_direct d ON d."Id" = a."ParentItemId"
+            SELECT a."ItemId" FROM closure_direct d
+            CROSS JOIN "AncestorIds" a INDEXED BY "IX_AncestorIds_ParentItemId"
+            ON a."ParentItemId" = d."Id"
             UNION
             SELECT link."ChildId" FROM "LinkedChildren" link
             JOIN link_roots root ON root."Id" = link."ParentId"
@@ -3328,6 +3335,10 @@ fn push_in_progress_ids(qb: &mut QueryBuilder<'_>, uid: &str, history: History) 
 /// parent of every leaf, where `DISTINCT` drops a duplicate as it is read
 /// (for a 4,889-row history the statement takes 2.6 ms with `UNION`, 2.2 with
 /// `DISTINCT`).
+///
+/// `INDEXED BY` on the played leaves is a plan pin: with the `CROSS JOIN` it becomes one
+/// lookup for each leaf on PostgreSQL, which otherwise reads all of `AncestorIds` for a
+/// long history. The leaves in progress are few, and it looks those up by itself.
 fn push_resume_candidates(qb: &mut QueryBuilder<'_>, uid: &str, history: History) {
     qb.push(r#"(SELECT DISTINCT "ItemId" FROM (SELECT ip."ItemId" FROM "#);
     push_in_progress_ids(qb, uid, history);
@@ -3335,7 +3346,10 @@ fn push_resume_candidates(qb: &mut QueryBuilder<'_>, uid: &str, history: History
     push_in_progress_ids(qb, uid, history);
     qb.push(r#" ip CROSS JOIN "AncestorIds" a ON a."ItemId" = ip."ItemId" UNION ALL SELECT a."ParentItemId" FROM "#);
     push_played_leaf_ids(qb, uid, history);
-    qb.push(r#" pl CROSS JOIN "AncestorIds" a ON a."ItemId" = pl."ItemId") listed)"#);
+    qb.push(
+        r#" pl CROSS JOIN "AncestorIds" a INDEXED BY "sqlite_autoindex_AncestorIds_1"
+        ON a."ItemId" = pl."ItemId") listed)"#,
+    );
 }
 
 /// `DescendantQueryHelper.IsCountableLeaf` (v12 `DescendantQueryHelper.cs:21-22`):
