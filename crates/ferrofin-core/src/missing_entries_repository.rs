@@ -18,6 +18,7 @@ use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_traits::error::ServiceError;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use unicode_normalization::UnicodeNormalization as _;
 use uuid::Uuid;
 
@@ -69,7 +70,8 @@ pub(crate) fn place(after: Option<i64>, members: &[Member]) -> usize {
 }
 
 /// `playlist`'s missing entries in the order of their places, and its members;
-/// `None` when it has no missing entry.
+/// `None` when it has no missing entry. One that does not read is left out, and
+/// gone once the entries are stored again.
 ///
 /// # Errors
 /// Returns [`ServiceError`] if a query fails.
@@ -81,10 +83,23 @@ pub(crate) async fn read_in(
     if !any(data.as_deref()) {
         return Ok(None);
     }
-    let entries = parse_data(data.as_deref()).remove(KEY);
+    let entries = match parse_data(data.as_deref()).remove(KEY) {
+        Some(Value::Array(entries)) => entries,
+        other => other.into_iter().collect(),
+    };
+    let stored = entries.len();
     let mut missing: Vec<MissingEntry> = entries
-        .and_then(|entries| serde_json::from_value(entries).ok())
-        .unwrap_or_default();
+        .into_iter()
+        .filter_map(|entry| serde_json::from_value(entry).ok())
+        .filter(|entry: &MissingEntry| entry.path.is_some() || entry.item_id.is_some())
+        .collect();
+    if missing.len() < stored {
+        tracing::warn!(
+            item_id = playlist,
+            skipped = stored - missing.len(),
+            "skipped entries of a playlist's file that were stored unreadable"
+        );
+    }
     missing.sort_by_key(|entry| entry.after);
     let members = members_in(conn, playlist).await?;
     drop_listed(&mut missing, &members);

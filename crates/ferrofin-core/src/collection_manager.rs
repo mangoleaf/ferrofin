@@ -2532,17 +2532,17 @@ async fn write_entries_in(
     item_data::mark_file_stale_in(conn, playlist_id).await
 }
 
-/// [`write_entries_in`]'s insert, one statement for the whole list, not one
-/// per entry (gl-1264): each entry is a `[ChildId, ChildType]` pair, and
-/// `json_each` yields them in order with the array index as `key`. An entry
-/// whose item row is gone (deleted or re-keyed after the caller resolved it)
-/// is skipped and the rest keep a dense `SortOrder`, as upstream's save skips a
-/// child missing from `BaseItems` (`ItemPersistenceService`'s
-/// `existingChildIds`, 12.4) where the foreign key would fail the write
-/// (gl-1858). The check runs in the writer's transaction, so no deletion
-/// lands between it and the insert. The cast is for PostgreSQL, whose
-/// `json_extract` gives text.
-const INSERT_ENTRIES_SQL: &str = r#"
+/// The insert of [`write_entries_in`] and of a scanned playlist's members, one
+/// statement for the whole list, not one per entry (gl-1264): each entry is a
+/// `[ChildId, ChildType]` pair, and `json_each` yields them in order with the
+/// array index as `key`. An entry whose item row is gone (deleted or re-keyed
+/// after the caller resolved it) is skipped and the rest keep a dense
+/// `SortOrder`, as upstream's save skips a child missing from `BaseItems`
+/// (`ItemPersistenceService`'s `existingChildIds`, 12.4) where the foreign key
+/// would fail the write (gl-1858). The check runs in the writer's transaction,
+/// so no deletion lands between it and the insert. The cast is for PostgreSQL,
+/// whose `json_extract` gives text.
+pub(crate) const INSERT_ENTRIES_SQL: &str = r#"
     INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
     SELECT ?1, ROW_NUMBER() OVER (ORDER BY "key") - 1,
            json_extract("value", '$[0]'), CAST(json_extract("value", '$[1]') AS BIGINT)

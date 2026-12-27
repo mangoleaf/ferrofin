@@ -8175,8 +8175,20 @@ impl LibraryScanner {
                         target_failure.get_or_insert(err);
                     }
                 }
-            } else if is_playlist(item) && !locked && !run.cancel.is_cancelled() {
-                match Box::pin(self.add_missing_entries(item, stored.row(), key_folders)).await {
+            } else if is_playlist(item)
+                && !reads_playlist
+                && !locked
+                && !run.cancel.is_cancelled()
+                // Below `Default` a refresh may leave a changed file unread.
+                && matches!(
+                    request.options.metadata_refresh_mode,
+                    MetadataRefreshMode::Default | MetadataRefreshMode::FullRefresh
+                )
+            {
+                let stored = stored.row();
+                match Box::pin(self.add_missing_entries(item, stored, key_folders, refresh.now))
+                    .await
+                {
                     // Its members changed; a saved row is announced below.
                     Ok(true) if announce && !matches!(saved, ItemSaved::Saved) => {
                         items_updated.push(item);

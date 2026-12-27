@@ -1117,8 +1117,8 @@ pub trait ItemPersistenceService: Send + Sync {
     /// Makes members of the
     /// [`missing_playlist_entries`](Self::missing_playlist_entries) that name
     /// a stored item by now, each in its place: those among `found`, an entry
-    /// beside the path to look it up by. Returns
-    /// whether the playlist got any.
+    /// beside the path to look it up by. Returns whether the playlist got any;
+    /// it is then saved as of `saved`, unless it was saved since.
     ///
     /// The default is a no-op (for stub/fake services).
     ///
@@ -1129,8 +1129,9 @@ pub trait ItemPersistenceService: Send + Sync {
         &self,
         playlist: Uuid,
         found: &[(PlaylistMember, Option<String>)],
+        saved: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool, ServiceError> {
-        let _ = (playlist, found);
+        let _ = (playlist, found, saved);
         Ok(false)
     }
 

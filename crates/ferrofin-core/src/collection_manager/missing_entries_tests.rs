@@ -15,8 +15,11 @@ use ferrofin_model::playlists::PlaylistUpdateRequest;
 use ferrofin_traits::collections::PlaylistManager as _;
 use ferrofin_traits::events::EventManager;
 use ferrofin_traits::persistence::ItemPersistenceService as _;
-use ferrofin_traits::providers::{MetadataRefreshOptions, ProviderManager as _};
+use ferrofin_traits::providers::{
+    MetadataRefreshMode, MetadataRefreshOptions, ProviderManager as _,
+};
 use rstest::rstest;
+use serde_json::json;
 use uuid::Uuid;
 
 use super::container_refresh_tests::{
@@ -24,10 +27,11 @@ use super::container_refresh_tests::{
 };
 use super::playlist_announcements_tests::Bus;
 use super::{FerrofinPlaylistManager, read_entries};
+use crate::item_data::parse_data;
 use crate::item_type_lookup::derive_item_id;
 use crate::library_changed_notifier::LibraryChangedNotifier;
 use crate::library_scan::LibraryScanner;
-use crate::test_support::fetch_item;
+use crate::test_support::{CapturedLogs, fetch_item};
 
 const M3U: &str = "Lists/Mix.m3u";
 const FOLDER: &str = "Mix [playlist]";
@@ -78,16 +82,24 @@ impl Mixes {
         path.to_string_lossy().into_owned()
     }
 
+    fn files(&self) -> [PathBuf; 2] {
+        [
+            self.music.join(M3U),
+            self.music.join(FOLDER).join("playlist.xml"),
+        ]
+    }
+
     /// Both playlists' files, naming `entries`.
     fn write(&self, entries: &[&str]) {
         let paths = || entries.iter().map(|track| self.path(track));
         let m3u: String = paths().map(|path| path + "\n").collect();
-        std::fs::write(self.music.join(M3U), m3u).expect("m3u");
+        let [m3u_file, xml_file] = self.files();
+        std::fs::write(m3u_file, m3u).expect("m3u");
         let items: String = paths()
             .map(|path| "<PlaylistItem><Path>".to_owned() + &path + "</Path></PlaylistItem>")
             .collect();
         let xml = format!("<Item><PlaylistItems>{items}</PlaylistItems></Item>");
-        std::fs::write(self.music.join(FOLDER).join("playlist.xml"), xml).expect("playlist.xml");
+        std::fs::write(xml_file, xml).expect("playlist.xml");
     }
 
     async fn add_library(&self, name: &str, kind: CollectionTypeOptions, path: &Path) {
@@ -399,8 +411,7 @@ async fn a_locked_playlist_stays_as_it_is() {
 async fn an_entry_that_never_becomes_an_item_costs_no_read_and_no_write() {
     let mixes = Mixes::new().await;
     mixes.later_arrives().await;
-    let files = [M3U.to_owned(), format!("{FOLDER}/playlist.xml")];
-    let files = files.map(|file| mixes.music.join(file));
+    let files = mixes.files();
     for file in &files {
         let date = std::fs::metadata(file).and_then(|file| file.modified());
         let text = std::fs::read_to_string(file).expect("read");
@@ -428,6 +439,130 @@ async fn an_entry_that_never_becomes_an_item_costs_no_read_and_no_write() {
         assert_eq!(mixes.members(playlist).await, ["Two"]);
         assert!(mixes.missing(playlist).await.is_empty(), "{playlist}");
     }
+}
+
+/// A refresh that may leave a changed file unread (one without modes, `POST
+/// /Items/{id}/Refresh`, reads none) adds nothing: the files, edited by hand,
+/// no longer name `Three`, and the next scan must still read `playlist.xml`.
+#[rstest]
+#[case(MetadataRefreshMode::None)]
+#[case(MetadataRefreshMode::ValidationOnly)]
+#[tokio::test]
+async fn an_edited_file_is_read_before_its_old_entries_join(#[case] mode: MetadataRefreshMode) {
+    let mixes = Mixes::new().await;
+    mixes.later_is_scanned_alone().await;
+    let ago = |minutes: u64| SystemTime::now() - Duration::from_secs(60 * minutes);
+    let id = mixes.playlist(FOLDER);
+    let persistence = &mixes.lab.persistence;
+    persistence
+        .stamp_date_last_refreshed(&[id], ago(60).into())
+        .await
+        .expect("stamp");
+    mixes.write(&["Four", "Two"]);
+    for file in mixes.files() {
+        redate(&file, ago(30));
+    }
+    let options = MetadataRefreshOptions {
+        metadata_refresh_mode: mode,
+        image_refresh_mode: mode,
+        ..MetadataRefreshOptions::default()
+    };
+    let refresh = bounded(mixes.scanner.scan_with(None, &options));
+    Box::pin(refresh).await.expect("refresh");
+    let three = "Three".to_owned();
+    for playlist in [M3U, FOLDER] {
+        let members = mixes.members(playlist).await;
+        assert!(!members.contains(&three), "{playlist}: {members:?}");
+    }
+
+    mixes.scan().await;
+    let members = mixes.members(FOLDER).await;
+    assert_eq!(members[..2], ["Four", "Two"]);
+    assert!(!members.contains(&three), "{members:?}");
+}
+
+/// A scan hands on the time it started: the playlist is saved as of before the
+/// tracks that scan stored.
+#[tokio::test]
+async fn a_scan_saves_the_playlist_as_of_its_start() {
+    let mixes = Mixes::new().await;
+    mixes.later_arrives().await;
+    let members = mixes.members(FOLDER).await;
+    assert_eq!(members, ["Three", "One", "Four", "Two"]);
+    let mut saved = Vec::new();
+    for item in [mixes.playlist(FOLDER), mixes.track("Three")] {
+        saved.push(fetch_item(&mixes.lab.db, item).await.date_last_saved);
+    }
+    assert!(saved[0].is_some() && saved[0] < saved[1], "{saved:?}");
+}
+
+/// The playlist is saved as of the scan's start, before the scan looked at its
+/// file, and never earlier than it was: a file changed during the scan is newer
+/// than that save, so the next scan reads it.
+#[rstest]
+#[case::saved_before(-1, 0)]
+#[case::saved_since(1, 1)]
+#[tokio::test]
+async fn joining_saves_the_playlist_as_of_the_scans_start(#[case] saved: i64, #[case] after: i64) {
+    let mixes = Mixes::new().await;
+    mixes.later_is_scanned_alone().await;
+    let id = mixes.playlist(FOLDER);
+    let start = chrono::DateTime::from_timestamp(1_800_000_000, 0).expect("date");
+    let hours = |hours| start + chrono::TimeDelta::hours(hours);
+    let persistence = &mixes.lab.persistence;
+    persistence
+        .stamp_date_last_refreshed(&[id], hours(saved))
+        .await
+        .expect("stamp");
+    let missing = persistence.missing_playlist_entries(id).await;
+    let found: Vec<_> = missing
+        .expect("read")
+        .into_iter()
+        .map(|(_, entry)| (entry.clone(), entry.path))
+        .collect();
+    let added = persistence
+        .add_missing_playlist_entries(id, &found, start)
+        .await;
+    assert!(added.expect("add"));
+    let row = fetch_item(&mixes.lab.db, id).await;
+    assert_eq!(row.date_last_saved, Some(hours(after)));
+}
+
+/// An entry stored in a form this version cannot read is lost alone, and the
+/// log says so once.
+#[tokio::test]
+async fn an_unreadable_entry_costs_no_other() {
+    let mixes = Mixes::new().await;
+    let id = mixes.playlist(FOLDER);
+    let row = fetch_item(&mixes.lab.db, id).await;
+    let key = "FerrofinMissingEntries";
+    let mut entries = parse_data(row.data.as_deref()).remove(key).expect("a key");
+    let list = entries.as_array_mut().expect("a list");
+    list.insert(1, json!({"Path": 7}));
+    list.push(json!({}));
+    let fields = serde_json::Map::from_iter([(key.to_owned(), entries)]);
+    let persistence = &mixes.lab.persistence;
+    persistence
+        .merge_data_fields(id, &fields)
+        .await
+        .expect("store");
+
+    let logs = CapturedLogs::default();
+    {
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        assert_eq!(mixes.missing(FOLDER).await, [0, 1, 1]);
+    }
+    let logged = logs.text();
+    assert_eq!(logged.matches("WARN").count(), 1, "{logged}");
+    assert!(logged.contains(&guid_to_db(id)), "{logged}");
+
+    mixes.remove(FOLDER, "One").await;
+    assert_eq!(mixes.listed().await, ["Three", "Gone", "Four", "Two"]);
 }
 
 /// A full refresh, a library's or the playlist's own, reads the files again

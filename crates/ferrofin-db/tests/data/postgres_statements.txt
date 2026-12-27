@@ -246,6 +246,8 @@ UPDATE "BaseItems" SET "PrimaryVersionId" = $1, "PresentationUniqueKey" = $2 WHE
 DELETE FROM "LinkedChildren" WHERE "ChildId" = $1 AND "ChildType" IN (2, 3)
 INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType") VALUES ($1, (SELECT COALESCE(MAX("SortOrder"), -1) + 1 FROM "LinkedChildren" WHERE "ParentId" = $1), $2, $3)
 INSERT INTO "FerrofinPlaylists" ("PlaylistId", "OwnerUserId", "OpenAccess") VALUES ($1, $2, TRUE) ON CONFLICT("PlaylistId") DO NOTHING
+UPDATE "BaseItems" SET "DateLastSaved" = $2 WHERE "Id" = $1
+UPDATE "BaseItems" SET "DateLastSaved" = $2 WHERE "Id" = $1 AND ("DateLastSaved" IS NULL OR "DateLastSaved" < $2)
 UPDATE "BaseItems" SET "SeriesPresentationUniqueKey" = $2 WHERE "SeriesId" = $1 AND "SeriesPresentationUniqueKey" IS DISTINCT FROM $2
 SELECT "ParentId" FROM "BaseItems" WHERE "Id" = $1
 UPDATE "BaseItems" SET "ParentId" = $2 WHERE "Id" = $1
@@ -276,7 +278,6 @@ UPDATE "BaseItems" SET "Path" = $2, "ParentId" = $3, "TopParentId" = $4, "DateCr
 UPDATE "BaseItems" SET "RunTimeTicks" = $2, "DateLastSaved" = $3 WHERE "Id" = $1 AND "RunTimeTicks" IS DISTINCT FROM $2
 UPDATE "BaseItems" SET "DateLastMediaAdded" = $2, "DateLastSaved" = $3 WHERE "Id" = $1 AND "DateLastMediaAdded" IS DISTINCT FROM $2
 UPDATE "BaseItems" SET "OfficialRating" = $2, "UnratedType" = coalesce($3, "UnratedType"), "InheritedParentalRatingValue" = $4, "InheritedParentalRatingSubValue" = $5, "DateLastSaved" = $6 WHERE "Id" = $1
-UPDATE "BaseItems" SET "DateLastSaved" = $2 WHERE "Id" = $1
 SELECT "Id" FROM "BaseItems" WHERE "Type" = $1 AND "DateLastRefreshed" IS NULL AND ("TopParentId" IS NULL OR "TopParentId" = '') ORDER BY "Id" NULLS FIRST
 SELECT "Id" FROM "BaseItems" WHERE "Type" = $1 AND "DateLastRefreshed" IS NULL ORDER BY "Id" NULLS FIRST
 SELECT b."Id" FROM "BaseItems" AS b WHERE b."Type" = $1 AND (b."TopParentId" IS NULL OR b."TopParentId" = '') AND b."CleanName" IS NOT NULL AND EXISTS (SELECT 1 FROM "BaseItems" AS f WHERE f."Type" = $1 AND f."CleanName" = b."CleanName" AND f."TopParentId" IS NOT NULL AND f."TopParentId" <> '') ORDER BY b."Id" NULLS FIRST
@@ -320,7 +321,7 @@ UPDATE "BaseItems" SET "PresentationUniqueKey" = $1 WHERE "PresentationUniqueKey
 UPDATE "BaseItems" SET "PrimaryVersionId" = $2, "PresentationUniqueKey" = $3 WHERE "Id" = $1
 SELECT "ChildId", "ChildType" FROM "LinkedChildren" WHERE "ParentId" = $1 ORDER BY "SortOrder" NULLS FIRST
 DELETE FROM "LinkedChildren" WHERE "ParentId" = $1
-INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType") VALUES ($1, $2, $3, $4)
+INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType") SELECT $1, ROW_NUMBER() OVER (ORDER BY "key" NULLS FIRST) - 1, ferrofin_json_extract("value", '$[0]'), CAST(ferrofin_json_extract("value", '$[1]') AS BIGINT) FROM ferrofin_json_each($2) WHERE EXISTS (SELECT 1 FROM "BaseItems" WHERE "Id" = ferrofin_json_extract("value", '$[0]'))
 SELECT "Id" FROM "BaseItems" WHERE "Path" = ANY ($1) ORDER BY "DateCreated" DESC NULLS LAST, "SortName" NULLS FIRST, "FerrofinSeq" NULLS FIRST LIMIT 1
 DELETE FROM "LinkedChildren" WHERE "ParentId" = $1 AND "ChildType" IN (2, 3)
 INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType") VALUES ($1, $2, $3, $4)

@@ -508,6 +508,10 @@ impl LibraryScanner {
     /// opened: most of what is still missing never becomes an item. A locked
     /// playlist is left as it is, as by the readers. Whether any was added.
     ///
+    /// The playlist is saved as of `scan_start`, before the scan looked at the
+    /// file: a change made to it since is newer than that, and read by the next
+    /// scan.
+    ///
     /// # Errors
     ///
     /// [`ServiceError::Backend`] on a storage failure.
@@ -516,6 +520,7 @@ impl LibraryScanner {
         item: &Planned,
         stored: Option<&BaseItemEntity>,
         folders: &[VirtualFolderInfo],
+        scan_start: DateTime<Utc>,
     ) -> Result<bool, ServiceError> {
         let Some(playlist) = item.entity.path.as_deref() else {
             return Ok(false);
@@ -568,7 +573,7 @@ impl LibraryScanner {
         }
         let _metadata = self.lock_playlist(item.id).await;
         self.persistence
-            .add_missing_playlist_entries(item.id, &found)
+            .add_missing_playlist_entries(item.id, &found, scan_start)
             .await
     }
 
