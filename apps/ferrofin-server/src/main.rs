@@ -39,5 +39,7 @@ async fn main() -> anyhow::Result<()> {
     if let Some(Command::ExportJellyfin(args)) = &cli.command {
         return ferrofin_server::export_cmd::run(&config, args).await;
     }
-    ferrofin_server::run_reloading(config, move || Config::load(cli.clone())).await
+    // Box the top-level server future onto the heap: it is large, and keeping
+    // it in the stack frame trips `clippy::large_futures` for this entry await.
+    Box::pin(ferrofin_server::run_reloading(config, move || Config::load(cli.clone()))).await
 }
