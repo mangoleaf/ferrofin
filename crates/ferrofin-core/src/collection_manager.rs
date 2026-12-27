@@ -75,6 +75,7 @@ use crate::collections_library::{CollectionsFolder, CollectionsLibrary};
 use crate::db_error::db_err;
 use crate::item_data;
 use crate::item_type_lookup::kind_from_type_name;
+use crate::missing_entries_repository as missing_entries;
 
 /// The manual [`LinkedChildType`](ferrofin_db::enums::LinkedChildType) discriminant
 /// (`0`) used to record a box-set/playlist member.
@@ -2045,7 +2046,9 @@ impl PlaylistManager for FerrofinPlaylistManager {
             .await?;
         }
         if let Some(entries) = &entries {
-            write_entries_in(&mut tx, &guid_to_db(request.id), entries).await?;
+            let id = guid_to_db(request.id);
+            missing_entries::forget_replaced_in(&mut tx, &id, entries).await?;
+            write_entries_in(&mut tx, &id, entries).await?;
             if !entries.is_empty() {
                 crate::item_persistence_service::stamp_playlist_in(
                     &mut tx,
@@ -2440,6 +2443,8 @@ mod container_scan_tests;
 #[cfg(test)]
 mod data_directory_tests;
 #[cfg(test)]
+mod missing_entries_tests;
+#[cfg(test)]
 mod playlist_announcements_tests;
 #[cfg(test)]
 mod remove_playlists_tests;
@@ -2487,13 +2492,15 @@ async fn write_entries(
 /// [`write_entries`] on a connection the caller holds, normally a writer
 /// transaction that commits more than the entries. A box set's membership
 /// changes write their rows through it too. An entry whose item row is gone
-/// is skipped ([`INSERT_ENTRIES_SQL`]). The container's file is out of date
-/// from then on ([`item_data::mark_file_stale_in`]).
+/// is skipped ([`INSERT_ENTRIES_SQL`]). The entries of a playlist's file that
+/// name nothing stored keep their places ([`missing_entries`]). The container's
+/// file is out of date from then on ([`item_data::mark_file_stale_in`]).
 async fn write_entries_in(
     conn: &mut sql::Conn<'_>,
     playlist_id: &str,
     entries: &[Entry],
 ) -> Result<(), ServiceError> {
+    let before = missing_entries::read_in(conn, playlist_id).await?;
     sql::query(r#"DELETE FROM "LinkedChildren" WHERE "ParentId" = ?1"#)
         .bind(playlist_id)
         .execute(&mut *conn)
@@ -2517,6 +2524,10 @@ async fn write_entries_in(
             skipped,
             "skipped linked children whose item no longer exists"
         );
+    }
+    if let Some((missing, old)) = before {
+        let old: Vec<(i64, &str)> = old.iter().map(|m| (m.0, m.1.as_str())).collect();
+        missing_entries::keep_in(conn, playlist_id, missing, &old).await?;
     }
     item_data::mark_file_stale_in(conn, playlist_id).await
 }

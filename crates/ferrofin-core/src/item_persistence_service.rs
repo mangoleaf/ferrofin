@@ -66,6 +66,7 @@ use ferrofin_model::data::BaseItemKind;
 use crate::db_error::db_err;
 use crate::item_repository::image_type_to_disc;
 use crate::item_type_lookup::{MUSIC_GENRE_TYPES, stored_type_name};
+use crate::missing_entries_repository::{self as missing_entries, MissingEntry};
 use crate::text_util::get_clean_value;
 use crate::translate_query::PLACEHOLDER_ID;
 
@@ -3501,20 +3502,27 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
                 Some(members) => {
                     let mut conn = self.db.pool().acquire().await.map_err(db_err)?;
                     let mut ids = Vec::with_capacity(members.len());
+                    let mut missing = Vec::new();
                     for member in members {
-                        if let Some(id) =
+                        let id = if member.not_found {
+                            None
+                        } else {
                             resolve_playlist_member(&mut conn, member, &self.virtual_paths)
                                 .await
                                 .map_err(db_err)?
-                        {
-                            ids.push(id);
+                        };
+                        match id {
+                            Some(id) => ids.push(id),
+                            // An `<ItemId>` that is no id names nothing.
+                            None if member.path.is_none() && member.item_id.is_none() => {}
+                            None => missing.push(MissingEntry {
+                                path: member.path.clone(),
+                                item_id: member.item_id,
+                                after: last_index(&ids),
+                            }),
                         }
                     }
-                    // `PlaylistItemsProvider` drops the entries it cannot
-                    // find, and with none left has no metadata: the stored
-                    // members stay as they are. A `playlist.xml` that reads
-                    // has metadata whatever its entries name.
-                    (!playlist.from_file || !ids.is_empty()).then_some(ids)
+                    Some((ids, missing))
                 }
                 None => None,
             };
@@ -3553,27 +3561,120 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
                 )
                 .await?;
             }
-            if let Some(ids) = resolved {
-                let written = write_scanned_members(&mut tx, &id, ids, playlist.replace)
-                    .await
-                    .map_err(db_err)?;
-                if let Some(count) = written {
-                    tracing::debug!(item_id = %playlist.id, members = count, "synced playlist members");
+            if let Some((ids, missing)) = resolved {
+                let named: Vec<String> = ids.iter().copied().map(guid_to_db).collect();
+                // `PlaylistItemsProvider` drops the entries it cannot find,
+                // and with none left has no metadata: the stored members stay
+                // as they are. A `playlist.xml` that reads has metadata
+                // whatever its entries name.
+                if !playlist.from_file || !ids.is_empty() {
+                    let written = write_scanned_members(&mut tx, &id, ids, playlist.replace)
+                        .await
+                        .map_err(db_err)?;
+                    if let Some(count) = written {
+                        tracing::debug!(item_id = %playlist.id, members = count, "synced playlist members");
+                    }
+                    // A reader with metadata makes the refresh a
+                    // `MetadataImport`, which upstream saves: the saved stamp
+                    // settles the `playlist.xml` change monitor
+                    // (`BaseXmlProvider.HasChanged` compares with it).
+                    stamp_saved_in(&mut tx, &id).await?;
                 }
-                // A reader with metadata makes the refresh a
-                // `MetadataImport`, which upstream saves: the saved stamp
-                // settles the `playlist.xml` change monitor
-                // (`BaseXmlProvider.HasChanged` compares with it).
-                sql::query(r#"UPDATE "BaseItems" SET "DateLastSaved" = ?2 WHERE "Id" = ?1"#)
-                    .bind(&id)
-                    .bind(datetime_to_db(chrono::Utc::now()))
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(db_err)?;
+                let named: Vec<(i64, &str)> = (0..).zip(named.iter().map(String::as_str)).collect();
+                missing_entries::keep_in(&mut tx, &id, missing, &named).await?;
             }
             tx.commit().await.map_err(db_err)?;
         }
         Ok(())
+    }
+
+    async fn missing_playlist_entries(
+        &self,
+        playlist: Uuid,
+    ) -> Result<Vec<(usize, PlaylistMember)>, ServiceError> {
+        let mut conn = self.db.pool().acquire().await.map_err(db_err)?;
+        let Some((missing, members)) =
+            missing_entries::read_in(&mut conn, &guid_to_db(playlist)).await?
+        else {
+            return Ok(Vec::new());
+        };
+        Ok(missing
+            .into_iter()
+            .map(|entry| {
+                let member = PlaylistMember {
+                    item_id: entry.item_id,
+                    path: entry.path,
+                    not_found: false,
+                };
+                (missing_entries::place(entry.after, &members), member)
+            })
+            .collect())
+    }
+
+    async fn add_missing_playlist_entries(
+        &self,
+        playlist: Uuid,
+        found: &[(PlaylistMember, Option<String>)],
+    ) -> Result<bool, ServiceError> {
+        // On a reader, as the entries of a file being read are.
+        let mut items = std::collections::HashMap::new();
+        {
+            let mut conn = self.db.pool().acquire().await.map_err(db_err)?;
+            for (entry, path) in found {
+                let member = PlaylistMember {
+                    path: path.clone(),
+                    ..entry.clone()
+                };
+                if let Some(item) = resolve_playlist_member(&mut conn, &member, &self.virtual_paths)
+                    .await
+                    .map_err(db_err)?
+                {
+                    items.insert((entry.path.as_deref(), entry.item_id), item);
+                }
+            }
+        }
+        if items.is_empty() {
+            return Ok(false);
+        }
+        let id = guid_to_db(playlist);
+        let _edits = self.playlist_entry_edits.lock().await;
+        let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
+        let Some((missing, members)) = missing_entries::read_in(&mut tx, &id).await? else {
+            return Ok(false);
+        };
+        let mut stored = members.iter().filter_map(|(_, child, kind, _)| {
+            Uuid::parse_str(child).ok().map(|child| (child, *kind))
+        });
+        let mut list: Vec<(Uuid, i32)> = Vec::with_capacity(members.len() + items.len());
+        let (mut taken, mut left) = (0, Vec::new());
+        for entry in missing {
+            let place = missing_entries::place(entry.after, &members);
+            list.extend(stored.by_ref().take(place - taken));
+            taken = place;
+            match items.get(&(entry.path.as_deref(), entry.item_id)) {
+                Some(item) => list.push((*item, 0)),
+                None => left.push(MissingEntry {
+                    after: last_index(&list),
+                    ..entry
+                }),
+            }
+        }
+        list.extend(stored);
+        // The entry was taken out of the list of missing ones meanwhile.
+        if list.len() == members.len() {
+            return Ok(false);
+        }
+        replace_members(&mut tx, &id, &list).await.map_err(db_err)?;
+        stamp_saved_in(&mut tx, &id).await?;
+        missing_entries::store_in(&mut tx, &id, &left).await?;
+        tx.commit().await.map_err(db_err)?;
+        tracing::debug!(
+            item_id = %playlist,
+            added = list.len() - members.len(),
+            missing = left.len(),
+            "added playlist entries whose items are stored now"
+        );
+        Ok(true)
     }
 
     async fn playlist_ownership(
@@ -6629,13 +6730,24 @@ async fn write_scanned_members(
     if ids == stored {
         return Ok(None);
     }
+    replace_members(conn, playlist, &ids).await?;
+    Ok(Some(ids.len()))
+}
+
+/// Replaces `playlist`'s members with `ids`, each beside its
+/// `LinkedChildType`.
+async fn replace_members(
+    conn: &mut sql::Conn<'_>,
+    playlist: &str,
+    ids: &[(Uuid, i32)],
+) -> Result<(), sqlx::Error> {
     sql::query(r#"DELETE FROM "LinkedChildren" WHERE "ParentId" = ?1"#)
         .bind(playlist)
         .execute(&mut *conn)
         .await?;
     // Dense positions, repeats kept: the key is `(ParentId, SortOrder)`, and
     // a playlist that lists a track twice plays it twice.
-    for (order, (id, kind)) in (0_i64..).zip(&ids) {
+    for (order, (id, kind)) in (0_i64..).zip(ids) {
         sql::query(
             r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
                VALUES (?1, ?2, ?3, ?4)"#,
@@ -6647,7 +6759,23 @@ async fn write_scanned_members(
         .execute(&mut *conn)
         .await?;
     }
-    Ok(Some(ids.len()))
+    Ok(())
+}
+
+/// The position of the last of `list`; `None` when it is empty.
+fn last_index<T>(list: &[T]) -> Option<i64> {
+    i64::try_from(list.len().checked_sub(1)?).ok()
+}
+
+/// Stamps the item's `DateLastSaved` with now.
+async fn stamp_saved_in(conn: &mut sql::Conn<'_>, id: &str) -> Result<(), ServiceError> {
+    sql::query(r#"UPDATE "BaseItems" SET "DateLastSaved" = ?2 WHERE "Id" = ?1"#)
+        .bind(id)
+        .bind(datetime_to_db(chrono::Utc::now()))
+        .execute(conn)
+        .await
+        .map_err(db_err)?;
+    Ok(())
 }
 
 /// The stored item a playlist entry names: the item at its path —
