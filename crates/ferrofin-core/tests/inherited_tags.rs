@@ -5,7 +5,7 @@
 //! that the ancestor arm is one uncorrelated set (`ItemsBelowTaggedAncestor`)
 //! rather than a per-row correlated subquery.
 //!
-//! The fixture and every `[Fact]` are upstream's
+//! The fixture and every test but the last are upstream's
 //! `BaseItemRepositoryInheritedTagTests` (v12.2), with the C# expectations as
 //! the oracle.
 
@@ -216,4 +216,36 @@ async fn exclude_inherited_tags_with_an_unused_tag_keeps_everything() {
         })
         .await;
     assert_eq!(ids.len(), 9);
+}
+
+#[tokio::test]
+async fn a_blocked_tag_wins_over_an_allowed_one() {
+    let f = fixture().await;
+    let persist = FerrofinItemPersistenceService::new(f.db.clone());
+    // Only `TopParentId` says which library these two are in.
+    let (allowed, blocked) = (Uuid::new_v4(), Uuid::new_v4());
+    let within = |library, id| BaseItemEntity {
+        top_parent_id: Some(guid_to_db(library)),
+        ..item(id, BaseItemKind::Episode, "Episode of a library", None)
+    };
+    persist
+        .save_items(&[within(f.library, allowed), within(f.other_library, blocked)])
+        .await
+        .expect("save items");
+    for id in [f.library, blocked] {
+        let family = [(i32::from(ItemValueType::Tags), "Family".to_owned())];
+        persist.save_item_values(id, &family).await.expect("tag");
+    }
+    let ids = f
+        .ids(InternalItemsQuery {
+            exclude_inherited_tags: vec![TAG.into()],
+            include_inherited_tags: vec!["Family".into()],
+            ..Default::default()
+        })
+        .await;
+    // The allowed library reaches the tagged series and season too, but they are blocked.
+    assert_eq!(
+        ids,
+        BTreeSet::from([f.library, f.untagged_series, f.untagged_episode, allowed])
+    );
 }

@@ -8,7 +8,7 @@ use std::ops::Range;
 
 use super::arrays::{Param, arrays, listed_ids, to_any};
 use super::names;
-use super::pages::{array_of_ids, columns_beside_min, first_of_each_arm, joined_pages};
+use super::pages::{array_of_ids, columns_beside_min, first_of_each_arm, joined_pages, tagged_ids};
 use super::recursive::recursive_queries;
 use super::statement::{Comparison, Operator, Source, Statement};
 use super::token::Kind;
@@ -51,6 +51,7 @@ pub(super) fn apply(statement: &mut Statement<'_>, as_arrays: bool) -> Result<Ve
             Operator::In => {
                 empty_list(statement, comparison);
                 array_of_ids(statement, comparison);
+                tagged_ids(statement, comparison);
             }
             Operator::InTable => {
                 statement.wrap(comparison.right.clone(), "(SELECT * FROM ", ")");
