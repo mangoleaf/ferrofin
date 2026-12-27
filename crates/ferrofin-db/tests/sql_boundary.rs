@@ -635,7 +635,7 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
     ),
     (
         "apps/ferrofin-server/tests/database_pools.rs",
-        1,
+        2,
         "the pools the server's own `open_database` makes",
     ),
     (

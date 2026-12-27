@@ -8175,6 +8175,30 @@ impl LibraryScanner {
                         target_failure.get_or_insert(err);
                     }
                 }
+            } else if is_playlist(item)
+                && !reads_playlist
+                && !locked
+                && !run.cancel.is_cancelled()
+                // Below `Default` a refresh may leave a changed file unread.
+                && matches!(
+                    request.options.metadata_refresh_mode,
+                    MetadataRefreshMode::Default | MetadataRefreshMode::FullRefresh
+                )
+            {
+                let stored = stored.row();
+                match Box::pin(self.add_missing_entries(item, stored, key_folders, refresh.now))
+                    .await
+                {
+                    // Its members changed; a saved row is announced below.
+                    Ok(true) if announce && !matches!(saved, ItemSaved::Saved) => {
+                        items_updated.push(item);
+                    }
+                    Ok(_) => {}
+                    // Still missing, so the next scan looks them up again.
+                    Err(err) => {
+                        tracing::warn!(%err, item_id = %item.id, "could not add a playlist's missing entries");
+                    }
+                }
             }
             // The draw writes the stamp the walk left it: an album's music
             // pass hands on its own. An item edited since keeps the edit's.

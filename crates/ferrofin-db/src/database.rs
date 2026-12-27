@@ -172,6 +172,32 @@ pub(crate) struct SqliteParts {
     _mem_keeper: Option<Arc<tokio::sync::Mutex<sqlx::sqlite::SqliteConnection>>>,
 }
 
+/// What an operator may tune on SQLite, in the units of its settings. PostgreSQL
+/// has neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SqliteTuning {
+    /// The size, in MiB, a longer write-ahead log is cut back to when it starts
+    /// over (`PRAGMA journal_size_limit`). It does not stop the log from growing:
+    /// the log starts over only at a commit that finds all of it checkpointed and
+    /// no longer read.
+    pub journal_size_limit_mib: u32,
+    /// How many seconds a statement waits for a lock another connection or
+    /// program holds before it fails with `SQLITE_BUSY`.
+    pub busy_timeout_secs: u32,
+}
+
+impl Default for SqliteTuning {
+    /// Jellyfin's `journal_size_limit`, 128 MiB, and 30 seconds (owner decisions,
+    /// gl-297). At 5 seconds a vacuum outlasted the wait and failed every request
+    /// in flight, a playback's among them.
+    fn default() -> Self {
+        Self {
+            journal_size_limit_mib: 128,
+            busy_timeout_secs: 30,
+        }
+    }
+}
+
 /// Per-process counter for the unique in-memory database names
 /// [`Database::connect_in_memory`] builds.
 static IN_MEMORY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -234,24 +260,28 @@ impl Database {
     }
 
     /// [`Database::connect_tuned`] with the default statement cache
-    /// ([`DEFAULT_STATEMENT_CACHE_CAPACITY`]).
+    /// ([`DEFAULT_STATEMENT_CACHE_CAPACITY`]) and [`SqliteTuning`].
     ///
     /// # Errors
     /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the URL is invalid or
     /// the pool cannot be opened.
     pub async fn connect_sized(url: &str, pool_size: Option<u32>) -> Result<Self> {
-        Self::connect_tuned(url, pool_size, None).await
+        Self::connect_tuned(url, pool_size, None, SqliteTuning::default()).await
     }
 
-    /// [`Database::connect`] with an explicit pool size and statement cache.
+    /// [`Database::connect`] with an explicit pool size, statement cache and
+    /// [`SqliteTuning`], which every connection gets: a reader, the writer, the
+    /// migrations', the snapshots' and the checkpoints'.
     ///
     /// `pool_size` `Some(n)` pins the pool at exactly `n` connections; `None`
     /// uses the sizing formula (`default_pool_size`). `statement_cache` is
     /// how many prepared statements each connection keeps, reader and writer
     /// pools alike; `None` keeps [`DEFAULT_STATEMENT_CACHE_CAPACITY`]. The
     /// composition root resolves its config layers (`FERROFIN_DB_POOL` /
-    /// `db_pool`, `FERROFIN_DB_STATEMENT_CACHE` / `db_statement_cache`) into
-    /// these parameters — this crate does not read the environment.
+    /// `db_pool`, `FERROFIN_DB_STATEMENT_CACHE` / `db_statement_cache`,
+    /// `FERROFIN_DB_JOURNAL_SIZE_LIMIT_MIB` / `db_journal_size_limit_mib`,
+    /// `FERROFIN_DB_BUSY_TIMEOUT_SECS` / `db_busy_timeout_secs`) into these
+    /// parameters — this crate does not read the environment.
     ///
     /// # Errors
     /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the URL is invalid or
@@ -260,34 +290,37 @@ impl Database {
         url: &str,
         pool_size: Option<u32>,
         statement_cache: Option<u32>,
+        tuning: SqliteTuning,
     ) -> Result<Self> {
-        // Readers keep the full 30s busy timeout: WAL readers normally never
-        // block on the writer, but VACUUM / wal_checkpoint(TRUNCATE) take
+        // Readers wait as long as the writer: WAL readers normally never
+        // block on it, but VACUUM / wal_checkpoint(TRUNCATE) take
         // EXCLUSIVE locks — a 5s reader timeout turned a long vacuum into hard
         // SQLITE_BUSY failures for every in-flight request (a real
         // mid-playback black-screen). The maintenance task now also skips the
         // vacuum during playback; the long timeout is the second seatbelt.
         init_sqlite();
-        let read_options = SqliteConnectOptions::from_str(url)?
+        // Every connection below is opened with these.
+        let options = SqliteConnectOptions::from_str(url)?
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
-            .busy_timeout(std::time::Duration::from_secs(30))
+            .busy_timeout(std::time::Duration::from_secs(
+                tuning.busy_timeout_secs.into(),
+            ))
             .pragma("mmap_size", MMAP_SIZE_BYTES.to_string())
+            .pragma(
+                "journal_size_limit",
+                (u64::from(tuning.journal_size_limit_mib) * 1024 * 1024).to_string(),
+            )
             .foreign_keys(true)
             .statement_cache_capacity(statement_cache_capacity(statement_cache));
         // Linux: a commit no longer makes every other connection unmap the
         // database (`sqlite_mapping`).
         #[cfg(target_os = "linux")]
-        let read_options = match crate::sqlite_mapping::vfs_name() {
-            Some(vfs) => read_options.vfs(vfs),
-            None => read_options,
+        let options = match crate::sqlite_mapping::vfs_name() {
+            Some(vfs) => options.vfs(vfs),
+            None => options,
         };
-        // The writer, the snapshot pool and the migration connection below
-        // inherit the read options, statement cache included.
-        let write_options = read_options
-            .clone()
-            .busy_timeout(std::time::Duration::from_secs(30));
         let file_path = url
             .strip_prefix("sqlite://")
             .or_else(|| url.strip_prefix("sqlite:"))
@@ -314,7 +347,7 @@ impl Database {
         //     [`foreign_key_check`] for why it runs on EVERY boot.
         if let Some(path) = &file_path {
             use sqlx::ConnectOptions;
-            let mut conn = write_options.clone().foreign_keys(false).connect().await?;
+            let mut conn = options.clone().foreign_keys(false).connect().await?;
             crate::normalized_usernames::preflight(&mut conn).await?;
             adopt_jellyfin_database(&mut conn, path).await?;
             let snapshot = backup_before_migrations(&mut conn, path).await?;
@@ -342,7 +375,7 @@ impl Database {
                 discard_snapshot(&snapshot);
             }
         }
-        Self::connect_with(read_options, write_options, pool_size, file_path).await
+        Self::connect_with(options, pool_size, file_path).await
     }
 
     /// Connects to the PostgreSQL database `settings` name, once it is checked
@@ -459,18 +492,17 @@ impl Database {
     /// its own dedicated OS thread (libsqlite3 is synchronous C), so the
     /// reader pool size is the concurrent-read thread count.
     async fn connect_with(
-        read_options: SqliteConnectOptions,
-        write_options: SqliteConnectOptions,
+        options: SqliteConnectOptions,
         pool_size: Option<u32>,
         file_path: Option<std::path::PathBuf>,
     ) -> Result<Self> {
         let max_connections = pool_size.unwrap_or_else(default_pool_size);
         let snapshotter = SqlitePoolOptions::new()
             .max_connections(1)
-            .connect_lazy_with(read_options.clone());
+            .connect_lazy_with(options.clone());
         let checkpointer = SqlitePoolOptions::new()
             .max_connections(1)
-            .connect_lazy_with(read_options.clone());
+            .connect_lazy_with(options.clone());
         let checkpoints = Arc::new(crate::wal_checkpoints::WalCheckpoints::default());
         let pool = SqlitePoolOptions::new()
             .max_connections(max_connections)
@@ -479,11 +511,11 @@ impl Database {
             // ping only costs every statement a round trip to that thread. The
             // pool still pings a connection when it comes back.
             .test_before_acquire(false)
-            .connect_with(read_options)
+            .connect_with(options.clone())
             .await?;
         let writer_holds = Arc::new(crate::writer_holds::WriterHolds::default());
         let writer = writer_pool_options(&checkpoints, &writer_holds)
-            .connect_with(write_options)
+            .connect_with(options)
             .await?;
         tokio::spawn(tracing::Instrument::instrument(
             crate::wal_checkpoints::run(checkpointer.clone(), Arc::clone(&checkpoints)),
@@ -3641,6 +3673,45 @@ pub(crate) mod tests {
             "a no-op open must leave the count untouched"
         );
         sqlx::Connection::close(migrated).await.expect("close");
+    }
+
+    /// Every connection gets the SQLite tuning: the log's limit counts on the
+    /// one whose commit starts the log over, which any of them can be, and each
+    /// waits for a lock on its own.
+    #[tokio::test]
+    async fn every_pool_gets_the_sqlite_tuning() {
+        let small = SqliteTuning {
+            journal_size_limit_mib: 16,
+            busy_timeout_secs: 5,
+        };
+        for (tuning, limit, wait) in [
+            (SqliteTuning::default(), 134_217_728, 30_000),
+            (small, 16_777_216, 5_000),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let url = format!("sqlite://{}", dir.path().join("tuned.db").display());
+            let db = Database::connect_tuned(&url, Some(1), None, tuning)
+                .await
+                .expect("connect");
+            let parts = db.backend.sqlite().expect("SQLite");
+            for (name, pool) in [
+                ("reader", db.sqlite_pool().expect("SQLite")),
+                ("writer", db.sqlite_writer().expect("SQLite")),
+                ("snapshots", &parts.snapshotter),
+                ("checkpoints", &parts.checkpointer),
+            ] {
+                let in_force: i64 = sqlx::query_scalar("PRAGMA journal_size_limit")
+                    .fetch_one(pool)
+                    .await
+                    .expect("read journal_size_limit");
+                assert_eq!(in_force, limit, "{name}: {tuning:?}");
+                let in_force: i64 = sqlx::query_scalar("PRAGMA busy_timeout")
+                    .fetch_one(pool)
+                    .await
+                    .expect("read busy_timeout");
+                assert_eq!(in_force, wait, "{name}: {tuning:?}");
+            }
+        }
     }
 
     /// The `mmap_size` ceiling must survive database growth without being

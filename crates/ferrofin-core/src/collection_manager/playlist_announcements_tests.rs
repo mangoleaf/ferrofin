@@ -27,7 +27,7 @@ use super::FerrofinPlaylistManager;
 
 /// Every `LibraryChanged` the notifier publishes with no audience wired.
 #[derive(Default)]
-struct Bus(Mutex<Vec<LibraryUpdateInfo>>);
+pub(super) struct Bus(pub(super) Mutex<Vec<LibraryUpdateInfo>>);
 
 #[async_trait::async_trait]
 impl EventManager for Bus {

@@ -226,6 +226,7 @@ mod media_segment_repository;
 pub mod media_source_manager;
 pub mod media_stream_repository;
 mod media_stream_selector;
+mod missing_entries_repository;
 pub mod mount_table;
 pub mod music_manager;
 pub mod named_configuration_files;

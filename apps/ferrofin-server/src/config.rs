@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 
 use clap::Parser;
 use ferrofin_core::user_manager::LoginBackoffSettings;
+use ferrofin_db::SqliteTuning;
 use ferrofin_drawing::ImageLimits;
 use ferrofin_mediaencoding::encoder::media_encoder::{
     ANALYZE_DURATION_RANGE, DEFAULT_ANALYZE_DURATION, DEFAULT_PROBE_SIZE, FfmpegCount,
@@ -223,6 +224,10 @@ struct FileConfig {
     admin_password: Option<String>,
     db_pool: Option<DbPoolFileValue>,
     db_statement_cache: Option<u32>,
+    /// This and the next are read as text for the same reason as
+    /// `tvdb_cache_hours`: a `-1` would stop the start ([`resolve_or_default`]).
+    db_journal_size_limit_mib: Option<String>,
+    db_busy_timeout_secs: Option<String>,
     db_statistics_after_items: Option<u32>,
     item_values_write_chunk: Option<u32>,
     enable_metrics: Option<bool>,
@@ -693,6 +698,21 @@ pub struct Config {
     /// `FERROFIN_DB_STATEMENT_CACHE` env > `db_statement_cache` in
     /// `config.toml` > default; must be within [`STATEMENT_CACHE_RANGE`].
     pub db_statement_cache: Option<u32>,
+
+    /// The size, in MiB, SQLite's write-ahead log is cut back to when it starts
+    /// over after growing past it ([`SqliteTuning`], whose default applies).
+    /// PostgreSQL has no use for it. Resolved
+    /// `FERROFIN_DB_JOURNAL_SIZE_LIMIT_MIB` env > `db_journal_size_limit_mib` in
+    /// `config.toml` > default; a value outside
+    /// [`DB_JOURNAL_SIZE_LIMIT_MIB_RANGE`] warns and is the default.
+    pub db_journal_size_limit_mib: u32,
+
+    /// How many seconds a SQLite statement waits for a lock another connection or
+    /// program holds before it fails ([`SqliteTuning`], whose default applies).
+    /// PostgreSQL has no use for it. Resolved `FERROFIN_DB_BUSY_TIMEOUT_SECS`
+    /// env > `db_busy_timeout_secs` in `config.toml` > default; a value outside
+    /// [`DB_BUSY_TIMEOUT_SECS_RANGE`] warns and is the default.
+    pub db_busy_timeout_secs: u32,
 
     /// How many items new to a library a scan stores before it has PostgreSQL
     /// gather statistics on all of Ferrofin's tables. A library that gets fewer in
@@ -1349,6 +1369,25 @@ impl Config {
 
         let db_pool = resolve_db_pool(env, file.db_pool)?;
         let db_statement_cache = resolve_statement_cache(env, file.db_statement_cache)?;
+        let sqlite = SqliteTuning::default();
+        let db_journal_size_limit_mib = resolve_or_default(
+            env,
+            "FERROFIN_DB_JOURNAL_SIZE_LIMIT_MIB",
+            "db_journal_size_limit_mib",
+            file.db_journal_size_limit_mib,
+            sqlite.journal_size_limit_mib,
+            DB_JOURNAL_SIZE_LIMIT_MIB_RANGE,
+            "MiB",
+        );
+        let db_busy_timeout_secs = resolve_or_default(
+            env,
+            "FERROFIN_DB_BUSY_TIMEOUT_SECS",
+            "db_busy_timeout_secs",
+            file.db_busy_timeout_secs,
+            sqlite.busy_timeout_secs,
+            DB_BUSY_TIMEOUT_SECS_RANGE,
+            "seconds",
+        );
         let db_statistics_after_items = resolve_clamped(
             env,
             "FERROFIN_DB_STATISTICS_AFTER_ITEMS",
@@ -1452,6 +1491,8 @@ impl Config {
             database,
             db_pool,
             db_statement_cache,
+            db_journal_size_limit_mib,
+            db_busy_timeout_secs,
             db_statistics_after_items,
             item_values_write_chunk,
             enable_metrics: parse_bool_var(env, "FERROFIN_ENABLE_METRICS").or(file.enable_metrics),
@@ -1956,6 +1997,8 @@ impl Config {
             database: DatabaseSettings::default(),
             db_pool: None,
             db_statement_cache: None,
+            db_journal_size_limit_mib: SqliteTuning::default().journal_size_limit_mib,
+            db_busy_timeout_secs: SqliteTuning::default().busy_timeout_secs,
             db_statistics_after_items: ferrofin_core::library_scan::DEFAULT_STATISTICS_AFTER_ITEMS,
             item_values_write_chunk:
                 ferrofin_core::library_manager::DEFAULT_ITEM_VALUES_WRITE_CHUNK,
@@ -2070,8 +2113,17 @@ pub const PLAYBACK_METRICS_QUEUE_RANGE: RangeInclusive<u32> = 64..=65_536;
 /// The items whose `ItemValues` one writer transaction of a batched item save
 /// rewrites (`item_values_write_chunk`; owner decision, gl-1320): from 1, a
 /// transaction per item's links, to 5000, about 2.5 s of writer hold at the debug
-/// build's measured 0.5 ms per item, well inside the 30 s other writers wait.
+/// build's measured 0.5 ms per item, well inside the 30 s other writes wait for
+/// their turn.
 pub const ITEM_VALUES_WRITE_CHUNK_RANGE: RangeInclusive<u32> = 1..=5_000;
+
+/// The MiB SQLite's write-ahead log is cut back to when it starts over
+/// (`db_journal_size_limit_mib`; owner decision, gl-297).
+pub const DB_JOURNAL_SIZE_LIMIT_MIB_RANGE: RangeInclusive<u32> = 16..=1_024;
+
+/// The seconds a SQLite statement waits for another's lock
+/// (`db_busy_timeout_secs`; owner decision, gl-297).
+pub const DB_BUSY_TIMEOUT_SECS_RANGE: RangeInclusive<u32> = 5..=120;
 
 /// The items new to a library that a scan stores before PostgreSQL gathers
 /// statistics (`db_statistics_after_items`; owner decision, gl-2320): with much fewer
@@ -2155,6 +2207,37 @@ where
 {
     let value = parse_var(env, env_key).or(file).unwrap_or(default);
     clamp_with_warning(env, env_key, file_key, value, &range, unit)
+}
+
+/// Resolves a SQLite setting: `env_key` when it parses, else `file`, else
+/// `default`. Unlike [`resolve_clamped`], a value outside `range` is `default`,
+/// not the nearest bound, and so is any other number, boolean or text in the
+/// file, each with a warning: none stops a boot (owner decision, gl-297).
+fn resolve_or_default(
+    env: &dyn Env,
+    env_key: &str,
+    file_key: &str,
+    file: Option<String>,
+    default: u32,
+    range: RangeInclusive<u32>,
+    unit: &str,
+) -> u32 {
+    let variable = parse_var::<u32>(env, env_key).map(|value| value.to_string());
+    let Some(raw) = variable.or(file) else {
+        return default;
+    };
+    match raw.trim().parse() {
+        Ok(value) if range.contains(&value) => value,
+        _ => {
+            env.warn(format!(
+                "{env_key} / {file_key} `{raw}` is not a whole number of {unit} from {} to {}; \
+                 using the default, {default}",
+                range.start(),
+                range.end()
+            ));
+            default
+        }
+    }
 }
 
 /// Resolves an ffmpeg input-analysis value in ffmpeg's syntax
@@ -4319,6 +4402,79 @@ mod tests {
         assert!(cfg.load_warnings.is_empty(), "{:?}", cfg.load_warnings);
     }
 
+    /// gl-297: the SQLite settings have Jellyfin's log limit and today's wait as
+    /// defaults, the file sets others, the variable beats the file, and a value
+    /// outside the range is the default, not the nearest bound, with a warning
+    /// naming the setting.
+    #[rstest::rstest]
+    #[case::log_limit(
+        "FERROFIN_DB_JOURNAL_SIZE_LIMIT_MIB",
+        "db_journal_size_limit_mib",
+        |c: &Config| c.db_journal_size_limit_mib,
+        128,
+        16,
+        1_024
+    )]
+    #[case::lock_wait(
+        "FERROFIN_DB_BUSY_TIMEOUT_SECS",
+        "db_busy_timeout_secs",
+        |c: &Config| c.db_busy_timeout_secs,
+        30,
+        5,
+        120
+    )]
+    fn a_sqlite_setting_outside_its_range_is_the_default(
+        #[case] var: &str,
+        #[case] key: &str,
+        #[case] in_use: fn(&Config) -> u32,
+        #[case] default: u32,
+        #[case] min: u32,
+        #[case] max: u32,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let load = |file: Option<&str>, variable: Option<&str>| {
+            let line = file.map(|value| format!("{key} = {value}\n"));
+            std::fs::write(&path, line.unwrap_or_default()).unwrap();
+            let cli = Cli {
+                config_file: Some(path.clone()),
+                ..Cli::default()
+            };
+            let env = variable.map_or_else(FakeEnv::new, |raw| FakeEnv::new().with(var, raw));
+            let cfg = Config::load_from(cli, &env).unwrap();
+            (in_use(&cfg), cfg.load_warnings)
+        };
+        assert_eq!(load(None, None), (default, vec![]));
+        let is_the_default = |(used, warnings): (u32, Vec<String>), value: &str| {
+            assert_eq!(used, default, "{value}");
+            let [warning] = warnings.as_slice() else {
+                panic!("{value}: {warnings:?}");
+            };
+            assert!(
+                warning.contains(var)
+                    && warning.contains(key)
+                    && warning.contains(&format!("from {min} to {max};"))
+                    && warning.contains(&format!("using the default, {default}")),
+                "{warning}"
+            );
+        };
+        let other = (min + 1).to_string();
+        for value in [min, max] {
+            let raw = value.to_string();
+            assert_eq!(load(Some(&raw), None), (value, vec![]), "in the file");
+            assert_eq!(load(Some(&other), Some(&raw)), (value, vec![]), "{raw}");
+        }
+        for value in [0, min - 1, max + 1] {
+            let raw = value.to_string();
+            is_the_default(load(Some(&raw), None), &raw);
+            is_the_default(load(Some(&other), Some(&raw)), &raw);
+        }
+        // What a `u32` does not hold stops the start on other keys.
+        for raw in ["-1", "5000000000", "20.5", "\"lots\"", "true"] {
+            is_the_default(load(Some(raw), None), raw);
+        }
+    }
+
     /// gl-2320: a scan gathers statistics after 500 items, the file sets another
     /// number, the variable beats the file, and a value outside 100 to 2000 is
     /// clamped with a warning naming the setting.
@@ -5259,6 +5415,16 @@ row_cache_ttl_secs = 10
                 "item_values_write_chunk",
                 ferrofin_core::library_manager::DEFAULT_ITEM_VALUES_WRITE_CHUNK,
                 ITEM_VALUES_WRITE_CHUNK_RANGE,
+            ),
+            (
+                "db_journal_size_limit_mib",
+                SqliteTuning::default().journal_size_limit_mib,
+                DB_JOURNAL_SIZE_LIMIT_MIB_RANGE,
+            ),
+            (
+                "db_busy_timeout_secs",
+                SqliteTuning::default().busy_timeout_secs,
+                DB_BUSY_TIMEOUT_SECS_RANGE,
             ),
             (
                 "db_statistics_after_items",

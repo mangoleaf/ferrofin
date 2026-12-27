@@ -39,8 +39,8 @@ mod writer_holds;
 
 pub use database::{
     AdoptionState, DEFAULT_STATEMENT_CACHE_CAPACITY, Database, ImageParentRow,
-    JELLYFIN_GENERATIONS, JellyfinGeneration, MigrationHistory, STARTED_KEY, init_sqlite,
-    inspect_migration_history, schema_head,
+    JELLYFIN_GENERATIONS, JellyfinGeneration, MigrationHistory, STARTED_KEY, SqliteTuning,
+    init_sqlite, inspect_migration_history, schema_head,
 };
 
 /// How many ids one unpadded `IN (…)` query binds at a time, and the most
