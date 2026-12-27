@@ -968,6 +968,7 @@ impl LibraryScanner {
                 || !items
                     .get_item_ids(&InternalItemsQuery {
                         ancestor_ids: vec![id],
+                        drive_from_parent_subtree: true,
                         include_owned_items: true,
                         limit: Some(1),
                         ..Default::default()

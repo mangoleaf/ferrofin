@@ -9,7 +9,9 @@ use ferrofin_db::test_support::postgres::{TestServer, generic_plan, plan};
 
 use super::*;
 use crate::test_support::seed_user_with_defaults;
-use crate::translate_query::{LINKED_DESCENDANT_IDS, build_query, linked_descendant_binds};
+use crate::translate_query::{
+    LINKED_DESCENDANT_IDS, build_query, build_query_on, linked_descendant_binds,
+};
 
 const USER: Uuid = Uuid::from_u128(0x2347_0009);
 const COLLECTION: Uuid = Uuid::from_u128(0x2347_0008);
@@ -62,6 +64,12 @@ async fn the_folders_of_a_few_items_are_looked_up() {
         }
         qb
     };
+    let show = InternalItemsQuery {
+        ancestor_ids: vec![folder(2)],
+        drive_from_parent_subtree: true,
+        ..InternalItemsQuery::default()
+    };
+    let in_the_show = || build_query_on(db.backend(), &show, QueryShape::FullRows);
     let started = InternalItemsQuery {
         user: Some(user),
         is_resumable: Some(true),
@@ -70,8 +78,9 @@ async fn the_folders_of_a_few_items_are_looked_up() {
         ..InternalItemsQuery::default()
     };
     let to_continue = || build_query(&started, QueryShape::FullRows);
-    let statements: [(&str, &dyn Fn() -> QueryBuilder<'static>); 2] = [
+    let statements: [(&str, &dyn Fn() -> QueryBuilder<'static>); 3] = [
         ("a collection's items", &in_the_collection),
+        ("a show's items", &in_the_show),
         ("what the user can resume", &to_continue),
     ];
     for (what, statement) in statements {
