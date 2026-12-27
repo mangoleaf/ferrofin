@@ -396,9 +396,14 @@ pub fn build_query_on(
         // every track took 3.1). It is a table of its own because SQLite makes
         // the same test inside `resumed` (`AND EXISTS (…)`) a join that walks
         // every item of the media type for every row (19 ms).
-        qb.push(r#" FROM (SELECT 1 FROM "BaseItems" m WHERE "#);
-        push_in_list(&mut qb, r#"m."MediaType""#, &media_type_names(filter));
-        qb.push(r#" LIMIT 1) AS has_media CROSS JOIN (SELECT DISTINCT "ItemId" FROM "#);
+        qb.push(" FROM ");
+        push_any_item(
+            &mut qb,
+            &MEDIA_TYPE_LOOKUP,
+            &media_type_names(filter),
+            filter,
+        );
+        qb.push(r#" AS has_media CROSS JOIN (SELECT DISTINCT "ItemId" FROM "#);
         push_in_progress_ids(&mut qb, &uid, history);
         qb.push(
             r#") AS resumed
@@ -3360,6 +3365,47 @@ fn push_resume_candidates(qb: &mut QueryBuilder<'_>, uid: &str, history: History
     );
 }
 
+/// How [`push_any_item`] looks an item up by its media type.
+const MEDIA_TYPE_LOOKUP: [&str; 2] = [
+    "MediaType",
+    "IX_BaseItems_MediaType_TopParentId_IsVirtualItem_PresentationUniqueKey",
+];
+
+/// `(SELECT 1 …)`: one row when an item whose `column` is one of `values` is
+/// in the libraries `filter` names; anywhere on the server, when it names none
+/// or lets by-name items through beside them ([`scoped_by_name_types`]).
+///
+/// Each value is looked up by itself, and `INDEXED BY` makes that one lookup
+/// on PostgreSQL too. For the plain `WHERE … LIMIT 1` it expects to meet such
+/// an item soon and reads the table, all of it when there is none: 26 ms for
+/// 85,142 items, on every request for books on a server without them. The
+/// `BETWEEN` says nothing the `=` has not. It makes PostgreSQL expect few such
+/// items, where for a third of them it would read all of an index that begins
+/// with another column (1 ms, before PostgreSQL 18).
+fn push_any_item(
+    qb: &mut QueryBuilder<'_>,
+    [column, index]: &[&str; 2],
+    values: &[String],
+    filter: &InternalItemsQuery,
+) {
+    qb.push("(SELECT 1 FROM json_each(")
+        .push_bind(serde_json::json!(values).to_string())
+        .push(format!(
+            r#") AS k CROSS JOIN "BaseItems" m INDEXED BY "{index}"
+            ON m."{column}" = k.value AND m."{column}"
+            BETWEEN CAST(k.value AS TEXT) AND CAST(k.value AS TEXT)"#
+        ));
+    if !filter.top_parent_ids.is_empty() && scoped_by_name_types(filter).is_empty() {
+        qb.push(" AND ");
+        push_in_list(
+            qb,
+            r#"m."TopParentId""#,
+            &to_guid_strings(&filter.top_parent_ids),
+        );
+    }
+    qb.push(" LIMIT 1)");
+}
+
 /// `DescendantQueryHelper.IsCountableLeaf` (v12 `DescendantQueryHelper.cs:21-22`):
 /// real leaf media — neither a folder nor a virtual (missing / unaired) item —
 /// on the `l` alias.
@@ -6307,8 +6353,16 @@ mod tests {
                 at("SEARCH bi USING INDEX sqlite_autoindex_BaseItems_1 (Id=?)"),
                 "{libraries} libraries: {plan}"
             );
+            let scope = if libraries == 0 {
+                ""
+            } else {
+                " AND TopParentId=?"
+            };
             assert!(
-                plan.contains("SEARCH m USING COVERING INDEX IX_BaseItems_MediaType_"),
+                steps.iter().any(|step| {
+                    step.starts_with("SEARCH m USING COVERING INDEX ")
+                        && step.ends_with(&format!(" (MediaType=?{scope})"))
+                }),
                 "{libraries} libraries: {plan}"
             );
             assert!(!plan.contains("SCAN bi"), "{libraries} libraries: {plan}");

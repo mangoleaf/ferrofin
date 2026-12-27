@@ -307,6 +307,17 @@ impl TestDatabase {
         steps.join("\n")
     }
 
+    /// The server's release, as PostgreSQL numbers it: 170004 is 17.4.
+    ///
+    /// # Panics
+    /// When it cannot be read.
+    pub async fn server_version_num(&self) -> i32 {
+        sqlx::query_scalar("SELECT current_setting('server_version_num')::int4")
+            .fetch_one(&self.connect().await.read)
+            .await
+            .expect("the server's version")
+    }
+
     /// Every table with a hash of its rows, to see what a server wrote. Two
     /// databases with the same rows have the same hashes.
     ///
