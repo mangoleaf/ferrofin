@@ -364,6 +364,8 @@ const TABS: &[(Group, &[&str])] = &[
         &[
             "db_pool",
             "db_statement_cache",
+            "db_journal_size_limit_mib",
+            "db_busy_timeout_secs",
             "db_statistics_after_items",
             "item_values_write_chunk",
             "auth_cache_ttl_secs",
@@ -1462,6 +1464,20 @@ fn the_statement_cache_row_shows_the_database_default() {
     assert_eq!(
         spec("db_statement_cache").default,
         ferrofin_db::DEFAULT_STATEMENT_CACHE_CAPACITY.to_string()
+    );
+}
+
+/// The SQLite tuning rows show the database's defaults.
+#[test]
+fn the_sqlite_tuning_rows_show_the_database_defaults() {
+    let tuning = ferrofin_db::SqliteTuning::default();
+    assert_eq!(
+        spec("db_journal_size_limit_mib").default,
+        tuning.journal_size_limit_mib.to_string()
+    );
+    assert_eq!(
+        spec("db_busy_timeout_secs").default,
+        tuning.busy_timeout_secs.to_string()
     );
 }
 

@@ -32,9 +32,10 @@ pub const DEFAULT_PORT: u16 = 5432;
 /// anything else tells that one is running on the database.
 pub(crate) const SERVER_NAME: &str = "Ferrofin";
 
-/// How long a statement on the writer waits for a lock before it fails: as
-/// long as SQLite's writer waits for one (its busy timeout). Without a limit, a
-/// server that hangs while it holds the write lock stops the other one for good.
+/// How long a statement on the writer waits for a lock before it fails: as long
+/// as SQLite's writer waits for one by default ([`crate::SqliteTuning`]). Without
+/// a limit, a server that hangs while it holds the write lock stops the other one
+/// for good.
 const WRITER_LOCK_TIMEOUT: &str = "30s";
 
 /// How long a pooled connection has been idle when it is pinged before its next
