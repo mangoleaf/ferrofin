@@ -324,6 +324,7 @@ async fn an_artists_songs_that_tie_keep_their_order() {
 /// exclusion that matches nothing makes the statement do that.
 #[tokio::test]
 async fn songs_that_tie_keep_their_order_under_each_sort_and_filter() {
+    type Filter = (&'static str, fn(&mut InternalItemsQuery));
     let db = test_db().await;
     let user = Arc::new(seed_user_with_defaults(&db, USER).await);
     seed_music_artist_item(&db, SCOPE, "Band").await;
@@ -367,7 +368,7 @@ async fn songs_that_tie_keep_their_order_under_each_sort_and_filter() {
         numbers.to_vec(),
     ];
     // The first three are read by id where the sort keeps the ties, the others never are.
-    let filters: [(&str, fn(&mut InternalItemsQuery)); 6] = [
+    let filters: [Filter; 6] = [
         ("no filter", |_| {}),
         ("not played", |query| query.is_played = Some(false)),
         ("audio", |query| query.media_types = vec![MediaType::Audio]),
