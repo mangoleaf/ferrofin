@@ -565,6 +565,9 @@ pub fn build_query_on(
                 // Driven by ids, rows that tie on the sort name would come by
                 // id. An album's or an artist folder's tracks came as stored.
                 qb.push(", bi.rowid");
+            } else if filter.drive_from_parent_subtree && !groups && !filter.ancestor_ids.is_empty()
+            {
+                qb.push(ANCESTOR_TIES);
             }
             if groups {
                 // Rows that tie on every key come by id in every shape, so a
@@ -610,6 +613,16 @@ pub fn build_query_on(
 
     qb
 }
+
+/// The last sort keys of a sorted list read by id from the rows below its
+/// [`ancestor_ids`](InternalItemsQuery::ancestor_ids), which would leave rows
+/// that tie on every key before them in the order of their ids. Tested one by
+/// one, episodes sorted by their season or episode number came in the order of
+/// `IX_BaseItems_Type_SeriesPresentationUniqueKey_ParentIndexNumber_IndexNumber`,
+/// its key then the row, and these keys keep that order (gl-2242). Upstream
+/// sorts them by no further key.
+const ANCESTOR_TIES: &str =
+    r#", bi."SeriesPresentationUniqueKey", bi."ParentIndexNumber", bi."IndexNumber", bi.rowid"#;
 
 /// The last sort keys of a resume query read from
 /// [`push_resume_candidates`]. Rows that tie on every key before them (a

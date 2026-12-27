@@ -362,7 +362,9 @@ pub struct InternalItemsQuery {
     /// items that credit the artist, reaching `BaseItems` by id, instead of
     /// probing them from every `BaseItems` row or from an index of `Type` or
     /// `IsFolder`. The rows are the same; only the plan differs, and with it
-    /// the order of rows an [`order_by`](Self::order_by) ties. Without one,
+    /// the order of rows an [`order_by`](Self::order_by) ties. Episodes below
+    /// [`ancestor_ids`](Self::ancestor_ids) that are sorted by their numbers
+    /// and not grouped keep theirs. Without an `order_by`,
     /// rows with the same sort name keep the order they were stored in. For a
     /// caller that reads a small part of the library (a folder's image source,
     /// an album's or an artist's tracks), where the probe reads the whole table

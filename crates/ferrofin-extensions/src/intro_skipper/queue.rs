@@ -307,6 +307,19 @@ fn aired_season_number(item: &BaseItemEntity) -> Option<i64> {
     after_season.or(before_season).or(item.parent_index_number)
 }
 
+/// The episodes below a series or a season. They are read by id: testing every
+/// episode on the server instead cost 400,000 SQLite steps for any season of a
+/// library of 28,000 (gl-2242).
+pub(super) fn episodes_below(ancestor: Uuid) -> InternalItemsQuery {
+    InternalItemsQuery {
+        include_item_types: vec![BaseItemKind::Episode],
+        recursive: true,
+        ancestor_ids: vec![ancestor],
+        drive_from_parent_subtree: true,
+        ..InternalItemsQuery::default()
+    }
+}
+
 /// `SeasonResolver.ResolveDisplayed`: what the dashboard shows under `key`.
 /// A movie shows itself; a season shows the episodes of its series that
 /// Jellyfin's season view lists there ([`is_shown_in`]), virtual ones
@@ -340,14 +353,11 @@ pub(super) async fn displayed(
         }
         Some(BaseItemKind::Season) => {
             let query = InternalItemsQuery {
-                include_item_types: vec![BaseItemKind::Episode],
-                recursive: true,
-                ancestor_ids: vec![series_id],
                 order_by: vec![
                     (ItemSortBy::ParentIndexNumber, SortOrder::Descending),
                     (ItemSortBy::IndexNumber, SortOrder::Ascending),
                 ],
-                ..InternalItemsQuery::default()
+                ..episodes_below(series_id)
             };
             let percent = analysis_percent(config);
             let mut seen = HashSet::new();
