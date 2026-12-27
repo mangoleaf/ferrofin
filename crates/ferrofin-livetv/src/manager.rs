@@ -6781,6 +6781,7 @@ impl FerrofinLiveTvManager {
                 parent_index_number: Some(season),
                 index_number: Some(episode),
                 ancestor_ids: series_ids,
+                drive_from_parent_subtree: true,
                 is_virtual_item: Some(false),
                 limit: Some(1),
                 ..InternalItemsQuery::default()

@@ -462,6 +462,7 @@ impl AudioNormalizationTask {
                     include_item_types: vec![BaseItemKind::Audio],
                     recursive: true,
                     ancestor_ids: vec![album_id],
+                    drive_from_parent_subtree: true,
                     ..InternalItemsQuery::default()
                 })
                 .await?;
@@ -1570,6 +1571,7 @@ impl TmdbUpcomingEpisodesTask {
                     include_item_types: vec![BaseItemKind::Episode],
                     ancestor_ids: vec![season],
                     recursive: true,
+                    drive_from_parent_subtree: true,
                     limit: Some(1),
                     ..InternalItemsQuery::default()
                 })

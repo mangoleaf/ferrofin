@@ -41,7 +41,7 @@ use ferrofin_util::string_extensions::{lower_invariant, remove_diacritics};
 use ferrofin_db::enums::{ItemValueType, LinkedChildType, MediaStreamTypeEntity};
 use ferrofin_db::sql::{Backend, Bind, QueryBuilder};
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
-use ferrofin_model::data::BaseItemKind;
+use ferrofin_model::data::{BaseItemKind, MediaType};
 use ferrofin_model::dto::SortOrder;
 use ferrofin_model::live_tv::ItemSortBy;
 use uuid::Uuid;
@@ -232,6 +232,89 @@ pub(crate) fn group_by_presentation_unique_key(filter: &InternalItemsQuery) -> b
         })
 }
 
+/// Whether this is a plain listing of a scope that names few items, whatever
+/// the size of the server: the recursive parent is a series, a season, an album
+/// or an artist, or the items are those credited to some artists.
+/// [`build_query_on`] then reads them by id
+/// ([`InternalItemsQuery::drive_from_parent_subtree`]) on SQLite, which
+/// otherwise reads every item of the kind and tests each: for one artist's
+/// songs, 62 ms against 1 with 32,000 tracks (gl-2144). PostgreSQL plans the
+/// test per item as the same semi-join, so its statement stays as it is.
+///
+/// Plain: no filter that [`InternalItemsQuery::has_filters`] counts but the
+/// kinds, the credited artists, audio or video, files only, not missing or
+/// virtual, and the played state. Any other may find a few rows by an index of
+/// its own, where the scope can hold thousands: the favourites of a series of
+/// 6,000 episodes would go from 37,000 SQLite steps to 137,000. The other scopes
+/// keep the test per item for the same reason: a folder's subtree (an artist's
+/// tracks in it too), a genre, a studio, and an artist's items of other kinds
+/// (the album artist of the compilations has thousands of tracks to read for a
+/// few hundred albums). So do rows that are neither grouped, and so tie by id,
+/// nor listed as [`lists_songs_or_albums_as_stored`] says.
+fn scope_holds_few(filter: &InternalItemsQuery) -> bool {
+    let kinds = &filter.include_item_types;
+    let below_few = filter.recursive
+        && !filter.parent_id.is_nil()
+        && matches!(
+            filter.parent_type,
+            Some(
+                BaseItemKind::Series
+                    | BaseItemKind::Season
+                    | BaseItemKind::MusicAlbum
+                    | BaseItemKind::MusicArtist
+            )
+        );
+    // A library parent is a `TopParentId` list by now, so this is a folder.
+    let by_artists = filter.parent_id.is_nil()
+        && !(filter.artist_ids.is_empty()
+            && filter.album_artist_ids.is_empty()
+            && filter.contributing_artist_ids.is_empty())
+        && (kinds.is_empty() || kinds.contains(&BaseItemKind::Audio));
+    if !(below_few || by_artists) {
+        return false;
+    }
+    let if_set = |flag: Option<bool>| flag.filter(|&set| set);
+    let plain = !InternalItemsQuery {
+        include_item_types: Vec::new(),
+        artist_ids: Vec::new(),
+        album_artist_ids: Vec::new(),
+        contributing_artist_ids: Vec::new(),
+        media_types: filter
+            .media_types
+            .iter()
+            .filter(|media| !matches!(media, MediaType::Audio | MediaType::Video))
+            .copied()
+            .collect(),
+        is_played: None,
+        is_folder: if_set(filter.is_folder),
+        is_missing: if_set(filter.is_missing),
+        is_virtual_item: if_set(filter.is_virtual_item),
+        ..filter.clone()
+    }
+    .has_filters();
+    plain && (group_by_presentation_unique_key(filter) || lists_songs_or_albums_as_stored(filter))
+}
+
+/// Whether the songs or albums of a user's listing, which are never grouped,
+/// tie by library and then as stored: the order of
+/// `IX_BaseItems_Type_TopParentId_StartDate`. SQLite reads them by that index,
+/// or by one with the same ties, unless one of these filters or sorts brings
+/// another.
+fn lists_songs_or_albums_as_stored(filter: &InternalItemsQuery) -> bool {
+    let sorted_by = |key| filter.order_by.iter().any(|(by, _)| *by == key);
+    filter.user.is_some()
+        && matches!(
+            filter.include_item_types[..],
+            [BaseItemKind::Audio | BaseItemKind::MusicAlbum]
+        )
+        && filter.is_folder.is_none()
+        && filter.is_missing.is_none()
+        && filter.is_virtual_item.is_none()
+        && !sorted_by(ItemSortBy::StartDate)
+        && !sorted_by(ItemSortBy::IsFolder)
+        && sorted_by(ItemSortBy::ParentIndexNumber) == sorted_by(ItemSortBy::IndexNumber)
+}
+
 /// `Folder.Children` uses cached physical children (each physical folder in
 /// its saved order), then `GetLinkedChildren` appends every link kind in its
 /// saved order. Membership is deduplicated before visibility/filtering; no
@@ -318,6 +401,12 @@ pub fn build_query_on(
     {
         return build_box_set_query(backend, filter, shape);
     }
+    let by_id =
+        (backend == Backend::Sqlite && scope_holds_few(filter)).then(|| InternalItemsQuery {
+            drive_from_parent_subtree: true,
+            ..filter.clone()
+        });
+    let filter = by_id.as_ref().unwrap_or(filter);
     let page_movie_keys =
         matches!(shape, QueryShape::FullRows | QueryShape::CountedRows) && pages_movie_keys(filter);
     // Grouping belongs to the row-returning shapes and to the total that
@@ -467,7 +556,12 @@ pub fn build_query_on(
         | QueryShape::IdAndCleanName
         | QueryShape::EpisodeOrder => {
             append_order_by(&mut qb, filter);
-            if filter.drive_from_parent_subtree && filter.order_by.is_empty() {
+            if by_id.is_some() {
+                if !groups {
+                    // See [`lists_songs_or_albums_as_stored`].
+                    qb.push(r#", bi."TopParentId", bi.rowid"#);
+                }
+            } else if filter.drive_from_parent_subtree && filter.order_by.is_empty() {
                 // Driven by ids, rows that tie on the sort name would come by
                 // id. An album's or an artist folder's tracks came as stored.
                 qb.push(", bi.rowid");
@@ -1779,7 +1873,14 @@ fn append_predicates_with(
 
     if !filter.media_types.is_empty() {
         qb.push(" AND ");
-        push_in_list(qb, r#"bi."MediaType""#, &media_type_names(filter));
+        // `+` as for the type: unpinned, a `MediaType`-led index reads every
+        // audio or video item on the server for one series' or album's.
+        let column = if filter.drive_from_parent_subtree {
+            r#"+bi."MediaType""#
+        } else {
+            r#"bi."MediaType""#
+        };
+        push_in_list(qb, column, &media_type_names(filter));
     }
 
     if !filter.item_ids.is_empty() {
@@ -3690,8 +3791,17 @@ fn append_item_value_predicates(
     if !filter.studio_ids.is_empty() {
         push_referenced_item(qb, &[ItemValueType::Studios], &filter.studio_ids, false);
     }
-    if !filter.artist_ids.is_empty() {
-        let types = [ItemValueType::Artist, ItemValueType::AlbumArtist];
+    for (types, ids) in [
+        (
+            &[ItemValueType::Artist, ItemValueType::AlbumArtist][..],
+            &filter.artist_ids,
+        ),
+        (&[ItemValueType::AlbumArtist], &filter.album_artist_ids),
+        (&[ItemValueType::Artist], &filter.contributing_artist_ids),
+    ] {
+        if ids.is_empty() {
+            continue;
+        }
         if filter.drive_from_parent_subtree {
             // The same items as below, as a set the statement is driven by:
             // `IX_ItemValues_Type_CleanValue`, the value's items, then
@@ -3699,29 +3809,15 @@ fn append_item_value_predicates(
             qb.push(
                 r#" AND bi."Id" IN (SELECT ivm."ItemId" FROM "ItemValuesMap" ivm JOIN "ItemValues" iv ON iv."ItemValueId" = ivm."ItemValueId" WHERE "#,
             );
-            push_named_as(qb, &types, &filter.artist_ids);
+            push_named_as(qb, types, ids);
         } else {
-            push_referenced_item(qb, &types, &filter.artist_ids, false);
+            push_referenced_item(qb, types, ids, false);
         }
-    }
-    if !filter.album_artist_ids.is_empty() {
-        push_referenced_item(
-            qb,
-            &[ItemValueType::AlbumArtist],
-            &filter.album_artist_ids,
-            false,
-        );
     }
     // A contributing artist is credited on the item (`Artist`) but is not one
     // of its album artists (TranslateQuery.cs:627-640) — the artist page's
     // "Appears On" section.
     if !filter.contributing_artist_ids.is_empty() {
-        push_referenced_item(
-            qb,
-            &[ItemValueType::Artist],
-            &filter.contributing_artist_ids,
-            false,
-        );
         push_referenced_item(
             qb,
             &[ItemValueType::AlbumArtist],
@@ -4062,7 +4158,11 @@ fn append_ancestor_predicates(qb: &mut QueryBuilder<'_>, filter: &InternalItemsQ
         }
     }
     if !filter.ancestor_ids.is_empty() {
-        qb.push(r#" AND EXISTS (SELECT 1 FROM "AncestorIds" a WHERE a."ItemId" = bi."Id" AND "#);
+        qb.push(if filter.drive_from_parent_subtree {
+            r#" AND bi."Id" IN (SELECT a."ItemId" FROM "AncestorIds" a WHERE "#
+        } else {
+            r#" AND EXISTS (SELECT 1 FROM "AncestorIds" a WHERE a."ItemId" = bi."Id" AND "#
+        });
         push_in_list(
             qb,
             r#"a."ParentItemId""#,
