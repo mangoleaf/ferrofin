@@ -1,6 +1,6 @@
-//! Four forms the item queries take that need another text on PostgreSQL: a column beside
-//! a `MIN`, a list of ids, the first rows of several lists, and a `CROSS JOIN` that keeps
-//! a page's order.
+//! Five forms the item queries take that need another text on PostgreSQL: a column beside
+//! a `MIN`, a list of ids, the ids a user's tags reach, the first rows of several lists,
+//! and a `CROSS JOIN` that keeps a page's order.
 
 use std::ops::Range;
 
@@ -261,6 +261,35 @@ pub(super) fn array_of_ids(statement: &mut Statement<'_>, comparison: &Compariso
     {
         statement.replace(comparison.at, "= ANY");
         statement.wrap(list.clone(), "(ARRAY", ")");
+    }
+}
+
+/// `x [NOT] IN (SELECT tag_map."ItemId" FROM …)`, and the same of `tag_parent`: the
+/// items that a user's blocked or allowed tags reach, which can be half the library.
+/// PostgreSQL's text collects these ids in an array first.
+///
+/// Without it, PostgreSQL looks `x` up by hash only if it expects the ids to fit into
+/// its memory for that, and else goes through all of them for each item. And 19 can
+/// turn `NOT IN` into an anti join: if it expects few ids, that is a nested loop, which
+/// also compares each item with each id. Of an array it always expects ten ids, and it
+/// makes no join of it. As in SQLite's text, a NULL among the ids never shows an item,
+/// and with `NOT IN` it hides every item.
+///
+/// The list inside the `tag_parent` one, `tag_parent."ParentItemId" IN (SELECT
+/// tag_map."ItemId" …)`, stays as it is.
+pub(super) fn tagged_ids(statement: &mut Statement<'_>, comparison: &Comparison) {
+    let list = &comparison.right;
+    let select = list.start + 1;
+    let is_of_tags = |range: &Range<usize>| {
+        range.len() == 3
+            && column(statement, range).is_some()
+            && matches!(statement.name(range.start), Some("tag_map" | "tag_parent"))
+    };
+    if statement.word(select, "SELECT")
+        && matches!(statement.select_list(select).as_slice(), [only] if is_of_tags(only))
+        && !is_of_tags(&comparison.left)
+    {
+        statement.wrap(list.clone(), "(SELECT unnest(ARRAY", "))");
     }
 }
 

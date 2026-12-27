@@ -1230,7 +1230,13 @@ pub(crate) fn has_parental_restrictions(filter: &InternalItemsQuery) -> bool {
 }
 
 // ApplyParentalRestrictions uses four separate indexed membership checks. A
-// correlated EXISTS with a four-way OR defeats the tag-map index seeks.
+// correlated EXISTS with a four-way OR defeats the tag-map index seeks. An
+// EXISTS or NOT EXISTS for each check takes seconds on PostgreSQL: some of its
+// plans compare each item with each tagged one (gl-2349).
+//
+// PostgreSQL's text reads each list from an array. It knows the lists by the names
+// `tag_map` and `tag_parent` (`tagged_ids` in `ferrofin_db::sql::render`), and
+// `tag_plan_tests` fails on PostgreSQL if they change.
 fn append_inherited_tags(qb: &mut QueryBuilder<'_>, filter: &InternalItemsQuery, alias: &str) {
     for (tags, blocked) in [
         (&filter.exclude_inherited_tags, true),
