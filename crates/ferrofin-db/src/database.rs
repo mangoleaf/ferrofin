@@ -125,12 +125,16 @@ pub struct Database {
     /// table-rebuild migration.
     file_path: Option<std::path::PathBuf>,
     /// For an in-memory handle, one open connection held for the handle's
-    /// lifetime (`None` when file-backed). `sqlite::memory:` is a shared-cache
-    /// database that exists only while a connection to it is open, so this
-    /// keeps the schema alive when a pooled connection is discarded and
-    /// replaced (a query dropped mid-statement on cancellation). Never queried.
+    /// lifetime (`None` when file-backed). The named shared-cache in-memory
+    /// database exists only while a connection to it is open, so this keeps the
+    /// schema alive when a pooled connection is discarded and replaced (a query
+    /// dropped mid-statement on cancellation). Never queried.
     _mem_keeper: Option<Arc<tokio::sync::Mutex<sqlx::sqlite::SqliteConnection>>>,
 }
+
+/// Per-process counter for the unique in-memory database names
+/// [`Database::connect_in_memory`] builds.
+static IN_MEMORY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The writer pool's options: one connection, which hands its automatic
 /// checkpoints to `checkpoints`' task, and whose every acquire (of a new
@@ -301,13 +305,13 @@ impl Database {
     /// Opens a pool against a fresh, isolated in-memory SQLite database, kept
     /// alive for the handle's lifetime. Intended for tests.
     ///
-    /// `sqlite::memory:` is a uniquely-named shared-cache database (sqlx gives
-    /// each parsed options its own `file:sqlx-in-memory-N` name), which exists
-    /// only while a connection to it is open. One connection is therefore held
-    /// open for the handle's lifetime so the schema survives a pooled
-    /// connection being discarded and replaced — sqlx discards a connection
-    /// whose query future was dropped mid-statement (a cancelled operation),
-    /// and the replacement would otherwise open a fresh, empty database.
+    /// The database is a uniquely-named shared-cache in-memory database, which
+    /// exists only while a connection to it is open. One connection is held
+    /// open for the handle's lifetime (the keeper) so the schema survives a
+    /// pooled connection being discarded and replaced — sqlx discards a
+    /// connection whose query future was dropped mid-statement (a cancelled
+    /// operation), and the replacement would otherwise open a fresh, empty
+    /// database.
     ///
     /// # Errors
     /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if a connection or the
@@ -318,15 +322,30 @@ impl Database {
         // connection would have no `ferrofin_random()` and every random-ordered
         // query would fail with "no such function".
         init_sqlite();
-        let options = SqliteConnectOptions::from_str("sqlite::memory:")?
-            .foreign_keys(true)
-            .statement_cache_capacity(DEFAULT_STATEMENT_CACHE_CAPACITY);
-        // The keeper is never queried; it only holds the shared-cache database
-        // open so a replacement pool connection still finds the schema.
-        let keeper = options.clone().connect().await?;
+        // An explicit, uniquely-named shared-cache URI (rather than
+        // `sqlite::memory:`, whose name sqlx randomises per parsed options) so
+        // the same name can be re-parsed for each connection instead of holding
+        // one shared options, or the keeper connection, across the pool's
+        // `connect_with` await. That keeps this future about as small as it was
+        // before the keeper existed — otherwise `clippy::large_futures` fires in
+        // callers that `.await` it.
+        let id = IN_MEMORY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let uri = format!("file:ferrofin-mem-{id}?mode=memory&cache=shared");
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
-            .connect_with(options)
+            .connect_with(
+                SqliteConnectOptions::from_str(&uri)?
+                    .foreign_keys(true)
+                    .statement_cache_capacity(DEFAULT_STATEMENT_CACHE_CAPACITY),
+            )
+            .await?;
+        // The keeper is never queried; opened last, it only holds the
+        // shared-cache database open so a replacement pool connection still
+        // finds the schema.
+        let keeper = SqliteConnectOptions::from_str(&uri)?
+            .foreign_keys(true)
+            .statement_cache_capacity(DEFAULT_STATEMENT_CACHE_CAPACITY)
+            .connect()
             .await?;
         // Reader and writer are the SAME 1-connection pool; the shared cache
         // keeps the keeper and any replacement connection on one database.
