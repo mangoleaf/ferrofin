@@ -1236,7 +1236,9 @@ pub(crate) fn has_parental_restrictions(filter: &InternalItemsQuery) -> bool {
 //
 // PostgreSQL's text reads each list from an array. It knows the lists by the names
 // `tag_map` and `tag_parent` (`tagged_ids` in `ferrofin_db::sql::render`), and
-// `tag_plan_tests` fails on PostgreSQL if they change.
+// `tag_plan_tests` fails if they change. With a NULL in a list, a blocked tag's check is
+// false in PostgreSQL's text and NULL in SQLite's. So never write `NOT (…)` around these
+// checks. A `NOT EXISTS` whose `WHERE` has them is fine: a `WHERE` takes both the same.
 fn append_inherited_tags(qb: &mut QueryBuilder<'_>, filter: &InternalItemsQuery, alias: &str) {
     for (tags, blocked) in [
         (&filter.exclude_inherited_tags, true),

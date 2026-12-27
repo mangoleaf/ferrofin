@@ -272,24 +272,51 @@ pub(super) fn array_of_ids(statement: &mut Statement<'_>, comparison: &Compariso
 /// its memory for that, and else goes through all of them for each item. And 19 can
 /// turn `NOT IN` into an anti join: if it expects few ids, that is a nested loop, which
 /// also compares each item with each id. Of an array it always expects ten ids, and it
-/// makes no join of it. As in SQLite's text, a NULL among the ids never shows an item,
-/// and with `NOT IN` it hides every item.
+/// makes no join of it.
 ///
-/// The list inside the `tag_parent` one, `tag_parent."ParentItemId" IN (SELECT
-/// tag_map."ItemId" …)`, stays as it is.
+/// Two more changes, which belong together:
+///
+/// - Inside the `tag_parent` list, `tag_parent."ParentItemId" IN (SELECT tag_map."ItemId" …)`
+///   becomes `= ANY (ARRAY(…))`, so one read of the index finds the items below all tagged
+///   folders, not one read for each.
+/// - `x NOT IN (…)` becomes `NULLIF(x NOT IN (…), false) IS NOT NULL`. PostgreSQL expects
+///   half of the items to pass the plain check, and also one with `IS TRUE`, but nearly all
+///   to pass this one. A blocked tag has four such checks: on the item, its series, its
+///   library and the folders above it. After four halves PostgreSQL expects few items, so
+///   it starts from the items, even if the query also names a genre that has fewer.
+///
+/// The films of a genre, for a user with a rare blocked tag (PostgreSQL 19, 33,000 items):
+/// 13 ms with neither change, 150 with only the first, 6 with both.
+///
+/// As in SQLite's text, a NULL among the ids never shows an item, and with `NOT IN` it
+/// hides every item. But the new form is then false, where `NOT IN` is NULL. A `WHERE`
+/// drops the item either way; a `NOT (…)` around the check would show it. That never
+/// happens: `append_inherited_tags` in `ferrofin-core`, the one place that writes these
+/// lists, only adds them with `AND` to the `WHERE` of a query.
 pub(super) fn tagged_ids(statement: &mut Statement<'_>, comparison: &Comparison) {
-    let list = &comparison.right;
+    let list = comparison.right.clone();
     let select = list.start + 1;
     let is_of_tags = |range: &Range<usize>| {
         range.len() == 3
             && column(statement, range).is_some()
             && matches!(statement.name(range.start), Some("tag_map" | "tag_parent"))
     };
-    if statement.word(select, "SELECT")
-        && matches!(statement.select_list(select).as_slice(), [only] if is_of_tags(only))
-        && !is_of_tags(&comparison.left)
+    if !statement.word(select, "SELECT")
+        || !matches!(statement.select_list(select).as_slice(), [only] if is_of_tags(only))
     {
+        return;
+    }
+    // `at` is the `IN`, so with `NOT IN` a word stands between it and the left side.
+    let is_not_in = comparison.left.end != comparison.at;
+    if !is_of_tags(&comparison.left) {
         statement.wrap(list.clone(), "(SELECT unnest(ARRAY", "))");
+        if is_not_in {
+            let check = comparison.left.start..list.end;
+            statement.wrap(check, "NULLIF(", ", false) IS NOT NULL");
+        }
+    } else if !is_not_in {
+        statement.replace(comparison.at, "= ANY");
+        statement.wrap(list, "(ARRAY", ")");
     }
 }
 
