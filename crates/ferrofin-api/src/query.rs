@@ -8,7 +8,7 @@
 //! scalar is never split.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::OnceLock;
@@ -461,6 +461,73 @@ fn normalize(
     })
 }
 
+/// The C# value of an enum's `default(T)`, which [`collection_values`]' `None`
+/// binds in an enum array.
+pub(crate) const ENUM_DEFAULT: &str = "0";
+
+/// The elements a `[FromQuery] T[]` with no delimited binder takes from the
+/// query's decoded pairs, as ASP.NET's `CollectionModelBinder` collects them
+/// (measured on Jellyfin 12.4). Keys match ignoring case, and no value is split:
+/// - every value of the plain key (`?id=a&ID=b`), which hides the forms below;
+/// - else, when the query names its indexes (`?id.index=x&id[x]=a`), the value
+///   at each, `None` (`default(T)`) where none is given;
+/// - else `id[0]`, `id[1]`, … up to the first index not given.
+///
+/// A query with no key under `name` is read under the empty name (`?[0]=a`).
+///
+/// An index named twice counts once, where upstream repeats its value: a short
+/// query could otherwise multiply a long value thousands of times.
+pub(crate) fn collection_values<'a>(
+    pairs: &'a [(String, String)],
+    name: &str,
+) -> Vec<Option<&'a str>> {
+    let plain: Vec<_> = pairs
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| Some(value.as_str()))
+        .collect();
+    if !plain.is_empty() {
+        return plain;
+    }
+    // What follows the name in a key under it: `[0]`, `.index`.
+    let under_name = |key: &'a str| {
+        let (head, rest) = key.split_at_checked(name.len())?;
+        (head.eq_ignore_ascii_case(name) && rest.starts_with(['[', '.'])).then_some(rest)
+    };
+    let named = pairs.iter().any(|(key, _)| under_name(key).is_some());
+    let mut elements = HashMap::new();
+    let mut indexes = Vec::new();
+    for (key, value) in pairs {
+        let (key, index) = if named {
+            (under_name(key), ".index")
+        } else {
+            (Some(key.as_str()), "index")
+        };
+        match key {
+            Some(key) if key.starts_with('[') => {
+                elements
+                    .entry(key.to_ascii_lowercase())
+                    .or_insert(value.as_str());
+            }
+            Some(key) if key.eq_ignore_ascii_case(index) => {
+                indexes.push(format!("[{}]", value.to_ascii_lowercase()));
+            }
+            _ => {}
+        }
+    }
+    if indexes.is_empty() {
+        return (0..elements.len())
+            .map_while(|index| elements.get(&format!("[{index}]")).copied().map(Some))
+            .collect();
+    }
+    let mut seen = HashSet::new();
+    indexes
+        .iter()
+        .filter(|index| seen.insert(*index))
+        .map(|index| elements.get(index).copied())
+        .collect()
+}
+
 /// Decode form-encoded names before matching, without decoding their values.
 fn decoded_key(key: &str) -> Cow<'_, str> {
     if !key.contains(['%', '+']) {
@@ -469,6 +536,23 @@ fn decoded_key(key: &str) -> Cow<'_, str> {
     form_urlencoded::parse(key.as_bytes())
         .next()
         .map_or(Cow::Borrowed(""), |(key, _)| key)
+}
+
+/// ASP.NET's complaint about a value that does not convert to the type of the
+/// parameter `name`: the model-state `400` keyed by it.
+pub(crate) fn invalid_value(name: &str, raw: &str) -> ProblemDetails {
+    ProblemDetails::member_validation(name, format!("The value '{raw}' is not valid."))
+}
+
+/// `EnumTypeModelBinder`'s complaint about a value that names no member of the
+/// enum parameter `name`, blank included.
+pub(crate) fn undefined_value(name: &str, raw: &str) -> ProblemDetails {
+    ProblemDetails::member_validation(name, format!("The value '{raw}' is invalid."))
+}
+
+/// ASP.NET's complaint about a `[Required]` parameter the request leaves out.
+pub(crate) fn missing_value(name: &str) -> ProblemDetails {
+    ProblemDetails::member_validation(name, format!("The {name} field is required."))
 }
 
 /// Binds one required numeric route segment as ASP.NET binds a route value,
@@ -481,14 +565,11 @@ fn decoded_key(key: &str) -> Cow<'_, str> {
 pub(crate) fn bind_route_number<T: serde::de::DeserializeOwned>(
     raw: &str,
     name: &str,
-) -> Result<T, crate::error::ApiError> {
-    let invalid = || {
-        crate::error::ApiError::BadRequest(format!("The value '{raw}' is not valid for {name}."))
-    };
+) -> Result<T, ProblemDetails> {
     if raw.contains('\0') {
-        return Err(invalid());
+        return Err(invalid_value(name, raw));
     }
-    T::deserialize(crate::query::value::Value::nullable(raw)).map_err(|_| invalid())
+    T::deserialize(crate::query::value::Value::nullable(raw)).map_err(|_| invalid_value(name, raw))
 }
 
 /// Binds a required enum route segment (`[FromRoute, Required]
@@ -503,19 +584,16 @@ pub(crate) fn bind_route_enum<T>(
     name: &str,
     bind: impl FnOnce(value::Value<'static>) -> Result<T, serde_urlencoded::de::Error>,
 ) -> Result<T, ProblemDetails> {
-    let complaint = if raw.trim().is_empty() {
-        "is invalid"
-    } else {
-        match bind(value::Value::nullable(raw.to_owned())) {
-            Ok(bound) => return Ok(bound),
-            Err(error) if error.to_string() == value::UNDEFINED_ENUM => "is invalid",
-            Err(_) => "is not valid",
+    if raw.trim().is_empty() {
+        return Err(undefined_value(name, raw));
+    }
+    bind(value::Value::nullable(raw.to_owned())).map_err(|error| {
+        if error.to_string() == value::UNDEFINED_ENUM {
+            undefined_value(name, raw)
+        } else {
+            invalid_value(name, raw)
         }
-    };
-    Err(ProblemDetails::member_validation(
-        name,
-        format!("The value '{raw}' {complaint}."),
-    ))
+    })
 }
 
 #[cfg(test)]

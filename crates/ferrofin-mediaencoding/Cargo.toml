@@ -27,6 +27,7 @@ uuid.workspace = true
 quick-xml.workspace = true
 encoding_rs.workspace = true
 chardetng.workspace = true
+sha2.workspace = true
 shlex.workspace = true
 tracing.workspace = true
 notify.workspace = true

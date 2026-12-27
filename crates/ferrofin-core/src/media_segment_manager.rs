@@ -113,6 +113,12 @@ impl FerrofinMediaSegmentManager {
             .into_iter()
             .find(|p| Self::identifies(p.as_ref(), id))
     }
+    fn info(provider: &dyn MediaSegmentProvider) -> MediaSegmentProviderInfo {
+        MediaSegmentProviderInfo {
+            name: provider.name().to_owned(),
+            id: media_segment_provider_id(provider.name()),
+        }
+    }
     fn namespaces(provider: &dyn MediaSegmentProvider) -> Vec<String> {
         let mut ids = vec![media_segment_provider_id(provider.name())];
         ids.extend(provider.legacy_ids());
@@ -476,11 +482,17 @@ impl MediaSegmentManager for FerrofinMediaSegmentManager {
     fn registered_segment_providers(&self) -> Vec<MediaSegmentProviderInfo> {
         self.providers()
             .iter()
-            .map(|provider| MediaSegmentProviderInfo {
-                name: provider.name().to_owned(),
-                id: media_segment_provider_id(provider.name()),
-            })
+            .map(|provider| Self::info(provider.as_ref()))
             .collect()
+    }
+    async fn enabled_segment_providers(&self) -> Vec<MediaSegmentProviderInfo> {
+        let mut enabled = Vec::new();
+        for provider in self.providers() {
+            if provider.is_enabled().await {
+                enabled.push(Self::info(provider.as_ref()));
+            }
+        }
+        enabled
     }
     async fn is_provider_enabled(
         &self,
@@ -823,7 +835,7 @@ impl MediaSegmentManager for FerrofinMediaSegmentManager {
         item: Uuid,
     ) -> Result<Vec<MediaSegmentProviderInfo>, ServiceError> {
         Ok(if self.is_type_supported(item).await? {
-            self.registered_segment_providers()
+            self.enabled_segment_providers().await
         } else {
             Vec::new()
         })
@@ -1066,6 +1078,38 @@ mod tests {
                 .is_err()
         );
         assert_eq!(stored().await, ran, "replace_loaded_producer_segments");
+    }
+
+    /// A disabled plugin's provider stays registered, but no list offers it
+    /// (`PluginManager.LoadAssemblies` loads no disabled plugin).
+    #[tokio::test]
+    async fn a_disabled_plugins_provider_is_not_offered() {
+        let db = test_db().await;
+        let episode = Uuid::new_v4();
+        seed_item(&db, episode, BaseItemKind::Episode).await;
+        let mgr = FerrofinMediaSegmentManager::new(db.clone(), library_manager_over(db));
+        let dir = tempfile::tempdir().unwrap();
+        mgr.register_segment_provider(std::sync::Arc::new(crate::CachedMediaSegmentProvider::new(
+            "Disabled".to_owned(),
+            Uuid::new_v4(),
+            std::sync::Arc::new(ferrofin_traits::plugins::DisabledPluginManager),
+            vec![BaseItemKind::Episode],
+            dir.path().to_owned(),
+        )));
+        mgr.register_segment_provider(provider("Enabled", 0, 0, &std::sync::Arc::default()));
+
+        let names = |list: Vec<ferrofin_traits::media_segments::MediaSegmentProviderInfo>| {
+            list.into_iter().map(|p| p.name).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(mgr.registered_segment_providers()),
+            ["Disabled", "Enabled"]
+        );
+        assert_eq!(names(mgr.enabled_segment_providers().await), ["Enabled"]);
+        assert_eq!(
+            names(mgr.get_supported_providers(episode).await.unwrap()),
+            ["Enabled"]
+        );
     }
 
     #[tokio::test]

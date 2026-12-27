@@ -303,6 +303,7 @@ const TABS: &[(Group, &[&str])] = &[
             "base_url",
             "server_name",
             "quick_connect_pending_per_ip",
+            "quick_connect_pending_total",
             "detect_network_change",
             "login_backoff",
             "login_backoff_attempts",

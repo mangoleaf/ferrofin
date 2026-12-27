@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="utf-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttp="http://www.w3.org/ns/ttml#parameter" ttp:timeBase="media" xmlns:tts="http://www.w3.org/ns/ttml#styling" xml:lang="en" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+  <head>
+    <metadata>
+      <ttm:title></ttm:title>
+    </metadata>
+    <styling>
+      <style xml:id="s0" tts:backgroundColor="black" tts:fontStyle="normal" tts:fontSize="16px" tts:fontFamily="sansSerif" tts:color="white" />
+    </styling>
+    <layout>
+      <region tts:extent="80% 40%" tts:origin="10% 10%" tts:displayAlign="before" tts:textAlign="start" xml:id="topLeft" />
+      <region tts:extent="80% 40%" tts:origin="10% 30%" tts:displayAlign="center" tts:textAlign="start" xml:id="centerLeft" />
+      <region tts:extent="80% 40%" tts:origin="10% 50%" tts:displayAlign="after" tts:textAlign="start" xml:id="bottomLeft" />
+      <region tts:extent="80% 40%" tts:origin="10% 10%" tts:displayAlign="before" tts:textAlign="center" xml:id="topCenter" />
+      <region tts:extent="80% 40%" tts:origin="10% 30%" tts:displayAlign="center" tts:textAlign="center" xml:id="centerCenter" />
+      <region tts:extent="80% 40%" tts:origin="10% 50%" tts:displayAlign="after" tts:textAlign="center" xml:id="bottomCenter" />
+      <region tts:extent="80% 40%" tts:origin="10% 10%" tts:displayAlign="before" tts:textAlign="end" xml:id="topRight" />
+      <region tts:extent="80% 40%" tts:origin="10% 30%" tts:displayAlign="center" tts:textAlign="end" xml:id="centerRight" />
+      <region tts:extent="80% 40%" tts:origin="10% 50%" tts:displayAlign="after" tts:textAlign="end" xml:id="bottomRight" />
+    </layout>
+  </head>
+  <body style="s0">
+    <div>
+      <p begin="1.0s" xml:id="p0" end="2.0s">c.ywhole cue/c</p>
+      <p begin="3.0s" xml:id="p1" end="4.0s">c.y.bgtwo classes/c</p>
+      <p begin="5.0s" xml:id="p2" end="6.0s">c.all.offoverridden/c</p>
+      <p begin="7.0s" xml:id="p3" end="8.0s">c.yone/c then c.bgtwo/c</p>
+      <p begin="9.0s" xml:id="p4" end="10.0s">c.yone/c two c.bgthree/c four c.limefive/c six</p>
+      <p begin="11.0s" xml:id="p5" end="12.0s">c.yac.bgb/ccc.id/ce/cf</p>
+      <p begin="13.0s" xml:id="p6" end="14.0s">c.iac.bb/ccc.magentad/ce/c aliased styles</p>
+      <p begin="15.0s" xml:id="p7" end="16.0s">c.bac.i.y.bbc.ic/cd/ce/c f</p>
+      <p begin="17.0s" xml:id="p8" end="18.0s">c.u.strike.ia rule named like a tag/c x</p>
+      <p begin="19.0s" xml:id="p9" end="20.0s">c.noneunknown/c class</p>
+      <p begin="21.0s" xml:id="p10" end="22.0s">c.Limewrong case/c c.blackblack/c</p>
+      <p begin="23.0s" xml:id="p11" end="24.0s">cno class/c text c.yafter/c it</p>
+      <p begin="25.0s" xml:id="p12" end="26.0s">the00:00:00.799c quick/c00:00:01.000c brown/c00:00:01.200c fox/c</p>
+      <p begin="27.0s" xml:id="p13" end="28.0s">😀c.y😀😀/c😀 c.bgx/c😀😀😀😀</p>
+      <p begin="29.0s" xml:id="p14" end="30.0s">a😀c.yb/c😀😀c.bg😀/c😀c</p>
+      <p begin="31.0s" xml:id="p15" end="32.0s">cc.yjoined tag/c end</p>
+      <p begin="33.0s" xml:id="p16" end="34.0s">/c/cjoined c.yclose/c</p>
+      <p begin="35.0s" xml:id="p17" end="36.0s">c.re/cdhello 😀 world/c again/c</p>
+      <p begin="37.0s" xml:id="p18" end="38.0s">c.cre/cd😀😀😀/c😀</p>
+      <p begin="39.0s" xml:id="p19" end="40.0s">/cleading close c.yx/c</p>
+      <p begin="41.0s" xml:id="p20" end="42.0s">c.ynever closed</p>
+      <p begin="43.0s" xml:id="p21" end="44.0s">c.yclosed twice/c tail/c</p>
+      <p begin="45.0s" xml:id="p22" end="46.0s">c.yiitalic/i inside/c</p>
+      <p begin="47.0s" xml:id="p23" end="48.0s">ic.yitalic outside/c/i</p>
+      <p begin="49.0s" xml:id="p24" end="50.0s">c.y onea space in the class/c z</p>
+      <p begin="51.0s" xml:id="p25" end="52.0s">font color="#ff0000"font/font and c.yclass/c</p>
+      <p begin="53.0s" xml:id="p26" end="54.0s">c.yfirst linebr/second/c linebr/c.bgthird/c line</p>
+      <p begin="55.0s" xml:id="p27" end="56.0s">cfoobar/cfoo c.yx/c.y y/c z</p>
+      <p begin="57.0s" xml:id="p28" end="58.0s">c.yescaped/c tag</p>
+      <p begin="59.0s" xml:id="p29" end="60.0s">rubybaserttext/rt/ruby lang enhi/lang c.yx/c</p>
+      <p begin="61.0s" xml:id="p30" end="62.0s">c.٣.ydigit class/c c.éaccent/c</p>
+      <p begin="63.0s" xml:id="p31" end="64.0s" region="topCenter">c.ytop/c</p>
+      <p begin="65.0s" xml:id="p32" end="66.0s">c..y.empty names/c c.none/c</p>
+      <p begin="67.0s" xml:id="p33" end="68.0s">x  y c.yand/c y  z</p>
+      <p begin="69.0s" xml:id="p34" end="70.0s">c.y/c</p>
+      <p begin="71.0s" xml:id="p35" end="72.0s" />
+      <p begin="73.0s" xml:id="p36" end="74.0s">c.yx/c y</p>
+    </div>
+  </body>
+</tt>

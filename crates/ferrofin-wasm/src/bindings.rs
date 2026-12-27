@@ -321,6 +321,14 @@ impl host::Host for HostState {
         if key.starts_with("host:") {
             return Err("keys prefixed `host:` are reserved for the server".to_owned());
         }
+        // Unarmed while the plugin loads, before anything can uninstall it.
+        let _hold = match self.collaborators.get() {
+            Some(cx) => Some(crate::capabilities::hold_files(
+                cx.plugins.as_ref(),
+                &self.plugin_id,
+            )?),
+            None => None,
+        };
         crate::capabilities::set_state_capped(
             self.state_path.as_deref(),
             &key,
@@ -393,6 +401,7 @@ impl host::Host for HostState {
             .ok_or("create-collection is not available during plugin load")?;
         crate::capabilities::create_collection(
             cx,
+            &self.plugin_id,
             self.state_path.as_deref(),
             self.state_total_cap,
             &name,

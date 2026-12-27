@@ -17,6 +17,7 @@ use axum::routing::{delete, get};
 use axum::{Json, Router};
 use ferrofin_model::querying::QueryResult;
 use ferrofin_model::security::AuthenticationInfo;
+use ferrofin_traits::error::ServiceError;
 
 use crate::auth::RequireAdmin;
 use crate::error::ApiError;
@@ -68,7 +69,7 @@ async fn create_key(
 ) -> Result<StatusCode, ApiError> {
     let app = match query.app.as_deref() {
         Some(app) if !app.is_empty() => app,
-        _ => return Err(ApiError::BadRequest("missing required 'app'".to_owned())),
+        _ => return Err(crate::query::missing_value("app").into()),
     };
     state.api_keys.create_api_key(app).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -84,7 +85,8 @@ impl RouteParameter for Key {
 /// `DELETE /Auth/Keys/{key}` — revoke an API key by its access token.
 ///
 /// Port of `ApiKeyController.RevokeKey`: deletes the key with the given token
-/// (a no-op when none matches) and returns `204 No Content`.
+/// (a no-op when none matches) and returns `204 No Content`. The WebSockets
+/// opened with it close; upstream leaves them open.
 #[utoipa::path(
     delete,
     path = "/Auth/Keys/{key}",
@@ -97,8 +99,14 @@ async fn revoke_key(
     RequireAdmin(_auth): RequireAdmin,
     RequiredRouteString(key, _): RequiredRouteString<Key>,
 ) -> Result<StatusCode, ApiError> {
-    state.api_keys.delete_api_key(&key).await?;
-    Ok(StatusCode::NO_CONTENT)
+    // Together, whatever the client does: a key gone without the signal would
+    // leave its sockets open for good.
+    crate::handlers::run_detached(async move {
+        state.api_keys.delete_api_key(&key).await?;
+        super::websocket::close_deleted_api_key_sockets();
+        Ok::<_, ServiceError>(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 /// Registers this controller's real routes onto `router`.

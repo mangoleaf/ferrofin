@@ -18,7 +18,7 @@ import sqlite3
 
 from PIL import Image
 
-from metadata import CheckError
+from metadata import CheckError, require_no_daily_tasks
 from synthetic_fixture import PASSWORD, USERS, drop_dangling_chain
 from synthetic_media import STACKED
 
@@ -199,6 +199,7 @@ def upgrade(root, start, image, fixture, port):
     with server(start, work, root / "media", CONTAINER, port, ferrofin=True) as api:
         admin = api.login(USERS[0])
         admin.idle()
+        require_no_daily_tasks(admin.get("/ScheduledTasks"))
         admin.scan(300, interval=1)
         manifest = add_user_state(admin, manifest)
         admin.idle()
@@ -224,6 +225,7 @@ def upgrade(root, start, image, fixture, port):
     with server(image, work, root / "media", CONTAINER, port, ferrofin=True) as api:
         admin = api.login(USERS[0])
         admin.idle()
+        require_no_daily_tasks(admin.get("/ScheduledTasks"))
         boot = boot_failures(container_log())
         if boot:
             failures.append(f"{start} boot: " + ", ".join(boot))

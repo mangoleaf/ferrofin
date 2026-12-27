@@ -28,7 +28,7 @@
 
 use crate::destination::ConfiguredImageDestinations;
 use crate::guarded_http::{FetchKind, Fetched, GuardedHttp, SendError};
-use crate::rate_limit::{BodyError, CappedBody, CountedBody as _, request_limits};
+use crate::rate_limit::{BodyError, CappedBody, CountedBody as _, RequestError, request_limits};
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -85,6 +85,8 @@ pub(crate) enum ImageFetchError {
     /// No answer to go on: a transport failure, a timeout, a provider
     /// cooldown, or a status that says nothing about the image.
     Unavailable,
+    /// Schedules Direct must not be asked for the image (again).
+    Withdrawn,
     /// The image could not be written here.
     Storage(std::io::Error),
 }
@@ -178,16 +180,78 @@ async fn open_image_capped(
     url: &str,
     limit: u64,
 ) -> Result<RemoteImage, ImageFetchError> {
+    read_image(http.send(url).await?, url, limit, None).await
+}
+
+/// How a server refused an image (upstream's `HttpResponseBodyException`).
+#[derive(Debug, Default)]
+pub(crate) struct Refusal {
+    /// The status, or `None` when the request itself failed.
+    pub(crate) status: Option<u16>,
+    /// The start of the body, which may say why.
+    pub(crate) body: Vec<u8>,
+}
+
+/// [`open_image`] for a server that counts what it refuses: `url` is asked for
+/// once, never retried, and a refusal comes with its body. The refusal is
+/// `None` when nothing was refused: no request went out (a cooldown, a private
+/// address), or the image itself was over the limit or cut short.
+pub(crate) async fn open_image_once(
+    url: &str,
+) -> Result<RemoteImage, (ImageFetchError, Option<Refusal>)> {
+    let fetched = match image_http().send_once(url).await {
+        Ok(fetched) => fetched,
+        Err(error) => {
+            let failed = matches!(error, SendError::Request(RequestError::Http(_)));
+            return Err((error.into(), failed.then(Refusal::default)));
+        }
+    };
+    let status = fetched.response.status();
+    let mut body = Vec::new();
+    let limit = request_limits().download_max_bytes;
+    read_image(fetched, url, limit, Some(&mut body))
+        .await
+        .map_err(|error| {
+            let refused = !status.is_success() || matches!(error, ImageFetchError::NotAnImage(_));
+            let refusal = refused.then(|| Refusal {
+                status: Some(status.as_u16()),
+                body,
+            });
+            (error, refusal)
+        })
+}
+
+/// Keeps the start of a refused response in `refused`, when it is wanted: the
+/// first [`SNIFF_BYTES`], to the end of the chunk that passes them.
+async fn keep_refusal(response: reqwest::Response, limit: u64, refused: Option<&mut Vec<u8>>) {
+    if let Some(body) = refused
+        && let Ok(mut rest) = CappedBody::new(response, limit)
+    {
+        while body.len() < SNIFF_BYTES && rest.read_into(body).await.unwrap_or(false) {}
+    }
+}
+
+/// The image in an answered request, checked as [`open_image`] says. The start
+/// of a body that is refused goes to `refused`.
+async fn read_image(
+    fetched: Fetched,
+    url: &str,
+    limit: u64,
+    refused: Option<&mut Vec<u8>>,
+) -> Result<RemoteImage, ImageFetchError> {
     let Fetched {
         response,
         redirected,
-    } = http.send(url).await?;
-    match response.status() {
-        reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::FORBIDDEN => {
-            return Err(ImageFetchError::Missing);
-        }
-        status if !status.is_success() => return Err(ImageFetchError::Unavailable),
-        _ => {}
+    } = fetched;
+    let status = response.status();
+    if !status.is_success() {
+        keep_refusal(response, limit, refused).await;
+        return Err(match status {
+            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::FORBIDDEN => {
+                ImageFetchError::Missing
+            }
+            _ => ImageFetchError::Unavailable,
+        });
     }
     let declared = response
         .headers()
@@ -197,6 +261,7 @@ async fn open_image_capped(
         .filter(|v| !v.is_empty());
     let content_type = resolve_content_type(declared.as_deref(), url, redirected);
     if let Some(reason) = non_image_reason(&content_type) {
+        keep_refusal(response, limit, refused).await;
         return Err(ImageFetchError::NotAnImage(reason));
     }
     let content_length = response.content_length();
@@ -204,6 +269,9 @@ async fn open_image_capped(
     let mut head = Vec::new();
     while head.len() < SNIFF_BYTES && body.read_into(&mut head).await? {}
     if !is_image(&head) {
+        if let Some(refused) = refused {
+            *refused = head;
+        }
         return Err(ImageFetchError::NotAnImage(format!(
             "Request returned '{content_type}' but its content is not an image"
         )));
@@ -1255,7 +1323,9 @@ pub async fn download_artwork(url: &str) -> Result<ArtworkDownload, ArtworkDownl
 /// was refused.
 fn artwork_failure(error: ImageFetchError) -> ArtworkDownloadFailure {
     match error {
-        ImageFetchError::Missing | ImageFetchError::Refused => ArtworkDownloadFailure::Skip,
+        ImageFetchError::Missing | ImageFetchError::Refused | ImageFetchError::Withdrawn => {
+            ArtworkDownloadFailure::Skip
+        }
         ImageFetchError::TooLarge => {
             tracing::debug!(
                 item_id = crate::rate_limit::request_item(),

@@ -816,8 +816,9 @@ async fn get_missing_playlist_is_404() {
         Arc::new(RecordingCollections::default()),
     );
     let missing = Uuid::from_u128(0xDEAD);
-    let (status, _) = send(app, "GET", &format!("/Playlists/{missing}"), Body::empty()).await;
+    let (status, body) = send(app, "GET", &format!("/Playlists/{missing}"), Body::empty()).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body, br#""Playlist not found""#);
 }
 
 #[tokio::test]

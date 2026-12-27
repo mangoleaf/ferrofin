@@ -159,9 +159,8 @@ pub struct PlaylistAccess {
 
 /// Creates and mutates playlists.
 ///
-/// Port of `IPlaylistManager`. The `SavePlaylistFile` side-channel (writes the
-/// on-disk `.m3u`/`.pls`) is folded into the impl of the mutating methods and is
-/// not part of the trait surface.
+/// Port of `IPlaylistManager`, without `SavePlaylistFile` (writes the on-disk
+/// `.m3u`/`.pls`): no change to a playlist writes its file.
 #[async_trait]
 pub trait PlaylistManager: Send + Sync {
     /// Resolves the caller's access to a playlist.

@@ -169,8 +169,10 @@ ferrofin:
 
     # Log filter (EnvFilter syntax). Scan and provider detail is at debug.
     # FERROFIN_LOG: "info"
-    # How many ffprobe processes a library scan runs at once (default: 8, capped
-    # at the core count). Lower it for libraries on NFS or spinning disks.
+    # The most ffprobe processes a library scan runs at once (default: the core
+    # count). The dashboard's "Parallel library scan tasks limit" (default: the
+    # core count minus 3) applies too, and the smaller of the two wins. Lower it
+    # for libraries on NFS or spinning disks.
     # FERROFIN_SCAN_PROBE_CONCURRENCY: "4"
     # A scan lists each folder once and keeps the listings for its items: they
     # are dropped past this many records (default 100000, Jellyfin's

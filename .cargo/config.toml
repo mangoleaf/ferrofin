@@ -15,4 +15,4 @@ global-min-publish-age = "7 days"
 # TURBOJPEG_LIB_DIR" under a line showing this path, which names the script. Not under target/,
 # which CI's cache action cleans. An environment variable of the same name takes precedence.
 [env]
-TURBOJPEG_LIB_DIR = { value = "scripts/libjpeg-turbo.sh.out/3.2.1/lib", relative = true }
+TURBOJPEG_LIB_DIR = { value = "scripts/libjpeg-turbo.sh.out/3.2.2/lib", relative = true }

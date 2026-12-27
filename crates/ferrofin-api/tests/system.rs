@@ -1152,6 +1152,17 @@ async fn activity_log_binds_sorts_and_severity_like_the_model_binder() {
             ],
         ),
         ("sortBy=OVERIEW", vec![(By::Overview, Dir::Ascending)]),
+        // Indexed keys bind when the plain one is absent (measured on 12.4).
+        (
+            "sortBy[0]=Name&sortOrder[0]=Descending",
+            vec![(By::Name, Dir::Descending)],
+        ),
+        (
+            "sortBy=Type&sortBy[0]=Name",
+            vec![(By::Type, Dir::Ascending)],
+        ),
+        // An index named without a value is the enum's `default`.
+        ("sortBy.index=a", vec![(By::Name, Dir::Ascending)]),
         // `GetOrderBy` pads with the FIRST order.
         (
             "sortBy=Username&sortBy=LogSeverity&sortBy=Name&sortOrder=Descending&sortOrder=Ascending",
@@ -1170,6 +1181,7 @@ async fn activity_log_binds_sorts_and_severity_like_the_model_binder() {
         "sortBy=4",
         "sortBy=Bogus",
         "sortBy=",
+        "sortBy[0]=",
         "sortBy=Name&sortOrder=bogus",
         "sortBy=Name&sortOrder=2",
     ] {

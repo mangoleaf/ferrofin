@@ -496,16 +496,6 @@ pub trait LibraryManager: Send + Sync {
             .collect())
     }
 
-    /// Whether an item with `id` exists.
-    ///
-    /// Semantically `get_item_by_id(id).is_some()` — which is the default — but
-    /// the concrete manager answers it with an existence probe rather than
-    /// decoding the whole row, so the "item must exist" `404` gate on the image
-    /// routes does not pay for a full `BaseItems` read it then discards.
-    async fn item_exists(&self, id: Uuid) -> Result<bool, ServiceError> {
-        Ok(self.get_item_by_id(id).await?.is_some())
-    }
-
     /// Gets the image rows attached to an item.
     ///
     /// Port of the `BaseItem.ImageInfos` accessor the image controllers read
@@ -802,6 +792,23 @@ pub trait LibraryManager: Send + Sync {
         Ok(())
     }
 
+    /// Tells the running library scan, if any, that `item_id` was just
+    /// changed, so the scan keeps the change instead of saving over it what
+    /// it read before. For a write that did not go through this manager (a
+    /// playlist's), and for any change once the item's file (`playlist.xml`,
+    /// an `.nfo`) is written: a scan that read the old file until then read
+    /// it too early. Call it while the change still holds the item's metadata
+    /// lock ([`ProviderManager::lock_item_metadata`]), under which the scan
+    /// asks.
+    ///
+    /// The default is a no-op so the API-layer test doubles keep compiling;
+    /// the real manager holds the scan's record of edits.
+    ///
+    /// [`ProviderManager::lock_item_metadata`]: crate::providers::ProviderManager::lock_item_metadata
+    fn item_edited(&self, item_id: Uuid) {
+        let _ = item_id;
+    }
+
     /// The locked metadata fields (upstream's `BaseItem.LockedFields`) of
     /// each of `item_ids`; an item with none is absent.
     ///
@@ -855,14 +862,22 @@ pub trait LibraryManager: Send + Sync {
     ///
     /// Port of `VideosController.MergeVersions`: picks a primary version among
     /// `ids` (preferring one that already owns multiple sources, else the best by
-    /// video type / resolution) and links every other supplied id to it by
-    /// setting its `PrimaryVersionId`. Returns [`ServiceError::InvalidInput`] when
-    /// fewer than two distinct, resolvable videos are supplied.
+    /// video type / resolution; one so picked that is a version of a video
+    /// heading its group in the same library gives way to that video, a
+    /// Ferrofin rule) and links every other supplied id to it by
+    /// setting its `PrimaryVersionId`, which also writes its link row. Their
+    /// playlist and collection entries move to the primary, and so do their own
+    /// versions. Once every link is written, each video that changed, then the
+    /// primary, is stamped and announced
+    /// ([`ItemPersistenceService::touch_item_updated`]), so open clients are
+    /// told; a merge that finds every video linked already does so for all of
+    /// the primary's merged versions, so one that linked them all and then
+    /// failed to save them can be asked for again. Returns
+    /// [`ServiceError::InvalidInput`] when fewer than two resolvable videos are
+    /// supplied, a repeated id counted each time it is named; one video named
+    /// twice is only saved.
     ///
-    /// The C# `LinkedAlternateVersions` array + linked-child reroute are not
-    /// modeled at this seam (Ferrofin tracks the version group solely by each row's
-    /// `PrimaryVersionId` pointer); setting that pointer is the portable core of
-    /// the merge.
+    /// [`ItemPersistenceService::touch_item_updated`]: crate::persistence::ItemPersistenceService::touch_item_updated
     ///
     /// The default implementation reports the operation as unsupported, so a
     /// manager that does not persist version groups need not override it; the
@@ -876,15 +891,18 @@ pub trait LibraryManager: Send + Sync {
     ///
     /// Port of `VideosController.DeleteAlternateSources`: resolves the item's
     /// primary version, then clears the `PrimaryVersionId` pointer on every
-    /// item linked to it and on the primary, saving each with
-    /// `UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit)`, so each becomes a
-    /// standalone version again and clients are told.
+    /// item linked to it and on the primary, so each becomes a standalone
+    /// version again, and then stamps and announces each
+    /// ([`ItemPersistenceService::touch_item_updated`]), so clients are told.
+    /// The primary is also saved when there was nothing to split.
     /// Returns [`ServiceError::NotFound`] when the item does not exist, or when
     /// it stands for a primary that is missing or no video.
     ///
     /// The default implementation reports the operation as unsupported (see
     /// [`merge_versions`](Self::merge_versions)); `FerrofinLibraryManager` overrides
     /// it.
+    ///
+    /// [`ItemPersistenceService::touch_item_updated`]: crate::persistence::ItemPersistenceService::touch_item_updated
     async fn remove_alternate_sources(&self, item_id: Uuid) -> Result<(), ServiceError> {
         let _ = item_id;
         Err(ServiceError::backend(
@@ -1365,6 +1383,12 @@ pub trait LibraryManager: Send + Sync {
     /// refreshes a folder's ancestors. The other scan entry points refresh
     /// with the `MetadataRefreshOptions` constructor defaults.
     ///
+    /// An item's, an artist's or a folder's refresh goes into the scan
+    /// queue's priority lane: ahead of every queued scan, one after another,
+    /// and — while a scan runs — inside that scan, a folder's only where the
+    /// scan can leave the folder to it. A whole library's or every library's
+    /// queues like a scan.
+    ///
     /// The default refuses: a manager without a scanner cannot honour the
     /// options, and widening the request into a default full scan would
     /// silently do something else.
@@ -1387,10 +1411,13 @@ pub trait LibraryManager: Send + Sync {
     /// [`queue_refresh_scan`](Self::queue_refresh_scan), returning only once
     /// the refresh has run — the refresh `POST /Items/RemoteSearch/Apply/{id}`
     /// awaits (`ProviderManager.RefreshFullItem`). It goes into the scan
-    /// queue's priority lane: ahead of every queued scan, and — while a scan
-    /// runs — served inside that scan between two of its items, so it waits
-    /// about one item, never a whole library scan. Returns `Ok(false)` when
-    /// it was stopped before it finished (the server is shutting down).
+    /// queue's priority lane, ahead of every queued scan. While a scan runs,
+    /// a file item's refresh and an Identify are served inside it between two
+    /// of its items, so they wait about one item (or a folder's refresh being
+    /// served), never a whole library scan. Any other folder's refresh waits
+    /// for that scan to end, unless it goes as far as the scan does. Returns
+    /// `Ok(false)` when it was stopped before it finished (the server is
+    /// shutting down).
     ///
     /// With `options.search_result` set, the items the scan covers are looked
     /// up by that chosen result (`MetadataService.ApplySearchResult`): their
@@ -1776,13 +1803,13 @@ pub struct PolicyGuardState {
 #[must_use]
 pub fn policy_update_refusal(state: PolicyGuardState, policy: &UserPolicy) -> Option<&'static str> {
     if !policy.is_administrator && state.was_administrator && state.administrators == 1 {
-        return Some("there must be at least one user in the system with administrative access");
+        return Some("There must be at least one user in the system with administrative access.");
     }
     if policy.is_disabled && state.was_administrator {
-        return Some("administrators cannot be disabled");
+        return Some("Administrators cannot be disabled.");
     }
     if policy.is_disabled && !state.was_disabled && state.enabled_users == 1 {
-        return Some("there must be at least one enabled user in the system");
+        return Some("There must be at least one enabled user in the system.");
     }
     None
 }
@@ -3021,7 +3048,11 @@ pub trait MediaSourceManager: Send + Sync {
             .await
     }
 
-    /// Opens a live stream and returns its media source.
+    /// Opens a live stream and returns its media source. The caller owes one
+    /// [`Self::close_live_stream`], which [`HeldLiveStream`] makes when nobody
+    /// takes the answer. A call dropped before it answers leaves nothing open.
+    ///
+    /// [`HeldLiveStream`]: crate::held_live_stream::HeldLiveStream
     async fn open_live_stream(
         &self,
         request: &LiveStreamRequest,
@@ -3074,21 +3105,6 @@ pub trait MediaSourceManager: Send + Sync {
             None => sources.into_iter().next(),
         };
         chosen.ok_or_else(|| ServiceError::NotFound(format!("no media source for item {item_id}")))
-    }
-
-    /// The container ffmpeg is told `source` holds: upstream's
-    /// `EncodingJobInfo.InputContainer`, copied from `MediaSourceInfo.Container`,
-    /// which upstream fills with the item's probed container
-    /// (`BaseItem.Container`), the path's extension only when none was stored
-    /// (`BaseItem.GetVersionInfo`). Ferrofin's sources report the extension,
-    /// so a transcode asks here. This default answers the source's own
-    /// container. Fix path: gl-1877; once a source reports the probed
-    /// container, every implementation answers the source's own.
-    async fn input_container(
-        &self,
-        source: &MediaSourceInfo,
-    ) -> Result<Option<String>, ServiceError> {
-        Ok(source.container.clone())
     }
 
     /// The media source a playback report names: the open live stream
@@ -4007,7 +4023,7 @@ mod tests {
             super::policy_update_refusal(guard_state(true, false, 1, 3), &policy(false, false));
         assert_eq!(
             refusal,
-            Some("there must be at least one user in the system with administrative access")
+            Some("There must be at least one user in the system with administrative access.")
         );
         assert_eq!(
             super::policy_update_refusal(guard_state(true, false, 2, 3), &policy(false, false)),
@@ -4031,7 +4047,7 @@ mod tests {
                     guard_state(true, false, 2, 3),
                     &policy(new_admin, true)
                 ),
-                Some("administrators cannot be disabled"),
+                Some("Administrators cannot be disabled."),
                 "new IsAdministrator {new_admin}"
             );
         }
@@ -4046,7 +4062,7 @@ mod tests {
     fn the_last_enabled_user_cannot_be_disabled() {
         assert_eq!(
             super::policy_update_refusal(guard_state(false, false, 1, 1), &policy(false, true)),
-            Some("there must be at least one enabled user in the system")
+            Some("There must be at least one enabled user in the system.")
         );
         assert_eq!(
             super::policy_update_refusal(guard_state(false, false, 1, 2), &policy(false, true)),

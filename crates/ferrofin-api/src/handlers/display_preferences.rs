@@ -42,6 +42,7 @@ use crate::auth::RequireAuth;
 use crate::error::ApiError;
 use crate::extract::{JsonBody, Query, RequiredRouteString, RouteParameter};
 use crate::handlers::items::effective_user_id;
+use crate::handlers::query_parse::parse_dotnet_int;
 use crate::state::AppState;
 
 /// The rewind skip length (ms) stored when the `skipBackLength` custom pref is
@@ -118,18 +119,6 @@ fn index_by_from_name(name: Option<&str>) -> Option<i32> {
     name.and_then(|n| enum_try_parse(n, IndexingKind::ALL))
 }
 
-/// C# `int.Parse(value, CultureInfo.InvariantCulture)` (`NumberStyles.Integer`):
-/// a sign and ASCII digits, with the white space it allows around them
-/// (U+0009–U+000D, U+0020) and the trailing NULs .NET ignores. `None` where
-/// upstream throws (a 500 not ported).
-fn parse_dotnet_int(value: &str) -> Option<i32> {
-    value
-        .trim_end_matches('\0')
-        .trim_matches(|c| matches!(c, '\t'..='\r' | ' '))
-        .parse()
-        .ok()
-}
-
 /// C# `bool.Parse`: `True` or `False` in any case, ignoring white space and
 /// NULs around it. `None` where upstream throws (a 500 not ported).
 fn parse_dotnet_bool(value: &str) -> Option<bool> {
@@ -169,7 +158,7 @@ async fn get_display_preferences(
     let client = params
         .client
         .filter(|c| !c.is_empty())
-        .ok_or_else(|| ApiError::BadRequest("missing required 'client'".to_owned()))?;
+        .ok_or_else(|| crate::query::missing_value("client"))?;
     let item_id = resolve_item_id(&display_preferences_id);
 
     // The three reads are independent (each keyed by user, item and client),
@@ -283,7 +272,7 @@ async fn update_display_preferences(
     let client = params
         .client
         .filter(|c| !c.is_empty())
-        .ok_or_else(|| ApiError::BadRequest("missing required 'client'".to_owned()))?;
+        .ok_or_else(|| crate::query::missing_value("client"))?;
     let item_id = resolve_item_id(&display_preferences_id);
 
     let mut prefs: DisplayPreferencesEntity = state
@@ -302,8 +291,11 @@ async fn update_display_preferences(
     // else `Stable`. `Enum.Parse` keeps an unnamed integer, and throws
     // `ArgumentException` (a 400) for anything it cannot read.
     prefs.chromecast_version = match take_pref(&mut dto.custom_prefs, "chromecastVersion") {
-        Some(v) if !v.is_empty() => enum_try_parse(&v, ChromecastVersion::ALL)
-            .ok_or_else(|| ApiError::BadRequest(format!("Requested value '{v}' was not found.")))?,
+        Some(v) if !v.is_empty() => {
+            enum_try_parse(&v, ChromecastVersion::ALL).ok_or_else(|| {
+                ServiceError::invalid_input(format!("Requested value '{v}' was not found."))
+            })?
+        }
         _ => 0,
     };
     prefs.enable_next_video_info_overlay =

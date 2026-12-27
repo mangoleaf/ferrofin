@@ -12,6 +12,8 @@
 # kind = "opaque-keys"  the object at the path is keyed by something opaque (an image tag): the keys
 #                     may differ, the number of entries and their values may not. Each entry's value is
 #                     reported at `<path>.{key}`.
+# kind = "own-id"     Jellyfin's value may be the id of the object the field is in (the field named in
+#                     `by` holds it) where Ferrofin's is another string; every other difference counts.
 # kind = "unordered"  the array at the path has no order the contract specifies; its elements are
 #                     matched by the field named in `by` before they are compared.
 
@@ -208,6 +210,16 @@ kind = "opaque"
 requests = ["GetResumeItems.fields.providerids", "edge-sort-year-name-desc", "edge-sort-rating-desc", "edge-sort-premiere-asc",
             "edge-sort-mixed-orders", "edge-sort-series-name-desc", "edge-non-null-series"]
 reason = "Jellyfin's in-memory user data keeps the first key computed for an item, which depends on the order the concurrent reads reached it. This also hides Ferrofin's GUID key for a never-written item (gl-675, gl-830) on these requests; the user-data routes and the playlist and folder listings still compare it."
+
+# The similar-items routes load every item's provider ids whatever the request's fields
+# (SimilarItemsManager.GetSimilarItemsAsync adds ProviderIds), so where Jellyfin still answers a movie's
+# item id as its key, an earlier request without the provider ids left that key in memory.
+[[rule]]
+paths = ["Items[].UserData.Key"]
+kind = "own-id"
+by = "ItemId"
+requests = ["GetSimilarItems", "GetSimilarMovies", "GetSimilarTrailers"]
+reason = "Jellyfin's in-memory user data keeps the item-id key an earlier request without provider ids computed; Ferrofin answers the provider-id key, as Jellyfin does for an item it has not cached. This hides whatever other key Ferrofin gives those items, a wrong one included (or one for an item whose only stored row is keyed by its id); every item whose key Jellyfin answers from its provider ids is still compared."
 
 # ── what a remote service answers (gl-619) ──────────────────────────────────────────────────────────
 # Each server asks the live service itself; the service, not the server, decides the order of results

@@ -119,7 +119,7 @@ impl<'a, L: LocalizationManager> ExternalPathParser<'a, L> {
                     .find_language_info(&current_slice_without_separator);
 
                 if let Some(culture) = culture.as_ref().filter(|_| path_info.language.is_none()) {
-                    path_info.language = Some(resolve_language(culture));
+                    path_info.language = Some(language_code(culture));
                     extra_string = replace_ignore_case(&extra_string, &current_slice, "");
                 } else if let Some(culture) = culture
                     .as_ref()
@@ -128,7 +128,7 @@ impl<'a, L: LocalizationManager> ExternalPathParser<'a, L> {
                     // "hi" collides with a hearing-impaired flag; only Hindi if
                     // no other language is set.
                     path_info.is_hearing_impaired = true;
-                    path_info.language = Some(resolve_language(culture));
+                    path_info.language = Some(language_code(culture));
                     extra_string = replace_ignore_case(&extra_string, &current_slice, "");
                 } else if self
                     .naming_options
@@ -156,17 +156,21 @@ impl<'a, L: LocalizationManager> ExternalPathParser<'a, L> {
     }
 }
 
-/// Mirrors `culture.Name.Contains('-') ? culture.Name : ThreeLetterISOName`.
-fn resolve_language(culture: &ferrofin_model::globalization::CultureDto) -> String {
-    if culture.name.contains('-') {
-        culture.name.clone()
-    } else {
-        culture
-            .three_letter_iso_language_name
-            .clone()
-            .or_else(|| culture.three_letter_iso_language_names.first().cloned())
-            .unwrap_or_default()
+/// `GetLanguageCode`: a regional variant's tag, else the culture's first ISO
+/// 639-2 code that is not that tag. The display name decides nothing: Greek's
+/// has a hyphen too.
+fn language_code(culture: &ferrofin_model::globalization::CultureDto) -> String {
+    let tag = &culture.two_letter_iso_language_name;
+    if tag.contains('-') {
+        return tag.clone();
     }
+    culture
+        .three_letter_iso_language_names
+        .iter()
+        .find(|name| !name.eq_ignore_ascii_case(tag))
+        .or(culture.three_letter_iso_language_name.as_ref())
+        .cloned()
+        .unwrap_or_default()
 }
 
 fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {

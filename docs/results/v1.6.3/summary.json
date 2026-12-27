@@ -1,0 +1,2874 @@
+{
+ "ab": {
+  "blocking": [
+   "loaded/endpoints/search:items",
+   "loaded/endpoints/search:videos",
+   "loaded/screens/search",
+   "unloaded/endpoints/search:items",
+   "unloaded/endpoints/search:videos",
+   "unloaded/screens/search"
+  ],
+  "cells": [
+   {
+    "a_median": 1.6192665,
+    "b_median": 1.3529909999999998,
+    "cell": "loaded/endpoints/detail:item",
+    "kind": "endpoints",
+    "pct": -16.444204829779416,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "within noise"
+   },
+   {
+    "a_median": 4.267170999999999,
+    "b_median": 3.1117155,
+    "cell": "loaded/endpoints/detail:similar",
+    "kind": "endpoints",
+    "pct": -27.07778760213733,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "improved"
+   },
+   {
+    "a_median": 5.077145,
+    "b_median": 1.598217,
+    "cell": "loaded/endpoints/home:latest-movies",
+    "kind": "endpoints",
+    "pct": -68.52134418063696,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "improved"
+   },
+   {
+    "a_median": 3.143135,
+    "b_median": 0.972273,
+    "cell": "loaded/endpoints/home:latest-music",
+    "kind": "endpoints",
+    "pct": -69.06677568733129,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "improved"
+   },
+   {
+    "a_median": 9.656969,
+    "b_median": 2.232039,
+    "cell": "loaded/endpoints/home:latest-shows",
+    "kind": "endpoints",
+    "pct": -76.88675401153301,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "improved"
+   },
+   {
+    "a_median": 9.9249,
+    "b_median": 6.033815,
+    "cell": "loaded/endpoints/home:nextup",
+    "kind": "endpoints",
+    "pct": -39.20528166530645,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "improved"
+   },
+   {
+    "a_median": 5.621012,
+    "b_median": 1.346085,
+    "cell": "loaded/endpoints/home:resume-audio",
+    "kind": "endpoints",
+    "pct": -76.05262184104926,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "improved"
+   },
+   {
+    "a_median": 1.250575,
+    "b_median": 0.773793,
+    "cell": "loaded/endpoints/home:resume-book",
+    "kind": "endpoints",
+    "pct": -38.12502248965476,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "within noise"
+   },
+   {
+    "a_median": 7.238404,
+    "b_median": 2.254679,
+    "cell": "loaded/endpoints/home:resume-video",
+    "kind": "endpoints",
+    "pct": -68.85115834927147,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "improved"
+   },
+   {
+    "a_median": 2.0618235,
+    "b_median": 1.650337,
+    "cell": "loaded/endpoints/home:views",
+    "kind": "endpoints",
+    "pct": -19.95740663543703,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "within noise"
+   },
+   {
+    "a_median": 11.4508205,
+    "b_median": 7.3627675,
+    "cell": "loaded/endpoints/movies:items",
+    "kind": "endpoints",
+    "pct": -35.700961341591196,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "improved"
+   },
+   {
+    "a_median": 1.9445975,
+    "b_median": 0.33164649999999996,
+    "cell": "loaded/endpoints/playback:intros",
+    "kind": "endpoints",
+    "pct": -82.94523673922238,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "improved"
+   },
+   {
+    "a_median": 1.3230355,
+    "b_median": 1.2438479999999998,
+    "cell": "loaded/endpoints/playback:playbackinfo",
+    "kind": "endpoints",
+    "pct": -5.985289132453376,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "within noise"
+   },
+   {
+    "a_median": 2.0636285,
+    "b_median": 0.6207674999999999,
+    "cell": "loaded/endpoints/playback:playing",
+    "kind": "endpoints",
+    "pct": -69.91864087940247,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "improved"
+   },
+   {
+    "a_median": 2.4035645,
+    "b_median": 0.369196,
+    "cell": "loaded/endpoints/playback:segments",
+    "kind": "endpoints",
+    "pct": -84.63964665811964,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "improved"
+   },
+   {
+    "a_median": 1.5750060000000001,
+    "b_median": 0.447278,
+    "cell": "loaded/endpoints/playback:stopped",
+    "kind": "endpoints",
+    "pct": -71.60150501013965,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "improved"
+   },
+   {
+    "a_median": 1.3997169999999999,
+    "b_median": 0.9834959999999999,
+    "cell": "loaded/endpoints/search:artists",
+    "kind": "endpoints",
+    "pct": -29.736082365220966,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "within noise"
+   },
+   {
+    "a_median": 18.3737775,
+    "b_median": 25.249816000000003,
+    "cell": "loaded/endpoints/search:items",
+    "kind": "endpoints",
+    "pct": 37.423107469326894,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "regressed"
+   },
+   {
+    "a_median": 2.259984,
+    "b_median": 1.8690785,
+    "cell": "loaded/endpoints/search:persons",
+    "kind": "endpoints",
+    "pct": -17.29682599522829,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "within noise"
+   },
+   {
+    "a_median": 1.03443,
+    "b_median": 0.8728705,
+    "cell": "loaded/endpoints/search:programs",
+    "kind": "endpoints",
+    "pct": -15.618214862291307,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "within noise"
+   },
+   {
+    "a_median": 5.517228,
+    "b_median": 9.802985,
+    "cell": "loaded/endpoints/search:videos",
+    "kind": "endpoints",
+    "pct": 77.67953399786992,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "regressed"
+   },
+   {
+    "a_median": 1.0549145000000002,
+    "b_median": 0.937481,
+    "cell": "loaded/endpoints/series:episodes",
+    "kind": "endpoints",
+    "pct": -11.132039610793118,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "within noise"
+   },
+   {
+    "a_median": 1.6452665,
+    "b_median": 1.360821,
+    "cell": "loaded/endpoints/series:item",
+    "kind": "endpoints",
+    "pct": -17.288718879281863,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "within noise"
+   },
+   {
+    "a_median": 1.4063655,
+    "b_median": 1.293966,
+    "cell": "loaded/endpoints/series:seasons",
+    "kind": "endpoints",
+    "pct": -7.9921969075606585,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "within noise"
+   },
+   {
+    "a_median": 3.253488,
+    "b_median": 2.7844575000000003,
+    "cell": "loaded/endpoints/series:similar",
+    "kind": "endpoints",
+    "pct": -14.416235744530168,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "within noise"
+   },
+   {
+    "a_median": 6,
+    "b_median": 5,
+    "cell": "loaded/screens/detail",
+    "kind": "screens",
+    "pct": -16.666666666666664,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "within noise"
+   },
+   {
+    "a_median": 13,
+    "b_median": 9,
+    "cell": "loaded/screens/home",
+    "kind": "screens",
+    "pct": -30.76923076923077,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "improved"
+   },
+   {
+    "a_median": 14,
+    "b_median": 10,
+    "cell": "loaded/screens/movies",
+    "kind": "screens",
+    "pct": -28.57142857142857,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "improved"
+   },
+   {
+    "a_median": 8,
+    "b_median": 3,
+    "cell": "loaded/screens/playback",
+    "kind": "screens",
+    "pct": -62.5,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "improved"
+   },
+   {
+    "a_median": 23,
+    "b_median": 29,
+    "cell": "loaded/screens/search",
+    "kind": "screens",
+    "pct": 26.08695652173913,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "regressed"
+   },
+   {
+    "a_median": 5,
+    "b_median": 5,
+    "cell": "loaded/screens/series",
+    "kind": "screens",
+    "pct": 0.0,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "within noise"
+   },
+   {
+    "a_median": 184.0390625,
+    "b_median": 165.48046875,
+    "cell": "memory/peak under load",
+    "kind": "memory",
+    "pct": -10.084051449675256,
+    "reason": null,
+    "unit": "MiB",
+    "verdict": "within noise"
+   },
+   {
+    "a_median": 124.953125,
+    "b_median": 118.75,
+    "cell": "memory/steady idle",
+    "kind": "memory",
+    "pct": -4.964361635613355,
+    "reason": null,
+    "unit": "MiB",
+    "verdict": "within noise"
+   },
+   {
+    "a_median": 1.624442,
+    "b_median": 1.367115,
+    "cell": "unloaded/endpoints/detail:item",
+    "kind": "endpoints",
+    "pct": -15.840947229879546,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "within noise"
+   },
+   {
+    "a_median": 4.182421,
+    "b_median": 3.0871145,
+    "cell": "unloaded/endpoints/detail:similar",
+    "kind": "endpoints",
+    "pct": -26.188336850833515,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "improved"
+   },
+   {
+    "a_median": 5.006531,
+    "b_median": 1.726077,
+    "cell": "unloaded/endpoints/home:latest-movies",
+    "kind": "endpoints",
+    "pct": -65.52349321316497,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "improved"
+   },
+   {
+    "a_median": 3.177566,
+    "b_median": 0.976864,
+    "cell": "unloaded/endpoints/home:latest-music",
+    "kind": "endpoints",
+    "pct": -69.2574756905128,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "improved"
+   },
+   {
+    "a_median": 9.657832,
+    "b_median": 2.262699,
+    "cell": "unloaded/endpoints/home:latest-shows",
+    "kind": "endpoints",
+    "pct": -76.57135680140222,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "improved"
+   },
+   {
+    "a_median": 9.920339,
+    "b_median": 6.039855,
+    "cell": "unloaded/endpoints/home:nextup",
+    "kind": "endpoints",
+    "pct": -39.11644551663003,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "improved"
+   },
+   {
+    "a_median": 5.64508,
+    "b_median": 1.379062,
+    "cell": "unloaded/endpoints/home:resume-audio",
+    "kind": "endpoints",
+    "pct": -75.5705499302047,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "improved"
+   },
+   {
+    "a_median": 1.207636,
+    "b_median": 0.776103,
+    "cell": "unloaded/endpoints/home:resume-book",
+    "kind": "endpoints",
+    "pct": -35.733697902348055,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "within noise"
+   },
+   {
+    "a_median": 6.984567,
+    "b_median": 2.273116,
+    "cell": "unloaded/endpoints/home:resume-video",
+    "kind": "endpoints",
+    "pct": -67.45516221692769,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "improved"
+   },
+   {
+    "a_median": 2.035879,
+    "b_median": 1.670687,
+    "cell": "unloaded/endpoints/home:views",
+    "kind": "endpoints",
+    "pct": -17.937804751657634,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "within noise"
+   },
+   {
+    "a_median": 11.6727115,
+    "b_median": 7.6017505,
+    "cell": "unloaded/endpoints/movies:items",
+    "kind": "endpoints",
+    "pct": -34.87588123804825,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "improved"
+   },
+   {
+    "a_median": 1.8735325,
+    "b_median": 0.3453965,
+    "cell": "unloaded/endpoints/playback:intros",
+    "kind": "endpoints",
+    "pct": -81.56442442284828,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "improved"
+   },
+   {
+    "a_median": 1.413523,
+    "b_median": 1.369021,
+    "cell": "unloaded/endpoints/playback:playbackinfo",
+    "kind": "endpoints",
+    "pct": -3.148303918648656,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "within noise"
+   },
+   {
+    "a_median": 1.9775429999999998,
+    "b_median": 0.6764479999999999,
+    "cell": "unloaded/endpoints/playback:playing",
+    "kind": "endpoints",
+    "pct": -65.79351245459644,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "improved"
+   },
+   {
+    "a_median": 2.329009,
+    "b_median": 0.403871,
+    "cell": "unloaded/endpoints/playback:segments",
+    "kind": "endpoints",
+    "pct": -82.65910522458265,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "improved"
+   },
+   {
+    "a_median": 1.4957405000000001,
+    "b_median": 0.4259265,
+    "cell": "unloaded/endpoints/playback:stopped",
+    "kind": "endpoints",
+    "pct": -71.5240377592236,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "improved"
+   },
+   {
+    "a_median": 1.3377075,
+    "b_median": 0.9447295,
+    "cell": "unloaded/endpoints/search:artists",
+    "kind": "endpoints",
+    "pct": -29.376975160862894,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "within noise"
+   },
+   {
+    "a_median": 18.145988000000003,
+    "b_median": 25.321064,
+    "cell": "unloaded/endpoints/search:items",
+    "kind": "endpoints",
+    "pct": 39.54083955086929,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "regressed"
+   },
+   {
+    "a_median": 2.146462,
+    "b_median": 1.743497,
+    "cell": "unloaded/endpoints/search:persons",
+    "kind": "endpoints",
+    "pct": -18.77345138185535,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "within noise"
+   },
+   {
+    "a_median": 5.4490235,
+    "b_median": 9.791910999999999,
+    "cell": "unloaded/endpoints/search:videos",
+    "kind": "endpoints",
+    "pct": 79.70028941882887,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "regressed"
+   },
+   {
+    "a_median": 1.032741,
+    "b_median": 0.958145,
+    "cell": "unloaded/endpoints/series:episodes",
+    "kind": "endpoints",
+    "pct": -7.223108213966512,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "within noise"
+   },
+   {
+    "a_median": 1.620113,
+    "b_median": 1.3473765,
+    "cell": "unloaded/endpoints/series:item",
+    "kind": "endpoints",
+    "pct": -16.834412167546333,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "within noise"
+   },
+   {
+    "a_median": 1.409528,
+    "b_median": 1.304146,
+    "cell": "unloaded/endpoints/series:seasons",
+    "kind": "endpoints",
+    "pct": -7.476403448530279,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "within noise"
+   },
+   {
+    "a_median": 3.3713485,
+    "b_median": 2.8696884999999996,
+    "cell": "unloaded/endpoints/series:similar",
+    "kind": "endpoints",
+    "pct": -14.880099165067042,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "within noise"
+   },
+   {
+    "a_median": 6,
+    "b_median": 5,
+    "cell": "unloaded/screens/detail",
+    "kind": "screens",
+    "pct": -16.666666666666664,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "within noise"
+   },
+   {
+    "a_median": 13,
+    "b_median": 9,
+    "cell": "unloaded/screens/home",
+    "kind": "screens",
+    "pct": -30.76923076923077,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "improved"
+   },
+   {
+    "a_median": 14,
+    "b_median": 10,
+    "cell": "unloaded/screens/movies",
+    "kind": "screens",
+    "pct": -28.57142857142857,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "improved"
+   },
+   {
+    "a_median": 8,
+    "b_median": 4,
+    "cell": "unloaded/screens/playback",
+    "kind": "screens",
+    "pct": -50.0,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "improved"
+   },
+   {
+    "a_median": 22.5,
+    "b_median": 29,
+    "cell": "unloaded/screens/search",
+    "kind": "screens",
+    "pct": 28.888888888888886,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "regressed"
+   },
+   {
+    "a_median": 6,
+    "b_median": 5,
+    "cell": "unloaded/screens/series",
+    "kind": "screens",
+    "pct": -16.666666666666664,
+    "reason": null,
+    "unit": "ms",
+    "verdict": "within noise"
+   }
+  ],
+  "source": {
+   "candidate": "ferrofin:v1.6.2-281-1ba06b35c",
+   "commit": "1ba06b35c",
+   "date": "2026-12-27",
+   "pairs": 3,
+   "previous": "ghcr.io/mangoleaf/ferrofin:v1.5.3",
+   "session": "detached-1ba06b35c5c7-20261227-0049"
+  },
+  "verdict": "blocked"
+ },
+ "adoption": {
+  "rows": [
+   {
+    "expected": "10.11.8",
+    "fixture": "jellyfin-10.11.8",
+    "kind": "path",
+    "reason": "",
+    "verdict": "PASS"
+   },
+   {
+    "expected": "10.11.8",
+    "fixture": "jellyfin-10.11.9",
+    "kind": "path",
+    "reason": "",
+    "verdict": "PASS"
+   },
+   {
+    "expected": "10.11.11",
+    "fixture": "jellyfin-10.11.10",
+    "kind": "path",
+    "reason": "",
+    "verdict": "PASS"
+   },
+   {
+    "expected": "10.11.11",
+    "fixture": "jellyfin-10.11.11",
+    "kind": "path",
+    "reason": "",
+    "verdict": "PASS"
+   },
+   {
+    "expected": "12.0.0",
+    "fixture": "jellyfin-12.0",
+    "kind": "path",
+    "reason": "",
+    "verdict": "PASS"
+   },
+   {
+    "expected": "12.1.0",
+    "fixture": "jellyfin-12.1-from-10",
+    "kind": "path",
+    "reason": "",
+    "verdict": "PASS"
+   },
+   {
+    "expected": "12.1.0",
+    "fixture": "jellyfin-12.1-from-12",
+    "kind": "path",
+    "reason": "",
+    "verdict": "PASS"
+   },
+   {
+    "expected": "12.2.0",
+    "fixture": "jellyfin-12.2-from-10",
+    "kind": "path",
+    "reason": "",
+    "verdict": "PASS"
+   },
+   {
+    "expected": "12.2.0",
+    "fixture": "jellyfin-12.2-from-12",
+    "kind": "path",
+    "reason": "",
+    "verdict": "PASS"
+   },
+   {
+    "expected": "12.2.0",
+    "fixture": "jellyfin-12.2-from-121",
+    "kind": "path",
+    "reason": "",
+    "verdict": "PASS"
+   },
+   {
+    "expected": "12.2.0",
+    "fixture": "jellyfin-12.2-fresh",
+    "kind": "path",
+    "reason": "",
+    "verdict": "PASS"
+   },
+   {
+    "expected": "12.2.0",
+    "fixture": "jellyfin-12.3-from-122",
+    "kind": "path",
+    "reason": "",
+    "verdict": "PASS"
+   },
+   {
+    "expected": "12.2.0",
+    "fixture": "jellyfin-12.3-from-10",
+    "kind": "path",
+    "reason": "",
+    "verdict": "PASS"
+   },
+   {
+    "expected": "12.2.0",
+    "fixture": "jellyfin-12.3-fresh",
+    "kind": "path",
+    "reason": "",
+    "verdict": "PASS"
+   },
+   {
+    "expected": "12.2.0",
+    "fixture": "jellyfin-12.4-from-123",
+    "kind": "path",
+    "reason": "",
+    "verdict": "PASS"
+   },
+   {
+    "expected": "12.2.0",
+    "fixture": "jellyfin-12.4-from-10",
+    "kind": "path",
+    "reason": "",
+    "verdict": "PASS"
+   },
+   {
+    "expected": "12.2.0",
+    "fixture": "jellyfin-12.4-fresh",
+    "kind": "path",
+    "reason": "",
+    "verdict": "PASS"
+   },
+   {
+    "expected": "12.2.0",
+    "fixture": "jellyfin-12.4-debian",
+    "kind": "path",
+    "reason": "",
+    "verdict": "PASS"
+   },
+   {
+    "expected": "10.11.11",
+    "fixture": "jellyfin-10.11.11-messy",
+    "kind": "messy",
+    "reason": "",
+    "verdict": "PASS"
+   },
+   {
+    "expected": "12.2.0",
+    "fixture": "jellyfin-12.4-messy",
+    "kind": "messy",
+    "reason": "",
+    "verdict": "PASS"
+   },
+   {
+    "expected": "10.11.11",
+    "fixture": "jellyfin-10.11.11-scale",
+    "kind": "scale",
+    "reason": "",
+    "verdict": "PASS"
+   }
+  ],
+  "source": {
+   "commit": "1ba06b35c5c703fe93701c41e90c90e248f0be92",
+   "date": "2026-12-27",
+   "image_digest": "sha256:79a6a2f060965424928670fe011642e9283f4d0674e5dfccf68cee73c3aa214e",
+   "oracle": "12.4",
+   "session": "detached-1ba06b35c5c7-20261227-1120"
+  },
+  "verdict": "passed"
+ },
+ "bench": {
+  "cpu_per_screen": [
+   {
+    "ferrofin": {
+     "max": 16.6078,
+     "median": 16.4715,
+     "min": 16.1335
+    },
+    "jellyfin": {
+     "max": 129.5028,
+     "median": 128.9474,
+     "min": 127.9817
+    },
+    "name": "unloaded",
+    "ratio": 7.8182,
+    "unit": "ms",
+    "withheld": null
+   },
+   {
+    "ferrofin": {
+     "max": 15.8161,
+     "median": 15.6515,
+     "min": 15.5691
+    },
+    "jellyfin": {
+     "max": 114.4775,
+     "median": 114.1423,
+     "min": 113.4622
+    },
+    "name": "loaded",
+    "ratio": 7.2611,
+    "unit": "ms",
+    "withheld": null
+   },
+   {
+    "ferrofin": {
+     "max": 14.8528,
+     "median": 14.5209,
+     "min": 14.4261
+    },
+    "jellyfin": {
+     "max": 113.176,
+     "median": 110.8674,
+     "min": 110.8259
+    },
+    "name": "stress",
+    "ratio": 7.6552,
+    "unit": "ms",
+    "withheld": null
+   }
+  ],
+  "levels": {
+   "loaded": {
+    "endpoints": [
+     {
+      "ferrofin": {
+       "max": 0.3901,
+       "median": 0.3783,
+       "min": 0.3728
+      },
+      "jellyfin": {
+       "max": 4.8037,
+       "median": 4.7465,
+       "min": 4.7437
+      },
+      "name": "home:image",
+      "ratio": 12.5,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 1.6088,
+       "median": 1.5806,
+       "min": 1.5518
+      },
+      "jellyfin": {
+       "max": 11.7161,
+       "median": 11.445,
+       "min": 11.2149
+      },
+      "name": "home:latest-movies",
+      "ratio": 7.2152,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 0.9366,
+       "median": 0.9295,
+       "min": 0.9033
+      },
+      "jellyfin": {
+       "max": 7.4047,
+       "median": 7.1955,
+       "min": 7.1416
+      },
+      "name": "home:latest-music",
+      "ratio": 7.7419,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 2.2134,
+       "median": 2.1822,
+       "min": 2.1145
+      },
+      "jellyfin": {
+       "max": 22.2904,
+       "median": 22.1026,
+       "min": 22.0897
+      },
+      "name": "home:latest-shows",
+      "ratio": 10.1376,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 6.0503,
+       "median": 5.9695,
+       "min": 5.9323
+      },
+      "jellyfin": {
+       "max": 26.126,
+       "median": 25.7408,
+       "min": 25.5582
+      },
+      "name": "home:nextup",
+      "ratio": 4.3049,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 1.3395,
+       "median": 1.3356,
+       "min": 1.3072
+      },
+      "jellyfin": {
+       "max": 19.5938,
+       "median": 19.112,
+       "min": 18.9643
+      },
+      "name": "home:resume-audio",
+      "ratio": 14.2537,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 0.7609,
+       "median": 0.7604,
+       "min": 0.7559
+      },
+      "jellyfin": {
+       "max": 19.5209,
+       "median": 19.1014,
+       "min": 18.9948
+      },
+      "name": "home:resume-book",
+      "ratio": 25.1316,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 2.26,
+       "median": 2.2067,
+       "min": 2.1939
+      },
+      "jellyfin": {
+       "max": 21.532,
+       "median": 21.2806,
+       "min": 20.9308
+      },
+      "name": "home:resume-video",
+      "ratio": 9.638,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 1.6042,
+       "median": 1.5617,
+       "min": 1.5247
+      },
+      "jellyfin": {
+       "max": 20.51,
+       "median": 20.3622,
+       "min": 19.936
+      },
+      "name": "home:views",
+      "ratio": 13.0769,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 0.4487,
+       "median": 0.4361,
+       "min": 0.4305
+      },
+      "jellyfin": {
+       "max": 4.9027,
+       "median": 4.8634,
+       "min": 4.8322
+      },
+      "name": "movies:image",
+      "ratio": 11.0455,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 7.4482,
+       "median": 7.4395,
+       "min": 7.346
+      },
+      "jellyfin": {
+       "max": 25.5691,
+       "median": 25.2745,
+       "min": 24.8746
+      },
+      "name": "movies:items",
+      "ratio": 3.4005,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 0.4127,
+       "median": 0.369,
+       "min": 0.3661
+      },
+      "jellyfin": {
+       "max": 4.6792,
+       "median": 4.658,
+       "min": 4.6479
+      },
+      "name": "detail:image",
+      "ratio": 12.5946,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 1.3477,
+       "median": 1.329,
+       "min": 1.3239
+      },
+      "jellyfin": {
+       "max": 11.378,
+       "median": 11.336,
+       "min": 11.2429
+      },
+      "name": "detail:item",
+      "ratio": 8.4962,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 0.8627,
+       "median": 0.8532,
+       "min": 0.8462
+      },
+      "jellyfin": {
+       "max": 7.3747,
+       "median": 7.3378,
+       "min": 7.3116
+      },
+      "name": "detail:local-trailers",
+      "ratio": 8.6353,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 3.163,
+       "median": 3.1225,
+       "min": 3.076
+      },
+      "jellyfin": {
+       "max": 22.009,
+       "median": 21.7932,
+       "min": 21.5642
+      },
+      "name": "detail:similar",
+      "ratio": 6.9872,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 0.8645,
+       "median": 0.8572,
+       "min": 0.8517
+      },
+      "jellyfin": {
+       "max": 7.4224,
+       "median": 7.3198,
+       "min": 7.2699
+      },
+      "name": "detail:special-features",
+      "ratio": 8.5116,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 0.9713,
+       "median": 0.9557,
+       "min": 0.955
+      },
+      "jellyfin": {
+       "max": 6.1801,
+       "median": 5.9791,
+       "min": 5.9646
+      },
+      "name": "series:episodes",
+      "ratio": 6.2292,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 1.6223,
+       "median": 0.3651,
+       "min": 0.3555
+      },
+      "jellyfin": {
+       "max": 3.6647,
+       "median": 3.6113,
+       "min": 3.607
+      },
+      "name": "series:image",
+      "ratio": 9.7568,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 1.386,
+       "median": 1.3635,
+       "min": 1.3366
+      },
+      "jellyfin": {
+       "max": 11.0087,
+       "median": 10.8482,
+       "min": 10.6646
+      },
+      "name": "series:item",
+      "ratio": 7.9412,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 1.2987,
+       "median": 1.2657,
+       "min": 1.2401
+      },
+      "jellyfin": {
+       "max": 8.1124,
+       "median": 7.9204,
+       "min": 7.8928
+      },
+      "name": "series:seasons",
+      "ratio": 6.2362,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 2.857,
+       "median": 2.8191,
+       "min": 2.7834
+      },
+      "jellyfin": {
+       "max": 14.2856,
+       "median": 13.958,
+       "min": 13.9476
+      },
+      "name": "series:similar",
+      "ratio": 4.9645,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 0.9723,
+       "median": 0.9514,
+       "min": 0.9502
+      },
+      "jellyfin": {
+       "max": 10.9575,
+       "median": 10.8585,
+       "min": 10.7907
+      },
+      "name": "search:artists",
+      "ratio": 11.4737,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 0.5101,
+       "median": 0.4653,
+       "min": 0.4619
+      },
+      "jellyfin": {
+       "max": 4.9857,
+       "median": 4.9708,
+       "min": 4.9623
+      },
+      "name": "search:image",
+      "ratio": 10.5745,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 25.4051,
+       "median": 24.719,
+       "min": 24.6491
+      },
+      "jellyfin": {
+       "max": 44.3686,
+       "median": 43.7994,
+       "min": 43.2028
+      },
+      "name": "search:items",
+      "ratio": 1.7733,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 1.8388,
+       "median": 1.8359,
+       "min": 1.7876
+      },
+      "jellyfin": {
+       "max": 17.429,
+       "median": 17.3897,
+       "min": 17.2383
+      },
+      "name": "search:persons",
+      "ratio": 9.4565,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 0.8744,
+       "median": 0.871,
+       "min": 0.8413
+      },
+      "jellyfin": {
+       "max": 14.788,
+       "median": 14.6363,
+       "min": 14.618
+      },
+      "name": "search:programs",
+      "ratio": 16.7816,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 9.8411,
+       "median": 9.5518,
+       "min": 9.3539
+      },
+      "jellyfin": {
+       "max": 33.2262,
+       "median": 33.0806,
+       "min": 32.9578
+      },
+      "name": "search:videos",
+      "ratio": 3.466,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 0.3375,
+       "median": 0.325,
+       "min": 0.3185
+      },
+      "jellyfin": {
+       "max": 4.9786,
+       "median": 4.9302,
+       "min": 4.9201
+      },
+      "name": "playback:intros",
+      "ratio": 14.9394,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 1.2482,
+       "median": 1.2382,
+       "min": 1.2372
+      },
+      "jellyfin": {
+       "max": 8.277,
+       "median": 8.0881,
+       "min": 7.954
+      },
+      "name": "playback:playbackinfo",
+      "ratio": 6.5242,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 0.6464,
+       "median": 0.6283,
+       "min": 0.613
+      },
+      "jellyfin": {
+       "max": 9.0021,
+       "median": 8.7892,
+       "min": 8.6766
+      },
+      "name": "playback:playing",
+      "ratio": 13.9524,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 0.3838,
+       "median": 0.3697,
+       "min": 0.3599
+      },
+      "jellyfin": {
+       "max": 5.019,
+       "median": 4.9755,
+       "min": 4.951
+      },
+      "name": "playback:segments",
+      "ratio": 13.4595,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 0.4753,
+       "median": 0.4339,
+       "min": 0.4222
+      },
+      "jellyfin": {
+       "max": 6.7593,
+       "median": 6.7385,
+       "min": 6.6806
+      },
+      "name": "playback:stopped",
+      "ratio": 15.6744,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 0.408,
+       "median": 0.3814,
+       "min": 0.3771
+      },
+      "jellyfin": {
+       "max": 4.7691,
+       "median": 4.7554,
+       "min": 4.7374
+      },
+      "name": "image",
+      "ratio": 12.5263,
+      "unit": "ms",
+      "withheld": null
+     }
+    ],
+    "rate": 5,
+    "screens": [
+     {
+      "ferrofin": {
+       "max": 9,
+       "median": 8,
+       "min": 8
+      },
+      "jellyfin": {
+       "max": 45,
+       "median": 45,
+       "min": 45
+      },
+      "name": "home",
+      "ratio": 5.625,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 10,
+       "median": 10,
+       "min": 10
+      },
+      "jellyfin": {
+       "max": 37,
+       "median": 36,
+       "min": 36
+      },
+      "name": "movies",
+      "ratio": 3.6,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 6,
+       "median": 5,
+       "min": 5
+      },
+      "jellyfin": {
+       "max": 34,
+       "median": 33,
+       "min": 33
+      },
+      "name": "detail",
+      "ratio": 6.6,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 6,
+       "median": 5,
+       "min": 5
+      },
+      "jellyfin": {
+       "max": 25,
+       "median": 25,
+       "min": 25
+      },
+      "name": "series",
+      "ratio": 5.0,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 30,
+       "median": 29,
+       "min": 29
+      },
+      "jellyfin": {
+       "max": 58,
+       "median": 58,
+       "min": 57
+      },
+      "name": "search",
+      "ratio": 2.0,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 3,
+       "median": 3,
+       "min": 3
+      },
+      "jellyfin": {
+       "max": 30,
+       "median": 30,
+       "min": 30
+      },
+      "name": "playback",
+      "ratio": 10.0,
+      "unit": "ms",
+      "withheld": null
+     }
+    ]
+   },
+   "stress": {
+    "endpoints": [
+     {
+      "ferrofin": {
+       "max": 0.3558,
+       "median": 0.3393,
+       "min": 0.3369
+      },
+      "jellyfin": {
+       "max": 4.9603,
+       "median": 4.8748,
+       "min": 4.8673
+      },
+      "name": "home:image",
+      "ratio": 14.3235,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 1.4243,
+       "median": 1.3762,
+       "min": 1.3427
+      },
+      "jellyfin": {
+       "max": 10.7294,
+       "median": 10.4382,
+       "min": 10.3757
+      },
+      "name": "home:latest-movies",
+      "ratio": 7.5362,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 0.9045,
+       "median": 0.8875,
+       "min": 0.8815
+      },
+      "jellyfin": {
+       "max": 7.4542,
+       "median": 7.4309,
+       "min": 7.3589
+      },
+      "name": "home:latest-music",
+      "ratio": 8.3483,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 2.1587,
+       "median": 2.1264,
+       "min": 2.1047
+      },
+      "jellyfin": {
+       "max": 22.5038,
+       "median": 22.3092,
+       "min": 22.2374
+      },
+      "name": "home:latest-shows",
+      "ratio": 10.4695,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 5.7999,
+       "median": 5.7697,
+       "min": 5.739
+      },
+      "jellyfin": {
+       "max": 25.1883,
+       "median": 25.0109,
+       "min": 24.809
+      },
+      "name": "home:nextup",
+      "ratio": 4.3328,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 1.1623,
+       "median": 1.1269,
+       "min": 1.1237
+      },
+      "jellyfin": {
+       "max": 18.5292,
+       "median": 18.0103,
+       "min": 17.9294
+      },
+      "name": "home:resume-audio",
+      "ratio": 15.9292,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 0.5837,
+       "median": 0.5332,
+       "min": 0.5303
+      },
+      "jellyfin": {
+       "max": 18.4919,
+       "median": 18.0343,
+       "min": 17.9018
+      },
+      "name": "home:resume-book",
+      "ratio": 33.9623,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 2.0662,
+       "median": 2.0395,
+       "min": 2.0036
+      },
+      "jellyfin": {
+       "max": 20.5577,
+       "median": 19.9045,
+       "min": 19.885
+      },
+      "name": "home:resume-video",
+      "ratio": 9.7549,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 1.4162,
+       "median": 1.3802,
+       "min": 1.3449
+      },
+      "jellyfin": {
+       "max": 19.6187,
+       "median": 19.1552,
+       "min": 18.9514
+      },
+      "name": "home:views",
+      "ratio": 13.913,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 0.3868,
+       "median": 0.3665,
+       "min": 0.3585
+      },
+      "jellyfin": {
+       "max": 4.8964,
+       "median": 4.8208,
+       "min": 4.7979
+      },
+      "name": "movies:image",
+      "ratio": 13.027,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 6.9484,
+       "median": 6.7348,
+       "min": 6.6772
+      },
+      "jellyfin": {
+       "max": 26.2383,
+       "median": 26.0256,
+       "min": 25.8339
+      },
+      "name": "movies:items",
+      "ratio": 3.8633,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 0.3272,
+       "median": 0.3213,
+       "min": 0.3118
+      },
+      "jellyfin": {
+       "max": 4.8106,
+       "median": 4.7703,
+       "min": 4.7541
+      },
+      "name": "detail:image",
+      "ratio": 14.9062,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 1.118,
+       "median": 1.0387,
+       "min": 1.0027
+      },
+      "jellyfin": {
+       "max": 10.5906,
+       "median": 10.3919,
+       "min": 10.354
+      },
+      "name": "detail:item",
+      "ratio": 10.0,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 0.6204,
+       "median": 0.5781,
+       "min": 0.5533
+      },
+      "jellyfin": {
+       "max": 6.3605,
+       "median": 6.3053,
+       "min": 6.2298
+      },
+      "name": "detail:local-trailers",
+      "ratio": 10.8793,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 2.9211,
+       "median": 2.8718,
+       "min": 2.7883
+      },
+      "jellyfin": {
+       "max": 21.3554,
+       "median": 21.3401,
+       "min": 21.0763
+      },
+      "name": "detail:similar",
+      "ratio": 7.4216,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 0.6276,
+       "median": 0.5833,
+       "min": 0.5608
+      },
+      "jellyfin": {
+       "max": 6.3292,
+       "median": 6.2877,
+       "min": 6.2232
+      },
+      "name": "detail:special-features",
+      "ratio": 10.8448,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 0.9437,
+       "median": 0.8908,
+       "min": 0.8806
+      },
+      "jellyfin": {
+       "max": 6.192,
+       "median": 6.1504,
+       "min": 6.1385
+      },
+      "name": "series:episodes",
+      "ratio": 6.9101,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 0.3294,
+       "median": 0.3136,
+       "min": 0.3076
+      },
+      "jellyfin": {
+       "max": 3.6419,
+       "median": 3.6349,
+       "min": 3.6306
+      },
+      "name": "series:image",
+      "ratio": 11.7097,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 1.1164,
+       "median": 1.0367,
+       "min": 1.0166
+      },
+      "jellyfin": {
+       "max": 12.3119,
+       "median": 11.8781,
+       "min": 11.7638
+      },
+      "name": "series:item",
+      "ratio": 11.4423,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 1.016,
+       "median": 0.924,
+       "min": 0.898
+      },
+      "jellyfin": {
+       "max": 9.1585,
+       "median": 8.8401,
+       "min": 8.6582
+      },
+      "name": "series:seasons",
+      "ratio": 9.6087,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 2.5901,
+       "median": 2.4388,
+       "min": 2.4125
+      },
+      "jellyfin": {
+       "max": 15.6891,
+       "median": 15.2842,
+       "min": 15.14
+      },
+      "name": "series:similar",
+      "ratio": 6.2705,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 0.7877,
+       "median": 0.7253,
+       "min": 0.7043
+      },
+      "jellyfin": {
+       "max": 10.2217,
+       "median": 10.149,
+       "min": 10.0445
+      },
+      "name": "search:artists",
+      "ratio": 13.8356,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 0.456,
+       "median": 0.4373,
+       "min": 0.4269
+      },
+      "jellyfin": {
+       "max": 5.1853,
+       "median": 5.1578,
+       "min": 5.1406
+      },
+      "name": "search:image",
+      "ratio": 11.7273,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 24.601,
+       "median": 24.4181,
+       "min": 24.3057
+      },
+      "jellyfin": {
+       "max": 43.5584,
+       "median": 43.4456,
+       "min": 43.1512
+      },
+      "name": "search:items",
+      "ratio": 1.7787,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 1.7157,
+       "median": 1.6651,
+       "min": 1.6524
+      },
+      "jellyfin": {
+       "max": 17.1723,
+       "median": 16.8998,
+       "min": 16.8372
+      },
+      "name": "search:persons",
+      "ratio": 10.1198,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 0.6881,
+       "median": 0.6393,
+       "min": 0.6172
+      },
+      "jellyfin": {
+       "max": 14.3519,
+       "median": 14.1951,
+       "min": 14.0849
+      },
+      "name": "search:programs",
+      "ratio": 22.1875,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 9.4459,
+       "median": 9.3573,
+       "min": 9.2344
+      },
+      "jellyfin": {
+       "max": 32.9758,
+       "median": 32.973,
+       "min": 32.6251
+      },
+      "name": "search:videos",
+      "ratio": 3.5256,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 0.233,
+       "median": 0.2322,
+       "min": 0.2296
+      },
+      "jellyfin": {
+       "max": 6.2438,
+       "median": 6.1885,
+       "min": 6.0785
+      },
+      "name": "playback:intros",
+      "ratio": 26.913,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 0.7439,
+       "median": 0.7419,
+       "min": 0.7205
+      },
+      "jellyfin": {
+       "max": 8.1166,
+       "median": 8.0612,
+       "min": 7.9803
+      },
+      "name": "playback:playbackinfo",
+      "ratio": 10.8919,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 0.5638,
+       "median": 0.551,
+       "min": 0.5434
+      },
+      "jellyfin": {
+       "max": 9.2286,
+       "median": 9.1851,
+       "min": 9.1834
+      },
+      "name": "playback:playing",
+      "ratio": 16.7091,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 0.279,
+       "median": 0.2777,
+       "min": 0.2741
+      },
+      "jellyfin": {
+       "max": 6.2786,
+       "median": 6.2564,
+       "min": 6.1471
+      },
+      "name": "playback:segments",
+      "ratio": 22.3571,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 0.4088,
+       "median": 0.4008,
+       "min": 0.3924
+      },
+      "jellyfin": {
+       "max": 6.8097,
+       "median": 6.8032,
+       "min": 6.766
+      },
+      "name": "playback:stopped",
+      "ratio": 17.0,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 0.3517,
+       "median": 0.3407,
+       "min": 0.3345
+      },
+      "jellyfin": {
+       "max": 4.9185,
+       "median": 4.8411,
+       "min": 4.8396
+      },
+      "name": "image",
+      "ratio": 14.2353,
+      "unit": "ms",
+      "withheld": null
+     }
+    ],
+    "rate": 25,
+    "screens": [
+     {
+      "ferrofin": {
+       "max": 8,
+       "median": 8,
+       "min": 8
+      },
+      "jellyfin": {
+       "max": 46,
+       "median": 45,
+       "min": 45
+      },
+      "name": "home",
+      "ratio": 5.625,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 9,
+       "median": 9,
+       "min": 9
+      },
+      "jellyfin": {
+       "max": 38,
+       "median": 37,
+       "min": 37
+      },
+      "name": "movies",
+      "ratio": 4.1111,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 4,
+       "median": 4,
+       "min": 4
+      },
+      "jellyfin": {
+       "max": 33,
+       "median": 33,
+       "min": 33
+      },
+      "name": "detail",
+      "ratio": 8.25,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 4,
+       "median": 4,
+       "min": 4
+      },
+      "jellyfin": {
+       "max": 26,
+       "median": 26,
+       "min": 26
+      },
+      "name": "series",
+      "ratio": 6.5,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 28,
+       "median": 28,
+       "min": 28
+      },
+      "jellyfin": {
+       "max": 58,
+       "median": 58,
+       "min": 58
+      },
+      "name": "search",
+      "ratio": 2.0714,
+      "unit": "ms",
+      "withheld": null
+     },
+     {
+      "ferrofin": {
+       "max": 2,
+       "median": 2,
+       "min": 2
+      },
+      "jellyfin": {
+       "max": 32,
+       "median": 32,
+       "min": 32
+      },
+      "name": "playback",
+      "ratio": 16.0,
+      "unit": "ms",
+      "withheld": null
+     }
+    ]
+   }
+  },
+  "memory": [
+   {
+    "ferrofin": {
+     "max": 164.8945,
+     "median": 147.0859,
+     "min": 145.9961
+    },
+    "jellyfin": {
+     "max": 530.7812,
+     "median": 517.2578,
+     "min": 456.25
+    },
+    "name": "peak under load",
+    "ratio": 3.517,
+    "unit": "MiB",
+    "withheld": null
+   },
+   {
+    "ferrofin": {
+     "max": 116.8242,
+     "median": 98.4844,
+     "min": 97.8828
+    },
+    "jellyfin": {
+     "max": 361.418,
+     "median": 336.9492,
+     "min": 293.8203
+    },
+    "name": "steady idle",
+    "ratio": 3.4213,
+    "unit": "MiB",
+    "withheld": null
+   }
+  ],
+  "source": {
+   "commit": "1ba06b35c",
+   "date": "2026-12-27",
+   "fixture": "4b217db66afc05ac4533e38b6b347018151493f64e4979e549355a9f586d4e04",
+   "host_class": {
+    "cores": 32,
+    "memory_gib": 125
+   },
+   "image_digest": "sha256:79a6a2f060965424928670fe011642e9283f4d0674e5dfccf68cee73c3aa214e",
+   "library": {
+    "episodes": 7490,
+    "hdr": 50,
+    "movies": 3001,
+    "series": 250
+   },
+   "oracle": "Jellyfin 12.4.0",
+   "oracle_image": "jellyfin/jellyfin@sha256:fea863d0cd9ec445985d9c75fc6ed64e38a1d2766cf0c250a33d553f4fc1b771",
+   "run_count": 3,
+   "runs": [
+    "detached-1ba06b35c5c7-20261227-1120/bench",
+    "detached-1ba06b35c5c7-20261227-1429/bench",
+    "detached-1ba06b35c5c7-20261227-1459/bench"
+   ]
+  },
+  "ttfs": [
+   {
+    "ferrofin": {
+     "max": 261.0822,
+     "median": 260.9792,
+     "min": 254.8172
+    },
+    "jellyfin": {
+     "max": 3381.943,
+     "median": 3380.9676,
+     "min": 3347.0199
+    },
+    "name": "cold start (restart → authenticated views; host caches retained)",
+    "ratio": 12.954,
+    "unit": "ms",
+    "withheld": null
+   },
+   {
+    "ferrofin": {
+     "max": 177.8248,
+     "median": 177.0203,
+     "min": 176.6549
+    },
+    "jellyfin": {
+     "max": 431.1613,
+     "median": 430.0426,
+     "min": 429.3393
+    },
+    "name": "HLS first segment (forced transcode)",
+    "ratio": 2.4294,
+    "unit": "ms",
+    "withheld": null
+   },
+   {
+    "ferrofin": {
+     "max": 0.6292,
+     "median": 0.6264,
+     "min": 0.6141
+    },
+    "jellyfin": {
+     "max": 4.0756,
+     "median": 4.0394,
+     "min": 3.8723
+    },
+    "name": "direct-play TTFB (1 MiB range)",
+    "ratio": 6.4127,
+    "unit": "ms",
+    "withheld": null
+   }
+  ]
+ },
+ "parity": {
+  "areas": [
+   {
+    "accepted": 8,
+    "area": "/Items",
+    "filed": 0,
+    "identical": 475,
+    "new": 2,
+    "oracle_failed": 5,
+    "order": 0,
+    "requests": 490
+   },
+   {
+    "accepted": 0,
+    "area": "/Artists",
+    "filed": 0,
+    "identical": 408,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 408
+   },
+   {
+    "accepted": 0,
+    "area": "/Shows",
+    "filed": 0,
+    "identical": 325,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 325
+   },
+   {
+    "accepted": 0,
+    "area": "/Genres",
+    "filed": 0,
+    "identical": 187,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 187
+   },
+   {
+    "accepted": 0,
+    "area": "/MusicGenres",
+    "filed": 0,
+    "identical": 187,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 187
+   },
+   {
+    "accepted": 6,
+    "area": "/UserItems",
+    "filed": 0,
+    "identical": 150,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 1,
+    "requests": 157
+   },
+   {
+    "accepted": 0,
+    "area": "/Studios",
+    "filed": 0,
+    "identical": 155,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 155
+   },
+   {
+    "accepted": 0,
+    "area": "/Persons",
+    "filed": 0,
+    "identical": 85,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 85
+   },
+   {
+    "accepted": 2,
+    "area": "/LiveTv",
+    "filed": 0,
+    "identical": 33,
+    "new": 0,
+    "oracle_failed": 6,
+    "order": 0,
+    "requests": 41
+   },
+   {
+    "accepted": 0,
+    "area": "/Users",
+    "filed": 0,
+    "identical": 32,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 32
+   },
+   {
+    "accepted": 0,
+    "area": "/Sessions",
+    "filed": 0,
+    "identical": 31,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 31
+   },
+   {
+    "accepted": 1,
+    "area": "/Videos",
+    "filed": 0,
+    "identical": 20,
+    "new": 0,
+    "oracle_failed": 2,
+    "order": 0,
+    "requests": 23
+   },
+   {
+    "accepted": 0,
+    "area": "/SyncPlay",
+    "filed": 0,
+    "identical": 22,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 22
+   },
+   {
+    "accepted": 0,
+    "area": "/Playlists",
+    "filed": 0,
+    "identical": 19,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 19
+   },
+   {
+    "accepted": 1,
+    "area": "/Audio",
+    "filed": 0,
+    "identical": 15,
+    "new": 0,
+    "oracle_failed": 1,
+    "order": 0,
+    "requests": 17
+   },
+   {
+    "accepted": 0,
+    "area": "/Library",
+    "filed": 0,
+    "identical": 17,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 17
+   },
+   {
+    "accepted": 2,
+    "area": "/System",
+    "filed": 0,
+    "identical": 14,
+    "new": 1,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 17
+   },
+   {
+    "accepted": 1,
+    "area": "/Plugins",
+    "filed": 0,
+    "identical": 8,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 9
+   },
+   {
+    "accepted": 0,
+    "area": "/Intros",
+    "filed": 0,
+    "identical": 0,
+    "new": 0,
+    "oracle_failed": 8,
+    "order": 0,
+    "requests": 8
+   },
+   {
+    "accepted": 0,
+    "area": "/Auth",
+    "filed": 0,
+    "identical": 7,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 7
+   },
+   {
+    "accepted": 0,
+    "area": "/Startup",
+    "filed": 0,
+    "identical": 7,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 7
+   },
+   {
+    "accepted": 0,
+    "area": "/Branding",
+    "filed": 0,
+    "identical": 6,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 6
+   },
+   {
+    "accepted": 0,
+    "area": "/Collections",
+    "filed": 0,
+    "identical": 6,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 6
+   },
+   {
+    "accepted": 0,
+    "area": "/Environment",
+    "filed": 0,
+    "identical": 5,
+    "new": 0,
+    "oracle_failed": 1,
+    "order": 0,
+    "requests": 6
+   },
+   {
+    "accepted": 0,
+    "area": "/ScheduledTasks",
+    "filed": 0,
+    "identical": 5,
+    "new": 0,
+    "oracle_failed": 1,
+    "order": 0,
+    "requests": 6
+   },
+   {
+    "accepted": 0,
+    "area": "/Channels",
+    "filed": 0,
+    "identical": 5,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 5
+   },
+   {
+    "accepted": 0,
+    "area": "/Devices",
+    "filed": 0,
+    "identical": 5,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 5
+   },
+   {
+    "accepted": 1,
+    "area": "/Backup",
+    "filed": 0,
+    "identical": 3,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 4
+   },
+   {
+    "accepted": 0,
+    "area": "/Localization",
+    "filed": 0,
+    "identical": 4,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 4
+   },
+   {
+    "accepted": 0,
+    "area": "/MergeVersions",
+    "filed": 0,
+    "identical": 0,
+    "new": 0,
+    "oracle_failed": 4,
+    "order": 0,
+    "requests": 4
+   },
+   {
+    "accepted": 0,
+    "area": "/Packages",
+    "filed": 0,
+    "identical": 4,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 4
+   },
+   {
+    "accepted": 0,
+    "area": "/QuickConnect",
+    "filed": 0,
+    "identical": 4,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 4
+   },
+   {
+    "accepted": 0,
+    "area": "/UserImage",
+    "filed": 0,
+    "identical": 4,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 4
+   },
+   {
+    "accepted": 0,
+    "area": "/Episode",
+    "filed": 0,
+    "identical": 0,
+    "new": 0,
+    "oracle_failed": 3,
+    "order": 0,
+    "requests": 3
+   },
+   {
+    "accepted": 0,
+    "area": "/MediaSegmentsApi",
+    "filed": 0,
+    "identical": 0,
+    "new": 0,
+    "oracle_failed": 3,
+    "order": 0,
+    "requests": 3
+   },
+   {
+    "accepted": 0,
+    "area": "/PlayingItems",
+    "filed": 0,
+    "identical": 3,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 3
+   },
+   {
+    "accepted": 0,
+    "area": "/UserViews",
+    "filed": 0,
+    "identical": 3,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 3
+   },
+   {
+    "accepted": 0,
+    "area": "/Albums",
+    "filed": 0,
+    "identical": 2,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 2
+   },
+   {
+    "accepted": 0,
+    "area": "/DisplayPreferences",
+    "filed": 0,
+    "identical": 2,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 2
+   },
+   {
+    "accepted": 0,
+    "area": "/FallbackFont",
+    "filed": 0,
+    "identical": 2,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 2
+   },
+   {
+    "accepted": 0,
+    "area": "/IntroSkipper",
+    "filed": 0,
+    "identical": 0,
+    "new": 0,
+    "oracle_failed": 2,
+    "order": 0,
+    "requests": 2
+   },
+   {
+    "accepted": 0,
+    "area": "/LiveStreams",
+    "filed": 0,
+    "identical": 2,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 2
+   },
+   {
+    "accepted": 0,
+    "area": "/MediaSegments",
+    "filed": 0,
+    "identical": 2,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 2
+   },
+   {
+    "accepted": 0,
+    "area": "/Movies",
+    "filed": 0,
+    "identical": 2,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 2
+   },
+   {
+    "accepted": 0,
+    "area": "/Providers",
+    "filed": 0,
+    "identical": 1,
+    "new": 0,
+    "oracle_failed": 1,
+    "order": 0,
+    "requests": 2
+   },
+   {
+    "accepted": 0,
+    "area": "/Repositories",
+    "filed": 0,
+    "identical": 2,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 2
+   },
+   {
+    "accepted": 0,
+    "area": "/SkipButtonCss",
+    "filed": 0,
+    "identical": 0,
+    "new": 0,
+    "oracle_failed": 2,
+    "order": 0,
+    "requests": 2
+   },
+   {
+    "accepted": 0,
+    "area": "/Trailers",
+    "filed": 0,
+    "identical": 1,
+    "new": 0,
+    "oracle_failed": 1,
+    "order": 0,
+    "requests": 2
+   },
+   {
+    "accepted": 0,
+    "area": "/UserFavoriteItems",
+    "filed": 0,
+    "identical": 2,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 2
+   },
+   {
+    "accepted": 0,
+    "area": "/UserPlayedItems",
+    "filed": 0,
+    "identical": 2,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 2
+   },
+   {
+    "accepted": 1,
+    "area": "/Years",
+    "filed": 0,
+    "identical": 1,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 2
+   },
+   {
+    "accepted": 0,
+    "area": "/web",
+    "filed": 0,
+    "identical": 2,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 2
+   },
+   {
+    "accepted": 0,
+    "area": "/ClientLog",
+    "filed": 0,
+    "identical": 1,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 1
+   },
+   {
+    "accepted": 0,
+    "area": "/FileTransformation",
+    "filed": 0,
+    "identical": 0,
+    "new": 0,
+    "oracle_failed": 1,
+    "order": 0,
+    "requests": 1
+   },
+   {
+    "accepted": 0,
+    "area": "/GetUtcTime",
+    "filed": 0,
+    "identical": 1,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 1
+   },
+   {
+    "accepted": 0,
+    "area": "/Jellyfin.Plugin.OpenSubtitles",
+    "filed": 0,
+    "identical": 0,
+    "new": 0,
+    "oracle_failed": 1,
+    "order": 0,
+    "requests": 1
+   },
+   {
+    "accepted": 1,
+    "area": "/Libraries",
+    "filed": 0,
+    "identical": 0,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 1
+   },
+   {
+    "accepted": 1,
+    "area": "/Playback",
+    "filed": 0,
+    "identical": 0,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 1
+   },
+   {
+    "accepted": 0,
+    "area": "/Search",
+    "filed": 0,
+    "identical": 1,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 1
+   },
+   {
+    "accepted": 0,
+    "area": "/Songs",
+    "filed": 0,
+    "identical": 1,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 1
+   },
+   {
+    "accepted": 0,
+    "area": "/Tmdb",
+    "filed": 0,
+    "identical": 1,
+    "new": 0,
+    "oracle_failed": 0,
+    "order": 0,
+    "requests": 1
+   }
+  ],
+  "counts": {
+   "accepted": 25,
+   "filed": 0,
+   "identical": 2282,
+   "new": 3,
+   "oracle_failed": 42,
+   "order": 1
+  },
+  "filed_issues": [],
+  "new_differences": 5,
+  "planned": 2353,
+  "sent": 2353,
+  "source": {
+   "commit": "1ba06b35c",
+   "date": "2026-12-27",
+   "oracle": "Jellyfin 12.4.0",
+   "session": "detached-1ba06b35c5c7-20261227-1120"
+  },
+  "verdict": "new differences"
+ },
+ "schema": 1,
+ "tag": {
+  "commit": "1ba06b35c5c703fe93701c41e90c90e248f0be92"
+ },
+ "version": "v1.6.3"
+}

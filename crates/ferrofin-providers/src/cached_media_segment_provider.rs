@@ -65,30 +65,35 @@ impl CachedMediaSegmentProvider {
         let path = self.cache_dir.join(format!("{item}.json"));
         let bytes = serde_json::to_vec(segments)
             .map_err(|error| ServiceError::backend(error.to_string()))?;
-        tokio::task::spawn_blocking(move || {
-            ferrofin_util::file_helper::atomic_write(&path, &bytes)
-        })
-        .await
-        .map_err(|error| ServiceError::backend(error.to_string()))?
-        .map_err(|error| ServiceError::backend(format!("media-segment cache: {error}")))?;
+        self.write_file(path, bytes).await?;
         let identity = self.cache_dir.join("producer.json");
         let plugin_id = self.plugin_id;
         if !identity.is_file() {
             // Output is already committed; legacy snapshot proof also works if this marker fails.
-            if let Err(error) = tokio::task::spawn_blocking(move || {
-                ferrofin_util::file_helper::atomic_write(
-                    &identity,
-                    format!("\"{plugin_id}\"").as_bytes(),
-                )
-            })
-            .await
-            .map_err(|error| error.to_string())
-            .and_then(|result| result.map_err(|error| error.to_string()))
-            {
+            let marker = format!("\"{plugin_id}\"").into_bytes();
+            if let Err(error) = self.write_file(identity, marker).await {
                 tracing::debug!(%plugin_id, %error, "could not persist media-segment producer identity");
             }
         }
         Ok(())
+    }
+    /// Writes one file of the cache. Once the plugin is uninstalled there is no
+    /// cache to keep, so nothing is written; the served rows change without it.
+    async fn write_file(
+        &self,
+        path: std::path::PathBuf,
+        bytes: Vec<u8>,
+    ) -> Result<(), ServiceError> {
+        let (plugins, plugin_id) = (Arc::clone(&self.plugins), self.plugin_id);
+        tokio::task::spawn_blocking(move || {
+            let Some(_hold) = plugins.hold_plugin_files(plugin_id) else {
+                return Ok(());
+            };
+            ferrofin_util::file_helper::atomic_write(&path, &bytes)
+        })
+        .await
+        .map_err(|error| ServiceError::backend(error.to_string()))?
+        .map_err(|error| ServiceError::backend(format!("media-segment cache: {error}")))
     }
 }
 
@@ -99,6 +104,12 @@ impl MediaSegmentProvider for CachedMediaSegmentProvider {
     }
     fn legacy_ids(&self) -> Vec<String> {
         self.legacy_ids.clone()
+    }
+    async fn is_enabled(&self) -> bool {
+        matches!(
+            self.plugins.get_plugin(self.plugin_id).await,
+            Ok(Some(plugin)) if plugin.enabled
+        )
     }
     async fn supports(&self, item: &BaseItemEntity) -> Result<bool, ServiceError> {
         if !BaseItemKind::from_stored_type_name(&item.type_)
@@ -319,7 +330,8 @@ mod tests {
     }
 
     /// A producer serves only the kinds it handles, and only while the plugin
-    /// manager reports its plugin enabled: an unknown plugin serves nothing.
+    /// manager reports its plugin enabled: an unknown plugin serves nothing. The
+    /// library options offer it by the same flag.
     #[tokio::test]
     async fn supports_needs_a_handled_kind_and_an_enabled_plugin() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -343,6 +355,7 @@ mod tests {
         ));
         assert_eq!(enabled.name(), "Producer");
         assert_eq!(enabled.legacy_ids(), ["wasm:legacy"]);
+        assert!(enabled.is_enabled().await);
         assert!(
             enabled
                 .supports(&row(BaseItemKind::Episode))
@@ -356,7 +369,14 @@ mod tests {
                 .expect("movie")
         );
 
+        let disabled = cache(crate::plugin_config::tests_support::disabled_plugin(
+            plugin_id,
+            Vec::new(),
+        ));
+        assert!(!disabled.is_enabled().await);
+
         let unknown = cache(Arc::new(DisabledPluginManager));
+        assert!(!unknown.is_enabled().await);
         assert!(
             !unknown
                 .supports(&row(BaseItemKind::Episode))

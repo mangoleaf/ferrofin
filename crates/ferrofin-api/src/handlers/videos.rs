@@ -2,19 +2,20 @@
 //! Ordinary stream requests honour Static (default false), requested codecs,
 //! output container and HEAD. Universal-audio negotiation remains separate.
 
-use axum::extract::{Path, Request, State};
+use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::Response;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use ferrofin_model::dto::BaseItemDto;
 use ferrofin_model::querying::QueryResult;
+use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::options::DtoOptions;
 use uuid::Uuid;
 
 use crate::auth::{RequireAdmin, RequireAuth, RequireDownload};
-use crate::error::ApiError;
-use crate::extract::{DotnetGuid, Query};
+use crate::error::{ApiError, ProblemStatus};
+use crate::extract::{DotnetGuid, Path, Query};
 use crate::handlers::items::{require_visible_item, resolve_user_opt};
 use crate::handlers::query_parse::parse_csv_uuids;
 use crate::handlers::streaming::{
@@ -37,12 +38,15 @@ async fn get_video_stream(
     request: Request,
 ) -> Result<Response, ApiError> {
     let raw = request.uri().query().map(ToOwned::to_owned);
-    let req = crate::handlers::hls::request_from_query(item_id, query, raw, &auth);
+    let mut req = crate::handlers::hls::request_from_query(item_id, query, raw, &auth);
     if let Some(rejection) =
         crate::handlers::hls::stream_pattern_failures(&req, req.output_container.as_deref())
     {
         return Ok(rejection);
     }
+    // The action branches on its own `static`; the one `params` sets shapes only the transcode.
+    let is_static = req.is_static;
+    crate::handlers::hls::apply_params(&mut req, false)?;
     require_streamable_item(
         &state,
         &auth,
@@ -52,7 +56,7 @@ async fn get_video_stream(
         req.media_source_id.as_deref(),
     )
     .await?;
-    static_or_transcode(&state, item_id, false, req, request).await
+    static_or_transcode(&state, item_id, false, is_static, req, request).await
 }
 
 /// The extension route has the same Static=false default as the bare route.
@@ -65,11 +69,14 @@ async fn get_video_stream_by_container(
 ) -> Result<Response, ApiError> {
     let raw = request.uri().query().map(ToOwned::to_owned);
     let mut req = crate::handlers::hls::request_from_query(item_id, query, raw, &auth);
-    let container = stream_route_container(&container)
-        .ok_or_else(|| ApiError::NotFound("stream route".to_owned()))?;
+    let container =
+        stream_route_container(&container).ok_or(ApiError::NoRoute("stream.{container}"))?;
     if let Some(rejection) = crate::handlers::hls::route_container_failures(&req, Some(container)) {
         return Ok(rejection);
     }
+    // The action branches on its own `static`; the one `params` sets shapes only the transcode.
+    let is_static = req.is_static;
+    crate::handlers::hls::apply_params(&mut req, false)?;
     req.output_container = Some(container.to_owned());
     require_streamable_item(
         &state,
@@ -80,7 +87,7 @@ async fn get_video_stream_by_container(
         req.media_source_id.as_deref(),
     )
     .await?;
-    static_or_transcode(&state, item_id, false, req, request).await
+    static_or_transcode(&state, item_id, false, is_static, req, request).await
 }
 
 /// Query parameters for `GET /Videos/{itemId}/AdditionalParts`.
@@ -127,7 +134,7 @@ async fn get_additional_parts(
             .library
             .get_user_root_folder()
             .await?
-            .ok_or_else(|| ApiError::NotFound("user root folder".into()))?;
+            .ok_or_else(|| ServiceError::not_found("user root folder"))?;
         return Ok(empty());
     }
     // `GetItemById<BaseItem>(itemId, user)`: an item the user cannot see is
@@ -166,9 +173,13 @@ struct MergeVersionsQuery {
 
 /// `POST /Videos/MergeVersions` — merge videos into a single version group.
 ///
-/// Port of `VideosController.MergeVersions`. Requires at least two ids (else
-/// `400`); delegates the primary-selection and `PrimaryVersionId` linkage to
-/// [`LibraryManager::merge_versions`](ferrofin_traits::library::LibraryManager::merge_versions).
+/// Port of `VideosController.MergeVersions`. A nil id is `GetItemById`'s
+/// `400` before anything changes; the ids that name a video the caller can
+/// see are kept, a repeated one each time it is named, and fewer than two is
+/// a `400`. Delegates the primary selection, the `PrimaryVersionId` links
+/// and the saves to
+/// [`LibraryManager::merge_versions`](ferrofin_traits::library::LibraryManager::merge_versions),
+/// on a task of its own ([`crate::handlers::run_detached`]).
 /// Returns `204 No Content` on success. Administrators and API keys only
 /// (`Policies.RequiresElevation`, enforced by [`RequireAdmin`]).
 #[utoipa::path(
@@ -186,8 +197,16 @@ async fn merge_versions(
     RequireAdmin(auth): RequireAdmin,
     Query(query): Query<MergeVersionsQuery>,
 ) -> Result<StatusCode, ApiError> {
+    let requested = parse_csv_uuids(Some(&query.ids))?;
+    // `ids.Select(i => GetItemById<BaseItem>(i, userId))` reaches
+    // `GetItemById(Guid.Empty)`, which throws for a nil id wherever it
+    // stands: a `400`, and nothing is merged.
+    for &id in &requested {
+        super::user_library::reject_nil_item_id(id)?;
+    }
+    // `.OfType<Video>()` keeps every entry, so a repeated id counts each time.
     let mut ids = Vec::new();
-    for id in parse_csv_uuids(Some(&query.ids))? {
+    for id in requested {
         if state
             .library
             .get_item_by_id_for_user(id, auth.user.as_deref())
@@ -199,10 +218,13 @@ async fn merge_versions(
     }
     if ids.len() < 2 {
         return Err(ApiError::BadRequest(
-            "please supply at least two videos to merge".to_owned(),
+            "Please supply at least two videos to merge.".to_owned(),
         ));
     }
-    state.library.merge_versions(&ids).await?;
+    // Upstream saves with `CancellationToken.None`: a client that hangs up
+    // does not leave the group half merged.
+    let library = std::sync::Arc::clone(&state.library);
+    crate::handlers::run_detached(async move { library.merge_versions(&ids).await }).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -236,7 +258,7 @@ async fn delete_alternate_sources(
     super::user_library::reject_nil_item_id(item_id)?;
     let item = require_visible_item(&state, item_id, auth.user.as_deref()).await?;
     if !is_video(&item) {
-        return Err(ApiError::NotFound(format!("video {item_id}")));
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
     }
     // Upstream saves with `CancellationToken.None`: a client that hangs up
     // does not leave the group half split.
@@ -275,16 +297,16 @@ async fn get_download(
         .library
         .get_item_by_id_for_user(item_id, auth.user.as_deref())
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("item {item_id}")))?;
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
     // The controller's CanDownload(user) check follows the policy check.
     // Administrators pass the policy, but an explicitly disabled download
     // permission still fails this per-item check. API keys have no user policy.
     if policy.is_some_and(|p| !p.enable_content_downloading)
         || !state.dto.can_download(&item).await?
     {
-        return Err(ApiError::BadRequest(
-            "user cannot download this item".to_owned(),
-        ));
+        return Err(
+            ServiceError::invalid_input("user cannot download this item".to_owned()).into(),
+        );
     }
     // Download the requested item's own file. Playback-source resolution can
     // promote an alternate version to its primary and would serve the wrong file.
@@ -292,7 +314,7 @@ async fn get_download(
     let path = item
         .path
         .filter(|p| !p.is_empty())
-        .ok_or_else(|| ApiError::BadRequest("item has no download path".to_owned()))?;
+        .ok_or_else(|| ServiceError::invalid_input("item has no download path"))?;
     let filename = std::path::Path::new(&path)
         .file_name()
         .and_then(|n| n.to_str())

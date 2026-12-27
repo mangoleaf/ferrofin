@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use ferrofin_model::configuration::LibraryOptions;
 use ferrofin_model::media_info::MediaInfo;
 use ferrofin_providers::metadata_merge::is_valid_provider_id;
+use ferrofin_util::invariant_float;
 use ferrofin_util::string_extensions::{ordinal_ignore_case_key, remove_diacritics};
 
 const INTERNAL_VALUE_SEPARATOR: char = '\u{001f}';
@@ -153,7 +154,7 @@ pub(super) fn for_library(info: &MediaInfo, options: Option<&LibraryOptions>) ->
         credit_album_artists,
         credit_performers,
         composers,
-        track_gain: replay_gain(raw, "replaygain_track_gain", path),
+        track_gain: replay_gain(info, "replaygain_track_gain"),
     }
 }
 
@@ -161,29 +162,33 @@ pub(super) fn for_library(info: &MediaInfo, options: Option<&LibraryOptions>) ->
 /// ([`replay_gain`]): what the prober gives the track's album
 /// (`audio.AlbumEntity.NormalizationGain`).
 pub(super) fn album_gain(info: &MediaInfo) -> Option<f64> {
-    let raw = info.raw_audio_tags.as_ref()?;
-    let path = info.media_source.path.as_deref().unwrap_or_default();
-    replay_gain(raw, "replaygain_album_gain", path)
+    replay_gain(info, "replaygain_album_gain")
 }
 
 /// A ReplayGain tag's value in dB, as `AudioFileProber.FetchDataFromTags`
 /// reads it: a trailing `dB` in any case dropped and the rest trimmed, then
 /// `float.TryParse(NumberStyles.Float, InvariantCulture)`, kept only when
 /// finite.
-fn replay_gain(raw: &HashMap<String, String>, key: &str, path: &str) -> Option<f64> {
-    let tag = read_tag(raw, &[key], path)?;
+fn replay_gain(info: &MediaInfo, key: &str) -> Option<f64> {
+    let raw = info.raw_audio_tags.as_ref()?;
+    let path = info.media_source.path.as_deref().unwrap_or_default();
+    let mut tag = read_tag(raw, &[key], path)?;
+    // Upstream's tag reader (ATL) trims a Vorbis comment, which FLAC and Ogg
+    // files hold, and no ID3 frame.
+    if matches!(info.media_source.container.as_deref(), Some("flac" | "ogg")) {
+        tag = tag.trim();
+    }
     let number = match tag.len().checked_sub(2) {
         Some(end)
             if tag
                 .get(end..)
                 .is_some_and(|unit| unit.eq_ignore_ascii_case("db")) =>
         {
-            &tag[..end]
+            tag[..end].trim()
         }
         _ => tag,
     };
-    // `NumberStyles.Float` allows surrounding whitespace; Rust's parse does not.
-    let value = number.trim().parse::<f32>().ok()?;
+    let value = invariant_float::parse_float::<f32>(number)?;
     value.is_finite().then(|| f64::from(value))
 }
 
@@ -407,6 +412,41 @@ mod tests {
                     .collect(),
             ),
             ..Default::default()
+        }
+    }
+
+    /// A Vorbis comment's value loses the white space around it, an ID3 frame's
+    /// does not, and the number reads with `NumberStyles.Float`. A stock
+    /// Jellyfin 12.4 stored these for every tag in FLAC, and in Ogg and MP3 for
+    /// the plain one and the three with white space around them.
+    #[rstest::rstest]
+    #[case("-7.5 dB", Some(-7.5), Some(-7.5))]
+    #[case("-7.5DB", Some(-7.5), Some(-7.5))]
+    #[case("+3", Some(3.0), Some(3.0))]
+    #[case("-7.5\u{a0}dB", Some(-7.5), Some(-7.5))]
+    #[case(" -7.5 dB ", Some(-7.5), None)]
+    #[case("-7.5 dB\n", Some(-7.5), None)]
+    #[case("\u{a0}-7.5", Some(-7.5), None)]
+    #[case("1,000 dB", None, None)]
+    #[case("inf dB", None, None)]
+    #[case("Infinity dB", None, None)]
+    fn a_replay_gain_reads_as_its_container_and_number_styles_say(
+        #[case] tag: &str,
+        #[case] flac: Option<f64>,
+        #[case] mp3: Option<f64>,
+    ) {
+        for (container, expected) in [("flac", flac), ("ogg", flac), ("mp3", mp3)] {
+            let mut probed = info(&[
+                ("replaygain_track_gain", tag),
+                ("replaygain_album_gain", tag),
+            ]);
+            probed.media_source.container = Some(container.to_owned());
+            assert_eq!(
+                for_library(&probed, None).track_gain,
+                expected,
+                "{container}"
+            );
+            assert_eq!(album_gain(&probed), expected, "{container}");
         }
     }
 

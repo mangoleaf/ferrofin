@@ -579,11 +579,10 @@ impl UserDataManager for RecordingUserData {
         _user_id: Uuid,
     ) -> Result<Option<UserItemDataDto>, ServiceError> {
         let last = self.last.lock().expect("lock").clone().unwrap_or_default();
-        Ok(Some(canned_dto(
-            item_id,
-            last.is_favorite.unwrap_or(false),
-            last.likes,
-        )))
+        Ok(Some(UserItemDataDto {
+            last_played_date: last.last_played_date,
+            ..canned_dto(item_id, last.is_favorite.unwrap_or(false), last.likes)
+        }))
     }
     async fn get_user_data_batch(
         &self,
@@ -860,6 +859,43 @@ async fn get_and_update_user_data() {
     assert_eq!(status, StatusCode::OK);
     let dto: UserItemDataDto = serde_json::from_slice(&body).expect("dto");
     assert!(dto.is_favorite);
+}
+
+/// A posted `LastPlayedDate` with no offset is the server's local time: EF's
+/// `ToUniversalTime` reads it on the write. The values are a stock Jellyfin
+/// 12.4's answers in this zone, where 02:30 on 8 March is skipped and 01:30 on
+/// 1 November comes twice.
+#[tokio::test]
+async fn update_user_data_reads_an_offsetless_last_played_date_as_server_time() {
+    if ferrofin_api::test_support::rerun_in_zone(
+        "update_user_data_reads_an_offsetless_last_played_date_as_server_time",
+        "America/New_York",
+    ) {
+        return;
+    }
+    for (sent, stored) in [
+        ("2026-01-02", "2026-01-02T05:00:00.0000000Z"),
+        ("2026-01-02T03:04:05", "2026-01-02T08:04:05.0000000Z"),
+        (
+            "2026-07-02T03:04:05.1234567",
+            "2026-07-02T07:04:05.1234567Z",
+        ),
+        ("2026-03-08T02:30:00", "2026-03-08T07:30:00.0000000Z"),
+        ("2026-11-01T01:30:00", "2026-11-01T06:30:00.0000000Z"),
+        ("2026-01-02T03:04:05Z", "2026-01-02T03:04:05.0000000Z"),
+        ("2026-01-02T03:04:05+02:00", "2026-01-02T01:04:05.0000000Z"),
+    ] {
+        for uri in [
+            format!("/UserItems/{ITEM_ID}/UserData"),
+            format!("/Users/{USER_ID}/Items/{ITEM_ID}/UserData"),
+        ] {
+            let payload = serde_json::json!({ "LastPlayedDate": sent }).to_string();
+            let (status, body) = send("POST", &uri, Body::from(payload)).await;
+            assert_eq!(status, StatusCode::OK, "{sent}");
+            let dto: serde_json::Value = serde_json::from_slice(&body).expect("dto");
+            assert_eq!(dto["LastPlayedDate"], stored, "{sent}");
+        }
+    }
 }
 
 /// `ItemsController.GetItemUserData` / `UpdateItemUserData` check

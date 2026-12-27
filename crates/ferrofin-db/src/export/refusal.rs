@@ -238,10 +238,12 @@ pub struct Preflight {
 /// The export holds a copy of everything it reads and, while the snapshot is
 /// taken, a second copy of the database and its log beside it: `database` is
 /// its path as given (under the data directory, as the walk finds it) and
-/// `real` its real path. Returns the sizes it found.
+/// `real` its real path. The files `not_needed` names are not copied, so they need
+/// none. Returns the sizes it found.
 pub(super) fn reach(
     trees: &Trees,
     (database, real): (&Path, &Path),
+    not_needed: &[PathBuf],
     target: PathBuf,
 ) -> Result<Preflight> {
     let mut classes: Vec<(&'static str, u64)> = CLASSES
@@ -264,6 +266,9 @@ pub(super) fn reach(
             &target,
             &left_out,
             &mut |relative: &Path, bytes: u64| {
+                if not_needed.contains(&root.join(relative)) {
+                    return;
+                }
                 let placed = place.join(relative);
                 let class = if database_files.iter().any(|file| file == relative) {
                     DATABASE
@@ -837,8 +842,13 @@ mod tests {
             left_out: vec![(PathBuf::from("cache"), super::super::LeftOut::NotNeeded)],
         };
         let database = source.join("a/one");
-        let preflight =
-            reach(&trees, (&database, &database), scratch.path().join("out")).expect("2 KiB fits");
+        let preflight = reach(
+            &trees,
+            (&database, &database),
+            &[],
+            scratch.path().join("out"),
+        )
+        .expect("2 KiB fits");
         let class = |name: &str| {
             preflight
                 .classes
@@ -854,6 +864,11 @@ mod tests {
         assert_eq!(class("chapter images"), Some(3));
         assert_eq!(preflight.needed, 1039 + 1000);
         assert!(preflight.available > 0);
+        // A file the copy leaves out needs no room.
+        let snapshot = [source.join("a/b/two")];
+        let out = scratch.path().join("out");
+        let preflight = reach(&trees, (&database, &database), &snapshot, out).expect("2 KiB fits");
+        assert_eq!(preflight.needed, 1015 + 1000);
         trees.copied.truncate(1);
 
         // An output under a directory the source links to is refused, naming
@@ -862,7 +877,12 @@ mod tests {
         std::fs::create_dir(&volume).expect("volume");
         std::os::unix::fs::symlink(&volume, source.join("a/linked")).expect("link");
         let real = std::fs::canonicalize(&volume).expect("real");
-        let message = reason(reach(&trees, (&database, &database), real.join("export")));
+        let message = reason(reach(
+            &trees,
+            (&database, &database),
+            &[],
+            real.join("export"),
+        ));
         assert!(
             message.contains("reaches through") && message.contains("linked"),
             "{message}"
@@ -882,6 +902,7 @@ mod tests {
         let message = reason(reach(
             &trees,
             (&database, &database),
+            &[],
             scratch.path().join("out"),
         ));
         assert!(message.contains("short"), "{message}");

@@ -18,6 +18,18 @@ use uuid::Uuid;
 use crate::error::ApiError;
 use crate::extract::DotnetGuid;
 
+/// C# `int.Parse(value, CultureInfo.InvariantCulture)` (`NumberStyles.Integer`;
+/// `long.Parse` for an `i64`): a sign and ASCII digits, with the white space it
+/// allows around them (U+0009–U+000D, U+0020) and the trailing NULs .NET
+/// ignores. `None` where upstream throws (a 500 not ported).
+pub(crate) fn parse_dotnet_int<T: std::str::FromStr>(value: &str) -> Option<T> {
+    value
+        .trim_end_matches('\0')
+        .trim_matches(|c| matches!(c, '\t'..='\r' | ' '))
+        .parse()
+        .ok()
+}
+
 /// Splits a comma-delimited value case-insensitively, and silently drops tokens
 /// that don't parse instead of erroring.
 ///
@@ -96,7 +108,7 @@ pub(crate) fn parse_csv_uuids(raw: Option<&str>) -> Result<Vec<Uuid>, ApiError> 
         .filter(|s| !s.is_empty())
         .map(|token| {
             DotnetGuid::parse(token)
-                .map_err(|_| ApiError::BadRequest(format!("invalid id {token:?}")))
+                .ok_or_else(|| ApiError::BadRequest(format!("invalid id {token:?}")))
         })
         .collect()
 }
@@ -146,7 +158,7 @@ where
         None | Some("") => Ok(None),
         Some(value) => DotnetGuid::parse(value)
             .map(Some)
-            .map_err(serde::de::Error::custom),
+            .ok_or_else(|| serde::de::Error::custom("not a GUID")),
     }
 }
 
@@ -195,15 +207,6 @@ where
             crate::query::value::UNDEFINED_ENUM,
         ))
     }
-}
-
-/// Keeps a present query value verbatim, empty included, for a `[FromQuery] T[]`
-/// member: `ArrayModelBinder` binds `?sortBy=` as one empty element (then
-/// refused), where a scalar's `ConvertEmptyStringToNull` would make it `null`.
-pub(crate) fn present_string<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<String>, D::Error> {
-    String::deserialize(deserializer).map(Some)
 }
 
 /// Splits a pipe-delimited value into owned strings, trimming and dropping empty

@@ -29,7 +29,7 @@ pub mod other_providers;
 
 pub use directory_service::{
     DirectoryService, FsDirectoryService, SUPPORTED_IMAGE_EXTENSIONS, is_supported_image_extension,
-    supported_image_extension_index,
+    nfo_image_file, supported_image_extension_index,
 };
 pub use episode_image_provider::EpisodeLocalImageProvider;
 pub use ferrofin_traits::options::file_date_modified;
@@ -37,7 +37,7 @@ pub use item::{ImageItem, ImageItemKind};
 pub use local_image_provider::LocalImageProvider;
 pub use merge::{
     earlier_art_dir, first_of_each_singular_type, internal_image_stem, internal_metadata_dirs,
-    legacy_art_dir, local_image_infos, merge_local_images, own_art_dir, remove_images,
+    legacy_art_dir, local_image_infos, merge_local_images, own_art_dir, remove_images, same_image,
 };
 pub use other_providers::{
     CollectionFolderLocalImageProvider, InternalMetadataFolderImageProvider,

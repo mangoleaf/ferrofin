@@ -15,9 +15,10 @@ use thiserror::Error;
 /// A deliberately small, transport-agnostic taxonomy: the HTTP layer maps each
 /// variant to a status code (`NotFound` → 404, `Unauthorized` → 401, `Forbidden` → 403,
 /// `InvalidInput` → 400, `Conflict` → 409, `Unavailable` → 503, `Busy` → 503 with
-/// `Retry-After`, `Db`/`Backend` → 500). Keep it flat — richer, domain-specific
-/// context belongs in the message strings, not new variants (a variant is only
-/// added for a genuinely distinct HTTP semantic).
+/// `Retry-After`, `Cancelled`/`Db`/`Backend` → 500). Keep it flat — richer,
+/// domain-specific context belongs in the message strings, not new variants (a
+/// variant is only added for a genuinely distinct HTTP semantic, or, as
+/// `Cancelled`, when the caller must not take it for a failure).
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ServiceError {
@@ -46,15 +47,15 @@ pub enum ServiceError {
     /// The service cannot take the request right now but may later: it is
     /// shedding load because a bounded queue or a concurrency limit is full.
     /// Maps to HTTP `503`. Unlike [`Backend`](Self::Backend) it is not a
-    /// failure, and the caller may retry.
+    /// failure, and the caller may retry. Its message reaches the client: keep
+    /// it free of internals.
     #[error("unavailable: {0}")]
     Unavailable(String),
 
     /// The service refuses this now because a limit is full, and the client
     /// should try again after `retry_after_secs`. Maps to HTTP `503` with a
     /// `Retry-After` header, which is what sets it apart from
-    /// [`Unavailable`](Self::Unavailable), and its message reaches the client:
-    /// keep it free of internals.
+    /// [`Unavailable`](Self::Unavailable). Its message reaches the client too.
     #[error("busy: {message}")]
     Busy {
         /// What is full, in words a client may show.
@@ -62,6 +63,13 @@ pub enum ServiceError {
         /// The `Retry-After` value, in seconds.
         retry_after_secs: u32,
     },
+
+    /// Someone cancelled the operation while it ran (C#
+    /// `OperationCanceledException`). Maps to HTTP `500`, as upstream's
+    /// middleware answers it, but nothing failed: whoever stops the operation
+    /// logs it, and the HTTP boundary does not.
+    #[error("cancelled: {0}")]
+    Cancelled(String),
 
     /// A persistence-layer failure surfaced from [`ferrofin_db`].
     #[error("database error: {0}")]
@@ -145,6 +153,7 @@ impl ServiceError {
             | Self::Conflict(message)
             | Self::Unavailable(message)
             | Self::Busy { message, .. }
+            | Self::Cancelled(message)
             | Self::Backend(message) => message.clone(),
             Self::Db(error) => error.to_string(),
             Self::BackendSource(source) => source.to_string(),

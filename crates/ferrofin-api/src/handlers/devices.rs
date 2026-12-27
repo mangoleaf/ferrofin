@@ -22,12 +22,14 @@ use axum::{Json, Router};
 use ferrofin_model::dto::{DeviceInfoDto, DeviceOptionsDto};
 use ferrofin_model::querying::QueryResult;
 use ferrofin_traits::devices::DeviceQuery;
+use ferrofin_traits::error::ServiceError;
 use uuid::Uuid;
 
 use crate::auth::RequireAdmin;
-use crate::error::ApiError;
+use crate::error::{ApiError, ProblemStatus};
 use crate::extract::{JsonBody, Query};
 use crate::handlers::items::effective_user_id;
+use crate::query::collection_values;
 use crate::state::AppState;
 
 /// Query parameters for `GET /Devices`.
@@ -48,18 +50,6 @@ struct GetDevicesQuery {
 #[serde(rename_all = "camelCase")]
 struct DeviceIdQuery {
     /// The device id.
-    #[serde(default)]
-    id: Option<String>,
-}
-
-/// Query parameters for `DELETE /Devices` — the device ids to delete.
-///
-/// Jellyfin binds the controller's `string[] id` from a comma-delimited value
-/// (`?id=a,b`); it is parsed into the id list in the handler.
-#[derive(Debug, Default, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DeleteDevicesQuery {
-    /// The device ids to delete (comma-delimited).
     #[serde(default)]
     id: Option<String>,
 }
@@ -119,7 +109,7 @@ async fn get_device_info(
     let id = require_id(query.id.as_deref())?;
     match state.devices.get_device(id).await? {
         Some(info) => Ok(Json(info)),
-        None => Err(ApiError::NotFound(format!("device {id}"))),
+        None => Err(ApiError::Problem(ProblemStatus::NotFound)),
     }
 }
 
@@ -151,7 +141,7 @@ async fn get_device_options(
             device_id: Some(options.device_id),
             custom_name: options.custom_name,
         })),
-        None => Err(ApiError::NotFound(format!("device options {id}"))),
+        None => Err(ApiError::Problem(ProblemStatus::NotFound)),
     }
 }
 
@@ -190,13 +180,16 @@ async fn update_device_options(
 
 /// `DELETE /Devices` — delete one or more devices and log out their sessions.
 ///
-/// Port of `DevicesController.DeleteDevice`: every requested id must resolve to
-/// an existing device (`400` otherwise); each device's active sessions are then
-/// logged out. Returns `204 No Content`.
+/// Port of `DevicesController.DeleteDevice`. Its `[FromQuery] string[] id` has
+/// no `CommaDelimitedCollectionModelBinder`, so the ids are every `id` key,
+/// each value whole (`?id=a&id=b` is two ids, `?id=a,b` one), or the indexed
+/// keys ([`collection_values`]). Every id must resolve to an existing device
+/// (`400` otherwise, before any logout); each device's sessions are then logged
+/// out. Returns `204 No Content`.
 #[utoipa::path(
     delete,
     path = "/Devices",
-    params(("id" = String, Query, description = "Device Ids (comma-delimited)")),
+    params(("id" = Vec<String>, Query, description = "Device Ids (the key repeated for each)")),
     responses(
         (status = 204, description = "Device deleted"),
         (status = 400, description = "A requested device is invalid")
@@ -206,15 +199,16 @@ async fn update_device_options(
 async fn delete_devices(
     State(state): State<AppState>,
     RequireAdmin(_auth): RequireAdmin,
-    Query(query): Query<DeleteDevicesQuery>,
+    Query(pairs): Query<Vec<(String, String)>>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    // Comma-delimited id list (Jellyfin's `string[]` query binding).
-    let ids: Vec<&str> = query.id.as_deref().map_or_default(|raw| {
-        raw.split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect()
-    });
+    // `ConvertEmptyStringToNull` binds a blank id null, and `GetDevice(null)`
+    // throws `ArgumentNullException` (`_deviceOptions.TryGetValue`), which the
+    // exception middleware answers 400: no device is looked up for it.
+    let ids = collection_values(&pairs, "id")
+        .into_iter()
+        .map(|id| id.filter(|id| !id.trim().is_empty()))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| ServiceError::invalid_input("a device id is empty"))?;
 
     // Resolve every id first; a single unknown device fails the whole request
     // (C# returns `BadRequest` when `devices.Any(f => f is null)`).
@@ -222,7 +216,7 @@ async fn delete_devices(
     for id in ids {
         match state.devices.get_device(id).await? {
             Some(info) => resolved.push(info),
-            None => return Err(ApiError::BadRequest(format!("unknown device {id}"))),
+            None => return Err(ApiError::Problem(ProblemStatus::BadRequest)),
         }
     }
 
@@ -248,7 +242,7 @@ async fn delete_devices(
 fn require_id(id: Option<&str>) -> Result<&str, ApiError> {
     match id {
         Some(id) if !id.is_empty() => Ok(id),
-        _ => Err(ApiError::BadRequest("missing required 'id'".to_owned())),
+        _ => Err(crate::query::missing_value("id").into()),
     }
 }
 
@@ -265,7 +259,4 @@ pub fn register(router: Router<AppState>) -> Router<AppState> {
 crate::query::query_parameters! {
     GetDevicesQuery {} => [("get", "/Devices")];
     DeviceIdQuery {} => [("get", "/Devices/Info"), ("get", "/Devices/Options"), ("post", "/Devices/Options")];
-    DeleteDevicesQuery {
-        "id" => ',',
-    } => [("delete", "/Devices")];
 }

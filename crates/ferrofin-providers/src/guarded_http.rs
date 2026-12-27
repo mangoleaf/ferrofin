@@ -241,6 +241,17 @@ impl GuardedHttp {
         .await
     }
 
+    /// [`send`](Self::send) through [`RateLimiter::send_once`]: no request is
+    /// retried.
+    pub(crate) async fn send_once(&self, url: &str) -> Result<Fetched, SendError> {
+        let label = self.kind.label;
+        self.send_with(url, |request| {
+            let limiter = limiter_for(url, label);
+            async move { limiter.send_once(request).await }
+        })
+        .await
+    }
+
     /// [`send`](Self::send), each request (the first and every redirect's)
     /// sent by `send` instead of through the origin's limiter: an
     /// OpenSubtitles download link goes through that provider's own policy,

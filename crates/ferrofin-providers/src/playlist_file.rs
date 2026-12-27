@@ -4,16 +4,18 @@
 //!
 //! A playlist stored on disk (`.m3u`, `.m3u8`, `.pls`, `.wpl`, `.zpl`) lists
 //! media paths, absolute or relative to the playlist's own directory. The
-//! provider resolves each to a library item; the writer emits the same list back
-//! so a playlist edited in Ferrofin stays readable by the player that wrote it.
+//! provider resolves each to a library item; the writer renders the same list
+//! back.
 //!
 //! The library scan resolves a playlist file in a music or untyped library as
 //! a `Playlist` row (`PlaylistResolver`) and fills its members from
-//! [`read_playlist_file`]. The writer has no caller: upstream runs
-//! `SavePlaylistFile` only from `PlaylistManager.UpdatePlaylistInternal`, and
-//! the playlists controller lets only the owner or an editing share update a
-//! playlist, which a scanned one — owned by nobody, shared with nobody — has
-//! neither of.
+//! [`read_playlist_file`]. The writer has no caller. Upstream runs
+//! `SavePlaylistFile` from `PlaylistManager.UpdatePlaylistInternal` (and once
+//! from a migration, for playlists with shares), and the playlists controller
+//! lets no user update a scanned playlist, which has no owner and no editing
+//! share. An API key removing its entries does get there upstream; here that
+//! changes the stored entries alone, since no file is written into a media
+//! library without the library's opt-in.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};

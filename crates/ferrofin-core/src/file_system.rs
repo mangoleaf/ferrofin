@@ -29,6 +29,7 @@ use std::sync::LazyLock;
 use ferrofin_model::io::{FileSystemEntryInfo, FileSystemEntryType};
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::filesystem::{FileMetadata, FileSystem, OpenedFile};
+use ferrofin_util::file_helper::link_target;
 
 use crate::drive_probe::{DRIVE_PROBE_TIMEOUT, DriveProbes};
 use crate::mount_table::{self, MountEntry};
@@ -169,45 +170,18 @@ fn total_size(path: &str) -> u64 {
     mount_table::disk_space(path).map_or(0, |(_, total)| total)
 }
 
-/// Whether the symlink at `path` lists as a directory.
-///
-/// `ManagedFileSystem.GetFileSystemMetadata` stats a link's target, so a
-/// link to a directory is a directory (a linked series or movie folder is
-/// scanned); a link to a file, or one that dangles, is a file. A link back
-/// to a directory already on the way to it (see [`leads_back`]) is not
-/// descended, or the walk would nest until the kernel's `ELOOP` limit.
-/// Upstream appears to have no such guard, so this is a deliberate divergence.
+/// Whether the symlink at `path` lists as a directory: a link to one does (a
+/// linked series or movie folder is scanned); a link to a file, one that
+/// dangles, or one back up its own path ([`link_target`]) lists as a file.
 fn symlink_is_directory(path: &Path) -> bool {
-    let Ok(target) = fs::metadata(path) else {
-        return false;
-    };
-    if !target.is_dir() {
-        return false;
+    match link_target(path) {
+        Ok(target) => target.is_dir(),
+        Err(error) => {
+            // Not an error, but the reason a linked folder never shows up.
+            tracing::debug!(%error, path = %path.display(), "a symlink lists as a file");
+            false
+        }
     }
-    if leads_back(path, &target) {
-        // Not an error, but the reason a linked folder never shows up.
-        tracing::debug!(path = %path.display(), "symlink leads back to a directory on its own path; not descending");
-        return false;
-    }
-    true
-}
-
-/// Whether `target`, the directory the link at `path` resolves to, is one of
-/// the directories `path` lies in (compared by device and inode, along the
-/// listed path, links followed).
-#[cfg(unix)]
-fn leads_back(path: &Path, target: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    path.ancestors()
-        .skip(1)
-        .filter_map(|ancestor| fs::metadata(ancestor).ok())
-        .any(|dir| dir.dev() == target.dev() && dir.ino() == target.ino())
-}
-
-/// Non-unix fallback: no inode identity to compare, so no link is cut.
-#[cfg(not(unix))]
-fn leads_back(_path: &Path, _target: &fs::Metadata) -> bool {
-    false
 }
 
 impl FileSystem for FerrofinFileSystem {

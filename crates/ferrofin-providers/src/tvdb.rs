@@ -38,7 +38,7 @@ use ferrofin_model::entities::ImageType;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 
-use crate::tmdb::{RemoteImage, TmdbImage};
+use crate::tmdb::TmdbImage;
 
 /// The TVDB v4 REST base.
 const API_BASE: &str = "https://api4.thetvdb.com/v4";
@@ -243,10 +243,9 @@ pub struct TvdbSeriesDetails {
     pub zap2it_id: Option<String>,
     /// Cast + key crew.
     pub people: Vec<TvdbPerson>,
-    /// All artwork, mapped to Ferrofin image types (rich, for the "Choose Image"
-    /// listing). Use [`download_images`](TvdbSeriesDetails::download_images) for
-    /// the type+URL pairs the scanner downloads.
-    pub images: Vec<TmdbImage>,
+    /// The artwork the record lists; [`TvdbClient::series_images`] maps it to
+    /// image types.
+    pub artworks: Vec<TvdbArtwork>,
 }
 
 impl TvdbSeriesDetails {
@@ -260,13 +259,6 @@ impl TvdbSeriesDetails {
             three_letter_names,
             false,
         );
-    }
-
-    /// The artwork as plain type+URL [`RemoteImage`] pairs for the scan-download
-    /// path.
-    #[must_use]
-    pub fn download_images(&self) -> Vec<RemoteImage> {
-        self.images.iter().cloned().map(RemoteImage::from).collect()
     }
 }
 
@@ -509,8 +501,10 @@ struct CharacterWire {
     people_type: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct ArtworkWire {
+/// One artwork of a series' or a season's record (`ArtworkBaseRecord`), its
+/// type still the id TheTVDB numbers it by.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct TvdbArtwork {
     image: Option<String>,
     /// The preview `CreateRemoteImageInfo` returns as `ThumbnailUrl`.
     thumbnail: Option<String>,
@@ -522,7 +516,7 @@ struct ArtworkWire {
     score: Option<f64>,
 }
 
-impl ArtworkWire {
+impl TvdbArtwork {
     /// A series' artwork as v1.5.1 built it: [`Self::into_image`], but with
     /// TheTVDB's score as `CommunityRating` (so the "choose image" list puts a
     /// language's best-scored artwork first) and a missing dimension left
@@ -598,7 +592,7 @@ struct SeriesExtendedWire {
     #[serde(alias = "originalNetwork")]
     original_network: Option<NamedWire>,
     characters: Option<Vec<CharacterWire>>,
-    artworks: Option<Vec<ArtworkWire>>,
+    artworks: Option<Vec<TvdbArtwork>>,
 }
 
 /// TVDB v4's `airsDays` object: one flag per weekday — the wire shape is
@@ -782,7 +776,14 @@ pub struct TvdbClient {
     /// `cache_duration` as the plugin keeps the
     /// record ([`season_id`](Self::season_id)).
     season_ids: Mutex<SeasonIdCache>,
-    artwork_types: Mutex<Option<(std::time::Instant, Vec<ArtworkTypeWire>)>>,
+    /// TheTVDB's `/artwork/types` list and when it was read
+    /// ([`image_types`](Self::image_types)). A tokio mutex, held across the
+    /// request, so concurrent callers share one.
+    artwork_types: tokio::sync::Mutex<Option<(std::time::Instant, Vec<ArtworkTypeWire>)>>,
+    /// The list's own limiter: every series and season without it asks for
+    /// it, and while it fails those requests must not open the circuit the
+    /// metadata requests go through.
+    artwork_types_limiter: RateLimiter,
     /// How long both caches keep an entry: the plugin's
     /// `CacheDurationInHours` ([`DEFAULT_CACHE_DURATION`] unless set).
     cache_duration: std::time::Duration,
@@ -832,7 +833,8 @@ impl TvdbClient {
             base_url: API_BASE.to_owned(),
             episode_ids: Mutex::new(EpisodeIdCache::new()),
             season_ids: Mutex::new(SeasonIdCache::new()),
-            artwork_types: Mutex::new(None),
+            artwork_types: tokio::sync::Mutex::new(None),
+            artwork_types_limiter: RateLimiter::new("tvdb"),
             cache_duration: DEFAULT_CACHE_DURATION,
         }
     }
@@ -917,13 +919,23 @@ impl TvdbClient {
         path: &str,
         query: &[(&str, String)],
     ) -> Option<T> {
+        self.get_through(&self.limiter, path, query).await
+    }
+
+    /// [`get`](Self::get) through `limiter`.
+    async fn get_through<T: for<'de> Deserialize<'de>>(
+        &self,
+        limiter: &RateLimiter,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Option<T> {
         let token = self.token().await?;
         let resp = self
             .http
             .get(format!("{}{path}", self.base_url))
             .bearer_auth(token)
             .query(query)
-            .send_limited(&self.limiter)
+            .send_limited(limiter)
             .await
             .ok()?;
         let env: Envelope<T> = resp.counted_json().await.ok()?;
@@ -1056,8 +1068,9 @@ impl TvdbClient {
             .find_map(|hit| hit.series.and_then(|s| s.id).filter(|id| *id > 0))
     }
 
-    /// Fetches and maps full series metadata + artwork for `country_code`
-    /// (three-letter ISO, for the content-rating pick). Port of
+    /// Fetches and maps full series metadata for `country_code` (three-letter
+    /// ISO, for the content-rating pick), with the artwork the record lists
+    /// ([`series_images`](Self::series_images) maps it). Port of
     /// `FetchSeriesMetadata`.
     pub async fn series_details(
         &self,
@@ -1075,6 +1088,25 @@ impl TvdbClient {
         // series resolves its id with no request of its own.
         self.remember_seasons(tvdb_id, wire.seasons.take());
         Some(map_series(tvdb_id, wire, country_code))
+    }
+
+    /// A series' artwork as images: `TvdbSeriesImageProvider.GetImages`
+    /// (plugin `v24`) over the artwork its record lists. Empty when
+    /// `/artwork/types` could not be read, where the plugin throws; that
+    /// failure is counted by the request and not kept, so the next call reads
+    /// the list again.
+    pub async fn series_images(&self, details: &TvdbSeriesDetails) -> Vec<TmdbImage> {
+        let Some(types) = self.image_types().await else {
+            return Vec::new();
+        };
+        details
+            .artworks
+            .iter()
+            .filter_map(|art| {
+                let image_type = artwork_image_type(&types, "series", art.type_)?;
+                art.clone().into_series_image(image_type)
+            })
+            .collect()
     }
 
     /// Fetches and maps a single episode's metadata. Port of the episode arm of
@@ -1279,7 +1311,7 @@ impl TvdbClient {
     async fn season_artwork(&self, id: i64, types: &[ArtworkTypeWire]) -> Option<Vec<TmdbImage>> {
         #[derive(Deserialize)]
         struct SeasonArtwork {
-            artwork: Option<Vec<ArtworkWire>>,
+            artwork: Option<Vec<TvdbArtwork>>,
         }
         let artwork = self
             .get::<SeasonArtwork>(&format!("/seasons/{id}/extended"), &[])
@@ -1290,42 +1322,28 @@ impl TvdbClient {
             artwork
                 .into_iter()
                 .filter_map(|art| {
-                    let kind = types.iter().find(|kind| {
-                        kind.id.is_some()
-                            && kind.id == art.type_
-                            && kind
-                                .record_type
-                                .as_deref()
-                                .is_some_and(|record| record.eq_ignore_ascii_case("season"))
-                    })?;
-                    let image_type = match kind.name.as_deref()?.to_ascii_lowercase().as_str() {
-                        "poster" => ImageType::Primary,
-                        "banner" => ImageType::Banner,
-                        "background" => ImageType::Backdrop,
-                        "clearlogo" => ImageType::Logo,
-                        "clearart" => ImageType::Art,
-                        _ => return None,
-                    };
+                    let image_type = artwork_image_type(types, "season", art.type_)?;
                     art.into_image(image_type)
                 })
                 .collect(),
         )
     }
 
+    /// TheTVDB's `/artwork/types` list (`GetArtworkTypeAsync`); `None` when it
+    /// could not be read.
     async fn image_types(&self) -> Option<Vec<ArtworkTypeWire>> {
+        let mut cache = self.artwork_types.lock().await;
         // TvdbClientManager caches reference lists for seven days by default.
-        if let Some(types) = self.artwork_types.lock().ok().and_then(|cache| {
-            cache
-                .as_ref()
-                .filter(|(at, _)| at.elapsed() < std::time::Duration::from_hours(168))
-                .map(|(_, types)| types.clone())
-        }) {
-            return Some(types);
+        if let Some((_, types)) = cache
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < std::time::Duration::from_hours(168))
+        {
+            return Some(types.clone());
         }
-        let types: Vec<ArtworkTypeWire> = self.get("/artwork/types", &[]).await?;
-        if let Ok(mut cache) = self.artwork_types.lock() {
-            *cache = Some((std::time::Instant::now(), types.clone()));
-        }
+        let types: Vec<ArtworkTypeWire> = self
+            .get_through(&self.artwork_types_limiter, "/artwork/types", &[])
+            .await?;
+        *cache = Some((std::time::Instant::now(), types.clone()));
         Some(types)
     }
 
@@ -1399,16 +1417,28 @@ fn year_of(date: &str) -> Option<i32> {
     date.get(0..4).and_then(|y| y.parse::<i32>().ok())
 }
 
-/// Maps a TVDB artwork `type` id to a Ferrofin [`ImageType`], mirroring the
-/// plugin's `ArtworkType.GetImageType()` for series artwork. The v4 numeric
-/// types: 1 banner, 2 poster, 3 background, 22 clearlogo, 23 clearart.
-fn artwork_image_type(type_id: Option<i64>) -> Option<ImageType> {
-    match type_id? {
-        2 => Some(ImageType::Primary),
-        3 => Some(ImageType::Backdrop),
-        1 => Some(ImageType::Banner),
-        22 => Some(ImageType::Logo),
-        23 => Some(ImageType::Art),
+/// The image type of an artwork of type `id` on a `record` (`series` or
+/// `season`): the type `/artwork/types` lists under that id for that record,
+/// mapped by its name (`TvdbSdkExtensions.GetImageType`).
+fn artwork_image_type(
+    types: &[ArtworkTypeWire],
+    record: &str,
+    id: Option<i64>,
+) -> Option<ImageType> {
+    let kind = types.iter().find(|kind| {
+        kind.id.is_some()
+            && kind.id == id
+            && kind
+                .record_type
+                .as_deref()
+                .is_some_and(|kind| kind.eq_ignore_ascii_case(record))
+    })?;
+    match kind.name.as_deref()?.to_ascii_lowercase().as_str() {
+        "poster" => Some(ImageType::Primary),
+        "banner" => Some(ImageType::Banner),
+        "background" => Some(ImageType::Backdrop),
+        "clearlogo" => Some(ImageType::Logo),
+        "clearart" => Some(ImageType::Art),
         _ => None,
     }
 }
@@ -1458,8 +1488,8 @@ fn map_characters(characters: Option<Vec<CharacterWire>>, episode: bool) -> Vec<
 }
 
 /// Maps the raw series wire record to [`TvdbSeriesDetails`], resolving the
-/// content rating (country match then USA fallback), networks, remote ids, and
-/// artwork. Pure — the oracle for the mapping tests.
+/// content rating (country match then USA fallback), networks and remote ids.
+/// Pure — the oracle for the mapping tests.
 fn map_series(tvdb_id: i64, wire: SeriesExtendedWire, country_code: &str) -> TvdbSeriesDetails {
     let (names, overviews) = wire.translations.map_or((None, None), |t| {
         (t.name_translations, t.overview_translations)
@@ -1511,16 +1541,6 @@ fn map_series(tvdb_id: i64, wire: SeriesExtendedWire, country_code: &str) -> Tvd
             .map(remote_id_to_string)
     };
 
-    let images = wire
-        .artworks
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|a| {
-            let image_type = artwork_image_type(a.type_)?;
-            a.into_series_image(image_type)
-        })
-        .collect();
-
     TvdbSeriesDetails {
         tvdb_id,
         name: wire.name,
@@ -1549,7 +1569,7 @@ fn map_series(tvdb_id: i64, wire: SeriesExtendedWire, country_code: &str) -> Tvd
             .map(|id| id.split('-').next().unwrap_or_default().to_owned()),
         zap2it_id: find_remote("Zap2It"),
         people: map_characters(wire.characters, false),
-        images,
+        artworks: wire.artworks.unwrap_or_default(),
     }
 }
 
@@ -1692,6 +1712,42 @@ mod tests {
         assert_eq!((episode.name, episode.overview), (None, None));
     }
 
+    /// TheTVDB's `/artwork/types` answer, as read on 2026-12-24.
+    const ARTWORK_TYPES: &str = r#"{"data":[
+        {"id":1,"name":"Banner","recordType":"series"},
+        {"id":2,"name":"Poster","recordType":"series"},
+        {"id":3,"name":"Background","recordType":"series"},
+        {"id":5,"name":"Icon","recordType":"series"},
+        {"id":6,"name":"Banner","recordType":"season"},
+        {"id":7,"name":"Poster","recordType":"season"},
+        {"id":8,"name":"Background","recordType":"season"},
+        {"id":10,"name":"Icon","recordType":"season"},
+        {"id":11,"name":"16:9 Screencap","recordType":"episode"},
+        {"id":12,"name":"4:3 Screencap","recordType":"episode"},
+        {"id":13,"name":"Photo","recordType":"actor"},
+        {"id":14,"name":"Poster","recordType":"movie"},
+        {"id":15,"name":"Background","recordType":"movie"},
+        {"id":16,"name":"Banner","recordType":"movie"},
+        {"id":18,"name":"Icon","recordType":"movie"},
+        {"id":19,"name":"Icon","recordType":"company"},
+        {"id":20,"name":"Cinemagraph","recordType":"series"},
+        {"id":21,"name":"Cinemagraph","recordType":"movie"},
+        {"id":22,"name":"ClearArt","recordType":"series"},
+        {"id":23,"name":"ClearLogo","recordType":"series"},
+        {"id":24,"name":"ClearArt","recordType":"movie"},
+        {"id":25,"name":"ClearLogo","recordType":"movie"},
+        {"id":26,"name":"Icon","recordType":"award"},
+        {"id":27,"name":"Poster","recordType":"list"}]}"#;
+
+    /// A TheTVDB that answers `/artwork/types` with `types`.
+    async fn types_server(types: &str) -> crate::mock_http::MockServer {
+        crate::mock_http::MockServer::start(vec![
+            ("/login", r#"{"data":{"token":"tok"}}"#.to_owned()),
+            ("/artwork/types", types.to_owned()),
+        ])
+        .await
+    }
+
     fn series_fixture() -> SeriesExtendedWire {
         serde_json::from_str(
             r#"{
@@ -1760,8 +1816,8 @@ mod tests {
         assert_eq!(details.tmdb_id.as_deref(), Some("1399"));
     }
 
-    #[test]
-    fn map_series_resolves_ratings_ids_networks_and_artwork() {
+    #[tokio::test]
+    async fn map_series_resolves_ratings_ids_networks_and_artwork() {
         let d = map_series(121_361, series_fixture(), "usa");
         assert_eq!(d.name.as_deref(), Some("Game of Thrones"));
         assert_eq!(d.production_year, Some(2011));
@@ -1788,29 +1844,29 @@ mod tests {
         assert_eq!(d.people[0].person_type, "Actor");
         assert_eq!(d.people[0].role.as_deref(), Some("Daenerys"));
         assert_eq!(d.people[1].person_type, "Writer");
+        let server = types_server(ARTWORK_TYPES).await;
+        let client = TvdbClient::new().with_base_url(&server.base_url);
+        let images = client.series_images(&d).await;
         // Poster→Primary, background→Backdrop, banner→Banner; the unknown
         // type is dropped; the "null" language becomes None.
-        assert_eq!(d.images.len(), 3);
-        assert_eq!(d.images[2].image_type, ImageType::Banner);
-        assert_eq!(d.images[0].image_type, ImageType::Primary);
-        assert_eq!(d.images[0].language.as_deref(), Some("eng"));
-        assert_eq!(d.images[1].image_type, ImageType::Backdrop);
-        assert_eq!(d.images[1].language, None);
+        assert_eq!(images.len(), 3);
+        assert_eq!(images[2].image_type, ImageType::Banner);
+        assert_eq!(images[0].image_type, ImageType::Primary);
+        assert_eq!(images[0].language.as_deref(), Some("eng"));
+        assert_eq!(images[1].image_type, ImageType::Backdrop);
+        assert_eq!(images[1].language, None);
         // The artwork's thumbnail is its preview (`CreateRemoteImageInfo`).
-        assert_eq!(d.images[0].thumbnail_url.as_deref(), Some("/poster_t.jpg"));
-        assert_eq!(d.images[1].thumbnail_url, None);
+        assert_eq!(images[0].thumbnail_url.as_deref(), Some("/poster_t.jpg"));
+        assert_eq!(images[1].thumbnail_url, None);
         // Series artwork keeps TheTVDB's score as its rating and a missing
         // dimension unknown (accepted divergence from `CreateRemoteImageInfo`).
-        assert_eq!(d.images[0].community_rating, Some(9.0));
-        assert_eq!(d.images[1].community_rating, Some(5.0));
-        assert_eq!(
-            (d.images[0].width, d.images[0].height),
-            (Some(680), Some(1000))
-        );
-        assert_eq!((d.images[1].width, d.images[1].height), (None, None));
+        assert_eq!(images[0].community_rating, Some(9.0));
+        assert_eq!(images[1].community_rating, Some(5.0));
+        assert_eq!((images[0].width, images[0].height), (Some(680), Some(1000)));
+        assert_eq!((images[1].width, images[1].height), (None, None));
         // No score is no rating; each dimension is kept or left unknown alone.
-        assert_eq!(d.images[2].community_rating, None);
-        assert_eq!((d.images[2].width, d.images[2].height), (Some(758), None));
+        assert_eq!(images[2].community_rating, None);
+        assert_eq!((images[2].width, images[2].height), (Some(758), None));
     }
 
     /// An episode's credits as `MapEpisodeToResult` maps them
@@ -1895,15 +1951,85 @@ mod tests {
         assert_eq!(d.end_date, None);
     }
 
-    #[test]
-    fn artwork_type_map_matches_the_plugin() {
-        assert_eq!(artwork_image_type(Some(2)), Some(ImageType::Primary));
-        assert_eq!(artwork_image_type(Some(3)), Some(ImageType::Backdrop));
-        assert_eq!(artwork_image_type(Some(1)), Some(ImageType::Banner));
-        assert_eq!(artwork_image_type(Some(22)), Some(ImageType::Logo));
-        assert_eq!(artwork_image_type(Some(23)), Some(ImageType::Art));
-        assert_eq!(artwork_image_type(Some(999)), None);
-        assert_eq!(artwork_image_type(None), None);
+    /// `GetImageType` over TheTVDB's own list, looked up as each image
+    /// provider does: by id among the types of its own record.
+    #[rstest::rstest]
+    #[case::banner("series", Some(1), Some(ImageType::Banner))]
+    #[case::poster("series", Some(2), Some(ImageType::Primary))]
+    #[case::background("series", Some(3), Some(ImageType::Backdrop))]
+    #[case::clear_art("series", Some(22), Some(ImageType::Art))]
+    #[case::clear_logo("series", Some(23), Some(ImageType::Logo))]
+    #[case::icon("series", Some(5), None)]
+    #[case::a_movies_logo("series", Some(25), None)]
+    #[case::unlisted("series", Some(999), None)]
+    #[case::no_type("series", None, None)]
+    #[case::season_banner("season", Some(6), Some(ImageType::Banner))]
+    #[case::season_poster("season", Some(7), Some(ImageType::Primary))]
+    #[case::season_background("season", Some(8), Some(ImageType::Backdrop))]
+    #[case::a_series_poster_on_a_season("season", Some(2), None)]
+    fn artwork_types_map_by_name_as_the_plugin_maps_them(
+        #[case] record: &str,
+        #[case] id: Option<i64>,
+        #[case] expected: Option<ImageType>,
+    ) {
+        let types: Envelope<Vec<ArtworkTypeWire>> = serde_json::from_str(ARTWORK_TYPES).unwrap();
+        let types = types.data.unwrap();
+        assert_eq!(artwork_image_type(&types, record, id), expected);
+    }
+
+    /// Series and seasons that ask together on a cold cache read the list of
+    /// artwork types once, and so does everything after them.
+    #[tokio::test]
+    async fn concurrent_image_lookups_read_the_artwork_types_once() {
+        let server = types_server(ARTWORK_TYPES).await;
+        let client = TvdbClient::new().with_base_url(&server.base_url);
+        let details = map_series(1, series_fixture(), "usa");
+        let (a, b, _) = tokio::join!(
+            client.series_images(&details),
+            client.series_images(&details),
+            client.season_images(51, None, DEFAULT_SEASON_TYPE, 1),
+        );
+        assert_eq!((a.len(), b.len()), (3, 3));
+        assert_eq!(client.series_images(&details).await.len(), 3);
+        let targets = server.targets();
+        let asked = targets.iter().filter(|t| *t == "/artwork/types").count();
+        assert_eq!(asked, 1, "{targets:?}");
+    }
+
+    /// A list of types that could not be read is a failed request, not a
+    /// series without artwork, and is not kept.
+    #[tokio::test]
+    async fn an_unreadable_type_list_is_a_failure_and_is_not_kept() {
+        let broken = types_server("<html>").await;
+        let client = TvdbClient::new().with_base_url(&broken.base_url);
+        let details = map_series(1, series_fixture(), "usa");
+        let (images, failures) =
+            crate::rate_limit::count_request_failures(client.series_images(&details)).await;
+        assert!(images.is_empty(), "{images:?}");
+        assert_eq!(failures, 1);
+        let server = types_server(ARTWORK_TYPES).await;
+        let client = client.with_base_url(&server.base_url);
+        assert_eq!(client.series_images(&details).await.len(), 3);
+    }
+
+    /// An outage of the type list alone (its answer asks for an hour's wait)
+    /// stops no other TheTVDB request: the next series keeps its metadata.
+    #[tokio::test]
+    async fn a_type_list_outage_does_not_block_the_next_series() {
+        use crate::mock_http::MockServer;
+        let server = MockServer::start_raw(vec![
+            MockServer::raw_ok("", br#"{"data":{"token":"tok"}}"#),
+            b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 3600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+            MockServer::raw_ok("", br#"{"data":{"name":"The next series"}}"#),
+        ])
+        .await;
+        let client = TvdbClient::new().with_base_url(&server.base_url);
+        let details = map_series(1, series_fixture(), "usa");
+        let images = client.series_images(&details).await;
+        assert!(images.is_empty(), "{images:?}");
+        let next = client.series_details(2, "usa").await.expect("its metadata");
+        assert_eq!(next.name.as_deref(), Some("The next series"));
     }
 
     #[test]
@@ -2057,7 +2183,7 @@ mod tests {
         assert_eq!(d.name.as_deref(), Some("Game of Thrones"));
         assert_eq!(d.imdb_id.as_deref(), Some("tt0944947"));
         assert_eq!(d.tmdb_id.as_deref(), Some("1399"));
-        assert_eq!(d.images.len(), 1);
+        assert_eq!(d.artworks.len(), 1);
         assert_eq!(d.people.len(), 1);
 
         let ep = c
@@ -2142,7 +2268,7 @@ mod tests {
         );
         let d = c.series_details(121_361, "usa").await.expect("details");
         assert_eq!(d.name.as_deref(), Some("Game of Thrones"));
-        assert!(!d.images.is_empty(), "expected artwork");
+        assert!(!c.series_images(&d).await.is_empty(), "expected artwork");
     }
 
     #[test]
@@ -2332,7 +2458,7 @@ mod tests {
             assert_eq!(images[0].community_rating, None);
             assert_eq!(images[0].thumbnail_url.as_deref(), Some("poster_t.jpg"));
         }
-        assert!(client.artwork_types.lock().unwrap().is_some());
+        assert!(client.artwork_types.lock().await.is_some());
         let season_images = client.season_images(0, Some(5), "official", 99).await;
         assert!(season_images.is_empty(), "{season_images:?}");
     }

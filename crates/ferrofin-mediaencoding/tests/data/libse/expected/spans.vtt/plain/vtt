@@ -1,0 +1,122 @@
+WEBVTT
+
+STYLE
+::cue(.y) { color: yellow; }
+::cue(.bg) { background-color: rgba(0,0,255,0.5); }
+::cue(.all) { color: rgb(1,2,3); background-color: navy; text-shadow: gray 2px; font-family: Verdana; font-style: italic; font-weight: bold; text-decoration: underline; }
+::cue(.off) { font-style: normal; font-weight: normal; }
+::cue(.strike) { text-decoration: line-through; }
+::cue(.u) { color: red; }
+
+00:00:01.000 --> 00:00:02.000
+<c.y>whole cue</c>
+
+00:00:03.000 --> 00:00:04.000
+<c.y.bg>two classes</c>
+
+00:00:05.000 --> 00:00:06.000
+<c.all.off>overridden</c>
+
+00:00:07.000 --> 00:00:08.000
+<c.y>one</c> then <c.bg>two</c>
+
+00:00:09.000 --> 00:00:10.000
+<c.y>one</c> two <c.bg>three</c> four <c.lime>five</c> six
+
+00:00:11.000 --> 00:00:12.000
+<c.y>a<c.bg>b</c>c<c.i>d</c>e</c>f
+
+00:00:13.000 --> 00:00:14.000
+<c.i>a<c.b>b</c>c<c.magenta>d</c>e</c> aliased styles
+
+00:00:15.000 --> 00:00:16.000
+<c.b>a<c.i.y.b>b<c.i>c</c>d</c>e</c> f
+
+00:00:17.000 --> 00:00:18.000
+<c.u.strike.i>a rule named like a tag</c> x
+
+00:00:19.000 --> 00:00:20.000
+<c.none>unknown</c> class
+
+00:00:21.000 --> 00:00:22.000
+<c.Lime>wrong case</c> <c.black>black</c>
+
+00:00:23.000 --> 00:00:24.000
+<c>no class</c> text <c.y>after</c> it
+
+00:00:25.000 --> 00:00:26.000
+the&lt;00:00:00.799&gt;<c> quick</c>&lt;00:00:01.000&gt;<c> brown</c>&lt;00:00:01.200&gt;<c> fox</c>
+
+00:00:27.000 --> 00:00:28.000
+😀<c.y>😀😀</c>😀 <c.bg>x</c>😀😀😀😀
+
+00:00:29.000 --> 00:00:30.000
+a😀<c.y>b</c>😀😀<c.bg>😀</c>😀c
+
+00:00:31.000 --> 00:00:32.000
+&lt;<c>c.y&gt;joined tag</c> end
+
+00:00:33.000 --> 00:00:34.000
+&lt;</c>/c&gt;joined <c.y>close</c>
+
+00:00:35.000 --> 00:00:36.000
+<c.re</c>d&gt;hello 😀 world</c> again</c>
+
+00:00:37.000 --> 00:00:38.000
+<c.<c>re</c>d&gt;😀😀😀</c>😀
+
+00:00:39.000 --> 00:00:40.000
+</c>leading close <c.y>x</c>
+
+00:00:41.000 --> 00:00:42.000
+<c.y>never closed
+
+00:00:43.000 --> 00:00:44.000
+<c.y>closed twice</c> tail</c>
+
+00:00:45.000 --> 00:00:46.000
+<c.y><i>italic</i> inside</c>
+
+00:00:47.000 --> 00:00:48.000
+<i><c.y>italic outside</c></i>
+
+00:00:49.000 --> 00:00:50.000
+<c.y one>a space in the class</c> z
+
+00:00:51.000 --> 00:00:52.000
+<c.red>font</c> and <c.y>class</c>
+
+00:00:53.000 --> 00:00:54.000
+<c.y>first line
+second</c> line
+<c.bg>third</c> line
+
+00:00:55.000 --> 00:00:56.000
+&lt;cfoo&gt;bar</cfoo> <c.y>x</c.y> y</c> z
+
+00:00:57.000 --> 00:00:58.000
+<c.y>escaped</c> tag
+
+00:00:59.000 --> 00:01:00.000
+<ruby>base&lt;rt&gt;text</rt></ruby> <lang en>hi</lang> <c.y>x</c>
+
+00:01:01.000 --> 00:01:02.000
+<c.٣.y>digit class</c> <c.é>accent</c>
+
+00:01:03.000 --> 00:01:04.000 line:20%
+<c.y>top</c>
+
+00:01:05.000 --> 00:01:06.000
+<c..y.>empty names</c> <c.>none</c>
+
+00:01:07.000 --> 00:01:08.000
+x &lt; y <c.y>and</c> y &gt; z
+
+00:01:09.000 --> 00:01:10.000
+<c.y></c>
+
+00:01:11.000 --> 00:01:12.000
+<c></c>
+
+00:01:13.000 --> 00:01:14.000
+<c.y>x</c> y

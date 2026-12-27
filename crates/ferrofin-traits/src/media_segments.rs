@@ -121,6 +121,13 @@ pub trait MediaSegmentProvider: Send + Sync {
     fn legacy_ids(&self) -> Vec<String> {
         Vec::new()
     }
+    /// Whether the lists of providers offer this one: `false` while the plugin
+    /// that supplies it is disabled, as upstream's
+    /// `PluginManager.LoadAssemblies` never loads a disabled plugin. What runs is
+    /// [`supports`](Self::supports)' to say. The default is `true`.
+    async fn is_enabled(&self) -> bool {
+        true
+    }
     /// Whether this provider can supply segments for this item now.
     async fn supports(&self, item: &BaseItemEntity) -> Result<bool, ServiceError>;
     /// Obtain this provider's segments; existing rows belong only to this provider.
@@ -213,6 +220,12 @@ pub trait MediaSegmentManager: Send + Sync {
     /// Current registered provider choices, in default execution order.
     fn registered_segment_providers(&self) -> Vec<MediaSegmentProviderInfo> {
         Vec::new()
+    }
+
+    /// The registered providers a library's options offer: a disabled plugin's
+    /// is left out ([`MediaSegmentProvider::is_enabled`]).
+    async fn enabled_segment_providers(&self) -> Vec<MediaSegmentProviderInfo> {
+        self.registered_segment_providers()
     }
 
     /// Live library gate for an advertised producer name or its registered former namespace.

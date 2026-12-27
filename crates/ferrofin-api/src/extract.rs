@@ -41,11 +41,17 @@
 //!
 //! * **A body past the route's limit is 413.** Every route reads at most
 //!   axum's 2 MiB default, except the uploads and the administrator's plugin
-//!   configuration save, which take `MAX_UPLOAD_BODY_BYTES` through
-//!   `upload_body_limit`. Jellyfin's `ExceptionMiddleware` answers Kestrel's
-//!   "request body too large" with a plain-text 500 (it maps no
-//!   `BadHttpRequestException`); Ferrofin keeps the `413` the condition is,
-//!   never the binder's 400 claiming the body is required.
+//!   configuration save, which read more (`MAX_UPLOAD_BODY_BYTES`, through
+//!   `upload_body_limit`), and the sign-in, password, setup and Single Sign-On
+//!   routes, which read a body before they know the caller and read less of it
+//!   (`MAX_ANONYMOUS_BODY_BYTES`, through `anonymous_body_limit`). Jellyfin's
+//!   `ExceptionMiddleware` answers Kestrel's "request body too large" with a
+//!   plain-text 500 (it maps no `BadHttpRequestException`); Ferrofin keeps the
+//!   `413` the condition is, never the binder's 400 claiming the body is
+//!   required.
+//!
+//! * **A body of too many values is 400**, as one nested too deep is: the tree
+//!   costs far more than its text, so `doc` bounds the values it builds.
 //!
 //! * **The body parameter is named.** Beside the complaint, ASP.NET files an
 //!   entry under the action's C# `[FromBody]` parameter name
@@ -66,7 +72,8 @@ use std::collections::BTreeMap;
 use std::marker::PhantomData;
 
 use axum::body::Bytes;
-use axum::extract::rejection::BytesRejection;
+use axum::extract::path::ErrorKind;
+use axum::extract::rejection::{BytesRejection, PathRejection};
 use axum::extract::{
     DefaultBodyLimit, FromRequest, FromRequestParts, MatchedPath, OptionalFromRequest,
     RawPathParams, Request,
@@ -74,9 +81,11 @@ use axum::extract::{
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use ferrofin_traits::error::ServiceError;
 use serde::de::DeserializeOwned;
 
 use self::doc::Doc;
+use crate::error::ApiError;
 
 #[cfg(test)]
 pub(crate) mod contract_numbers;
@@ -86,8 +95,8 @@ mod doc;
 /// `MaxRequestBodySize`, which Jellyfin never lowers on its image,
 /// splashscreen, subtitle and lyric uploads or on the administrator's plugin
 /// configuration save (the only `[RequestSizeLimit]` in the tree is
-/// `ClientLogController`'s). Every other route keeps axum's 2 MiB default, so
-/// an anonymous JSON route cannot be made to buffer 30 MB.
+/// `ClientLogController`'s). Every other route keeps axum's 2 MiB default or
+/// takes less ([`MAX_ANONYMOUS_BODY_BYTES`]).
 ///
 /// Candidate server setting; it ships as this constant (owner, 2026-10-24).
 pub(crate) const MAX_UPLOAD_BODY_BYTES: usize = 30_000_000;
@@ -97,6 +106,22 @@ pub(crate) const MAX_UPLOAD_BODY_BYTES: usize = 30_000_000;
 /// route's auth extractors still run before the body is read.
 pub(crate) fn upload_body_limit() -> DefaultBodyLimit {
     DefaultBodyLimit::max(MAX_UPLOAD_BODY_BYTES)
+}
+
+/// The largest body, in bytes, of a request to the sign-in, password recovery,
+/// setup wizard and Single Sign-On routes, which read it before they know the
+/// caller. With axum's 2 MiB default, anyone could make the server hold that
+/// much and build its tree. A client sends under 1 KiB there (a name and
+/// password, a recovery PIN, a Quick Connect secret, one step of the wizard),
+/// and typically a few KiB for an identity provider's settings. Ferrofin's own
+/// number (owner, 2026-12-23), not a setting: Jellyfin reads 30,000,000 bytes on
+/// those of the routes it has.
+const MAX_ANONYMOUS_BODY_BYTES: usize = 64 * 1024;
+
+/// The body limit those routes carry in place of axum's 2 MiB default. Layer it
+/// on the handler alone, as [`upload_body_limit`].
+pub(crate) fn anonymous_body_limit() -> DefaultBodyLimit {
+    DefaultBodyLimit::max(MAX_ANONYMOUS_BODY_BYTES)
 }
 
 /// The `type` URI ASP.NET stamps on a validation failure.
@@ -122,6 +147,8 @@ pub struct ProblemDetails {
     pub title: &'static str,
     /// The HTTP status, repeated in the document as ASP.NET repeats it.
     pub status: u16,
+    /// What went wrong, for a controller that says (`Problem("…")`).
+    pub detail: Option<&'static str>,
     /// The per-member complaints, keyed the way `ValidationProblemDetails` keys
     /// them. Omitted entirely on a 413 or a 415, which carry none.
     pub errors: Option<BTreeMap<String, Vec<String>>>,
@@ -135,6 +162,7 @@ impl ProblemDetails {
             type_: UNSUPPORTED_MEDIA_TYPE_TYPE,
             title: "Unsupported Media Type",
             status: StatusCode::UNSUPPORTED_MEDIA_TYPE.as_u16(),
+            detail: None,
             errors: None,
         }
     }
@@ -146,6 +174,7 @@ impl ProblemDetails {
             type_: PAYLOAD_TOO_LARGE_TYPE,
             title: "Payload Too Large",
             status: StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
+            detail: None,
             errors: None,
         }
     }
@@ -170,6 +199,7 @@ impl ProblemDetails {
             type_: VALIDATION_TYPE,
             title: VALIDATION_TITLE,
             status: StatusCode::BAD_REQUEST.as_u16(),
+            detail: None,
             errors: Some(errors),
         }
     }
@@ -189,6 +219,7 @@ impl ProblemDetails {
             type_: VALIDATION_TYPE,
             title: VALIDATION_TITLE,
             status: StatusCode::BAD_REQUEST.as_u16(),
+            detail: None,
             errors: Some(errors),
         })
     }
@@ -228,6 +259,10 @@ impl ProblemDetails {
             string(self.title),
             self.status
         );
+        if let Some(detail) = self.detail {
+            out.push_str(r#","detail":"#);
+            out.push_str(&string(detail));
+        }
         if let Some(errors) = &self.errors {
             let mut members: Vec<_> = errors.iter().collect();
             members.sort_by(|a, b| model_state_order(a.0, b.0));
@@ -317,18 +352,24 @@ impl RequiredString {
         member: &str,
         parameter: impl FnOnce() -> Option<(&'static str, &'static str)>,
     ) -> Result<String, ProblemDetails> {
+        self.sent(type_name, member, parameter)?
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| crate::query::missing_value(member))
+    }
+
+    /// [`Self::require`] for a member with the C# `required` keyword but no
+    /// `[Required]`: only leaving it out is refused.
+    pub(crate) fn sent(
+        self,
+        type_name: &str,
+        member: &str,
+        parameter: impl FnOnce() -> Option<(&'static str, &'static str)>,
+    ) -> Result<Option<String>, ProblemDetails> {
         match self {
             Self::Missing => {
                 Err(ProblemDetails::missing_required_member(type_name, member).naming(parameter()))
             }
-            Self::Sent(value) => value
-                .filter(|value| !value.trim().is_empty())
-                .ok_or_else(|| {
-                    ProblemDetails::member_validation(
-                        member,
-                        format!("The {member} field is required."),
-                    )
-                }),
+            Self::Sent(value) => Ok(value),
         }
     }
 }
@@ -504,7 +545,9 @@ fn bind<T: DeserializeOwned>(bytes: &[u8], want: TopLevel) -> Result<T, ProblemD
 
 /// Binds a required JsonDocument without changing its property names or
 /// number spelling. Named-configuration handlers bind its raw text separately
-/// with JsonDefaults options after resolving the configuration's type.
+/// with JsonDefaults options after resolving the configuration's type. A
+/// document too deep for MVC's options, or of too many values, is refused here:
+/// the caller's 400, not the handler's 500.
 fn bind_document<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ProblemDetails> {
     if bytes.is_empty() {
         return Err(ProblemDetails::empty_body());
@@ -513,6 +556,11 @@ fn bind_document<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ProblemDetails>
         .map_err(|e| ProblemDetails::validation("$", e.to_string()))?;
     if raw.get() == "null" {
         return Err(ProblemDetails::empty_body());
+    }
+    if let Err(e) = serde_json::from_str::<Doc>(raw.get())
+        && doc::is_over_limit(&e)
+    {
+        return Err(ProblemDetails::validation("$", e.to_string()));
     }
     let mut reader = serde_json::Deserializer::from_str(raw.get());
     serde_path_to_error::deserialize(&mut reader).map_err(member_error)
@@ -556,6 +604,24 @@ fn unreadable_body(rejection: &BytesRejection) -> ProblemDetails {
         ProblemDetails::payload_too_large()
     } else {
         ProblemDetails::validation("", rejection.body_text())
+    }
+}
+
+/// The body as text, for an action that reads `Request.Body` itself (an image
+/// upload's base64). One past the route's limit is the `413` the JSON binder
+/// answers, and one that is not UTF-8 is refused as bad base64 is, by a throw.
+pub struct TextBody(pub String);
+
+impl<S: Send + Sync> FromRequest<S> for TextBody {
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let bytes = Bytes::from_request(req, state)
+            .await
+            .map_err(|e| unreadable_body(&e))?;
+        String::from_utf8(bytes.into())
+            .map(Self)
+            .map_err(|_| ServiceError::invalid_input("the body is not UTF-8").into())
     }
 }
 
@@ -735,6 +801,36 @@ pub trait RouteParameter {
     const ROUTE_NAME: &'static str = Self::NAME;
 }
 
+/// The route's values, as [`axum::extract::Path`] reads them, refused as
+/// ASP.NET refuses them: a value its converter does not take is the model
+/// state's `ValidationProblemDetails`, keyed by the parameter. The key is the
+/// name the router has for the segment, and the first bad value answers alone
+/// (gl-1672).
+#[derive(Debug, Clone, Copy)]
+pub struct Path<T>(pub T);
+
+impl<T, S> FromRequestParts<S> for Path<T>
+where
+    T: serde::de::DeserializeOwned + Send,
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match axum::extract::Path::from_request_parts(parts, state).await {
+            Ok(axum::extract::Path(values)) => Ok(Self(values)),
+            Err(PathRejection::FailedToDeserializePathParams(error)) => Err(match error.kind() {
+                ErrorKind::DeserializeError { key, value, .. }
+                | ErrorKind::ParseErrorAtKey { key, value, .. } => {
+                    crate::query::invalid_value(key, value).into_response()
+                }
+                _ => error.into_response(),
+            }),
+            Err(error) => Err(error.into_response()),
+        }
+    }
+}
+
 /// A `[FromRoute, Required] string` route parameter, bound the way ASP.NET
 /// binds one. [`Query`] applies the same rule to query values.
 ///
@@ -742,7 +838,7 @@ pub trait RouteParameter {
 /// (`string.IsNullOrWhiteSpace`) as null (`ConvertEmptyStringToNull`), then
 /// `[Required]` fails, and `[ApiController]`'s model-state filter answers
 /// `400` "The {name} field is required." before the action runs.
-/// `axum::extract::Path<String>` takes such a value as it is. Any other value
+/// [`Path<String>`](Path) takes such a value as it is. Any other value
 /// is kept exactly as sent, padding included, because the string binder does
 /// not trim.
 ///
@@ -834,7 +930,7 @@ impl StreamPattern {
     /// Whether the pattern matches all of `value`: `RegularExpressionAttribute`
     /// takes only a match that starts at 0 and spans the whole value, so the
     /// unanchored level pattern is anchored too.
-    fn matches(self, value: &str) -> bool {
+    pub(crate) fn matches(self, value: &str) -> bool {
         match self {
             Self::Container => ferrofin_model::media_info::is_valid_stream_identifier(value),
             Self::Level => {
@@ -897,17 +993,9 @@ pub(crate) fn route_container_complaint(container: &str) -> Option<(String, Stri
 pub struct DotnetGuid(pub uuid::Uuid);
 
 impl DotnetGuid {
-    /// Parses `value` as `Guid.Parse` does. The error is `Uuid::parse_str`'s
-    /// complaint, so a spelling both parsers refuse keeps the 400 body it had
-    /// when ids were parsed that way.
-    pub(crate) fn parse(value: &str) -> Result<uuid::Uuid, String> {
-        ferrofin_util::guid_extensions::parse_dotnet_guid(value).ok_or_else(|| {
-            match uuid::Uuid::parse_str(value) {
-                Err(error) => error.to_string(),
-                // A spelling `Uuid` takes and .NET does not (today, `urn:uuid:`).
-                Ok(_) => "not a .NET GUID format".to_owned(),
-            }
-        })
+    /// Parses `value` as `Guid.Parse` does; `None` where that throws.
+    pub(crate) fn parse(value: &str) -> Option<uuid::Uuid> {
+        ferrofin_util::guid_extensions::parse_dotnet_guid(value)
     }
 }
 
@@ -922,11 +1010,9 @@ impl<'de> serde::Deserialize<'de> for DotnetGuid {
             fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<DotnetGuid, E> {
                 DotnetGuid::parse(value)
                     .map(DotnetGuid)
-                    .map_err(|reason| E::custom(format_args!("UUID parsing failed: {reason}")))
+                    .ok_or_else(|| E::custom("not a GUID"))
             }
         }
-        // `deserialize_str` and `Uuid`'s message prefix, as `Uuid` has: axum's
-        // path rejection then names the parameter and its value as before.
         deserializer.deserialize_str(GuidVisitor)
     }
 }
@@ -940,6 +1026,39 @@ mod tests {
     struct Dto {
         limit: Option<i32>,
         names: Vec<String>,
+    }
+
+    /// Neither refusal is axum's own text.
+    #[rstest::rstest]
+    #[case::text(b"text", 200, "text")]
+    #[case::not_utf8(b"\xff", 400, "Error processing request.")]
+    #[case::past_the_limit(b"12345", 413, r#""title":"Payload Too Large""#)]
+    #[tokio::test]
+    async fn a_text_body_is_read_or_refused_in_jellyfins_shapes(
+        #[case] sent: &'static [u8],
+        #[case] status: u16,
+        #[case] answer: &str,
+    ) {
+        use tower::ServiceExt as _;
+        async fn echo(TextBody(body): TextBody) -> String {
+            body
+        }
+        let response = axum::Router::new()
+            .route("/", axum::routing::post(echo))
+            .layer(axum::extract::DefaultBodyLimit::max(4))
+            .oneshot(
+                Request::post("/")
+                    .body(axum::body::Body::from(sent))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status().as_u16(), status);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains(answer), "{body}");
     }
 
     #[test]

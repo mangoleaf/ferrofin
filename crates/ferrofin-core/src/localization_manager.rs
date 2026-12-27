@@ -159,10 +159,21 @@ static LOCALIZATION_OPTION_LIST: LazyLock<Vec<LocalizationOption>> = LazyLock::n
 /// The parsed ISO 639-2 dataset, built once.
 static CULTURE_DATA: LazyLock<CultureData> = LazyLock::new(load_culture_data);
 
+/// `_legacyLanguageAliases`: Jellyfin's own pre-12.0 codes for region
+/// qualified languages and the legacy OpenSubtitles ones, still stored in
+/// existing configuration and common in file names (`movie.pob.srt`).
+const LEGACY_LANGUAGE_ALIASES: [(&str, &str); 4] = [
+    ("pob", "pt-br"),
+    ("pb", "pt-br"),
+    ("pop", "pt-pt"),
+    ("es-mx", "es-419"),
+];
+
 /// `FindLanguageInfo`'s lookup, indexed once: every non-empty display name,
 /// name, two-letter and three-letter code (ASCII-lowercased) → the index of
 /// the FIRST culture in file order carrying it, so a hit is exactly the
-/// culture the linear `FirstOrDefault` scan would return. Upstream memoises
+/// culture the linear `FirstOrDefault` scan would return, and each of
+/// [`LEGACY_LANGUAGE_ALIASES`] → its culture. Upstream memoises
 /// the same answer per token in `_cultureCache`; this keeps the per-item cost
 /// on the DTO path at one hash lookup.
 static LANGUAGE_INDEX: LazyLock<HashMap<String, usize>> = LazyLock::new(|| {
@@ -184,12 +195,16 @@ static LANGUAGE_INDEX: LazyLock<HashMap<String, usize>> = LazyLock::new(|| {
             index.entry(key.to_ascii_lowercase()).or_insert(i);
         }
     }
+    for (alias, tag) in LEGACY_LANGUAGE_ALIASES {
+        index.insert(alias.to_owned(), index[tag]);
+    }
     index
 });
 
 /// C# `FindLanguageInfo` over the static culture table: the first culture
 /// whose display name, name, two-letter or any three-letter code equals
-/// `language` ignoring ASCII case; `None` for an empty or unknown token.
+/// `language` ignoring ASCII case, or the one a legacy code (`pob`) stands
+/// for; `None` for an empty or unknown token.
 #[must_use]
 pub fn find_culture(language: &str) -> Option<&'static CultureDto> {
     if language.is_empty() {
@@ -198,6 +213,46 @@ pub fn find_culture(language: &str) -> Option<&'static CultureDto> {
     LANGUAGE_INDEX
         .get(&language.to_ascii_lowercase())
         .map(|&i| &CULTURE_DATA.cultures[i])
+}
+
+/// `LocalizationManagerExtensions.GetMediaStreamLanguageCodes`: every code a
+/// media stream in `language` can be tagged with, the most specific first. A
+/// variant's own tag, the culture's ISO 639-2 codes, those of a variant's base
+/// language (ffprobe tags a fr-CA track `fre`), then `language` as given: a
+/// stream scanned with a legacy code (`pob`) keeps it until its item is
+/// refreshed.
+///
+/// Not upstream's: a name with a hyphen ("Greek, Modern (1453-)") is listed
+/// too. Jellyfin up to 12.4 and Ferrofin up to 1.6.1 stored it as the language
+/// of such a sidecar, and a scan does not read an unchanged sidecar again.
+#[must_use]
+pub fn media_stream_language_codes(language: &str) -> Vec<String> {
+    let mut codes: Vec<String> = Vec::new();
+    let mut add = |code: &str| {
+        if !codes.iter().any(|known| known.eq_ignore_ascii_case(code)) {
+            codes.push(code.to_owned());
+        }
+    };
+    if let Some(culture) = find_culture(language) {
+        let tag = culture.two_letter_iso_language_name.as_str();
+        let base = tag.split_once('-').map(|(base, _)| base);
+        if base.is_some() {
+            add(tag);
+        }
+        for known in [Some(culture), base.and_then(find_culture)]
+            .into_iter()
+            .flatten()
+        {
+            for code in &known.three_letter_iso_language_names {
+                add(code);
+            }
+        }
+        if culture.name.contains('-') {
+            add(&culture.name);
+        }
+    }
+    add(language);
+    codes
 }
 
 /// The `BaseItem.OriginalLanguage` setter (`BaseItem.cs:228-232`):
@@ -1406,8 +1461,6 @@ mod tests {
             pt_br.three_letter_iso_language_names,
             vec!["por".to_owned()]
         );
-        assert!(m.find_language_info("pob").is_none());
-        assert!(m.find_language_info("pop").is_none());
 
         // Localization options cover every bundled translation, including es_419.
         let options = m.get_localization_options();
@@ -2278,6 +2331,72 @@ mod tests {
         assert_eq!(culture.two_letter_iso_language_name, "");
     }
 
+    /// Upstream `FindLanguageInfo_RegionalVariant_KeepsDistinctCode`
+    /// (`LocalizationManagerTests.cs:105-134` at `060233101d`), by the culture's
+    /// tag. Upstream asserts `ThreeLetterISOLanguageName`, which it changes for
+    /// the nine variants to that same tag in `LoadCultures`; that half changes
+    /// what `/Localization/Cultures` sends and is not ported (gl-2139).
+    #[rstest]
+    #[case("pt", "pt", "Portuguese")]
+    #[case("pt-br", "pt-br", "Portuguese (Brazil)")]
+    #[case("pob", "pt-br", "Portuguese (Brazil)")]
+    #[case("pt-pt", "pt-pt", "Portuguese (Portugal)")]
+    #[case("pop", "pt-pt", "Portuguese (Portugal)")]
+    #[case("es", "es", "Spanish; Castilian")]
+    #[case("spa", "es", "Spanish; Castilian")]
+    #[case("es-419", "es-419", "Spanish; Latin")]
+    #[case("es-mx", "es-419", "Spanish; Latin")]
+    #[case("zh", "zh", "Chinese")]
+    #[case("ze", "ze", "Chinese (Bilingual)")]
+    #[case("zh-cn", "zh-cn", "Chinese (Simplified)")]
+    #[case("zh-tw", "zh-tw", "Chinese (Traditional)")]
+    // The fourth alias, which upstream's cases leave out.
+    #[case("PB", "pt-br", "Portuguese (Brazil)")]
+    fn find_language_info_regional_variant(
+        #[case] identifier: &str,
+        #[case] expected_tag: &str,
+        #[case] expected_display_name: &str,
+    ) {
+        let culture = find_culture(identifier).expect("a known culture");
+        assert_eq!(culture.two_letter_iso_language_name, expected_tag);
+        assert_eq!(culture.display_name, expected_display_name);
+    }
+
+    /// Upstream `GetMediaStreamLanguageCodes_Variant_IncludesBaseCode`
+    /// (`LocalizationManagerTests.cs:136-158` at `060233101d`).
+    #[rstest]
+    // Stream tags carry either the variant's own tag (movie.pt-br.srt) or the base code ffprobe reports.
+    #[case("pt-br", &["pt-br", "por"])]
+    #[case("por", &["por"])]
+    #[case("ger", &["deu", "ger"])]
+    #[case("zh-tw", &["zh-tw", "zho", "chi"])]
+    #[case("fr-ca", &["fr-ca", "frc", "fra", "fre"])]
+    // Streams scanned before 12.0 keep their legacy code until the item is refreshed.
+    #[case("pob", &["pt-br", "por", "pob"])]
+    // A display name with a hyphen does not make a culture a variant. Not
+    // upstream's: the name is still listed, for the sidecars stored under it.
+    #[case("ell", &["ell", "gre", "Greek, Modern (1453-)"])]
+    #[case("UND", &["und"])]
+    #[case("xyz", &["xyz"])]
+    fn media_stream_language_codes_include_the_base_code(
+        #[case] identifier: &str,
+        #[case] expected: &[&str],
+    ) {
+        assert_eq!(media_stream_language_codes(identifier), expected);
+    }
+
+    /// The cultures `/Localization/Cultures` and the metadata editor send, byte
+    /// for byte: the aliases and the stream codes must not reach them. Giving
+    /// the variants their own three-letter code is gl-2139.
+    #[test]
+    fn the_cultures_sent_to_clients_are_pinned() {
+        let sent = serde_json::to_vec(LocalizationManager::default().get_cultures()).unwrap();
+        assert_eq!(
+            ferrofin_common::extensions::sha1_hex(&sent),
+            "80349f5e27b427962054cfad0826b6aa5b676710"
+        );
+    }
+
     /// The trait seam's `find_language_info` is the inherent lookup, cloned.
     #[test]
     fn trait_find_language_info_matches_the_inherent_lookup() {
@@ -2351,12 +2470,13 @@ mod tests {
     #[case(" ja ", " ja ")]
     #[case("und", "")]
     #[case("", "")]
-    // v12.2's iso6392.txt gives the Portuguese variant rows `por`, not `pob`/`pop`
-    // (upstream #15555), so those tokens are unknown and kept.
     #[case("por", "pt")]
     #[case("pt-br", "pt-br")]
-    #[case("pob", "pob")]
-    #[case("pop", "pop")]
+    // The legacy codes are aliases of the variants they named (upstream #18072).
+    #[case("pob", "pt-br")]
+    #[case("pop", "pt-pt")]
+    #[case("PB", "pt-br")]
+    #[case("es-MX", "es-419")]
     fn normalize_original_language_cases(#[case] value: &str, #[case] expected: &str) {
         assert_eq!(normalize_original_language(value), expected);
     }
@@ -2372,6 +2492,9 @@ mod tests {
     #[case("GER", Some("deu"))]
     #[case("Fre", Some("fra"))]
     #[case("ENG", None)]
+    // A legacy alias is no ISO 639-2/B code.
+    #[case("pob", None)]
+    #[case("pop", None)]
     fn trait_try_get_iso6392_t_from_b(#[case] iso_b: &str, #[case] expected: Option<&str>) {
         let m = LocalizationManager::default();
         let via_trait: &dyn LocalizationManagerTrait = &m;

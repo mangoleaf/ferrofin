@@ -444,14 +444,14 @@ impl FerrofinVirtualFolderManager {
         let Some(config) = &self.server_configuration else {
             return Ok(());
         };
-        let mut configuration = (*config.configuration().await?).clone();
-        if ferrofin_model::content_type_overrides::remove_content_type_overrides(
-            &mut configuration.content_types,
-            path,
-        ) {
-            config.update_configuration(&configuration).await?;
-        }
-        Ok(())
+        config
+            .edit_configuration(Box::new(|configuration| {
+                ferrofin_model::content_type_overrides::remove_content_type_overrides(
+                    &mut configuration.content_types,
+                    path,
+                )
+            }))
+            .await
     }
 
     /// Marks the start of a write: the library snapshot is dropped when the
@@ -1673,9 +1673,9 @@ impl FerrofinVirtualFolderManager {
             {
                 Ok(folder_path)
             }
-            _ => Err(ServiceError::not_found(format!(
-                "the media collection {name} does not exist"
-            ))),
+            _ => Err(ServiceError::not_found(
+                "The media collection does not exist.",
+            )),
         }
     }
 }
@@ -2099,7 +2099,7 @@ impl VirtualFolderManager for FerrofinVirtualFolderManager {
         // Both names are caller supplied: confine them to the root, the new one
         // first (`400`), then the current one (`404`), in upstream's order.
         let target = child_path(&self.root, new_name).ok_or_else(|| {
-            ServiceError::invalid_input("the new name is not a valid library name")
+            ServiceError::invalid_input("The new name is not a valid library name.")
         })?;
         let current = self.require_folder(name).await?;
 
@@ -2118,9 +2118,9 @@ impl VirtualFolderManager for FerrofinVirtualFolderManager {
             tokio::fs::try_exists(&target).await.unwrap_or(false)
         };
         if taken {
+            // Upstream's message has the folder's path; the answer carries this one.
             return Err(ServiceError::conflict(format!(
-                "the media library already exists at {}.",
-                target.display()
+                "The media library already exists at {new_name}."
             )));
         }
 
@@ -4138,6 +4138,14 @@ mod tests {
         ) -> Result<(), ServiceError> {
             self.write()
         }
+        async fn save_item_images_if_unchanged(
+            &self,
+            _: uuid::Uuid,
+            _: &[ferrofin_traits::options::ItemImageInfo],
+            _: &[ferrofin_traits::options::ItemImageInfo],
+        ) -> Result<bool, ServiceError> {
+            self.write().map(|()| true)
+        }
         async fn item_exists(&self, id: uuid::Uuid) -> Result<bool, ServiceError> {
             Ok(self.saved.lock().expect("saved").contains(&id))
         }
@@ -5969,5 +5977,37 @@ mod tests {
             3,
             "nothing dropped, nothing saved"
         );
+    }
+
+    /// Dropping an override keeps a configuration save that lands while its
+    /// own waits for the save lock.
+    #[tokio::test]
+    async fn dropping_a_content_type_override_keeps_a_save_committed_first() {
+        use ferrofin_traits::configuration::ServerConfigurationManager as _;
+        let (tmp, mgr) = manager();
+        let config = Arc::new(
+            crate::configuration_manager::FerrofinServerConfigurationManager::load(
+                crate::app_paths::test_paths(tmp.path()),
+            )
+            .await
+            .expect("load"),
+        );
+        let mut configuration = config.snapshot();
+        configuration.content_types = vec![ferrofin_model::dto::NameValuePair {
+            name: Some("/media/one".to_owned()),
+            value: Some("movies".to_owned()),
+        }];
+        config.update_configuration(&configuration).await.unwrap();
+        let mgr = mgr.with_server_configuration(Arc::clone(&config) as _);
+        config
+            .commit_ahead_of(
+                mgr.remove_content_type_overrides("/media/one"),
+                |configuration| configuration.server_name = "saved first".to_owned(),
+            )
+            .await
+            .unwrap();
+        let saved = config.snapshot();
+        assert_eq!(saved.content_types, Vec::new());
+        assert_eq!(saved.server_name, "saved first");
     }
 }

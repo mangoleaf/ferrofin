@@ -74,10 +74,11 @@ const SHUTDOWN_RUN_WAIT: Duration = Duration::from_secs(2);
 /// limit: it waits for the body however long it takes, which a body that
 /// never checks its token turns into running to its end. The value is
 /// upstream's shutdown wait ([`SHUTDOWN_RUN_WAIT`]); whether it becomes a
-/// setting is the owner's call (gl-1710). Fix path for the limit itself:
-/// every body checks [`TaskProgress::stop_requested`] between its items
-/// (gl-2005) and hands its token to each item's work (gl-2006: the
-/// Keyframe Extractor, the five library bodies, Update Plugins, Migrate
+/// setting is the owner's call (gl-1710). Most bodies check
+/// [`TaskProgress::stop_requested`] between their items; LDAP-Auth's profile
+/// image sync never does, as upstream's never reads its token. Fix path for
+/// the limit itself: each body hands its token to each item's work (gl-2006:
+/// the Keyframe Extractor, the five library bodies, Update Plugins, Migrate
 /// Trickplay Image Location and the guide refresh's writes).
 pub(crate) const STOP_WAIT: Duration = Duration::from_secs(2);
 

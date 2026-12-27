@@ -65,7 +65,7 @@ const DATABASE_FILE_NAME: &str = "ferrofin.db";
 
 /// The bootstrap file's name inside the data directory, where it is read
 /// from unless `--config` or `FERROFIN_CONFIG_FILE` names another.
-const CONFIG_FILE_NAME: &str = "config.toml";
+pub(crate) const CONFIG_FILE_NAME: &str = "config.toml";
 
 /// ASP.NET's `HostOptions.ShutdownTimeout` default, which Jellyfin runs with.
 const DEFAULT_SHUTDOWN_TIMEOUT_SECS: u32 = 30;
@@ -230,6 +230,7 @@ struct FileConfig {
     playback_metrics_queue: Option<u32>,
     session_idle_hours: Option<u32>,
     quick_connect_pending_per_ip: Option<u32>,
+    quick_connect_pending_total: Option<u32>,
     login_backoff: Option<bool>,
     login_backoff_attempts: Option<u32>,
     login_backoff_max_delay_secs: Option<u32>,
@@ -732,13 +733,12 @@ pub struct Config {
     /// never scan correctness.
     pub scan_progress_every: Option<u32>,
 
-    /// How many ffprobe processes a library scan keeps in flight. The probe is
-    /// ~95% of scan wall time and is a pure per-file read, so probing one file
-    /// at a time leaves every core but one idle. `None`/zero =
-    /// [`ferrofin_core::library_scan::DEFAULT_SCAN_PROBE_CONCURRENCY`]. Raise
-    /// it on a local SSD (it scales close to linearly with cores); leave it low
-    /// on a spinning disk or a network mount, where a wide window turns
-    /// sequential reads into seek thrash. Resolved
+    /// The most ffprobe processes a library scan keeps in flight. `None`/zero =
+    /// the usable cores. The dashboard's "Parallel library scan tasks limit"
+    /// (the usable cores minus 3 when unset) bounds the probes too, and the
+    /// smaller of the two wins, so this only narrows a scan's probes below that
+    /// limit. Lower it for a spinning disk or a network mount, where many probes
+    /// at once can turn sequential reads into seeks. Resolved
     /// `FERROFIN_SCAN_PROBE_CONCURRENCY` env > `scan_probe_concurrency` in
     /// `config.toml` > default, clamped to [`SCAN_PROBE_CONCURRENCY_RANGE`]
     /// with a warning.
@@ -902,13 +902,23 @@ pub struct Config {
     /// warning.
     pub session_idle_hours: u32,
 
-    /// Unauthorized Quick Connect requests one remote IP may hold at once;
-    /// the next `POST /QuickConnect/Initiate` from that IP drops its oldest.
+    /// Unauthorized Quick Connect requests one remote IP (an IPv6 address
+    /// counts by its /64) may hold at once; the next `POST
+    /// /QuickConnect/Initiate` from it drops its oldest.
     /// `None`/zero = `ferrofin_core::quick_connect_manager::DEFAULT_PENDING_PER_IP` (10). Jellyfin has no
     /// cap. Resolved `FERROFIN_QUICK_CONNECT_PENDING_PER_IP` env >
     /// `quick_connect_pending_per_ip` in `config.toml` > default, clamped to
     /// [`QUICK_CONNECT_PENDING_PER_IP_RANGE`] with a warning.
     pub quick_connect_pending_per_ip: Option<u32>,
+
+    /// Unauthorized Quick Connect requests the server holds at once, from
+    /// every address together; the next `POST /QuickConnect/Initiate` drops
+    /// the oldest. `None`/zero =
+    /// `ferrofin_core::quick_connect_manager::DEFAULT_PENDING_TOTAL` (128).
+    /// Jellyfin has no cap. Resolved `FERROFIN_QUICK_CONNECT_PENDING_TOTAL`
+    /// env > `quick_connect_pending_total` in `config.toml` > default, clamped
+    /// to [`QUICK_CONNECT_PENDING_TOTAL_RANGE`] with a warning.
+    pub quick_connect_pending_total: Option<u32>,
 
     /// Whether Ferrofin's login backoff runs (Jellyfin has none): repeated
     /// failed logins make an account's and a client address's next attempts
@@ -1575,6 +1585,15 @@ impl Config {
                 "requests",
                 Zero::Default,
             ),
+            quick_connect_pending_total: resolve_clamped_or_unset(
+                env,
+                "FERROFIN_QUICK_CONNECT_PENDING_TOTAL",
+                "quick_connect_pending_total",
+                file.quick_connect_pending_total,
+                &QUICK_CONNECT_PENDING_TOTAL_RANGE,
+                "requests",
+                Zero::Default,
+            ),
             login_backoff: parse_bool_var(env, "FERROFIN_LOGIN_BACKOFF")
                 .or(file.login_backoff)
                 .unwrap_or(true),
@@ -1886,6 +1905,7 @@ impl Config {
             wasm_subtitle_extract_mb: None,
             playback_metrics_queue: None,
             quick_connect_pending_per_ip: None,
+            quick_connect_pending_total: None,
             // Off, so a test's failed logins do not make its next logins wait;
             // the login backoff's own tests turn it on.
             login_backoff: false,
@@ -1930,12 +1950,17 @@ fn keep_running<T: Clone + PartialEq>(
 // milestone). The settings page reads each as its row's bounds, so the page, a
 // save and startup cannot disagree.
 
+/// The unauthorized Quick Connect requests the server holds
+/// (`quick_connect_pending_total`).
+pub const QUICK_CONNECT_PENDING_TOTAL_RANGE: RangeInclusive<u32> = 100..=10_000;
+
 /// The unauthorized Quick Connect requests one client IP may hold
 /// (`quick_connect_pending_per_ip`).
 pub const QUICK_CONNECT_PENDING_PER_IP_RANGE: RangeInclusive<u32> = 1..=1_000;
 
-/// The ffprobe processes a library scan keeps in flight
-/// (`scan_probe_concurrency`).
+/// The most ffprobe processes a library scan keeps in flight
+/// (`scan_probe_concurrency`). It bounds what an operator sets: unset, the
+/// limit is the usable cores, however many there are.
 pub const SCAN_PROBE_CONCURRENCY_RANGE: RangeInclusive<u32> = 1..=64;
 
 /// The items between scan-progress log lines (`scan_progress_every`); `0`
@@ -4507,6 +4532,34 @@ mod tests {
     }
 
     #[test]
+    fn quick_connect_pending_total_env_beats_file_and_clamps() {
+        let unset = Config::load_from(Cli::default(), &FakeEnv::new()).unwrap();
+        assert_eq!(unset.quick_connect_pending_total, None);
+        let dir = tempfile::tempdir().unwrap();
+        let toml = dir.path().join("config.toml");
+        std::fs::write(&toml, "quick_connect_pending_total = 400\n").unwrap();
+        for (env, total, warnings) in [
+            (None, 400, 0),
+            (Some("2000"), 2_000, 0),
+            (Some("99"), 100, 1),
+            (Some("10001"), 10_000, 1),
+        ] {
+            let vars = env.map_or_else(FakeEnv::new, |value| {
+                FakeEnv::new().with("FERROFIN_QUICK_CONNECT_PENDING_TOTAL", value)
+            });
+            let cli = Cli {
+                config_file: Some(toml.clone()),
+                ..Cli::default()
+            };
+            let config = Config::load_from(cli, &vars).unwrap();
+            assert_eq!(config.quick_connect_pending_total, Some(total), "{env:?}");
+            let named = |w: &&String| w.contains("FERROFIN_QUICK_CONNECT_PENDING_TOTAL");
+            let named = config.load_warnings.iter().filter(named).count();
+            assert_eq!(named, warnings, "{:?}", config.load_warnings);
+        }
+    }
+
+    #[test]
     fn wasm_settings_resolve_from_env_and_file() {
         // Unset ⇒ None (ferrofin-wasm applies its 30/128/256 defaults).
         let cfg = Config::load_from(Cli::default(), &FakeEnv::new()).unwrap();
@@ -4913,6 +4966,7 @@ row_cache_ttl_secs = 10
     fn zero_stays_the_default_where_the_docs_say_so() {
         let keys = [
             "quick_connect_pending_per_ip",
+            "quick_connect_pending_total",
             "scan_probe_concurrency",
             "playback_metrics_queue",
             "wasm_call_timeout_secs",
@@ -4940,6 +4994,7 @@ row_cache_ttl_secs = 10
         assert!(cfg.load_warnings.is_empty(), "{:?}", cfg.load_warnings);
         for value in [
             cfg.quick_connect_pending_per_ip,
+            cfg.quick_connect_pending_total,
             cfg.scan_probe_concurrency,
             cfg.playback_metrics_queue,
             cfg.wasm_call_timeout_secs,
@@ -5004,8 +5059,8 @@ row_cache_ttl_secs = 10
         }
     }
 
-    /// Every default lies inside its setting's range, wherever the default
-    /// is defined.
+    /// Every fixed default lies inside its setting's range, wherever the
+    /// default is defined. `scan_probe_concurrency`'s is the host's cores.
     #[test]
     // One row per ranged setting: the table is the test.
     #[allow(clippy::too_many_lines)]
@@ -5016,14 +5071,14 @@ row_cache_ttl_secs = 10
         let directories = ferrofin_core::library_scan::DirectoryCacheLimits::default();
         for (key, default, range) in [
             (
+                "quick_connect_pending_total",
+                count(ferrofin_core::quick_connect_manager::DEFAULT_PENDING_TOTAL),
+                QUICK_CONNECT_PENDING_TOTAL_RANGE,
+            ),
+            (
                 "quick_connect_pending_per_ip",
                 count(ferrofin_core::quick_connect_manager::DEFAULT_PENDING_PER_IP),
                 QUICK_CONNECT_PENDING_PER_IP_RANGE,
-            ),
-            (
-                "scan_probe_concurrency",
-                count(ferrofin_core::library_scan::DEFAULT_SCAN_PROBE_CONCURRENCY),
-                SCAN_PROBE_CONCURRENCY_RANGE,
             ),
             (
                 "scan_directory_cache_records",

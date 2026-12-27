@@ -13,7 +13,7 @@ use ferrofin_mediaencoding::subtitles::libse_text::{
     remove_recursive_line_breaks, remove_ssa_tags, split_to_lines,
 };
 use ferrofin_mediaencoding::subtitles::ssa_style::{
-    ssa_color, ssa_style_from_header, styles_from_header,
+    ssa_color, ssa_styles_from_header, styles_from_header,
 };
 use rstest::rstest;
 
@@ -351,11 +351,12 @@ fn ssa_color_like_libse(#[case] text: &str, #[case] expected: u32) {
 }
 
 #[test]
-fn ssa_style_from_header_reads_columns_by_the_format_line() {
+fn ssa_styles_from_header_reads_columns_by_the_format_line() {
     let header = "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, Bold, Outline, Alignment, MarginL\n\
                   Style: Sign,Arial Black,36.75,&H0000FFFF,-1,2.50,8,12\nStyle: Other,X,1,&H0,0,0,2,0\n";
     assert_eq!(styles_from_header(header), vec!["Sign", "Other"]);
-    let style = ssa_style_from_header("sign", header);
+    let styles = ssa_styles_from_header(header);
+    let style = &styles[0];
     assert_eq!(style.name, "Sign");
     assert_eq!(style.font_name, "Arial Black");
     assert_eq!(style.font_size.to_invariant_string(), "36.75");
@@ -364,11 +365,61 @@ fn ssa_style_from_header_reads_columns_by_the_format_line() {
     assert_eq!(style.outline_width.to_invariant_string(), "2.50");
     assert_eq!(style.alignment, "8");
     assert_eq!(style.margin_left, 12);
-    // A style the header lacks is libse's default style under that name.
-    let missing = ssa_style_from_header("Missing", header);
+    assert_eq!((styles[1].name.as_str(), styles.len()), ("Other", 2));
+}
+
+/// A crafted header repeats a long field through a repeated name, through lines that leave
+/// the column out, and through a first line without a name.
+#[rstest]
+#[case::repeated_name("Name, Fontname", "a,", "a,x\nStyle: ")]
+#[case::column_left_out("Name, Bold, Fontname", "a,0,", "NN,0\nStyle: ")]
+#[case::no_name("Marked, Fontname", "a,", "NN,\nStyle: ")]
+fn ssa_styles_from_header_bounds_the_repeated_fields(
+    #[case] format: &str,
+    #[case] first: &str,
+    #[case] repeated: &str,
+) {
+    let font = "F".repeat(200_000);
+    let lines: String = (0..20_000)
+        .map(|i| repeated.replace("NN", &format!("name{i:07}")))
+        .collect();
+    let header = format!("Format: {format}\nStyle: {first}{font}\nStyle: {lines}");
+    let styles = ssa_styles_from_header(&header);
+    let text: usize = styles.iter().map(|s| s.font_name.len()).sum();
+    assert_eq!(styles[0].font_name, font);
+    assert!(text < 40 * 1024 * 1024, "{text}");
+}
+
+/// A line answers to its own `Name` column, so a repeated name (case ignored) is the
+/// first line of it, a name no line has is libse's default style, and before any
+/// `Format:` line the first line answers to every name.
+#[test]
+fn ssa_styles_from_header_looks_each_style_up_by_name() {
+    let read = |header: &str| -> Vec<(String, String)> {
+        ssa_styles_from_header(header)
+            .into_iter()
+            .map(|s| (s.name, s.font_name))
+            .collect()
+    };
+    let style = |name: &str, font: &str| (name.to_owned(), font.to_owned());
     assert_eq!(
-        (missing.name.as_str(), missing.font_name.as_str()),
-        ("Missing", "Arial")
+        read(
+            "Format: Name, Fontname\nStyle: Sign,One\nStyle: SIGN,Two\nStyle: Default,Three\nStyle: *Default,Four\n"
+        ),
+        [
+            style("Sign", "One"),
+            style("Sign", "One"),
+            style("Default", "Three"),
+            style("Default", "Three")
+        ]
+    );
+    assert_eq!(
+        read("Format: Fontname, Name\nStyle: One,Sign\n"),
+        [style("One", "Arial")]
+    );
+    assert_eq!(
+        read("Style: Sign,One\nFormat: Name, Fontname\nStyle: Other,Two\n"),
+        [style("Sign", "Arial"), style("Other", "Arial")]
     );
 }
 

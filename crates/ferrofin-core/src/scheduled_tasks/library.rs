@@ -2834,9 +2834,6 @@ mod tests {
         ) -> Result<std::collections::HashMap<Uuid, Vec<Uuid>>, ServiceError> {
             self.0.get_extra_owner_ids_batch(items).await
         }
-        async fn item_exists(&self, id: Uuid) -> Result<bool, ServiceError> {
-            self.0.item_exists(id).await
-        }
         async fn get_item_images(
             &self,
             item_id: Uuid,
@@ -2891,6 +2888,9 @@ mod tests {
         }
         async fn update_item_rating(&self, item: BaseItemEntity) -> Result<(), ServiceError> {
             self.0.update_item_rating(item).await
+        }
+        fn item_edited(&self, item_id: Uuid) {
+            self.0.item_edited(item_id);
         }
         async fn get_locked_fields_batch(
             &self,

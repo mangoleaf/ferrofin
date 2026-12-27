@@ -1,5 +1,5 @@
 //! The ISO-8601 grammar used by `Utf8JsonReader.GetDateTime`.
-use chrono::{DateTime, FixedOffset, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc};
 
 fn digits(bytes: &[u8], start: usize, len: usize) -> Option<u32> {
     bytes.get(start..start + len)?.iter().try_fold(0, |n, b| {
@@ -7,11 +7,19 @@ fn digits(bytes: &[u8], start: usize, len: usize) -> Option<u32> {
     })
 }
 
-pub(super) fn parse(text: &str) -> Result<DateTime<Utc>, &'static str> {
-    parse_iso(text.as_bytes()).ok_or("expected a System.Text.Json ISO-8601 date")
+/// Reads a date, with `unspecified` turning one that has no offset (a
+/// `DateTimeKind.Unspecified` upstream) into an instant.
+pub(super) fn parse(
+    text: &str,
+    unspecified: fn(NaiveDateTime) -> Option<DateTime<Utc>>,
+) -> Result<DateTime<Utc>, &'static str> {
+    parse_iso(text.as_bytes(), unspecified).ok_or("expected a System.Text.Json ISO-8601 date")
 }
 
-fn parse_iso(b: &[u8]) -> Option<DateTime<Utc>> {
+fn parse_iso(
+    b: &[u8],
+    unspecified: fn(NaiveDateTime) -> Option<DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
     if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
         return None;
     }
@@ -21,7 +29,7 @@ fn parse_iso(b: &[u8]) -> Option<DateTime<Utc>> {
     }
     let date = NaiveDate::from_ymd_opt(year, digits(b, 5, 2)?, digits(b, 8, 2)?)?;
     if b.len() == 10 {
-        return Some(date.and_hms_opt(0, 0, 0)?.and_utc());
+        return unspecified(date.and_hms_opt(0, 0, 0)?);
     }
     if b.get(10) != Some(&b'T') || b.get(13) != Some(&b':') {
         return None;
@@ -57,7 +65,7 @@ fn parse_iso(b: &[u8]) -> Option<DateTime<Utc>> {
     }
     let time = date.and_hms_nano_opt(hour, minute, second, ticks * 100)?;
     if pos == b.len() {
-        return Some(time.and_utc());
+        return unspecified(time);
     }
     if b.get(pos..) == Some(b"Z") {
         return Some(time.and_utc());

@@ -13,6 +13,9 @@
 //! TheMovieDb stand-in answers The Matrix with an overview, a rating and a
 //! release date, but no tagline. So which provider won a field both answer
 //! is visible on the saved row, and so is a gap only the plugin fills.
+//!
+//! An item with no file of its own (a box set) is refreshed by the provider
+//! manager instead of the scan, which asks the same component.
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -30,11 +33,13 @@ use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo, TypeOptions};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
-use ferrofin_providers::TmdbClient;
 use ferrofin_providers::library_options::fetcher_names::TMDB;
+use ferrofin_providers::{LocalProviderManager, TmdbClient};
 use ferrofin_traits::library::VirtualFolderManager;
 use ferrofin_traits::persistence::{ItemPersistenceService as _, ItemRepository};
-use ferrofin_traits::providers::{MetadataRefreshMode, MetadataRefreshOptions};
+use ferrofin_traits::providers::{
+    MetadataRefreshMode, MetadataRefreshOptions, ProviderManager as _,
+};
 use ferrofin_wasm::{WasmPluginHost, WasmSettings};
 use uuid::Uuid;
 
@@ -111,6 +116,16 @@ impl Tmdb {
     }
 }
 
+/// Writes the `WatDb` plugin for `kind` into `plugins` and loads it.
+async fn load_watdb(plugins: &Path, kind: &str, answer: LookupAnswer) -> WasmPluginHost {
+    std::fs::create_dir_all(plugins).expect("plugins dir");
+    let wat =
+        metadata_provider_fixture("77777777-7777-7777-7777-777777777777", WATDB, kind, answer);
+    let component = wat::parse_str(&wat).expect("the fixture WAT compiles");
+    std::fs::write(plugins.join("watdb.wasm"), component).expect("write the component");
+    load_host(plugins).await
+}
+
 /// Loads the one-plugin directory `plugins` and arms the host, as the
 /// composition root does once the server's managers exist (an unarmed host's
 /// sources are inert). Every plugin is enabled.
@@ -158,12 +173,7 @@ struct Library {
 impl Library {
     async fn new(options: LibraryOptions, answer: LookupAnswer, nfo: bool) -> Self {
         let tmp = tempfile::tempdir().expect("tmp");
-        let plugins = tmp.path().join("plugins");
-        std::fs::create_dir_all(&plugins).expect("plugins dir");
-        let wat = metadata_provider_fixture("77777777-7777-7777-7777-777777777777", WATDB, answer);
-        let component = wat::parse_str(&wat).expect("the fixture WAT compiles");
-        std::fs::write(plugins.join("watdb.wasm"), component).expect("write the component");
-        let host = load_host(&plugins).await;
+        let host = load_watdb(&tmp.path().join("plugins"), "Movie", answer).await;
 
         let media = tmp.path().join("movies");
         let folder = media.join("The Matrix (1999)");
@@ -394,5 +404,78 @@ async fn a_failing_wasm_source_is_a_failure_that_clears_nothing(#[case] choice: 
     assert!(
         movie.date_last_refreshed.is_none(),
         "{choice}: still unstamped, so the next scan asks again"
+    );
+}
+
+/// The provider manager's refresh of a box set asks the component as a scan
+/// asks it of a movie: one that declares box sets fills what the row lacks and
+/// records its id, one that declares only movies is not asked, and one that
+/// fails fails no refresh and clears nothing, though the refresh is not
+/// recorded as complete.
+#[rstest::rstest]
+#[case::declares_box_sets("BoxSet", LookupAnswer::Metadata, Some(FIXTURE_TAGLINE), true)]
+#[case::declares_movies_only("Movie", LookupAnswer::Metadata, None, true)]
+#[case::fails("BoxSet", LookupAnswer::Down, None, false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_box_sets_refresh_asks_a_wasm_source_that_declares_it(
+    #[case] kind: &str,
+    #[case] answer: LookupAnswer,
+    #[case] tagline: Option<&str>,
+    #[case] complete: bool,
+) {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let host = load_watdb(&tmp.path().join("plugins"), kind, answer).await;
+    let db = Database::connect_in_memory().await.expect("connect");
+    db.run_migrations().await.expect("migrate");
+    let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
+    let items: Arc<dyn ItemRepository> = Arc::new(FerrofinItemRepository::new(
+        db.clone(),
+        Arc::new(ItemTypeLookup::new()),
+    ));
+    let id = Uuid::from_u128(0x1773);
+    persistence
+        .save_items(&[BaseItemEntity {
+            id: ferrofin_db::store::guid_to_db(id),
+            type_: ferrofin_core::item_type_lookup::stored_type_name(BaseItemKind::BoxSet)
+                .expect("a stored kind")
+                .to_owned(),
+            name: Some("A Collection".to_owned()),
+            overview: Some("Stored.".to_owned()),
+            ..BaseItemEntity::default()
+        }])
+        .await
+        .expect("save the box set");
+    let providers = LocalProviderManager::new(Vec::new())
+        .with_dynamic_fetchers(host.provider_names())
+        .with_dynamic_providers(host.metadata_providers())
+        .with_remote_images(
+            // Nothing here for a box set: a miss, not a failure.
+            Arc::new(TmdbClient::new().with_base_url(&Tmdb::spawn().base)),
+            Arc::clone(&items),
+        )
+        .with_image_store(persistence.clone(), tmp.path().join("metadata"));
+    providers
+        .refresh_full_item(id, &dashboard("missing"))
+        .await
+        .expect("a plugin never fails the refresh");
+
+    let row = items
+        .retrieve_item(id)
+        .await
+        .expect("read")
+        .expect("the box set");
+    assert_eq!(row.overview.as_deref(), Some("Stored."));
+    assert_eq!(row.tagline.as_deref(), tagline);
+    assert_eq!(row.date_last_refreshed.is_some(), complete);
+    let ids = persistence
+        .provider_ids_for_items(&[id])
+        .await
+        .expect("ids")
+        .remove(&id)
+        .unwrap_or_default();
+    assert_eq!(
+        ids.contains(&("WatDb".to_owned(), "w1".to_owned())),
+        tagline.is_some(),
+        "{ids:?}"
     );
 }

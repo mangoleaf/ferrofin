@@ -3038,7 +3038,7 @@ mod tests {
         assert!(!plan.contains("SCAN"), "{plan}");
         // Its unplayed filter tests each leaf candidate with a seek of its
         // own. The list form has no such line: its probes of the same index
-        // read `SEARCH ud EXISTS` (SQLite 3.51's wording, which this rests on;
+        // read `SEARCH ud EXISTS` (SQLite 3.54's wording, which this rests on;
         // `an_id_list_tests_the_played_state_row_by_row` fails if it moves).
         assert!(
             plan.contains(

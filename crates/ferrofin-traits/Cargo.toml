@@ -31,5 +31,6 @@ sqlx.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+futures-util.workspace = true
 rstest.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "time"] }

@@ -532,7 +532,7 @@ async fn update_library_options_by_name_and_missing_is_404() {
 
 /// `POST /Library/VirtualFolders/LibraryOptions` with `body`, returning the status
 /// and the JSON body.
-async fn post_options_body(router: &axum::Router, body: String) -> (StatusCode, serde_json::Value) {
+async fn post_options_body(router: &axum::Router, body: String) -> (StatusCode, String) {
     let res = router
         .clone()
         .oneshot(
@@ -547,7 +547,10 @@ async fn post_options_body(router: &axum::Router, body: String) -> (StatusCode, 
         .await
         .unwrap();
     let status = res.status();
-    (status, json_body(res).await)
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, String::from_utf8(body.to_vec()).unwrap())
 }
 
 /// A body without `LibraryOptions`, or with `"LibraryOptions": null`, is refused
@@ -581,11 +584,7 @@ async fn update_library_options_without_options_is_400_and_writes_nothing() {
     ] {
         let (status, error) = post_options_body(&router, body.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert_eq!(
-            error,
-            serde_json::json!({"error": "bad request: LibraryOptions must not be null"}),
-            "{body}"
-        );
+        assert_eq!(error, r#""LibraryOptions must not be null""#, "{body}");
         assert_eq!(
             folders(&router).await,
             before,
@@ -627,11 +626,7 @@ async fn update_library_options_without_an_id_is_400_and_writes_nothing() {
     ] {
         let (status, error) = post_options_body(&router, body.to_owned()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        assert_eq!(
-            error,
-            serde_json::json!({"error": "bad request: Guid can't be empty"}),
-            "{body}"
-        );
+        assert_eq!(error, "Error processing request.", "{body}");
         assert_eq!(folders(&router).await, before, "{body}");
     }
 }
@@ -854,6 +849,45 @@ async fn available_options_without_content_type_is_ok() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+/// The registered media segment providers are listed for a library whose
+/// representative types include a `Video` or an `Audio`, and for no other:
+/// `MediaSegmentManager.GetSupportedProviders` answers none for a box set, and
+/// `GetAllMetadataPlugins` has no `Playlist` summary.
+#[tokio::test]
+async fn available_options_lists_segment_providers_for_video_and_audio_libraries_only() {
+    let (state, _vf) = working_state();
+    let router = create_router(state);
+    let fake = serde_json::json!([{"Name": "Fake Segments", "DefaultEnabled": true}]);
+    for (content_type, expected) in [
+        ("?libraryContentType=movies", &fake),
+        ("?libraryContentType=tvshows", &fake),
+        ("?libraryContentType=music", &fake),
+        ("?libraryContentType=musicvideos", &fake),
+        ("?libraryContentType=homevideos", &fake),
+        ("?libraryContentType=photos", &fake),
+        // Audiobooks.
+        ("?libraryContentType=books", &fake),
+        ("", &fake),
+        ("?libraryContentType=boxsets", &serde_json::json!([])),
+        ("?libraryContentType=playlists", &serde_json::json!([])),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/Libraries/AvailableOptions{content_type}"))
+                    .header("X-Emby-Token", TOKEN)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{content_type}");
+        let json = json_body(response).await;
+        assert_eq!(&json["MediaSegmentProviders"], expected, "{content_type}");
+    }
 }
 
 #[tokio::test]

@@ -7,7 +7,7 @@
 //! The plugin-owned `SegmentEditor` routes (`/MediaSegmentsApi/*`) are implemented
 //! by the Intro Skipper handlers and retain their management view of stored rows.
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{delete, get};
 use axum::{Json, Router};
@@ -15,27 +15,11 @@ use ferrofin_model::media_segments::{MediaSegmentDto, MediaSegmentType};
 use ferrofin_model::querying::QueryResult;
 
 use crate::auth::{RequireAdmin, RequireAuth};
-use crate::error::ApiError;
-use crate::extract::{DotnetGuid, Query};
+use crate::error::{ApiError, ProblemStatus};
+use crate::extract::{DotnetGuid, Path, Query};
 use crate::handlers::query_parse::parse_csv_enums_lenient;
+use crate::query::{ENUM_DEFAULT, collection_values};
 use crate::state::AppState;
-
-/// Collects every `includeSegmentTypes` value from the raw query pairs.
-///
-/// ASP.NET's collection binder accepts the parameter **repeated**
-/// (`?includeSegmentTypes=Intro&includeSegmentTypes=Outro` — what the
-/// jellyfin SDK sends) as well as comma-delimited; a typed
-/// `Query<Option<String>>` rejects the repeated form as a duplicate field
-/// with `400`, which broke every playback's segment fetch (no skip button).
-fn include_segment_types(pairs: &[(String, String)]) -> Option<String> {
-    let joined = pairs
-        .iter()
-        .filter(|(k, _)| k.eq_ignore_ascii_case("includeSegmentTypes"))
-        .map(|(_, v)| v.as_str())
-        .collect::<Vec<_>>()
-        .join(",");
-    (!joined.is_empty()).then_some(joined)
-}
 
 /// `GET /MediaSegments/{itemId}` — the item's media segments.
 ///
@@ -70,11 +54,14 @@ async fn get_item_segments(
         .get_item_by_id_for_user(item_id, auth.user.as_deref())
         .await?
     else {
-        return Err(ApiError::NotFound(format!("item {item_id}")));
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
     };
 
-    let raw_types = include_segment_types(&pairs);
-    let types: Vec<MediaSegmentType> = parse_csv_enums_lenient(raw_types.as_deref());
+    // The jellyfin SDK repeats the key; each value may also be comma-delimited.
+    let types: Vec<MediaSegmentType> = collection_values(&pairs, "includeSegmentTypes")
+        .into_iter()
+        .flat_map(|value| parse_csv_enums_lenient(value.or(Some(ENUM_DEFAULT))))
+        .collect();
     let type_filter = if types.is_empty() {
         None
     } else {
@@ -146,23 +133,4 @@ pub fn register(router: Router<AppState>) -> Router<AppState> {
 
 crate::query::query_parameters! {
     ProviderEraseQuery {} => [];
-}
-
-#[cfg(test)]
-mod tests {
-    use super::include_segment_types;
-
-    #[test]
-    fn include_segment_types_matches_the_key_ignoring_case() {
-        let pairs = [
-            ("IncludeSegmentTypes".to_owned(), "Intro".to_owned()),
-            ("includesegmenttypes".to_owned(), "Outro".to_owned()),
-            ("other".to_owned(), "x".to_owned()),
-        ];
-        assert_eq!(
-            include_segment_types(&pairs).as_deref(),
-            Some("Intro,Outro")
-        );
-        assert_eq!(include_segment_types(&[]), None);
-    }
 }

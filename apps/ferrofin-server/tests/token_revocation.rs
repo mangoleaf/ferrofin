@@ -1,5 +1,7 @@
 //! Token revocation, end to end: a user's other signed-in devices lose their
-//! tokens when the password changes, the user is deleted or disabled.
+//! tokens when the password changes, the user is deleted or disabled. Also what
+//! changing an administrator's own password asks for, and the ways back in when
+//! it is lost.
 //!
 //! Boots the real composition root over a fresh temp database, so the session
 //! manager, the device manager and the shared auth cache are the ones the
@@ -12,8 +14,8 @@
 //! (Jellyfin 12.1's `DeviceAccessHost`), which signs out a device the saved
 //! policy no longer allows. Two cover the cache's other writers: a same-device
 //! sign-in replacing its predecessor, and an API key deleted while its
-//! resolution is cached. The last ones cover the WebSocket a signed-out device
-//! still has open.
+//! resolution is cached. The last ones cover the WebSocket a signed-out device,
+//! or a deleted API key, still has open.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
@@ -32,11 +34,13 @@ const USER_PASSWORD: &str = "viewer-pw";
 /// The user's two devices.
 const DEVICE_A: &str = "revoke-a";
 const DEVICE_B: &str = "revoke-b";
+/// A second administrator, which [`second_administrator`] creates.
+const SECOND_ADMIN: &str = "second-admin";
 
 /// A booted server plus the temp dir keeping its database alive.
 struct Harness {
     wired: WiredApp,
-    _temp: tempfile::TempDir,
+    temp: tempfile::TempDir,
 }
 
 /// Boots the composition root over a temp DB and seeds the administrator.
@@ -73,7 +77,7 @@ async fn boot() -> Harness {
         .await
         .expect("seed admin");
 
-    Harness { wired, _temp: temp }
+    Harness { wired, temp }
 }
 
 /// Sends one request from `device`, optionally bearing `token`, and returns
@@ -149,7 +153,7 @@ struct SignedIn {
     user_id: String,
     token_a: String,
     token_b: String,
-    _harness: Harness,
+    harness: Harness,
 }
 
 /// Boots, creates the ordinary user and signs it in on both devices.
@@ -181,8 +185,39 @@ async fn signed_in_twice() -> SignedIn {
         user_id,
         token_a,
         token_b,
-        _harness: harness,
+        harness,
     }
+}
+
+/// The id of the user `token` signs in.
+async fn id_of(s: &SignedIn, token: &str, device: &str) -> String {
+    let (status, body) = call_as(&s.router, "GET", "/Users/Me", Some(token), device, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let me: serde_json::Value = serde_json::from_slice(&body).expect("user json");
+    me["Id"].as_str().expect("user id").to_owned()
+}
+
+/// Creates [`SECOND_ADMIN`], an administrator, with `password` or none.
+async fn second_administrator(s: &SignedIn, password: Option<&str>) {
+    let call = |uri: String, body: serde_json::Value| async move {
+        call_as(
+            &s.router,
+            "POST",
+            &uri,
+            Some(&s.admin),
+            ADMIN_DEVICE,
+            Some(body),
+        )
+        .await
+    };
+    let new = serde_json::json!({ "Name": SECOND_ADMIN, "Password": password });
+    let (status, body) = call("/Users/New".to_owned(), new).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut user: serde_json::Value = serde_json::from_slice(&body).expect("user json");
+    user["Policy"]["IsAdministrator"] = true.into();
+    let uri = format!("/Users/{}/Policy", user["Id"].as_str().expect("user id"));
+    let (status, _) = call(uri, user["Policy"].take()).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
 }
 
 /// The user's policy as `GET /Users/{id}` reports it, for a save that changes
@@ -439,6 +474,154 @@ async fn an_administrator_resetting_the_password_signs_out_every_device_of_the_u
     assert_closed(&mut on_a, "the user's socket").await;
     assert_open(&mut admin, "the administrator's socket").await;
     login(&s.router, USER_NAME, "", DEVICE_A).await;
+}
+
+/// An administrator gives their current password to change their own, however
+/// the request names them: Jellyfin 12.4 asks only when it names a user.
+#[tokio::test]
+async fn an_administrator_changes_their_own_password_with_the_current_one() {
+    let s = signed_in_twice().await;
+    let id = id_of(&s, &s.admin, ADMIN_DEVICE).await;
+    let mut current = ADMIN_PASSWORD.to_owned();
+    for uri in [
+        "/Users/Password".to_owned(),
+        format!("/Users/Password?userId={id}"),
+        format!("/Users/{id}/Password"),
+    ] {
+        let change = |body: serde_json::Value| {
+            let (router, admin, uri) = (&s.router, &s.admin, &uri);
+            async move { call_as(router, "POST", uri, Some(admin), ADMIN_DEVICE, Some(body)).await }
+        };
+        for refused in [
+            serde_json::json!({ "NewPw": "refused-new" }),
+            serde_json::json!({ "CurrentPw": "wrong", "NewPw": "refused-new" }),
+        ] {
+            let (status, _) = change(refused).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+        }
+        login(&s.router, ADMIN_USER, &current, "revoke-admin-check").await;
+
+        let next = format!("{current}-next");
+        let (status, _) = change(serde_json::json!({ "CurrentPw": current, "NewPw": next })).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{uri}");
+        current = next;
+        login(&s.router, ADMIN_USER, &current, "revoke-admin-check").await;
+    }
+}
+
+/// An administrator without a password sets the first one with no current
+/// password.
+#[tokio::test]
+async fn an_administrator_without_a_password_sets_the_first_one() {
+    for body in [
+        serde_json::json!({ "NewPw": "first" }),
+        serde_json::json!({ "CurrentPw": "", "NewPw": "first" }),
+    ] {
+        let s = signed_in_twice().await;
+        second_administrator(&s, None).await;
+        let token = login(&s.router, SECOND_ADMIN, "", "second").await;
+        let (status, _) = call_as(
+            &s.router,
+            "POST",
+            "/Users/Password",
+            Some(&token),
+            "second",
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        login(&s.router, SECOND_ADMIN, "first", "second").await;
+    }
+}
+
+/// The ways back in for an administrator who lost their password
+/// (docs/CONFIG.md, "Lost administrator password") never ask for it.
+#[tokio::test]
+async fn an_administrator_who_lost_their_password_gets_back_in() {
+    let s = signed_in_twice().await;
+    let id = id_of(&s, &s.admin, ADMIN_DEVICE).await;
+    let own = format!("/Users/{id}/Password");
+    second_administrator(&s, Some("second-pw")).await;
+
+    // The PIN from the server's data directory becomes the password.
+    let router = &s.router;
+    let post = |uri: &'static str, body: serde_json::Value| async move {
+        let (status, body) = call_as(router, "POST", uri, None, "lost", Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        serde_json::from_slice::<serde_json::Value>(&body).expect("json")
+    };
+    let started = post(
+        "/Users/ForgotPassword",
+        serde_json::json!({ "EnteredUsername": ADMIN_USER }),
+    )
+    .await;
+    let file = std::path::PathBuf::from(started["PinFile"].as_str().expect("a PIN file"));
+    // `Config::test_stub`'s data directory.
+    assert_eq!(
+        file.parent(),
+        Some(s.harness.temp.path().join("data").as_path())
+    );
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).expect("the PIN file")).expect("json");
+    let pin = record["Pin"].as_str().expect("a PIN");
+    let redeemed = post(
+        "/Users/ForgotPassword/Pin",
+        serde_json::json!({ "Pin": pin }),
+    )
+    .await;
+    assert_eq!(redeemed["Success"], true);
+    let token = login(&s.router, ADMIN_USER, pin, "lost").await;
+    let (status, _) = call_as(
+        &s.router,
+        "POST",
+        "/Users/Password",
+        Some(&token),
+        "lost",
+        Some(serde_json::json!({ "CurrentPw": pin, "NewPw": "after-the-pin" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "the PIN is the current one");
+
+    // Another administrator sets it.
+    let second = login(&s.router, SECOND_ADMIN, "second-pw", "second").await;
+    let set = |password: &'static str| Some(serde_json::json!({ "NewPw": password }));
+    let (status, _) = call_as(
+        &s.router,
+        "POST",
+        &own,
+        Some(&second),
+        "second",
+        set("by-another"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "another administrator");
+    login(&s.router, ADMIN_USER, "by-another", "lost").await;
+
+    // An API key sets it.
+    let (status, _) = call_as(
+        &s.router,
+        "POST",
+        "/Auth/Keys?app=recovery",
+        Some(&second),
+        "second",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, keys) = call_as(
+        &s.router,
+        "GET",
+        "/Auth/Keys",
+        Some(&second),
+        "second",
+        None,
+    )
+    .await;
+    let keys: serde_json::Value = serde_json::from_slice(&keys).expect("keys json");
+    let key = keys["Items"][0]["AccessToken"].as_str().expect("key token");
+    let (status, _) = call_as(&s.router, "POST", &own, Some(key), "key", set("by-a-key")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "an API key");
+    login(&s.router, ADMIN_USER, "by-a-key", "lost").await;
 }
 
 /// `UserController.DeleteUser` → `RevokeUserTokens(user.Id, null)`: every device
@@ -721,4 +904,70 @@ async fn a_same_device_sign_in_closes_its_predecessors_socket() {
     let mut new = open_socket(addr, &renewed).await;
     assert_closed(&mut old, "the predecessor's socket").await;
     assert_open(&mut new, "the new sign-in's socket").await;
+}
+
+/// Deleting an API key closes every socket opened with it, and no other: two
+/// keys of one name share a session, which lasts as long as either has one. A
+/// client that stopped reading, whose socket's task is blocked in a write, is
+/// no exception.
+#[tokio::test]
+async fn deleting_an_api_key_closes_its_open_sockets() {
+    let s = signed_in_twice().await;
+    let addr = serve(&s.router).await;
+    let send = |method: &'static str, uri: String, body: Option<serde_json::Value>| {
+        let (router, admin) = (s.router.clone(), s.admin.clone());
+        async move { call_as(&router, method, &uri, Some(&admin), ADMIN_DEVICE, body).await }
+    };
+    for _ in 0..2 {
+        let (status, _) = send("POST", "/Auth/Keys?app=automation".to_owned(), None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+    let (_, body) = send("GET", "/Auth/Keys".to_owned(), None).await;
+    let keys: serde_json::Value = serde_json::from_slice(&body).expect("keys json");
+    let key = |at: usize| {
+        let token = keys["Items"][at]["AccessToken"].as_str();
+        token.expect("key token").to_owned()
+    };
+    let key_sessions = || async {
+        let (_, body) = send("GET", "/Sessions".to_owned(), None).await;
+        let mut sessions: Vec<serde_json::Value> = serde_json::from_slice(&body).expect("json");
+        sessions.retain(|session| session["Client"] == "automation");
+        sessions
+    };
+    let mut admin = open_socket(addr, &s.admin).await;
+    let mut on_a = open_socket(addr, &s.token_a).await;
+    let mut first = open_socket(addr, &key(0)).await;
+    let mut first_again = open_socket(addr, &key(0)).await;
+    let mut second = open_socket(addr, &key(1)).await;
+    assert_eq!(key_sessions().await.len(), 1, "the keys share a session");
+
+    let (status, _) = send("DELETE", format!("/Auth/Keys/{}", key(0)), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_closed(&mut first, "the deleted key's first socket").await;
+    assert_closed(&mut first_again, "its second socket").await;
+    assert_open(&mut second, "the other key of that name").await;
+    assert_open(&mut on_a, "a signed-in device").await;
+    assert_open(&mut admin, "the administrator's device").await;
+    let left = key_sessions().await;
+    assert_eq!(left.len(), 1, "the other key's session stays");
+
+    // Far more than the kernel buffers of a loopback connection, never read.
+    let message = format!("/Sessions/{}/Message", left[0]["Id"].as_str().expect("id"));
+    for _ in 0..200 {
+        let text = serde_json::json!({ "Text": "x".repeat(256 * 1024) });
+        let (status, _) = send("POST", message.clone(), Some(text)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(key_sessions().await.len(), 1, "its socket is still served");
+    let (status, _) = send("DELETE", format!("/Auth/Keys/{}", key(1)), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !key_sessions().await.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the last socket ended, and the session with it");
+    assert_open(&mut admin, "the administrator's device").await;
 }

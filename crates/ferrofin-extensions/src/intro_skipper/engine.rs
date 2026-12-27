@@ -33,7 +33,7 @@ use ferrofin_traits::intro_skipper::{
     self as intro_store, AnalysisRecord, KeepConfirmation, SeasonOverrides, SeasonState,
     StoredSegment,
 };
-use ferrofin_traits::tasks::TaskProgress;
+use ferrofin_traits::tasks::{ScanCancel, TaskProgress};
 use ferrofin_util::change_watch::Watch;
 use futures_util::StreamExt as _;
 use uuid::Uuid;
@@ -1106,6 +1106,26 @@ struct VoteEpisode {
     bounds: Vec<f64>,
 }
 
+/// Runs `compare` on the blocking pool, where dropping this future (a stopped
+/// pass, the shutdown) does not end it but cancels the token it is given. It
+/// checks that before each episode pair, as `ChromaprintAnalyzer` does. What it
+/// returns then is partial, and dropped with this future.
+async fn compare_on_blocking_pool<T: Send + 'static>(
+    compare: impl FnOnce(&ScanCancel) -> T + Send + 'static,
+) -> Result<T, ServiceError> {
+    struct CancelOnDrop(ScanCancel);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.cancel();
+        }
+    }
+    let stop = CancelOnDrop(ScanCancel::new());
+    let stopped = stop.0.clone();
+    tokio::task::spawn_blocking(move || compare(&stopped))
+        .await
+        .map_err(|e| ServiceError::backend(e.to_string()))
+}
+
 /// `ChromaprintAnalyzer.EndBeforeSharedPreviews` (PR 1180): in a season that
 /// derives previews from the credits end, a credits candidate whose tail is
 /// under `minimum_tail` is compared again with up to
@@ -1118,12 +1138,14 @@ struct VoteEpisode {
 /// [`PREVIEW_VOTE_MINIMUM`] votes the candidate ends at the latest end a
 /// strict majority reach, when that leaves a tail between `minimum_tail` and
 /// `maximum_preview` and at least `minimum_credits` of credits. Only the
-/// prints already made are compared. The items whose candidate moved.
+/// prints already made are compared, and no pair once `stop` is cancelled. The
+/// items whose candidate moved.
 fn end_before_shared_previews(
     episodes: &[VoteEpisode],
     candidates: &mut HashMap<usize, TimeRange>,
     (minimum_tail, minimum_credits, maximum_preview): (f64, f64, f64),
     (print, cmp): (PrintMode, &CompareConfig),
+    stop: &ScanCancel,
 ) -> HashSet<usize> {
     let usable: Vec<&VoteEpisode> = episodes.iter().filter(|e| !e.print.is_empty()).collect();
     let mut changed = HashSet::new();
@@ -1140,6 +1162,7 @@ fn end_before_shared_previews(
         let mut ends: Vec<f64> = partners
             .iter()
             .take(PREVIEW_VOTE_PARTNERS)
+            .take_while(|_| !stop.is_cancelled())
             .filter_map(|partner| {
                 let bounds = (&episode.bounds[..], &partner.bounds[..]);
                 let (shared, _) =
@@ -1205,12 +1228,12 @@ async fn vote_shared_previews(
         f64::from(config.minimum_credits_duration),
         f64::from(config.maximum_preview_duration),
     );
-    tokio::task::spawn_blocking(move || {
-        let changed = end_before_shared_previews(&episodes, &mut found, limits, (print, &cmp));
+    compare_on_blocking_pool(move |stop| {
+        let changed =
+            end_before_shared_previews(&episodes, &mut found, limits, (print, &cmp), stop);
         (found, changed)
     })
     .await
-    .map_err(|e| ServiceError::backend(e.to_string()))
 }
 
 /// One compared episode of a consensus: its item index, number and id (the
@@ -1248,13 +1271,15 @@ fn range_key(index: usize, range: TimeRange) -> RangeKey {
 /// `target` episodes (at most the fingerprinted ones); comparably large
 /// groups (half the largest) lower it to the smallest of them, a group of
 /// three quarters of the episodes qualifies at its size, and no group of one
-/// episode does. Returns the confirmed candidates and that minimum.
+/// episode does. Returns the confirmed candidates and that minimum. No pair is
+/// compared once `stop` is cancelled.
 fn confirm_local_consensus(
     episodes: &[ConsensusEpisode],
     candidates: &HashMap<usize, TimeRange>,
     target: usize,
     print: PrintMode,
     cmp: &CompareConfig,
+    stop: &ScanCancel,
 ) -> (HashMap<usize, TimeRange>, usize) {
     if candidates.is_empty() {
         return (HashMap::new(), 0);
@@ -1281,6 +1306,7 @@ fn confirm_local_consensus(
             .iter()
             .skip(position + 1)
             .take(CONSENSUS_NEIGHBOR_RADIUS)
+            .take_while(|_| !stop.is_cancelled())
         {
             let bounds = (&left.bounds[..], &right.bounds[..]);
             let (l, r) = compare_prints(&left.print, &right.print, (print, cmp), bounds);
@@ -3051,11 +3077,10 @@ impl DetectSegmentsTask {
             .collect();
         let candidates = found.clone();
         let target = usize::try_from(config.settled_consensus_episodes()).unwrap_or(1);
-        let (confirmed, minimum) = tokio::task::spawn_blocking(move || {
-            confirm_local_consensus(&episodes, &candidates, target, print, &cmp)
+        let (confirmed, minimum) = compare_on_blocking_pool(move |stop| {
+            confirm_local_consensus(&episodes, &candidates, target, print, &cmp, stop)
         })
-        .await
-        .map_err(|e| ServiceError::backend(e.to_string()))?;
+        .await?;
         let removed = found.len() - confirmed.len();
         if removed > 0 {
             tracing::debug!(
@@ -3731,6 +3756,14 @@ mod tests {
         episodes: &[ConsensusEpisode],
         candidates: &[(usize, TimeRange)],
     ) -> HashMap<usize, TimeRange> {
+        consensus_until(episodes, candidates, &ScanCancel::new())
+    }
+
+    fn consensus_until(
+        episodes: &[ConsensusEpisode],
+        candidates: &[(usize, TimeRange)],
+        stop: &ScanCancel,
+    ) -> HashMap<usize, TimeRange> {
         let c = cfg();
         let cmp = compare_config(&c, Mode::Credits).expect("compare");
         confirm_local_consensus(
@@ -3739,6 +3772,7 @@ mod tests {
             usize::try_from(c.settled_consensus_episodes()).expect("target"),
             PrintMode::Credits,
             &cmp,
+            stop,
         )
         .0
     }
@@ -3843,12 +3877,21 @@ mod tests {
     }
 
     fn vote(episodes: &[VoteEpisode], found: &mut HashMap<usize, TimeRange>) -> HashSet<usize> {
+        vote_until(episodes, found, &ScanCancel::new())
+    }
+
+    fn vote_until(
+        episodes: &[VoteEpisode],
+        found: &mut HashMap<usize, TimeRange>,
+        stop: &ScanCancel,
+    ) -> HashSet<usize> {
         let cmp = compare_config(&cfg(), Mode::Credits).expect("compare");
         end_before_shared_previews(
             episodes,
             found,
             (5.0, 15.0, 120.0),
             (PrintMode::Credits, &cmp),
+            stop,
         )
     }
 
@@ -3862,6 +3905,10 @@ mod tests {
         let mut found = longest_shared(&episodes);
         let ending_end = 550.0 + 3300.0 * ferrofin_chromaprint::SAMPLE_DURATION;
         assert!(found[&1].end > 995.0, "{found:?}");
+        // Stopped, it compares no pair, so nobody votes.
+        let stop = ScanCancel::new();
+        stop.cancel();
+        assert_eq!(vote_until(&episodes, &mut found, &stop), HashSet::new());
         let changed = vote(&episodes, &mut found);
         assert_eq!(changed, HashSet::from([1, 2]));
         for (index, range) in &found {
@@ -3957,6 +4004,37 @@ mod tests {
         let confirmed = consensus(&lone, &candidates);
         assert_eq!(confirmed.len(), 5, "{confirmed:?}");
         assert!(!confirmed.contains_key(&5));
+
+        // Stopped, it compares no pair, so nothing is confirmed.
+        let stop = ScanCancel::new();
+        stop.cancel();
+        let confirmed = consensus_until(&lone, &candidates, &stop);
+        assert!(confirmed.is_empty(), "{confirmed:?}");
+    }
+
+    /// A comparison on the blocking pool is told to stop once the pass that
+    /// awaits it is dropped, which does not end it.
+    #[tokio::test]
+    async fn a_dropped_comparison_is_told_to_stop() {
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (told, stopped) = tokio::sync::oneshot::channel();
+        let comparison = compare_on_blocking_pool(move |stop| {
+            let _ = started.send(());
+            // Gives up after 10 s or so: one never told would hang the test.
+            for _ in 0..1000 {
+                if stop.is_cancelled() {
+                    let _ = told.send(());
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+        tokio::select! {
+            biased;
+            _ = comparison => panic!("the comparison ended on its own"),
+            _ = running => {}
+        }
+        stopped.await.expect("told to stop");
     }
 
     /// `useLocalConsensus`: on for a mode reset for a settled season, and for

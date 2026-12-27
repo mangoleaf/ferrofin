@@ -41,8 +41,9 @@
 
 use std::sync::Arc;
 
-use axum::extract::rejection::PathRejection;
+use axum::extract::rejection::{BytesRejection, PathRejection};
 use axum::extract::{Path, State};
+use axum::handler::Handler;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
@@ -56,7 +57,7 @@ use ferrofin_traits::sso::{OidcCallback, OidcPacedRoute, SsoManager, SsoReply};
 
 use crate::auth::RequireAdmin;
 use crate::error::{ApiError, FailureLogged};
-use crate::extract::{JsonBody, ProblemDetails};
+use crate::extract::{JsonBody, ProblemDetails, anonymous_body_limit};
 use crate::state::AppState;
 
 pub(crate) mod links;
@@ -64,18 +65,17 @@ pub(crate) mod links;
 /// The wired Single Sign-On service, or the `404` a server without the
 /// plugin answers.
 fn wired_service(state: &AppState) -> Result<Arc<dyn SsoManager>, ApiError> {
-    state.sso.clone().ok_or_else(|| {
-        ApiError::from(ServiceError::not_found(
-            "the Single Sign-On plugin is not available",
-        ))
-    })
+    state
+        .sso
+        .clone()
+        .ok_or_else(|| ApiError::NotFound("the Single Sign-On plugin is not available".to_owned()))
 }
 
 /// The wired Single Sign-On service while its plugin is enabled, or the `404`
 /// a server without the plugin answers.
 async fn enabled_service(state: &AppState) -> Result<Arc<dyn SsoManager>, ApiError> {
     let sso = wired_service(state)?;
-    sso.ensure_enabled().await?;
+    sso.ensure_enabled().await.map_err(ApiError::with_message)?;
     Ok(sso)
 }
 
@@ -84,7 +84,9 @@ async fn enabled_service(state: &AppState) -> Result<Arc<dyn SsoManager>, ApiErr
 /// which add the first provider, waits for one (B1).
 async fn configured_service(state: &AppState) -> Result<Arc<dyn SsoManager>, ApiError> {
     let sso = wired_service(state)?;
-    sso.ensure_configured().await?;
+    sso.ensure_configured()
+        .await
+        .map_err(ApiError::with_message)?;
     Ok(sso)
 }
 
@@ -109,7 +111,9 @@ async fn list_oidc_providers(
 ) -> Result<Json<OidcProviderList>, ApiError> {
     let sso = enabled_service(&state).await?;
     admin?;
-    Ok(Json(sso.oidc_providers().await?))
+    Ok(Json(
+        sso.oidc_providers().await.map_err(ApiError::with_message)?,
+    ))
 }
 
 /// `PUT /sso/admin/oidc/providers/{provider}` — creates the provider
@@ -130,6 +134,7 @@ async fn list_oidc_providers(
     responses(
         (status = 200, description = "The provider was saved, and its discovery tested", body = OidcProviderInfo),
         (status = 400, description = "A setting is refused, or the body does not bind"),
+        (status = 413, description = "Body larger than 64 KiB"),
         (status = 401, description = "Unauthorized"),
         (status = 403, description = "Administrator access required"),
         (status = 404, description = "The Single Sign-On plugin is disabled or not available")
@@ -152,10 +157,17 @@ async fn save_oidc_provider(
         Ok(JsonBody(settings)) => settings,
         Err(problem) => return Ok(problem.into_response()),
     };
-    let mut saved = sso.save_oidc_provider(&provider, settings).await?;
+    let mut saved = sso
+        .save_oidc_provider(&provider, settings)
+        .await
+        .map_err(ApiError::with_message)?;
     // Saved, then tested, as LDAP's connection test saves before it binds: a
     // failed test is in the answer, never its status.
-    saved.discovery = Some(sso.test_oidc_provider(&saved.provider).await?);
+    saved.discovery = Some(
+        sso.test_oidc_provider(&saved.provider)
+            .await
+            .map_err(ApiError::with_message)?,
+    );
     Ok(Json(saved).into_response())
 }
 
@@ -184,7 +196,9 @@ async fn delete_oidc_provider(
         Ok(path) => path,
         Err(rejection) => return Ok(rejection.into_response()),
     };
-    sso.delete_oidc_provider(&provider).await?;
+    sso.delete_oidc_provider(&provider)
+        .await
+        .map_err(ApiError::with_message)?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -193,7 +207,7 @@ async fn delete_oidc_provider(
 fn sign_in_provider(provider: Result<Path<String>, PathRejection>) -> Result<String, ApiError> {
     provider
         .map(|Path(provider)| provider)
-        .map_err(|_| ServiceError::not_found("no such OIDC provider").into())
+        .map_err(|_| ApiError::NotFound("no such OIDC provider".to_owned()))
 }
 
 /// `reply` as the browser gets it. No answer may be cached: each holds a
@@ -257,7 +271,10 @@ async fn flow_cookie(
     if !headers.contains_key(header::COOKIE) {
         return Ok(None);
     }
-    let wanted = sso.flow_cookie_name().await?;
+    let wanted = sso
+        .flow_cookie_name()
+        .await
+        .map_err(ApiError::with_message)?;
     Ok(headers
         .get_all(header::COOKIE)
         .iter()
@@ -309,11 +326,14 @@ async fn start_oidc_sign_in(
         .map(|(_, value)| value.into_owned())
         .min_by_key(String::is_empty);
     browser_reply(match quick_connect {
-        Some(value) => {
-            sso.start_oidc_quick_connect(&provider, client, &value)
-                .await?
-        }
-        None => sso.start_oidc_sign_in(&provider, client).await?,
+        Some(value) => sso
+            .start_oidc_quick_connect(&provider, client, &value)
+            .await
+            .map_err(ApiError::with_message)?,
+        None => sso
+            .start_oidc_sign_in(&provider, client)
+            .await
+            .map_err(ApiError::with_message)?,
     })
 }
 
@@ -384,7 +404,11 @@ async fn finish_oidc_sign_in(
         error: once("error"),
         flow_cookie: flow_cookie(sso.as_ref(), &parts.headers).await?,
     };
-    browser_reply(sso.finish_oidc_sign_in(&provider, client, callback).await?)
+    browser_reply(
+        sso.finish_oidc_sign_in(&provider, client, callback)
+            .await
+            .map_err(ApiError::with_message)?,
+    )
 }
 
 /// `POST /sso/oidc/exchange` — swaps the one-time code of a completion page
@@ -405,6 +429,7 @@ async fn finish_oidc_sign_in(
     responses(
         (status = 200, description = "Signed in (AuthenticationResult)"),
         (status = 400, description = "Refused: the code is unknown, used, expired, not this browser's or a Quick Connect confirmation, its identity is no longer linked to the account, or the body does not bind"),
+        (status = 413, description = "Body larger than 64 KiB"),
         (status = 403, description = "Refused: the account is disabled, outside its schedule or remote access, on a device it may not use, or at its session limit"),
         (status = 429, description = "Too many one-time values from the caller's address or IPv6 /64 this minute: a page saying so, and the code kept"),
         (status = 404, description = "No provider is configured, or the Single Sign-On plugin is disabled or not available")
@@ -437,7 +462,8 @@ async fn exchange_oidc_sign_in(
     let cookie = flow_cookie(sso.as_ref(), &parts.headers).await?;
     let reply = sso
         .exchange_oidc_sign_in(request.code, cookie, session)
-        .await?;
+        .await
+        .map_err(ApiError::with_message)?;
     let mut response = match reply.outcome {
         Ok(result) => Json(super::users::authentication_result(result)).into_response(),
         Err(refusal) => {
@@ -472,13 +498,18 @@ async fn exchange_oidc_sign_in(
 )]
 async fn quick_connect_page(State(state): State<AppState>) -> Result<Response, ApiError> {
     let sso = configured_service(&state).await?;
-    browser_reply(sso.quick_connect_page().await?)
+    browser_reply(
+        sso.quick_connect_page()
+            .await
+            .map_err(ApiError::with_message)?,
+    )
 }
 
 /// `POST /sso/quickconnect` — the confirmation page's form: approves the
 /// Quick Connect `code` typed on it, once, with the flow cookie its
 /// `confirmation` is bound to, as the account the sign-in found, from the
-/// caller's address. Answers a page either way, and clears the flow cookie.
+/// caller's address. Answers a page either way, and clears the flow cookie; a
+/// body that cannot be read answers neither.
 #[utoipa::path(
     post,
     path = "/sso/quickconnect",
@@ -486,6 +517,7 @@ async fn quick_connect_page(State(state): State<AppState>) -> Result<Response, A
     responses(
         (status = 200, description = "The app is signed in: a page saying so"),
         (status = 400, description = "Refused: the confirmation is unknown, used, expired or not this browser's, its identity is no longer linked to the account, or the code is not one, or is unknown, expired or approved already"),
+        (status = 413, description = "Body larger than 64 KiB"),
         (status = 403, description = "Refused: Quick Connect is turned off, or a sign-in rule refuses the account"),
         (status = 429, description = "Too many one-time values from the caller's address or IPv6 /64 this minute: a page saying so, and the confirmation kept"),
         (status = 404, description = "No provider is configured, or the Single Sign-On plugin is disabled or not available")
@@ -495,13 +527,17 @@ async fn quick_connect_page(State(state): State<AppState>) -> Result<Response, A
 async fn confirm_quick_connect(
     State(state): State<AppState>,
     parts: Parts,
-    body: axum::body::Bytes,
+    body: Result<axum::body::Bytes, BytesRejection>,
 ) -> Result<Response, ApiError> {
     let sso = configured_service(&state).await?;
     let client = state.client_address(&parts);
     if let Some(page) = sso.pace_oidc(OidcPacedRoute::QuickConnectConfirmation, client) {
         return browser_reply(page);
     }
+    let body = match body {
+        Ok(body) => body,
+        Err(rejection) => return Ok(rejection.into_response()),
+    };
     let form: Vec<(String, String)> = form_urlencoded::parse(&body).into_owned().collect();
     let field = |wanted: &str| {
         form.iter()
@@ -512,24 +548,29 @@ async fn confirm_quick_connect(
     let cookie = flow_cookie(sso.as_ref(), &parts.headers).await?;
     browser_reply(
         sso.confirm_oidc_quick_connect(confirmation, field("code"), cookie, client)
-            .await?,
+            .await
+            .map_err(ApiError::with_message)?,
     )
 }
 
-/// Registers this controller's routes onto `router`.
+/// Registers this controller's routes onto `router`. Each that reads a body
+/// reads it before it knows the caller, so each takes the anonymous limit.
 pub fn register(router: Router<AppState>) -> Router<AppState> {
     router
         .route("/sso/admin/oidc/providers", get(list_oidc_providers))
         .route(
             "/sso/admin/oidc/providers/{provider}",
-            put(save_oidc_provider).delete(delete_oidc_provider),
+            put(save_oidc_provider.layer(anonymous_body_limit())).delete(delete_oidc_provider),
         )
         .route("/sso/oidc/{provider}/start", get(start_oidc_sign_in))
         .route("/sso/oidc/{provider}/callback", get(finish_oidc_sign_in))
-        .route("/sso/oidc/exchange", post(exchange_oidc_sign_in))
+        .route(
+            "/sso/oidc/exchange",
+            post(exchange_oidc_sign_in.layer(anonymous_body_limit())),
+        )
         .route(
             "/sso/quickconnect",
-            get(quick_connect_page).post(confirm_quick_connect),
+            get(quick_connect_page).post(confirm_quick_connect.layer(anonymous_body_limit())),
         )
         .merge(links::register(Router::new()))
 }

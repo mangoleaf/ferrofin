@@ -2,8 +2,8 @@
 //!
 //! Ports the two halves of upstream's `DELETE /Items/{itemId}`
 //! (`LibraryController.DeleteItem`/`DeleteItems`, `LibraryController.cs:362-445`
-//! at master `96bca6f0bd`), exactly — no Ferrofin correction (owner decision
-//! 2026-10-04):
+//! at master `96bca6f0bd`), exactly (owner decision 2026-10-04) but for the
+//! divergences `handlers::VERIFIED` records for that route.
 //!
 //! - **Who may** — `BaseItem.CanDelete(User)` (`BaseItem.cs:844-897`) with
 //!   its overrides. [`can_delete`] is the one implementation: the DTO's
@@ -19,7 +19,9 @@
 //! Upstream's behaviour is kept where it surprises: a video not in a mixed
 //! folder takes its whole containing folder (a trailer or another version
 //! beside it included), and a mixed-folder item's sidecars match by name
-//! prefix (`Alien.mkv` takes `Aliens.nfo`).
+//! prefix (`Alien.mkv` takes `Aliens.nfo`). The folder stays, and the video
+//! goes by the mixed-folder rule, while a recording is written there
+//! ([`recording_beside`], owner decision 2026-12-23).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -450,6 +452,24 @@ pub(crate) fn delete_paths(
     };
     paths.extend(local_metadata_files_to_delete(item, file)?);
     Ok(paths)
+}
+
+/// The first of `recordings` inside a folder [`delete_paths`] names in place
+/// of the item's own `path`: the containing folder of a video. A folder item
+/// (a series, a season) names itself, and goes with whatever is in it.
+pub(crate) fn recording_beside<'a>(
+    paths: &[DeletePath],
+    path: &str,
+    recordings: &'a [String],
+) -> Option<&'a str> {
+    let folder = paths
+        .iter()
+        .find(|target| target.is_directory && target.path != Path::new(path))?;
+    let folder = folder.path.to_string_lossy();
+    recordings
+        .iter()
+        .map(String::as_str)
+        .find(|recording| crate::library_scan::path_is_under(recording, &folder))
 }
 
 /// `LibraryManager.DeleteItemPath` (`LibraryManager.cs:627-682`): an existing

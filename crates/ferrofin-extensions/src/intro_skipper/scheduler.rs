@@ -38,8 +38,9 @@ pub(super) enum Job {
     /// by the requesting task's progress, logged in its span.
     Library(TaskProgress, tracing::Span),
     /// The Clean Intro Skipper Cache task's run, which here waits its turn
-    /// as a library pass does (upstream's takes no lock), logged in its span.
-    Clean(tracing::Span),
+    /// as a library pass does (upstream's takes no lock), stopped by its
+    /// task's progress and logged in its span.
+    Clean(TaskProgress, tracing::Span),
 }
 
 impl Job {
@@ -284,10 +285,11 @@ impl Scheduler {
         let (job, running) = if state.manual.is_empty() {
             if let Some(request) = state.library.pop_front() {
                 let span = request.span.clone();
+                let progress = request.progress.clone();
                 let job = if request.clean {
-                    Job::Clean(span)
+                    Job::Clean(progress, span)
                 } else {
-                    Job::Library(request.progress.clone(), span)
+                    Job::Library(progress, span)
                 };
                 (
                     job,

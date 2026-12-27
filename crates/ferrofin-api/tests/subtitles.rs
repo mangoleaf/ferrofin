@@ -343,7 +343,9 @@ impl MediaSourceManager for FixedSources {
         _enable_path_substitution: bool,
         _user_id: Option<Uuid>,
     ) -> Result<Vec<MediaSourceInfo>, ServiceError> {
-        Ok(self.0.clone())
+        // Its path of a symlinked file is the link, the playback sources' the
+        // target: an encoder handed both extracts the file again each time.
+        unimplemented!("the subtitle routes read the playback sources")
     }
     async fn open_live_stream(
         &self,

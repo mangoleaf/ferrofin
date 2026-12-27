@@ -49,12 +49,13 @@ private = { ignore = true }
 
 # libjpeg-turbo, the TurboJPEG API over the IJG code (whose license asks for the statement about.hbs
 # prints). The binary links the release scripts/libjpeg-turbo.sh pins, not the older copy this crate
-# carries. The IJG license is the same file in both (the script's release has this checksum too), so it
-# is taken from the crate. The TurboJPEG API's Modified BSD License, whose text and copyright notice
-# binary distributions must reproduce, differs between them: about.hbs carries the pinned release's, and
-# the script fails when a new pin's LICENSE.md is another file. The licenses of the release's SIMD code,
-# zlib and libspng are subsumed by those two (its LICENSE.md). The binding itself is "Unlicense OR MIT",
-# ships no license file, and is taken under the Unlicense.
+# carries. The IJG license (README.ijg, "LEGAL ISSUES") reads the same in both, so it is taken from the
+# crate: 3.2.2's file differs from the crate's only in the URLs it cites (http in the crate, https in
+# 3.2.2). The TurboJPEG API's Modified BSD License, whose text and copyright notice binary distributions
+# must reproduce, differs between them: about.hbs carries the pinned release's, and the script fails when
+# a new pin's LICENSE.md is another file. The licenses of the release's SIMD code, zlib and libspng are
+# subsumed by those two (its LICENSE.md). The binding itself is "Unlicense OR MIT", ships no license
+# file, and is taken under the Unlicense.
 [turbojpeg-sys.clarify]
 license = "Unlicense AND IJG"
 

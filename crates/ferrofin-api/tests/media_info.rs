@@ -505,7 +505,7 @@ impl MediaSourceManager for OkMediaSources {
         Ok(live_source(&self.path))
     }
     async fn close_live_stream(&self, _id: &str) -> Result<(), ServiceError> {
-        unimplemented!()
+        Ok(())
     }
 }
 
@@ -1108,6 +1108,22 @@ struct VersionedSources {
     opened: Mutex<Option<ferrofin_model::media_info::LiveStreamRequest>>,
     /// The source an open hands back, when a test needs a real one.
     open_as: Option<MediaSourceInfo>,
+    /// The ids `close_live_stream` was given.
+    closed: Mutex<Vec<String>>,
+}
+
+impl VersionedSources {
+    /// The first streams closed, once there are any.
+    async fn closed(&self) -> Vec<String> {
+        for _ in 0..1000 {
+            let closed = self.closed.lock().expect("lock").clone();
+            if !closed.is_empty() {
+                return closed;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("the live stream was left open");
+    }
 }
 
 #[async_trait]
@@ -1164,8 +1180,9 @@ impl MediaSourceManager for VersionedSources {
             ..MediaSourceInfo::default()
         })
     }
-    async fn close_live_stream(&self, _id: &str) -> Result<(), ServiceError> {
-        unimplemented!()
+    async fn close_live_stream(&self, id: &str) -> Result<(), ServiceError> {
+        self.closed.lock().expect("lock").push(id.to_owned());
+        Ok(())
     }
 }
 
@@ -1217,6 +1234,7 @@ fn versioned(sources: Vec<MediaSourceInfo>) -> Arc<VersionedSources> {
         sources,
         opened: Mutex::new(None),
         open_as: None,
+        closed: Mutex::default(),
     })
 }
 
@@ -1229,6 +1247,7 @@ fn versioned_opening(
         sources,
         opened: Mutex::new(None),
         open_as: Some(open_as),
+        closed: Mutex::default(),
     })
 }
 
@@ -1243,11 +1262,20 @@ fn opened_live(audio: &str) -> MediaSourceInfo {
 
 /// POSTs `body` to `/LiveStreams/Open` as [`USER_ID`] with `state`.
 async fn open_response(state: AppState, body: &serde_json::Value) -> axum::response::Response {
+    post_response(state, &format!("/LiveStreams/Open?userId={USER_ID}"), body).await
+}
+
+/// POSTs `body` to `uri` with `state`.
+async fn post_response(
+    state: AppState,
+    uri: &str,
+    body: &serde_json::Value,
+) -> axum::response::Response {
     create_router(state)
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri(format!("/LiveStreams/Open?userId={USER_ID}"))
+                .uri(uri)
                 .header("X-Emby-Token", "valid")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(body.to_string()))
@@ -1929,13 +1957,15 @@ async fn open_live_stream_negotiates_against_the_stored_profile_and_normalizes_t
 }
 
 /// Negotiating needs the item: an unknown `ItemId` with a profile is a 404
-/// (upstream's `ResourceNotFoundException`).
+/// (upstream's `ResourceNotFoundException`). The answer names no live stream,
+/// so the one just opened is closed.
 #[tokio::test]
 async fn open_live_stream_with_a_profile_for_an_unknown_item_is_not_found() {
     let item_id = Uuid::from_u128(0xABCD);
+    let sources = versioned_opening(vec![version("v1", "aac")], opened_live("ac3"));
     let state = versions_state(
         item_id,
-        versioned_opening(vec![version("v1", "aac")], opened_live("ac3")),
+        Arc::clone(&sources),
         Arc::new(ferrofin_api::test_support::FakeDevices),
     );
     let response = open_response(
@@ -1948,6 +1978,47 @@ async fn open_live_stream_with_a_profile_for_an_unknown_item_is_not_found() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(sources.closed().await, ["live-1"]);
+}
+
+/// Only the answer tells a client the id it closes the stream by: the stream
+/// stays open for one that takes it, and is closed for one that has hung up.
+#[rstest::rstest]
+#[case::playback_info(
+    "/Items/0000000000000000000000000000abcd/PlaybackInfo",
+    serde_json::json!({"AutoOpenLiveStream": true})
+)]
+#[case::open("/LiveStreams/Open", serde_json::json!({"OpenToken": "tok"}))]
+#[tokio::test]
+async fn a_live_stream_stays_open_only_for_a_client_that_takes_the_answer(
+    #[case] uri: &str,
+    #[case] body: serde_json::Value,
+) {
+    let channel = MediaSourceInfo {
+        requires_opening: true,
+        open_token: Some("tok".to_owned()),
+        ..MediaSourceInfo::default()
+    };
+    let sources = versioned(vec![channel]);
+    let state = versions_state(
+        Uuid::from_u128(0xABCD),
+        Arc::clone(&sources),
+        Arc::new(ferrofin_api::test_support::FakeDevices),
+    );
+
+    let taken = post_response(state.clone(), uri, &body).await;
+    assert_eq!(taken.status(), StatusCode::OK);
+    let length = taken.headers()[header::CONTENT_LENGTH].clone();
+    let taken = axum::body::to_bytes(taken.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    assert_eq!(length, taken.len().to_string());
+    assert!(String::from_utf8_lossy(&taken).contains(r#""LiveStreamId":"live-1""#));
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(sources.closed.lock().expect("lock").is_empty());
+
+    drop(post_response(state, uri, &body).await);
+    assert_eq!(sources.closed().await, ["live-1"]);
 }
 
 /// [`FakeConfig`] whose encoding options set `EnableSubtitleExtraction`.

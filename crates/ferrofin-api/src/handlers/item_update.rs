@@ -28,7 +28,7 @@
 //! [`LibraryManager::update_people`](ferrofin_traits::library::LibraryManager::update_people),
 //! so the metadata savers that follow read them.
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::get;
 use axum::routing::post;
@@ -38,6 +38,7 @@ use ferrofin_db::entities::base_items::{BaseItemEntity, PeopleEntity};
 use ferrofin_model::data::{BaseItemKind, CollectionType, PersonKind};
 use ferrofin_model::dto::{DayOfWeek, MetadataEditorInfo, NameGuidPair, NameValuePair};
 use ferrofin_model::entities::{MetadataField, SeriesStatus, Video3DFormat};
+use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::options::InternalItemsQuery;
 use ferrofin_traits::providers::{MetadataRefreshMode, MetadataRefreshOptions};
 use ferrofin_util::finite::finite_or_none;
@@ -47,8 +48,8 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::auth::RequireAdmin;
-use crate::error::ApiError;
-use crate::extract::{DotnetGuid, JsonBody, Query};
+use crate::error::{ApiError, ProblemStatus};
+use crate::extract::{DotnetGuid, JsonBody, Path, Query};
 use crate::state::AppState;
 
 /// `POST /Items/{itemId}` — applies an edited item and persists it.
@@ -74,7 +75,7 @@ pub(crate) async fn update_item(
     JsonBody(request): JsonBody<Box<UpdateItemRequest>>,
 ) -> Result<StatusCode, ApiError> {
     if item_id.is_nil() {
-        return Err(ApiError::BadRequest("Guid can't be empty".to_owned()));
+        return Err(ServiceError::invalid_input("Guid can't be empty").into());
     }
     // Upstream edits the cached item a running refresh also holds, so that
     // refresh's save carries the edit. Here each loads its own row: wait out
@@ -86,7 +87,7 @@ pub(crate) async fn update_item(
         .library
         .get_item_by_id_for_user(item_id, auth.user.as_deref())
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("item {item_id}")))?;
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
     // `var isLockedChanged = item.IsLocked != (request.LockData ?? false)`.
     let lock_changed = item.is_locked != request.lock_data.unwrap_or(false);
     let current_tags = split_list(item.tags.as_deref());
@@ -107,7 +108,7 @@ pub(crate) async fn update_item(
     // after `UpdatePeople` and the series' cascade, leaving the cast, the
     // seasons and the episodes written; here nothing is.
     if is_series {
-        parse_series_status(request.status.as_deref()).map_err(ApiError::BadRequest)?;
+        parse_series_status(request.status.as_deref()).map_err(ServiceError::InvalidInput)?;
     }
     // "Do this first so that metadata savers can pull the updates from the
     // database" (`ItemUpdateController.cs:93-103`).
@@ -143,20 +144,28 @@ pub(crate) async fn update_item(
             .update_item_locked_fields(item_id, fields)
             .await?;
     }
-    // The item's own writes are done; the cascade takes each child's lock.
-    drop(metadata);
-    cascade_to_children(&state, &item, &previous_ratings, &request, &current_tags).await?;
     // `item.UpdateToRepositoryAsync(MetadataEdit)` (`ItemUpdateController.cs:
     // 107-109`): the savers, then `UpdateImagesAsync` measures every image and
     // drops one whose file is gone, and a video's local versions take the
-    // measured rows.
-    state
+    // measured rows. Under the lock, and so before the cascade (upstream
+    // cascades before this save): until the savers have written, a box set's
+    // or playlist's file says what it said before the edit, and a refresh
+    // that merged it now would undo the edit.
+    let saved = state
         .providers
         .update_to_repository(
             item_id,
             ferrofin_traits::providers::ItemUpdateType::MetadataEdit,
         )
-        .await?;
+        .await;
+    // For a scan that read the item's file before it was written.
+    state.library.item_edited(item_id);
+    // The item's own writes are done; the cascade takes each child's lock. It
+    // follows a failed save too, as it comes before that upstream: the row is
+    // stored by now, so a retried edit would find no changed rating to pass on.
+    drop(metadata);
+    cascade_to_children(&state, &item, &previous_ratings, &request, &current_tags).await?;
+    saved?;
     // `if (isLockedChanged && item.IsFolder)`: every descendant takes the
     // new lock (`:111-120`).
     if lock_changed && item.is_folder {
@@ -292,8 +301,13 @@ pub(crate) struct UpdateItemRequest {
     /// `Episode.AirsBeforeEpisodeNumber`.
     #[serde(default, deserialize_with = "ferrofin_model::json::value::nullable")]
     airs_before_episode_number: Option<i32>,
-    /// `Video.Video3DFormat`, a null clearing it.
-    #[serde(default, rename = "Video3DFormat")]
+    /// `Video.Video3DFormat`, a null or the editor's blank option (`""`)
+    /// clearing it.
+    #[serde(
+        default,
+        rename = "Video3DFormat",
+        deserialize_with = "ferrofin_model::json::value::nullable"
+    )]
     video3d_format: Option<Video3DFormat>,
     /// A Live TV channel's `Height`, written only when present.
     #[serde(default, deserialize_with = "ferrofin_model::json::value::nullable")]
@@ -335,7 +349,8 @@ impl<'de> Deserialize<'de> for ProviderIdPairs {
 
 /// One `BaseItemPerson` of the request: what `UpdateItem` keeps of it
 /// (`new PersonInfo { Name, Role, Type }`). An absent `Type` is
-/// `PersonKind.Unknown`, the C# default.
+/// `PersonKind.Unknown`, the C# default; a null one is a 400, as the enum is
+/// not nullable.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub(crate) struct PersonRequest {
@@ -343,7 +358,11 @@ pub(crate) struct PersonRequest {
     name: Option<String>,
     #[serde(default)]
     role: Option<String>,
-    #[serde(default, rename = "Type")]
+    #[serde(
+        default,
+        rename = "Type",
+        deserialize_with = "ferrofin_model::json::value::non_nullable"
+    )]
     kind: Option<PersonKind>,
 }
 
@@ -1058,24 +1077,31 @@ async fn update_item_content_type(
     Query(query): Query<ContentTypeQuery>,
 ) -> Result<StatusCode, ApiError> {
     if item_id.is_nil() {
-        return Err(ApiError::BadRequest("Guid can't be empty".to_owned()));
+        return Err(ServiceError::invalid_input("Guid can't be empty").into());
     }
-    let item = state
-        .library
-        .get_item_by_id_for_user(item_id, auth.user.as_deref())
-        .await?
-        .ok_or_else(|| ApiError::NotFound(format!("item {item_id}")))?;
-    let folder = state.library.containing_folder_path(&item).await;
-
-    let mut configuration = (*state.config.configuration().await?).clone();
-    configuration.content_types =
-        ferrofin_model::content_type_overrides::with_content_type_override(
-            &configuration.content_types,
-            folder.as_deref(),
-            query.content_type.as_deref(),
-        );
-    state.config.update_configuration(&configuration).await?;
-    Ok(StatusCode::NO_CONTENT)
+    // The synchronous action finishes for a client that hangs up.
+    crate::handlers::run_detached(async move {
+        let item = state
+            .library
+            .get_item_by_id_for_user(item_id, auth.user.as_deref())
+            .await?
+            .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
+        let folder = state.library.containing_folder_path(&item).await;
+        state
+            .config
+            .edit_configuration(Box::new(|configuration| {
+                configuration.content_types =
+                    ferrofin_model::content_type_overrides::with_content_type_override(
+                        &configuration.content_types,
+                        folder.as_deref(),
+                        query.content_type.as_deref(),
+                    );
+                true
+            }))
+            .await?;
+        Ok::<_, ApiError>(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 /// Query parameters for `POST /Items/{itemId}/Refresh`.
@@ -1148,13 +1174,13 @@ async fn refresh_item(
     Query(query): Query<RefreshQuery>,
 ) -> Result<StatusCode, ApiError> {
     if item_id.is_nil() {
-        return Err(ApiError::BadRequest("Guid can't be empty".to_owned()));
+        return Err(ServiceError::invalid_input("Guid can't be empty").into());
     }
     let item = state
         .library
         .get_item_by_id_for_user(item_id, auth.user.as_deref())
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("item {item_id}")))?;
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
 
     let metadata_refresh_mode = query
         .metadata_refresh_mode
@@ -1226,7 +1252,7 @@ async fn get_metadata_editor(
         .library
         .get_item_by_id_for_user(item_id, auth.user.as_deref())
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("item {item_id}")))?;
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
 
     let external_id_infos = state.providers.get_external_id_infos(item_id).await?;
 
@@ -1492,6 +1518,34 @@ mod tests {
                 one(body).is_err(),
                 "{body} must not bind: .NET throws and the binder answers 400"
             );
+        }
+    }
+
+    /// `""` and null bind to a nullable enum member as no value
+    /// (`JsonNullableStructConverter`). `BaseItemPerson.Type` is a non-nullable
+    /// `PersonKind`, so neither binds there. An unknown name binds to neither.
+    #[test]
+    fn an_enum_that_does_not_bind_is_refused() {
+        let binds = |body: &str| {
+            crate::extract::deserialize_mvc::<UpdateItemRequest>(&format!("{{{body}}}")).is_ok()
+        };
+        for body in [
+            r#""Video3DFormat":"mvc""#,
+            r#""Video3DFormat":"""#,
+            r#""Video3DFormat":null"#,
+            r#""People":[{"Name":"n","Type":"Actor"}]"#,
+            r#""People":[{"Name":"n"}]"#,
+        ] {
+            assert!(binds(body), "{body} must bind");
+        }
+        for body in [
+            r#""Video3DFormat":"nope""#,
+            r#""Video3DFormat":" ""#,
+            r#""People":[{"Name":"n","Type":"nope"}]"#,
+            r#""People":[{"Name":"n","Type":""}]"#,
+            r#""People":[{"Name":"n","Type":null}]"#,
+        ] {
+            assert!(!binds(body), "{body} must not bind");
         }
     }
 

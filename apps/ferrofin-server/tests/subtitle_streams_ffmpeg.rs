@@ -791,9 +791,9 @@ fn generate_srt_movie(ffmpeg: &Path, folder: &Path) {
     assert!(status.success(), "generating the srt movie");
 }
 
-/// The `.srt` sidecar's index among the scanned movie's streams in `movies`,
+/// The subtitle sidecar's index among the scanned movie's streams in `movies`,
 /// with the item and media source ids.
-async fn the_srt_sidecar(server: &Server, movies: &Path) -> (String, String, i64) {
+async fn the_external_sidecar(server: &Server, movies: &Path) -> (String, String, i64) {
     let movie = &server.the_only_movie_in(movies).await;
     let item = movie["Id"].as_str().expect("the movie was scanned");
     let source = &movie["MediaSources"][0];
@@ -803,7 +803,7 @@ async fn the_srt_sidecar(server: &Server, movies: &Path) -> (String, String, i64
         .unwrap()
         .iter()
         .find(|s| s["Type"] == "Subtitle" && s["IsExternal"] == true)
-        .unwrap_or_else(|| panic!("the .srt sidecar in {source}"))["Index"]
+        .unwrap_or_else(|| panic!("the subtitle sidecar in {source}"))["Index"]
         .as_i64()
         .unwrap();
     (item.to_owned(), source_id.to_owned(), sidecar)
@@ -816,15 +816,16 @@ async fn the_srt_sidecar(server: &Server, movies: &Path) -> (String, String, i64
 /// 8.5-11 s one from its time after the start, or from 0 for the 2 s it has
 /// left when it is on screen at 9 s; the 12-14 s one by its distance from
 /// the start; and none from 14.5 s, after the last cue, where the stream
-/// still plays with an empty subtitle track. The play sessions are
-/// `seeked-embed-{ticks}-{codec}`.
+/// still plays with an empty subtitle track. A stream that copies timestamps
+/// (gl-1040) has the same, counted from the movie's start. The play sessions
+/// are `seeked-embed-{ticks}-{codec}`, the copying ones' ending in `-copyts`.
 async fn seeked_text_embeds_start_on_time(
     server: &Server,
     root: &Path,
     ffprobe: &Path,
     movies: &Path,
 ) {
-    let (item, source_id, sidecar) = the_srt_sidecar(server, movies).await;
+    let (item, source_id, sidecar) = the_external_sidecar(server, movies).await;
     // The width cap re-encodes the video, which then starts exactly at the
     // seek. The cues expected as (start, duration) in seconds.
     let starts: [(i64, &[(f64, f64)]); 3] = [
@@ -832,16 +833,16 @@ async fn seeked_text_embeds_start_on_time(
         (90_000_000, &[(0.0, 2.0), (3.0, 2.0)]),
         (145_000_000, &[]),
     ];
-    for ((ticks, expected), codec) in starts
-        .iter()
-        .flat_map(|start| ["", "ass"].map(|codec| (start, codec)))
-    {
+    for ((ticks, expected), codec, copied) in starts.iter().flat_map(|start| {
+        [("", ""), ("ass", ""), ("", "-copyts")].map(|(codec, copied)| (start, codec, copied))
+    }) {
         let body = server
             .download(&format!(
                 "/Videos/{item}/stream.mkv?mediaSourceId={source_id}&static=false\
                  &videoCodec=h264&audioCodec=aac&maxWidth=160&startTimeTicks={ticks}\
-                 &playSessionId=seeked-embed-{ticks}-{codec}&subtitleStreamIndex={sidecar}\
-                 &subtitleMethod=Embed{}",
+                 &playSessionId=seeked-embed-{ticks}-{codec}{copied}\
+                 &copyTimestamps={}&subtitleStreamIndex={sidecar}&subtitleMethod=Embed{}",
+                !copied.is_empty(),
                 if codec.is_empty() {
                     String::new()
                 } else {
@@ -849,18 +850,24 @@ async fn seeked_text_embeds_start_on_time(
                 }
             ))
             .await;
-        let output = root.join(format!("seeked-embed-{ticks}-{codec}.mkv"));
+        let output = root.join(format!("seeked-embed-{ticks}-{codec}{copied}.mkv"));
         std::fs::write(&output, body).unwrap();
 
-        let video = packets(ffprobe, &output, "v")[0].0;
-        let audio = packets(ffprobe, &output, "a")[0].0;
-        let case = format!("from {ticks}, {codec:?}");
+        // Where the stream's own clock is at the start.
+        let clock = if copied.is_empty() {
+            0.0
+        } else {
+            f64::from(i32::try_from(*ticks).unwrap()) / 1e7
+        };
+        let video = packets(ffprobe, &output, "v")[0].0 - clock;
+        let audio = packets(ffprobe, &output, "a")[0].0 - clock;
+        let case = format!("from {ticks}, {codec:?}{copied}");
         assert!(video.abs() < 0.2, "{case}: the video starts at {video}");
         assert!(audio.abs() < 0.2, "{case}: the audio starts at {audio}");
         let cues = packets(ffprobe, &output, "s");
         assert_eq!(cues.len(), expected.len(), "{case}: {cues:?}");
         for ((pts, duration), (start, length)) in cues.iter().zip(expected.iter()) {
-            assert!((pts - start).abs() < 0.05, "{case}: {cues:?}");
+            assert!((pts - clock - start).abs() < 0.05, "{case}: {cues:?}");
             let duration = duration.unwrap_or_else(|| panic!("{case}: {cues:?}"));
             assert!((duration - length).abs() < 0.05, "{case}: {cues:?}");
         }
@@ -921,7 +928,7 @@ async fn on_ffmpeg_4_4_a_seeked_text_embed_reads_a_copy_cut_to_the_start() {
         .lines()
         .filter(|line| line.starts_with("ffmpeg ") && line.contains("-disposition:s:0 default"))
         .collect();
-    assert_eq!(embeds.len(), 6, "{calls}");
+    assert_eq!(embeds.len(), 9, "{calls}");
     let mut copies = Vec::new();
     for embed in embeds {
         assert!(!embed.contains(".en.srt"), "the sidecar itself: {embed}");
@@ -951,7 +958,7 @@ async fn on_ffmpeg_4_4_a_seeked_text_embed_reads_a_copy_cut_to_the_start() {
     }
 
     for ticks in [82_000_000, 90_000_000, 145_000_000] {
-        for codec in ["", "ass"] {
+        for codec in ["", "ass", "-copyts"] {
             server
                 .send(
                     reqwest::Method::DELETE,
@@ -1142,6 +1149,63 @@ async fn a_seeked_embed_of_a_bitmap_sidecar_keeps_its_first_display_set() {
         embed_from_9.contains("-probesize 1G -isync 0 -i file:"),
         "{embed_from_9}"
     );
+}
+
+/// A progressive stream that copies timestamps (gl-1040) keeps the movie's
+/// clock, and its `.sup` sidecar with it, embedded or burned in, where ffmpeg
+/// has `-isync` (which it refuses beside these timestamps) and where it has
+/// not: from 9 s the video starts at 9 s and the second box shows at 10.5 s.
+#[rstest::rstest]
+#[case::with_isync(false)]
+#[case::on_4_4(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "runs the real ffmpeg; run with --ignored"]
+async fn a_bitmap_sidecar_follows_copied_timestamps(#[case] old: bool) {
+    let Some((real_ffmpeg, real_ffprobe)) = tools() else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let movies = root.join("media").join("movies");
+    generate_movie(&real_ffmpeg, &movies.join("Movie (2020)"));
+    let ffmpeg = if old {
+        ffmpeg_4_4_wrapper(root, &real_ffmpeg)
+    } else {
+        wrapper(root, "ffmpeg", &real_ffmpeg)
+    };
+    let ffprobe = wrapper(root, "ffprobe", &real_ffprobe);
+    let server = Server::boot(root, &ffmpeg, &ffprobe).await;
+    let (item, source_id, sidecar) = the_external_sidecar(&server, &movies).await;
+
+    for method in ["Embed", "Encode"] {
+        let body = server
+            .download(&format!(
+                "/Videos/{item}/stream.mkv?mediaSourceId={source_id}&static=false\
+                 &videoCodec=h264&audioCodec=aac&allowVideoStreamCopy=false\
+                 &startTimeTicks=90000000&copyTimestamps=true&playSessionId=copyts-{method}\
+                 &subtitleStreamIndex={sidecar}&subtitleMethod={method}"
+            ))
+            .await;
+        let output = root.join(format!("copyts-{method}.mkv"));
+        std::fs::write(&output, body).unwrap();
+        let video = packets(&real_ffprobe, &output, "v")[0].0;
+        let audio = packets(&real_ffprobe, &output, "a")[0].0;
+        assert!((video - 9.0).abs() < 0.2, "{method}: video at {video}");
+        assert!((audio - 9.0).abs() < 0.2, "{method}: audio at {audio}");
+        if method == "Embed" {
+            let cues = packets(&real_ffprobe, &output, "s");
+            let set = subtitle_bytes_at(&real_ffprobe, &output, 10.5);
+            assert!(set > 3, "the second box's display set: {cues:?}");
+        } else {
+            // Counted from the first frame, at 9 s.
+            let before = brightness_in_the_box(&real_ffmpeg, &output, "1.0");
+            let during = brightness_in_the_box(&real_ffmpeg, &output, "2.0");
+            assert!(
+                before < 64.0 && during > 128.0,
+                "the box is burned in from 10.5 s (means {before} at 10 s, {during} at 11 s)"
+            );
+        }
+    }
 }
 
 /// An audio route ignores a `SubtitleStreamIndex`, as upstream's

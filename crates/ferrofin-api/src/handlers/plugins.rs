@@ -30,11 +30,10 @@
 //! - `GET /Repositories`, `POST /Repositories` — package-repository list (POST admin)
 //! - `GET /Packages`, `GET /Packages/{name}` — the aggregated repository catalog
 //! - `POST /Packages/Installed/{name}` — install from a repository (admin)
-//! - `DELETE /Packages/Installing/{packageId}` — cancel an install (admin;
-//!   none tracked — installs are synchronous)
+//! - `DELETE /Packages/Installing/{packageId}` — cancel a running install (admin)
 
 use axum::body::Bytes;
-use axum::extract::{FromRequest as _, Path, Request, State};
+use axum::extract::{FromRequest as _, Request, State};
 use axum::handler::Handler as _;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -47,9 +46,9 @@ use ferrofin_traits::plugins::{PluginDescriptor, PluginImageSource};
 use uuid::Uuid;
 
 use crate::auth::RequireAdmin;
-use crate::error::ApiError;
+use crate::error::{ApiError, ProblemStatus};
 use crate::extract::{
-    DotnetGuid, JsonSeqBody, ProblemDetails, Query, RequiredRouteString, RouteParameter,
+    DotnetGuid, JsonSeqBody, Path, ProblemDetails, Query, RequiredRouteString, RouteParameter,
     blank_route_values, upload_body_limit,
 };
 use crate::handlers::streaming::serve_static_file_without_ranges;
@@ -85,9 +84,7 @@ async fn require_admin(
     {
         return Ok(());
     }
-    Err(ApiError::Forbidden(
-        "administrator access required".to_owned(),
-    ))
+    Err(ApiError::Denied("administrator access required"))
 }
 
 /// Parses a .NET `Version` into its four components, `-1` for any the string
@@ -158,7 +155,7 @@ async fn version_rejection(
             _ => Ok(Some(not_a_version(version))),
         };
     };
-    let not_found = || ApiError::NotFound(format!("plugin {plugin_id} {version}"));
+    let not_found = || ApiError::Problem(ProblemStatus::NotFound);
     let descriptor = state
         .plugins
         .get_plugin(plugin_id)
@@ -175,8 +172,17 @@ async fn version_rejection(
 /// The model-state `400` for a `{version}` that is no `Version`: the binder's
 /// own wording for `VersionConverter`'s failure, keyed `version`.
 fn not_a_version(version: &str) -> Response {
-    ProblemDetails::member_validation("version", format!("The value '{version}' is not valid."))
-        .into_response()
+    crate::query::invalid_value("version", version).into_response()
+}
+
+/// A plugin manager's refusal: `NotFound()` for an unknown plugin or package,
+/// and for one of Ferrofin's own (a compiled-in extension, a download that
+/// fails its checksum) the reason.
+fn refused(error: ServiceError) -> ApiError {
+    match error {
+        ServiceError::NotFound(_) => ApiError::Problem(ProblemStatus::NotFound),
+        error => ApiError::with_message(error),
+    }
 }
 
 /// Projects a manager [`PluginDescriptor`] into the `PluginInfo` wire DTO.
@@ -269,7 +275,11 @@ async fn get_plugin_configuration(
     // A plugin's configuration is where its credentials live; the C# gates this
     // read at class level (PluginsController.cs:25).
     require_admin(&state, &auth).await?;
-    let bytes = state.plugins.get_plugin_configuration(plugin_id).await?;
+    let bytes = state
+        .plugins
+        .get_plugin_configuration(plugin_id)
+        .await
+        .map_err(refused)?;
     Ok((
         [(header::CONTENT_TYPE, "application/json")],
         without_nulls(bytes),
@@ -343,7 +353,7 @@ async fn update_plugin_configuration(
     // `GetPlugin(pluginId)` answers its 404 before `Request.Body` is read, so
     // an unknown plugin is a 404 whatever the body's size.
     if state.plugins.get_plugin(plugin_id).await?.is_none() {
-        return Err(ServiceError::not_found(format!("plugin {plugin_id}")).into());
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
     }
     // The route's `upload_body_limit` sets the cap this read applies, and a
     // body past it is the read's own `413` rejection.
@@ -354,7 +364,8 @@ async fn update_plugin_configuration(
     state
         .plugins
         .set_plugin_configuration(plugin_id, body.to_vec())
-        .await?;
+        .await
+        .map_err(refused)?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -382,7 +393,11 @@ async fn enable_plugin(
     if let Some(rejection) = version_rejection(&state, plugin_id, &version).await? {
         return Ok(rejection);
     }
-    state.plugins.enable_plugin(plugin_id).await?;
+    state
+        .plugins
+        .enable_plugin(plugin_id)
+        .await
+        .map_err(refused)?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -410,7 +425,11 @@ async fn disable_plugin(
     if let Some(rejection) = version_rejection(&state, plugin_id, &version).await? {
         return Ok(rejection);
     }
-    state.plugins.disable_plugin(plugin_id).await?;
+    state
+        .plugins
+        .disable_plugin(plugin_id)
+        .await
+        .map_err(refused)?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -440,7 +459,11 @@ async fn uninstall_plugin(
     Path(DotnetGuid(plugin_id)): Path<DotnetGuid>,
 ) -> Result<StatusCode, ApiError> {
     require_admin(&state, &auth).await?;
-    state.plugins.remove_plugin(plugin_id).await?;
+    state
+        .plugins
+        .remove_plugin(plugin_id)
+        .await
+        .map_err(refused)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -484,7 +507,7 @@ async fn uninstall_plugin_by_version(
             Ok(not_a_version(&version))
         }
         removed => {
-            removed?;
+            removed.map_err(refused)?;
             Ok(StatusCode::NO_CONTENT.into_response())
         }
     }
@@ -517,7 +540,7 @@ async fn get_plugin_image(
         return Ok(rejection);
     }
     let Some(image) = state.plugins.plugin_image(plugin_id).await? else {
-        return Err(ApiError::NotFound(format!("image for plugin {plugin_id}")));
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
     };
     let mut response = match image.source {
         // `PhysicalFile(imagePath, MimeTypes.GetMimeType(imagePath))`: the
@@ -569,7 +592,7 @@ async fn get_plugin_manifest(
 ) -> Result<Json<PluginManifest>, ApiError> {
     require_admin(&state, &auth).await?;
     let Some(d) = state.plugins.get_plugin(plugin_id).await? else {
-        return Err(ApiError::NotFound(format!("plugin {plugin_id}")));
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
     };
     // `PluginManifest` is the wire type upstream returns here, and it is the one
     // DTO in the API that is camelCase (every property carries an explicit
@@ -660,12 +683,11 @@ async fn get_packages(
 /// already agreed. Same class as the query-binding fix batch S1 landed for
 /// every `Option<Uuid>`; this field is an `Option<String>` parsed here, so that
 /// sweep did not reach it.
-fn parse_assembly_guid(raw: Option<&str>) -> Result<Option<Uuid>, ApiError> {
+fn parse_assembly_guid(raw: Option<&str>) -> Result<Option<Uuid>, ProblemDetails> {
     match raw.map(str::trim).filter(|g| !g.is_empty()) {
         Some(raw) => Ok(Some(
-            ferrofin_util::guid_extensions::parse_dotnet_guid(raw).ok_or_else(|| {
-                ApiError::BadRequest(format!("assemblyGuid `{raw}` is not a valid GUID"))
-            })?,
+            ferrofin_util::guid_extensions::parse_dotnet_guid(raw)
+                .ok_or_else(|| crate::query::invalid_value("assemblyGuid", raw))?,
         )),
         None => Ok(None),
     }
@@ -723,7 +745,7 @@ async fn get_package_info(
         .plugins
         .find_package(Some(name.as_str()), assembly_guid)
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("package {name}")))?;
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
     Ok(Json(package))
 }
 
@@ -784,27 +806,33 @@ async fn install_package(
 ) -> Result<StatusCode, ApiError> {
     require_admin(&state, &auth).await?;
     let assembly_guid = parse_assembly_guid(query.assembly_guid.as_deref())?;
-    state
-        .plugins
-        .install_package(
-            &name,
-            assembly_guid,
-            query.version.as_deref().filter(|v| !v.is_empty()),
-            query.repository_url.as_deref().filter(|r| !r.is_empty()),
-        )
-        .await?;
+    // Only a cancel stops the install, not a client that hangs up: upstream
+    // passes `InstallPackage` no request token.
+    crate::handlers::run_detached(async move {
+        state
+            .plugins
+            .install_package(
+                &name,
+                assembly_guid,
+                query.version.as_deref().filter(|v| !v.is_empty()),
+                query.repository_url.as_deref().filter(|r| !r.is_empty()),
+            )
+            .await
+            .map_err(refused)
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 /// `DELETE /Packages/Installing/{packageId}` — cancel a running install.
 ///
-/// Installs are not tracked as cancellable, so this answers `404` for every
-/// id.
+/// Answers `204` whether or not one runs. The install it cancels stages
+/// nothing, and its `POST /Packages/Installed/{name}` answers `500`.
 #[utoipa::path(
     delete,
     path = "/Packages/Installing/{packageId}",
     params(("packageId" = String, Path, description = "Package id")),
-    responses((status = 404, description = "No such active installation")),
+    responses((status = 204, description = "Installation cancelled")),
     tag = "ferrofin"
 )]
 async fn cancel_package_installation(
@@ -813,10 +841,8 @@ async fn cancel_package_installation(
     Path(DotnetGuid(package_id)): Path<DotnetGuid>,
 ) -> Result<StatusCode, ApiError> {
     require_admin(&state, &auth).await?;
-    // TODO(gl-844): track an install while its `POST /Packages/Installed/{name}`
-    // runs, cancel it here and answer `204`, as upstream's `CancelInstallation`
-    // does.
-    Err(ApiError::NotFound(format!("installation {package_id}")))
+    state.plugins.cancel_installation(package_id);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Credential-bearing request headers a guest must never see (the WIT
@@ -876,7 +902,7 @@ async fn plugin_web_request(
     request: axum::extract::Request,
 ) -> Result<Response, ApiError> {
     let Some(dispatch) = state.plugin_routes.clone() else {
-        return Err(ApiError::NotFound("no runtime plugin host".to_owned()));
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
     };
     // The caller's identity, resolved by the auth middleware — forwarded as
     // plain facts, never the token, and only when Jellyfin's default policy
@@ -946,7 +972,7 @@ async fn plugin_web_request(
         is_authenticated: auth.is_some(),
     };
     let Some(reply) = dispatch.handle(plugin_id, web_request).await? else {
-        return Err(ApiError::NotFound(format!("plugin {plugin_id}")));
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
     };
     let mut response = axum::http::Response::builder()
         .status(

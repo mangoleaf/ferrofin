@@ -2794,7 +2794,9 @@ async fn changing_password_preserves_the_requesting_session() {
                 .method("POST")
                 .uri("/Users/Password")
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"NewPw":"replacement"}"#))
+                .body(Body::from(
+                    r#"{"CurrentPw":"current","NewPw":"replacement"}"#,
+                ))
                 .unwrap(),
         )
         .await

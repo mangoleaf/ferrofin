@@ -2,8 +2,10 @@
 //! directory-writability probe the extraction paths pre-flight with — and the
 //! atomic and private (`0600` on Unix) writes Ferrofin's config, state and
 //! backup files go through, and the [`FileStamp`] a cache of a file's parsed
-//! contents is checked against. With the `tokio` feature, `read_head` reads a
-//! file's first bytes.
+//! contents is checked against, and [`link_target`], what a symbolic link in a
+//! folder's listing stands for. With the `tokio` feature, `read_head` reads a
+//! file's first bytes, and `read_cache_file` and `write_cache_file` keep a
+//! file that ages out.
 
 use std::io;
 use std::path::Path;
@@ -53,6 +55,41 @@ impl FileStamp {
             ..Self::of(meta)
         }
     }
+}
+
+/// The metadata of what the symbolic link at `path` ends at: what a listing of
+/// its folder lists it as.
+///
+/// `ManagedFileSystem.GetFileSystemMetadata` stats a link's target, so a link
+/// to a directory is a directory. A link back to a directory on its own path
+/// (by device and inode, links followed) is an error here, as a walk that
+/// descended it would nest until the kernel's `ELOOP` limit. Upstream has no
+/// such guard, so this is a deliberate divergence. Off unix there is no inode
+/// to compare, so no link is cut.
+///
+/// One stat, and for a link to a directory one more for each directory above
+/// it.
+///
+/// # Errors
+/// The link dangles, its target cannot be read, or it leads back up its path.
+pub fn link_target(path: &Path) -> io::Result<std::fs::Metadata> {
+    let target = std::fs::metadata(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if target.is_dir()
+            && path
+                .ancestors()
+                .skip(1)
+                .filter_map(|above| std::fs::metadata(above).ok())
+                .any(|above| above.dev() == target.dev() && above.ino() == target.ino())
+        {
+            return Err(io::Error::other(
+                "the link leads back to a directory on its own path",
+            ));
+        }
+    }
+    Ok(target)
 }
 
 /// Replaces a file only after its complete new contents have reached disk.
@@ -143,6 +180,17 @@ pub fn atomic_write_media(path: &Path, contents: &[u8]) -> io::Result<()> {
     atomic_replace_with_permissions(path, false, |file| file.write_all(contents))
 }
 
+/// What the name of the temporary file of an atomic write begins with.
+const UNFINISHED: &str = ".ferrofin-config-";
+
+/// Whether `path` is named as the temporary file of an atomic write of this module:
+/// on the disk of a stopped server, what one that was killed left.
+#[must_use]
+pub fn is_unfinished_write(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with(UNFINISHED))
+}
+
 fn atomic_replace_with_permissions(
     path: &Path,
     private: bool,
@@ -153,7 +201,7 @@ fn atomic_replace_with_permissions(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
-    let temporary = parent.join(format!(".ferrofin-config-{}", uuid::Uuid::new_v4()));
+    let temporary = parent.join(format!("{UNFINISHED}{}", uuid::Uuid::new_v4()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     if private {
@@ -249,10 +297,63 @@ pub async fn read_head<const N: usize>(path: &str) -> io::Result<[u8; N]> {
     Ok(head)
 }
 
+/// The contents of the cache file at `path` while it was written within
+/// `max_age` (a write time in the future counts as fresh, as C#'s negative age
+/// does). `None` for a file that is older, missing or unreadable.
+#[cfg(feature = "tokio")]
+pub async fn read_cache_file(path: &Path, max_age: std::time::Duration) -> Option<Vec<u8>> {
+    let written = tokio::fs::metadata(path).await.ok()?.modified().ok()?;
+    let age = std::time::SystemTime::now()
+        .duration_since(written)
+        .unwrap_or_default();
+    if age > max_age {
+        return None;
+    }
+    tokio::fs::read(path).await.ok()
+}
+
+/// Replaces a cache file, creating its directory when missing, as
+/// [`atomic_write_media`] does: ordinary permissions, and never half a file
+/// under its name. Runs on the blocking pool.
+///
+/// # Errors
+///
+/// Returns the error from writing the file.
+#[cfg(feature = "tokio")]
+pub async fn write_cache_file(path: &Path, contents: Vec<u8>) -> io::Result<()> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || atomic_write_media(&path, &contents)).await?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::env::temp_dir;
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn a_cache_file_is_read_until_it_ages_out() {
+        let max_age = std::time::Duration::from_mins(60);
+        let dir = temp_dir().join(format!("ferrofin-cache-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("answers").join("one.json");
+        assert_eq!(read_cache_file(&path, max_age).await, None, "missing");
+        for body in [b"first".to_vec(), b"2nd".to_vec()] {
+            write_cache_file(&path, body.clone()).await.unwrap();
+            assert_eq!(read_cache_file(&path, max_age).await, Some(body));
+        }
+        let now = std::time::SystemTime::now();
+        let second = std::time::Duration::from_secs(1);
+        for (written, read) in [(now + max_age, true), (now - max_age - second, false)] {
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(written)
+                .unwrap();
+            assert_eq!(read_cache_file(&path, max_age).await.is_some(), read);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]
@@ -276,6 +377,39 @@ mod tests {
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// gl-1828: a link is what it ends at, through other links too, unless it
+    /// dangles, points at itself, or leads back to a directory on the path it
+    /// was reached by.
+    #[cfg(unix)]
+    #[test]
+    fn a_links_target_is_what_it_ends_at_unless_it_leads_back() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("a/sub")).unwrap();
+        std::fs::create_dir(root.join("b")).unwrap();
+        std::fs::write(root.join("file"), b"xyz").unwrap();
+        let link = |target: &str, at: &str| symlink(root.join(target), root.join(at)).unwrap();
+        link("file", "a/file");
+        link("a/file", "a/twice");
+        link("b", "a/b");
+        link("a", "b/a");
+        link("a", "a/sub/up");
+        link("a/sub", "a/sub/here");
+        link("gone", "a/gone");
+        link("a/itself", "a/itself");
+
+        assert_eq!(link_target(&root.join("a/twice")).unwrap().len(), 3);
+        assert!(link_target(&root.join("a/b")).unwrap().is_dir());
+        assert!(link_target(&root.join("b/a")).unwrap().is_dir());
+        for back in ["a/sub/up", "a/sub/here", "a/b/a", "b/a/b"] {
+            assert!(link_target(&root.join(back)).is_err(), "{back}");
+        }
+        for nothing in ["a/gone", "a/itself"] {
+            assert!(link_target(&root.join(nothing)).is_err(), "{nothing}");
+        }
     }
 
     /// gl-1233: a private file is `0600` whether it is new or replaces, or

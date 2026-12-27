@@ -486,8 +486,22 @@ pub static SETTINGS: &[SettingSpec] = &[
         group: Group::Network,
         kind: whole_numbers(config::QUICK_CONNECT_PENDING_PER_IP_RANGE),
         default: "10",
-        description: "Unauthorized Quick Connect requests one client IP may hold at once.",
+        description: "Unauthorized Quick Connect requests one client IP may hold at once. An IPv6 \
+                      address counts by its /64.",
         running: |c| json!(c.quick_connect_pending_per_ip),
+        ..ROW
+    },
+    SettingSpec {
+        key: "quick_connect_pending_total",
+        env: Some("FERROFIN_QUICK_CONNECT_PENDING_TOTAL"),
+        env_read: PARSED_U32,
+        label: "Pending Quick Connect requests in total",
+        group: Group::Network,
+        kind: whole_numbers(config::QUICK_CONNECT_PENDING_TOTAL_RANGE),
+        default: "128",
+        description: "Unauthorized Quick Connect requests the server holds at once, from every \
+                      address together. Past that, the oldest is dropped.",
+        running: |c| json!(c.quick_connect_pending_total),
         ..ROW
     },
     SettingSpec {
@@ -579,9 +593,10 @@ pub static SETTINGS: &[SettingSpec] = &[
         label: "Concurrent scan probes",
         group: Group::Library,
         kind: whole_numbers(config::SCAN_PROBE_CONCURRENCY_RANGE),
-        default: "8, capped at the cores",
-        description: "ffprobe processes a library scan keeps in flight. Keep it low on a \
-                      spinning disk or a network mount.",
+        default: "the number of cores",
+        description: "Most ffprobe processes a library scan runs at once. The Parallel library \
+                      scan tasks limit applies too, and the smaller of the two wins. Lower this \
+                      for a spinning disk or a network mount.",
         running: |c| json!(c.scan_probe_concurrency),
         ..ROW
     },
@@ -2209,18 +2224,16 @@ impl SaveRequest {
                 .map_err(|err| ServiceError::backend(format!("settings save failed: {err}")))??
         };
 
-        // Read just before it is written, so a Dashboard save made while the
-        // file was staged is not written over.
+        // Edited as it is stored once the file is staged, so a Dashboard save
+        // made meanwhile is not written over.
         let mut applied_now = Vec::new();
         if !stored.is_empty() {
-            let current = self.configuration.configuration().await?;
-            let (configuration, keys) = save::configure(&current, &stored);
-            if !keys.is_empty() {
-                self.configuration
-                    .update_configuration(&configuration)
-                    .await?;
-                applied_now = keys;
-            }
+            self.configuration
+                .edit_configuration(Box::new(|configuration| {
+                    applied_now = save::configure(configuration, &stored);
+                    !applied_now.is_empty()
+                }))
+                .await?;
         }
         let saved = match staged {
             Some(staged) => tokio::task::spawn_blocking(move || staged.commit())
@@ -2272,7 +2285,7 @@ fn report(
     }
 }
 
-mod save;
+pub(crate) mod save;
 
 #[cfg(test)]
 mod tests;

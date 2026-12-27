@@ -2,6 +2,7 @@
 //!
 //! Port of `Jellyfin.MediaEncoding.Keyframes.FfProbe.FfProbeKeyframeExtractor`.
 
+use ferrofin_util::invariant_float::parse_decimal_point;
 use ferrofin_util::ticks::{TICKS_PER_MS, TICKS_PER_SECOND};
 use std::io::{BufRead, Read};
 use std::process::{Command, Stdio};
@@ -127,7 +128,7 @@ pub fn parse_stream<R: Read>(reader: R) -> KeyframeData {
             let pts_time = &rest[..second_comma];
             let flags = &rest[second_comma + 1..];
             if flags.starts_with("K_")
-                && let Ok(keyframe) = pts_time.parse::<f64>()
+                && let Some(keyframe) = parse_decimal_point::<f64>(pts_time)
             {
                 // Have to manually convert to ticks to avoid rounding errors as
                 // TimeSpan is only precise down to 1 ms when converting double.
@@ -138,11 +139,11 @@ pub fn parse_stream<R: Read>(reader: R) -> KeyframeData {
                 keyframes.push(convert_to_i64(ticks));
             }
         } else if line_type.eq_ignore_ascii_case("stream") {
-            if let Ok(stream_duration_result) = rest.parse::<f64>() {
+            if let Some(stream_duration_result) = parse_decimal_point::<f64>(rest) {
                 stream_duration = stream_duration_result;
             }
         } else if line_type.eq_ignore_ascii_case("format")
-            && let Ok(format_duration_result) = rest.parse::<f64>()
+            && let Some(format_duration_result) = parse_decimal_point::<f64>(rest)
         {
             format_duration = format_duration_result;
         }
@@ -204,10 +205,12 @@ mod tests {
 
     #[test]
     fn parse_stream_ignores_non_keyframe_and_unparseable_numbers() {
-        // Non-K_ flag packet is ignored; unparseable pts_time is ignored;
+        // Non-K_ flag packet is ignored; unparseable pts_time is ignored, and
+        // a negative one is unparseable (`NumberStyles.AllowDecimalPoint`);
         // stream/format durations parse and stream wins.
         let input = "packet,1.0,__\n\
              packet,notanumber,K_\n\
+             packet,-0.083000,K_\n\
              stream,12.5\n\
              format,99.0\n";
         let data = parse_stream(input.as_bytes());
@@ -223,6 +226,15 @@ mod tests {
         let data = parse_stream(input.as_bytes());
         // 2.0s → 2000 ms → 20_000_000 ticks.
         assert_eq!(data.total_duration, 20_000_000);
+    }
+
+    /// `NumberStyles.AllowDecimalPoint` takes no exponent, in either duration.
+    #[test]
+    fn parse_stream_refuses_a_duration_with_an_exponent() {
+        let data = parse_stream(&b"stream,1e1\nformat,2.0\n"[..]);
+        assert_eq!(data.total_duration, 20_000_000);
+        let data = parse_stream(&b"format,1e1\n"[..]);
+        assert_eq!(data.total_duration, 0);
     }
 
     #[test]

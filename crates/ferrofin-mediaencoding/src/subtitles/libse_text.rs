@@ -107,6 +107,13 @@ pub fn html_color_from_string(s: &str) -> Color {
     html_color_from_string_inner(s).unwrap_or(Color::WHITE)
 }
 
+/// `WebVttHelper.GetColorFromString`: as [`html_color_from_string`], but `None` for
+/// anything that throws.
+#[must_use]
+pub fn try_html_color_from_string(s: &str) -> Option<Color> {
+    html_color_from_string_inner(s).ok()
+}
+
 fn html_color_from_string_inner(s: &str) -> Result<Color, Throws> {
     let lower = s.to_lowercase();
     let components = |prefix_len: usize| -> Vec<String> {

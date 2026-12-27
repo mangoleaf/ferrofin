@@ -399,8 +399,9 @@ pub struct LibraryTypeOptionsDto {
 ///
 /// Port of `Jellyfin.Api.Models.LibraryDtos.LibraryOptionsResultDto`. The
 /// provider manager fills it from the registered providers, and the handler
-/// adds the registered media-segment providers. A list stays empty only when
-/// no registered provider matches, as in Jellyfin.
+/// sets the enabled media-segment providers, for a library with a video or an
+/// audio type. A list stays empty only when no registered provider matches, as
+/// in Jellyfin.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "PascalCase")]
 pub struct LibraryOptionsResultDto {

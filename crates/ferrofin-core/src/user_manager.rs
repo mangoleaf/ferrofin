@@ -3048,7 +3048,7 @@ mod tests {
         );
         assert!(
             matches!(refused[0], ServiceError::Forbidden(m)
-                if m == "there must be at least one user in the system with administrative access"),
+                if m == "There must be at least one user in the system with administrative access."),
             "{refused:?}"
         );
         assert_eq!(administrators(&mgr).await, 1);
@@ -3083,7 +3083,7 @@ mod tests {
             )
             .await;
         assert!(
-            matches!(&refused, Err(ServiceError::Forbidden(m)) if m == "administrators cannot be disabled"),
+            matches!(&refused, Err(ServiceError::Forbidden(m)) if m == "Administrators cannot be disabled."),
             "{refused:?}"
         );
         let refused = mgr
@@ -3155,7 +3155,7 @@ mod tests {
             .await;
         assert!(
             matches!(&refused, Err(ServiceError::Forbidden(m))
-                if m == "there must be at least one enabled user in the system"),
+                if m == "There must be at least one enabled user in the system."),
             "{refused:?}"
         );
         let viewer = mgr

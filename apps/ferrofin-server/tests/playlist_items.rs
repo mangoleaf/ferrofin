@@ -43,7 +43,9 @@ async fn call(
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();
-    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    // A refusal Jellyfin throws answers plain text.
+    let body = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).into_owned().into());
     (status, body)
 }
 
@@ -1092,7 +1094,7 @@ async fn an_api_key_without_a_user_cannot_create_or_look_up_a_playlist() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(body.to_string().contains("Guid can't be empty"), "{body}");
+    assert_eq!(body, "Error processing request.");
     assert_eq!(fx.playlist_count().await, 0, "no unowned playlist");
 
     let (_, me) = fx.call("GET", "/Users/Me", None).await;
@@ -1136,7 +1138,7 @@ async fn an_api_key_without_a_user_cannot_create_or_look_up_a_playlist() {
     ] {
         let (status, body) = call(&fx.router, &key, method, &path, Some(json!({}))).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {path}: {body}");
-        assert!(body.to_string().contains("Guid can't be empty"), "{body}");
+        assert_eq!(body, "Error processing request.");
     }
     // Upstream's one API-key exception: a remove skips the user lookup.
     assert_eq!(fx.stored(&id).await, ["Zulu", "Alpha"]);

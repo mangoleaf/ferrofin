@@ -1259,8 +1259,8 @@
     {
       "id": 22,
       "type": "timeseries",
-      "title": "Item refreshes served mid-scan",
-      "description": "Item refreshes (refresh, Identify \u2192 Apply) a running scan served between its own items instead of making the caller wait for the scan.",
+      "title": "Refreshes served mid-scan",
+      "description": "Item and folder refreshes (refresh, Identify \u2192 Apply) a running scan served between its own items instead of making the caller wait for the scan.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"

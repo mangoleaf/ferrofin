@@ -3,10 +3,11 @@
 //! its release 15, the one Jellyfin 12.4's plugin catalogue installs.
 //!
 //! Supplies high-quality artwork (posters, logos, clear-art, disc, banners,
-//! backgrounds, thumbs) for movies and series. fanart.tv is keyed off ids other
-//! providers already resolved:
-//! - **movies** — TMDb id (preferred) or IMDb id;
-//! - **series** — TVDb id.
+//! backgrounds, thumbs) for movies, box sets, music videos, series and seasons.
+//! fanart.tv is keyed off ids other providers already resolved:
+//! - **movies, box sets and music videos** — TMDb id (preferred; a box set's is
+//!   its collection id) or IMDb id;
+//! - **series and seasons** — the series' TVDb id.
 //!
 //! It ships on with the plugin's built-in API key; a user `personal_key`
 //! (appended as `&client_key=`) raises rate limits and unlocks fresher art.

@@ -116,6 +116,56 @@ async fn a_frame_many_times_the_read_buffer_is_still_answered() {
     );
 }
 
+/// gl-1489: the socket reads messages of at most 1 MiB, in one frame or in
+/// several, and closes on a longer one without answering it.
+#[tokio::test]
+async fn a_message_over_a_mebibyte_closes_the_socket() {
+    use tokio_tungstenite::tungstenite::protocol::frame::Frame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data, OpCode};
+
+    const LIMIT: usize = 1024 * 1024;
+    // A keep-alive of `len` bytes: the server answers every one it reads.
+    let keep_alive = |len: usize| {
+        let (head, tail) = (r#"{"MessageType":"KeepAlive","Pad":""#, r#""}"#);
+        format!("{head}{}{tail}", "p".repeat(len - head.len() - tail.len()))
+    };
+    let over = keep_alive(LIMIT + 1);
+    let (first, rest) = over.split_at(LIMIT / 2);
+    let fragment = |text: &str, kind, last| {
+        Message::Frame(Frame::message(text.to_owned(), OpCode::Data(kind), last))
+    };
+    let addr = serve(ferrofin_api::test_support::authed_fake_state()).await;
+    for (label, frames) in [
+        ("one frame", vec![Message::text(over.clone())]),
+        (
+            "two frames",
+            vec![
+                fragment(first, Data::Text, false),
+                fragment(rest, Data::Continue, true),
+            ],
+        ),
+    ] {
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/socket"))
+            .await
+            .expect("upgrade");
+        socket
+            .send(Message::text(keep_alive(LIMIT)))
+            .await
+            .expect("send a message at the limit");
+        next_text(&mut socket).await;
+
+        for frame in frames {
+            // The server may hang up before the client has written it all.
+            let _ = socket.send(frame).await;
+        }
+        let answer = socket.next().await;
+        assert!(
+            !matches!(answer, Some(Ok(Message::Text(_)))),
+            "{label}: a message over the limit was answered"
+        );
+    }
+}
+
 /// The socket authenticates through the same `AuthService` as every HTTP
 /// request (C# `WebSocketManager.WebSocketRequestHandler`), so whether an
 /// Emby-era credential counts is `EnableLegacyAuthorization`'s call, not the

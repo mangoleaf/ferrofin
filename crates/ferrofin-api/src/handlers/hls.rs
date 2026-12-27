@@ -33,19 +33,22 @@
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{FromRequestParts, Path, RawQuery, Request, State};
+use axum::extract::{FromRequestParts, RawQuery, Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::Response;
 use axum::routing::{delete, get};
+use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::media_encoding::{HlsStreamRequest, ServedFile};
+use ferrofin_util::invariant_float;
 use uuid::Uuid;
 
 use crate::auth::RequireAuth;
-use crate::error::ApiError;
+use crate::error::{ApiError, ProblemStatus};
 use crate::extract::{
-    DotnetGuid, Query, RequiredRouteString, RouteParameter, StreamPattern, blank_route_values,
-    pattern_complaint, route_container_complaint, validation_failure,
+    DotnetGuid, Path, ProblemDetails, Query, RequiredRouteString, RouteParameter, StreamPattern,
+    blank_route_values, pattern_complaint, route_container_complaint, validation_failure,
 };
+use crate::handlers::query_parse::parse_dotnet_int;
 use crate::handlers::streaming::{opened_file_response, require_streamable_item};
 use crate::state::AppState;
 
@@ -158,6 +161,9 @@ fn optional_encoding_context<'de, D: serde::Deserializer<'de>>(
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct HlsQuery {
+    /// The legacy `;`-separated options ([`apply_params`]).
+    #[serde(default)]
+    params: Option<String>,
     /// The pinned media source id, if any.
     #[serde(default)]
     media_source_id: Option<String>,
@@ -266,6 +272,23 @@ struct HlsQuery {
     /// Whether `-c:a copy` is permitted.
     #[serde(default)]
     allow_audio_stream_copy: Option<bool>,
+    /// Whether an audio stream that fits the request may be copied
+    /// (`enableAutoStreamCopy`, default `true`).
+    #[serde(default)]
+    enable_auto_stream_copy: Option<bool>,
+    /// Whether an H.264 video that is not in AVC form is re-encoded.
+    #[serde(default)]
+    require_avc: Option<bool>,
+    /// Whether an anamorphic video is re-encoded.
+    #[serde(default)]
+    require_non_anamorphic: Option<bool>,
+    /// Whether a progressive video keeps the source's timestamps.
+    #[serde(default)]
+    copy_timestamps: Option<bool>,
+    /// Whether a progressive MPEG-TS video is written with M2TS packets
+    /// (`enableMpegtsM2TsMode`).
+    #[serde(default, rename = "enableMpegtsM2TsMode")]
+    enable_mpegts_m2ts_mode: Option<bool>,
     /// Whether the audio may be encoded VBR (`enableAudioVbrEncoding`).
     #[serde(default)]
     enable_audio_vbr_encoding: Option<bool>,
@@ -422,6 +445,7 @@ fn build_request(
     #[allow(clippy::needless_update, reason = "room for the growing request DTO")]
     HlsStreamRequest {
         item_id,
+        params: query.params,
         media_source_id: query.media_source_id,
         live_stream_id: query.live_stream_id,
         play_session_id: query.play_session_id,
@@ -453,6 +477,11 @@ fn build_request(
         max_framerate: query.max_framerate,
         allow_video_stream_copy: query.allow_video_stream_copy.unwrap_or(true),
         allow_audio_stream_copy: query.allow_audio_stream_copy.unwrap_or(true),
+        enable_auto_stream_copy: query.enable_auto_stream_copy.unwrap_or(true),
+        require_avc: query.require_avc.unwrap_or(false),
+        require_non_anamorphic: query.require_non_anamorphic.unwrap_or(false),
+        copy_timestamps: query.copy_timestamps.unwrap_or(false),
+        enable_mpegts_m2ts_mode: query.enable_mpegts_m2ts_mode.unwrap_or(false),
         enable_audio_vbr_encoding: query.enable_audio_vbr_encoding.unwrap_or(true),
         is_static: query.is_static.unwrap_or(false),
         start_time_ticks: query.start_time_ticks,
@@ -496,6 +525,88 @@ fn build_audio_request(
 ) -> HlsStreamRequest {
     query.audio_bitrate = query.audio_bitrate.or(query.max_streaming_bitrate);
     build_request(item_id, query, raw_query, ctx)
+}
+
+/// Port of `StreamingHelpers.ParseParams`: puts the values of the legacy
+/// `params` key into the fields its `;`-separated positions name, over what the
+/// request's own parameters set; a blank position leaves its field alone, and
+/// an audio request ignores the video-only ones.
+///
+/// Runs after [`stream_pattern_failures`], which reads the parameters as sent,
+/// and before anything uses the request: the item and version check, the source
+/// lookup and the plan then read these values as they read the named ones. A
+/// codec, profile or level outside its [`StreamPattern`] is dropped, and a
+/// number that does not parse is a `400`.
+///
+/// Positions 0, 19, 21, 23 and 28 (the profile id, cabac, `api_key`, the item
+/// id and the tag) select nothing upstream either.
+pub(crate) fn apply_params(req: &mut HlsStreamRequest, is_audio: bool) -> Result<(), ApiError> {
+    fn number<T>(value: &str, parse: fn(&str) -> Option<T>) -> Result<Option<T>, ApiError> {
+        parse(value).map(Some).ok_or_else(|| {
+            ServiceError::invalid_input(format!("The value '{value}' is not valid for params."))
+                .into()
+        })
+    }
+    let Some(params) = req.params.take() else {
+        return Ok(());
+    };
+    let is_video = !is_audio;
+    for (position, value) in params.split(';').enumerate() {
+        if value.trim().is_empty() {
+            continue;
+        }
+        let text = || Some(value.to_owned());
+        let is_true = || value.eq_ignore_ascii_case("true");
+        let is_codec = || StreamPattern::Container.matches(value);
+        match position {
+            1 => req.device_id = text(),
+            2 => req.media_source_id = text(),
+            3 => req.is_static = is_true(),
+            4 if is_video && is_codec() => req.video_codec = text(),
+            5 if is_codec() => req.audio_codec = text(),
+            6 if is_video => req.audio_stream_index = number(value, parse_dotnet_int)?,
+            7 if is_video => req.subtitle_stream_index = number(value, parse_dotnet_int)?,
+            8 if is_video => req.video_bitrate = number(value, parse_dotnet_int)?,
+            9 => req.audio_bitrate = number(value, parse_dotnet_int)?,
+            10 => req.max_audio_channels = number(value, parse_dotnet_int)?,
+            11 if is_video => req.max_framerate = number(value, invariant_float::parse)?,
+            12 if is_video => req.max_width = number(value, parse_dotnet_int)?,
+            13 if is_video => req.max_height = number(value, parse_dotnet_int)?,
+            14 => req.start_time_ticks = number(value, parse_dotnet_int)?,
+            15 if is_video && StreamPattern::Level.matches(value) => req.level = text(),
+            16 if is_video => req.max_ref_frames = number(value, parse_dotnet_int)?,
+            17 if is_video => req.max_video_bit_depth = number(value, parse_dotnet_int)?,
+            18 if is_video && is_codec() => req.profile = text(),
+            20 => req.play_session_id = text(),
+            22 => req.live_stream_id = text(),
+            24 if is_video => req.copy_timestamps = is_true(),
+            25 if is_video => {
+                if let Some(method) = subtitle_method_name(value) {
+                    req.subtitle_method = Some(method.to_owned());
+                }
+            }
+            26 => req.transcoding_max_audio_channels = number(value, parse_dotnet_int)?,
+            27 if is_video => req.enable_subtitles_in_manifest = is_true(),
+            29 if is_video => req.require_avc = is_true(),
+            30 if is_codec() => req.subtitle_codec = text(),
+            31 if is_video => req.require_non_anamorphic = is_true(),
+            32 if is_video => req.deinterlace = is_true(),
+            // Names alone: the master playlist writes them into a URL as they are.
+            33 if value.chars().all(|c| c.is_ascii_alphanumeric() || c == ',') => {
+                req.transcode_reasons = text();
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The `SubtitleDeliveryMethod` member `value` is, by its exact name or its
+/// number, as `Enum.TryParse` reads one.
+fn subtitle_method_name(value: &str) -> Option<&'static str> {
+    const NAMES: [&str; 5] = ["Encode", "Embed", "External", "Hls", "Drop"];
+    let name = NAMES.into_iter().find(|name| *name == value.trim());
+    name.or_else(|| NAMES.get(parse_dotnet_int::<usize>(value)?).copied())
 }
 
 /// The [`pattern_complaint`]s about the `[RegularExpression]` parameters of a
@@ -786,10 +897,11 @@ async fn get_video_master_playlist(
     parts: axum::http::request::Parts,
 ) -> Result<Response, ApiError> {
     let ctx = HlsRequestContext::from_parts(&state, &auth, &parts, false);
-    let req = build_request(item_id, query, raw, ctx);
+    let mut req = build_request(item_id, query, raw, ctx);
     if let Some(rejection) = stream_pattern_failures(&req, None) {
         return Ok(rejection);
     }
+    apply_params(&mut req, false)?;
     require_query_item(&state, &auth, &parts, &req).await?;
     let playlist = state.hls.master_playlist(&req, false).await?;
     Ok(master_playlist_response(&parts.method, playlist))
@@ -805,10 +917,11 @@ async fn get_video_variant_playlist(
     parts: axum::http::request::Parts,
 ) -> Result<Response, ApiError> {
     let ctx = HlsRequestContext::from_parts(&state, &auth, &parts, false);
-    let req = build_request(item_id, query, raw, ctx);
+    let mut req = build_request(item_id, query, raw, ctx);
     if let Some(rejection) = stream_pattern_failures(&req, None) {
         return Ok(rejection);
     }
+    apply_params(&mut req, false)?;
     require_query_item(&state, &auth, &parts, &req).await?;
     let playlist = state.hls.variant_playlist(&req, false).await?;
     Ok(playlist_response(playlist))
@@ -825,10 +938,11 @@ async fn get_video_live_playlist(
 ) -> Result<Response, ApiError> {
     // `GetLiveHlsStream` defaults `EnableSubtitlesInManifest` to true.
     let ctx = HlsRequestContext::from_parts(&state, &auth, &parts, true);
-    let req = build_request(item_id, query, raw, ctx);
+    let mut req = build_request(item_id, query, raw, ctx);
     if let Some(rejection) = stream_pattern_failures(&req, req.output_container.as_deref()) {
         return Ok(rejection);
     }
+    apply_params(&mut req, false)?;
     require_query_item(&state, &auth, &parts, &req).await?;
     let playlist = state.hls.live_playlist(&req).await?;
     Ok(playlist_response(playlist))
@@ -844,10 +958,11 @@ async fn get_audio_master_playlist(
     parts: axum::http::request::Parts,
 ) -> Result<Response, ApiError> {
     let ctx = HlsRequestContext::from_parts(&state, &auth, &parts, false);
-    let req = build_audio_request(item_id, query, raw, ctx);
+    let mut req = build_audio_request(item_id, query, raw, ctx);
     if let Some(rejection) = stream_pattern_failures(&req, None) {
         return Ok(rejection);
     }
+    apply_params(&mut req, true)?;
     require_query_item(&state, &auth, &parts, &req).await?;
     let playlist = state.hls.master_playlist(&req, true).await?;
     Ok(master_playlist_response(&parts.method, playlist))
@@ -863,10 +978,11 @@ async fn get_audio_variant_playlist(
     parts: axum::http::request::Parts,
 ) -> Result<Response, ApiError> {
     let ctx = HlsRequestContext::from_parts(&state, &auth, &parts, false);
-    let req = build_audio_request(item_id, query, raw, ctx);
+    let mut req = build_audio_request(item_id, query, raw, ctx);
     if let Some(rejection) = stream_pattern_failures(&req, None) {
         return Ok(rejection);
     }
+    apply_params(&mut req, true)?;
     require_query_item(&state, &auth, &parts, &req).await?;
     let playlist = state.hls.variant_playlist(&req, true).await?;
     Ok(playlist_response(playlist))
@@ -881,7 +997,7 @@ async fn get_audio_variant_playlist(
 /// (`{index}.jpg`).
 ///
 /// [`bind_route_number`]: crate::query::bind_route_number
-pub(super) fn parse_segment_index(segment_id: &str, name: &str) -> Result<i32, ApiError> {
+pub(super) fn parse_segment_index(segment_id: &str, name: &str) -> Result<i32, ProblemDetails> {
     // The captured value is `<index>.<ext>`, or `<index>` alone; take the
     // leading integer either way.
     let head = segment_id.split('.').next().unwrap_or(segment_id);
@@ -917,10 +1033,11 @@ async fn get_video_hls_segment(
 ) -> Result<Response, ApiError> {
     let (parts, body) = request.into_parts();
     let ctx = HlsRequestContext::from_parts(&state, &auth, &parts, false);
-    let req = build_request(item_id, query, raw, ctx);
+    let mut req = build_request(item_id, query, raw, ctx);
     if let Some(rejection) = segment_pattern_failures(&req, &segment_id) {
         return Ok(rejection);
     }
+    apply_params(&mut req, false)?;
     require_query_item(&state, &auth, &parts, &req).await?;
     let index = parse_segment_index(&segment_id, "segmentId")?;
     let request = Request::from_parts(parts, body);
@@ -941,10 +1058,11 @@ async fn get_audio_hls_segment(
 ) -> Result<Response, ApiError> {
     let (parts, body) = request.into_parts();
     let ctx = HlsRequestContext::from_parts(&state, &auth, &parts, false);
-    let req = build_audio_request(item_id, query, raw, ctx);
+    let mut req = build_audio_request(item_id, query, raw, ctx);
     if let Some(rejection) = segment_pattern_failures(&req, &segment_id) {
         return Ok(rejection);
     }
+    apply_params(&mut req, true)?;
     require_query_item(&state, &auth, &parts, &req).await?;
     let index = parse_segment_index(&segment_id, "segmentId")?;
     let request = Request::from_parts(parts, body);
@@ -1033,8 +1151,21 @@ async fn get_hls_video_segment_legacy(
             false,
             Some(&kestrel_route_value(&playlist_id)),
         )
-        .await?;
+        .await
+        .map_err(|error| match error {
+            ServiceError::NotFound(_) => ApiError::NotFound("Hls segment not found.".to_owned()),
+            error => invalid_segment(error),
+        })?;
     served_file_response(file, request).await
+}
+
+/// `BadRequest("Invalid segment.")`, the three legacy actions' answer when
+/// `ValidateTranscodePath` refuses the name.
+fn invalid_segment(error: ServiceError) -> ApiError {
+    match error {
+        ServiceError::InvalidInput(_) => ApiError::BadRequest("Invalid segment.".to_owned()),
+        error => error.into(),
+    }
 }
 
 /// `GET /Videos/{itemId}/hls/{playlistId}/stream.m3u8` — the legacy video
@@ -1053,7 +1184,8 @@ async fn get_hls_playlist_legacy(
     let file = state
         .hls
         .resolve_transcode_file(&file_name, true, None)
-        .await?;
+        .await
+        .map_err(invalid_segment)?;
     served_file_response(file, request).await
 }
 
@@ -1071,7 +1203,8 @@ async fn get_hls_audio_segment_legacy(
     let file = state
         .hls
         .resolve_transcode_file(&file_name, false, None)
-        .await?;
+        .await
+        .map_err(invalid_segment)?;
     served_file_response(file, request).await
 }
 
@@ -1130,22 +1263,38 @@ async fn get_video_attachment(
 ) -> Result<Response, ApiError> {
     let index: i32 = crate::query::bind_route_number(&index, "index")?;
     // No token on a font URL: anonymous, as upstream.
-    require_streamable_item(
-        &state,
-        &auth,
-        &parts.extensions,
-        &parts.headers,
-        video_id,
-        Some(&media_source_id),
-    )
-    .await?;
+    let guard = |version| {
+        require_streamable_item(
+            &state,
+            &auth,
+            &parts.extensions,
+            &parts.headers,
+            video_id,
+            version,
+        )
+    };
+    match guard(Some(&media_source_id)).await {
+        // A hidden version answers as the extractor answers one that is not there.
+        Err(ApiError::Service(ServiceError::NotFound(_))) => {
+            guard(None).await.map_err(ApiError::with_problem)?;
+            return Err(ApiError::NotFound(format!(
+                "MediaSource {media_source_id} not found"
+            )));
+        }
+        allowed => allowed?,
+    }
     if state.library.get_item_by_id(video_id).await?.is_none() {
-        return Err(ApiError::NotFound(format!("video {video_id}")));
+        return Err(ApiError::Problem(ProblemStatus::NotFound));
     }
     let extracted = state
         .attachments
         .get_attachment(video_id, &media_source_id, index)
-        .await?;
+        .await
+        .map_err(|error| match error {
+            // `catch (ResourceNotFoundException e) { return NotFound(e.Message); }`
+            ServiceError::NotFound(reason) => ApiError::NotFound(reason),
+            error => error.into(),
+        })?;
     // A type no header can carry falls back as a missing one does. Upstream's
     // `FileStreamResult` parses it (`MediaTypeHeaderValue.Parse`) and answers
     // 500 for one it refuses (Jellyfin bug not ported).
@@ -1223,10 +1372,11 @@ mod tests {
         assert_eq!(parse_segment_index("3.ts", "segmentId").ok(), Some(3));
         assert_eq!(parse_segment_index("0x10.mp4", "segmentId").ok(), Some(16));
         assert_eq!(parse_segment_index("#2", "index").ok(), Some(2));
-        let Err(ApiError::BadRequest(message)) = parse_segment_index("x.ts", "segmentId") else {
-            panic!("a word is a 400");
-        };
-        assert_eq!(message, "The value 'x' is not valid for segmentId.");
+        let problem = parse_segment_index("x.ts", "segmentId").expect_err("a word is a 400");
+        assert_eq!(
+            problem.errors.expect("the parameter")["segmentId"],
+            ["The value 'x' is not valid."]
+        );
     }
 
     /// The ordinary stream routes bind `Container` as a scalar: the first value.

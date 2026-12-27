@@ -918,42 +918,20 @@ impl FerrofinPeopleRepository {
         if self.identity.is_none() {
             return Ok(0);
         }
-        let Some(person_type) = stored_type_name(BaseItemKind::Person) else {
-            return Ok(0);
-        };
-        let rows: Vec<PersonRepairRow> = sqlx::query_as(
-            r#"SELECT "Id", "Name", "SortName", "Path", coalesce("ForcedSortName", '')
-                   FROM "BaseItems" WHERE "Type" = ?1"#,
-        )
-        .bind(person_type)
-        .fetch_all(self.db.pool())
-        .await
-        .map_err(db_err)?;
-
-        let mut pending: Vec<PersonRepairWrite> = Vec::new();
-        for (id, name, sort_name, path, forced) in rows {
-            let Some(name) = name.as_deref().map(str::trim).filter(|n| !n.is_empty()) else {
-                continue;
-            };
-            let want_sort = person_sort_name(name);
-            let want_path = self.person_stored_path(name);
-            let new_path = want_path.filter(|_| path.is_none());
-            // `ForcedSortName` wins over the derived name — see the doc above.
-            let new_sort = forced
-                .trim()
-                .is_empty()
-                .then_some(want_sort)
-                .filter(|want| sort_name.as_deref() != Some(want.as_str()));
-            if new_sort.is_none() && new_path.is_none() {
-                continue;
-            }
-            pending.push((id, new_sort, new_path));
-        }
-        if pending.is_empty() {
+        // Almost every start finds nothing to repair, and takes no lock.
+        if self.person_repairs(self.db.pool()).await?.is_empty() {
             return Ok(0);
         }
-
-        let mut tx = self.db.writer().begin().await.map_err(db_err)?;
+        // Read again under the lock (see `Database::writer`): another server can
+        // have saved one of the rows since. A person's sort name is not romanised,
+        // so deriving it there costs next to nothing.
+        let mut tx = self
+            .db
+            .writer()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(db_err)?;
+        let pending = self.person_repairs(&mut *tx).await?;
         for (id, sort_name, path) in &pending {
             sqlx::query(
                 r#"UPDATE "BaseItems"
@@ -978,6 +956,45 @@ impl FerrofinPeopleRepository {
             }
         }
         Ok(pending.len())
+    }
+
+    /// What [`Self::repair_person_items`] has to rewrite, as `db` reads the rows now.
+    async fn person_repairs(
+        &self,
+        db: impl sqlx::SqliteExecutor<'_>,
+    ) -> Result<Vec<PersonRepairWrite>, ServiceError> {
+        let Some(person_type) = stored_type_name(BaseItemKind::Person) else {
+            return Ok(Vec::new());
+        };
+        let rows: Vec<PersonRepairRow> = sqlx::query_as(
+            r#"SELECT "Id", "Name", "SortName", "Path", coalesce("ForcedSortName", '')
+                   FROM "BaseItems" WHERE "Type" = ?1"#,
+        )
+        .bind(person_type)
+        .fetch_all(db)
+        .await
+        .map_err(db_err)?;
+
+        let mut pending: Vec<PersonRepairWrite> = Vec::new();
+        for (id, name, sort_name, path, forced) in rows {
+            let Some(name) = name.as_deref().map(str::trim).filter(|n| !n.is_empty()) else {
+                continue;
+            };
+            let want_sort = person_sort_name(name);
+            let want_path = self.person_stored_path(name);
+            let new_path = want_path.filter(|_| path.is_none());
+            // `ForcedSortName` wins over the derived name — see the doc above.
+            let new_sort = forced
+                .trim()
+                .is_empty()
+                .then_some(want_sort)
+                .filter(|want| sort_name.as_deref() != Some(want.as_str()));
+            if new_sort.is_none() && new_path.is_none() {
+                continue;
+            }
+            pending.push((id, new_sort, new_path));
+        }
+        Ok(pending)
     }
 }
 

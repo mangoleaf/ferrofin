@@ -20,7 +20,8 @@
 
 use std::collections::HashMap;
 
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, State};
+use axum::handler::Handler;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -32,19 +33,30 @@ use ferrofin_model::session::{
     BrowseRequest, ClientCapabilities, GeneralCommand, GeneralCommandType, MessageCommand,
     PlayCommand, PlayRequest, PlaystateCommand, PlaystateRequest,
 };
+use ferrofin_traits::error::ServiceError;
 use ferrofin_util::guid_extensions::parse_dotnet_guid;
 use uuid::Uuid;
 
 use crate::auth::{RequireAdmin, RequireAuth};
 use crate::error::ApiError;
 use crate::extract::{
-    DotnetGuid, JsonBody, ProblemDetails, Query, RequiredRouteString, RouteParameter,
+    DotnetGuid, JsonBody, Path, ProblemDetails, Query, RequiredRouteString, RouteParameter,
 };
 use crate::handlers::items::effective_user_id;
 use crate::handlers::query_parse::{defined_enum, parse_csv_enums_lenient, parse_csv_uuids};
 use crate::handlers::session_ctx::current_session_id;
 use crate::query::bind_route_enum;
 use crate::state::AppState;
+
+/// The largest body `POST /Sessions/Capabilities/Full` reads, in bytes; a
+/// larger one is a `413`.
+///
+/// The capabilities are kept with the session and, for good, with the device,
+/// and a `DeviceProfile` takes far more memory than its JSON (each `{}` of its
+/// `CodecProfiles` is about 128 bytes), so the 2 MiB every other JSON route
+/// reads could hold about 90 MB per copy. jellyfin-web's body is about 14 KB. A
+/// fixed constant, not a setting (owner decision, gl-1491, 2026-12-23).
+const MAX_CAPABILITIES_BODY_BYTES: usize = 256 * 1024;
 
 /// Query parameters for `GET /Sessions`.
 #[derive(Debug, Default, serde::Deserialize)]
@@ -440,9 +452,9 @@ async fn add_user_to_session(
             .as_ref()
             .is_some_and(|p| p.is_administrator)
     {
-        return Err(ApiError::Forbidden(
-            "cannot attach another user to a session".to_owned(),
-        ));
+        return Err(
+            ServiceError::Forbidden("cannot attach another user to a session".to_owned()).into(),
+        );
     }
     state
         .sessions
@@ -554,7 +566,10 @@ struct FullCapabilitiesQuery {
     post,
     path = "/Sessions/Capabilities/Full",
     request_body = ClientCapabilitiesDto,
-    responses((status = 204, description = "Capabilities updated")),
+    responses(
+        (status = 204, description = "Capabilities updated"),
+        (status = 413, description = "Body larger than 256 KiB")
+    ),
     tag = "ferrofin"
 )]
 async fn post_full_capabilities(
@@ -610,7 +625,7 @@ async fn report_viewing(
     let raw_item_id = query.item_id.as_deref().unwrap_or_default();
     let item_id = parse_dotnet_guid(raw_item_id)
         .filter(|id| !id.is_nil())
-        .ok_or_else(|| ApiError::BadRequest(format!("invalid item id {raw_item_id}")))?;
+        .ok_or_else(|| ServiceError::invalid_input(format!("invalid item id {raw_item_id}")))?;
     let session = match query.session_id {
         Some(id) if !id.is_empty() => id,
         _ => controlling_id.clone(),
@@ -643,7 +658,7 @@ async fn report_session_ended(
         .token
         .as_ref()
         .map(Secret::expose)
-        .ok_or_else(|| ApiError::Unauthorized("no access token".to_owned()))?;
+        .ok_or(ApiError::Unauthenticated("no access token"))?;
     state.sessions.logout(token).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -739,7 +754,10 @@ pub fn register(router: Router<AppState>) -> Router<AppState> {
             post(add_user_to_session).delete(remove_user_from_session),
         )
         .route("/Sessions/Capabilities", post(post_capabilities))
-        .route("/Sessions/Capabilities/Full", post(post_full_capabilities))
+        .route(
+            "/Sessions/Capabilities/Full",
+            post(post_full_capabilities.layer(DefaultBodyLimit::max(MAX_CAPABILITIES_BODY_BYTES))),
+        )
         .route("/Sessions/Viewing", post(report_viewing))
         .route("/Sessions/Logout", post(report_session_ended))
         .route("/Auth/Providers", get(get_auth_providers))

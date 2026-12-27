@@ -17,29 +17,42 @@
 //! `404`.
 
 use axum::Router;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::javascript_injector::WebAsset;
 
 use crate::auth::RequireAuth;
-use crate::error::ApiError;
+use crate::error::{ApiError, ProblemStatus};
+use crate::extract::Path;
 use crate::state::AppState;
 
-/// The asset at `path` below `/JavaScriptInjector/`, or the `404` of a name
-/// off the allowlist, a disabled plugin or a server without the extension.
+/// The refusal of a disabled plugin or a server without the extension: no
+/// controller, so no route.
+const NOT_AVAILABLE: ApiError = ApiError::NoRoute("JavaScript Injector is not available");
+
+/// The settings page's stylesheet, below `/JavaScriptInjector/`.
+const STYLESHEET: &str = "Configuration/configPage.css";
+
+/// The asset at `path` below `/JavaScriptInjector/`, or the controller's
+/// `NotFound()` for a name off the allowlist.
 async fn serve(state: &AppState, path: &str) -> Result<Response, ApiError> {
-    let asset = match &state.javascript_injector {
-        Some(injector) => injector.page_asset(path).await,
-        None => None,
+    let injector = state.javascript_injector.as_ref().ok_or(NOT_AVAILABLE)?;
+    let Some(asset) = injector.page_asset(path).await else {
+        // `page_asset` has the stylesheet exactly while the plugin is enabled.
+        let enabled = injector.page_asset(STYLESHEET).await.is_some();
+        return Err(if enabled {
+            ApiError::Problem(ProblemStatus::NotFound)
+        } else {
+            NOT_AVAILABLE
+        });
     };
     let WebAsset {
         bytes,
         content_type,
         cache_control,
-    } = asset.ok_or_else(|| ServiceError::not_found("no such JavaScript Injector asset"))?;
+    } = asset;
     Ok((
         [
             (header::CONTENT_TYPE, content_type),
@@ -89,7 +102,7 @@ async fn get_vendor_asset(
     tag = "ferrofin"
 )]
 async fn get_config_page_stylesheet(State(state): State<AppState>) -> Result<Response, ApiError> {
-    serve(&state, "Configuration/configPage.css").await
+    serve(&state, STYLESHEET).await
 }
 
 /// The public or private bundle, or the `404` of a disabled plugin or a
@@ -103,8 +116,7 @@ async fn serve_bundle(
         Some(injector) => injector.script_bundle(requires_authentication).await,
         None => None,
     };
-    let bundle =
-        bundle.ok_or_else(|| ServiceError::not_found("JavaScript Injector is not available"))?;
+    let bundle = bundle.ok_or(NOT_AVAILABLE)?;
     Ok((
         [(header::CONTENT_TYPE, "application/javascript")],
         bundle.to_string(),

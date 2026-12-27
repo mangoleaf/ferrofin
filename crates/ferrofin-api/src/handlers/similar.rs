@@ -14,7 +14,7 @@
 //! to the number of rows before the projection's `IsVisible` pass. The transform is identical for every alias — only the
 //! route path differs — so one handler backs all six.
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
 use ferrofin_model::dto::BaseItemDto;
@@ -23,8 +23,8 @@ use ferrofin_traits::options::DtoOptions;
 use uuid::Uuid;
 
 use crate::auth::RequireAuth;
-use crate::error::ApiError;
-use crate::extract::{DotnetGuid, Query};
+use crate::error::{ApiError, ProblemStatus};
+use crate::extract::{DotnetGuid, Path, Query};
 use crate::handlers::items::{require_visible_item, resolve_user_opt};
 use crate::handlers::query_parse::{parse_csv_enums_lenient, parse_csv_uuids};
 use crate::state::AppState;
@@ -128,7 +128,7 @@ async fn similar_items(
         .similar_items
         .get_similar_items(seed_id, &exclude_artist_ids, user_id, &options, query.limit)
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("item {item_id}")))?;
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
     let total = i32::try_from(items.len()).unwrap_or(i32::MAX);
     let dtos = state
         .dto

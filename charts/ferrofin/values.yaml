@@ -260,7 +260,9 @@ networkPolicy:
     - Ingress
     - Egress
   ingress:
-    # -- Allow ingress from any pod/namespace. Set false to restrict to the selectors below.
+    # -- Allow ingress from any pod/namespace. Set false to restrict to the selectors below: the chart
+    # then needs podSelector or namespaceSelector (or both), and fails to render without one, even
+    # with customRules.
     allowExternal: true
     podSelector: {}
     namespaceSelector: {}

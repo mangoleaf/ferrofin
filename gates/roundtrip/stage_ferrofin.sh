@@ -14,7 +14,7 @@
 
 # ferrofin_stage: status 0 when the copy is ready for the export; 1 (with the reasons in why[]) when not.
 ferrofin_stage() {
-  local name cid=$dst/ferrofin.cid port url='' failed
+  local name cid=$dst/ferrofin.cid port url='' failed ferrofin_config=$dst/ferrofin/config
   name=$(rt_name "$RUN_ID" "$route" ferrofin)
   if [ "$kind" = native ]; then
     mkdir -p "$dst/ferrofin/data" "$dst/ferrofin-cache" || { why+=("cannot create its empty directory"); mark Ferrofin ready; return 1; }
@@ -28,6 +28,8 @@ ferrofin_stage() {
   if [ "$config_at" != - ] && ! mv "$dst/ferrofin/config" "$dst/ferrofin-config"; then
     why+=("$fixture has no config/ to run at $config_at"); mark Ferrofin ready; return 1
   fi
+  [ "$config_at" = - ] || ferrofin_config=$dst/ferrofin-config
+  adoption_no_daily_tasks "$ferrofin_config"
   MADE+=("$cid")
   if port=$(rt_start "$name" "$cid" "$TAG" "${SERVER_DIRS[@]}" -e FERROFIN_CACHE_DIR=/cache \
       -v "$dst/ferrofin-cache:/cache" -v "$dst/livetv:/livetv:ro" "${MEDIA[@]}" 2>"$dst/ferrofin-start.err"); then
