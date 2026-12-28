@@ -2,7 +2,7 @@
 
 Ferrofin ships three artifacts from this repo: the **server image**
 (`ghcr.io/mangoleaf/ferrofin`), the **Helm chart** (`oci://ghcr.io/mangoleaf/ferrofin/charts/ferrofin`)
-and **binary tarballs** attached to the GitHub Release. Image and chart are versioned
+and **binary tarballs** (plus a `.deb` and an x86_64 AppImage) attached to the GitHub Release. Image and chart are versioned
 **independently**. This is the operational checklist.
 
 **GitHub is the source of truth.** Public releases are cut by the `Release` workflow in
@@ -363,7 +363,7 @@ docker run --rm -p 8096:8096 ghcr.io/mangoleaf/ferrofin:vX.Y.Z &
 curl -s localhost:8096/System/Info/Public | jq .Version      # the server answers; prints the Jellyfin version, not vX.Y.Z
 helm pull oci://ghcr.io/mangoleaf/ferrofin/charts/ferrofin --version X.Y.Z
 gh release list --limit 3 --json tagName,isDraft           # vX.Y.Z is a draft until published
-gh release view vX.Y.Z --json assets -q '.assets[].name'    # tarballs + checksums
+gh release view vX.Y.Z --json assets -q '.assets[].name'    # tarballs, .deb, AppImage + checksums
 ```
 
 `/System/Info/Public` reports the Jellyfin release Ferrofin emulates (`JELLYFIN_API_VERSION` in

@@ -75,8 +75,8 @@ the clients that connect to it, and the server code it ports. Thank you.
   or a flag). Change them there, save to `config.toml` and restart from the same page.
 - **One binary, no runtime.** A single `ferrofin-server` executable plus ffmpeg: no .NET
   runtime, no JIT warm-up. The Docker image, for amd64 and arm64, bundles jellyfin-ffmpeg and
-  the jellyfin-web client, so `docker run` gives you the whole server. A Helm chart, a `.deb`
-  and Linux archives ship with every release, with experimental macOS and Windows builds.
+  the jellyfin-web client, so `docker run` gives you the whole server. A Helm chart, a `.deb`,
+  Linux archives and an x86_64 AppImage ship with every release, with experimental macOS and Windows builds.
 - **Plugins cannot own your server.** Jellyfin loads plugins as full-trust .NET code inside
   the server process. Ferrofin does not, and will not. Third-party plugins run as
   sandboxed WASM with no filesystem or network access of their own. This is the one place
