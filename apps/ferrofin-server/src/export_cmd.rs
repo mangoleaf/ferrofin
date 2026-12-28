@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use anyhow::Context as _;
 use ferrofin_core::config_export::{self, ConfigExport, LiveTvExport};
 use ferrofin_db::export::{
-    ContainerFile, DEBIAN, DOCKER, DatabaseEdits, EXPORTED_DATABASE, ExportSummary, LOSS_REPORT,
-    Layout, LeftOut, LibraryContainer, Preflight, SourceDirs,
+    ContainerFile, DatabaseEdits, EXPORTED_DATABASE, ExportSummary, LOSS_REPORT, Layout, LeftOut,
+    LibraryContainer, Preflight, SourceDirs,
 };
 use ferrofin_db::postgres::PostgresSettings;
 
@@ -55,10 +55,10 @@ pub enum ExportLayout {
 
 impl ExportLayout {
     /// The directories the stored paths name.
-    fn layout(self) -> &'static Layout {
+    fn layout(self) -> Layout {
         match self {
-            Self::Docker => &DOCKER,
-            Self::Debian => &DEBIAN,
+            Self::Docker => Layout::docker(),
+            Self::Debian => Layout::debian(),
         }
     }
 
@@ -96,7 +96,7 @@ const TASK_RESULTS: &str = "task_results.json";
 const SYSTEM_DOCUMENT: &str = "system.json";
 
 /// Exports `config`'s data directory into `args.out`, in the layout
-/// `args.layout` names ([`DOCKER`] by default), writes the loss report into it
+/// `args.layout` names ([`Layout::docker`] by default), writes the loss report into it
 /// ([`LOSS_REPORT`]) and prints what it wrote and the report.
 ///
 /// Before anything is written, the export refuses to run when completing it
@@ -135,7 +135,7 @@ pub async fn run(config: &Config, args: &ExportJellyfinArgs) -> anyhow::Result<(
     let build = ferrofin_health::build_version();
     let database = Database::of(config).with_context(nothing_written)?;
     let preflight = database
-        .refuse_unsafe(&dirs, layout, out, build)
+        .refuse_unsafe(&dirs, &layout, out, build)
         .await
         .with_context(nothing_written)?;
     let target = preflight.target.clone();
@@ -151,7 +151,7 @@ pub async fn run(config: &Config, args: &ExportJellyfinArgs) -> anyhow::Result<(
         .await
         .with_context(nothing_written)?;
     let written = async {
-        let summary = database.export(&dirs, layout, &partial, build).await?;
+        let summary = database.export(&dirs, &layout, &partial, build).await?;
         let libraries = library_options(config, &summary, libraries).await?;
         configuration.files.extend(libraries.files);
         configuration.not_exported.extend(libraries.not_exported);

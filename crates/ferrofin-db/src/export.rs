@@ -61,7 +61,7 @@ pub use counts::FirstStartCounts;
 pub use drop_objects::{DroppedObjects, DroppedTable};
 pub use earlier_art::ArtRelocation;
 pub use history::HistoryRewrite;
-pub use layout::{DEBIAN, DOCKER, Layout, LeftOut, SourceDirs};
+pub use layout::{Layout, LeftOut, SourceDirs};
 pub use paths::PathRewrite;
 pub use refusal::{Preflight, START_FIRST};
 pub use report::{first_start_effects, recorded_as_applied, table_note};
@@ -144,8 +144,12 @@ pub async fn refuse_unsafe(
     database: &Path,
     out: &Path,
 ) -> Result<Preflight> {
-    let (dirs, layout, database, out) =
-        (dirs.clone(), *layout, database.to_owned(), out.to_owned());
+    let (dirs, layout, database, out) = (
+        dirs.clone(),
+        layout.clone(),
+        database.to_owned(),
+        out.to_owned(),
+    );
     blocking(move || {
         let (trees, target) = refuse_unsafe_output(&dirs, &layout, &out)?;
         let real = std::fs::canonicalize(&database).map_err(failed(&database))?;
@@ -176,7 +180,7 @@ pub async fn refuse_unsafe_postgres(
     out: &Path,
     build: &str,
 ) -> Result<Preflight> {
-    let (dirs, layout, out) = (dirs.clone(), *layout, out.to_owned());
+    let (dirs, layout, out) = (dirs.clone(), layout.clone(), out.to_owned());
     let (trees, target, dirs) = blocking(move || {
         let (trees, target) = refuse_unsafe_output(&dirs, &layout, &out)?;
         Ok((trees, target, dirs))
@@ -330,7 +334,7 @@ async fn edit_staged(
 }
 
 /// Copies the stopped server's directories `dirs` into `out`, in `layout`
-/// ([`DOCKER`] or [`DEBIAN`]), with a consistent snapshot of its
+/// ([`Layout::docker`] or [`Layout::debian`]), with a consistent snapshot of its
 /// database `database` (a path under the data directory) at
 /// [`EXPORTED_DATABASE`] under `out`.
 ///
@@ -459,7 +463,7 @@ async fn export_from(
     build: &str,
 ) -> Result<ExportSummary> {
     let source = &dirs.program_data;
-    let (source_dirs, into) = (dirs.clone(), *layout);
+    let (source_dirs, into) = (dirs.clone(), layout.clone());
     let mut trees = blocking(move || source_dirs.trees(&into)).await?;
     skipped.extend(database_files(&source.join(EXPORTED_DATABASE)));
     skipped.push(source.join(LEGACY_MIGRATIONS_FILE));
@@ -506,7 +510,11 @@ async fn export_from(
     }
     let copied_trees = trees.copied.clone();
     let mut container_files = copied.containers;
-    let (to, on, stale) = (out.to_owned(), *layout, edits.stale_containers.clone());
+    let (to, on, stale) = (
+        out.to_owned(),
+        layout.clone(),
+        edits.stale_containers.clone(),
+    );
     let (companions_after, after, container_files) = blocking(move || {
         containers::empty_stale(&mut container_files, &to, &on, &stale)?;
         // Last: the snapshot wrote into one of these directories.
