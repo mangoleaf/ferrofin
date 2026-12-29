@@ -1068,8 +1068,8 @@ pub static SETTINGS: &[SettingSpec] = &[
         unit: Some(Unit::Mebibytes),
         default: "128",
         description: "SQLite only: the size the database's write-ahead log is cut back to after \
-                      many writes at once made it larger. It can grow past this while they last. \
-                      No effect on PostgreSQL.",
+                      many writes at once made it larger, and roughly the size it is held to \
+                      during them. No effect on PostgreSQL.",
         running: |c| json!(c.db_journal_size_limit_mib),
         ..ROW
     },
