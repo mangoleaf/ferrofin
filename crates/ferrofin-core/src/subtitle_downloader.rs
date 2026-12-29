@@ -582,8 +582,7 @@ mod tests {
 
     async fn harness() -> Harness {
         let temp = tempfile::tempdir().unwrap();
-        let db = ferrofin_db::Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let path = temp.path().join("Movie.mkv");
         std::fs::write(&path, b"video").unwrap();
         let video = BaseItemEntity {

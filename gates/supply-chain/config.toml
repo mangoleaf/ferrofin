@@ -870,7 +870,7 @@ criteria = "safe-to-deploy"
 [[exemptions.libredox]]
 version = "0.1.25"
 criteria = "safe-to-deploy"
-notes = "2026-12-23: new to Cargo.lock below whoami, which sqlx-postgres 0.9.1 names (gl-1512); no build compiles it, and no imported audit covers 0.1.25; lifted by an imported or Ferrofin audit of 0.1.25"
+notes = "2026-12-23: new to Cargo.lock below whoami, which sqlx-postgres 0.9.1 names (gl-1512); built only for Redox, and no imported audit covers 0.1.25; lifted by an imported or Ferrofin audit of 0.1.25"
 
 [[exemptions.libsqlite3-sys]]
 version = "0.40.0"
@@ -1006,7 +1006,7 @@ criteria = "safe-to-deploy"
 [[exemptions.objc2-system-configuration]]
 version = "0.3.2"
 criteria = "safe-to-deploy"
-notes = "2026-12-23: new to Cargo.lock below whoami, which sqlx-postgres 0.9.1 names (gl-1512); no build compiles it, and no imported audit covers 0.3.2; lifted by an imported or Ferrofin audit of 0.3.2"
+notes = "2026-12-23: new to Cargo.lock below whoami, which sqlx-postgres 0.9.1 names (gl-1512); built only for macOS since 2026-12-24 (gl-639), and no imported audit covers 0.3.2; lifted by an imported or Ferrofin audit of 0.3.2"
 
 [[exemptions.object]]
 version = "0.40.0"

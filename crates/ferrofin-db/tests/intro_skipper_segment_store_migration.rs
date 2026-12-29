@@ -15,7 +15,7 @@ async fn published_segments_seed_the_tier_and_take_jellyfins_provider_id() {
     let db = ferrofin_db::Database::connect_in_memory()
         .await
         .expect("database");
-    let pool = db.pool().clone();
+    let pool = db.sqlite_pool().expect("SQLite").clone();
     let full = sqlx::migrate!("./migrations");
     let before = Migrator {
         migrations: Cow::Owned(
@@ -114,7 +114,7 @@ async fn analyzer_actions_move_into_the_season_states() {
     let db = ferrofin_db::Database::connect_in_memory()
         .await
         .expect("database");
-    let pool = db.pool().clone();
+    let pool = db.sqlite_pool().expect("SQLite").clone();
     let full = sqlx::migrate!("./migrations");
     let before = Migrator {
         migrations: Cow::Owned(

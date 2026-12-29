@@ -1,0 +1,1 @@
+{"id": "favourite", "method": "POST", "path": "/UserFavoriteItems/{movie}", "readbacks": [{"id": "list", "path": "/favourites"}]}

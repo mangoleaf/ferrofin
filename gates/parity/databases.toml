@@ -1,0 +1,69 @@
+# Differences between Ferrofin's two databases that are accepted: `run.sh --databases` reads this file where a
+# run against Jellyfin reads ledger.toml, in the same format (gates/parity/README.md). An entry's `reason`
+# says why the difference is no fault. What is a fault gets a GitLab issue and stays in the report.
+
+version = 1
+
+# ── two servers on SQLite show these too (`--databases sqlite`) ──────────────────────────────────────────
+[[entry]]
+request = "GetBitrateTestBytes"
+path = "$"
+kind = "value"
+verified = "GET /Playback/BitrateTest"
+reason = "The body is random bytes. The status and the content type are compared."
+
+[[entry]]
+request = "GetLogFile"
+path = "$"
+kind = "value"
+verified = "GET /System/Logs/Log"
+reason = "The body is the server's own log. The status and the content type are compared."
+
+[[entry]]
+request = "GetServerLogs"
+path = "[].Name"
+kind = "value"
+verified = "GET /System/Logs"
+reason = "An ffmpeg log's name holds its job's start time and a random part."
+
+[[entry]]
+request = "GetSuggestions"
+path = "Items"
+kind = "order"
+issue = 1534
+reason = "Suggestions come in a random order."
+
+[[entry]]
+request = "GetLiveHlsStream"
+path = "$"
+kind = "value"
+issue = 1534
+reason = "The live playlist lists the segments ffmpeg has written so far. The status and the content type are compared."
+
+[[entry]]
+request = "CreateBackup"
+path = "Path"
+kind = "value"
+issue = 1534
+reason = "The archive's name holds the time each server made it."
+
+[[entry]]
+request = "playlist-create/detail"
+path = "ImageTags.Primary"
+kind = "value"
+issue = 1534
+reason = "The tag of the new playlist's cover holds the time each server drew it."
+
+[[entry]]
+request = "GetSchedulesDirectCountries"
+path = "$status"
+kind = "status"
+issue = 1534
+reason = "The answer comes from the internet, which neither server can reach here: both answer 500."
+
+[[entry]]
+request = "TmdbClientConfiguration"
+path = "$status"
+kind = "status"
+issue = 1534
+reason = "The answer comes from the internet, which neither server can reach here: both answer 500."

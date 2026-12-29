@@ -1116,6 +1116,7 @@ mod tests {
 
     use async_trait::async_trait;
     use ferrofin_db::Database;
+    use ferrofin_db::sql;
     use ferrofin_db::store::guid_to_db;
     use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
     use ferrofin_model::data::BaseItemKind;
@@ -1289,7 +1290,7 @@ mod tests {
     async fn seed_audio(db: &Database, path: &str) -> Uuid {
         let id = Uuid::new_v4();
         test_support::seed_named_item(db, id, BaseItemKind::Audio, "I Want to Live").await;
-        sqlx::query(
+        sql::query(
             r#"UPDATE "BaseItems"
                SET "Path" = ?2, "Album" = ?3, "Artists" = ?4,
                    "AlbumArtists" = ?5, "RunTimeTicks" = ?6

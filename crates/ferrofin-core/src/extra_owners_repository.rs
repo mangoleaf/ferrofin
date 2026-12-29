@@ -1,5 +1,6 @@
 //! Batched equivalent of Video/Series.GetExtraOwnerIds (Jellyfin 12.1).
 use crate::db_error::db_err;
+use ferrofin_db::sql;
 use ferrofin_db::{Database, entities::base_items::BaseItemEntity, store::guid_to_db};
 use ferrofin_traits::error::ServiceError;
 use std::collections::{HashMap, HashSet};
@@ -37,9 +38,10 @@ pub(crate) async fn get_extra_owner_ids_batch(
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
-    for chunk in ferrofin_db::padded_in_chunks(&videos) {
+    // Rows of `VALUES`: PostgreSQL gets no array.
+    for chunk in ferrofin_db::padded_in_chunks(&videos, ferrofin_db::PADDED_LIST_MAX) {
         let sql = video_owners_sql(chunk.len());
-        let mut query = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(sql));
+        let mut query = sql::query_as::<(String, String)>(sql::AssertSqlSafe(sql));
         for id in chunk {
             query = query.bind(guid_to_db(*id));
         }
@@ -63,12 +65,12 @@ pub(crate) async fn get_extra_owner_ids_batch(
         }
     }
     let keys: Vec<&str> = series_by_key.keys().copied().collect();
-    for chunk in ferrofin_db::padded_in_chunks(&keys) {
+    for chunk in ferrofin_db::padded_in_chunks(&keys, db.backend().list_max()) {
         let sql = format!(
             "SELECT PresentationUniqueKey, Id FROM BaseItems WHERE PresentationUniqueKey IN ({}) AND Type='MediaBrowser.Controller.Entities.TV.Series'",
             vec!["?"; chunk.len()].join(",")
         );
-        let mut query = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(sql));
+        let mut query = sql::query_as::<(String, String)>(sql::AssertSqlSafe(sql));
         for key in chunk {
             query = query.bind(key);
         }
@@ -120,8 +122,7 @@ mod tests {
     use ferrofin_traits::persistence::ItemPersistenceService;
 
     async fn fixture() -> (Database, crate::FerrofinItemPersistenceService) {
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let store = crate::FerrofinItemPersistenceService::new(db.clone());
         (db, store)
     }
@@ -152,7 +153,7 @@ mod tests {
             (13, 15, 3),
             (10, 16, 3),
         ] {
-            sqlx::query("INSERT INTO LinkedChildren (ParentId, ChildId, ChildType, SortOrder) VALUES (?,?,?,?)")
+            sql::query("INSERT INTO LinkedChildren (ParentId, ChildId, ChildType, SortOrder) VALUES (?,?,?,?)")
                 .bind(guid_to_db(Uuid::from_u128(parent))).bind(guid_to_db(Uuid::from_u128(child))).bind(kind)
                 .bind(i64::try_from(child).unwrap())
                 .execute(db.pool()).await.unwrap();
@@ -167,7 +168,7 @@ mod tests {
             );
         }
         // A primary pointer by itself doesn't invent a forward version link.
-        sqlx::query("DELETE FROM LinkedChildren WHERE ChildType=3")
+        sql::query("DELETE FROM LinkedChildren WHERE ChildType=3")
             .execute(db.pool())
             .await
             .unwrap();
@@ -197,7 +198,7 @@ mod tests {
             item(22, "MediaBrowser.Controller.Entities.TV.Season"),
         ];
         store.save_items(&rows).await.unwrap();
-        sqlx::query("UPDATE BaseItems SET PresentationUniqueKey='same' WHERE Id IN (?,?,?)")
+        sql::query("UPDATE BaseItems SET PresentationUniqueKey='same' WHERE Id IN (?,?,?)")
             .bind(&rows[0].id)
             .bind(&rows[1].id)
             .bind(&rows[2].id)
@@ -220,7 +221,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_large_and_missing_inputs_and_query_plan() {
+    async fn empty_large_and_missing_inputs() {
         let (db, store) = fixture().await;
         assert!(
             get_extra_owner_ids_batch(&db, &[], &[])
@@ -235,9 +236,24 @@ mod tests {
         let got = get_extra_owner_ids_batch(&db, &rows, &[]).await.unwrap();
         assert_eq!(got.len(), rows.len());
         assert!(got.iter().all(|(id, owners)| owners == &vec![*id]));
+        let missing = item(2000, "MediaBrowser.Controller.Entities.Video");
+        assert_eq!(
+            get_extra_owner_ids_batch(&db, &[missing], &[])
+                .await
+                .unwrap()[&Uuid::from_u128(2000)],
+            vec![Uuid::from_u128(2000)]
+        );
+        db.pool().close().await;
+        assert!(get_extra_owner_ids_batch(&db, &rows, &[]).await.is_err());
+    }
+
+    /// Query plan (SQLite only): no table is read whole.
+    #[tokio::test]
+    async fn video_owners_are_found_by_index_seeks() {
+        let (db, _store) = fixture().await;
         let sql = format!("EXPLAIN QUERY PLAN {}", video_owners_sql(1));
-        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(&rows[0].id)
+        let plan: Vec<(i64, i64, i64, String)> = sql::query_as(sql::AssertSqlSafe(sql))
+            .bind(guid_to_db(Uuid::from_u128(100)))
             .fetch_all(db.pool())
             .await
             .unwrap();
@@ -248,14 +264,5 @@ mod tests {
                 || line.contains("SCAN v")),
             "{plan:?}"
         );
-        let missing = item(2000, "MediaBrowser.Controller.Entities.Video");
-        assert_eq!(
-            get_extra_owner_ids_batch(&db, &[missing], &[])
-                .await
-                .unwrap()[&Uuid::from_u128(2000)],
-            vec![Uuid::from_u128(2000)]
-        );
-        db.pool().close().await;
-        assert!(get_extra_owner_ids_batch(&db, &rows, &[]).await.is_err());
     }
 }

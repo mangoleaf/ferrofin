@@ -214,13 +214,18 @@ Wired and working, with a documented limitation or lighter verification:
   synthetic libraries before every release ([round-trip gate](../gates/roundtrip/README.md)).
   The export writes the docker layout only, for Jellyfin 12.4 only; its other limits, and
   what is not tested, are in [Export to Jellyfin](EXPORT.md).
+- **PostgreSQL instead of SQLite** — Ferrofin's own, with no Jellyfin counterpart: the server runs on
+  a PostgreSQL 17 (or later) server you provide, `ferrofin-server database copy` moves the database there
+  and back, and the dashboard's backups restore on either. One running Ferrofin per database. SQLite stays
+  the default ([`POSTGRESQL.md`](POSTGRESQL.md)).
 - **Ferrofin settings page** — Ferrofin's own, with no Jellyfin counterpart, so checked in
   jellyfin-web only. Dashboard → Plugins → **Ferrofin Settings** → Settings, or the dashboard menu's
-  Ferrofin Settings entry, lists every Ferrofin setting in nine tabs in a pane on the left, with a
+  Ferrofin Settings entry, lists every Ferrofin setting in ten tabs in a pane on the left, with a
   search across them, grouped by tab, and filters for changed settings and read-only ones. Each has
   a readable name with its key, variable, flag and default below, what sets it (`config.toml`,
   the Networking page, environment variable or flag), and, for each one the page may not change,
-  its value with a lock, why and where it is changed instead. Secrets are shown to administrators, marked as secrets. The
+  its value with a lock, why and where it is changed instead. Secrets are shown to administrators, marked as secrets,
+  but for the database password, which only says that it is set. The
   rest are edited there, each on one line with its default shown while unset: Save writes the
   changes of every tab to `config.toml`, a refused value shows the server's message next to it,
   Reset to default removes the key, and Restart now applies them, all but the few that need a full
@@ -377,6 +382,13 @@ Wired and working, with a documented limitation or lighter verification:
   `<name>.xml` sidecar it writes beside a playlist file hides the file's entries and the
   playlist stays empty; Ferrofin always reads the entries and neither
   reads nor writes that sidecar.
+- **A playlist's file may name tracks the server does not have yet** (a library added later, a
+  file copied in after the playlist). Ferrofin remembers such an entry: it stays in the
+  `playlist.xml` Ferrofin writes, and a scan of the playlist's library adds it, at its place in
+  the file, once the track is stored. Members removed or moved by hand stay removed or moved,
+  and a playlist whose metadata is locked is left as it is. Jellyfin drops the entry when it reads
+  the file, and from a `playlist.xml` it writes back. For a playlist an earlier Ferrofin version
+  read, this starts when its file changes or the playlist gets a full refresh.
 - **A playlist folder's `playlist.xml`** is read as Jellyfin reads it, when it changes or on a
   full refresh: its title, overview, lock, locked fields, genres, studios, tags, dates and
   ratings, its media type, its shares (who may see and edit the playlist) and, for a folder in
@@ -389,6 +401,10 @@ Wired and working, with a documented limitation or lighter verification:
   The first start of a version with this writes the file of every playlist in `{data}/playlists`
   from the database, so a file Jellyfin wrote before the database was adopted cannot bring back
   a share, name or lock changed in Ferrofin since.
+  A file that a failed write or a killed server left older than the database is written again by
+  the next refresh, scan or start, not read, as is a box set's `collection.xml`; an edit made in
+  such a file by hand meanwhile is written over. That holds where Ferrofin may write the file: in
+  a library that does not opt in, an old file stays and is read.
   A collection made in Ferrofin gets
   Jellyfin's `{data}/collections/<name> [boxset]` folder (ones made before 1.4.0 get it, and the
   id it derives, at the first boot of 1.5.2 or later), and its membership lives in the

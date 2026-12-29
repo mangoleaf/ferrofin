@@ -50,7 +50,7 @@ use ferrofin_traits::server_settings::ServerSettingsManager;
 use serde_json::{Value, json};
 use tracing::Instrument as _;
 
-use crate::config::{self, Cli, Config, Env, LogFormat};
+use crate::config::{self, Cli, Config, DatabaseBackend, Env, LogFormat};
 
 /// The kind of value a setting holds, with an integer's bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,8 +196,9 @@ pub struct SettingSpec {
     /// Where its value is stored.
     pub store: SettingStore,
     /// The value in use, secrets included (owner decision D3: admins see
-    /// them, as on Jellyfin's plugin pages). `null` when unset and the
-    /// default applies.
+    /// them, as on Jellyfin's plugin pages), but for the database password
+    /// and its file ([`set_not_shown`]). `null` when unset and the default
+    /// applies.
     pub running: fn(&Config) -> Value,
     /// The value the Networking page saved in the network configuration a
     /// server lifetime started with, which outranks `config.toml` but not a
@@ -222,6 +223,22 @@ const NO_EXECUTABLE_FROM_THE_WEB: &str = "The web may not choose an executable t
 
 /// The note of the settings read only when the database is created.
 const FIRST_BOOT_ONLY: &str = "Only used when the database is created.";
+
+/// The note of the `[database]` rows.
+const DATABASE_FROM_THE_HOST: &str = "Set where the server is started: in the [database] section \
+                                      of config.toml, by its variable or by its flag if it has \
+                                      one. The web may not move the server to another database.";
+
+/// The value reported for a database password or its file when it is set:
+/// neither is ever given (D26 of the PostgreSQL milestone), so one that
+/// changed in `config.toml` does not show as saved.
+fn set_not_shown(is_set: bool) -> Value {
+    if is_set {
+        json!("set, not shown")
+    } else {
+        Value::Null
+    }
+}
 
 /// The note of the trickplay rows stored in the server configuration.
 const TRICKPLAY_CHANGE: &str = "A change takes full effect after the next Generate Trickplay \
@@ -1042,6 +1059,51 @@ pub static SETTINGS: &[SettingSpec] = &[
         ..ROW
     },
     SettingSpec {
+        key: "db_journal_size_limit_mib",
+        env: Some("FERROFIN_DB_JOURNAL_SIZE_LIMIT_MIB"),
+        env_read: PARSED_U32,
+        label: "Write-ahead log size",
+        group: Group::Performance,
+        kind: whole_numbers(config::DB_JOURNAL_SIZE_LIMIT_MIB_RANGE),
+        unit: Some(Unit::Mebibytes),
+        default: "128",
+        description: "SQLite only: the size the database's write-ahead log is cut back to after \
+                      many writes at once made it larger. It can grow past this while they last. \
+                      No effect on PostgreSQL.",
+        running: |c| json!(c.db_journal_size_limit_mib),
+        ..ROW
+    },
+    SettingSpec {
+        key: "db_busy_timeout_secs",
+        env: Some("FERROFIN_DB_BUSY_TIMEOUT_SECS"),
+        env_read: PARSED_U32,
+        label: "Database lock wait",
+        group: Group::Performance,
+        kind: whole_numbers(config::DB_BUSY_TIMEOUT_SECS_RANGE),
+        unit: Some(Unit::Seconds),
+        default: "30",
+        description: "SQLite only: how long a request waits while another program, or the \
+                      server's own maintenance, has the database locked, before it fails. No \
+                      effect on PostgreSQL.",
+        running: |c| json!(c.db_busy_timeout_secs),
+        ..ROW
+    },
+    SettingSpec {
+        key: "db_statistics_after_items",
+        env: Some("FERROFIN_DB_STATISTICS_AFTER_ITEMS"),
+        env_read: PARSED_U32,
+        label: "New items before statistics",
+        group: Group::Performance,
+        kind: whole_numbers(config::DB_STATISTICS_AFTER_ITEMS_RANGE),
+        unit: Some(Unit::Items),
+        default: "500",
+        description: "PostgreSQL only: once a library scan has added this many items to a \
+                      library, PostgreSQL gathers statistics about all of Ferrofin's data, so that \
+                      lists, item pages and home rows open quickly. No effect on SQLite.",
+        running: |c| json!(c.db_statistics_after_items),
+        ..ROW
+    },
+    SettingSpec {
         key: "item_values_write_chunk",
         env: Some("FERROFIN_ITEM_VALUES_WRITE_CHUNK"),
         env_read: PARSED_U32,
@@ -1612,7 +1674,159 @@ pub static SETTINGS: &[SettingSpec] = &[
         running: |c| json!(c.disable_extensions),
         ..ROW
     },
+    // ---- Database ----------------------------------------------------------
+    SettingSpec {
+        key: "database.backend",
+        env: Some("FERROFIN_DATABASE_BACKEND"),
+        flag: Some("--database-backend"),
+        label: "Database backend",
+        kind: SettingKind::Choice,
+        default: "sqlite",
+        description: "The database the server runs on.",
+        options: &[
+            SettingOption {
+                value: "sqlite",
+                label: "SQLite",
+                note: "A file in the data directory",
+            },
+            SettingOption {
+                value: "postgres",
+                label: "PostgreSQL",
+                note: "A server of its own, version 17 or later",
+            },
+        ],
+        running: |c| {
+            json!(match c.database.backend {
+                DatabaseBackend::Sqlite => "sqlite",
+                DatabaseBackend::Postgres => "postgres",
+            })
+        },
+        ..DATABASE_ROW
+    },
+    SettingSpec {
+        key: "database.host",
+        env: Some("FERROFIN_DATABASE_HOST"),
+        flag: Some("--database-host"),
+        label: "PostgreSQL host",
+        default: "none",
+        description: "Host name or address of the PostgreSQL server; required for PostgreSQL.",
+        running: |c| json!(c.database.host),
+        ..DATABASE_ROW
+    },
+    SettingSpec {
+        key: "database.port",
+        env: Some("FERROFIN_DATABASE_PORT"),
+        env_read: EnvRead::Parsed(parses::<u16>),
+        flag: Some("--database-port"),
+        label: "PostgreSQL port",
+        kind: SettingKind::Integer {
+            min: 1,
+            max: 65_535,
+        },
+        default: "5432",
+        description: "Port of the PostgreSQL server.",
+        running: |c| json!(c.database.port),
+        ..DATABASE_ROW
+    },
+    SettingSpec {
+        key: "database.user",
+        env: Some("FERROFIN_DATABASE_USER"),
+        flag: Some("--database-user"),
+        label: "PostgreSQL user",
+        default: "none",
+        description: "The PostgreSQL user the server connects as; required for PostgreSQL.",
+        running: |c| json!(c.database.user),
+        ..DATABASE_ROW
+    },
+    SettingSpec {
+        key: "database.name",
+        env: Some("FERROFIN_DATABASE_NAME"),
+        flag: Some("--database-name"),
+        label: "PostgreSQL database name",
+        default: "none",
+        description: "Name of the database on the PostgreSQL server; required for PostgreSQL.",
+        running: |c| json!(c.database.name),
+        ..DATABASE_ROW
+    },
+    SettingSpec {
+        key: "database.password",
+        env: Some("FERROFIN_DATABASE_PASSWORD"),
+        label: "PostgreSQL password",
+        kind: SettingKind::Secret,
+        default: "none",
+        description: "The PostgreSQL user's password. It has no flag and is never shown.",
+        running: |c| set_not_shown(c.database.password.is_some()),
+        ..DATABASE_ROW
+    },
+    SettingSpec {
+        key: "database.password_file",
+        env: Some("FERROFIN_DATABASE_PASSWORD_FILE"),
+        label: "PostgreSQL password file",
+        kind: SettingKind::Path,
+        default: "none",
+        description: "File that holds the password instead. It has no flag and is never shown.",
+        running: |c| set_not_shown(c.database.password_file.is_some()),
+        ..DATABASE_ROW
+    },
+    SettingSpec {
+        key: "database.ssl_mode",
+        env: Some("FERROFIN_DATABASE_SSL_MODE"),
+        flag: Some("--database-ssl-mode"),
+        label: "PostgreSQL TLS",
+        kind: SettingKind::Choice,
+        default: "prefer",
+        description: "How the connection to the PostgreSQL server uses TLS.",
+        options: &[
+            SettingOption {
+                value: "disable",
+                label: "Disable",
+                note: "Never TLS",
+            },
+            SettingOption {
+                value: "prefer",
+                label: "Prefer",
+                note: "TLS when the server offers it, else none",
+            },
+            SettingOption {
+                value: "require",
+                label: "Require",
+                note: "Always TLS; with a root certificate, as Verify CA",
+            },
+            SettingOption {
+                value: "verify-ca",
+                label: "Verify CA",
+                note: "Always TLS, with a certificate a trusted authority signed",
+            },
+            SettingOption {
+                value: "verify-full",
+                label: "Verify full",
+                note: "As Verify CA, and the certificate names the host",
+            },
+        ],
+        running: |c| json!(c.database.ssl_mode),
+        ..DATABASE_ROW
+    },
+    SettingSpec {
+        key: "database.ssl_root_cert",
+        env: Some("FERROFIN_DATABASE_SSL_ROOT_CERT"),
+        flag: Some("--database-ssl-root-cert"),
+        label: "PostgreSQL root certificate",
+        kind: SettingKind::Path,
+        default: "none",
+        description: "Certificate authority to trust for the PostgreSQL server, besides the system's.",
+        running: |c| json!(c.database.ssl_root_cert),
+        ..DATABASE_ROW
+    },
 ];
+
+/// What every `[database]` row starts from: read-only (D26 of the PostgreSQL
+/// milestone), on the Database tab, a blank variable unset.
+const DATABASE_ROW: SettingSpec = SettingSpec {
+    env_read: EnvRead::NonBlank,
+    group: Group::Database,
+    access: SettingAccess::ReadOnly(DATABASE_FROM_THE_HOST),
+    ..ROW
+};
 
 /// A provider request limit's kind: the seconds the loader clamps it to.
 // The bounds are a few hundred seconds, and `i64::try_from` is not const.
@@ -1707,6 +1921,13 @@ fn flag_set(cli: &Cli, key: &str) -> bool {
         "port" => cli.port.is_some(),
         "published_url" => cli.published_url.is_some(),
         "ffmpeg_path" => cli.ffmpeg_path.is_some(),
+        "database.backend" => cli.database.backend.is_some(),
+        "database.host" => cli.database.host.is_some(),
+        "database.port" => cli.database.port.is_some(),
+        "database.user" => cli.database.user.is_some(),
+        "database.name" => cli.database.name.is_some(),
+        "database.ssl_mode" => cli.database.ssl_mode.is_some(),
+        "database.ssl_root_cert" => cli.database.ssl_root_cert.is_some(),
         _ => false,
     }
 }
@@ -1744,7 +1965,7 @@ fn file_may_set(spec: &SettingSpec, cli: &Cli, env: &dyn Env) -> bool {
 }
 
 /// Where `spec`'s value in use comes from: its flag, else its variable, else
-/// `config.toml` (whose top-level keys are `file_keys`), else the default.
+/// `config.toml` (whose keys are `file_keys`), else the default.
 fn source(spec: &SettingSpec, cli: &Cli, env: &dyn Env, file_keys: &[String]) -> Source {
     if flag_set(cli, spec.key) {
         Source::Flag

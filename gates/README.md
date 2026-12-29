@@ -7,9 +7,9 @@ own README defines its numbers:
 |---|---|---|
 | [`verify/`](verify/README.md) | Does a library scan reprocess only what changed? | the image; `ffmpeg` for the scratch clips |
 | [`adoption/`](adoption/README.md) | Does every supported Jellyfin database adopt, intact? | the synthetic fixtures (`adoption/build-fixtures.sh`) |
-| [`parity/`](parity/README.md) | Do Jellyfin and Ferrofin answer jellyfin-web's requests alike? | the benchmark corpus, prepared for Jellyfin |
-| [`bench/`](bench/README.md) | How fast, and how much memory, against Jellyfin or the previous release? | the benchmark corpus; idle cores |
-| [`roundtrip/`](roundtrip/README.md) | Does the latest Jellyfin start on what Ferrofin leaves, with what the user did? | the adoption fixtures; the Jellyfin image `UPSTREAM_TAG` names |
+| [`parity/`](parity/README.md) | Do Jellyfin and Ferrofin answer jellyfin-web's requests alike? With `--databases`: does Ferrofin answer alike on SQLite and PostgreSQL? | the benchmark corpus, prepared for Jellyfin |
+| [`bench/`](bench/README.md) | How fast, and how much memory, against Jellyfin or the previous release? With `--servers ferrofin,ferrofin-postgres`: on PostgreSQL beside SQLite? | the benchmark corpus; idle cores |
+| [`roundtrip/`](roundtrip/README.md) | Does the latest Jellyfin start on what Ferrofin leaves, with what the user did? | the adoption fixtures; the Jellyfin image `UPSTREAM_TAG` names; the PostgreSQL image it pins |
 
 Two gates also run per change. Adoption runs for any change to the migration chain, the adoption gate or the boot
 repairs; the round trip for any change to the export command, the configuration writers, the history table, the
@@ -84,11 +84,11 @@ The root [`Makefile`](../Makefile) offers the same as targets: `make run-gates` 
 `make run-verify`, `make run-adoption`, `make run-roundtrip`, `make run-parity` or `make run-bench` for one, with `IMAGE=`,
 `PREVIOUS=` and `RELEASE=` passed through from the command line (`make run-gates IMAGE=ferrofin:v1.4.0-rc
 PREVIOUS=ghcr.io/mangoleaf/ferrofin:v1.3.2`); a bare `make` only lists them. `make test-gates-offline`
-runs the gates' own tests, which need no docker, server or fixtures, as CI's shell-tests job does:
-shellcheck, the bats tests and every gate's Python tests. They need `bats`, `shellcheck`, `sqlite3`,
-`jq`, `curl` and Python 3.11 or newer with Pillow, PyICU and PyYAML (on Debian or Ubuntu:
-`bats shellcheck sqlite3 jq curl python3-pil python3-icu python3-yaml`). There is no `make test`: it
-would read as the cargo tests.
+runs the gates' own tests, which need no docker, server or fixtures: shellcheck, the bats tests and
+every gate's Python tests. They need `bats`, `shellcheck`, `sqlite3`, `jq`, `curl` and Python 3.11 or
+newer with Pillow, PyICU and PyYAML (on Debian or Ubuntu: `bats shellcheck sqlite3 jq curl python3-pil
+python3-icu python3-yaml`). GitHub's CI runs them in two jobs, shell-tests and shell-tests-roundtrip.
+There is no `make test`: it would read as the cargo tests.
 
 ## The session report
 

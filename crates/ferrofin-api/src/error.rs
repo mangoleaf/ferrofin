@@ -20,7 +20,8 @@
 //!
 //! A message in the JSON-string variants reaches the client: keep it free of
 //! internals. The text of a [`ServiceError`] never does, but for a `503`'s,
-//! which says what is full or shutting down.
+//! which says what is full or shutting down. A text that is too long for one of
+//! PostgreSQL's indexes is refused in words of Ferrofin's own.
 
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -206,6 +207,11 @@ impl ApiError {
             }
             Self::Service(ServiceError::Unavailable(_) | ServiceError::Busy { .. })
             | Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            // PostgreSQL's limit on a text of the request or one made from it; a
+            // scan leaves such a text out (`ferrofin_providers::long_text`).
+            Self::Service(ServiceError::Db(err)) if err.is_too_long_for_an_index() => {
+                StatusCode::BAD_REQUEST
+            }
             Self::NotImplemented => StatusCode::NOT_IMPLEMENTED,
             Self::Problem(p) => p.status(),
             // `Db`/`Backend` (and any future non-exhaustive variant) are internal
@@ -313,6 +319,11 @@ impl ApiError {
             | Self::Conflict(text)
             | Self::Forbidden(text)
             | Self::ServiceUnavailable(text) => message(status, &text),
+            // Ferrofin's own refusal, so it says why. The error's text, with the
+            // index and the item's file, is for the log.
+            Self::Service(ServiceError::Db(err)) if err.is_too_long_for_an_index() => {
+                message(status, "a text is too long for the database to store")
+            }
             Self::NotImplemented => message(status, "not implemented"),
             Self::Service(_) => {
                 (status, [(header::CONTENT_TYPE, "text/plain")], ERROR_BODY).into_response()

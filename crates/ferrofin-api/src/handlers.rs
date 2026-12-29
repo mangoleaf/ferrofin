@@ -79,10 +79,11 @@ pub(crate) async fn run_item_refresh(state: &AppState, item_id: Uuid) -> Result<
 /// Runs work a handler awaits on a task of its own, so a client that hangs up
 /// does not stop it: upstream passes `CancellationToken.None`, or no token,
 /// and never reads `RequestAborted`. The task keeps the request's span (the
-/// request awaits it, LOGGING.md §4) and its culture, which a spawned task
-/// does not inherit (.NET's `ExecutionContext` flows it). Once the client has
-/// gone, no answer carries the work's error, so the task logs it as the
-/// error boundary would have (LOGGING.md §2).
+/// request awaits it, LOGGING.md §4), its culture, which a spawned task
+/// does not inherit (.NET's `ExecutionContext` flows it), and the clock of the
+/// time it uses the database. Once the client has gone, no answer carries the
+/// work's error, so the task logs it as the error boundary would have
+/// (LOGGING.md §2).
 pub(crate) async fn run_detached<T, E>(
     work: impl std::future::Future<Output = Result<T, E>> + Send + 'static,
 ) -> Result<T, ApiError>
@@ -92,14 +93,15 @@ where
 {
     let (answer, answered) = tokio::sync::oneshot::channel();
     let culture = ferrofin_util::current_culture::capture();
+    let work = ferrofin_util::current_culture::scope(culture, async move {
+        if let Err(Err(error)) = answer.send(work.await.map_err(Into::into)) {
+            // The client has gone: building its answer logs a 5xx once, as
+            // the error boundary does for a client still connected.
+            drop(axum::response::IntoResponse::into_response(error));
+        }
+    });
     tokio::spawn(tracing::Instrument::in_current_span(
-        ferrofin_util::current_culture::scope(culture, async move {
-            if let Err(Err(error)) = answer.send(work.await.map_err(Into::into)) {
-                // The client has gone: building its answer logs a 5xx once, as
-                // the error boundary does for a client still connected.
-                drop(axum::response::IntoResponse::into_response(error));
-            }
-        }),
+        ferrofin_db::request_time::inherited(work),
     ));
     // No answer: the work panicked, which the panic hook logged (LOGGING.md §7),
     // or the shutdown dropped it.
@@ -1207,6 +1209,8 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              upstream has no such answers.",
             "A refusal that is Ferrofin's own, or whose status Ferrofin keeps where upstream \
              fails otherwise (the operation rows name them), has the body its kind has here.",
+            "On PostgreSQL a text too long for an index is a 400 that says so as a JSON string, \
+             and for an edited item names the fields; upstream's SQLite stores any length.",
             "A library renamed to a name in use answers \"The media library already exists at \
              {name}.\"; upstream's Conflict writes the library folder's path on the server.",
             "GET /LiveTv/Recordings/Groups/{groupId}, which Jellyfin 12 removed, answers \
@@ -2670,7 +2674,7 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    (GetAllDescendantIds) and MediaBrowser.Controller/Entities/Folder.cs \
                    (IsPlayed). And the played state of a folder's played/total counts \
                    (UnplayedItemCount, PlayedPercentage, Played): item_count_service.rs \
-                   get_played_and_total_count_batch (folder_played_count_query, and \
+                   get_played_and_total_count_batch (folder_leaf_counts_query, and \
                    WHOLE_SERVER_PLAYED_COUNT_SQL for the AggregateFolder), \
                    get_played_and_total_count and \
                    get_played_and_total_count_from_linked_children (translate_query.rs \
@@ -2678,14 +2682,19 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    compared with Jellyfin.Server.Implementations/Item/ItemCountService.cs \
                    (GetPlayedAndTotalCountBatch, GetPlayedAndTotalCountFromQuery) and \
                    DescendantQueryHelper.cs (IsPlayedBy, PlayedStateBy); which leaves are \
-                   counted is not part of this row",
-        date: "2026-12-20",
+                   counted is not part of this row. And the row that answers for an item whose \
+                   rows are all under keys it no longer has: user_data_manager.rs preferred_row, \
+                   compared with Emby.Server.Implementations/Library/UserDataManager.cs \
+                   (ResolveUserDataRow) and with what a running 12.4 shows; the row a folder \
+                   listing's user-data filters read (item_repository.rs folder_own_user_data, \
+                   MediaBrowser.Controller/Entities/UserViewBuilder.cs Filter) is the same one",
+        date: "2026-12-24",
         divergences: &[
             "After a scan or boot-repair fold, which upstream does not have (it deletes the \
              duplicate, and ReconcileUserDataAsync gives the user's rows the most recent play when \
              its detached history reattaches), each user's rows of the kept item take the values \
-             of the row the DTO reads (the first current key the user holds, else the most recent \
-             play), so an explicit unplay under that key stands against an older row's later \
+             of the row under the first current key the user holds, else of the most recent \
+             play, so an explicit unplay under that key stands against an older row's later \
              play.",
             "Each change reads the row inside its write transaction, so two overlapping saves of \
              one item both land; upstream's GetUserData hands each caller a copy and SaveUserData \
@@ -2701,6 +2710,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              alone and stops at the first that fails: here a member's write that fails also rolls \
              back the members of its chunk saved before it, and a version's save that fails \
              leaves the chunk's later members saved (gl-1321).",
+            "A folder listing without Recursive filters by IsPlayed on the item's own row, where \
+             UserViewBuilder.Filter also counts a movie as played once another of its versions is \
+             (gl-2297).",
         ],
     },
     VerifiedSubsystem {
@@ -2771,7 +2783,12 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    ApplyItemByNameAccessFiltering) and push_access_filter for the parental, \
                    alternate-version and owner rules (compared 2026-12-21); \
                    handlers/live_tv.rs query_programs_inner \
-                   (LiveTvController.GetLiveTvPrograms, GetPrograms)",
+                   (LiveTvController.GetLiveTvPrograms, GetPrograms); and the country an \
+                   item's rating is scored by, metadata_country over the libraries in the order \
+                   of item_visibility_repository.rs LIBRARIES_SQL \
+                   (BaseItem.GetPreferredMetadataCountryCode, LibraryManager.GetCollectionFolders, \
+                   GetLibraryOptions, and BaseItemRepository.ApplyOrder's SortName, which \
+                   orders the user root's children; compared 2026-12-24)",
         date: "2026-11-01",
         divergences: &[
             "A listing with a user leaves out the playlists that fail \
@@ -3613,9 +3630,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    replaceData or none stored, else the file's first, DistinctBy UserId), \
                    written with the playlist's row and before its stamp (read_playlist), the \
                    walk coming to the playlists last, so that in a scan of every library \
-                   each entry finds its item as it does after ValidateSubFolders (an entry \
-                   whose item is in a library or folder no scan has stored yet is dropped, as \
-                   by TryResolvePlaylistItem, and not added later: gl-2290); \
+                   each entry finds its item as it does after ValidateSubFolders (one whose \
+                   item no scan has stored yet is no member, as by TryResolvePlaylistItem, and \
+                   joins later: missing_entries_repository.rs, gl-2290); \
                    OwnerUserId is read and merged nowhere, as upstream. The credits a refresh \
                    settles are saved only for a kind that supports people (SaveItemAsync's \
                    SupportsPeople check, repeated by LibraryManager.UpdatePeopleAsync): kinds.rs \
@@ -3772,6 +3789,14 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              (PlaylistMetadataService.MergeData), so a share taken away in between comes back \
              and, when it replaces, one granted is lost, in the database and in the file. \
              Jellyfin bug not ported.",
+            "A playlist.xml or collection.xml that a failed write or a stopped server left \
+             older than the last change is written again from the database by the next \
+             refresh, scan or start, and not read (FerrofinStaleContainerFiles, set in the \
+             change's transaction; container_xml.rs ContainerXmlSaver::is_stale), as long as \
+             the server may write the file; an edit made in it by hand meanwhile is written \
+             over. Upstream reads it, so a share taken away comes \
+             back at the next full refresh. Jellyfin bug not ported (owner decision \
+             2026-12-25, gl-2318).",
             "In a library with no metadata saver list and SaveLocalMetadata off, \
              ReplaceAllMetadata reads an item's existing NFO, a box set's existing \
              collection.xml or a playlist folder's existing playlist.xml; upstream's \
@@ -3806,6 +3831,15 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              its path, where upstream's AddLinkedChildren writes only links carrying an \
              item id, an empty <PlaylistItems /> right after a refresh read the members by \
              path. Both measured on Jellyfin 12.4.0; Jellyfin bugs not ported.",
+            "An entry of a playlist's file that names no stored item (its library is not added \
+             or not scanned yet, its file is not there yet) is remembered with its place \
+             (missing_entries_repository.rs, a key of Ferrofin's own in the playlist's Data): the \
+             playlist.xml written keeps it, and the next scan that comes to the playlist once \
+             the item is stored adds it there, whatever members were moved or removed by hand \
+             since (not to a locked playlist, nor once the whole list was replaced by another). \
+             Upstream's PlaylistItemsProvider drops it, reads the file again only when \
+             it changes or on a full refresh, and writes the playlist.xml without it, so the \
+             entry is lost for good (gl-2290).",
             "A playlist FILE's <name>.xml sidecar (PlaylistXmlSaver.GetSavePath) is neither \
              written nor read: upstream writes it with no members and then reads it before \
              the playlist file, which empties the playlist. Jellyfin bug not ported, and \
@@ -5309,10 +5343,18 @@ pub const VERIFIED: &[Verified] = &[
                (NextUpService, top_parent_ids → item_repository.rs view_top_parent_ids; \
                linked_container_scope: SetTopParentIdsOrAncestors' LinkedChildren test, \
                DescendantQueryHelper's set, AddUserToQuery's scope_to_user_libraries; \
-               merge_version_groups: GetMostRecentlyPlayedVersion's played version; \
+               merge_version_groups: GetMostRecentlyPlayedVersion's played version, a tie \
+               settled in get_preferred_versions by the order of GetAllVersions; \
                get_preferred_versions: the source names of video_versions.rs \
-               VersionRows::media_sources)",
-        date: "2026-11-26",
+               VersionRows::media_sources; highest_position, first_after and \
+               most_recently_played: the lowest id of two episodes with one number or one \
+               play date, a tie NextUpService.cs:113-117, 152-155, 237-240 and 295-298 leave \
+               to the row their statements read first. A live 12.4 answered the same on the home \
+               row and for one series: of two episodes with one number, the lower id is \
+               next up and dates the series once both are watched; after a five-episode \
+               season is marked as watched in one call, a rewatch continues after its \
+               lowest id, S1E5 where that is episode 4 and S1E3 where it is episode 2)",
+        date: "2026-12-24",
         divergences: &[
             "parentId naming a non-view item other than a box set or playlist: v12 routes it \
          to AncestorIds, which the keys statement ignores, so the answer is always empty; \
@@ -8879,6 +8921,10 @@ pub const VERIFIED: &[Verified] = &[
             "Moving down past a member hidden from the caller lands at the index asked for; \
          upstream anchors on the list before the entry is taken out \
          (DetermineAdjustedIndex) and lands one place short. Jellyfin bug not ported.",
+            "An entry moved behind another entry of the same item lands at the index asked \
+         for; upstream looks the entry to put it behind up by its item id (children.FindIndex) \
+         and finds the first of that item. So in [A, B, A, C, D] the first A moved to 3 gives \
+         [B, A, A, C, D] there and [B, A, C, A, D] here. Jellyfin bug not ported.",
             "A negative index moves the entry to the start; upstream anchors on the caller's \
          first member (Math.Max(newIndex - 1, 0)) and, with every member visible, inserts the \
          entry at 1 (DetermineAdjustedIndex(0, -1)) once it is out of the list. So in \
@@ -12738,5 +12784,18 @@ mod tests {
         .await
         .expect("ran");
         assert_eq!(seen, (Some("http_request"), "sv".to_owned()));
+    }
+
+    /// The request awaits it, so its statements are the request's.
+    #[tokio::test]
+    async fn detached_work_counts_as_the_requests_database_time() {
+        let db = ferrofin_db::test_support::test_db().await;
+        let request = run_detached(async move {
+            let answer = db.can_connect().await;
+            answer.map_err(ferrofin_traits::error::ServiceError::from)
+        });
+        let (answer, time) = ferrofin_db::request_time::measure(request).await;
+        answer.expect("ran");
+        assert!(time.query > std::time::Duration::ZERO, "{time:?}");
     }
 }

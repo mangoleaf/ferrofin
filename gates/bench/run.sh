@@ -5,8 +5,11 @@
 # Every phase writes its file the moment it ends and fails on its own: a broken phase
 # is reported and the next one runs; report.py renders whatever exists.
 #
-#   run.sh [--testdata DIR] [--servers jellyfin,ferrofin]
+#   run.sh [--testdata DIR] [--servers jellyfin,ferrofin[,ferrofin-postgres]]
 #          [--only counts,shape,coldstart,unloaded,loaded,stress,ttfs,ramp,soak,endpoints] [--rate N] [--out DIR]
+#
+# `ferrofin-postgres` is opt-in (never part of a default run): the same Ferrofin image on a PostgreSQL that
+# shares the server's cores and is counted in its memory, filled from the scanned SQLite database.
 #
 # `ramp` is opt-in (never part of a default run) and Ferrofin only: it steps the loaded mix
 # upward until a step fails and reports the last passing rate as the throughput ceiling
@@ -32,6 +35,8 @@ cd "$(dirname "$0")/../.."
 source gates/lib.sh
 # shellcheck source=gates/isolation.sh
 source gates/isolation.sh   # the readiness wait and the isolation steps, shared with gates/parity/run.sh (gl-754)
+# shellcheck source=gates/postgres.sh
+source gates/postgres.sh    # the PostgreSQL container of ferrofin-postgres and the copy into it
 gates_supervise "$CALLER" "$0" "$@"   # the run itself goes to a worker (gates/lib.sh, gl-968)
 
 # ── tunables (§2) ──────────────────────────────────────────────────────────
@@ -128,7 +133,7 @@ for phase in ${ONLY//,/ }; do
   case "$phase" in counts|shape|coldstart|unloaded|loaded|stress|ttfs|ramp|soak|endpoints) ;; *) echo "unknown phase $phase" >&2; exit 2;; esac
 done
 for server in ${SERVERS//,/ }; do
-  case "$server" in jellyfin|ferrofin) ;; *) echo "unknown server $server" >&2; exit 2;; esac
+  case "$server" in jellyfin|ferrofin|ferrofin-postgres) ;; *) echo "unknown server $server" >&2; exit 2;; esac
 done
 abs() { case "$1" in /*) echo "$1";; *) echo "$CALLER/$1";; esac; }   # user paths are relative to the caller's shell
 [ -n "$TESTDATA" ] || TESTDATA=$(gates_dir bench fixtures/bench-testdata) || exit 2
@@ -174,8 +179,8 @@ for p in "$TESTDATA" "$OUT"; do case "$p" in /mnt/mangonas*|/mnt/nvme0/k3s*) ech
 
 docker_cmd() { timeout --kill-after=2 "$HTTP_TIMEOUT_S" docker "$@"; }
 die() { echo "run: $*" >&2; exit 1; }
-image_of() { case "$1" in jellyfin) cat gates/bench/testdata/jellyfin-image.txt;; ferrofin) echo "$FERROFIN_BENCH_IMAGE";; *) die "unknown server $1";; esac; }
-port_of() { case "$1" in jellyfin) echo 18101;; ferrofin) echo 18103;; esac; }
+image_of() { case "$1" in jellyfin) cat gates/bench/testdata/jellyfin-image.txt;; ferrofin*) echo "$FERROFIN_BENCH_IMAGE";; *) die "unknown server $1";; esac; }
+port_of() { case "$1" in jellyfin) echo 18101;; ferrofin) echo 18103;; ferrofin-postgres) echo 18104;; esac; }
 want() { [ -z "$ONLY" ] || [[ ",$ONLY," == *",$1,"* ]]; }
 explicit() { [[ ",$ONLY," == *",$1,"* ]]; }   # opt-in phases never run by default
 
@@ -191,6 +196,10 @@ for t in docker k6 python3 jq taskset curl sha256sum timeout setsid; do command 
 jq -e '.viewer_name and .viewer_password and .viewer and (.viewer != .user)' "$TESTDATA/ids.json" >/dev/null || die "playback role missing; run gates/bench/testdata/build.sh --export-pools, then prepare Jellyfin again"
 jq -e '.pools | (.movies|length)>0 and (.series|length)>0 and (.terms|length)>0 and (.movieCount>0) and (.nextUpCutoff|type=="string")' "$TESTDATA/ids.json" >/dev/null || die "fixture pools missing; run gates/bench/testdata/build.sh --export-pools"
 for s in ${SERVERS//,/ }; do docker_cmd image inspect "$(image_of "$s")" >/dev/null 2>&1 || die "image $(image_of "$s") missing"; done
+if [[ ",$SERVERS," == *,ferrofin-postgres,* ]]; then
+  POSTGRES_IMAGE=$(cat gates/bench/testdata/postgres-image.txt)
+  docker_cmd image inspect "$POSTGRES_IMAGE" >/dev/null 2>&1 || die "image $POSTGRES_IMAGE missing (docker pull it)"
+fi
 if [[ ",$SERVERS," == *,jellyfin,* ]]; then
   prep=$TESTDATA/jellyfin/preparation.json
   [ -f "$prep" ] || die "prepare Jellyfin first: gates/bench/testdata/build.sh --prepare-jellyfin '$TESTDATA'"
@@ -216,7 +225,7 @@ AUTH="Authorization: MediaBrowser Client=\"bench\", Device=\"bench\", DeviceId=\
 # (gates/bench/oracle.py); a newer release never refuses a run.
 ORACLE=$(python3 gates/bench/oracle.py check) || die "cannot read the Jellyfin oracle pin"
 # The image ID measured, so a run can never be credited to the wrong build (gate.py retags).
-FERROFIN_IMAGE=$([[ ",$SERVERS," != *,ferrofin,* ]] || docker_cmd image inspect -f '{{.Id}}' "$FERROFIN_BENCH_IMAGE")
+FERROFIN_IMAGE=$([[ ",$SERVERS," != *,ferrofin* ]] || docker_cmd image inspect -f '{{.Id}}' "$FERROFIN_BENCH_IMAGE")
 DIRTY=$([ -z "$(git status --porcelain 2>/dev/null)" ] && echo false || echo true)
 jq -n --arg sha "$SHA" --arg ferrofin_image "$FERROFIN_IMAGE" --arg name "$RUN_NAME" --argjson dirty "$DIRTY" --arg host "$(uname -srm)" --arg cpu "$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | xargs)" \
   --arg browse_user "$U" --arg playback_user "$(jq -r .viewer "$IDS")" --arg mem "$MEMORY" --arg cpus "$SERVER_CPUS" --arg k6 "$(k6 version | head -1)" --arg testdata "$(jq -c .counts "$IDS")" \
@@ -326,6 +335,14 @@ cleanup() {
     timeout --kill-after=2 "$CLEANUP_TIMEOUT_S" docker logs "$cid" > "$D/server.log" 2>&1 || true
     timeout --kill-after=2 "$CLEANUP_TIMEOUT_S" docker rm -f "$cid" >/dev/null 2>&1 || cleanup_rc=1
   fi
+  if [ -s "$D/copy.cid" ]; then   # its output is copy.log already
+    timeout --kill-after=2 "$CLEANUP_TIMEOUT_S" docker rm -f "$(cat "$D/copy.cid")" >/dev/null 2>&1 || cleanup_rc=1
+  fi
+  if [ -s "$D/database.cid" ]; then   # after its client
+    cid=$(cat "$D/database.cid")
+    timeout --kill-after=2 "$CLEANUP_TIMEOUT_S" docker logs "$cid" > "$D/database.log" 2>&1 || true
+    timeout --kill-after=2 "$CLEANUP_TIMEOUT_S" docker rm -fv "$cid" >/dev/null 2>&1 || cleanup_rc=1
+  fi
   if (( cleanup_rc )); then state cleanup failed "owned resource cleanup failed or required SIGKILL"; else state cleanup completed; fi
   exit "$((rc != 0 || FAILED != 0 || cleanup_rc != 0))"
 }
@@ -390,7 +407,7 @@ phase_coldstart() {
 phase_load() {
   local level rate t0 t1 sampler_ok=1 deadline window_s client_timeout
   state sampler running
-  taskset -c "$CLIENT_CPUS" python3 gates/bench/mem_sample.py "$CONTAINER" "$D/mem.csv" "$MEM_SAMPLE_MS" "$SERVER_CPUS" &
+  taskset -c "$CLIENT_CPUS" python3 gates/bench/mem_sample.py "$CONTAINER" "$D/mem.csv" "$MEM_SAMPLE_MS" "$SERVER_CPUS" ${DATABASE:+"$DATABASE"} &
   SAMPLER_PID=$!
   deadline=$((SECONDS + HTTP_TIMEOUT_S))
   while [ ! -s "$D/mem.csv" ] && kill -0 "$SAMPLER_PID" 2>/dev/null && (( SECONDS < deadline )); do sleep 0.1; done
@@ -483,10 +500,41 @@ phase_ttfs() {
   client taskset -c "$CLIENT_CPUS" python3 gates/bench/ttfs.py "$URL" "$IDS" "$D/ttfs.json" "$TTFS_REPS" || return 1
 }
 
+seconds_since() { python3 -c 'import sys, time; print(f"{time.time() - float(sys.argv[1]):.3f}")' "$1"; }   # seconds_since UNIX_TIME
+
+# move_to_postgres CONFIG: the stopped Ferrofin's SQLite database into a PostgreSQL of its own, which its next start
+# uses. The two share the server's cores; each has the server's memory limit.
+move_to_postgres() {
+  local config=$1 t0 copy_s vacuum_s version   # called where `set -e` is off: a step that can fail checks itself
+  mkdir "$D/postgres" || { FAIL_REASON="cannot create $D/postgres"; return 1; }
+  DATABASE=bench-database
+  # huge_pages=off: on a host that reserves huge pages, shared_buffers would lie in them and be in no cgroup counter
+  postgres_start "$DATABASE" "$D/database-host" --cidfile "$D/database.cid" --user "$(id -u):$(id -g)" --cpuset-cpus "$SERVER_CPUS" \
+    --memory "$MEMORY" --memory-swap "$MEMORY" -v "$D/postgres:/var/lib/postgresql/data" "$POSTGRES_IMAGE" -c huge_pages=off || return 1
+  t0=$(date +%s.%N)
+  postgres_copy "$(cat "$D/database-host")" "$config" "$D/copy.log" --name bench-copy --cidfile "$D/copy.cid" --cpuset-cpus "$SERVER_CPUS" \
+    "$FERROFIN_BENCH_IMAGE" || return 1
+  copy_s=$(seconds_since "$t0"); t0=$(date +%s.%N)
+  # A server in use has had its autovacuum by now; without this one it would run inside a measured window.
+  postgres_docker "$READY_TIMEOUT_S" exec "$DATABASE" psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -qc 'VACUUM (ANALYZE)' ||
+    { FAIL_REASON="cannot vacuum the copied database"; return 1; }
+  vacuum_s=$(seconds_since "$t0")
+  version=$(docker_cmd exec "$DATABASE" psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT split_part(current_setting('server_version'), ' ', 1)") ||
+    { FAIL_REASON="cannot read the PostgreSQL version"; return 1; }
+  ! grep -qs '^\[database\]' "$config/config.toml" || { FAIL_REASON="$config/config.toml names a database already"; return 1; }
+  if ! { jq -n --arg image "$POSTGRES_IMAGE" --arg version "$version" --argjson copy_s "$copy_s" --argjson vacuum_s "$vacuum_s" '$ARGS.named' > "$D/database.json" &&
+         rm -f -- "$config"/data/jellyfin.db* &&
+         printf '\n[database]\nbackend = "postgres"\nhost = "%s"\nuser = "%s"\nname = "%s"\npassword = "%s"\n' \
+           "$(cat "$D/database-host")" "$POSTGRES_USER" "$POSTGRES_DB" "$POSTGRES_PASSWORD" >> "$config/config.toml"; }; then
+    FAIL_REASON="cannot point the server at its PostgreSQL"; return 1
+  fi
+  echo "  database: $POSTGRES_IMAGE, copied in ${copy_s}s, vacuumed in ${vacuum_s}s"
+}
+
 run_server() {
   set -e
-  NAME=$1; URL=http://127.0.0.1:$(port_of "$1"); D=$OUT/$1; CONTAINER=bench-$1
-  ALL_PLUGINS=0; [ "$1" != ferrofin ] || ALL_PLUGINS=1   # every Ferrofin plugin off; Jellyfin's in-tree ones cannot be
+  NAME=$1; URL=http://127.0.0.1:$(port_of "$1"); D=$OUT/$1; CONTAINER=bench-$1; DATABASE=""
+  ALL_PLUGINS=0; [ "$1" = jellyfin ] || ALL_PLUGINS=1   # every Ferrofin plugin off; Jellyfin's in-tree ones cannot be
   local cfg=$D/config cache=$D/cache
   echo "== $1 ($(image_of "$1")) → $D"
   [ -e "$cfg" ] && die "$cfg exists — a run dir is never reused"
@@ -515,7 +563,7 @@ run_server() {
   fi
   cp -r --reflink=auto "$source" "$cfg"; mkdir -p "$cache"
   isolation_realtime_monitor_off "$cfg" || die "$NAME: $FAIL_REASON"
-  local env=(); [ "$1" = ferrofin ] && env=(-e FERROFIN_DATA_DIR=/config -e FERROFIN_CACHE_DIR=/cache)
+  local env=(); [ "$1" != jellyfin ] && env=(-e FERROFIN_DATA_DIR=/config -e FERROFIN_CACHE_DIR=/cache)
   # the server log is the one diagnostic a failed phase needs: always captured, on any exit
   timeout --kill-after=2 "$READY_TIMEOUT_S" docker run -d --cidfile "$D/container.cid" --name "$CONTAINER" --user "$(id -u):$(id -g)" --cpuset-cpus "$SERVER_CPUS" \
     --memory "$MEMORY" --memory-swap "$MEMORY" \
@@ -540,12 +588,14 @@ run_server() {
   # Jellyfin boots the config its preparation scanned under 12.x; give Ferrofin the
   # equivalent one full scan of its adopted copy, then a fresh process, as Jellyfin's scan
   # ran in its preparation: no scan heap is left in the memory numbers.
-  if [ "$1" = ferrofin ]; then
+  if [ "$1" != jellyfin ]; then
     PHASE_TIMEOUT_S=${PREPARE_TIMEOUT_S:-1800} client python3 gates/bench/testdata/seed.py --scan "$URL" "$TESTDATA/ids.json" "$D/scan.json" \
       || die "$NAME: library scan failed: ${FAIL_REASON:-see the traceback above, or $D/server.log}"
     docker_cmd stop --time "$CLEANUP_TIMEOUT_S" "$CONTAINER" >/dev/null
+    [ "$1" != ferrofin-postgres ] || move_to_postgres "$cfg" || die "$NAME: $FAIL_REASON"
     docker_cmd start "$CONTAINER" >/dev/null
     wait_ready || die "$NAME: post-scan restart failed"
+    [ -z "$DATABASE" ] || [ ! -e "$cfg/ferrofin.db" ] || die "$NAME: the server is on SQLite, not on PostgreSQL"
     isolation_verify "$ALL_PLUGINS" || die "$NAME: $FAIL_REASON"
   fi
   state startup completed; CURRENT_PHASE=""

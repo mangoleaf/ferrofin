@@ -3,6 +3,7 @@
 //! write transaction, after metadata and provider IDs have been persisted.
 
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_traits::error::ServiceError;
@@ -90,7 +91,7 @@ pub(crate) fn extra_type_name(disc: i32) -> Option<&'static str> {
 
 /// Reads an item's identity through the same batch resolver used by scan recovery.
 pub(crate) async fn load_keys(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     item_id: Uuid,
 ) -> Result<Option<Vec<String>>, ServiceError> {
     Ok(load_keys_for_items(conn, &[guid_to_db(item_id)])
@@ -101,7 +102,7 @@ pub(crate) async fn load_keys(
 
 /// Resolves one page, including series metadata, without per-item SQL calls.
 pub(crate) async fn load_keys_for_items(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     ids: &[String],
 ) -> Result<Vec<(String, Vec<String>)>, ServiceError> {
     Ok(load_identities(conn, ids)
@@ -123,7 +124,7 @@ pub(crate) async fn load_keys_for_items(
 /// for that series, which `resolve_series` then follows). One walk for the
 /// page (gl-982).
 pub(crate) async fn load_child_series_keys(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     children: &[&BaseItemEntity],
 ) -> Result<std::collections::HashMap<String, Vec<String>>, ServiceError> {
     // (child, the series it names): `KeyRow`'s own reading of the stored `SeriesId`.
@@ -170,10 +171,16 @@ pub(crate) struct StoredIdentity {
 /// Each item's keys and retention keys, by its stored id, from one read: the items, the series a
 /// season or an episode names, and the parents one without a series walks ([`KEY_ROWS_SQL`]).
 pub(crate) async fn load_identities(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     ids: &[String],
 ) -> Result<Vec<StoredIdentity>, ServiceError> {
     let rows = key_rows(conn, ids).await?;
+    // A key an index cannot hold is none: the item's id, always a key, serves.
+    let limit = conn.backend().indexed_text_limit();
+    let stored = |mut keys: Vec<String>| {
+        keys.retain(|key| limit.is_none_or(|limit| key.len() <= limit));
+        keys
+    };
     Ok(ids
         .iter()
         .filter_map(|id| {
@@ -182,8 +189,8 @@ pub(crate) async fn load_identities(
             let series_source = series.map(KeyRow::as_source);
             Some(StoredIdentity {
                 id: id.clone(),
-                keys: user_data_keys(&row.as_source(), series_source.as_ref()),
-                retention_keys: retention_keys(&row.as_source(), series_source.as_ref()),
+                keys: stored(user_data_keys(&row.as_source(), series_source.as_ref())),
+                retention_keys: stored(retention_keys(&row.as_source(), series_source.as_ref())),
             })
         })
         .collect())
@@ -273,14 +280,14 @@ type RawKeyRow = (
     reason = "one repository boundary loads compact identity rows and providers together"
 )]
 async fn key_rows(
-    conn: &mut sqlx::SqliteConnection,
+    conn: &mut sql::Conn<'_>,
     ids: &[String],
 ) -> Result<std::collections::HashMap<String, KeyRow>, ServiceError> {
     if ids.is_empty() {
         return Ok(std::collections::HashMap::new());
     }
     let json = serde_json::to_string(ids).map_err(|e| ServiceError::Backend(e.to_string()))?;
-    let raw: Vec<RawKeyRow> = sqlx::query_as(KEY_ROWS_SQL)
+    let raw: Vec<RawKeyRow> = sql::query_as(KEY_ROWS_SQL)
         .bind(&json)
         .bind(BaseItemKind::Episode.stored_type_name())
         .bind(BaseItemKind::Season.stored_type_name())
@@ -377,7 +384,7 @@ mod tests {
     #[tokio::test]
     async fn the_key_read_joins_the_providers_by_their_key() {
         let db = test_db().await;
-        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        let plan: Vec<(i64, i64, i64, String)> = sql::query_as(sql::AssertSqlSafe(format!(
             "EXPLAIN QUERY PLAN {KEY_ROWS_SQL}"
         )))
         .bind(r#"["x"]"#)

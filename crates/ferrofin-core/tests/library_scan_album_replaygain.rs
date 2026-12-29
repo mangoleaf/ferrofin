@@ -15,6 +15,8 @@ use ferrofin_core::{
     FerrofinMediaStreamRepository, FerrofinVirtualFolderManager, LibraryScanner,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::dto::MediaSourceInfo;
 use ferrofin_model::entities::{CollectionTypeOptions, MediaStreamType, Video3DFormat};
@@ -126,8 +128,7 @@ async fn harness(tracks: &[(&str, Option<&str>)]) -> Harness {
             .unwrap()
             .insert((*name).to_owned(), tags);
     }
-    let db = Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(tmp.path().join("views"))
@@ -170,7 +171,7 @@ async fn harness(tracks: &[(&str, Option<&str>)]) -> Harness {
 
 impl Harness {
     async fn album_gain(&self) -> Option<f64> {
-        sqlx::query_scalar(
+        sql::query_scalar(
             r#"SELECT "NormalizationGain" FROM "BaseItems" WHERE "Type" LIKE '%Audio.MusicAlbum'"#,
         )
         .fetch_one(self.db.pool())
@@ -201,7 +202,7 @@ async fn an_unparseable_album_gain_leaves_the_album_without_one() {
 async fn an_album_with_a_gain_keeps_it() {
     let h = harness(&[("01 Song.flac", Some("-7.25 dB"))]).await;
     h.scanner.scan_all().await.expect("scan");
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItems" SET "NormalizationGain" = -1.5 WHERE "Type" LIKE '%Audio.MusicAlbum'"#,
     )
     .execute(h.db.writer())
@@ -238,11 +239,11 @@ async fn an_album_with_a_gain_keeps_it() {
 async fn a_locked_tracks_tag_gives_its_album_nothing() {
     let h = harness(&[("01 Song.flac", Some("-7.25 dB"))]).await;
     h.scanner.scan_all().await.expect("scan");
-    sqlx::query(r#"UPDATE "BaseItems" SET "IsLocked" = 1 WHERE "Type" LIKE '%Audio.Audio'"#)
+    sql::query(r#"UPDATE "BaseItems" SET "IsLocked" = 1 WHERE "Type" LIKE '%Audio.Audio'"#)
         .execute(h.db.writer())
         .await
         .unwrap();
-    sqlx::query(
+    sql::query(
         r#"UPDATE "BaseItems" SET "NormalizationGain" = NULL WHERE "Type" LIKE '%Audio.MusicAlbum'"#,
     )
     .execute(h.db.writer())

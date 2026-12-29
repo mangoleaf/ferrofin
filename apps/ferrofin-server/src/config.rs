@@ -21,15 +21,22 @@ use std::path::{Path, PathBuf};
 
 use clap::Parser;
 use ferrofin_core::user_manager::LoginBackoffSettings;
+use ferrofin_db::SqliteTuning;
 use ferrofin_drawing::ImageLimits;
 use ferrofin_mediaencoding::encoder::media_encoder::{
     ANALYZE_DURATION_RANGE, DEFAULT_ANALYZE_DURATION, DEFAULT_PROBE_SIZE, FfmpegCount,
     PROBE_SIZE_RANGE,
 };
 use ferrofin_mediaencoding::transcoding::TranscodeLimits;
+use ferrofin_model::secret::Secret;
 use ferrofin_providers::rate_limit::RequestLimits;
 use ferrofin_providers::{DEFAULT_IMAGE_NEGATIVE_CACHE_TTL_SECS, IMAGE_NEGATIVE_CACHE_TTL_SECS};
 use serde::Deserialize;
+
+pub(crate) use database::invalid_port;
+pub use database::{DatabaseBackend, DatabaseFlags, DatabaseSettings, SSL_MODES};
+
+mod database;
 
 /// Default TCP port for the HTTP endpoint.
 ///
@@ -61,7 +68,7 @@ pub const DEFAULT_ADMIN_USER: &str = "admin";
 const SYSTEM_DATA_DIR: &str = "/var/lib/ferrofin";
 
 /// The file stem of the SQLite database inside the data directory.
-const DATABASE_FILE_NAME: &str = "ferrofin.db";
+pub(crate) const DATABASE_FILE_NAME: &str = "ferrofin.db";
 
 /// The bootstrap file's name inside the data directory, where it is read
 /// from unless `--config` or `FERROFIN_CONFIG_FILE` names another.
@@ -116,6 +123,10 @@ pub struct Cli {
     /// `FERROFIN_DATA_DIR`, else the default location) is read if present.
     #[arg(long = "config", value_name = "FILE", global = true)]
     pub config_file: Option<PathBuf>,
+
+    /// The `[database]` settings a flag may set.
+    #[command(flatten)]
+    pub database: DatabaseFlags,
 }
 
 /// The commands `ferrofin-server` runs instead of the server. Each resolves
@@ -127,6 +138,9 @@ pub enum Command {
     /// new directory, with its configuration as the XML Jellyfin reads,
     /// leaving the source untouched.
     ExportJellyfin(crate::export_cmd::ExportJellyfinArgs),
+    /// Move a stopped server's database between SQLite and PostgreSQL, or fill an
+    /// empty PostgreSQL one from a backup.
+    Database(crate::database_cmd::DatabaseArgs),
 }
 
 /// The `FERROFIN_*` variables whose `config.toml` key is not their stem
@@ -142,6 +156,15 @@ const KEYS_NOT_NAMED_BY_STEM: &[(&str, &str)] = &[
     ("FERROFIN_TVDB_PIN", "tvdb_subscriber_pin"),
     ("FERROFIN_FANART_KEY", "fanart_personal_api_key"),
     ("FERROFIN_MUSICBRAINZ_URL", "musicbrainz_base_url"),
+    ("FERROFIN_DATABASE_BACKEND", "database.backend"),
+    ("FERROFIN_DATABASE_HOST", "database.host"),
+    ("FERROFIN_DATABASE_PORT", "database.port"),
+    ("FERROFIN_DATABASE_USER", "database.user"),
+    ("FERROFIN_DATABASE_NAME", "database.name"),
+    ("FERROFIN_DATABASE_PASSWORD", "database.password"),
+    ("FERROFIN_DATABASE_PASSWORD_FILE", "database.password_file"),
+    ("FERROFIN_DATABASE_SSL_MODE", "database.ssl_mode"),
+    ("FERROFIN_DATABASE_SSL_ROOT_CERT", "database.ssl_root_cert"),
 ];
 
 /// The subset of [`Config`] fields that may appear in `config.toml`.
@@ -150,6 +173,7 @@ const KEYS_NOT_NAMED_BY_STEM: &[(&str, &str)] = &[
 /// whole file is optional. Field names are the keys: the `FERROFIN_*` env var
 /// stems (lower-cased, prefix stripped), except those
 /// [`KEYS_NOT_NAMED_BY_STEM`] lists, so the two layers describe the same knobs.
+/// A key in the `[database]` table is `database.<field>` ([`file_keys`]).
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct FileConfig {
@@ -200,6 +224,11 @@ struct FileConfig {
     admin_password: Option<String>,
     db_pool: Option<DbPoolFileValue>,
     db_statement_cache: Option<u32>,
+    /// This and the next are read as text for the same reason as
+    /// `tvdb_cache_hours`: a `-1` would stop the start ([`resolve_or_default`]).
+    db_journal_size_limit_mib: Option<String>,
+    db_busy_timeout_secs: Option<String>,
+    db_statistics_after_items: Option<u32>,
     item_values_write_chunk: Option<u32>,
     enable_metrics: Option<bool>,
     disable_extensions: Option<bool>,
@@ -236,6 +265,24 @@ struct FileConfig {
     login_backoff_max_delay_secs: Option<u32>,
     login_backoff_window_mins: Option<u32>,
     login_backoff_max_tracked: Option<u32>,
+    #[serde(rename = "database.backend")]
+    database_backend: Option<String>,
+    #[serde(rename = "database.host")]
+    database_host: Option<String>,
+    #[serde(rename = "database.port")]
+    database_port: Option<u16>,
+    #[serde(rename = "database.user")]
+    database_user: Option<String>,
+    #[serde(rename = "database.name")]
+    database_name: Option<String>,
+    #[serde(rename = "database.password")]
+    database_password: Option<Secret>,
+    #[serde(rename = "database.password_file")]
+    database_password_file: Option<String>,
+    #[serde(rename = "database.ssl_mode")]
+    database_ssl_mode: Option<String>,
+    #[serde(rename = "database.ssl_root_cert")]
+    database_ssl_root_cert: Option<String>,
 }
 
 /// The `db_pool` value in `config.toml`: an explicit SQLite connection count,
@@ -632,6 +679,10 @@ pub struct Config {
     /// password change on first login.
     pub admin_password: String,
 
+    /// The database to run on, as the `[database]` section, its
+    /// `FERROFIN_DATABASE_*` variables and its `--database-*` flags set it.
+    pub database: DatabaseSettings,
+
     /// SQLite connection-pool size override. `None` = `auto` (the sizing
     /// formula in `ferrofin_db`). Resolved `FERROFIN_DB_POOL` env > `db_pool` in
     /// `config.toml` (integer or `"auto"`) > auto, matching the layering of
@@ -647,6 +698,30 @@ pub struct Config {
     /// `FERROFIN_DB_STATEMENT_CACHE` env > `db_statement_cache` in
     /// `config.toml` > default; must be within [`STATEMENT_CACHE_RANGE`].
     pub db_statement_cache: Option<u32>,
+
+    /// The size, in MiB, SQLite's write-ahead log is cut back to when it starts
+    /// over after growing past it ([`SqliteTuning`], whose default applies).
+    /// PostgreSQL has no use for it. Resolved
+    /// `FERROFIN_DB_JOURNAL_SIZE_LIMIT_MIB` env > `db_journal_size_limit_mib` in
+    /// `config.toml` > default; a value outside
+    /// [`DB_JOURNAL_SIZE_LIMIT_MIB_RANGE`] warns and is the default.
+    pub db_journal_size_limit_mib: u32,
+
+    /// How many seconds a SQLite statement waits for a lock another connection or
+    /// program holds before it fails ([`SqliteTuning`], whose default applies).
+    /// PostgreSQL has no use for it. Resolved `FERROFIN_DB_BUSY_TIMEOUT_SECS`
+    /// env > `db_busy_timeout_secs` in `config.toml` > default; a value outside
+    /// [`DB_BUSY_TIMEOUT_SECS_RANGE`] warns and is the default.
+    pub db_busy_timeout_secs: u32,
+
+    /// How many items new to a library a scan stores before it has PostgreSQL
+    /// gather statistics on all of Ferrofin's tables. A library that gets fewer in
+    /// a scan has none gathered. SQLite has no use for it. Resolved
+    /// `FERROFIN_DB_STATISTICS_AFTER_ITEMS` env >
+    /// `db_statistics_after_items` in `config.toml` >
+    /// [`ferrofin_core::library_scan::DEFAULT_STATISTICS_AFTER_ITEMS`], clamped to
+    /// [`DB_STATISTICS_AFTER_ITEMS_RANGE`] with a warning.
+    pub db_statistics_after_items: u32,
 
     /// How many items' genre, studio, tag and artist links (`ItemValues`) one
     /// database transaction rewrites when an edit saves many items at once (a
@@ -983,10 +1058,11 @@ impl Config {
     /// # Errors
     ///
     /// Returns an error if `config.toml` exists but cannot be parsed, if a
-    /// directory cannot be made absolute (a blank one), or if the resolved
-    /// bind address is not a valid IP.
+    /// directory cannot be made absolute (a blank one), if the resolved
+    /// bind address is not a valid IP, or if no server can start on the
+    /// `[database]` settings ([`startable`](Self::startable)).
     pub fn load(cli: Cli) -> anyhow::Result<Self> {
-        Self::load_from(cli, &EnvProvider)
+        Self::load_from(cli, &EnvProvider)?.startable()
     }
 
     /// [`Config::load`] with `vars` in place of the process environment, so a
@@ -1004,10 +1080,20 @@ impl Config {
                 (self.0)(key)
             }
         }
-        Self::load_from(cli, &Vars(vars))
+        Self::load_from(cli, &Vars(vars))?.startable()
     }
 
-    /// [`Config::load`] against an injectable environment provider (for tests).
+    /// `self`, when a server can start on its `[database]` settings together
+    /// (`DatabaseSettings::check`). [`load_from`](Self::load_from) leaves this
+    /// out: the settings page loads `config.toml` alone, where a host without
+    /// the backend a variable sets is no mistake.
+    pub(crate) fn startable(self) -> anyhow::Result<Self> {
+        self.database.check()?;
+        Ok(self)
+    }
+
+    /// [`Config::load`] against an injectable environment provider, without
+    /// [`startable`](Self::startable)'s check.
     // One linear layering of CLI > env > file > default per knob; it grows by a
     // line per config field, so the length is inherent (cf. `build_app_state`).
     #[allow(clippy::too_many_lines)]
@@ -1053,6 +1139,8 @@ impl Config {
             }
             (data_dir, config_file, file, found)
         };
+
+        let database = DatabaseSettings::resolve(cli.database, env, &file)?;
 
         let config_dir = env
             .var("FERROFIN_CONFIG_DIR")
@@ -1281,6 +1369,34 @@ impl Config {
 
         let db_pool = resolve_db_pool(env, file.db_pool)?;
         let db_statement_cache = resolve_statement_cache(env, file.db_statement_cache)?;
+        let sqlite = SqliteTuning::default();
+        let db_journal_size_limit_mib = resolve_or_default(
+            env,
+            "FERROFIN_DB_JOURNAL_SIZE_LIMIT_MIB",
+            "db_journal_size_limit_mib",
+            file.db_journal_size_limit_mib,
+            sqlite.journal_size_limit_mib,
+            DB_JOURNAL_SIZE_LIMIT_MIB_RANGE,
+            "MiB",
+        );
+        let db_busy_timeout_secs = resolve_or_default(
+            env,
+            "FERROFIN_DB_BUSY_TIMEOUT_SECS",
+            "db_busy_timeout_secs",
+            file.db_busy_timeout_secs,
+            sqlite.busy_timeout_secs,
+            DB_BUSY_TIMEOUT_SECS_RANGE,
+            "seconds",
+        );
+        let db_statistics_after_items = resolve_clamped(
+            env,
+            "FERROFIN_DB_STATISTICS_AFTER_ITEMS",
+            "db_statistics_after_items",
+            file.db_statistics_after_items,
+            ferrofin_core::library_scan::DEFAULT_STATISTICS_AFTER_ITEMS,
+            DB_STATISTICS_AFTER_ITEMS_RANGE,
+            "items",
+        );
         let item_values_write_chunk = resolve_clamped(
             env,
             "FERROFIN_ITEM_VALUES_WRITE_CHUNK",
@@ -1372,8 +1488,12 @@ impl Config {
             log_format,
             admin_user,
             admin_password,
+            database,
             db_pool,
             db_statement_cache,
+            db_journal_size_limit_mib,
+            db_busy_timeout_secs,
+            db_statistics_after_items,
             item_values_write_chunk,
             enable_metrics: parse_bool_var(env, "FERROFIN_ENABLE_METRICS").or(file.enable_metrics),
             disable_extensions: parse_bool_var(env, "FERROFIN_DISABLE_EXTENSIONS")
@@ -1757,7 +1877,9 @@ impl Config {
     /// always applies on a process restart). The test seams that are no
     /// setting (`discovery_bind_addr`, `provider_endpoints`) carry over
     /// without a mention. `web_dir` is served anew each lifetime, so it
-    /// follows the reload, even when it derives from a `data_dir` kept here.
+    /// follows the reload, even when it derives from a `data_dir` kept here. So
+    /// do the `[database]` settings: each lifetime connects anew, and a changed
+    /// password has to apply.
     #[must_use]
     pub fn for_restart(&self, mut next: Config) -> (Config, Vec<&'static str>) {
         let mut kept = Vec::new();
@@ -1872,8 +1994,12 @@ impl Config {
             log_format: LogFormat::Json,
             admin_user: "admin".to_owned(),
             admin_password: String::new(),
+            database: DatabaseSettings::default(),
             db_pool: None,
             db_statement_cache: None,
+            db_journal_size_limit_mib: SqliteTuning::default().journal_size_limit_mib,
+            db_busy_timeout_secs: SqliteTuning::default().busy_timeout_secs,
+            db_statistics_after_items: ferrofin_core::library_scan::DEFAULT_STATISTICS_AFTER_ITEMS,
             item_values_write_chunk:
                 ferrofin_core::library_manager::DEFAULT_ITEM_VALUES_WRITE_CHUNK,
             enable_metrics: None,
@@ -1987,8 +2113,23 @@ pub const PLAYBACK_METRICS_QUEUE_RANGE: RangeInclusive<u32> = 64..=65_536;
 /// The items whose `ItemValues` one writer transaction of a batched item save
 /// rewrites (`item_values_write_chunk`; owner decision, gl-1320): from 1, a
 /// transaction per item's links, to 5000, about 2.5 s of writer hold at the debug
-/// build's measured 0.5 ms per item, well inside the 30 s other writers wait.
+/// build's measured 0.5 ms per item, well inside the 30 s other writes wait for
+/// their turn.
 pub const ITEM_VALUES_WRITE_CHUNK_RANGE: RangeInclusive<u32> = 1..=5_000;
+
+/// The MiB SQLite's write-ahead log is cut back to when it starts over
+/// (`db_journal_size_limit_mib`; owner decision, gl-297).
+pub const DB_JOURNAL_SIZE_LIMIT_MIB_RANGE: RangeInclusive<u32> = 16..=1_024;
+
+/// The seconds a SQLite statement waits for another's lock
+/// (`db_busy_timeout_secs`; owner decision, gl-297).
+pub const DB_BUSY_TIMEOUT_SECS_RANGE: RangeInclusive<u32> = 5..=120;
+
+/// The items new to a library that a scan stores before PostgreSQL gathers
+/// statistics (`db_statistics_after_items`; owner decision, gl-2320): with much fewer
+/// PostgreSQL has too little to learn from, with more the lists stay slow for longer
+/// and more libraries are too small to have any gathered.
+pub const DB_STATISTICS_AFTER_ITEMS_RANGE: RangeInclusive<u32> = 100..=2_000;
 
 /// The seconds between process-metric samples (`metrics_sample_interval`).
 pub const METRICS_SAMPLE_INTERVAL_RANGE: RangeInclusive<u32> = 1..=300;
@@ -2066,6 +2207,37 @@ where
 {
     let value = parse_var(env, env_key).or(file).unwrap_or(default);
     clamp_with_warning(env, env_key, file_key, value, &range, unit)
+}
+
+/// Resolves a SQLite setting: `env_key` when it parses, else `file`, else
+/// `default`. Unlike [`resolve_clamped`], a value outside `range` is `default`,
+/// not the nearest bound, and so is any other number, boolean or text in the
+/// file, each with a warning: none stops a boot (owner decision, gl-297).
+fn resolve_or_default(
+    env: &dyn Env,
+    env_key: &str,
+    file_key: &str,
+    file: Option<String>,
+    default: u32,
+    range: RangeInclusive<u32>,
+    unit: &str,
+) -> u32 {
+    let variable = parse_var::<u32>(env, env_key).map(|value| value.to_string());
+    let Some(raw) = variable.or(file) else {
+        return default;
+    };
+    match raw.trim().parse() {
+        Ok(value) if range.contains(&value) => value,
+        _ => {
+            env.warn(format!(
+                "{env_key} / {file_key} `{raw}` is not a whole number of {unit} from {} to {}; \
+                 using the default, {default}",
+                range.start(),
+                range.end()
+            ));
+            default
+        }
+    }
 }
 
 /// Resolves an ffmpeg input-analysis value in ffmpeg's syntax
@@ -2497,14 +2669,15 @@ fn load_file_config(path: &Path) -> anyhow::Result<(FileConfig, bool, Vec<String
     let Some(settings) = read_config_file(path)? else {
         return Ok((FileConfig::default(), false, Vec::new()));
     };
-    let warnings = unknown_key_warnings(top_level_keys(&settings, path)?.keys());
-    let file = settings
+    let keys = file_keys(settings, path)?;
+    let warnings = unknown_key_warnings(keys.keys());
+    let file = config::Value::from(keys)
         .try_deserialize()
         .map_err(|e| anyhow::anyhow!("failed to parse config file `{}`: {e}", path.display()))?;
     Ok((file, true, warnings))
 }
 
-/// The keys `config.toml` at `path` holds at its top level, read as
+/// The keys `config.toml` at `path` holds ([`file_keys`]), read as
 /// [`Config::load`] reads the file; none when it does not exist.
 ///
 /// # Errors
@@ -2514,10 +2687,10 @@ pub(crate) fn config_file_keys(path: &Path) -> anyhow::Result<Vec<String>> {
     let Some(settings) = read_config_file(path)? else {
         return Ok(Vec::new());
     };
-    Ok(top_level_keys(&settings, path)?.into_keys().collect())
+    Ok(file_keys(settings, path)?.into_keys().collect())
 }
 
-/// The value `config.toml` at `path` holds for its top-level `key`, as text
+/// The value `config.toml` at `path` holds for `key` ([`file_keys`]), as text
 /// (a number or an on/off as written), as the loader reads it before it
 /// judges it; `None` when the file or the key is missing, or the value is a
 /// list or a table.
@@ -2525,7 +2698,7 @@ pub(crate) fn config_file_text(path: &Path, key: &str) -> anyhow::Result<Option<
     let Some(settings) = read_config_file(path)? else {
         return Ok(None);
     };
-    Ok(top_level_keys(&settings, path)?
+    Ok(file_keys(settings, path)?
         .remove(key)
         .and_then(|value| value.into_string().ok()))
 }
@@ -2550,15 +2723,37 @@ fn read_config_file(path: &Path) -> anyhow::Result<Option<config::Config>> {
         })
 }
 
-/// `settings`' top-level table, keyed by the keys as written.
-fn top_level_keys(
-    settings: &config::Config,
+/// `settings`' values, keyed by the keys as written; a `[database]` table's
+/// are `database.<field>`, so every key is one flat name everywhere else.
+fn file_keys(
+    settings: config::Config,
     path: &Path,
 ) -> anyhow::Result<std::collections::HashMap<String, config::Value>> {
-    settings
-        .clone()
+    let written = settings
         .try_deserialize::<std::collections::HashMap<String, config::Value>>()
-        .map_err(|e| anyhow::anyhow!("failed to parse config file `{}`: {e}", path.display()))
+        .map_err(|e| anyhow::anyhow!("failed to parse config file `{}`: {e}", path.display()))?;
+    let mut keys = std::collections::HashMap::new();
+    for (key, value) in written {
+        // In any case, so a key of `[Database]` is told the one to use.
+        if key.eq_ignore_ascii_case("database") {
+            // The error quotes the value: a connection URL holds a password.
+            let table = value.into_table().map_err(|_| {
+                anyhow::anyhow!(
+                    "failed to parse config file `{}`: `{key}` must be a table, `[database]`, \
+                     with its settings below it",
+                    path.display()
+                )
+            })?;
+            keys.extend(
+                table
+                    .into_iter()
+                    .map(|(field, value)| (format!("{key}.{field}"), value)),
+            );
+        } else {
+            keys.insert(key, value);
+        }
+    }
+    Ok(keys)
 }
 
 /// A TOML parse error without the lines of the file it quotes: the line at
@@ -3217,6 +3412,10 @@ mod tests {
         };
         let reloaded = Config {
             server_name: "renamed".to_owned(),
+            database: DatabaseSettings {
+                password: Some(ferrofin_model::secret::Secret::from("rotated")),
+                ..DatabaseSettings::default()
+            },
             scan_probe_concurrency: Some(3),
             // A bad bucket entry (NaN) on both sides is no change.
             metrics_scan_duration_buckets: Some(vec![f64::NAN, 1.0]),
@@ -3227,6 +3426,7 @@ mod tests {
         let (next, kept) = running.for_restart(reloaded);
         assert!(kept.is_empty(), "{kept:?}");
         assert_eq!(next.server_name, "renamed");
+        assert_eq!(next.database.password, Some("rotated".into()));
         assert_eq!(next.scan_probe_concurrency, Some(3));
         assert_eq!(next.discovery_bind_addr, None);
         assert_eq!(next.provider_endpoints, ProviderEndpoints::offline());
@@ -3368,7 +3568,7 @@ mod tests {
         );
     }
 
-    /// Every `FERROFIN_*` variable this module reads has a `config.toml`
+    /// Every `FERROFIN_*` variable the loader reads has a `config.toml`
     /// key, its stem or the one [`KEYS_NOT_NAMED_BY_STEM`] gives it, and
     /// every key has a variable; `docs/CONFIG.md` has a row for every
     /// variable and lists every key that is not a stem. A new setting that
@@ -3376,7 +3576,11 @@ mod tests {
     #[test]
     fn every_variable_has_a_key_and_a_row_in_the_docs() {
         let source = include_str!("config.rs");
-        let code = &source[..source.find("\nmod tests {").expect("the test module")];
+        let code = [
+            &source[..source.find("\nmod tests {").expect("the test module")],
+            include_str!("config/database.rs"),
+        ]
+        .concat();
         let docs = include_str!("../../../docs/CONFIG.md");
         let vars: std::collections::BTreeSet<String> = code
             .match_indices("\"FERROFIN_")
@@ -4196,6 +4400,113 @@ mod tests {
         let cfg = Config::load_from(cli, &FakeEnv::new()).unwrap();
         assert_eq!(analysis(&cfg), ("200M".to_owned(), "1G".to_owned()));
         assert!(cfg.load_warnings.is_empty(), "{:?}", cfg.load_warnings);
+    }
+
+    /// gl-297: the SQLite settings have Jellyfin's log limit and today's wait as
+    /// defaults, the file sets others, the variable beats the file, and a value
+    /// outside the range is the default, not the nearest bound, with a warning
+    /// naming the setting.
+    #[rstest::rstest]
+    #[case::log_limit(
+        "FERROFIN_DB_JOURNAL_SIZE_LIMIT_MIB",
+        "db_journal_size_limit_mib",
+        |c: &Config| c.db_journal_size_limit_mib,
+        128,
+        16,
+        1_024
+    )]
+    #[case::lock_wait(
+        "FERROFIN_DB_BUSY_TIMEOUT_SECS",
+        "db_busy_timeout_secs",
+        |c: &Config| c.db_busy_timeout_secs,
+        30,
+        5,
+        120
+    )]
+    fn a_sqlite_setting_outside_its_range_is_the_default(
+        #[case] var: &str,
+        #[case] key: &str,
+        #[case] in_use: fn(&Config) -> u32,
+        #[case] default: u32,
+        #[case] min: u32,
+        #[case] max: u32,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let load = |file: Option<&str>, variable: Option<&str>| {
+            let line = file.map(|value| format!("{key} = {value}\n"));
+            std::fs::write(&path, line.unwrap_or_default()).unwrap();
+            let cli = Cli {
+                config_file: Some(path.clone()),
+                ..Cli::default()
+            };
+            let env = variable.map_or_else(FakeEnv::new, |raw| FakeEnv::new().with(var, raw));
+            let cfg = Config::load_from(cli, &env).unwrap();
+            (in_use(&cfg), cfg.load_warnings)
+        };
+        assert_eq!(load(None, None), (default, vec![]));
+        let is_the_default = |(used, warnings): (u32, Vec<String>), value: &str| {
+            assert_eq!(used, default, "{value}");
+            let [warning] = warnings.as_slice() else {
+                panic!("{value}: {warnings:?}");
+            };
+            assert!(
+                warning.contains(var)
+                    && warning.contains(key)
+                    && warning.contains(&format!("from {min} to {max};"))
+                    && warning.contains(&format!("using the default, {default}")),
+                "{warning}"
+            );
+        };
+        let other = (min + 1).to_string();
+        for value in [min, max] {
+            let raw = value.to_string();
+            assert_eq!(load(Some(&raw), None), (value, vec![]), "in the file");
+            assert_eq!(load(Some(&other), Some(&raw)), (value, vec![]), "{raw}");
+        }
+        for value in [0, min - 1, max + 1] {
+            let raw = value.to_string();
+            is_the_default(load(Some(&raw), None), &raw);
+            is_the_default(load(Some(&other), Some(&raw)), &raw);
+        }
+        // What a `u32` does not hold stops the start on other keys.
+        for raw in ["-1", "5000000000", "20.5", "\"lots\"", "true"] {
+            is_the_default(load(Some(raw), None), raw);
+        }
+    }
+
+    /// gl-2320: a scan gathers statistics after 500 items, the file sets another
+    /// number, the variable beats the file, and a value outside 100 to 2000 is
+    /// clamped with a warning naming the setting.
+    #[test]
+    fn db_statistics_after_items_defaults_env_beats_file_and_clamps() {
+        let unset = Config::load_from(Cli::default(), &FakeEnv::new()).unwrap();
+        assert_eq!(unset.db_statistics_after_items, 500);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "db_statistics_after_items = 1000\n").unwrap();
+        let cli = Cli {
+            config_file: Some(path),
+            ..Cli::default()
+        };
+        let cfg = Config::load_from(cli.clone(), &FakeEnv::new()).unwrap();
+        assert!(cfg.load_warnings.is_empty(), "{:?}", cfg.load_warnings);
+        assert_eq!(cfg.db_statistics_after_items, 1_000);
+
+        for (value, used, warnings) in [("100", 100, 0), ("0", 100, 1), ("2001", 2_000, 1)] {
+            let env = FakeEnv::new().with("FERROFIN_DB_STATISTICS_AFTER_ITEMS", value);
+            let cfg = Config::load_from(cli.clone(), &env).unwrap();
+            assert_eq!(cfg.db_statistics_after_items, used, "{value}");
+            assert_eq!(cfg.load_warnings.len(), warnings, "{:?}", cfg.load_warnings);
+            assert!(
+                cfg.load_warnings
+                    .iter()
+                    .all(|w| w.contains("FERROFIN_DB_STATISTICS_AFTER_ITEMS")),
+                "{:?}",
+                cfg.load_warnings
+            );
+        }
     }
 
     /// gl-1320: the item-values write chunk defaults to the library
@@ -5104,6 +5415,21 @@ row_cache_ttl_secs = 10
                 "item_values_write_chunk",
                 ferrofin_core::library_manager::DEFAULT_ITEM_VALUES_WRITE_CHUNK,
                 ITEM_VALUES_WRITE_CHUNK_RANGE,
+            ),
+            (
+                "db_journal_size_limit_mib",
+                SqliteTuning::default().journal_size_limit_mib,
+                DB_JOURNAL_SIZE_LIMIT_MIB_RANGE,
+            ),
+            (
+                "db_busy_timeout_secs",
+                SqliteTuning::default().busy_timeout_secs,
+                DB_BUSY_TIMEOUT_SECS_RANGE,
+            ),
+            (
+                "db_statistics_after_items",
+                ferrofin_core::library_scan::DEFAULT_STATISTICS_AFTER_ITEMS,
+                DB_STATISTICS_AFTER_ITEMS_RANGE,
             ),
             (
                 "shutdown_timeout_secs",

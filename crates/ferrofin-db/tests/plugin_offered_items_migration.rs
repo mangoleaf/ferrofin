@@ -84,7 +84,7 @@ async fn assert_shape(pool: &SqlitePool, label: &str) {
 async fn a_fresh_database_has_the_table() {
     let db = Database::connect_in_memory().await.expect("database");
     db.run_migrations().await.expect("migrations");
-    assert_shape(db.pool(), "fresh").await;
+    assert_shape(db.sqlite_pool().expect("SQLite"), "fresh").await;
 }
 
 /// The schema dump a real database of `generation` carries.
@@ -138,7 +138,7 @@ async fn every_adopted_generation_gains_the_table() {
         db.run_migrations()
             .await
             .unwrap_or_else(|e| panic!("{}: migrate failed: {e}", generation.name));
-        assert_shape(db.pool(), generation.name).await;
+        assert_shape(db.sqlite_pool().expect("SQLite"), generation.name).await;
         db.pool().close().await;
         db.writer().close().await;
     }
@@ -163,7 +163,7 @@ async fn offer(pool: &SqlitePool, item: &str, plugin: &str) -> Result<(), sqlx::
 async fn an_offer_needs_its_item_and_goes_with_it() {
     let db = Database::connect_in_memory().await.expect("database");
     db.run_migrations().await.expect("migrations");
-    let pool = db.pool();
+    let pool = db.sqlite_pool().expect("SQLite");
     sqlx::query(
         r#"INSERT INTO "BaseItems" ("Id", "Type", "IsFolder", "IsInMixedFolder", "IsLocked",
                "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem")
@@ -191,7 +191,7 @@ async fn an_offer_needs_its_item_and_goes_with_it() {
 
     sqlx::query(r#"DELETE FROM "BaseItems" WHERE "Id" = ?1"#)
         .bind(ITEM)
-        .execute(db.writer())
+        .execute(db.sqlite_writer().expect("SQLite"))
         .await
         .expect("delete item");
     let left: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM "FerrofinPluginOfferedItems""#)

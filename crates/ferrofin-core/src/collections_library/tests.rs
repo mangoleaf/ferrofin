@@ -757,8 +757,8 @@ async fn a_box_set_with_no_folder_gets_the_folder_and_id_a_create_gives() {
     let (movie, playlist) = (Uuid::new_v4(), Uuid::new_v4());
     seed_item(&lab.db, movie, BaseItemKind::Movie).await;
     seed_named_item(&lab.db, playlist, BaseItemKind::Playlist, "Mix").await;
-    link_child(&lab.db, older, movie).await;
-    link_child(&lab.db, playlist, older).await;
+    link_child(&lab.db, older, 0, movie).await;
+    link_child(&lab.db, playlist, 0, older).await;
     let user = Uuid::parse_str(&seed_user(&lab.db, Uuid::from_u128(0x6A)).await.id).expect("id");
     seed_user_data(&lab.db, user, older, true, None).await;
     favourite_item(&lab.db, older).await;

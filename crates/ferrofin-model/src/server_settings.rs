@@ -82,7 +82,8 @@ pub struct ServerSettingDto {
     pub default: Option<String>,
 
     /// The value in use, secrets included (admins see them, as on Jellyfin's
-    /// plugin pages). Absent when the setting is unset and its default
+    /// plugin pages) but for the database password and its file, which only
+    /// say that they are set. Absent when the setting is unset and its default
     /// applies.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<serde_json::Value>,
@@ -217,6 +218,8 @@ pub enum ServerSettingGroup {
     /// The directories, the executables, first-boot seeding, shutdown and the
     /// extensions switch.
     System,
+    /// Which database the server runs on, and how it reaches a PostgreSQL one.
+    Database,
 }
 
 /// The unit a setting's value is in, as the settings page shows it.

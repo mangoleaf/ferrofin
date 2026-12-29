@@ -35,6 +35,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use ferrofin_db::Database;
 use ferrofin_db::entities::security::{ApiKeyEntity, DeviceEntity};
+use ferrofin_db::sql;
 use ferrofin_db::store::datetime_to_db;
 use ferrofin_util::string_extensions::equals_ordinal_ignore_case;
 use uuid::Uuid;
@@ -324,11 +325,12 @@ impl FerrofinAuthorizationContext {
         info.is_api_key = true;
     }
 
-    /// Looks up the most-recently-active device row bearing this access token.
+    /// Looks up the most-recently-active device row bearing this access token,
+    /// the newest of those that tie.
     async fn device_by_token(&self, token: &str) -> Result<Option<DeviceEntity>, ServiceError> {
-        sqlx::query_as::<_, DeviceEntity>(
+        sql::query_as::<DeviceEntity>(
             r#"SELECT * FROM "Devices" WHERE "AccessToken" = ?1
-               ORDER BY "DateLastActivity" DESC LIMIT 1"#,
+               ORDER BY "DateLastActivity" DESC, "Id" DESC LIMIT 1"#,
         )
         .bind(token)
         .fetch_optional(self.db.pool())
@@ -338,20 +340,18 @@ impl FerrofinAuthorizationContext {
 
     /// Looks up the api-key row bearing this access token.
     async fn api_key_by_token(&self, token: &str) -> Result<Option<ApiKeyEntity>, ServiceError> {
-        sqlx::query_as::<_, ApiKeyEntity>(
-            r#"SELECT * FROM "ApiKeys" WHERE "AccessToken" = ?1 LIMIT 1"#,
-        )
-        .bind(token)
-        .fetch_optional(self.db.pool())
-        .await
-        .map_err(db_err)
+        sql::query_as::<ApiKeyEntity>(r#"SELECT * FROM "ApiKeys" WHERE "AccessToken" = ?1 LIMIT 1"#)
+            .bind(token)
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(db_err)
     }
 
     /// Persists a device row's refreshed name/version/activity (C#
     /// `IDeviceManager.UpdateDevice`). Kept local so the context needs no
     /// `DeviceManager` handle just to write back the columns it touched.
     async fn update_device(&self, device: &DeviceEntity) -> Result<(), ServiceError> {
-        sqlx::query(
+        sql::query(
             r#"UPDATE "Devices" SET
                 "DeviceName" = ?2, "AppVersion" = ?3, "DateLastActivity" = ?4
                WHERE "Id" = ?1"#,
@@ -1405,7 +1405,7 @@ mod tests {
     /// Seeds an api-key row with the given token and key name (the name becomes
     /// the api-key branch's client fallback, so tests assert on it).
     async fn seed_api_key(db: &Database, token: &str, name: &str) {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "ApiKeys" ("AccessToken", "DateCreated", "DateLastActivity", "Name")
                VALUES (?1, ?2, ?2, ?3)"#,
         )
@@ -1431,7 +1431,7 @@ mod tests {
         last_activity: chrono::DateTime<Utc>,
         modified: chrono::DateTime<Utc>,
     ) {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "Devices"
                ("AccessToken", "AppName", "AppVersion", "DateCreated",
                 "DateLastActivity", "DateModified", "DeviceId", "DeviceName",
@@ -1646,7 +1646,7 @@ mod tests {
 
         // Delete the row OUT-OF-BAND (no manager, no invalidation): within the
         // TTL the cache still answers — proof the DB is not being consulted.
-        sqlx::query(r#"DELETE FROM "Devices""#)
+        sql::query(r#"DELETE FROM "Devices""#)
             .execute(db.writer())
             .await
             .unwrap();
@@ -1726,6 +1726,33 @@ mod tests {
         assert_eq!(hit, first, "the hit answers as the database read did");
     }
 
+    /// A token or key with a NUL character is not the one without it.
+    #[tokio::test]
+    async fn a_nul_character_makes_another_token() {
+        let db = crate::test_support::test_db().await;
+        let uid = Uuid::from_u128(0xa0);
+        crate::test_support::seed_user(&db, uid).await;
+        seed_device(&db, uid).await;
+        seed_api_key(&db, "key-tok", "sonarr").await;
+        let ctx = context(db);
+        for (query, expected) in [
+            ("ApiKey=%00dev-tok", false),
+            ("ApiKey=dev%00-tok", false),
+            ("ApiKey=dev-tok%00", false),
+            ("ApiKey=%00key-tok", false),
+            ("ApiKey=key%00-tok", false),
+            ("ApiKey=key-tok%00", false),
+            ("ApiKey=dev-tok", true),
+            ("ApiKey=key-tok", true),
+        ] {
+            let info = ctx
+                .get_authorization_info(&query_request(query))
+                .await
+                .unwrap();
+            assert_eq!(info.is_authenticated, expected, "{query}");
+        }
+    }
+
     /// An API key deleted through the shared manager stops authenticating on
     /// the very next request, though its resolution was cached.
     #[tokio::test]
@@ -1753,6 +1780,40 @@ mod tests {
         keys.delete_api_key(token.expose()).await.unwrap();
         let info = ctx.get_authorization_info(&request).await.unwrap();
         assert!(!info.is_authenticated, "a deleted key is rejected at once");
+    }
+
+    /// Two rows with one token and one activity date: the newer is the device,
+    /// wherever the database holds them.
+    #[tokio::test]
+    async fn the_newer_of_two_rows_that_tie_has_the_token() {
+        use ferrofin_traits::devices::DeviceManager as _;
+        let db = crate::test_support::test_db().await;
+        let uid = Uuid::from_u128(0x9d);
+        crate::test_support::seed_user(&db, uid).await;
+        let now = Utc::now();
+        for _ in 0..2 {
+            seed_device_dated(&db, uid, now, now).await;
+        }
+        let rows = crate::device_repository::DeviceRepository::new(db.clone());
+        let mut rows = rows.all_by_last_activity().await.expect("rows");
+        rows.sort_by_key(|row| row.id);
+        let devices = crate::device_manager::FerrofinDeviceManager::new(db.clone());
+        let context = context(db);
+        for moved in [false, true] {
+            if moved {
+                // PostgreSQL writes a changed row at the end of its table, and of its
+                // indexes when a column of theirs changed.
+                for access_token in ["other", "dev-tok"].map(str::to_owned) {
+                    let row = DeviceEntity {
+                        access_token,
+                        ..rows[0].clone()
+                    };
+                    devices.update_device(&row).await.expect("update");
+                }
+            }
+            let device = context.device_by_token("dev-tok").await.expect("read");
+            assert_eq!(device.expect("device").id, rows[1].id, "moved: {moved}");
+        }
     }
 
     /// A token that matched nothing is rejected from the cache: a device row

@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use ferrofin_db::export::LOSS_REPORT;
+use ferrofin_db::sql;
 use sqlx::ConnectOptions as _;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
 
@@ -1190,7 +1191,7 @@ async fn export_jellyfin_refuses_a_database_it_cannot_vouch_for() {
     .await;
     expect(
         &source,
-        "lacks the proof of that work for: MigrateRatingLevels (rating_levels_v122)",
+        "lacks the proof that it did: MigrateRatingLevels (rating_levels_v122)",
     );
 }
 
@@ -1204,7 +1205,7 @@ async fn start(config: &ferrofin_server::config::Config, statements: &[&str]) {
         .await
         .unwrap();
     for statement in statements {
-        sqlx::query(sqlx::AssertSqlSafe(*statement))
+        sql::query(sql::AssertSqlSafe(*statement))
             .execute(db.writer())
             .await
             .unwrap();
@@ -1473,7 +1474,7 @@ async fn adopted_source(scratch: &Path) -> PathBuf {
             ('rating_levels_v122', '1'), ('missing_item_sweeps_v12', '1')"#,
         r#"UPDATE "FerrofinAdoption" SET "MembershipImportDone" = 1"#,
     ] {
-        let query = sqlx::query(statement);
+        let query = sql::query(statement);
         // Only the user and the snapshot name the user.
         let query = if statement.contains("?1") {
             query.bind(user)
@@ -1961,6 +1962,7 @@ async fn export_jellyfin_leaves_out_config_toml_and_the_database_copies() {
         ("data/backups/.snapshot-1700000000.db", SECRET),
         ("data/backups/ferrofin-backup-1.zip.partial", SECRET),
         ("data/backups/ferrofin-backup-2.zip", SECRET),
+        ("data/backups/.restore-database/ferrofin.db", SECRET),
         ("data/jellyfin.db.restore-tmp", SECRET),
         ("config/system.json.restore-tmp", SECRET),
         ("data/notes.db.pre-2025", "the administrator's own"),
@@ -1991,6 +1993,7 @@ async fn export_jellyfin_leaves_out_config_toml_and_the_database_copies() {
         .map(|(path, _)| path)
         .collect();
     assert_eq!(holding, Vec::<PathBuf>::new());
+    assert!(!out.join("data/backups/.restore-database").exists());
     assert!(!out.join("data/backups/ferrofin-backup.zip").exists());
     for path in [
         "data/notes.db.pre-2025",
@@ -2004,7 +2007,7 @@ async fn export_jellyfin_leaves_out_config_toml_and_the_database_copies() {
         "\n  data/jellyfin.db.pre-ferrofin: left out of the copy; a copy of the database from before Ferrofin changed it, which stays in Ferrofin's data directory.\n",
         "\n  ferrofin.db.pre-0044: left out of the copy; ",
         "\n  2 backup archives in data/backups made by Ferrofin: left out of the copy; ",
-        "\n  9 leftovers of unfinished backups, restores and saves: left out of the copy, ",
+        "\n  10 leftovers of unfinished backups, restores and saves: left out of the copy, ",
     ] {
         assert!(report.contains(line), "{line}\nnot in:\n{report}");
     }

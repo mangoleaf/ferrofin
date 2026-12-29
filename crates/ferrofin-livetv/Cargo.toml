@@ -40,6 +40,8 @@ uuid = { workspace = true, features = ["v5"] }
 tempfile.workspace = true
 
 [dev-dependencies]
+# `test_support`: the database the tests open.
+ferrofin-db = { workspace = true, features = ["test-util"] }
 rstest.workspace = true
 # Paused-clock tests (the XMLTV download timeout).
 tokio = { workspace = true, features = ["test-util"] }

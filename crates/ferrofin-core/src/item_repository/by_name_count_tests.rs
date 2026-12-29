@@ -29,9 +29,8 @@ const SONG: Uuid = Uuid::from_u128(0x2157_0021);
 fn tagged_series_statement_before(
     scope: &ByNameScope<'_>,
     clean_names: &[String],
-) -> QueryBuilder<Sqlite> {
-    let mut qb: QueryBuilder<Sqlite> =
-        QueryBuilder::new(r#"SELECT iv."CleanValue", ci."Id" FROM "#);
+) -> QueryBuilder<'static> {
+    let mut qb = QueryBuilder::new(r#"SELECT iv."CleanValue", ci."Id" FROM "#);
     push_value_links(&mut qb, scope, clean_names);
     qb.push(r#" AND ci."Type" = "#)
         .push_bind(stored_type_name(BaseItemKind::Series).unwrap_or_default());
@@ -161,6 +160,7 @@ async fn tagged_series_statement_matches_the_statement_before() {
             media_types: &[],
             ancestors: &[],
             top_parents,
+            libraries: ScopedLibraries::Other,
         };
         let raw_counts: Vec<(String, String, Option<String>, i64)> =
             raw_counts_statement(&scope, &clean_names)
@@ -234,6 +234,7 @@ async fn tagged_series_statement_walks_series_then_their_map_rows() {
                 media_types: &[],
                 ancestors,
                 top_parents,
+                libraries: ScopedLibraries::Other,
             };
             let plan: Vec<String> = explain(&db, tagged_series_statement(&scope, &clean_names))
                 .await

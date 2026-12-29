@@ -14,7 +14,7 @@ use ferrofin_core::{
     FerrofinItemRepository, FerrofinLibraryManager, FerrofinPeopleRepository,
     FerrofinVirtualFolderManager,
 };
-use ferrofin_db::Database;
+use ferrofin_db::test_support::test_db;
 use ferrofin_traits::library::LibraryManager;
 use opentelemetry::trace::{SpanId, TracerProvider as _};
 use opentelemetry_sdk::trace::{InMemorySpanExporter, Sampler, SdkTracerProvider};
@@ -31,8 +31,7 @@ async fn queue_library_scan_exports_a_library_scan_span_tagged_with_trigger() {
     tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer))
         .expect("global tracing subscriber");
 
-    let db = Database::connect_in_memory().await.expect("database");
-    db.run_migrations().await.expect("migrations");
+    let db = test_db().await;
     let tmp = tempfile::tempdir().expect("tempdir");
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     // No virtual folders: exercise the real scanner and SQLite without media.

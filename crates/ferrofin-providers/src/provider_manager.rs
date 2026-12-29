@@ -116,6 +116,7 @@ use crate::image_download::ImageFetchError;
 use crate::library_options::{
     channel_fetcher_override, fetcher_names, image_fetcher_enabled, metadata_fetcher_enabled,
 };
+use crate::long_text::{self, FileNames};
 use crate::metadata_merge::MetadataResult;
 use crate::refresh_plan::{
     FileFacts, ImageFetch, ItemRefreshPlan, LocalMetadataFile, LocalMetadataFormat, PassOutcome,
@@ -1391,6 +1392,9 @@ pub struct LocalProviderManager {
     /// Year at a path (`None` for any other kind). Absent → no by-name item
     /// is ever rebased by a refresh.
     by_name_rebase: Option<ByNameRebase>,
+    /// The reads of an item's parents that failed the last time
+    /// ([`Self::parents_read`]).
+    failing_reads: Arc<std::sync::Mutex<std::collections::BTreeSet<&'static str>>>,
 }
 
 /// [`LocalProviderManager::with_by_name_rebase`]'s reader, stored.
@@ -1524,6 +1528,7 @@ impl std::fmt::Debug for LocalProviderManager {
                 "has_display_specials_within_seasons",
                 &self.display_specials_within_seasons.is_some(),
             )
+            .field("failing_reads", &self.failing_reads)
             .finish()
     }
 }
@@ -1631,6 +1636,7 @@ impl LocalProviderManager {
             metadata_options: None,
             display_specials_within_seasons: None,
             by_name_rebase: None,
+            failing_reads: Arc::default(),
         }
     }
 
@@ -1975,7 +1981,7 @@ impl LocalProviderManager {
             ) else {
                 break;
             };
-            let Ok(Some(row)) = items.retrieve_item(id).await else {
+            let Some(row) = self.parents_read("row", id, items.retrieve_item(id).await) else {
                 break;
             };
             path = row.path.filter(|p| !p.is_empty());
@@ -1988,6 +1994,42 @@ impl LocalProviderManager {
         )?
         .library_options
         .clone()
+    }
+
+    /// The `answer` of `read`, which looks up `item_id`'s parents, or `None` when it
+    /// failed: the refresh goes on without the language, country and library they
+    /// give. A library refresh meets the same failure once per item, so only the
+    /// first one after that read last worked warns.
+    fn parents_read<T>(
+        &self,
+        read: &'static str,
+        item_id: Uuid,
+        answer: Result<Option<T>, ServiceError>,
+    ) -> Option<T> {
+        let mut failing = self
+            .failing_reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match answer {
+            Ok(found) => {
+                failing.remove(read);
+                found
+            }
+            Err(err) if !failing.insert(read) => {
+                tracing::debug!(read, %item_id, %err, "could not read an item's parents");
+                None
+            }
+            Err(err) => {
+                tracing::warn!(
+                    read,
+                    %item_id,
+                    %err,
+                    "could not read an item's parents; metadata is refreshed without the \
+                     language, country and library they give (more of these are logged at debug)"
+                );
+                None
+            }
+        }
     }
 
     /// `options` with the refresh modes forced to `None` wherever the C# gate
@@ -3042,9 +3084,12 @@ impl LocalProviderManager {
         // A box set's or playlist's local metadata provider,
         // `BoxSetXmlProvider` or `PlaylistXmlProvider`: its file, which its
         // change monitor watches.
-        let xml_file = match &self.container_xml {
-            Some(_) => crate::container_xml::local_file(&stored).await,
-            None => None,
+        // One the server still has to write is not read: it is written below.
+        let xml_file = if self.container_xml.is_none() || self.container_file_stale(&stored).await?
+        {
+            None
+        } else {
+            crate::container_xml::local_file(&stored).await
         };
         let file = FileFacts {
             local_metadata: xml_file.as_ref().map(|file| LocalMetadataFile {
@@ -3293,7 +3338,7 @@ impl LocalProviderManager {
         // keeps the stored ones. A locked item and a `Cast` lock keep them
         // too (`MetadataService.cs:1235`), and a kind without people never
         // saves any (`SaveItemAsync`, `:320`): a `playlist.xml`'s are dropped.
-        let credits = if stored.is_locked
+        let mut credits = if stored.is_locked
             || locked_fields.contains(&MetadataField::Cast)
             || !supports_people(BaseItemKind::from_stored_type_name(&stored.type_))
         {
@@ -3301,7 +3346,7 @@ impl LocalProviderManager {
         } else {
             crate::metadata_merge::pass_credits(local_people, &fetched.credits, merge.keep_existing)
         };
-        let merged = match (local, fetched.item) {
+        let mut merged = match (local, fetched.item) {
             // `RefreshWithProviders` with a local result: `temp` starts with
             // the item's path, ids, `ParentIndexNumber` and preferred
             // language and country (`MetadataService.cs:790-795`), takes the
@@ -3387,6 +3432,18 @@ impl LocalProviderManager {
         }
         crate::season::apply_zero_display_name(&mut row, &locked_fields, library.as_ref());
         crate::metadata_merge::settle_sort_name(&mut row);
+        let mut left_out = Vec::new();
+        let store = self.image_store.as_ref();
+        if let Some(limit) = store.and_then(|store| store.indexed_text_limit()) {
+            let file = FileNames {
+                title: stored.name.as_deref(),
+                album: stored.album.as_deref(),
+            };
+            left_out = long_text::leave_out(limit, &mut row, credits.as_mut(), file);
+            if long_text::leave_out_ids(limit, &mut merged.provider_ids) {
+                left_out.push("ProviderIds");
+            }
+        }
         // `RefreshWithProviders`' custom providers, after the merge
         // (`MetadataService.cs:922-925`): a genre's, music genre's or
         // playlist's generated Primary (`BaseDynamicImageProvider`). As an
@@ -3522,6 +3579,10 @@ impl LocalProviderManager {
                 row.date_last_refreshed = Some(Utc::now());
             }
             restat_directory(&mut row).await;
+            if !left_out.is_empty() {
+                let (path, fields) = (row.path.as_deref(), left_out.join(", "));
+                tracing::warn!(%item_id, path, fields, "texts too long for PostgreSQL were left out");
+            }
             store.save_items(std::slice::from_ref(&row)).await?;
             // Re-derive the by-name index from the row that was just written:
             // C# `BaseItemRepository.SaveItems` saves the row and then
@@ -3567,6 +3628,7 @@ impl LocalProviderManager {
                                     .as_deref()
                                     .and_then(|id| Uuid::parse_str(id).ok()),
                                 path: child.path.clone(),
+                                not_found: false,
                             })
                             .collect::<Vec<_>>(),
                     )
@@ -3665,8 +3727,17 @@ impl LocalProviderManager {
         } else {
             ItemUpdateType::None
         };
+        // Asked again: a change may have been stored since the first time.
+        let stale = self.container_file_stale(&row).await?;
+        if decision.save || stale {
+            let written_for = if stale {
+                ItemUpdateType::MetadataEdit
+            } else {
+                update
+            };
+            self.save_metadata(item_id, written_for).await?;
+        }
         if decision.save {
-            self.save_metadata(item_id, update).await?;
             self.update_images(item_id, update).await?;
         }
         Ok(update)
@@ -4771,7 +4842,8 @@ impl LocalProviderManager {
         }
         if let Some(items) = &self.items
             && let Ok(id) = Uuid::parse_str(&entity.id)
-            && let Ok(Some(chain)) = items.get_ancestor_chain(id).await
+            && let Some(chain) =
+                self.parents_read("ancestors", id, items.get_ancestor_chain(id).await)
             && let Some(lang) = chain
                 .iter()
                 .find_map(|a| usable(a.preferred_metadata_language.as_deref()))
@@ -4811,7 +4883,8 @@ impl LocalProviderManager {
         }
         if let Some(items) = &self.items
             && let Ok(id) = Uuid::parse_str(&entity.id)
-            && let Ok(Some(chain)) = items.get_ancestor_chain(id).await
+            && let Some(chain) =
+                self.parents_read("ancestors", id, items.get_ancestor_chain(id).await)
             && let Some(lang) = chain
                 .iter()
                 .find_map(|a| usable(a.preferred_metadata_country_code.as_deref()))
@@ -6283,6 +6356,13 @@ impl ProviderManager for LocalProviderManager {
             tracing::warn!(%item_id, %error, "could not stamp the item's save time after writing its local XML metadata");
         }
         Ok(())
+    }
+
+    async fn container_file_stale(&self, item: &BaseItemEntity) -> Result<bool, ServiceError> {
+        match &self.container_xml {
+            Some(saver) => saver.is_stale(item).await,
+            None => Ok(false),
+        }
     }
 
     async fn update_to_repository(
@@ -8217,6 +8297,53 @@ mod tests {
         assert_eq!(manager.preferred_metadata_country_code(&entity).await, "FR");
     }
 
+    /// Parents that cannot be read cost an item the language they give, not its
+    /// refresh, and the log says so: once at `warn`, however many items follow,
+    /// until a read works again.
+    #[tokio::test]
+    async fn parents_that_cannot_be_read_are_logged_once() {
+        crate::log_capture::init_log_capture();
+        let logs = crate::log_capture::LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(logs.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let (seen, _) = tokio::sync::mpsc::unbounded_channel();
+        let manager = LocalProviderManager::default().with_remote_images(
+            Arc::new(crate::tmdb::TmdbClient::new()),
+            Arc::new(FakeItems {
+                rows: HashMap::new(),
+                seen,
+            }),
+        );
+        let entity = || BaseItemEntity {
+            id: Uuid::new_v4().to_string(),
+            ..BaseItemEntity::default()
+        };
+        let (first, second, readable) = (entity(), entity(), entity());
+        UNREADABLE_PARENTS
+            .lock()
+            .unwrap()
+            .extend([&first, &second].map(|item| Uuid::parse_str(&item.id).unwrap()));
+        let levels = || {
+            let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+            let lines = text.lines().filter(|line| line.contains("no answer"));
+            lines
+                .map(|line| line.contains(" WARN "))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(manager.preferred_metadata_language(&first).await, "en");
+        assert_eq!(manager.preferred_metadata_country_code(&second).await, "US");
+        assert_eq!(levels(), [true, false]);
+
+        manager.preferred_metadata_language(&readable).await;
+        manager.preferred_metadata_language(&first).await;
+        assert_eq!(levels(), [true, false, true]);
+    }
+
     /// Port check for `ProviderManager.GetRemoteSearchResults`
     /// (v12.4 `ProviderManager.cs:920`) → `GetMetadataProvidersInternal` →
     /// `CanRefreshMetadata` (`:571`) → `BaseItemManager.IsMetadataFetcherEnabled`.
@@ -9084,6 +9211,10 @@ mod tests {
     static FAKE_IMAGES: std::sync::Mutex<Vec<(Uuid, ItemImageInfo)>> =
         std::sync::Mutex::new(Vec::new());
 
+    /// The items whose parents no [`FakeItems`] can read, shared as
+    /// [`FAKE_IMAGES`] is.
+    static UNREADABLE_PARENTS: std::sync::Mutex<Vec<Uuid>> = std::sync::Mutex::new(Vec::new());
+
     /// An [`ItemRepository`] over a fixed map, reporting each `retrieve_item`
     /// call on a channel so a test can observe a background refresh running.
     /// Every method the refresh path never touches is `unimplemented!`.
@@ -9127,8 +9258,11 @@ mod tests {
         }
         async fn get_ancestor_chain(
             &self,
-            _item_id: Uuid,
+            item_id: Uuid,
         ) -> Result<Option<Vec<BaseItemEntity>>, ServiceError> {
+            if UNREADABLE_PARENTS.lock().unwrap().contains(&item_id) {
+                return Err(ServiceError::Backend("no answer".to_owned()));
+            }
             // These fixtures are flat: no ancestor carries a
             // `PreferredMetadataLanguage`, so the language chain falls through
             // to the library/server tiers.

@@ -224,6 +224,7 @@ async fn the_export_copies_the_tree_and_folds_the_log_into_the_snapshot() {
             counts: FirstStartCounts::default(),
             art: ArtRelocation::default(),
             data: 0,
+            stale_containers: Vec::new(),
         }
     );
     assert_eq!(summary.left_out.len(), 0);
@@ -1177,7 +1178,7 @@ async fn a_log_damaged_before_its_end_is_refused() {
 /// A Ferrofin database at `database` whose items are a playlist and a box set
 /// in the data directory (one by a token path, one by an absolute path under
 /// `source`, as Ferrofin stores those it makes), and box sets, a playlist and a
-/// movie in `media`.
+/// movie in `media`. Ferrofin still had to write the file of five of them.
 async fn database_with_containers(database: &Path, source: &Path, media: &Path) {
     std::fs::create_dir_all(database.parent().unwrap()).unwrap();
     let mut conn = SqliteConnectOptions::new()
@@ -1187,18 +1188,28 @@ async fn database_with_containers(database: &Path, source: &Path, media: &Path) 
         .await
         .unwrap();
     for statement in started().into_iter().chain([
-        r#"CREATE TABLE "BaseItems" ("Type" TEXT NOT NULL, "Path" TEXT)"#.to_owned(),
+        r#"CREATE TABLE "BaseItems" ("Id" TEXT NOT NULL, "Type" TEXT NOT NULL, "Path" TEXT)"#
+            .to_owned(),
+        r#"CREATE TABLE "FerrofinStaleContainerFiles" ("ItemId" TEXT NOT NULL, "Change" TEXT NOT NULL)"#
+            .to_owned(),
         format!(
             r#"INSERT INTO "BaseItems" VALUES
-               ('MediaBrowser.Controller.Playlists.Playlist', '%AppDataPath%/playlists/Mix'),
-               ('MediaBrowser.Controller.Entities.Movies.BoxSet', '{source}/data/collections/Saga [boxset]'),
-               ('MediaBrowser.Controller.Entities.Movies.BoxSet', '{media}/Heist [boxset]'),
-               ('MediaBrowser.Controller.Entities.Movies.BoxSet', '{media}/Bare [boxset]'),
-               ('MediaBrowser.Controller.Playlists.Playlist', '{media}/Gone [playlist]'),
-               ('MediaBrowser.Controller.Entities.Movies.Movie', '{media}/Heist [boxset]/Heist.mkv')"#,
+               ('MIX', 'MediaBrowser.Controller.Playlists.Playlist', '%AppDataPath%/playlists/Mix'),
+               ('SAGA', 'MediaBrowser.Controller.Entities.Movies.BoxSet', '{source}/data/collections/Saga [boxset]'),
+               ('ODD', 'MediaBrowser.Controller.Entities.Movies.BoxSet', '{source}/data/collections/Odd'),
+               ('OLD', 'MediaBrowser.Controller.Entities.Movies.BoxSet', '{source}/data/collections/Old'),
+               ('OLDER', 'MediaBrowser.Controller.Entities.Movies.BoxSet', '%AppDataPath%/collections/Older'),
+               ('HEIST', 'MediaBrowser.Controller.Entities.Movies.BoxSet', '{media}/Heist [boxset]'),
+               ('TOLD', 'MediaBrowser.Controller.Entities.Movies.BoxSet', '{media}/Told [boxset]'),
+               ('BARE', 'MediaBrowser.Controller.Entities.Movies.BoxSet', '{media}/Bare [boxset]'),
+               ('GONE', 'MediaBrowser.Controller.Playlists.Playlist', '{media}/Gone [playlist]'),
+               ('MOVIE', 'MediaBrowser.Controller.Entities.Movies.Movie', '{media}/Heist [boxset]/Heist.mkv')"#,
             media = media.display(),
             source = source.display()
         ),
+        r#"INSERT INTO "FerrofinStaleContainerFiles" VALUES
+           ('MIX', 'a'), ('OLD', 'b'), ('OLDER', 'c'), ('HEIST', 'd'), ('BARE', 'e')"#
+            .to_owned(),
     ]) {
         sqlx::query(sqlx::AssertSqlSafe(statement))
             .execute(&mut conn)
@@ -1208,12 +1219,41 @@ async fn database_with_containers(database: &Path, source: &Path, media: &Path) 
     sqlx::Connection::close(conn).await.unwrap();
 }
 
+/// What each file [`write_container_files`] writes holds.
+const CONTAINER_XML: &[u8] = b"<Item><Shares><Share><UserId>a</UserId></Share></Shares></Item>";
+
+/// The files of [`database_with_containers`]' playlists and box sets, and some
+/// of those names elsewhere.
+fn write_container_files(source: &Path, media: &Path) {
+    for file in [
+        "data/playlists/Mix/playlist.xml",
+        "data/collections/Saga [boxset]/collection.xml",
+        "data/collections/Saga [boxset]/poster.jpg",
+        "data/collections/Odd/collection.xml",
+        "data/collections/Old/collection.xml",
+        "data/collections/Older/collection.xml",
+        "data/playlists/Mix/extra/playlist.xml",
+        "metadata/library/ab/playlist.xml",
+    ] {
+        let path = source.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, CONTAINER_XML).unwrap();
+    }
+    for folder in ["Heist [boxset]", "Told [boxset]", "Bare [boxset]"] {
+        std::fs::create_dir_all(media.join(folder)).unwrap();
+    }
+    for folder in ["Heist [boxset]", "Told [boxset]"] {
+        std::fs::write(media.join(folder).join("collection.xml"), CONTAINER_XML).unwrap();
+    }
+}
+
 /// The `playlist.xml` of a playlist in Jellyfin's playlists folder and the
 /// `collection.xml` of a `[boxset]` folder in its collections folder are left
 /// out (gl-1903): each may hold what Jellyfin last wrote, which its metadata
 /// refresh would merge back over the changes made since. Their folders stay,
 /// and so do a `collection.xml` whose folder only that file makes a box set,
-/// and files of those names elsewhere. The playlists and box sets in media
+/// and files of those names elsewhere; one Ferrofin still had to write is
+/// emptied in the copy (gl-2318). The playlists and box sets in media
 /// libraries keep theirs, and are listed.
 #[tokio::test]
 async fn playlist_and_collection_files_in_the_data_directory_are_left_out() {
@@ -1221,23 +1261,7 @@ async fn playlist_and_collection_files_in_the_data_directory_are_left_out() {
     let source = scratch.path().join("source");
     let media = scratch.path().join("media");
     database_with_containers(&source.join(EXPORTED_DATABASE), &source, &media).await;
-    let xml = b"<Item><Shares><Share><UserId>a</UserId></Share></Shares></Item>";
-    for file in [
-        "data/playlists/Mix/playlist.xml",
-        "data/collections/Saga [boxset]/collection.xml",
-        "data/collections/Saga [boxset]/poster.jpg",
-        "data/collections/Odd/collection.xml",
-        "data/playlists/Mix/extra/playlist.xml",
-        "metadata/library/ab/playlist.xml",
-    ] {
-        let path = source.join(file);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, xml).unwrap();
-    }
-    for folder in ["Heist [boxset]", "Bare [boxset]"] {
-        std::fs::create_dir_all(media.join(folder)).unwrap();
-    }
-    std::fs::write(media.join("Heist [boxset]/collection.xml"), xml).unwrap();
+    write_container_files(&source, &media);
     let out = scratch.path().join("out");
     let before = files(&source);
 
@@ -1268,10 +1292,32 @@ async fn playlist_and_collection_files_in_the_data_directory_are_left_out() {
         assert!(copied.contains_key(Path::new(kept)), "{kept}");
     }
     assert!(out.join("data/playlists/Mix").is_dir(), "the folder stays");
+    let read = |file: &str| std::fs::read(out.join(file)).unwrap();
+    assert_eq!(read("data/collections/Odd/collection.xml"), CONTAINER_XML);
+    for emptied in [
+        "data/collections/Old/collection.xml",
+        "data/collections/Older/collection.xml",
+    ] {
+        let text = String::from_utf8(read(emptied)).unwrap();
+        assert!(text.ends_with("<Item />\n"), "{emptied}: {text}");
+        let dated = |dir: &Path| {
+            let file = std::fs::metadata(dir.join(emptied)).unwrap();
+            file.modified().unwrap()
+        };
+        assert_eq!(dated(&out), dated(&source), "{emptied} keeps its date");
+    }
     assert_eq!(
         summary.container_files,
         [
             ("data/collections/Odd/collection.xml", ContainerFile::Kept),
+            (
+                "data/collections/Old/collection.xml",
+                ContainerFile::Emptied
+            ),
+            (
+                "data/collections/Older/collection.xml",
+                ContainerFile::Emptied
+            ),
             (
                 "data/collections/Saga [boxset]/collection.xml",
                 ContainerFile::LeftOut
@@ -1287,11 +1333,19 @@ async fn playlist_and_collection_files_in_the_data_directory_are_left_out() {
                 kind: "playlist",
                 file: media.join("Gone [playlist]/playlist.xml"),
                 found: false,
+                stale: false,
             },
             LibraryContainer {
                 kind: "collection",
                 file: media.join("Heist [boxset]/collection.xml"),
                 found: true,
+                stale: true,
+            },
+            LibraryContainer {
+                kind: "collection",
+                file: media.join("Told [boxset]/collection.xml"),
+                found: true,
+                stale: false,
             },
         ]
     );
@@ -1430,7 +1484,7 @@ async fn live_tv_database(database: &Path, user: &str) {
             .replace("?1", &format!("'{user}'"))
             .replace("?2", &format!("'{channel}'"));
         sqlx::query(sqlx::AssertSqlSafe(statement))
-            .execute(db.pool())
+            .execute(db.sqlite_pool().expect("SQLite"))
             .await
             .unwrap();
     }

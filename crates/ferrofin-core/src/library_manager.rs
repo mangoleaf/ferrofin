@@ -1919,7 +1919,8 @@ impl FerrofinLibraryManager {
                 continue;
             };
             // Prefer the entity just written; a year whose row exists but
-            // did not match by CleanName reads back from storage.
+            // did not match by CleanName, or that another request created
+            // meanwhile, reads back from storage.
             let row = match created
                 .iter()
                 .find(|e| e.id.eq_ignore_ascii_case(&guid_to_db(id)))
@@ -2308,8 +2309,8 @@ impl FerrofinLibraryManager {
     ///   folder above one, the collections or playlists folder — is never
     ///   deleted (`401`, as a refused `CanDelete`; a divergence from
     ///   upstream, [`crate::item_deletion::ProtectedPaths`]);
-    /// - with `delete_file_location`, an item in a library whose last
-    ///   completed full scan was not this scanner's
+    /// - with `delete_file_location`, an item in a library of which no full
+    ///   scan by this scanner has gone over every stored row yet
     ///   ([`crate::library_scan::LIBRARY_LAYOUT_GENERATION`]): its row may be
     ///   one an older build stored in a shape that names more than the item
     ///   (1.3.x kept a music library's own folder as an album), so its files
@@ -2504,6 +2505,22 @@ impl FerrofinLibraryManager {
         self.persistence.promote_version(&promotion).await?;
         if let Some(linked) = &self.linked_children {
             linked.reroute_linked_children(id, new_primary).await?;
+        }
+        Ok(())
+    }
+
+    /// Marks the file of each playlist and box set among `items` as out of date
+    /// until the save that ends their edit has written it (gl-2318). Before
+    /// the edit's first write, as an edit is stored in several transactions; one
+    /// that then fails costs one more write of the file.
+    async fn mark_container_files(&self, items: &[BaseItemEntity]) -> Result<(), ServiceError> {
+        for item in items {
+            if let Some(BaseItemKind::Playlist | BaseItemKind::BoxSet) =
+                BaseItemKind::from_stored_type_name(&item.type_)
+                && let Ok(id) = Uuid::parse_str(&item.id)
+            {
+                self.persistence.mark_container_file_stale(id).await?;
+            }
         }
         Ok(())
     }
@@ -3371,6 +3388,7 @@ impl LibraryManager for FerrofinLibraryManager {
             visibility.update_rating_scores(&mut rated).await?;
         }
         let items = rated.as_slice();
+        self.mark_container_files(items).await?;
         self.persistence.save_items(items).await?;
         self.edited(
             items
@@ -3427,6 +3445,30 @@ impl LibraryManager for FerrofinLibraryManager {
 
     fn item_edited(&self, item_id: Uuid) {
         self.edited([item_id]);
+    }
+
+    fn texts_too_long(
+        &self,
+        item: &BaseItemEntity,
+        people: &[PeopleEntity],
+        provider_ids: &[(String, String)],
+    ) -> Vec<&'static str> {
+        use ferrofin_providers::long_text::{FileNames, leave_out, leave_out_ids};
+        let Some(limit) = self.persistence.indexed_text_limit() else {
+            return Vec::new();
+        };
+        let (mut item, mut people) = (item.clone(), people.to_vec());
+        settle_saved_sort_name(&mut item);
+        // The cast of a kind that has none is not stored.
+        let kind = crate::item_type_lookup::kind_from_type_name(&item.type_);
+        let people = kind
+            .is_some_and(crate::kinds::supports_people)
+            .then_some(&mut people);
+        let mut fields = leave_out(limit, &mut item, people, FileNames::default());
+        if leave_out_ids(limit, &mut provider_ids.to_vec()) {
+            fields.push("ProviderIds");
+        }
+        fields
     }
 
     async fn update_item_provider_ids(
@@ -3786,6 +3828,8 @@ impl LibraryManager for FerrofinLibraryManager {
         let Ok(item_id) = Uuid::parse_str(&item.id) else {
             return Ok(());
         };
+        self.mark_container_files(std::slice::from_ref(item))
+            .await?;
         self.people.update_people(item_id, people).await?;
         self.edited([item_id]);
         Ok(())
@@ -4395,6 +4439,7 @@ mod tests {
         seed_item, seed_item_genre, seed_named_item, set_clean_name, test_db,
     };
     use ferrofin_db::Database;
+    use ferrofin_db::sql;
     use ferrofin_model::data::BaseItemKind;
     use ferrofin_model::entities::ImageType;
 
@@ -7359,7 +7404,7 @@ mod tests {
         std::fs::write(&one, "ONE").unwrap();
         std::fs::write(&two, "TWO").unwrap();
         for (n, path) in [(0u128, &one), (1, &two)] {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "BaseItemImageInfos"
                     ("Id", "Blurhash", "DateModified", "Height", "ImageType", "ItemId", "Path", "Width")
                     VALUES (?1, NULL, NULL, 0, 2, ?2, ?3, 0)"#,
@@ -7889,7 +7934,7 @@ mod tests {
         seed_named_item(&db, parent, BaseItemKind::Series, "Show").await;
         seed_named_item(&db, child, BaseItemKind::Episode, "Pilot").await;
         for (id, parent_id) in [(child, parent), (parent, grandparent)] {
-            sqlx::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
                 .bind(ferrofin_db::store::guid_to_db(id))
                 .bind(ferrofin_db::store::guid_to_db(parent_id))
                 .execute(db.writer())
@@ -7939,7 +7984,7 @@ mod tests {
         seed_named_item(&db, child, BaseItemKind::Episode, "C").await;
         // child -> A -> B -> A (cycle)
         for (id, parent_id) in [(child, a), (a, b), (b, a)] {
-            sqlx::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
+            sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
                 .bind(ferrofin_db::store::guid_to_db(id))
                 .bind(ferrofin_db::store::guid_to_db(parent_id))
                 .execute(db.writer())
@@ -8010,7 +8055,7 @@ mod tests {
         seed_item(&db, item, BaseItemKind::Movie).await;
         // One English audio stream plus one with no language (→ 'und').
         for (idx, lang) in [(0_i64, Some("eng")), (1, None)] {
-            sqlx::query(
+            sql::query(
                 r#"INSERT INTO "MediaStreamInfos"
                    ("ItemId", "StreamIndex", "IsDefault", "IsExternal", "IsForced",
                     "StreamType", "Language")
@@ -8042,7 +8087,7 @@ mod tests {
         let value_id = ferrofin_db::store::guid_to_db(Uuid::from_u128(0x401));
         let song = Uuid::from_u128(0x402);
         seed_named_item(&db, song, BaseItemKind::Audio, "So What").await;
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "ItemValues" ("ItemValueId","Type","Value","CleanValue")
                VALUES (?1, 1, 'Miles Davis', 'miles davis')"#,
         )
@@ -8050,13 +8095,13 @@ mod tests {
         .execute(db.writer())
         .await
         .expect("value");
-        sqlx::query(r#"INSERT INTO "ItemValuesMap" ("ItemId","ItemValueId") VALUES (?1,?2)"#)
+        sql::query(r#"INSERT INTO "ItemValuesMap" ("ItemId","ItemValueId") VALUES (?1,?2)"#)
             .bind(ferrofin_db::store::guid_to_db(song))
             .bind(&value_id)
             .execute(db.writer())
             .await
             .expect("map");
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "BaseItems"
                ("Id","Type","Name","CleanName","IsFolder","IsInMixedFolder",
                 "IsLocked","IsMovie","IsRepeat","IsSeries","IsVirtualItem")
@@ -8167,12 +8212,25 @@ mod tests {
             .await
             .expect("list");
         assert_eq!(years.len(), 2);
+
+        // Two requests at once for years with no item: both get them.
+        let names = ["2010".to_owned(), "2011".to_owned()];
+        let (one, two) = tokio::join!(
+            mgr.get_named_items(BaseItemKind::Year, &names),
+            mgr.get_named_items(BaseItemKind::Year, &names),
+        );
+        let ids = |rows: Vec<Option<BaseItemEntity>>| -> Vec<Option<String>> {
+            rows.into_iter().map(|row| Some(row?.id)).collect()
+        };
+        let (one, two) = (ids(one.expect("one")), ids(two.expect("two")));
+        assert!(one.iter().all(Option::is_some), "{one:?}");
+        assert_eq!(one, two);
     }
 
     /// Sets a row's `Width` column so the merge primary-selection heuristic has a
     /// deterministic winner.
     async fn set_width(db: &Database, id: Uuid, width: i64) {
-        sqlx::query(r#"UPDATE "BaseItems" SET "Width" = ?1 WHERE "Id" = ?2"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Width" = ?1 WHERE "Id" = ?2"#)
             .bind(width)
             .bind(ferrofin_db::store::guid_to_db(id))
             .execute(db.writer())

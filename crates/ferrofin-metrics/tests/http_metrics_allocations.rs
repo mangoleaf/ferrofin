@@ -12,14 +12,15 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
-use axum::Router;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::middleware::{Next, from_fn};
 use axum::response::Response;
 use axum::routing::get;
-use ferrofin_metrics::{RouteLabels, track_http};
+use axum::{Extension, Router};
+use ferrofin_metrics::{DatabaseTime, RouteLabels, track_http};
 use tower::ServiceExt as _;
 
 thread_local! {
@@ -72,9 +73,15 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-/// The routes, without a metrics layer.
+/// The routes, without a metrics layer. The item's answer carries a database time:
+/// carrying it costs both routers the same, and recording it has to cost nothing.
 fn routes() -> Router {
-    Router::new().route("/Items/{itemId}", get(|| async { "ok" }))
+    let time = DatabaseTime {
+        query: Duration::from_millis(1),
+        connection_wait: Duration::ZERO,
+    };
+    let item = get(move || async move { (Extension(time), "ok") });
+    Router::new().route("/Items/{itemId}", item)
 }
 
 /// The layer standing in for [`track_http`] in the baseline.

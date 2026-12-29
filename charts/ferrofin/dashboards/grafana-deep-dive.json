@@ -586,13 +586,175 @@
       ]
     },
     {
+      "id": 24,
+      "type": "timeseries",
+      "title": "Where the time of a request goes (average)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 33,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "showPoints": "never",
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(rate(ferrofin_http_request_database_seconds_sum{job=~\"$job\", controller=~\"$controller\", part=\"query\"}[$__rate_interval])) / sum(rate(http_request_duration_seconds_count{job=~\"$job\", controller=~\"$controller\"}[$__rate_interval]))",
+          "legendFormat": "Queries"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(rate(ferrofin_http_request_database_seconds_sum{job=~\"$job\", controller=~\"$controller\", part=\"connection_wait\"}[$__rate_interval])) / sum(rate(http_request_duration_seconds_count{job=~\"$job\", controller=~\"$controller\"}[$__rate_interval]))",
+          "legendFormat": "Waiting for a connection"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "(sum(rate(http_request_duration_seconds_sum{job=~\"$job\", controller=~\"$controller\"}[$__rate_interval])) - sum(rate(ferrofin_http_request_database_seconds_sum{job=~\"$job\", controller=~\"$controller\"}[$__rate_interval]))) / sum(rate(http_request_duration_seconds_count{job=~\"$job\", controller=~\"$controller\"}[$__rate_interval]))",
+          "legendFormat": "Ferrofin"
+        }
+      ],
+      "description": "Queries: at least one query of the request ran. Waiting for a connection: none ran and at least one waited, so the pool is too small or a long write holds the writer. Ferrofin: the rest. Queries side by side count once, so the three add up to the average duration."
+    },
+    {
+      "id": 25,
+      "type": "table",
+      "title": "Database time per request, by endpoint (average)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 33,
+        "w": 12,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "options": {
+        "showHeader": true,
+        "sortBy": [
+          {
+            "displayName": "Queries",
+            "desc": true
+          }
+        ]
+      },
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "renameByName": {
+              "endpoint": "Endpoint",
+              "Value #A": "Request",
+              "Value #B": "Queries",
+              "Value #C": "Waiting for a connection"
+            }
+          }
+        }
+      ],
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (endpoint) (rate(http_request_duration_seconds_sum{job=~\"$job\", controller=~\"$controller\"}[$__rate_interval])) / sum by (endpoint) (rate(http_request_duration_seconds_count{job=~\"$job\", controller=~\"$controller\"}[$__rate_interval]))",
+          "legendFormat": "{{endpoint}}",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (endpoint) (rate(ferrofin_http_request_database_seconds_sum{job=~\"$job\", controller=~\"$controller\", part=\"query\"}[$__rate_interval])) / sum by (endpoint) (rate(http_request_duration_seconds_count{job=~\"$job\", controller=~\"$controller\"}[$__rate_interval]))",
+          "legendFormat": "{{endpoint}}",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (endpoint) (rate(ferrofin_http_request_database_seconds_sum{job=~\"$job\", controller=~\"$controller\", part=\"connection_wait\"}[$__rate_interval])) / sum by (endpoint) (rate(http_request_duration_seconds_count{job=~\"$job\", controller=~\"$controller\"}[$__rate_interval]))",
+          "legendFormat": "{{endpoint}}",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        }
+      ]
+    },
+    {
       "id": 12,
       "type": "row",
       "title": "Process & runtime",
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 33,
+        "y": 41,
         "w": 24,
         "h": 1
       }
@@ -607,7 +769,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 34,
+        "y": 42,
         "w": 8,
         "h": 7
       },
@@ -667,7 +829,7 @@
       },
       "gridPos": {
         "x": 8,
-        "y": 34,
+        "y": 42,
         "w": 8,
         "h": 7
       },
@@ -736,7 +898,7 @@
       },
       "gridPos": {
         "x": 16,
-        "y": 34,
+        "y": 42,
         "w": 8,
         "h": 7
       },
@@ -814,7 +976,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 41,
+        "y": 49,
         "w": 6,
         "h": 4
       },
@@ -858,7 +1020,7 @@
       },
       "gridPos": {
         "x": 6,
-        "y": 41,
+        "y": 49,
         "w": 6,
         "h": 4
       },
@@ -899,7 +1061,7 @@
       "collapsed": false,
       "gridPos": {
         "x": 0,
-        "y": 45,
+        "y": 53,
         "w": 24,
         "h": 1
       }
@@ -914,7 +1076,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 46,
+        "y": 54,
         "w": 6,
         "h": 4
       },
@@ -958,7 +1120,7 @@
       },
       "gridPos": {
         "x": 6,
-        "y": 46,
+        "y": 54,
         "w": 6,
         "h": 4
       },
@@ -1002,7 +1164,7 @@
       },
       "gridPos": {
         "x": 12,
-        "y": 46,
+        "y": 54,
         "w": 6,
         "h": 4
       },
@@ -1046,7 +1208,7 @@
       },
       "gridPos": {
         "x": 18,
-        "y": 46,
+        "y": 54,
         "w": 6,
         "h": 4
       },
@@ -1090,7 +1252,7 @@
       },
       "gridPos": {
         "x": 0,
-        "y": 50,
+        "y": 58,
         "w": 24,
         "h": 8
       },

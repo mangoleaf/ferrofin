@@ -322,6 +322,7 @@ async fn in_own_task<T: Send + 'static>(
             tracing::error!(%error, task, user_id = %user_id, "a link change failed after its request was dropped");
         }
     };
+    let run = ferrofin_db::request_time::inherited(run);
     tokio::spawn(run.instrument(tracing::Span::current()));
     answered
         .await

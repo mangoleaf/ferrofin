@@ -146,13 +146,12 @@ impl ByNameStore {
 
     /// Fills in the metadata `Path` of by-name rows that have none.
     ///
-    /// A scan materializes `Genre`/`MusicGenre`/`Studio`/`MusicArtist` rows
-    /// under the ids Jellyfin derives from their paths (gl-1597, gl-1624; an
-    /// older version under their `ItemValues` id or a name-derived one), and
-    /// its insert writes no `Path`. But Jellyfin's
-    /// equivalent row always has one
-    /// (`/config/metadata/MusicGenre/Jazz`) and `DtoService` emits it
-    /// unconditionally, so the field was missing from every by-name DTO.
+    /// An item's save, a scan's or an edit's, writes its `Genre`, `MusicGenre`,
+    /// `Studio` and `MusicArtist` rows with their path. An older version wrote
+    /// none, and neither does a save now where the ids are not Jellyfin's (no
+    /// `ByNameIdentity`). Jellyfin's equivalent row always has one
+    /// (`/config/metadata/MusicGenre/Jazz`), and `DtoService` emits it
+    /// unconditionally.
     /// Idempotent: only `Path IS NULL` rows are read, so the steady state is one
     /// indexed probe per kind.
     ///
@@ -423,6 +422,67 @@ mod tests {
             store.path_of(BaseItemKind::Genre, "Action").as_deref()
         );
         // Idempotent: the second pass has nothing left to fill.
+        assert_eq!(store.backfill_paths().await.expect("backfill"), 0);
+    }
+
+    /// The rows a save makes for an item's artists, genres and studios have the
+    /// path the backfill would give them, stored as it stores it.
+    #[tokio::test]
+    async fn a_saved_values_row_has_the_path_of_the_backfill() {
+        use ferrofin_traits::system::ServerApplicationPaths as _;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = test_db().await;
+        let paths = crate::app_paths::test_paths(tmp.path());
+        let mode = item_type_lookup::IdDerivation::Jellyfin {
+            program_data_path: Some(paths.data_path()),
+        };
+        let identity = item_type_lookup::ByNameIdentity::new(
+            &mode,
+            paths.genre_path(),
+            paths.music_genre_path(),
+            paths.studio_path(),
+            paths.artists_path(),
+        )
+        .expect("identity");
+        let virtual_paths =
+            crate::virtual_paths::VirtualPathExpander::from_paths(Arc::clone(&paths));
+        let persistence: Arc<dyn ItemPersistenceService> = Arc::new(
+            FerrofinItemPersistenceService::new(db.clone())
+                .with_by_name_identity(Some(identity.clone()))
+                .with_virtual_paths(virtual_paths.clone()),
+        );
+        let store = ByNameStore::new(
+            Arc::clone(&persistence),
+            paths.genre_path(),
+            paths.music_genre_path(),
+            paths.studio_path(),
+            paths.artists_path(),
+        );
+        let names = ["AC/DC", " Rock. "];
+        for (id, kind) in [(11, BaseItemKind::Movie), (12, BaseItemKind::Audio)] {
+            let id = Uuid::from_u128(id);
+            crate::test_support::seed_named_item(&db, id, kind, "item").await;
+            let values: Vec<_> = names
+                .iter()
+                .flat_map(|name| [0, 2, 3].map(|value_type| (value_type, (*name).to_owned())))
+                .collect();
+            persistence
+                .save_item_values(id, &values)
+                .await
+                .expect("values");
+        }
+        for kind in [
+            BaseItemKind::Genre,
+            BaseItemKind::MusicGenre,
+            BaseItemKind::Studio,
+            BaseItemKind::MusicArtist,
+        ] {
+            for name in names {
+                let row = fetch_item(&db, identity.id(kind, name).expect("id")).await;
+                let path = store.path_of(kind, name).expect("path");
+                assert_eq!(row.path, Some(virtual_paths.reverse(&path)), "{kind:?}");
+            }
+        }
         assert_eq!(store.backfill_paths().await.expect("backfill"), 0);
     }
 }

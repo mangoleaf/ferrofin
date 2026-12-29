@@ -19,6 +19,7 @@ run.sh's cores and memory limit, and the tunables below share run.sh's names and
 Writes OUT_DIR/scan.json, or exits non-zero. stdlib only.
 """
 
+import contextlib
 import csv
 from datetime import datetime
 import json
@@ -38,7 +39,7 @@ import coldstart  # noqa: E402
 import seed  # noqa: E402
 
 CONTAINER = "bench-scan"
-PORT = 18105  # run.sh uses 18101 and 18103, build.sh 18096 and 18097
+PORT = 18105  # run.sh uses 18101, 18103 and 18104, build.sh 18096 and 18097
 URL = f"http://127.0.0.1:{PORT}"
 SERVER_CPUS = os.environ.get("SERVER_CPUS", "8-15")
 CLIENT_CPUS = os.environ.get("CLIENT_CPUS", "16-19")
@@ -60,10 +61,10 @@ COUNTS = (("movies", "Movie"), ("series", "Series"), ("episodes", "Episode"), ("
           ("tracks", "Audio"))
 
 
-def docker(*args):
+def docker(*args, timeout=HTTP_TIMEOUT_S):
     try:
         return subprocess.run(["docker", *args], check=True, capture_output=True, text=True,
-                              timeout=HTTP_TIMEOUT_S).stdout.strip()
+                              timeout=timeout).stdout.strip()
     except subprocess.CalledProcessError as error:
         raise RuntimeError(f"docker {args[0]}: {error.stderr.strip() or f'exit {error.returncode}'}") from error
 
@@ -146,15 +147,17 @@ def counts(api, user, summary):
 class Server:
     """The image under test, created stopped on `config`, the media read-only. On exit the
     sampler is stopped, the log goes to `<dir>/server.log` and the container is removed;
-    a cleanup failure is raised only when the measurement itself succeeded."""
+    a cleanup failure is raised only when the measurement itself succeeded. `options` are more
+    `docker create` options; `database` is the container of the PostgreSQL it runs on, sampled
+    together with it."""
 
-    def __init__(self, image, d, config, media):
-        self.d, self.sampler = d, None
+    def __init__(self, image, d, config, media, options=(), database=None):
+        self.d, self.sampler, self.database = d, None, database
         os.makedirs(os.path.join(d, "cache"))
         docker("create", "--name", CONTAINER, "--user", f"{os.getuid()}:{os.getgid()}", "--cpuset-cpus", SERVER_CPUS,
                "--memory", MEMORY, "--memory-swap", MEMORY, "-p", f"127.0.0.1:{PORT}:8096",
                "-e", "FERROFIN_DATA_DIR=/config", "-e", "FERROFIN_CACHE_DIR=/cache",
-               "-v", f"{config}:/config", "-v", f"{d}/cache:/cache", "-v", f"{media}:/media:ro", image)
+               "-v", f"{config}:/config", "-v", f"{d}/cache:/cache", "-v", f"{media}:/media:ro", *options, image)
 
     def __enter__(self):
         return self
@@ -162,7 +165,7 @@ class Server:
     def sample(self):
         csv_path = os.path.join(self.d, "mem.csv")
         self.sampler = subprocess.Popen(["taskset", "-c", CLIENT_CPUS, sys.executable, os.path.join(BENCH, "mem_sample.py"),
-                                         CONTAINER, csv_path, MEM_SAMPLE_MS, SERVER_CPUS])
+                                         CONTAINER, csv_path, MEM_SAMPLE_MS, SERVER_CPUS, *([self.database] if self.database else [])])
         return csv_path
 
     def stop_sampler(self):
@@ -200,10 +203,12 @@ class Server:
                            timeout=CLEANUP_TIMEOUT_S)
 
 
-def measure_scan(image, testdata, out, summary):
+def measure_scan(image, testdata, out, summary, options=(), database=None, timeout=SCAN_TIMEOUT_S,
+                 during=lambda api, user: contextlib.nullcontext()):
+    """The scan of an empty data dir; `during` is entered around the timed span (network.py plays a film in it)."""
     d = os.path.join(out, "scan")
     os.makedirs(os.path.join(d, "config"))
-    with Server(image, d, os.path.join(d, "config"), os.path.join(testdata, "media")) as server:
+    with Server(image, d, os.path.join(d, "config"), os.path.join(testdata, "media"), options, database) as server:
         docker("start", CONTAINER)
         api = seed.Api(URL, timeout=HTTP_TIMEOUT_S)
         user = seed.setup(api)
@@ -214,9 +219,10 @@ def measure_scan(image, testdata, out, summary):
             if time.monotonic() > deadline:
                 raise RuntimeError("memory sampler wrote nothing")
             time.sleep(0.1)
-        t0 = time.time()
-        seed.refresh_and_wait(api, SCAN_TIMEOUT_S, poll=SCAN_POLL_S)
-        t1 = time.time()
+        with during(api, user):
+            t0 = time.time()
+            seed.refresh_and_wait(api, timeout, poll=SCAN_POLL_S)
+            t1 = time.time()
         server.stop_sampler()
         return {"wall_s": t1 - t0, "peak_anon_mib": peak_anon_mib(csv_path, t0, t1), "counts": counts(api, user, summary),
                 "image_id": docker("inspect", "-f", "{{.Image}}", CONTAINER)}
@@ -257,14 +263,8 @@ def measure_migration(image, testdata, out, ids, summary):
     return measured | boot_breakdown(os.path.join(config, "data", "jellyfin.db"), os.path.join(d, "server.log"), t0)
 
 
-def main(argv):
-    if len(argv) != 3:
-        sys.exit(__doc__)
-    image, testdata, out = argv[0], os.path.abspath(argv[1]), os.path.abspath(argv[2])
-    if os.path.exists(os.path.join(out, "scan.json")):
-        sys.exit(f"scan: {out} already holds a measurement")
-    with open(os.path.join(testdata, "ids.json")) as f:
-        ids = json.load(f)
+def preflight(testdata):
+    """The corpus's summary and how idle the cores are; exits when either is not fit to measure with."""
     with open(os.path.join(testdata, "media", "summary.json")) as f:
         summary = json.load(f)
     items = sum(summary[k] for k, _ in COUNTS)
@@ -275,6 +275,18 @@ def main(argv):
     idle = float(subprocess.check_output([*mem, "--check", ",".join(map(str, cpus))], text=True))
     if idle < CORE_IDLE_MIN:
         sys.exit(f"scan: cores {SERVER_CPUS},{CLIENT_CPUS} are only {idle:.0%} idle (need {CORE_IDLE_MIN:.0%})")
+    return summary, idle
+
+
+def main(argv):
+    if len(argv) != 3:
+        sys.exit(__doc__)
+    image, testdata, out = argv[0], os.path.abspath(argv[1]), os.path.abspath(argv[2])
+    if os.path.exists(os.path.join(out, "scan.json")):
+        sys.exit(f"scan: {out} already holds a measurement")
+    with open(os.path.join(testdata, "ids.json")) as f:
+        ids = json.load(f)
+    summary, idle = preflight(testdata)
     # gate.py stops a run with SIGTERM: unwind, so the container and the sampler are removed.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     result = {"image": image, "preflight_idle": idle, "server_cpus": SERVER_CPUS, "memory_limit": MEMORY,

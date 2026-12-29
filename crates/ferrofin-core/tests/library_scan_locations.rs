@@ -12,7 +12,9 @@ use ferrofin_core::{
 };
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -45,8 +47,7 @@ impl Library {
             std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
             std::fs::write(&path, b"").expect("write");
         }
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrate");
+        let db = test_db().await;
         let roots = AggregateFolderStore::new(
             db.clone(),
             IdDerivation::LegacyLowercase,
@@ -194,7 +195,7 @@ impl Library {
 
     async fn ancestors(&self, id: Uuid) -> Vec<String> {
         let mut ids: Vec<String> =
-            sqlx::query_scalar(r#"SELECT "ParentItemId" FROM "AncestorIds" WHERE "ItemId" = ?1"#)
+            sql::query_scalar(r#"SELECT "ParentItemId" FROM "AncestorIds" WHERE "ItemId" = ?1"#)
                 .bind(guid_to_db(id))
                 .fetch_all(self.db.pool())
                 .await
@@ -644,10 +645,10 @@ async fn removing_a_legacy_library_preserves_media_and_metadata_without_a_scan()
         &lib.media.join("Heat/Heat.mkv").to_string_lossy(),
     )
     .unwrap();
-    sqlx::query(r#"UPDATE "BaseItems" SET "ParentId" = ?, "TopParentId" = ?, "Name" = 'Edited title', "Overview" = 'Keep me' WHERE "Id" = ?"#)
+    sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?, "TopParentId" = ?, "Name" = 'Edited title', "Overview" = 'Keep me' WHERE "Id" = ?"#)
         .bind(guid_to_db(lib.cf)).bind(guid_to_db(lib.cf)).bind(guid_to_db(movie))
         .execute(lib.db.writer()).await.unwrap();
-    sqlx::query(r#"DELETE FROM "BaseItems" WHERE "Id" = ?"#)
+    sql::query(r#"DELETE FROM "BaseItems" WHERE "Id" = ?"#)
         .bind(guid_to_db(lib.location()))
         .execute(lib.db.writer())
         .await
@@ -713,7 +714,7 @@ async fn every_shared_library_stays_in_the_ancestor_closure() {
 async fn an_existing_location_folder_is_reparented_without_a_cycle() {
     let lib = Library::new(&["Heat/Heat.mkv"]).await;
     lib.scanner.scan_all().await.unwrap();
-    sqlx::query(r#"UPDATE "BaseItems" SET "ParentId" = ?, "TopParentId" = ? WHERE "Id" = ?"#)
+    sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?, "TopParentId" = ? WHERE "Id" = ?"#)
         .bind(guid_to_db(lib.cf))
         .bind(guid_to_db(lib.cf))
         .bind(guid_to_db(lib.location()))
@@ -750,7 +751,7 @@ async fn an_unresolvable_legacy_child_rolls_back_the_library_removal() {
         })
         .collect();
     for id in &ids {
-        sqlx::query(r#"UPDATE "BaseItems" SET "ParentId" = ?, "TopParentId" = ? WHERE "Id" = ?"#)
+        sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?, "TopParentId" = ? WHERE "Id" = ?"#)
             .bind(guid_to_db(lib.cf))
             .bind(guid_to_db(lib.cf))
             .bind(guid_to_db(*id))
@@ -758,7 +759,7 @@ async fn an_unresolvable_legacy_child_rolls_back_the_library_removal() {
             .await
             .unwrap();
     }
-    sqlx::query(r#"UPDATE "BaseItems" SET "Path" = '/unrelated/file.mkv' WHERE "Id" = ?"#)
+    sql::query(r#"UPDATE "BaseItems" SET "Path" = '/unrelated/file.mkv' WHERE "Id" = ?"#)
         .bind(guid_to_db(ids[1]))
         .execute(lib.db.writer())
         .await
@@ -1093,7 +1094,7 @@ async fn a_home_video_stored_as_a_movie_moves_to_the_videos_id() {
         .into_owned();
     let movie_id = derive_item_id(BaseItemKind::Movie, &path).unwrap();
     // What the previous build stored for the file.
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "BaseItems"
            ("Id","Type","Name","Path","IsFolder","IsInMixedFolder","IsLocked","IsMovie",
             "IsRepeat","IsSeries","IsVirtualItem","MediaType","TopParentId","ParentId")
@@ -1118,7 +1119,7 @@ async fn a_home_video_stored_as_a_movie_moves_to_the_videos_id() {
     let moved = lib.row(video_id).await.expect("the row moved");
     assert_eq!(moved.type_, "MediaBrowser.Controller.Entities.Video");
     assert!(!moved.is_movie);
-    let at_path: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Path" = ?1"#)
+    let at_path: i64 = sql::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Path" = ?1"#)
         .bind(&path)
         .fetch_one(lib.db.pool())
         .await
@@ -1215,7 +1216,7 @@ async fn plain_subfolders_of_a_movie_library_are_folders_that_parent_their_title
 
     // The ancestor closure runs through the folders up to the library.
     let ancestors: Vec<String> =
-        sqlx::query_scalar(r#"SELECT "ParentItemId" FROM "AncestorIds" WHERE "ItemId" = ?1"#)
+        sql::query_scalar(r#"SELECT "ParentItemId" FROM "AncestorIds" WHERE "ItemId" = ?1"#)
             .bind(guid_to_db(ronin))
             .fetch_all(lib.db.pool())
             .await
@@ -1413,13 +1414,13 @@ async fn a_mixed_librarys_plain_folder_parents_the_series_in_it() {
 
     // What an older scan stored: the series off the location, the folder in
     // no ancestor list of it or what it holds. The next scan moves it.
-    sqlx::query(r#"UPDATE "BaseItems" SET "ParentId" = ?1 WHERE "Id" = ?2"#)
+    sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?1 WHERE "Id" = ?2"#)
         .bind(guid_to_db(location))
         .bind(guid_to_db(show))
         .execute(lib.db.writer())
         .await
         .unwrap();
-    sqlx::query(r#"DELETE FROM "AncestorIds" WHERE "ParentItemId" = ?1 AND "ItemId" IN (?2, ?3)"#)
+    sql::query(r#"DELETE FROM "AncestorIds" WHERE "ParentItemId" = ?1 AND "ItemId" IN (?2, ?3)"#)
         .bind(guid_to_db(anime))
         .bind(guid_to_db(show))
         .bind(guid_to_db(flat))
@@ -1523,13 +1524,13 @@ async fn a_mixed_librarys_plain_folder_parents_the_audio_in_it() {
 
     // What an older scan stored: the song off the location, the folder in
     // none of its ancestors. The next scan moves that row.
-    sqlx::query(r#"UPDATE "BaseItems" SET "ParentId" = ?1 WHERE "Id" = ?2"#)
+    sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?1 WHERE "Id" = ?2"#)
         .bind(guid_to_db(location))
         .bind(guid_to_db(song))
         .execute(lib.db.writer())
         .await
         .unwrap();
-    sqlx::query(r#"DELETE FROM "AncestorIds" WHERE "ParentItemId" = ?1 AND "ItemId" = ?2"#)
+    sql::query(r#"DELETE FROM "AncestorIds" WHERE "ParentItemId" = ?1 AND "ItemId" = ?2"#)
         .bind(guid_to_db(anime))
         .bind(guid_to_db(song))
         .execute(lib.db.writer())
@@ -1543,7 +1544,7 @@ async fn a_mixed_librarys_plain_folder_parents_the_audio_in_it() {
         "moved on rescan"
     );
     assert!(lib.ancestors(song).await.contains(&guid_to_db(anime)));
-    let rows: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Path" = ?1"#)
+    let rows: i64 = sql::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Path" = ?1"#)
         .bind(
             lib.media
                 .join("Anime/song.mp3")
@@ -1582,7 +1583,7 @@ async fn a_removed_locations_history_is_detached_once_and_recovered() {
     .expect("id");
     assert!(lib.row(ronin).await.is_some());
     let user = Uuid::new_v4();
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Users"
            ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
             "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -1599,7 +1600,7 @@ async fn a_removed_locations_history_is_detached_once_and_recovered() {
     .execute(lib.db.writer())
     .await
     .expect("user");
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "UserData" ("ItemId", "UserId", "CustomDataKey", "IsFavorite",
            "PlayCount", "PlaybackPositionTicks", "Played") VALUES (?1, ?2, ?3, 1, 2, 77, 1)"#,
     )
@@ -1610,7 +1611,7 @@ async fn a_removed_locations_history_is_detached_once_and_recovered() {
     .await
     .expect("user data");
     let history = || async {
-        sqlx::query_as::<_, (String, String, i64, Option<String>)>(
+        sql::query_as::<(String, String, i64, Option<String>)>(
             r#"SELECT "ItemId", "CustomDataKey", "PlaybackPositionTicks", "RetentionDate"
                FROM "UserData" WHERE "UserId" = ?1"#,
         )
@@ -1620,7 +1621,7 @@ async fn a_removed_locations_history_is_detached_once_and_recovered() {
         .expect("history")
     };
     let snapshots = || async {
-        sqlx::query_scalar::<_, i64>(
+        sql::query_scalar::<i64>(
             r#"SELECT COUNT(*) FROM "FerrofinUserDataRetentionSnapshots" WHERE "ItemId" = ?1"#,
         )
         .bind(guid_to_db(ronin))

@@ -137,6 +137,7 @@ fn children(count: usize) -> Vec<BaseItemEntity> {
 
 #[tokio::test(flavor = "current_thread")]
 async fn sorting_a_folder_by_name_allocates_per_row_not_per_comparison() {
+    // Not a `test_db()`: the sort is in memory and never queries the database.
     let db = Database::connect_in_memory().await.expect("connect");
     let repo = FerrofinItemRepository::new(db, Arc::new(ItemTypeLookup::new()));
     let query = InternalItemsQuery {

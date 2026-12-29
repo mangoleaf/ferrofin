@@ -2178,12 +2178,15 @@ impl MediaSourceManager for FerrofinMediaSourceManager {
                 Ok::<_, ServiceError>((source, HeldLiveStream::of(Arc::new(this), live_id)))
             };
             let (answer, opened) = tokio::sync::oneshot::channel();
-            tokio::spawn(tracing::Instrument::in_current_span(async move {
+            let opening = async move {
                 if let Err(Err(error)) = answer.send(opening.await) {
                     // Nobody waits for it any more, so nobody else logs it.
                     tracing::warn!(item_id = %channel_id, %error, "a live stream its viewer left did not open");
                 }
-            }));
+            };
+            tokio::spawn(tracing::Instrument::in_current_span(
+                ferrofin_db::request_time::inherited(opening),
+            ));
             let (mut source, held) = opened
                 .await
                 .map_err(|_| ServiceError::backend("opening the live stream was stopped"))??;
@@ -2288,6 +2291,7 @@ mod tests {
     use crate::media_stream_repository::FerrofinMediaStreamRepository;
     use crate::test_support::{seed_item, test_db};
     use ferrofin_db::Database;
+    use ferrofin_db::sql;
     use ferrofin_db::store::guid_to_db;
     use ferrofin_model::data::BaseItemKind;
     use ferrofin_model::entities::{IsoType, Video3DFormat, VideoType};
@@ -4220,7 +4224,7 @@ mod tests {
         // Avoid id 1 — it collides with the query translator's placeholder row.
         let id = Uuid::from_u128(0x101);
         seed_item(&db, id, BaseItemKind::Movie).await;
-        sqlx::query(
+        sql::query(
             r#"UPDATE "BaseItems" SET "Path" = '/media/m.mkv', "RunTimeTicks" = 100 WHERE "Id" = ?1"#,
         )
         .bind(guid_to_db(id))

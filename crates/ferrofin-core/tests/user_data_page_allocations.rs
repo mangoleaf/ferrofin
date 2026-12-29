@@ -23,7 +23,10 @@ use ferrofin_core::{
 };
 use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::postgres::TestServer;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::UserItemDataDto;
 use ferrofin_traits::configuration::ServerConfigurationManager;
@@ -83,7 +86,8 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-/// Items on the page: 500 ids, a long unpaged page (two padded read chunks).
+/// Items on the page: 500 ids, a long unpaged page (two padded read chunks on
+/// SQLite, one on PostgreSQL).
 const ITEMS: usize = 500;
 
 /// The TMDB id every movie on the page carries, which leads its keys.
@@ -110,6 +114,10 @@ const ROW_LIST: usize = 1;
 /// Per stored row: its three strings.
 const ROW: usize = 3;
 
+/// Per stored row on PostgreSQL: the list of its values, which SQLite's driver
+/// makes on its worker thread.
+const POSTGRES_ROW: usize = 1;
+
 /// Per item: its three keys and their list.
 const KEYS: usize = 4;
 
@@ -128,7 +136,7 @@ const SEVERAL_ROWS_BUDGET: usize = READS + ROW_LIST + 3 * ROW + KEYS + SLACK;
 
 /// Inserts the minimal `Users` row the user-data foreign key needs.
 async fn seed_user(db: &Database, id: Uuid) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Users"
            ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
             "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -174,7 +182,7 @@ async fn seed_movies(db: &Database, count: usize) -> Vec<BaseItemEntity> {
 
 /// Stores one of `user`'s `UserData` rows on `item`, under `key`.
 async fn seed_row(db: &Database, user: Uuid, item: &str, key: &str, play_count: i32) {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "UserData"
            ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
             "PlaybackPositionTicks", "Played")
@@ -213,8 +221,7 @@ async fn page() -> Page {
             .await
             .expect("configuration"),
     );
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrations");
+    let db = test_db().await;
     let user = Uuid::new_v4();
     seed_user(&db, user).await;
     let rows = seed_movies(&db, ITEMS).await;
@@ -246,8 +253,12 @@ fn dto<'a>(map: &'a HashMap<Uuid, UserItemDataDto>, row: &BaseItemEntity) -> &'a
     &map[&Uuid::parse_str(&row.id).expect("guid")]
 }
 
-/// Checks a page's count against `budget` allocations per item.
-fn check(shape: &str, allocations: usize, budget: usize) {
+/// Checks a page's count against `budget` allocations per item, each with
+/// `stored` rows.
+fn check(shape: &str, allocations: usize, mut budget: usize, stored: usize) {
+    if TestServer::configured().is_some() {
+        budget += stored * POSTGRES_ROW;
+    }
     assert!(
         allocations <= budget * ITEMS,
         "resolving {ITEMS} items' user data ({shape}) made {allocations} allocations, \
@@ -270,7 +281,7 @@ async fn a_page_of_unwritten_items_builds_only_their_keys() {
         assert_eq!(dto.play_count, 0);
         assert!(!dto.played && !dto.is_favorite);
     }
-    check("unwritten", allocations, UNWRITTEN_BUDGET);
+    check("unwritten", allocations, UNWRITTEN_BUDGET, 0);
 }
 
 /// An item with exactly one stored row is answered with that row, under its
@@ -291,7 +302,7 @@ async fn a_page_of_items_with_one_row_derives_no_keys() {
         assert_eq!(dto.key, "legacy-key", "the only row, matched by no key");
         assert_eq!(dto.play_count, 4);
     }
-    check("one row", allocations, ONE_ROW_BUDGET);
+    check("one row", allocations, ONE_ROW_BUDGET, 1);
 }
 
 /// Several stored rows are chosen between by the keys, TMDB first, although
@@ -313,5 +324,5 @@ async fn a_page_of_items_with_several_rows_moves_the_preferred_one() {
         assert_eq!(dto.key, TMDB, "the TMDB row, which leads the keys");
         assert_eq!(dto.play_count, 7);
     }
-    check("several rows", allocations, SEVERAL_ROWS_BUDGET);
+    check("several rows", allocations, SEVERAL_ROWS_BUDGET, 3);
 }

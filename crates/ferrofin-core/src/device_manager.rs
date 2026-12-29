@@ -24,6 +24,7 @@ use ferrofin_db::Database;
 use ferrofin_db::entities::security::{DeviceEntity, DeviceOptionsEntity};
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::enums::{PermissionKind, PreferenceKind};
+use ferrofin_db::sql;
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
 use ferrofin_model::devices::DeviceInfo;
 use ferrofin_model::dto::{ClientCapabilitiesDto, DeviceInfoDto};
@@ -116,7 +117,7 @@ impl FerrofinDeviceManager {
         &self,
         device_id: &str,
     ) -> Result<Option<DeviceOptionsEntity>, ServiceError> {
-        sqlx::query_as::<_, DeviceOptionsEntity>(
+        sql::query_as::<DeviceOptionsEntity>(
             r#"SELECT * FROM "DeviceOptions" WHERE "DeviceId" = ?1 LIMIT 1"#,
         )
         .bind(device_id)
@@ -332,7 +333,7 @@ pub(crate) fn client_capabilities_to_dto(caps: &ClientCapabilities) -> ClientCap
 #[async_trait]
 impl DeviceManager for FerrofinDeviceManager {
     async fn create_device(&self, device: &DeviceEntity) -> Result<DeviceEntity, ServiceError> {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "Devices"
                ("AccessToken", "AppName", "AppVersion", "DateCreated",
                 "DateLastActivity", "DateModified", "DeviceId", "DeviceName",
@@ -356,7 +357,7 @@ impl DeviceManager for FerrofinDeviceManager {
         // next request.
         self.auth_cache.invalidate_token(&device.access_token);
 
-        sqlx::query_as::<_, DeviceEntity>(
+        sql::query_as::<DeviceEntity>(
             r#"SELECT * FROM "Devices" WHERE "AccessToken" = ?1 ORDER BY "Id" DESC LIMIT 1"#,
         )
         .bind(&device.access_token)
@@ -389,10 +390,10 @@ impl DeviceManager for FerrofinDeviceManager {
 
     async fn get_device(&self, id: &str) -> Result<Option<DeviceInfoDto>, ServiceError> {
         // Most recently active row for this reported device id (C# orders by
-        // DateLastActivity descending).
-        let device = sqlx::query_as::<_, DeviceEntity>(
+        // DateLastActivity descending), the newest of those that tie.
+        let device = sql::query_as::<DeviceEntity>(
             r#"SELECT * FROM "Devices" WHERE "DeviceId" = ?1
-               ORDER BY "DateLastActivity" DESC LIMIT 1"#,
+               ORDER BY "DateLastActivity" DESC, "Id" DESC LIMIT 1"#,
         )
         .bind(id)
         .fetch_optional(self.db.pool())
@@ -424,13 +425,12 @@ impl DeviceManager for FerrofinDeviceManager {
         // C# `!userId.IsNullOrEmpty()`: the nil id (an API key's caller) filters nothing.
         let user = match user_id.filter(|id| !id.is_nil()) {
             Some(id) => {
-                let row = sqlx::query_as::<_, UserEntity>(
-                    r#"SELECT * FROM "Users" WHERE "Id" = ?1 LIMIT 1"#,
-                )
-                .bind(guid_to_db(id))
-                .fetch_optional(self.db.pool())
-                .await
-                .map_err(db_err)?;
+                let row =
+                    sql::query_as::<UserEntity>(r#"SELECT * FROM "Users" WHERE "Id" = ?1 LIMIT 1"#)
+                        .bind(guid_to_db(id))
+                        .fetch_optional(self.db.pool())
+                        .await
+                        .map_err(db_err)?;
                 Some(row.ok_or_else(|| ServiceError::not_found("user"))?)
             }
             None => None,
@@ -470,7 +470,7 @@ impl DeviceManager for FerrofinDeviceManager {
         // (C# `DeleteDevice` drops only `_devices`) — see the field's docs: it
         // still gates `can_access_device` for restricted users.
         let stored: Option<String> =
-            sqlx::query_scalar(r#"DELETE FROM "Devices" WHERE "Id" = ?1 RETURNING "AccessToken""#)
+            sql::query_scalar(r#"DELETE FROM "Devices" WHERE "Id" = ?1 RETURNING "AccessToken""#)
                 .bind(device.id)
                 .fetch_optional(self.db.writer())
                 .await
@@ -484,7 +484,7 @@ impl DeviceManager for FerrofinDeviceManager {
     }
 
     async fn update_device(&self, device: &DeviceEntity) -> Result<(), ServiceError> {
-        sqlx::query(
+        sql::query(
             r#"UPDATE "Devices" SET
                 "AccessToken" = ?2, "AppName" = ?3, "AppVersion" = ?4,
                 "DateCreated" = ?5, "DateLastActivity" = ?6, "DateModified" = ?7,
@@ -552,7 +552,7 @@ impl DeviceManager for FerrofinDeviceManager {
         // read-then-branch let two concurrent renames of a device that has no
         // options row yet both take the insert leg, and the loser failed the
         // index (a 500 on `POST /Devices/Options`).
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "DeviceOptions" ("CustomName", "DeviceId") VALUES (?2, ?1)
                ON CONFLICT("DeviceId") DO UPDATE SET "CustomName" = excluded."CustomName""#,
         )
@@ -620,6 +620,36 @@ mod tests {
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].device_id, "dev-1");
         assert_eq!(page.items[0].access_token, "tok-1");
+    }
+
+    /// A device id with a NUL character is not the device without it.
+    #[tokio::test]
+    async fn a_nul_character_makes_another_device() {
+        let db = test_db().await;
+        let uid = Uuid::from_u128(1);
+        seed_user(&db, uid).await;
+        let mgr = FerrofinDeviceManager::new(db);
+        mgr.create_device(&device_row(uid, "dev-1", "tok-1"))
+            .await
+            .expect("create");
+        mgr.update_device_options("dev-1", Some("TV"))
+            .await
+            .expect("options");
+
+        assert!(mgr.get_device("dev-1").await.expect("get").is_some());
+        for id in ["\0dev-1", "dev\0-1", "dev-1\0"] {
+            assert_eq!(mgr.get_device(id).await.expect("get"), None, "{id:?}");
+            let options = mgr.get_device_options(id).await.expect("get");
+            assert_eq!(options, None, "{id:?}");
+            let page = mgr
+                .get_devices(&DeviceQuery {
+                    device_id: Some(id.to_owned()),
+                    ..Default::default()
+                })
+                .await
+                .expect("query");
+            assert_eq!(page.total_record_count, 0, "{id:?}");
+        }
     }
 
     #[tokio::test]
@@ -793,6 +823,46 @@ mod tests {
             ids(&mgr.get_devices_for_user(Some(uid)).await.expect("list")),
             vec!["dév-1"]
         );
+    }
+
+    /// Of two rows of a device with one activity date the newer is the device, and
+    /// the list has the older first, wherever the database holds them.
+    #[tokio::test]
+    async fn device_rows_that_tie_are_told_apart_by_age() {
+        let db = test_db().await;
+        let uid = Uuid::from_u128(1);
+        seed_user(&db, uid).await;
+        let mgr = FerrofinDeviceManager::new(db);
+        let mut rows = Vec::new();
+        for name in ["old", "new"] {
+            rows.push(
+                mgr.create_device(&DeviceEntity {
+                    device_name: name.to_owned(),
+                    date_last_activity: chrono::DateTime::UNIX_EPOCH,
+                    ..device_row(uid, "dev", name)
+                })
+                .await
+                .expect("create"),
+            );
+        }
+        for moved in [false, true] {
+            if moved {
+                // PostgreSQL writes a changed row at the end of its table, and of its
+                // indexes when a column of theirs changed.
+                for device_id in ["other", "dev"].map(str::to_owned) {
+                    let row = DeviceEntity {
+                        device_id,
+                        ..rows[0].clone()
+                    };
+                    mgr.update_device(&row).await.expect("update");
+                }
+            }
+            let device = mgr.get_device("dev").await.expect("read").expect("device");
+            assert_eq!(device.name.as_deref(), Some("new"), "moved: {moved}");
+            let listed = mgr.get_devices_for_user(None).await.expect("list").items;
+            let names: Vec<_> = listed.iter().map(|d| d.name.as_deref()).collect();
+            assert_eq!(names, [Some("old"), Some("new")], "moved: {moved}");
+        }
     }
 
     /// The access check is now resolved once per listing instead of once per

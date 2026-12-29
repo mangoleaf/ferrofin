@@ -3,7 +3,7 @@
 
     diff.py run --oracle-url U --ferrofin-url U --ids IDS.json --requests FILE.jsonl --out DIR
                 [--normalise FILE] [--ledger FILE] [--request-timeout S] [--deadline EPOCH]
-                [--reset-command CMD]
+                [--reset-command CMD] [--ties DATABASE]
         send every read to both servers, then each write on a fresh database copy (CMD resets both
         servers; the runner passes gates/parity/reset.sh) followed by its read-backs; compare the
         normalised bodies on values, JSON types and nulls, classify each difference as ledgered or
@@ -14,6 +14,9 @@
         does this before it boots anything)
     diff.py login --url U --ids IDS.json
         print an access token for the corpus's browse user
+    diff.py send --url U --ids IDS.json --requests FILE
+        send every request of a set to one server, in order, and stop at one it does not answer as
+        expected (the edits `run.sh --databases` makes to the corpus)
     diff.py failure --out DIR --reason TEXT [--cap-exceeded]
         write the report of a run that could not complete (a server did not boot, the cap passed)
     diff.py result --out DIR
@@ -30,6 +33,7 @@ reaches into an object), `query` (object), `body` (a write's JSON body, an objec
 templates in its strings are filled too), `source` (where jellyfin-web issues it), `oracle_trap` (why
 the oracle is known to stall or fail on it), `expect_status` (the status the oracle answers, default
 200: two servers that agree on an error are not a pass unless the request says an error is expected),
+`pages` (true: the list is asked page by page at its `limit` to the end, and compared as one list),
 and on a write `readbacks`: the GETs (`id`, `path`, `query`, `source`, `oracle_trap`, `expect_status`,
 and `settle`, a field a background refresh fills, asked again until it is there) sent after it and
 compared like any read, reported as `<write id>/<read-back id>`, and `setup`: writes (fields as a
@@ -46,19 +50,23 @@ import concurrent.futures
 import contextlib
 import dataclasses
 import fnmatch
+import functools
 import hashlib
 import html
 import http.client
 import importlib.util
+import itertools
 import json
 import os
 import re
 import shlex
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import tomllib
 import urllib.parse
 from dataclasses import dataclass
@@ -69,6 +77,8 @@ from typing import NamedTuple
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 VERIFIED_SOURCE = "crates/ferrofin-api/src/handlers.rs"
+#: The Rust file that holds `DIACRITICS`, the letters a search term is stripped of (`get_clean_value`).
+DIACRITICS_SOURCE = "crates/ferrofin-util/src/string_extensions.rs"
 #: The per-request timeout defaults to 30 s and may be set from 10 to 120 s (run.sh holds the same range).
 REQUEST_TIMEOUT_DEFAULT_S = 30
 REQUEST_TIMEOUT_RANGE_S = (10, 120)
@@ -119,6 +129,7 @@ class Request:
     setup: tuple = ()        # requests sent on the fresh copy before this write (ids `<write>/<step>`)
     file: str = ""           # the request file it came from (the report's time by request file)
     settle: str = ""         # a read-back's field a background refresh fills: asked again until it is there
+    pages: bool = False      # a list asked page by page at its `limit` to the end, compared as one list
 
     @property
     def is_write(self):
@@ -188,11 +199,10 @@ def lookup(ids, name, capture=NO_CAPTURE):
         if not scalar(value):
             raise CaptureMissing(f"{whose} has no `{name}` (it is not a string or an integer)")
         return str(value)
-    value = ids
-    for part in name.split("."):
-        if not isinstance(value, dict) or part not in value:
-            raise ParityError(f"the ids file has no `{name}`")
-        value = value[part]
+    try:
+        value = walk(ids, name)
+    except KeyError:
+        raise ParityError(f"the ids file has no `{name}`") from None
     if not scalar(value):
         raise ParityError(f"`{name}` in the ids file is not a string or an integer")
     return str(value)
@@ -211,7 +221,7 @@ def fill(text, ids, capture=NO_CAPTURE):
 
 
 SETUP_FIELDS = {"id", "method", "path", "query", "body", "source", "oracle_trap", "expect_status"}
-REQUEST_FIELDS = SETUP_FIELDS | {"readbacks", "setup"}
+REQUEST_FIELDS = SETUP_FIELDS | {"readbacks", "setup", "pages"}
 READBACK_FIELDS = {"id", "path", "query", "source", "oracle_trap", "expect_status", "settle"}
 
 
@@ -249,6 +259,10 @@ def parse_request(row, where, of=None, kind=""):
     expect = row.get("expect_status", 200)
     if isinstance(expect, bool) or not isinstance(expect, int) or not 100 <= expect <= 599:
         raise ParityError(f"{where}: `expect_status` is an HTTP status code")
+    pages = row.get("pages", False)
+    if pages and (pages is not True or method != "GET" or not isinstance(query, dict) or "startIndex" in query
+                  or isinstance(query.get("limit"), bool) or not isinstance(query.get("limit"), int) or query["limit"] < 1):
+        raise ParityError(f"{where}: `pages` is true on a GET with a `limit` (the page size) and no `startIndex`")
     children, seen = {}, set()
     for field, child_kind, plural in (("setup", "setup", "setup steps"), ("readbacks", "read-back", "read-backs")):
         rows = row.get(field, [])
@@ -265,7 +279,7 @@ def parse_request(row, where, of=None, kind=""):
             children[field].append(child)
     return Request(f"{of}/{row['id']}" if of else row["id"], method, row["path"], query, body,
                    row.get("source", ""), row.get("oracle_trap", ""), expect, tuple(children["readbacks"]), of or "",
-                   tuple(children["setup"]), settle=settle)
+                   tuple(children["setup"]), settle=settle, pages=pages)
 
 
 def request_lines(paths):
@@ -423,6 +437,7 @@ class Response:
     body: bytes
     seconds: float
     error: str = ""           # "timeout" or "connection: …" when status is None
+    content_type: str = ""
 
     def brief(self):
         return {"status": self.status, "seconds": round(self.seconds, 3), "error": self.error}
@@ -441,7 +456,7 @@ def fetch(base, method, path, headers, timeout, now=time.monotonic, body=None):
         try:
             connection.request(method, path, body=body, headers=headers)
             reply = connection.getresponse()
-            box.append(Response(reply.status, reply.read(), now() - start))
+            box.append(Response(reply.status, reply.read(), now() - start, content_type=reply.headers.get("Content-Type", "")))
         except TimeoutError:   # socket.timeout is TimeoutError
             box.append(Response(None, b"", now() - start, "timeout"))
         except Exception as err:   # fetch always returns a Response: an unusable request line is a connection failure
@@ -596,10 +611,125 @@ def root(path):
     return "" if path == "$" else path
 
 
-class Comparison:
-    """Compares two bodies, applying the rules; `used` collects the rules that matched a field."""
+#: What Ferrofin sorts a row (`bi`) by for each `sortBy`, for the user `:user` (`push_order_expression` in
+#: crates/ferrofin-core/src/translate_query.rs). `IsPlayed`, `IsUnplayed` and `IsFavoriteOrLiked` are read from the
+#: row's UserData alone; any other key sorts by the sort name there.
+ITEM_VALUE = ('(SELECT MIN(iv."CleanValue") FROM "ItemValuesMap" m JOIN "ItemValues" iv ON iv."ItemValueId" = m."ItemValueId" '
+              'WHERE m."ItemId" = bi."Id" AND iv."Type" = %d)')
+SORT_KEYS = {
+    **{key: f'"{column}"' for key, column in {
+        "SortName": "SortName", "Name": "CleanName", "ItemName": "Name", "Album": "Album", "DateCreated": "DateCreated",
+        "DateLastContentAdded": "DateLastMediaAdded", "StartDate": "StartDate", "ProductionYear": "ProductionYear", "Runtime": "RunTimeTicks",
+        "CommunityRating": "CommunityRating", "CriticRating": "CriticRating", "VideoBitRate": "TotalBitrate", "IsFolder": "IsFolder",
+        "ParentIndexNumber": "ParentIndexNumber", "IndexNumber": "IndexNumber", "OfficialRating": "InheritedParentalRatingValue",
+        "SeriesSortName": "SeriesName"}.items()},
+    "PremiereDate": """COALESCE("PremiereDate", CASE WHEN "ProductionYear" IS NOT NULL THEN printf('%04d-01-01 00:00:00', "ProductionYear") END)""",
+    "Artist": ITEM_VALUE % 0, "AlbumArtist": ITEM_VALUE % 1, "Studio": ITEM_VALUE % 3,
+    "DatePlayed": """(SELECT MAX(u."LastPlayedDate") FROM "UserData" u WHERE u."UserId" = :user
+                      AND u."ItemId" IN (SELECT bi."Id" UNION ALL SELECT alt."Id" FROM "BaseItems" alt WHERE alt."PrimaryVersionId" = bi."Id"))""",
+    "PlayCount": """(SELECT u."PlayCount" FROM "UserData" u WHERE u."UserId" = :user AND u."ItemId" = bi."Id" ORDER BY u."CustomDataKey" LIMIT 1)""",
+    "SeriesDatePlayed": """(WITH plays AS MATERIALIZED (SELECT ep."SeriesPresentationUniqueKey" AS series, MAX(u."LastPlayedDate") AS played
+                            FROM "UserData" u JOIN "BaseItems" ep ON ep."Id" = u."ItemId" WHERE u."Played" = 1 AND u."UserId" = :user GROUP BY 1)
+                            SELECT played FROM plays WHERE series = bi."PresentationUniqueKey")"""}
+SORT_USER_DATA = {"DatePlayed": "LastPlayedDate", "PlayCount": "PlayCount", "IsFavoriteOrLiked": "IsFavorite", "IsPlayed": "Played", "IsUnplayed": "Played"}
+#: The routes whose rows come in that order. A list in no other answer, and no list inside a row, is lined up:
+#: people, genres, studios and artists end their order with a name or an id that no other row has.
+SORTED_LISTS = re.compile(r"(/Users/[^/]+)?/Items(/Latest|/Resume)?|/UserItems/Resume|/Search/Hints")
 
-    def __init__(self, rules):
+
+@functools.cache
+def diacritics():
+    table = (ROOT / DIACRITICS_SOURCE).read_text().partition("static DIACRITICS")[2].partition("];")[0]
+    return {int(letter, 16): base for letter, base in re.findall(r"\('\\u\{([0-9A-F]+)\}', \"([^\"]*)\"\)", table)}
+
+
+def clean_name(text):
+    """The form a name is searched in (`get_clean_value`): no accents, no punctuation, lower case."""
+    bare = "".join(c.lower() for c in text.translate(diacritics()))
+    return " ".join("".join(c if unicodedata.category(c)[0] in "LN" and c <= "\uffff" else " " for c in bare).split())
+
+
+class Ties:
+    """Rows of a list that are equal in every sort key of the request (`--ties`): their order is each
+    database's own choice, so they are compared as a group. The keys are read from the SQLite `database`
+    both servers started from, since an answer does not show them all."""
+
+    def __init__(self, database, user):
+        with contextlib.closing(sqlite3.connect(f"file:{urllib.parse.quote(str(database))}?mode=ro", uri=True)) as db:
+            # the database writes an id in upper case with dashes; ids.json has neither
+            stored = {same_id(id): id for (id,) in db.execute('SELECT "Id" FROM "Users"')}.get(same_id(user))
+            if stored is None:
+                raise ParityError(f"{database}: it holds no user {user}")
+            self.items = {same_id(row[0]): dict(zip(SORT_KEYS, row[1:]))
+                          for row in db.execute(f'SELECT "Id", {", ".join(SORT_KEYS.values())} FROM "BaseItems" bi', {"user": stored})}
+
+    def key(self, row, sort, term):
+        """What `row` is sorted by, as `append_order_by` puts the request's keys together. `term` is the cleaned
+        search term, None without a search; one of symbols alone is empty, and every name starts with it."""
+        item, data = self.items.get(same_id(row["Id"])), row.get("UserData") or {}
+        if item is None:
+            return (row["Id"],)   # made by a write of this run: it ties with none
+        # the user's data as the database had it and as the answer has it: a write may have changed it since
+        key = [(item.get(by, item["SortName"]), data.get(SORT_USER_DATA[by])) if by in SORT_USER_DATA else item.get(by, item["SortName"]) for by in sort]
+        if sort[:1] == ["SortName"]:
+            key.insert(1, item["ItemName"])
+        if term is not None:   # how well the name matches leads, and no sort name ends it
+            name = item["Name"]
+            return (3 if name is None else 0 if name == term else 1 if name.startswith(term + " ") else 2 if name.startswith(term) else 3, *key)
+        return tuple(key if {"SortName", "Name"} & set(sort) else [*key, item["SortName"]])
+
+    def of(self, target, whole):
+        """A function that lines up the two servers' rows for `target`: `(a, b)` with b's rows in a's order
+        wherever they tie. It changes nothing when the two are not in one order, or when a group holds other
+        rows, so the comparison reports that. A group the page cuts may hold other rows of the same tie on
+        each side: the rows both show are compared. `whole` says the list is complete (no page cuts it).
+        None: the route has an order of its own, so nothing ties."""
+        url, query = urllib.parse.urlsplit(target), {}
+        if not SORTED_LISTS.fullmatch(url.path):
+            return None
+        for name, value in urllib.parse.parse_qsl(url.query):
+            query.setdefault(name.lower(), []).append(value)
+        sort = [by for by in ",".join(query.get("sortby", [])).split(",") if by and by != "Default"]
+        term = query.get("searchterm", [""])[0]
+        term = clean_name(term) if term.strip() else None
+        if url.path == "/Search/Hints":   # by the match's score, then by sort name
+            sort, term = [], None
+        elif url.path.endswith("/Latest"):
+            sort = ["DateCreated", "SortName", "ProductionYear"]
+        elif url.path.endswith("/Resume"):
+            sort = ["DatePlayed"]
+        elif "SeriesDatePlayed" in sort and term is None:   # it replaces every other key
+            sort = ["SeriesDatePlayed"]
+        first, limit = (int(value) if value.isdecimal() else 0 for value in (query.get(name, ["0"])[0] for name in ("startindex", "limit")))
+
+        def line_up(a, b):
+            if not all(isinstance(row, dict) and isinstance(row.get("Id"), str) for row in a + b):
+                return a, b
+            keys = [self.key(row, sort, term) for row in a]
+            if keys != [self.key(row, sort, term) for row in b]:
+                return a, b
+            lined_a, lined_b, start = [], [], 0
+            for _, group in itertools.groupby(keys):
+                end = start + len(list(group))
+                x, y = a[start:end], b[start:end]
+                ours, theirs = ({same_id(row["Id"]): row for row in side} for side in (x, y))
+                if not whole and (start == 0 and first or end == len(a) == limit) and len(ours) == len(theirs) == len(y):
+                    x = [row for id, row in ours.items() if id in theirs]
+                elif sorted(same_id(row["Id"]) for row in x) != sorted(same_id(row["Id"]) for row in y):
+                    return a, b
+                lined_a += x
+                lined_b += [theirs[same_id(row["Id"])] for row in x]
+                start = end
+            return lined_a, lined_b
+        return line_up
+
+
+class Comparison:
+    """Compares two bodies, applying the rules; `used` collects the rules that matched a field. `line_up`
+    (Ties.of) puts the rows of a top-level list that tie in one order first."""
+
+    def __init__(self, rules, line_up=None):
+        self.line_up = line_up
         self.by_path = {root(p): rule for rule in rules for p in rule.paths}
         self.used = set()
         self.differences = []
@@ -656,6 +786,8 @@ class Comparison:
             self.walk(x, y, f"{path}.{{key}}", f"{at}.{key}")
 
     def arrays(self, a, b, path, at, rule):
+        if self.line_up and path in ("", "Items", "SearchHints"):   # the answer's own list, never one inside a row
+            a, b = self.line_up(a, b)
         if rule and rule.kind == "unordered":
             self.used.add(rule)
             key = rule.by
@@ -722,8 +854,8 @@ class Comparison:
         return not (rule and rule.kind == "opaque")
 
 
-def compare_bodies(oracle_body, ferrofin_body, rules, used):
-    comparison = Comparison(rules)
+def compare_bodies(oracle_body, ferrofin_body, rules, used, line_up=None):
+    comparison = Comparison(rules, line_up)
     comparison.walk(oracle_body, ferrofin_body, "", "")
     used |= comparison.used
     return comparison.differences
@@ -926,10 +1058,19 @@ def masked(response, token):
     return dataclasses.replace(response, body=response.body.replace(token.encode(), TOKEN_MARK))
 
 
-def examine(request, oracle, ferrofin, rules, used):
+def rows_once(body):
+    """What is wrong with a list read to its end: a row that came twice, or one of its total that never came."""
+    ids = [row.get("Id") for row in body["Items"]]
+    if len(ids) == len(set(ids)) == body.get("TotalRecordCount"):
+        return "every row once"
+    return f"{len(ids)} rows, {len(set(ids))} different ones, of {body.get('TotalRecordCount')}"
+
+
+def examine(request, oracle, ferrofin, rules, used, databases=False, line_up=None):
     """`(state, differences)` for one request. State is `match`, `differences` or `oracle failed`."""
     unexpected = oracle.status != request.expect_status
-    if unexpected and request.oracle_trap:
+    trapped = unexpected and request.oracle_trap
+    if trapped and not databases:   # a trap is Jellyfin's: between two databases it excuses only the same failure on both
         return "oracle failed", []
     differences = []
     answer = lambda r: str(r.status) if r.status is not None else r.error
@@ -938,6 +1079,8 @@ def examine(request, oracle, ferrofin, rules, used):
     elif oracle.status is None:
         differences.append(Difference("$status", "$status", "status", oracle.error, ferrofin.error))
     else:
+        if databases and oracle.content_type != ferrofin.content_type:   # what is left to compare of a body that never agrees
+            differences.append(Difference("$content-type", "$content-type", "value", oracle.content_type, ferrofin.content_type))
         (a, why_a), (b, why_b) = decode(oracle), decode(ferrofin)
         whole = next((rule for rule in rules if "$" in rule.paths and rule.kind == "opaque"), None)
         if why_a or why_b:
@@ -946,11 +1089,15 @@ def examine(request, oracle, ferrofin, rules, used):
             elif (why_a, oracle.body) != (why_b, ferrofin.body):
                 differences.append(Difference("$", "$", "value", why_a or "body", why_b or "body"))
         else:
-            differences += compare_bodies(a, b, rules, used)
-        if unexpected:   # both answered the same error: that is not parity, it is a request that does not work
+            differences += compare_bodies(a, b, rules, used, line_up)
+            if request.pages and oracle.status == 200 and all(isinstance(body, dict) and isinstance(body.get("Items"), list) for body in (a, b)):
+                counts = rows_once(a), rows_once(b)
+                if counts != ("every row once",) * 2:
+                    differences.append(Difference("Items", "Items", "length", *counts))
+        if unexpected and not trapped:   # both answered the same error: that is not parity, it is a request that does not work
             differences.append(Difference("$status", "$status", "status", f"{oracle.status} (expected {request.expect_status})",
                                           f"{ferrofin.status}"))
-    return ("differences" if differences else "match"), differences
+    return ("differences" if differences else "oracle failed" if trapped else "match"), differences
 
 
 class Outcome(NamedTuple):
@@ -963,6 +1110,8 @@ class Outcome(NamedTuple):
 
 
 ROLES = ("oracle", "ferrofin")
+#: What the report calls the two, unless run.json names them (`sides`: the two databases of `--databases`).
+SIDES = ("Jellyfin", "Ferrofin")
 #: Reads in flight per server at once (PARITY_CONCURRENCY): default 4, 1 to 8 (run.sh holds the same range).
 CONCURRENCY_DEFAULT = 4
 CONCURRENCY_RANGE = (1, 8)
@@ -971,7 +1120,7 @@ SETTLE_POLL_S = 1
 
 
 def run_requests(requests, ids, oracle_url, ferrofin_url, tokens, rules, entries, request_timeout, deadline,
-                 now=time.monotonic, wall=time.time, send=fetch, reset=None, concurrency=1, filed=(), sleep=time.sleep):
+                 now=time.monotonic, wall=time.time, send=fetch, reset=None, concurrency=1, filed=(), sleep=time.sleep, ties=None):
     """Send every read to both servers, `concurrency` pairs at a time (so each server has at most that many
     in flight), then each write one at a time, each on a fresh database copy (`reset(timeout)` gives both
     servers one and returns new tokens), after its setup steps and followed by its read-backs, until
@@ -1039,7 +1188,8 @@ def run_requests(requests, ids, oracle_url, ferrofin_url, tokens, rules, entries
         # and a field only one server answers is still a missing or extra difference.
         a, b = masked(a, tokens["oracle"]), masked(b, tokens["ferrofin"])
         if state is None:
-            state, differences = examine(request, a, b, rules_for(rules, request.id), used)
+            state, differences = examine(request, a, b, rules_for(rules, request.id), used, ties is not None,
+                                         ties and ties.of(paths["oracle"], request.pages))
         rows = []
         for difference in differences:
             entry = matching_entry(entries, request.id, difference)
@@ -1078,10 +1228,31 @@ def run_requests(requests, ids, oracle_url, ferrofin_url, tokens, rules, entries
         timing["writes"]["resets_s"] = round(sum(r.get("reset_s", 0.0) for r in results), 3)
         return Outcome(results, used, cap_exceeded, failure, timing)
 
+    def whole_list(request):
+        """Both servers' answers to a list asked page by page: each server's pages put together as one
+        answer, so a row that repeats or goes missing between two pages shows. A page that is no list of
+        items ends it: that page is the answer."""
+        whole, start, total = None, 0, 1
+        while start < total:
+            path = target(dataclasses.replace(request, query={**request.query, "startIndex": start}), ids)
+            replies = exchange(request, {"oracle": path, "ferrofin": path})
+            if replies is None:
+                return None
+            pages = [decode(reply)[0] for reply in replies]
+            if not all(reply.status == 200 and isinstance(page, dict) and isinstance(page.get("Items"), list)
+                       for reply, page in zip(replies, pages)):
+                return replies
+            whole = whole or [{**page, "Items": []} for page in pages]
+            for answer, page in zip(whole, pages):
+                answer["Items"] += page["Items"]
+            start += request.query["limit"]
+            total = max(page.get("TotalRecordCount") or 0 for page in pages)
+        return [dataclasses.replace(reply, body=json.dumps(answer).encode()) for reply, answer in zip(replies, whole)]
+
     def read(request):
         """One read sent to both servers: its result, or None when the cap cut it short."""
         path = target(request, ids)
-        replies = exchange(request, {"oracle": path, "ferrofin": path})
+        replies = whole_list(request) if request.pages else exchange(request, {"oracle": path, "ferrofin": path})
         return None if replies is None else record(request, {"oracle": path, "ferrofin": path}, *replies, keep=False)
 
     if concurrency == 1:
@@ -1205,28 +1376,29 @@ def render(summary):
     results, run = summary["requests"], summary.get("run", {})
     verdict, reason = summary["verdict"], summary["reason"]
     css = "pass" if verdict == "pass" else "bad"
+    sides = run.get("sides", SIDES)
     out = [f"<h1>Parity run {esc(run.get('name', ''))}</h1>",
            f"<p><span class='v {css}'>{esc(verdict.upper())}</span> {esc(reason)}</p>"]
     facts = [("Oracle", run.get("oracle", {}).get("image", "")), ("Ferrofin", run.get("ferrofin", {}).get("image", "")),
              ("Requests sent", f"{len(results)} of {summary['planned']}"),
-             ("Boot", " / ".join(f"{name} {run[side]['boot_s']} s" for name, side in (("Jellyfin", "oracle"), ("Ferrofin", "ferrofin"))
+             ("Boot", " / ".join(f"{name} {run[side]['boot_s']} s" for name, side in zip(sides, ROLES)
                                  if run.get(side, {}).get("boot_s") is not None)),
              ("Elapsed", f"{summary['elapsed_s']:.1f} s of the {summary['cap_s']} s cap, boot included" if summary.get("cap_s") else f"{summary['elapsed_s']:.1f} s"),
              ("Request timeout", f"{summary['request_timeout_s']} s" if summary.get("request_timeout_s") else ""),
              ("Reads", reads_fact(summary.get("timing"))), ("Writes", writes_fact(summary.get("timing"))),
              ("Resets before writes", resets_fact(results))]
     out.append(table(["", ""], [[esc(k), esc(v)] for k, v in facts if v != ""]))
-    new = [r for r in results if r["state"] == "differences"]
+    new = sorted((r for r in results if r["state"] == "differences"), key=lambda r: r["target"].split("?")[0])
     out.append(f"<h2>New differences ({sum(1 for r in new for d in r['differences'] if not d['ledger'])})</h2>")
     if new:
-        out.append(table(["Request", "Where", "Kind", "Jellyfin", "Ferrofin", "Filed as"],
+        out.append(table(["Request", "Where", "Kind", *sides, "Filed as"],
                          [row for r in new for row in difference_rows(r, True)]))
         for r in new:
             out.append(f"<details open><summary><code>{esc(r['method'])} {esc(r['target'])}</code> "
-                       f"(Jellyfin {esc(r['oracle']['status'] or r['oracle']['error'])}, "
-                       f"Ferrofin {esc(r['ferrofin']['status'] or r['ferrofin']['error'])})</summary>")
-            for side in ("oracle", "ferrofin"):
-                out.append(f"<p class='mut'>{'Jellyfin' if side == 'oracle' else 'Ferrofin'} response</p><pre>{esc(pretty(r['bodies'][side]))}</pre>")
+                       f"({sides[0]} {esc(r['oracle']['status'] or r['oracle']['error'])}, "
+                       f"{sides[1]} {esc(r['ferrofin']['status'] or r['ferrofin']['error'])})</summary>")
+            for name, side in zip(sides, ROLES):
+                out.append(f"<p class='mut'>{name} response</p><pre>{esc(pretty(r['bodies'][side]))}</pre>")
             out.append("</details>")
     else:
         out.append("<p class='mut'>None.</p>")
@@ -1237,14 +1409,14 @@ def render(summary):
                 ledgered.setdefault(d["ledger"], []).append((r["id"], d))
     out.append(f"<h2>Matched by the ledger ({sum(len(v) for v in ledgered.values())})</h2>")
     for link, rows in sorted(ledgered.items()):
-        out.append(f"<h3>{esc(link)}</h3>" + table(["Request", "Where", "Kind", "Jellyfin", "Ferrofin"],
+        out.append(f"<h3>{esc(link)}</h3>" + table(["Request", "Where", "Kind", *sides],
                    [[f"<code>{esc(i)}</code>", f"<code>{esc(d['at'])}</code>", esc(d["kind"]), f"<code>{esc(d['oracle'])}</code>",
                      f"<code>{esc(d['ferrofin'])}</code>"] for i, d in rows]))
     if not ledgered:
         out.append("<p class='mut'>None.</p>")
     failed = [r for r in results if r["state"] == "oracle failed"]
     out.append(f"<h2>Oracle failures ({len(failed)})</h2>")
-    out.append(table(["Request", "Jellyfin answered", "Why the oracle is excused", "Ferrofin answered"],
+    out.append(table(["Request", f"{sides[0]} answered", "Why the oracle is excused", f"{sides[1]} answered"],
                      [[f"<code>{esc(r['id'])}</code>", esc(r['oracle']['error'] or r['oracle']['status']), esc(r.get("oracle_trap", "")),
                        esc(r['ferrofin']['error'] or r['ferrofin']['status'])] for r in failed]) if failed else "<p class='mut'>None.</p>")
     out.append("<h2>Normalisation rules that matched nothing</h2>")
@@ -1259,7 +1431,7 @@ def render(summary):
     if files:
         out.append("<h2>By request file</h2><p class='mut'>Each request file is a group of its own. Server time is the two servers' "
                    "answer times added up; reads overlap PARITY_CONCURRENCY at a time, so it is more than the time the reads took.</p>")
-        out.append(table(["File", "Requests", "Identical", "Ledgered", "New differences", "Oracle failed", "Jellyfin s", "Ferrofin s", "Resets s"],
+        out.append(table(["File", "Requests", "Identical", "Ledgered", "New differences", "Oracle failed", *(f"{name} s" for name in sides), "Resets s"],
                          [[f"<code>{esc(name)}</code>", str(row["requests"])]
                           + [str(row["states"].get(state, 0)) for state in ("match", "ledgered", "differences", "oracle failed")]
                           + [f"{row['oracle_s']:.1f}", f"{row['ferrofin_s']:.1f}", f"{row['resets_s']:.1f}"] for name, row in files.items()]))
@@ -1276,7 +1448,7 @@ def render(summary):
             f"<li><code>{esc(u['request'])} {esc(u['path'])}</code> <span class='mut'>gl-{esc(u['issue'])}</span></li>" for u in stale_filed) + "</ul>")
     clean = [r for r in results if r["state"] == "match"]
     out.append(f"<h2>Identical ({len(clean)})</h2>")
-    out.append(table(["Request", "Jellyfin ms", "Ferrofin ms"],
+    out.append(table(["Request", *(f"{name} ms" for name in sides)],
                      [[f"<code>{esc(r['id'])}</code>", f"{r['oracle']['seconds'] * 1000:.0f}", f"{r['ferrofin']['seconds'] * 1000:.0f}"]
                       for r in clean]) if clean else "<p class='mut'>None.</p>")
     return ("<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
@@ -1446,6 +1618,7 @@ def findings(new, filed):
                 # an image tag as a key (a blurhash map): one group for every tag, not one per image
                 path = tag_path(d["path"])
                 groups.setdefault((path, d["kind"]), []).append((entry, d))
+    sides = new.get("sides", SIDES)
     requests_of = lambda rows: len({entry["request"] for entry, _ in rows})
     out = [f"# New parity differences: {len(groups)} not filed yet\n"]
     for (path, kind), rows in sorted(groups.items(), key=lambda item: (-requests_of(item[1]), item[0])):
@@ -1454,10 +1627,10 @@ def findings(new, filed):
         out.append(f"## `{path}` ({kind}) in {len(ids)} request(s)\n")
         out.append(f"- requests: {', '.join(f'`{i}`' for i in ids[:20])}{' …' if len(ids) > 20 else ''}")
         out.append(f"- first: `{first['method']} {first['target']}` ({first['source']})")
-        out.append(f"- at `{d['at']}`: Jellyfin `{d['oracle']}`, Ferrofin `{d['ferrofin']}`")
+        out.append(f"- at `{d['at']}`: {sides[0]} `{d['oracle']}`, {sides[1]} `{d['ferrofin']}`")
         if first["rules_applied"]:
             out.append(f"- normalisation rules applied: {', '.join(f'`{p}`' for p in first['rules_applied'])}")
-        for side, name in (("oracle", "Jellyfin"), ("ferrofin", "Ferrofin")):
+        for side, name in zip(ROLES, sides):
             body = first["bodies"][side]
             text = body if isinstance(body, str) else json.dumps(body, indent=1, ensure_ascii=False)
             cut = len(text) > FINDINGS_BODY_CHARS
@@ -1568,7 +1741,7 @@ def command_run(args):
     try:
         outcome = run_requests(requests, ids, args.oracle_url, args.ferrofin_url, tokens, rules, entries,
                                args.request_timeout, args.deadline, reset=reset if resetter else None,
-                               concurrency=args.concurrency, filed=filed)
+                               concurrency=args.concurrency, filed=filed, ties=Ties(args.ties, ids["user"]) if args.ties else None)
     finally:
         for sig, handler in handlers.items():
             signal.signal(sig, handler)
@@ -1588,9 +1761,21 @@ def command_run(args):
                                  if index not in matched],
                "unused_filed": unused_filed(filed, results)}
     write_results(args.out, summary)
-    (Path(args.out) / "new-differences.json").write_text(json.dumps(new_differences(results, rules), indent=1, ensure_ascii=False))
+    new = {**new_differences(results, rules), "sides": run.get("sides", SIDES)}
+    (Path(args.out) / "new-differences.json").write_text(json.dumps(new, indent=1, ensure_ascii=False))
     print(f"parity: {verdict}: {reason}; report: {Path(args.out) / 'report.html'}")
     return exit_code(verdict)
+
+
+def command_send(args):
+    """Edits the corpus of `--databases` over HTTP (requests/edits.jsonl), before its snapshot is taken."""
+    ids = json.loads(Path(args.ids).read_text())
+    headers = {**auth_header(login(args.url, ids, REQUEST_TIMEOUT_DEFAULT_S)), "Content-Type": "application/json"}
+    for request in load_requests(args.requests, ids):
+        reply = fetch(args.url, request.method, target(request, ids), headers, REQUEST_TIMEOUT_DEFAULT_S, body=body_of(request, ids))
+        if reply.status != request.expect_status:
+            raise ParityError(f"`{request.id}` answered {reply.status or reply.error}, not {request.expect_status}")
+    return 0
 
 
 def command_failure(args):
@@ -1628,6 +1813,8 @@ def build_parser():
     run.add_argument("--concurrency", type=int, default=CONCURRENCY_DEFAULT, help="reads in flight per server, 1 to 8")
     run.add_argument("--reset-command", default=None,
                      help="resets both servers to a fresh database copy before each write (the runner passes gates/parity/reset.sh RUN_DIR)")
+    run.add_argument("--ties", default=None, metavar="DATABASE",
+                     help="compare rows that tie in every sort key as a group; the keys are read from this SQLite file (--databases)")
     check = sub.add_parser("check")
     inputs(check)
     check.add_argument("--ids", default=None, help="also resolve every request template against this ids.json")
@@ -1635,6 +1822,10 @@ def build_parser():
     log.add_argument("--url", required=True)
     log.add_argument("--ids", required=True)
     log.add_argument("--timeout", type=int, default=REQUEST_TIMEOUT_DEFAULT_S)
+    edit = sub.add_parser("send", help="send every request of a set to one server, in order; each must answer its expected status")
+    edit.add_argument("--url", required=True)
+    edit.add_argument("--ids", required=True)
+    edit.add_argument("--requests", action="append", required=True)
     find = sub.add_parser("findings", help="print a run's new differences not filed yet as Markdown, for filing")
     find.add_argument("--out", required=True, help="the run directory")
     find.add_argument("--filed", default=str(HERE / "filed.toml"),
@@ -1665,6 +1856,8 @@ def main(argv):
         if args.command == "login":
             print(login(args.url, json.loads(Path(args.ids).read_text()), args.timeout))
             return 0
+        if args.command == "send":
+            return command_send(args)
         if args.command == "result":
             summary = json.loads((Path(args.out) / "results.json").read_text())
             print(gate_result().write(args.out, result_doc(summary, regenerated=True)))

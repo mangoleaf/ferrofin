@@ -8,7 +8,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_model::entities::CollectionTypeOptions;
 use ferrofin_model::entities_media::VirtualFolderInfo;
@@ -68,8 +67,7 @@ impl FileSystem for CountingFs {
 /// A scanner over `fs` (planning needs no database, but the scanner wants
 /// its seams).
 async fn scanner(dir: &std::path::Path, fs: Arc<CountingFs>) -> LibraryScanner {
-    let db = Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = crate::test_support::test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db));
     let vf: Arc<dyn VirtualFolderManager> =
         Arc::new(FerrofinVirtualFolderManager::new(dir.join("default")));

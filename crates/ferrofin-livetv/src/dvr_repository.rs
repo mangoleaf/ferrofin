@@ -6,9 +6,9 @@
 
 use chrono::{DateTime, Utc};
 use ferrofin_db::Database;
+use ferrofin_db::sql::{self, QueryBuilder};
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
 use ferrofin_model::live_tv::{RecordingQuery, RecordingStatus, SeriesTimerInfoDto, TimerInfoDto};
-use sqlx::{QueryBuilder, Sqlite};
 use uuid::Uuid;
 
 use ferrofin_traits::error::{ServiceError, db_err};
@@ -56,7 +56,7 @@ pub async fn upsert_timer(
     let data = serde_json::to_string(timer).map_err(|e| {
         ServiceError::from(crate::error::LiveTvError::serialize("serialize timer", e))
     })?;
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "FerrofinLiveTvTimers"
            ("Id","ChannelId","ProgramId","SeriesTimerId","Name","StartDate","EndDate","Status",
             "PrePaddingSeconds","PostPaddingSeconds","Data","IsManual")
@@ -103,7 +103,7 @@ pub async fn update_uncancelled_timer(
     let data = serde_json::to_string(timer).map_err(|e| {
         ServiceError::from(crate::error::LiveTvError::serialize("serialize timer", e))
     })?;
-    let updated = sqlx::query(
+    let updated = sql::query(
         r#"UPDATE "FerrofinLiveTvTimers" SET
              "ChannelId"=?2,"ProgramId"=?3,"SeriesTimerId"=?4,"Name"=?5,
              "StartDate"=?6,"EndDate"=?7,"Status"=?8,"Data"=?9
@@ -135,7 +135,7 @@ pub async fn update_uncancelled_timer(
 /// Fails when the read fails.
 pub async fn timer_is_manual(db: &Database, id: &str) -> Result<bool, ServiceError> {
     let flag: Option<i64> =
-        sqlx::query_scalar(r#"SELECT "IsManual" FROM "FerrofinLiveTvTimers" WHERE "Id" = ?1"#)
+        sql::query_scalar(r#"SELECT "IsManual" FROM "FerrofinLiveTvTimers" WHERE "Id" = ?1"#)
             .bind(id)
             .fetch_optional(db.pool())
             .await
@@ -155,7 +155,7 @@ pub async fn series_timer_row(
     db: &Database,
     id: &str,
 ) -> Result<Option<(String, String, Option<String>)>, ServiceError> {
-    sqlx::query_as(
+    sql::query_as(
         r#"SELECT "Data","ExternalId","SeriesId" FROM "FerrofinLiveTvSeriesTimers"
            WHERE "Id" = ?1"#,
     )
@@ -167,7 +167,7 @@ pub async fn series_timer_row(
 
 /// Every stored series timer as `(Id, Data, SeriesId)`: its id, the published
 /// DTO JSON, unparsed (as [`series_timer_row`] leaves it), and the listings
-/// series id its artwork is found by.
+/// series id its artwork is found by. In stored order.
 ///
 /// # Errors
 ///
@@ -175,10 +175,12 @@ pub async fn series_timer_row(
 pub async fn series_timer_rows(
     db: &Database,
 ) -> Result<Vec<(String, String, Option<String>)>, ServiceError> {
-    sqlx::query_as(r#"SELECT "Id","Data","SeriesId" FROM "FerrofinLiveTvSeriesTimers""#)
-        .fetch_all(db.pool())
-        .await
-        .map_err(db_err)
+    sql::query_as(
+        r#"SELECT "Id","Data","SeriesId" FROM "FerrofinLiveTvSeriesTimers" ORDER BY rowid"#,
+    )
+    .fetch_all(db.pool())
+    .await
+    .map_err(db_err)
 }
 
 /// Every stored series timer with a listings series id, as `(Id, Name,
@@ -191,7 +193,7 @@ pub async fn series_timer_rows(
 pub async fn series_timer_series_ids(
     db: &Database,
 ) -> Result<Vec<(String, String, String)>, ServiceError> {
-    sqlx::query_as(
+    sql::query_as(
         r#"SELECT "Id","Name","SeriesId" FROM "FerrofinLiveTvSeriesTimers"
            WHERE "SeriesId" IS NOT NULL ORDER BY rowid"#,
     )
@@ -214,7 +216,7 @@ pub async fn upsert_series_timer(
     let data = serde_json::to_string(timer).map_err(|e| {
         ServiceError::from(crate::error::LiveTvError::serialize("serialize timer", e))
     })?;
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "FerrofinLiveTvSeriesTimers"
            ("Id","ChannelId","ProgramId","Name","Data","ExternalId","SeriesId")
            VALUES (?1,?2,?3,?4,?5,?6,?7)
@@ -245,7 +247,7 @@ pub async fn timer_ids_for_series(
     db: &Database,
     series_timer_id: &str,
 ) -> Result<Vec<String>, ServiceError> {
-    sqlx::query_scalar(r#"SELECT "Id" FROM "FerrofinLiveTvTimers" WHERE "SeriesTimerId" = ?1"#)
+    sql::query_scalar(r#"SELECT "Id" FROM "FerrofinLiveTvTimers" WHERE "SeriesTimerId" = ?1"#)
         .bind(series_timer_id)
         .fetch_all(db.pool())
         .await
@@ -265,7 +267,7 @@ pub async fn series_timers_at(
     channel_id: Uuid,
     start: DateTime<Utc>,
 ) -> Result<Vec<(String, String)>, ServiceError> {
-    sqlx::query_as(
+    sql::query_as(
         r#"SELECT "Id","Data" FROM "FerrofinLiveTvTimers"
            WHERE "SeriesTimerId" = ?1 AND "ChannelId" = ?2 AND "StartDate" = ?3
              AND "Status" <> 'Completed'
@@ -294,7 +296,7 @@ pub async fn rekey_timer(
     let data = serde_json::to_string(timer).map_err(|e| {
         ServiceError::from(crate::error::LiveTvError::serialize("serialize timer", e))
     })?;
-    sqlx::query(r#"UPDATE "FerrofinLiveTvTimers" SET "Id" = ?1, "Data" = ?2 WHERE "Id" = ?3"#)
+    sql::query(r#"UPDATE "FerrofinLiveTvTimers" SET "Id" = ?1, "Data" = ?2 WHERE "Id" = ?3"#)
         .bind(timer.base.id.clone().unwrap_or_default())
         .bind(&data)
         .bind(old_id)
@@ -321,7 +323,7 @@ pub async fn timers_for_program(
     program_id: &str,
     external_program_id: Option<&str>,
 ) -> Result<Vec<(String, String)>, ServiceError> {
-    sqlx::query_as(
+    sql::query_as(
         r#"SELECT "Id","Data" FROM "FerrofinLiveTvTimers"
            WHERE "ProgramId" IS NOT NULL
              AND ("ProgramId" = ?1 COLLATE NOCASE OR "ProgramId" = ?2 COLLATE NOCASE)
@@ -357,7 +359,7 @@ pub async fn scheduled_timers_for_programs(
         ))
     })?;
     // One JSON-array bind, not one per id: a guide page has no row limit.
-    sqlx::query_as(
+    sql::query_as(
         r#"SELECT "Id","Data" FROM "FerrofinLiveTvTimers"
            WHERE "Status" <> 'Completed'
              AND "ProgramId" COLLATE NOCASE IN (SELECT value FROM json_each(?1))
@@ -382,7 +384,7 @@ pub async fn insert_recording(
     path: &std::path::Path,
     created: DateTime<Utc>,
 ) -> Result<(), ServiceError> {
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "FerrofinLiveTvRecordings"
            ("Id","ChannelId","TimerId","SeriesTimerId","Name","Overview","StartDate","EndDate",
             "Status","Path","DateCreated","EpisodeTitle","ProductionYear","SeasonNumber",
@@ -436,7 +438,7 @@ pub async fn finish_recording(
     status: RecordingStatus,
     path: Option<&str>,
 ) -> Result<(), ServiceError> {
-    sqlx::query(
+    sql::query(
         r#"UPDATE "FerrofinLiveTvRecordings" SET "Status" = ?2, "Path" = ?3 WHERE "Id" = ?1"#,
     )
     .bind(guid_to_db(recording_id))
@@ -454,7 +456,7 @@ pub async fn finish_recording(
 ///
 /// Fails when the write fails.
 pub async fn delete_recording(db: &Database, recording_id: Uuid) -> Result<(), ServiceError> {
-    sqlx::query(r#"DELETE FROM "FerrofinLiveTvRecordings" WHERE "Id" = ?1"#)
+    sql::query(r#"DELETE FROM "FerrofinLiveTvRecordings" WHERE "Id" = ?1"#)
         .bind(guid_to_db(recording_id))
         .execute(db.writer())
         .await
@@ -468,7 +470,7 @@ pub async fn delete_recording(db: &Database, recording_id: Uuid) -> Result<(), S
 ///
 /// Fails when the write fails.
 pub async fn delete_timer_recordings(db: &Database, timer_id: &str) -> Result<(), ServiceError> {
-    sqlx::query(r#"DELETE FROM "FerrofinLiveTvRecordings" WHERE "TimerId" = ?1"#)
+    sql::query(r#"DELETE FROM "FerrofinLiveTvRecordings" WHERE "TimerId" = ?1"#)
         .bind(timer_id)
         .execute(db.writer())
         .await
@@ -488,7 +490,7 @@ pub async fn delete_recordings_at(db: &Database, path: &str) -> Result<(), Servi
     if path.trim().is_empty() {
         return Ok(());
     }
-    sqlx::query(
+    sql::query(
         r#"DELETE FROM "FerrofinLiveTvRecordings"
            WHERE "Status" <> 'InProgress'
              AND ("Path" = ?1 OR substr("Path", 1, length(?2)) = ?2)"#,
@@ -510,7 +512,7 @@ pub async fn recording_row(
     db: &Database,
     recording_id: Uuid,
 ) -> Result<Option<RecordingRow>, ServiceError> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(RECORDING_SELECT);
+    let mut qb = QueryBuilder::new(RECORDING_SELECT);
     qb.push(r#" WHERE r."Id" = "#)
         .push_bind(guid_to_db(recording_id));
     qb.build_query_as()
@@ -531,9 +533,9 @@ pub async fn recording_rows(
     db: &Database,
     query: &RecordingQuery,
 ) -> Result<Vec<RecordingRow>, ServiceError> {
-    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(RECORDING_SELECT);
+    let mut qb = QueryBuilder::new(RECORDING_SELECT);
     let mut first = true;
-    let mut separator = |qb: &mut QueryBuilder<Sqlite>| {
+    let mut separator = |qb: &mut QueryBuilder<'_>| {
         qb.push(if first { " WHERE " } else { " AND " });
         first = false;
     };
@@ -580,7 +582,7 @@ pub async fn recording_rows(
     ] {
         if let Some(wanted) = wanted {
             separator(&mut qb);
-            qb.push(column).push(" = ").push_bind(i32::from(wanted));
+            qb.push(column).push(" = ").push_bind(wanted);
         }
     }
 
@@ -607,26 +609,23 @@ pub fn status_name(status: RecordingStatus) -> String {
 #[allow(clippy::missing_errors_doc)] // test helpers; every error is "the write failed"
 pub mod test_support {
     use super::{Database, db_err};
+    use ferrofin_db::sql;
     use ferrofin_traits::error::ServiceError;
 
     /// Hides (or restores) the timers table by renaming it, so a timer read
     /// fails with the pool still open.
-    pub async fn set_timers_table_hidden(db: &Database, hidden: bool) -> Result<(), ServiceError> {
+    pub async fn set_timers_table_hidden(db: &Database, hidden: bool) {
         let sql = if hidden {
             r#"ALTER TABLE "FerrofinLiveTvTimers" RENAME TO "HiddenTimers""#
         } else {
             r#"ALTER TABLE "HiddenTimers" RENAME TO "FerrofinLiveTvTimers""#
         };
-        sqlx::query(sql)
-            .execute(db.writer())
-            .await
-            .map_err(db_err)?;
-        Ok(())
+        ferrofin_db::test_support::writes::run_ddl(db, sql).await;
     }
 
     /// Overwrites a stored timer's `Data` with JSON that no longer parses.
     pub async fn corrupt_timer_data(db: &Database, id: &str) -> Result<(), ServiceError> {
-        sqlx::query(r#"UPDATE "FerrofinLiveTvTimers" SET "Data" = '{' WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "FerrofinLiveTvTimers" SET "Data" = '{' WHERE "Id" = ?1"#)
             .bind(id)
             .execute(db.writer())
             .await
@@ -636,7 +635,7 @@ pub mod test_support {
 
     /// Overwrites a stored series timer's `Data` with JSON that no longer parses.
     pub async fn corrupt_series_timer_data(db: &Database, id: &str) -> Result<(), ServiceError> {
-        sqlx::query(r#"UPDATE "FerrofinLiveTvSeriesTimers" SET "Data" = '{' WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "FerrofinLiveTvSeriesTimers" SET "Data" = '{' WHERE "Id" = ?1"#)
             .bind(id)
             .execute(db.writer())
             .await

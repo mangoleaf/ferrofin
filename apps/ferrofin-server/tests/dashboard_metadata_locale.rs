@@ -176,7 +176,8 @@ struct Api {
     client: reqwest::Client,
     base: String,
     auth: String,
-    database_url: String,
+    /// The server's database file.
+    database: std::path::PathBuf,
 }
 
 impl Api {
@@ -357,7 +358,7 @@ async fn saved_locales_change_provider_requests_without_restarting() {
         client,
         base,
         auth: CLIENT.to_owned(),
-        database_url: config.database_url(),
+        database: config.database_path(),
     };
     let login: Value = api
         .client
@@ -3420,9 +3421,7 @@ async fn seed_by_name_locale_items(
     [uuid::Uuid; 2],
 ) {
     use ferrofin_traits::persistence::ItemPersistenceService as _;
-    let db = ferrofin_db::Database::connect(&api.database_url)
-        .await
-        .unwrap();
+    let db = ferrofin_db::test_support::file_db(&api.database).await;
     let persistence = ferrofin_core::FerrofinItemPersistenceService::new(db);
     let ids = [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()];
     for ((id, kind), provider) in ids

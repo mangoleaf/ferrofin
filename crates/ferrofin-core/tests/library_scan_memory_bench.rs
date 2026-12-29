@@ -43,6 +43,7 @@ use ferrofin_core::{
     LibraryScanner,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_drawing::{ImageCrateEncoder, ImageProcessor};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
@@ -333,7 +334,7 @@ async fn whole_plan_maps(
     db: &Database,
     persistence: &FerrofinItemPersistenceService,
 ) -> WholePlanMaps {
-    let ids: Vec<uuid::Uuid> = sqlx::query_scalar::<_, String>(r#"SELECT "Id" FROM "BaseItems""#)
+    let ids: Vec<uuid::Uuid> = sql::query_scalar::<String>(r#"SELECT "Id" FROM "BaseItems""#)
         .fetch_all(db.pool())
         .await
         .expect("ids")

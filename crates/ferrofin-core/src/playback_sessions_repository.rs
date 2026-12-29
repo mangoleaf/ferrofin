@@ -5,6 +5,7 @@
 
 use chrono::{DateTime, Utc};
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_db::store::datetime_to_db;
 use ferrofin_traits::error::ServiceError;
 
@@ -18,7 +19,7 @@ const PRUNE: &str = r#"DELETE FROM "FerrofinPlaybackSessions" WHERE "DecidedAt" 
 
 /// Deletes the rows decided before `before`; returns how many went.
 pub(crate) async fn prune(db: &Database, before: DateTime<Utc>) -> Result<u64, ServiceError> {
-    let result = sqlx::query(PRUNE)
+    let result = sql::query(PRUNE)
         .bind(datetime_to_db(before))
         .execute(db.writer())
         .await
@@ -30,10 +31,12 @@ pub(crate) async fn prune(db: &Database, before: DateTime<Utc>) -> Result<u64, S
 #[cfg(test)]
 pub(crate) mod test_rows {
     use super::{Database, DateTime, Utc, datetime_to_db};
+    use ferrofin_db::sql;
+    use ferrofin_db::test_support::writes::run_ddl;
 
     /// Inserts a minimal row for `psid`, decided at `at`.
     pub(crate) async fn insert(db: &Database, psid: &str, at: DateTime<Utc>) {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "FerrofinPlaybackSessions"
                ("PlaySessionId", "ItemId", "UserId", "PlayMethod", "DecidedAt")
                VALUES (?1, 'item', 'user', 'DirectPlay', ?2)"#,
@@ -47,15 +50,12 @@ pub(crate) mod test_rows {
 
     /// Drops the table, so the next prune fails.
     pub(crate) async fn drop_table(db: &Database) {
-        sqlx::query(r#"DROP TABLE "FerrofinPlaybackSessions""#)
-            .execute(db.writer())
-            .await
-            .expect("drop playback sessions");
+        run_ddl(db, r#"DROP TABLE "FerrofinPlaybackSessions""#).await;
     }
 
     /// The `PlaySessionId`s left, sorted.
     pub(crate) async fn remaining(db: &Database) -> Vec<String> {
-        sqlx::query_scalar(
+        sql::query_scalar(
             r#"SELECT "PlaySessionId" FROM "FerrofinPlaybackSessions" ORDER BY "PlaySessionId""#,
         )
         .fetch_all(db.pool())
@@ -67,7 +67,7 @@ pub(crate) mod test_rows {
     /// Here, not in the optimize task's tests: `sql_boundary.rs` caps the SQL
     /// in `maintenance.rs` and exempts repository files.
     pub(crate) async fn stat_tables(db: &Database) -> Vec<String> {
-        sqlx::query_scalar(
+        sql::query_scalar(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'sqlite_stat%' \
              ORDER BY name",
         )
@@ -80,7 +80,7 @@ pub(crate) mod test_rows {
     /// checkpoints still run on it, a `VACUUM` fails. Here for the same reason
     /// as [`stat_tables`].
     pub(crate) async fn query_only_writer(db: &Database) {
-        sqlx::query("PRAGMA query_only = ON")
+        sql::query("PRAGMA query_only = ON")
             .execute(db.writer())
             .await
             .expect("query_only");
@@ -97,7 +97,7 @@ mod tests {
     #[tokio::test]
     async fn prune_seeks_the_decided_at_index() {
         let db = test_db().await;
-        let plan: Vec<String> = sqlx::query_as::<_, (i64, i64, i64, String)>(sqlx::AssertSqlSafe(
+        let plan: Vec<String> = sql::query_as::<(i64, i64, i64, String)>(sql::AssertSqlSafe(
             format!("EXPLAIN QUERY PLAN {PRUNE}"),
         ))
         .bind("x")

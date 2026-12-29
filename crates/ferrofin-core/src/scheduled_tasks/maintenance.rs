@@ -26,6 +26,7 @@ use std::time::SystemTime;
 use async_trait::async_trait;
 use chrono::Utc;
 use ferrofin_db::Database;
+use ferrofin_db::sql;
 use ferrofin_db::store::datetime_to_db;
 use ferrofin_model::tasks::{TaskTriggerInfo, TaskTriggerInfoType};
 use ferrofin_traits::activity::ActivityManager;
@@ -479,6 +480,9 @@ impl ScheduledTask for DeleteTranscodeFileTask {
 /// vacuum the task also prunes Ferrofin's own `FerrofinPlaybackSessions` rows
 /// (no upstream equivalent) older than `ActivityLogRetentionDays`.
 ///
+/// [`Database::optimize`] does the work, and says what it is on PostgreSQL.
+/// The rest of this text is about SQLite.
+///
 /// Upstream sets `temp_store=1` around its vacuum to undo its connections'
 /// in-memory default. Ferrofin's bundled SQLite keeps temporary files on disk
 /// already, so its vacuum copy goes to SQLite's temporary directory as
@@ -487,12 +491,14 @@ impl ScheduledTask for DeleteTranscodeFileTask {
 /// Accepted divergence (owner decision, 2026-11-11): Jellyfin 12.x's
 /// `OptimizeAsync` also runs a full `ANALYZE` (under `analysis_limit=0`, once
 /// the library holds items), as its `RefreshDatabaseStatisticsPostScanTask`
-/// does after every library scan, and Ferrofin deliberately does neither. Its
-/// plan pins and `EXPLAIN QUERY PLAN` tests assume the planner has no
-/// statistics (`sqlite_stat1` never exists). `PRAGMA optimize` is not run
+/// does after every library scan, and on SQLite Ferrofin deliberately does
+/// neither. Its plan pins and `EXPLAIN QUERY PLAN` tests assume the planner has
+/// no statistics (`sqlite_stat1` never exists). `PRAGMA optimize` is not run
 /// either: it analyses every populated, indexed table that has none.
 /// Statistics an earlier version left behind are dropped at boot
-/// (`ferrofin-db`'s `Database::connect_tuned`).
+/// (`ferrofin-db`'s `Database::connect_tuned`). On PostgreSQL a scan that
+/// fills a library gathers them ([`Database::gather_statistics`]), and this task
+/// does nothing before the library holds an item ([`Database::optimize`]).
 ///
 /// Accepted divergence (owner decision, 2026-11-19): upstream's
 /// `ExecuteAsync` catches whatever `RunScheduledOptimisation` throws and only
@@ -567,6 +573,9 @@ impl ScheduledTask for OptimizeDatabaseTask {
         vec![interval_hours(6)]
     }
     async fn execute(&self, progress: &TaskProgress) -> Result<(), ServiceError> {
+        // The three guards below give SQLite's reasons. PostgreSQL needs none of
+        // them; they stay so that the task behaves the same there.
+        //
         // `OptimizeDatabaseTask.ExecuteAsync`: the vacuum and the truncating
         // checkpoint hold the only writer a library scan writes through, and
         // can stall it, so the run waits for the next trigger.
@@ -624,20 +633,7 @@ impl ScheduledTask for OptimizeDatabaseTask {
         tracing::info!("optimizing and vacuuming the database");
         // Unlike upstream's `ExecuteAsync`, a failure below is returned, so
         // the run is recorded `Failed`: see the type's doc.
-        // `OptimizeAsync` empties the log before the vacuum, which then
-        // writes its copy of the database into it.
-        self.db.truncate_wal().await.map_err(ServiceError::from)?;
-        // Unlike upstream, no `ANALYZE`, and no `PRAGMA optimize` either:
-        // see the type's doc.
-        sqlx::query("VACUUM")
-            .execute(self.db.writer())
-            .await
-            .map_err(db_err)?;
-        progress.report(75.0);
-        // `PRAGMA wal_checkpoint(TRUNCATE)`, in turn with the background
-        // checkpoints: the vacuum's commit has just started one, which the
-        // truncation would otherwise answer busy against.
-        self.db.truncate_wal().await.map_err(ServiceError::from)?;
+        self.db.optimize(|percent| progress.report(percent)).await?;
         progress.report(100.0);
         Ok(())
     }
@@ -693,7 +689,7 @@ impl ScheduledTask for CleanupUserDataTask {
             return Ok(());
         }
         let detached: i64 =
-            sqlx::query_scalar(r#"SELECT COUNT(*) FROM "UserData" WHERE "ItemId" = ?1"#)
+            sql::query_scalar(r#"SELECT COUNT(*) FROM "UserData" WHERE "ItemId" = ?1"#)
                 .bind(PLACEHOLDER_ID)
                 .fetch_one(self.db.pool())
                 .await
@@ -1386,7 +1382,7 @@ mod tests {
     /// full `ANALYZE` here).
     #[tokio::test]
     async fn optimize_database_leaves_no_planner_statistics() {
-        let db = test_db().await;
+        let db = ferrofin_db::test_support::sqlite_test_db().await;
         // The placeholder `BaseItems` row is there too.
         seed_old_session(&db).await;
         test_rows::insert(&db, "recent", Utc::now()).await;
@@ -1402,6 +1398,8 @@ mod tests {
             ["recent"],
             "the run went through"
         );
+        // What a scan calls once it has filled a library does nothing on SQLite either.
+        db.gather_statistics().await.expect("nothing to do");
         assert_eq!(test_rows::stat_tables(&db).await, Vec::<String>::new());
     }
 
@@ -1732,7 +1730,7 @@ mod tests {
             let user_id = user.id.clone();
             let key = key.to_owned();
             async move {
-                sqlx::query(
+                sql::query(
                     r#"INSERT INTO "UserData"
                        ("ItemId", "UserId", "CustomDataKey", "IsFavorite", "PlayCount",
                         "PlaybackPositionTicks", "Played", "RetentionDate")
@@ -1771,12 +1769,11 @@ mod tests {
         assert_eq!(task.key(), "CleanupUserDataTask");
         task.execute(&TaskProgress::default()).await.expect("run");
 
-        let remaining: Vec<String> = sqlx::query_scalar(
-            r#"SELECT "CustomDataKey" FROM "UserData" ORDER BY "CustomDataKey""#,
-        )
-        .fetch_all(db.pool())
-        .await
-        .expect("query");
+        let remaining: Vec<String> =
+            sql::query_scalar(r#"SELECT "CustomDataKey" FROM "UserData" ORDER BY "CustomDataKey""#)
+                .fetch_all(db.pool())
+                .await
+                .expect("query");
         assert_eq!(
             remaining,
             vec!["live".to_owned(), "recent".to_owned(), "undated".to_owned()]

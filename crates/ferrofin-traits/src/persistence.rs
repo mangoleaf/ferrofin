@@ -30,6 +30,7 @@ use ferrofin_db::entities::base_items::{
     MediaStreamInfoEntity, PeopleEntity,
 };
 use ferrofin_db::entities::users::UserEntity;
+use ferrofin_db::sql::QueryBuilder;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::ItemCounts;
 use ferrofin_model::entities::{ImageType, MediaStreamType, MetadataField};
@@ -130,7 +131,7 @@ pub struct MediaAttachmentQuery {
 /// `LastPlayedDate` read across the episode's versions). The Rust manager has
 /// no database of its own, so the next-up service answers those reads in the
 /// same batch that produced the rows.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NextUpEpisodeUserData {
     /// `UserItemData.Played` on the episode's own row.
     pub played: bool,
@@ -142,12 +143,13 @@ pub struct NextUpEpisodeUserData {
     /// (C# `GetMostRecentlyPlayedVersion`), `None` when no version carries a
     /// date.
     pub last_played_date: Option<chrono::DateTime<chrono::Utc>>,
-    /// The version that date is on, when it is an alternate version (it has a
-    /// `PrimaryVersionId`): `GetMostRecentlyPlayedVersion`'s played version,
-    /// the episode itself winning a tie. `None` when no version carries a
-    /// date or the one played last is the primary, the cases in which
-    /// `GetPreferredVersion` keeps the pick.
-    pub played_version: Option<Uuid>,
+    /// The alternate versions (they have a `PrimaryVersionId`) that date is on,
+    /// in no order: `GetMostRecentlyPlayedVersion`'s played version is the one of
+    /// them `GetAllVersions` lists first. An alternate that is one of them names
+    /// itself alone, since that list starts with it. Any other episode names
+    /// none when no version carries a date or the primary has the latest one,
+    /// the cases in which `GetPreferredVersion` keeps the pick.
+    pub played_versions: Vec<Uuid>,
 }
 
 /// An episode a next-up batch names: what `DetermineNextEpisode` reads of it,
@@ -219,9 +221,9 @@ pub struct PlaylistAccessColumns {
     /// build's user-less API-key create, or a `Data` naming no owner).
     pub owner_user_id: Option<String>,
     /// `FerrofinPlaylists.OpenAccess` (`None` only when the meta row is absent).
-    pub open_access: Option<i64>,
+    pub open_access: Option<bool>,
     /// The caller's `FerrofinPlaylistShares.CanEdit` (`None` when not shared).
-    pub share_can_edit: Option<i64>,
+    pub share_can_edit: Option<bool>,
 }
 
 /// A playlist's entries, each distinct member row held once.
@@ -309,8 +311,8 @@ pub trait ItemRepository: Send + Sync {
     async fn retrieve_item(&self, id: Uuid) -> Result<Option<BaseItemEntity>, ServiceError>;
 
     /// The stored rows of the given items, in as few queries as the
-    /// host-variable limit allows (padded chunks of `ferrofin_db::PADDED_LIST_MAX`
-    /// ids each).
+    /// host-variable limit allows (padded chunks of `Backend::list_max` ids
+    /// each).
     ///
     /// The batch twin of [`retrieve_item`](Self::retrieve_item), for the
     /// library scan: it needs what is already stored for the items it planned
@@ -558,6 +560,8 @@ pub trait ItemRepository: Send + Sync {
     /// The alternate versions of a version group point at the group's primary via
     /// this column; used to enumerate a group (e.g. to clear its links). The
     /// primary row itself is *not* included (its own `PrimaryVersionId` is null).
+    /// The rows come in the order they were added, which the version menu keeps
+    /// for versions that sort alike.
     async fn get_items_by_primary_version(
         &self,
         primary_id: Uuid,
@@ -886,12 +890,7 @@ pub trait ParentalRestrictions: Send + Sync {
     /// Pushes the ` AND …` clauses that keep the `BaseItems` rows under
     /// `alias` a query from [`resolve`](Self::resolve) may list: its maximum
     /// rating, blocked unrated kinds and inherited tags.
-    fn push_restrictions(
-        &self,
-        qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>,
-        query: &InternalItemsQuery,
-        alias: &str,
-    );
+    fn push_restrictions(&self, qb: &mut QueryBuilder<'_>, query: &InternalItemsQuery, alias: &str);
 }
 
 fn _assert_object_safe_parental_restrictions(_: &dyn ParentalRestrictions) {}
@@ -902,6 +901,12 @@ fn _assert_object_safe_parental_restrictions(_: &dyn ParentalRestrictions) {}
 /// [`BaseItemEntity`] rows; every method is `async` since it touches storage.
 #[async_trait]
 pub trait ItemPersistenceService: Send + Sync {
+    /// How many bytes of text an index of the database can hold in one entry; an item
+    /// with more in one is not saved. `None`, the default, where any length fits.
+    fn indexed_text_limit(&self) -> Option<usize> {
+        None
+    }
+
     /// Deletes the items with the given ids and everything under them —
     /// their `ParentId` descendants and the extras they own (`OwnerId`),
     /// recursively — in one transaction, first clearing every
@@ -1090,6 +1095,44 @@ pub trait ItemPersistenceService: Send + Sync {
     ) -> Result<(), ServiceError> {
         let _ = playlists;
         Ok(())
+    }
+
+    /// The entries of `playlist`'s file that named no stored item when it was
+    /// read (gl-2290), in order, each with the number of members in front of
+    /// it.
+    ///
+    /// The default is empty (for stub/fake services).
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Backend`] on a storage failure.
+    async fn missing_playlist_entries(
+        &self,
+        playlist: Uuid,
+    ) -> Result<Vec<(usize, PlaylistMember)>, ServiceError> {
+        let _ = playlist;
+        Ok(Vec::new())
+    }
+
+    /// Makes members of the
+    /// [`missing_playlist_entries`](Self::missing_playlist_entries) that name
+    /// a stored item by now, each in its place: those among `found`, an entry
+    /// beside the path to look it up by. Returns whether the playlist got any;
+    /// it is then saved as of `saved`, unless it was saved since.
+    ///
+    /// The default is a no-op (for stub/fake services).
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Backend`] on a storage failure.
+    async fn add_missing_playlist_entries(
+        &self,
+        playlist: Uuid,
+        found: &[(PlaylistMember, Option<String>)],
+        saved: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, ServiceError> {
+        let _ = (playlist, found, saved);
+        Ok(false)
     }
 
     /// `playlist`'s owner and shares from its permission rows, the source of
@@ -1346,8 +1389,8 @@ pub trait ItemPersistenceService: Send + Sync {
     /// The `(id, name)` of every by-name row of `kind` whose `Path` is `NULL`.
     ///
     /// Jellyfin's by-name rows always carry their metadata path and `DtoService`
-    /// emits it unconditionally; Ferrofin's scanner-materialized rows were
-    /// written without one, so the field was missing from every by-name DTO.
+    /// emits it unconditionally; an older version's rows, and those of a
+    /// database whose ids are not Jellyfin's, were written without one.
     /// Paired with [`set_item_path`](Self::set_item_path) for a one-time
     /// backfill. The default returns nothing (no rows to fix).
     async fn by_name_rows_without_path(
@@ -1689,7 +1732,7 @@ pub trait ItemPersistenceService: Send + Sync {
 
     /// Every library (`CollectionFolder` row) with its media locations — the
     /// `PhysicalLocationsList` of its `Data`, as stored — and the scanner
-    /// generation that last completed a full scan of it
+    /// generation whose full scan last went over every stored row of it
     /// ([`Self::record_library_scanned`]). The default (stub/fake services)
     /// knows no library.
     ///
@@ -1701,8 +1744,9 @@ pub trait ItemPersistenceService: Send + Sync {
     }
 
     /// Records that a full scan of `library` by scanner generation
-    /// `generation` ran to its end (Ferrofin's own bookkeeping,
-    /// `FerrofinMeta`). The default (stub/fake services) records nothing.
+    /// `generation` ran to its end and skipped none of its stored rows
+    /// (Ferrofin's own bookkeeping, `FerrofinMeta`). The default (stub/fake
+    /// services) records nothing.
     ///
     /// # Errors
     ///
@@ -1713,6 +1757,16 @@ pub trait ItemPersistenceService: Send + Sync {
         generation: &str,
     ) -> Result<(), ServiceError> {
         let _ = (library, generation);
+        Ok(())
+    }
+
+    /// Has PostgreSQL gather statistics on all of Ferrofin's tables; nothing on
+    /// SQLite. The default (stub/fake services) does nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Db`] when PostgreSQL cannot.
+    async fn gather_statistics(&self) -> Result<(), ServiceError> {
         Ok(())
     }
 
@@ -2115,6 +2169,63 @@ pub trait ItemPersistenceService: Send + Sync {
     /// [`ServiceError::Backend`] on a storage failure.
     async fn clear_pending_child_metadata(&self, item_id: Uuid) -> Result<(), ServiceError> {
         let _ = item_id;
+        Ok(())
+    }
+
+    /// Records that the `playlist.xml` or `collection.xml` of the playlist or
+    /// box set `item_id` is older than the database, for a change that is
+    /// stored in more than one transaction: call it before the first. A change
+    /// stored in one records it there. An item with no row is not recorded.
+    ///
+    /// The default records nothing (for stub/fake services).
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Backend`] on a storage failure.
+    async fn mark_container_file_stale(&self, item_id: Uuid) -> Result<(), ServiceError> {
+        let _ = item_id;
+        Ok(())
+    }
+
+    /// The last change of the playlist or box set `item_id` that its file does
+    /// not hold yet, as an id to clear it by. `None`: no such change is
+    /// recorded, so the file may be read.
+    ///
+    /// The default knows of none (for stub/fake services).
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Backend`] on a storage failure.
+    async fn stale_container_file(&self, item_id: Uuid) -> Result<Option<String>, ServiceError> {
+        let _ = item_id;
+        Ok(None)
+    }
+
+    /// Every playlist and box set with a [`stale_container_file`](Self::stale_container_file).
+    ///
+    /// The default knows of none (for stub/fake services).
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Backend`] on a storage failure.
+    async fn stale_container_files(&self) -> Result<Vec<Uuid>, ServiceError> {
+        Ok(Vec::new())
+    }
+
+    /// Clears `item_id`'s record, as long as `change` is still the last one:
+    /// a change made while the file was being written keeps its own.
+    ///
+    /// The default writes nothing (for stub/fake services).
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Backend`] on a storage failure.
+    async fn clear_stale_container_file(
+        &self,
+        item_id: Uuid,
+        change: &str,
+    ) -> Result<(), ServiceError> {
+        let _ = (item_id, change);
         Ok(())
     }
 
@@ -2798,17 +2909,17 @@ pub struct PathlessSeasonRow {
     pub name: Option<String>,
 }
 
-/// One library's media locations and the scanner generation that last
-/// completed a full scan of it ([`ItemPersistenceService::library_locations`]).
+/// One library's media locations and the scanner generation whose full scan
+/// last went over it ([`ItemPersistenceService::library_locations`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LibraryLocations {
     /// The library's `CollectionFolder` id.
     pub id: Uuid,
     /// Its media folders, as stored (`%AppDataPath%`-style tokens unexpanded).
     pub locations: Vec<String>,
-    /// The scanner generation of its last completed full scan; `None` when
-    /// this build's scanner (or any Ferrofin since the marker exists) never
-    /// finished one.
+    /// The scanner generation of the last full scan that ran to its end and
+    /// skipped none of its stored rows; `None` when this build's scanner (or
+    /// any Ferrofin since the marker exists) never did.
     pub scanned_by: Option<String>,
 }
 
@@ -2853,7 +2964,8 @@ pub struct ScannedPlaylist {
     /// The members its local reader returned, in order — `None` when no
     /// reader ran or none had anything to say (`HasMetadata` false), which
     /// leaves the stored members alone. Entries that resolve to no stored
-    /// item are dropped.
+    /// item are kept apart
+    /// ([`ItemPersistenceService::missing_playlist_entries`]).
     pub members: Option<Vec<PlaylistMember>>,
     /// Whether `members` are a playlist file's entries
     /// (`PlaylistItemsProvider`), which count only when one of them names a
@@ -2891,6 +3003,10 @@ pub struct PlaylistMember {
     pub item_id: Option<Uuid>,
     /// The item's path, resolved as `LibraryManager.FindByPath` does.
     pub path: Option<String>,
+    /// A playlist file's entry that is no file in a library's folders
+    /// (`PlaylistItemsProvider.TryResolvePlaylistItem`): it names no item
+    /// whatever is stored at its path.
+    pub not_found: bool,
 }
 
 /// One stored item to move to a new identity
@@ -3280,12 +3396,13 @@ pub trait NextUpService: Send + Sync {
 
     /// Port of `TVSeriesManager.GetPreferredVersion`, for the picks of the
     /// requested page whose last watched episode was played as an alternate
-    /// version: each `(pick, last watched episode, its played version)` is
-    /// answered, in order, with the version of the pick whose media source
-    /// has that version's source name, or `None` to keep the pick.
+    /// version: each `(pick, last watched episode, its versions played last)`
+    /// ([`NextUpEpisodeUserData::played_versions`]) is answered, in order, with
+    /// the version of the pick whose media source has the played version's
+    /// source name, or `None` to keep the pick.
     async fn get_preferred_versions(
         &self,
-        picks: &[(Uuid, Uuid, Uuid)],
+        picks: &[(Uuid, Uuid, &[Uuid])],
     ) -> Result<Vec<Option<Uuid>>, ServiceError>;
 }
 
@@ -3372,6 +3489,6 @@ mod tests {
         assert!(!ud.played);
         assert_eq!(ud.playback_position_ticks, 0);
         assert!(ud.last_played_date.is_none());
-        assert!(ud.played_version.is_none());
+        assert!(ud.played_versions.is_empty(), "{ud:?}");
     }
 }

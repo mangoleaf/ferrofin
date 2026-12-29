@@ -22,6 +22,8 @@ use ferrofin_core::{
     ScheduledTask as _, TaskProgress,
 };
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_db::sql::Backend;
+use ferrofin_db::test_support::{incompressible, test_db};
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -75,6 +77,12 @@ fn answer(line: &str) -> Option<&'static str> {
 
 /// Starts the stand-in; returns its base URL.
 fn spawn_tmdb() -> String {
+    spawn_tmdb_naming("Two", "Two")
+}
+
+/// The same with `name` in place of `usual` wherever that is a name.
+fn spawn_tmdb_naming(usual: &str, name: &str) -> String {
+    let (usual, name) = (format!(r#""{usual}""#), format!(r#""{name}""#));
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr");
     std::thread::spawn(move || {
@@ -84,8 +92,10 @@ fn spawn_tmdb() -> String {
             let n = s.read(&mut buf).unwrap_or(0);
             let req = String::from_utf8_lossy(&buf[..n]).into_owned();
             let line = req.lines().next().unwrap_or_default().to_owned();
-            let (status, payload) =
-                answer(&line).map_or(("404 Not Found", "{}"), |b| ("200 OK", b));
+            let (status, payload) = answer(&line).map_or_else(
+                || ("404 Not Found", "{}".to_owned()),
+                |b| ("200 OK", b.replace(&usual, &name)),
+            );
             let _ = write!(
                 s,
                 "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
@@ -179,10 +189,7 @@ impl Library {
         let season_dir = tv.join("Show").join("Season 1");
         std::fs::create_dir_all(&season_dir).expect("mkdir");
         std::fs::write(season_dir.join("Show S01E01.mkv"), b"0123456789").expect("write");
-        let db = ferrofin_db::Database::connect_in_memory()
-            .await
-            .expect("connect");
-        db.run_migrations().await.expect("migrate");
+        let db = test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.join("views"))
@@ -327,6 +334,34 @@ fn parent(row: &BaseItemEntity) -> Option<Uuid> {
     row.parent_id
         .as_deref()
         .and_then(|p| Uuid::parse_str(p).ok())
+}
+
+/// A name that is too long for the database costs a missing episode or its season that
+/// name alone. SQLite stores it.
+#[rstest::rstest]
+#[case::an_episode("Two", 1, Some(2))]
+#[case::a_season("Season 2", 2, None)]
+#[tokio::test]
+async fn a_missing_episode_with_a_long_name_is_added_without_it(
+    #[case] usual: &str,
+    #[case] season: i32,
+    #[case] episode: Option<i32>,
+) {
+    let tmp = tempfile::tempdir().expect("tmp");
+    let lib = Library::new(tmp.path()).await;
+    let long = incompressible(5_000);
+    let base = spawn_tmdb_naming(usual, &long);
+    lib.set(settings(true, true, &[lib.folder_id.as_str()]));
+    for _ in 0..2 {
+        lib.scanner(&base).scan_all().await.expect("scan");
+        assert_eq!(lib.virtual_episodes().await, vec![(1, 2), (1, 3), (2, 1)]);
+        let row = lib
+            .row(lib.provider_id(season, episode))
+            .await
+            .expect(usual);
+        let stored = (lib.db.backend() == Backend::Sqlite).then_some(long.as_str());
+        assert_eq!(row.name.as_deref(), stored);
+    }
 }
 
 #[tokio::test]

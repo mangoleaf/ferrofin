@@ -1817,7 +1817,7 @@ pub async fn build_app_state(
     // The rest of the `CreateItemByName<T>` family (`GetGenre`/`GetMusicGenre`/
     // `GetStudio`/`GetArtist`): a by-name lookup upstream MATERIALIZES the row
     // at `{metadata}/<Kind>/{name}` rather than 404-ing. Shared by the scan's
-    // post-pass (which backfills the `Path` on rows the scan itself wrote) and
+    // post-pass (which backfills the `Path` of rows written without one) and
     // the library manager's on-demand `/MusicGenres/{name}` resolution.
     let by_name_store = ferrofin_core::by_name_store::ByNameStore::new(
         Arc::clone(&item_persistence_service),
@@ -1996,6 +1996,7 @@ pub async fn build_app_state(
         let config_mgr = Arc::clone(&config_mgr);
         move || config_mgr.metadata_configuration()
     });
+    scanner = scanner.with_statistics_after_items(config.db_statistics_after_items as usize);
     // Scan-progress log cadence (bootstrap knob); `None` keeps the 100-item default.
     if let Some(every) = config.scan_progress_every {
         scanner = scanner.with_progress_every(every as usize);
@@ -3057,6 +3058,34 @@ pub async fn build_app_state(
         Arc::clone(&devices),
     );
 
+    // The playlist.xml and collection.xml files a failed write or a stopped
+    // server left out of date (gl-2318). Beside the start, not before it: a
+    // folder can be slow or refuse the write.
+    background.push(tokio::spawn(tracing::Instrument::instrument(
+        async move {
+            match container_xml.write_stale_files().await {
+                Ok(did) if did.pending > 0 => tracing::warn!(
+                    written = did.written,
+                    pending = did.pending,
+                    first_error = did.first_error.as_deref().unwrap_or_default(),
+                    "could not write some out-of-date playlist.xml or collection.xml files \
+                     (each one's reason is logged at debug); the playlist's or collection's next \
+                     change, refresh or scan and the next start try again"
+                ),
+                Ok(did) if did.written > 0 => tracing::info!(
+                    written = did.written,
+                    "wrote the out-of-date playlist.xml and collection.xml files from the database"
+                ),
+                Ok(_) => {}
+                Err(err) => tracing::warn!(
+                    %err,
+                    "could not look for out-of-date playlist.xml and collection.xml files"
+                ),
+            }
+        },
+        tracing::info_span!(parent: None, "stale_container_files", trigger = "startup"),
+    )));
+
     // Forward domain events to client sessions over the WebSocket — the Rust
     // shape of Jellyfin's notifier entry points (`LibraryChangedNotifier`,
     // `ScheduledTaskEnded`, refresh progress). Consumers subscribe on the
@@ -3696,6 +3725,7 @@ pub async fn build_app_state(
             Arc::clone(&state.library),
             Arc::clone(&state.system),
             Arc::clone(&lifecycle),
+            db.backend(),
             ferrofin_health::RELEASE_VERSION,
         ));
     let state = state
@@ -4726,10 +4756,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("config")).unwrap();
         let config = test_config(tmp.path());
-        let db = Database::connect_in_memory()
-            .await
-            .expect("in-memory db opens");
-        db.run_migrations().await.expect("migrations apply");
+        let db = ferrofin_db::test_support::test_db().await;
         let ffmpeg = FfmpegPaths {
             encoder_app_path_display: None,
             ffmpeg: PathBuf::from("ffmpeg"),
@@ -4777,10 +4804,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join("config")).unwrap();
         let config = test_config(tmp.path());
-        let db = Database::connect_in_memory()
-            .await
-            .expect("in-memory db opens");
-        db.run_migrations().await.expect("migrations apply");
+        let db = ferrofin_db::test_support::test_db().await;
 
         let ffmpeg = FfmpegPaths {
             encoder_app_path_display: None,

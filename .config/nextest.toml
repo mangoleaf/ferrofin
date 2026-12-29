@@ -1,0 +1,6 @@
+# scripts/postgres-suite.py's run: every test, and the file it reads the results from.
+[profile.postgres]
+fail-fast = false
+
+[profile.postgres.junit]
+path = "junit.xml"

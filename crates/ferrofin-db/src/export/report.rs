@@ -7,7 +7,7 @@
 
 /// What each Ferrofin table holds and where Jellyfin keeps the same, if
 /// anywhere, by name.
-const TABLE_NOTES: [(&str, &str); 26] = [
+const TABLE_NOTES: [(&str, &str); 27] = [
     (
         "FerrofinAdoption",
         "which Jellyfin release Ferrofin adopted the database from; nothing Jellyfin needs",
@@ -99,6 +99,10 @@ const TABLE_NOTES: [(&str, &str); 26] = [
     (
         "FerrofinPluginOfferedItems",
         "the items each WASM plugin's media analysis was offered; WASM plugins do not run on Jellyfin",
+    ),
+    (
+        "FerrofinStaleContainerFiles",
+        "the playlists and collections whose playlist.xml or collection.xml Ferrofin still had to write; Jellyfin keeps none, and the lines on those files below say what became of each",
     ),
     (
         "FerrofinUserDataRetentionKeys",
@@ -249,9 +253,9 @@ mod tests {
     use super::{
         FIRST_START, RECORDED, TABLE_NOTES, first_start_effects, recorded_as_applied, table_note,
     };
-    use crate::Database;
     use crate::database::JELLYFIN_GENERATIONS;
     use crate::export::{Disposition, JELLYFIN_MIGRATIONS};
+    use crate::{Database, sql};
 
     /// A table a migration adds must say what it holds, or the loss report
     /// names it without saying what is lost.
@@ -259,7 +263,7 @@ mod tests {
     async fn every_ferrofin_table_has_a_note() {
         let db = Database::connect_in_memory().await.unwrap();
         db.run_migrations().await.unwrap();
-        let tables: Vec<String> = sqlx::query_scalar(
+        let tables: Vec<String> = sql::query_scalar(
             "SELECT name FROM sqlite_master WHERE type = 'table' \
              AND (name GLOB 'Ferrofin*' OR name = '_sqlx_migrations')",
         )

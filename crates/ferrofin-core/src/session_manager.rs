@@ -76,6 +76,7 @@ use ferrofin_db::entities::security::DeviceEntity;
 use ferrofin_db::entities::series_episodes::series_episode_rows;
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::enums::PermissionKind;
+use ferrofin_db::sql;
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::{BaseItemDto, MediaSourceInfo, SessionInfoDto, SortOrder};
@@ -1758,6 +1759,8 @@ impl FerrofinSessionManager {
             }
         } else {
             query.ancestor_ids = vec![id];
+            // With no user the rows are not grouped, and tie in another order.
+            query.drive_from_parent_subtree = user.is_some();
         }
         self.library_manager.get_item_ids(&query).await
     }
@@ -3477,7 +3480,7 @@ impl FerrofinSessionManager {
         &self,
         token: &str,
     ) -> Result<Option<DeviceEntity>, ServiceError> {
-        sqlx::query_as::<_, DeviceEntity>(
+        sql::query_as::<DeviceEntity>(
             r#"SELECT * FROM "Devices" WHERE "AccessToken" = ?1 ORDER BY "Id" LIMIT 1"#,
         )
         .bind(token)

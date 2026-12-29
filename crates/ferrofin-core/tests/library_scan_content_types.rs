@@ -16,6 +16,8 @@ use ferrofin_core::{
     LibraryScanner,
 };
 use ferrofin_db::Database;
+use ferrofin_db::sql;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::dto::NameValuePair;
 use ferrofin_model::entities::CollectionTypeOptions;
@@ -58,8 +60,7 @@ async fn library_with_photos(
     }
     let overrides: Overrides = Arc::new(Mutex::new(entries(&media, overrides)));
 
-    let db = Database::connect_in_memory().await.expect("connect");
-    db.run_migrations().await.expect("migrate");
+    let db = test_db().await;
     let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(root.join("views")).with_item_store(persistence.clone()),
@@ -106,7 +107,7 @@ fn entries(media: &Path, overrides: &[(&str, &str)]) -> Vec<NameValuePair> {
 /// Every scanned video, series, season, plain folder, photo, album, audio
 /// track and playlist as (kind, name, the name of what it hangs off), sorted.
 async fn tree(db: &Database) -> Vec<(String, String, String)> {
-    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+    let rows: Vec<(String, String, Option<String>)> = sql::query_as(
         r#"SELECT b."Type", b."Name", p."Name" FROM "BaseItems" b
            LEFT JOIN "BaseItems" p ON p."Id" = b."ParentId"
            WHERE b."Type" IN (
@@ -226,7 +227,7 @@ async fn a_mixed_folder_set_to_shows_holds_series() {
     );
     assert!(!tree.iter().any(|(kind, _, _)| kind == "Movie"), "{tree:?}");
 
-    let owner: Option<String> = sqlx::query_scalar(
+    let owner: Option<String> = sql::query_scalar(
         r#"SELECT o."Name" FROM "BaseItems" t JOIN "BaseItems" o ON o."Id" = t."OwnerId"
            WHERE t."Type" = 'MediaBrowser.Controller.Entities.Trailer'"#,
     )
@@ -234,7 +235,7 @@ async fn a_mixed_folder_set_to_shows_holds_series() {
     .await
     .expect("trailer");
     assert_eq!(owner.as_deref(), Some("Show A"));
-    let folders_above: i64 = sqlx::query_scalar(
+    let folders_above: i64 = sql::query_scalar(
         r#"SELECT COUNT(*) FROM "AncestorIds" a
            JOIN "BaseItems" t ON t."Id" = a."ItemId"
            JOIN "BaseItems" f ON f."Id" = a."ParentItemId"
@@ -310,14 +311,14 @@ async fn a_movie_library_folder_set_to_shows_holds_series() {
         "{tree:?}"
     );
 
-    let folder: String = sqlx::query_scalar(
+    let folder: String = sql::query_scalar(
         r#"SELECT "Id" FROM "BaseItems" WHERE "Name" = 'Shows'
            AND "Type" = 'MediaBrowser.Controller.Entities.Folder'"#,
     )
     .fetch_one(db.pool())
     .await
     .expect("folder");
-    let below: i64 = sqlx::query_scalar(
+    let below: i64 = sql::query_scalar(
         r#"SELECT COUNT(*) FROM "AncestorIds" a JOIN "BaseItems" b ON b."Id" = a."ItemId"
            WHERE a."ParentItemId" = ?1 AND b."Type" IN (
                'MediaBrowser.Controller.Entities.TV.Series',

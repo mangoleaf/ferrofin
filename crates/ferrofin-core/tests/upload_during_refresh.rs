@@ -18,8 +18,9 @@ use ferrofin_core::{
     FerrofinItemPersistenceService, FerrofinItemRepository, FerrofinServerApplicationPaths,
     FerrofinServerConfigurationManager, FerrofinVirtualFolderManager, LibraryScanner,
 };
-use ferrofin_db::Database;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::test_db;
+use ferrofin_db::{Database, sql};
 use ferrofin_model::configuration::{ImageOption, LibraryOptions, MediaPathInfo, TypeOptions};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::{CollectionTypeOptions, ImageType};
@@ -258,8 +259,7 @@ impl Library {
             file.as_path()
         };
         let item = derive_item_id(kind, &path.to_string_lossy()).expect("id");
-        let db = Database::connect_in_memory().await.expect("connect");
-        db.run_migrations().await.expect("migrate");
+        let db = test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let folders: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(root.join("default"))
@@ -576,10 +576,10 @@ async fn a_failed_read_of_the_stored_images_makes_no_uploads() {
     library.scanner.scan_all().await.expect("scan");
     // One row that cannot be read fails the read of its whole window.
     let other = derive_item_id(BaseItemKind::Movie, &other.to_string_lossy()).expect("id");
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "BaseItemImageInfos"
-           ("Id", "ItemId", "ImageType", "Path", "Width", "Height")
-           VALUES (?1, ?2, 0, '/none.jpg', 'unreadable', 0)"#,
+           ("Id", "ItemId", "ImageType", "Path", "DateModified", "Width", "Height")
+           VALUES (?1, ?2, 0, '/none.jpg', 'not a date', 0, 0)"#,
     )
     .bind(guid_to_db(Uuid::new_v4()))
     .bind(guid_to_db(other))

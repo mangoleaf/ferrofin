@@ -23,6 +23,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use ferrofin_db::Database;
 use ferrofin_db::entities::security::ApiKeyEntity;
+use ferrofin_db::sql;
 use ferrofin_db::store::datetime_to_db;
 use uuid::Uuid;
 
@@ -88,7 +89,7 @@ fn to_authentication_info(key: ApiKeyEntity) -> AuthenticationInfo {
 #[async_trait]
 impl ApiKeyManager for FerrofinApiKeyManager {
     async fn get_api_keys(&self) -> Result<Vec<AuthenticationInfo>, ServiceError> {
-        let keys: Vec<ApiKeyEntity> = sqlx::query_as(r#"SELECT * FROM "ApiKeys" ORDER BY "Id""#)
+        let keys: Vec<ApiKeyEntity> = sql::query_as(r#"SELECT * FROM "ApiKeys" ORDER BY "Id""#)
             .fetch_all(self.db.pool())
             .await
             .map_err(db_err)?;
@@ -99,7 +100,7 @@ impl ApiKeyManager for FerrofinApiKeyManager {
         // C# `ApiKey(name)`: token is a hyphen-free lowercase-hex GUID, created
         // now, never used (`DateLastActivity` left at `default(DateTime)`).
         let access_token = Uuid::new_v4().simple().to_string();
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "ApiKeys" ("AccessToken", "DateCreated", "DateLastActivity", "Name")
                 VALUES (?1, ?2, ?3, ?4)"#,
         )
@@ -117,7 +118,7 @@ impl ApiKeyManager for FerrofinApiKeyManager {
     }
 
     async fn delete_api_key(&self, access_token: &str) -> Result<(), ServiceError> {
-        sqlx::query(r#"DELETE FROM "ApiKeys" WHERE "AccessToken" = ?1"#)
+        sql::query(r#"DELETE FROM "ApiKeys" WHERE "AccessToken" = ?1"#)
             .bind(access_token)
             .execute(self.db.writer())
             .await

@@ -326,6 +326,7 @@ mod tests {
         seed_folder_item, seed_item, seed_item_genre, seed_named_item, test_db,
     };
     use ferrofin_db::Database;
+    use ferrofin_db::sql;
 
     #[rstest::rstest]
     #[case("ς", "σ", true)]
@@ -374,7 +375,7 @@ mod tests {
     /// Writes the row's display `Genres` column — the seed the C# reads through
     /// `item.Genres` before resolving it to genre ids.
     async fn set_genres(db: &Database, id: Uuid, genres: &str) {
-        sqlx::query(r#"UPDATE "BaseItems" SET "Genres" = ?2 WHERE "Id" = ?1"#)
+        sql::query(r#"UPDATE "BaseItems" SET "Genres" = ?2 WHERE "Id" = ?1"#)
             .bind(guid_to_db(id))
             .bind(genres)
             .execute(db.writer())

@@ -24,8 +24,8 @@ use ferrofin_core::{
     FerrofinMediaStreamRepository, FerrofinServerApplicationPaths,
     FerrofinServerConfigurationManager, FerrofinVirtualFolderManager, LibraryScanner,
 };
-use ferrofin_db::Database;
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::test_db;
 use ferrofin_model::configuration::{LibraryOptions, MediaPathInfo};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::MediaSourceInfo;
@@ -186,8 +186,7 @@ async fn music_library(root: &Path, save_local: bool) -> Library {
     ] {
         std::fs::write(embedded.join(file), b"audio").unwrap();
     }
-    let db = Database::connect_in_memory().await.unwrap();
-    db.run_migrations().await.unwrap();
+    let db = test_db().await;
     let store = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
     let vf: Arc<dyn VirtualFolderManager> = Arc::new(
         FerrofinVirtualFolderManager::new(root.join("views")).with_item_store(store.clone()),

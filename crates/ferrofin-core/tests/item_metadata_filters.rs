@@ -28,13 +28,15 @@ use ferrofin_db::Database;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::enums::LinkedChildType;
+use ferrofin_db::sql::{self, QueryBuilder};
 use ferrofin_db::store::guid_to_db;
+use ferrofin_db::test_support::test_db;
+use ferrofin_db::test_support::writes::check_foreign_keys;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::entities::{SeriesStatus, TrailerType};
 use ferrofin_model::entities_media::ParentalRatingScore;
 use ferrofin_traits::options::InternalItemsQuery;
 use ferrofin_traits::persistence::{ItemPersistenceService as _, ItemRepository as _};
-use sqlx::{Execute as _, Row as _};
 use uuid::Uuid;
 
 /// A continuing series with no rating of its own; its one episode is rated.
@@ -67,7 +69,8 @@ const ALL: [Uuid; 9] = [
     EXTENDED_CUT,
 ];
 
-async fn fresh_db() -> Database {
+/// SQLite only: for the tests that read `EXPLAIN QUERY PLAN`.
+async fn sqlite_db() -> Database {
     let db = Database::connect_in_memory().await.expect("connect");
     db.run_migrations().await.expect("migrate");
     db
@@ -91,9 +94,14 @@ fn row(
     }
 }
 
+/// The items above, stored in a [`test_db`].
 async fn seeded() -> Database {
+    seed(test_db().await).await
+}
+
+/// Stores the items above in `db`.
+async fn seed(db: Database) -> Database {
     use BaseItemKind::{BoxSet, Episode, Movie, Series};
-    let db = fresh_db().await;
     let rows = [
         row(CONTINUING, Series, None, Some(r#"{"Status":"Continuing"}"#)),
         row(RATED_EPISODE, Episode, Some(("TV-14", 14)), None),
@@ -131,14 +139,14 @@ async fn seeded() -> Database {
         (RATED_EPISODE, CONTINUING),
         (UNRATED_EPISODE, ENDED_UNRATED),
     ] {
-        sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+        sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
             .bind(guid_to_db(item))
             .bind(guid_to_db(parent))
             .execute(db.writer())
             .await
             .expect("ancestor");
     }
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
            VALUES (?1, 0, ?2, ?3)"#,
     )
@@ -288,9 +296,8 @@ const DISC: Uuid = Uuid::from_u128(0x310B);
 /// The items a browse lists: no extra, no alternate version.
 const LISTED: [Uuid; 6] = [FILM, FILM_SET, SHOW, SHOW_EPISODE, PLAIN, DISC];
 
-async fn seeded_extras() -> Database {
+async fn seeded_extras(db: Database) -> Database {
     use BaseItemKind::{Audio, BoxSet, Episode, Movie, Series, Trailer, Video};
-    let db = fresh_db().await;
     let extra = |id, kind, extra_type, owner| BaseItemEntity {
         extra_type: Some(extra_type),
         owner_id: Some(guid_to_db(owner)),
@@ -331,13 +338,13 @@ async fn seeded_extras() -> Database {
         .save_items(&rows)
         .await
         .expect("save");
-    sqlx::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
+    sql::query(r#"INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES (?1, ?2)"#)
         .bind(guid_to_db(SHOW_EPISODE))
         .bind(guid_to_db(SHOW))
         .execute(db.writer())
         .await
         .expect("ancestor");
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
            VALUES (?1, 0, ?2, ?3)"#,
     )
@@ -362,7 +369,7 @@ fn listed_but<const N: usize>(ids: [Uuid; N]) -> BTreeSet<Uuid> {
 #[tokio::test]
 async fn extras_filters_count_a_versions_extras_and_roll_up_to_folders() {
     type Field = fn(&mut InternalItemsQuery) -> &mut Option<bool>;
-    let db = seeded_extras().await;
+    let db = seeded_extras(test_db().await).await;
     let cases: [(&str, Field, BTreeSet<Uuid>); 4] = [
         ("trailer", |q| &mut q.has_trailer, set([FILM, FILM_SET])),
         (
@@ -400,7 +407,7 @@ async fn extras_filters_count_a_versions_extras_and_roll_up_to_folders() {
 #[tokio::test]
 async fn video_types_and_3d_roll_up_and_match_ordinally() {
     use ferrofin_model::entities::VideoType;
-    let db = seeded_extras().await;
+    let db = seeded_extras(test_db().await).await;
     let types = |types: &[VideoType]| InternalItemsQuery {
         video_types: types.to_vec(),
         ..InternalItemsQuery::default()
@@ -496,11 +503,8 @@ async fn translated_ids(db: &Database, filter: &InternalItemsQuery) -> BTreeSet<
 
 /// Every item the translated statement for `filter` selects.
 async fn translated_all(db: &Database, filter: &InternalItemsQuery) -> BTreeSet<Uuid> {
-    let mut builder = build_query(filter, QueryShape::IdsOnly);
-    let mut query = builder.build();
-    let args = query.take_arguments().expect("arguments").expect("binds");
-    let sql = query.sql().as_str().to_owned();
-    sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+    build_query(filter, QueryShape::IdsOnly)
+        .build()
         .fetch_all(db.pool())
         .await
         .expect("query")
@@ -512,7 +516,7 @@ async fn translated_all(db: &Database, filter: &InternalItemsQuery) -> BTreeSet<
 /// A user row as the store reads it back.
 async fn stored_user(db: &Database) -> UserEntity {
     let key = guid_to_db(Uuid::from_u128(0xB0B));
-    sqlx::query(
+    sql::query(
         r#"INSERT INTO "Users"
            ("Id", "AuthenticationProviderId", "DisplayCollectionsView",
             "DisplayMissingEpisodes", "EnableAutoLogin", "EnableLocalPassword",
@@ -528,7 +532,7 @@ async fn stored_user(db: &Database) -> UserEntity {
     .execute(db.writer())
     .await
     .expect("seed user");
-    sqlx::query_as(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
+    sql::query_as(r#"SELECT * FROM "Users" WHERE "Id" = ?1"#)
         .bind(key)
         .fetch_one(db.pool())
         .await
@@ -669,11 +673,12 @@ async fn maximum_rating_never_exceeds_the_users_limit() {
 
 /// `EXPLAIN QUERY PLAN` of `filter` as `GetItemIdsList` would run it.
 async fn plan(db: &Database, filter: &InternalItemsQuery) -> String {
-    let mut builder = build_query(filter, QueryShape::IdsOnly);
-    let mut query = builder.build();
-    let args = query.take_arguments().expect("arguments").expect("binds");
-    let sql = format!("EXPLAIN QUERY PLAN {}", query.sql().as_str());
-    sqlx::query_with(sqlx::AssertSqlSafe(sql), args)
+    let (sql, args) = build_query(filter, QueryShape::IdsOnly)
+        .build()
+        .into_parts();
+    let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+    QueryBuilder::with_arguments(sql, args)
+        .build()
         .fetch_all(db.pool())
         .await
         .expect("explain")
@@ -687,7 +692,7 @@ async fn plan(db: &Database, filter: &InternalItemsQuery) -> String {
 /// once and then probed by id, so a typed browse keeps its own index seek.
 #[tokio::test]
 async fn descendant_roll_up_plan_builds_its_set_once() {
-    let db = seeded().await;
+    let db = seed(sqlite_db().await).await;
     for filter in [
         InternalItemsQuery {
             has_official_rating: Some(true),
@@ -739,7 +744,7 @@ async fn trailer_types_match_the_items_trailer_type_rows() {
         TrailerType::ComingSoonToTheaters,
         TrailerType::ComingSoonToDvd,
     ] {
-        sqlx::query(r#"INSERT INTO "BaseItemTrailerTypes" ("Id", "ItemId") VALUES (?1, ?2)"#)
+        sql::query(r#"INSERT INTO "BaseItemTrailerTypes" ("Id", "ItemId") VALUES (?1, ?2)"#)
             .bind(kind as i64)
             .bind(guid_to_db(STUB))
             .execute(db.writer())
@@ -781,10 +786,7 @@ async fn dead_parent_ids_name_a_parent_no_real_row_has() {
     };
     // A dangling parent only exists where foreign keys were off when it was
     // written, as in an adopted database.
-    sqlx::query("PRAGMA foreign_keys = OFF")
-        .execute(db.writer())
-        .await
-        .expect("keys off");
+    check_foreign_keys(&db, false).await;
     FerrofinItemPersistenceService::new(db.clone())
         .save_items(&[
             child(live, &guid_to_db(CONTINUING)),
@@ -793,10 +795,7 @@ async fn dead_parent_ids_name_a_parent_no_real_row_has() {
         ])
         .await
         .expect("save");
-    sqlx::query("PRAGMA foreign_keys = ON")
-        .execute(db.writer())
-        .await
-        .expect("keys on");
+    check_foreign_keys(&db, true).await;
     let query = |dead| InternalItemsQuery {
         has_dead_parent_id: Some(dead),
         ..InternalItemsQuery::default()
@@ -826,7 +825,7 @@ async fn provider_id_maps_match_like_where_provider_match() {
         (STUB, "Imdb", "tt0133093"),
         (EMPTY_RATING, "Tmdb", "604"),
     ] {
-        sqlx::query(
+        sql::query(
             r#"INSERT INTO "BaseItemProviders" ("ItemId", "ProviderId", "ProviderValue")
                VALUES (?1, ?2, ?3)"#,
         )
@@ -931,7 +930,7 @@ async fn box_set_library_folders_match_the_folder_id_in_the_data_blob() {
 /// The provider match is a seek on the item's own provider rows.
 #[tokio::test]
 async fn provider_match_plan_seeks_the_items_rows() {
-    let db = seeded().await;
+    let db = seed(sqlite_db().await).await;
     let filter = InternalItemsQuery {
         include_item_types: vec![BaseItemKind::Movie],
         has_any_provider_id: Some(HashMap::from([("Tmdb".to_owned(), "603".to_owned())])),
@@ -950,7 +949,7 @@ async fn provider_match_plan_seeks_the_items_rows() {
 /// index seek.
 #[tokio::test]
 async fn extras_roll_up_plan_reads_the_extras_once() {
-    let db = seeded_extras().await;
+    let db = seeded_extras(sqlite_db().await).await;
     for filter in [
         InternalItemsQuery {
             has_trailer: Some(true),

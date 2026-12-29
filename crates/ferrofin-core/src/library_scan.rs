@@ -50,6 +50,7 @@ use ferrofin_providers::local_images::{
     file_date_modified, first_of_each_singular_type, local_image_infos, merge_local_images,
     nfo_image_file,
 };
+use ferrofin_providers::long_text;
 #[cfg(test)]
 use ferrofin_providers::metadata_merge::audio_sort_name;
 use ferrofin_providers::metadata_merge::{
@@ -917,15 +918,15 @@ fn fetcher_policies<'a>(
         .collect()
 }
 
-/// The generation of the scanner's stored library layout, recorded per
-/// library at the end of each completed full scan of it
-/// ([`ItemPersistenceService::record_library_scanned`]). A delete removes an
-/// item's files only in a library whose recorded generation is this one: rows
-/// an older build left (1.3.x stored, for example, a music library's own
-/// folder as an album) are not trusted to name what a delete may remove
-/// until this scanner has gone over them. Bump it whenever the scan's stored
-/// shapes change in a way that would make an older row's path unsafe to
-/// delete by.
+/// The generation of the scanner's stored library layout, recorded per library
+/// at the end of each completed full scan of it that skipped no row stored
+/// before ([`ItemPersistenceService::record_library_scanned`]), and never
+/// taken back. A delete removes an item's files only in a library whose
+/// recorded generation is this one: rows an older build left (1.3.x stored,
+/// for example, a music library's own folder as an album) are not trusted to
+/// name what a delete may remove until this scanner has gone over them. Bump
+/// it whenever the scan's stored shapes change in a way that would make an
+/// older row's path unsafe to delete by.
 pub(crate) const LIBRARY_LAYOUT_GENERATION: &str = "1";
 
 /// The `MediaStreamInfos.StreamType` discriminant for an embedded image
@@ -2155,9 +2156,10 @@ fn note_served(served: &mut Served, touched: &[(Uuid, RefreshReach)]) {
 /// The items a scan pass skipped because reading or writing one of them
 /// failed — so one unreadable row never stops the pass for every item after
 /// it — those it refreshed treating every field as locked because their
-/// field locks could not be read, and those it scored without their parent
-/// chain. Reported once per pass ([`report`](Self::report)): the per-item
-/// detail is `debug!`, as its volume scales with the library.
+/// field locks could not be read, those it scored without their parent
+/// chain, and those it saved without a text that is too long for the database.
+/// Reported once per pass ([`report`](Self::report)): the per-item detail is
+/// `debug!`, as its volume scales with the library.
 #[derive(Debug, Default)]
 struct SkippedItems {
     /// How many items were skipped.
@@ -2170,6 +2172,11 @@ struct SkippedItems {
     stamps_kept: usize,
     /// The first item of any of these, and why.
     first: Option<(Uuid, String)>,
+    /// How many items go without a text that is too long for the database
+    /// ([`long_text`]).
+    shortened: usize,
+    /// The first of those: its id, its path and the fields.
+    first_shortened: Option<(Uuid, String, String)>,
 }
 
 impl SkippedItems {
@@ -2206,11 +2213,33 @@ impl SkippedItems {
         self.first.get_or_insert_with(|| (id, err.to_string()));
     }
 
+    /// Records that the texts of `fields`, if any, were left out of the item `id` at `path`.
+    fn note_shortened(&mut self, id: Uuid, path: Option<&str>, fields: &[&str]) {
+        if fields.is_empty() {
+            return;
+        }
+        let (path, fields) = (path.unwrap_or_default(), fields.join(", "));
+        tracing::debug!(item_id = %id, path, fields, "texts too long for the database left out");
+        self.shortened += 1;
+        self.first_shortened
+            .get_or_insert_with(|| (id, path.to_owned(), fields));
+    }
+
     /// One warning naming how many items `pass` skipped, refreshed without
     /// their field locks, scored without their parent chain or left stamped,
     /// and the first, when there were any; the skipped ones are retried by
-    /// the next validation.
+    /// the next validation. One more for the items it shortened.
     fn report(&self, pass: &'static str) {
+        if let Some((id, path, fields)) = &self.first_shortened {
+            tracing::warn!(
+                pass,
+                items = self.shortened,
+                item_id = %id,
+                path,
+                fields,
+                "texts too long for PostgreSQL were left out of these items; the first is named"
+            );
+        }
         if let Some((id, err)) = &self.first {
             tracing::warn!(
                 pass,
@@ -3111,6 +3140,9 @@ struct ItemPass<'a> {
     /// writes the stamp once its members are written, not the draw. The
     /// collage is drawn from them, and tried again by every scan until it is.
     reads_playlist: bool,
+    /// It is a playlist whose `playlist.xml` is older than the database: the
+    /// file is written whether or not the refresh saves the playlist.
+    xml_stale: bool,
     /// The edits recorded before its stored row was read
     /// ([`StoredRows::edit_mark`]).
     edit_mark: u64,
@@ -4352,6 +4384,13 @@ const ARTIST_RUNTIME_CHILDREN: &[BaseItemKind] = &[
     BaseItemKind::MusicVideo,
 ];
 
+/// How many items new to a library a scan stores before it has PostgreSQL gather
+/// statistics ([`ItemPersistenceService::gather_statistics`]), unless the composition
+/// root sets another number ([`LibraryScanner::with_statistics_after_items`]). In a
+/// first scan of 3,000 films and 8,000 songs, 100 to 2,000 kept the lists of artists,
+/// genres and studios below 0.2 s.
+pub const DEFAULT_STATISTICS_AFTER_ITEMS: u32 = 500;
+
 /// Default scan-progress cadence: emit an `info!` every this-many items so
 /// info-level volume stays O(items/N), not O(items). Overridable via the
 /// `FERROFIN_SCAN_PROGRESS_EVERY` bootstrap knob.
@@ -4721,9 +4760,9 @@ pub struct LibraryScanner {
     /// pass.
     item_repository: Option<Arc<dyn ItemRepository>>,
     /// The `Genre`/`MusicGenre`/`Studio`/`MusicArtist` by-name provisioner. The
-    /// scan uses it only to backfill the metadata `Path` of the by-name rows it
-    /// materialized itself — Jellyfin's carry one and the DTO emits it
-    /// unconditionally. Absent → those rows keep a `NULL` `Path`.
+    /// scan uses it only to backfill the metadata `Path` of the by-name rows an
+    /// older version wrote without one, and of a database whose ids are not
+    /// Jellyfin's. Absent → those rows keep a `NULL` `Path`.
     by_name: Option<crate::by_name_store::ByNameStore>,
     /// The files being recorded ([`with_recording_paths`](Self::with_recording_paths)).
     recording_paths: Option<Arc<dyn Fn() -> Vec<String> + Send + Sync>>,
@@ -4768,6 +4807,11 @@ pub struct LibraryScanner {
     /// disables progress logging. Keeps info-level volume at O(items/N) per
     /// RULES_LOGGING; per-item detail stays at `debug`.
     progress_every: usize,
+    /// How many items new to a library a scan stores before it has PostgreSQL gather
+    /// statistics (bootstrap knob `FERROFIN_DB_STATISTICS_AFTER_ITEMS`; default
+    /// [`DEFAULT_STATISTICS_AFTER_ITEMS`]). A library that gets fewer in a scan has
+    /// none gathered.
+    statistics_after_items: usize,
     /// The most entries a comic archive may hold for a book's probe to count
     /// its pages (`book_archive_max_entries`; default
     /// [`ferrofin_providers::books::DEFAULT_ARCHIVE_MAX_ENTRIES`]).
@@ -5003,6 +5047,24 @@ impl LibraryScanner {
         }
     }
 
+    /// [`ProviderManager::container_file_stale`] for the playlist `row`. A
+    /// failed look is logged and the file read: the merge of its members and
+    /// shares looks again.
+    ///
+    /// [`ProviderManager::container_file_stale`]: ferrofin_traits::providers::ProviderManager::container_file_stale
+    async fn playlist_xml_stale(&self, row: &BaseItemEntity) -> bool {
+        let Some(providers) = &self.metadata_savers else {
+            return false;
+        };
+        providers
+            .container_file_stale(row)
+            .await
+            .unwrap_or_else(|err| {
+                tracing::warn!(item_id = %row.id, %err, "could not tell whether the playlist's local XML metadata is out of date");
+                false
+            })
+    }
+
     async fn save_metadata_sidecars(
         &self,
         id: Uuid,
@@ -5059,6 +5121,7 @@ impl LibraryScanner {
             rating_resolver: None,
             default_metadata_language: "en".to_owned(),
             progress_every: DEFAULT_SCAN_PROGRESS_EVERY,
+            statistics_after_items: DEFAULT_STATISTICS_AFTER_ITEMS as usize,
             book_archive_max_entries: ferrofin_providers::books::DEFAULT_ARCHIVE_MAX_ENTRIES,
             events: None,
             change_notifier: None,
@@ -5412,6 +5475,15 @@ impl LibraryScanner {
     #[must_use]
     pub fn with_progress_every(mut self, every: usize) -> Self {
         self.progress_every = every;
+        self
+    }
+
+    /// Sets how many items new to a library a scan stores before it has PostgreSQL
+    /// gather statistics. Wired from the `FERROFIN_DB_STATISTICS_AFTER_ITEMS`
+    /// bootstrap knob.
+    #[must_use]
+    pub fn with_statistics_after_items(mut self, items: usize) -> Self {
+        self.statistics_after_items = items;
         self
     }
 
@@ -6246,18 +6318,22 @@ impl LibraryScanner {
                 ..ScanOutcome::default()
             });
         };
-        let mut result = self.run_scan(&folders, &all_folders, plan, None, run).await;
+        let mut not_rewritten = std::collections::HashSet::new();
+        let mut result = self
+            .run_scan(&folders, &all_folders, plan, None, run, &mut not_rewritten)
+            .await;
         if let Ok(outcome) = &mut result {
             outcome.removed += orphaned.iter().map(|(_, ids)| ids.len()).sum::<usize>();
             // Each library this scan went over to its end now holds rows this
-            // scanner wrote: a delete may remove files there. A skipped item's
-            // row is one it did not write, so no library counts as gone over
-            // until a scan skips nothing.
+            // scanner wrote: a delete may remove files there. A stored row it
+            // skipped is one it did not write, so that row's library does not
+            // count as gone over. An item with no row holds nothing back: one
+            // the database never takes would do so forever.
             if !outcome.stopped && !run.cancel.is_cancelled() {
                 let libraries = folders
                     .iter()
                     .filter_map(collection_folder_id)
-                    .filter(|_| outcome.skipped == 0);
+                    .filter(|library| !not_rewritten.contains(library));
                 for library in libraries {
                     if let Err(err) = self
                         .persistence
@@ -6801,8 +6877,10 @@ impl LibraryScanner {
             refound_refresh,
             ..scope
         };
+        // It covers no library whole, so it records none.
+        let not_rewritten = &mut std::collections::HashSet::new();
         let result = self
-            .run_scan(&affected, &folders, plan, Some(scope), run)
+            .run_scan(&affected, &folders, plan, Some(scope), run, not_rewritten)
             .await;
         // Only a folder's validation (a pruning scope) refreshes the box sets
         // in it. An item's own refresh does not prune, and for a box set it is
@@ -7474,6 +7552,11 @@ impl LibraryScanner {
     /// folder still ends with that item's own failure, after the rest has
     /// run, so a caller awaiting it hears of it
     /// ([`PathScope::is_requested`]).
+    ///
+    /// `not_rewritten` takes the libraries of the skipped items that had a row
+    /// before; after a stopped or failed scan it is not whole. A playlist
+    /// skipped for its members alone holds none back: its own row is written,
+    /// and no library holds back a playlist's deletion.
     // The scan loop reads best as one straight line; serving the priority
     // lane between items and choosing the closing passes tipped it over the
     // line count.
@@ -7485,6 +7568,7 @@ impl LibraryScanner {
         plan: PlanOutput,
         scope: Option<PathScope<'_>>,
         run: ScanRun<'_>,
+        not_rewritten: &mut std::collections::HashSet<Uuid>,
     ) -> Result<ScanOutcome, ServiceError> {
         if run.cancel.is_cancelled() {
             return Ok(ScanOutcome {
@@ -7703,9 +7787,16 @@ impl LibraryScanner {
         // there, and upstream's refresh queue runs beside a validation, never
         // beside another refresh.
         let mut handed = HandedOver::default();
+        // The others that failed: an earlier scan stored their row, and this
+        // one did not write it.
+        let mut left_as_stored = std::collections::HashSet::new();
         let serves_folders = scope.is_none()
             && run.passes == ScanPasses::Library
             && *options == MetadataRefreshOptions::default();
+        // The items new to each library, and whether PostgreSQL still gathers
+        // statistics when there are enough: not after it failed to.
+        let mut new_items: HashMap<Uuid, usize> = HashMap::new();
+        let mut gathers = true;
         for (scanned, item) in planned.iter().enumerate() {
             report_items(&run, scanned, planned.len(), &mut reported);
             probes.pause_foreground();
@@ -7783,6 +7874,9 @@ impl LibraryScanner {
                 let err = ServiceError::backend("a parent of the item failed to save");
                 art_cache.skipped.note(item.id, &err);
                 outcome.skipped += 1;
+                if !matches!(stored_rows.get(item.id), Stored::New) {
+                    left_as_stored.insert(item.id);
+                }
                 if targeted(item) {
                     target_failure.get_or_insert(err);
                 }
@@ -7806,7 +7900,7 @@ impl LibraryScanner {
             if is_new && announce {
                 items_added.push(item);
             }
-            let plan = stored_rows.plan(scanned).unwrap_or_else(|| {
+            let mut plan = stored_rows.plan(scanned).unwrap_or_else(|| {
                 off_runtime(|| self.plan_item(&refresh, None, !is_new, item, &entity, None))
             });
             // A folder a path-scoped scan carries for context only — one
@@ -7882,6 +7976,10 @@ impl LibraryScanner {
                 && crate::dynamic_images::DynamicImageKind::for_entity(&entity).is_some_and(
                     |kind| kind != crate::dynamic_images::DynamicImageKind::MusicArtist,
                 );
+            // A `playlist.xml` the server still has to write is not read: it is
+            // written below (gl-2318).
+            let xml_stale = !is_new && is_playlist(item) && self.playlist_xml_stale(&entity).await;
+            plan.local_metadata &= !xml_stale;
             // `RefreshWithProviders` runs a playlist's local readers with the
             // rest of its refresh, skipped for a locked item.
             let reads_playlist = !locked && plan.local_metadata && is_playlist(item);
@@ -7916,6 +8014,7 @@ impl LibraryScanner {
                 music_pending,
                 draw_pending,
                 reads_playlist,
+                xml_stale,
                 edit_mark: stored_rows.edit_mark,
             };
             let mut state = ItemState {
@@ -7955,6 +8054,9 @@ impl LibraryScanner {
                 Err(err) => {
                     art_cache.skipped.note(item.id, &err);
                     outcome.skipped += 1;
+                    if !is_new {
+                        left_as_stored.insert(item.id);
+                    }
                     // A failed clear leaves a new item's row unknown, so it
                     // counts as unwritten: that store is failing anyway, and
                     // the next scan refreshes it either way.
@@ -8006,6 +8108,10 @@ impl LibraryScanner {
                     continue;
                 }
             };
+            if xml_stale && matches!(saved, ItemSaved::Unchanged) {
+                self.save_metadata_sidecars(item.id, ItemUpdateType::MetadataEdit)
+                    .await;
+            }
             if scope.is_some() && !matches!(saved, ItemSaved::Cancelled) {
                 let reason = if refresh.is_context(item, !is_new) {
                     "context"
@@ -8069,6 +8175,30 @@ impl LibraryScanner {
                         target_failure.get_or_insert(err);
                     }
                 }
+            } else if is_playlist(item)
+                && !reads_playlist
+                && !locked
+                && !run.cancel.is_cancelled()
+                // Below `Default` a refresh may leave a changed file unread.
+                && matches!(
+                    request.options.metadata_refresh_mode,
+                    MetadataRefreshMode::Default | MetadataRefreshMode::FullRefresh
+                )
+            {
+                let stored = stored.row();
+                match Box::pin(self.add_missing_entries(item, stored, key_folders, refresh.now))
+                    .await
+                {
+                    // Its members changed; a saved row is announced below.
+                    Ok(true) if announce && !matches!(saved, ItemSaved::Saved) => {
+                        items_updated.push(item);
+                    }
+                    Ok(_) => {}
+                    // Still missing, so the next scan looks them up again.
+                    Err(err) => {
+                        tracing::warn!(%err, item_id = %item.id, "could not add a playlist's missing entries");
+                    }
+                }
             }
             // The draw writes the stamp the walk left it: an album's music
             // pass hands on its own. An item edited since keeps the edit's.
@@ -8111,7 +8241,16 @@ impl LibraryScanner {
             }
             match saved {
                 ItemSaved::Unchanged | ItemSaved::Edited => outcome.unchanged += 1,
-                ItemSaved::Saved if is_new => outcome.created += 1,
+                ItemSaved::Saved if is_new => {
+                    outcome.created += 1;
+                    if let Some(&library) = item.ancestors.first() {
+                        let new = new_items.entry(library).or_default();
+                        *new += 1;
+                        if *new == self.statistics_after_items && gathers {
+                            gathers = self.gather_statistics().await;
+                        }
+                    }
+                }
                 ItemSaved::Saved => {
                     outcome.updated += 1;
                     if announce {
@@ -8232,6 +8371,17 @@ impl LibraryScanner {
         ))
         .await;
         work.served(&touched);
+        // What an unfinished refresh left is not known, so all of its folder,
+        // though it may be a new item alone. The next scan goes over it. After
+        // one served just now, a row of a file that is gone may be left.
+        if handed.unfinished {
+            left_as_stored.extend(&handed.ids);
+        }
+        // Every copy of an item that lies in two libraries, not only the one
+        // refreshed: either library may be removed, and the other one's record
+        // alone then lets its files be deleted.
+        let left = planned.iter().filter(|p| left_as_stored.contains(&p.id));
+        not_rewritten.extend(left.filter_map(|p| p.ancestors.first()));
         // What this scan did not go over itself it does not judge: the
         // refresh of the folder removed what is gone there.
         unlisted.append(&mut handed.roots);
@@ -8286,6 +8436,20 @@ impl LibraryScanner {
             Some(err) if !outcome.stopped => Err(err),
             _ => Ok(outcome),
         }
+    }
+
+    /// Has PostgreSQL gather statistics ([`ItemPersistenceService::gather_statistics`])
+    /// and says whether it could; a failure is logged, and costs the scan nothing else.
+    async fn gather_statistics(&self) -> bool {
+        let gathered = self.persistence.gather_statistics().await;
+        if let Err(err) = &gathered {
+            tracing::warn!(
+                %err,
+                "could not gather statistics; lists, item pages and home rows can be slow until \
+                 PostgreSQL's autovacuum or the \"Optimize database\" task does"
+            );
+        }
+        gathered.is_ok()
     }
 
     /// Each resolved primary's local alternate versions as ids
@@ -9008,6 +9172,7 @@ impl LibraryScanner {
             music_pending,
             draw_pending,
             reads_playlist,
+            xml_stale,
             edit_mark,
         } = pass;
         if matches!(stored, Stored::Undecodable) {
@@ -9349,7 +9514,7 @@ impl LibraryScanner {
         // item's own: all are `info.GetProviderId`, which the fetchers
         // resolve by before they ever search by title. (A scan's pass
         // replaces ids, so the sidecar's lead the settled set too.)
-        let known_ids = match search {
+        let mut known_ids = match search {
             Some(_) if series_child => Vec::new(),
             Some(result) => search_result_ids(result),
             None => prefer_local_ids(
@@ -9357,6 +9522,10 @@ impl LibraryScanner {
                 resolved_ids.clone(),
             ),
         };
+        let text_limit = self.persistence.indexed_text_limit();
+        if let Some(limit) = text_limit {
+            long_text::leave_out_ids(limit, &mut known_ids);
+        }
         // The identified item itself — the one at the refresh's own path —
         // takes the chosen ids as its own (the controller's
         // `item.SetProviderIds(searchResult.ProviderIds)`), written with its
@@ -9546,7 +9715,7 @@ impl LibraryScanner {
         // TODO(parity, open work item — NOT an accepted divergence; gl-1955):
         // credits an earlier build stored for such a kind stay as they are
         // until the owner decides whether a repair removes them.
-        let credits = credits.filter(|_| kind.is_some_and(crate::kinds::supports_people));
+        let mut credits = credits.filter(|_| kind.is_some_and(crate::kinds::supports_people));
         // `BeforeSaveInternal`: a stored file that changed on disk is
         // re-dated under "Use file creation date" (`RefreshContext::redated`).
         let redated = stored_row.and_then(|row| state.refresh.redated(row, item));
@@ -9675,6 +9844,18 @@ impl LibraryScanner {
         ) {
             settle_sort_name(&mut entity);
         }
+        // The row's texts are settled, and nothing of the item is written yet.
+        let mut left_out = Vec::new();
+        if let Some(limit) = text_limit {
+            let file = long_text::FileNames {
+                title: item.entity.name.as_deref(),
+                album: guesses.folder_album.as_deref(),
+            };
+            left_out = long_text::leave_out(limit, &mut entity, credits.as_mut(), file);
+            if long_text::leave_out_languages(limit, &mut rows.streams) {
+                left_out.push("Language");
+            }
+        }
         self.sync_series_name(&mut entity, state.art_cache).await;
         self.sync_season_name(&mut entity, state.art_cache).await;
         self.remember_series_folder(&entity, state.art_cache).await;
@@ -9712,8 +9893,16 @@ impl LibraryScanner {
                 merges: merge.merges && !locked,
                 replace: MergeMode::replaces_ids(options, answers),
                 replace_all_metadata: options.replace_all_metadata,
+                text_limit,
             },
         );
+        if settled_ids.too_long {
+            left_out.push("ProviderIds");
+        }
+        state
+            .art_cache
+            .skipped
+            .note_shortened(item.id, item.entity.path.as_deref(), &left_out);
         if chosen_ids_differ {
             // An assignment, not a merge: the ids the item had are gone.
             settled_ids.drops_stored = true;
@@ -10226,7 +10415,10 @@ impl LibraryScanner {
         if state.playlist_xml.is_none() {
             self.save_metadata_sidecars(
                 item.id,
-                if has_remote_metadata || request.force_save || options.replace_all_metadata {
+                if xml_stale {
+                    ItemUpdateType::MetadataEdit
+                } else if has_remote_metadata || request.force_save || options.replace_all_metadata
+                {
                     ItemUpdateType::MetadataDownload
                 } else if images_changed {
                     ItemUpdateType::ImageUpdate
@@ -10576,8 +10768,8 @@ impl LibraryScanner {
             }
         } else {
             // Otherwise only what the record does not hold as it is: a new
-            // id, or a replaced value (`save_provider_id` is INSERT OR
-            // REPLACE on the item and provider).
+            // id, or a replaced value (`save_provider_id` is an
+            // upsert on the item and provider).
             for (key, value) in &settled.upserts {
                 if let Err(err) = self.persistence.save_provider_id(item_id, key, value).await {
                     tracing::warn!(%err, %item_id, provider = key, "failed to persist provider id");
@@ -10704,6 +10896,12 @@ impl LibraryScanner {
             .into_iter()
             .map(|s| stream_dto_to_entity(&entity.id, s))
             .collect();
+        if let Some(limit) = self.persistence.indexed_text_limit()
+            && long_text::leave_out_languages(limit, &mut rows.streams)
+        {
+            let fields = "Language";
+            tracing::warn!(%item_id, fields, "texts too long for PostgreSQL were left out");
+        }
         downloader
             .save_probed_streams(item_id, &rows.streams)
             .await?;
@@ -11107,10 +11305,9 @@ impl LibraryScanner {
         if !self.between_passes(run, &mut done).await {
             return false;
         }
-        // The metadata `Path` of the by-name rows the item-values step wrote
-        // (`{metadata}/Genre/Action`, …). Jellyfin's `CreateItemByName` sets it
-        // at insert time; here the row is a by-product of `save_item_values`,
-        // which has no notion of the metadata root, so it is filled here.
+        // The metadata `Path` (`{metadata}/Genre/Action`, …) of the by-name
+        // rows written without one: an older version's, and those of a
+        // database whose ids are not Jellyfin's.
         timings.by_name_paths = post_scan_pass(by_name_paths, done + 1, run.cancel, async {
             let mut succeeded = true;
             if let Some(store) = &self.by_name
@@ -19383,14 +19580,20 @@ impl LibraryScanner {
                 ids.push((key.clone(), value.clone()));
             }
         }
-        crate::kinds::series_presentation_unique_key(
+        let key = crate::kinds::series_presentation_unique_key(
             series_id,
             scope.enable_automatic_series_grouping,
             series.name.as_deref(),
             &ids,
             scope.preferred_metadata_language.as_deref(),
             &scope.collection_folder_ids,
-        )
+        );
+        let limit = self.persistence.indexed_text_limit();
+        if limit.is_some_and(|limit| !long_text::series_key_fits(limit, &key)) {
+            // Its own id, as for a series with neither ids nor a name.
+            return series_id.as_simple().to_string();
+        }
+        key
     }
 
     /// The per-item half of C# `SeriesMetadataService.UpdateSeriesChildrenInfoAsync`.
@@ -23935,10 +24138,10 @@ struct ResolverGuesses {
     /// local reader's (an NFO's) never reaches it, as upstream's lookup takes
     /// only a local reader's ids (`MergeNewData`).
     index_number_end: Option<i32>,
-    /// A track's album folder name. Never persisted and never filled back:
-    /// upstream never sets `Audio.Album` from the path, so a tagless track's
-    /// `Album` stays empty. Only the legacy carve-out in
-    /// [`keep_stored_audio_tags`] reads it.
+    /// A track's album folder name. Not filled back: upstream never sets
+    /// `Audio.Album` from the path, so a tagless track's `Album` stays empty.
+    /// Only the legacy carve-out in [`keep_stored_audio_tags`] reads it, and
+    /// [`long_text`] puts it in the place of an album name the database cannot store.
     folder_album: Option<String>,
     series_name: Option<String>,
     date_created: Option<chrono::DateTime<Utc>>,
@@ -25688,6 +25891,8 @@ struct SettledProviderIds {
     /// The pairs of `merged` the record does not hold as they are: what an
     /// additive save writes.
     upserts: Vec<(String, String)>,
+    /// An id was dropped as too long for the database ([`IdSettle::text_limit`]).
+    too_long: bool,
 }
 
 /// How a pass's ids settle onto the item's ([`settle_provider_ids`]).
@@ -25701,6 +25906,9 @@ struct IdSettle {
     replace: bool,
     /// `ReplaceAllMetadata`: an audio tag's id replaces the item's.
     replace_all_metadata: bool,
+    /// The longest text the database can store in an index
+    /// ([`ItemPersistenceService::indexed_text_limit`]): a longer id is dropped.
+    text_limit: Option<usize>,
 }
 
 /// The item's provider ids after this pass, from the ids the scan pre-read
@@ -25754,13 +25962,16 @@ fn settle_provider_ids(
             }
         }
     }
-    let merged = if rule.merges {
+    let mut merged = if rule.merges {
         let merged =
             ferrofin_providers::metadata_merge::merge_provider_ids(pass_ids, &ids, rule.replace);
         ferrofin_providers::metadata_merge::merge_provider_ids(fill_ids, &merged, false)
     } else {
         ids
     };
+    let too_long = rule
+        .text_limit
+        .is_some_and(|limit| long_text::leave_out_ids(limit, &mut merged));
     let recorded: &[(String, String)] = stored.map_or(&[], Vec::as_slice);
     let drops_stored = recorded
         .iter()
@@ -25781,13 +25992,14 @@ fn settle_provider_ids(
         drops_stored,
         changed,
         upserts,
+        too_long,
     }
 }
 
 /// `local` followed by the entries of `remote` whose key `local` does not
 /// already hold.
 ///
-/// NFO ids lead: `save_provider_id` is INSERT OR REPLACE, so a user's pinned
+/// NFO ids lead: `save_provider_id` is an upsert, so a user's pinned
 /// id must not be overwritten by one a remote search guessed for the same key.
 ///
 /// It checks no id's validity: the ids it builds are what the fetchers look an
@@ -27026,6 +27238,7 @@ mod unread_series_tests;
 
 #[cfg(test)]
 mod tests {
+    use ferrofin_db::sql;
     use ferrofin_traits::providers::{MetadataRefreshMode, MetadataRefreshOptions};
 
     /// gl-594, `MetadataService.GetProviders`' `runAllProviders` for a row
@@ -28920,9 +29133,8 @@ mod tests {
             .set_modified(past)
             .expect("set dir mtime");
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
-        let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
+        let db = crate::test_support::test_db().await;
+        let persistence = Arc::new(FerrofinItemPersistenceService::new(db));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(dir.path().join("default"))
                 .with_item_store(persistence.clone()),
@@ -29028,9 +29240,8 @@ mod tests {
         // Past the file's creation: a birth time is the write above.
         std::thread::sleep(std::time::Duration::from_millis(20));
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
-        let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
+        let db = crate::test_support::test_db().await;
+        let persistence = Arc::new(FerrofinItemPersistenceService::new(db));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(dir.path().join("default"))
                 .with_item_store(persistence.clone()),
@@ -29073,8 +29284,7 @@ mod tests {
     /// the `now` of the first (what makes the folder's "Date Added" stable).
     #[tokio::test]
     async fn rescan_preserves_folder_date_created() {
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = FerrofinItemPersistenceService::new(db.clone());
         let id = uuid::Uuid::from_u128(0x7200);
         let first = chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")
@@ -30004,9 +30214,8 @@ mod tests {
         // Artwork prefixes are still excluded inside an album folder.
         std::fs::write(root.join("Holiday").join("folder.jpg"), b"x").expect("write");
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
-        let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
+        let db = crate::test_support::test_db().await;
+        let persistence = Arc::new(FerrofinItemPersistenceService::new(db));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(dir.path().join("default"))
                 .with_item_store(persistence.clone()),
@@ -30289,8 +30498,7 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     async fn metadata_locale_resolves_parents_collection_library_and_server_in_order() {
         use super::{ArtworkCache, FetcherPolicy, ResolverGuesses};
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let parent = uuid::Uuid::from_u128(71);
         let collection = uuid::Uuid::from_u128(72);
@@ -34617,9 +34825,8 @@ mod tests {
         ferrofin_db::entities::base_items::BaseItemEntity,
     ) {
         use ferrofin_db::entities::base_items::BaseItemEntity;
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
-        let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
+        let db = crate::test_support::test_db().await;
+        let persistence = Arc::new(FerrofinItemPersistenceService::new(db));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.join("default"))
                 .with_item_store(persistence.clone()),
@@ -35833,8 +36040,7 @@ mod tests {
         std::fs::create_dir_all(&album).unwrap();
         let track = album.join("01 - Song.mp3");
         std::fs::write(&track, b"").unwrap();
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("views"))
@@ -37655,6 +37861,7 @@ mod tests {
                 merges,
                 replace,
                 replace_all_metadata,
+                text_limit: None,
             },
         );
         assert_eq!(settled.merged, pairs(expected));
@@ -37690,6 +37897,7 @@ mod tests {
                     merges: false,
                     replace: false,
                     replace_all_metadata,
+                    text_limit: None,
                 },
             );
             assert_eq!(settled.merged, vec![pair("Ärzte", expected)]);
@@ -37752,6 +37960,7 @@ mod tests {
                     merges,
                     replace: false,
                     replace_all_metadata: false,
+                    text_limit: None,
                 },
             )
         };
@@ -39232,8 +39441,7 @@ mod tests {
         std::fs::create_dir_all(tv.join("GoT/Season 01")).unwrap();
         std::fs::write(tv.join("GoT/Season 01/GoT S01E01.mkv"), b"").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.join("default"))
@@ -39926,8 +40134,7 @@ mod tests {
             let file = media.join("Heat (1995)").join("Heat (1995).mkv");
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(&file, b"").unwrap();
-            let db = Database::connect_in_memory().await.unwrap();
-            db.run_migrations().await.unwrap();
+            let db = crate::test_support::test_db().await;
             let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
             let vf: Arc<dyn VirtualFolderManager> = Arc::new(
                 FerrofinVirtualFolderManager::new(tmp.path().join("views"))
@@ -40448,8 +40655,7 @@ mod tests {
         tvdb_art: &[ferrofin_model::entities::ImageType],
         tvdb_still: bool,
     ) -> (LibraryScanner, super::ArtworkCache) {
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.join("views"))
@@ -41419,8 +41625,7 @@ mod tests {
     async fn fetch_tvdb_metadata_guards_short_circuit_without_network() {
         use ferrofin_db::entities::base_items::BaseItemEntity;
         let tmp = tempfile::tempdir().unwrap();
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -41589,8 +41794,7 @@ mod tests {
         });
         let base = format!("http://{addr}");
         let tmp = tempfile::tempdir().unwrap();
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -42639,8 +42843,7 @@ mod tests {
         std::fs::create_dir_all(&media).unwrap();
         std::fs::write(media.join("The Matrix (1999).mkv"), b"").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -42678,7 +42881,7 @@ mod tests {
         // stat'ed length (the empty fixture's 0), not the probe's 51753:
         // `SaveInternal` stamps `Size = file.Length` after every provider ran.
         let (ticks, size, movie_id, data): (Option<i64>, Option<i64>, String, Option<String>) =
-            sqlx::query_as(
+            sql::query_as(
                 r#"SELECT "RunTimeTicks","Size","Id","Data" FROM "BaseItems" WHERE "Type" LIKE '%Movies.Movie'"#,
             )
         .fetch_one(db.pool())
@@ -42693,13 +42896,13 @@ mod tests {
         );
 
         // Both probed streams are persisted (a video + an audio row).
-        let streams: i64 = sqlx::query_scalar(r#"SELECT COUNT(*) FROM "MediaStreamInfos""#)
+        let streams: i64 = sql::query_scalar(r#"SELECT COUNT(*) FROM "MediaStreamInfos""#)
             .fetch_one(db.pool())
             .await
             .unwrap();
         assert_eq!(streams, 2);
         let video_codec: Option<String> =
-            sqlx::query_scalar(r#"SELECT "Codec" FROM "MediaStreamInfos" WHERE "StreamType" = 1"#)
+            sql::query_scalar(r#"SELECT "Codec" FROM "MediaStreamInfos" WHERE "StreamType" = 1"#)
                 .fetch_one(db.pool())
                 .await
                 .unwrap();
@@ -42734,8 +42937,7 @@ mod tests {
         let file = media.join("Evening News (2026).ts");
         std::fs::write(&file, b"recording").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -42931,8 +43133,7 @@ mod tests {
         let file = dir.join("Clip (2020).m2ts");
         std::fs::write(&file, b"m2ts").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -43201,8 +43402,7 @@ mod tests {
             ));
         }
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.join("default"))
@@ -43343,9 +43543,8 @@ mod tests {
     #[tokio::test]
     async fn probe_concurrency_defaults_to_the_cores_and_zero_clamps_to_serial() {
         let tmp = tempfile::tempdir().unwrap();
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
-        let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
+        let db = crate::test_support::test_db().await;
+        let persistence = Arc::new(FerrofinItemPersistenceService::new(db));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
                 .with_item_store(persistence.clone()),
@@ -43374,7 +43573,7 @@ mod tests {
         Option<String>, // Studios
         Option<String>, // provider ids as "Key=Value,Key=Value"
     ) {
-        sqlx::query_as(
+        sql::query_as(
             r#"SELECT b."Overview", b."ProductionYear", b."CommunityRating",
                       b."Genres", b."Studios",
                       (SELECT group_concat(p."ProviderId" || '=' || p."ProviderValue")
@@ -43389,7 +43588,7 @@ mod tests {
     }
 
     async fn movie_rows(db: &Database) -> Vec<(String, Option<String>, Option<i64>)> {
-        sqlx::query_as(
+        sql::query_as(
             r#"SELECT "Name","SortName","ProductionYear" FROM "BaseItems" WHERE "Type" LIKE '%Movies.Movie' ORDER BY "Name""#,
         )
         .fetch_all(db.pool())
@@ -43409,8 +43608,7 @@ mod tests {
         std::fs::write(folder.join("Movie 0001 (2020).mkv"), b"").unwrap();
         std::fs::write(media.join("The Matrix (1999).mkv"), b"").unwrap(); // flat file in root
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -43502,8 +43700,7 @@ mod tests {
             )
             .unwrap();
         }
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.join("default"))
@@ -43654,8 +43851,7 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("Heat (1995).mkv"), b"").unwrap();
         std::fs::write(folder.join("Heat (1995)-trailer.mkv"), b"").unwrap();
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -43759,8 +43955,7 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("Movie 0001 (2020).mkv"), b"").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -44090,8 +44285,7 @@ mod tests {
               <Genre>Superhero</Genre></ComicInfo>",
         )
         .unwrap();
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("views"))
@@ -44173,8 +44367,7 @@ mod tests {
         std::fs::write(media.join("Dune.epub"), b"not an archive").unwrap();
         let sidecar = media.join("Dune.opf");
         std::fs::write(&sidecar, opf("9780441013593")).unwrap();
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("views"))
@@ -44400,8 +44593,7 @@ mod tests {
         )
         .unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -44461,8 +44653,7 @@ mod tests {
         )
         .unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -44512,8 +44703,7 @@ mod tests {
         // A filename-matched poster next to the movie → its Primary image.
         std::fs::write(media.join("The Matrix (1999)-poster.jpg"), b"jpg").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -44537,7 +44727,7 @@ mod tests {
         scanner.scan_all().await.unwrap();
 
         // A Primary image row (ImageType = 0) pointing at the poster was persisted.
-        let (count, path): (i64, Option<String>) = sqlx::query_as(
+        let (count, path): (i64, Option<String>) = sql::query_as(
             r#"SELECT COUNT(*), MAX("Path") FROM "BaseItemImageInfos" WHERE "ImageType" = 0"#,
         )
         .fetch_one(db.pool())
@@ -44569,8 +44759,7 @@ mod tests {
         std::fs::write(media.join("The Matrix (1999).mkv"), b"").unwrap();
         std::fs::write(media.join("The Matrix (1999)-poster.jpg"), b"jpg").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -44653,8 +44842,7 @@ mod tests {
             .save(media.join("The Matrix (1999)-poster.jpg"))
             .unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -44682,7 +44870,7 @@ mod tests {
         scanner.scan_all().await.unwrap();
 
         // Dimensions come from the poster; the blurhash (a BLOB) is non-empty.
-        let (w, h, blur_len): (i64, i64, Option<i64>) = sqlx::query_as(
+        let (w, h, blur_len): (i64, i64, Option<i32>) = sql::query_as(
             r#"SELECT "Width","Height",LENGTH("Blurhash") FROM "BaseItemImageInfos" WHERE "ImageType" = 0"#,
         )
         .fetch_one(db.pool())
@@ -44714,8 +44902,7 @@ mod tests {
             std::fs::write(media.join(format!("Movie {i:04} (2000).mkv")), b"").unwrap();
         }
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -45031,8 +45218,7 @@ mod tests {
         std::fs::write(media.join("Dune (2021)/Dune (2021).mkv"), b"").unwrap();
         std::fs::write(media.join("poster.jpg"), b"").unwrap(); // non-video: ignored
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -45081,7 +45267,7 @@ mod tests {
             .unwrap(),
         );
         // Both movies parent to the collection folder and carry an ancestor row.
-        let movie_rows: i64 = sqlx::query_scalar(
+        let movie_rows: i64 = sql::query_scalar(
             r#"SELECT COUNT(*) FROM "BaseItems"
                WHERE "Type" = 'MediaBrowser.Controller.Entities.Movies.Movie'
                  AND "ParentId" = ?1"#,
@@ -45092,7 +45278,7 @@ mod tests {
         .unwrap();
         assert_eq!(movie_rows, 2);
         let ancestor_rows: i64 =
-            sqlx::query_scalar(r#"SELECT COUNT(*) FROM "AncestorIds" WHERE "ParentItemId" = ?1"#)
+            sql::query_scalar(r#"SELECT COUNT(*) FROM "AncestorIds" WHERE "ParentItemId" = ?1"#)
                 .bind(&cf)
                 .fetch_one(db.pool())
                 .await
@@ -45146,8 +45332,7 @@ mod tests {
         std::fs::create_dir_all(tv.join("Dollhouse/Season 01")).unwrap();
         std::fs::write(tv.join("Dollhouse/Season 01/Dollhouse S01E01.mkv"), b"").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -45243,8 +45428,7 @@ mod tests {
         use ferrofin_traits::persistence::ItemRepository;
 
         let tmp = tempfile::tempdir().unwrap();
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -45342,8 +45526,7 @@ mod tests {
         for file in [&clip, &photo] {
             std::fs::write(file, b"").unwrap();
         }
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -45473,8 +45656,7 @@ mod tests {
             std::fs::create_dir_all(tv.join(show).join("Season 01")).unwrap();
             std::fs::write(tv.join(format!("{show}/Season 01/{show} S01E01.mkv")), b"").unwrap();
         }
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.join("default"))
@@ -45628,8 +45810,7 @@ mod tests {
         std::fs::write(movies.join("The Matrix (1999).mkv"), b"").unwrap();
         std::fs::write(movies.join("Dune (2021).mkv"), b"").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -45742,8 +45923,7 @@ mod tests {
         std::fs::create_dir_all(tv.join("Firefly/Season 01")).unwrap();
         std::fs::write(tv.join("Firefly/Season 01/Firefly S01E01.mkv"), b"").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -45819,8 +45999,7 @@ mod tests {
         std::fs::write(movies.join("Alien (1979).mkv"), b"").unwrap();
         std::fs::write(movies.join("Stalker (1979).mkv"), b"").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -45904,8 +46083,7 @@ mod tests {
         std::fs::create_dir_all(tv.join("Firefly/Season 01")).unwrap();
         std::fs::write(tv.join("Firefly/Season 01/Firefly S01E01.mkv"), b"").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -46147,7 +46325,7 @@ mod tests {
     /// the repeated row-count assertions through one query so the SQL-boundary
     /// ratchet (`ferrofin-db` `sql_boundary`) stays honest as tests are added.
     async fn count_type_like(db: &Database, like: &str) -> i64 {
-        sqlx::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Type" LIKE ?1"#)
+        sql::query_scalar(r#"SELECT COUNT(*) FROM "BaseItems" WHERE "Type" LIKE ?1"#)
             .bind(like)
             .fetch_one(db.pool())
             .await
@@ -46161,8 +46339,7 @@ mod tests {
         media: &std::path::Path,
     ) -> (Database, LibraryScanner) {
         use ferrofin_traits::persistence::ItemRepository;
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(root.join("default"))
@@ -46211,8 +46388,7 @@ mod tests {
         name: &str,
         media: &std::path::Path,
     ) -> (Database, String) {
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(media.parent().unwrap().join(".views"))
@@ -46473,8 +46649,7 @@ mod tests {
         )
         .unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join(".views"))
@@ -46512,7 +46687,7 @@ mod tests {
         assert_eq!(overview.as_deref(), Some("Neo wakes up."));
 
         // Genres mirrored into ItemValues (type 2) so genre browse/filter matches.
-        let genre_vals: i64 = sqlx::query_scalar(
+        let genre_vals: i64 = sql::query_scalar(
             r#"SELECT COUNT(*) FROM "ItemValues" iv
                JOIN "ItemValuesMap" m ON m."ItemValueId" = iv."ItemValueId"
                WHERE iv."Type" = 2"#,
@@ -46524,7 +46699,7 @@ mod tests {
 
         // Cast + director persisted from the NFO.
         let people: Vec<(String, Option<String>)> =
-            sqlx::query_as(r#"SELECT "Name", "PersonType" FROM "Peoples" ORDER BY "Name""#)
+            sql::query_as(r#"SELECT "Name", "PersonType" FROM "Peoples" ORDER BY "Name""#)
                 .fetch_all(db.pool())
                 .await
                 .unwrap();
@@ -46623,7 +46798,7 @@ mod tests {
         let (db, cf) = scan_one(CollectionTypeOptions::tvshows, "Shows", &media).await;
 
         // Series → parented to the collection folder.
-        let series: (String, String) = sqlx::query_as(
+        let series: (String, String) = sql::query_as(
             r#"SELECT "Id","ParentId" FROM "BaseItems"
                WHERE "Type"='MediaBrowser.Controller.Entities.TV.Series'"#,
         )
@@ -46633,7 +46808,7 @@ mod tests {
         assert_eq!(series.1, cf, "series parents to the collection folder");
 
         // Season → parented to the series, IndexNumber = 1.
-        let season_row: (String, String, Option<i64>) = sqlx::query_as(
+        let season_row: (String, String, Option<i64>) = sql::query_as(
             r#"SELECT "Id","ParentId","IndexNumber" FROM "BaseItems"
                WHERE "Type"='MediaBrowser.Controller.Entities.TV.Season'"#,
         )
@@ -46645,7 +46820,7 @@ mod tests {
 
         // Season carries its SeriesName; episodes carry both SeriesName + SeasonName
         // (Jellyfin surfaces these on /Shows/{id}/Seasons and /Episodes).
-        let season_series_name: Option<String> = sqlx::query_scalar(
+        let season_series_name: Option<String> = sql::query_scalar(
             r#"SELECT "SeriesName" FROM "BaseItems"
                WHERE "Type"='MediaBrowser.Controller.Entities.TV.Season'"#,
         )
@@ -46653,7 +46828,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(season_series_name.as_deref(), Some("Breaking Bad"));
-        let ep_names: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
+        let ep_names: Vec<(Option<String>, Option<String>)> = sql::query_as(
             r#"SELECT "SeriesName","SeasonName" FROM "BaseItems"
                WHERE "Type"='MediaBrowser.Controller.Entities.TV.Episode'"#,
         )
@@ -46669,7 +46844,7 @@ mod tests {
         );
 
         // Two episodes → parented to the season, with Index/ParentIndex numbers.
-        let eps: Vec<(String, Option<i64>, Option<i64>)> = sqlx::query_as(
+        let eps: Vec<(String, Option<i64>, Option<i64>)> = sql::query_as(
             r#"SELECT "ParentId","IndexNumber","ParentIndexNumber" FROM "BaseItems"
                WHERE "Type"='MediaBrowser.Controller.Entities.TV.Episode' ORDER BY "IndexNumber""#,
         )
@@ -46689,7 +46864,7 @@ mod tests {
         );
 
         // Each episode's ancestor closure is depth 3 (cf, series, season).
-        let anc: i64 = sqlx::query_scalar(
+        let anc: i64 = sql::query_scalar(
             r#"SELECT COUNT(*) FROM "AncestorIds" a JOIN "BaseItems" b ON b."Id"=a."ItemId"
                WHERE b."Type"='MediaBrowser.Controller.Entities.TV.Episode'"#,
         )
@@ -46710,7 +46885,7 @@ mod tests {
 
         let (db, cf) = scan_one(CollectionTypeOptions::tvshows, "Shows", &media).await;
 
-        let series_id: String = sqlx::query_scalar(
+        let series_id: String = sql::query_scalar(
             r#"SELECT "Id" FROM "BaseItems"
                WHERE "Type"='MediaBrowser.Controller.Entities.TV.Series'"#,
         )
@@ -46719,7 +46894,7 @@ mod tests {
         .unwrap();
         // A flat series folder still gets a Season: a *virtual* one derived from
         // the episode's filename season number, so the show renders its episodes.
-        let season: (String, Option<i64>, Option<String>, Option<String>) = sqlx::query_as(
+        let season: (String, Option<i64>, Option<String>, Option<String>) = sql::query_as(
             r#"SELECT "Id","IndexNumber","Path","SeriesPresentationUniqueKey" FROM "BaseItems"
                WHERE "Type"='MediaBrowser.Controller.Entities.TV.Season'"#,
         )
@@ -46758,7 +46933,7 @@ mod tests {
             Option<String>,
             Option<String>,
             Option<String>,
-        ) = sqlx::query_as(
+        ) = sql::query_as(
             r#"SELECT "ParentId","ParentIndexNumber","SeasonId","SeriesId",
                           "SeriesPresentationUniqueKey"
                    FROM "BaseItems"
@@ -46777,7 +46952,7 @@ mod tests {
         );
         // Ancestor closure is depth 3 (cf, series, season).
         let anc: i64 =
-            sqlx::query_scalar(r#"SELECT COUNT(*) FROM "AncestorIds" WHERE "ParentItemId" = ?1"#)
+            sql::query_scalar(r#"SELECT COUNT(*) FROM "AncestorIds" WHERE "ParentItemId" = ?1"#)
                 .bind(&cf)
                 .fetch_one(db.pool())
                 .await
@@ -46808,8 +46983,7 @@ mod tests {
         }
         poster.save(media.join("Heat (1995)-poster.jpg")).unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join("default"))
@@ -47528,8 +47702,7 @@ mod tests {
     /// and an album the refresh removed is not written back as a ghost row.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_runtime_pass_writes_only_the_runtime_of_rows_that_still_exist() {
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence: Arc<dyn ferrofin_traits::persistence::ItemPersistenceService> =
             Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let items = crate::test_support::item_repository_over(db.clone());
@@ -47634,8 +47807,7 @@ mod tests {
     // One fixture, three passes over it.
     #[allow(clippy::too_many_lines)]
     async fn cumulative_run_time_ticks_sums_non_folder_recursive_children() {
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence: Arc<dyn ferrofin_traits::persistence::ItemPersistenceService> =
             Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let items = crate::test_support::item_repository_over(db.clone());
@@ -47769,8 +47941,7 @@ mod tests {
     /// keeps its row, exactly as it does upstream.
     #[tokio::test]
     async fn retirement_drops_only_by_name_artists_a_resolved_folder_superseded() {
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence: Arc<dyn ferrofin_traits::persistence::ItemPersistenceService> =
             Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let items = crate::test_support::item_repository_over(db.clone());
@@ -47884,8 +48055,7 @@ mod tests {
         media: &std::path::Path,
         root: &std::path::Path,
     ) -> Vec<(String, Option<String>)> {
-        let db2 = Database::connect_in_memory().await.unwrap();
-        db2.run_migrations().await.unwrap();
+        let db2 = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db2));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(root.join(".plan-views"))
@@ -47971,7 +48141,7 @@ mod tests {
 
         // Exactly one album — CD2 folds in rather than becoming its own — and it
         // hangs off the ARTIST now, the way Jellyfin parents it.
-        let album_row: (String, String, Option<String>) = sqlx::query_as(
+        let album_row: (String, String, Option<String>) = sql::query_as(
             r#"SELECT "Id","ParentId","Name" FROM "BaseItems"
                WHERE "Type"='MediaBrowser.Controller.Entities.Audio.MusicAlbum'"#,
         )
@@ -48003,7 +48173,7 @@ mod tests {
             "the artist's recursive children are its album and its 3 tracks"
         );
 
-        let tracks: Vec<(String, Option<String>)> = sqlx::query_as(
+        let tracks: Vec<(String, Option<String>)> = sql::query_as(
             r#"SELECT "ParentId","Album" FROM "BaseItems"
                WHERE "Type"='MediaBrowser.Controller.Entities.Audio.Audio'"#,
         )
@@ -49134,8 +49304,7 @@ mod tests {
         std::fs::create_dir_all(&media).unwrap();
         let file = media.join("Dracula (1897).epub");
         std::fs::write(&file, b"").unwrap();
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join(".views"))
@@ -49201,8 +49370,7 @@ mod tests {
         std::fs::write(media.join("Dune.epub"), b"").unwrap();
         std::fs::write(media.join("Emma.epub"), b"").unwrap();
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(tmp.path().join(".views"))
@@ -49468,8 +49636,7 @@ mod tests {
         let poster_path = media.join("poster.jpg");
         write_poster(&poster_path, width, height);
 
-        let db = Database::connect_in_memory().await.unwrap();
-        db.run_migrations().await.unwrap();
+        let db = crate::test_support::test_db().await;
         let persistence = Arc::new(FerrofinItemPersistenceService::new(db.clone()));
         let vf: Arc<dyn VirtualFolderManager> = Arc::new(
             FerrofinVirtualFolderManager::new(root.join("default"))
