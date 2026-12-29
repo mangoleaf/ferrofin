@@ -787,7 +787,7 @@ const OPENS_SQLITE: &[(&str, usize, &str)] = &[
     ),
     (
         "crates/ferrofin-core/tests/next_up_query_plan.rs",
-        5,
+        7,
         "reads EXPLAIN QUERY PLAN",
     ),
     (
