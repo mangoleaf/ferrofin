@@ -1,6 +1,7 @@
 //! What PostgreSQL reads of `AncestorIds` for the statements that start from a few items or
 //! folders, beside 20,000 episodes with four folders each: those rows alone, with the plan for
-//! the statement's binds and with the one for any (gl-2347).
+//! the statement's binds and with the one for any (gl-2347). And what it reads of `BaseItems` to
+//! tell whether a resume query can match anything there.
 //!
 //! Needs the server that `FERROFIN_TEST_DATABASE_URL` names, and returns early without it.
 
@@ -93,6 +94,81 @@ async fn the_folders_of_a_few_items_are_looked_up() {
                 line.contains(r#" on "AncestorIds""#) && !next
             });
             assert_eq!(whole, None, "{what}, {binds}\n{}", lines.join("\n"));
+        }
+    }
+}
+
+/// Whether the library holds what a resume query names, or any show, is an index lookup for
+/// each kind and media type. Where it holds none, reading the table for one reads all of it,
+/// and so does, before PostgreSQL 18, an index that begins with another column.
+#[tokio::test]
+async fn an_item_a_resume_query_names_is_looked_up() {
+    use ferrofin_model::data::{BaseItemKind, MediaType};
+    let Some(server) = TestServer::from_env() else {
+        return;
+    };
+    let held = server.migrated().await;
+    let db = held.open().await;
+    let user = Arc::new(seed_user_with_defaults(&db, USER).await);
+    held.execute(FILL).await;
+    // As a library has them: three media types, so PostgreSQL expects a third of the items to
+    // have any one, and presentation keys, which make a third of the index that begins with the
+    // media type larger than all of a shorter one.
+    held.execute(
+        r#"UPDATE "BaseItems" SET "PresentationUniqueKey" = md5("Id"), "MediaType" = CASE
+           WHEN "IsFolder" THEN 'Unknown' WHEN "Id" < 'episode15' THEN 'Audio' ELSE 'Video' END"#,
+    )
+    .await;
+    held.execute("VACUUM ANALYZE").await;
+    let version = held.server_version_num().await;
+
+    let resume = |include_item_types, media_types| InternalItemsQuery {
+        user: Some(user.clone()),
+        is_resumable: Some(true),
+        recursive: true,
+        include_item_types,
+        media_types,
+        limit: Some(12),
+        ..InternalItemsQuery::default()
+    };
+    for filter in [
+        resume(vec![BaseItemKind::Trailer], vec![]),
+        resume(vec![BaseItemKind::Movie, BaseItemKind::Video], vec![]),
+        resume(vec![], vec![MediaType::Book]),
+        resume(vec![], vec![]),
+        InternalItemsQuery {
+            top_parent_ids: vec![folder(500)],
+            ..resume(vec![], vec![])
+        },
+    ] {
+        let case = format!("{:?} {:?}", filter.include_item_types, filter.media_types);
+        let statement = || build_query(&filter, QueryShape::FullRows);
+        let of_these = plan(db.pool(), statement().build()).await;
+        let of_any = generic_plan(db.pool(), statement().build()).await;
+        for (lines, binds) in [(of_these, "these binds"), (of_any, "any binds")] {
+            let text = lines.join("\n");
+            let read: Vec<&String> = lines
+                .iter()
+                .filter(|line| line.contains(r#" on "BaseItems" m"#))
+                .collect();
+            assert!(!read.is_empty(), "{case}, {binds}\n{text}");
+            assert!(
+                read.iter().all(|line| !line.contains("Seq Scan")),
+                "{case}, {binds}\n{text}"
+            );
+            let by_another = filter.top_parent_ids.is_empty()
+                && version < 180_000
+                && text.contains("IX_BaseItems_TopParentId_");
+            assert!(!by_another, "{case}, {binds}\n{text}");
+            // The played items are read after that lookup, so not at all when it finds nothing.
+            if filter.include_item_types.is_empty() && filter.media_types.is_empty() {
+                let at = |table: &str| lines.iter().position(|line| line.contains(table));
+                let played = at(r#" on "BaseItems" v2"#);
+                assert!(
+                    played.is_some() && at(r#" on "BaseItems" m"#) < played,
+                    "{case}, {binds}\n{text}"
+                );
+            }
         }
     }
 }
