@@ -233,8 +233,9 @@ ferrofin:
     # FERROFIN_DB_STATEMENT_CACHE: "150"
     # On SQLite only: the MiB the database's write-ahead log is cut back to once a
     # burst of writes that made it larger is over (16-1024, default 128, as in
-    # Jellyfin). It can grow past this while the writes go on, so leave room for that
-    # on the database volume.
+    # Jellyfin). The log is also held roughly to this size during the burst, though
+    # a long-lived reader or one large transaction can still carry it past, so leave
+    # some room on the database volume.
     # FERROFIN_DB_JOURNAL_SIZE_LIMIT_MIB: "128"
     # On SQLite only: seconds a statement waits for a lock that another program, or
     # the other pod of a rolling update, holds before its request fails (5-120,

@@ -19,10 +19,23 @@
 //! own. The one difference is when a commit returns: the commit that crosses
 //! the threshold no longer waits for the checkpoint's syncs, which
 //! `synchronous=NORMAL` never promised it would.
+//!
+//! That off-writer pass never restarts the log under sustained writes: the
+//! writer keeps appending while it copies, so no pass folds the whole log back,
+//! and the file grows without bound (gl-2179). So once a pass leaves the log
+//! past its size limit (gl-297's `journal_size_limit`), [`run`] catches up on
+//! the writer connection itself, where no commit can append meanwhile; that pass
+//! folds the whole log and the next write restarts it, as in stock SQLite. The
+//! catch-up is where a write does wait on the checkpoint's syncs again — the
+//! off-writer passes defer the database-file sync (SQLite syncs only on reaching
+//! the log's live end, which they never do), so the catch-up pays it for the
+//! pages they copied, up to about the cap. That is the stall gl-1245 moved off
+//! the writer, now bounded to about once per cap instead of every 1,000 frames
+//! (gl-1249).
 
 use std::ffi::{c_char, c_int, c_void};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
 
 use libsqlite3_sys as ffi;
 use sqlx::SqlitePool;
@@ -36,6 +49,11 @@ pub(crate) struct WalCheckpoints {
     /// The writer connection's auto-checkpoint threshold, in log frames, read
     /// before its hook replaces SQLite's; `0` (never) until then.
     threshold: AtomicI32,
+    /// The write-ahead log's size limit (gl-297's `journal_size_limit`) as a log
+    /// frame count, read from the writer connection; `0` (no cap) until then.
+    /// Once a background pass leaves the log past it, [`run`] catches up on the
+    /// writer so the log restarts under sustained writes (gl-2179).
+    cap_frames: AtomicI64,
     /// Notified by a commit that leaves the log at or past `threshold`. One
     /// that comes while a checkpoint runs is kept, so the commits made meanwhile
     /// get one more pass.
@@ -59,11 +77,36 @@ impl WalCheckpoints {
         self: &Arc<Self>,
         conn: &mut sqlx::SqliteConnection,
     ) -> Result<(), sqlx::Error> {
-        // Read first: once the hook is ours this pragma answers 0.
+        // Read first: once the hook is ours this pragma answers 0. The threshold
+        // stays SQLite's compiled default (1,000 frames), the value Jellyfin also
+        // leaves in place. Raising it would only make the log restart less often,
+        // so the ~5 ms sync the first commit after each restart pays under
+        // `synchronous=NORMAL` (writing the new log header) would fall on fewer
+        // writes — a gain no client can see (it is one small write in about a
+        // hundred). Against that, each checkpoint pass would then copy more at
+        // once, risking the dirty-page burst that throttles the one writer in a
+        // memory-limited container (gl-1249). Revisit if gl-1249's checkpoint
+        // pacing lands. (gl-2180)
         let (threshold,): (i32,) = sqlx::query_as("PRAGMA wal_autocheckpoint")
             .fetch_one(&mut *conn)
             .await?;
         self.threshold.store(threshold, Ordering::Relaxed);
+        // The log's size limit (gl-297's `journal_size_limit`) as a frame count,
+        // so a background pass can tell when the log has outgrown it (gl-2179). A
+        // WAL frame is the page plus a 24-byte header; the limit is a byte cap on
+        // the file. SQLite's "no limit" (-1) stores 0 here, which means no cap.
+        let (page_size,): (i64,) = sqlx::query_as("PRAGMA page_size")
+            .fetch_one(&mut *conn)
+            .await?;
+        let (limit_bytes,): (i64,) = sqlx::query_as("PRAGMA journal_size_limit")
+            .fetch_one(&mut *conn)
+            .await?;
+        let cap_frames = if limit_bytes > 0 {
+            limit_bytes / (page_size + 24)
+        } else {
+            0
+        };
+        self.cap_frames.store(cap_frames, Ordering::Relaxed);
         let mut handle = conn.lock_handle().await?;
         // SAFETY: the handle is the open connection, locked to this thread for
         // the call. The context pointer is `self`, which the writer pool's
@@ -101,13 +144,19 @@ unsafe extern "C" fn committed(
     ffi::SQLITE_OK
 }
 
-/// Runs the checkpoints the writer's commits ask for, one at a time on `pool`'s
-/// connection, until `pool` closes.
+/// Runs the checkpoints the writer's commits ask for, one at a time, until the
+/// database closes. Each pass runs on `checkpointer`'s connection, off the
+/// writer; when it leaves the log past the size limit it catches up on the
+/// `writer` connection instead, so the log restarts (see `pass`).
 ///
 /// A failure is retried by the next commit past the threshold. It is logged
 /// once when checkpoints start failing, not once per commit.
-pub(crate) async fn run(pool: SqlitePool, checkpoints: Arc<WalCheckpoints>) {
-    let mut closed = pool.close_event();
+pub(crate) async fn run(
+    checkpointer: SqlitePool,
+    writer: SqlitePool,
+    checkpoints: Arc<WalCheckpoints>,
+) {
+    let mut closed = checkpointer.close_event();
     let mut failing = false;
     loop {
         tokio::select! {
@@ -115,12 +164,10 @@ pub(crate) async fn run(pool: SqlitePool, checkpoints: Arc<WalCheckpoints>) {
             () = checkpoints.due.notified() => {}
         }
         let _turn = checkpoints.turn.lock().await;
-        match sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
-            .execute(&pool)
-            .await
-        {
-            Ok(_) => failing = false,
-            Err(_) if pool.is_closed() => return,
+        match pass(&checkpointer, &writer, &checkpoints).await {
+            Ok(()) => failing = false,
+            // Shutdown closes the writer before the checkpointer (`Database::close`).
+            Err(_) if checkpointer.is_closed() || writer.is_closed() => return,
             Err(error) if failing => {
                 tracing::debug!(%error, "WAL checkpoint still failing");
             }
@@ -133,6 +180,43 @@ pub(crate) async fn run(pool: SqlitePool, checkpoints: Arc<WalCheckpoints>) {
             }
         }
     }
+}
+
+/// One checkpoint pass on `checkpointer`'s connection, off the writer. When it
+/// leaves the log past the size limit (`checkpoints.cap_frames`, gl-297's
+/// `journal_size_limit` in frames), it runs a second `PASSIVE` pass on the
+/// `writer` connection: SQLite allows one writer, so with that connection busy no
+/// commit can append meanwhile, the pass folds the whole log back, and the next
+/// write restarts the log and cuts the file back to the limit (gl-2179). Without
+/// it a background pass never catches up under sustained writes — the writer
+/// keeps appending while it copies — and the log grows without bound.
+///
+/// The catch-up is not free: a `PASSIVE` pass syncs the database file only once
+/// it reaches the log's live end, which the off-writer passes never do while the
+/// writer runs ahead, so the catch-up pays the deferred sync for the pages they
+/// copied (up to about the cap), and writes queue behind it — the stall gl-1245
+/// moved off the writer, now paid about once per cap instead of every 1,000
+/// frames (gl-1249). `PASSIVE` never waits on a reader, so a reader still in the
+/// log leaves the restart to a later write, as in stock SQLite. The caller holds
+/// [`WalCheckpoints::turn`], which the catch-up shares with
+/// [`Database::truncate_wal`](crate::Database::truncate_wal).
+async fn pass(
+    checkpointer: &SqlitePool,
+    writer: &SqlitePool,
+    checkpoints: &WalCheckpoints,
+) -> Result<(), sqlx::Error> {
+    // (busy, frames in the log, frames checkpointed)
+    let (_busy, log, _checkpointed): (i64, i64, i64) =
+        sqlx::query_as("PRAGMA wal_checkpoint(PASSIVE)")
+            .fetch_one(checkpointer)
+            .await?;
+    let cap_frames = checkpoints.cap_frames.load(Ordering::Relaxed);
+    if cap_frames > 0 && log > cap_frames {
+        sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
+            .execute(writer)
+            .await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -305,6 +389,87 @@ mod tests {
             .await
             .expect("insert");
         assert_eq!(log(), MIB, "the log kept the size of the burst");
+    }
+
+    /// A pass that leaves the log past the size limit catches up on the writer
+    /// connection, so it queues behind a write in progress instead of running
+    /// only on the checkpointer: with the one writer busy no commit can append,
+    /// which is what lets the log restart under sustained writes (gl-2179).
+    #[tokio::test]
+    async fn a_pass_past_the_cap_catches_up_on_the_writer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tuning = SqliteTuning {
+            journal_size_limit_mib: 1,
+            ..SqliteTuning::default()
+        };
+        let db = tuned_db(dir.path(), tuning).await;
+        let parts = db.backend.sqlite().expect("SQLite");
+        // A burst past the 1 MiB cap but below the 1,000-frame threshold, so the
+        // background task stays idle and only this pass checkpoints.
+        write_frames(&db, 512).await;
+
+        // Hold the writer connection, as a write in progress would.
+        let write = db.writer().acquire().await.expect("a write in progress");
+        let checkpointer = parts.checkpointer.clone();
+        let writer = db.sqlite_writer().expect("writer").clone();
+        let checkpoints = std::sync::Arc::clone(&parts.checkpoints);
+        let mut catch_up =
+            tokio::spawn(async move { super::pass(&checkpointer, &writer, &checkpoints).await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut catch_up)
+                .await
+                .is_err(),
+            "the catch-up did not wait for the writer connection"
+        );
+        drop(write);
+        catch_up.await.expect("join").expect("pass");
+    }
+
+    /// A pass under the size limit is the background pass alone: it never reaches
+    /// for the writer, so a write in progress does not hold it up (gl-2179).
+    #[tokio::test]
+    async fn a_pass_under_the_cap_leaves_the_writer_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = file_db(dir.path()).await; // the default 128 MiB cap
+        write_frames(&db, 300).await; // far under the cap
+        let parts = db.backend.sqlite().expect("SQLite");
+
+        let write = db.writer().acquire().await.expect("hold the writer");
+        let done = tokio::time::timeout(
+            Duration::from_secs(5),
+            super::pass(
+                &parts.checkpointer,
+                db.sqlite_writer().expect("writer"),
+                &parts.checkpoints,
+            ),
+        )
+        .await;
+        drop(write);
+        done.expect("the pass reached for the writer under the cap")
+            .expect("pass");
+    }
+
+    /// `take_over` reads the log's size limit (gl-297) as a frame count — the
+    /// value [`run`] compares each pass's log against (gl-2179). A WAL frame is
+    /// the page plus a 24-byte header.
+    #[tokio::test]
+    async fn the_size_limit_is_read_as_a_frame_count() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tuning = SqliteTuning {
+            journal_size_limit_mib: 8,
+            ..SqliteTuning::default()
+        };
+        let db = tuned_db(dir.path(), tuning).await;
+        let parts = db.backend.sqlite().expect("SQLite");
+        let (page_size,): (i64,) = sql::query_as("PRAGMA page_size")
+            .fetch_one(db.writer())
+            .await
+            .expect("page_size");
+        let cap = parts
+            .checkpoints
+            .cap_frames
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(cap, 8 * 1024 * 1024 / (page_size + 24), "the cap in frames");
     }
 
     /// The optimization task's truncating checkpoint takes the checkpoint turn,
