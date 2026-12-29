@@ -107,7 +107,8 @@ RUN_ID=${RUN_ID:-$(rt_new_run_id)}
 rt_valid_run_id "$RUN_ID" || die "--run-id must be lower-case letters, digits, dots and dashes (at most 48), not '$RUN_ID'"
 IFS=, read -ra WANTED <<<"$ONLY"
 for want in "${WANTED[@]}"; do
-  printf '%s\n' "${ROUNDTRIP_ROUTES[@]}" | cut -d'|' -f1 | grep -qxF -- "$want" || die "no route $want in routes.sh"
+  # no pipe into grep -q: it stops reading at the match, and pipefail would report a writer it cut off as no match
+  grep -qxF -- "$want" <<<"$(printf '%s\n' "${ROUNDTRIP_ROUTES[@]%%|*}")" || die "no route $want in routes.sh"
 done
 SELECTED=() POSTGRES_IMAGE=''   # the PostgreSQL image, once a selected route needs it
 for spec in "${ROUNDTRIP_ROUTES[@]}"; do   # the fields routes.sh describes
