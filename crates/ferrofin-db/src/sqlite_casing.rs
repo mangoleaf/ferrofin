@@ -189,26 +189,6 @@ mod tests {
     use super::*;
     use crate::sql;
 
-    /// Exercise every ASCII byte and both sides of the stack-buffer boundary.
-    #[tokio::test]
-    async fn ascii_casing_agrees_with_invariant_mapping_at_buffer_boundary() {
-        let db = crate::Database::connect_in_memory().await.unwrap();
-        let ascii: String = (0_u8..=127).map(char::from).collect();
-        for input in [
-            ascii.clone(),
-            ascii.repeat(2),
-            format!("{}A", ascii.repeat(2)),
-        ] {
-            let result: (String, String) =
-                sqlx::query_as("SELECT ferrofin_lower_invariant(?1), ferrofin_upper_invariant(?1)")
-                    .bind(&input)
-                    .fetch_one(db.pool())
-                    .await
-                    .unwrap();
-            assert_eq!(result, (lower_invariant(&input), upper_invariant(&input)));
-        }
-    }
-
     #[rstest::rstest]
     #[case("Élodie")]
     #[case("ΟΣ")]
@@ -229,6 +209,7 @@ mod tests {
     #[case(&format!("{}C", "Ab".repeat(128)))] // 257 bytes
     #[case(&"Ab".repeat(4096))]
     #[case(&format!("{}É", "Ab".repeat(4096)))]
+    #[case(&(0..=0x7f_u8).map(char::from).collect::<String>())] // every ASCII byte
     #[tokio::test]
     async fn sql_matches_rust(#[case] input: &str) {
         let db = crate::Database::connect_in_memory().await.unwrap();
