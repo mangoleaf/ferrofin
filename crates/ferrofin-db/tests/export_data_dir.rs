@@ -7,10 +7,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use ferrofin_db::export::{
-    ArtRelocation, CarriedRows, ContainerFile, DOCKER, DatabaseEdits, DroppedObjects, DroppedTable,
-    EXPORTED_DATABASE, FirstStartCounts, HistoryRewrite, IdentityLink, LeftOut, LibraryContainer,
-    MirroredLiveTv, PathRewrite, RecordingRow, SeriesTimerRow, SourceDirs, TimerRow,
-    export_data_dir,
+    ArtRelocation, CarriedRows, ContainerFile, DatabaseEdits, DroppedObjects, DroppedTable,
+    EXPORTED_DATABASE, FirstStartCounts, HistoryRewrite, IdentityLink, Layout, LeftOut,
+    LibraryContainer, MirroredLiveTv, PathRewrite, RecordingRow, SeriesTimerRow, SourceDirs,
+    TimerRow, export_data_dir,
 };
 use ferrofin_db::{Database, DbError};
 use sqlx::ConnectOptions as _;
@@ -157,7 +157,7 @@ async fn the_export_copies_the_tree_and_folds_the_log_into_the_snapshot() {
 
     let summary = export_data_dir(
         &SourceDirs::new(&source),
-        &DOCKER,
+        &Layout::docker(),
         &source.join(EXPORTED_DATABASE),
         &out,
         BUILD,
@@ -247,12 +247,18 @@ async fn two_exports_of_one_source_hold_the_same_database() {
     let database = source.join(EXPORTED_DATABASE);
     let (first, second) = (scratch.path().join("first"), scratch.path().join("second"));
 
-    export_data_dir(&SourceDirs::new(&source), &DOCKER, &database, &first, BUILD)
-        .await
-        .unwrap();
     export_data_dir(
         &SourceDirs::new(&source),
-        &DOCKER,
+        &Layout::docker(),
+        &database,
+        &first,
+        BUILD,
+    )
+    .await
+    .unwrap();
+    export_data_dir(
+        &SourceDirs::new(&source),
+        &Layout::docker(),
         &database,
         &second,
         BUILD,
@@ -280,7 +286,7 @@ async fn a_native_database_is_exported_in_place_of_a_leftover_jellyfin_one() {
 
     export_data_dir(
         &SourceDirs::new(&source),
-        &DOCKER,
+        &Layout::docker(),
         &source.join("ferrofin.db"),
         &out,
         BUILD,
@@ -304,7 +310,7 @@ async fn a_source_that_changes_during_the_export_fails_it() {
 
     let error = export_data_dir(
         &SourceDirs::new(&source),
-        &DOCKER,
+        &Layout::docker(),
         &source.join(EXPORTED_DATABASE),
         &out,
         BUILD,
@@ -338,7 +344,7 @@ async fn a_linked_data_directory_is_copied_and_its_target_left_alone() {
 
     export_data_dir(
         &SourceDirs::new(&source),
-        &DOCKER,
+        &Layout::docker(),
         &source.join(EXPORTED_DATABASE),
         &out,
         BUILD,
@@ -371,7 +377,7 @@ async fn a_linked_database_is_read_where_sqlite_keeps_its_log() {
 
     export_data_dir(
         &SourceDirs::new(&source),
-        &DOCKER,
+        &Layout::docker(),
         &source.join("ferrofin.db"),
         &out,
         BUILD,
@@ -394,9 +400,15 @@ async fn a_missing_or_foreign_database_is_refused_before_anything_is_written() {
     let out = scratch.path().join("out");
 
     for database in [source.join("missing.db"), source.join("ferrofin.db")] {
-        let error = export_data_dir(&SourceDirs::new(&source), &DOCKER, &database, &out, BUILD)
-            .await
-            .unwrap_err();
+        let error = export_data_dir(
+            &SourceDirs::new(&source),
+            &Layout::docker(),
+            &database,
+            &out,
+            BUILD,
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(error, DbError::Export { .. }), "{error}");
         assert!(!out.exists(), "nothing written for {}", database.display());
     }
@@ -412,9 +424,15 @@ async fn the_snapshot_keeps_the_database_files_permissions() {
     std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o600)).unwrap();
     let out = scratch.path().join("out");
 
-    export_data_dir(&SourceDirs::new(&source), &DOCKER, &database, &out, BUILD)
-        .await
-        .unwrap();
+    export_data_dir(
+        &SourceDirs::new(&source),
+        &Layout::docker(),
+        &database,
+        &out,
+        BUILD,
+    )
+    .await
+    .unwrap();
 
     let snapshot = std::fs::metadata(out.join(EXPORTED_DATABASE)).unwrap();
     assert_eq!(snapshot.permissions().mode() & 0o777, 0o600);
@@ -432,9 +450,15 @@ async fn a_read_only_database_is_exported_with_its_mode() {
     }
     let out = scratch.path().join("out");
 
-    export_data_dir(&SourceDirs::new(&source), &DOCKER, &database, &out, BUILD)
-        .await
-        .unwrap();
+    export_data_dir(
+        &SourceDirs::new(&source),
+        &Layout::docker(),
+        &database,
+        &out,
+        BUILD,
+    )
+    .await
+    .unwrap();
 
     let snapshot = std::fs::metadata(out.join(EXPORTED_DATABASE)).unwrap();
     assert_eq!(snapshot.permissions().mode() & 0o777, 0o400);
@@ -452,7 +476,7 @@ async fn a_database_linked_to_a_file_inside_the_source_is_not_copied_raw() {
 
     export_data_dir(
         &SourceDirs::new(&source),
-        &DOCKER,
+        &Layout::docker(),
         &source.join("ferrofin.db"),
         &out,
         BUILD,
@@ -486,7 +510,7 @@ async fn the_database_directory_keeps_its_mode_and_time_after_the_snapshot() {
 
     let exported = export_data_dir(
         &SourceDirs::new(&source),
-        &DOCKER,
+        &Layout::docker(),
         &source.join(EXPORTED_DATABASE),
         &out,
         BUILD,
@@ -559,7 +583,8 @@ async fn the_export_is_in_the_docker_layout_and_every_stored_path_resolves_in_it
     };
     let (out, before) = (scratch.path().join("out"), files(&source));
 
-    let summary = export_data_dir(&dirs, &DOCKER, &source.join(EXPORTED_DATABASE), &out, BUILD)
+    let docker = Layout::docker();
+    let summary = export_data_dir(&dirs, &docker, &source.join(EXPORTED_DATABASE), &out, BUILD)
         .await
         .unwrap();
 
@@ -763,7 +788,7 @@ async fn the_art_earlier_builds_saved_moves_into_jellyfins_layout() {
 
     let summary = export_data_dir(
         &SourceDirs::new(&source),
-        &DOCKER,
+        &Layout::docker(),
         &source.join(EXPORTED_DATABASE),
         &out,
         BUILD,
@@ -850,7 +875,7 @@ async fn the_folders_the_art_moves_into_are_finished_and_two_exports_agree() {
     for out in [&first, &second] {
         export_data_dir(
             &SourceDirs::new(&source),
-            &DOCKER,
+            &Layout::docker(),
             &source.join(EXPORTED_DATABASE),
             out,
             BUILD,
@@ -905,9 +930,15 @@ async fn a_configuration_directory_kept_elsewhere_is_copied_without_its_migratio
     };
     let out = scratch.path().join("out");
 
-    let summary = export_data_dir(&dirs, &DOCKER, &source.join(EXPORTED_DATABASE), &out, BUILD)
-        .await
-        .unwrap();
+    let summary = export_data_dir(
+        &dirs,
+        &Layout::docker(),
+        &source.join(EXPORTED_DATABASE),
+        &out,
+        BUILD,
+    )
+    .await
+    .unwrap();
 
     let copied = files(&out);
     assert_eq!(
@@ -950,9 +981,15 @@ async fn files_not_needed_are_left_out_of_every_tree_copied() {
     };
     let (out, before) = (scratch.path().join("out"), files(&etc));
 
-    export_data_dir(&dirs, &DOCKER, &source.join(EXPORTED_DATABASE), &out, BUILD)
-        .await
-        .unwrap();
+    export_data_dir(
+        &dirs,
+        &Layout::docker(),
+        &source.join(EXPORTED_DATABASE),
+        &out,
+        BUILD,
+    )
+    .await
+    .unwrap();
 
     let copied = files(&out);
     for left_out in [
@@ -996,7 +1033,7 @@ async fn refusal(source: &Path, out: &Path) -> String {
     let before = files(source);
     let result = export_data_dir(
         &SourceDirs::new(source),
-        &DOCKER,
+        &Layout::docker(),
         &source.join(EXPORTED_DATABASE),
         out,
         BUILD,
@@ -1267,7 +1304,7 @@ async fn playlist_and_collection_files_in_the_data_directory_are_left_out() {
 
     let summary = export_data_dir(
         &SourceDirs::new(&source),
-        &DOCKER,
+        &Layout::docker(),
         &source.join(EXPORTED_DATABASE),
         &out,
         BUILD,
@@ -1372,9 +1409,15 @@ async fn live_tv_and_identity_rows_are_carried_and_the_items_kept() {
     let before = files(&source);
     let out = scratch.path().join("out");
 
-    let summary = export_data_dir(&SourceDirs::new(&source), &DOCKER, &database, &out, BUILD)
-        .await
-        .unwrap();
+    let summary = export_data_dir(
+        &SourceDirs::new(&source),
+        &Layout::docker(),
+        &database,
+        &out,
+        BUILD,
+    )
+    .await
+    .unwrap();
 
     assert_eq!(
         files(&source),
@@ -1429,9 +1472,15 @@ async fn live_tv_and_identity_rows_are_carried_and_the_items_kept() {
     assert_eq!(left, 0);
     // A second export of the source writes the same database (gl-1630).
     let again = scratch.path().join("again");
-    export_data_dir(&SourceDirs::new(&source), &DOCKER, &database, &again, BUILD)
-        .await
-        .unwrap();
+    export_data_dir(
+        &SourceDirs::new(&source),
+        &Layout::docker(),
+        &database,
+        &again,
+        BUILD,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         std::fs::read(out.join(EXPORTED_DATABASE)).unwrap(),
         std::fs::read(again.join(EXPORTED_DATABASE)).unwrap()
