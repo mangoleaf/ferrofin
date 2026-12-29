@@ -61,6 +61,16 @@ struct FolderChildRow {
     item: BaseItemEntity,
     #[sqlx(rename = "_FolderLinked")]
     linked: bool,
+    /// The place of the row's physical folder among the parent's; `None` for a linked row.
+    #[sqlx(rename = "_FolderBucket")]
+    bucket: Option<i64>,
+    /// The place of the row's first link; `None` without one.
+    #[sqlx(rename = "_FolderPosition")]
+    position: Option<i64>,
+    /// The row's place in the order they were stored in: SQLite's `rowid`, PostgreSQL's
+    /// `"FerrofinSeq"`.
+    #[sqlx(rename = "_FolderStored")]
+    stored: i64,
 }
 
 /// A row of [`QueryShape::EpisodeOrder`], which
@@ -4660,21 +4670,28 @@ impl ItemRepository for FerrofinItemRepository {
             &scope.parent_physical_folder_ids,
             query.user.is_some(),
         );
-        builder
+        let mut rows = builder
             .build_query_as::<FolderChildRow>()
             .fetch_all(self.db.pool())
             .await
-            .map_err(db_err)
-            .map(|rows| {
-                rows.into_iter()
-                    .filter_map(|row| {
-                        Some(FolderChild {
-                            item: self.mapped(row.item)?,
-                            linked: row.linked,
-                        })
-                    })
-                    .collect()
+            .map_err(db_err)?;
+        // The physical children by folder and `SortName`, then the linked ones by their links.
+        // Physical children with the same name: those without a link first, then by link, then
+        // as they were stored. As in both databases, a name compares by its bytes and a missing
+        // value comes first.
+        rows.sort_by_cached_key(|row| {
+            let sort_name = (!row.linked).then(|| row.item.sort_name.clone());
+            (row.linked, row.bucket, sort_name, row.position, row.stored)
+        });
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                Some(FolderChild {
+                    item: self.mapped(row.item)?,
+                    linked: row.linked,
+                })
             })
+            .collect())
     }
 
     async fn get_item_id_clean_names(
@@ -6082,6 +6099,8 @@ mod tests {
                     .any(|step| step.starts_with("SCAN") && step != "SCAN linked"),
                 "{plan}"
             );
+            // `get_folder_children` sorts the rows (gl-2340).
+            assert!(!plan.contains("ORDER BY"), "{plan}");
         }
     }
 
@@ -6589,7 +6608,11 @@ mod tests {
         assert!(
             plan.iter().all(|d| !d.starts_with("SCAN")
                 || matches!(d.as_str(), "SCAN pl" | "SCAN listed" | "SCAN resumed")
-                || matches!(d.as_str(), "SCAN played_groups" | "SCAN progress")),
+                || matches!(d.as_str(), "SCAN played_groups" | "SCAN progress")
+                || matches!(
+                    d.as_str(),
+                    "SCAN has_folder" | "SCAN k VIRTUAL TABLE INDEX 1:"
+                )),
             "{plan:#?}"
         );
         for list in ["played_groups", "progress"] {
@@ -12526,7 +12549,7 @@ mod tests {
     }
 
     /// A resume query that names its media types is read from the user's
-    /// in-progress rows (`in_progress_leaves_user`) and lists the leaves the
+    /// in-progress rows (`push_resume_leaves`) and lists the leaves the
     /// same query with `Unknown` among its media types lists (which also lets
     /// a series in progress through, and which
     /// `untyped_resume_lists_what_the_row_by_row_statement_lists` compares
@@ -12598,7 +12621,7 @@ mod tests {
                 vec![MediaType::Video, MediaType::Unknown],
                 vec![twice, series, episode],
             ),
-            // No item has this media type (`has_media` is empty).
+            // No item has this media type (`has_item` is empty).
             (vec![MediaType::Book], vec![]),
         ] {
             let filter = InternalItemsQuery {
@@ -12642,9 +12665,9 @@ mod tests {
         }
     }
 
-    /// A resume query that can match a series or a season (no media type,
-    /// `Unknown` among them, kinds instead of media types) is read from the
-    /// candidates its user's history lists (`push_resume_candidates`), and
+    /// A resume query is read from the candidates its user's history lists
+    /// (`push_resume_candidates`), or from the items in progress alone when no
+    /// series and no season can match (`push_resume_leaves`), and
     /// lists the rows, in the order, and to the total, of the statement that
     /// tests every row of the library: an in-progress item once however many
     /// rows it has, the most recently played of two in-progress versions, a
@@ -12660,7 +12683,7 @@ mod tests {
     /// there only those ties may differ. PostgreSQL promises no walk's order, so
     /// there the old statement names the ties for every query.
     #[tokio::test]
-    #[allow(clippy::too_many_lines)] // one library of every resumable shape, then three queries
+    #[allow(clippy::too_many_lines)] // one library of every resumable shape, then ten queries
     async fn untyped_resume_lists_what_the_row_by_row_statement_lists() {
         use crate::test_support::{fetch_item, link_alternate_version, save_item, seed_named_user};
         use ferrofin_model::data::MediaType;
@@ -12741,6 +12764,9 @@ mod tests {
             row.date_created = created.get(item).copied();
             save_item(&db, &row).await;
         }
+        // In no library, as a by-name item is.
+        let person = id(0x47);
+        seed_item(&db, person, BaseItemKind::Person).await;
         // `0x35` is the hidden alternate of `0x34`, with no closure of its
         // own; `0x42` and `0x43` are two versions of one movie.
         link_alternate_version(&db, id(0x35), id(0x34)).await;
@@ -12776,6 +12802,7 @@ mod tests {
             (id(0x44), &other, 42, false, 6),
             (id(0x45), &user, 0, false, 6),
             (id(0x46), &user, 42, false, 6),
+            (person, &user, 42, false, 7),
         ];
         for (item, who, position, played, last_played) in user_data {
             let last_played = format!("2026-01-{last_played:02} 00:00:00.0000000");
@@ -12825,7 +12852,7 @@ mod tests {
             id(0x0D),
             id(0x0E),
         ];
-        for (why, same_walk, filter, mut expected) in [
+        for (why, same_walk, filter, mut expected) in vec![
             (
                 "no media type",
                 true,
@@ -12849,6 +12876,70 @@ mod tests {
                     ..resume.clone()
                 },
                 vec![id(0x0C), id(0x0D), id(0x0E), id(0x31)],
+            ),
+            (
+                "kinds without a folder",
+                false,
+                InternalItemsQuery {
+                    include_item_types: vec![BaseItemKind::Movie, BaseItemKind::Episode],
+                    ..resume.clone()
+                },
+                vec![id(0x31), id(0x41), id(0x43)],
+            ),
+            (
+                "every kind but the folders",
+                false,
+                InternalItemsQuery {
+                    exclude_item_types: vec![BaseItemKind::Series, BaseItemKind::Season],
+                    ..resume.clone()
+                },
+                vec![id(0x31), id(0x41), id(0x43)],
+            ),
+            (
+                "every kind but one folder",
+                false,
+                InternalItemsQuery {
+                    exclude_item_types: vec![BaseItemKind::Series],
+                    ..resume.clone()
+                },
+                vec![id(0x0C), id(0x0D), id(0x0E), id(0x31), id(0x41), id(0x43)],
+            ),
+            (
+                "a kind no item has",
+                false,
+                InternalItemsQuery {
+                    include_item_types: vec![BaseItemKind::Audio],
+                    ..resume.clone()
+                },
+                vec![],
+            ),
+            (
+                "a kind outside the libraries",
+                false,
+                InternalItemsQuery {
+                    include_item_types: vec![BaseItemKind::Person],
+                    ..resume.clone()
+                },
+                vec![person],
+            ),
+            (
+                "a library without a folder",
+                false,
+                InternalItemsQuery {
+                    top_parent_ids: vec![elsewhere],
+                    ..resume.clone()
+                },
+                vec![id(0x46)],
+            ),
+            (
+                "a folder kind its library has not",
+                false,
+                InternalItemsQuery {
+                    include_item_types: vec![BaseItemKind::Series],
+                    top_parent_ids: vec![elsewhere],
+                    ..resume.clone()
+                },
+                vec![],
             ),
         ] {
             expected.sort();
@@ -19731,12 +19822,28 @@ mod played_state_tests;
 mod is_airing_tests;
 
 #[cfg(test)]
+#[path = "item_repository/few_items_tests.rs"]
+mod few_items_tests;
+
+#[cfg(test)]
+#[path = "item_repository/ancestor_plan_tests.rs"]
+mod ancestor_plan_tests;
+
+#[cfg(test)]
+#[path = "item_repository/tag_plan_tests.rs"]
+mod tag_plan_tests;
+
+#[cfg(test)]
 #[path = "item_repository/linked_library_scope_tests.rs"]
 mod linked_library_scope_tests;
 
 #[cfg(test)]
 #[path = "item_repository/folder_sort_key_tests.rs"]
 mod folder_sort_key_tests;
+
+#[cfg(test)]
+#[path = "item_repository/folder_children_order_tests.rs"]
+mod folder_children_order_tests;
 
 #[cfg(test)]
 #[path = "item_repository/folder_sql_order_tests.rs"]

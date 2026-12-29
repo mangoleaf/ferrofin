@@ -244,9 +244,8 @@ struct StubLibrary {
     /// Records each `(item_id, image_type, index1, index2)` swap the handler asks
     /// for, so the reorder test can assert the request reached the manager.
     swaps: Mutex<Vec<(Uuid, ImageType, i32, i32)>>,
-    /// Counts every item-existence read the handler performs, by either route
-    /// (`get_item_by_id` or `item_exists`). The served path must make none: the
-    /// image row it found already proves the item exists.
+    /// Counts every item read the handler performs. The served path must make
+    /// none: the image row it found already proves the item exists.
     item_reads: Mutex<usize>,
     /// Whether [`ITEM_ID`] is a photo whose images are auto-oriented.
     photo: bool,
@@ -292,13 +291,6 @@ impl LibraryManager for StubLibrary {
             _ if id == GENRE_ID => Some(item_entity(GENRE_ID, "Drama", "Genre")),
             _ => None,
         })
-    }
-
-    async fn item_exists(&self, id: Uuid) -> Result<bool, ServiceError> {
-        // Counted through the same door as `get_item_by_id`: the assertion is
-        // about *any* item read on the hot path, not about which one.
-        *self.item_reads.lock().expect("lock") += 1;
-        Ok(id == ITEM_ID || id == GENRE_ID)
     }
 
     async fn get_item_images_to_serve(
@@ -1584,11 +1576,8 @@ async fn item_image_404_still_tells_missing_item_from_missing_image() {
 
     let missing = Uuid::from_u128(0xDEAD);
 
-    // All three item-image route shapes must keep the
-    // distinction — the bare route, the indexed alias, and the fully
-    // parametrized alias. Flipping either alias to `ItemResolved::Yes` changes
-    // its missing-item body from "item {id}" to "item {id} has no Primary image
-    // at 0", and with only the bare route asserted the whole suite stayed green.
+    // All three item-image route shapes: the bare route, the indexed alias, and
+    // the fully parametrized alias.
     for (label, path) in [
         ("bare", format!("/Items/{missing}/Images/Primary")),
         ("indexed", format!("/Items/{missing}/Images/Primary/0")),
@@ -1601,10 +1590,11 @@ async fn item_image_404_still_tells_missing_item_from_missing_image() {
         let before = s.library.item_reads();
         let (status, body) = send(&s, "GET", &path, None).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{label}: {path}");
-        let text = String::from_utf8_lossy(&body).into_owned();
-        assert!(
-            text.contains(&format!("item {missing}")) && !text.contains("has no"),
-            "{label}: missing item should 404 as the item, got {text}"
+        let problem = serde_json::from_slice(&body).expect("a problem document");
+        assert_eq!(
+            ferrofin_api::test_support::without_trace_id(problem)["title"],
+            "Not Found",
+            "{label}: a missing item is `NotFound()`, not the missing image's message"
         );
         assert_eq!(
             s.library.item_reads(),
@@ -1615,28 +1605,22 @@ async fn item_image_404_still_tells_missing_item_from_missing_image() {
 
     let (status, body) = send(&s, "GET", &format!("/Items/{ITEM_ID}/Images/Logo"), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    let text = String::from_utf8_lossy(&body).into_owned();
-    assert!(
-        text.contains("has no Logo image at 0"),
-        "existing item without that image should 404 as the image, got {text}"
+    assert_eq!(
+        body,
+        *br#""Imaged Movie does not have an image of type Logo""#
     );
 }
 
 #[tokio::test]
 async fn by_name_image_miss_does_not_re_read_the_item() {
     // The by-name routes resolved the item row themselves, so an image miss
-    // must not go back to the database for it — and its 404 still names the
-    // image, not the item.
+    // must not go back to the database for the name its 404 gives.
     let img = TempImage::new(b"X");
     let s = stubs(img.path(), String::new());
 
     let (status, body) = send(&s, "GET", "/Genres/Drama/Images/Logo", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    let text = String::from_utf8_lossy(&body).into_owned();
-    assert!(
-        text.contains("has no Logo image at 0"),
-        "by-name image miss should 404 as the image, got {text}"
-    );
+    assert_eq!(body, *br#""Drama does not have an image of type Logo""#);
     assert_eq!(
         s.library.item_reads(),
         0,

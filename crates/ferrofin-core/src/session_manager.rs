@@ -1759,6 +1759,8 @@ impl FerrofinSessionManager {
             }
         } else {
             query.ancestor_ids = vec![id];
+            // With no user the rows are not grouped, and tie in another order.
+            query.drive_from_parent_subtree = user.is_some();
         }
         self.library_manager.get_item_ids(&query).await
     }

@@ -7,10 +7,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use ferrofin_db::export::{
-    ArtRelocation, CarriedRows, ContainerFile, DOCKER, DatabaseEdits, DroppedObjects, DroppedTable,
-    EXPORTED_DATABASE, FirstStartCounts, HistoryRewrite, IdentityLink, LeftOut, LibraryContainer,
-    MirroredLiveTv, PathRewrite, RecordingRow, SeriesTimerRow, SourceDirs, TimerRow,
-    export_data_dir,
+    ArtRelocation, CarriedRows, ContainerFile, DatabaseEdits, DroppedObjects, DroppedTable,
+    EXPORTED_DATABASE, FirstStartCounts, HistoryRewrite, IdentityLink, Layout, LeftOut,
+    LibraryContainer, MirroredLiveTv, PathRewrite, RecordingRow, SeriesTimerRow, SourceDirs,
+    TimerRow, export_data_dir,
 };
 use ferrofin_db::{Database, DbError};
 use sqlx::ConnectOptions as _;
@@ -157,7 +157,7 @@ async fn the_export_copies_the_tree_and_folds_the_log_into_the_snapshot() {
 
     let summary = export_data_dir(
         &SourceDirs::new(&source),
-        &DOCKER,
+        &Layout::docker(),
         &source.join(EXPORTED_DATABASE),
         &out,
         BUILD,
@@ -224,6 +224,7 @@ async fn the_export_copies_the_tree_and_folds_the_log_into_the_snapshot() {
             counts: FirstStartCounts::default(),
             art: ArtRelocation::default(),
             data: 0,
+            stale_containers: Vec::new(),
         }
     );
     assert_eq!(summary.left_out.len(), 0);
@@ -246,12 +247,18 @@ async fn two_exports_of_one_source_hold_the_same_database() {
     let database = source.join(EXPORTED_DATABASE);
     let (first, second) = (scratch.path().join("first"), scratch.path().join("second"));
 
-    export_data_dir(&SourceDirs::new(&source), &DOCKER, &database, &first, BUILD)
-        .await
-        .unwrap();
     export_data_dir(
         &SourceDirs::new(&source),
-        &DOCKER,
+        &Layout::docker(),
+        &database,
+        &first,
+        BUILD,
+    )
+    .await
+    .unwrap();
+    export_data_dir(
+        &SourceDirs::new(&source),
+        &Layout::docker(),
         &database,
         &second,
         BUILD,
@@ -279,7 +286,7 @@ async fn a_native_database_is_exported_in_place_of_a_leftover_jellyfin_one() {
 
     export_data_dir(
         &SourceDirs::new(&source),
-        &DOCKER,
+        &Layout::docker(),
         &source.join("ferrofin.db"),
         &out,
         BUILD,
@@ -303,7 +310,7 @@ async fn a_source_that_changes_during_the_export_fails_it() {
 
     let error = export_data_dir(
         &SourceDirs::new(&source),
-        &DOCKER,
+        &Layout::docker(),
         &source.join(EXPORTED_DATABASE),
         &out,
         BUILD,
@@ -337,7 +344,7 @@ async fn a_linked_data_directory_is_copied_and_its_target_left_alone() {
 
     export_data_dir(
         &SourceDirs::new(&source),
-        &DOCKER,
+        &Layout::docker(),
         &source.join(EXPORTED_DATABASE),
         &out,
         BUILD,
@@ -370,7 +377,7 @@ async fn a_linked_database_is_read_where_sqlite_keeps_its_log() {
 
     export_data_dir(
         &SourceDirs::new(&source),
-        &DOCKER,
+        &Layout::docker(),
         &source.join("ferrofin.db"),
         &out,
         BUILD,
@@ -393,9 +400,15 @@ async fn a_missing_or_foreign_database_is_refused_before_anything_is_written() {
     let out = scratch.path().join("out");
 
     for database in [source.join("missing.db"), source.join("ferrofin.db")] {
-        let error = export_data_dir(&SourceDirs::new(&source), &DOCKER, &database, &out, BUILD)
-            .await
-            .unwrap_err();
+        let error = export_data_dir(
+            &SourceDirs::new(&source),
+            &Layout::docker(),
+            &database,
+            &out,
+            BUILD,
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(error, DbError::Export { .. }), "{error}");
         assert!(!out.exists(), "nothing written for {}", database.display());
     }
@@ -411,9 +424,15 @@ async fn the_snapshot_keeps_the_database_files_permissions() {
     std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o600)).unwrap();
     let out = scratch.path().join("out");
 
-    export_data_dir(&SourceDirs::new(&source), &DOCKER, &database, &out, BUILD)
-        .await
-        .unwrap();
+    export_data_dir(
+        &SourceDirs::new(&source),
+        &Layout::docker(),
+        &database,
+        &out,
+        BUILD,
+    )
+    .await
+    .unwrap();
 
     let snapshot = std::fs::metadata(out.join(EXPORTED_DATABASE)).unwrap();
     assert_eq!(snapshot.permissions().mode() & 0o777, 0o600);
@@ -431,9 +450,15 @@ async fn a_read_only_database_is_exported_with_its_mode() {
     }
     let out = scratch.path().join("out");
 
-    export_data_dir(&SourceDirs::new(&source), &DOCKER, &database, &out, BUILD)
-        .await
-        .unwrap();
+    export_data_dir(
+        &SourceDirs::new(&source),
+        &Layout::docker(),
+        &database,
+        &out,
+        BUILD,
+    )
+    .await
+    .unwrap();
 
     let snapshot = std::fs::metadata(out.join(EXPORTED_DATABASE)).unwrap();
     assert_eq!(snapshot.permissions().mode() & 0o777, 0o400);
@@ -451,7 +476,7 @@ async fn a_database_linked_to_a_file_inside_the_source_is_not_copied_raw() {
 
     export_data_dir(
         &SourceDirs::new(&source),
-        &DOCKER,
+        &Layout::docker(),
         &source.join("ferrofin.db"),
         &out,
         BUILD,
@@ -485,7 +510,7 @@ async fn the_database_directory_keeps_its_mode_and_time_after_the_snapshot() {
 
     let exported = export_data_dir(
         &SourceDirs::new(&source),
-        &DOCKER,
+        &Layout::docker(),
         &source.join(EXPORTED_DATABASE),
         &out,
         BUILD,
@@ -558,7 +583,8 @@ async fn the_export_is_in_the_docker_layout_and_every_stored_path_resolves_in_it
     };
     let (out, before) = (scratch.path().join("out"), files(&source));
 
-    let summary = export_data_dir(&dirs, &DOCKER, &source.join(EXPORTED_DATABASE), &out, BUILD)
+    let docker = Layout::docker();
+    let summary = export_data_dir(&dirs, &docker, &source.join(EXPORTED_DATABASE), &out, BUILD)
         .await
         .unwrap();
 
@@ -762,7 +788,7 @@ async fn the_art_earlier_builds_saved_moves_into_jellyfins_layout() {
 
     let summary = export_data_dir(
         &SourceDirs::new(&source),
-        &DOCKER,
+        &Layout::docker(),
         &source.join(EXPORTED_DATABASE),
         &out,
         BUILD,
@@ -849,7 +875,7 @@ async fn the_folders_the_art_moves_into_are_finished_and_two_exports_agree() {
     for out in [&first, &second] {
         export_data_dir(
             &SourceDirs::new(&source),
-            &DOCKER,
+            &Layout::docker(),
             &source.join(EXPORTED_DATABASE),
             out,
             BUILD,
@@ -904,9 +930,15 @@ async fn a_configuration_directory_kept_elsewhere_is_copied_without_its_migratio
     };
     let out = scratch.path().join("out");
 
-    let summary = export_data_dir(&dirs, &DOCKER, &source.join(EXPORTED_DATABASE), &out, BUILD)
-        .await
-        .unwrap();
+    let summary = export_data_dir(
+        &dirs,
+        &Layout::docker(),
+        &source.join(EXPORTED_DATABASE),
+        &out,
+        BUILD,
+    )
+    .await
+    .unwrap();
 
     let copied = files(&out);
     assert_eq!(
@@ -949,9 +981,15 @@ async fn files_not_needed_are_left_out_of_every_tree_copied() {
     };
     let (out, before) = (scratch.path().join("out"), files(&etc));
 
-    export_data_dir(&dirs, &DOCKER, &source.join(EXPORTED_DATABASE), &out, BUILD)
-        .await
-        .unwrap();
+    export_data_dir(
+        &dirs,
+        &Layout::docker(),
+        &source.join(EXPORTED_DATABASE),
+        &out,
+        BUILD,
+    )
+    .await
+    .unwrap();
 
     let copied = files(&out);
     for left_out in [
@@ -995,7 +1033,7 @@ async fn refusal(source: &Path, out: &Path) -> String {
     let before = files(source);
     let result = export_data_dir(
         &SourceDirs::new(source),
-        &DOCKER,
+        &Layout::docker(),
         &source.join(EXPORTED_DATABASE),
         out,
         BUILD,
@@ -1177,7 +1215,7 @@ async fn a_log_damaged_before_its_end_is_refused() {
 /// A Ferrofin database at `database` whose items are a playlist and a box set
 /// in the data directory (one by a token path, one by an absolute path under
 /// `source`, as Ferrofin stores those it makes), and box sets, a playlist and a
-/// movie in `media`.
+/// movie in `media`. Ferrofin still had to write the file of five of them.
 async fn database_with_containers(database: &Path, source: &Path, media: &Path) {
     std::fs::create_dir_all(database.parent().unwrap()).unwrap();
     let mut conn = SqliteConnectOptions::new()
@@ -1187,18 +1225,28 @@ async fn database_with_containers(database: &Path, source: &Path, media: &Path) 
         .await
         .unwrap();
     for statement in started().into_iter().chain([
-        r#"CREATE TABLE "BaseItems" ("Type" TEXT NOT NULL, "Path" TEXT)"#.to_owned(),
+        r#"CREATE TABLE "BaseItems" ("Id" TEXT NOT NULL, "Type" TEXT NOT NULL, "Path" TEXT)"#
+            .to_owned(),
+        r#"CREATE TABLE "FerrofinStaleContainerFiles" ("ItemId" TEXT NOT NULL, "Change" TEXT NOT NULL)"#
+            .to_owned(),
         format!(
             r#"INSERT INTO "BaseItems" VALUES
-               ('MediaBrowser.Controller.Playlists.Playlist', '%AppDataPath%/playlists/Mix'),
-               ('MediaBrowser.Controller.Entities.Movies.BoxSet', '{source}/data/collections/Saga [boxset]'),
-               ('MediaBrowser.Controller.Entities.Movies.BoxSet', '{media}/Heist [boxset]'),
-               ('MediaBrowser.Controller.Entities.Movies.BoxSet', '{media}/Bare [boxset]'),
-               ('MediaBrowser.Controller.Playlists.Playlist', '{media}/Gone [playlist]'),
-               ('MediaBrowser.Controller.Entities.Movies.Movie', '{media}/Heist [boxset]/Heist.mkv')"#,
+               ('MIX', 'MediaBrowser.Controller.Playlists.Playlist', '%AppDataPath%/playlists/Mix'),
+               ('SAGA', 'MediaBrowser.Controller.Entities.Movies.BoxSet', '{source}/data/collections/Saga [boxset]'),
+               ('ODD', 'MediaBrowser.Controller.Entities.Movies.BoxSet', '{source}/data/collections/Odd'),
+               ('OLD', 'MediaBrowser.Controller.Entities.Movies.BoxSet', '{source}/data/collections/Old'),
+               ('OLDER', 'MediaBrowser.Controller.Entities.Movies.BoxSet', '%AppDataPath%/collections/Older'),
+               ('HEIST', 'MediaBrowser.Controller.Entities.Movies.BoxSet', '{media}/Heist [boxset]'),
+               ('TOLD', 'MediaBrowser.Controller.Entities.Movies.BoxSet', '{media}/Told [boxset]'),
+               ('BARE', 'MediaBrowser.Controller.Entities.Movies.BoxSet', '{media}/Bare [boxset]'),
+               ('GONE', 'MediaBrowser.Controller.Playlists.Playlist', '{media}/Gone [playlist]'),
+               ('MOVIE', 'MediaBrowser.Controller.Entities.Movies.Movie', '{media}/Heist [boxset]/Heist.mkv')"#,
             media = media.display(),
             source = source.display()
         ),
+        r#"INSERT INTO "FerrofinStaleContainerFiles" VALUES
+           ('MIX', 'a'), ('OLD', 'b'), ('OLDER', 'c'), ('HEIST', 'd'), ('BARE', 'e')"#
+            .to_owned(),
     ]) {
         sqlx::query(sqlx::AssertSqlSafe(statement))
             .execute(&mut conn)
@@ -1208,12 +1256,41 @@ async fn database_with_containers(database: &Path, source: &Path, media: &Path) 
     sqlx::Connection::close(conn).await.unwrap();
 }
 
+/// What each file [`write_container_files`] writes holds.
+const CONTAINER_XML: &[u8] = b"<Item><Shares><Share><UserId>a</UserId></Share></Shares></Item>";
+
+/// The files of [`database_with_containers`]' playlists and box sets, and some
+/// of those names elsewhere.
+fn write_container_files(source: &Path, media: &Path) {
+    for file in [
+        "data/playlists/Mix/playlist.xml",
+        "data/collections/Saga [boxset]/collection.xml",
+        "data/collections/Saga [boxset]/poster.jpg",
+        "data/collections/Odd/collection.xml",
+        "data/collections/Old/collection.xml",
+        "data/collections/Older/collection.xml",
+        "data/playlists/Mix/extra/playlist.xml",
+        "metadata/library/ab/playlist.xml",
+    ] {
+        let path = source.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, CONTAINER_XML).unwrap();
+    }
+    for folder in ["Heist [boxset]", "Told [boxset]", "Bare [boxset]"] {
+        std::fs::create_dir_all(media.join(folder)).unwrap();
+    }
+    for folder in ["Heist [boxset]", "Told [boxset]"] {
+        std::fs::write(media.join(folder).join("collection.xml"), CONTAINER_XML).unwrap();
+    }
+}
+
 /// The `playlist.xml` of a playlist in Jellyfin's playlists folder and the
 /// `collection.xml` of a `[boxset]` folder in its collections folder are left
 /// out (gl-1903): each may hold what Jellyfin last wrote, which its metadata
 /// refresh would merge back over the changes made since. Their folders stay,
 /// and so do a `collection.xml` whose folder only that file makes a box set,
-/// and files of those names elsewhere. The playlists and box sets in media
+/// and files of those names elsewhere; one Ferrofin still had to write is
+/// emptied in the copy (gl-2318). The playlists and box sets in media
 /// libraries keep theirs, and are listed.
 #[tokio::test]
 async fn playlist_and_collection_files_in_the_data_directory_are_left_out() {
@@ -1221,29 +1298,13 @@ async fn playlist_and_collection_files_in_the_data_directory_are_left_out() {
     let source = scratch.path().join("source");
     let media = scratch.path().join("media");
     database_with_containers(&source.join(EXPORTED_DATABASE), &source, &media).await;
-    let xml = b"<Item><Shares><Share><UserId>a</UserId></Share></Shares></Item>";
-    for file in [
-        "data/playlists/Mix/playlist.xml",
-        "data/collections/Saga [boxset]/collection.xml",
-        "data/collections/Saga [boxset]/poster.jpg",
-        "data/collections/Odd/collection.xml",
-        "data/playlists/Mix/extra/playlist.xml",
-        "metadata/library/ab/playlist.xml",
-    ] {
-        let path = source.join(file);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, xml).unwrap();
-    }
-    for folder in ["Heist [boxset]", "Bare [boxset]"] {
-        std::fs::create_dir_all(media.join(folder)).unwrap();
-    }
-    std::fs::write(media.join("Heist [boxset]/collection.xml"), xml).unwrap();
+    write_container_files(&source, &media);
     let out = scratch.path().join("out");
     let before = files(&source);
 
     let summary = export_data_dir(
         &SourceDirs::new(&source),
-        &DOCKER,
+        &Layout::docker(),
         &source.join(EXPORTED_DATABASE),
         &out,
         BUILD,
@@ -1268,10 +1329,32 @@ async fn playlist_and_collection_files_in_the_data_directory_are_left_out() {
         assert!(copied.contains_key(Path::new(kept)), "{kept}");
     }
     assert!(out.join("data/playlists/Mix").is_dir(), "the folder stays");
+    let read = |file: &str| std::fs::read(out.join(file)).unwrap();
+    assert_eq!(read("data/collections/Odd/collection.xml"), CONTAINER_XML);
+    for emptied in [
+        "data/collections/Old/collection.xml",
+        "data/collections/Older/collection.xml",
+    ] {
+        let text = String::from_utf8(read(emptied)).unwrap();
+        assert!(text.ends_with("<Item />\n"), "{emptied}: {text}");
+        let dated = |dir: &Path| {
+            let file = std::fs::metadata(dir.join(emptied)).unwrap();
+            file.modified().unwrap()
+        };
+        assert_eq!(dated(&out), dated(&source), "{emptied} keeps its date");
+    }
     assert_eq!(
         summary.container_files,
         [
             ("data/collections/Odd/collection.xml", ContainerFile::Kept),
+            (
+                "data/collections/Old/collection.xml",
+                ContainerFile::Emptied
+            ),
+            (
+                "data/collections/Older/collection.xml",
+                ContainerFile::Emptied
+            ),
             (
                 "data/collections/Saga [boxset]/collection.xml",
                 ContainerFile::LeftOut
@@ -1287,11 +1370,19 @@ async fn playlist_and_collection_files_in_the_data_directory_are_left_out() {
                 kind: "playlist",
                 file: media.join("Gone [playlist]/playlist.xml"),
                 found: false,
+                stale: false,
             },
             LibraryContainer {
                 kind: "collection",
                 file: media.join("Heist [boxset]/collection.xml"),
                 found: true,
+                stale: true,
+            },
+            LibraryContainer {
+                kind: "collection",
+                file: media.join("Told [boxset]/collection.xml"),
+                found: true,
+                stale: false,
             },
         ]
     );
@@ -1318,9 +1409,15 @@ async fn live_tv_and_identity_rows_are_carried_and_the_items_kept() {
     let before = files(&source);
     let out = scratch.path().join("out");
 
-    let summary = export_data_dir(&SourceDirs::new(&source), &DOCKER, &database, &out, BUILD)
-        .await
-        .unwrap();
+    let summary = export_data_dir(
+        &SourceDirs::new(&source),
+        &Layout::docker(),
+        &database,
+        &out,
+        BUILD,
+    )
+    .await
+    .unwrap();
 
     assert_eq!(
         files(&source),
@@ -1375,9 +1472,15 @@ async fn live_tv_and_identity_rows_are_carried_and_the_items_kept() {
     assert_eq!(left, 0);
     // A second export of the source writes the same database (gl-1630).
     let again = scratch.path().join("again");
-    export_data_dir(&SourceDirs::new(&source), &DOCKER, &database, &again, BUILD)
-        .await
-        .unwrap();
+    export_data_dir(
+        &SourceDirs::new(&source),
+        &Layout::docker(),
+        &database,
+        &again,
+        BUILD,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         std::fs::read(out.join(EXPORTED_DATABASE)).unwrap(),
         std::fs::read(again.join(EXPORTED_DATABASE)).unwrap()

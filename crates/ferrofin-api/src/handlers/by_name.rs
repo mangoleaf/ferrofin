@@ -20,6 +20,7 @@ use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_model::dto::BaseItemDto;
 use ferrofin_model::querying::QueryResult;
+use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::options::{AuthorizationInfo, DtoOptions};
 use ferrofin_traits::persistence::ItemWithCounts;
 
@@ -237,11 +238,7 @@ impl ValueListQuery {
             Some(raw) => <Option<bool> as serde::Deserialize>::deserialize(
                 crate::query::value::Value::nullable(raw),
             )
-            .map_err(|_| {
-                ApiError::BadRequest(format!(
-                    "The value '{raw}' is not valid for enableUserData."
-                ))
-            })?,
+            .map_err(|_| crate::query::invalid_value("enableUserData", raw))?,
         };
         Ok(self.into_list(false, enable_user_data))
     }
@@ -322,11 +319,7 @@ impl ByNameListQuery {
         };
         <Option<f64> as serde::Deserialize>::deserialize(crate::query::value::Value::nullable(raw))
             .map(drop)
-            .map_err(|_| {
-                ApiError::BadRequest(format!(
-                    "The value '{raw}' is not valid for minCommunityRating."
-                ))
-            })
+            .map_err(|_| crate::query::invalid_value("minCommunityRating", raw).into())
     }
 
     /// This browse's [`DtoOptions`], with `enable_user_data` supplied by the
@@ -431,7 +424,7 @@ impl ByNameListQuery {
         };
         query
             .apply_filters(&filters)
-            .map_err(|e| ApiError::BadRequest(e.to_string()))?;
+            .map_err(|e| ServiceError::invalid_input(e.to_string()))?;
         Ok(query)
     }
 
@@ -534,16 +527,14 @@ pub(crate) async fn resolve_parent(
         return Ok(None);
     };
     if parent_id.is_nil() {
-        return Err(ApiError::BadRequest("Guid can't be empty".to_owned()));
+        return Err(ServiceError::invalid_input("Guid can't be empty").into());
     }
     match state.library.get_item_by_id(parent_id).await? {
         Some(parent) => {
             require_scope_visible(state, auth, &parent, user).await?;
             Ok(Some(parent))
         }
-        None => Err(ApiError::BadRequest(format!(
-            "Invalid parent id: {parent_id}"
-        ))),
+        None => Err(ServiceError::invalid_input(format!("Invalid parent id: {parent_id}")).into()),
     }
 }
 

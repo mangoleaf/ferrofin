@@ -57,6 +57,7 @@ const ALBUM: u128 = 31;
 const SONG: u128 = 32;
 const PLAYLIST: u128 = 41;
 const BOX_SET: u128 = 42;
+const BOX_SET_MOVED: u128 = 44;
 
 const USERS: [u128; 2] = [100, 200];
 
@@ -218,7 +219,7 @@ fn image(kind: ImageType, path: &str) -> ItemImageInfo {
 fn member(n: u128) -> PlaylistMember {
     PlaylistMember {
         item_id: Some(id(n)),
-        path: None,
+        ..PlaylistMember::default()
     }
 }
 
@@ -669,9 +670,29 @@ fn became_a_movie() -> ItemRekey {
     }
 }
 
+/// The move of a box set to another id.
+fn box_set_moved() -> ItemRekey {
+    ItemRekey {
+        from: id(BOX_SET),
+        to: id(BOX_SET_MOVED),
+        type_name: stored_type_name(BaseItemKind::BoxSet)
+            .expect("a stored kind")
+            .to_owned(),
+        dirs: Vec::new(),
+        merged: Vec::new(),
+        extra: false,
+    }
+}
+
 async fn bring_back(db: &Database) {
     let store = store(db);
-    let back = [MOVIE, SEASON, EPISODE].map(of_library);
+    let box_set = BaseItemEntity {
+        id: guid_to_db(id(BOX_SET_MOVED)),
+        presentation_unique_key: Some(id(BOX_SET_MOVED).simple().to_string()),
+        ..of_library(BOX_SET)
+    };
+    let [movie, season, episode] = [MOVIE, SEASON, EPISODE].map(of_library);
+    let back = [movie, season, episode, box_set];
     store.save_scanned_items(&back).await.expect("the files");
     store
         .replace_provider_ids(id(MOVIE), &provider_ids(&[("Tmdb", "604")]))
@@ -710,6 +731,14 @@ fn watch_state(rows: &Rows, n: u128) -> Vec<&BTreeMap<String, String>> {
         .collect()
 }
 
+/// The items whose file is still to be written, as [`every_row`] writes them.
+fn stale_files(rows: &Rows) -> Vec<&str> {
+    rows["FerrofinStaleContainerFiles"]
+        .iter()
+        .map(|row| row["ItemId"].as_str())
+        .collect()
+}
+
 /// A library that is saved, edited, merged, re-keyed, deleted, found again and
 /// removed holds the same rows on both databases after each step, in the same
 /// order.
@@ -727,6 +756,12 @@ async fn a_librarys_life_leaves_the_same_rows() {
             .await
             .expect("the start-up repairs");
         save(db).await;
+        // Not in `save`: until its file is written, nothing is merged into the
+        // box set, and the test of failed writes merges into it.
+        store(db)
+            .mark_container_file_stale(id(BOX_SET))
+            .await
+            .expect("a file still to write");
     }
     let saved = assert_same_rows(&both, &mut steps, "the first save").await;
     // Every table with a foreign key to `BaseItems` holds a row.
@@ -753,16 +788,18 @@ async fn a_librarys_life_leaves_the_same_rows() {
     assert_same_rows(&both, &mut steps, "the merged versions").await;
 
     for db in &both {
-        let moves = [became_a_movie()];
+        let moves = [became_a_movie(), box_set_moved()];
         let made = store(db).rekey_items(&moves).await.expect("re-key");
         assert_eq!(made, moves);
     }
     let watched = assert_same_rows(&both, &mut steps, "the re-key").await;
     assert_eq!(watch_state(&watched, VIDEO_AS_MOVIE).len(), 2);
+    let moved = format!("{:?}", guid_to_db(id(BOX_SET_MOVED)));
+    assert_eq!(stale_files(&watched), [&moved], "it goes with the box set");
 
     for db in &both {
         let gone = store(db)
-            .delete_items(&[id(MOVIE), id(SEASON)])
+            .delete_items(&[MOVIE, SEASON, BOX_SET_MOVED].map(id))
             .await
             .expect("delete");
         assert!(gone.contains(&id(EPISODE)), "with its season: {gone:?}");
@@ -771,11 +808,14 @@ async fn a_librarys_life_leaves_the_same_rows() {
     for n in [MOVIE, EPISODE] {
         assert_eq!(watch_state(&without, n).len(), 0);
     }
+    assert!(stale_files(&without).is_empty(), "deleted with the box set");
 
     for db in &both {
         bring_back(db).await;
     }
     let back = assert_same_rows(&both, &mut steps, "the return").await;
+    // The database knows nothing newer than the file of a box set found again.
+    assert!(stale_files(&back).is_empty(), "found again without a mark");
     for n in [MOVIE, EPISODE] {
         // One row for each user, or more: also under the provider's key.
         let [before, after] = [&watched, &back].map(|rows| {
@@ -797,7 +837,7 @@ async fn a_librarys_life_leaves_the_same_rows() {
 
     for db in &both {
         store(db)
-            .delete_items(&[FILMS, SHOWS, MUSIC, PLAYLIST, BOX_SET].map(id))
+            .delete_items(&[FILMS, SHOWS, MUSIC, PLAYLIST, BOX_SET_MOVED].map(id))
             .await
             .expect("remove the library");
     }
@@ -1132,8 +1172,8 @@ async fn a_lookup_that_finds_several_rows() {
         .expect("films");
     store.touch_item_updated(id(63)).await.expect("touched");
     let by_path = PlaylistMember {
-        item_id: None,
         path: Some("/media/films/Film.mkv".to_owned()),
+        ..PlaylistMember::default()
     };
     store
         .sync_scanned_playlists(&[ScannedPlaylist {

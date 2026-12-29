@@ -886,10 +886,52 @@ pub(crate) async fn playlist_permissions_in(
     }))
 }
 
+/// Records that `container`'s `playlist.xml` or `collection.xml` is older than
+/// the database (gl-2318), on the transaction of the change that made it so:
+/// until the file is written, a refresh writes it instead of reading it. Each
+/// change is a mark of its own, so writing the file for one leaves a later
+/// one's ([`ItemPersistenceService::clear_stale_container_file`]).
+///
+/// [`ItemPersistenceService::clear_stale_container_file`]: ferrofin_traits::persistence::ItemPersistenceService::clear_stale_container_file
+///
+/// # Errors
+/// Returns [`ServiceError`] if the underlying query fails.
+pub(crate) async fn mark_file_stale_in(
+    conn: &mut sql::Conn<'_>,
+    container_db: &str,
+) -> Result<(), ServiceError> {
+    sql::query(
+        r#"INSERT INTO "FerrofinStaleContainerFiles" ("ItemId", "Change")
+           SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM "BaseItems" WHERE "Id" = ?1)
+           ON CONFLICT ("ItemId") DO UPDATE SET "Change" = excluded."Change""#,
+    )
+    .bind(container_db)
+    .bind(Uuid::new_v4().simple().to_string())
+    .execute(conn)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
+/// The mark [`mark_file_stale_in`] left on `container`, if it has one.
+///
+/// # Errors
+/// Returns [`ServiceError`] if the underlying query fails.
+pub(crate) async fn stale_file_in(
+    conn: &mut sql::Conn<'_>,
+    container_db: &str,
+) -> Result<Option<String>, ServiceError> {
+    sql::query_scalar(r#"SELECT "Change" FROM "FerrofinStaleContainerFiles" WHERE "ItemId" = ?1"#)
+        .bind(container_db)
+        .fetch_optional(conn)
+        .await
+        .map_err(db_err)
+}
+
 /// Makes `heir` the owner of `playlist` and drops `heir`'s share, with the
-/// `Data` sync, on a connection the caller holds (normally a writer
-/// transaction, so the change and its `Data` copy commit together): C#
-/// `RemovePlaylistsAsync`'s `OwnerUserId = rankedShares[0].UserId` and
+/// `Data` sync and the file's mark ([`mark_file_stale_in`]), on a connection
+/// the caller holds (normally a writer transaction, so they commit together):
+/// C# `RemovePlaylistsAsync`'s `OwnerUserId = rankedShares[0].UserId` and
 /// `Shares = rankedShares.Skip(1)`.
 ///
 /// # Errors
@@ -940,6 +982,7 @@ pub(crate) async fn hand_playlist_to_in(
         .await
         .map_err(db_err)?;
     }
+    mark_file_stale_in(conn, &playlist_db).await?;
     sync_container_data_in(conn, playlist).await
 }
 

@@ -4,7 +4,7 @@
 //! from the client's declared containers, codecs and caps.
 
 use axum::Router;
-use axum::extract::{Path, Request, State};
+use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -18,8 +18,10 @@ use ferrofin_model::session::TranscodeReasons;
 use uuid::Uuid;
 
 use crate::auth::RequireAuth;
-use crate::error::ApiError;
-use crate::extract::{DotnetGuid, Query, StreamPattern, pattern_complaint, validation_failure};
+use crate::error::{ApiError, ProblemStatus};
+use crate::extract::{
+    DotnetGuid, Path, Query, StreamPattern, pattern_complaint, validation_failure,
+};
 use crate::handlers::hls::nullable_enum_value;
 use crate::handlers::media_info::universal_audio_source;
 use crate::handlers::streaming::{
@@ -71,8 +73,8 @@ async fn get_audio_stream_by_container(
 ) -> Result<Response, ApiError> {
     let raw = request.uri().query().map(ToOwned::to_owned);
     let mut req = crate::handlers::hls::request_from_query(item_id, query, raw, &auth);
-    let container = stream_route_container(&container)
-        .ok_or_else(|| ApiError::NotFound("stream route".to_owned()))?;
+    let container =
+        stream_route_container(&container).ok_or(ApiError::NoRoute("stream.{container}"))?;
     if let Some(rejection) = crate::handlers::hls::route_container_failures(&req, Some(container)) {
         return Ok(rejection);
     }
@@ -294,7 +296,8 @@ async fn get_universal_audio_stream(
         item_id,
         query.media_source_id.as_deref(),
     )
-    .await?;
+    .await
+    .map_err(ApiError::with_problem)?;
     let containers: Vec<&str> = query.container.as_deref().map_or_default(|c| {
         c.split(',')
             .map(str::trim)
@@ -315,7 +318,7 @@ async fn get_universal_audio_stream(
         query.transcoding_protocol,
     )
     .await?
-    .ok_or_else(|| ApiError::NotFound(format!("no media source for item {item_id}")))?;
+    .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
     let source = &negotiated.source;
 
     if source.supports_direct_play

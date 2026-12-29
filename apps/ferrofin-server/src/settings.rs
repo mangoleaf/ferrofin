@@ -1059,6 +1059,36 @@ pub static SETTINGS: &[SettingSpec] = &[
         ..ROW
     },
     SettingSpec {
+        key: "db_journal_size_limit_mib",
+        env: Some("FERROFIN_DB_JOURNAL_SIZE_LIMIT_MIB"),
+        env_read: PARSED_U32,
+        label: "Write-ahead log size",
+        group: Group::Performance,
+        kind: whole_numbers(config::DB_JOURNAL_SIZE_LIMIT_MIB_RANGE),
+        unit: Some(Unit::Mebibytes),
+        default: "128",
+        description: "SQLite only: the size the database's write-ahead log is cut back to after \
+                      many writes at once made it larger, and roughly the size it is held to \
+                      during them. No effect on PostgreSQL.",
+        running: |c| json!(c.db_journal_size_limit_mib),
+        ..ROW
+    },
+    SettingSpec {
+        key: "db_busy_timeout_secs",
+        env: Some("FERROFIN_DB_BUSY_TIMEOUT_SECS"),
+        env_read: PARSED_U32,
+        label: "Database lock wait",
+        group: Group::Performance,
+        kind: whole_numbers(config::DB_BUSY_TIMEOUT_SECS_RANGE),
+        unit: Some(Unit::Seconds),
+        default: "30",
+        description: "SQLite only: how long a request waits while another program, or the \
+                      server's own maintenance, has the database locked, before it fails. No \
+                      effect on PostgreSQL.",
+        running: |c| json!(c.db_busy_timeout_secs),
+        ..ROW
+    },
+    SettingSpec {
         key: "db_statistics_after_items",
         env: Some("FERROFIN_DB_STATISTICS_AFTER_ITEMS"),
         env_read: PARSED_U32,

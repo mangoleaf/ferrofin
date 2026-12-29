@@ -53,6 +53,103 @@ database the new one has already migrated.
 
 Back up the data directory first, as for any major upgrade.
 
+## 1.6.3
+
+A patch release on top of 1.6.2, with **no database migration**: bug fixes, Live TV and metadata
+work, performance, and Jellyfin 12.4 parity. Most of it needs nothing from you; the items below do.
+
+**Before you upgrade**
+
+- **Kubernetes with a restrictive NetworkPolicy:** if your Helm values set `networkPolicy.enabled:
+  true` and `networkPolicy.ingress.allowExternal: false` but name no ingress source selector, the
+  chart now refuses to render instead of allowing every source. Add an ingress selector (or set
+  `allowExternal: true`) before you upgrade.
+
+**If scripts or other API clients use the server** (jellyfin-web and native clients are unaffected)
+
+- **`DELETE /Devices`:** remove several devices with one `id` key each (`?id=a&id=b`), not a comma
+  list. `?id=a,b` now means a single device whose id is `a,b`, as in Jellyfin, and answers `400`
+  when there is no such device.
+- **Changing an administrator's own password** through `POST /Users/Password` without a `userId`
+  now requires `CurrentPw`, or returns `403`. API keys are unaffected. If the password is lost, see
+  [Lost administrator password](https://github.com/mangoleaf/ferrofin/blob/main/docs/CONFIG.md#lost-administrator-password).
+- **Error bodies now match Jellyfin.** A failed request no longer returns `{"error": …}`; read the
+  HTTP status, or the body Jellyfin sends. Rejected input (a duplicate user name, and anything else
+  Jellyfin throws on) returns only `Error processing request.`, with the reason in the server log at
+  `debug`.
+- **Request size limits:** a body over 64 KiB to a sign-in, setup or Single Sign-On route returns
+  `413`; a JSON body with more than 262,144 values, or nested deeper than 32, returns `400`. Split
+  the request.
+- **Validating a Schedules Direct listing provider** (`validateLogin=true` or `validateListings=true`
+  on `POST /LiveTv/ListingProviders`) now returns an error when Schedules Direct is offline or
+  refuses the lineup, where it used to return `200`.
+- **`GET /Search/Hints`** without a `limit` now returns at most 100 hints, as Jellyfin 12.4 does.
+
+**Monitoring and reverse proxies**
+
+- Reverse-proxy rules or health checks that matched the old `{"error": …}` body must change to read
+  the status code or Jellyfin's body (see the error-bodies note above).
+- An integration that connects with an API key is disconnected when that key is deleted, and needs a
+  new key to connect again.
+
+**Plugin authors** (WASM and compiled-in extensions)
+
+- `PlaybackProgress` is now delivered about once a second per playing session; a plugin that counts
+  or records progress must skip events with `IsAutomated: true`.
+- A plugin that queries items for a user now gets access-filtered results (nothing from libraries the
+  user cannot open) and an error for an empty `user-id`. Installed plugins keep loading; the plugin
+  interface is unchanged. A plugin whose pages answer anonymous callers must refuse them itself.
+- Metadata plugins are now asked about box sets, people and virtual seasons and episodes when those
+  items are refreshed.
+
+**Libraries**
+
+- **Regional subtitle languages:** a track in the base language now counts as present for a regional
+  variant (an existing `por` track stops a `pt-BR` download, matching Jellyfin's coming release). A
+  library set to `pob` or `pop` whose searches found nothing before may start downloading. Subtitle
+  files named with an older code (`movie.pob.srt`) get their language the next time the item is
+  refreshed with "Search for missing metadata", not on a plain scan.
+- **TheMovieDb artwork** is offered only for an identified item. Identify it first (Edit → Identify);
+  a library that takes images from TheMovieDb but metadata elsewhere needs each item's TMDb id.
+  Artwork already saved is kept.
+- **TheTVDB series logos and clear art** saved the wrong way round before are not corrected by the
+  upgrade or by a scan. To fix them, refresh the series or library with "Replace existing images", or
+  pick the image by hand. Most series are unaffected (a library asks TheTVDB for a logo only when
+  fanart.tv and TheMovieDb have none).
+- **Photos:** a photo whose tags or fields changed before the upgrade keeps the old values until its
+  file changes again, or until you refresh its library with "Search for missing metadata". That
+  refresh re-reads each photo's comment from the file, as in Jellyfin, so an overview typed into
+  Ferrofin for a photo that has no file comment is lost unless the field is locked.
+- **Episode number or air date** that a replacing refresh dropped in an earlier version comes back
+  from "Replace all metadata" on the show, or "Search for missing metadata"; a plain scan does not
+  bring it back.
+- **Scan throughput:** on a server with 12 or more cores, a first scan or a large import now reads up
+  to (cores − 3) files at once instead of 8. If the library is on a spinning disk or a network mount
+  and the scan gets slower or playback suffers, set `FERROFIN_SCAN_PROBE_CONCURRENCY=8` for the old
+  behaviour, or lower the dashboard's probe limit.
+- **Playlists:** a share changed while a playlist was being refreshed could be undone in earlier
+  versions — look once at the shares of playlists you changed lately. A playlist left short by an
+  interrupted scan is completed by "Search for missing metadata" on it.
+
+**Quick Connect**
+
+- If more than 128 devices may wait for approval at once, or more than 10 behind one IPv6 /64, raise
+  `FERROFIN_QUICK_CONNECT_PENDING_TOTAL` or `FERROFIN_QUICK_CONNECT_PENDING_PER_IP`.
+
+**After you upgrade**
+
+- **Exports made by an earlier version** still hold files with secrets that Jellyfin does not use
+  (now left out of new exports). They can be deleted in the exported directory — but check first that
+  Ferrofin's own data directory still exists, because its backups and `jellyfin.db.pre-ferrofin` may
+  be nowhere else.
+- A server that an interrupted restore had stopped from starting now recovers on its own; no file has
+  to be deleted.
+- Upgrading from 1.5.x or earlier no longer needs the old server stopped during the sort-name repair.
+- **One-time costs, nothing to do:** the first request for a subtitle extracted before the upgrade
+  re-runs ffmpeg over that video once; the first Schedules Direct refresh re-downloads its data once;
+  small per-item cache files appear under `audiodb-artist/`, `audiodb-album/` and `mediainfo/` in the
+  cache directory and are pruned by "Clean Cache Directory".
+
 ## 1.6.2
 
 This release holds two security fixes and has no migration. Upgrade soon if anyone but

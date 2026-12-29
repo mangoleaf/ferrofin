@@ -20,7 +20,7 @@
 
 use std::collections::HashMap;
 
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, State};
 use axum::handler::Handler;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -33,13 +33,14 @@ use ferrofin_model::session::{
     BrowseRequest, ClientCapabilities, GeneralCommand, GeneralCommandType, MessageCommand,
     PlayCommand, PlayRequest, PlaystateCommand, PlaystateRequest,
 };
+use ferrofin_traits::error::ServiceError;
 use ferrofin_util::guid_extensions::parse_dotnet_guid;
 use uuid::Uuid;
 
 use crate::auth::{RequireAdmin, RequireAuth};
 use crate::error::ApiError;
 use crate::extract::{
-    DotnetGuid, JsonBody, ProblemDetails, Query, RequiredRouteString, RouteParameter,
+    DotnetGuid, JsonBody, Path, ProblemDetails, Query, RequiredRouteString, RouteParameter,
 };
 use crate::handlers::items::effective_user_id;
 use crate::handlers::query_parse::{defined_enum, parse_csv_enums_lenient, parse_csv_uuids};
@@ -451,9 +452,9 @@ async fn add_user_to_session(
             .as_ref()
             .is_some_and(|p| p.is_administrator)
     {
-        return Err(ApiError::Forbidden(
-            "cannot attach another user to a session".to_owned(),
-        ));
+        return Err(
+            ServiceError::Forbidden("cannot attach another user to a session".to_owned()).into(),
+        );
     }
     state
         .sessions
@@ -624,7 +625,7 @@ async fn report_viewing(
     let raw_item_id = query.item_id.as_deref().unwrap_or_default();
     let item_id = parse_dotnet_guid(raw_item_id)
         .filter(|id| !id.is_nil())
-        .ok_or_else(|| ApiError::BadRequest(format!("invalid item id {raw_item_id}")))?;
+        .ok_or_else(|| ServiceError::invalid_input(format!("invalid item id {raw_item_id}")))?;
     let session = match query.session_id {
         Some(id) if !id.is_empty() => id,
         _ => controlling_id.clone(),
@@ -657,7 +658,7 @@ async fn report_session_ended(
         .token
         .as_ref()
         .map(Secret::expose)
-        .ok_or_else(|| ApiError::Unauthorized("no access token".to_owned()))?;
+        .ok_or(ApiError::Unauthenticated("no access token"))?;
     state.sessions.logout(token).await?;
     Ok(StatusCode::NO_CONTENT)
 }

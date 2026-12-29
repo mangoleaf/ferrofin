@@ -18,11 +18,11 @@ replicaCount: 1
 # serving and writing the database for the whole of the new pod's boot, migrations and
 # one-shot repairs included. On one node SQLite's locks protect the file, not the logic:
 # rows the old version writes in that window can miss a one-shot repair for good, it can
-# answer with errors while a long transaction holds the write lock (past the 30s busy
-# timeout) or a migration changes a table it reads, and it cannot restart once the
-# database has been migrated. `type: Recreate` opts out: only one version ever touches
-# the database, and playback stops for the whole boot. See "Upgrades and the database"
-# in the chart README.
+# answer with errors while a long transaction holds the write lock (past the busy
+# timeout, 30s by default) or a migration changes a table it reads, and it cannot
+# restart once the database has been migrated. `type: Recreate` opts out: only one
+# version ever touches the database, and playback stops for the whole boot. See
+# "Upgrades and the database" in the chart README.
 #
 # Two pods may share the database only from ONE node. SQLite's WAL needs a shared-memory
 # index that two nodes cannot share, so a surge pod on a second node over an RWX volume

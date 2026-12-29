@@ -231,6 +231,16 @@ ferrofin:
     # Each connection of the pool keeps its own, so a larger value costs memory
     # on every connection: 150 held 6-13 MiB more than 100 on an 8-core server.
     # FERROFIN_DB_STATEMENT_CACHE: "150"
+    # On SQLite only: the MiB the database's write-ahead log is cut back to once a
+    # burst of writes that made it larger is over (16-1024, default 128, as in
+    # Jellyfin). The log is also held roughly to this size during the burst, though
+    # a long-lived reader or one large transaction can still carry it past, so leave
+    # some room on the database volume.
+    # FERROFIN_DB_JOURNAL_SIZE_LIMIT_MIB: "128"
+    # On SQLite only: seconds a statement waits for a lock that another program, or
+    # the other pod of a rolling update, holds before its request fails (5-120,
+    # default 30).
+    # FERROFIN_DB_BUSY_TIMEOUT_SECS: "30"
     # On PostgreSQL only: how many items a library scan adds to a library before
     # PostgreSQL gathers statistics about all of Ferrofin's tables (100-2000, default
     # 500). Until it has, the lists of artists, genres and studios can take several

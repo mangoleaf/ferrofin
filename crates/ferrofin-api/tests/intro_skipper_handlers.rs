@@ -784,6 +784,22 @@ async fn analysis_overrides_are_saved_per_season() {
         read(season).await.1,
         r#"{"AnalysisLengthLimit":1,"PreviewFromCreditsEnd":true,"PreviewFromCreditsEndRecommended":false}"#
     );
+    // An empty string is a nullable member's null
+    // (`JsonNullableStructConverter`): the limit goes, the preview choice stays.
+    for member in [
+        "AnalysisPercent",
+        "AnalysisLengthLimit",
+        "PreviewFromCreditsEnd",
+        "SubtitleRecapDetection",
+        "SubtitlePreviewDetection",
+    ] {
+        let (status, body) = save(format!(r#"{{"Id":"{season}","{member}":""}}"#)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{member}: {body}");
+    }
+    assert_eq!(
+        read(season).await.1,
+        r#"{"PreviewFromCreditsEnd":true,"PreviewFromCreditsEndRecommended":false}"#
+    );
     for body in [
         format!(r#"{{"Id":"{season}","AnalysisPercent":0}}"#),
         format!(r#"{{"Id":"{season}","AnalysisPercent":51}}"#),
@@ -1147,6 +1163,34 @@ fn with_episodes(episodes: [Uuid; 2]) -> (AppState, Arc<MemSegments>, Uuid, Uuid
         series, season, episodes, movie,
     )));
     (app, seg, series, season, episodes, movie)
+}
+
+/// `UpdateSegmentRequest.Type` is an `AnalysisMode?`: an empty string is its
+/// null (`JsonNullableStructConverter`) and keeps the segment's mode, as an
+/// omitted one does; an unknown name is a 400.
+#[tokio::test]
+async fn a_blank_type_keeps_the_updated_segments_mode() {
+    let (app, _seg, _, _, [episode, _], _) = with_season();
+    app.intro_skipper
+        .update_timestamp(analysed(episode, Mode::Recap, 10.0, 60.0))
+        .await
+        .unwrap();
+    let list = format!("/Episode/{episode}/Segments");
+    let (_, body) = send(app.clone(), "GET", &list, "").await;
+    let stored = json(&body)[0].clone();
+    let segment = format!("{list}/{}", stored["Id"].as_str().unwrap());
+    let (status, body) = send(
+        app.clone(),
+        "PUT",
+        &segment,
+        r#"{"Start":12,"End":61,"Type":""}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(json(&body)["Type"], stored["Type"], "{body}");
+    assert_eq!(json(&body)["Start"], 12.0, "{body}");
+    let (status, _) = send(app, "PUT", &segment, r#"{"Start":12,"End":61,"Type":"x"}"#).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
 /// The segment routes reopen and re-arm the item's own record, wherever its
@@ -2300,7 +2344,7 @@ async fn the_plural_segments_api_edits_an_episode_by_segment_id() {
         ),
         (
             r#"{"Type":999,"Start":10,"End":20}"#,
-            r#""Unknown segment type '999'.""#,
+            r#""Unknown segment type \u0027999\u0027.""#,
         ),
     ] {
         let (status, body) = send(
@@ -2574,7 +2618,7 @@ async fn the_editor_image_is_replaced_under_its_revision() {
             Some(read.clone()),
             r#"[{"StartTicks":0,"EndTicks":1}]"#.to_owned(),
             StatusCode::BAD_REQUEST,
-            r#""Unknown segment type 'Unknown'.""#,
+            r#""Unknown segment type \u0027Unknown\u0027.""#,
         ),
         (
             Some(read.clone()),
@@ -2671,7 +2715,7 @@ async fn the_editor_delete_reaches_the_segment_its_id_names() {
         (
             StatusCode::BAD_REQUEST,
             format!(
-                r#""Segment '{}' is Intro, not the requested type 'Outro'.""#,
+                r#""Segment \u0027{}\u0027 is Intro, not the requested type \u0027Outro\u0027.""#,
                 id.hyphenated()
             )
         )
@@ -2809,7 +2853,7 @@ async fn editor_posts_one_row_at_a_time_keep_every_row() {
         ),
         (
             r#"{"StartTicks":0,"EndTicks":10}"#,
-            r#""Unknown segment type 'Unknown'.""#,
+            r#""Unknown segment type \u0027Unknown\u0027.""#,
         ),
     ] {
         let (status, body) = post_editor_segment(&app, a, body).await;
@@ -2864,8 +2908,14 @@ async fn the_timestamps_post_replaces_each_slots_mode() {
             (MediaSegmentType::Commercial, 4_000_000_000),
         ]
     );
+    // `Segment.Start` and `Segment.End` are plain doubles: an absent one is 0.
+    let (status, body) = post(app.clone(), a, r#"{"Recap":{"End":30}}"#).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let recap = ("Recap".to_owned(), 0.0, 30.0, "User".to_owned());
+    assert!(tier(&app, a).await.contains(&recap));
     for body in [
         "{}",
+        r#"{"Recap":{"Start":30}}"#,
         r#"{"Recap":{"Start":30,"End":30},"Preview":{"Start":-1,"End":5}}"#,
     ] {
         let (status, _) = post(app.clone(), b, body).await;
@@ -3235,7 +3285,7 @@ async fn an_editor_delete_of_another_type_is_refused(
         (
             StatusCode::BAD_REQUEST,
             format!(
-                r#""Segment '{}' is {named}, not the requested type 'Intro'.""#,
+                r#""Segment \u0027{}\u0027 is {named}, not the requested type \u0027Intro\u0027.""#,
                 id.hyphenated()
             )
         )

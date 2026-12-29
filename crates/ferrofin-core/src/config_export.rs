@@ -20,8 +20,9 @@
 //! server fills in at startup from its own ffmpeg. The list names settings,
 //! never their values, as a certificate password is one of them.
 //!
-//! `database.xml` is not written: Ferrofin is SQLite-only, and Jellyfin writes
-//! its SQLite default itself.
+//! `database.xml` is not written: the exported database is a SQLite file,
+//! whichever database Ferrofin ran on, and Jellyfin writes its SQLite default
+//! itself.
 //!
 //! Each library's options go the same way ([`export_library_options`]): its
 //! `options.json`, read as the server reads it, as the `options.xml` beside it,

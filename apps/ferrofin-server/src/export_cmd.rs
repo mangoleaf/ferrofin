@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use anyhow::Context as _;
 use ferrofin_core::config_export::{self, ConfigExport, LiveTvExport};
 use ferrofin_db::export::{
-    ContainerFile, DEBIAN, DOCKER, DatabaseEdits, EXPORTED_DATABASE, ExportSummary, LOSS_REPORT,
-    Layout, LeftOut, LibraryContainer, Preflight, SourceDirs,
+    ContainerFile, DatabaseEdits, EXPORTED_DATABASE, ExportSummary, LOSS_REPORT, Layout, LeftOut,
+    LibraryContainer, Preflight, SourceDirs,
 };
 use ferrofin_db::postgres::PostgresSettings;
 
@@ -55,10 +55,10 @@ pub enum ExportLayout {
 
 impl ExportLayout {
     /// The directories the stored paths name.
-    fn layout(self) -> &'static Layout {
+    fn layout(self) -> Layout {
         match self {
-            Self::Docker => &DOCKER,
-            Self::Debian => &DEBIAN,
+            Self::Docker => Layout::docker(),
+            Self::Debian => Layout::debian(),
         }
     }
 
@@ -96,7 +96,7 @@ const TASK_RESULTS: &str = "task_results.json";
 const SYSTEM_DOCUMENT: &str = "system.json";
 
 /// Exports `config`'s data directory into `args.out`, in the layout
-/// `args.layout` names ([`DOCKER`] by default), writes the loss report into it
+/// `args.layout` names ([`Layout::docker`] by default), writes the loss report into it
 /// ([`LOSS_REPORT`]) and prints what it wrote and the report.
 ///
 /// Before anything is written, the export refuses to run when completing it
@@ -135,7 +135,7 @@ pub async fn run(config: &Config, args: &ExportJellyfinArgs) -> anyhow::Result<(
     let build = ferrofin_health::build_version();
     let database = Database::of(config).with_context(nothing_written)?;
     let preflight = database
-        .refuse_unsafe(&dirs, layout, out, build)
+        .refuse_unsafe(&dirs, &layout, out, build)
         .await
         .with_context(nothing_written)?;
     let target = preflight.target.clone();
@@ -151,7 +151,7 @@ pub async fn run(config: &Config, args: &ExportJellyfinArgs) -> anyhow::Result<(
         .await
         .with_context(nothing_written)?;
     let written = async {
-        let summary = database.export(&dirs, layout, &partial, build).await?;
+        let summary = database.export(&dirs, &layout, &partial, build).await?;
         let libraries = library_options(config, &summary, libraries).await?;
         configuration.files.extend(libraries.files);
         configuration.not_exported.extend(libraries.not_exported);
@@ -648,7 +648,7 @@ struct ReportInputs {
     /// the data directory, was not found.
     metadata_missing: bool,
     /// The playlists' and box sets' metadata files in Jellyfin's own folders
-    /// of the data directory, relative to it, each left out or kept.
+    /// of the data directory, relative to it, each left out, kept or emptied.
     container_files: Vec<(PathBuf, ContainerFile)>,
     /// The playlists and box sets in media libraries with a metadata file
     /// Jellyfin may read, or whose path was not found.
@@ -986,6 +986,17 @@ fn container_files(report: &mut String, inputs: &ReportInputs) {
             path.display()
         );
     }
+    for (path, _) in inputs
+        .container_files
+        .iter()
+        .filter(|(_, what)| *what == ContainerFile::Emptied)
+    {
+        let _ = writeln!(
+            report,
+            "  {}: emptied in the copy, because Ferrofin had not written the last change into it yet. Its folder's name lacks [boxset], so the file is what makes the folder a collection for Jellyfin, which writes it again from the database when it next saves the collection.",
+            path.display()
+        );
+    }
     for container in inputs.library_containers.iter().filter(|c| c.found) {
         let what = if container.kind == "playlist" {
             "the members and shares it lists back into the playlist"
@@ -998,6 +1009,12 @@ fn container_files(report: &mut String, inputs: &ReportInputs) {
             container.file.display(),
             container.kind
         );
+        if container.stale {
+            let _ = writeln!(
+                report,
+                "    It is out of date: Ferrofin has not written the last change into it yet. If its library saves into its media folders, make sure Ferrofin can write to this one, start it once, stop it and export again; otherwise that refresh may undo the change."
+            );
+        }
     }
     // A library not mounted where the export ran hides every one of them: one line.
     let unchecked: Vec<&LibraryContainer> = inputs
@@ -1747,6 +1764,10 @@ mod tests {
                     ContainerFile::Kept,
                 ),
                 (
+                    "data/collections/Old/collection.xml".into(),
+                    ContainerFile::Emptied,
+                ),
+                (
                     "data/collections/Saga [boxset]/collection.xml".into(),
                     ContainerFile::LeftOut,
                 ),
@@ -1764,16 +1785,19 @@ mod tests {
                     kind: "collection",
                     file: "/media/movies/Heist [boxset]/collection.xml".into(),
                     found: true,
+                    stale: true,
                 },
                 LibraryContainer {
                     kind: "playlist",
                     file: "/media/music/Gone [playlist]/playlist.xml".into(),
                     found: false,
+                    stale: false,
                 },
                 LibraryContainer {
                     kind: "playlist",
                     file: "/media/music/Road.xml".into(),
                     found: true,
+                    stale: false,
                 },
             ],
             layout,

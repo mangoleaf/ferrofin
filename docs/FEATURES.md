@@ -1,7 +1,7 @@
 # Feature status
 
 **Parity: 236 / 412 operations deep-verified against Jellyfin v12.4** (`83d0d0e7f7`), plus
-2 compared against an earlier release and owed a re-check, 39 subsystem rows (as of 2026-12-24;
+2 compared against an earlier release and owed a re-check, 40 subsystem rows (as of 2026-12-25;
 the `contract_superset` test prints the current line).
 **Live parity:** the latest release's overview, how many of the requests jellyfin-web makes
 Ferrofin answers the way Jellyfin does (identical, in another order, a known difference, filed, new), is in
@@ -382,6 +382,13 @@ Wired and working, with a documented limitation or lighter verification:
   `<name>.xml` sidecar it writes beside a playlist file hides the file's entries and the
   playlist stays empty; Ferrofin always reads the entries and neither
   reads nor writes that sidecar.
+- **A playlist's file may name tracks the server does not have yet** (a library added later, a
+  file copied in after the playlist). Ferrofin remembers such an entry: it stays in the
+  `playlist.xml` Ferrofin writes, and a scan of the playlist's library adds it, at its place in
+  the file, once the track is stored. Members removed or moved by hand stay removed or moved,
+  and a playlist whose metadata is locked is left as it is. Jellyfin drops the entry when it reads
+  the file, and from a `playlist.xml` it writes back. For a playlist an earlier Ferrofin version
+  read, this starts when its file changes or the playlist gets a full refresh.
 - **A playlist folder's `playlist.xml`** is read as Jellyfin reads it, when it changes or on a
   full refresh: its title, overview, lock, locked fields, genres, studios, tags, dates and
   ratings, its media type, its shares (who may see and edit the playlist) and, for a folder in
@@ -394,6 +401,10 @@ Wired and working, with a documented limitation or lighter verification:
   The first start of a version with this writes the file of every playlist in `{data}/playlists`
   from the database, so a file Jellyfin wrote before the database was adopted cannot bring back
   a share, name or lock changed in Ferrofin since.
+  A file that a failed write or a killed server left older than the database is written again by
+  the next refresh, scan or start, not read, as is a box set's `collection.xml`; an edit made in
+  such a file by hand meanwhile is written over. That holds where Ferrofin may write the file: in
+  a library that does not opt in, an old file stays and is read.
   A collection made in Ferrofin gets
   Jellyfin's `{data}/collections/<name> [boxset]` folder (ones made before 1.4.0 get it, and the
   id it derives, at the first boot of 1.5.2 or later), and its membership lives in the

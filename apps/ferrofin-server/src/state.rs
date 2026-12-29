@@ -3058,6 +3058,34 @@ pub async fn build_app_state(
         Arc::clone(&devices),
     );
 
+    // The playlist.xml and collection.xml files a failed write or a stopped
+    // server left out of date (gl-2318). Beside the start, not before it: a
+    // folder can be slow or refuse the write.
+    background.push(tokio::spawn(tracing::Instrument::instrument(
+        async move {
+            match container_xml.write_stale_files().await {
+                Ok(did) if did.pending > 0 => tracing::warn!(
+                    written = did.written,
+                    pending = did.pending,
+                    first_error = did.first_error.as_deref().unwrap_or_default(),
+                    "could not write some out-of-date playlist.xml or collection.xml files \
+                     (each one's reason is logged at debug); the playlist's or collection's next \
+                     change, refresh or scan and the next start try again"
+                ),
+                Ok(did) if did.written > 0 => tracing::info!(
+                    written = did.written,
+                    "wrote the out-of-date playlist.xml and collection.xml files from the database"
+                ),
+                Ok(_) => {}
+                Err(err) => tracing::warn!(
+                    %err,
+                    "could not look for out-of-date playlist.xml and collection.xml files"
+                ),
+            }
+        },
+        tracing::info_span!(parent: None, "stale_container_files", trigger = "startup"),
+    )));
+
     // Forward domain events to client sessions over the WebSocket — the Rust
     // shape of Jellyfin's notifier entry points (`LibraryChangedNotifier`,
     // `ScheduledTaskEnded`, refresh progress). Consumers subscribe on the

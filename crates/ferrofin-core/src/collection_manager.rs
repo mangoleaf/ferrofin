@@ -75,6 +75,7 @@ use crate::collections_library::{CollectionsFolder, CollectionsLibrary};
 use crate::db_error::db_err;
 use crate::item_data;
 use crate::item_type_lookup::kind_from_type_name;
+use crate::missing_entries_repository as missing_entries;
 
 /// The manual [`LinkedChildType`](ferrofin_db::enums::LinkedChildType) discriminant
 /// (`0`) used to record a box-set/playlist member.
@@ -2045,7 +2046,9 @@ impl PlaylistManager for FerrofinPlaylistManager {
             .await?;
         }
         if let Some(entries) = &entries {
-            write_entries_in(&mut tx, &guid_to_db(request.id), entries).await?;
+            let id = guid_to_db(request.id);
+            missing_entries::forget_replaced_in(&mut tx, &id, entries).await?;
+            write_entries_in(&mut tx, &id, entries).await?;
             if !entries.is_empty() {
                 crate::item_persistence_service::stamp_playlist_in(
                     &mut tx,
@@ -2057,6 +2060,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
             }
         }
         item_data::sync_container_data_in(&mut tx, request.id).await?;
+        item_data::mark_file_stale_in(&mut tx, &guid_to_db(request.id)).await?;
         tx.commit().await.map_err(db_err)?;
         let refreshes = entries.as_ref().is_some_and(|entries| !entries.is_empty());
         let rated = if refreshes {
@@ -2152,6 +2156,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
         )
         .await?;
         item_data::sync_container_data_in(&mut tx, request.id).await?;
+        item_data::mark_file_stale_in(&mut tx, &guid_to_db(request.id)).await?;
         tx.commit().await.map_err(db_err)?;
         self.announce_updated(request.id).await;
         Ok(())
@@ -2176,6 +2181,7 @@ impl PlaylistManager for FerrofinPlaylistManager {
         .await
         .map_err(db_err)?;
         item_data::sync_container_data_in(&mut tx, playlist_id).await?;
+        item_data::mark_file_stale_in(&mut tx, &guid_to_db(playlist_id)).await?;
         tx.commit().await.map_err(db_err)?;
         self.announce_updated(playlist_id).await;
         Ok(())
@@ -2437,9 +2443,13 @@ mod container_scan_tests;
 #[cfg(test)]
 mod data_directory_tests;
 #[cfg(test)]
+mod missing_entries_tests;
+#[cfg(test)]
 mod playlist_announcements_tests;
 #[cfg(test)]
 mod remove_playlists_tests;
+#[cfg(test)]
+mod stale_file_tests;
 
 mod saved_containers;
 
@@ -2482,12 +2492,15 @@ async fn write_entries(
 /// [`write_entries`] on a connection the caller holds, normally a writer
 /// transaction that commits more than the entries. A box set's membership
 /// changes write their rows through it too. An entry whose item row is gone
-/// is skipped ([`INSERT_ENTRIES_SQL`]).
+/// is skipped ([`INSERT_ENTRIES_SQL`]). The entries of a playlist's file that
+/// name nothing stored keep their places ([`missing_entries`]). The container's
+/// file is out of date from then on ([`item_data::mark_file_stale_in`]).
 async fn write_entries_in(
     conn: &mut sql::Conn<'_>,
     playlist_id: &str,
     entries: &[Entry],
 ) -> Result<(), ServiceError> {
+    let before = missing_entries::read_in(conn, playlist_id).await?;
     sql::query(r#"DELETE FROM "LinkedChildren" WHERE "ParentId" = ?1"#)
         .bind(playlist_id)
         .execute(&mut *conn)
@@ -2512,20 +2525,24 @@ async fn write_entries_in(
             "skipped linked children whose item no longer exists"
         );
     }
-    Ok(())
+    if let Some((missing, old)) = before {
+        let old: Vec<(i64, &str)> = old.iter().map(|m| (m.0, m.1.as_str())).collect();
+        missing_entries::keep_in(conn, playlist_id, missing, &old).await?;
+    }
+    item_data::mark_file_stale_in(conn, playlist_id).await
 }
 
-/// [`write_entries_in`]'s insert, one statement for the whole list, not one
-/// per entry (gl-1264): each entry is a `[ChildId, ChildType]` pair, and
-/// `json_each` yields them in order with the array index as `key`. An entry
-/// whose item row is gone (deleted or re-keyed after the caller resolved it)
-/// is skipped and the rest keep a dense `SortOrder`, as upstream's save skips a
-/// child missing from `BaseItems` (`ItemPersistenceService`'s
-/// `existingChildIds`, 12.4) where the foreign key would fail the write
-/// (gl-1858). The check runs in the writer's transaction, so no deletion
-/// lands between it and the insert. The cast is for PostgreSQL, whose
-/// `json_extract` gives text.
-const INSERT_ENTRIES_SQL: &str = r#"
+/// The insert of [`write_entries_in`] and of a scanned playlist's members, one
+/// statement for the whole list, not one per entry (gl-1264): each entry is a
+/// `[ChildId, ChildType]` pair, and `json_each` yields them in order with the
+/// array index as `key`. An entry whose item row is gone (deleted or re-keyed
+/// after the caller resolved it) is skipped and the rest keep a dense
+/// `SortOrder`, as upstream's save skips a child missing from `BaseItems`
+/// (`ItemPersistenceService`'s `existingChildIds`, 12.4) where the foreign key
+/// would fail the write (gl-1858). The check runs in the writer's transaction,
+/// so no deletion lands between it and the insert. The cast is for PostgreSQL,
+/// whose `json_extract` gives text.
+pub(crate) const INSERT_ENTRIES_SQL: &str = r#"
     INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
     SELECT ?1, ROW_NUMBER() OVER (ORDER BY "key") - 1,
            json_extract("value", '$[0]'), CAST(json_extract("value", '$[1]') AS BIGINT)

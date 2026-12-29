@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use ferrofin_db::export::{DOCKER, EXPORTED_DATABASE, ExportSummary, SourceDirs, export_data_dir};
+use ferrofin_db::export::{EXPORTED_DATABASE, ExportSummary, Layout, SourceDirs, export_data_dir};
 use ferrofin_db::{Database, JELLYFIN_GENERATIONS, repair_markers};
 use rstest::rstest;
 use sqlx::ConnectOptions as _;
@@ -210,7 +210,7 @@ async fn source(scratch: &Path, origin: Origin) -> std::path::PathBuf {
 async fn export(source: &Path, out: &Path) -> ExportSummary {
     export_data_dir(
         &SourceDirs::new(source),
-        &DOCKER,
+        &Layout::docker(),
         &source.join(EXPORTED_DATABASE),
         out,
         BUILD,

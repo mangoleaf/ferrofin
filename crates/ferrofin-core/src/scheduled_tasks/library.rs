@@ -462,6 +462,7 @@ impl AudioNormalizationTask {
                     include_item_types: vec![BaseItemKind::Audio],
                     recursive: true,
                     ancestor_ids: vec![album_id],
+                    drive_from_parent_subtree: true,
                     ..InternalItemsQuery::default()
                 })
                 .await?;
@@ -1570,6 +1571,7 @@ impl TmdbUpcomingEpisodesTask {
                     include_item_types: vec![BaseItemKind::Episode],
                     ancestor_ids: vec![season],
                     recursive: true,
+                    drive_from_parent_subtree: true,
                     limit: Some(1),
                     ..InternalItemsQuery::default()
                 })
@@ -2838,9 +2840,6 @@ mod tests {
             items: &[BaseItemEntity],
         ) -> Result<std::collections::HashMap<Uuid, Vec<Uuid>>, ServiceError> {
             self.0.get_extra_owner_ids_batch(items).await
-        }
-        async fn item_exists(&self, id: Uuid) -> Result<bool, ServiceError> {
-            self.0.item_exists(id).await
         }
         async fn get_item_images(
             &self,

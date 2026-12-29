@@ -153,11 +153,11 @@ file, not the logic. During that window:
 - **Rows the old version writes can miss a one-shot repair or data migration for good.**
   Each runs once. A row saved after it ran stays in the old shape; many of these heal on the
   next scan or save.
-- **The old version can answer with errors.** A write waits 30 seconds for the lock and then
-  fails, so a migration or repair transaction longer than that surfaces as a `500`. A
-  transaction that read before it writes can fail straight away when the other version commits
-  in between. The old version also runs against a schema it was not built for once a migration
-  has changed a table it reads.
+- **The old version can answer with errors.** A write waits for the lock, 30 seconds by default
+  (`FERROFIN_DB_BUSY_TIMEOUT_SECS`), and then fails, so a migration or repair transaction longer
+  than that surfaces as a `500`. A transaction that read before it writes can fail straight away
+  when the other version commits in between. The old version also runs against a schema it was
+  not built for once a migration has changed a table it reads.
 - **The old version cannot restart once a migration has been applied.** A database migrated by
   a newer version does not open under an older one, so an old pod that restarts after that point
   stays down until the new pod is ready. For the same reason, `helm rollback` after a migration

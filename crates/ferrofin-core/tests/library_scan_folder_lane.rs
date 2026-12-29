@@ -197,9 +197,26 @@ async fn stored(db: &Database) -> Vec<String> {
     rows
 }
 
+fn without_gone_entries(row: String) -> String {
+    let Some((item, Ok(mut data))) = row
+        .split_once(" data=")
+        .map(|(item, data)| (item, serde_json::from_str::<serde_json::Value>(data)))
+    else {
+        return row;
+    };
+    let gone = |entry: &serde_json::Value| !Path::new(entry["Path"].as_str().unwrap()).exists();
+    let fields = data.as_object_mut().expect("an object");
+    let missing = fields.get("FerrofinMissingEntries");
+    if missing.is_some_and(|entries| entries.as_array().unwrap().iter().all(gone)) {
+        fields.remove("FerrofinMissingEntries");
+    }
+    format!("{item} data={data}")
+}
+
 /// Every stored item with what ties it to the others, and every link. A
 /// local version whose file is gone is left out: no scan removes its row, so
-/// it stands wherever the walk stored it first.
+/// it stands wherever the walk stored it first. So is a playlist's entry whose
+/// file is gone: only a playlist read since then remembers it (gl-2290).
 async fn stored_in_part(db: &Database) -> Vec<String> {
     let rows: Vec<(String, Option<String>, bool)> = sql::query_as(
         r#"SELECT "Type" || ' ' || COALESCE("Path", '-') || ' ' || COALESCE("Name", '-')
@@ -221,7 +238,7 @@ async fn stored_in_part(db: &Database) -> Vec<String> {
         .filter(|(_, path, version)| {
             !version || path.as_deref().is_some_and(|path| Path::new(path).exists())
         })
-        .map(|(row, _, _)| row)
+        .map(|(row, _, _)| without_gone_entries(row))
         .collect();
     let links: Vec<String> = sql::query_scalar(
         r#"SELECT 'link ' || "ParentId" || ' > ' || "ChildId" || ' ' || "ChildType"
@@ -480,6 +497,12 @@ enum Serving {
     FullRefresh,
     /// The refresh of the folder the identified one is in.
     ParentFolder,
+    /// "Replace all metadata" with "Replace existing images" on every
+    /// library. It replaces images, which an Identify served inside it keeps,
+    /// so the scan does more than the Identify and cannot leave the folder to
+    /// it: the scan must still finish the folder without re-storing the files
+    /// the Identify found gone (gl-2294).
+    ReplaceImages,
 }
 
 /// Wherever in a scan a folder's Identify is served, while the scan lists the
@@ -496,7 +519,13 @@ enum Serving {
 async fn a_folder_identified_anywhere_in_a_scan_ends_as_the_scan_alone_leaves_it(
     #[case] folder: &str,
     #[case] change: Change,
-    #[values(Serving::Validation, Serving::FullRefresh, Serving::ParentFolder)] serving: Serving,
+    #[values(
+        Serving::Validation,
+        Serving::FullRefresh,
+        Serving::ParentFolder,
+        Serving::ReplaceImages
+    )]
+    serving: Serving,
     #[values(false, true)] scanned_before: bool,
 ) {
     let tmp = tempfile::tempdir().expect("tmp");
@@ -515,6 +544,13 @@ async fn a_folder_identified_anywhere_in_a_scan_ends_as_the_scan_alone_leaves_it
         image_refresh_mode: MetadataRefreshMode::FullRefresh,
         ..MetadataRefreshOptions::default()
     };
+    let replace_images = MetadataRefreshOptions {
+        metadata_refresh_mode: MetadataRefreshMode::FullRefresh,
+        image_refresh_mode: MetadataRefreshMode::FullRefresh,
+        replace_all_metadata: true,
+        replace_all_images: true,
+        ..MetadataRefreshOptions::default()
+    };
     let (options, scanned) = match serving {
         Serving::Validation => (&plain, ScanTarget::All),
         Serving::FullRefresh => (&full, ScanTarget::All),
@@ -523,6 +559,7 @@ async fn a_folder_identified_anywhere_in_a_scan_ends_as_the_scan_alone_leaves_it
             let parent = parent.to_string_lossy().into_owned();
             (&plain, ScanTarget::Paths(vec![parent]))
         }
+        Serving::ReplaceImages => (&replace_images, ScanTarget::All),
     };
 
     let (db, scanner) = start().await;

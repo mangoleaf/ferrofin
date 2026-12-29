@@ -31,3 +31,25 @@ async fn the_configured_statement_cache_reaches_both_pools() {
         assert_eq!(conn.cached_statements_size(), 120);
     }
 }
+
+/// The configured log limit and lock wait (`db_journal_size_limit_mib`,
+/// `db_busy_timeout_secs`) are in force on SQLite's reader and writer pools.
+#[tokio::test]
+async fn the_configured_sqlite_tuning_reaches_both_pools() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let config = Config {
+        db_journal_size_limit_mib: 64,
+        db_busy_timeout_secs: 7,
+        ..Config::test_stub(tmp.path())
+    };
+    let db = open_database(&config).await.expect("database opens");
+    for pool in [db.pool(), db.writer()] {
+        for (pragma, in_force) in [("journal_size_limit", 67_108_864), ("busy_timeout", 7_000)] {
+            let value: i64 = sql::query_scalar(sql::AssertSqlSafe(format!("PRAGMA {pragma}")))
+                .fetch_one(pool)
+                .await
+                .expect("read the pragma");
+            assert_eq!(value, in_force, "{pragma}");
+        }
+    }
+}

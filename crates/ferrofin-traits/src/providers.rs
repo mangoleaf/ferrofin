@@ -458,6 +458,25 @@ pub trait ProviderManager: Send + Sync {
         self.save_metadata(item_id, update_type).await
     }
 
+    /// Whether the `playlist.xml` or `collection.xml` of the playlist or box
+    /// set `item` is older than the database, after a write that failed or a
+    /// server that stopped before it. A refresh, or a scan, then writes the
+    /// file ([`save_metadata`](Self::save_metadata), `MetadataEdit`) instead of
+    /// reading it. Never for a file the server may not write.
+    ///
+    /// The default is `false` (for managers without that saver).
+    ///
+    /// # Errors
+    ///
+    /// Whatever the item store, the library or the configuration surfaces.
+    async fn container_file_stale(
+        &self,
+        item: &ferrofin_db::entities::base_items::BaseItemEntity,
+    ) -> Result<bool, ServiceError> {
+        let _ = item;
+        Ok(false)
+    }
+
     /// `LibraryManager.UpdateImagesAsync(item)`, not forced, which
     /// `ImageController.GetItemImageInfos` runs before it lists an item's
     /// images: each local image whose size or blurhash is missing or whose

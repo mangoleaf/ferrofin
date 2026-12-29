@@ -61,7 +61,7 @@ pub use counts::FirstStartCounts;
 pub use drop_objects::{DroppedObjects, DroppedTable};
 pub use earlier_art::ArtRelocation;
 pub use history::HistoryRewrite;
-pub use layout::{DEBIAN, DOCKER, Layout, LeftOut, SourceDirs};
+pub use layout::{Layout, LeftOut, SourceDirs};
 pub use paths::PathRewrite;
 pub use refusal::{Preflight, START_FIRST};
 pub use report::{first_start_effects, recorded_as_applied, table_note};
@@ -144,8 +144,12 @@ pub async fn refuse_unsafe(
     database: &Path,
     out: &Path,
 ) -> Result<Preflight> {
-    let (dirs, layout, database, out) =
-        (dirs.clone(), *layout, database.to_owned(), out.to_owned());
+    let (dirs, layout, database, out) = (
+        dirs.clone(),
+        layout.clone(),
+        database.to_owned(),
+        out.to_owned(),
+    );
     blocking(move || {
         let (trees, target) = refuse_unsafe_output(&dirs, &layout, &out)?;
         let real = std::fs::canonicalize(&database).map_err(failed(&database))?;
@@ -176,7 +180,7 @@ pub async fn refuse_unsafe_postgres(
     out: &Path,
     build: &str,
 ) -> Result<Preflight> {
-    let (dirs, layout, out) = (dirs.clone(), *layout, out.to_owned());
+    let (dirs, layout, out) = (dirs.clone(), layout.clone(), out.to_owned());
     let (trees, target, dirs) = blocking(move || {
         let (trees, target) = refuse_unsafe_output(&dirs, &layout, &out)?;
         Ok((trees, target, dirs))
@@ -237,8 +241,8 @@ pub struct ExportSummary {
     /// elsewhere.
     pub moved: Vec<(PathBuf, PathBuf)>,
     /// The playlists' and box sets' metadata files in Jellyfin's own folders
-    /// of the data directory, relative to it, sorted, each left out or kept
-    /// ([`ContainerFile`]).
+    /// of the data directory, relative to it, sorted, each left out, kept or
+    /// emptied ([`ContainerFile`]).
     pub container_files: Vec<(PathBuf, ContainerFile)>,
     /// The playlists and box sets the database stores in media libraries
     /// whose metadata file was there where the export ran, or whose path was
@@ -274,6 +278,10 @@ pub struct DatabaseEdits {
     /// serialises it: every key of their kind, in its order, with the values
     /// Jellyfin's own scan stores.
     pub data: u64,
+    /// The playlists and box sets whose `playlist.xml` or `collection.xml`
+    /// Ferrofin still had to write, by the path the output's database stores,
+    /// sorted.
+    pub stale_containers: Vec<PathBuf>,
 }
 
 /// The export's changes to its staged copy of the database, in order, on the
@@ -305,6 +313,7 @@ async fn edit_staged(
     let history = history::rewrite(&mut tx, history).await?;
     // Before the drop, which removes the tables it reads.
     let carried = carried::read(&mut tx).await?;
+    let stale = containers::stale_items(&mut tx).await?;
     let edits = DatabaseEdits {
         history,
         dropped: drop_objects::remove(&mut tx).await?,
@@ -315,6 +324,8 @@ async fn edit_staged(
         counts: counts::read(&mut tx).await?,
         // After the paths' rewrite, which spells them on the layout.
         art: earlier_art::relocate(&mut tx, out, layout).await?,
+        // After the paths' rewrite too.
+        stale_containers: containers::stale_paths(&mut tx, layout, stale).await?,
         // Last: it reads the paths and links the steps before leave.
         data: data_shape::rewrite(&mut tx, layout).await?,
     };
@@ -323,7 +334,7 @@ async fn edit_staged(
 }
 
 /// Copies the stopped server's directories `dirs` into `out`, in `layout`
-/// ([`DOCKER`] or [`DEBIAN`]), with a consistent snapshot of its
+/// ([`Layout::docker`] or [`Layout::debian`]), with a consistent snapshot of its
 /// database `database` (a path under the data directory) at
 /// [`EXPORTED_DATABASE`] under `out`.
 ///
@@ -348,7 +359,9 @@ async fn edit_staged(
 /// `data/playlists` and the `collection.xml` of each `[boxset]` folder in its
 /// `data/collections`, which may hold what Jellyfin last wrote rather than
 /// the database's changes since, and which Jellyfin's metadata refresh would
-/// merge back ([`ExportSummary::container_files`]). So is each library's
+/// merge back ([`ExportSummary::container_files`]). The `collection.xml` of
+/// another folder there is copied, emptied when Ferrofin still had to write it
+/// ([`DatabaseEdits::stale_containers`]). Also left out is each library's
 /// `options.json` in the data directory's `root/default`, Ferrofin's own file:
 /// the export writes the `options.xml` Jellyfin reads beside it, and a later
 /// adoption by Ferrofin would take the stale copy over that.
@@ -450,7 +463,7 @@ async fn export_from(
     build: &str,
 ) -> Result<ExportSummary> {
     let source = &dirs.program_data;
-    let (source_dirs, into) = (dirs.clone(), *layout);
+    let (source_dirs, into) = (dirs.clone(), layout.clone());
     let mut trees = blocking(move || source_dirs.trees(&into)).await?;
     skipped.extend(database_files(&source.join(EXPORTED_DATABASE)));
     skipped.push(source.join(LEGACY_MIGRATIONS_FILE));
@@ -496,12 +509,20 @@ async fn export_from(
         dirs_copied.push((data, source.to_owned()));
     }
     let copied_trees = trees.copied.clone();
-    let (companions_after, after) = blocking(move || {
+    let mut container_files = copied.containers;
+    let (to, on, stale) = (
+        out.to_owned(),
+        layout.clone(),
+        edits.stale_containers.clone(),
+    );
+    let (companions_after, after, container_files) = blocking(move || {
+        containers::empty_stale(&mut container_files, &to, &on, &stale)?;
         // Last: the snapshot wrote into one of these directories.
         tree::finish(&dirs_copied)?;
         Ok((
             tree::digest_files(&companions)?,
             tree::walk_all(&copied_trees, None, &skip.0, &skip.1)?.digest,
+            container_files,
         ))
     })
     .await?;
@@ -517,7 +538,7 @@ async fn export_from(
         edits,
         left_out: trees.left_out,
         moved: trees.copied.split_off(1),
-        container_files: copied.containers,
+        container_files,
         library_containers,
     })
 }

@@ -8,7 +8,6 @@
 //! answer fails, and the next one asks again.
 
 use axum::extract::State;
-use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use ferrofin_model::dto::ConfigImageTypes;
@@ -37,11 +36,8 @@ use crate::state::AppState;
 async fn tmdb_client_configuration(
     State(state): State<AppState>,
     RequireAuth(_auth): RequireAuth,
-) -> Response {
-    match state.providers.tmdb_image_configuration().await {
-        Ok(images) => Json(images).into_response(),
-        Err(err) => ApiError::from(err).into_exception_response(),
-    }
+) -> Result<Json<Option<ConfigImageTypes>>, ApiError> {
+    Ok(Json(state.providers.tmdb_image_configuration().await?))
 }
 
 /// Registers this controller's real routes onto `router`.

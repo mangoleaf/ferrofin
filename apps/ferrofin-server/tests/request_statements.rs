@@ -267,7 +267,7 @@ async fn boot_with_readers(files: &[&str], readers: Option<u32>) -> Harness {
         std::fs::write(path, [0u8; 1024]).expect("movie file");
     }
     std::fs::create_dir_all(&config.data_dir).expect("data dir");
-    let db = Database::connect_tuned(&config.database_url(), readers, None)
+    let db = Database::connect_sized(&config.database_url(), readers)
         .await
         .expect("open db");
     db.run_migrations().await.expect("migrations");

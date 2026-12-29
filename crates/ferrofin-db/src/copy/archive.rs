@@ -159,8 +159,7 @@ pub async fn restore(
     conn.close().await?;
     judge(&records, build).map_err(refused)?;
     // What a start on SQLite does with the file.
-    let db =
-        Database::connect_tuned(&format!("sqlite://{}", file.display()), Some(1), None).await?;
+    let db = Database::connect_sized(&format!("sqlite://{}", file.display()), Some(1)).await?;
     let migrated = db.run_migrations().await;
     db.close().await;
     migrated?;

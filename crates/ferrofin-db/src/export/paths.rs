@@ -239,12 +239,12 @@ fn moves(stored: &[String], dirs: &SourceDirs, layout: &Layout) -> Vec<(String, 
     program_data.extend(spellings(&dirs.program_data));
     let mut moves = Vec::new();
     for from in &program_data {
-        moves.push((format!("{from}/{CONFIG}"), layout.config.to_owned()));
+        moves.push((format!("{from}/{CONFIG}"), layout.config.clone()));
         moves.push((format!("{from}/{METADATA}"), metadata.clone()));
-        moves.push((from.clone(), layout.program_data.to_owned()));
+        moves.push((from.clone(), layout.program_data.clone()));
     }
     for from in spellings(&dirs.config) {
-        moves.push((from, layout.config.to_owned()));
+        moves.push((from, layout.config.clone()));
     }
     for from in spellings(&dirs.metadata) {
         moves.push((from, metadata.clone()));
@@ -381,7 +381,7 @@ mod tests {
     use sqlx::sqlite::SqliteConnectOptions;
 
     use super::{moved, moved_json, moves, program_data_of, rewrite};
-    use crate::export::layout::{DEBIAN, DOCKER, SourceDirs};
+    use crate::export::layout::{Layout, SourceDirs};
 
     /// A document's string values under a source directory move, Jellyfin's
     /// escapes past the directory kept; keys, other strings and every other
@@ -391,7 +391,7 @@ mod tests {
         let moves = moves(
             &["/data".to_owned()],
             &SourceDirs::new(Path::new("/srv/x")),
-            &DOCKER,
+            &Layout::docker(),
         );
         let json = concat!(
             r#"{"PhysicalLocationsList":["/data/root/default/Caf\u00E9 \u0026 Bar","/media/movies"],"#,
@@ -453,7 +453,7 @@ mod tests {
             metadata: "/data/meta".into(),
             ..SourceDirs::new(Path::new("/data"))
         };
-        let moves = moves(&["/old".to_owned()], &dirs, &DOCKER);
+        let moves = moves(&["/old".to_owned()], &dirs, &Layout::docker());
         for (path, to) in [
             (
                 "/data/root/default/Movies",
@@ -491,7 +491,7 @@ mod tests {
             config: "/etc/ferrofin".into(),
             ..SourceDirs::new(Path::new("/data"))
         };
-        let moves = moves(&[], &dirs, &DEBIAN);
+        let moves = moves(&[], &dirs, &Layout::debian());
         for (from, to) in [
             ("/etc/ferrofin", "/etc/jellyfin"),
             ("/data/config", "/etc/jellyfin"),
@@ -558,7 +558,7 @@ mod tests {
         }
         let dirs = SourceDirs::new(Path::new("/srv/export-from"));
 
-        let rewrite = rewrite(&mut conn, &dirs, &DOCKER).await.unwrap();
+        let rewrite = rewrite(&mut conn, &dirs, &Layout::docker()).await.unwrap();
 
         assert_eq!(rewrite.stored, ["/data", "/moved"]);
         assert_eq!(rewrite.ran_at.as_deref(), Some("/data"));
@@ -639,9 +639,13 @@ mod tests {
             sqlx::query(statement).execute(&mut conn).await.unwrap();
         }
 
-        let rewrite = rewrite(&mut conn, &SourceDirs::new(Path::new("/data")), &DOCKER)
-            .await
-            .unwrap();
+        let rewrite = rewrite(
+            &mut conn,
+            &SourceDirs::new(Path::new("/data")),
+            &Layout::docker(),
+        )
+        .await
+        .unwrap();
 
         // The root's path, and nine paths in five documents, three of them
         // spelling their directory with escapes (one only so: the pre-filter
@@ -686,9 +690,13 @@ mod tests {
             sqlx::query(statement).execute(&mut conn).await.unwrap();
         }
 
-        let rewrite = rewrite(&mut conn, &SourceDirs::new(Path::new("/config")), &DOCKER)
-            .await
-            .unwrap();
+        let rewrite = rewrite(
+            &mut conn,
+            &SourceDirs::new(Path::new("/config")),
+            &Layout::docker(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(rewrite.stored, ["/config"]);
         assert_eq!(rewrite.rewritten, 0);

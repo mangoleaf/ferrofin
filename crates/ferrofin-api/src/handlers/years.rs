@@ -12,18 +12,19 @@
 //! over `DtoService::get_base_item_dtos`); `GET /Years/{year}` projects its
 //! year with `DtoService::get_base_item_dto`, as upstream's `GetYear` does.
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::routing::get;
 use axum::{Json, Router};
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::dto::BaseItemDto;
 use ferrofin_model::querying::QueryResult;
+use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::options::DtoOptions;
 use uuid::Uuid;
 
 use crate::auth::RequireAuth;
-use crate::error::ApiError;
-use crate::extract::Query;
+use crate::error::{ApiError, ProblemStatus};
+use crate::extract::{Path, Query};
 use crate::handlers::by_name::{additional_dto_options, project_item_rows, resolve_parent};
 use crate::handlers::items::resolve_user_or_api_key;
 use crate::handlers::query_parse::{parse_csv_enums_lenient, parse_order_by};
@@ -254,15 +255,16 @@ async fn get_year(
     let year: i32 = crate::query::bind_route_number(&year, "year")?;
     let user = resolve_user_or_api_key(&state, &auth, query.user_id).await?;
     if year <= 0 {
-        return Err(ApiError::BadRequest(format!(
+        return Err(ServiceError::invalid_input(format!(
             "years less than or equal to 0 are invalid: {year}"
-        )));
+        ))
+        .into());
     }
     let item = state
         .library
         .get_named_item(BaseItemKind::Year, &year.to_string())
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("year {year}")))?;
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
     let options = DtoOptions::default();
     let dto = state
         .dto

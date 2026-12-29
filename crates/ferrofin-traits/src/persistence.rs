@@ -1097,6 +1097,44 @@ pub trait ItemPersistenceService: Send + Sync {
         Ok(())
     }
 
+    /// The entries of `playlist`'s file that named no stored item when it was
+    /// read (gl-2290), in order, each with the number of members in front of
+    /// it.
+    ///
+    /// The default is empty (for stub/fake services).
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Backend`] on a storage failure.
+    async fn missing_playlist_entries(
+        &self,
+        playlist: Uuid,
+    ) -> Result<Vec<(usize, PlaylistMember)>, ServiceError> {
+        let _ = playlist;
+        Ok(Vec::new())
+    }
+
+    /// Makes members of the
+    /// [`missing_playlist_entries`](Self::missing_playlist_entries) that name
+    /// a stored item by now, each in its place: those among `found`, an entry
+    /// beside the path to look it up by. Returns whether the playlist got any;
+    /// it is then saved as of `saved`, unless it was saved since.
+    ///
+    /// The default is a no-op (for stub/fake services).
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Backend`] on a storage failure.
+    async fn add_missing_playlist_entries(
+        &self,
+        playlist: Uuid,
+        found: &[(PlaylistMember, Option<String>)],
+        saved: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, ServiceError> {
+        let _ = (playlist, found, saved);
+        Ok(false)
+    }
+
     /// `playlist`'s owner and shares from its permission rows, the source of
     /// truth once it has a `FerrofinPlaylists` row; `None` without one, when
     /// its `Data` is the only record.
@@ -2134,6 +2172,63 @@ pub trait ItemPersistenceService: Send + Sync {
         Ok(())
     }
 
+    /// Records that the `playlist.xml` or `collection.xml` of the playlist or
+    /// box set `item_id` is older than the database, for a change that is
+    /// stored in more than one transaction: call it before the first. A change
+    /// stored in one records it there. An item with no row is not recorded.
+    ///
+    /// The default records nothing (for stub/fake services).
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Backend`] on a storage failure.
+    async fn mark_container_file_stale(&self, item_id: Uuid) -> Result<(), ServiceError> {
+        let _ = item_id;
+        Ok(())
+    }
+
+    /// The last change of the playlist or box set `item_id` that its file does
+    /// not hold yet, as an id to clear it by. `None`: no such change is
+    /// recorded, so the file may be read.
+    ///
+    /// The default knows of none (for stub/fake services).
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Backend`] on a storage failure.
+    async fn stale_container_file(&self, item_id: Uuid) -> Result<Option<String>, ServiceError> {
+        let _ = item_id;
+        Ok(None)
+    }
+
+    /// Every playlist and box set with a [`stale_container_file`](Self::stale_container_file).
+    ///
+    /// The default knows of none (for stub/fake services).
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Backend`] on a storage failure.
+    async fn stale_container_files(&self) -> Result<Vec<Uuid>, ServiceError> {
+        Ok(Vec::new())
+    }
+
+    /// Clears `item_id`'s record, as long as `change` is still the last one:
+    /// a change made while the file was being written keeps its own.
+    ///
+    /// The default writes nothing (for stub/fake services).
+    ///
+    /// # Errors
+    ///
+    /// [`ServiceError::Backend`] on a storage failure.
+    async fn clear_stale_container_file(
+        &self,
+        item_id: Uuid,
+        change: &str,
+    ) -> Result<(), ServiceError> {
+        let _ = (item_id, change);
+        Ok(())
+    }
+
     /// `item_id`'s stored `PresentationUniqueKey`, read as that one column so
     /// a row the decoder rejects still answers. `None` for no row or no key.
     ///
@@ -2869,7 +2964,8 @@ pub struct ScannedPlaylist {
     /// The members its local reader returned, in order — `None` when no
     /// reader ran or none had anything to say (`HasMetadata` false), which
     /// leaves the stored members alone. Entries that resolve to no stored
-    /// item are dropped.
+    /// item are kept apart
+    /// ([`ItemPersistenceService::missing_playlist_entries`]).
     pub members: Option<Vec<PlaylistMember>>,
     /// Whether `members` are a playlist file's entries
     /// (`PlaylistItemsProvider`), which count only when one of them names a
@@ -2907,6 +3003,10 @@ pub struct PlaylistMember {
     pub item_id: Option<Uuid>,
     /// The item's path, resolved as `LibraryManager.FindByPath` does.
     pub path: Option<String>,
+    /// A playlist file's entry that is no file in a library's folders
+    /// (`PlaylistItemsProvider.TryResolvePlaylistItem`): it names no item
+    /// whatever is stored at its path.
+    pub not_found: bool,
 }
 
 /// One stored item to move to a new identity

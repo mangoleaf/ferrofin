@@ -252,8 +252,8 @@ migration lock is a no-op. Only SQLite's own file locks apply. Write for that:
 - **The previous version's queries keep running against your schema.** Prefer additive changes.
   A dropped or renamed column, or a rebuilt table, fails what the old binary still asks for
   until its pod goes.
-- **Keep write transactions short.** The other version waits 30 seconds for the write lock (the
-  busy timeout), then its request fails.
+- **Keep write transactions short.** The other version waits for the write lock through its busy
+  timeout (30 seconds, unless the operator set `db_busy_timeout_secs`), then its request fails.
 - **Every write transaction takes the lock first** (`db.writer().begin_write()`; a test refuses
   `begin()` on the writer). A deferred one that reads before it writes fails at once with
   `SQLITE_BUSY_SNAPSHOT` if the previous version commits in between, whatever the busy timeout, and

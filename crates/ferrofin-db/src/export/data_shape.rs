@@ -911,7 +911,7 @@ mod tests {
     use sqlx::{Connection as _, SqliteConnection};
 
     use super::{Json, date_time, dotnet_double, rewrite};
-    use crate::export::DOCKER;
+    use crate::export::Layout;
 
     const MOVIE: &str = "MediaBrowser.Controller.Entities.Movies.Movie";
 
@@ -1131,7 +1131,7 @@ mod tests {
         ])
         .await;
 
-        assert_eq!(rewrite(&mut conn, &DOCKER).await.unwrap(), 0);
+        assert_eq!(rewrite(&mut conn, &Layout::docker()).await.unwrap(), 0);
         for (id, .., blob) in rows {
             assert_eq!(data(&mut conn, id).await.as_deref(), Some(blob), "{id}");
         }
@@ -1164,7 +1164,7 @@ mod tests {
              Some(r#"{"AdditionalParts":[],"LocalAlternateVersions":[],"LinkedAlternateVersions":[],"Timestamp":"Valid","SubtitleFiles":[],"AudioFiles":[],"HasSubtitles":false,"IsPlaceHolder":false,"DefaultVideoStreamIndex":0,"VideoType":"VideoFile","Size":61440,"Container":"ts","IsHD":false,"IsShortcut":false,"Width":320,"Height":240,"DateLastSaved":"2026-11-27T14:48:01.903005Z","RemoteTrailers":[]}"#.to_owned())),
             ("A11", MOVIE, Some(r#"{"Container":"mkv","Timestamp":null,"VideoType":"VideoFile"}"#), Some(61963), 320, 180, None,
              Some(format!(r#"{{"AdditionalParts":[],"LocalAlternateVersions":[],"LinkedAlternateVersions":[],"SubtitleFiles":[],"AudioFiles":[],"HasSubtitles":false,"IsPlaceHolder":false,"VideoType":"VideoFile",{video_tail}}}"#))),
-            ("A3", "MediaBrowser.Controller.Playlists.Playlist", Some(r#"{"OpenAccess":false,"OwnerUserId":"747E95ED-3A7B-47BC-8135-E597606D4F73","PlaylistMediaType":"Video","Shares":[{"CanEdit":true,"UserId":"24b5faf9115c4796be5345382afae25f"}]}"#), None, 0, 0, None,
+            ("A3", "MediaBrowser.Controller.Playlists.Playlist", Some(r#"{"FerrofinMissingEntries":[{"After":0,"Path":"/media/gone.flac"}],"OpenAccess":false,"OwnerUserId":"747E95ED-3A7B-47BC-8135-E597606D4F73","PlaylistMediaType":"Video","Shares":[{"CanEdit":true,"UserId":"24b5faf9115c4796be5345382afae25f"}]}"#), None, 0, 0, None,
              Some(format!(r#"{{"OwnerUserId":"747e95ed3a7b47bc8135e597606d4f73","OpenAccess":false,"Shares":[{{"UserId":"24b5faf9115c4796be5345382afae25f","CanEdit":true}}],"PlaylistMediaType":"Video","IsRoot":false,{tail}}}"#))),
             ("A4", "MediaBrowser.Controller.Entities.Movies.BoxSet", Some(r#"{"LibraryFolderIds":["becdaa9a51902a2f8ea07296dcf217e3"]}"#), None, 0, 0, None,
              Some(format!(r#"{{"DisplayOrder":"PremiereDate","LibraryFolderIds":["becdaa9a51902a2f8ea07296dcf217e3"],"IsRoot":false,{tail}}}"#))),
@@ -1229,11 +1229,11 @@ mod tests {
         ])
         .await;
 
-        assert_eq!(rewrite(&mut conn, &DOCKER).await.unwrap(), 14);
+        assert_eq!(rewrite(&mut conn, &Layout::docker()).await.unwrap(), 14);
         for (id, .., expected) in &cases {
             assert_eq!(data(&mut conn, id).await, *expected, "{id}");
         }
-        assert_eq!(rewrite(&mut conn, &DOCKER).await.unwrap(), 0);
+        assert_eq!(rewrite(&mut conn, &Layout::docker()).await.unwrap(), 0);
     }
 
     /// Rows of odd shapes: `Data` that is not JSON or not an object, which no
@@ -1300,7 +1300,7 @@ mod tests {
             r#"INSERT INTO "LinkedChildren" VALUES ('d4', 0, '476be447-f73a-ab89-ee4e-91d8a6c8cc5c', 3)"#,
         ])
         .await;
-        assert_eq!(rewrite(&mut conn, &DOCKER).await.unwrap(), 6);
+        assert_eq!(rewrite(&mut conn, &Layout::docker()).await.unwrap(), 6);
         for (id, .., expected) in &cases {
             assert_eq!(
                 data(&mut conn, id).await.as_deref(),
@@ -1316,7 +1316,7 @@ mod tests {
             r#"INSERT INTO "BaseItems" VALUES ('E1', 'MediaBrowser.Controller.Entities.Video', NULL, NULL, 0, 0, NULL, NULL)"#,
         ])
         .await;
-        assert_eq!(rewrite(&mut bare, &DOCKER).await.unwrap(), 1);
+        assert_eq!(rewrite(&mut bare, &Layout::docker()).await.unwrap(), 1);
         assert_eq!(
             data(&mut bare, "E1").await.as_deref(),
             Some(format!(r#"{{"AdditionalParts":[],"LocalAlternateVersions":[],"LinkedAlternateVersions":[],"SubtitleFiles":[],"AudioFiles":[],"HasSubtitles":false,"IsPlaceHolder":false,"VideoType":"VideoFile",{tail}}}"#).as_str())
@@ -1327,13 +1327,13 @@ mod tests {
     #[tokio::test]
     async fn a_database_without_the_columns_is_left_alone() {
         let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
-        assert_eq!(rewrite(&mut conn, &DOCKER).await.unwrap(), 0);
+        assert_eq!(rewrite(&mut conn, &Layout::docker()).await.unwrap(), 0);
         run(&mut conn, &[
             r#"CREATE TABLE "BaseItems" ("Type" TEXT, "Path" TEXT, "Data" TEXT)"#,
             r#"INSERT INTO "BaseItems" VALUES ('MediaBrowser.Controller.Entities.Folder', '/x', NULL)"#,
         ])
         .await;
-        assert_eq!(rewrite(&mut conn, &DOCKER).await.unwrap(), 0);
+        assert_eq!(rewrite(&mut conn, &Layout::docker()).await.unwrap(), 0);
     }
 
     #[test]

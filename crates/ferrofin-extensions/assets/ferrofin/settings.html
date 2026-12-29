@@ -1569,10 +1569,10 @@
                         default: {
                             var prefix = 'Could not ' + verb + ' the Ferrofin settings (HTTP ' + failure.status + ')';
                             return failure.json().then(function (body) {
-                                if (!body || !body.error) {
+                                if (!body || typeof body !== 'string') {
                                     return prefix + '.';
                                 }
-                                return verb === 'save' && failure.status < 500 ? body.error : prefix + ': ' + body.error;
+                                return verb === 'save' && failure.status < 500 ? body : prefix + ': ' + body;
                             }, function () {
                                 return prefix + '.';
                             });

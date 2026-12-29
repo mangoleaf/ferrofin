@@ -164,7 +164,47 @@ pub(crate) struct SqliteParts {
     /// Lets [`Database::run_migrations`] snapshot the file before a
     /// table-rebuild migration.
     file_path: Option<std::path::PathBuf>,
+    /// For an in-memory handle, one open connection held for the handle's
+    /// lifetime (`None` when file-backed). The named shared-cache in-memory
+    /// database exists only while a connection to it is open, so this keeps the
+    /// schema alive when a pooled connection is closed and replaced. Never
+    /// queried.
+    _mem_keeper: Option<Arc<tokio::sync::Mutex<sqlx::sqlite::SqliteConnection>>>,
 }
+
+/// What an operator may tune on SQLite, in the units of its settings. PostgreSQL
+/// has neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SqliteTuning {
+    /// The size, in MiB, a longer write-ahead log is cut back to when it starts
+    /// over (`PRAGMA journal_size_limit`). It also roughly bounds the log's
+    /// growth: once a background checkpoint leaves the log past this size, the
+    /// checkpoint task catches up on the writer so the log restarts (gl-2179, see
+    /// `wal_checkpoints`). The log starts over only at a commit that finds all of
+    /// it checkpointed and no longer read, so it can still pass this size while a
+    /// long-lived reader holds the log open, or within one large transaction
+    /// (a scan batch, a migration) that cannot restart mid-way.
+    pub journal_size_limit_mib: u32,
+    /// How many seconds a statement waits for a lock another connection or
+    /// program holds before it fails with `SQLITE_BUSY`.
+    pub busy_timeout_secs: u32,
+}
+
+impl Default for SqliteTuning {
+    /// Jellyfin's `journal_size_limit`, 128 MiB, and 30 seconds (owner decisions,
+    /// gl-297). At 5 seconds a vacuum outlasted the wait and failed every request
+    /// in flight, a playback's among them.
+    fn default() -> Self {
+        Self {
+            journal_size_limit_mib: 128,
+            busy_timeout_secs: 30,
+        }
+    }
+}
+
+/// Per-process counter for the unique in-memory database names
+/// [`Database::connect_in_memory`] builds.
+static IN_MEMORY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// How many prepared statements a connection keeps for the setting `configured`.
 fn statement_cache_capacity(configured: Option<u32>) -> usize {
@@ -224,24 +264,28 @@ impl Database {
     }
 
     /// [`Database::connect_tuned`] with the default statement cache
-    /// ([`DEFAULT_STATEMENT_CACHE_CAPACITY`]).
+    /// ([`DEFAULT_STATEMENT_CACHE_CAPACITY`]) and [`SqliteTuning`].
     ///
     /// # Errors
     /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the URL is invalid or
     /// the pool cannot be opened.
     pub async fn connect_sized(url: &str, pool_size: Option<u32>) -> Result<Self> {
-        Self::connect_tuned(url, pool_size, None).await
+        Self::connect_tuned(url, pool_size, None, SqliteTuning::default()).await
     }
 
-    /// [`Database::connect`] with an explicit pool size and statement cache.
+    /// [`Database::connect`] with an explicit pool size, statement cache and
+    /// [`SqliteTuning`], which every connection gets: a reader, the writer, the
+    /// migrations', the snapshots' and the checkpoints'.
     ///
     /// `pool_size` `Some(n)` pins the pool at exactly `n` connections; `None`
     /// uses the sizing formula (`default_pool_size`). `statement_cache` is
     /// how many prepared statements each connection keeps, reader and writer
     /// pools alike; `None` keeps [`DEFAULT_STATEMENT_CACHE_CAPACITY`]. The
     /// composition root resolves its config layers (`FERROFIN_DB_POOL` /
-    /// `db_pool`, `FERROFIN_DB_STATEMENT_CACHE` / `db_statement_cache`) into
-    /// these parameters — this crate does not read the environment.
+    /// `db_pool`, `FERROFIN_DB_STATEMENT_CACHE` / `db_statement_cache`,
+    /// `FERROFIN_DB_JOURNAL_SIZE_LIMIT_MIB` / `db_journal_size_limit_mib`,
+    /// `FERROFIN_DB_BUSY_TIMEOUT_SECS` / `db_busy_timeout_secs`) into these
+    /// parameters — this crate does not read the environment.
     ///
     /// # Errors
     /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the URL is invalid or
@@ -250,34 +294,37 @@ impl Database {
         url: &str,
         pool_size: Option<u32>,
         statement_cache: Option<u32>,
+        tuning: SqliteTuning,
     ) -> Result<Self> {
-        // Readers keep the full 30s busy timeout: WAL readers normally never
-        // block on the writer, but VACUUM / wal_checkpoint(TRUNCATE) take
+        // Readers wait as long as the writer: WAL readers normally never
+        // block on it, but VACUUM / wal_checkpoint(TRUNCATE) take
         // EXCLUSIVE locks — a 5s reader timeout turned a long vacuum into hard
         // SQLITE_BUSY failures for every in-flight request (a real
         // mid-playback black-screen). The maintenance task now also skips the
         // vacuum during playback; the long timeout is the second seatbelt.
         init_sqlite();
-        let read_options = SqliteConnectOptions::from_str(url)?
+        // Every connection below is opened with these.
+        let options = SqliteConnectOptions::from_str(url)?
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
-            .busy_timeout(std::time::Duration::from_secs(30))
+            .busy_timeout(std::time::Duration::from_secs(
+                tuning.busy_timeout_secs.into(),
+            ))
             .pragma("mmap_size", MMAP_SIZE_BYTES.to_string())
+            .pragma(
+                "journal_size_limit",
+                (u64::from(tuning.journal_size_limit_mib) * 1024 * 1024).to_string(),
+            )
             .foreign_keys(true)
             .statement_cache_capacity(statement_cache_capacity(statement_cache));
         // Linux: a commit no longer makes every other connection unmap the
         // database (`sqlite_mapping`).
         #[cfg(target_os = "linux")]
-        let read_options = match crate::sqlite_mapping::vfs_name() {
-            Some(vfs) => read_options.vfs(vfs),
-            None => read_options,
+        let options = match crate::sqlite_mapping::vfs_name() {
+            Some(vfs) => options.vfs(vfs),
+            None => options,
         };
-        // The writer, the snapshot pool and the migration connection below
-        // inherit the read options, statement cache included.
-        let write_options = read_options
-            .clone()
-            .busy_timeout(std::time::Duration::from_secs(30));
         let file_path = url
             .strip_prefix("sqlite://")
             .or_else(|| url.strip_prefix("sqlite:"))
@@ -304,7 +351,7 @@ impl Database {
         //     [`foreign_key_check`] for why it runs on EVERY boot.
         if let Some(path) = &file_path {
             use sqlx::ConnectOptions;
-            let mut conn = write_options.clone().foreign_keys(false).connect().await?;
+            let mut conn = options.clone().foreign_keys(false).connect().await?;
             crate::normalized_usernames::preflight(&mut conn).await?;
             adopt_jellyfin_database(&mut conn, path).await?;
             let snapshot = backup_before_migrations(&mut conn, path).await?;
@@ -332,7 +379,7 @@ impl Database {
                 discard_snapshot(&snapshot);
             }
         }
-        Self::connect_with(read_options, write_options, pool_size, file_path).await
+        Self::connect_with(options, pool_size, file_path).await
     }
 
     /// Connects to the PostgreSQL database `settings` name, once it is checked
@@ -368,30 +415,60 @@ impl Database {
         }
     }
 
-    /// Opens a pool against a fresh, private in-memory SQLite database.
+    /// Opens a pool against a fresh, isolated in-memory SQLite database, kept
+    /// alive for the handle's lifetime. Intended for tests.
+    ///
+    /// The database is a uniquely-named shared-cache in-memory database, which
+    /// exists only while a connection to it is open. One connection is held
+    /// open for the handle's lifetime (the keeper), so the schema survives when
+    /// a pooled connection is closed and replaced: the replacement would
+    /// otherwise open a fresh, empty database.
     ///
     /// One connection serves as reader and writer, so an open transaction makes
-    /// every other statement wait for it. Intended for tests.
+    /// every other statement wait for it.
     ///
     /// # Errors
-    /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if the pool cannot be
-    /// opened.
+    /// Returns [`DbError::Sqlx`](crate::DbError::Sqlx) if a connection or the
+    /// pool cannot be opened.
     pub async fn connect_in_memory() -> Result<Self> {
-        // Same process-wide setup as the file-backed path: without it this
-        // pool's connection would have no `ferrofin_random()` and every
-        // random-ordered query would fail with "no such function".
+        use sqlx::ConnectOptions;
+        // Same process-wide setup as the file-backed path: without it a
+        // connection would have no `ferrofin_random()` and every random-ordered
+        // query would fail with "no such function".
         init_sqlite();
-        let options = SqliteConnectOptions::from_str("sqlite::memory:")?
-            .foreign_keys(true)
-            .statement_cache_capacity(DEFAULT_STATEMENT_CACHE_CAPACITY);
+        // An explicit, uniquely-named shared-cache URI (rather than
+        // `sqlite::memory:`, whose name sqlx randomises per parsed options) so
+        // the same name can be re-parsed for each connection instead of holding
+        // one shared options, or the keeper connection, across the pool's
+        // `connect_with` await. That keeps this future about as small as it was
+        // before the keeper existed — otherwise `clippy::large_futures` fires in
+        // callers that `.await` it.
+        let id = IN_MEMORY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let uri = format!("file:ferrofin-mem-{id}?mode=memory&cache=shared");
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
-            // The connection is the database: a caller dropped mid-ping, or an age limit, ends it.
+            // As on the reader and writer pools, no ping before an acquire: a caller
+            // dropped during it closes the connection. Unlike theirs, no idle or age
+            // limit closes it either.
             .test_before_acquire(false)
             .idle_timeout(None)
             .max_lifetime(None)
-            .connect_with(options)
+            .connect_with(
+                SqliteConnectOptions::from_str(&uri)?
+                    .foreign_keys(true)
+                    .statement_cache_capacity(DEFAULT_STATEMENT_CACHE_CAPACITY),
+            )
             .await?;
+        // The keeper is never queried; opened last, it only holds the
+        // shared-cache database open so a replacement pool connection still
+        // finds the schema.
+        let keeper = SqliteConnectOptions::from_str(&uri)?
+            .foreign_keys(true)
+            .statement_cache_capacity(DEFAULT_STATEMENT_CACHE_CAPACITY)
+            .connect()
+            .await?;
+        // Reader and writer are the SAME 1-connection pool; the shared cache
+        // keeps the keeper and any replacement connection on one database.
         // An in-memory database has no WAL, so nothing checkpoints on it.
         Ok(Self {
             pool: Pool::Sqlite(pool.clone()),
@@ -401,6 +478,7 @@ impl Database {
                 checkpointer: pool,
                 checkpoints: Arc::default(),
                 file_path: None,
+                _mem_keeper: Some(Arc::new(tokio::sync::Mutex::new(keeper))),
             }),
             maintenance: Arc::default(),
             rows: Arc::new(crate::row_cache::RowCache::new()),
@@ -418,18 +496,17 @@ impl Database {
     /// its own dedicated OS thread (libsqlite3 is synchronous C), so the
     /// reader pool size is the concurrent-read thread count.
     async fn connect_with(
-        read_options: SqliteConnectOptions,
-        write_options: SqliteConnectOptions,
+        options: SqliteConnectOptions,
         pool_size: Option<u32>,
         file_path: Option<std::path::PathBuf>,
     ) -> Result<Self> {
         let max_connections = pool_size.unwrap_or_else(default_pool_size);
         let snapshotter = SqlitePoolOptions::new()
             .max_connections(1)
-            .connect_lazy_with(read_options.clone());
+            .connect_lazy_with(options.clone());
         let checkpointer = SqlitePoolOptions::new()
             .max_connections(1)
-            .connect_lazy_with(read_options.clone());
+            .connect_lazy_with(options.clone());
         let checkpoints = Arc::new(crate::wal_checkpoints::WalCheckpoints::default());
         let pool = SqlitePoolOptions::new()
             .max_connections(max_connections)
@@ -438,14 +515,18 @@ impl Database {
             // ping only costs every statement a round trip to that thread. The
             // pool still pings a connection when it comes back.
             .test_before_acquire(false)
-            .connect_with(read_options)
+            .connect_with(options.clone())
             .await?;
         let writer_holds = Arc::new(crate::writer_holds::WriterHolds::default());
         let writer = writer_pool_options(&checkpoints, &writer_holds)
-            .connect_with(write_options)
+            .connect_with(options)
             .await?;
         tokio::spawn(tracing::Instrument::instrument(
-            crate::wal_checkpoints::run(checkpointer.clone(), Arc::clone(&checkpoints)),
+            crate::wal_checkpoints::run(
+                checkpointer.clone(),
+                writer.clone(),
+                Arc::clone(&checkpoints),
+            ),
             tracing::info_span!(parent: None, "wal_checkpoints"),
         ));
         // Warns once the writer stays out longer than a write waits for it.
@@ -473,6 +554,7 @@ impl Database {
                 checkpointer,
                 checkpoints,
                 file_path,
+                _mem_keeper: None,
             }),
             maintenance: Arc::default(),
             rows: Arc::new(crate::row_cache::RowCache::new()),
@@ -2929,9 +3011,9 @@ pub fn init_sqlite() -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
 
-    /// The pool's one connection is the in-memory database. A caller dropped
-    /// while it acquires that connection, as a cancelled task's is, does not
-    /// take the database with it (gl-2291).
+    /// A caller dropped while it acquires the in-memory pool's one connection,
+    /// as a cancelled task's is, does not cost the pool that connection
+    /// (gl-2291).
     #[tokio::test]
     async fn an_in_memory_database_survives_a_dropped_acquire() {
         let db = Database::connect_in_memory().await.expect("memory");
@@ -3599,6 +3681,45 @@ pub(crate) mod tests {
             "a no-op open must leave the count untouched"
         );
         sqlx::Connection::close(migrated).await.expect("close");
+    }
+
+    /// Every connection gets the SQLite tuning: the log's limit counts on the
+    /// one whose commit starts the log over, which any of them can be, and each
+    /// waits for a lock on its own.
+    #[tokio::test]
+    async fn every_pool_gets_the_sqlite_tuning() {
+        let small = SqliteTuning {
+            journal_size_limit_mib: 16,
+            busy_timeout_secs: 5,
+        };
+        for (tuning, limit, wait) in [
+            (SqliteTuning::default(), 134_217_728, 30_000),
+            (small, 16_777_216, 5_000),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let url = format!("sqlite://{}", dir.path().join("tuned.db").display());
+            let db = Database::connect_tuned(&url, Some(1), None, tuning)
+                .await
+                .expect("connect");
+            let parts = db.backend.sqlite().expect("SQLite");
+            for (name, pool) in [
+                ("reader", db.sqlite_pool().expect("SQLite")),
+                ("writer", db.sqlite_writer().expect("SQLite")),
+                ("snapshots", &parts.snapshotter),
+                ("checkpoints", &parts.checkpointer),
+            ] {
+                let in_force: i64 = sqlx::query_scalar("PRAGMA journal_size_limit")
+                    .fetch_one(pool)
+                    .await
+                    .expect("read journal_size_limit");
+                assert_eq!(in_force, limit, "{name}: {tuning:?}");
+                let in_force: i64 = sqlx::query_scalar("PRAGMA busy_timeout")
+                    .fetch_one(pool)
+                    .await
+                    .expect("read busy_timeout");
+                assert_eq!(in_force, wait, "{name}: {tuning:?}");
+            }
+        }
     }
 
     /// The `mmap_size` ceiling must survive database growth without being
@@ -4317,6 +4438,43 @@ pub(crate) mod tests {
             .await
             .expect("count");
         assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn in_memory_schema_survives_a_replaced_connection() {
+        let db = Database::connect_in_memory()
+            .await
+            .expect("in-memory connect");
+        db.run_migrations().await.expect("migrations apply");
+        // Take the pool's only connection out of it and close it fully, so the
+        // next acquire must open a fresh one. `close().await` waits for the
+        // worker to release the SQLite handle, so the database would be gone by
+        // then without the keeper holding the shared cache open; the next query
+        // would see "no such table".
+        {
+            use sqlx::Connection as _;
+            let pool = db.sqlite_pool().expect("SQLite");
+            let conn = pool.acquire().await.expect("acquire");
+            conn.detach().close().await.expect("close");
+        }
+        // A brand-new pooled connection must still find the migrated schema.
+        sql::query(r#"SELECT COUNT(*) FROM "BaseItems""#)
+            .fetch_one(db.pool())
+            .await
+            .expect("BaseItems still exists after the connection was replaced");
+    }
+
+    #[tokio::test]
+    async fn in_memory_handles_are_isolated() {
+        let a = Database::connect_in_memory().await.expect("a connect");
+        let b = Database::connect_in_memory().await.expect("b connect");
+        a.run_migrations().await.expect("a migrations");
+        // b has its own uniquely-named database: a's migrated tables are absent
+        // there, so the two handles never share a shared-cache database.
+        let on_b = sql::query(r#"SELECT 1 FROM "BaseItems""#)
+            .fetch_optional(b.pool())
+            .await;
+        assert!(on_b.is_err(), "handles must not share a database: {on_b:?}");
     }
 
     #[tokio::test]

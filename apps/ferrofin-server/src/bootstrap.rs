@@ -12,8 +12,8 @@ use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::Context as _;
-use ferrofin_db::Database;
 use ferrofin_db::postgres::DEFAULT_PORT;
+use ferrofin_db::{Database, SqliteTuning};
 use ferrofin_mediaencoding::encoder::{
     EncoderValidator, FfmpegVersion, bsf_option_probe, filter_option_probe,
 };
@@ -556,7 +556,11 @@ pub async fn open_database(config: &Config) -> anyhow::Result<Database> {
     let db = match config.database.backend {
         DatabaseBackend::Sqlite => {
             let url = config.database_url();
-            Database::connect_tuned(&url, pool, cache)
+            let tuning = SqliteTuning {
+                journal_size_limit_mib: config.db_journal_size_limit_mib,
+                busy_timeout_secs: config.db_busy_timeout_secs,
+            };
+            Database::connect_tuned(&url, pool, cache, tuning)
                 .await
                 .with_context(|| format!("failed to open database `{url}`"))?
         }

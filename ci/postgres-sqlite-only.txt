@@ -118,6 +118,7 @@ ferrofin-core item_persistence_service::tests::the_library_read_seeks_by_top_par
 ferrofin-core item_persistence_service::tests::the_parent_ancestor_writes_walk_the_chain_once  # query plan
 ferrofin-core item_persistence_service::tests::the_path_scoped_reads_seek_by_path  # query plan
 ferrofin-core item_repository::by_name_count_tests::tagged_series_statement_walks_series_then_their_map_rows  # query plan
+ferrofin-core item_repository::few_items_tests::a_scopes_few_items_are_reached_by_id  # query plan
 ferrofin-core item_repository::folder_sql_order_tests::reading_only_the_ids_keeps_the_full_row_plan  # query plan
 ferrofin-core item_repository::query_filter_facet_tests::genres_and_tags_statement_walks_items_then_map_then_values  # query plan
 ferrofin-core item_repository::tests::an_audio_walk_below_a_descendant_seed_reads_the_set_once  # query plan
@@ -141,6 +142,7 @@ ferrofin-core latest_tv_repository::tests::child_counts_seek_the_parent_id_index
 ferrofin-core latest_tv_repository::tests::latest_tv_statements_seek_the_library  # query plan
 ferrofin-core latest_tv_repository::tests::step_two_tests_played_per_row  # query plan
 ferrofin-core latest_tv_repository::tests::the_newest_series_stream_walks_each_library_by_date  # query plan
+ferrofin-core library_scan::music::tests::the_music_reads_start_from_the_items_own_tracks  # query plan
 ferrofin-core media_segment_repository::tests::per_item_statements_seek_the_item_index  # query plan
 ferrofin-core media_stream_repository::tests::subtitle_probe_uses_the_item_id_index  # query plan
 ferrofin-core people_repository::tests::appears_in_item_is_driven_by_the_items_credits  # query plan
@@ -156,7 +158,7 @@ ferrofin-core similar_items_manager::tests::the_score_filter_query_seeks_its_can
 ferrofin-core translate_query::tests::a_box_set_collapse_builds_every_row_shape  # query plan
 ferrofin-core translate_query::tests::a_keys_page_keeps_the_page_loop  # query plan
 ferrofin-core translate_query::tests::a_locked_filter_seeks_the_partial_index  # query plan
-ferrofin-core translate_query::tests::a_resume_query_by_media_type_starts_from_the_users_progress  # query plan
+ferrofin-core translate_query::tests::a_resume_query_for_leaves_starts_from_the_users_progress  # query plan
 ferrofin-core translate_query::tests::a_resume_query_without_a_media_type_starts_from_the_users_history  # query plan
 ferrofin-core translate_query::tests::a_search_left_with_virtual_items_seeks_them::*  # query plan
 ferrofin-core translate_query::tests::a_search_probes_type_and_library_not_the_virtual_item_index  # query plan
@@ -184,6 +186,7 @@ ferrofin-core::library_scan_versions an_adopted_alternate_takes_its_primarys_rat
 ferrofin-core::library_scan_versions an_adopted_group_repaired_at_boot_scans_quietly  # start-up repair; PostgreSQL skips it (gl-641)
 ferrofin-core::library_scan_versions every_split_version_of_a_primary_is_reunited  # start-up repair; PostgreSQL skips it (gl-641)
 ferrofin-core::virtual_seasons an_older_scans_season_with_no_folder_moves_to_jellyfins_id::*  # start-up repair; PostgreSQL skips it (gl-641)
+ferrofin-extensions intro_skipper::tests::the_episodes_below_a_folder_are_reached_by_id  # query plan
 ferrofin-livetv manager::tests::a_restricted_guide_read_probes_the_programme_item_by_key  # query plan
 ferrofin-livetv manager::tests::a_series_fan_out_reads_its_channel_off_the_channel_index  # query plan
 ferrofin-livetv manager::tests::channel_list::a_restricted_lineup_read_probes_the_channel_item_by_key  # query plan

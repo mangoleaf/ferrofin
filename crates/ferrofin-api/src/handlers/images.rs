@@ -49,7 +49,7 @@ use std::borrow::Cow;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Path, Request, State};
+use axum::extract::{Request, State};
 use axum::handler::Handler;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -59,6 +59,7 @@ use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::drawing::ImageFormat;
 use ferrofin_model::dto::ImageInfo;
 use ferrofin_model::entities::ImageType;
+use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::options::{
     ImageProcessingOptions, ItemImageInfo, ItemImagesToServe, live_tv_image_is_internal,
 };
@@ -67,20 +68,24 @@ use tower_http::services::ServeFile;
 use uuid::Uuid;
 
 use crate::auth::{AuthenticatedIdentity, RequireAdmin, RequireAuth};
-use crate::error::ApiError;
-use crate::extract::{DotnetGuid, Query, RequiredRouteString, RouteParameter, upload_body_limit};
+use crate::error::{ApiError, ProblemStatus};
+use crate::extract::{
+    DotnetGuid, Path, ProblemDetails, Query, RequiredRouteString, RouteParameter, TextBody,
+    upload_body_limit,
+};
 use crate::handlers::image_upload::{decode_base64, try_get_image_extension_from_content_type};
 use crate::handlers::items::resolve_user;
 use crate::handlers::run_detached;
 use crate::handlers::users::UserIdQuery;
+use crate::query::{invalid_value, undefined_value};
 use crate::state::AppState;
 
 /// Binds a `{imageType}` path segment: `[FromRoute, Required] ImageType`, which
 /// MVC hands to `EnumTypeModelBinder` as it does the route `{format}`
 /// ([`parse_image_format`]). A member name in any case, a defined number
 /// (`0` is `Primary`) or a comma list (ORed: `Primary,Art` is `Art`) binds;
-/// an unparseable value or one no member has is a `400`.
-fn parse_image_type(raw: &str) -> Result<ImageType, ApiError> {
+/// an unparseable value or one no member has is the binder's `400`.
+fn parse_image_type(raw: &str) -> Result<ImageType, ProblemDetails> {
     use ferrofin_model::json::enums::JsonEnum as _;
     let member = |name: &str| {
         ImageType::members()
@@ -89,9 +94,8 @@ fn parse_image_type(raw: &str) -> Result<ImageType, ApiError> {
             .map(|&(_, value)| value)
     };
     match dotnet_enum_parse(raw, member).map(ImageType::from_json_value) {
-        Some(ImageType::Unrecognized(_)) | None => {
-            Err(ApiError::BadRequest(format!("unknown image type {raw}")))
-        }
+        Some(ImageType::Unrecognized(_)) => Err(undefined_value("imageType", raw)),
+        None => Err(invalid_value("imageType", raw)),
         Some(image_type) => Ok(image_type),
     }
 }
@@ -192,15 +196,13 @@ impl ImageQuery {
     /// The indexed routes never read it, as their actions do not bind it.
     /// It binds as the query binder binds an `int?` (blank is absent, hex
     /// forms are read), only later.
-    fn query_image_index(&self) -> Result<i32, ApiError> {
+    fn query_image_index(&self) -> Result<i32, ProblemDetails> {
         let Some(raw) = self.image_index.as_deref() else {
             return Ok(0);
         };
         <Option<i32> as serde::Deserialize>::deserialize(crate::query::value::Value::nullable(raw))
             .map(|index| index.unwrap_or(0))
-            .map_err(|_| {
-                ApiError::BadRequest(format!("The value '{raw}' is not valid for imageIndex."))
-            })
+            .map_err(|_| invalid_value("imageIndex", raw))
     }
 
     /// The splashscreen's query: [`tagged`](Self::tagged), without the DLNA
@@ -380,15 +382,15 @@ fn image_format_member(name: &str) -> Option<ImageFormat> {
 /// which MVC hands to `EnumTypeModelBinder` with
 /// `SuppressBindingUndefinedValueToEnumType` left at its default — so an
 /// undefined value is a model-binding error just like an unparseable one.
-/// `None` here means the caller must answer `400`.
 ///
 /// Measured on 10.11.8: `jpeg`, `bogus`, `-1`, `6` and a value that overflows
 /// `Int32` are all `400` (`{"errors":{"format":["The value '-1' is invalid."]}}`),
 /// while `jpg`, `JPG`, `5` and `Jpg,Png` bind.
-fn parse_image_format(format: &str) -> Option<ImageFormat> {
+fn parse_image_format(format: &str) -> Result<ImageFormat, ProblemDetails> {
     match bind_image_format(format) {
-        ImageFormatBinding::Defined(f) => Some(f),
-        ImageFormatBinding::Undefined | ImageFormatBinding::Unparseable => None,
+        ImageFormatBinding::Defined(f) => Ok(f),
+        ImageFormatBinding::Undefined => Err(undefined_value("format", format)),
+        ImageFormatBinding::Unparseable => Err(invalid_value("format", format)),
     }
 }
 
@@ -408,18 +410,15 @@ fn parse_image_format(format: &str) -> Option<ImageFormat> {
 ///
 /// # Errors
 ///
-/// [`ApiError::BadRequest`] for an undefined enum value, mirroring that throw.
-/// (Jellyfin's body there is `text/plain` "Error processing request." from its
-/// exception middleware; Ferrofin's error bodies are uniformly JSON, which is a
-/// server-wide shape difference rather than an image-contract one.)
-fn bind_query_image_format(format: Option<&str>) -> Result<Option<ImageFormat>, ApiError> {
+/// [`ServiceError::InvalidInput`] for an undefined enum value, mirroring that throw.
+fn bind_query_image_format(format: Option<&str>) -> Result<Option<ImageFormat>, ServiceError> {
     let Some(raw) = format else {
         return Ok(None);
     };
     match bind_image_format(raw) {
         ImageFormatBinding::Defined(f) => Ok(Some(f)),
         ImageFormatBinding::Unparseable => Ok(None),
-        ImageFormatBinding::Undefined => Err(ApiError::BadRequest(format!(
+        ImageFormatBinding::Undefined => Err(ServiceError::invalid_input(format!(
             "The value of argument 'format' ({raw}) is invalid for Enum type 'ImageFormat'."
         ))),
     }
@@ -469,7 +468,7 @@ async fn local_image<'a>(
         .cached_remote_image(&image.path)
         .await
         .map_err(|err| {
-            ApiError::NotFound(format!(
+            ServiceError::not_found(format!(
                 "remote image {:?} is unavailable: {err}",
                 image.image_type
             ))
@@ -504,10 +503,9 @@ pub(crate) async fn serve_image_file(
     request: Request,
 ) -> Result<Response, ApiError> {
     if image.path.is_empty() {
-        return Err(ApiError::NotFound(format!(
-            "no file for image {:?}",
-            image.image_type
-        )));
+        return Err(
+            ServiceError::not_found(format!("no file for image {:?}", image.image_type)).into(),
+        );
     }
     let local = local_image(state, image).await?;
     let image: &ItemImageInfo = &local;
@@ -767,21 +765,6 @@ fn append_image_cache_headers(
     }
 }
 
-/// Whether the caller has already proved the item exists.
-///
-/// The by-name routes resolve the item row before they get here, so they know;
-/// the `/Items/{itemId}/…` routes do not. It decides which `404` an image miss
-/// produces, and — because the item read only happens on that miss — it is what
-/// keeps the hit path down to a single query.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ItemResolved {
-    /// The caller already loaded the item row.
-    Yes,
-    /// The item is only an id so far; an image miss must tell "no such item"
-    /// apart from "item has no such image".
-    No,
-}
-
 /// Resolves an item's images, selects the requested one, and serves it.
 ///
 /// The shared body of the item and by-name image routes: `item_id` is the
@@ -789,12 +772,11 @@ enum ItemResolved {
 /// the image, and a missing item image is a `404`.
 ///
 /// User-addressed handlers authorize before calling this helper. Once authorized,
-/// image rows are read first and existence is checked only on a miss for callers
-/// that have not already resolved the item. An image row cannot outlive its item — the
+/// image rows are read first and the item only on a miss, whose `404` names it as
+/// `GetImageInternal`'s does, unless the caller has the row (`item`). An image row cannot outlive its item — the
 /// `BaseItemImageInfos.ItemId` foreign key cascades and the runtime pools run
 /// with `foreign_keys = ON` — so a matched row already proves the item exists,
-/// and the served path pays one query instead of two. Both `404` messages are
-/// unchanged: the item read still happens, just on the miss.
+/// and the served path pays one query instead of two.
 async fn serve_item_image(
     state: &AppState,
     item_id: Uuid,
@@ -802,7 +784,7 @@ async fn serve_item_image(
     index: i32,
     query: &ImageQuery,
     request: Request,
-    resolved: ItemResolved,
+    item: Option<BaseItemEntity>,
 ) -> Result<Response, ApiError> {
     // Chapter thumbnails live on the chapter rows, not in the item's image
     // rows (port of `BaseItem.GetImageInfo(ImageType.Chapter, index)`).
@@ -823,34 +805,37 @@ async fn serve_item_image(
     let image = chapter_image
         .as_ref()
         .or_else(|| select_image(&images, image_type, index));
-    let Some(image) = image else {
-        if resolved == ItemResolved::No && !state.library.item_exists(item_id).await? {
-            return Err(ApiError::NotFound(format!("item {item_id}")));
-        }
-        return Err(ApiError::NotFound(format!(
-            "item {item_id} has no {image_type:?} image at {index}"
-        )));
-    };
-    if live_tv && !live_tv_image_is_servable(state, image).await {
-        return Err(ApiError::NotFound(format!(
-            "item {item_id} has no {image_type:?} image at {index}"
-        )));
+    if let Some(image) = image
+        && (!live_tv || live_tv_image_is_servable(state, image).await)
+    {
+        return serve_image_file(state, item_id, image, index, auto_orient, query, request).await;
     }
-    serve_image_file(state, item_id, image, index, auto_orient, query, request).await
+    let item = match item {
+        Some(item) => item,
+        None => state
+            .library
+            .get_item_by_id(item_id)
+            .await?
+            .ok_or(ApiError::Problem(ProblemStatus::NotFound))?,
+    };
+    Err(ApiError::NotFound(format!(
+        "{} does not have an image of type {image_type:?}",
+        item.name.unwrap_or_default()
+    )))
 }
 
 /// Resolve authenticated item access even on image-cache hits. Anonymous
 /// image requests retain the existing public lookup and authentication policy.
+/// A nil id is `GetItemById`'s throw for either. Returns the row it read.
 async fn authorize_image_item(
     state: &AppState,
     id: Uuid,
     auth: Result<AuthenticatedIdentity, ApiError>,
-) -> Result<ItemResolved, ApiError> {
-    if let Some(user) = auth.ok().and_then(|auth| auth.0.user) {
-        require_item(state, id, Some(&user)).await?;
-        Ok(ItemResolved::Yes)
-    } else {
-        Ok(ItemResolved::No)
+) -> Result<Option<BaseItemEntity>, ApiError> {
+    super::user_library::reject_nil_item_id(id)?;
+    match auth.ok().and_then(|auth| auth.0.user) {
+        Some(user) => require_item(state, id, Some(&user)).await.map(Some),
+        None => Ok(None),
     }
 }
 
@@ -879,11 +864,8 @@ async fn get_item_image(
 ) -> Result<Response, ApiError> {
     let image_type = parse_image_type(&image_type)?;
     let index = query.query_image_index()?;
-    let resolved = authorize_image_item(&state, item_id, auth).await?;
-    serve_item_image(
-        &state, item_id, image_type, index, &query, request, resolved,
-    )
-    .await
+    let item = authorize_image_item(&state, item_id, auth).await?;
+    serve_item_image(&state, item_id, image_type, index, &query, request, item).await
 }
 
 /// `GET`/`HEAD /Items/{itemId}/Images/{imageType}/{imageIndex}` — indexed variant.
@@ -913,7 +895,7 @@ async fn get_item_image_by_index(
 ) -> Result<Response, ApiError> {
     let image_index: i32 = crate::query::bind_route_number(&image_index, "imageIndex")?;
     let image_type = parse_image_type(&image_type)?;
-    let resolved = authorize_image_item(&state, item_id, auth).await?;
+    let item = authorize_image_item(&state, item_id, auth).await?;
     serve_item_image(
         &state,
         item_id,
@@ -921,7 +903,7 @@ async fn get_item_image_by_index(
         image_index,
         &query,
         request,
-        resolved,
+        item,
     )
     .await
 }
@@ -982,8 +964,7 @@ async fn get_item_image_parametrized(
 ) -> Result<Response, ApiError> {
     let image_type = parse_image_type(&image_type)?;
     let image_index: i32 = crate::query::bind_route_number(&image_index, "imageIndex")?;
-    let format = parse_image_format(&format)
-        .ok_or_else(|| ApiError::BadRequest(format!("The value '{format}' is not valid.")))?;
+    let format = parse_image_format(&format)?;
     let max_width: i32 = crate::query::bind_route_number(&max_width, "maxWidth")?;
     let max_height: i32 = crate::query::bind_route_number(&max_height, "maxHeight")?;
     // Bound and validated for parity with the C# route parameters; see the
@@ -1005,7 +986,7 @@ async fn get_item_image_parametrized(
         foreground_layer: transforms.foreground_layer,
         ..ImageQuery::default()
     };
-    let resolved = authorize_image_item(&state, item_id, auth).await?;
+    let item = authorize_image_item(&state, item_id, auth).await?;
     serve_item_image(
         &state,
         item_id,
@@ -1013,7 +994,7 @@ async fn get_item_image_parametrized(
         image_index,
         &query,
         request,
-        resolved,
+        item,
     )
     .await
 }
@@ -1072,7 +1053,7 @@ async fn get_item_image_infos(
         .library
         .get_item_by_id_for_user(item_id, auth.user.as_deref())
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("item {item_id}")))?;
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
     let mut images = state.library.get_item_images(item_id).await?;
     // `UpdateImagesAsync` (not forced) first, unless there is nothing to list.
     // The list keeps the rows read before it, each as measured, so a row whose
@@ -1231,9 +1212,9 @@ async fn serve_named_image(
         .library
         .get_named_item(kind, name)
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("{kind:?} {name}")))?;
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
     let item_id = Uuid::parse_str(&item.id)
-        .map_err(|e| ApiError::NotFound(format!("bad by-name id: {e}")))?;
+        .map_err(|e| ServiceError::backend(format!("bad by-name id: {e}")))?;
     serve_item_image(
         state,
         item_id,
@@ -1241,7 +1222,7 @@ async fn serve_named_image(
         index,
         query,
         request,
-        ItemResolved::Yes,
+        Some(item),
     )
     .await
 }
@@ -1462,12 +1443,12 @@ async fn get_user_image(
         .users
         .get_user_by_id(user_id)
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("user {user_id}")))?;
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
     let image = state
         .users
         .get_profile_image(user_id)
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("user {user_id} has no profile image")))?;
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))?;
     let query = ImageQuery::tagged(query.tag, query.format);
     serve_image_file(&state, user_id, &image, 0, false, &query, request).await
 }
@@ -1499,21 +1480,32 @@ async fn post_user_image(
     RequireAuth(auth): RequireAuth,
     Query(query): Query<UserIdQuery>,
     headers: axum::http::HeaderMap,
-    body: String,
+    TextBody(body): TextBody,
 ) -> Result<StatusCode, ApiError> {
     let user = resolve_user(&state, &auth, query.user_id).await?;
-    super::users::assert_can_update_user(&state, &auth, &user).await?;
+    super::users::assert_can_update_user(
+        &state,
+        &auth,
+        &user,
+        "User is not allowed to update the image.",
+    )
+    .await?;
     let content_type = headers
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok());
     let image = try_get_image_extension_from_content_type(content_type)
         .ok_or_else(|| ApiError::BadRequest("Incorrect ContentType.".to_owned()))?;
     let bytes = decode_base64(body.trim())
-        .ok_or_else(|| ApiError::BadRequest("image data is not valid base64".to_owned()))?;
+        .ok_or_else(|| ServiceError::invalid_input("image data is not valid base64"))?;
     state
         .users
         .save_profile_image(&user, &bytes, &image.mime_type, image.extension)
-        .await?;
+        .await
+        .map_err(|error| match error {
+            // `BadRequest("Invalid user.")`: a name that leaves the directory.
+            ServiceError::InvalidInput(reason) => ApiError::BadRequest(reason),
+            error => error.into(),
+        })?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1542,7 +1534,13 @@ async fn delete_user_image(
     Query(query): Query<UserIdQuery>,
 ) -> Result<axum::http::StatusCode, ApiError> {
     let user = resolve_user(&state, &auth, query.user_id).await?;
-    super::users::assert_can_update_user(&state, &auth, &user).await?;
+    super::users::assert_can_update_user(
+        &state,
+        &auth,
+        &user,
+        "User is not allowed to delete the image.",
+    )
+    .await?;
     state.users.clear_profile_image(&user).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
@@ -1591,7 +1589,7 @@ async fn post_user_image_legacy(
     auth: RequireAuth,
     Path((DotnetGuid(user_id), image_type)): Path<(DotnetGuid, String)>,
     headers: axum::http::HeaderMap,
-    body: String,
+    body: TextBody,
 ) -> Result<StatusCode, ApiError> {
     // `[FromRoute, Required] ImageType`: bound (400 when invalid), then ignored.
     parse_image_type(&image_type)?;
@@ -1629,7 +1627,7 @@ async fn post_user_image_by_index_legacy(
     auth: RequireAuth,
     Path((DotnetGuid(user_id), image_type, image_index)): Path<(DotnetGuid, String, String)>,
     headers: axum::http::HeaderMap,
-    body: String,
+    body: TextBody,
 ) -> Result<StatusCode, ApiError> {
     let _image_index: i32 = crate::query::bind_route_number(&image_index, "index")?;
     // `[FromRoute, Required] ImageType`: bound (400 when invalid), then ignored.
@@ -1682,7 +1680,7 @@ async fn save_item_image(
     let image = try_get_image_extension_from_content_type(content_type)
         .ok_or_else(|| ApiError::BadRequest("Incorrect ContentType.".to_owned()))?;
     let bytes = decode_base64(body.trim())
-        .ok_or_else(|| ApiError::BadRequest("image data is not valid base64".to_owned()))?;
+        .ok_or_else(|| ServiceError::invalid_input("image data is not valid base64"))?;
     let state = state.clone();
     let saved = run_detached(async move {
         state
@@ -1693,7 +1691,7 @@ async fn save_item_image(
     .await;
     Ok(match saved {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => error.into_exception_response(),
+        Err(error) => error.into_response(),
     })
 }
 
@@ -1722,7 +1720,7 @@ async fn set_item_image(
     RequireAdmin(auth): RequireAdmin,
     Path((DotnetGuid(item_id), image_type)): Path<(DotnetGuid, String)>,
     headers: axum::http::HeaderMap,
-    body: String,
+    TextBody(body): TextBody,
 ) -> Result<Response, ApiError> {
     let image_type = parse_image_type(&image_type)?;
     super::user_library::reject_nil_item_id(item_id)?;
@@ -1758,7 +1756,7 @@ async fn set_item_image_by_index(
     RequireAdmin(auth): RequireAdmin,
     Path((DotnetGuid(item_id), image_type, image_index)): Path<(DotnetGuid, String, String)>,
     headers: axum::http::HeaderMap,
-    body: String,
+    TextBody(body): TextBody,
 ) -> Result<Response, ApiError> {
     let _image_index: i32 = crate::query::bind_route_number(&image_index, "imageIndex")?;
     let image_type = parse_image_type(&image_type)?;
@@ -1849,7 +1847,7 @@ async fn delete_image_answer(
     .await;
     match deleted {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => error.into_exception_response(),
+        Err(error) => error.into_response(),
     }
 }
 
@@ -1920,7 +1918,7 @@ async fn update_item_image_index(
     .await;
     Ok(match swapped {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => error.into_exception_response(),
+        Err(error) => error.into_response(),
     })
 }
 
@@ -1931,13 +1929,12 @@ async fn require_item(
     state: &AppState,
     item_id: Uuid,
     user: Option<&ferrofin_db::entities::users::UserEntity>,
-) -> Result<(), ApiError> {
+) -> Result<BaseItemEntity, ApiError> {
     state
         .library
         .get_item_by_id_for_user(item_id, user)
         .await?
-        .ok_or_else(|| ApiError::NotFound(format!("item {item_id}")))?;
-    Ok(())
+        .ok_or(ApiError::Problem(ProblemStatus::NotFound))
 }
 
 /// Registers this controller's real routes onto `router`.
@@ -2137,6 +2134,7 @@ mod tests {
     /// the exact set 10.11.8 answers `200` for on the positional route.
     #[test]
     fn image_format_binds_member_names_and_defined_ordinals() {
+        let parse_image_format = |format| parse_image_format(format).ok();
         assert_eq!(parse_image_format("jpg"), Some(ImageFormat::Jpg));
         assert_eq!(parse_image_format("JPG"), Some(ImageFormat::Jpg));
         assert_eq!(parse_image_format("Bmp"), Some(ImageFormat::Bmp));
@@ -2236,7 +2234,7 @@ mod tests {
             assert!(
                 matches!(
                     bind_query_image_format(Some(raw)),
-                    Err(ApiError::BadRequest(_))
+                    Err(ServiceError::InvalidInput(_))
                 ),
                 "{raw} should be a 400"
             );

@@ -4,11 +4,11 @@
 //! is. [`render`] writes PostgreSQL's from it, token by token: placeholders,
 //! planner pins, null-safe `IS`, booleans, `LIKE`, `COLLATE NOCASE`, `OR IGNORE`,
 //! `rowid`, `LIMIT -1`, functions, the order of NULLs and of an inserted list,
-//! recursive queries, a column beside a `MIN`, a list of groups and the order of a
-//! joined page. A list becomes one array, so the text can have fewer parameters than
-//! the statement has binds ([`Param`]). The rules are in `render/rules.rs`,
-//! `render/arrays.rs`, `render/update_or_ignore.rs`, `render/recursive.rs` and
-//! `render/pages.rs`, each with the difference it bridges.
+//! recursive queries, a column beside a `MIN`, a list of groups, the ids a user's tags
+//! reach and the order of a joined page. A list becomes one array, so the text can have
+//! fewer parameters than the statement has binds ([`Param`]). The rules are in
+//! `render/rules.rs`, `render/arrays.rs`, `render/update_or_ignore.rs`,
+//! `render/recursive.rs` and `render/pages.rs`, each with the difference it bridges.
 //!
 //! **It fails closed.** A function, a keyword or an operator that no rule knows,
 //! or a form whose meaning a rule cannot keep, is a [`RenderError`]. A form that
@@ -63,7 +63,8 @@ pub fn render(sql: &str) -> Result<String, RenderError> {
 
 /// [`render()`], and what each parameter of the text is made of: nothing when they are
 /// the binds. Without `as_arrays` they always are: that text runs when a list has a value
-/// no array can hold.
+/// no array can hold, and for a statement that says so
+/// ([`QueryBuilder::lists_without_arrays`](super::QueryBuilder::lists_without_arrays)).
 ///
 /// # Errors
 /// As [`render()`], the same for both.
