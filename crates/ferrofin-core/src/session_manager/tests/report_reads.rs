@@ -9,15 +9,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use async_trait::async_trait;
 use ferrofin_db::entities::base_items::{BaseItemEntity, PeopleEntity};
 use ferrofin_model::data::{BaseItemKind, CollectionType};
-use ferrofin_model::dto::ItemCounts;
+use ferrofin_model::dto::{BaseItemDto, ItemCounts};
 use ferrofin_model::entities::MediaStreamType;
 use ferrofin_model::querying::{QueryFiltersLegacy, QueryResult};
-use ferrofin_model::session::PlaybackStopInfo;
+use ferrofin_model::session::{PlaybackProgressInfo, PlaybackStartInfo, PlaybackStopInfo};
 use ferrofin_traits::configuration::ServerConfigurationManager;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::library::{LibraryManager, UserDataManager as _};
 use ferrofin_traits::options::{DeleteOptions, InternalItemsQuery, InternalPeopleQuery};
-use ferrofin_traits::persistence::ItemWithCounts;
+use ferrofin_traits::persistence::{ItemPersistenceService as _, ItemWithCounts};
 use ferrofin_traits::session::SessionManager;
 use rstest::rstest;
 use uuid::Uuid;
@@ -36,6 +36,7 @@ use crate::user_manager::FerrofinUserManager;
 struct CountingLibrary {
     inner: Arc<FerrofinLibraryManager>,
     lookups: AtomicUsize,
+    provider_reads: AtomicUsize,
 }
 
 const UNREACHED: &str = "not reached from a playback report";
@@ -45,6 +46,13 @@ impl LibraryManager for CountingLibrary {
     async fn get_item_by_id(&self, id: Uuid) -> Result<Option<BaseItemEntity>, ServiceError> {
         self.lookups.fetch_add(1, Ordering::SeqCst);
         self.inner.get_item_by_id(id).await
+    }
+    async fn provider_ids_for_items(
+        &self,
+        item_ids: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, Vec<(String, String)>>, ServiceError> {
+        self.provider_reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.provider_ids_for_items(item_ids).await
     }
     async fn query_items(
         &self,
@@ -163,6 +171,7 @@ async fn a_stop_looks_its_item_up_once(#[case] failed: bool) {
     let library = Arc::new(CountingLibrary {
         inner: library_manager(&db),
         lookups: AtomicUsize::new(0),
+        provider_reads: AtomicUsize::new(0),
     });
     let mgr = FerrofinSessionManager::new(
         Arc::new(FerrofinUserManager::new(db.clone())),
@@ -219,4 +228,89 @@ async fn a_stop_looks_its_item_up_once(#[case] failed: bool) {
         .expect("user data")
         .is_some_and(|data| data.played);
     assert_eq!(played, !failed);
+}
+
+/// A progress report carrying its own `Item` still reuses the provider ids
+/// cached when the session read the library item, instead of reading
+/// `BaseItemProviders` on every report.
+#[tokio::test]
+async fn a_progress_report_reuses_cached_provider_ids() {
+    let db = test_db().await;
+    let config: Arc<dyn ServerConfigurationManager> = Arc::new(FixedConfig {
+        config: default_server_configuration(),
+    });
+    let user_data = Arc::new(FerrofinUserDataManager::new(db.clone(), config));
+    let library = Arc::new(CountingLibrary {
+        inner: library_manager(&db),
+        lookups: AtomicUsize::new(0),
+        provider_reads: AtomicUsize::new(0),
+    });
+    let events = Arc::new(FerrofinEventManager::new());
+    let progressed = super::record_event(&events, "PlaybackProgress");
+    let mgr = FerrofinSessionManager::new(
+        Arc::new(FerrofinUserManager::new(db.clone())),
+        Arc::new(FerrofinDeviceManager::new(db.clone())),
+        Arc::clone(&user_data) as _,
+        Arc::clone(&library) as _,
+        Arc::new(UnusedDtoService),
+        Arc::clone(&events) as Arc<dyn ferrofin_traits::events::EventManager>,
+        db.clone(),
+        "server-1".to_owned(),
+    );
+    let user_id = Uuid::new_v4();
+    let user = seed_named_user(&db, user_id, "watcher").await;
+    let session_id = mgr
+        .log_session_activity(
+            "Web",
+            "1.0",
+            "dev-progress-providers",
+            "TV",
+            "e",
+            Some(&user),
+        )
+        .await
+        .expect("session")
+        .id
+        .expect("session id");
+    let item = Uuid::new_v4();
+    crate::test_support::seed_named_item(&db, item, BaseItemKind::Audio, "Track").await;
+    crate::FerrofinItemPersistenceService::new(db.clone())
+        .replace_provider_ids(
+            item,
+            &[("MusicBrainzTrack".to_owned(), "track-1".to_owned())],
+        )
+        .await
+        .expect("provider ids");
+
+    mgr.on_playback_start(&PlaybackStartInfo {
+        session_id: Some(session_id.clone()),
+        item_id: item,
+        ..PlaybackStartInfo::default()
+    })
+    .await
+    .expect("start");
+    mgr.on_playback_progress(
+        &PlaybackProgressInfo {
+            session_id: Some(session_id),
+            item_id: item,
+            position_ticks: Some(10),
+            item: Some(BaseItemDto {
+                id: item,
+                name: Some("Client Title".to_owned()),
+                ..BaseItemDto::default()
+            }),
+            ..PlaybackProgressInfo::default()
+        },
+        false,
+    )
+    .await
+    .expect("progress");
+
+    assert_eq!(
+        library.provider_reads.load(Ordering::SeqCst),
+        1,
+        "the progress report reuses the provider ids read for the start"
+    );
+    let event = &progressed.lock().unwrap()[0];
+    assert_eq!(event["Item"]["ProviderIds"]["MusicBrainzTrack"], "track-1");
 }

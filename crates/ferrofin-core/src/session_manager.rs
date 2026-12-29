@@ -589,6 +589,16 @@ impl PlaybackSession {
             .and_then(|item| item.row.as_ref())
     }
 
+    /// The provider ids cached on the session's now-playing item when it holds
+    /// `row`, so a report that replaces the shown DTO for the same library item
+    /// does not read `BaseItemProviders` again.
+    fn provider_ids_for_row(&self, row: &BaseItemEntity) -> Option<&HashMap<String, String>> {
+        self.now_playing_item
+            .as_deref()
+            .filter(|item| item.row.as_ref().is_some_and(|cached| cached.id == row.id))
+            .map(|item| &item.provider_ids)
+    }
+
     fn of(session: &SessionInfo) -> Self {
         Self {
             id: session.id.clone(),
@@ -2279,7 +2289,10 @@ impl SessionManager for FerrofinSessionManager {
             None
         };
         let provider_ids = match (&item, &kept) {
-            (Some(row), None) => self.item_provider_ids_of_row(row).await,
+            (Some(row), None) => match session.provider_ids_for_row(row) {
+                Some(ids) => ids.clone(),
+                None => self.item_provider_ids_of_row(row).await,
+            },
             _ => HashMap::new(),
         };
         let now_playing = match kept {
@@ -2387,8 +2400,9 @@ impl SessionManager for FerrofinSessionManager {
         // the session already shows is not looked up again, so a steady stream
         // of reports costs no query. A report carrying its own `Item` shows
         // that, as sent.
-        let now_playing = match session.kept_now_playing_item(info.item_id) {
-            Some(kept) if info.item.is_none() => Some(kept),
+        let kept = session.kept_now_playing_item(info.item_id);
+        let now_playing = match kept.as_ref() {
+            Some(kept) if info.item.is_none() => Some(Arc::clone(kept)),
             _ => {
                 let row = if info.item_id.is_nil() {
                     None
@@ -2398,7 +2412,10 @@ impl SessionManager for FerrofinSessionManager {
                     self.library_manager.get_item_by_id(info.item_id).await?
                 };
                 let provider_ids = match &row {
-                    Some(row) => self.item_provider_ids_of_row(row).await,
+                    Some(row) => match session.provider_ids_for_row(row) {
+                        Some(ids) => ids.clone(),
+                        None => self.item_provider_ids_of_row(row).await,
+                    },
                     None => HashMap::new(),
                 };
                 NowPlayingItem::of(

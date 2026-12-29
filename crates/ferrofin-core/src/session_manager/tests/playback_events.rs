@@ -172,7 +172,8 @@ async fn a_stop_of_an_item_not_shown_carries_the_row_it_read() {
     let track_fields = serde_json::json!({
         "Type": "Audio", "MediaType": "Audio", "Name": "Track",
         "OriginalTitle": "Original Track", "Overview": "Overview",
-        "Taglines": ["Tagline"], "OfficialRating": "PG", "SortName": "Track, The",
+        "Taglines": ["Tagline"], "OfficialRating": "PG",
+        "SortName": "0001 - 0003 - Track",
         "Path": null, "ParentId": null, "RunTimeTicks": 123_456_789,
         "Genres": ["Rock", "Pop"], "Studios": ["Studio A", "Studio B"],
         "PremiereDate": null, "DateCreated": null, "CommunityRating": null,
@@ -299,7 +300,7 @@ async fn a_reports_own_item_is_the_events_media_info() {
         serde_json::json!({
             "Id": song, "Type": "Audio", "MediaType": null, "Name": "Song",
             "OriginalTitle": null, "Overview": null, "Taglines": [],
-            "OfficialRating": null, "SortName": null, "Path": null, "ParentId": null,
+            "OfficialRating": null, "SortName": "Song", "Path": null, "ParentId": null,
             "RunTimeTicks": null, "Genres": [], "Studios": [], "PremiereDate": null,
             "DateCreated": null, "CommunityRating": null, "ProductionYear": null,
             "IsFolder": false, "SeriesName": null, "SeasonName": null,
