@@ -2122,6 +2122,44 @@ pub(crate) fn refresh_covers(
     RefreshReach::of(options).covers(RefreshReach::of(other))
 }
 
+/// The options doing what a scan with `scan` does over a folder beyond a
+/// refresh that reached `did` there, and nothing the refresh already did: each
+/// mode only as far as the scan outranks the refresh, each `ReplaceAll` only
+/// where the scan sets it and the refresh did not. So a "Replace all images"
+/// scan that handed a folder to an Identify which kept the images makes up the
+/// images alone, never the metadata the Identify chose
+/// (gl-2294, [`LibraryScanner::finish_handed_folder`]).
+///
+/// Regenerating the trickplay tiles is **not** made up here: it needs a
+/// `FullRefresh` metadata pass (`trickplay::replace`) whose provider side
+/// effects could undo the refresh (a music album's `SetProviderIdFromSongs`),
+/// so a folder the scan still owes trickplay is left to the walk instead
+/// ([`serve_walk`](LibraryScanner::serve_walk)); `regenerate_trickplay` is
+/// always off here.
+fn refresh_shortfall(scan: &MetadataRefreshOptions, did: RefreshReach) -> MetadataRefreshOptions {
+    let scan_reach = RefreshReach::of(scan);
+    let keep_metadata =
+        scan_reach.metadata > did.metadata || (scan.replace_all_metadata && !did.replace_metadata);
+    let keep_images =
+        scan_reach.images > did.images || (scan.replace_all_images && !did.replace_images);
+    MetadataRefreshOptions {
+        metadata_refresh_mode: if keep_metadata {
+            scan.metadata_refresh_mode
+        } else {
+            MetadataRefreshMode::None
+        },
+        image_refresh_mode: if keep_images {
+            scan.image_refresh_mode
+        } else {
+            MetadataRefreshMode::None
+        },
+        replace_all_metadata: keep_metadata && scan.replace_all_metadata,
+        replace_all_images: keep_images && scan.replace_all_images,
+        regenerate_trickplay: false,
+        ..scan.clone()
+    }
+}
+
 /// Locks the late playlists, which stay usable after a refresh panicked.
 fn lock_late(late: &LatePlaylists) -> std::sync::MutexGuard<'_, Option<Vec<LaneRefresh>>> {
     late.lock()
@@ -6011,10 +6049,14 @@ impl LibraryScanner {
     /// Runs the refreshes waiting in `run.lane` between two items of a walk
     /// over `planned`, or at its end; returns what they touched, as
     /// [`serve_lane_reach`](Self::serve_lane_reach) does. A folder's refresh
-    /// that goes at least as far as this scan takes the folder over from it
-    /// ([`hand_over`](Self::hand_over)); one that did not
-    /// finish leaves its folder unscanned, so the walk counts what it left as
-    /// skipped and the next scan goes over it.
+    /// takes the folder over from the walk ([`hand_over`](Self::hand_over)),
+    /// since it has listed the folder again and the walk's plan there is now
+    /// stale; one that fell short on reach has the scan make up the difference
+    /// over that fresh listing ([`finish_handed_folder`](Self::finish_handed_folder)).
+    /// A folder the scan still owes trickplay the refresh did not do is left to
+    /// the walk instead (`owes_trickplay`). A refresh that did not finish
+    /// leaves its folder unscanned, so the walk counts what it left as skipped
+    /// and the next scan goes over it.
     async fn serve_walk(
         &self,
         run: ScanRun<'_>,
@@ -6031,15 +6073,47 @@ impl LibraryScanner {
                 identify: false,
                 ..reach
             };
-            let handed = whole.covers(RefreshReach::of(run.options))
-                && (refresh.options.regenerate_trickplay || !run.options.regenerate_trickplay)
-                && self.hand_over(planned, &refresh.target, &mut end).await;
+            let reach_covers = whole.covers(RefreshReach::of(run.options));
+            // Whether the scan still owes the folder a trickplay regeneration
+            // the refresh did not do — the one shortfall the make-up cannot
+            // supply safely (`refresh_shortfall`). Such a folder is left to the
+            // walk, which regenerates the tiles as it did before gl-2294. The
+            // effective `trickplay::replace` predicate (not the raw flag) is
+            // what each side would actually regenerate, so a folder the scan
+            // cannot regenerate anyway is never withheld from the fix.
+            // TODO(gl-2294): the reach-short-and-owes-trickplay folder still
+            // takes the walk's stale plan. Un-defer path: let the make-up
+            // regenerate the tiles too, which needs a FullRefresh metadata pass
+            // whose provider side effects (a music album's
+            // SetProviderIdFromSongs overwriting an Identify's ids) must first
+            // be made safe — then drop this branch and hand the folder over
+            // unconditionally.
+            let owes_trickplay =
+                trickplay::replace(run.options) && !trickplay::replace(&refresh.options);
+            // The refresh lists the folder again, so from here the walk's plan
+            // there is out of date whatever the refresh's reach: hand the
+            // folder over so the walk never stores a file the refresh found
+            // gone (gl-2294), unless the scan still owes it trickplay (above).
+            // A refresh that did everything this scan does there is the whole
+            // of it; one that fell short on reach has the scan make up the
+            // difference ([`finish_handed_folder`]) once it has run, over the
+            // fresh listing the refresh left.
+            let target = refresh.target.clone();
+            let handed = !owes_trickplay && self.hand_over(planned, &target, &mut end).await;
             let (ids, undone) = Box::pin(self.serve_refresh(refresh, run)).await;
             touched.extend(ids);
             if handed {
                 *end.skipped += undone;
                 end.handed.unfinished |= undone > 0;
                 touched.extend(end.handed.ids.iter().map(|&id| (id, reach)));
+                if !reach_covers {
+                    let made_up = refresh_shortfall(run.options, whole);
+                    let (made_up_ids, made_up_undone) =
+                        Box::pin(self.finish_handed_folder(&target, &made_up, run)).await;
+                    touched.extend(made_up_ids);
+                    *end.skipped += made_up_undone;
+                    end.handed.unfinished |= made_up_undone > 0;
+                }
             }
         }
         touched
@@ -6087,6 +6161,55 @@ impl LibraryScanner {
             "the running scan leaves the folder to its refresh"
         );
         true
+    }
+
+    /// Makes up the work a scan does on a folder beyond a refresh it handed the
+    /// folder to ([`serve_walk`](Self::serve_walk)): a path-scoped scan of
+    /// `target` with `options`, the scan's [`refresh_shortfall`] over the
+    /// refresh, run once the refresh has left its fresh listing. Like a folder
+    /// refresh it serves no lane of its own, reports no progress, refreshes no
+    /// ancestor (`None`/`None`), and runs only the `Touched` closing passes —
+    /// the outer scan runs the library-wide ones at its end. It lists the
+    /// folder again itself, so it stores no file the refresh found gone.
+    /// Returns the ids it refreshed, each with how far, for the walk's
+    /// [`served`](ScanWork::served) record, and how many items it left undone
+    /// (at least one when it was cancelled or failed), to count as the served
+    /// refresh's own `undone` does.
+    async fn finish_handed_folder(
+        &self,
+        target: &ScanTarget,
+        options: &MetadataRefreshOptions,
+        run: ScanRun<'_>,
+    ) -> (Vec<(Uuid, RefreshReach)>, usize) {
+        let planned = TouchedIds::default();
+        let no_ancestors = MetadataRefreshOptions {
+            metadata_refresh_mode: MetadataRefreshMode::None,
+            image_refresh_mode: MetadataRefreshMode::None,
+            ..MetadataRefreshOptions::default()
+        };
+        let made_up = ScanRun {
+            touched: Some(&planned),
+            late: run.late,
+            edits: run.edits,
+            ..ScanRun::new(options, &no_ancestors, run.cancel).with_passes(ScanPasses::Touched)
+        };
+        let undone = match Box::pin(self.scan_target(target, made_up)).await {
+            Ok(outcome) if !outcome.stopped => outcome.skipped,
+            Ok(_) => 1,
+            Err(err) => {
+                tracing::warn!(%err, scope = ?target, "could not finish a handed-over folder");
+                1
+            }
+        };
+        // It may have written images under its paths; the walk lists again
+        // what it reads next (as [`serve_refresh`](Self::serve_refresh) does).
+        if let Some(dirs) = run.dirs {
+            dirs.clear();
+        }
+        let touched = planned
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (touched, undone)
     }
 
     /// Runs the playlist refreshes left to `run` ([`ScanRun::late`]), whose
@@ -27276,6 +27399,63 @@ mod tests {
                 .run_all_providers,
             want
         );
+    }
+
+    /// gl-2294: when a "Replace all metadata / Replace all images" scan hands a
+    /// folder to an Identify that kept the images, the make-up
+    /// ([`super::refresh_shortfall`]) replaces the images alone — never the
+    /// metadata the Identify chose, and never the trickplay tiles (those stay
+    /// with the walk, see `serve_walk`'s `owes_trickplay`).
+    #[test]
+    fn refresh_shortfall_makes_up_only_the_images_an_identify_kept() {
+        let scan = MetadataRefreshOptions {
+            metadata_refresh_mode: MetadataRefreshMode::FullRefresh,
+            image_refresh_mode: MetadataRefreshMode::FullRefresh,
+            replace_all_metadata: true,
+            replace_all_images: true,
+            regenerate_trickplay: true,
+            ..MetadataRefreshOptions::default()
+        };
+        // An Identify → Apply: full metadata and a chosen result, images kept.
+        let identify = MetadataRefreshOptions {
+            metadata_refresh_mode: MetadataRefreshMode::FullRefresh,
+            image_refresh_mode: MetadataRefreshMode::FullRefresh,
+            replace_all_metadata: true,
+            ..MetadataRefreshOptions::default()
+        };
+        let made_up = super::refresh_shortfall(&scan, super::RefreshReach::of(&identify));
+        // Metadata was already done by the Identify: do not touch it again.
+        assert_eq!(made_up.metadata_refresh_mode, MetadataRefreshMode::None);
+        assert!(!made_up.replace_all_metadata);
+        // The images the Identify kept are the scan's own work: replace them.
+        assert_eq!(made_up.image_refresh_mode, MetadataRefreshMode::FullRefresh);
+        assert!(made_up.replace_all_images);
+        // Trickplay is left to the walk, never made up here (gl-2294).
+        assert!(!made_up.regenerate_trickplay);
+    }
+
+    /// Where the scan outranks the refresh on a mode, the make-up carries the
+    /// scan's mode; where the refresh already reached it, the make-up does
+    /// nothing there.
+    #[test]
+    fn refresh_shortfall_carries_only_the_modes_the_scan_outranks() {
+        let scan = MetadataRefreshOptions {
+            metadata_refresh_mode: MetadataRefreshMode::FullRefresh,
+            image_refresh_mode: MetadataRefreshMode::FullRefresh,
+            replace_all_images: true,
+            ..MetadataRefreshOptions::default()
+        };
+        // A plain folder refresh: `Default` modes, no replacement.
+        let plain = MetadataRefreshOptions::default();
+        let made_up = super::refresh_shortfall(&scan, super::RefreshReach::of(&plain));
+        // `FullRefresh` outranks the refresh's `Default` on both axes.
+        assert_eq!(
+            made_up.metadata_refresh_mode,
+            MetadataRefreshMode::FullRefresh
+        );
+        assert_eq!(made_up.image_refresh_mode, MetadataRefreshMode::FullRefresh);
+        assert!(made_up.replace_all_images);
+        assert!(!made_up.regenerate_trickplay);
     }
 
     /// A library row with rows under it, and image files to give them, for
