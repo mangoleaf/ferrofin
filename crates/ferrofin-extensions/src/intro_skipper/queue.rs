@@ -243,17 +243,21 @@ async fn restriction(
     let ancestors: Vec<Uuid> = ancestors.into_iter().collect();
     let mut keep: HashSet<Uuid> = only.into_iter().collect();
     for chunk in ancestors.chunks(ferrofin_db::BATCH_BIND_CHUNK) {
-        keep.extend(
-            library
-                .get_item_ids(&InternalItemsQuery {
-                    ancestor_ids: chunk.to_vec(),
-                    order_by: Vec::new(),
-                    ..query.clone()
-                })
-                .await?,
-        );
+        keep.extend(library.get_item_ids(&below(chunk, query)).await?);
     }
     Ok(keep)
+}
+
+/// What `query` finds below `ancestors`, in no order that matters. It is read
+/// by id: the test per item probed every ancestor for every item, 115 million
+/// SQLite steps for 500 series in a library of 28,000 episodes (gl-2242).
+pub(super) fn below(ancestors: &[Uuid], query: &InternalItemsQuery) -> InternalItemsQuery {
+    InternalItemsQuery {
+        ancestor_ids: ancestors.to_vec(),
+        drive_from_parent_subtree: true,
+        order_by: Vec::new(),
+        ..query.clone()
+    }
 }
 
 /// Whether `item`'s file lives under one of the folder's locations
@@ -307,6 +311,19 @@ fn aired_season_number(item: &BaseItemEntity) -> Option<i64> {
     after_season.or(before_season).or(item.parent_index_number)
 }
 
+/// The episodes below a series or a season. They are read by id: testing every
+/// episode on the server instead cost 400,000 SQLite steps for any season of a
+/// library of 28,000 (gl-2242).
+pub(super) fn episodes_below(ancestor: Uuid) -> InternalItemsQuery {
+    InternalItemsQuery {
+        include_item_types: vec![BaseItemKind::Episode],
+        recursive: true,
+        ancestor_ids: vec![ancestor],
+        drive_from_parent_subtree: true,
+        ..InternalItemsQuery::default()
+    }
+}
+
 /// `SeasonResolver.ResolveDisplayed`: what the dashboard shows under `key`.
 /// A movie shows itself; a season shows the episodes of its series that
 /// Jellyfin's season view lists there ([`is_shown_in`]), virtual ones
@@ -340,14 +357,11 @@ pub(super) async fn displayed(
         }
         Some(BaseItemKind::Season) => {
             let query = InternalItemsQuery {
-                include_item_types: vec![BaseItemKind::Episode],
-                recursive: true,
-                ancestor_ids: vec![series_id],
                 order_by: vec![
                     (ItemSortBy::ParentIndexNumber, SortOrder::Descending),
                     (ItemSortBy::IndexNumber, SortOrder::Ascending),
                 ],
-                ..InternalItemsQuery::default()
+                ..episodes_below(series_id)
             };
             let percent = analysis_percent(config);
             let mut seen = HashSet::new();

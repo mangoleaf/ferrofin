@@ -408,3 +408,74 @@ async fn songs_that_tie_keep_their_order_under_each_sort_and_filter() {
         }
     }
 }
+
+/// Episodes below a folder that tie on the numbers and the sort name come, read by id, in the
+/// order the test per item lists them: by series key and season number, then as stored.
+#[tokio::test]
+async fn episodes_below_a_folder_that_tie_keep_their_order() {
+    let db = test_db().await;
+    let persistence = crate::FerrofinItemPersistenceService::new(db.clone());
+    seed_top_parented_item(&db, SCOPE, BaseItemKind::Season, "Season 1", LIBRARY).await;
+    // Stored in this order. The ids, the seasons and the keys each have another.
+    let [season_two, first, second, other_key] =
+        [1, 9, 3, 6].map(|n| Uuid::from_u128(0x2242_0010 + n));
+    for (episode, season, key) in [
+        (season_two, 2, "b"),
+        (first, 1, "b"),
+        (second, 1, "b"),
+        (other_key, 1, "a"),
+    ] {
+        seed_top_parented_item(&db, episode, BaseItemKind::Episode, "Pilot", LIBRARY).await;
+        let mut row = fetch_item(&db, episode).await;
+        row.forced_sort_name = Some("Pilot".to_owned());
+        row.parent_index_number = Some(season);
+        row.index_number = Some(1);
+        row.series_presentation_unique_key = Some(key.to_owned());
+        save_item(&db, &row).await;
+        persistence
+            .set_ancestors(episode, &[SCOPE])
+            .await
+            .expect("ancestors");
+    }
+    let by_season = vec![
+        (ItemSortBy::ParentIndexNumber, SortOrder::Descending),
+        (ItemSortBy::IndexNumber, SortOrder::Ascending),
+    ];
+    let by_number = by_season[1..].to_vec();
+    for (order_by, limit, want) in [
+        (by_season, None, vec![season_two, other_key, first, second]),
+        (
+            by_number.clone(),
+            None,
+            vec![other_key, first, second, season_two],
+        ),
+        (by_number, Some(1), vec![other_key]),
+    ] {
+        for drive_from_parent_subtree in [true, false] {
+            // PostgreSQL gives the ties of the test per item no order.
+            if !drive_from_parent_subtree && db.backend() == Backend::Postgres {
+                continue;
+            }
+            let rows = item_repository_over(db.clone())
+                .get_item_list(&InternalItemsQuery {
+                    include_item_types: vec![BaseItemKind::Episode],
+                    ancestor_ids: vec![SCOPE],
+                    recursive: true,
+                    order_by: order_by.clone(),
+                    limit,
+                    drive_from_parent_subtree,
+                    ..InternalItemsQuery::default()
+                })
+                .await
+                .expect("episodes");
+            let ids: Vec<Uuid> = rows
+                .iter()
+                .map(|row| Uuid::parse_str(&row.id).expect("id"))
+                .collect();
+            assert_eq!(
+                ids, want,
+                "by {order_by:?}, by id: {drive_from_parent_subtree}"
+            );
+        }
+    }
+}
