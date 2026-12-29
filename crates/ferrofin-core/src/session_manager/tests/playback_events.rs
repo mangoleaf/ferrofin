@@ -82,16 +82,20 @@ async fn a_stop_names_the_item_the_session_showed(
     .await
     .unwrap();
 
-    assert_eq!(
-        started.lock().unwrap()[0]["MediaInfo"],
-        serde_json::json!({
-            "Name": "Film", "SeriesName": null, "Artists": [], "MediaType": null, "ExtraType": null,
-        })
-    );
-    assert_eq!(
-        started.lock().unwrap()[0]["Item"],
-        serde_json::json!({ "Id": item, "ExtraType": null })
-    );
+    let film_fields = serde_json::json!({
+        "Type": "Movie", "MediaType": null, "Name": "Film", "OriginalTitle": null,
+        "Overview": null, "Taglines": [], "OfficialRating": null, "SortName": null,
+        "Path": null, "ParentId": null, "RunTimeTicks": null, "Genres": [],
+        "Studios": [], "PremiereDate": null, "DateCreated": null,
+        "CommunityRating": null, "ProductionYear": null, "IsFolder": false,
+        "SeriesName": null, "SeasonName": null, "EpisodeTitle": null, "Album": null,
+        "AlbumArtists": [], "Artists": [], "IndexNumber": null,
+        "ParentIndexNumber": null, "Tags": [], "ProviderIds": {}, "ExtraType": null,
+    });
+    assert_eq!(started.lock().unwrap()[0]["MediaInfo"], film_fields);
+    let mut film_item = film_fields;
+    film_item["Id"] = serde_json::json!(item);
+    assert_eq!(started.lock().unwrap()[0]["Item"], film_item);
     assert_eq!(progressed.lock().unwrap()[0]["MediaInfo"]["Name"], "Film");
     let stopped = &stopped.lock().unwrap()[0];
     assert_eq!(stopped["MediaInfo"].is_null(), deleted, "{stopped}");
@@ -125,9 +129,35 @@ async fn a_stop_of_an_item_not_shown_carries_the_row_it_read() {
     let mut row = library.get_item_by_id(item).await.unwrap().expect("row");
     row.series_name = Some("Show".to_owned());
     row.artists = Some("A|B".to_owned());
+    row.album_artists = Some("Album Artist".to_owned());
+    row.album = Some("Album".to_owned());
+    row.index_number = Some(3);
+    row.parent_index_number = Some(1);
+    row.run_time_ticks = Some(123_456_789);
+    row.tags = Some("tag1|tag2".to_owned());
+    row.genres = Some("Rock|Pop".to_owned());
+    row.studios = Some("Studio A|Studio B".to_owned());
+    row.original_title = Some("Original Track".to_owned());
+    row.overview = Some("Overview".to_owned());
+    row.tagline = Some("Tagline".to_owned());
+    row.official_rating = Some("PG".to_owned());
+    row.sort_name = Some("Track, The".to_owned());
+    row.production_year = Some(2020);
+    row.season_name = Some("Season 1".to_owned());
+    row.episode_title = Some("Episode".to_owned());
     row.media_type = Some("Audio".to_owned());
     row.extra_type = Some(8);
     library.update_items(&[row], None).await.unwrap();
+    crate::FerrofinItemPersistenceService::new(db.clone())
+        .replace_provider_ids(
+            item,
+            &[
+                ("MusicBrainzRecording".to_owned(), "rec-1".to_owned()),
+                ("MusicBrainzTrack".to_owned(), "track-1".to_owned()),
+            ],
+        )
+        .await
+        .unwrap();
 
     mgr.on_playback_stopped(&PlaybackStopInfo {
         session_id: Some(session_id),
@@ -139,17 +169,27 @@ async fn a_stop_of_an_item_not_shown_carries_the_row_it_read() {
     .unwrap();
 
     let stopped = &stopped.lock().unwrap()[0];
-    assert_eq!(
-        stopped["MediaInfo"],
-        serde_json::json!({
-            "Name": "Track", "SeriesName": "Show", "Artists": ["A", "B"], "MediaType": "Audio",
-            "ExtraType": "ThemeSong",
-        })
-    );
-    assert_eq!(
-        stopped["Item"],
-        serde_json::json!({ "Id": item, "ExtraType": "ThemeSong" })
-    );
+    let track_fields = serde_json::json!({
+        "Type": "Audio", "MediaType": "Audio", "Name": "Track",
+        "OriginalTitle": "Original Track", "Overview": "Overview",
+        "Taglines": ["Tagline"], "OfficialRating": "PG", "SortName": "Track, The",
+        "Path": null, "ParentId": null, "RunTimeTicks": 123_456_789,
+        "Genres": ["Rock", "Pop"], "Studios": ["Studio A", "Studio B"],
+        "PremiereDate": null, "DateCreated": null, "CommunityRating": null,
+        "ProductionYear": 2020, "IsFolder": false, "SeriesName": "Show",
+        "SeasonName": "Season 1", "EpisodeTitle": "Episode", "Album": "Album",
+        "AlbumArtists": ["Album Artist"], "Artists": ["A", "B"], "IndexNumber": 3,
+        "ParentIndexNumber": 1, "Tags": ["tag1", "tag2"],
+        "ProviderIds": {
+            "MusicBrainzRecording": "rec-1",
+            "MusicBrainzTrack": "track-1",
+        },
+        "ExtraType": "ThemeSong",
+    });
+    assert_eq!(stopped["MediaInfo"], track_fields);
+    let mut track_item = track_fields;
+    track_item["Id"] = serde_json::json!(item);
+    assert_eq!(stopped["Item"], track_item);
 }
 
 /// A report's own `Item` is the event's `MediaInfo` as sent, on the start, the
@@ -197,8 +237,15 @@ async fn a_reports_own_item_is_the_events_media_info() {
     .await
     .unwrap();
     let media_info = serde_json::json!({
-        "Name": "Broadcast", "SeriesName": "Channel", "Artists": ["Host"], "MediaType": "Video",
-        "ExtraType": null,
+        "Type": "AggregateFolder", "MediaType": "Video", "Name": "Broadcast",
+        "OriginalTitle": null, "Overview": null, "Taglines": [],
+        "OfficialRating": null, "SortName": null, "Path": null, "ParentId": null,
+        "RunTimeTicks": null, "Genres": [], "Studios": [], "PremiereDate": null,
+        "DateCreated": null, "CommunityRating": null, "ProductionYear": null,
+        "IsFolder": null, "SeriesName": "Channel", "SeasonName": null,
+        "EpisodeTitle": null, "Album": null, "AlbumArtists": [], "Artists": ["Host"],
+        "IndexNumber": null, "ParentIndexNumber": null, "Tags": [],
+        "ProviderIds": {}, "ExtraType": null,
     });
     for event in [&started, &progressed, &stopped] {
         let event = &event.lock().unwrap()[0];
@@ -249,6 +296,16 @@ async fn a_reports_own_item_is_the_events_media_info() {
     assert_eq!(idle["MediaInfo"]["Name"], "Client Title", "{idle}");
     assert_eq!(
         idle["Item"],
-        serde_json::json!({ "Id": song, "ExtraType": "ThemeSong" })
+        serde_json::json!({
+            "Id": song, "Type": "Audio", "MediaType": null, "Name": "Song",
+            "OriginalTitle": null, "Overview": null, "Taglines": [],
+            "OfficialRating": null, "SortName": null, "Path": null, "ParentId": null,
+            "RunTimeTicks": null, "Genres": [], "Studios": [], "PremiereDate": null,
+            "DateCreated": null, "CommunityRating": null, "ProductionYear": null,
+            "IsFolder": false, "SeriesName": null, "SeasonName": null,
+            "EpisodeTitle": null, "Album": null, "AlbumArtists": [], "Artists": [],
+            "IndexNumber": null, "ParentIndexNumber": null, "Tags": [],
+            "ProviderIds": {}, "ExtraType": "ThemeSong",
+        })
     );
 }

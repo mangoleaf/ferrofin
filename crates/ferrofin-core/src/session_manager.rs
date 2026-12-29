@@ -222,6 +222,10 @@ struct NowPlayingItem {
     /// The `Item` the report carried, shown as sent in place of an item built
     /// from `row` (C# `session.NowPlayingItem = info.Item`).
     reported: Option<Arc<BaseItemDto>>,
+    /// The external provider ids for `row` (`BaseItemProviders`), loaded when
+    /// the row became the now-playing item so playback event payloads carry
+    /// `ProviderIds` without a lookup per progress tick.
+    provider_ids: HashMap<String, String>,
     /// The built item, once a listing has built it: `None` when the build
     /// failed.
     built: tokio::sync::OnceCell<Option<Arc<BaseItemDto>>>,
@@ -238,6 +242,7 @@ impl NowPlayingItem {
         info: &PlaybackProgressInfo,
         row: Option<BaseItemEntity>,
         shown: Option<Arc<BaseItemDto>>,
+        provider_ids: HashMap<String, String>,
     ) -> Option<Arc<Self>> {
         let reported = if let Some(item) = &info.item {
             Some(Arc::new(item.clone()))
@@ -249,6 +254,7 @@ impl NowPlayingItem {
             report: NowPlaying::of(info),
             row,
             reported,
+            provider_ids,
             built: tokio::sync::OnceCell::new(),
         }))
     }
@@ -274,8 +280,19 @@ impl NowPlayingItem {
     fn media_info(&self) -> Option<serde_json::Value> {
         match &self.reported {
             Some(item) => Some(reported_media_info(item)),
-            None => self.row.as_ref().map(playback_media_info),
+            None => self
+                .row
+                .as_ref()
+                .map(|row| playback_media_info(row, &self.provider_ids)),
         }
+    }
+
+    /// The library item as a playback event's `Item` (C# `libraryItem`), with
+    /// its audio metadata and external provider ids.
+    fn library_item(&self) -> Option<serde_json::Value> {
+        self.row
+            .as_ref()
+            .map(|row| playback_library_item(row, &self.provider_ids))
     }
 
     /// The shown item's runtime (C# `info.Item.RunTimeTicks`): until a listing
@@ -536,6 +553,7 @@ impl PlaybackSession {
         &self,
         info: &PlaybackStopInfo,
         row: Option<&BaseItemEntity>,
+        provider_ids: &HashMap<String, String>,
     ) -> (
         Option<String>,
         Option<serde_json::Value>,
@@ -551,10 +569,14 @@ impl PlaybackSession {
             (None, Some(kept), _) => (kept.name().map(str::to_owned), kept.media_info()),
             (None, None, None) => (
                 library_row.and_then(|row| row.name.clone()),
-                library_row.map(playback_media_info),
+                library_row.map(|row| playback_media_info(row, provider_ids)),
             ),
         };
-        (name, media_info, library_row.map(playback_library_item))
+        (
+            name,
+            media_info,
+            library_row.map(|row| playback_library_item(row, provider_ids)),
+        )
     }
 
     /// The library row the session holds for the item `item_id` names (C#
@@ -1111,10 +1133,7 @@ impl FerrofinSessionManager {
                     progress.item_id,
                     s.play_state.position_ticks,
                     playing.and_then(NowPlayingItem::media_info).as_ref(),
-                    playing
-                        .and_then(|item| item.row.as_ref())
-                        .map(playback_library_item)
-                        .as_ref(),
+                    playing.and_then(NowPlayingItem::library_item).as_ref(),
                     progress.play_session_id.as_deref(),
                     true,
                 ));
@@ -1381,6 +1400,36 @@ impl FerrofinSessionManager {
             .find(|s| s.id == session_id)
             .cloned()
             .ok_or_else(|| ServiceError::not_found(format!("session {session_id}")))
+    }
+
+    /// The stored external ids for one item, as playback event payloads carry
+    /// them (`BaseItemProviders`). Best effort: a read failure logs at debug
+    /// and yields an empty map, so playback reporting never fails over provider
+    /// metadata.
+    async fn item_provider_ids(&self, item_id: Uuid) -> HashMap<String, String> {
+        match self
+            .library_manager
+            .provider_ids_for_items(&[item_id])
+            .await
+        {
+            Ok(mut map) => map
+                .remove(&item_id)
+                .unwrap_or_default()
+                .into_iter()
+                .collect(),
+            Err(error) => {
+                debug!(item_id = %item_id, %error, "could not read item provider ids for playback event");
+                HashMap::new()
+            }
+        }
+    }
+
+    /// [`item_provider_ids`](Self::item_provider_ids) for a library row's id.
+    async fn item_provider_ids_of_row(&self, row: &BaseItemEntity) -> HashMap<String, String> {
+        match Uuid::parse_str(&row.id) {
+            Ok(id) => self.item_provider_ids(id).await,
+            Err(_) => HashMap::new(),
+        }
     }
 
     /// Looks up a live session by its **session id**, copying out what a
@@ -2224,14 +2273,30 @@ impl SessionManager for FerrofinSessionManager {
         // The row moves into the now-playing item, which a listing builds. A
         // report naming the library item the session shows keeps it, unless
         // it carries its own `Item` (C# `info.Item = current`).
-        let now_playing = match session.kept_now_playing_item(info.item_id) {
-            Some(kept) if info.item.is_none() && item.is_some() => Some(kept),
-            _ => NowPlayingItem::of(info, item, session.shown_reported_item(info.item_id)),
+        let kept = if info.item.is_none() && item.is_some() {
+            session.kept_now_playing_item(info.item_id)
+        } else {
+            None
+        };
+        let provider_ids = match (&item, &kept) {
+            (Some(row), None) => self.item_provider_ids_of_row(row).await,
+            _ => HashMap::new(),
+        };
+        let now_playing = match kept {
+            Some(kept) => Some(kept),
+            None => NowPlayingItem::of(
+                info,
+                item,
+                session.shown_reported_item(info.item_id),
+                provider_ids,
+            ),
         };
         let library_row = now_playing.as_deref().and_then(|item| item.row.as_ref());
         let is_library_item = library_row.is_some();
         // C# `Item = libraryItem`.
-        let library_item = library_row.map(playback_library_item);
+        let library_item = now_playing
+            .as_deref()
+            .and_then(NowPlayingItem::library_item);
 
         // C# `OnPlaybackStart`: "User {0} started playback of '{1}' ({2} {3})",
         // logged here so every route that reports a start logs it once, named
@@ -2332,12 +2397,23 @@ impl SessionManager for FerrofinSessionManager {
                 } else {
                     self.library_manager.get_item_by_id(info.item_id).await?
                 };
-                NowPlayingItem::of(info, row, session.shown_reported_item(info.item_id))
+                let provider_ids = match &row {
+                    Some(row) => self.item_provider_ids_of_row(row).await,
+                    None => HashMap::new(),
+                };
+                NowPlayingItem::of(
+                    info,
+                    row,
+                    session.shown_reported_item(info.item_id),
+                    provider_ids,
+                )
             }
         };
         let library_row = now_playing.as_deref().and_then(|item| item.row.as_ref());
         let is_library_item = library_row.is_some();
-        let library_item = library_row.map(playback_library_item);
+        let library_item = now_playing
+            .as_deref()
+            .and_then(NowPlayingItem::library_item);
         let media_info = now_playing.as_deref().and_then(NowPlayingItem::media_info);
         {
             let mut sessions = self.sessions.lock().await;
@@ -2462,7 +2538,18 @@ impl SessionManager for FerrofinSessionManager {
             Err(error) => (None, Err(error)),
         };
 
-        let (name, media_info, library_item) = session.stopped_item(info, stopped_item.as_ref());
+        let provider_ids = if let Some(kept) = stopped_item
+            .as_ref()
+            .and_then(|_| session.kept_now_playing_item(info.item_id))
+        {
+            kept.provider_ids.clone()
+        } else if let Some(row) = stopped_item.as_ref() {
+            self.item_provider_ids_of_row(row).await
+        } else {
+            HashMap::new()
+        };
+        let (name, media_info, library_item) =
+            session.stopped_item(info, stopped_item.as_ref(), &provider_ids);
 
         // C# `OnPlaybackStopped`: "User {0} stopped playback of '{1}' at {2}ms
         // ({3} {4})", for a stop with an `info.Item`, named from it.
@@ -3623,40 +3710,153 @@ fn playback_event_payload(
     .to_string()
 }
 
+/// A `ProviderIds` JSON object (provider name → value) with stable key order.
+fn provider_ids_json(ids: &HashMap<String, String>) -> serde_json::Value {
+    let mut entries: Vec<_> = ids.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    serde_json::Value::Object(
+        entries
+            .into_iter()
+            .map(|(key, value)| (key.clone(), serde_json::Value::String(value.clone())))
+            .collect(),
+    )
+}
+
+/// The general item-metadata projection a playback event carries, built from
+/// the stored row: the fields upstream's playback loggers read plus the item
+/// properties plugins use (media type, overview, studios, audio metadata,
+/// external ids, …). `MediaInfo` and `Item` share these fields.
+fn library_item_fields(
+    row: &BaseItemEntity,
+    provider_ids: &HashMap<String, String>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let value = serde_json::json!({
+        "Type": BaseItemKind::from_stored_type_name(&row.type_)
+            .map_or_else(|| row.type_.clone(), |kind| format!("{kind:?}")),
+        "MediaType": row.media_type,
+        "Name": row.name,
+        "OriginalTitle": row.original_title,
+        "Overview": row.overview,
+        "Taglines": row
+            .tagline
+            .as_deref()
+            .filter(|tagline| !tagline.is_empty())
+            .map_or_else(Vec::new, |tagline| vec![tagline]),
+        "OfficialRating": row.official_rating,
+        "SortName": row.sort_name,
+        "Path": row.path,
+        "ParentId": row
+            .parent_id
+            .as_deref()
+            .and_then(|parent| Uuid::parse_str(parent).ok()),
+        "RunTimeTicks": row.run_time_ticks,
+        "Genres": crate::dto_service::split_multi(row.genres.as_deref()),
+        "Studios": crate::dto_service::split_multi(row.studios.as_deref()),
+        "PremiereDate": row.premiere_date,
+        "DateCreated": row.date_created,
+        "CommunityRating": row.community_rating,
+        "ProductionYear": row.production_year,
+        "IsFolder": row.is_folder,
+        "SeriesName": row.series_name,
+        "SeasonName": row.season_name,
+        "EpisodeTitle": row.episode_title,
+        "Album": row.album,
+        "AlbumArtists": crate::dto_service::split_multi(row.album_artists.as_deref()),
+        "Artists": crate::dto_service::split_multi(row.artists.as_deref()),
+        "IndexNumber": row.index_number,
+        "ParentIndexNumber": row.parent_index_number,
+        "Tags": crate::dto_service::split_multi(row.tags.as_deref()),
+        "ProviderIds": provider_ids_json(provider_ids),
+        "ExtraType": row.extra_type.and_then(crate::dto_service::extra_type_from_disc),
+    });
+    match value {
+        serde_json::Value::Object(map) => map,
+        _ => unreachable!("json! object literal is always an object"),
+    }
+}
+
 /// A playback event's `MediaInfo`, from the row the report read: the
 /// `BaseItemDto` fields upstream's `PlaybackStartLogger` and
-/// `PlaybackStopLogger` read from `eventArgs.MediaInfo`, and its `ExtraType`,
-/// so the loggers read no row of their own.
-fn playback_media_info(row: &BaseItemEntity) -> serde_json::Value {
-    serde_json::json!({
-        "Name": row.name,
-        "SeriesName": row.series_name,
-        "Artists": crate::dto_service::split_multi(row.artists.as_deref()),
-        "MediaType": row.media_type,
-        "ExtraType": row.extra_type.and_then(crate::dto_service::extra_type_from_disc),
-    })
+/// `PlaybackStopLogger` read from `eventArgs.MediaInfo`, plus the general
+/// item metadata projection.
+fn playback_media_info(
+    row: &BaseItemEntity,
+    provider_ids: &HashMap<String, String>,
+) -> serde_json::Value {
+    serde_json::Value::Object(library_item_fields(row, provider_ids))
 }
 
 /// A playback event's `MediaInfo` for the `Item` a report carried, as sent:
 /// the members of [`playback_media_info`].
 fn reported_media_info(item: &BaseItemDto) -> serde_json::Value {
+    let studios = item
+        .studios
+        .as_ref()
+        .map(|studios| {
+            studios
+                .iter()
+                .filter_map(|studio| studio.name.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let album_artists = item
+        .album_artists
+        .as_ref()
+        .map(|artists| {
+            artists
+                .iter()
+                .filter_map(|artist| artist.name.clone())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     serde_json::json!({
-        "Name": item.name,
-        "SeriesName": item.series_name,
-        "Artists": item.artists.as_deref().unwrap_or_default(),
+        "Type": format!("{:?}", item.type_),
         "MediaType": item.media_type,
+        "Name": item.name,
+        "OriginalTitle": item.original_title,
+        "Overview": item.overview,
+        "Taglines": item.taglines.as_deref().unwrap_or_default(),
+        "OfficialRating": item.official_rating,
+        "SortName": item.sort_name,
+        "Path": item.path,
+        "ParentId": item.parent_id,
+        "RunTimeTicks": item.run_time_ticks,
+        "Genres": item.genres.as_deref().unwrap_or_default(),
+        "Studios": studios,
+        "PremiereDate": item.premiere_date,
+        "DateCreated": item.date_created,
+        "CommunityRating": item.community_rating,
+        "ProductionYear": item.production_year,
+        "IsFolder": item.is_folder,
+        "SeriesName": item.series_name,
+        "SeasonName": item.season_name,
+        "EpisodeTitle": item.episode_title,
+        "Album": item.album,
+        "AlbumArtists": album_artists,
+        "Artists": item.artists.as_deref().unwrap_or_default(),
+        "IndexNumber": item.index_number,
+        "ParentIndexNumber": item.parent_index_number,
+        "Tags": item.tags.as_deref().unwrap_or_default(),
+        "ProviderIds": item
+            .provider_ids
+            .as_ref()
+            .map_or_else(|| serde_json::Value::Object(serde_json::Map::new()), provider_ids_json),
         "ExtraType": item.extra_type,
     })
 }
 
-/// A playback event's `Item`, the library item (C# `eventArgs.Item`): the
-/// members the activity loggers read, its id for the entry's `ItemId` and its
-/// `ExtraType` for `IsThemeMedia`.
-fn playback_library_item(row: &BaseItemEntity) -> serde_json::Value {
-    serde_json::json!({
-        "Id": Uuid::parse_str(&row.id).ok(),
-        "ExtraType": row.extra_type.and_then(crate::dto_service::extra_type_from_disc),
-    })
+/// A playback event's `Item`, the library item (C# `eventArgs.Item`): its id
+/// for the entry's `ItemId` plus the general item metadata projection.
+fn playback_library_item(
+    row: &BaseItemEntity,
+    provider_ids: &HashMap<String, String>,
+) -> serde_json::Value {
+    let mut fields = library_item_fields(row, provider_ids);
+    fields.insert(
+        "Id".to_owned(),
+        serde_json::json!(Uuid::parse_str(&row.id).ok()),
+    );
+    serde_json::Value::Object(fields)
 }
 
 #[cfg(test)]

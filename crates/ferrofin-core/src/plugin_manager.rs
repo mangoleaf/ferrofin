@@ -3887,7 +3887,7 @@ mod tests {
             r#"[{"name":"Mixed","guid":"11111111-1111-1111-1111-111111111111","versions":[
                    {"version":"3.0.0.0","targetAbi":"10.11.9.0"},
                    {"version":"2.0.0.0","targetAbi":"10.11.0.0"},
-                   {"version":"1.0.0.0","targetAbi":"ferrofin:plugin@0.5.0"}]},
+                   {"version":"1.0.0.0","targetAbi":"ferrofin:plugin@0.6.0"}]},
                 {"name":"AllTooNew","guid":"22222222-2222-2222-2222-222222222222","versions":[
                    {"version":"9.0.0.0","targetAbi":"12.0.0.0"}]}]"#
                 .to_owned(),
@@ -4188,7 +4188,7 @@ mod tests {
         assert_eq!(parse_dotnet_version("1", -1), None);
         assert_eq!(parse_dotnet_version("1.2.3.4.5", -1), None);
         assert_eq!(parse_dotnet_version("-1.2", -1), None);
-        assert_eq!(parse_dotnet_version("ferrofin:plugin@0.5.0", -1), None);
+        assert_eq!(parse_dotnet_version("ferrofin:plugin@0.6.0", -1), None);
         assert_eq!(parse_dotnet_version("", -1), None);
         // .NET orders an omitted component below an explicit zero…
         assert!(
@@ -4219,7 +4219,7 @@ mod tests {
             "unset falls back to 0.0.0.1"
         );
         assert!(
-            abi_is_compatible("10.11.8", Some("ferrofin:plugin@0.5.0")),
+            abi_is_compatible("10.11.8", Some("ferrofin:plugin@0.6.0")),
             "an unparseable abi falls back to 0.0.0.1 and is KEPT"
         );
     }

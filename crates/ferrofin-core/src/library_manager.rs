@@ -3429,6 +3429,13 @@ impl LibraryManager for FerrofinLibraryManager {
         self.edited([item_id]);
     }
 
+    async fn provider_ids_for_items(
+        &self,
+        item_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, Vec<(String, String)>>, ServiceError> {
+        self.persistence.provider_ids_for_items(item_ids).await
+    }
+
     async fn update_item_provider_ids(
         &self,
         item_id: Uuid,

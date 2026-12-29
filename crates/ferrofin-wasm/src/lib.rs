@@ -991,7 +991,7 @@ fn load_one_guarded(
             error!(
                 path = %path.display(),
                 error = format!("{err:#}"),
-                "failed to load wasm plugin (expected a ferrofin:plugin@0.5.0 \
+                "failed to load wasm plugin (expected a ferrofin:plugin@0.6.0 \
                  component); skipping this file"
             );
             None
@@ -1373,7 +1373,7 @@ fn escape_html(text: &str) -> String {
 /// The plugin ABI this build of Ferrofin supports — the `ferrofin:plugin`
 /// world version from `wit/ferrofin-plugin.wit` (a test guards against
 /// drift). Repository manifests must declare this exact `targetAbi` at 0.x.
-pub const PLUGIN_ABI: &str = "ferrofin:plugin@0.5.0";
+pub const PLUGIN_ABI: &str = "ferrofin:plugin@0.6.0";
 
 /// The install-time artifact validator: proves a downloaded `.wasm` is a
 /// loadable `ferrofin:plugin` component and reports its self-declared id,
@@ -1612,6 +1612,23 @@ fn scan_wire_item(
         played: None,
         is_favorite: None,
         playback_position_ticks: None,
+        artists: Vec::new(),
+        album_artists: Vec::new(),
+        album: None,
+        index_number: None,
+        parent_index_number: None,
+        tags: Vec::new(),
+        provider_ids: Vec::new(),
+        media_type: None,
+        overview: None,
+        taglines: Vec::new(),
+        official_rating: None,
+        original_title: None,
+        sort_name: None,
+        studios: Vec::new(),
+        series_name: None,
+        season_name: None,
+        episode_title: None,
     }
 }
 
@@ -2246,6 +2263,18 @@ impl WasmMediaAnalysisTask {
             .await
             .map_err(|e| ServiceError::backend(format!("analysis item page: {e}")))?;
         page.sort_by_key(|entity| entity.date_created);
+        let page_item_ids: Vec<Uuid> = page
+            .iter()
+            .filter_map(|entity| Uuid::parse_str(&entity.id).ok())
+            .collect();
+        let page_providers = if page_item_ids.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            cx.library
+                .provider_ids_for_items(&page_item_ids)
+                .await
+                .map_err(|e| ServiceError::backend(format!("analysis item providers: {e}")))?
+        };
         let provider_id = format!("wasm:{}", plugin.descriptor.id);
         for entity in page {
             let item_id = Uuid::parse_str(&entity.id)
@@ -2262,7 +2291,11 @@ impl WasmMediaAnalysisTask {
             {
                 continue;
             }
-            let item = capabilities::summarize(&entity, None);
+            let providers = Uuid::parse_str(&entity.id)
+                .ok()
+                .and_then(|id| page_providers.get(&id))
+                .map_or(&[][..], Vec::as_slice);
+            let item = capabilities::summarize(&entity, None, providers);
             let call = plugin.runtime.scan_media(item, config.to_owned());
             let Some(answer) = stop.unless_cancelled(call).await else {
                 break;

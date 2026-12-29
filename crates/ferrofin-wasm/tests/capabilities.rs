@@ -163,6 +163,13 @@ async fn query_items_maps_filters_in_and_the_projection_out() {
     assert_eq!(rows[0].kind, "Movie");
     assert_eq!(rows[0].path.as_deref(), Some("/media/movies/bbb.mkv"));
     assert_eq!(rows[0].run_time_ticks, Some(5_000_000_000));
+    assert_eq!(
+        rows[0].provider_ids,
+        vec![
+            ("Imdb".to_owned(), "tt1".to_owned()),
+            ("Tmdb".to_owned(), "12345".to_owned()),
+        ]
+    );
 
     let seen = library
         .seen

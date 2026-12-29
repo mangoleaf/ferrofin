@@ -773,6 +773,25 @@ pub trait LibraryManager: Send + Sync {
         Ok(())
     }
 
+    /// The external ids stored in `BaseItemProviders` for each of `item_ids`,
+    /// keyed by item id. Read in batches by plugin item summaries and playback
+    /// event payloads, which carry `ProviderIds` to plugins.
+    ///
+    /// The default answers an empty map so test doubles that implement this
+    /// trait keep compiling; the real manager reads through its persistence
+    /// seam.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ServiceError`] if the rows cannot be read.
+    async fn provider_ids_for_items(
+        &self,
+        item_ids: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, Vec<(String, String)>>, ServiceError> {
+        let _ = item_ids;
+        Ok(std::collections::HashMap::new())
+    }
+
     /// Saves only `item`'s rating: its `OfficialRating` and the parental score
     /// [`update_items`](Self::update_items) would re-derive from it, leaving
     /// the rest of the stored row as it is. A box set or playlist re-rated

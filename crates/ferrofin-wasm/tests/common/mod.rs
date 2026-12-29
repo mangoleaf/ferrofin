@@ -228,6 +228,22 @@ impl LibraryManager for OneMovieLibrary {
     ) -> Result<Vec<BaseItemEntity>, ServiceError> {
         unimplemented!("stub")
     }
+    async fn provider_ids_for_items(
+        &self,
+        item_ids: &[Uuid],
+    ) -> Result<std::collections::HashMap<Uuid, Vec<(String, String)>>, ServiceError> {
+        let id = Uuid::parse_str("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeff01").unwrap();
+        if !item_ids.contains(&id) {
+            return Ok(std::collections::HashMap::new());
+        }
+        Ok(std::collections::HashMap::from([(
+            id,
+            vec![
+                ("Tmdb".to_owned(), "12345".to_owned()),
+                ("Imdb".to_owned(), "tt1".to_owned()),
+            ],
+        )]))
+    }
     async fn update_items(
         &self,
         _items: &[BaseItemEntity],

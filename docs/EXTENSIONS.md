@@ -451,7 +451,10 @@ the destination logged, the response capped at the plugin's memory limit, and �
 crucially — **gated by the plugin's own declared egress allowlist**, below), `query-items`
 (a read-only item projection — filterable by kind/genre/user state, sortable, user-scopable
 so the user's library access and parental limits apply and per-user played/favorite/resume
-fields populate; max 1000 rows per call), `next-up` (the user's next-episodes queue),
+fields populate, and carrying the general item metadata projection — media type,
+overview, taglines, ratings, studios, series/season/episode names, audio metadata
+(artists, album, track/disc numbers), tags and external provider ids; max 1000 rows per
+call), `next-up` (the user's next-episodes queue),
 `get-state`/`set-state` (a small per-plugin key/value store — 256 B keys, 1 MiB values,
 8 MiB total by default (`FERROFIN_WASM_STATE_LIMIT_MB`) — for per-user settings and
 cursors; the admin never sees it), and `write-media-segments` (scoped to the plugin's
@@ -780,6 +783,15 @@ few MiB (the 49 KiB reference plugin measures ~6 MiB as an upper bound). So ten
 well-behaved plugins cost on the order of 120 MiB total — not 10 × 128 MiB. Raise the
 limit only for plugins that legitimately hold large working sets (e.g. interpreter-language
 guests bundling their runtime).
+
+The `ferrofin:plugin@0.6.0` world widens the item metadata projection used by
+`query-items`, `next-up` and playback events: summaries and event `Item`/`MediaInfo` objects
+carry the item's media type, overview, taglines, official rating, original title, sort
+name, studios, series/season/episode names, audio metadata (`Artists`, `AlbumArtists`,
+`Album`, `IndexNumber`, `ParentIndexNumber`), `Tags` and `ProviderIds` (a JSON object in
+events, a list of pairs in WIT). This is the common Jellyfin item metadata a plugin needs,
+not a single plugin's schema. The record layout changed, so components built against 0.5.0
+must be rebuilt against 0.6.0.
 
 Plugins receive server events (`LibraryChanged`, `PlaybackStart`, task completions, …)
 through the `on-event` export via a bounded per-plugin queue

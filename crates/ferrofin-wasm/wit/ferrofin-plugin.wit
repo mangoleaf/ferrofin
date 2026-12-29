@@ -10,7 +10,7 @@
 /// SECURITY MODEL: guests get no filesystem and no network. Every effect a
 /// plugin can have on the outside world goes through the `host` interface
 /// below — this file IS the reviewable attack surface.
-package ferrofin:plugin@0.5.0;
+package ferrofin:plugin@0.6.0;
 
 /// Data types shared by both sides of the boundary.
 interface types {
@@ -331,6 +331,43 @@ interface types {
         is-favorite: option<bool>,
         /// Per-user: resume position in ticks (query `user-id` required).
         playback-position-ticks: option<s64>,
+        /// Artist names, in track order (music items).
+        artists: list<string>,
+        /// Album artist names, in stored order (music items).
+        album-artists: list<string>,
+        /// Album name (music items).
+        album: option<string>,
+        /// Track or episode number within its disc/season, when known.
+        index-number: option<s32>,
+        /// Disc or season number, when known.
+        parent-index-number: option<s32>,
+        /// Free-form tags.
+        tags: list<string>,
+        /// External provider ids, e.g. `("MusicBrainzRecording", "…")` or
+        /// `("Tmdb", "…")`, as stored in `BaseItemProviders`.
+        provider-ids: list<tuple<string, string>>,
+        /// The item's media type (`Audio`, `Video`, `Book`, `Photo`, …), when
+        /// known.
+        media-type: option<string>,
+        /// Plot/description text.
+        overview: option<string>,
+        /// Taglines (one per stored line when an item has several; usually
+        /// zero or one).
+        taglines: list<string>,
+        /// Official/parental rating, e.g. `PG-13`.
+        official-rating: option<string>,
+        /// The title in its original language, when different from `name`.
+        original-title: option<string>,
+        /// Sort name used to order the item in listings.
+        sort-name: option<string>,
+        /// Studio names.
+        studios: list<string>,
+        /// Series name (episodes and other series children).
+        series-name: option<string>,
+        /// Season name (episodes).
+        season-name: option<string>,
+        /// Episode title (episodes).
+        episode-title: option<string>,
     }
 
     /// Filters for `query-items`. Empty/absent fields mean "no filter".
@@ -645,8 +682,17 @@ world plugin {
 
     /// Delivers one domain event. `event-name` is the server's stable event
     /// type name (`LibraryChanged`, `PlaybackStart`, …); `event-json` is its
-    /// serialized payload. Called only while the plugin is enabled; a slow
-    /// consumer loses oldest events rather than slowing the server.
+    /// serialized payload. Playback events' `MediaInfo` and library `Item`
+    /// objects carry the same item metadata projection as `item-summary`
+    /// (PascalCase keys: `Name`, `Type`, `MediaType`, `Path`, `ParentId`,
+    /// `RunTimeTicks`, `Genres`, `Studios`, `Overview`, `OfficialRating`,
+    /// `PremiereDate`, `DateCreated`, `CommunityRating`, `ProductionYear`,
+    /// `Artists`, `AlbumArtists`, `Album`, `IndexNumber`,
+    /// `ParentIndexNumber`, `Tags`, `SeriesName`, `SeasonName`,
+    /// `EpisodeTitle`, …), with `ProviderIds` as a JSON object mapping
+    /// provider name to value, and `Item` carrying the item's `Id`. Called
+    /// only while the plugin is enabled; a slow consumer loses oldest events
+    /// rather than slowing the server.
     /// `LibraryChanged` is each batch of library changes the server
     /// announces, unfiltered by user, `LibraryUpdateDuration` seconds after
     /// the batch's first change. `PlaybackProgress` is each report of a
