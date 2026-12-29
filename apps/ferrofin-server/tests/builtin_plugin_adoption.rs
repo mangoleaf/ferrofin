@@ -725,3 +725,96 @@ async fn each_counterpart_reports_its_settings_file() {
         );
     }
 }
+
+/// `Jellyfin.Plugin.SmartLists.xml` as `XmlSerializer` writes SmartLists'
+/// `PluginConfiguration` (`v12.3.1.0`) after its admin saved the settings
+/// page: a weekly schedule on Fridays at 06:30, a two-hour interval, two
+/// default media types, one user allowed the user page, a custom user agent
+/// and backups on; the nullable `DefaultHideWhenEmpty` nil, the null strings
+/// left out.
+const SMART_LISTS_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<PluginConfiguration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+  <DefaultSortBy>Name</DefaultSortBy>
+  <DefaultSortOrder>Descending</DefaultSortOrder>
+  <DefaultListType>Playlist</DefaultListType>
+  <DefaultMediaTypes>
+    <string>Movie</string>
+    <string>Episode</string>
+  </DefaultMediaTypes>
+  <DefaultMakePublic>true</DefaultMakePublic>
+  <DefaultMinItems>0</DefaultMinItems>
+  <DefaultHideWhenEmpty xsi:nil="true" />
+  <ShowSmartListBadge>false</ShowSmartListBadge>
+  <DefaultMaxItems>100</DefaultMaxItems>
+  <DefaultMaxPlayTimeMinutes>0</DefaultMaxPlayTimeMinutes>
+  <PlaylistNamePrefix />
+  <PlaylistNameSuffix>(auto)</PlaylistNameSuffix>
+  <DefaultAutoRefresh>OnAllChanges</DefaultAutoRefresh>
+  <DefaultScheduleTrigger>Weekly</DefaultScheduleTrigger>
+  <DefaultScheduleTime>PT6H30M</DefaultScheduleTime>
+  <DefaultScheduleDayOfWeek>Friday</DefaultScheduleDayOfWeek>
+  <DefaultScheduleDayOfMonth>1</DefaultScheduleDayOfMonth>
+  <DefaultScheduleMonth>1</DefaultScheduleMonth>
+  <DefaultScheduleInterval>PT2H</DefaultScheduleInterval>
+  <ProcessingBatchSize>500</ProcessingBatchSize>
+  <EnableUserPage>true</EnableUserPage>
+  <AllowedUserPageUsers>
+    <string>4f9e2c1a7b3d4e5f8a6b9c0d1e2f3a4b</string>
+  </AllowedUserPageUsers>
+  <MdbListApiKey>admins-own-key</MdbListApiKey>
+  <UserAgentMode>Custom</UserAgentMode>
+  <CustomUserAgent>Agent/1.0</CustomUserAgent>
+  <BackupEnabled>true</BackupEnabled>
+  <BackupRetentionCount>3</BackupRetentionCount>
+</PluginConfiguration>"#;
+
+/// An adopted SmartLists document is the plugin's configuration at boot,
+/// each `TimeSpan` in the constant format the settings page reads and
+/// writes.
+#[tokio::test]
+async fn an_adopted_smart_lists_document_comes_across_with_its_durations() {
+    use ferrofin_extensions::smart_lists::{CONFIGURATION_FILE_NAME, EXTENSION_ID};
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let (_config, wired) = boot(temp.path(), &[(CONFIGURATION_FILE_NAME, SMART_LISTS_XML)]).await;
+
+    assert_eq!(
+        configuration(&wired, EXTENSION_ID).await,
+        serde_json::json!({
+            "DefaultSortBy": "Name",
+            "DefaultSortOrder": "Descending",
+            "DefaultListType": "Playlist",
+            "DefaultMediaTypes": ["Movie", "Episode"],
+            "DefaultMakePublic": true,
+            "DefaultMinItems": 0,
+            "DefaultHideWhenEmpty": null,
+            "ShowSmartListBadge": false,
+            "DefaultMaxItems": 100,
+            "DefaultMaxPlayTimeMinutes": 0,
+            "PlaylistNamePrefix": "",
+            "PlaylistNameSuffix": "(auto)",
+            "DefaultAutoRefresh": "OnAllChanges",
+            "DefaultScheduleTrigger": "Weekly",
+            "DefaultScheduleTime": "06:30:00",
+            "DefaultScheduleDayOfWeek": "Friday",
+            "DefaultScheduleDayOfMonth": 1,
+            "DefaultScheduleMonth": 1,
+            "DefaultScheduleInterval": "02:00:00",
+            "ProcessingBatchSize": 500,
+            "EnableUserPage": true,
+            "AllowedUserPageUsers": ["4f9e2c1a7b3d4e5f8a6b9c0d1e2f3a4b"],
+            "MdbListApiKey": "admins-own-key",
+            "TraktClientId": null,
+            "TmdbApiKey": null,
+            "ListenBrainzUserToken": null,
+            "ScrobServerUrl": null,
+            "ScrobApiKey": null,
+            "UserAgentMode": "Custom",
+            "CustomUserAgent": "Agent/1.0",
+            "ClonedUserAgent": null,
+            "BackupEnabled": true,
+            "BackupRetentionCount": 3,
+            "BackupCustomPath": null,
+        })
+    );
+}

@@ -12,6 +12,12 @@
  "DELETE /MediaSegmentsApi/{segmentId}": [
   "itemId"
  ],
+ "DELETE /Plugins/SmartLists/User/{id}": [
+  "deleteJellyfinList"
+ ],
+ "DELETE /Plugins/SmartLists/{id}": [
+  "deleteJellyfinList"
+ ],
  "GET /Artists": [
   "enableTotalRecordCount"
  ],
@@ -272,6 +278,9 @@
   "isMuted",
   "isPaused"
  ],
+ "POST /Plugins/SmartLists": [
+  "skipRefresh"
+ ],
  "POST /Sessions/Capabilities": [
   "supportsMediaControl",
   "supportsPersistentIdentifier"
@@ -288,5 +297,8 @@
  "POST /Users/{userId}/PlayingItems/{itemId}/Progress": [
   "isMuted",
   "isPaused"
+ ],
+ "PUT /Plugins/SmartLists/{id}": [
+  "skipRefresh"
  ]
 }

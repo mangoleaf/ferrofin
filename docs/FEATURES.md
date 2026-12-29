@@ -260,6 +260,16 @@ Wired and working, with a documented limitation or lighter verification:
   `DisableScriptInjectionMiddleware` stored with no effect, registration as a trait for compiled-in
   extensions, among others) are listed in
   [`PLUGINS_UPSTREAM.md`](PLUGINS_UPSTREAM.md#javascript-injector).
+- **Smart playlists and collections** — the community SmartLists plugin (12.3.1.0), compiled in and off until an
+  administrator enables it under Dashboard → Plugins ([`EXTENSIONS.md`](EXTENSIONS.md#smartlists)).
+  Playlists and collections made from rules over the library (genres, years, people, play state, ratings, streams
+  and more), sorted and limited, for one user or several, and kept up to date by hand, on a
+  schedule, or as the library and users' play state change, from upstream's settings page, and
+  by each user, for their own lists, from upstream's user page.
+  An adopted Jellyfin's lists and the plugin's settings come across, and the export writes them
+  back. Compared against the plugin's C# and run over HTTP. External lists, images,
+  backups and four sort orders are open items
+  ([`PLUGINS_UPSTREAM.md`](PLUGINS_UPSTREAM.md#smartlists)). Its code is under the AGPL-3.0.
 - **Single Sign-On (OpenID Connect)** — Ferrofin's own internal plugin, compiled in and off
   until an administrator enables it under Dashboard → Plugins ([`SINGLE_SIGN_ON.md`](SINGLE_SIGN_ON.md)).
   Jellyfin has no counterpart, so there is nothing to compare against. A "Sign in with" button on

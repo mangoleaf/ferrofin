@@ -26,6 +26,7 @@ Conventions:
 | LDAP-Auth | https://github.com/jellyfin/jellyfin-plugin-ldapauth | `d11c86a` | 24 | ported |
 | JavaScript Injector | https://github.com/n00bcodr/Jellyfin-JavaScript-Injector | `1bfbce1` | 4.2.0.0 | ported |
 | OpenSubtitles | https://github.com/jellyfin/jellyfin-plugin-opensubtitles | `3e1ea64` | 25 | ported |
+| SmartLists | https://github.com/jyourstone/jellyfin-smartlists-plugin | `1572053` | 12.3.1.0 (tag `v12.3.1.0`) | ported, five follow-ups open (AGPL-3.0) |
 
 Ferrofin's own extensions have no row, since they port nothing: Ferrofin Settings, and Single
 Sign-On, which is not the community SSO-Auth plugin (its own id and routes). Single Sign-On's
@@ -1646,6 +1647,139 @@ compare with.
     administrator cannot switch it off apart from the box. "Web version", "Build version" and the
     API's `Version` (12.4.0) are unchanged. Upstream has none of this.
 
+### SmartLists
+- Pin: tag `v12.3.1.0` (`157205362688658d14e765d797eac25d87dee36a`), the latest stable release
+  when the port started (2026-12-26); the `v12.4.0.x` tags are release candidates and are not
+  pinned. Bump to a stable `v12.4.x` once one ships, porting the delta.
+- License: AGPL-3.0, kept on every ported file ([EXTENSIONS.md](EXTENSIONS.md#smartlists)).
+- Ferrofin files:
+  - the extension (`/Plugins` presentation, settings, page registration):
+    `crates/ferrofin-extensions/src/smart_lists.rs` (upstream `Plugin.cs`,
+    `Configuration/PluginConfiguration.cs`);
+  - the saved list: `src/smart_lists/model.rs` (`Core/Models/*`, `Core/Enums/*`,
+    `Core/QueryEngine/Expression.cs`, `Core/Constants/MediaTypes.cs`'s names);
+  - the list folders: `src/smart_lists/store.rs` (`Services/Shared/SmartListFileSystem.cs`,
+    `Services/Playlists/PlaylistStore.cs`, `Services/Collections/CollectionStore.cs`,
+    `Services/Shared/StorageMigrationHostedService.cs`, `Utilities/FileSystemHelper.cs`);
+  - the admin page, `Configuration/config.html` and the 17 scripts and stylesheet its `GetPages`
+    registers, copied unchanged into `crates/ferrofin-extensions/assets/smartlists/` with the
+    plugin's `LICENSE` (`build.rs`, `SMART_LISTS_REV`);
+  - the `/Plugins/SmartLists` admin routes (`Api/Controllers/SmartListController.cs`'s list,
+    field, user, library, enable and disable actions, `Api/Filters/SmartListsProblemDetailsAttribute.cs`):
+    `crates/ferrofin-extensions/src/smart_lists/service.rs` behind the
+    `crates/ferrofin-traits/src/smart_lists_api.rs` seam, with the handlers and the filter in
+    `crates/ferrofin-api/src/handlers/smart_lists.rs`; the checks in
+    `src/smart_lists/validation.rs` (`Utilities/InputValidator.cs`). Tests: `service/tests.rs`,
+    the filter's cases transliterated from `DateUtilsAndFilterTests.cs` (the ProblemDetails
+    region), `crates/ferrofin-api/tests/smart_lists_handlers.rs`, and `InputValidatorTests` in
+    `validation/tests.rs`.
+  - the rule data: the `SmartListCatalog` seam (`crates/ferrofin-traits/src/smart_lists.rs`),
+    its batch reads in `crates/ferrofin-core/src/smart_list_catalog.rs` (Ferrofin's own, each
+    query pinned by an `EXPLAIN QUERY PLAN` test), and the operands built from them in
+    `src/smart_lists/operand.rs`, `factory.rs` and `ancestors.rs` (`Core/QueryEngine/Operand.cs`,
+    `Factory.cs`, `AncestorValueResolver.cs`);
+  - the engine: `src/smart_lists/fields.rs` (`FieldRegistry.cs`), `engine.rs` and its operators
+    (`Engine.cs`), `name_formatter.rs`, `aspect_ratio.rs` and `prefilters/`
+    (`Core/QueryEngine/Prefilters/*`);
+  - sorting and limits: `src/smart_lists/orders.rs` and `orders/` (`Core/Orders/*`,
+    `MultiSortPipeline`, `NaturalStringComparer`), the limits in `smart_list.rs`;
+  - the evaluation and the playlists: `src/smart_lists/smart_list.rs` and
+    `smart_list/containers.rs` (`Core/SmartList.cs`), `playlists.rs` (`PlaylistService.cs`) over
+    the `SmartPlaylistStore` seam, implemented in
+    `crates/ferrofin-core/src/collection_manager/smart_playlists.rs`;
+  - the collections: `src/smart_lists/collections.rs` (`CollectionService.cs`,
+    `RefreshQueueService.ProcessCollectionRefreshAsync`, `CollectionNameConflict.cs` in
+    `service.rs`) over the `SmartCollectionStore` seam, implemented in
+    `crates/ferrofin-core/src/collection_manager/smart_collections.rs` (the box set created
+    locked with its tether in `create_collection`'s transaction, then members, aggregate,
+    lock, tether, Tmdb id, `DisplayOrder` and custom metadata written in one transaction and
+    re-rated). Tests: `collections/tests.rs`, `smart_collections/tests.rs` (with the
+    `EXPLAIN QUERY PLAN` pin of its record read), the collection cases of `service/tests.rs`
+    and `refresh/*/tests.rs`;
+  - refreshing: `src/smart_lists/refresh.rs` and `refresh/` (`RefreshQueueService.cs`,
+    `RefreshStatusService.cs`, `ManualRefreshService.cs`, `AutoRefreshService.cs` with its
+    schedule checks in `refresh/schedule.rs`, `AutoRefreshHostedService.cs` in the server
+    wiring, `CleanupTask.cs`), the refresh, status and timer routes, the library-change
+    subscription in `apps/ferrofin-server/src/state.rs` and the user-data listener added to
+    `crates/ferrofin-core/src/user_data_manager.rs`;
+  - adoption and export of `Jellyfin.Plugin.SmartLists.xml`: the SmartLists entry of
+    `apps/ferrofin-server/src/export_cmd/plugins.rs`, its `TimeSpan` members converted by
+    `crates/ferrofin-common/src/xsd_duration.rs`; Differences: `Location` is root-relative, as the other ported
+    `CreatedAtAction`s are. A body the list converter refuses is keyed `$` without
+    System.Text.Json's ` Path: … | LineNumber: …` suffix. Success bodies are serde JSON (member
+    order may differ, non-ASCII not `\u`-escaped); problem documents are byte-faithful. A
+    `{x,y}` quantifier with x > y, which fancy-regex reads as text, is refused with .NET's
+    message, as .NET refuses it.
+- Ported: the plugin's identity (id, name "SmartLists", version 12.3.1.0, description), off by
+  default; its configuration with upstream's initializers, its setters (`AllowedUserPageUsers`
+  lower-cased, a `ProcessingBatchSize` below 1 read as 300), `MigrateLegacyConfiguration`
+  (`DefaultHideWhenEmpty` into `DefaultMinItems`), and its enum members stored by name as
+  Jellyfin's enum converter stores them (the page posts `DefaultScheduleDayOfWeek` as a
+  number), on save and on read; the admin page; the list model with the JSON shape
+  `SharedJsonOptions` gives it (members written as upstream writes them, `null` included,
+  `DayOfWeekAsIntegerConverter`, `TimeSpan`'s constant format, `System.Text.Json`'s string
+  escaping), `SmartListDtoJsonConverter`'s choice of kind, `MigrateLegacyFields`, the load
+  post-processing (`ApplyPostProcessing`, the include-only migration), the lookup across the
+  three layouts, the atomic save, `MigrateToUserPlaylists`, delete, and the storage migration.
+- Tests: upstream's `SmartListFileSystemMigrationTests` (v12.3.1.0) are transliterated in
+  `src/smart_lists/store/tests.rs`. The plan's `SavedListJsonTests` and
+  `StorageMigrationHostedServiceTests` first ship in `v12.4.0.4-rc`; their cases over code that
+  is unchanged between the pin and that tag are transliterated too (`model/tests.rs`,
+  `store/tests.rs`), and those over the release candidate's new `ListedUsersCanManage` are not.
+  Not transliterated yet: the `CollectionSearchDepth` assertion of
+  `PureIncludeOnlyCollection_KeepsCollectionSearchDepthReachable` (comes with the engine);
+  `ConvertingAPlaylistToACollection_DropsMaxPlayTime` (`DtoMapper`) is in `store/tests.rs`;
+  `Cancelled_Throws_AndWritesNoMarker` and `Stop_IsANoOp` test the hosted-service plumbing the
+  port has no counterpart of.
+- Taken from `v12.4.0.4-rc` ahead of the pin, both bug fixes: saves and deletes of list files run
+  one at a time (`WithConfigWriteLockAsync`: two saves of one list share its `config.json.tmp`),
+  and a playlist the by-id lookup finds only by scanning has its legacy single-user members
+  folded into `UserPlaylists`, as one found by its path does.
+- Accepted divergences, all on input no version of the plugin writes: an enum number the enum
+  does not define is refused (`System.Text.Json` stores it, and a list file whose `Type` is such
+  a number still loads, as upstream's does); a member given twice in a request body is refused
+  (upstream keeps the last; a file keeps the last, as upstream); a `Name` of `null` is refused
+  (upstream stores the null); `Enum.TryParse`'s comma-separated flag names are not read; and a
+  list's members are written base class first (`System.Text.Json` writes a derived class's own
+  members first), which no reader tells apart.
+- Refreshing: the queue runs one list at a time, deduplicated by list id with the triggering
+  users merged; status and history as upstream reports them (one history entry per list); the
+  automatic refresh batches library and user-data changes for 3 seconds, as upstream does, and
+  ignores removals, as upstream does; schedules are checked every quarter hour in the server's
+  local time (an interval in UTC); the cleanup task runs on Sundays at 04:00. Tests:
+  `refresh/*/tests.rs` (upstream has no tests of these services at the pin; the cases are
+  Ferrofin's own over the C#'s behaviour), the routes in
+  `crates/ferrofin-api/tests/smart_lists_handlers.rs`.
+- Collections: one server-wide box set per list, its rules read in the owner's context; the
+  pool reads box sets, playlists and Live TV channels for the owner outside the library scope,
+  as `GetAllMedia` does. A refresh writes the members and `FinalizeCollectionMetadataAsync` in
+  one save (upstream saves twice); the formatted name is written by the refresh itself rather
+  than left to the queued metadata refresh. A new box set's first refresh (the `FullRefresh`
+  `CreateCollectionAsync` queues) is awaited before that save rather than queued: upstream's
+  refresh works on the shared item instance, Ferrofin's on a row it read, so a queued one
+  still running would write the box set back without the finalized metadata. The images of a collection (uploaded covers, the
+  collage and its badge) come with the images item below.
+- The user page: `UserPagesController` (the page, or upstream's "disabled" page, for a user the
+  access rule refuses), `UserSmartListController` but its image routes (which come with the
+  images item below) and `RequireUserPageAccessAttribute` with `UserPageAccess` in
+  `crates/ferrofin-extensions/src/smart_lists/service/user.rs`, `user-playlists.html` vendored
+  beside the admin page. Upstream's Plugin Pages sidebar entry needs that separate plugin; as
+  upstream without it, the page is reached at `/Plugins/SmartLists/Pages/UserPlaylists`. An
+  unreadable plugin configuration fails closed, as `Plugin.Instance` null does. Tests:
+  `UserPageAccessTests` and `RequireUserPageAccessAttributeTests` transliterated in
+  `service/user/tests.rs`, but `UserApiController_IsBehindTheFilter` (reflection over the
+  controller; every user route calls the check instead, which the route tests pin) and
+  `AllowAnonymousAction_IsSkipped` (no user route carries `[AllowAnonymous]`); the routes'
+  binding and rendering in `crates/ferrofin-api/tests/smart_lists_handlers.rs`.
+- Open items, in this order: the
+  round-robin, similarity, rule-block and external-list orders (each stands as `NoOrder`
+  meanwhile), `SimilarTo` scoring (a playlist or collection refresh of a list with a
+  `SimilarTo` rule fails with "'Similar To' rules are not supported yet; … was left
+  unchanged" meanwhile, since its other rules alone would match more than upstream's list),
+  external lists (IMDb, MDBList, Trakt, TMDB, Letterboxd, ListenBrainz, Scrob; a
+  list with an `ExternalList` rule fails with upstream's "could not fetch" message meanwhile),
+  images (`SmartListImageService`, `CollageBuilder`), and backups (`BackupService`,
+  `BackupTask`).
 ### OpenSubtitles
 - Ferrofin files:
   - the provider: `crates/ferrofin-providers/src/opensubtitles.rs` (`OpenSubtitleDownloader`,

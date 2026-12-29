@@ -483,6 +483,24 @@ SELECT * FROM "Devices" WHERE "AccessToken" = $1 ORDER BY "Id" NULLS FIRST LIMIT
 SELECT "ProviderId", "ProviderValue" FROM "BaseItemProviders" WHERE "ItemId" = $1
 SELECT * FROM "Users" WHERE "Id" = $1
 
+# crates/ferrofin-core/src/smart_list_repository.rs
+SELECT bi."Id", bi."Name", bi."Data", p."PlaylistId" IS NOT NULL, p."OwnerUserId", p."OpenAccess", sl."ProviderValue" FROM "BaseItems" bi LEFT JOIN "FerrofinPlaylists" p ON p."PlaylistId" = bi."Id" LEFT JOIN "BaseItemProviders" sl ON sl."ItemId" = bi."Id" AND sl."ProviderId" = $2 WHERE bi."Type" = $1
+SELECT bp."ItemId" FROM "BaseItemProviders" bp JOIN "BaseItems" bi ON bi."Id" = bp."ItemId" WHERE bp."ProviderId" = $1 AND lower(bp."ProviderValue" COLLATE "C") = lower($2 COLLATE "C") AND bi."Type" = $3
+SELECT bi."Id", bi."Name", bi."IsLocked", p."PlaylistId", p."OwnerUserId", p."OpenAccess", (SELECT bp."ProviderValue" FROM "BaseItemProviders" bp WHERE bp."ItemId" = bi."Id" AND bp."ProviderId" = $1) FROM "BaseItems" bi LEFT JOIN "FerrofinPlaylists" p ON p."PlaylistId" = bi."Id" WHERE bi."Id" = ANY ( $2::text[]) AND bi."Type" = $3
+SELECT bi."Id", bi."Name", bi."IsLocked", (SELECT bp."ProviderValue" FROM "BaseItemProviders" bp WHERE bp."ItemId" = bi."Id" AND bp."ProviderId" = $1) FROM "BaseItems" bi WHERE bi."Id" = ANY ( $2::text[]) AND bi."Type" = $3
+SELECT bi."Id", bi."Type", bi."Name", bi."DateCreated", p."OwnerUserId", bp."ProviderValue" FROM "BaseItemProviders" bp JOIN "BaseItems" bi ON bi."Id" = bp."ItemId" LEFT JOIN "FerrofinPlaylists" p ON p."PlaylistId" = bi."Id" WHERE bp."ProviderId" = $1 AND bi."Type" = ANY ($2)
+UPDATE "BaseItems" SET "RunTimeTicks" = $2 WHERE "Id" = $1
+UPDATE "BaseItems" SET "Genres" = $2 WHERE "Id" = $1
+UPDATE "BaseItems" SET "Studios" = $2 WHERE "Id" = $1
+UPDATE "BaseItems" SET "ForcedSortName" = $2, "Overview" = $3 WHERE "Id" = $1
+UPDATE "BaseItems" SET "Tags" = $2 WHERE "Id" = $1
+DELETE FROM "BaseItemProviders" WHERE "ItemId" = $1 AND lower("ProviderId" COLLATE "C") = lower($2 COLLATE "C")
+INSERT INTO "BaseItemProviders" ("ItemId", "ProviderId", "ProviderValue") VALUES ($1, $2, $3)
+SELECT "Name" FROM "BaseItems" WHERE "Id" = $1
+UPDATE "FerrofinPlaylists" SET "OwnerUserId" = $2 WHERE "PlaylistId" = $1
+UPDATE "FerrofinPlaylists" SET "OpenAccess" = $2 WHERE "PlaylistId" = $1
+UPDATE "BaseItems" SET "IsLocked" = $2 WHERE "Id" = $1
+
 # crates/ferrofin-core/src/trickplay_manager.rs
 SELECT * FROM "TrickplayInfos" WHERE "ItemId" = $1 ORDER BY "Width" NULLS FIRST
 DELETE FROM "TrickplayInfos" WHERE "ItemId" = $1 AND "Width" = $2

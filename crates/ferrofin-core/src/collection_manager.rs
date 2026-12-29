@@ -594,6 +594,10 @@ pub struct FerrofinCollectionManager {
     /// otherwise store a row for a folder a create just made, and the
     /// create's own row would then fail.
     box_set_folders: Arc<tokio::sync::Mutex<()>>,
+    /// Re-indexes a SmartLists save's genre, studio and tag links
+    /// ([`ferrofin_traits::smart_lists::SmartCollectionStore`]). `None` in
+    /// unit tests: the links stay as they were.
+    persistence: Option<Arc<dyn ItemPersistenceService>>,
 }
 
 impl std::fmt::Debug for FerrofinCollectionManager {
@@ -625,7 +629,16 @@ impl FerrofinCollectionManager {
             virtual_paths: crate::virtual_paths::VirtualPathExpander::identity(),
             provisioning: Arc::default(),
             box_set_folders: Arc::default(),
+            persistence: None,
         }
+    }
+
+    /// Re-indexes the genre, studio and tag links a SmartLists save changes.
+    /// Called once by the composition root.
+    #[must_use]
+    pub fn with_item_persistence(mut self, persistence: Arc<dyn ItemPersistenceService>) -> Self {
+        self.persistence = Some(persistence);
+        self
     }
 
     /// Lets the first box set make the Collections library. Called once by the
@@ -726,7 +739,17 @@ impl FerrofinCollectionManager {
         id: Uuid,
         options: MetadataRefreshOptions,
         owed: ScanOwed,
+        awaited: bool,
     ) -> Result<(), ServiceError> {
+        if awaited {
+            if let Some(providers) = self.providers.as_deref()
+                && let Err(err) = providers.refresh_full_item(id, &options).await
+            {
+                tracing::warn!(item_id = %id, %err, "the new collection's refresh failed");
+            }
+            owed.queue().await;
+            return Ok(());
+        }
         if owed.0.is_none() {
             return queue_refresh(self.providers.as_deref(), id, options).await;
         }
@@ -838,11 +861,16 @@ impl FerrofinCollectionManager {
     }
 }
 
-#[async_trait]
-impl CollectionManager for FerrofinCollectionManager {
-    async fn create_collection(
+impl FerrofinCollectionManager {
+    /// `CreateCollectionAsync`. Its first refresh is queued, as upstream
+    /// queues it, unless `awaited`: then it has run when this returns, so a
+    /// caller's later write of the box set is not overwritten by a refresh
+    /// that read the row before it (upstream's refresh works on the shared
+    /// item instance and cannot lose the write).
+    pub(crate) async fn create_box_set(
         &self,
         options: &CollectionCreationOptions,
+        awaited: bool,
     ) -> Result<BaseItemEntity, ServiceError> {
         // `owed` holds the new library's scan when this create made it: an
         // error below still queues it (the guard's drop), and the refresh
@@ -896,6 +924,13 @@ impl CollectionManager for FerrofinCollectionManager {
                 .await
                 .map_err(db_err)?;
             crate::library_structure_repository::add_ancestors_in(&mut tx, id, &ancestors).await?;
+            // `ProviderIds = options.ProviderIds`, saved with the row.
+            crate::item_persistence_service::set_provider_ids_in(
+                &mut tx,
+                id,
+                &options.provider_ids,
+            )
+            .await?;
             tx.commit().await.map_err(db_err)
         }
         .await;
@@ -922,7 +957,7 @@ impl CollectionManager for FerrofinCollectionManager {
         }
         if options.item_id_list.is_empty() {
             // `CreateCollectionAsync` with no items: a default refresh.
-            self.refresh_new_box_set(id, MetadataRefreshOptions::default(), owed)
+            self.refresh_new_box_set(id, MetadataRefreshOptions::default(), owed, awaited)
                 .await?;
             return Ok(row);
         }
@@ -938,6 +973,7 @@ impl CollectionManager for FerrofinCollectionManager {
                 ..force_save_refresh()
             },
             owed,
+            awaited,
         )
         .await?;
         Ok(self
@@ -945,6 +981,16 @@ impl CollectionManager for FerrofinCollectionManager {
             .get_item_by_id(id)
             .await?
             .unwrap_or(row))
+    }
+}
+
+#[async_trait]
+impl CollectionManager for FerrofinCollectionManager {
+    async fn create_collection(
+        &self,
+        options: &CollectionCreationOptions,
+    ) -> Result<BaseItemEntity, ServiceError> {
+        self.create_box_set(options, false).await
     }
 
     async fn add_to_collection(
@@ -2452,6 +2498,8 @@ mod remove_playlists_tests;
 mod stale_file_tests;
 
 mod saved_containers;
+mod smart_collections;
+mod smart_playlists;
 
 /// One playlist or box-set entry: `(ChildId, ChildType)` as stored.
 type Entry = (String, i32);
@@ -6340,7 +6388,7 @@ mod tests {
     /// `refresh_full_item` and `save_metadata` calls; nothing else on these
     /// paths reaches it.
     #[derive(Default)]
-    struct QueuedRefreshes {
+    pub(crate) struct QueuedRefreshes {
         queued: RefreshLog,
         awaited: RefreshLog,
         full: RefreshLog,
@@ -6360,8 +6408,17 @@ mod tests {
     }
 
     impl QueuedRefreshes {
+        /// The awaited full (`refresh_full_item`) refreshes, emptied.
+        pub(crate) fn take_full(
+            &self,
+        ) -> Vec<(Uuid, ferrofin_traits::providers::MetadataRefreshMode, bool)> {
+            drain(&self.full)
+        }
+
         /// The queued refreshes, emptied.
-        fn take(&self) -> Vec<(Uuid, ferrofin_traits::providers::MetadataRefreshMode, bool)> {
+        pub(crate) fn take(
+            &self,
+        ) -> Vec<(Uuid, ferrofin_traits::providers::MetadataRefreshMode, bool)> {
             drain(&self.queued)
         }
 

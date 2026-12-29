@@ -72,6 +72,23 @@ Comment: cdnjs's build of JSHint 2.13.6 (https://jshint.com), copied with the
  0.10.1 (Expat), and inherits 2.0.1 (ISC). Each notice is in
  THIRD-PARTY-NOTICES.txt.
 
+Files: crates/ferrofin-extensions/src/smart_lists.rs
+       crates/ferrofin-extensions/src/smart_lists/*
+       crates/ferrofin-extensions/assets/smartlists/*
+       crates/ferrofin-api/src/handlers/smart_lists.rs
+       crates/ferrofin-api/tests/smart_lists_handlers.rs
+Copyright: jyourstone and the SmartLists contributors
+License: AGPL-3
+Comment: The SmartLists extension, ported from
+ https://github.com/jyourstone/jellyfin-smartlists-plugin at the release
+ pinned in docs/PLUGINS_UPSTREAM.md, and that plugin's settings page, copied
+ at the revision pinned in crates/ferrofin-extensions/build.rs (with the
+ plugin's LICENSE beside it). These files stay under the GNU Affero General
+ Public License version 3; ferrofin-server combines them with its
+ GPL-3.0-only code as section 13 of both licenses permits, and that part of
+ the combined work keeps the Affero license's terms, including its section
+ 13 for users who interact with it over a network.
+
 Files: crates/ferrofin-model/src/net/mime_types/base_type_map.rs
 Copyright: 2024 Kristian Hellang
            2014 Jonathan Ong
@@ -108,6 +125,22 @@ License: GPL-3
  .
  On Debian systems, the complete text of the GNU General Public License
  version 3 can be found in "/usr/share/common-licenses/GPL-3".
+
+License: AGPL-3
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU Affero General Public License as published by
+ the Free Software Foundation, version 3 of the License.
+ .
+ This program is distributed in the hope that it will be useful,
+ but WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ GNU Affero General Public License for more details.
+ .
+ You should have received a copy of the GNU Affero General Public License
+ along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ .
+ The complete text of the GNU Affero General Public License version 3 is in
+ THIRD-PARTY-NOTICES.txt beside this file.
 
 License: Expat
  Permission is hereby granted, free of charge, to any person obtaining a copy

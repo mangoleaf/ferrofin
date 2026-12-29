@@ -1,0 +1,1514 @@
+<!DOCTYPE html>
+<html>
+
+<head>
+    <title>SmartLists</title>
+    <!-- All CSS styling is handled dynamically via JavaScript -->
+</head>
+
+<body>
+    <div data-role="page" class="page type-interior pluginConfigurationPage SmartListsConfigurationPage">
+        <div data-role="content">
+            <div class="content-primary">
+                <div style="display: flex; align-items: center; margin-bottom: 1em;">
+                    <h1>SmartLists</h1>
+                    <a class="emby-button raised button-alt headerHelpButton"
+                        href="https://github.com/jyourstone/jellyfin-smartlists-plugin" target="_blank"
+                        rel="noopener noreferrer" style="padding: 0.4em 0.8em; margin-left: 1em;">Help</a>
+                </div>
+                
+                <!-- User Config Page Link -->
+                <div style="margin-bottom: 1em;">
+                    <a href="#/userpluginsettings.html?pageUrl=/Plugins/SmartLists/Pages/UserPlaylists&amp;tab=create" 
+                       style="color: var(--jf-palette-primary-main); text-decoration: none;">
+                        Open User Config Page
+                    </a> (requires the plugins "File Transformation" and "Plugin Pages")
+                    <a href="https://jellyfin-smartlists-plugin.dinsten.se/getting-started/quick-start/"
+                        target="_blank" rel="noopener noreferrer" title="Documentation"
+                        style="margin-left: 0.5em; text-decoration: none; color: inherit; display: inline-flex; align-items: center;">
+                        <span class="material-icons" aria-hidden="true"
+                            style="font-size: 1.1em; line-height: 0;">info_outline</span>
+                    </a>
+                </div>
+                
+                <form style="margin: 0;">
+                    <!-- Notification area removed - now using floating notifications -->
+                </form>
+
+                <div data-role="controlgroup" data-type="horizontal" class="localnav">
+                    <a class="emby-button" href="#" data-role="button" data-tab="create">Create List</a>
+                    <a class="emby-button" href="#" data-role="button" data-tab="manage">Manage Lists</a>
+                    <a class="emby-button" href="#" data-role="button" data-tab="status">Status</a>
+                    <a class="emby-button" href="#" data-role="button" data-tab="settings">Settings</a>
+                </div>
+
+                <!-- Create Tab -->
+                <div id="create-tab" class="page-content hide" data-tab-content="create">
+                    <form id="playlistForm" style="margin-top:2em;">
+                        <div id="edit-mode-indicator"
+                            style="display: none; align-items: center; justify-content: space-between; padding: 0.75em 1em; margin-bottom: 1em; background: var(--jf-palette-LinearProgress-warningBg); border-left: 4px solid var(--jf-palette-warning-main); border-radius: 4px;">
+                            <span style="color: var(--jf-palette-Alert-warningColor); font-weight: 500;">✏️ Editing Mode - Modifying existing list</span>
+                            <button type="button" id="cancelEditBtn" class="emby-button raised">Cancel Edit</button>
+                        </div>
+                        <div class="inputContainer" id="templatePickerContainer" style="margin-bottom: 1em;">
+                            <label class="inputLabel" for="templateSelect" style="display: flex; align-items: center;">
+                                Start from a template (optional)
+                                <a href="https://jellyfin-smartlists-plugin.dinsten.se/user-guide/configuration/#start-from-a-template"
+                                    target="_blank" rel="noopener noreferrer" title="Documentation"
+                                    style="margin-left: 0.5em; text-decoration: none; color: inherit; display: inline-flex; align-items: center;">
+                                    <span class="material-icons" aria-hidden="true"
+                                        style="font-size: 1.1em; line-height: 0;">info_outline</span>
+                                </a>
+                            </label>
+                            <div style="display: flex; gap: 0.5em; align-items: center;">
+                                <select is="emby-select" id="templateSelect" class="emby-select" style="flex: 1;">
+                                </select>
+                                <button type="button" id="useTemplateBtn" class="emby-button raised" disabled>Use</button>
+                            </div>
+                            <div id="templateDescription" class="fieldDescription" style="display: none; margin-top: 0.4em;"></div>
+                        </div>
+                        <div class="inputContainer" style="margin-bottom: 1em;">
+                            <label class="inputLabel" for="listType" style="display: flex; align-items: center;">
+                                List Type
+                                <a href="https://jellyfin-smartlists-plugin.dinsten.se/user-guide/configuration/#playlists-vs-collections"
+                                    target="_blank" rel="noopener noreferrer" title="Documentation"
+                                    style="margin-left: 0.5em; text-decoration: none; color: inherit; display: inline-flex; align-items: center;">
+                                    <span class="material-icons" aria-hidden="true"
+                                        style="font-size: 1.1em; line-height: 0;">info_outline</span>
+                                </a>
+                            </label>
+                            <select is="emby-select" id="listType" class="emby-select" required>
+                                <option value="Playlist">Playlist</option>
+                                <option value="Collection">Collection</option>
+                            </select>
+                            <div class="fieldDescription">Choose whether to create a Playlist or Collection.</div>
+                        </div>
+
+                        <div class="inputContainer" style="margin-bottom: 1em;">
+                            <label class="inputLabel" for="playlistName">List Name</label>
+                            <input type="text" id="playlistName" class="emby-input" required
+                                placeholder="e.g., 90s Action Movies">
+                            <div class="fieldDescription">The name of the list that will be created in Jellyfin. The
+                                suffix/prefix provided in Settings will always be added.</div>
+                        </div>
+
+                        <div class="inputContainer">
+                            <label class="inputLabel" style="display: flex; align-items: center;">
+                                Media Types
+                                <a href="https://jellyfin-smartlists-plugin.dinsten.se/user-guide/media-types/"
+                                    target="_blank" rel="noopener noreferrer" title="Documentation"
+                                    style="margin-left: 0.5em; text-decoration: none; color: inherit; display: inline-flex; align-items: center;">
+                                    <span class="material-icons" aria-hidden="true"
+                                        style="font-size: 1.1em; line-height: 0;">info_outline</span>
+                                </a>
+                            </label>
+                            <div id="mediaTypesMultiSelect">
+                                <div class="multi-select-container">
+                                    <div class="multi-select-display emby-select-withcolor" id="mediaTypesMultiSelectDisplay">
+                                        <span class="multi-select-placeholder">Select media types...</span>
+                                    </div>
+                                    <div class="multi-select-dropdown" id="mediaTypesMultiSelectDropdown"
+                                        style="display: none;">
+                                        <div class="multi-select-options" id="mediaTypesMultiSelectOptions">
+                                            <!-- Checkboxes populated dynamically -->
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                            <div class="fieldDescription">Select the types of media items to include in your list. At
+                                least one type must be selected.</div>
+                        </div>
+
+                        <div id="includeExtrasContainer" class="checkboxList paperList"
+                            style="padding: 0.5em 1em; margin-bottom: 1em; margin-top: 0; display: none;">
+                            <label class="emby-checkbox-label">
+                                <input type="checkbox" is="emby-checkbox" id="playlistIncludeExtras"
+                                    data-embycheckbox="true" class="emby-checkbox">
+                                <span class="checkboxLabel">Include Extras</span>
+                                <span class="checkboxOutline">
+                                    <span class="material-icons checkboxIcon checkboxIcon-checked check"
+                                        aria-hidden="true"></span>
+                                    <span class="material-icons checkboxIcon checkboxIcon-unchecked"
+                                        aria-hidden="true"></span>
+                                </span>
+                            </label>
+                            <div class="fieldDescription">Include extras (behind the scenes, deleted scenes, featurettes, trailers, etc.) in the item pool. Use the <b>Extra Type</b> rule field to filter specific types.</div>
+                        </div>
+
+                        <div id="matchByMembersContainer" class="checkboxList paperList"
+                            style="padding: 0.5em 1em; margin-bottom: 1em; margin-top: 0; display: none;">
+                            <label class="emby-checkbox-label">
+                                <input type="checkbox" is="emby-checkbox" id="matchByMembers"
+                                    data-embycheckbox="true" class="emby-checkbox">
+                                <span class="checkboxLabel">
+                                    Match collections/playlists by the items inside them
+                                    <a href="https://jellyfin-smartlists-plugin.dinsten.se/user-guide/media-types/#match-by-members"
+                                        target="_blank" rel="noopener noreferrer" title="Documentation"
+                                        style="margin-left: 0.5em; text-decoration: none; color: inherit; display: inline-flex; align-items: center;">
+                                        <span class="material-icons" aria-hidden="true"
+                                            style="font-size: 1.1em; line-height: 0;">info_outline</span>
+                                    </a>
+                                </span>
+                                <span class="checkboxOutline">
+                                    <span class="material-icons checkboxIcon checkboxIcon-checked check"
+                                        aria-hidden="true"></span>
+                                    <span class="material-icons checkboxIcon checkboxIcon-unchecked"
+                                        aria-hidden="true"></span>
+                                </span>
+                            </label>
+                            <div class="fieldDescription">Off: rules match the collection/playlist itself (name, genres, studios, year, parental rating). On: rules match the items inside it &mdash; a collection/playlist is included when at least one of its items matches all rules in a rule group.</div>
+                        </div>
+
+                        <div class="inputContainer" style="margin-bottom: 1em;">
+                            <label class="inputLabel" style="display: flex; align-items: center;">
+                                Rules
+                                <a href="https://jellyfin-smartlists-plugin.dinsten.se/user-guide/fields-and-operators/"
+                                    target="_blank" rel="noopener noreferrer" title="Documentation"
+                                    style="margin-left: 0.5em; text-decoration: none; color: inherit; display: inline-flex; align-items: center;">
+                                    <span class="material-icons" aria-hidden="true"
+                                        style="font-size: 1.1em; line-height: 0;">info_outline</span>
+                                </a>
+                            </label>
+                            <div id="rules-container"></div>
+                            <div class="fieldDescription" style="margin-bottom: 1.5em; margin-top: -0.7em;">Build your
+                                rules using rule groups. Rules within a group are combined with AND, groups are
+                                combined with OR.</div>
+                        </div>
+
+                        <div id="matchAlternateVersionsContainer" class="checkboxList paperList"
+                            style="padding: 0.5em 1em; margin-bottom: 1em; margin-top: 0; display: none;">
+                            <label class="emby-checkbox-label">
+                                <input type="checkbox" is="emby-checkbox" id="matchAlternateVersions"
+                                    data-embycheckbox="true" class="emby-checkbox">
+                                <span class="checkboxLabel">Match alternate versions</span>
+                                <span class="checkboxOutline">
+                                    <span class="material-icons checkboxIcon checkboxIcon-checked check"
+                                        aria-hidden="true"></span>
+                                    <span class="material-icons checkboxIcon checkboxIcon-unchecked"
+                                        aria-hidden="true"></span>
+                                </span>
+                            </label>
+                            <div class="fieldDescription">Also add a video when one of its other versions (for example a 3D or 1080p copy) matches the rules. File and stream fields such as File Name, Resolution and Is 3D are checked per version; everything else comes from the video itself.</div>
+                        </div>
+
+                        <div class="inputContainer" style="margin-bottom: 1em;">
+                            <label class="inputLabel" style="display: flex; align-items: center;">
+                                Sort Options
+                                <a href="https://jellyfin-smartlists-plugin.dinsten.se/user-guide/sorting-and-limits/"
+                                    target="_blank" rel="noopener noreferrer" title="Documentation"
+                                    style="margin-left: 0.5em; text-decoration: none; color: inherit; display: inline-flex; align-items: center;">
+                                    <span class="material-icons" aria-hidden="true"
+                                        style="font-size: 1.1em; line-height: 0;">info_outline</span>
+                                </a>
+                            </label>
+                            <div class="fieldDescription" style="margin-bottom: 0.5em;">Add up to 3 sorting options.
+                                Items are sorted from top to bottom for items with equal values.</div>
+                            <div id="sorts-container"></div>
+                        </div>
+
+                        <div class="inputContainer" style="margin-bottom: 1em;">
+                            <label class="inputLabel" for="playlistUser" style="display: flex; align-items: center;">
+                                <span class="playlist-only-label">Playlist Users</span>
+                                <span class="collection-only-label">Collection User</span>
+                                <a href="https://jellyfin-smartlists-plugin.dinsten.se/user-guide/user-selection/"
+                                    target="_blank" rel="noopener noreferrer" title="Documentation"
+                                    style="margin-left: 0.5em; text-decoration: none; color: inherit; display: inline-flex; align-items: center;">
+                                    <span class="material-icons" aria-hidden="true"
+                                        style="font-size: 1.1em; line-height: 0;">info_outline</span>
+                                </a>
+                            </label>
+
+                            <!-- Collection: Single Select (unchanged) -->
+                            <select is="emby-select" id="playlistUser" class="emby-select collection-only-field">
+                                <option value="">Loading users...</option>
+                            </select>
+
+                            <!-- Playlist: Custom Multi-Select -->
+                            <div id="playlistUserMultiSelect" class="playlist-only-field" style="display: none;">
+                                <label class="emby-checkbox-label" style="margin-bottom: 0.5em;">
+                                    <input type="checkbox" is="emby-checkbox" id="playlistAllUsers"
+                                        data-embycheckbox="true" class="emby-checkbox">
+                                    <span class="checkboxLabel">All users</span>
+                                    <span class="checkboxOutline">
+                                        <span class="material-icons checkboxIcon checkboxIcon-checked check"
+                                            aria-hidden="true"></span>
+                                        <span class="material-icons checkboxIcon checkboxIcon-unchecked"
+                                            aria-hidden="true"></span>
+                                    </span>
+                                </label>
+                                <div class="multi-select-container">
+                                    <div class="multi-select-display emby-select-withcolor" id="userMultiSelectDisplay">
+                                        <span class="multi-select-placeholder">Select users...</span>
+                                    </div>
+                                    <div class="multi-select-dropdown" id="userMultiSelectDropdown"
+                                        style="display: none;">
+                                        <div class="multi-select-options" id="userMultiSelectOptions">
+                                            <!-- Checkboxes populated dynamically -->
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div class="fieldDescription">
+                                <span class="playlist-only-description">Select one or more users from the dropdown to
+                                    create a separate personalized playlist for each selected user. Select All users to
+                                    create it for every current user and automatically include future users on
+                                    refresh.</span>
+                                <span class="collection-only-description">The user context for creating the collection
+                                    and rule evaluation (e.g., PlaybackStatus, IsFavorite). The collection itself is
+                                    visible
+                                    to all users.</span>
+                            </div>
+                        </div>
+
+                        <button type="button" id="advanced-options-header" class="emby-button"
+                            aria-expanded="false" aria-controls="advanced-options-body"
+                            style="width: 100%; display: flex; align-items: center; gap: 0.5em; text-align: left; padding: 0.75em 1em; margin-bottom: 1em; background: rgba(128, 128, 128, 0.1); border-radius: 4px;">
+                            <span id="advanced-expand-icon" aria-hidden="true">&#9654;</span>
+                            <span style="font-weight: 500;">More options</span>
+                            <span id="advanced-summary" class="fieldDescription" style="margin-left: auto; margin-top: 0; text-align: right;"></span>
+                        </button>
+                        <div id="advanced-options-body" style="display: none;">
+                            <h3 class="sectionTitle" style="margin-top: 0.5em;">Limits</h3>
+                        <div class="inputContainer" style="margin-bottom: 1em; margin-top: 1em;">
+                            <label class="inputLabel" for="playlistMaxItems"
+                                style="display: flex; align-items: center;">
+                                Max Items
+                                <a href="https://jellyfin-smartlists-plugin.dinsten.se/user-guide/sorting-and-limits/#max-items"
+                                    target="_blank" rel="noopener noreferrer" title="Documentation"
+                                    style="margin-left: 0.5em; text-decoration: none; color: inherit; display: inline-flex; align-items: center;">
+                                    <span class="material-icons" aria-hidden="true"
+                                        style="font-size: 1.1em; line-height: 0;">info_outline</span>
+                                </a>
+                            </label>
+                            <input type="number" id="playlistMaxItems" class="emby-input" min="0" step="1">
+                            <div class="fieldDescription">Maximum number of items in this list. Set to 0 for no limit.
+                            </div>
+                        </div>
+
+                        <div class="inputContainer" style="margin-bottom: 1em; margin-top: 1em;">
+                            <label class="inputLabel" for="playlistMinItems"
+                                style="display: flex; align-items: center;">
+                                Min Items
+                                <a href="https://jellyfin-smartlists-plugin.dinsten.se/user-guide/configuration/#min-items"
+                                    target="_blank" rel="noopener noreferrer" title="Documentation"
+                                    style="margin-left: 0.5em; text-decoration: none; color: inherit; display: inline-flex; align-items: center;">
+                                    <span class="material-icons" aria-hidden="true"
+                                        style="font-size: 1.1em; line-height: 0;">info_outline</span>
+                                </a>
+                            </label>
+                            <input type="number" id="playlistMinItems" class="emby-input" min="0" step="1" value="1">
+                            <div class="fieldDescription">Hides the list while the number of items in the list is
+                                less than this minimum. The list will be shown once the number of items is at least
+                                this minimum. Leave blank or 0 to never hide.</div>
+                        </div>
+
+                        <div class="inputContainer playlist-only-field" style="margin-bottom: 1em; margin-top: 1em;">
+                            <label class="inputLabel" for="playlistMaxPlayTimeMinutes"
+                                style="display: flex; align-items: center;">
+                                Max Playtime (Minutes)
+                                <a href="https://jellyfin-smartlists-plugin.dinsten.se/user-guide/sorting-and-limits/#max-playtime"
+                                    target="_blank" rel="noopener noreferrer" title="Documentation"
+                                    style="margin-left: 0.5em; text-decoration: none; color: inherit; display: inline-flex; align-items: center;">
+                                    <span class="material-icons" aria-hidden="true"
+                                        style="font-size: 1.1em; line-height: 0;">info_outline</span>
+                                </a>
+                            </label>
+                            <input type="number" id="playlistMaxPlayTimeMinutes" class="emby-input" min="0" step="1">
+                            <div class="fieldDescription">Maximum playtime in minutes for this list. Set to 0 for no
+                                limit.</div>
+                        </div>
+
+                        <div class="checkboxList paperList"
+                            style="padding: 0.5em 1em; margin-bottom: 1em; margin-top: 1em;">
+                            <label class="emby-checkbox-label">
+                                <input type="checkbox" is="emby-checkbox" id="randomGroupSelectionEnabled"
+                                    data-embycheckbox="true" class="emby-checkbox">
+                                <span class="checkboxLabel">
+                                    Random Group Selection
+                                    <a href="https://jellyfin-smartlists-plugin.dinsten.se/user-guide/sorting-and-limits/#random-group-selection"
+                                        target="_blank" rel="noopener noreferrer" title="Documentation"
+                                        style="margin-left: 0.5em; text-decoration: none; color: inherit; display: inline-flex; align-items: center;">
+                                        <span class="material-icons" aria-hidden="true"
+                                            style="font-size: 1.1em; line-height: 0;">info_outline</span>
+                                    </a>
+                                </span>
+                                <span class="checkboxOutline">
+                                    <span class="material-icons checkboxIcon checkboxIcon-checked check"
+                                        aria-hidden="true"></span>
+                                    <span class="material-icons checkboxIcon checkboxIcon-unchecked"
+                                        aria-hidden="true"></span>
+                                </span>
+                            </label>
+                            <div class="fieldDescription">Randomly choose one group from the filtered item pool before
+                                sorting and limits are applied.</div>
+                            <div id="randomGroupSelectionFields" style="display: none; margin-top: 0.75em;">
+                                <div class="selectContainer" style="margin-bottom: 0.75em;">
+                                    <label class="selectLabel" for="randomGroupSelectionGroupBy">Group By</label>
+                                    <select id="randomGroupSelectionGroupBy" is="emby-select"
+                                        class="emby-select-withcolor emby-select"></select>
+                                </div>
+                                <div class="inputContainer" style="margin-bottom: 0;">
+                                    <label class="inputLabel" for="randomGroupSelectionMinimumItems">Minimum Items in Group</label>
+                                    <input type="number" id="randomGroupSelectionMinimumItems" class="emby-input"
+                                        min="0" step="1">
+                                    <div class="fieldDescription">Only consider groups with at least this many items. Leave blank or set to 0 to include all groups.</div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div id="bumper-section" class="inputContainer" style="margin-bottom: 1em;">
+                            <h3 class="sectionTitle" style="margin-top: 1.5em;">Bumpers</h3>
+                            <div class="fieldDescription" style="margin-bottom: 0.5em;">
+                                Insert short "bumper" items (commercials, interstitials, idents) between playlist
+                                items. Bumpers are selected by their own rules, repeat if fewer than needed, and do
+                                not count toward Max Items.</div>
+                            <div style="display: flex; gap: 1em; flex-wrap: wrap; margin-bottom: 0.5em;">
+                                <div class="selectContainer" style="min-width: 180px;">
+                                    <label class="selectLabel" for="bumperMediaType">Bumper media type</label>
+                                    <select is="emby-select" id="bumperMediaType"
+                                        class="emby-select-withcolor emby-select">
+                                        <option value="">None (disabled)</option>
+                                    </select>
+                                </div>
+                                <div class="selectContainer bumper-detail" style="min-width: 160px; display: none;">
+                                    <label class="selectLabel" for="bumperOrder">Bumper order</label>
+                                    <select is="emby-select" id="bumperOrder"
+                                        class="emby-select-withcolor emby-select">
+                                        <option value="Random">Random</option>
+                                        <option value="Name">Name</option>
+                                        <option value="ReleaseDate">Release Date</option>
+                                    </select>
+                                </div>
+                                <div class="inputContainer bumper-detail" style="min-width: 120px; display: none;">
+                                    <label class="inputLabel" for="bumperInterval">Every N items</label>
+                                    <input type="number" class="emby-input" id="bumperInterval" min="1" max="10000" value="1" />
+                                </div>
+                                <div class="inputContainer bumper-detail" style="min-width: 120px; display: none;">
+                                    <label class="inputLabel" for="bumperBreakSize">Bumpers per break</label>
+                                    <input type="number" class="emby-input" id="bumperBreakSize" min="1" max="10" value="1" />
+                                </div>
+                            </div>
+                            <div id="bumper-rules-container" class="bumper-detail" style="display: none;"></div>
+                            <button type="button" id="add-bumper-rule-group" class="raised emby-button bumper-detail"
+                                style="margin-top: 0.5em; display: none;">
+                                <span>Add Bumper Rule Group</span>
+                            </button>
+                            <div class="checkboxList paperList bumper-detail" style="padding: 0.5em 1em; margin-top: 1em; display: none;">
+                                <label class="emby-checkbox-label">
+                                    <input type="checkbox" is="emby-checkbox" id="bumperAlternateRuleGroups"
+                                        data-embycheckbox="true" class="emby-checkbox">
+                                    <span class="checkboxLabel">Take turns between bumper rule groups</span>
+                                    <span class="checkboxOutline">
+                                        <span class="material-icons checkboxIcon checkboxIcon-checked check"
+                                            aria-hidden="true"></span>
+                                        <span class="material-icons checkboxIcon checkboxIcon-unchecked"
+                                            aria-hidden="true"></span>
+                                    </span>
+                                </label>
+                                <div class="fieldDescription">Bumpers in a break take turns between rule groups, starting over each
+                                    break, and Bumpers per break must be at least the number of groups; when off, all groups form
+                                    one pool.</div>
+                            </div>
+                        </div>
+
+                            <h3 class="sectionTitle" style="margin-top: 1.5em;">Automation</h3>
+                        <div class="checkboxList paperList"
+                            style="padding: 0.5em 1em; margin-bottom: 1em; margin-top: 1em;">
+                            <label class="emby-checkbox-label">
+                                <input type="checkbox" is="emby-checkbox" id="playlistIsEnabled"
+                                    data-embycheckbox="true" class="emby-checkbox" checked>
+                                <span class="checkboxLabel">
+                                    Enable list
+                                    <a href="https://jellyfin-smartlists-plugin.dinsten.se/user-guide/configuration/#enable-list"
+                                        target="_blank" rel="noopener noreferrer" title="Documentation"
+                                        style="margin-left: 0.5em; text-decoration: none; color: inherit; display: inline-flex; align-items: center;">
+                                        <span class="material-icons" aria-hidden="true"
+                                            style="font-size: 1.1em; line-height: 0;">info_outline</span>
+                                    </a>
+                                </span>
+                                <span class="checkboxOutline">
+                                    <span class="material-icons checkboxIcon checkboxIcon-checked check"
+                                        aria-hidden="true"></span>
+                                    <span class="material-icons checkboxIcon checkboxIcon-unchecked"
+                                        aria-hidden="true"></span>
+                                </span>
+                            </label>
+                            <div class="fieldDescription">When enabled, the list will be created and updated
+                                automatically. When disabled, the list will be removed from Jellyfin.</div>
+                        </div>
+
+                        <div class="selectContainer" style="margin-bottom: 1em;">
+                            <label class="selectLabel" for="autoRefreshMode"
+                                style="display: flex; align-items: center;">
+                                Auto-refresh on library changes:
+                                <a href="https://jellyfin-smartlists-plugin.dinsten.se/user-guide/auto-refresh/"
+                                    target="_blank" rel="noopener noreferrer" title="Documentation"
+                                    style="margin-left: 0.5em; text-decoration: none; color: inherit; display: inline-flex; align-items: center;">
+                                    <span class="material-icons" aria-hidden="true"
+                                        style="font-size: 1.1em; line-height: 0;">info_outline</span>
+                                </a>
+                            </label>
+                            <select id="autoRefreshMode" is="emby-select" class="emby-select-withcolor emby-select">
+                                <!-- Auto-refresh options populated dynamically by JavaScript -->
+                            </select>
+                            <div class="fieldDescription">Controls when this list automatically refreshes. Note:
+                                Choosing "On all changes" may impact performance.</div>
+                        </div>
+
+                        <div class="inputContainer" style="margin-bottom: 1em;">
+                            <label class="inputLabel" style="display: flex; align-items: center;">
+                                Refresh Schedules
+                                <a href="https://jellyfin-smartlists-plugin.dinsten.se/user-guide/auto-refresh/#custom-list-scheduling"
+                                    target="_blank" rel="noopener noreferrer" title="Documentation"
+                                    style="margin-left: 0.5em; text-decoration: none; color: inherit; display: inline-flex; align-items: center;">
+                                    <span class="material-icons" aria-hidden="true"
+                                        style="font-size: 1.1em; line-height: 0;">info_outline</span>
+                                </a>
+                            </label>
+                            <div id="schedules-container"></div>
+                            <div class="fieldDescription">Configure custom refresh schedule(s) for this list. You can
+                                add multiple schedules (e.g., run on Sundays AND on the 1st of each month).</div>
+                        </div>
+
+                        <div class="inputContainer" style="margin-bottom: 1em;">
+                            <label class="inputLabel" style="display: flex; align-items: center;">
+                                Visibility Schedules
+                                <a href="https://jellyfin-smartlists-plugin.dinsten.se/user-guide/auto-refresh/#visibility-scheduling"
+                                    target="_blank" rel="noopener noreferrer" title="Documentation"
+                                    style="margin-left: 0.5em; text-decoration: none; color: inherit; display: inline-flex; align-items: center;">
+                                    <span class="material-icons" aria-hidden="true"
+                                        style="font-size: 1.1em; line-height: 0;">info_outline</span>
+                                </a>
+                            </label>
+                            <div id="visibility-schedules-container"></div>
+                            <div class="fieldDescription">Control when this list appears in Jellyfin. Use Enable/Disable actions to automatically show or hide the list on specific dates (e.g., show Christmas movies only in December).</div>
+                        </div>
+
+                            <h3 id="sharingSectionTitle" class="sectionTitle playlist-only-field" style="margin-top: 1.5em;">Sharing</h3>
+                        <div id="publicCheckboxContainer" class="checkboxList paperList playlist-only-field"
+                            style="padding: 0.5em 1em; margin-bottom: 1em; margin-top: 1em;">
+                            <label class="emby-checkbox-label">
+                                <input type="checkbox" is="emby-checkbox" id="playlistIsPublic" data-embycheckbox="true"
+                                    class="emby-checkbox">
+                                <span class="checkboxLabel">Make playlist public</span>
+                                <span class="checkboxOutline">
+                                    <span class="material-icons checkboxIcon checkboxIcon-checked check"
+                                        aria-hidden="true"></span>
+                                    <span class="material-icons checkboxIcon checkboxIcon-unchecked"
+                                        aria-hidden="true"></span>
+                                </span>
+                            </label>
+                            <div class="fieldDescription">Allow this playlist to be viewed by any logged in user.</div>
+                        </div>
+
+                            <h3 class="sectionTitle" style="margin-top: 1.5em;">Presentation</h3>
+                        <div id="groupIntoCollectionsContainer" class="checkboxList paperList collection-only-field"
+                            style="padding: 0.5em 1em; margin-bottom: 1em; margin-top: 0.5em;">
+                            <label class="emby-checkbox-label">
+                                <input type="checkbox" is="emby-checkbox" id="groupIntoCollections"
+                                    data-embycheckbox="true" class="emby-checkbox">
+                                <span class="checkboxLabel">
+                                    Group results into collections
+                                    <a href="https://jellyfin-smartlists-plugin.dinsten.se/user-guide/media-types/#group-into-collections"
+                                        target="_blank" rel="noopener noreferrer" title="Documentation"
+                                        style="margin-left: 0.5em; text-decoration: none; color: inherit; display: inline-flex; align-items: center;">
+                                        <span class="material-icons" aria-hidden="true"
+                                            style="font-size: 1.1em; line-height: 0;">info_outline</span>
+                                    </a>
+                                </span>
+                                <span class="checkboxOutline">
+                                    <span class="material-icons checkboxIcon checkboxIcon-checked check"
+                                        aria-hidden="true"></span>
+                                    <span class="material-icons checkboxIcon checkboxIcon-unchecked"
+                                        aria-hidden="true"></span>
+                                </span>
+                            </label>
+                            <div class="fieldDescription">Every matched item that sits in a Jellyfin collection is replaced by that collection, so the result is a collection of collections. Items that aren't in any collection are kept as-is. Only direct membership counts &mdash; nested collections are not traversed. Grouping happens before sorting and before Max Items, so the limit counts collections, not the items inside them.</div>
+                        </div>
+                        <div class="inputContainer" style="margin-bottom: 1em;">
+                            <label class="inputLabel" style="display: flex; align-items: center;">
+                                Custom Images
+                                <a href="https://jellyfin-smartlists-plugin.dinsten.se/user-guide/configuration/#custom-images"
+                                    target="_blank" rel="noopener noreferrer" title="Documentation"
+                                    style="margin-left: 0.5em; text-decoration: none; color: inherit; display: inline-flex; align-items: center;">
+                                    <span class="material-icons" aria-hidden="true"
+                                        style="font-size: 1.1em; line-height: 0;">info_outline</span>
+                                </a>
+                            </label>
+                            <div id="custom-images-container"></div>
+                            <button type="button" id="addImageBtn" class="emby-button raised" style="margin-top: 0.5em;">
+                                <span class="material-icons" style="font-size: 1.2em;">add_photo_alternate</span>
+                                Add Image
+                            </button>
+                            <div class="fieldDescription">Upload custom cover images for this list. <span class="collection-only-description">When auto-generate is enabled, Primary and Thumbnail uploads are ignored.</span></div>
+                        </div>
+
+                        <div class="inputContainer" style="margin-bottom: 1em;">
+                            <label class="inputLabel" style="display: flex; align-items: center;">
+                                Metadata
+                                <a href="https://jellyfin-smartlists-plugin.dinsten.se/user-guide/configuration/#metadata"
+                                    target="_blank" rel="noopener noreferrer" title="Documentation"
+                                    style="margin-left: 0.5em; text-decoration: none; color: inherit; display: inline-flex; align-items: center;">
+                                    <span class="material-icons" aria-hidden="true"
+                                        style="font-size: 1.1em; line-height: 0;">info_outline</span>
+                                </a>
+                            </label>
+                            <div style="margin-top: 0.5em;">
+                                <label class="inputLabel" for="metadataSortTitle">Sort Title</label>
+                                <input type="text" id="metadataSortTitle" class="emby-input"
+                                    placeholder="Leave empty to use default" />
+                                <div class="fieldDescription">Override the sort title used for this list.</div>
+                            </div>
+                            <div style="margin-top: 0.5em;">
+                                <label class="inputLabel" for="metadataOverview">Overview</label>
+                                <textarea id="metadataOverview" class="emby-input" rows="3"
+                                    placeholder="Leave empty for none" style="resize: vertical;"></textarea>
+                                <div class="fieldDescription">Set a custom description/overview for this list.</div>
+                            </div>
+                            <div style="margin-top: 0.5em;">
+                                <label class="inputLabel" for="metadataTagsContainer">Tags</label>
+                                <div id="metadataTagsContainer"></div>
+                                <div class="fieldDescription">Set tags on the Jellyfin playlist or collection. Any existing tags will be replaced.</div>
+                            </div>
+                            <div style="margin-top: 0.5em;">
+                                <label class="inputLabel" for="metadataFavorite">Favorite</label>
+                                <select id="metadataFavorite" is="emby-select"
+                                    class="emby-select-withcolor emby-select">
+                                    <option value="">Leave unchanged</option>
+                                    <option value="true">Mark as favorite</option>
+                                    <option value="false">Mark as not favorite</option>
+                                </select>
+                                <div class="fieldDescription">For playlists, applies to the selected playlist user(s). For collections, applies to the selected collection user.</div>
+                            </div>
+                        </div>
+                        </div>
+
+                        <div style="margin-top: 2em;">
+                            <button type="submit" id="submitBtn" class="button-submit emby-button block">Create List</button>
+                            <button type="button" id="clearFormBtn" class="emby-button raised block">Clear Form</button>
+                        </div>
+                    </form>
+                </div>
+
+                <!-- Manage Tab -->
+                <div id="manage-tab" class="page-content hide" data-tab-content="manage">
+                    <form style="margin-top:2em;">
+                        <div class="inputContainer" style="margin-bottom: 2em;">
+                            <button type="button" is="emby-button" id="refreshPlaylistsBtn"
+                                class="emby-button raised block">Refresh All Lists</button>
+                        </div>
+
+                        <!-- Filters Section -->
+                        <div class="inputContainer" style="margin-bottom: 2em;">
+                            <div class="paperList" style="padding: 1em; border: 1px solid var(--jf-palette-divider);">
+                                <div
+                                    style="display: grid; grid-template-columns: 1fr 1fr 1fr 1fr; gap: 1em; align-items: end;">
+                                    <div>
+                                        <label class="inputLabel" for="playlistSortSelect">Sort By</label>
+                                        <select id="playlistSortSelect" is="emby-select"
+                                            class="emby-select-withcolor emby-select">
+                                            <option value="name-asc">Name (A-Z)</option>
+                                            <option value="name-desc">Name (Z-A)</option>
+                                            <option value="sorttitle-asc">Sort Title (A-Z)</option>
+                                            <option value="sorttitle-desc">Sort Title (Z-A)</option>
+                                            <option value="created-desc">Created Date (Newest)</option>
+                                            <option value="created-asc">Created Date (Oldest)</option>
+                                            <option value="refreshed-desc">Last Refreshed (Recent)</option>
+                                            <option value="refreshed-asc">Last Refreshed (Oldest)</option>
+                                            <option value="enabled-first">Enabled First</option>
+                                            <option value="disabled-first">Disabled First</option>
+                                        </select>
+                                    </div>
+
+                                    <div>
+                                        <label class="inputLabel" for="typeFilter">Type</label>
+                                        <select id="typeFilter" is="emby-select"
+                                            class="emby-select-withcolor emby-select">
+                                            <option value="all">All Types</option>
+                                            <option value="Playlist">Playlists</option>
+                                            <option value="Collection">Collections</option>
+                                        </select>
+                                    </div>
+
+                                    <div>
+                                        <label class="inputLabel" for="mediaTypeFilter">Media Type</label>
+                                        <select id="mediaTypeFilter" is="emby-select"
+                                            class="emby-select-withcolor emby-select">
+                                            <option value="all">All Types</option>
+                                            <option value="Movie">Movie</option>
+                                            <option value="Series">Series (TV Show)</option>
+                                            <option value="Season">Season (TV Show)</option>
+                                            <option value="Episode">Episode (TV Show)</option>
+                                            <option value="Audio">Audio (Music)</option>
+                                            <option value="MusicVideo">Music Video</option>
+                                            <option value="Video">Video</option>
+                                            <option value="Photo">Photo (Home Photo)</option>
+                                            <option value="Book">Book</option>
+                                            <option value="AudioBook">Audiobook</option>
+                                            <option value="LiveTvChannel">Live TV Channel</option>
+                                        </select>
+                                    </div>
+
+                                    <div>
+                                        <label class="inputLabel" for="userFilter">User</label>
+                                        <select id="userFilter" is="emby-select"
+                                            class="emby-select-withcolor emby-select">
+                                            <option value="all">All Users</option>
+                                            <!-- Options will be populated dynamically -->
+                                        </select>
+                                    </div>
+                                </div>
+
+                                <!-- Search field below the select fields -->
+                                <div style="margin-top: 1em;">
+                                    <div style="display: flex; gap: 1em; align-items: end;">
+                                        <div class="search-inputContainer"
+                                            style="position: relative; display: flex; align-items: center; flex: 1;">
+                                            <input type="search" id="playlistSearchInput" class="emby-input"
+                                                autocomplete="off" inputmode="search" placeholder="Search lists..."
+                                                style="padding: 0.75em 2.5em 0.75em 0.75em; width: 100%; box-sizing: border-box;">
+                                            <button type="button" id="clearSearchBtn" class="search-clear-btn"
+                                                style="position: absolute; right: 0.5em; background: none; border: none; cursor: pointer; padding: 0.25em; font-size: 1.2em; display: none; opacity: 0.6; color: var(--jf-palette-text-secondary);"
+                                                title="Clear search" aria-label="Clear search">×</button>
+                                        </div>
+                                        <button type="button" id="clearFiltersBtn" class="emby-button raised">Clear All
+                                            Filters</button>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div id="playlist-list-container">
+                            <p>Loading lists...</p>
+                        </div>
+                    </form>
+                </div>
+
+                <!-- Settings Tab -->
+                <div id="settings-tab" class="page-content hide" data-tab-content="settings">
+                    <form style="margin-top:2em;">
+                        <h2 class="sectionTitle">Default Settings</h2>
+
+                        <div class="inputContainer" style="margin-bottom: 1em; margin-top: 1em;">
+                            <label class="inputLabel" for="defaultListType">Default List Type</label>
+                            <select is="emby-select" id="defaultListType" class="emby-select">
+                                <option value="Playlist">Playlist</option>
+                                <option value="Collection">Collection</option>
+                            </select>
+                            <div class="fieldDescription">Default type for new lists. Playlists are user-specific,
+                                Collections are server-wide.</div>
+                        </div>
+
+                        <div class="inputContainer" style="margin-bottom: 1em; margin-top: 1em;">
+                            <label class="inputLabel" for="defaultMediaTypesMultiSelect">Default Media Types</label>
+                            <div id="defaultMediaTypesMultiSelect">
+                                <div class="multi-select-container">
+                                    <div class="multi-select-display emby-select-withcolor" id="defaultMediaTypesMultiSelectDisplay">
+                                        <span class="multi-select-placeholder">None (default)</span>
+                                    </div>
+                                    <div class="multi-select-dropdown" id="defaultMediaTypesMultiSelectDropdown" style="display: none;">
+                                        <div class="multi-select-options" id="defaultMediaTypesMultiSelectOptions">
+                                            <!-- Checkboxes populated dynamically -->
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                            <div class="fieldDescription">Media types pre-selected when creating a new smart list.
+                                Types only available for collections (Series, Season, Album) are skipped when the new
+                                list is a playlist.</div>
+                        </div>
+
+                        <div class="inputContainer" style="margin-bottom: 1em; margin-top: 1em;">
+                            <label class="inputLabel" for="defaultSortBy">Default Sort By</label>
+                            <select is="emby-select" id="defaultSortBy" class="emby-select"></select>
+                            <div class="fieldDescription">Default sorting method for new smart lists.</div>
+                        </div>
+
+                        <div class="inputContainer" style="margin-bottom: 1em; margin-top: 1em;">
+                            <label class="inputLabel" for="defaultSortOrder">Default Sort Order</label>
+                            <select is="emby-select" id="defaultSortOrder" class="emby-select"></select>
+                            <div class="fieldDescription">Default sorting direction for new smart lists.</div>
+                        </div>
+
+                        <div class="checkboxList paperList"
+                            style="padding: 0.5em 1em; margin-bottom: 1em; margin-top: 1em; display: none;"
+                            id="defaultIgnoreArticlesContainer">
+                            <div class="sectioncheckbox">
+                                <label class="emby-checkbox-label">
+                                    <input type="checkbox" is="emby-checkbox" id="defaultIgnoreArticles"
+                                        data-embycheckbox="true" class="emby-checkbox">
+                                    <span class="checkboxLabel">Ignore Article 'The' for default sort</span>
+                                    <span class="checkboxOutline">
+                                        <span class="material-icons checkboxIcon checkboxIcon-checked check"
+                                            aria-hidden="true"></span>
+                                        <span class="material-icons checkboxIcon checkboxIcon-unchecked"
+                                            aria-hidden="true"></span>
+                                    </span>
+                                </label>
+                                <div class="fieldDescription">When enabled, items starting with "The" will be sorted
+                                    ignoring the article.</div>
+                            </div>
+                        </div>
+
+                        <div class="checkboxList paperList"
+                            style="padding: 0.5em 1em; margin-bottom: 1em; margin-top: 1em;">
+                            <div class="sectioncheckbox">
+                                <label class="emby-checkbox-label">
+                                    <input type="checkbox" is="emby-checkbox" id="defaultMakePublic"
+                                        data-embycheckbox="true" class="emby-checkbox">
+                                    <span class="checkboxLabel">Make playlists public by default</span>
+                                    <span class="checkboxOutline">
+                                        <span class="material-icons checkboxIcon checkboxIcon-checked check"
+                                            aria-hidden="true"></span>
+                                        <span class="material-icons checkboxIcon checkboxIcon-unchecked"
+                                            aria-hidden="true"></span>
+                                    </span>
+                                </label>
+                                <div class="fieldDescription">New smart lists will be public by default when this is
+                                    enabled.</div>
+                            </div>
+                        </div>
+
+                        <div class="inputContainer" style="margin-bottom: 1em; margin-top: 1em;">
+                            <label class="inputLabel" for="defaultMaxItems">Default Max Items</label>
+                            <input type="number" id="defaultMaxItems" class="emby-input" min="0" step="1">
+                            <div class="fieldDescription">Default maximum number of items for new smart lists. Set to 0
+                                for no limit.</div>
+                        </div>
+
+                        <div class="inputContainer" style="margin-bottom: 1em; margin-top: 1em;">
+                            <label class="inputLabel inputLabelUnfocused" for="defaultMinItems">Default Min Items</label>
+                            <input type="number" id="defaultMinItems" class="emby-input" min="0" step="1" value="1">
+                            <div class="fieldDescription">Hides the list while the number of items in the list is
+                                less than this minimum. The list will be shown once the number of items is at least
+                                this minimum. Leave blank or 0 to never hide. Applied to new lists that don't set
+                                their own value.</div>
+                        </div>
+
+                        <div class="inputContainer" style="margin-bottom: 1em; margin-top: 1em;">
+                            <label class="inputLabel" for="defaultMaxPlayTimeMinutes">Default Max Playtime
+                                (Minutes)</label>
+                            <input type="number" id="defaultMaxPlayTimeMinutes" class="emby-input" min="0" step="1">
+                            <div class="fieldDescription">Default maximum playtime in minutes for new smart lists. Set
+                                to 0 for no limit.</div>
+                        </div>
+
+                        <div class="selectContainer" style="margin-bottom: 1em; margin-top: 1em;">
+                            <label class="selectLabel" for="defaultAutoRefresh">Default Auto-refresh Mode</label>
+                            <select id="defaultAutoRefresh" is="emby-select" class="emby-select-withcolor emby-select">
+                                <!-- Auto-refresh options populated dynamically by JavaScript -->
+                            </select>
+                            <div class="fieldDescription">Default auto-refresh mode for new smart lists.</div>
+                        </div>
+
+                        <div class="selectContainer" style="margin-bottom: 1em;">
+                            <label class="selectLabel" for="defaultScheduleTrigger">Default scheduled refresh:</label>
+                            <select id="defaultScheduleTrigger" is="emby-select"
+                                class="emby-select-withcolor emby-select">
+                                <!-- Schedule trigger options populated dynamically by JavaScript -->
+                            </select>
+                            <div class="fieldDescription">Default schedule type for new smart lists.</div>
+                        </div>
+
+                        <!-- Default Day of Week -->
+                        <div id="defaultscheduleDayContainer" class="selectContainer hide" style="margin-bottom: 1em;">
+                            <label class="selectLabel" for="defaultScheduleDayOfWeek">Default weekday:</label>
+                            <select id="defaultScheduleDayOfWeek" is="emby-select"
+                                class="emby-select-withcolor emby-select">
+                                <!-- Day of week options populated dynamically by JavaScript -->
+                            </select>
+                            <div class="fieldDescription">Default day of the week for Weekly schedules.</div>
+                        </div>
+
+                        <!-- Default Day of Month -->
+                        <div id="defaultscheduleDayOfMonthContainer" class="selectContainer hide"
+                            style="margin-bottom: 1em;">
+                            <label class="selectLabel" for="defaultScheduleDayOfMonth">Default day of month:</label>
+                            <select id="defaultScheduleDayOfMonth" is="emby-select"
+                                class="emby-select-withcolor emby-select">
+                                <!-- Day of month options populated dynamically by JavaScript -->
+                            </select>
+                            <div class="fieldDescription">Default day of the month for Monthly/Yearly schedules.</div>
+                        </div>
+
+                        <!-- Default Month -->
+                        <div id="defaultscheduleMonthContainer" class="selectContainer hide"
+                            style="margin-bottom: 1em;">
+                            <label class="selectLabel" for="defaultScheduleMonth">Default month:</label>
+                            <select id="defaultScheduleMonth" is="emby-select"
+                                class="emby-select-withcolor emby-select">
+                                <!-- Month options populated dynamically by JavaScript -->
+                            </select>
+                            <div class="fieldDescription">Default month for Yearly schedules.</div>
+                        </div>
+
+                        <!-- Default Schedule Time -->
+                        <div id="defaultscheduleTimeContainer" class="selectContainer hide" style="margin-bottom: 1em;">
+                            <label class="selectLabel" for="defaultScheduleTime">Default time:</label>
+                            <select id="defaultScheduleTime" is="emby-select" class="emby-select-withcolor emby-select">
+                                <!-- Time options populated dynamically by JavaScript -->
+                            </select>
+                            <div class="fieldDescription">Default time for Daily/Weekly schedules.</div>
+                        </div>
+
+                        <!-- Default Interval -->
+                        <div id="defaultscheduleIntervalContainer" class="selectContainer hide"
+                            style="margin-bottom: 1em;">
+                            <label class="selectLabel" for="defaultScheduleInterval">Default interval:</label>
+                            <select id="defaultScheduleInterval" is="emby-select"
+                                class="emby-select-withcolor emby-select">
+                                <!-- Interval options populated dynamically by JavaScript -->
+                            </select>
+                            <div class="fieldDescription">Default interval for Interval schedules.</div>
+                        </div>
+
+                        <h2 class="sectionTitle" style="margin-top: 2em; display: flex; align-items: center;">
+                            Performance
+                            <a href="https://jellyfin-smartlists-plugin.dinsten.se/user-guide/configuration/#performance-settings"
+                                target="_blank" rel="noopener noreferrer" title="Documentation"
+                                style="margin-left: 0.5em; text-decoration: none; color: inherit; display: inline-flex; align-items: center;">
+                                <span class="material-icons" aria-hidden="true"
+                                    style="font-size: 1em; line-height: 0;">info_outline</span>
+                            </a>
+                        </h2>
+
+                        <div class="inputContainer" style="margin-bottom: 1em; margin-top: 1em;">
+                            <label class="inputLabel" for="processingBatchSize">Processing Batch Size</label>
+                            <input type="number" id="processingBatchSize" class="emby-input" min="1" step="1">
+                            <div class="fieldDescription">
+                                Number of items processed in each batch during list refreshes. Smaller batches provide
+                                more frequent progress updates on the Status page, while larger batches improve
+                                processing efficiency. Default: 300. Recommended: 200-500 for libraries with
+                                1,000-20,000 items.
+                            </div>
+                        </div>
+
+                        <h2 class="sectionTitle" style="margin-top: 2em; display: flex; align-items: center;">
+                            User Access
+                            <a href="https://jellyfin-smartlists-plugin.dinsten.se/user-guide/configuration/#user-page-access-control"
+                                target="_blank" rel="noopener noreferrer" title="Documentation"
+                                style="margin-left: 0.5em; text-decoration: none; color: inherit; display: inline-flex; align-items: center;">
+                                <span class="material-icons" aria-hidden="true"
+                                    style="font-size: 1em; line-height: 0;">info_outline</span>
+                            </a>
+                        </h2>
+
+                        <div class="checkboxList paperList"
+                            style="padding: 0.5em 1em; margin-bottom: 1em; margin-top: 1em;">
+                            <div class="sectioncheckbox">
+                                <label class="emby-checkbox-label">
+                                    <input type="checkbox" is="emby-checkbox" id="enableUserPage"
+                                        data-embycheckbox="true" class="emby-checkbox">
+                                    <span class="checkboxLabel">Enable User Page</span>
+                                    <span class="checkboxOutline">
+                                        <span class="material-icons checkboxIcon checkboxIcon-checked check"
+                                            aria-hidden="true"></span>
+                                        <span class="material-icons checkboxIcon checkboxIcon-unchecked"
+                                            aria-hidden="true"></span>
+                                    </span>
+                                </label>
+                                <div class="fieldDescription">
+                                    When enabled, regular users can access SmartLists from their home screen sidebar to create and manage their own playlists and collections.
+                                    <strong>Requires the plugins "Plugin Pages" and "File Transformation" to be installed.</strong>
+                                    If disabled or if required plugins are missing, users can only access SmartLists through the admin dashboard.
+                                    <em>Note: Admins always have access to the user page regardless of this setting.</em>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="inputContainer" style="margin-bottom: 1em; margin-top: 1em;">
+                            <label class="inputLabel" for="allowedUsersMultiSelect">Allowed Users</label>
+                            <div id="allowedUsersMultiSelect">
+                                <div class="multi-select-container">
+                                    <div class="multi-select-display emby-select-withcolor" id="allowedUsersMultiSelectDisplay">
+                                        <span class="multi-select-placeholder">All users (default)</span>
+                                    </div>
+                                    <div class="multi-select-dropdown" id="allowedUsersMultiSelectDropdown" style="display: none;">
+                                        <div class="multi-select-options" id="allowedUsersMultiSelectOptions">
+                                            <!-- Checkboxes populated dynamically -->
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                            <div class="fieldDescription">
+                                Select specific users who can access the user page. If no users are selected, all users can access when the feature is enabled. 
+                                <em>Note: Admins always have access to the user page regardless of this setting.</em>
+                            </div>
+                        </div>
+
+                        <h2 class="sectionTitle" style="margin-top: 2em; display: flex; align-items: center;">
+                            List Naming
+                            <a href="https://jellyfin-smartlists-plugin.dinsten.se/user-guide/configuration/#custom-list-naming"
+                                target="_blank" rel="noopener noreferrer" title="Documentation"
+                                style="margin-left: 0.5em; text-decoration: none; color: inherit; display: inline-flex; align-items: center;">
+                                <span class="material-icons" aria-hidden="true"
+                                    style="font-size: 1em; line-height: 0;">info_outline</span>
+                            </a>
+                        </h2>
+
+                        <div class="inputContainer" style="margin-bottom: 1em; margin-top: 1em;">
+                            <label class="inputLabel" for="playlistNamePrefix">Prefix Text</label>
+                            <input type="text" id="playlistNamePrefix" class="emby-input">
+                            <div class="fieldDescription">Text to add before the list name. Leave blank for no prefix.
+                            </div>
+                        </div>
+
+                        <div class="inputContainer" style="margin-bottom: 1em; margin-top: 1em;">
+                            <label class="inputLabel" for="playlistNameSuffix">Suffix Text</label>
+                            <input type="text" id="playlistNameSuffix" class="emby-input">
+                            <div class="fieldDescription">Text to add after the list name. Leave blank for no suffix.
+                            </div>
+                        </div>
+
+                        <div class="inputContainer" style="margin-bottom: 1em;">
+                            <label class="inputLabel">Preview</label>
+                            <div id="playlistNamePreview"
+                                style="padding: 0.5em; background: var(--jf-palette-background-paper); border: 1px solid var(--jf-palette-divider); border-radius: 4px; font-family: monospace; width: 100%; box-sizing: border-box;">
+                                <span id="previewText">My Awesome List</span>
+                            </div>
+                            <div class="fieldDescription">Live preview of how list names will appear in Jellyfin. You
+                                can use both prefix and suffix, or just one, or neither.</div>
+                        </div>
+
+                        <div>After you have changed this setting, you need to refresh all lists for it to take effect.
+                        </div>
+
+                        <h2 class="sectionTitle" style="margin-top: 2em; display: flex; align-items: center;">
+                            Cover Images
+                            <a href="https://jellyfin-smartlists-plugin.dinsten.se/user-guide/configuration/#smart-list-badge"
+                                target="_blank" rel="noopener noreferrer" title="Documentation"
+                                style="margin-left: 0.5em; text-decoration: none; color: inherit; display: inline-flex; align-items: center;">
+                                <span class="material-icons" aria-hidden="true"
+                                    style="font-size: 1em; line-height: 0;">info_outline</span>
+                            </a>
+                        </h2>
+
+                        <div class="checkboxList paperList"
+                            style="padding: 0.5em 1em; margin-bottom: 1em; margin-top: 1em;">
+                            <div class="sectioncheckbox">
+                                <label class="emby-checkbox-label">
+                                    <input type="checkbox" is="emby-checkbox" id="showSmartListBadge"
+                                        data-embycheckbox="true" class="emby-checkbox">
+                                    <span class="checkboxLabel">Show smart list badge on covers</span>
+                                    <span class="checkboxOutline">
+                                        <span class="material-icons checkboxIcon checkboxIcon-checked check"
+                                            aria-hidden="true"></span>
+                                        <span class="material-icons checkboxIcon checkboxIcon-unchecked"
+                                            aria-hidden="true"></span>
+                                    </span>
+                                </label>
+                                <div class="fieldDescription">Stamps a small badge in the corner of auto-generated and
+                                    uploaded cover images so smart playlists and collections are easy to spot. Note:
+                                    when enabled, covers (including uploaded ones) are cropped to Jellyfin's tile
+                                    proportions (square for playlists, poster/thumb for collections) so the badge
+                                    stays visible and overview grids stay uniform. When disabled, covers keep their
+                                    original proportions and uploads are used untouched. Changes are applied on the
+                                    next refresh of each list.</div>
+                            </div>
+                        </div>
+
+                        <h2 class="sectionTitle" style="margin-top: 2em; display: flex; align-items: center;">
+                            External Lists
+                            <a href="https://jellyfin-smartlists-plugin.dinsten.se/user-guide/external-lists/"
+                                target="_blank" rel="noopener noreferrer" title="Documentation"
+                                style="margin-left: 0.5em; text-decoration: none; color: inherit; display: inline-flex; align-items: center;">
+                                <span class="material-icons" aria-hidden="true"
+                                    style="font-size: 1em; line-height: 0;">info_outline</span>
+                            </a>
+                        </h2>
+
+                        <div class="inputContainer" style="margin-bottom: 1em; margin-top: 1em;">
+                            <label class="inputLabel" for="mdbListApiKey">MDBList API Key</label>
+                            <input type="password" id="mdbListApiKey" class="emby-input"
+                                placeholder="Enter your MDBList API key">
+                            <div class="fieldDescription">Get a free API key from
+                                <a href="https://mdblist.com/preferences/" target="_blank"
+                                    rel="noopener noreferrer" style="color: inherit;">mdblist.com/preferences</a>.
+                            </div>
+                        </div>
+
+                        <div class="inputContainer" style="margin-bottom: 1em;">
+                            <label class="inputLabel" for="traktClientId">Trakt Client ID</label>
+                            <input type="password" id="traktClientId" class="emby-input"
+                                placeholder="Enter your Trakt client ID">
+                            <div class="fieldDescription">Create an app at
+                                <a href="https://trakt.tv/oauth/applications" target="_blank"
+                                    rel="noopener noreferrer" style="color: inherit;">trakt.tv/oauth/applications</a>
+                                to get a client ID.
+                            </div>
+                        </div>
+
+                        <div class="inputContainer" style="margin-bottom: 1em;">
+                            <label class="inputLabel" for="tmdbApiKey">TMDB API Key</label>
+                            <input type="password" id="tmdbApiKey" class="emby-input"
+                                placeholder="Enter your TMDB API key">
+                            <div class="fieldDescription">Get a free API key (v3 auth) from
+                                <a href="https://www.themoviedb.org/settings/api" target="_blank"
+                                    rel="noopener noreferrer" style="color: inherit;">themoviedb.org/settings/api</a>.
+                            </div>
+                        </div>
+
+                        <div class="inputContainer" style="margin-bottom: 1em;">
+                            <label class="inputLabel" for="listenBrainzUserToken">ListenBrainz User Token</label>
+                            <input type="password" id="listenBrainzUserToken" class="emby-input"
+                                placeholder="Enter your ListenBrainz user token (optional)">
+                            <div class="fieldDescription">Optional - only needed to access private playlists. Find
+                                your token at
+                                <a href="https://listenbrainz.org/settings/" target="_blank"
+                                    rel="noopener noreferrer" style="color: inherit;">listenbrainz.org/settings</a>.
+                            </div>
+                        </div>
+
+                        <div class="inputContainer" style="margin-bottom: 1em;">
+                            <label class="inputLabel" for="scrobServerUrl">Scrob Server URL</label>
+                            <input type="text" id="scrobServerUrl" class="emby-input"
+                                placeholder="https://scrob.example.com">
+                            <div class="fieldDescription">The base URL of your self-hosted Scrob instance - the
+                                same URL you use to open it in your browser. List URLs in rules must use this
+                                exact address (same scheme, host and port) or they won't be recognised.</div>
+                        </div>
+
+                        <div class="inputContainer" style="margin-bottom: 1em;">
+                            <label class="inputLabel" for="scrobApiKey">Scrob API Key</label>
+                            <input type="password" id="scrobApiKey" class="emby-input"
+                                placeholder="Enter your Scrob API key">
+                            <div class="fieldDescription">Find your key on your Scrob instance's Connections page.
+                                Lists are referenced by their browser URL ({server}/list/{id}); only lists visible
+                                to that Scrob account can be used. See the
+                                <a href="https://jellyfin-smartlists-plugin.dinsten.se/user-guide/external-lists/"
+                                    target="_blank" rel="noopener noreferrer"
+                                    style="color: inherit;">documentation</a> for details.
+                            </div>
+                        </div>
+
+                        <div class="selectContainer" style="margin-bottom: 1em;">
+                            <label class="selectLabel" for="userAgentMode">User-Agent</label>
+                            <select is="emby-select" id="userAgentMode" class="emby-select">
+                                <option value="Default">Default</option>
+                                <option value="AutoClone">Auto Clone (updates from your browser on every page
+                                    load)</option>
+                                <option value="Clone">Clone (captures your browser's User-Agent when you save)</option>
+                                <option value="Custom">Custom (enter below)</option>
+                            </select>
+                            <div class="fieldDescription">The User-Agent header sent when fetching external lists
+                                (IMDb, Letterboxd, Trakt, ListenBrainz). Change this if a provider starts blocking
+                                requests. The clone modes use the browser you access this admin page with.</div>
+                        </div>
+
+                        <div class="inputContainer" style="margin-bottom: 1em; display: none;"
+                            id="customUserAgentContainer">
+                            <label class="inputLabel" for="customUserAgent">Custom User-Agent</label>
+                            <input type="text" id="customUserAgent" class="emby-input"
+                                placeholder="e.g. Mozilla/5.0 (Windows NT 10.0; Win64; x64) ...">
+                            <div class="fieldDescription">Sent exactly as entered. Leave empty to fall back to the
+                                default.</div>
+                        </div>
+
+                        <div class="inputContainer" style="margin-bottom: 1em; display: none;"
+                            id="clonedUserAgentContainer">
+                            <div class="fieldDescription">Cloned User-Agent: <span id="clonedUserAgentDisplay"
+                                    style="word-break: break-all;"></span></div>
+                        </div>
+
+                        <h2 class="sectionTitle" style="margin-top: 2em; display: flex; align-items: center;">
+                            Backup & Restore
+                            <a href="https://jellyfin-smartlists-plugin.dinsten.se/user-guide/configuration/#backup-restore"
+                                target="_blank" rel="noopener noreferrer" title="Documentation"
+                                style="margin-left: 0.5em; text-decoration: none; color: inherit; display: inline-flex; align-items: center;">
+                                <span class="material-icons" aria-hidden="true"
+                                    style="font-size: 1em; line-height: 0;">info_outline</span>
+                            </a>
+                        </h2>
+
+                        <h3 class="sectionTitle" style="margin-top: 1em;">Automated Backups</h3>
+
+                        <div class="checkboxList paperList"
+                            style="padding: 0.5em 1em; margin-bottom: 1em; margin-top: 1em;">
+                            <div class="sectioncheckbox">
+                                <label class="emby-checkbox-label">
+                                    <input type="checkbox" is="emby-checkbox" id="backupEnabled"
+                                        data-embycheckbox="true" class="emby-checkbox">
+                                    <span class="checkboxLabel">Enable automated backups</span>
+                                    <span class="checkboxOutline">
+                                        <span class="material-icons checkboxIcon checkboxIcon-checked check"
+                                            aria-hidden="true"></span>
+                                        <span class="material-icons checkboxIcon checkboxIcon-unchecked"
+                                            aria-hidden="true"></span>
+                                    </span>
+                                </label>
+                                <div class="fieldDescription">
+                                    When enabled, SmartLists will automatically create daily backups of all list configurations and images.
+                                    The scheduled task can be managed in Jellyfin's <a href="#!/dashboard/tasks" style="color: inherit;">Scheduled Tasks</a> page.
+                                </div>
+                            </div>
+                        </div>
+
+                        <div id="backupOptionsContainer">
+                            <div class="inputContainer" style="margin-bottom: 1em; margin-top: 1em;">
+                                <label class="inputLabel" for="backupRetentionCount">Backups to retain</label>
+                                <input type="number" id="backupRetentionCount" class="emby-input" min="1" max="365" step="1" value="7">
+                                <div class="fieldDescription">Number of backup files to keep. Older backups will be automatically deleted. Default: 7</div>
+                            </div>
+
+                            <div class="inputContainer" style="margin-bottom: 1em; margin-top: 1em;">
+                                <label class="inputLabel" for="backupCustomPath">Custom backup path (optional)</label>
+                                <input type="text" id="backupCustomPath" class="emby-input" placeholder="Leave empty for default">
+                                <div class="fieldDescription">
+                                    Custom directory path for backup files. Leave empty to use the default location inside the SmartLists data folder.
+                                    Relative paths are resolved from the SmartLists data folder.<br>
+                                    <span style="opacity: 0.8;">Examples: <code>D:\Backups\SmartLists</code> (Windows) or <code>/mnt/backups/smartlists</code> (Linux)</span>
+                                </div>
+                            </div>
+                        </div>
+
+                        <h3 class="sectionTitle" style="margin-top: 1.5em;">Available Backups</h3>
+
+                        <div class="inputContainer" style="margin-bottom: 1em; margin-top: 1em;">
+                            <div id="backupListContainer" class="paperList" style="padding: 1em; border: 1px solid var(--jf-palette-divider);">
+                                <div id="backupListLoading" style="text-align: center; padding: 1em;">
+                                    <span class="material-icons" style="animation: spin 1s linear infinite;">sync</span>
+                                    <div style="margin-top: 0.5em; opacity: 0.7;">Loading backups...</div>
+                                </div>
+                                <div id="backupListEmpty" style="display: none; text-align: center; padding: 1em; opacity: 0.7;">
+                                    <span class="material-icons" style="font-size: 2em; display: block; margin-bottom: 0.5em;">inventory_2</span>
+                                    <div>No backups found. Enable automated backups or create one manually below.</div>
+                                </div>
+                                <div id="backupListTable" style="display: none; max-height: 300px; overflow-y: auto;">
+                                    <table style="width: 100%; border-collapse: collapse;">
+                                        <thead>
+                                            <tr style="border-bottom: 1px solid var(--jf-palette-divider);">
+                                                <th style="text-align: left; padding: 0.5em 0.75em; font-weight: 600;">Filename</th>
+                                                <th style="text-align: left; padding: 0.5em 0.75em; font-weight: 600;">Date</th>
+                                                <th style="text-align: center; padding: 0.5em 0.5em; font-weight: 600; width: 1%; white-space: nowrap;">Lists</th>
+                                                <th style="text-align: right; padding: 0.5em 0.5em; font-weight: 600; width: 1%; white-space: nowrap;">Size</th>
+                                                <th style="text-align: center; padding: 0.5em 0.75em; font-weight: 600; width: 120px;">Actions</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody id="backupListBody">
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                            <div style="margin-top: 0.5em;">
+                                <button type="button" is="emby-button" id="refreshBackupListBtn" class="emby-button raised block">
+                                    <span class="material-icons" style="font-size: 1.2em; vertical-align: middle; margin-right: 0.3em;">refresh</span>
+                                    Refresh List
+                                </button>
+                            </div>
+                        </div>
+
+                        <h3 class="sectionTitle" style="margin-top: 1.5em;">Manual Backup</h3>
+
+                        <div class="inputContainer" style="margin-bottom: 1em; margin-top: 1em;">
+                            <button type="button" is="emby-button" id="createBackupBtn"
+                                class="emby-button raised block">Create Backup Now</button>
+                            <div class="fieldDescription">Creates a backup and saves it to the server. Use the download button in the list above to download.</div>
+                        </div>
+
+                        <h3 class="sectionTitle" style="margin-top: 1.5em;">Restore from File</h3>
+
+                        <div class="inputContainer" style="margin-bottom: 1em; margin-top: 1em;">
+                            <input type="file" id="restoreFile" accept=".zip" style="display: none;">
+                            <div id="restoreDropZone" style="border: 2px dashed var(--jf-palette-divider); border-radius: 8px; padding: 2em; text-align: center; cursor: pointer; transition: all 0.2s ease;">
+                                <div id="restoreDropZoneContent">
+                                    <span class="material-icons" style="font-size: 3em; color: var(--jf-palette-text-disabled); display: block; margin-bottom: 0.5em;">upload_file</span>
+                                    <div style="font-size: 1.1em; margin-bottom: 0.25em;">Drop backup file here or click to browse</div>
+                                    <div style="color: var(--jf-palette-text-secondary); font-size: 0.9em;">Accepts .zip backup files</div>
+                                </div>
+                                <div id="restoreFileSelected" style="display: none;">
+                                    <span class="material-icons" style="font-size: 3em; color: var(--jf-palette-success-main); display: block; margin-bottom: 0.5em;">folder_zip</span>
+                                    <div id="restoreSelectedFileName" style="font-size: 1.1em; margin-bottom: 0.25em; word-break: break-all;"></div>
+                                    <div id="restoreSelectedListCount" style="color: var(--jf-palette-text-secondary); font-size: 0.9em; margin-bottom: 0.5em;"></div>
+                                    <div style="display: flex; gap: 0.5em; justify-content: center; flex-wrap: wrap;">
+                                        <button type="button" is="emby-button" id="restoreBtn" class="emby-button raised" style="background: var(--jf-palette-success-dark);">
+                                            <span class="material-icons" style="font-size: 1.2em; vertical-align: middle; margin-right: 0.25em;">restore</span>
+                                            Restore
+                                        </button>
+                                        <button type="button" is="emby-button" id="restoreCancelBtn" class="emby-button raised">
+                                            <span class="material-icons" style="font-size: 1.2em; vertical-align: middle; margin-right: 0.25em;">close</span>
+                                            Cancel
+                                        </button>
+                                    </div>
+                                </div>
+                            </div>
+                            <div class="checkboxList paperList" style="padding: 0.5em 1em; margin-top: 1em;">
+                                <div class="sectioncheckbox">
+                                    <label class="emby-checkbox-label">
+                                        <input type="checkbox" is="emby-checkbox" id="restoreOverwriteCheckbox"
+                                            data-embycheckbox="true" class="emby-checkbox">
+                                        <span class="checkboxLabel">Overwrite existing lists with the same ID</span>
+                                        <span class="checkboxOutline">
+                                            <span class="material-icons checkboxIcon checkboxIcon-checked check"
+                                                aria-hidden="true"></span>
+                                            <span class="material-icons checkboxIcon checkboxIcon-unchecked"
+                                                aria-hidden="true"></span>
+                                        </span>
+                                    </label>
+                                </div>
+                                <div class="fieldDescription">If unchecked, lists with duplicate IDs will be skipped.</div>
+                            </div>
+                            <div class="fieldDescription" style="margin-top: 0.75em; padding: 0.5em; border-radius: 4px;">
+                                <strong>Note:</strong> After restoring, you must refresh the lists to create them in Jellyfin.
+                            </div>
+                        </div>
+
+                        <div style="margin-top: 2em;">
+                            <button type="button" is="emby-button" id="saveSettingsBtn"
+                                class="button-submit emby-button block">Save Settings</button>
+                        </div>
+
+                        <div class="fieldDescription"
+                            style="margin-top: 1em; padding: 0.75em; background: var(--jf-palette-background-paper); border: 1px solid var(--jf-palette-divider); border-radius: 4px;">
+                            <strong>Note:</strong> After saving settings, refresh your browser to see the new default
+                            values in the "Create List" tab.
+                        </div>
+                    </form>
+                </div>
+
+                <!-- Status Tab -->
+                <div id="status-tab" class="page-content hide" data-tab-content="status">
+                    <form style="margin-top:2em;">
+                        <div class="inputContainer" style="margin-bottom: 2em;">
+                            <button type="button" is="emby-button" id="refresh-status-btn"
+                                class="emby-button raised block">Refresh</button>
+                        </div>
+
+                        <div class="inputContainer" style="margin-bottom: 2em;">
+                            <h3 class="sectionTitle">Ongoing Operations</h3>
+                            <div class="paperList" style="padding: 1em; border: 1px solid var(--jf-palette-divider);">
+                                <div id="ongoing-operations-container">
+                                    <p style="opacity: 0.6;">No ongoing refresh operations.</p>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="inputContainer" style="margin-bottom: 2em;">
+                            <h3 class="sectionTitle">Statistics</h3>
+                            <div class="fieldDescription" style="margin-bottom: 1em;">Statistics are tracked since the
+                                last server restart. Historical data is not persisted across restarts.</div>
+                            <div class="paperList" style="padding: 1em; border: 1px solid var(--jf-palette-divider);">
+                                <div id="statistics-container">
+                                    <p style="opacity: 0.6;">No statistics available yet. Statistics will appear after
+                                        refreshing lists.</p>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="inputContainer" style="margin-bottom: 2em;">
+                            <h3 class="sectionTitle">Refresh History</h3>
+                            <div class="fieldDescription" style="margin-bottom: 1em;">Shows the last refresh for each
+                                list since the last server restart.</div>
+                            <div class="paperList" style="padding: 1em; border: 1px solid var(--jf-palette-divider);">
+                                <div id="refresh-history-container">
+                                    <p style="opacity: 0.6;">No refresh history available. History will appear after
+                                        refreshing lists.</p>
+                                </div>
+                            </div>
+                        </div>
+                    </form>
+                </div>
+
+
+            </div>
+        </div>
+
+        <div id="delete-confirm-modal" class="custom-modal hide">
+            <div class="custom-modal-container paperList">
+                <div class="modal-content">
+                    <div class="custom-modal-header" style="margin-top: -1em;">
+                        <h2 class="custom-modal-title">Confirm Deletion</h2>
+                    </div>
+                    <div class="custom-modal-body">
+                        <p id="delete-confirm-text"></p>
+                        <div style="margin-top: 1em; margin-bottom: 1em; padding: 0.5em; background: var(--jf-palette-background-paper); border: 1px solid var(--jf-palette-divider); border-radius: 4px;">
+                            <label style="display: flex; align-items: center; cursor: pointer;">
+                                <input type="checkbox" id="delete-jellyfin-playlist-checkbox" checked
+                                    style="margin-right: 0.5em;">
+                                <span>Also delete the Jellyfin list</span>
+                            </label>
+                            <div style="font-size: 0.9em; opacity: 0.6; margin-top: 0.5em; margin-bottom: 0.5em;">
+                                <strong>Unchecked:</strong> Only delete the SmartList configuration. The Jellyfin list
+                                will remain and can be managed manually.<br><br>
+                                <strong>Checked:</strong> Delete both the SmartList configuration and the Jellyfin list.
+                            </div>
+                        </div>
+                    </div>
+                    <div class="custom-modal-footer">
+                        <button type="button" is="emby-button" class="emby-button raised"
+                            id="delete-cancel-btn">Cancel</button>
+                        <button type="button" is="emby-button" class="emby-button raised button-delete"
+                            id="delete-confirm-btn">Delete</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Backup Delete Confirmation Modal -->
+        <div id="backup-delete-modal" class="custom-modal hide">
+            <div class="custom-modal-container paperList">
+                <div class="modal-content">
+                    <div class="custom-modal-header" style="margin-top: -1em;">
+                        <h2 class="custom-modal-title">Delete Backup</h2>
+                    </div>
+                    <div class="custom-modal-body">
+                        <p>Are you sure you want to delete this backup?</p>
+                        <p id="backup-delete-filename" style="font-family: monospace; padding: 0.5em; background: var(--jf-palette-background-paper); border: 1px solid var(--jf-palette-divider); border-radius: 4px; word-break: break-all;"></p>
+                        <p style="opacity: 0.7; font-size: 0.9em;">This action cannot be undone.</p>
+                    </div>
+                    <div class="custom-modal-footer">
+                        <button type="button" is="emby-button" class="emby-button raised"
+                            id="backup-delete-cancel-btn">Cancel</button>
+                        <button type="button" is="emby-button" class="emby-button raised button-delete"
+                            id="backup-delete-confirm-btn">Delete</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Backup Restore Confirmation Modal -->
+        <div id="backup-restore-modal" class="custom-modal hide">
+            <div class="custom-modal-container paperList">
+                <div class="modal-content">
+                    <div class="custom-modal-header" style="margin-top: -1em;">
+                        <h2 class="custom-modal-title">Restore Backup</h2>
+                    </div>
+                    <div class="custom-modal-body">
+                        <p>Are you sure you want to restore from this backup?</p>
+                        <p id="backup-restore-filename" style="font-family: monospace; padding: 0.5em; background: var(--jf-palette-background-paper); border: 1px solid var(--jf-palette-divider); border-radius: 4px; word-break: break-all;"></p>
+                        <div style="margin-top: 1em; margin-bottom: 1em; padding: 0.5em; background: var(--jf-palette-background-paper); border: 1px solid var(--jf-palette-divider); border-radius: 4px;">
+                            <label style="display: flex; align-items: center; cursor: pointer;">
+                                <input type="checkbox" id="backup-restore-overwrite-checkbox"
+                                    style="margin-right: 0.5em;">
+                                <span>Overwrite existing lists with the same ID</span>
+                            </label>
+                            <div style="font-size: 0.9em; opacity: 0.6; margin-top: 0.5em; margin-bottom: 0.5em;">
+                                <strong>Unchecked:</strong> Lists with duplicate IDs will be skipped.<br><br>
+                                <strong>Checked:</strong> Existing lists with the same ID will be replaced.
+                            </div>
+                        </div>
+                        <div style="margin-top: 1em; margin-bottom: 1em; padding: 0.5em; border-radius: 4px; font-size: 0.9em;">
+                            <strong>Note:</strong> After restoring, you must refresh the list to create it in Jellyfin.
+                        </div>
+                    </div>
+                    <div class="custom-modal-footer">
+                        <button type="button" is="emby-button" class="emby-button raised"
+                            id="backup-restore-cancel-btn">Cancel</button>
+                        <button type="button" is="emby-button" class="emby-button raised" style="background: var(--jf-palette-success-dark);"
+                            id="backup-restore-confirm-btn">Restore</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Refresh All Lists Confirmation Modal -->
+        <div id="refresh-confirm-modal" class="custom-modal hide">
+            <div class="custom-modal-container paperList">
+                <div class="modal-content">
+                    <div class="custom-modal-header" style="margin-top: -1em;">
+                        <h2 class="custom-modal-title">Refresh All Lists</h2>
+                    </div>
+                    <div class="custom-modal-body">
+                        <p>This will refresh all smart lists, which may take a while depending on the number of lists
+                            and their complexity. Are you sure you want to continue?</p>
+                    </div>
+                    <div class="custom-modal-footer">
+                        <button type="button" is="emby-button"
+                            class="emby-button raised modal-cancel-btn">Cancel</button>
+                        <button type="button" is="emby-button" class="emby-button raised modal-confirm-btn">Refresh
+                            All</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Missing Items Modal (admin page only) -->
+        <style>
+            .missing-items-table { width: 100%; border-collapse: collapse; }
+            .missing-items-table tr { border-bottom: 1px solid var(--jf-palette-divider); }
+            .missing-items-table th, .missing-items-table td { padding: 0.4em 0.6em; vertical-align: top; text-align: left; }
+            .missing-items-table td:first-child { opacity: 0.7; }
+            .missing-items-table td:nth-child(n+3) { white-space: nowrap; }
+            #missing-items-modal a { color: var(--jf-palette-primary-main); text-decoration: none; }
+        </style>
+        <!-- Admin page only, on purpose: lists are fetched with admin-configured keys, so never add this to user-playlists.html -->
+        <div id="missing-items-modal" class="custom-modal hide">
+            <div class="custom-modal-container paperList">
+                <div class="modal-content">
+                    <!-- The list can be hundreds of rows long, so the CSV button sits up here -->
+                    <div class="custom-modal-header" style="margin-top: -1em; display: flex; align-items: center; justify-content: space-between; gap: 1em; flex-wrap: wrap;">
+                        <h2 class="custom-modal-title" id="missing-items-title">Missing items</h2>
+                        <button type="button" is="emby-button" class="emby-button raised"
+                            id="missing-items-csv-btn">Download CSV</button>
+                    </div>
+                    <div class="custom-modal-body" id="missing-items-body"></div>
+                    <div class="custom-modal-footer">
+                        <button type="button" is="emby-button" class="emby-button raised"
+                            id="missing-items-close-btn">Close</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!--
+            Module loader. These must NOT be plain <script src> tags.
+
+            Jellyfin-web parses plugin pages with innerHTML (viewContainer.js
+            parseHtml), which permanently disables the parsed <script> tags, then
+            revives them by re-appending the page with jQuery. jQuery loads a
+            <script src> through jQuery._evalUrl, which is a SYNCHRONOUS XHR - so a
+            reverse proxy sending "Permissions-Policy: sync-xhr=()" (the example in
+            Jellyfin's own nginx docs) blocks every module and the page renders empty.
+
+            An inline block is evaluated directly by jQuery instead, with no request
+            of its own, so it can inject the modules itself. See issue #471.
+
+            data-cfasync="false" opts the block out of Cloudflare Rocket Loader, which
+            rewrites inline scripts in text/html responses to type="text/rocketscript".
+            jQuery only evaluates a script whose type matches its rscriptType regex
+            (/^$|^module$|\/(?:java|ecma)script/i), so a rewritten block is skipped
+            silently - no console error, no server log, just an empty page. The
+            injected module elements need no such attribute: Rocket Loader only
+            rewrites HTML at the edge and never sees them. See issue #475.
+        -->
+        <script data-cfasync="false">
+            (function () {
+                var modules = [
+                    'config-core.js',              // Core utilities and constants (must load first)
+                    'config-formatters.js',        // Formatters and option generators
+                    'config-schedules.js',         // Schedule management
+                    'config-images.js',            // Image management
+                    'config-sorts.js',             // Sort management
+                    'config-multi-select.js',      // Generic multi-select component
+                    'config-searchable-select.js', // Searchable single-select component
+                    'config-user-select.js',       // User multi-select for playlists
+                    'config-rules.js',             // Rule management
+                    'config-lists.js',             // List CRUD operations
+                    'config-templates.js',         // Template catalog and picker
+                    'config-filters.js',           // Filtering and search
+                    'config-bulk-actions.js',      // Bulk actions
+                    'config-status.js',            // Status page
+                    'config-api.js',               // API calls
+                    'config-init.js'               // Initialization (must load last)
+                ];
+
+                for (var i = 0; i < modules.length; i++) {
+                    var script = document.createElement('script');
+                    // Dynamically created scripts default to async; false keeps them
+                    // executing in the order above, which config-init.js depends on.
+                    script.async = false;
+                    script.src = 'configurationpage?name=' + modules[i];
+                    // The SPA re-runs this block on every visit to the page; drop the
+                    // element once it has settled so <head> does not grow unbounded.
+                    // onerror too, so a module that fails to load is not left behind.
+                    script.onload = script.onerror = function () {
+                        this.remove();
+                    };
+                    document.head.appendChild(script);
+                }
+            })();
+        </script>
+    </div>
+</body>
+
+</html>

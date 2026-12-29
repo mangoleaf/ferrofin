@@ -378,7 +378,7 @@ impl RequiredString {
 /// document: `Activity.Current.Id`, the request's W3C trace context. That is
 /// the request span's OpenTelemetry context while one is exported, and a new
 /// random id (as an `Activity` without a parent takes) while not.
-fn trace_id() -> String {
+pub(crate) fn trace_id() -> String {
     use opentelemetry::trace::TraceContextExt as _;
     use tracing_opentelemetry::OpenTelemetrySpanExt as _;
     let context = tracing::Span::current().context();

@@ -45,6 +45,7 @@ mod audio_stream;
 mod automatic;
 mod black_frame;
 mod chapter_analyzer;
+pub(crate) use chapter_analyzer::dotnet_pattern;
 mod config_hash;
 mod credits_combiner;
 mod credits_pass;

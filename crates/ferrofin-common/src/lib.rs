@@ -15,6 +15,8 @@
 //!   so existing Jellyfin hashes verify) (`MediaBrowser.Model.Cryptography` +
 //!   the server crypto impl).
 //! - [`error`] — the crypto-path error enum.
+//! - [`xsd_duration`] — a .NET `TimeSpan` between `System.Text.Json`'s text
+//!   and `XmlSerializer`'s `xs:duration`.
 //!
 //! Runtime machinery (DI app-host, plugin loader, host networking, ASP.NET
 //! glue) is intentionally *not* ported — see the port charter.
@@ -26,5 +28,6 @@ pub mod error;
 pub mod extensions;
 pub mod path_attributes;
 pub mod providers;
+pub mod xsd_duration;
 
 pub use error::{CryptoError, Result};

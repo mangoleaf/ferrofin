@@ -39,6 +39,15 @@ const UNREAD: &[(&str, &str)] = &[
     ),
 ];
 
+/// Same-named fields of other structs, read under a path: their reads there
+/// do not count as reads of the query's field. Each is a field the guard
+/// would otherwise see as read by a struct that only shares its name.
+const OTHER_STRUCTS: &[(&str, &str, &str)] = &[(
+    "include_extras",
+    "crates/ferrofin-extensions/src/smart_lists",
+    "SmartLists' list option `IncludeExtras` (`SmartListCommon`, `MediaTypesKey`)",
+)];
+
 fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -151,7 +160,9 @@ fn reads(text: &str, field: &str) -> bool {
 /// The sources a read may come from: every crate's and app's `src`, test
 /// code left out, and the struct's own file without the struct,
 /// `has_filters` and `Default`.
-fn sources() -> (Vec<String>, String) {
+/// The workspace's code as `(path relative to the workspace, text)`, and the
+/// struct's own source.
+fn sources() -> (Vec<(String, String)>, String) {
     let root = workspace();
     let own_path = root.join("crates/ferrofin-traits/src/options/internal_items_query.rs");
     let own_source = std::fs::read_to_string(&own_path).expect("read the struct's file");
@@ -170,13 +181,18 @@ fn sources() -> (Vec<String>, String) {
             rust_files(&entry.path().join("src"), &mut files);
         }
     }
-    let mut texts = vec![own];
+    let mut texts = vec![(String::new(), own)];
     for path in files {
         if path.canonicalize().ok() == own_path.canonicalize().ok() {
             continue;
         }
         let text = std::fs::read_to_string(&path).expect("read a source file");
-        texts.push(without_tests(&text));
+        let relative = path
+            .strip_prefix(&root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        texts.push((relative, without_tests(&text)));
     }
     (texts, own_source)
 }
@@ -186,7 +202,14 @@ fn every_internal_items_query_field_is_read() {
     let (texts, own) = sources();
     let fields = fields(&own);
     assert!(fields.len() > 100, "parsed {} fields", fields.len());
-    let read = |field: &str| texts.iter().any(|text| reads(text, field));
+    let read = |field: &str| {
+        texts.iter().any(|(path, text)| {
+            let other = OTHER_STRUCTS
+                .iter()
+                .any(|(name, under, _)| *name == field && path.starts_with(under));
+            !other && reads(text, field)
+        })
+    };
 
     let unread: Vec<&str> = fields
         .iter()
@@ -200,6 +223,13 @@ fn every_internal_items_query_field_is_read() {
          the reason upstream does not read it either"
     );
 
+    // An exclusion only shields a field the list says nothing reads.
+    for (name, _, _) in OTHER_STRUCTS {
+        assert!(
+            UNREAD.iter().any(|(unread, _)| unread == name),
+            "OTHER_STRUCTS names {name}, which is not in UNREAD; delete it"
+        );
+    }
     let stale: Vec<&str> = UNREAD
         .iter()
         .map(|(name, _)| *name)

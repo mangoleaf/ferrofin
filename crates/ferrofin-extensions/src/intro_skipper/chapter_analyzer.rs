@@ -121,7 +121,7 @@ pub(super) fn first_report(what: &str) -> bool {
 /// crate as a nested class and set operations, so they are escaped.
 /// shortcut: .NET's class subtraction (`[a-z-[aeiou]]`) is not translated;
 /// no default uses it, so translate it if a pattern ever needs it.
-fn dotnet_pattern(expression: &str) -> Cow<'_, str> {
+pub(crate) fn dotnet_pattern(expression: &str) -> Cow<'_, str> {
     const END: &str = r"(?=\n?\z)";
     const WORD: &str = r"\p{L}\p{Mn}\p{Nd}\p{Pc}";
     const BOUNDARY: &str = r"(?:(?<=[\p{L}\p{Mn}\p{Nd}\p{Pc}\x{200C}\x{200D}])(?![\p{L}\p{Mn}\p{Nd}\p{Pc}\x{200C}\x{200D}])|(?<![\p{L}\p{Mn}\p{Nd}\p{Pc}\x{200C}\x{200D}])(?=[\p{L}\p{Mn}\p{Nd}\p{Pc}\x{200C}\x{200D}]))";

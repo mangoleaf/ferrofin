@@ -34,6 +34,10 @@ pub struct PluginDocument {
     /// `XmlSerializer` reads only an exact name, and refuses the whole
     /// document for anything else.
     pub enums: &'static [(&'static str, &'static [&'static str])],
+    /// The `TimeSpan` members: kept in .NET's constant format (`00:15:00`),
+    /// written as the `xs:duration` `XmlSerializer` reads (`PT15M`,
+    /// [`ferrofin_common::xsd_duration`]).
+    pub durations: &'static [&'static str],
 }
 
 /// Writes `settings`, the plugin's settings as Ferrofin serves them, as the
@@ -59,6 +63,10 @@ pub fn export_plugin(
         if document.members.contains(&name.as_str()) {
             let written = match document.enums.iter().find(|(member, _)| member == name) {
                 Some((_, names)) => enum_name(value, names),
+                None if document.durations.contains(&name.as_str()) => value
+                    .as_str()
+                    .and_then(ferrofin_common::xsd_duration::to_xsd)
+                    .map(Value::String),
                 None => without_nulls(value),
             };
             match written {
@@ -150,6 +158,7 @@ mod tests {
         entries: &[("Users", "User")],
         derived: &["Derived"],
         enums: &[("Format", &["Default", "Binary"]), ("Bad", &["Default"])],
+        durations: &[],
     };
 
     fn map(value: &Value) -> Map<String, Value> {
@@ -234,5 +243,47 @@ mod tests {
         ] {
             assert_eq!(enum_name(&value, names), name.map(|n| json!(n)), "{value}");
         }
+    }
+
+    /// A `TimeSpan` member is written as the `xs:duration` `XmlSerializer`
+    /// reads; one that is no `TimeSpan` is reported, never written as is.
+    #[test]
+    fn a_duration_is_written_as_xs_duration() {
+        const DURATIONS: PluginDocument = PluginDocument {
+            file: "Example.xml",
+            members: &["Time", "Interval", "Broken"],
+            entries: &[],
+            derived: &[],
+            enums: &[],
+            durations: &["Time", "Interval", "Broken"],
+        };
+        let mut export = ConfigExport::default();
+        export_plugin(
+            &DURATIONS,
+            &map(&json!({"Time": "00:00:00", "Interval": "1.00:15:00", "Broken": "soon"})),
+            &Map::new(),
+            &mut export,
+        )
+        .expect("writes");
+        let [file] = export.files.as_slice() else {
+            panic!("{:?}", export.files);
+        };
+        assert!(
+            file.contents.contains("<Time>PT0S</Time>"),
+            "{}",
+            file.contents
+        );
+        assert!(
+            file.contents.contains("<Interval>P1DT15M</Interval>"),
+            "{}",
+            file.contents
+        );
+        assert!(!file.contents.contains("Broken"), "{}", file.contents);
+        let reported: Vec<&str> = export
+            .not_exported
+            .iter()
+            .map(|n| n.setting.as_str())
+            .collect();
+        assert_eq!(reported, ["Broken"]);
     }
 }
