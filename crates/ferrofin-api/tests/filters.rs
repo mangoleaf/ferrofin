@@ -27,7 +27,7 @@ use ferrofin_model::search::{SearchHint, SearchQuery};
 use ferrofin_traits::dto::DtoService;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::library::{
-    LibraryManager, MusicManager, SearchManager, SearchResult, SimilarItemsManager,
+    LibraryManager, MusicManager, SearchManager, SearchResults, SimilarItemsManager,
     SimilarItemsRecommendation, UserManager,
 };
 use ferrofin_traits::options::{
@@ -573,7 +573,7 @@ impl SearchManager for StubSearch {
     async fn get_search_results(
         &self,
         _query: &ferrofin_traits::library::SearchProviderQuery,
-    ) -> Result<Vec<SearchResult>, ServiceError> {
+    ) -> Result<SearchResults, ServiceError> {
         unimplemented!()
     }
 }

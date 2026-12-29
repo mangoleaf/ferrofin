@@ -1557,6 +1557,12 @@ fn append_predicates_with(
 
     if let Some(term) = non_blank(filter.search_term.as_ref()) {
         push_search_term(qb, term, false);
+        // Only where the matches are grouped, and the groups' rows read by id: an
+        // ungrouped search returns the rows that tie in the order it reads them,
+        // which another index would change.
+        if filter.search_only_virtual && group_by_presentation_unique_key(filter) {
+            qb.push(r#" AND bi."IsVirtualItem" = 1"#);
+        }
     }
 
     if let Some(is_folder) = filter.is_folder {
@@ -1885,8 +1891,11 @@ fn append_predicates_with(
     if !filter.media_types.is_empty() {
         qb.push(" AND ");
         // `+` as for the type: unpinned, a `MediaType`-led index reads every
-        // audio or video item on the server for one series' or album's.
-        let column = if filter.drive_from_parent_subtree {
+        // audio or video item on the server for one series' or album's, or for a
+        // handful of `Ids`. With `Ids` only for a grouped query: it changes the
+        // order an ungrouped one returns the rows that tie in.
+        let by_id = !filter.item_ids.is_empty() && group_by_presentation_unique_key(filter);
+        let column = if filter.drive_from_parent_subtree || by_id {
             r#"+bi."MediaType""#
         } else {
             r#"bi."MediaType""#
@@ -2476,12 +2485,23 @@ pub(crate) fn build_search_provider_query(
         .push_bind(stored_type_name(BaseItemKind::Playlist).unwrap_or_default())
         .push(r#" AS "IsPlaylist" FROM "BaseItems" bi WHERE bi."Id" <> "#)
         .push_bind(PLACEHOLDER_ID)
-        // No `+`, unlike the item query's: with a type filter (jellyfin-web always
-        // sends one) the planner seeks it in a `Type`-led index, not the slower
-        // `TopParentId`-led one (gl-976).
+        // `+` when kinds are included, as in the item query: as a seek term it picks a
+        // `Type`-led index that reads the rows in `PresentationUniqueKey` order,
+        // one table page after another at random (gl-2240). Guide programmes are
+        // all virtual, so a search that may list them skips them in the index.
         // Pinned by `a_typed_search_provider_statement_seeks_type_and_library` and
         // `an_untyped_search_provider_statement_seeks_the_libraries`.
-        .push(r#" AND bi."IsVirtualItem" = 0"#);
+        .push(
+            if query.include_item_types.is_empty()
+                || query
+                    .include_item_types
+                    .contains(&BaseItemKind::LiveTvProgram)
+            {
+                r#" AND bi."IsVirtualItem" = 0"#
+            } else {
+                r#" AND +bi."IsVirtualItem" = 0"#
+            },
+        );
     push_search_term(&mut qb, &query.search_term, true);
 
     let stored = |kinds: &[BaseItemKind]| -> Vec<String> {
@@ -4210,6 +4230,12 @@ fn scoped_by_name_types(filter: &InternalItemsQuery) -> Vec<String> {
         .collect()
 }
 
+/// Whether a search in `access`' scope leaves by-name rows out for want of
+/// media the user can see ([`append_by_name_access`]).
+pub(crate) fn restricts_by_name_rows(access: &InternalItemsQuery) -> bool {
+    access.user_has_content_restrictions && !scoped_by_name_types(access).is_empty()
+}
+
 /// Appends the ancestor / top-parent predicates.
 ///
 /// `AncestorIds` is an `EXISTS` over the `AncestorIds` closure table; top-parent
@@ -5334,6 +5360,70 @@ mod tests {
         );
     }
 
+    /// The search `GET /Items` runs when the providers found nothing seeks the
+    /// virtual rows, the only ones it can still find, instead of reading the
+    /// libraries a second time (gl-2240). A search without grouping, as one for
+    /// songs alone, is the statement it was: the seek would reorder the rows that
+    /// tie.
+    #[rstest::rstest]
+    #[case::web_videos(
+        InternalItemsQuery {
+            media_types: vec![ferrofin_model::data::MediaType::Video],
+            exclude_item_types: vec![BaseItemKind::Movie, BaseItemKind::Episode],
+            ..InternalItemsQuery::default()
+        },
+        "(MediaType=? AND TopParentId=? AND IsVirtualItem=?)"
+    )]
+    #[case::web_items(
+        InternalItemsQuery {
+            include_item_types: vec![BaseItemKind::Movie, BaseItemKind::Series, BaseItemKind::Audio],
+            is_missing: Some(false),
+            ..InternalItemsQuery::default()
+        },
+        "(TopParentId=? AND Type=? AND IsVirtualItem=?)"
+    )]
+    #[case::songs(
+        InternalItemsQuery {
+            include_item_types: vec![BaseItemKind::Audio],
+            ..InternalItemsQuery::default()
+        },
+        "IX_BaseItems_Type_TopParentId_StartDate (Type=? AND TopParentId=?)"
+    )]
+    #[tokio::test]
+    async fn a_search_left_with_virtual_items_seeks_them(
+        #[case] filter: InternalItemsQuery,
+        #[case] seek: &str,
+    ) {
+        let id = uuid::Uuid::from_u128;
+        let db = crate::test_support::test_db().await;
+        let user = crate::test_support::seed_user_with_defaults(&db, id(0x71D1)).await;
+        let filter = InternalItemsQuery {
+            user: Some(std::sync::Arc::new(user)),
+            search_term: Some("crimson".to_owned()),
+            search_only_virtual: true,
+            recursive: true,
+            top_parent_ids: vec![id(0x8691), id(0x8692)],
+            limit: Some(100),
+            ..filter
+        };
+        let builder = build_query(&filter, QueryShape::FullRows);
+        let (sql, args) = builder.build().into_parts();
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.as_str());
+        let plan: Vec<String> = QueryBuilder::with_arguments(sql, args)
+            .build()
+            .fetch_all(db.pool())
+            .await
+            .expect("explain query plan")
+            .iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect();
+        assert!(
+            plan.iter()
+                .any(|d| d.starts_with("SEARCH bi USING INDEX") && d.ends_with(seek)),
+            "{plan:#?}"
+        );
+    }
+
     /// The `+` that keeps PostgreSQL from its index for a term of two letters
     /// ([`super::trigram_pin`]) changes no plan of SQLite.
     #[tokio::test]
@@ -5411,19 +5501,30 @@ mod tests {
 
     /// The search provider's statement (`GET /Items`' candidates) for
     /// jellyfin-web's typed search in a user's libraries seeks each type and
-    /// library through a `Type`-led index, never the `TopParentId`-led
-    /// `IsVirtualItem` one the benchmark's search page measured slower (gl-976).
-    /// Its `IsVirtualItem = 0` term is left a seek term because the planner takes
-    /// it into `IX_BaseItems_Type_TopParentId_IsVirtualItem_…` here; a `+` would
-    /// only drop it to `IX_BaseItems_Type_TopParentId_StartDate`. `matched` is
-    /// built once, and the check for a version whose primary also matched looks
-    /// each primary up by id instead of rescanning `matched` (gl-2225).
+    /// library through `IX_BaseItems_Type_TopParentId_StartDate`, whose rows
+    /// (no library item has a `StartDate`) come in the order they are stored:
+    /// 9,300 page fetches for the benchmark's search page, against 62,700 through
+    /// `IX_BaseItems_Type_TopParentId_IsVirtualItem_…`, which hands them over by
+    /// presentation key (gl-2240). A search for guide programmes, which are all
+    /// virtual, keeps that index: it skips every one of them, where the other
+    /// reads the whole guide. Neither is the `TopParentId`-led `IsVirtualItem`
+    /// one, slower still (gl-976). `matched` is built once, and the check for a
+    /// version whose primary also matched looks each primary up by id instead of
+    /// rescanning `matched` (gl-2225).
     #[rstest::rstest]
-    #[case::movies(vec![BaseItemKind::Movie])]
-    #[case::shows_and_movies(vec![BaseItemKind::Movie, BaseItemKind::Series, BaseItemKind::Episode])]
+    #[case::movies(vec![BaseItemKind::Movie], "StartDate (Type=? AND TopParentId=?)")]
+    #[case::shows_and_movies(
+        vec![BaseItemKind::Movie, BaseItemKind::Series, BaseItemKind::Episode],
+        "StartDate (Type=? AND TopParentId=?)"
+    )]
+    #[case::programmes(
+        vec![BaseItemKind::LiveTvProgram],
+        "IsVirtualItem_PresentationUniqueKey_DateCreated (Type=? AND TopParentId=? AND IsVirtualItem=?)"
+    )]
     #[tokio::test]
     async fn a_typed_search_provider_statement_seeks_type_and_library(
         #[case] kinds: Vec<BaseItemKind>,
+        #[case] index: &str,
     ) {
         let access = InternalItemsQuery {
             include_item_types: kinds.clone(),
@@ -5436,12 +5537,8 @@ mod tests {
             ..Default::default()
         };
         let plan = provider_plan(&query, &access).await;
-        assert!(
-            plan.iter().any(|d| d
-                .starts_with("SEARCH bi USING INDEX IX_BaseItems_Type_TopParentId_")
-                && d.contains("(Type=? AND TopParentId=?")),
-            "{plan:#?}"
-        );
+        let read = format!("SEARCH bi USING INDEX IX_BaseItems_Type_TopParentId_{index}");
+        assert!(plan.contains(&read), "{plan:#?}");
         assert!(
             !plan
                 .iter()
@@ -5513,7 +5610,8 @@ mod tests {
         use super::*;
 
         /// PostgreSQL finds a term through its index of the names, but reads the items
-        /// for a term, or a sort name made of it, without three letters in a row.
+        /// for a term, or a sort name made of it, without three letters in a row. A search
+        /// left with virtual rows reads those alone for such a term (gl-2240).
         #[tokio::test]
         async fn a_search_reads_the_index_of_the_names() {
             let Some(server) = TestServer::from_env() else {
@@ -5525,17 +5623,16 @@ mod tests {
                     r#"INSERT INTO "BaseItems" ("Id", "Type", "Name", "CleanName", "SortName", "TopParentId",
                            "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat", "IsSeries", "IsVirtualItem")
                        SELECT gen_random_uuid()::text, 'MediaBrowser.Controller.Entities.Movies.Movie', md5(n::text),
-                           md5(n::text), md5(n::text), 'library', false, false, false, true, false, false, false
+                           md5(n::text), md5(n::text), '00000000-0000-0000-0000-000000008691', false, false, false,
+                           true, false, false, n % 10 = 0
                        FROM generate_series(1, 5000) AS n;
                        ANALYZE "BaseItems""#,
                 )
                 .await;
-            database
-                .open()
-                .await
-                .build_search_index()
-                .await
-                .expect("the index");
+            let db = database.open().await;
+            db.build_search_index().await.expect("the index");
+            let user = crate::test_support::seed_user(&db, uuid::Uuid::from_u128(0x71D1)).await;
+            let user = std::sync::Arc::new(user);
             for (term, by_index) in [
                 ("crimson", true),
                 ("élodie", true),
@@ -5558,6 +5655,13 @@ mod tests {
                     name_contains: Some(term.to_owned()),
                     ..InternalItemsQuery::default()
                 };
+                let left_with_virtual = InternalItemsQuery {
+                    user: Some(std::sync::Arc::clone(&user)),
+                    include_item_types: vec![BaseItemKind::Movie],
+                    top_parent_ids: vec![uuid::Uuid::from_u128(0x8691)],
+                    search_only_virtual: true,
+                    ..searched.clone()
+                };
                 for (statement, query) in [
                     (
                         "provider",
@@ -5565,6 +5669,10 @@ mod tests {
                     ),
                     ("searchTerm", build_query(&searched, QueryShape::FullRows)),
                     ("nameContains", build_query(&named, QueryShape::FullRows)),
+                    (
+                        "left with virtual rows",
+                        build_query(&left_with_virtual, QueryShape::FullRows),
+                    ),
                 ] {
                     // Only a provider's search has a sort name.
                     let by_index = by_index || (term == "the cr" && statement != "provider");
@@ -5576,19 +5684,29 @@ mod tests {
                         by_index,
                         "{statement} of {term:?}: {plan}"
                     );
+                    if statement == "left with virtual rows" && !by_index {
+                        let seek = r#"("IsVirtualItem" = true)"#;
+                        let mut seeks = plan.lines().filter(|step| step.contains("Index Cond"));
+                        assert!(seeks.any(|step| step.contains(seek)), "{term:?}: {plan}");
+                    }
                 }
             }
         }
     }
 
-    /// The candidates of a hint search are read back by id, whatever scope the
-    /// search has: its library's top parents must not drive the read, which
-    /// would walk the library for a page of rows (gl-2252).
+    /// The candidates of a search are read back by id, whatever its scope and
+    /// filters: neither its library's top parents (gl-2252) nor the media type
+    /// jellyfin-web's videos search names (gl-2240) may drive the read, which
+    /// would walk the library for a page of rows. The media type may for a query
+    /// without grouping, here one without a user: reading by id instead would
+    /// reorder the rows that tie on its sort.
     #[rstest::rstest]
     #[tokio::test]
     async fn a_searchs_candidates_are_read_back_by_id(
         #[values(1, 24, 100)] candidates: u128,
         #[values(false, true)] inside_a_library: bool,
+        #[values(&[], &[ferrofin_model::data::MediaType::Video])]
+        media_types: &[ferrofin_model::data::MediaType],
     ) {
         let id = uuid::Uuid::from_u128;
         let db = crate::test_support::test_db().await;
@@ -5597,6 +5715,7 @@ mod tests {
             user: Some(std::sync::Arc::new(user)),
             item_ids: (0..candidates).map(|n| id(0x9000 + n)).collect(),
             exclude_item_types: vec![BaseItemKind::Year, BaseItemKind::Folder],
+            media_types: media_types.to_vec(),
             include_items_by_name: Some(!inside_a_library),
             top_parent_ids: if inside_a_library {
                 vec![id(0x8691), id(0x8692)]
@@ -5624,6 +5743,16 @@ mod tests {
             reads.all(|d| d.ends_with("(Id=?)") || d.ends_with(" AND Id=?)")),
             "{plan:#?}"
         );
+
+        let ungrouped = InternalItemsQuery {
+            user: None,
+            ..filter
+        };
+        let sql = build_query(&ungrouped, QueryShape::FullRows)
+            .build()
+            .into_parts()
+            .0;
+        assert!(!sql.as_str().contains(r#"+bi."MediaType""#), "{sql:?}");
     }
 
     /// v12.4 `SqlSearchProvider` adds its `SortName` arm only when the term's sort
