@@ -72,8 +72,9 @@ interface types {
     ///
     /// TRUST NOTE: this URL space is reachable WITHOUT authentication
     /// (plugin assets are loaded via plain `<script src>` tags), so
-    /// `handle-request` is an anonymous attack surface. Check
-    /// `is-authenticated` / `is-admin` before doing anything sensitive.
+    /// `handle-request` is an anonymous attack surface. Name the pages that
+    /// need a sign-in or an administrator in `web-access`: the host refuses
+    /// everyone else before the guest runs.
     /// The identity has passed Jellyfin's default authorization policy: a
     /// disabled account, a remote caller without remote access, or a user
     /// outside their access schedule arrives as anonymous.
@@ -95,6 +96,27 @@ interface types {
         is-admin: bool,
         /// Whether the caller presented valid credentials at all.
         is-authenticated: bool,
+    }
+
+    /// Who may open a page of the plugin's own URL space.
+    enum page-access {
+        /// Anyone, signed in or not.
+        anonymous,
+        /// Any signed-in user, and an API key.
+        signed-in,
+        /// An administrator, and an API key.
+        administrator,
+    }
+
+    /// Who may open the pages under one path (see `web-access`).
+    record web-access-rule {
+        /// The path, relative to the plugin's prefix, leading `/` included.
+        /// `/admin` covers `/admin` and all of `/admin/…`, not `/admin.js`.
+        /// Written plainly: no `%`, `?`, `#`, `;`, `\` or control character,
+        /// no empty, `.` or `..` segment, no space at either end of one.
+        path-prefix: string,
+        /// Who may open it.
+        access: page-access,
     }
 
     /// The response to a `plugin-request`. Bodies larger than the plugin's
@@ -576,7 +598,7 @@ interface host {
 
 /// The contract a Ferrofin plugin component implements.
 world plugin {
-    use types.{plugin-descriptor, config-page, task-descriptor, item-summary, metadata-result, plugin-request, plugin-response, web-transform, provider-descriptor, image-candidate};
+    use types.{plugin-descriptor, config-page, task-descriptor, item-summary, metadata-result, plugin-request, plugin-response, web-transform, web-access-rule, provider-descriptor, image-candidate};
 
     import host;
 
@@ -614,6 +636,45 @@ world plugin {
     /// are not granted by this list.
     export declared-egress: func() -> list<string>;
 
+    /// The kinds of access this plugin needs (may be empty), read once at
+    /// load. DENY BY DEFAULT: the host refuses a call outside them with an
+    /// error naming the group, and does not deliver an event outside them.
+    /// Declare only what the plugin uses. A name the host does not know, and
+    /// an export that is in use without its group, make the plugin invalid.
+    ///
+    /// - `library-background`: read the whole library, and any user's view of
+    ///   it, while no user is asking: `query-items`, `next-up` and
+    ///   `media-info` in a task, an event, a scan or a metadata lookup. Also
+    ///   to analyze items (`scan-targets`), and to be asked for the metadata of
+    ///   every item without being a named provider (`provider-info`). In a web
+    ///   request those functions need no group: they reach what the user asking
+    ///   may open.
+    /// - `users`: receive `AuthenticationSucceeded`.
+    /// - `now-playing`: receive `PlaybackStart`, `PlaybackProgress`,
+    ///   `PlaybackStopped`, `SessionStarted` and `SessionEnded`.
+    /// - `watch-state-write`: `set-user-data`.
+    /// - `messages`: no function yet.
+    /// - `own-lists`: `create-collection`, `update-collection`.
+    /// - `page-rules`: no function yet.
+    /// - `web-scripts`: change the web client's files (`web-transforms`).
+    /// - `media-content`: read what is in the media files (`extract-audio`,
+    ///   `extract-frames`, `extract-subtitle-track`) and add to it
+    ///   (`write-lyrics`, `write-subtitles`, `write-media-segments`).
+    ///
+    /// Internet destinations are declared in `declared-egress`.
+    export declared-access: func() -> list<string>;
+
+    /// Who may open which of the plugin's pages (at most 64 rules, may be
+    /// empty), read once at load. The longest `path-prefix` that matches
+    /// decides; a page no rule covers is open to anyone. The host answers
+    /// `401` to a caller who is not signed in and `403` to a user who is no
+    /// administrator, without running the guest. A path that could be read in
+    /// more than one way needs the strictest access of all the rules: one with
+    /// a `%`, `?`, `#`, `;`, `\` or control character left after decoding, an
+    /// empty, `.` or `..` segment, or a space at either end of one. Another
+    /// case never makes a page more open.
+    export web-access: func() -> list<web-access-rule>;
+
     /// The web-file transformations this plugin declares (may be empty).
     /// Called once at load; applied by the host to served `/web` files
     /// while the plugin is enabled. See the `web-transform` trust note.
@@ -622,7 +683,8 @@ world plugin {
     /// Handles one HTTP request from the plugin's own URL space
     /// (`/Plugins/{id}/web/…`). A plugin that serves no routes returns
     /// `404` unconditionally. See the `plugin-request` trust note: this
-    /// runs for UNAUTHENTICATED callers too.
+    /// runs for UNAUTHENTICATED callers too, except where `web-access` says
+    /// otherwise.
     export handle-request: func(request: plugin-request) -> plugin-response;
 
     /// This plugin's identity as a NAMED metadata provider, when it is
@@ -631,8 +693,8 @@ world plugin {
     /// supported kinds, under its `name`: the admin ticks it per library and
     /// ranks it among the built-in providers, and `metadata-lookup` runs at
     /// that rank (see `metadata-result`). A plugin without one is in no
-    /// list: it is asked about every item, ranked like a provider the admin
-    /// left out of the order.
+    /// list: if it declares `library-background` it is asked about every item,
+    /// ranked like a provider the admin left out of the order.
     export provider-info: func() -> option<provider-descriptor>;
 
     /// Remote-artwork candidates for one item (empty for non-providers).

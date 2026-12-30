@@ -1822,6 +1822,44 @@ async fn a_web_request_reaches_the_library_as_its_own_caller() {
     assert_eq!(status(claims).await, Some(403));
 }
 
+/// A running plugin that did not declare what a host function needs gets the
+/// refusal as that function's answer, before and after the host had to start
+/// it afresh; one built for 0.5.0, which could not declare it, gets the work.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_is_held_to_its_declared_access() {
+    let declared = ["library-background", "web-scripts"];
+    let current = host_caller_wat().replace("host@0.5.0", "host@0.6.0");
+    let current = common::declaring(&current, &declared);
+    let older = common::declaring(&host_caller_wat(), &declared).replace(
+        "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeffff",
+        "11111111-1111-1111-1111-111111111111",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture(dir.path(), "a", &current);
+    write_fixture(dir.path(), "b", &older);
+    let host = tokio::task::spawn_blocking({
+        let dir = dir.path().to_path_buf();
+        move || WasmPluginHost::load(&dir, &tight_settings())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    host.set_runtime_collaborators(common::armed(tokio::runtime::Handle::current()));
+    let [current, older] = host.plugins() else {
+        panic!("both plugins must load");
+    };
+
+    let refusal = "extract-subtitle-track needs the access group `media-content`, which this \
+                   plugin does not declare";
+    for _ in 0..2 {
+        let answer = current.run_task_for_test("xsub".to_owned()).await;
+        assert_eq!(answer, Err(refusal.to_owned()));
+        let trapped = current.run_task_for_test("trap".to_owned()).await;
+        assert!(trapped.is_err());
+    }
+    assert_eq!(older.run_task_for_test("xsub".to_owned()).await, Ok(()));
+}
+
 /// Each item of the plugin's scan targets is offered once, undated ones too,
 /// and the record of what was offered is the host's, in the database: nothing
 /// goes to the plugin's state file.

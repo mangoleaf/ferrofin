@@ -1212,6 +1212,33 @@ pub fn built_for(version: &str, fixture: &str) -> Vec<u8> {
     wat::parse_str(fixture.replacen("(component", &imports, 1)).expect("fixture WAT must compile")
 }
 
+/// `fixture`, which declares every access group, declaring `groups` instead.
+pub fn declaring(fixture: &str, groups: &[&str]) -> String {
+    let word = |n: usize| {
+        let bytes = u32::try_from(n).unwrap().to_le_bytes();
+        bytes.map(|b| format!("\\{b:02x}")).concat()
+    };
+    let mut at = 3200;
+    let mut table = String::new();
+    for group in groups {
+        table += &(word(at) + &word(group.len()));
+        at += group.len();
+    }
+    let data = [
+        (3056, word(3072) + &word(groups.len())),
+        (3072, table),
+        (3200, groups.concat()),
+    ];
+    let mut out = fixture.to_owned();
+    for (offset, content) in data {
+        let segment = format!("(data (i32.const {offset}) \"");
+        let start = out.find(&segment).expect("the fixture's segment") + segment.len();
+        let end = start + out[start..].find('"').unwrap();
+        out.replace_range(start..end, &content);
+    }
+    out
+}
+
 /// The state a plugin's store holds, with every limit wide and `collaborators`
 /// behind the capabilities.
 pub fn host_state(collaborators: Arc<std::sync::OnceLock<Collaborators>>) -> HostState {
@@ -1241,6 +1268,7 @@ pub fn host_state(collaborators: Arc<std::sync::OnceLock<Collaborators>>) -> Hos
         collaborators,
         private_http_allowed: true, // tests hit a loopback listener
         caller: ferrofin_wasm::access::Caller::Background,
+        groups: ferrofin_wasm::access::Group::ALL.into(),
         // Time left for the capability calls these tests make.
         call_deadline: std::time::Instant::now() + std::time::Duration::from_secs(600),
         wasi: HostState::empty_wasi(),

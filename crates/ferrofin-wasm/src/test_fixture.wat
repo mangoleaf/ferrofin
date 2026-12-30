@@ -204,6 +204,24 @@
       (i32.store (i32.const 1224) (i32.const 0))
       i32.const 1216)
 
+    ;; declared-access: () -> list<string>; every group. Static data: the
+    ;; list's ptr/len at 3056, its (ptr, len) pairs at 3072, the names at 3200.
+    (data (i32.const 3056) "\00\0c\00\00\09\00\00\00")
+    (data (i32.const 3072) "\80\0c\00\00\12\00\00\00\92\0c\00\00\05\00\00\00\97\0c\00\00\0b\00\00\00\a2\0c\00\00\11\00\00\00\b3\0c\00\00\08\00\00\00\bb\0c\00\00\09\00\00\00\c4\0c\00\00\0a\00\00\00\ce\0c\00\00\0b\00\00\00\d9\0c\00\00\0d\00\00\00")
+    (data (i32.const 3200) "library-backgroundusersnow-playingwatch-state-writemessagesown-listspage-rulesweb-scriptsmedia-content")
+    (func (export "declared-access") (result i32)
+      i32.const 3056)
+
+    ;; web-access: () -> list<web-access-rule>; "/admin" is for administrators
+    ;; (2), "/members" for signed-in users (1). Static data: the list's
+    ;; ptr/len at 3440, its (ptr, len, access) triples at 3456, the paths at
+    ;; 3520.
+    (data (i32.const 3440) "\80\0d\00\00\02\00\00\00")
+    (data (i32.const 3456) "\c0\0d\00\00\06\00\00\00\02\00\00\00\c6\0d\00\00\08\00\00\00\01\00\00\00")
+    (data (i32.const 3520) "/admin/members")
+    (func (export "web-access") (result i32)
+      i32.const 3440)
+
     ;; handle-request: (plugin-request) -> plugin-response
     ;; plugin-request flattens to exactly 16 params (the direct-passing
     ;; limit): method p0/p1, path p2/p3, query p4/p5, headers p6/p7,
@@ -287,6 +305,10 @@
     (field "path-pattern" string) (field "search" string)
     (field "replace" string)))
   (export $wt "web-transform" (type $wt0))
+  (type $pa0 (enum "anonymous" "signed-in" "administrator"))
+  (export $pa "page-access" (type $pa0))
+  (type $war0 (record (field "path-prefix" string) (field "access" $pa)))
+  (export $war "web-access-rule" (type $war0))
   (type $meta0 (record
     (field "overview" (option string)) (field "production-year" (option s32))
     (field "community-rating" (option f64)) (field "genres" (list string))
@@ -320,6 +342,10 @@
       (realloc (core func $i "realloc")) string-encoding=utf8))
   (func $declared-egress (result (list string))
     (canon lift (core func $i "declared-egress") (memory (core memory $i "memory")) string-encoding=utf8))
+  (func $declared-access (result (list string))
+    (canon lift (core func $i "declared-access") (memory (core memory $i "memory")) string-encoding=utf8))
+  (func $web-access (result (list $war))
+    (canon lift (core func $i "web-access") (memory (core memory $i "memory")) string-encoding=utf8))
   (func $handle-request (param "request" $req) (result $resp)
     (canon lift (core func $i "handle-request") (memory (core memory $i "memory"))
       (realloc (core func $i "realloc")) string-encoding=utf8))
@@ -347,6 +373,8 @@
   (export "scan-targets" (func $scan-targets))
   (export "scan-media" (func $scan-media))
   (export "declared-egress" (func $declared-egress))
+  (export "declared-access" (func $declared-access))
+  (export "web-access" (func $web-access))
   (export "handle-request" (func $handle-request))
   (export "run-task" (func $run-task))
   (export "on-event" (func $on-event))

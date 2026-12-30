@@ -1,17 +1,20 @@
-//! Who a guest call acts for, and the one gate between that caller and the
-//! library.
+//! Who a guest call acts for, what the plugin declared it needs, and the one
+//! gate between the two and the library.
 //!
 //! Every host function that takes an item or a user starts at
 //! [`HostState::access`], whichever contract version the plugin was built
 //! for, so a plugin that forgets to check who is asking, or leaves it out on
-//! purpose, still answers a web request with nothing its caller may not see.
+//! purpose, still answers a web request with nothing its caller may not see,
+//! and does nothing it did not declare.
+
+use std::collections::BTreeSet;
 
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_model::users::UserPolicy;
 use uuid::Uuid;
 
-use crate::bindings::HostState;
 use crate::bindings::types::PluginRequest;
+use crate::bindings::{HostState, guest_log_text};
 use crate::capabilities::{COLLECTION_IDS_MAX, Collaborators, block_on_until, parse_uuid};
 
 /// Who a guest call acts for. The runtime sets it before each call and
@@ -49,6 +52,127 @@ impl Caller {
     }
 }
 
+/// A kind of access a plugin declares (`declared-access` in the contract,
+/// which says what each one opens).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Group {
+    /// The whole library, and any user's view of it, while no user is asking.
+    LibraryBackground,
+    /// Who signs in.
+    Users,
+    /// What is playing, and the sessions that play it.
+    NowPlaying,
+    /// Marking items played, favourite or partly watched.
+    WatchStateWrite,
+    /// Messages to a user. No host function yet.
+    Messages,
+    /// Collections the plugin made.
+    OwnLists,
+    /// Links and hidden details on item pages. No host function yet.
+    PageRules,
+    /// Changing the web client's files.
+    WebScripts,
+    /// The audio, pictures and subtitles in the media, and adding to them.
+    MediaContent,
+}
+
+/// The access a plugin has.
+pub type Groups = BTreeSet<Group>;
+
+// The log shows a plugin's groups under the names the contract and docs use.
+impl std::fmt::Debug for Group {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl Group {
+    /// Every group.
+    pub const ALL: [Self; 9] = [
+        Self::LibraryBackground,
+        Self::Users,
+        Self::NowPlaying,
+        Self::WatchStateWrite,
+        Self::Messages,
+        Self::OwnLists,
+        Self::PageRules,
+        Self::WebScripts,
+        Self::MediaContent,
+    ];
+
+    /// The name the contract gives the group.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::LibraryBackground => "library-background",
+            Self::Users => "users",
+            Self::NowPlaying => "now-playing",
+            Self::WatchStateWrite => "watch-state-write",
+            Self::Messages => "messages",
+            Self::OwnLists => "own-lists",
+            Self::PageRules => "page-rules",
+            Self::WebScripts => "web-scripts",
+            Self::MediaContent => "media-content",
+        }
+    }
+
+    /// The group behind a host function, an export in use, or a forwarded
+    /// event: the one table that says what needs declaring. `None` for what
+    /// every plugin may use.
+    #[must_use]
+    pub fn behind(name: &str) -> Option<Self> {
+        Some(match name {
+            // `metadata-lookup` only for a plugin that is no named provider: it
+            // is asked about every scanned item.
+            "query-items" | "next-up" | "media-info" | "scan-targets" | "metadata-lookup" => {
+                Self::LibraryBackground
+            }
+            "AuthenticationSucceeded" => Self::Users,
+            "PlaybackStart" | "PlaybackProgress" | "PlaybackStopped" | "SessionStarted"
+            | "SessionEnded" => Self::NowPlaying,
+            "set-user-data" => Self::WatchStateWrite,
+            "create-collection" | "update-collection" => Self::OwnLists,
+            "web-transforms" => Self::WebScripts,
+            "extract-audio"
+            | "extract-frames"
+            | "extract-subtitle-track"
+            | "write-lyrics"
+            | "write-subtitles"
+            | "write-media-segments" => Self::MediaContent,
+            _ => return None,
+        })
+    }
+}
+
+/// Reads the names a plugin declares.
+///
+/// # Errors
+/// Names the first one that is no group, so a typo is found when the plugin
+/// is installed and not when a call is refused.
+pub(crate) fn declared(names: &[String]) -> Result<Groups, String> {
+    names
+        .iter()
+        .map(|name| {
+            Group::ALL
+                .into_iter()
+                .find(|group| group.name() == name)
+                .ok_or_else(|| {
+                    let known = Group::ALL.map(Group::name).join(", ");
+                    let name = guest_log_text(name);
+                    format!("declared-access names {name:?}, which is none of: {known}")
+                })
+        })
+        .collect()
+}
+
+/// Why `used` is refused to a plugin that did not declare `group`.
+pub(crate) fn undeclared(used: &str, group: Group) -> String {
+    format!(
+        "{used} needs the access group `{}`, which this plugin does not declare",
+        group.name()
+    )
+}
+
 /// The managers behind the capabilities, with what the current guest call may
 /// reach through them.
 pub(crate) struct Access<'a> {
@@ -64,12 +188,29 @@ impl HostState {
     /// named `function`.
     ///
     /// # Errors
-    /// While the plugin loads, and in a call that acts for nobody.
+    /// While the plugin loads, without the access group the function needs,
+    /// and in a call that acts for nobody.
     pub(crate) fn access(&self, function: &str) -> Result<Access<'_>, String> {
         let cx = self
             .collaborators
             .get()
             .ok_or_else(|| format!("{function} is not available during plugin load"))?;
+        // A function missing from the table is refused, not let through.
+        let group = Group::behind(function)
+            .ok_or_else(|| format!("{function} belongs to no access group"))?;
+        // In a web request the caller is the limit on what a plugin reads: it
+        // tells the plugin nothing the caller could not.
+        let needed = group != Group::LibraryBackground || self.caller == Caller::Background;
+        if needed && !self.groups.contains(&group) {
+            tracing::debug!(
+                plugin = self.plugin_name,
+                plugin_id = self.plugin_id,
+                function,
+                ?group,
+                "refused a wasm plugin's call outside its declared access"
+            );
+            return Err(undeclared(function, group));
+        }
         let user = match self.caller {
             Caller::Nobody => return Err(format!("{function} needs a signed-in user")),
             Caller::User(id) => Some(id),

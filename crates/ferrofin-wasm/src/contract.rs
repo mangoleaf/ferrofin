@@ -7,6 +7,7 @@
 //! it. The support rule: the newest contract version and the two before it,
 //! each for at least two feature releases (docs/EXTENSIONS.md).
 
+use wasmtime::component::types::ComponentItem;
 use wasmtime::component::{
     Component, ComponentNamedList, Instance, Lift, Linker, Lower, TypedFunc,
 };
@@ -85,12 +86,35 @@ fn declared_abi(engine: &Engine, component: &Component) -> Option<String> {
         })
 }
 
+/// The host functions a component imports. Guest toolchains leave out the ones
+/// its code never calls.
+fn imported_functions(engine: &Engine, component: &Component) -> Vec<String> {
+    let ty = component.component_type();
+    let host = ty
+        .imports(engine)
+        .find(|(name, _)| name.starts_with("ferrofin:plugin/host@"));
+    match host {
+        Some((_, item)) => match item.ty {
+            ComponentItem::ComponentInstance(host) => host
+                .exports(engine)
+                .map(|(name, _)| name.to_owned())
+                .collect(),
+            _ => Vec::new(),
+        },
+        None => Vec::new(),
+    }
+}
+
 /// A component checked against the contract it was built for, ready to
 /// instantiate as often as needed. No guest code has run yet.
-pub enum GuestPre {
-    /// Built for the newest contract.
+pub struct GuestPre {
+    pre: Linked,
+    imports: Vec<String>,
+}
+
+/// The component, linked as the contract it was built for types it.
+enum Linked {
     V0_6(PluginPre<HostState>),
-    /// Built for 0.5.0.
     V0_5(v0_5::PluginPre<HostState>),
 }
 
@@ -107,24 +131,24 @@ impl GuestPre {
         component: &Component,
     ) -> Result<Self, Refused> {
         let abi = declared_abi(engine, component);
-        match abi.as_deref().unwrap_or(PLUGIN_ABI) {
-            PLUGIN_ABI => Ok(Self::V0_6(PluginPre::new(
-                linker.instantiate_pre(component)?,
-            )?)),
-            ABI_0_5 => Ok(Self::V0_5(v0_5::PluginPre::new(
-                linker.instantiate_pre(component)?,
-            )?)),
-            other => Err(Refused::Unsupported(other.to_owned())),
-        }
+        let pre = match abi.as_deref().unwrap_or(PLUGIN_ABI) {
+            PLUGIN_ABI => Linked::V0_6(PluginPre::new(linker.instantiate_pre(component)?)?),
+            ABI_0_5 => Linked::V0_5(v0_5::PluginPre::new(linker.instantiate_pre(component)?)?),
+            other => return Err(Refused::Unsupported(other.to_owned())),
+        };
+        Ok(Self {
+            pre,
+            imports: imported_functions(engine, component),
+        })
     }
 
     /// The contract version the component was built for, one of
     /// [`SUPPORTED_ABIS`].
     #[must_use]
     pub fn abi(&self) -> &'static str {
-        match self {
-            Self::V0_6(_) => PLUGIN_ABI,
-            Self::V0_5(_) => ABI_0_5,
+        match self.pre {
+            Linked::V0_6(_) => PLUGIN_ABI,
+            Linked::V0_5(_) => ABI_0_5,
         }
     }
 
@@ -133,16 +157,20 @@ impl GuestPre {
     /// # Errors
     /// A trap or a limit hit while instantiating.
     pub fn instantiate(&self, store: &mut Store<HostState>) -> wasmtime::Result<Guest> {
-        let pre = match self {
-            Self::V0_6(pre) => pre.instance_pre(),
-            Self::V0_5(pre) => pre.instance_pre(),
+        let instance_pre = match &self.pre {
+            Linked::V0_6(pre) => pre.instance_pre(),
+            Linked::V0_5(pre) => pre.instance_pre(),
         };
-        let instance = pre.instantiate(&mut *store)?;
-        let exports = match self {
-            Self::V0_6(_) => Exports::V0_6(Plugin::new(&mut *store, &instance)?),
-            Self::V0_5(_) => Exports::V0_5(v0_5::Plugin::new(&mut *store, &instance)?),
+        let instance = instance_pre.instantiate(&mut *store)?;
+        let exports = match self.pre {
+            Linked::V0_6(_) => Exports::V0_6(Plugin::new(&mut *store, &instance)?),
+            Linked::V0_5(_) => Exports::V0_5(v0_5::Plugin::new(&mut *store, &instance)?),
         };
-        Ok(Guest { instance, exports })
+        Ok(Guest {
+            instance,
+            exports,
+            imports: self.imports.clone(),
+        })
     }
 }
 
@@ -151,6 +179,7 @@ impl GuestPre {
 pub struct Guest {
     instance: Instance,
     exports: Exports,
+    imports: Vec<String>,
 }
 
 /// The world's exports, as the contract the plugin was built for types them.
@@ -231,6 +260,36 @@ impl Guest {
         store: &mut Store<HostState>,
     ) -> wasmtime::Result<Vec<String>> {
         call!(self, call_declared_egress(store))
+    }
+
+    /// The access groups the plugin declares, by name. `None` for a plugin
+    /// built before plugins declared them.
+    pub fn call_declared_access(
+        &self,
+        store: &mut Store<HostState>,
+    ) -> wasmtime::Result<Option<Vec<String>>> {
+        match &self.exports {
+            Exports::V0_6(plugin) => plugin.call_declared_access(store).map(Some),
+            Exports::V0_5(_) => Ok(None),
+        }
+    }
+
+    /// The host functions the plugin can call at all: those it imports.
+    #[must_use]
+    pub fn imported_functions(&self) -> &[String] {
+        &self.imports
+    }
+
+    /// Who may open which of the plugin's pages. No rule for a plugin built
+    /// before there were any.
+    pub fn call_web_access(
+        &self,
+        store: &mut Store<HostState>,
+    ) -> wasmtime::Result<Vec<types::WebAccessRule>> {
+        match &self.exports {
+            Exports::V0_6(plugin) => plugin.call_web_access(store),
+            Exports::V0_5(_) => Ok(Vec::new()),
+        }
     }
 
     /// Runs one of the plugin's tasks.

@@ -520,6 +520,10 @@ pub struct ValidatedArtifact {
     /// at install so an upgrade that GROWS a plugin's reach is loudly
     /// visible in the server log.
     pub declared_egress: Vec<String>,
+    /// The kinds of access the plugin has, by the names the plugin contract
+    /// gives them: declared, or worked out from what a plugin built before
+    /// plugins declared them uses.
+    pub access: Vec<String>,
 }
 
 fn _assert_object_safe_plugin_artifact_validator(_: &dyn PluginArtifactValidator) {}

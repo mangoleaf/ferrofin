@@ -10,7 +10,7 @@ wit_bindgen::generate!({
 });
 
 use ferrofin::plugin::host;
-use ferrofin::plugin::types::LogLevel;
+use ferrofin::plugin::types::{LogLevel, PageAccess};
 use std::sync::atomic::{AtomicU64, Ordering};
 // PluginDescriptor/TaskDescriptor/ItemSummary/MetadataResult are hoisted to
 // the crate root by `generate!` (the world `use`s them), so no import.
@@ -104,6 +104,21 @@ impl Guest for HelloPlugin {
         vec!["*".to_owned()]
     }
 
+    fn declared_access() -> Vec<String> {
+        // All the host lets this plugin do beyond what every plugin may: the
+        // analyze task reads the library and writes a segment. The
+        // `/movies` page needs neither, as it reads for whoever asks.
+        vec!["library-background".to_owned(), "media-content".to_owned()]
+    }
+
+    fn web_access() -> Vec<WebAccessRule> {
+        // The host refuses everyone else before `handle_request` runs.
+        vec![WebAccessRule {
+            path_prefix: "/count/reset".to_owned(),
+            access: PageAccess::Administrator,
+        }]
+    }
+
     fn provider_info() -> Option<ProviderDescriptor> {
         // The reference plugin IS a (tiny) named provider: its
         // metadata_lookup recognizes one demo title, and this name is what
@@ -136,7 +151,7 @@ impl Guest for HelloPlugin {
 
     fn handle_request(request: PluginRequest) -> PluginResponse {
         // The plugin's own URL space (/Plugins/{id}/web/…). Reachable
-        // ANONYMOUSLY — gate anything sensitive on the resolved identity.
+        // ANONYMOUSLY, except for the pages `web_access` names.
         match (request.method.as_str(), request.path.as_str()) {
             ("GET", "/hello") => {
                 let greeting =
@@ -155,12 +170,11 @@ impl Guest for HelloPlugin {
                 }
                 json_response(200, &format!("{{\"visits\":{count}}}"))
             }
-            // Admin-only example: reset the counter.
-            ("POST", "/count/reset") if request.is_admin => {
+            // For administrators, by the rule in `web_access`.
+            ("POST", "/count/reset") => {
                 let _ = host::set_state("visits", None);
                 json_response(204, "")
             }
-            ("POST", "/count/reset") => json_response(403, "{\"error\":\"admin only\"}"),
             // The ids of the movies the caller may open. No check of who is
             // asking: the host holds the query to them, and refuses it when
             // nobody is signed in.

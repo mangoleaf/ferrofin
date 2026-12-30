@@ -265,6 +265,34 @@ async fn real_guest_loads_runs_and_reports_rss() {
         );
     }
 
+    // ── The page the guest keeps for administrators ────────────────────
+    for (who, is_authenticated, is_admin, answer) in [
+        ("nobody", false, false, "unauthorized"),
+        ("a user", true, false, "forbidden"),
+        ("an administrator", true, true, "204"),
+    ] {
+        let reply = dispatcher
+            .handle(
+                plugin.descriptor.id,
+                ferrofin_traits::plugins::PluginWebRequest {
+                    method: "POST".to_owned(),
+                    path: "/count/reset".to_owned(),
+                    query: String::new(),
+                    headers: vec![],
+                    body: None,
+                    user_id: None,
+                    is_admin,
+                    is_authenticated,
+                },
+            )
+            .await;
+        let got = match reply {
+            Ok(reply) => reply.expect("known plugin").status.to_string(),
+            Err(refusal) => refusal.to_string(),
+        };
+        assert!(got.starts_with(answer), "{who}: {got}");
+    }
+
     // ── E3: the metadata-lookup export through the scanner's seam ──────
     let providers = host.metadata_providers();
     assert_eq!(providers.len(), 1);

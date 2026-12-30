@@ -4288,6 +4288,7 @@ mod tests {
                 .map(|id| ferrofin_traits::plugins::ValidatedArtifact {
                     id,
                     declared_egress: vec!["api.example.com".to_owned()],
+                    access: Vec::new(),
                 })
                 .map_err(ServiceError::invalid_input)
         }
