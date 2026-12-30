@@ -14,7 +14,7 @@
 //! to polling without refusing to start.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 pub use ferrofin_db::cluster::BusMessage;
@@ -311,6 +311,7 @@ pub struct Bus {
     instance_id: String,
     max_payload_bytes: usize,
     retention_ms: i64,
+    watcher: Arc<OnceLock<Watcher>>,
 }
 
 impl Bus {
@@ -322,6 +323,7 @@ impl Bus {
             instance_id: instance_id.into(),
             max_payload_bytes: DEFAULT_MAX_PAYLOAD_BYTES,
             retention_ms: DEFAULT_RETENTION_MS,
+            watcher: Arc::new(OnceLock::new()),
         }
     }
 
@@ -340,11 +342,14 @@ impl Bus {
         &self.instance_id
     }
 
-    /// Starts this pod's shared watcher. Consumers of every topic on the pod
-    /// share it, so only one `LISTEN` connection is held.
+    /// The pod's shared watcher, created on first use and shared by every clone
+    /// of this `Bus`: consumers of all topics get the same `LISTEN` connection.
+    /// Create one `Bus` per pod (or share its clones) so one connection is held.
     #[must_use]
     pub fn watcher(&self) -> Watcher {
-        Watcher::new(self.db.clone())
+        self.watcher
+            .get_or_init(|| Watcher::new(self.db.clone()))
+            .clone()
     }
 
     /// Publishes one message in its own transaction and returns its id.
@@ -601,18 +606,6 @@ impl Consumer {
             self.bus.save_cursor(&self.topic, head).await?;
             head
         };
-        let pruned = self.bus.pruned_before(&self.topic).await?;
-        if pruned > cursor {
-            tracing::info!(
-                topic = self.topic,
-                cursor,
-                pruned,
-                "the bus cursor is behind retention; flushing every cache"
-            );
-            self.handler.flush().await?;
-            cursor = pruned;
-            self.bus.save_cursor(&self.topic, cursor).await?;
-        }
         let mut wake = self.watcher.as_ref().map(Watcher::subscribe);
         let mut ticker = tokio::time::interval(self.poll_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -639,27 +632,40 @@ impl Consumer {
     /// Applies every readable message after `cursor`, flushing the caches once
     /// if an expired row or a pruned gap is found, and saving the cursor after
     /// each batch.
+    ///
+    /// A surviving live row with an id at or below the retention watermark is
+    /// delivered before the cursor moves onto the watermark: mixed per-message
+    /// TTLs can prune a higher id while a lower live row remains.
     async fn drain(&self, cursor: &mut i64) -> Result<(), Error> {
         let mut flushed = false;
         loop {
             let pruned = self.bus.pruned_before(&self.topic).await?;
-            if pruned > *cursor {
-                if !flushed {
-                    self.handler.flush().await?;
-                    flushed = true;
-                }
-                *cursor = pruned;
-                self.bus.save_cursor(&self.topic, *cursor).await?;
-            }
             let messages = self
                 .bus
                 .pending(*cursor, &[self.topic.as_str()], self.read_limit)
                 .await?;
             if messages.is_empty() {
+                if pruned > *cursor {
+                    if !flushed {
+                        self.handler.flush().await?;
+                    }
+                    *cursor = pruned;
+                    self.bus.save_cursor(&self.topic, *cursor).await?;
+                }
                 return Ok(());
             }
             for message in messages {
                 let id = message.id;
+                // Events up to the watermark were pruned; surviving live rows at
+                // or below it still go to the handler first. A row above the
+                // watermark means the gap is behind it, so flush before it.
+                if pruned > *cursor && id > pruned {
+                    if !flushed {
+                        self.handler.flush().await?;
+                        flushed = true;
+                    }
+                    *cursor = pruned;
+                }
                 if message.is_expired() {
                     if !flushed {
                         self.handler.flush().await?;

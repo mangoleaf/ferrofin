@@ -1502,6 +1502,9 @@ impl Database {
     pub async fn close(&self) {
         self.pool.close().await;
         self.writer.close().await;
+        if matches!(&self.backend, BackendParts::Postgres) {
+            self.config.close().await;
+        }
         if let BackendParts::Sqlite(sqlite) = &self.backend {
             sqlite.snapshotter.close().await;
             // After the writer, whose commits start checkpoints. It waits for a

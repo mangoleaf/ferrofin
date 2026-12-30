@@ -577,3 +577,73 @@ async fn ha_15_presence_expiry_is_compared_on_the_database_clock() {
     );
     assert_eq!(registry.prune().await.expect("prune"), 1);
 }
+
+#[tokio::test]
+async fn a_watermark_does_not_skip_a_surviving_live_row_below_it() {
+    let db = test_db().await;
+    let bus = Bus::new(db.clone(), "pod-a");
+    let live = bus
+        .publish("cache", None, "live-low")
+        .await
+        .expect("live publish");
+    let expired_a = bus
+        .publish("cache", None, "expired-two")
+        .await
+        .expect("publish expired");
+    let expired_b = bus
+        .publish("cache", None, "expired-three")
+        .await
+        .expect("publish expired");
+    set_expired_message(&db, expired_a).await;
+    set_expired_message(&db, expired_b).await;
+    assert_eq!(bus.prune().await.expect("prune"), 2);
+    assert_eq!(
+        bus.pruned_before("cache").await.expect("watermark"),
+        expired_b,
+        "the watermark covers every pruned row"
+    );
+    bus.save_cursor("cache", 0).await.expect("cursor");
+
+    let (sender, mut receiver) = mpsc::unbounded_channel();
+    let recorder = Arc::new(Recorder {
+        messages: sender,
+        flushes: AtomicUsize::new(0),
+    });
+    let consumer = Consumer::new(bus.clone(), "cache", recorder.clone())
+        .with_poll_interval(Duration::from_millis(10))
+        .with_prune_interval(Duration::from_secs(60));
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(consumer.run(async move {
+        let _ = stopped.await;
+    }));
+
+    let message = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+        .await
+        .expect("live row delivered")
+        .expect("message");
+    assert_eq!(
+        (message.id, message.payload.as_str()),
+        (live, "live-low"),
+        "a surviving live row under the watermark is still handled"
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if bus.cursor("cache").await.expect("cursor") == Some(expired_b) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("cursor moved onto the watermark after the live row");
+    assert!(recorder.flushes.load(Ordering::SeqCst) >= 1);
+
+    let later = bus.publish("cache", None, "after").await.expect("publish");
+    let message = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+        .await
+        .expect("later row delivered")
+        .expect("message");
+    assert_eq!(message.id, later);
+    stop.send(()).expect("stop");
+    task.await.expect("task").expect("run");
+}

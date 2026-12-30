@@ -518,20 +518,29 @@ pub async fn remove_cursors(conn: &mut Conn<'_>, instance_id: &str) -> Result<u6
 /// removed. Idempotent, so every pod may do it; it must run in a transaction so
 /// a row is never deleted without its topic's watermark being recorded.
 ///
+/// The watermark is derived from the rows `DELETE … RETURNING` actually
+/// removed, so one database clock reading decides both what goes and what is
+/// recorded, and a row committed between two statements cannot be deleted
+/// without being counted.
+///
 /// # Errors
 /// A database error.
 pub async fn prune(transaction: &mut Tx<'_>) -> Result<u64> {
-    let expired: Vec<(String, i64)> = sql::query_as(concat!(
-        r#"SELECT "Topic", MAX("Id") AS "MaxId"
-           FROM "FerrofinBusMessages"
+    let deleted: Vec<(String, i64)> = sql::query_as(concat!(
+        r#"DELETE FROM "FerrofinBusMessages"
            WHERE "ExpiresAtMs" <= "#,
         now_ms_sql!(),
         r#"
-           GROUP BY "Topic""#
+        RETURNING "Topic", "Id""#
     ))
     .fetch_all(&mut **transaction)
     .await?;
-    for (topic, max_id) in expired {
+    let mut watermarks: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+    for (topic, id) in &deleted {
+        let high = watermarks.entry(topic.clone()).or_insert(0);
+        *high = (*high).max(*id);
+    }
+    for (topic, max_id) in watermarks {
         sql::query(concat!(
             r#"INSERT INTO "FerrofinBusRetention" ("Topic", "PrunedBeforeId", "UpdatedAtMs")
                VALUES (?1, ?2, "#,
@@ -546,13 +555,7 @@ pub async fn prune(transaction: &mut Tx<'_>) -> Result<u64> {
         .execute(&mut **transaction)
         .await?;
     }
-    Ok(sql::query(concat!(
-        r#"DELETE FROM "FerrofinBusMessages" WHERE "ExpiresAtMs" <= "#,
-        now_ms_sql!()
-    ))
-    .execute(&mut **transaction)
-    .await?
-    .rows_affected())
+    Ok(u64::try_from(deleted.len()).unwrap_or(u64::MAX))
 }
 
 /// Registers a pod, or refreshes its presence row, stamped with the database
