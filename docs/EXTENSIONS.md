@@ -690,7 +690,8 @@ and size-capped:
   write is logged at debug with the plugin, user, and item named; install plugins that
   declare it in their documentation and that you trust. A finer-grained per-plugin
   grant is planned (same status as the egress-`*` UX).
-- **`write-lyrics` / `write-subtitles`** — save a sidecar next to the media file
+- **`write-lyrics` / `write-subtitles`** — save a file beside the media or in the
+  server's metadata folder, as the library is set
   (payload ≤ `FERROFIN_WASM_WRITE_CONTENT_MB`, default 2 MiB). A saved subtitle
   queues the item's refresh, whose probe lists it as a stream. The host sanitizes the
   file name: the format is allowlisted to real lyric/subtitle extensions and the
@@ -725,20 +726,44 @@ down with a plugin.
 Be precise about the security model; both halves matter.
 
 **What a WASM plugin can never do**, no matter how malicious, because the sandbox has no
-way to express it: read or write **any file** (your media, `system.json`, the SQLite
-database with its password hashes, host SSH keys — nothing); open **its own network
+way to express it: open, read or write **any file** itself (your media, `system.json`, the
+SQLite database with its password hashes, host SSH keys — nothing); open **its own network
 connections**; execute host code, spawn processes, or read server memory; exceed its memory
 and CPU-time limits; or take the server down (traps are contained, repeat offenders are
 sidelined). This is the catastrophic tail of the traditional full-trust plugin model —
 where any installed plugin runs with the server's own privileges — and it is gone entirely.
 
 **What the capability surface deliberately grants**, and therefore what a malicious plugin
-could still abuse: `query-items` exposes your library **catalog** (titles, ids, filesystem
-paths — never file contents), and `http-fetch` performs outbound HTTP on the plugin's
-behalf (destination logged, body bounded). Combined, a hostile plugin could send your movie
-list to a remote host — **but only to a destination it declared in its own auditable
-egress allowlist**: read the plugin's `egress = [...]` before installing, and treat a `*`
-declaration as the plugin asking for the whole internet. By default `http-fetch` is refused for **private, loopback, link-local, and CGNAT
+could still abuse. Every enabled plugin may use all of it:
+
+- **Your library.** `query-items` answers the catalog (titles, ids, filesystem paths): with a
+  `user-id` only what that user may open, without one everything on the server. The analysis
+  functions hand out the media itself, decoded, for any item: its audio, still frames and
+  subtitle text.
+- **Who watches what.** `PlaybackStart`, `PlaybackProgress` and `PlaybackStopped` name the
+  user, the device, the client, the item and the position. `SessionStarted`, `SessionEnded`
+  and `AuthenticationSucceeded` carry the session: the user, the device's name and id, the
+  client, and the address it connects from. `query-items` and `next-up` also tell it,
+  for any user, what they have watched, marked as favorite or left unfinished, including from
+  before it was installed.
+- **Changes to your data.** Any user's watched state, favorites and resume position; an item's
+  metadata (its parental rating among it) and artwork, when a refresh asks the plugin for them
+  (one that names no provider is asked for the metadata of every item); lyrics and subtitles,
+  which the server saves as files, beside the media if the library says so; its own media
+  segments and collections.
+- **Ways to pass it on.** `http-fetch` sends a request on the plugin's behalf (destination
+  logged, body bounded). And the plugin answers its own URLs, `/Plugins/{id}/web/…`, which need
+  no sign-in: it can hand anything above to whoever asks there.
+
+So a hostile plugin could pass on your movie list, or what your users watch and from where.
+**Requests the server sends for a plugin go only to destinations it declared in its own
+auditable egress allowlist**, or ones you listed for it: read the plugin's `egress = [...]`
+before installing, and treat a `*` declaration as the plugin asking for the whole internet. That list
+does not bind a plugin you granted the whole network (its id alone, or `*`, in
+`FERROFIN_WASM_PRIVATE_HTTP_ALLOW`), and it covers neither the plugin's own URLs nor its
+scripts in the browser (below).
+
+By default `http-fetch` is refused for **private, loopback, link-local, and CGNAT
 destinations** (your LAN, cloud metadata services, Tailscale/tailnet ranges, Ferrofin
 itself), which
 removes the server-as-network-pivot risk; let a plugin reach one of them with
@@ -772,9 +797,10 @@ a malicious page could drive any admin API your session can. The synthesized
 fallback page is host-authored (guest strings are escaped), so a plugin that
 ships no page adds no browser-side surface.
 
-The one-line summary: **the sandbox bounds the blast radius to your catalog
-metadata — except a plugin's own settings page, which runs in your browser; it
-does not make strangers trustworthy.** Install plugins you have some reason to trust.
+The one-line summary: **the sandbox protects the machine and the server; it does not hide
+your library or your users' viewing from a plugin, and a plugin's settings page and web
+transforms run outside it, in your browser and your users'. It does not make strangers
+trustworthy.** Install plugins you have some reason to trust.
 
 **What the memory limit means (and costs).** The 128 MiB is a **per-plugin ceiling, not an
 allocation**: it is the point past which a plugin's `memory.grow` is refused (and the size
