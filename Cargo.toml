@@ -9,6 +9,7 @@ members = [
     "crates/ferrofin-networking",
     "crates/ferrofin-health",
     "crates/ferrofin-db",
+    "crates/ferrofin-cluster",
     "crates/ferrofin-traits",
     "crates/ferrofin-mediaencoding",
     "crates/ferrofin-hls",

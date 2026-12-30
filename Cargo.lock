@@ -1477,6 +1477,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrofin-cluster"
+version = "0.4.1"
+dependencies = [
+ "async-trait",
+ "ferrofin-db",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "ferrofin-common"
 version = "0.4.1"
 dependencies = [
