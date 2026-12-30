@@ -353,9 +353,10 @@ pub struct InstanceSpec {
     pub timeout_ticks: u64,
     /// Where each guest call's deadline is published for the watchdog.
     pub watch: Arc<CallWatch>,
-    /// The shared blocking HTTP client behind `http-fetch`.
+    /// The blocking HTTP clients behind `http-fetch`, which hold the private
+    /// destinations listed for this plugin.
     pub http: Arc<crate::capabilities::GuestHttp>,
-    /// Whether this plugin may reach private/loopback HTTP destinations.
+    /// Whether this plugin may reach every private/loopback HTTP destination.
     pub private_http_allowed: bool,
     /// The manager handles behind the E2 capabilities (installed post-load).
     pub collaborators: Arc<std::sync::OnceLock<crate::capabilities::Collaborators>>,

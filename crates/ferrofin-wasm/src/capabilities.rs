@@ -16,7 +16,8 @@ use ferrofin_db::entities::users::UserEntity;
 use ferrofin_model::data::BaseItemKind;
 use ferrofin_model::media_segments::{MediaSegmentDto, MediaSegmentType};
 use ferrofin_providers::destination::{
-    DestinationRefused, PublicOnlyResolver, environment_proxies, is_private_address,
+    DestinationRefused, PrivateAllowList, PublicOnlyResolver, environment_proxies,
+    is_private_address,
 };
 use ferrofin_traits::library::LibraryManager;
 use ferrofin_traits::media_segments::MediaSegmentManager;
@@ -148,22 +149,25 @@ impl EgressPolicy {
 }
 
 /// The guest HTTP clients, built once per plugin host and shared by every
-/// plugin and every call, so connections are pooled and no call spawns a
-/// client runtime of its own.
+/// call, so connections are pooled and no call spawns a client runtime of its
+/// own. The plugins share one set, but for each plugin the admin listed
+/// private destinations for (`FERROFIN_WASM_PRIVATE_HTTP_ALLOW`): it has its
+/// own, so no connection or resolver that may reach them is ever another
+/// plugin's.
 ///
 /// Every client refuses redirects (any destination policy would be bypassed
 /// by a 302; a guest can follow `Location` itself) and presents the plugin
 /// user agent. They differ in how a hostname is resolved:
 /// - `open` resolves as the system does and honours an environment proxy.
-///   It serves plugins the admin granted private-network access
-///   (`FERROFIN_WASM_PRIVATE_HTTP_ALLOW`).
+///   It serves plugins the admin granted all of the private network
+///   (`FERROFIN_WASM_PRIVATE_HTTP_ALLOW` holds the id alone, or `*`).
 /// - `vetted` resolves through [`PublicOnlyResolver`] (the guard the image
 ///   downloads share), which refuses a name with any private or loopback
-///   address, and never uses a proxy. The resolver vets every resolution the
-///   client makes, new pooled connections included, and the client connects
-///   only to the addresses it returned, so a short-TTL record that alternates
-///   public and private cannot win a re-resolve race (the DNS-rebinding
-///   TOCTOU).
+///   address the admin did not list, and never uses a proxy. The resolver vets
+///   every resolution the client makes, new pooled connections included, and
+///   the client connects only to the addresses it returned, so a short-TTL
+///   record that alternates public and private cannot win a re-resolve race
+///   (the DNS-rebinding TOCTOU).
 ///
 /// A proxy resolves the destination itself, out of the resolver's sight. So
 /// when the environment configures one (`environment_proxies`), a hostname
@@ -182,32 +186,35 @@ pub struct GuestHttp {
     vetted: reqwest::blocking::Client,
     /// Built only when the environment configures a proxy.
     proxied: Option<reqwest::blocking::Client>,
-    /// The address test both the vetted resolver and the proxied path refuse on.
-    refused: fn(std::net::IpAddr) -> bool,
+    /// The private destinations the vetted resolver and the proxied path let
+    /// through.
+    private: PrivateAllowList,
 }
 
 impl GuestHttp {
     /// Builds the clients, each bounded by `call_timeout` unless a
-    /// request sets its own.
+    /// request sets its own. `private` lists the private destinations they
+    /// may reach.
     ///
     /// # Errors
     /// The HTTP client could not be built (its TLS backend failed to
     /// initialise).
-    pub fn new(call_timeout: std::time::Duration) -> Result<Self, String> {
-        Self::with_policy(
+    pub fn new(
+        call_timeout: std::time::Duration,
+        private: PrivateAllowList,
+    ) -> Result<Self, String> {
+        Self::with_proxies(
             call_timeout,
-            is_private_address,
+            private,
             environment_proxies(|name: &str| std::env::var_os(name)),
         )
     }
 
-    /// [`new`](Self::new) with the address test the vetted client and the
-    /// proxied path's vet refuse on, and the configured proxies' hosts if
-    /// any, so a test can point the clients at a loopback server or take the
-    /// proxied path.
-    fn with_policy(
+    /// [`new`](Self::new) with the configured proxies' hosts, if any, so a
+    /// test can take the proxied path.
+    fn with_proxies(
         call_timeout: std::time::Duration,
-        refused: fn(std::net::IpAddr) -> bool,
+        private: PrivateAllowList,
         proxy_hosts: Option<Vec<String>>,
     ) -> Result<Self, String> {
         let build = |builder: reqwest::blocking::ClientBuilder| {
@@ -228,7 +235,7 @@ impl GuestHttp {
         let proxied = proxy_hosts
             .map(|proxy_hosts| {
                 build(reqwest::blocking::Client::builder().dns_resolver(Arc::new(
-                    PublicOnlyResolver::except_proxies(Arc::new(refused), proxy_hosts),
+                    PublicOnlyResolver::except_proxies(Arc::new(private.clone()), proxy_hosts),
                 )))
             })
             .transpose()?;
@@ -237,20 +244,21 @@ impl GuestHttp {
             vetted: build(
                 reqwest::blocking::Client::builder()
                     .no_proxy()
-                    .dns_resolver(Arc::new(PublicOnlyResolver::new(Arc::new(refused)))),
+                    .dns_resolver(Arc::new(PublicOnlyResolver::new(Arc::new(private.clone())))),
             )?,
             proxied,
-            refused,
+            private,
         })
     }
 }
 
 /// Enforces the private-destination policy for one hostname before a
-/// proxied request: every address the host resolves to must be public.
+/// proxied request: every address the host resolves to must be public, or
+/// one `private` lets it reach.
 fn check_destination(
     url: &reqwest::Url,
     plugin_name: &str,
-    refused: fn(std::net::IpAddr) -> bool,
+    private: &PrivateAllowList,
 ) -> Result<(), String> {
     let host = url.host_str().ok_or("url has no host")?;
     let port = url.port_or_known_default().unwrap_or(443);
@@ -263,19 +271,26 @@ fn check_destination(
     if addrs.is_empty() {
         return Err(format!("`{host}` resolved to no addresses"));
     }
-    if let Some(private) = addrs.iter().find(|a| refused(a.ip())) {
-        return Err(private_destination(host, private.ip(), plugin_name));
+    match addrs.iter().find(|a| refused(private, host, a.ip())) {
+        Some(address) => Err(private_destination(host, address.ip(), plugin_name)),
+        None => Ok(()),
     }
-    Ok(())
+}
+
+/// Whether `address`, which `host` led to, is a private one `private` does
+/// not list.
+fn refused(private: &PrivateAllowList, host: &str, address: std::net::IpAddr) -> bool {
+    is_private_address(address) && !private.allows(host, address)
 }
 
 /// The guest-visible refusal of a private destination: the address class
 /// and the setting that grants access.
 fn private_destination(host: &str, address: std::net::IpAddr, plugin_name: &str) -> String {
+    let address = address.to_canonical();
     format!(
         "destination `{host}` resolves to the private/loopback address {address}, which \
-         plugins may not reach by default. If you trust the plugin `{plugin_name}`, add \
-         its id to FERROFIN_WASM_PRIVATE_HTTP_ALLOW"
+         plugins may not reach by default. To let the plugin `{plugin_name}` reach it, add \
+         `<the plugin's id>={address}` to FERROFIN_WASM_PRIVATE_HTTP_ALLOW"
     )
 }
 
@@ -313,9 +328,10 @@ fn request_failure(error: &reqwest::Error, plugin_name: &str) -> String {
 }
 
 /// Executes `http-fetch` for a guest: http/https only, private/loopback
-/// destinations denied unless the plugin is allowlisted
-/// (`private_http_allowed`), response body capped at the plugin's memory
-/// limit, destination debug-logged. `call_timeout` bounds the whole request.
+/// destinations denied unless `http` lists them for the plugin or it may
+/// reach all of them (`private_http_allowed`), response body capped at the
+/// plugin's memory limit, destination debug-logged. `call_timeout` bounds the
+/// whole request.
 ///
 /// # Errors
 /// Invalid URL/method/scheme, a denied private destination, a transport
@@ -342,19 +358,22 @@ pub fn http_fetch(
     }
     // The declared-egress gate runs on the HOST STRING, before any DNS
     // resolution — a denied fetch must not leak data through the query
-    // itself. A plugin the admin granted private-network access is exempt
+    // itself. A plugin the admin granted all of the private network is exempt
     // (that grant is the larger, explicit trust); everyone else may only
-    // contact what their artifact declares. Deny-by-default.
+    // contact what their artifact declares and what the admin listed for it.
+    // Deny-by-default.
     let host = url.host_str().ok_or("url has no host")?;
-    if !private_http_allowed && !egress.allows(host) {
+    if !private_http_allowed && !egress.allows(host) && !http.private.names(host) {
         return Err(format!(
             "destination `{host}` is not in the plugin's declared egress allowlist \
              (the plugin `{plugin_name}` declares its reachable hosts in its own \
-             manifest; an empty list means no public network access)"
+             manifest; an empty list means no public network access). For a private \
+             one, an administrator can add `<the plugin's id>=<host>` to \
+             FERROFIN_WASM_PRIVATE_HTTP_ALLOW"
         ));
     }
-    // An allowlisted plugin is exempt from the private-address policy. For
-    // everyone else:
+    // A plugin granted all of the private network is exempt from the
+    // private-address policy. For everyone else, listed destinations aside:
     // - an IP literal never reaches a resolver, so it is vetted here;
     // - a hostname is vetted by the vetted client's resolver at connect time;
     // - unless a proxy is configured, which resolves the hostname itself:
@@ -366,13 +385,13 @@ pub fn http_fetch(
         .ok();
     if !private_http_allowed
         && let Some(literal) = literal
-        && is_private_address(literal)
+        && refused(&http.private, host, literal)
     {
         return Err(private_destination(host, literal, plugin_name));
     }
     let client = match &http.proxied {
         Some(proxied) if !private_http_allowed && literal.is_none() => {
-            check_destination(&url, plugin_name, http.refused)?;
+            check_destination(&url, plugin_name, &http.private)?;
             proxied
         }
         Some(_) => &http.open,
@@ -433,7 +452,7 @@ pub fn http_fetch(
 
 /// Downloads one remote-artwork candidate ON THE PLUGIN'S BEHALF — the
 /// guest only names URLs; bytes never enter guest memory. The download runs
-/// through the exact same gate and the same shared clients as `http-fetch`:
+/// through the exact same gate and the same clients as `http-fetch`:
 /// declared-egress allowlist checked pre-DNS, private-address vetting at
 /// connect time, redirects off. `size_cap` bounds the body
 /// (`FERROFIN_WASM_IMAGE_DOWNLOAD_MB`) and `timeout` the whole GET
@@ -1620,7 +1639,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use super::{EgressPolicy, GuestHttp, http_fetch};
+    use super::{EgressPolicy, GuestHttp, PrivateAllowList, http_fetch};
     use crate::bindings::types::HttpRequest;
 
     /// A listener on `127.0.0.1`, and a socket that holds the same port on
@@ -1692,6 +1711,11 @@ mod tests {
         (port, accepted, ipv6)
     }
 
+    /// An admin's list that names `localhost`.
+    fn localhost() -> PrivateAllowList {
+        PrivateAllowList::parse("localhost").0
+    }
+
     fn get(url: String) -> HttpRequest {
         HttpRequest {
             method: "GET".to_owned(),
@@ -1703,14 +1727,14 @@ mod tests {
 
     /// The point of the shared vetted client: hostname fetches under the
     /// private-address policy reuse a pooled connection instead of building a
-    /// client (and a connection) per call. The address test is relaxed here so
-    /// the vetted client may reach the loopback server; everything else is
-    /// the production path.
+    /// client (and a connection) per call. `localhost` is listed so the vetted
+    /// client may reach the loopback server; everything else is the production
+    /// path.
     #[test]
     fn vetted_fetches_to_one_host_share_a_connection() {
         let (port, accepted, _ipv6) = keep_alive_server();
         let http =
-            GuestHttp::with_policy(Duration::from_secs(5), |_| false, None).expect("clients");
+            GuestHttp::with_proxies(Duration::from_secs(5), localhost(), None).expect("clients");
         let egress = EgressPolicy::parse(&["localhost".to_owned()]);
         for path in ["first", "second"] {
             let response = http_fetch(
@@ -1740,7 +1764,7 @@ mod tests {
     #[test]
     fn proxied_fetches_to_one_host_share_a_connection() {
         let (port, accepted, _ipv6) = keep_alive_server();
-        let http = GuestHttp::with_policy(Duration::from_secs(5), |_| false, Some(Vec::new()))
+        let http = GuestHttp::with_proxies(Duration::from_secs(5), localhost(), Some(Vec::new()))
             .expect("clients");
         let egress = EgressPolicy::parse(&["localhost".to_owned()]);
         for path in ["first", "second"] {
@@ -1771,9 +1795,9 @@ mod tests {
     #[test]
     fn the_proxied_client_vets_a_name_it_connects_to() {
         let (port, accepted, _ipv6) = keep_alive_server();
-        let http = GuestHttp::with_policy(
+        let http = GuestHttp::with_proxies(
             Duration::from_secs(5),
-            super::is_private_address,
+            PrivateAllowList::default(),
             Some(Vec::new()),
         )
         .expect("clients");
@@ -1806,7 +1830,7 @@ mod tests {
             let client = reqwest::blocking::Client::builder()
                 .proxy(reqwest::Proxy::all(proxy).expect("proxy"))
                 .dns_resolver(Arc::new(super::PublicOnlyResolver::except_proxies(
-                    Arc::new(super::is_private_address as fn(std::net::IpAddr) -> bool),
+                    Arc::new(PrivateAllowList::default()),
                     exempt,
                 )))
                 .build()
@@ -1832,9 +1856,9 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         listener.set_nonblocking(true).expect("nonblocking");
         let port = listener.local_addr().expect("addr").port();
-        let http = GuestHttp::with_policy(
+        let http = GuestHttp::with_proxies(
             Duration::from_secs(5),
-            super::is_private_address,
+            PrivateAllowList::default(),
             Some(Vec::new()),
         )
         .expect("clients");

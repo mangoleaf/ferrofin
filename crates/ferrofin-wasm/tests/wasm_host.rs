@@ -1387,6 +1387,68 @@ fn settings_resolve_applies_defaults_and_ignores_zero() {
     );
 }
 
+/// `<plugin id>=<destination>` lists one private destination for one plugin,
+/// and grants nothing else to it or to any other.
+#[test]
+fn a_listed_destination_belongs_to_its_plugin() {
+    let one: uuid::Uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeffff".parse().unwrap();
+    let (two, three) = (uuid::Uuid::from_u128(2), uuid::Uuid::from_u128(3));
+    let (server, nas): (std::net::IpAddr, std::net::IpAddr) =
+        ("192.168.1.20".parse().unwrap(), "10.0.0.5".parse().unwrap());
+    let s = WasmSettings::resolve(
+        None,
+        None,
+        None,
+        Some(&format!(
+            "{one}=192.168.1.20, {} = nas.lan ,{two}=10.0.0.0/8,{three}",
+            one.simple()
+        )),
+    );
+    assert!(!s.allows_private_http(one) && !s.allows_private_http(two));
+    assert!(s.allows_private_http(three), "an id alone still allows all");
+
+    let listed = s.private_destinations(one);
+    assert!(listed.allows("anything", server) && listed.allows("nas.lan", nas));
+    assert!(
+        !listed.allows("router.lan", nas),
+        "listed for another plugin"
+    );
+    let listed = s.private_destinations(two);
+    assert!(listed.allows("x", nas) && !listed.allows("x", server));
+    assert!(s.private_destinations(three).is_empty());
+}
+
+/// A malformed entry allows nothing and is reported with the reason; the
+/// others apply.
+#[rstest::rstest]
+#[case::not_an_id("some-uuid", "plugin id")]
+#[case::every_plugin_for_one_destination("*=192.168.1.20", "plugin id")]
+#[case::no_plugin("=192.168.1.20", "plugin id")]
+#[case::a_destination_alone("192.168.1.20", "plugin id")]
+#[case::no_destination("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeffff=", "no destination")]
+#[case::a_port("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeffff=nas.lan:8080", "no port")]
+#[case::every_destination("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeffff=*", "id alone")]
+#[case::a_wildcard("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeffff=*.lan", "wildcard")]
+fn a_malformed_private_http_entry_is_reported_and_allows_nothing(
+    #[case] entry: &str,
+    #[case] reason: &str,
+) {
+    let id: uuid::Uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeffff".parse().unwrap();
+    let refused = ferrofin_wasm::refused_private_http_entries(entry);
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0].0, entry);
+    assert!(refused[0].1.contains(reason), "{}", refused[0].1);
+    let s = WasmSettings::resolve(None, None, None, Some(entry));
+    assert!(!s.allows_private_http(id) && s.private_destinations(id).is_empty());
+
+    let with_good_ones = format!("*, {id}, {entry}, {id}=nas.lan, {id}=10.0.0.0/8");
+    assert_eq!(
+        ferrofin_wasm::refused_private_http_entries(&with_good_ones),
+        refused,
+        "only the malformed entry is reported"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn handle_request_answers_traps_and_trips_the_breaker() {
     use ferrofin_wasm::bindings::types::PluginRequest;

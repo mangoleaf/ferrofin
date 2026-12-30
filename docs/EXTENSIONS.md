@@ -477,9 +477,11 @@ destinations are user-configured (the server logs `*` plugins loudly at load).
 declare nothing and physically cannot phone home. The check runs on the URL's host
 string *before any DNS resolution* (a denied fetch must not leak data through the DNS
 query itself); private/LAN destinations remain a separate, admin-granted layer
-(`FERROFIN_WASM_PRIVATE_HTTP_ALLOW`), which supersedes the declared list for plugins
-the admin explicitly trusted — note the blast radius: naming a plugin there (or `*`)
-exempts it from the declared-egress model entirely, public destinations included. Install-time validation records each plugin's declared
+(`FERROFIN_WASM_PRIVATE_HTTP_ALLOW`). An entry `<plugin id>=<host, address or network>` there
+adds that one destination, and the declared list keeps applying to everything else. A
+plugin id alone (or `*`) supersedes the declared list — note the blast radius: it
+exempts the plugin from the declared-egress model entirely, public destinations included.
+Install-time validation records each plugin's declared
 list, and an upgrade that GROWS it is warned about by name — a plugin's reach changing
 is a decision-worthy event.
 
@@ -739,8 +741,10 @@ egress allowlist**: read the plugin's `egress = [...]` before installing, and tr
 declaration as the plugin asking for the whole internet. By default `http-fetch` is refused for **private, loopback, link-local, and CGNAT
 destinations** (your LAN, cloud metadata services, Tailscale/tailnet ranges, Ferrofin
 itself), which
-removes the server-as-network-pivot risk; grant a specific trusted plugin private-network
-access with `FERROFIN_WASM_PRIVATE_HTTP_ALLOW` (comma-separated plugin UUIDs, or `*`).
+removes the server-as-network-pivot risk; let a plugin reach one of them with
+`FERROFIN_WASM_PRIVATE_HTTP_ALLOW` (`<plugin id>=192.168.1.20`; [`CONFIG.md`](CONFIG.md) lists
+the forms). A plugin id alone, or `*`, opens the whole network to it: keep that for a plugin
+you would trust with your router's settings page.
 The private-address check also **pins the vetted addresses on the connection
 itself** (the request resolves to the addresses that were checked, not a second
 DNS answer), closing the classic DNS-rebinding TOCTOU. When the server's

@@ -914,9 +914,12 @@ pub struct Config {
     /// unset.
     pub wasm_event_queue_capacity: Option<u32>,
 
-    /// WASM plugins allowed to `http-fetch` private/loopback destinations:
-    /// a comma-separated list of plugin UUIDs, or `*` for all. `None`/empty
-    /// = every plugin is denied private ranges (the safe default). Resolved
+    /// The private/loopback destinations WASM plugins may `http-fetch`, a
+    /// comma-separated list: `<plugin id>=<host, address or network>` for one
+    /// destination, a plugin id alone for all of them, or `*` for all of them
+    /// and every plugin. An entry of no such form warns and allows nothing.
+    /// `None`/empty = every plugin is denied private ranges (the safe
+    /// default). Resolved
     /// `FERROFIN_WASM_PRIVATE_HTTP_ALLOW` env > `wasm_private_http_allow`
     /// in `config.toml` > deny.
     pub wasm_private_http_allow: Option<String>,
@@ -1623,7 +1626,15 @@ impl Config {
             wasm_private_http_allow: env
                 .var("FERROFIN_WASM_PRIVATE_HTTP_ALLOW")
                 .or(file.wasm_private_http_allow)
-                .filter(|s| !s.trim().is_empty()),
+                .filter(|s| !s.trim().is_empty())
+                .inspect(|raw| {
+                    warn_refused_entries(
+                        env,
+                        "FERROFIN_WASM_PRIVATE_HTTP_ALLOW",
+                        "wasm_private_http_allow",
+                        ferrofin_wasm::refused_private_http_entries(raw),
+                    );
+                }),
             max_plugin_download_mb: resolve_clamped_or_unset(
                 env,
                 "FERROFIN_MAX_PLUGIN_DOWNLOAD_MB",
@@ -2347,10 +2358,21 @@ fn resolve_private_allow(
         .filter(|raw| !raw.trim().is_empty())
         .or(file)
         .filter(|raw| !raw.trim().is_empty())?;
-    for (entry, reason) in ferrofin_providers::destination::PrivateAllowList::parse(&raw).1 {
+    warn_refused_entries(
+        env,
+        var,
+        key,
+        ferrofin_providers::destination::PrivateAllowList::parse(&raw).1,
+    );
+    Some(raw)
+}
+
+/// Warns ([`Env::warn`]) about each entry of the allow-list `var` / `key`
+/// that was refused, with its reason.
+fn warn_refused_entries(env: &dyn Env, var: &str, key: &str, refused: Vec<(String, &str)>) {
+    for (entry, reason) in refused {
         env.warn(format!("{var} / {key}: `{entry}` {reason}; it is ignored"));
     }
-    Some(raw)
 }
 
 /// A resolved private allow-list, its refused entries left out; empty when
@@ -4966,6 +4988,17 @@ mod tests {
         let env = FakeEnv::new().with("FERROFIN_WASM_PRIVATE_HTTP_ALLOW", "  ");
         let cfg = Config::load_from(Cli::default(), &env).unwrap();
         assert_eq!(cfg.wasm_private_http_allow, None, "blank is unset");
+        let env = FakeEnv::new().with(
+            "FERROFIN_WASM_PRIVATE_HTTP_ALLOW",
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeffff=nas.lan, *=nas.lan",
+        );
+        let cfg = Config::load_from(Cli::default(), &env).unwrap();
+        assert_eq!(cfg.load_warnings.len(), 1, "{:?}", cfg.load_warnings);
+        assert!(
+            cfg.load_warnings[0].contains("wasm_private_http_allow: `*=nas.lan`"),
+            "{}",
+            cfg.load_warnings[0]
+        );
     }
 
     #[test]

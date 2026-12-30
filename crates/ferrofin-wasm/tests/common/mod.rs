@@ -1224,7 +1224,11 @@ pub fn host_state(collaborators: Arc<std::sync::OnceLock<Collaborators>>) -> Hos
         limits: wasmtime::StoreLimitsBuilder::new().build(),
         memory_limit_bytes: 1024 * 1024,
         http: Arc::new(
-            ferrofin_wasm::capabilities::GuestHttp::new(std::time::Duration::from_secs(5)).unwrap(),
+            ferrofin_wasm::capabilities::GuestHttp::new(
+                std::time::Duration::from_secs(5),
+                ferrofin_providers::destination::PrivateAllowList::default(),
+            )
+            .unwrap(),
         ),
         http_timeout: std::time::Duration::from_secs(5),
         state_path: None,

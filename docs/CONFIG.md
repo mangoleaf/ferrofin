@@ -149,7 +149,8 @@ changed. These have no field whatever sets them, each with its reason on the pag
 - the first-boot seed settings (`library_roots`, `admin_user`, `admin_password`): they are used
   only when the database is created;
 - `disable_extensions`: a measurement switch, set where a benchmark starts the server;
-- `wasm_private_http_allow`: it lets the plugins it names reach private addresses, so it is set by
+- `wasm_private_http_allow`: it lets the plugins it names reach private addresses, one it lists or
+  all of them, so it is set by
   hand in `config.toml` or its variable, and an admin session alone cannot grant it;
 - `image_private_http_allow`: it lets image downloads reach the private addresses it lists, so it
   is set the same way, for the same reason;
@@ -749,7 +750,7 @@ and is clamped. Zero is treated as unset; defaults apply.
 | `FERROFIN_WASM_WRITE_CONTENT_MB` | Cap on one plugin `write-lyrics`/`write-subtitles` payload in MiB (default 2, `1` to `64`). Settings-class writes, not media. |
 | `FERROFIN_WASM_SUBTITLE_EXTRACT_MB` | Cap on one plugin-extracted subtitle track in MiB (default 10, `1` to `128`). Generous for SRT text. |
 | `FERROFIN_WASM_ANALYSIS_CONCURRENCY` | Concurrent media-decode budget shared by all analysis plugins (`extract-audio`/`extract-frames`). Default: a quarter of the visible cores, at least one — analysis must never starve transcodes; a small NAS may want `1`, a big host more. `1` to `64`. |
-| `FERROFIN_WASM_PRIVATE_HTTP_ALLOW` | Plugins allowed to `http-fetch` private/loopback/link-local destinations: comma-separated plugin UUIDs, or `*` for all. Default: denied for every plugin (public destinations are always allowed). Plugin UUIDs appear in `/Plugins` and the load log line. (Accepting plugin names here is a planned improvement.) |
+| `FERROFIN_WASM_PRIVATE_HTTP_ALLOW` | The private, loopback and link-local destinations plugins may `http-fetch`, comma-separated. `<plugin id>=<destination>` allows one plugin one destination, in the form `FERROFIN_IMAGE_PRIVATE_HTTP_ALLOW` takes: a host name (`nas.lan`), an address (`192.168.1.20`) or a network in CIDR form (`192.168.1.0/24`); repeat the id for each further one (`<id>=nas.lan,<id>=10.0.0.5`). The plugin need not declare a host or private address listed for it. A listed name is opened at whatever address it has; a listed address or network opens private addresses only, however wide it is. A name that only resolves to listed addresses must be one it declares, and every private address the name has must be listed. A plugin id alone allows that plugin every destination, public ones included, whatever it declares, and `*` allows every plugin that. An entry of any other form logs a warning and allows nothing. Default: denied for every plugin, which then reaches only the public destinations it declares. Plugin ids appear in `/Plugins` and the load log line. (Accepting plugin names here is a planned improvement.) |
 | `FERROFIN_MAX_PLUGIN_DOWNLOAD_MB` | Size cap, in MiB, on a plugin downloaded from a plugin repository during an install (default 128, sized for interpreter-language guests that bundle their runtime; `8` to `1024`). An abuse guard, not a tuning knob: a larger download is refused. `0` means the default. |
 
 ## Build- and test-time only
