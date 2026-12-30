@@ -19,8 +19,11 @@
 //!
 //! The trait is object-safe and carries a `_assert_object_safe_*` assertion.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use ferrofin_db::entities::users::UserEntity;
 use ferrofin_model::dto::BaseItemDto;
 use ferrofin_model::entities::ImageType;
 use ferrofin_model::querying::QueryResult;
@@ -32,12 +35,18 @@ use crate::options::DtoOptions;
 /// The parameters of a "Next Up" query.
 ///
 /// Port of `MediaBrowser.Model.Querying.NextUpQuery`. The `required User User`
-/// becomes `user_id`; the nullable `Guid` fields become `Option<Uuid>`; the
-/// `NextUpDateCutoff` `DateTime` becomes an [`Option`]al UTC timestamp.
+/// becomes `user_id`, with the row itself beside it when the caller holds it;
+/// the nullable `Guid` fields become `Option<Uuid>`; the `NextUpDateCutoff`
+/// `DateTime` becomes an [`Option`]al UTC timestamp.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NextUpQuery {
     /// The user the queue is computed for.
     pub user_id: Uuid,
+    /// That user's row as the caller already read it for this request, so the
+    /// manager works from it instead of reading the row again. Read it with
+    /// [`known_user`](Self::known_user), which returns it only while it is the
+    /// row of [`user_id`](Self::user_id).
+    pub user: Option<Arc<UserEntity>>,
     /// Restrict to items under this parent, if set.
     pub parent_id: Option<Uuid>,
     /// Restrict to a single series, if set.
@@ -56,6 +65,17 @@ pub struct NextUpQuery {
     pub enable_resumable: bool,
     /// Whether to include already-watched episodes (rewatching).
     pub enable_rewatching: bool,
+}
+
+impl NextUpQuery {
+    /// The [`user`](Self::user) row the caller read, while its id is
+    /// [`user_id`](Self::user_id); [`None`] when none was read.
+    #[must_use]
+    pub fn known_user(&self) -> Option<&Arc<UserEntity>> {
+        self.user
+            .as_ref()
+            .filter(|user| Uuid::parse_str(&user.id) == Ok(self.user_id))
+    }
 }
 
 /// Computes the "Next Up" episode queue for a user's TV series.

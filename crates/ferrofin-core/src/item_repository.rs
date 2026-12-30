@@ -35,7 +35,9 @@ use uuid::Uuid;
 
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::library::UserViewManager;
-use ferrofin_traits::options::{DescendantQueryRoots, InternalItemsQuery, UserViewQuery};
+use ferrofin_traits::options::{
+    DescendantQueryRoots, InternalItemsQuery, UserLibraries, UserViewQuery,
+};
 use ferrofin_traits::persistence::{
     FolderChild, ItemRepository, ItemTypeLookup, ItemWithCounts, ParentalRestrictions,
     PlaylistAccessColumns, PlaylistItemsWithAccess, PlaylistMembers,
@@ -1336,11 +1338,16 @@ impl FerrofinItemRepository {
     /// parents alone, as a browse of it: what descends from it carries one of
     /// them, and the statement would otherwise read every library's rows and
     /// drop them by the parent (gl-2250).
+    ///
+    /// With it, the user's libraries as resolved, before a parent narrows
+    /// them: the scope of any unscoped query of this user's
+    /// ([`SearchResults::user_libraries`](ferrofin_traits::library::SearchResults::user_libraries)).
+    /// None without an evaluator, whose scope keeps the linked libraries.
     async fn search_access(
         &self,
         query: &ferrofin_traits::library::SearchProviderQuery,
         user: &UserEntity,
-    ) -> Result<InternalItemsQuery, ServiceError> {
+    ) -> Result<(InternalItemsQuery, Option<Arc<UserLibraries>>), ServiceError> {
         let parent = query.parent_id.filter(|id| !id.is_nil());
         let mut filter = InternalItemsQuery {
             include_item_types: query.include_item_types.clone(),
@@ -1349,15 +1356,26 @@ impl FerrofinItemRepository {
             ..InternalItemsQuery::default()
         };
         filter.set_user(Arc::new(user.clone()));
+        // One evaluator for the scope and for whether it is handed on.
+        let visibility = self.visibility();
         let mut access = scope_to_user_libraries(
             &self.db,
             &self.virtual_paths,
-            self.visibility().as_deref(),
+            visibility.as_deref(),
             &self.user_views,
             &filter,
         )
         .await?
         .unwrap_or(filter);
+        let libraries = Uuid::parse_str(&user.id)
+            .ok()
+            .filter(|_| visibility.is_some() && !access.top_parent_ids.is_empty())
+            .map(|user_id| {
+                Arc::new(UserLibraries {
+                    user_id,
+                    top_parent_ids: access.top_parent_ids.clone(),
+                })
+            });
         // Only a library in the scope narrows it, so it never ends up empty,
         // which would mean no scope at all.
         if let Some(parent) = parent.filter(|id| access.top_parent_ids.contains(id))
@@ -1367,7 +1385,7 @@ impl FerrofinItemRepository {
             let own = top_parents_of([parent], &by_view);
             access.top_parent_ids.retain(|id| own.contains(id));
         }
-        Ok(access)
+        Ok((access, libraries))
     }
 
     /// The best `limit` of `rows`, a provider search's as `user`, without the
@@ -3652,6 +3670,15 @@ async fn scope_to_user_libraries_prepared(
     if !unscoped {
         return Ok(None);
     }
+    // What a search of the same request resolved for this user, with an
+    // evaluator as here: the same views, already written (gl-2365).
+    if visibility.is_some()
+        && let Some(scope) = filter.known_user_libraries()
+    {
+        let mut resolved = filter.clone();
+        resolved.top_parent_ids = scope.to_vec();
+        return Ok(Some(resolved));
+    }
 
     let views = visible_view_rows(db, paths, user).await?;
     let ids: Vec<Uuid> = views.iter().map(|view| view.id).collect();
@@ -4411,9 +4438,12 @@ impl ItemRepository for FerrofinItemRepository {
         if clean.is_empty() || limit <= 0 {
             return Ok(SearchResults::default());
         }
-        let access = match user {
-            Some(user) => Some(self.search_access(query, user).await?),
-            None => None,
+        let (access, user_libraries) = match user {
+            Some(user) => {
+                let (access, libraries) = self.search_access(query, user).await?;
+                (Some(access), libraries)
+            }
+            None => (None, None),
         };
         let mut rows: Vec<(String, i32, bool)> =
             crate::translate_query::build_search_provider_query(
@@ -4456,6 +4486,7 @@ impl ItemRepository for FerrofinItemRepository {
         Ok(SearchResults {
             results,
             none_match,
+            user_libraries,
         })
     }
 
@@ -15675,18 +15706,13 @@ mod tests {
         let user = seed_user_with_defaults(&db, id(0xB100)).await;
         let repository = repo(&db);
         let scope = async |user: &UserEntity, parent_id: Option<Uuid>| {
-            repository
-                .search_access(
-                    &ferrofin_traits::library::SearchProviderQuery {
-                        search_term: "earth".to_owned(),
-                        parent_id,
-                        ..Default::default()
-                    },
-                    user,
-                )
-                .await
-                .expect("access")
-                .top_parent_ids
+            let query = ferrofin_traits::library::SearchProviderQuery {
+                search_term: "earth".to_owned(),
+                parent_id,
+                ..Default::default()
+            };
+            let access = repository.search_access(&query, user).await;
+            access.expect("access").0.top_parent_ids
         };
         let everything = scope(&user, None).await;
         let mut sorted = everything.clone();
@@ -16124,6 +16150,90 @@ mod tests {
         assert_eq!(which(&[]).await, ScopedLibraries::All);
         set_folder_preference(&db, user_id, PreferenceKind::BlockedMediaFolders, &[first]).await;
         assert_eq!(which(&[]).await, ScopedLibraries::Other);
+    }
+
+    /// The providers' access filter resolves the scope an unscoped query of
+    /// the user's has, and returns it; a query carrying it takes it and
+    /// resolves none (gl-2365). Only for that user, with an evaluator bound as
+    /// the search's was, and only where the query has no scope of its own.
+    #[tokio::test]
+    async fn the_libraries_a_search_resolved_scope_the_users_next_query() {
+        let db = test_db().await;
+        let (first, second, user_id, user) = two_libraries(&db).await;
+        let slot = VisibilitySlot::default();
+        let evaluated = Arc::new(repo(&db).with_visibility(Arc::clone(&slot)));
+        let visibility = Arc::new(ItemVisibility::new(
+            db.clone(),
+            evaluated.clone(),
+            Arc::new(crate::localization_manager::LocalizationManager::new("US")),
+            "/server/data".to_owned(),
+        ));
+        slot.set(Arc::downgrade(&visibility)).unwrap();
+        let scope = async |repository: &FerrofinItemRepository, query: &InternalItemsQuery| {
+            scope_to_user_libraries(
+                &db,
+                &repository.virtual_paths,
+                repository.visibility().as_deref(),
+                &repository.user_views,
+                query,
+            )
+            .await
+            .expect("scope")
+            .map_or_default(|scoped| scoped.top_parent_ids)
+        };
+        let unscoped = InternalItemsQuery {
+            user: Some(Arc::new(user.clone())),
+            ..InternalItemsQuery::default()
+        };
+
+        let query = ferrofin_traits::library::SearchProviderQuery {
+            search_term: "in".to_owned(),
+            ..Default::default()
+        };
+        let found = evaluated
+            .search_provider_candidates(&query, Some(&user))
+            .await
+            .expect("candidates");
+        let libraries = found.user_libraries.expect("the user's libraries");
+        assert_eq!(libraries.user_id, user_id);
+        assert_eq!(libraries.top_parent_ids, [first, second]);
+        assert_eq!(scope(&evaluated, &unscoped).await, [first, second]);
+        let bare = repo(&db)
+            .search_provider_candidates(&query, Some(&user))
+            .await;
+        assert_eq!(
+            bare.expect("candidates").user_libraries,
+            None,
+            "no evaluator"
+        );
+
+        // Taken as given: a scope that only this query carries comes back.
+        let carrying = |user_id: Uuid| InternalItemsQuery {
+            user_libraries: Some(Arc::new(UserLibraries {
+                user_id,
+                top_parent_ids: vec![second],
+            })),
+            ..unscoped.clone()
+        };
+        assert_eq!(scope(&evaluated, &carrying(user_id)).await, [second]);
+        assert_eq!(
+            scope(&evaluated, &carrying(Uuid::from_u128(0x98FF))).await,
+            [first, second],
+            "resolved for another user"
+        );
+        assert_eq!(
+            scope(&repo(&db), &carrying(user_id)).await,
+            [first, second],
+            "no evaluator here"
+        );
+        let scoped = InternalItemsQuery {
+            parent_id: first,
+            ..carrying(user_id)
+        };
+        assert!(
+            scope(&evaluated, &scoped).await.is_empty(),
+            "a scope of its own"
+        );
     }
 
     /// `BlockedMediaFolders` hides exactly the libraries it names.

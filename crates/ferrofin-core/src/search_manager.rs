@@ -159,6 +159,7 @@ impl FerrofinSearchManager {
         SearchProviderQuery {
             search_term: query.search_term.clone(),
             user_id: Some(query.user_id).filter(|id| !id.is_nil()),
+            user: None,
             include_item_types,
             exclude_item_types: exclude.to_vec(),
             media_types: query.media_types.clone(),
@@ -727,7 +728,10 @@ impl SearchManager for FerrofinSearchManager {
         query: &SearchProviderQuery,
     ) -> Result<SearchResults, ServiceError> {
         // `SqlSearchProvider.ApplyUserAccessFilter`: a user id no user has
-        // filters nothing.
+        // filters nothing. The caller's row when it read one, else a lookup.
+        if let Some(user) = query.known_user() {
+            return Ok(self.candidates(query, Some(user)).await);
+        }
         let user = self.user(query.user_id.unwrap_or_default()).await?;
         Ok(self.candidates(query, user.as_ref()).await)
     }
@@ -1871,6 +1875,55 @@ mod tests {
         );
         assert_eq!(found(None).await, vec![inside, outside, genre]);
         assert_eq!(found(Some(id(0x5f))).await, vec![inside, outside, genre]);
+    }
+
+    /// The providers work from the user's row the caller read for the request
+    /// and look none up (gl-2365): a row no table holds bounds the candidates
+    /// as its user, where a lookup of its id would find no user and bound
+    /// nothing. A row of another user than the query's is not used.
+    #[tokio::test]
+    async fn provider_candidates_are_bounded_by_the_callers_row_of_the_user() {
+        let db = test_db().await;
+        let id = Uuid::from_u128;
+        let (inside, outside) = (id(0x41), id(0x42));
+        seed_titled(&db, inside, BaseItemKind::Movie, "Earth Inside").await;
+        seed_library_over(&db, &[inside]).await;
+        seed_top_parented_item(&db, outside, BaseItemKind::Movie, "Earth Outside", id(0x4f)).await;
+        set_clean_name(&db, outside, "Earth Outside").await;
+        let (viewer, unsaved) = (id(0x51), id(0x5f));
+        let row = seed_user_with_defaults(&db, viewer).await;
+        let unsaved_row = Arc::new(UserEntity {
+            id: guid_to_db(unsaved),
+            ..row
+        });
+
+        let mgr = manager(&db);
+        let found = |user_id: Uuid, user: &Arc<UserEntity>| {
+            let (mgr, user) = (&mgr, Arc::clone(user));
+            async move {
+                let query = SearchProviderQuery {
+                    user_id: Some(user_id),
+                    user: Some(user),
+                    ..provider_query("earth")
+                };
+                let results = mgr.get_search_results(&query).await.expect("results");
+                results
+                    .results
+                    .iter()
+                    .map(|r| r.item_id)
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(
+            found(unsaved, &unsaved_row).await,
+            Vec::<Uuid>::new(),
+            "a user with no permission row is restricted to no library"
+        );
+        assert_eq!(
+            found(viewer, &unsaved_row).await,
+            vec![inside],
+            "another user's row: the viewer is looked up"
+        );
     }
 
     /// A term that is blank once trimmed, or once cleaned, finds nothing.

@@ -956,6 +956,7 @@ async fn next_up_view_result(
         .get_next_up(
             &ferrofin_traits::tv::NextUpQuery {
                 user_id,
+                user: Some(Arc::clone(user)),
                 parent_id: Some(parent_id),
                 start_index: internal.start_index,
                 limit: internal.limit,
@@ -1217,6 +1218,7 @@ async fn search_provider_candidates(
             .user
             .as_ref()
             .and_then(|user| Uuid::parse_str(&user.id).ok()),
+        user: internal.user.clone(),
         include_item_types: internal.include_item_types.clone(),
         exclude_item_types: internal.exclude_item_types.clone(),
         media_types: internal.media_types.clone(),
@@ -1226,8 +1228,12 @@ async fn search_provider_candidates(
     let ferrofin_traits::library::SearchResults {
         results,
         none_match,
+        user_libraries,
     } = state.search.get_search_results(&provider_query).await?;
     if results.is_empty() {
+        // The repository's search is this request's too: its scope is the
+        // user's libraries the providers resolved.
+        internal.user_libraries = user_libraries;
         // Each of these lets the repository find rows the providers never look
         // for: a parent's linked children, named ids outside the user's
         // libraries, and owned items and versions.

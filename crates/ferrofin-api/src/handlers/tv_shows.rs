@@ -166,6 +166,7 @@ async fn get_next_up(
 
     let next_up_query = NextUpQuery {
         user_id,
+        user: Some(user),
         parent_id: query.parent_id,
         series_id: query.series_id,
         start_index: query.start_index,

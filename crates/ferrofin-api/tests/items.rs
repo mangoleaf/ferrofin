@@ -2892,6 +2892,7 @@ async fn search_with_candidates(
                 .map(|(item_id, score)| SearchResult { item_id, score })
                 .to_vec(),
                 none_match: false,
+                user_libraries: None,
             },
             asked: Arc::clone(&asked),
         }),
@@ -2946,6 +2947,12 @@ async fn a_search_with_candidates_is_ranked_by_score_then_sort_name_and_paged() 
     assert_eq!(body["StartIndex"], 1, "{body}");
     assert_eq!(asked.search_term, "earth");
     assert_eq!(asked.user_id, Some(USER_ID));
+    assert_eq!(
+        asked.known_user().map(|user| user.id.as_str()),
+        query.user.as_ref().map(|user| user.id.as_str()),
+        "the providers get the row the request resolved, and read none (gl-2365)"
+    );
+    assert!(asked.known_user().is_some());
     assert_eq!(asked.include_item_types, [BaseItemKind::Movie]);
     assert_eq!(asked.limit, Some(6), "three times the request's limit");
     assert_eq!(asked.parent_id, None);
@@ -2998,7 +3005,9 @@ async fn a_search_with_candidates_is_ranked_by_score_then_sort_name_and_paged() 
 /// virtual items alone, once they say nothing else matches (gl-2240). It keeps
 /// its full reach after any other empty answer, and for a request that can find
 /// rows the providers never look for: under a parent, by id, among versions and
-/// owned items (`hasSubtitles`), or among versions in progress.
+/// owned items (`hasSubtitles`), or among versions in progress. Either way it
+/// is given the user's libraries as the providers resolved them (gl-2365);
+/// the repository takes them where the query has no scope of its own.
 #[rstest::rstest]
 #[case::plain("", true, true)]
 #[case::filtered(
@@ -3022,10 +3031,15 @@ async fn a_search_nothing_matches_is_left_with_the_virtual_items(
         ..Default::default()
     };
     let seen = Arc::clone(&library.last_query);
+    let libraries = Arc::new(ferrofin_traits::options::UserLibraries {
+        user_id: USER_ID,
+        top_parent_ids: vec![Uuid::from_u128(0x5E)],
+    });
     let search = ScriptedSearch {
         results: SearchResults {
             results: Vec::new(),
             none_match,
+            user_libraries: Some(Arc::clone(&libraries)),
         },
         asked: Arc::default(),
     };
@@ -3045,6 +3059,12 @@ async fn a_search_nothing_matches_is_left_with_the_virtual_items(
     let query = seen.lock().unwrap().take().expect("query_items ran");
     assert_eq!(query.search_term.as_deref(), Some("earth"));
     assert_eq!(query.search_only_virtual, only_virtual);
+    assert_eq!(query.user_libraries, Some(libraries));
+    assert_eq!(
+        query.known_user_libraries(),
+        Some(&[Uuid::from_u128(0x5E)][..]),
+        "resolved for the query's user"
+    );
 }
 
 /// Wholphin's genre grid asks each genre for one random item that has a
