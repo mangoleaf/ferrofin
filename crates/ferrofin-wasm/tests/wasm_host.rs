@@ -1546,6 +1546,14 @@ fn web_get(path: &str) -> ferrofin_traits::plugins::PluginWebRequest {
     }
 }
 
+/// [`web_get`] by a signed-in user.
+fn signed_in_get(path: &str) -> ferrofin_traits::plugins::PluginWebRequest {
+    ferrofin_traits::plugins::PluginWebRequest {
+        is_authenticated: true,
+        ..web_get(path)
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_full_plugin_queue_turns_a_web_request_away_at_once() {
     use ferrofin_traits::plugins::PluginRequestHandler as _;
@@ -1594,7 +1602,7 @@ async fn web_requests_hold_at_most_half_the_plugin_queue() {
     let plugin_id = host.plugins()[0].descriptor.id;
     let send = |path: &'static str| {
         let dispatcher = Arc::clone(&dispatcher);
-        tokio::spawn(async move { dispatcher.handle(plugin_id, web_get(path)).await })
+        tokio::spawn(async move { dispatcher.handle(plugin_id, signed_in_get(path)).await })
     };
 
     // One web request spins on the runtime thread and a second queues
@@ -1606,9 +1614,12 @@ async fn web_requests_hold_at_most_half_the_plugin_queue() {
 
     // A third is turned away at once, though the queue still has room: that
     // room stays for scans, tasks and events.
-    let answer = tokio::time::timeout(AT_ONCE, dispatcher.handle(plugin_id, web_get("/ping")))
-        .await
-        .expect("the third web request was queued instead of turned away");
+    let answer = tokio::time::timeout(
+        AT_ONCE,
+        dispatcher.handle(plugin_id, signed_in_get("/ping")),
+    )
+    .await
+    .expect("the third web request was queued instead of turned away");
     assert!(
         matches!(answer, Err(ServiceError::Unavailable(_))),
         "{answer:?}"
@@ -1627,11 +1638,64 @@ async fn web_requests_hold_at_most_half_the_plugin_queue() {
         .expect("known plugin");
     assert_eq!(queued.status, 200);
     let reply = dispatcher
-        .handle(plugin_id, web_get("/ping"))
+        .handle(plugin_id, signed_in_get("/ping"))
         .await
         .expect("the web slots were released")
         .expect("known plugin");
     assert_eq!(reply.status, 200);
+}
+
+/// Anonymous requests may hold only half of the web slots (one of the two
+/// here), so however many come, a signed-in user's request is still taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn anonymous_requests_leave_web_slots_to_signed_in_users() {
+    use ferrofin_traits::plugins::PluginRequestHandler as _;
+    let dir = tempfile::tempdir().unwrap();
+    let (host, dispatcher) = backpressure_host(dir.path()).await;
+    let plugin_id = host.plugins()[0].descriptor.id;
+    let send = |request| {
+        let dispatcher = Arc::clone(&dispatcher);
+        tokio::spawn(async move { dispatcher.handle(plugin_id, request).await })
+    };
+
+    let spinning = send(web_get("/spin"));
+    tokio::time::sleep(SETTLE).await;
+    let answer = tokio::time::timeout(AT_ONCE, dispatcher.handle(plugin_id, web_get("/ping")))
+        .await
+        .expect("a second anonymous request was queued instead of turned away");
+    assert!(
+        matches!(answer, Err(ServiceError::Unavailable(_))),
+        "{answer:?}"
+    );
+    let signed_in = send(signed_in_get("/ping"));
+    tokio::time::sleep(SETTLE).await;
+    // An anonymous request counts among the web slots too: with it and the
+    // signed-in one, both are taken.
+    let third = tokio::time::timeout(
+        AT_ONCE,
+        dispatcher.handle(plugin_id, signed_in_get("/ping")),
+    )
+    .await
+    .expect("a request past the web slots was queued instead of turned away");
+    assert!(
+        matches!(third, Err(ServiceError::Unavailable(_))),
+        "{third:?}"
+    );
+
+    assert!(
+        spinning.await.unwrap().is_err(),
+        "the spin hits its deadline"
+    );
+    for (who, answer) in [
+        ("signed in", signed_in.await.unwrap()),
+        (
+            "anonymous, its slot back",
+            dispatcher.handle(plugin_id, web_get("/ping")).await,
+        ),
+    ] {
+        let reply = answer.expect(who).expect("known plugin");
+        assert_eq!(reply.status, 200, "{who}");
+    }
 }
 
 /// Each item of the plugin's scan targets is offered once, undated ones too,

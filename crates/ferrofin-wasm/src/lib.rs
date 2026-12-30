@@ -107,7 +107,8 @@ pub struct WasmSettings {
     /// Per-plugin event queue depth (`FERROFIN_WASM_EVENT_QUEUE_CAPACITY`,
     /// default 256 — inherits the approved bus-capacity setting). Web
     /// requests may hold at most half of it
-    /// ([`runtime::web_request_slots`]).
+    /// ([`runtime::web_request_slots`]), those without a sign-in half of that
+    /// ([`runtime::anonymous_request_slots`]).
     pub event_queue_capacity: u32,
     /// Per-plugin total KV-state cap in MiB
     /// (`FERROFIN_WASM_STATE_LIMIT_MB`, default 8 — settings/cursors fit

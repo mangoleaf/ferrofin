@@ -543,8 +543,11 @@ plugins like Home Screen Sections possible):
   answers fetched by a settings page are unaffected.
   Requests never wait for the plugin: together they may hold at most half of its queue
   (`FERROFIN_WASM_EVENT_QUEUE_CAPACITY`), queued or running, and past that, or when the
-  queue is full, the server answers `503` at once. So a flood of anonymous requests cannot
-  starve the scans, tasks and events that share the queue.
+  queue is full, the server answers `503` at once. So a flood of requests cannot starve the
+  scans, tasks and events that share the queue. Requests without a sign-in may hold at most
+  half of that share, so some of it always stays free for signed-in callers. A request sent
+  without a token counts as anonymous whoever sends it: the scripts and images a page loads
+  by plain tags do.
 - **`web-transforms`** — declared literal search/replace patches the server applies to
   matching `/web` files while the plugin is enabled (capped: 16 per plugin, 256 KiB per
   text; a blank search is refused, and a transform that would grow a file by more than

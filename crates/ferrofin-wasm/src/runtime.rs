@@ -15,7 +15,9 @@
 //!   [`web_request_slots`] of the queue (half), queued or running. Beyond
 //!   that, or when the queue is full, a request is turned away at once with
 //!   [`RequestError::Busy`], so a flood of them cannot fill the queue that
-//!   scans, tasks and events share.
+//!   scans, tasks and events share. Requests without a sign-in may hold at
+//!   most [`anonymous_request_slots`] of those, so some always stay free for
+//!   signed-in ones.
 //!
 //! The async `send().await` suspends (rather than parking a tokio worker)
 //! when the queue is full, which is the right trade — but it is an
@@ -94,6 +96,23 @@ pub const EPOCH_TICK: std::time::Duration = std::time::Duration::from_secs(1);
 #[must_use]
 pub fn web_request_slots(queue_capacity: usize) -> usize {
     (queue_capacity / 2).max(1)
+}
+
+/// How many of the [`web_request_slots`] requests without a sign-in may hold
+/// at once: half, and at least one (owner decision 2026-12-30). The rest stay
+/// free for signed-in users. A queue with room for one web request has none
+/// to keep free.
+#[must_use]
+pub fn anonymous_request_slots(queue_capacity: usize) -> usize {
+    (web_request_slots(queue_capacity) / 2).max(1)
+}
+
+/// What a queued or running web request holds: one of the plugin's
+/// [`web_request_slots`] and, without a sign-in, one of its
+/// [`anonymous_request_slots`]. Dropping it frees both.
+pub struct WebSlot {
+    _web: tokio::sync::OwnedSemaphorePermit,
+    _anonymous: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 /// The deadline of the guest call a plugin's thread is running, shared with
@@ -212,7 +231,8 @@ pub(crate) fn run_watched<T: Send + 'static>(
 #[derive(Debug)]
 pub enum RequestError {
     /// The plugin cannot take another web request now: web requests already
-    /// hold their [`web_request_slots`], or the queue is full. Not a plugin
+    /// hold their [`web_request_slots`], those without a sign-in (for one of
+    /// them) their [`anonymous_request_slots`], or the queue is full. Not a plugin
     /// failure; the caller may retry later.
     Busy(String),
     /// The guest or host failed the call, the breaker is open, or the
@@ -266,9 +286,9 @@ pub enum Command {
         config: String,
         /// Receives the guest's response (or the host/trap error text).
         reply: tokio::sync::oneshot::Sender<Result<crate::bindings::types::PluginResponse, String>>,
-        /// One of the plugin's [`web_request_slots`], freed once the guest is
-        /// done with this request.
-        slot: tokio::sync::OwnedSemaphorePermit,
+        /// Its share of the plugin's queue, freed once the guest is done with
+        /// this request.
+        slot: WebSlot,
     },
     /// Offer the guest one library item for media analysis.
     ScanMedia {
@@ -422,6 +442,9 @@ pub struct RuntimeHandle {
     watch: Arc<CallWatch>,
     /// The [`web_request_slots`] that web requests take before queueing.
     web_slots: Arc<tokio::sync::Semaphore>,
+    /// The [`anonymous_request_slots`] that requests without a sign-in take
+    /// as well.
+    anonymous_slots: Arc<tokio::sync::Semaphore>,
     plugin_name: String,
     plugin_id: String,
 }
@@ -532,7 +555,8 @@ impl RuntimeHandle {
     /// Routes one HTTP request to the guest and awaits its response.
     ///
     /// The request never waits for queue room: when web requests already
-    /// hold all their [`web_request_slots`], or the queue is full, it is
+    /// hold all their [`web_request_slots`] (or, for a request without a
+    /// sign-in, its [`anonymous_request_slots`]), or the queue is full, it is
     /// turned away at once. Its slot travels with the command and frees when
     /// the guest is done, so a caller that hangs up keeps holding it until
     /// then.
@@ -555,8 +579,14 @@ impl RuntimeHandle {
                 self.plugin_name
             ))
         };
-        let Ok(slot) = Arc::clone(&self.web_slots).try_acquire_owned() else {
-            return Err(busy());
+        let take = |slots: &Arc<tokio::sync::Semaphore>| {
+            Arc::clone(slots).try_acquire_owned().map_err(|_| busy())
+        };
+        let slot = WebSlot {
+            _anonymous: (!request.is_authenticated)
+                .then(|| take(&self.anonymous_slots))
+                .transpose()?,
+            _web: take(&self.web_slots)?,
         };
         let (reply, rx) = tokio::sync::oneshot::channel();
         match self.sender.try_send(Command::HandleRequest {
@@ -689,6 +719,9 @@ pub fn spawn(
         dead: Arc::clone(&dead),
         watch: Arc::clone(&spec.watch),
         web_slots: Arc::new(tokio::sync::Semaphore::new(web_request_slots(
+            queue_capacity,
+        ))),
+        anonymous_slots: Arc::new(tokio::sync::Semaphore::new(anonymous_request_slots(
             queue_capacity,
         ))),
         plugin_name: spec.plugin_name.clone(),
@@ -906,7 +939,7 @@ fn dispatch_request(
     request: crate::bindings::types::PluginRequest,
     config: String,
     reply: tokio::sync::oneshot::Sender<Result<crate::bindings::types::PluginResponse, String>>,
-    slot: tokio::sync::OwnedSemaphorePermit,
+    slot: WebSlot,
 ) -> bool {
     store.data_mut().config_json = config;
     spec.arm_deadline(store);
@@ -965,7 +998,7 @@ mod tests {
 
     use rstest::rstest;
 
-    use super::{CallWatch, Unwatched, run_watched, web_request_slots};
+    use super::{CallWatch, Unwatched, anonymous_request_slots, run_watched, web_request_slots};
 
     const BUDGET: Duration = Duration::from_millis(200);
     const GRACE: Duration = Duration::from_millis(800);
@@ -1026,14 +1059,16 @@ mod tests {
     }
 
     #[rstest]
-    #[case::default_queue(256, 128)]
-    #[case::even(4, 2)]
-    #[case::odd_rounds_down(3, 1)]
-    #[case::one_slot_queue_still_serves_the_web(1, 1)]
+    #[case::default_queue(256, 128, 64)]
+    #[case::even(4, 2, 1)]
+    #[case::odd_rounds_down(7, 3, 1)]
+    #[case::one_slot_queue_still_serves_the_web(1, 1, 1)]
     fn web_requests_get_half_the_queue_and_at_least_one_slot(
         #[case] queue_capacity: usize,
         #[case] slots: usize,
+        #[case] anonymous: usize,
     ) {
         assert_eq!(web_request_slots(queue_capacity), slots);
+        assert_eq!(anonymous_request_slots(queue_capacity), anonymous);
     }
 }
