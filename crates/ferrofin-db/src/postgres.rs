@@ -86,6 +86,11 @@ pub struct PostgresSettings {
     pub ssl_root_cert: Option<PathBuf>,
 }
 
+/// How many connections the dedicated configuration-write pool holds: enough
+/// for different keys to write at once on one pod, apart from the single
+/// database-wide writer connection.
+const CONFIG_POOL_CONNECTIONS: u32 = 4;
+
 /// The connection pools of a PostgreSQL database.
 #[derive(Debug, Clone)]
 pub struct PostgresPools {
@@ -94,6 +99,9 @@ pub struct PostgresPools {
     /// The writer pool, of one connection, as on SQLite: the code is written for
     /// writes that never interleave within a server.
     pub write: PgPool,
+    /// The dedicated pool of the per-key configuration write, serialised by its
+    /// row lock rather than the database-wide writer lock.
+    pub config: PgPool,
 }
 
 /// The `[database]` setting `field` by its key and its variable.
@@ -134,14 +142,28 @@ impl PostgresPools {
             .map_err(connect_error)?;
         let write = pool_options()
             .max_connections(1)
+            .connect_with(
+                options
+                    .clone()
+                    .options([("lock_timeout", WRITER_LOCK_TIMEOUT)]),
+            )
+            .await
+            .map_err(connect_error)?;
+        let config = pool_options()
+            .max_connections(CONFIG_POOL_CONNECTIONS)
             .connect_with(options.options([("lock_timeout", WRITER_LOCK_TIMEOUT)]))
             .await
             .map_err(connect_error)?;
-        Ok(Self { read, write })
+        Ok(Self {
+            read,
+            write,
+            config,
+        })
     }
 
-    /// Closes both pools, waiting for checked-out connections to be returned.
+    /// Closes every pool, waiting for checked-out connections to be returned.
     pub async fn close(&self) {
+        self.config.close().await;
         self.write.close().await;
         self.read.close().await;
     }

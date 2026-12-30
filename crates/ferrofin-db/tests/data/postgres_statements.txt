@@ -572,14 +572,21 @@ SELECT "Id", "Value" FROM "Preferences" WHERE "Kind" = ANY ($1)
 UPDATE "Preferences" SET "Value" = $2, "RowVersion" = "RowVersion" + 1 WHERE "Id" = $1
 
 # crates/ferrofin-db/src/cluster.rs
+SELECT pg_advisory_xact_lock($1)
 INSERT INTO "FerrofinBusMessages" ("Topic", "Key", "Payload", "CreatedAtMs", "ExpiresAtMs") VALUES ($1, $2, $3, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint + $4) RETURNING "Id"
-SELECT pg_notify('ferrofin_bus', $1)
+SELECT pg_notify($1, $2)
 SELECT "Id", "Topic", "Key", "Payload", "CreatedAtMs", "ExpiresAtMs" FROM "FerrofinBusMessages" WHERE "Id" > $1 AND "ExpiresAtMs" > (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint ORDER BY "Id" NULLS FIRST LIMIT $2
 SELECT "Id", "Topic", "Key", "Payload", "CreatedAtMs", "ExpiresAtMs" FROM "FerrofinBusMessages" WHERE "Id" > $1 AND "ExpiresAtMs" > (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint AND "Topic" = ANY ( $2::text[]) ORDER BY "Id" NULLS FIRST LIMIT $3
+SELECT "Id", "Topic", "Key", "Payload", "CreatedAtMs", "ExpiresAtMs", CASE WHEN "ExpiresAtMs" <= (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint THEN TRUE ELSE FALSE END AS "Expired" FROM "FerrofinBusMessages" WHERE "Id" > $1 ORDER BY "Id" NULLS FIRST LIMIT $2
+SELECT "Id", "Topic", "Key", "Payload", "CreatedAtMs", "ExpiresAtMs", CASE WHEN "ExpiresAtMs" <= (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint THEN TRUE ELSE FALSE END AS "Expired" FROM "FerrofinBusMessages" WHERE "Id" > $1 AND "Topic" = ANY ( $2::text[]) ORDER BY "Id" NULLS FIRST LIMIT $3
 SELECT COALESCE(MAX("Id"), 0) FROM "FerrofinBusMessages"
 SELECT MIN("Id") FROM "FerrofinBusMessages"
+SELECT "PrunedBeforeId" FROM "FerrofinBusRetention" WHERE "Topic" = $1
 SELECT "LastSeenId" FROM "FerrofinBusCursors" WHERE "InstanceId" = $1 AND "Topic" = $2
 INSERT INTO "FerrofinBusCursors" ("InstanceId", "Topic", "LastSeenId", "UpdatedAtMs") VALUES ($1, $2, $3, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint) ON CONFLICT ("InstanceId", "Topic") DO UPDATE SET "LastSeenId" = excluded."LastSeenId", "UpdatedAtMs" = excluded."UpdatedAtMs"
+DELETE FROM "FerrofinBusCursors" WHERE "InstanceId" = $1
+SELECT "Topic", MAX("Id") AS "MaxId" FROM "FerrofinBusMessages" WHERE "ExpiresAtMs" <= (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint GROUP BY "Topic"
+INSERT INTO "FerrofinBusRetention" ("Topic", "PrunedBeforeId", "UpdatedAtMs") VALUES ($1, $2, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint) ON CONFLICT ("Topic") DO UPDATE SET "PrunedBeforeId" = CASE WHEN ("FerrofinBusRetention"."PrunedBeforeId") IS NULL OR (excluded."PrunedBeforeId") IS NULL THEN NULL ELSE GREATEST("FerrofinBusRetention"."PrunedBeforeId", excluded."PrunedBeforeId") END, "UpdatedAtMs" = excluded."UpdatedAtMs"
 DELETE FROM "FerrofinBusMessages" WHERE "ExpiresAtMs" <= (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint
 INSERT INTO "FerrofinInstances" ("Id", "PodName", "Version", "Role", "StartedAtMs", "HeartbeatAtMs", "ExpiresAtMs") VALUES ($1, $2, $3, $4, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint + $5) ON CONFLICT ("Id") DO UPDATE SET "PodName" = excluded."PodName", "Version" = excluded."Version", "Role" = excluded."Role", "HeartbeatAtMs" = excluded."HeartbeatAtMs", "ExpiresAtMs" = excluded."ExpiresAtMs"
 UPDATE "FerrofinInstances" SET "Role" = $1, "HeartbeatAtMs" = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint, "ExpiresAtMs" = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint + $2 WHERE "Id" = $3

@@ -14,5 +14,29 @@
 /// transaction.
 #[must_use]
 pub fn now_ms() -> &'static str {
-    "ferrofin_now_ms()"
+    now_ms_sql!()
+}
+
+/// The compile-time fragment behind [`now_ms`], for `concat!` in SQL text.
+macro_rules! now_ms_sql {
+    () => {
+        "ferrofin_now_ms()"
+    };
+}
+pub(crate) use now_ms_sql;
+
+#[cfg(test)]
+mod tests {
+    use super::now_ms;
+    use crate::sql;
+
+    #[test]
+    fn now_ms_is_the_database_clock_on_both_backends() {
+        assert_eq!(now_ms(), "ferrofin_now_ms()");
+        assert_eq!(
+            sql::render("SELECT ferrofin_now_ms()").as_deref(),
+            Ok("SELECT (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint")
+        );
+        assert_eq!(now_ms(), "ferrofin_now_ms()");
+    }
 }

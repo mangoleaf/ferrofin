@@ -1,6 +1,6 @@
--- 0066: add the HA cluster's presence, cross-pod bus and config-version tables.
+-- expand: add the HA cluster's presence, cross-pod bus and config-version tables.
 --
--- The SQLite migration of this number says what the tables are for.
+-- 0066: the SQLite migration of this number says what the tables are for.
 CREATE TABLE "FerrofinInstances" (
     "Id" TEXT COLLATE "C" PRIMARY KEY,
     "PodName" TEXT COLLATE "C",

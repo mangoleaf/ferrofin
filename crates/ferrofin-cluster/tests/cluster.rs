@@ -6,11 +6,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use ferrofin_cluster::cache::Generation;
 use ferrofin_cluster::config::KeyWrite;
 use ferrofin_cluster::messaging::{Bus, Consumer, DEFAULT_RETENTION_MS, Error, Handler, publish};
 use ferrofin_cluster::presence::{InstanceIdentity, InstanceRegistry, InstanceRole};
 use ferrofin_db::Database;
 use ferrofin_db::cluster::BusMessage;
+use ferrofin_db::invalidation::{Invalidation, InvalidationSink};
 use ferrofin_db::sql;
 use ferrofin_db::test_support::test_db;
 use tokio::sync::mpsc;
@@ -118,15 +120,10 @@ async fn a_consumer_resumes_from_its_cursor_and_flushes_a_backlog() {
         .publish("cache", None, "{\"kept\":true}")
         .await
         .expect("publish");
-    bus.save_cursor("cache", 0).await.expect("cursor");
     // Retention already removed the first message: the cursor is behind it.
-    let mut connection = db.writer().acquire().await.expect("acquire");
-    sql::query(r#"DELETE FROM "FerrofinBusMessages" WHERE "Id" = ?1"#)
-        .bind(gone)
-        .execute(&mut connection)
-        .await
-        .expect("delete");
-    drop(connection);
+    set_expired_message(&db, gone).await;
+    assert_eq!(bus.prune().await.expect("prune"), 1);
+    bus.save_cursor("cache", 0).await.expect("cursor");
 
     let (sender, mut receiver) = mpsc::unbounded_channel();
     let recorder = Arc::new(Recorder {
@@ -172,12 +169,16 @@ async fn a_cold_consumer_starts_at_the_head() {
         let _ = stopped.await;
     }));
     // The cold start saved the head as the cursor before reading.
-    let cursor = loop {
-        if let Some(cursor) = bus.cursor("cache").await.expect("cursor") {
-            break cursor;
+    let cursor = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(cursor) = bus.cursor("cache").await.expect("cursor") {
+                break cursor;
+            }
+            tokio::task::yield_now().await;
         }
-        tokio::task::yield_now().await;
-    };
+    })
+    .await
+    .expect("cursor saved");
     assert_eq!(cursor, 1);
     let fresh = bus.publish("cache", None, "{}").await.expect("publish");
     let message = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
@@ -309,4 +310,270 @@ async fn a_key_write_holds_its_key_until_it_commits() {
         .await
         .expect("waiter")
         .expect("task");
+}
+
+#[tokio::test]
+async fn an_expired_middle_row_flushes_before_the_next_message() {
+    let db = test_db().await;
+    let bus = Bus::new(db.clone(), "pod-a");
+    let first = bus.publish("cache", None, "one").await.expect("publish");
+    let expired = bus.publish("cache", None, "two").await.expect("publish");
+    let third = bus.publish("cache", None, "three").await.expect("publish");
+    let mut connection = db.writer().acquire().await.expect("acquire");
+    sql::query(r#"UPDATE "FerrofinBusMessages" SET "ExpiresAtMs" = 0 WHERE "Id" = ?1"#)
+        .bind(expired)
+        .execute(&mut connection)
+        .await
+        .expect("expire");
+    drop(connection);
+    bus.save_cursor("cache", 0).await.expect("cursor");
+
+    let (sender, mut receiver) = mpsc::unbounded_channel();
+    let recorder = Arc::new(Recorder {
+        messages: sender,
+        flushes: AtomicUsize::new(0),
+    });
+    let consumer = Consumer::new(bus.clone(), "cache", recorder.clone())
+        .with_poll_interval(Duration::from_millis(10))
+        .with_prune_interval(Duration::from_secs(60));
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(consumer.run(async move {
+        let _ = stopped.await;
+    }));
+
+    let one = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+        .await
+        .expect("first delivered")
+        .expect("message");
+    let three = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+        .await
+        .expect("third delivered")
+        .expect("message");
+    assert_eq!((one.id, one.payload.as_str()), (first, "one"));
+    assert_eq!((three.id, three.payload.as_str()), (third, "three"));
+    assert!(
+        recorder.flushes.load(Ordering::SeqCst) >= 1,
+        "the expired middle row flushed the caches"
+    );
+    stop.send(()).expect("stop");
+    task.await.expect("task").expect("run");
+}
+
+#[tokio::test]
+async fn a_topic_behind_pruned_rows_flushes_even_with_other_topic_rows() {
+    let db = test_db().await;
+    let bus = Bus::new(db.clone(), "pod-a");
+    // An old live row of another topic keeps the global minimum low.
+    let _session = bus
+        .publish("session", None, "session-live")
+        .await
+        .expect("publish session");
+    let expired = bus
+        .publish("cache", None, "cache-expired")
+        .await
+        .expect("publish cache");
+    let mut connection = db.writer().acquire().await.expect("acquire");
+    sql::query(r#"UPDATE "FerrofinBusMessages" SET "ExpiresAtMs" = 0 WHERE "Id" = ?1"#)
+        .bind(expired)
+        .execute(&mut connection)
+        .await
+        .expect("expire");
+    drop(connection);
+    assert_eq!(bus.prune().await.expect("prune"), 1);
+    bus.save_cursor("cache", 0).await.expect("cursor");
+
+    let (sender, _receiver) = mpsc::unbounded_channel();
+    let recorder = Arc::new(Recorder {
+        messages: sender,
+        flushes: AtomicUsize::new(0),
+    });
+    let consumer = Consumer::new(bus.clone(), "cache", recorder.clone())
+        .with_poll_interval(Duration::from_millis(10))
+        .with_prune_interval(Duration::from_secs(60));
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(consumer.run(async move {
+        let _ = stopped.await;
+    }));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if bus.cursor("cache").await.expect("cursor") == Some(expired) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("cursor advanced to the topic watermark");
+    assert_eq!(
+        recorder.flushes.load(Ordering::SeqCst),
+        1,
+        "the pruned topic gap flushed"
+    );
+    stop.send(()).expect("stop");
+    task.await.expect("task").expect("run");
+}
+
+#[tokio::test]
+async fn pruned_rows_on_an_empty_bus_still_flush() {
+    let db = test_db().await;
+    let bus = Bus::new(db.clone(), "pod-a");
+    let expired = bus.publish("cache", None, "gone").await.expect("publish");
+    let mut connection = db.writer().acquire().await.expect("acquire");
+    sql::query(r#"UPDATE "FerrofinBusMessages" SET "ExpiresAtMs" = 0 WHERE "Id" = ?1"#)
+        .bind(expired)
+        .execute(&mut connection)
+        .await
+        .expect("expire");
+    drop(connection);
+    assert_eq!(bus.prune().await.expect("prune"), 1);
+    assert_eq!(bus.max_id().await.expect("max"), 0, "the bus is empty");
+    bus.save_cursor("cache", 0).await.expect("cursor");
+
+    let (sender, _receiver) = mpsc::unbounded_channel();
+    let recorder = Arc::new(Recorder {
+        messages: sender,
+        flushes: AtomicUsize::new(0),
+    });
+    let consumer = Consumer::new(bus.clone(), "cache", recorder.clone())
+        .with_poll_interval(Duration::from_millis(10))
+        .with_prune_interval(Duration::from_secs(60));
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(consumer.run(async move {
+        let _ = stopped.await;
+    }));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if bus.cursor("cache").await.expect("cursor") == Some(expired) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("cursor advanced to the watermark");
+    assert_eq!(recorder.flushes.load(Ordering::SeqCst), 1);
+    stop.send(()).expect("stop");
+    task.await.expect("task").expect("run");
+}
+
+#[tokio::test]
+async fn a_cold_consumer_after_a_pruned_backlog_flushes_nothing() {
+    let db = test_db().await;
+    let bus = Bus::new(db.clone(), "pod-a");
+    let expired = bus.publish("cache", None, "old").await.expect("publish");
+    let mut connection = db.writer().acquire().await.expect("acquire");
+    sql::query(r#"UPDATE "FerrofinBusMessages" SET "ExpiresAtMs" = 0 WHERE "Id" = ?1"#)
+        .bind(expired)
+        .execute(&mut connection)
+        .await
+        .expect("expire");
+    drop(connection);
+    assert_eq!(bus.prune().await.expect("prune"), 1);
+
+    let (sender, mut receiver) = mpsc::unbounded_channel();
+    let recorder = Arc::new(Recorder {
+        messages: sender,
+        flushes: AtomicUsize::new(0),
+    });
+    let consumer = Consumer::new(bus.clone(), "cache", recorder.clone())
+        .with_poll_interval(Duration::from_millis(10))
+        .with_prune_interval(Duration::from_secs(60));
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(consumer.run(async move {
+        let _ = stopped.await;
+    }));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if bus.cursor("cache").await.expect("cursor") == Some(expired) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("cold start saved the head");
+    let fresh = bus.publish("cache", None, "new").await.expect("publish");
+    let message = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+        .await
+        .expect("delivered")
+        .expect("message");
+    assert_eq!(message.id, fresh);
+    assert_eq!(
+        recorder.flushes.load(Ordering::SeqCst),
+        0,
+        "a cold pod has no warm caches to flush"
+    );
+    stop.send(()).expect("stop");
+    task.await.expect("task").expect("run");
+}
+
+#[tokio::test]
+async fn invalid_bus_limits_are_typed_errors() {
+    let db = test_db().await;
+    let bus = Bus::new(db.clone(), "pod-a").with_limits(0, 60_000);
+    let error = bus.publish("cache", None, "").await.expect_err("zero cap");
+    assert!(matches!(error, Error::InvalidLimit(_)), "{error}");
+    let bus = Bus::new(db, "pod-a").with_limits(16, -1);
+    let error = bus
+        .publish("cache", None, "")
+        .await
+        .expect_err("negative retention");
+    assert!(matches!(error, Error::InvalidLimit(_)), "{error}");
+    let bus = Bus::new(test_db().await, "pod-a");
+    let error = bus.read(0, &[], 0).await.expect_err("zero limit");
+    assert!(matches!(error, Error::Database(_)), "{error}");
+}
+
+#[derive(Debug)]
+struct GenerationSink {
+    generation: Arc<Generation>,
+}
+
+impl InvalidationSink for GenerationSink {
+    fn invalidated(&self, _invalidation: Invalidation<'_>) {
+        self.generation.bump();
+    }
+}
+
+#[tokio::test]
+async fn ha_18_an_invalidation_sink_bumps_the_cache_generation() {
+    let db = test_db().await;
+    let generation = Arc::new(Generation::new());
+    let read_at = generation.current();
+    assert!(generation.is_current(read_at));
+    db.set_invalidation_sink(Arc::new(GenerationSink {
+        generation: Arc::clone(&generation),
+    }));
+    db.invalidate_libraries();
+    assert!(
+        !generation.is_current(read_at),
+        "the committed invalidation bumped the generation and made the entry a miss"
+    );
+    db.clear_invalidation_sink();
+}
+
+#[tokio::test]
+async fn ha_15_presence_expiry_is_compared_on_the_database_clock() {
+    let db = test_db().await;
+    let registry = InstanceRegistry::new(
+        db.clone(),
+        InstanceIdentity {
+            id: "pod-a".to_owned(),
+            pod_name: None,
+            version: "0.4.1".to_owned(),
+        },
+    );
+    registry.register().await.expect("register");
+    assert_eq!(registry.live().await.expect("live").len(), 1);
+    let mut connection = db.writer().acquire().await.expect("acquire");
+    sql::query(r#"UPDATE "FerrofinInstances" SET "ExpiresAtMs" = ferrofin_now_ms() - 1"#)
+        .execute(&mut connection)
+        .await
+        .expect("expire by the database clock");
+    drop(connection);
+    assert!(
+        registry.live().await.expect("live").is_empty(),
+        "the row expired before the database clock"
+    );
+    assert_eq!(registry.prune().await.expect("prune"), 1);
 }

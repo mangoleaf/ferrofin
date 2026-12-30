@@ -7,24 +7,38 @@
 //! until the next poll: a pod that was restarting or disconnected misses the
 //! hint, never the message. Consumers are at-least-once and their handlers must
 //! be idempotent.
+//!
+//! One [`Watcher`] per pod holds the pod's single `LISTEN` connection,
+//! reconnects with bounded backoff when it is lost, and wakes every
+//! [`Consumer`] that shares it. A pod whose `LISTEN` cannot be opened falls back
+//! to polling without refusing to start.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 pub use ferrofin_db::cluster::BusMessage;
 use ferrofin_db::cluster::{self, Listener};
-use ferrofin_db::sql::Conn;
+use ferrofin_db::sql::{Backend, Tx};
 use ferrofin_db::{Database, DbError};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
 /// The default cap on one payload: a body over it is refused and the caller
 /// publishes a "changed" hint instead.
-pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 256 * 1024;
+pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = cluster::BUS_MAX_PAYLOAD_BYTES;
 /// How long a message stays on the bus by default.
-pub const DEFAULT_RETENTION_MS: i64 = 60 * 60 * 1000;
+pub const DEFAULT_RETENTION_MS: i64 = cluster::BUS_DEFAULT_RETENTION_MS;
 /// The fallback poll interval when no notification arrives.
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// How many messages one read takes.
 pub const DEFAULT_READ_LIMIT: i64 = 256;
+/// How often a consumer prunes expired bus rows by default.
+pub const DEFAULT_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
+/// The first delay before reconnecting a lost listener.
+const RECONNECT_MIN: Duration = Duration::from_millis(100);
+/// The longest delay between listener reconnect attempts.
+const RECONNECT_MAX: Duration = Duration::from_secs(5);
 
 /// Why a bus operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -45,9 +59,17 @@ pub enum Error {
     /// The payload is not a valid envelope.
     #[error("the bus payload is not a valid envelope: {0}")]
     Envelope(#[from] serde_json::Error),
-    /// The notification listener failed.
-    #[error("the bus listener failed: {0}")]
-    Listener(DbError),
+    /// The envelope is a version this build does not read.
+    #[error("the bus envelope is version {found}, this build reads version {expected}")]
+    UnsupportedVersion {
+        /// The version the payload declares.
+        found: u32,
+        /// [`Envelope::VERSION`].
+        expected: u32,
+    },
+    /// A timing or size limit is not positive.
+    #[error("invalid bus limit: {0}")]
+    InvalidLimit(String),
 }
 
 /// The JSON envelope every payload carries (section 3.2 of the design):
@@ -77,10 +99,13 @@ impl Envelope {
         }
     }
 
-    /// Adds one field.
+    /// Adds one field. `v` and `kind` are reserved for the envelope header and
+    /// are ignored here.
     #[must_use]
     pub fn with(mut self, name: &str, value: impl Into<serde_json::Value>) -> Self {
-        self.body.insert(name.to_owned(), value.into());
+        if name != "v" && name != "kind" {
+            self.body.insert(name.to_owned(), value.into());
+        }
         self
     }
 
@@ -95,14 +120,26 @@ impl Envelope {
     /// Reads a payload back.
     ///
     /// # Errors
-    /// The payload is not JSON, or not an envelope.
+    /// The payload is not JSON, not an envelope, or another format version.
     pub fn parse(payload: &str) -> Result<Self, Error> {
-        Ok(serde_json::from_str(payload)?)
+        let envelope: Self = serde_json::from_str(payload)?;
+        if envelope.v != Self::VERSION {
+            return Err(Error::UnsupportedVersion {
+                found: envelope.v,
+                expected: Self::VERSION,
+            });
+        }
+        Ok(envelope)
     }
 }
 
 /// Refuses a payload over `max` bytes.
 fn check_size(payload: &str, max: usize) -> Result<(), Error> {
+    if max == 0 {
+        return Err(Error::InvalidLimit(
+            "max_payload_bytes must be positive".to_owned(),
+        ));
+    }
     if payload.len() > max {
         return Err(Error::PayloadTooLarge {
             bytes: payload.len(),
@@ -112,21 +149,159 @@ fn check_size(payload: &str, max: usize) -> Result<(), Error> {
     Ok(())
 }
 
-/// Publishes one message through `conn`, inside the caller's transaction, with
-/// the default cap. On PostgreSQL this also raises the channel notification in
-/// the same transaction.
+/// Publishes one message through `transaction`, inside the caller's
+/// transaction, with the default cap. On PostgreSQL this also raises the
+/// channel notification and takes the publish lock in the same transaction.
 ///
 /// # Errors
 /// The payload is over the cap, or a database error.
 pub async fn publish(
-    conn: &mut Conn<'_>,
+    transaction: &mut Tx<'_>,
     topic: &str,
     key: Option<&str>,
     payload: &str,
     ttl_ms: i64,
 ) -> Result<i64, Error> {
     check_size(payload, DEFAULT_MAX_PAYLOAD_BYTES)?;
-    Ok(cluster::publish(conn, topic, key, payload, ttl_ms).await?)
+    Ok(cluster::publish(
+        transaction,
+        DEFAULT_MAX_PAYLOAD_BYTES,
+        topic,
+        key,
+        payload,
+        ttl_ms,
+    )
+    .await?)
+}
+
+/// The shared `LISTEN` watcher of one pod: one connection for every consumer,
+/// reconnecting with bounded backoff, waking all its subscribers by bumping a
+/// watch generation.
+#[derive(Clone)]
+pub struct Watcher {
+    inner: Arc<WatcherInner>,
+}
+
+struct WatcherInner {
+    generation: watch::Sender<u64>,
+    connected: AtomicBool,
+    task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl std::fmt::Debug for Watcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Watcher")
+            .field("connected", &self.connected())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for WatcherInner {
+    fn drop(&mut self) {
+        if let Some(task) = self
+            .task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            task.abort();
+        }
+    }
+}
+
+impl Watcher {
+    /// Starts the pod's watcher for `db`. On SQLite there is nothing to listen
+    /// to and no task is spawned; on PostgreSQL the task connects, reconnects
+    /// after a loss, and logs failures while consumers fall back to polling.
+    #[must_use]
+    pub fn new(db: Database) -> Self {
+        let (generation, _) = watch::channel(0_u64);
+        let inner = Arc::new(WatcherInner {
+            generation,
+            connected: AtomicBool::new(false),
+            task: Mutex::new(None),
+        });
+        if db.backend() == Backend::Postgres {
+            let weak = Arc::downgrade(&inner);
+            let handle = tokio::spawn(run_watcher(db, weak));
+            *inner.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(handle);
+        }
+        Self { inner }
+    }
+
+    /// A receiver that observes a new generation after each notification.
+    #[must_use]
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.inner.generation.subscribe()
+    }
+
+    /// Whether the pod's listener connection is currently open.
+    #[must_use]
+    pub fn connected(&self) -> bool {
+        self.inner.connected.load(Ordering::SeqCst)
+    }
+}
+
+/// The listener task: connect, wait, publish a wake-up on every notification,
+/// and reconnect with bounded exponential backoff after a failure.
+async fn run_watcher(db: Database, weak: Weak<WatcherInner>) {
+    let mut backoff = RECONNECT_MIN;
+    loop {
+        if weak.upgrade().is_none() {
+            return;
+        }
+        match Listener::connect(&db).await {
+            Ok(Some(mut listener)) => {
+                backoff = RECONNECT_MIN;
+                if let Some(inner) = weak.upgrade() {
+                    inner.connected.store(true, Ordering::SeqCst);
+                }
+                loop {
+                    match listener.recv().await {
+                        Ok(_) => {
+                            if let Some(inner) = weak.upgrade() {
+                                inner.generation.send_modify(|generation| {
+                                    *generation = generation.wrapping_add(1);
+                                });
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                %error,
+                                "the bus listener failed; polling until it reconnects"
+                            );
+                            break;
+                        }
+                    }
+                }
+                if let Some(inner) = weak.upgrade() {
+                    inner.connected.store(false, Ordering::SeqCst);
+                }
+            }
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "the bus listener could not connect; polling until it reconnects"
+                );
+            }
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(RECONNECT_MAX);
+    }
+}
+
+/// Waits for the next notification on a consumer's subscription, or forever
+/// when the consumer has no watcher.
+async fn next_wake(wake: &mut Option<watch::Receiver<u64>>) {
+    match wake {
+        Some(rx) => {
+            if rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
 }
 
 /// A handle on the bus for one pod.
@@ -150,7 +325,8 @@ impl Bus {
         }
     }
 
-    /// Changes the payload cap and the retention.
+    /// Changes the payload cap and the retention. Both are checked when used:
+    /// the cap must be positive and the retention must not be negative.
     #[must_use]
     pub fn with_limits(mut self, max_payload_bytes: usize, retention_ms: i64) -> Self {
         self.max_payload_bytes = max_payload_bytes;
@@ -164,10 +340,17 @@ impl Bus {
         &self.instance_id
     }
 
+    /// Starts this pod's shared watcher. Consumers of every topic on the pod
+    /// share it, so only one `LISTEN` connection is held.
+    #[must_use]
+    pub fn watcher(&self) -> Watcher {
+        Watcher::new(self.db.clone())
+    }
+
     /// Publishes one message in its own transaction and returns its id.
     ///
     /// # Errors
-    /// The payload is over the cap, or a database error.
+    /// The payload is over the cap, a limit is invalid, or a database error.
     pub async fn publish(
         &self,
         topic: &str,
@@ -175,13 +358,26 @@ impl Bus {
         payload: &str,
     ) -> Result<i64, Error> {
         check_size(payload, self.max_payload_bytes)?;
+        if self.retention_ms < 0 {
+            return Err(Error::InvalidLimit(
+                "retention_ms must not be negative".to_owned(),
+            ));
+        }
         let mut transaction = self
             .db
             .writer()
             .begin_write()
             .await
             .map_err(DbError::from)?;
-        let id = cluster::publish(&mut transaction, topic, key, payload, self.retention_ms).await?;
+        let id = cluster::publish(
+            &mut transaction,
+            self.max_payload_bytes,
+            topic,
+            key,
+            payload,
+            self.retention_ms,
+        )
+        .await?;
         transaction.commit().await.map_err(DbError::from)?;
         Ok(id)
     }
@@ -190,7 +386,7 @@ impl Bus {
     /// meaning every topic.
     ///
     /// # Errors
-    /// A database error.
+    /// A database error, or an invalid limit.
     pub async fn read(
         &self,
         after_id: i64,
@@ -199,6 +395,18 @@ impl Bus {
     ) -> Result<Vec<BusMessage>, Error> {
         let mut connection = self.db.pool().acquire().await.map_err(DbError::from)?;
         Ok(cluster::read_since(&mut connection, after_id, topics, limit).await?)
+    }
+
+    /// The messages after `after_id` including expired ones, for a consumer to
+    /// notice expiry before retention removes the row.
+    async fn pending(
+        &self,
+        after_id: i64,
+        topics: &[&str],
+        limit: i64,
+    ) -> Result<Vec<cluster::PendingMessage>, Error> {
+        let mut connection = self.db.pool().acquire().await.map_err(DbError::from)?;
+        Ok(cluster::pending_after(&mut connection, after_id, topics, limit).await?)
     }
 
     /// The highest id written, 0 on an empty bus.
@@ -217,6 +425,15 @@ impl Bus {
     pub async fn min_id(&self) -> Result<Option<i64>, Error> {
         let mut connection = self.db.pool().acquire().await.map_err(DbError::from)?;
         Ok(cluster::min_id(&mut connection).await?)
+    }
+
+    /// The highest id retention removed for `topic`, 0 when none.
+    ///
+    /// # Errors
+    /// A database error.
+    pub async fn pruned_before(&self, topic: &str) -> Result<i64, Error> {
+        let mut connection = self.db.pool().acquire().await.map_err(DbError::from)?;
+        Ok(cluster::pruned_before(&mut connection, topic).await?)
     }
 
     /// This pod's saved read position for `topic`.
@@ -244,7 +461,8 @@ impl Bus {
         Ok(())
     }
 
-    /// Deletes the expired messages; every pod may run it.
+    /// Deletes the expired messages and records their per-topic retention
+    /// watermark. Every pod may run it; the caller should throttle it.
     ///
     /// # Errors
     /// A database error.
@@ -258,21 +476,6 @@ impl Bus {
         let deleted = cluster::prune(&mut transaction).await?;
         transaction.commit().await.map_err(DbError::from)?;
         Ok(deleted)
-    }
-
-    /// Opens the notification listener on a PostgreSQL connection it holds until
-    /// dropped (one per pod, as the design budgets), or `None` on SQLite, where
-    /// there is no `LISTEN`.
-    async fn listener(&self) -> Result<Option<Listener>, Error> {
-        Ok(Listener::connect(&self.db).await?)
-    }
-}
-
-/// Waits for the next notification, or forever when there is no listener.
-async fn next_notification(listener: &mut Option<Listener>) -> Result<(), Error> {
-    match listener {
-        Some(listener) => listener.recv().await.map(drop).map_err(Error::Listener),
-        None => std::future::pending().await,
     }
 }
 
@@ -299,31 +502,55 @@ pub trait Handler: Send + Sync {
 
 /// One topic's consumer: reads after its cursor, applies each message, saves
 /// the cursor, and wakes on `NOTIFY` or the poll tick.
+///
+/// The persisted cursor belongs to the process's [`InstanceIdentity`] id, so it
+/// survives recreating a consumer within one process (for example after a
+/// listener change), not a process restart: a restarted pod mints a new id and
+/// starts at the head (or its topic's retention watermark).
 pub struct Consumer {
     bus: Bus,
     topic: String,
     handler: Arc<dyn Handler>,
+    watcher: Option<Watcher>,
     poll_interval: Duration,
+    prune_interval: Duration,
     read_limit: i64,
 }
 
 impl Consumer {
-    /// A consumer of `topic` for `handler`.
+    /// A consumer of `topic` for `handler`, initially polling only.
     #[must_use]
     pub fn new(bus: Bus, topic: impl Into<String>, handler: Arc<dyn Handler>) -> Self {
         Self {
             bus,
             topic: topic.into(),
             handler,
+            watcher: None,
             poll_interval: DEFAULT_POLL_INTERVAL,
+            prune_interval: DEFAULT_PRUNE_INTERVAL,
             read_limit: DEFAULT_READ_LIMIT,
         }
+    }
+
+    /// Shares the pod's watcher for notifications; without one the consumer
+    /// still receives every message on its poll interval.
+    #[must_use]
+    pub fn with_watcher(mut self, watcher: Watcher) -> Self {
+        self.watcher = Some(watcher);
+        self
     }
 
     /// Changes the fallback poll interval (100 ms in tests, 5 s by default).
     #[must_use]
     pub fn with_poll_interval(mut self, poll_interval: Duration) -> Self {
         self.poll_interval = poll_interval;
+        self
+    }
+
+    /// Changes how often the consumer prunes expired rows (60 s by default).
+    #[must_use]
+    pub fn with_prune_interval(mut self, prune_interval: Duration) -> Self {
+        self.prune_interval = prune_interval;
         self
     }
 
@@ -336,8 +563,10 @@ impl Consumer {
 
     /// Runs until `shutdown` resolves.
     ///
-    /// A pod with no saved cursor starts at the current head: its caches are
-    /// cold, so replaying history would only re-apply what it will read anyway.
+    /// A pod with no saved cursor starts at the current head (at least its
+    /// topic's retention watermark): its caches are cold, so replaying history
+    /// would only re-apply what it will read anyway. A saved cursor behind
+    /// retention flushes every cache before continuing.
     ///
     /// # Errors
     /// A database or handler error; the cursor stays before the failed message.
@@ -345,59 +574,101 @@ impl Consumer {
     where
         F: std::future::Future<Output = ()>,
     {
+        if self.poll_interval.is_zero() {
+            return Err(Error::InvalidLimit(
+                "poll_interval must be positive".to_owned(),
+            ));
+        }
+        if self.prune_interval.is_zero() {
+            return Err(Error::InvalidLimit(
+                "prune_interval must be positive".to_owned(),
+            ));
+        }
+        if self.read_limit <= 0 {
+            return Err(Error::InvalidLimit(
+                "the bus read limit must be positive".to_owned(),
+            ));
+        }
         let mut shutdown = std::pin::pin!(shutdown);
         let mut cursor = if let Some(cursor) = self.bus.cursor(&self.topic).await? {
             cursor
         } else {
-            let head = self.bus.max_id().await?;
+            let head = self
+                .bus
+                .max_id()
+                .await?
+                .max(self.bus.pruned_before(&self.topic).await?);
             self.bus.save_cursor(&self.topic, head).await?;
             head
         };
-        if let Some(oldest) = self.bus.min_id().await?
-            && cursor < oldest - 1
-        {
+        let pruned = self.bus.pruned_before(&self.topic).await?;
+        if pruned > cursor {
             tracing::info!(
                 topic = self.topic,
                 cursor,
-                oldest,
+                pruned,
                 "the bus cursor is behind retention; flushing every cache"
             );
             self.handler.flush().await?;
-            cursor = oldest - 1;
+            cursor = pruned;
+            self.bus.save_cursor(&self.topic, cursor).await?;
         }
-        let mut listener = self.bus.listener().await?;
+        let mut wake = self.watcher.as_ref().map(Watcher::subscribe);
         let mut ticker = tokio::time::interval(self.poll_interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut prune_ticker = tokio::time::interval(self.prune_interval);
+        prune_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The first prune tick fires immediately; skip it so a start does not
+        // write before serving its first loop.
+        prune_ticker.tick().await;
         loop {
             tokio::select! {
                 () = &mut shutdown => return Ok(()),
-                _ = ticker.tick() => {}
-                wake = next_notification(&mut listener) => {
-                    if let Err(error) = wake {
-                        // The table is the truth: a dead LISTEN connection only
-                        // costs latency, so fall back to the poll tick.
-                        tracing::warn!(%error, "the bus listener failed; polling instead");
-                        listener = None;
+                _ = ticker.tick() => self.drain(&mut cursor).await?,
+                () = next_wake(&mut wake) => self.drain(&mut cursor).await?,
+                _ = prune_ticker.tick() => {
+                    if let Err(error) = self.bus.prune().await {
+                        // Pruning is housekeeping; a failure must not stop delivery.
+                        tracing::warn!(%error, "the bus prune failed");
                     }
                 }
             }
-            self.drain(&mut cursor).await?;
-            self.bus.prune().await?;
         }
     }
 
-    /// Applies every readable message after `cursor`, saving the cursor after
+    /// Applies every readable message after `cursor`, flushing the caches once
+    /// if an expired row or a pruned gap is found, and saving the cursor after
     /// each batch.
     async fn drain(&self, cursor: &mut i64) -> Result<(), Error> {
+        let mut flushed = false;
         loop {
-            let topic = self.topic.as_str();
-            let messages = self.bus.read(*cursor, &[topic], self.read_limit).await?;
+            let pruned = self.bus.pruned_before(&self.topic).await?;
+            if pruned > *cursor {
+                if !flushed {
+                    self.handler.flush().await?;
+                    flushed = true;
+                }
+                *cursor = pruned;
+                self.bus.save_cursor(&self.topic, *cursor).await?;
+            }
+            let messages = self
+                .bus
+                .pending(*cursor, &[self.topic.as_str()], self.read_limit)
+                .await?;
             if messages.is_empty() {
                 return Ok(());
             }
-            for message in &messages {
-                self.handler.handle(message).await?;
-                *cursor = message.id;
+            for message in messages {
+                let id = message.id;
+                if message.is_expired() {
+                    if !flushed {
+                        self.handler.flush().await?;
+                        flushed = true;
+                    }
+                } else {
+                    self.handler.handle(&message.into_message()).await?;
+                }
+                *cursor = id;
             }
             self.bus.save_cursor(&self.topic, *cursor).await?;
         }
@@ -416,14 +687,43 @@ mod tests {
             .with("key", "user:1")
             .with("generation", 42_i64);
         let payload = envelope.payload().expect("payload");
-        assert_eq!(
-            payload,
-            r#"{"v":1,"kind":"invalidate","cache":"auth","generation":42,"key":"user:1"}"#
-        );
+        let value: serde_json::Value = serde_json::from_str(&payload).expect("json");
+        assert_eq!(value["v"], 1);
+        assert_eq!(value["kind"], "invalidate");
+        assert_eq!(value["cache"], "auth");
+        assert_eq!(value["generation"], 42);
         assert_eq!(Envelope::parse(&payload).expect("parse"), envelope);
         assert!(matches!(
             Envelope::parse("not json"),
             Err(Error::Envelope(_))
         ));
+    }
+
+    #[test]
+    fn an_envelope_of_another_version_is_refused() {
+        let error = Envelope::parse(r#"{"v":2,"kind":"invalidate"}"#).expect_err("v2");
+        assert!(
+            matches!(
+                error,
+                Error::UnsupportedVersion {
+                    found: 2,
+                    expected: 1
+                }
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn reserved_envelope_fields_cannot_be_overridden() {
+        let envelope = Envelope::new("invalidate")
+            .with("v", 99_u64)
+            .with("kind", "other")
+            .with("key", "k");
+        let value: serde_json::Value =
+            serde_json::from_str(&envelope.payload().expect("payload")).expect("json");
+        assert_eq!(value["v"], 1);
+        assert_eq!(value["kind"], "invalidate");
+        assert_eq!(value["key"], "k");
     }
 }

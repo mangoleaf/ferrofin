@@ -13,7 +13,8 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// The version of one cache, shared by every clone.
+/// The version of one cache, shared through an `Arc` by every clone of the
+/// cache that owns it.
 #[derive(Debug, Default)]
 pub struct Generation {
     current: AtomicU64,

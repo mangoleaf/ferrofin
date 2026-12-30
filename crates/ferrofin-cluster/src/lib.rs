@@ -30,4 +30,7 @@ pub enum ClusterError {
     /// The bus refused the message.
     #[error(transparent)]
     Bus(#[from] messaging::Error),
+    /// A cluster operation was given a value outside its contract.
+    #[error("invalid cluster parameter: {0}")]
+    InvalidParameter(String),
 }

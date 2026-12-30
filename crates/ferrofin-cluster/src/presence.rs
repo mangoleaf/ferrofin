@@ -171,7 +171,8 @@ impl InstanceRegistry {
         Ok(changed)
     }
 
-    /// Removes this pod's row on a clean shutdown.
+    /// Removes this pod's presence row and saved bus cursors on a clean
+    /// shutdown.
     ///
     /// # Errors
     /// A database error.
@@ -182,6 +183,7 @@ impl InstanceRegistry {
             .begin_write()
             .await
             .map_err(DbError::from)?;
+        cluster::remove_cursors(&mut transaction, &self.identity.id).await?;
         let removed = cluster::remove_instance(&mut transaction, &self.identity.id).await?;
         transaction.commit().await.map_err(DbError::from)?;
         Ok(removed)
@@ -215,12 +217,22 @@ impl InstanceRegistry {
     /// Heartbeats every `every` until `shutdown` resolves, pruning expired rows
     /// as it goes.
     ///
+    /// A transient database error is logged and retried at the next tick: a
+    /// presence task that died would let the pod's rows expire while it still
+    /// serves. A heartbeat that finds no row re-registers this pod.
+    ///
     /// # Errors
-    /// A database error.
+    /// Only an invalid interval (zero) is refused up front; database errors are
+    /// logged and retried.
     pub async fn run_heartbeat<F>(&self, every: Duration, shutdown: F) -> Result<(), ClusterError>
     where
         F: std::future::Future<Output = ()>,
     {
+        if every.is_zero() {
+            return Err(ClusterError::InvalidParameter(
+                "the heartbeat interval must be positive".to_owned(),
+            ));
+        }
         let mut shutdown = std::pin::pin!(shutdown);
         let mut ticker = tokio::time::interval(every);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -228,8 +240,20 @@ impl InstanceRegistry {
             tokio::select! {
                 () = &mut shutdown => return Ok(()),
                 _ = ticker.tick() => {
-                    self.register().await?;
-                    self.prune().await?;
+                    match self.heartbeat().await {
+                        Ok(0) => {
+                            if let Err(error) = self.register().await {
+                                tracing::warn!(%error, "re-registering the pod presence failed");
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            tracing::warn!(%error, "the pod presence heartbeat failed");
+                        }
+                    }
+                    if let Err(error) = self.prune().await {
+                        tracing::warn!(%error, "pruning expired pod presence failed");
+                    }
                 }
             }
         }

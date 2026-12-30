@@ -114,6 +114,9 @@ pub struct ImageParentRow {
 pub struct Database {
     pool: Pool,
     writer: Pool,
+    /// Per-key configuration writes, on their own pool so one held key never
+    /// occupies the single writer connection. On SQLite it is the writer pool.
+    config: Pool,
     pub(crate) backend: BackendParts,
     /// One snapshot or one vacuum-and-checkpoint pass at a time
     /// ([`Database::try_maintenance_turn`]), shared by every clone.
@@ -413,6 +416,7 @@ impl Database {
         Self {
             pool: Pool::Postgres(pools.read),
             writer: Pool::PostgresWriter(pools.write),
+            config: Pool::Postgres(pools.config),
             backend: BackendParts::Postgres,
             maintenance: Arc::default(),
             rows: Arc::new(crate::row_cache::RowCache::new()),
@@ -478,6 +482,7 @@ impl Database {
         Ok(Self {
             pool: Pool::Sqlite(pool.clone()),
             writer: Pool::Sqlite(pool.clone()),
+            config: Pool::Sqlite(pool.clone()),
             backend: BackendParts::Sqlite(SqliteParts {
                 snapshotter: pool.clone(),
                 checkpointer: pool,
@@ -554,6 +559,7 @@ impl Database {
         );
         Ok(Self {
             pool: Pool::Sqlite(pool),
+            config: Pool::Sqlite(writer.clone()),
             writer: Pool::Sqlite(writer),
             backend: BackendParts::Sqlite(SqliteParts {
                 snapshotter,
@@ -1421,6 +1427,26 @@ impl Database {
     #[must_use]
     pub fn writer(&self) -> &Pool {
         &self.writer
+    }
+
+    /// Begins the per-key configuration write transaction: a `READ COMMITTED`
+    /// transaction on the dedicated configuration pool (the writer pool on
+    /// SQLite), serialised by the `FerrofinConfigVersions` row lock instead of
+    /// the database-wide writer lock. Holding one key's lock does not occupy the
+    /// single writer connection or block another key on this pod.
+    ///
+    /// For `ferrofin-cluster`'s `KeyWrite` only: the returned
+    /// [`KeyWriteTransaction`](crate::cluster::KeyWriteTransaction) can only
+    /// touch the configuration version row and the bus. Other writes take
+    /// [`Database::writer`] and its write lock.
+    ///
+    /// # Errors
+    /// Returns [`DbError::Sqlx`] when no connection can be had or the
+    /// transaction cannot begin.
+    pub async fn begin_key_write(&self) -> Result<crate::cluster::KeyWriteTransaction> {
+        Ok(crate::cluster::KeyWriteTransaction::new(
+            self.config.begin_row_locked().await?,
+        ))
     }
 
     /// Begins a read that never sees a number before the rows of the transaction

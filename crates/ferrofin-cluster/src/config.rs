@@ -9,12 +9,15 @@
 //! on PostgreSQL a `config` invalidation is published on the bus so every pod
 //! reloads its snapshot.
 //!
-//! On SQLite the existing process-wide configuration lock remains in charge of
-//! the file write; the single writer connection already serialises the
+//! The transaction runs on the database's dedicated configuration pool, not the
+//! single writer connection, so a held key never blocks unrelated writes on this
+//! pod. On SQLite the existing process-wide configuration lock remains in charge
+//! of the file write; the single writer connection already serialises the
 //! transactions, so the key row is only the version.
 
-use ferrofin_db::sql::{Backend, Conn, Tx};
-use ferrofin_db::{Database, DbError, cluster};
+use ferrofin_db::Database;
+use ferrofin_db::cluster::KeyWriteTransaction;
+use ferrofin_db::sql::Backend;
 
 use crate::ClusterError;
 use crate::messaging;
@@ -25,7 +28,7 @@ use crate::messaging;
 pub struct KeyWrite {
     key: String,
     version: i64,
-    transaction: Tx<'static>,
+    transaction: KeyWriteTransaction,
 }
 
 impl KeyWrite {
@@ -35,13 +38,9 @@ impl KeyWrite {
     /// # Errors
     /// A database error.
     pub async fn begin(db: &Database, key: &str) -> Result<Self, ClusterError> {
-        let mut transaction = db
-            .writer()
-            .begin_row_locked()
-            .await
-            .map_err(DbError::from)?;
-        cluster::ensure_config_version(&mut transaction, key).await?;
-        let version = cluster::lock_config_version(&mut transaction, key).await?;
+        let mut transaction = db.begin_key_write().await?;
+        transaction.ensure_config_version(key).await?;
+        let version = transaction.lock_config_version(key).await?;
         Ok(Self {
             key: key.to_owned(),
             version,
@@ -61,40 +60,33 @@ impl KeyWrite {
         &self.key
     }
 
-    /// The transaction the document write goes through.
-    pub fn transaction(&mut self) -> &mut Tx<'static> {
-        &mut self.transaction
-    }
-
-    /// The connection of the held transaction, for statements the document write runs.
-    pub fn connection(&mut self) -> &mut Conn<'static> {
-        &mut self.transaction
-    }
-
     /// Bumps the version, publishes the invalidation on PostgreSQL, and
     /// commits. Returns the new version.
     ///
     /// # Errors
     /// A database error; the transaction is then left to roll back.
     pub async fn commit(mut self, updated_by: Option<&str>) -> Result<i64, ClusterError> {
-        let version =
-            cluster::bump_config_version(&mut self.transaction, &self.key, updated_by).await?;
+        let version = self
+            .transaction
+            .bump_config_version(&self.key, updated_by)
+            .await?;
         if self.transaction.backend() == Backend::Postgres {
             let payload = messaging::Envelope::new("invalidate")
                 .with("cache", "config")
                 .with("key", self.key.clone())
                 .with("generation", version)
                 .payload()?;
-            cluster::publish(
-                &mut self.transaction,
-                "config",
-                Some(&self.key),
-                &payload,
-                messaging::DEFAULT_RETENTION_MS,
-            )
-            .await?;
+            self.transaction
+                .publish(
+                    messaging::DEFAULT_MAX_PAYLOAD_BYTES,
+                    "config",
+                    Some(&self.key),
+                    &payload,
+                    messaging::DEFAULT_RETENTION_MS,
+                )
+                .await?;
         }
-        self.transaction.commit().await.map_err(DbError::from)?;
+        self.transaction.commit().await?;
         Ok(version)
     }
 
@@ -103,7 +95,7 @@ impl KeyWrite {
     /// # Errors
     /// A database error.
     pub async fn rollback(self) -> Result<(), ClusterError> {
-        self.transaction.rollback().await.map_err(DbError::from)?;
+        self.transaction.rollback().await?;
         Ok(())
     }
 }

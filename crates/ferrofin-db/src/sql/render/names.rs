@@ -145,6 +145,7 @@ const FUNCTIONS: &[(&str, &str)] = &[
     ("max", "max"),
     ("min", "min"),
     ("nullif", "nullif"),
+    ("pg_advisory_xact_lock", "pg_advisory_xact_lock"),
     ("pg_notify", "pg_notify"),
     ("printf", "ferrofin_printf"),
     ("row_number", "row_number"),

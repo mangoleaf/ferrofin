@@ -55,12 +55,14 @@ async fn the_database_clock_is_epoch_milliseconds() {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // one linear scenario over the bus SQL
 async fn the_bus_is_durable_monotonic_filtered_resumable_and_pruned() {
     let db = test_db().await;
 
     let mut transaction = db.writer().begin_write().await.expect("begin");
     let first = cluster::publish(
         &mut transaction,
+        cluster::BUS_MAX_PAYLOAD_BYTES,
         "cache",
         Some("user:a"),
         r#"{"v":1,"kind":"invalidate"}"#,
@@ -70,6 +72,7 @@ async fn the_bus_is_durable_monotonic_filtered_resumable_and_pruned() {
     .expect("publish");
     let second = cluster::publish(
         &mut transaction,
+        cluster::BUS_MAX_PAYLOAD_BYTES,
         "session",
         None,
         r#"{"v":1,"kind":"session"}"#,
@@ -77,9 +80,16 @@ async fn the_bus_is_durable_monotonic_filtered_resumable_and_pruned() {
     )
     .await
     .expect("publish");
-    let expired = cluster::publish(&mut transaction, "cache", Some("user:b"), "{}", 0)
-        .await
-        .expect("publish");
+    let expired = cluster::publish(
+        &mut transaction,
+        cluster::BUS_MAX_PAYLOAD_BYTES,
+        "cache",
+        Some("user:b"),
+        "{}",
+        0,
+    )
+    .await
+    .expect("publish");
     transaction.commit().await.expect("commit");
     assert!(first < second && second < expired, "ids are monotonic");
 
@@ -144,8 +154,26 @@ async fn the_bus_is_durable_monotonic_filtered_resumable_and_pruned() {
         None
     );
 
-    assert_eq!(cluster::prune(&mut connection).await.expect("prune"), 1);
+    drop(connection);
+    let mut transaction = db.writer().begin_write().await.expect("begin");
+    assert_eq!(cluster::prune(&mut transaction).await.expect("prune"), 1);
+    transaction.commit().await.expect("commit");
+    let mut connection = db.pool().acquire().await.expect("acquire");
     assert_eq!(cluster::max_id(&mut connection).await.expect("max"), second);
+    assert_eq!(
+        cluster::pruned_before(&mut connection, "cache")
+            .await
+            .expect("watermark"),
+        expired,
+        "cache's watermark is its highest expired id"
+    );
+    assert_eq!(
+        cluster::pruned_before(&mut connection, "session")
+            .await
+            .expect("watermark"),
+        0,
+        "session had no expired row"
+    );
 }
 
 #[tokio::test]

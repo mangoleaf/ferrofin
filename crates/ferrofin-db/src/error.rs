@@ -25,6 +25,21 @@ pub enum DbError {
     #[error("database error: {0}")]
     Sqlx(#[from] sqlx::Error),
 
+    /// A bus payload is over the cap the caller allows.
+    #[error(
+        "the bus payload is {bytes} bytes, over the {max}-byte cap: publish a change hint instead"
+    )]
+    BusPayloadTooLarge {
+        /// The payload's size.
+        bytes: usize,
+        /// The cap the caller allowed.
+        max: usize,
+    },
+
+    /// A bus operation was given a value outside its contract.
+    #[error("invalid bus parameter: {0}")]
+    InvalidBusParameter(String),
+
     /// An item was not stored.
     #[error("save item {item}: {source}")]
     ItemNotSaved {

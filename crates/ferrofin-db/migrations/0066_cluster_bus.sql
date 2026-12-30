@@ -1,4 +1,6 @@
--- 0066: add the HA cluster's presence, cross-pod bus and config-version tables.
+-- expand: add the HA cluster's presence, cross-pod bus and config-version tables.
+--
+-- 0066: the HA cluster's presence, cross-pod bus and config-version tables.
 --
 -- The HA design (docs/investigations/postgres-ha-state-design.md, section 4)
 -- keeps the state a second replica needs in the database. These four tables are

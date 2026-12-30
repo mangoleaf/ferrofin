@@ -253,8 +253,8 @@ const BOUND_LIMITS: &[(&str, usize)] = &[
     ("crates/ferrofin-core/src/similar_items_repository.rs", 1),
     // The trickplay list.
     ("crates/ferrofin-core/src/trickplay_manager.rs", 1),
-    // The bus read, once per topic filter shape, with the consumer's batch size.
-    ("crates/ferrofin-db/src/cluster.rs", 2),
+    // The bus read and pending read, each with and without a topic filter.
+    ("crates/ferrofin-db/src/cluster.rs", 4),
     // The planner-stability test's own statement.
     ("crates/ferrofin-db/src/sqlite_plans.rs", 1),
 ];

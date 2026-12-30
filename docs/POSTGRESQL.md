@@ -54,10 +54,11 @@ an item, person, genre or studio, because each is stored twice, once for sorting
   may take `I` and `i` for two letters, and the index would miss titles: Ferrofin then makes none,
   removes one that a dump brought, and says so in the log.
 - **Enough connections.** Ferrofin opens up to `FERROFIN_DB_POOL` connections to read (one per CPU
-  core by default) and one to write. A backup and the "Optimize database" task open one more each
-  while they run. A library scan does so for a moment when it has added many items, and a start until
-  the index of the search is there. During a Kubernetes rolling update there are two servers.
-  PostgreSQL allows 100 connections in all by default (`max_connections`).
+  core by default), one to write, and up to four for per-key configuration writes. A backup and the
+  "Optimize database" task open one more each while they run. A library scan does so for a moment
+  when it has added many items, and a start until the index of the search is there. During a
+  Kubernetes rolling update there are two servers. PostgreSQL allows 100 connections in all by
+  default (`max_connections`).
 - **No `PGHOST`, `PGPASSWORD` or other variables of PostgreSQL's own clients** where Ferrofin runs
   ([the list](CONFIG.md#database)). It does not start with them.
 - **A short way to the PostgreSQL server.** Every query crosses the network between the two, and a
