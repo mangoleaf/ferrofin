@@ -1,0 +1,18 @@
+{{- $pdb := .Values.podDisruptionBudget | default (dict) }}
+{{- if or $pdb.enabled (gt (int (include "ferrofin.effectiveReplicas" .)) 1) }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "ferrofin.fullname" . }}
+  labels:
+    {{- include "ferrofin.labels" . | nindent 4 }}
+spec:
+  {{- if not (kindIs "invalid" $pdb.maxUnavailable) }}
+  maxUnavailable: {{ $pdb.maxUnavailable }}
+  {{- else }}
+  minAvailable: {{ $pdb.minAvailable | default 1 }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "ferrofin.selectorLabels" . | nindent 6 }}
+{{- end }}

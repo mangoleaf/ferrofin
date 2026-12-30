@@ -1,0 +1,42 @@
+{{- $autoscaling := .Values.autoscaling | default (dict) }}
+{{- if $autoscaling.enabled }}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "ferrofin.fullname" . }}
+  labels:
+    {{- include "ferrofin.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "ferrofin.fullname" . }}
+  minReplicas: {{ $autoscaling.minReplicas | default 1 }}
+  maxReplicas: {{ $autoscaling.maxReplicas }}
+  metrics:
+    {{- $cpu := $autoscaling.targetCPUUtilizationPercentage }}
+    {{- $mem := $autoscaling.targetMemoryUtilizationPercentage }}
+    {{- if not (kindIs "invalid" $cpu) }}
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ $cpu }}
+    {{- end }}
+    {{- if not (kindIs "invalid" $mem) }}
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: {{ $mem }}
+    {{- end }}
+    {{- with $autoscaling.customMetrics }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with $autoscaling.behavior }}
+  behavior:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}

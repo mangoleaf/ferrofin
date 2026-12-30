@@ -5,6 +5,9 @@
 # read-only media libraries, and separate persistent volumes for the database
 # and the cache. Every environment-specific value below is a PLACEHOLDER — copy
 # this file, then replace the `<...>` and example names with your own.
+# Multi-replica HA is gated behind highAvailability.enabled (default false) and
+# needs an HA-capable build, which Ferrofin v1.7.0 is not; see the chart README's
+# "High availability" and "Autoscaling" sections before enabling it.
 #
 # For the full option reference and defaults, see values.yaml in this chart.
 # Only the keys you override need to appear in your own values file.
@@ -60,10 +63,9 @@ resources:
 # -----------------------------------------------------------------------------
 # Scheduling. REQUIRED when your PVs are node-local (e.g. StorageClass backed by
 # a local disk): pin the pod to the node that physically holds the volumes.
-# On network-attached storage (NFS/Ceph/cloud disks), delete this block only if
-# you also set `strategy.type: Recreate` below or keep both pods of a rolling
-# update on one node some other way. A surge pod on a second node over RWX
-# storage can corrupt the SQLite database (see the chart README).
+# SQLite runs with strategy.type: Recreate (no overlapping pods), so a pin is
+# not needed for upgrade safety there; on PostgreSQL HA use RWX volumes and let
+# the chart spread replicas with its preferred pod anti-affinity.
 # -----------------------------------------------------------------------------
 affinity:
   nodeAffinity:
@@ -75,10 +77,10 @@ affinity:
               values: ["<storage-node>"]
 
 # -----------------------------------------------------------------------------
-# Upgrades. The default rolling update keeps playback going, and the old version
-# keeps writing the database while the new one migrates it. Recreate stops the old
-# pod first, and playback stops for the whole boot (see "Upgrades and the
-# database" in the chart README).
+# Upgrades. SQLite runs one process, so the default strategy is Recreate: the old
+# pod stops first and playback stops for the whole boot (see "Upgrades and the
+# database" in the chart README). With PostgreSQL and several replicas set
+# RollingUpdate with maxUnavailable: 0 instead (see "High availability").
 # -----------------------------------------------------------------------------
 # strategy:
 #   type: Recreate
@@ -237,9 +239,8 @@ ferrofin:
     # a long-lived reader or one large transaction can still carry it past, so leave
     # some room on the database volume.
     # FERROFIN_DB_JOURNAL_SIZE_LIMIT_MIB: "128"
-    # On SQLite only: seconds a statement waits for a lock that another program, or
-    # the other pod of a rolling update, holds before its request fails (5-120,
-    # default 30).
+    # On SQLite only: seconds a statement waits for a lock that another process
+    # holds before its request fails (5-120, default 30).
     # FERROFIN_DB_BUSY_TIMEOUT_SECS: "30"
     # On PostgreSQL only: how many items a library scan adds to a library before
     # PostgreSQL gathers statistics about all of Ferrofin's tables (100-2000, default

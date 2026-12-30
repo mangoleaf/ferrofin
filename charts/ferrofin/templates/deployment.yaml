@@ -1,3 +1,23 @@
+{{- include "ferrofin.validate" . }}
+{{- $autoscaling := .Values.autoscaling | default (dict) }}
+{{- $transcode := .Values.persistence.transcode | default (dict) }}
+{{- $transcodeEnabled := $transcode.enabled | default false }}
+{{- $transcodeMountPath := $transcode.mountPath | default "/transcode" }}
+{{- $ferrofinConfig := .Values.ferrofin.config | default (dict) }}
+{{- $userCacheDir := hasKey $ferrofinConfig "FERROFIN_CACHE_DIR" }}
+{{- range .Values.ferrofin.env }}
+{{- if kindIs "map" . }}
+{{- if eq (get . "name") "FERROFIN_CACHE_DIR" }}
+{{- $userCacheDir = true }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $preStop := .Values.preStop | default (dict) }}
+{{- $preStopSleep := int (default 0 $preStop.sleepSeconds) }}
+{{- $strategy := .Values.strategy | default (dict) }}
+{{- $strategyType := include "ferrofin.strategyType" . }}
+{{- $replicas := include "ferrofin.requireInteger" (dict "name" "replicaCount" "value" .Values.replicaCount) }}
+{{- $grace := include "ferrofin.requireInteger" (dict "name" "terminationGracePeriodSeconds" "value" (default 120 .Values.terminationGracePeriodSeconds)) }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -5,17 +25,17 @@ metadata:
   labels:
     {{- include "ferrofin.labels" . | nindent 4 }}
 spec:
-  replicas: {{ .Values.replicaCount }}
-  {{- with .Values.strategy }}
+  {{- if not $autoscaling.enabled }}
+  replicas: {{ $replicas }}
+  {{- end }}
   strategy:
-    type: {{ .type }}
-    {{- if eq .type "RollingUpdate" }}
-    {{- with .rollingUpdate }}
+    type: {{ $strategyType }}
+    {{- if eq $strategyType "RollingUpdate" }}
+    {{- with $strategy.rollingUpdate }}
     rollingUpdate:
       {{- toYaml . | nindent 6 }}
     {{- end }}
     {{- end }}
-  {{- end }}
   selector:
     matchLabels:
       {{- include "ferrofin.selectorLabels" . | nindent 6 }}
@@ -38,6 +58,7 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
+      terminationGracePeriodSeconds: {{ $grace }}
       {{- if .Values.hostNetwork }}
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
@@ -73,10 +94,15 @@ spec:
               protocol: UDP
             {{- end }}
           {{- $database := include "ferrofin.databaseEnv" . }}
-          {{- if or $database .Values.ferrofin.env }}
+          {{- $transcodeCache := and $transcodeEnabled (not $userCacheDir) }}
+          {{- if or $database $transcodeCache .Values.ferrofin.env }}
           env:
             {{- with $database }}
             {{- . | nindent 12 }}
+            {{- end }}
+            {{- if $transcodeCache }}
+            - name: FERROFIN_CACHE_DIR
+              value: {{ $transcodeMountPath | quote }}
             {{- end }}
             {{- with .Values.ferrofin.env }}
             {{- toYaml . | nindent 12 }}
@@ -91,6 +117,12 @@ spec:
             {{- with .Values.ferrofin.envFrom }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+          {{- end }}
+          {{- if gt $preStopSleep 0 }}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep {{ $preStopSleep }}"]
           {{- end }}
           {{- with .Values.startupProbe }}
           startupProbe:
@@ -116,6 +148,10 @@ spec:
             {{- with include "ferrofin.databaseVolumeMounts" . | trim }}
             {{- . | nindent 12 }}
             {{- end }}
+            {{- if $transcodeEnabled }}
+            - name: transcode
+              mountPath: {{ $transcodeMountPath }}
+            {{- end }}
             {{- with .Values.volumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -131,6 +167,11 @@ spec:
         {{- with include "ferrofin.databaseVolumes" . | trim }}
         {{- . | nindent 8 }}
         {{- end }}
+        {{- if $transcodeEnabled }}
+        - name: transcode
+          persistentVolumeClaim:
+            claimName: {{ $transcode.existingClaim | default (printf "%s-transcode" (include "ferrofin.fullname" .)) }}
+        {{- end }}
         {{- with .Values.volumes }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -138,8 +179,22 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.affinity }}
+      {{- if .Values.affinity }}
       affinity:
+        {{- toYaml .Values.affinity | nindent 8 }}
+      {{- else if gt (int (include "ferrofin.effectiveReplicas" .)) 1 }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "ferrofin.selectorLabels" . | nindent 20 }}
+      {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       {{- with .Values.tolerations }}

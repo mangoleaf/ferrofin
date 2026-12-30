@@ -503,7 +503,9 @@ jobs:
           helm lint --strict charts/ferrofin -f charts/ferrofin/values.example.yaml
           --set ingress.enabled=true,httpRoute.enabled=true,discovery.enabled=true,networkPolicy.enabled=true
           --set metrics.enabled=true,metrics.serviceMonitor.enabled=true,dashboards.enabled=true
+      - run: sh charts/ferrofin/tests/render.sh
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bats shellcheck
+      - run: shellcheck -s sh charts/ferrofin/tests/render.sh
       - run: shellcheck -x -s bash charts/tests/database.bats charts/tests/networkpolicy.bats
       - run: bats charts/tests
 

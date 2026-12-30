@@ -19,3 +19,26 @@ spec:
   storageClassName: {{ .Values.persistence.config.storageClass }}
   {{- end }}
 {{- end }}
+{{- $transcode := .Values.persistence.transcode | default (dict) }}
+{{- if and $transcode.enabled (not $transcode.existingClaim) }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "ferrofin.fullname" . }}-transcode
+  labels:
+    {{- include "ferrofin.labels" . | nindent 4 }}
+  {{- with $transcode.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  accessModes:
+    - {{ $transcode.accessMode | default "ReadWriteMany" }}
+  resources:
+    requests:
+      storage: {{ $transcode.size | default "20Gi" }}
+  {{- if $transcode.storageClass }}
+  storageClassName: {{ $transcode.storageClass }}
+  {{- end }}
+{{- end }}
