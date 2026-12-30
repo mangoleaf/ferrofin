@@ -17,7 +17,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use ferrofin_traits::events::EventManager;
-use ferrofin_traits::plugins::PluginManager;
+use ferrofin_traits::plugins::{PluginManager, PluginRequestHandler as _};
 use ferrofin_wasm::capabilities::Collaborators;
 use ferrofin_wasm::{WasmPluginHost, WasmSettings};
 
@@ -175,6 +175,9 @@ async fn real_guest_loads_runs_and_reports_rss() {
 
     // ── E2: the analyze task drives all three capabilities ─────────────
     let segment_store = Arc::new(RecordingSegments::default());
+    let library = Arc::new(OneMovieLibrary {
+        seen: std::sync::Mutex::new(None),
+    });
     host.set_runtime_collaborators(Collaborators {
         lyrics: std::sync::Arc::new(common::StubLyrics::default()),
         subtitles: std::sync::Arc::new(common::StubSubtitles::default()),
@@ -188,9 +191,7 @@ async fn real_guest_loads_runs_and_reports_rss() {
         user_data: std::sync::Arc::new(common::StubUserData),
         tv: std::sync::Arc::new(common::StubTv),
         handle: tokio::runtime::Handle::current(),
-        library: Arc::new(OneMovieLibrary {
-            seen: std::sync::Mutex::new(None),
-        }),
+        library: library.clone(),
         media_segments: segment_store.clone(),
         plugins: Arc::new(EnabledStub(b"{}".to_vec())),
     });
@@ -227,6 +228,42 @@ async fn real_guest_loads_runs_and_reports_rss() {
     let raw = String::from_utf8_lossy(&report_server.join().unwrap()).into_owned();
     assert!(raw.starts_with("POST /hook"), "report posted: {raw}");
     assert!(raw.contains("analyzed 1 movie(s)"), "report body: {raw}");
+
+    // ── A web request queries as its caller, whatever ran before ────────
+    let dispatcher =
+        ferrofin_wasm::WasmRequestDispatcher::new(&host, Arc::new(EnabledStub(b"{}".to_vec())));
+    let user = uuid::Uuid::from_u128(0xCA11);
+    for (who, user_id, is_admin, status, asked_as) in [
+        ("an administrator", None, true, 200, Some(None)),
+        ("a user", Some(user), false, 200, Some(Some(user))),
+        ("nobody", None, false, 403, None),
+    ] {
+        *library.seen.lock().unwrap() = None;
+        let reply = dispatcher
+            .handle(
+                plugin.descriptor.id,
+                ferrofin_traits::plugins::PluginWebRequest {
+                    method: "GET".to_owned(),
+                    path: "/movies".to_owned(),
+                    query: String::new(),
+                    headers: vec![],
+                    body: None,
+                    user_id,
+                    is_admin,
+                    is_authenticated: is_admin || user_id.is_some(),
+                },
+            )
+            .await
+            .unwrap()
+            .expect("known plugin");
+        assert_eq!(reply.status, status, "{who}");
+        let seen = library.seen.lock().unwrap().take();
+        assert_eq!(
+            seen.map(|query| query.user.map(|u| u.id.clone())),
+            asked_as.map(|u| u.map(|u| u.to_string())),
+            "{who}"
+        );
+    }
 
     // ── E3: the metadata-lookup export through the scanner's seam ──────
     let providers = host.metadata_providers();

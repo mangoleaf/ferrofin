@@ -10,11 +10,15 @@ use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 use ferrofin_model::media_segments::MediaSegmentType;
+use ferrofin_model::users::UserPolicy;
 use ferrofin_traits::library::LibraryManager;
 use ferrofin_traits::media_segments::MediaSegmentManager;
-use ferrofin_wasm::bindings::types::{HttpRequest, ItemQuery, MediaSegment};
+use ferrofin_wasm::access::Caller;
+use ferrofin_wasm::bindings::HostState;
+use ferrofin_wasm::bindings::host::Host as _;
+use ferrofin_wasm::bindings::types::{self, HttpRequest, ItemQuery, MediaSegment};
 use ferrofin_wasm::capabilities::{
-    Collaborators, MAX_QUERY_ROWS, http_fetch, query_items, write_media_segments,
+    Collaborators, MAX_QUERY_ROWS, http_fetch, query_items, set_state, write_media_segments,
 };
 
 mod common;
@@ -850,9 +854,9 @@ async fn user_scoped_query_applies_user_and_enriches_summaries() {
 /// user's and `Private` another user's. The twins are two versions of one title,
 /// which a user's query that reaches both lists once, as the hidden one.
 struct TwoLibraries {
-    cx: Arc<Collaborators>,
+    cx: Arc<std::sync::OnceLock<Collaborators>>,
     user: String,
-    ids: std::collections::HashMap<&'static str, String>,
+    ids: ItemIds,
 }
 
 impl TwoLibraries {
@@ -1000,7 +1004,7 @@ impl TwoLibraries {
         let mut cx = collaborators(Arc::new(library), Arc::new(RecordingSegments::default()));
         cx.users = users;
         Self {
-            cx: Arc::new(cx),
+            cx: Arc::new(std::sync::OnceLock::from(cx)),
             user: user.id,
             ids: ids
                 .into_iter()
@@ -1012,7 +1016,7 @@ impl TwoLibraries {
     /// The names `query` answers, in order.
     async fn names(&self, query: ItemQuery) -> Result<Vec<String>, String> {
         let cx = Arc::clone(&self.cx);
-        tokio::task::spawn_blocking(move || query_items(&cx, far_deadline(), &query))
+        tokio::task::spawn_blocking(move || query_items(cx.get().unwrap(), far_deadline(), &query))
             .await
             .unwrap()
             .map(|items| items.into_iter().map(|item| item.name).collect())
@@ -1027,6 +1031,361 @@ impl TwoLibraries {
             ..base_item_query()
         }
     }
+
+    /// What `calls` answers in a guest call acting for `caller`, by the host
+    /// functions a guest reaches. The plugin owns the collection `Mixed`.
+    async fn acting_for<T: Send + 'static>(
+        &self,
+        caller: Caller,
+        calls: impl FnOnce(&mut HostState, &ItemIds, &str) -> T + Send + 'static,
+    ) -> T {
+        let (cx, ids, user) = (Arc::clone(&self.cx), self.ids.clone(), self.user.clone());
+        // Off the runtime, as on a plugin's thread: the calls block on it.
+        tokio::task::spawn_blocking(move || {
+            let dir = tempfile::tempdir().unwrap();
+            let state = dir.path().join("p.state.json");
+            let owned = serde_json::to_vec(&[&ids["Mixed"], &ids["Secret"]]).unwrap();
+            set_state(Some(&state), "host:collections", Some(owned)).unwrap();
+            let mut host = common::host_state(cx);
+            host.state_path = Some(state);
+            host.caller = caller;
+            calls(&mut host, &ids, &user)
+        })
+        .await
+        .unwrap()
+    }
+
+    /// The caller of a web request by the user.
+    fn as_user(&self) -> Caller {
+        Caller::User(self.user.parse().unwrap())
+    }
+
+    /// Changes the user's policy.
+    async fn set_policy(&self, change: impl FnOnce(&mut UserPolicy)) {
+        let users = &self.cx.get().unwrap().users;
+        let id = self.user.parse().unwrap();
+        let user = users.get_user_by_id(id).await.unwrap().unwrap();
+        let dto = users.get_user_dto(&user, None).await.unwrap();
+        let mut policy = dto.policy.unwrap();
+        change(&mut policy);
+        users.update_policy(id, &policy).await.unwrap();
+    }
+
+    /// Lets the user manage lyrics, subtitles and collections.
+    async fn allow_shared_writes(&self) {
+        self.set_policy(|policy| {
+            policy.enable_lyric_management = true;
+            policy.enable_subtitle_management = true;
+            policy.enable_collection_management = true;
+        })
+        .await;
+    }
+}
+
+/// The ids of a [`TwoLibraries`]' items, by name.
+type ItemIds = std::collections::HashMap<&'static str, String>;
+
+/// One host function, called on an item (the last argument) for a user.
+type HostCall = fn(&mut HostState, &ItemIds, &str, String) -> Result<(), String>;
+
+/// Every host function that names an item, and what a user needs for it over
+/// the HTTP API beyond a sign-in.
+const ITEM_CALLS: [(&str, Needs, HostCall); 12] = [
+    ("media-info", Needs::Nothing, |host, _, _, item| {
+        host.media_info(item).map(drop)
+    }),
+    ("extract-audio", Needs::Nothing, |host, _, _, item_id| {
+        host.extract_audio(types::AudioWindow {
+            item_id,
+            start_ticks: 0,
+            duration_ticks: 10_000_000,
+            spec: types::AudioSpec {
+                sample_rate: 8_000,
+                channels: 1,
+            },
+        })
+        .map(drop)
+    }),
+    ("extract-frames", Needs::Nothing, |host, _, _, item_id| {
+        host.extract_frames(types::FrameRequest {
+            item_id,
+            timestamps_ticks: vec![0],
+            max_dimension: 64,
+            format: types::FrameFormat::Jpeg,
+        })
+        .map(drop)
+    }),
+    (
+        "extract-subtitle-track",
+        Needs::Nothing,
+        |host, _, _, item| host.extract_subtitle_track(item, 0).map(drop),
+    ),
+    ("set-user-data", Needs::Nothing, |host, _, user, item| {
+        let update = types::UserDataUpdate {
+            played: Some(true),
+            favorite: None,
+            playback_position_ticks: None,
+        };
+        host.set_user_data(user.to_owned(), item, update)
+    }),
+    ("write-lyrics", Needs::Permission, |host, _, _, item| {
+        host.write_lyrics(item, "lrc".to_owned(), b"[00:01.00] hi".to_vec())
+    }),
+    ("write-subtitles", Needs::Permission, |host, _, _, item| {
+        host.write_subtitles(item, "eng".to_owned(), "srt".to_owned(), b"1".to_vec())
+    }),
+    (
+        "create-collection",
+        Needs::Permission,
+        |host, _, _, item| {
+            host.create_collection("Best".to_owned(), vec![item])
+                .map(drop)
+        },
+    ),
+    (
+        "update-collection, adding",
+        Needs::Permission,
+        |host, ids, _, item| host.update_collection(ids["Mixed"].clone(), vec![item], vec![]),
+    ),
+    (
+        "update-collection, removing",
+        Needs::Permission,
+        |host, ids, _, item| host.update_collection(ids["Mixed"].clone(), vec![], vec![item]),
+    ),
+    (
+        "update-collection, of a collection",
+        Needs::Permission,
+        |host, _, _, item| match host.update_collection(item, vec![], vec![]) {
+            Err(refusal) if refusal.contains("not owned") => Ok(()),
+            answer => answer,
+        },
+    ),
+    (
+        "write-media-segments",
+        Needs::Administrator,
+        |host, _, _, item| host.write_media_segments(item, vec![]),
+    ),
+];
+
+/// What a user needs for a host function's work over the HTTP API.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Needs {
+    Nothing,
+    Permission,
+    Administrator,
+}
+
+/// While a plugin answers a user's request, an item the user may not open
+/// answers as one that does not exist, in every host function that names one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_users_request_opens_only_what_the_user_may() {
+    let server = TwoLibraries::new().await;
+    server.allow_shared_writes().await;
+    let answers = server
+        .acting_for(server.as_user(), |host, ids, user| {
+            let missing = Uuid::from_u128(0xdead).to_string();
+            let mut answers = Vec::new();
+            for (name, needs, call) in ITEM_CALLS {
+                if needs == Needs::Administrator {
+                    continue;
+                }
+                for (item, id) in [
+                    ("Visible", &ids["Visible"]),
+                    ("A hidden movie", &ids["A hidden movie"]),
+                    ("Restricted", &ids["Restricted"]),
+                    ("Secret", &ids["Secret"]),
+                    ("missing", &missing),
+                ] {
+                    let want = match item {
+                        "Visible" => Ok(()),
+                        _ => Err(format!("no such library item {id}")),
+                    };
+                    let got = call(host, ids, user, id.clone());
+                    if got != want {
+                        answers.push(format!("{name} on {item}: {got:?}"));
+                    }
+                }
+            }
+            answers
+        })
+        .await;
+    assert!(answers.is_empty(), "{answers:#?}");
+}
+
+/// A write everyone sees needs the permission the user would need for it over
+/// the HTTP API, and no other opens it.
+#[rstest::rstest]
+#[case::none(|_: &mut UserPolicy| {}, "")]
+#[case::lyrics(|policy: &mut UserPolicy| policy.enable_lyric_management = true, "write-lyrics")]
+#[case::subtitles(|policy: &mut UserPolicy| policy.enable_subtitle_management = true, "write-subtitles")]
+#[case::collections(|policy: &mut UserPolicy| policy.enable_collection_management = true, "-collection")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_users_request_writes_for_everyone_only_with_the_permission(
+    #[case] grant: fn(&mut UserPolicy),
+    #[case] opened: &'static str,
+) {
+    let server = TwoLibraries::new().await;
+    server.set_policy(grant).await;
+    server
+        .acting_for(server.as_user(), move |host, ids, user| {
+            for (name, needs, call) in ITEM_CALLS {
+                let refused = call(host, ids, user, ids["Visible"].clone())
+                    .is_err_and(|refusal| refusal.starts_with("the user may not "));
+                let allowed = match needs {
+                    Needs::Nothing => true,
+                    Needs::Permission => !opened.is_empty() && name.contains(opened),
+                    Needs::Administrator => false,
+                };
+                assert_eq!(refused, !allowed, "{name}");
+            }
+        })
+        .await;
+}
+
+/// A user every library is open to, without parental limits, reaches every
+/// item, and is still not an administrator.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unrestricted_users_request_opens_every_item() {
+    let mut server = TwoLibraries::new().await;
+    let users = &server.cx.get().unwrap().users;
+    server.user = users.create_user("anyone").await.unwrap().id;
+    server.allow_shared_writes().await;
+    server
+        .acting_for(server.as_user(), |host, ids, user| {
+            for (name, needs, call) in ITEM_CALLS {
+                for item in ["Visible", "A hidden movie", "Restricted"] {
+                    let want = match needs {
+                        Needs::Administrator => {
+                            Err("the user may not write media segments".to_owned())
+                        }
+                        _ => Ok(()),
+                    };
+                    let answer = call(host, ids, user, ids[item].clone());
+                    assert_eq!(answer, want, "{name} on {item}");
+                }
+            }
+        })
+        .await;
+}
+
+/// During a user's request another user's id is refused, and a query without
+/// one is the user's own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_users_request_acts_only_for_that_user() {
+    let server = TwoLibraries::new().await;
+    server
+        .acting_for(server.as_user(), |host, ids, user| {
+            const REFUSED: &str = "a web request acts only for the user who made it";
+            let other = Uuid::new_v4().to_string();
+            let movies = |user_id: Option<&str>| types::ItemQuery {
+                kinds: vec!["Movie".to_owned()],
+                user_id: user_id.map(str::to_owned),
+                sort_by: Some("SortName".to_owned()),
+                ..base_item_query()
+            };
+            let names = |items: Vec<types::ItemSummary>| {
+                items.into_iter().map(|item| item.name).collect::<Vec<_>>()
+            };
+
+            let own = names(host.query_items(movies(Some(user))).unwrap());
+            assert_eq!(own, ["Shown twin", "Visible"]);
+            assert_eq!(names(host.query_items(movies(None)).unwrap()), own);
+            assert_eq!(host.query_items(movies(Some(&other))).unwrap_err(), REFUSED);
+
+            host.next_up(user.to_owned(), 5).unwrap();
+            assert_eq!(host.next_up(other.clone(), 5).unwrap_err(), REFUSED);
+
+            let update = types::UserDataUpdate {
+                played: Some(true),
+                favorite: None,
+                playback_position_ticks: None,
+            };
+            let item = ids["Visible"].clone();
+            assert_eq!(
+                host.set_user_data(other, item, update).unwrap_err(),
+                REFUSED
+            );
+            assert_eq!(host.user_data_writes, 0);
+        })
+        .await;
+}
+
+/// An administrator's request, and the server's own calls, reach everything.
+#[rstest::rstest]
+#[case::an_administrator(Caller::Administrator)]
+#[case::in_the_background(Caller::Background)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_administrator_and_the_background_reach_everything(#[case] caller: Caller) {
+    let server = TwoLibraries::new().await;
+    server
+        .acting_for(caller, |host, ids, user| {
+            for (name, _, call) in ITEM_CALLS {
+                for item in ["Visible", "A hidden movie", "Restricted"] {
+                    let answer = call(host, ids, user, ids[item].clone());
+                    assert_eq!(answer, Ok(()), "{name} on {item}");
+                }
+            }
+            let query = |user_id: Option<String>| types::ItemQuery {
+                ids: vec![ids["A hidden movie"].clone()],
+                user_id,
+                ..base_item_query()
+            };
+            assert_eq!(host.query_items(query(None)).unwrap().len(), 1);
+            // For any user, and then as that user sees the library.
+            let as_user = host.query_items(query(Some(user.to_owned()))).unwrap();
+            assert!(as_user.is_empty(), "{as_user:?}");
+            host.next_up(user.to_owned(), 5).unwrap();
+        })
+        .await;
+}
+
+/// A request by a user who has been deleted since reaches nothing, whether the
+/// plugin names that user or nobody.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_users_request_reaches_nothing() {
+    let server = TwoLibraries::new().await;
+    let gone = Uuid::new_v4();
+    server
+        .acting_for(Caller::User(gone), move |host, ids, _| {
+            let gone = gone.to_string();
+            let refusal = format!("no such user {gone}");
+            for (name, _, call) in ITEM_CALLS {
+                let answer = call(host, ids, &gone, ids["Visible"].clone());
+                assert_eq!(answer.unwrap_err(), refusal, "{name}");
+            }
+            for user_id in [None, Some(gone.clone())] {
+                let query = types::ItemQuery {
+                    user_id,
+                    ..base_item_query()
+                };
+                assert_eq!(host.query_items(query).unwrap_err(), refusal);
+            }
+            assert_eq!(host.next_up(gone, 5).unwrap_err(), refusal);
+        })
+        .await;
+}
+
+/// An anonymous request, or a call that acts for nobody, reaches no item and
+/// no user.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_reaches_no_item_and_no_user() {
+    let server = TwoLibraries::new().await;
+    server
+        .acting_for(Caller::Nobody, |host, ids, user| {
+            let refused = |answer: Result<(), String>, name: &str| {
+                let refusal = answer.expect_err(name);
+                assert!(
+                    refusal.contains("needs a signed-in user"),
+                    "{name}: {refusal}"
+                );
+            };
+            for (name, _, call) in ITEM_CALLS {
+                refused(call(host, ids, user, ids["Visible"].clone()), name);
+            }
+            refused(host.query_items(base_item_query()).map(drop), "query-items");
+            refused(host.next_up(user.to_owned(), 5).map(drop), "next-up");
+        })
+        .await;
 }
 
 /// `user-id` keeps an answer to what the user may open, whatever else filters
@@ -1140,18 +1499,19 @@ async fn an_empty_user_id_is_refused() {
     let err = server.names(query).await.unwrap_err();
     assert_eq!(err, "user-id `` is not a valid UUID");
 
-    let cx = Arc::clone(&server.cx);
+    let cell = Arc::clone(&server.cx);
     let item = server.ids["Visible"].clone();
     tokio::task::spawn_blocking(move || {
         use ferrofin_wasm::capabilities::{next_up, set_user_data};
-        let err = next_up(&cx, far_deadline(), "", 5).unwrap_err();
+        let cx = cell.get().unwrap();
+        let err = next_up(cx, far_deadline(), "", 5).unwrap_err();
         assert_eq!(err, "user-id `` is not a valid UUID");
         let update = ferrofin_wasm::bindings::types::UserDataUpdate {
             played: Some(true),
             favorite: None,
             playback_position_ticks: None,
         };
-        let err = set_user_data(&cx, "test-plugin", "", &item, &update).unwrap_err();
+        let err = set_user_data(cx, "test-plugin", "", &item, &update).unwrap_err();
         assert_eq!(err, "user-id `` is not a valid UUID");
     })
     .await

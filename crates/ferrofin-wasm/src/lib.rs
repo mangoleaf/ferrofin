@@ -21,6 +21,7 @@
 //! deadlines the plugin until restart ([`runtime::BREAKER_LIMIT`]). The
 //! server never goes down with a plugin.
 
+pub mod access;
 pub mod bindings;
 pub mod capabilities;
 pub mod contract;

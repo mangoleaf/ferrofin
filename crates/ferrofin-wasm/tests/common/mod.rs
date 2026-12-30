@@ -1240,6 +1240,7 @@ pub fn host_state(collaborators: Arc<std::sync::OnceLock<Collaborators>>) -> Hos
         ])),
         collaborators,
         private_http_allowed: true, // tests hit a loopback listener
+        caller: ferrofin_wasm::access::Caller::Background,
         // Time left for the capability calls these tests make.
         call_deadline: std::time::Instant::now() + std::time::Duration::from_secs(600),
         wasi: HostState::empty_wasi(),

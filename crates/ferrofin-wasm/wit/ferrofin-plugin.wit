@@ -89,8 +89,7 @@ interface types {
         /// The request body (the host caps it at 1 MiB).
         body: option<list<u8>>,
         /// The authenticated caller's user id, when there is one. An anonymous
-        /// caller and an API key have none, and `query-items` with `none` asks
-        /// for the whole server.
+        /// caller and an API key have none.
         user-id: option<string>,
         /// Whether the caller is an administrator (or an API key).
         is-admin: bool,
@@ -354,10 +353,9 @@ interface types {
         /// per-user filters below. An empty string is an error.
         ///
         /// `none` is the server's own view: every library, no parental limits.
-        /// The `user-id` of a `plugin-request` is `none` for an anonymous
-        /// caller (and for an API key, which acts as an administrator): a
-        /// plugin that forwards it answers them for the whole server, so
-        /// refuse an anonymous caller first.
+        /// While a user's web request is answered it is that user instead, and
+        /// another user's id is an error; an anonymous request cannot query at
+        /// all (see `host`).
         user-id: option<string>,
         /// Per-user filter: only played (`true`) / unplayed (`false`) items.
         is-played: option<bool>,
@@ -455,6 +453,24 @@ interface types {
 /// Capabilities Ferrofin grants to every plugin — the ENTIRE effect surface
 /// a guest has on the world. Every function here is host-mediated, logged,
 /// and bounded; adding one is a security decision, not a convenience.
+///
+/// WHO A CALL ACTS FOR. The host decides what a call may reach, never the
+/// guest. While `handle-request` answers a web request, every function that
+/// takes an item or a user, `query-items` among them, acts for whoever sent
+/// that request:
+///
+/// - a signed-in user reaches the items they may open, by library access and
+///   parental limits (any other answers as one that does not exist), and only
+///   their own user id. Lyrics, subtitles and collections, which everyone
+///   sees, need the user's permission to manage them, and media segments an
+///   administrator;
+/// - nobody signed in reaches nothing: every such call is an error;
+/// - an administrator or an API key reaches everything.
+///
+/// A task, an event, a scan or a metadata lookup acts for the server and
+/// reaches everything. What it stores (`set-state`, or the guest's own
+/// memory) carries no such limit: do not answer a request from it with more
+/// than its caller may see.
 interface host {
     use types.{log-level, http-request, http-response, item-summary, item-query, media-segment,
         media-technical-info, audio-window, audio-chunk, frame-request, video-frame,
@@ -494,6 +510,7 @@ interface host {
     set-state: func(key: string, value: option<list<u8>>) -> result<_, string>;
 
     /// The user's next episodes to watch, in order (Jellyfin's NextUp).
+    /// During a user's web request, only that user's.
     next-up: func(user-id: string, limit: u32) -> result<list<item-summary>, string>;
 
     /// The technical facts of one library item (duration, stream kinds).
@@ -515,8 +532,10 @@ interface host {
     extract-frames: func(request: frame-request) -> result<list<video-frame>, string>;
 
     /// Updates a user's watch state for one item (played/favorite/resume).
-    /// TRUST NOTE: this mutates REAL user data for ANY user — the strongest
-    /// write a plugin has (it exists for scrobble-sync plugins like Trakt).
+    /// During a user's web request, only that user's, on an item they may open.
+    /// TRUST NOTE: elsewhere this mutates REAL user data for ANY user — the
+    /// strongest write a plugin has (it exists for scrobble-sync plugins like
+    /// Trakt).
     /// Each plugin call that writes logs one info line naming the plugin and
     /// how many writes it made, and each write is logged at debug; install
     /// plugins that declare it in their documentation and that you trust.

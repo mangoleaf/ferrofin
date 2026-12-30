@@ -161,6 +161,36 @@ impl Guest for HelloPlugin {
                 json_response(204, "")
             }
             ("POST", "/count/reset") => json_response(403, "{\"error\":\"admin only\"}"),
+            // The ids of the movies the caller may open. No check of who is
+            // asking: the host holds the query to them, and refuses it when
+            // nobody is signed in.
+            ("GET", "/movies") => {
+                use ferrofin::plugin::types::ItemQuery;
+                match host::query_items(&ItemQuery {
+                    kinds: vec!["Movie".to_owned()],
+                    parent_id: None,
+                    search_term: None,
+                    limit: None,
+                    user_id: None,
+                    is_played: None,
+                    is_favorite: None,
+                    is_resumable: None,
+                    genres: vec![],
+                    sort_by: Some("SortName".to_owned()),
+                    sort_descending: false,
+                    ids: vec![],
+                }) {
+                    // A UUID needs no JSON escaping.
+                    Ok(movies) => {
+                        let ids: Vec<_> = movies.iter().map(|m| format!("\"{}\"", m.id)).collect();
+                        json_response(200, &format!("[{}]", ids.join(",")))
+                    }
+                    Err(refusal) => {
+                        host::log(LogLevel::Debug, &format!("movies refused: {refusal}"));
+                        json_response(403, "{\"error\":\"no access to the library\"}")
+                    }
+                }
+            }
             _ => json_response(404, "{\"error\":\"not found\"}"),
         }
     }

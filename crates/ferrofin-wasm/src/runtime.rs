@@ -56,6 +56,7 @@ use tokio::sync::mpsc::{Receiver, Sender};
 use tracing::{debug, warn};
 use wasmtime::{Engine, Store, StoreLimitsBuilder};
 
+use crate::access::Caller;
 use crate::bindings::HostState;
 use crate::contract::{Guest, GuestPre};
 
@@ -326,6 +327,18 @@ pub enum Command {
 }
 
 impl Command {
+    /// Who this command's guest call acts for.
+    fn caller(&self) -> Caller {
+        match self {
+            Self::HandleRequest { request, .. } => Caller::of(request),
+            Self::RunTask { .. }
+            | Self::RemoteImages { .. }
+            | Self::ScanMedia { .. }
+            | Self::MetadataLookup { .. }
+            | Self::OnEvent { .. } => Caller::Background,
+        }
+    }
+
     /// Whether this is a scheduled task's call whose run was stopped while it
     /// was queued: nobody awaits the answer, so the guest is not called.
     fn is_abandoned(&self) -> bool {
@@ -404,6 +417,7 @@ impl InstanceSpec {
             private_http_allowed: self.private_http_allowed,
             collaborators: Arc::clone(&self.collaborators),
             call_deadline: std::time::Instant::now(), // placeholder; armed below
+            caller: Caller::Nobody,
             wasi: HostState::empty_wasi(),
             table: wasmtime::component::ResourceTable::new(),
         };
@@ -786,6 +800,7 @@ fn run_loop(
             }
         }
         let (store, instance) = live.as_mut().expect("instance was just ensured");
+        store.data_mut().caller = command.caller();
 
         let failed = match command {
             Command::RunTask {
@@ -880,6 +895,7 @@ fn run_loop(
         };
         // Before a trap's instance goes: its writes happened.
         store.data_mut().log_user_data_writes();
+        store.data_mut().caller = Caller::Nobody;
 
         if failed {
             // A trap (including epoch timeout and memory-cap hits) leaves the

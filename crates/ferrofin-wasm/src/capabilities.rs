@@ -49,7 +49,7 @@ pub const OUT_OF_TIME: &str = "the plugin call is out of time";
 ///
 /// # Errors
 /// [`OUT_OF_TIME`] once the deadline passes.
-fn block_on_until<T>(
+pub(crate) fn block_on_until<T>(
     cx: &Collaborators,
     deadline: std::time::Instant,
     work: impl std::future::Future<Output = T>,
@@ -1401,14 +1401,14 @@ fn state_after_set(
 }
 
 /// Cap on collection membership operations per call.
-const COLLECTION_IDS_MAX: usize = 1000;
+pub(crate) const COLLECTION_IDS_MAX: usize = 1000;
 /// Cap on a created collection's name — the one guest string in the write
 /// family that had no bound (same abuse-guard size as state keys).
 const COLLECTION_NAME_MAX: usize = 256;
 /// The host-reserved state key listing collection ids a plugin owns.
 const OWNED_COLLECTIONS_KEY: &str = "host:collections";
 
-fn parse_uuid(what: &str, raw: &str) -> Result<Uuid, String> {
+pub(crate) fn parse_uuid(what: &str, raw: &str) -> Result<Uuid, String> {
     raw.parse()
         .map_err(|_| format!("{what} `{raw}` is not a valid UUID"))
 }

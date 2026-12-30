@@ -464,10 +464,27 @@ that user may open, by library access and parental limits, whichever other filte
 for them: an id or a parent in a library they cannot open answers nothing, and a
 collection answers only the members they can open. An empty or malformed `user-id` is an
 error. Without one (`none`) the query is the server's own view of every library, which is
-for the plugin's own work. A `plugin-request`'s `user-id` is `none` for an anonymous
-caller, so a page that forwards it as it is answers that caller with the whole catalog:
-refuse them first (`is-authenticated`). It is `none` for an API key as well, which acts as
-an administrator.
+for the plugin's own work; while the plugin answers a user's web request, it is that user's.
+
+<a id="who-a-plugin-acts-for"></a>
+**Who a plugin acts for** — the server decides what a plugin's call may reach; the plugin
+can neither lift the limit nor forget it. It holds for every function that takes an item or
+a user (`query-items`, `next-up`, `media-info`, the `extract-*` functions, `set-user-data`
+and the writes below), and for plugins built against 0.5.0 as well:
+
+| The plugin is answering | It reaches |
+|---|---|
+| A signed-in user's web request | The items that user may open, by library access and parental limits; any other answers as one that does not exist. Only their own user id. To write lyrics, subtitles or collections, the user needs the permission to manage them; media segments need an administrator. |
+| A web request nobody signed in for | No item and no user: each of these calls is an error. |
+| An administrator's, or one with an API key | Everything. |
+| A task, an event, a library scan or a metadata lookup | Everything: it acts for the server, not for a person. |
+
+The limit is on the calls, not on what the plugin remembers. A plugin can store what a task
+or an administrator's request read (`set-state`, or its own memory) and show it to someone
+else later, so a page that answers from such a store must not be given titles or item details:
+keep item ids there, look them up with `query-items` when the request comes (it returns only
+those the caller may open), or let the page's script load the items with the user's own
+session.
 
 **Declared egress (`declared-egress`)** — every plugin ships its own public-network
 allowlist inside the artifact (and, for template-built plugins, in plain sight in the
@@ -533,7 +550,9 @@ plugins like Home Screen Sections possible):
   via plain `<script src>` tags, exactly like upstream `[AllowAnonymous]` plugin
   controllers); the caller's resolved identity (`user-id`, `is-admin`,
   `is-authenticated`) is forwarded — never a token — and the plugin gates its own
-  sensitive paths. The identity has passed Jellyfin's default authorization policy: a
+  sensitive paths. What the library shows that caller is not up to the plugin: the server
+  holds every call the plugin makes while it answers to
+  [what the caller may reach](#who-a-plugin-acts-for). The identity has passed Jellyfin's default authorization policy: a
   disabled account, a remote caller without remote access, or a user outside their access
   schedule arrives as anonymous. Inbound bodies are capped at 1 MiB; a disabled plugin's
   URL space 404s. Responses are served on the server's own origin, so the server owns the
@@ -683,9 +702,10 @@ before DNS, and bytes that are not a recognizable image are dropped rather than 
 **Scoped writes (the 0.5 write family)** — all collaborator-armed, denied during load,
 and size-capped:
 
-- **`set-user-data`** — updates played/favorite/resume-position for a named user+item.
-  TRUST NOTE: this mutates **real watch state for ANY user** — the strongest write a
-  plugin has (it exists for scrobble-sync plugins like Trakt). Each plugin call that
+- **`set-user-data`** — updates played/favorite/resume-position for a named user+item;
+  during a user's web request, only that user's.
+  TRUST NOTE: elsewhere this mutates **real watch state for ANY user** — the strongest
+  write a plugin has (it exists for scrobble-sync plugins like Trakt). Each plugin call that
   writes logs one info line with the plugin named and the number of writes, and each
   write is logged at debug with the plugin, user, and item named; install plugins that
   declare it in their documentation and that you trust. A finer-grained per-plugin
@@ -734,7 +754,9 @@ sidelined). This is the catastrophic tail of the traditional full-trust plugin m
 where any installed plugin runs with the server's own privileges — and it is gone entirely.
 
 **What the capability surface deliberately grants**, and therefore what a malicious plugin
-could still abuse. Every enabled plugin may use all of it:
+could still abuse. Every enabled plugin may use all of it, from its tasks and the events it
+hears; only while it answers a web request is it held to
+[what that caller may reach](#who-a-plugin-acts-for):
 
 - **Your library.** `query-items` answers the catalog (titles, ids, filesystem paths): with a
   `user-id` only what that user may open, without one everything on the server. The analysis
