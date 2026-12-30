@@ -121,6 +121,10 @@ pub struct Database {
     /// The cross-request caches of policy and library rows and of whether a tuner host exists
     /// ([`crate::row_cache`]), shared by every clone.
     rows: Arc<crate::row_cache::RowCache>,
+    /// Where committed invalidations are announced beyond this process
+    /// ([`crate::invalidation`]); `None` in a single process, so the local
+    /// clears stay the whole behaviour.
+    invalidation: Arc<std::sync::RwLock<Option<Arc<dyn crate::invalidation::InvalidationSink>>>>,
 }
 
 /// What only one backend has, in that backend's arm, so that nothing reaches it
@@ -412,6 +416,7 @@ impl Database {
             backend: BackendParts::Postgres,
             maintenance: Arc::default(),
             rows: Arc::new(crate::row_cache::RowCache::new()),
+            invalidation: Arc::default(),
         }
     }
 
@@ -482,6 +487,7 @@ impl Database {
             }),
             maintenance: Arc::default(),
             rows: Arc::new(crate::row_cache::RowCache::new()),
+            invalidation: Arc::default(),
         })
     }
 
@@ -558,6 +564,7 @@ impl Database {
             }),
             maintenance: Arc::default(),
             rows: Arc::new(crate::row_cache::RowCache::new()),
+            invalidation: Arc::default(),
         })
     }
 
@@ -693,6 +700,37 @@ impl Database {
         self.rows.enabled()
     }
 
+    /// Announces this handle's committed invalidations to `sink`, for every clone: the
+    /// composition root installs one that publishes them on the cross-pod bus
+    /// ([`crate::invalidation`]). Without one, an invalidation clears only this process.
+    pub fn set_invalidation_sink(&self, sink: Arc<dyn crate::invalidation::InvalidationSink>) {
+        *self
+            .invalidation
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
+    }
+
+    /// Stops announcing invalidations (shutdown, or a single-process test).
+    pub fn clear_invalidation_sink(&self) {
+        *self
+            .invalidation
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Hands one invalidation to the sink, if one is installed. Called after the local
+    /// cache was already cleared, never instead of it.
+    fn announce_invalidation(&self, cache: &str, key: &str) {
+        let sink = self
+            .invalidation
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(sink) = sink {
+            sink.invalidated(crate::invalidation::Invalidation { cache, key });
+        }
+    }
+
     /// A user's `Permissions` and `Preferences` rows, from the cross-request cache or, on a miss,
     /// the database ([`crate::row_cache`]).
     ///
@@ -727,11 +765,13 @@ impl Database {
     /// `Permissions`, `Preferences` or `Users` row.
     pub fn invalidate_user_policy(&self, user_id: &str) {
         self.rows.invalidate_policy(Some(user_id));
+        self.announce_invalidation("rows", &format!("user:{user_id}"));
     }
 
     /// Drops every user's cached policy rows, after a write that touched several users.
     pub fn invalidate_all_user_policies(&self) {
         self.rows.invalidate_policy(None);
+        self.announce_invalidation("rows", "all");
     }
 
     /// The cached library set, when one is live ([`crate::row_cache`]).
@@ -751,6 +791,7 @@ impl Database {
     /// or edits a library, its row or its options, or a view's or the playlists folder's row.
     pub fn invalidate_libraries(&self) {
         self.rows.invalidate_libraries();
+        self.announce_invalidation("rows", "libraries");
     }
 
     /// Called after a committed write to the `BaseItems` rows `ids` (stored GUID form): drops the
@@ -812,6 +853,7 @@ impl Database {
     /// committed write to `FerrofinLiveTvTunerHosts`.
     pub fn invalidate_live_tv_tuner_hosts(&self) {
         self.rows.invalidate_tuner_hosts();
+        self.announce_invalidation("rows", "tuners");
     }
 
     /// Writes a `FerrofinMeta` value, replacing any existing one.
@@ -3000,6 +3042,7 @@ pub fn init_sqlite() -> bool {
         // auto-extension initializes SQLite, and `sqlite3_config` is refused
         // once that has happened.
         crate::sqlite_random::register_random_function();
+        crate::sqlite_now::register();
         crate::sqlite_casing::register();
         crate::sqlite_plans::register();
         #[cfg(target_os = "linux")]

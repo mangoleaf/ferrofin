@@ -571,6 +571,25 @@ INSERT INTO "AncestorIds" ("ItemId", "ParentItemId") VALUES ($1, $2) ON CONFLICT
 SELECT "Id", "Value" FROM "Preferences" WHERE "Kind" = ANY ($1)
 UPDATE "Preferences" SET "Value" = $2, "RowVersion" = "RowVersion" + 1 WHERE "Id" = $1
 
+# crates/ferrofin-db/src/cluster.rs
+INSERT INTO "FerrofinBusMessages" ("Topic", "Key", "Payload", "CreatedAtMs", "ExpiresAtMs") VALUES ($1, $2, $3, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint + $4) RETURNING "Id"
+SELECT pg_notify('ferrofin_bus', $1)
+SELECT "Id", "Topic", "Key", "Payload", "CreatedAtMs", "ExpiresAtMs" FROM "FerrofinBusMessages" WHERE "Id" > $1 AND "ExpiresAtMs" > (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint ORDER BY "Id" NULLS FIRST LIMIT $2
+SELECT "Id", "Topic", "Key", "Payload", "CreatedAtMs", "ExpiresAtMs" FROM "FerrofinBusMessages" WHERE "Id" > $1 AND "ExpiresAtMs" > (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint AND "Topic" = ANY ( $2::text[]) ORDER BY "Id" NULLS FIRST LIMIT $3
+SELECT COALESCE(MAX("Id"), 0) FROM "FerrofinBusMessages"
+SELECT MIN("Id") FROM "FerrofinBusMessages"
+SELECT "LastSeenId" FROM "FerrofinBusCursors" WHERE "InstanceId" = $1 AND "Topic" = $2
+INSERT INTO "FerrofinBusCursors" ("InstanceId", "Topic", "LastSeenId", "UpdatedAtMs") VALUES ($1, $2, $3, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint) ON CONFLICT ("InstanceId", "Topic") DO UPDATE SET "LastSeenId" = excluded."LastSeenId", "UpdatedAtMs" = excluded."UpdatedAtMs"
+DELETE FROM "FerrofinBusMessages" WHERE "ExpiresAtMs" <= (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint
+INSERT INTO "FerrofinInstances" ("Id", "PodName", "Version", "Role", "StartedAtMs", "HeartbeatAtMs", "ExpiresAtMs") VALUES ($1, $2, $3, $4, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint + $5) ON CONFLICT ("Id") DO UPDATE SET "PodName" = excluded."PodName", "Version" = excluded."Version", "Role" = excluded."Role", "HeartbeatAtMs" = excluded."HeartbeatAtMs", "ExpiresAtMs" = excluded."ExpiresAtMs"
+UPDATE "FerrofinInstances" SET "Role" = $1, "HeartbeatAtMs" = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint, "ExpiresAtMs" = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint + $2 WHERE "Id" = $3
+SELECT "Id", "PodName", "Version", "Role", "StartedAtMs", "HeartbeatAtMs", "ExpiresAtMs" FROM "FerrofinInstances" WHERE "ExpiresAtMs" > (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint ORDER BY "StartedAtMs" NULLS FIRST, "Id" NULLS FIRST
+DELETE FROM "FerrofinInstances" WHERE "ExpiresAtMs" <= (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint
+DELETE FROM "FerrofinInstances" WHERE "Id" = $1
+INSERT INTO "FerrofinConfigVersions" ("Key", "Version", "UpdatedAtMs", "UpdatedBy") VALUES ($1, 0, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint, NULL) ON CONFLICT ("Key") DO NOTHING
+UPDATE "FerrofinConfigVersions" SET "Version" = "Version" WHERE "Key" = $1 RETURNING "Version"
+UPDATE "FerrofinConfigVersions" SET "Version" = "Version" + 1, "UpdatedAtMs" = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint, "UpdatedBy" = $1 WHERE "Key" = $2 RETURNING "Version"
+
 # crates/ferrofin-db/src/database.rs
 SELECT "Kind", "Value" FROM "Permissions" WHERE "UserId" = $1
 SELECT "Kind", "Value" FROM "Preferences" WHERE "UserId" = $1

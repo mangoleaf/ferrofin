@@ -512,6 +512,14 @@ fn refused(sql: &str) -> String {
 )]
 #[case("SELECT GROUP_CONCAT(a) FROM t", "SELECT string_agg(a, ',') FROM t")]
 #[case(
+    "SELECT ferrofin_now_ms() FROM t",
+    "SELECT (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint FROM t"
+)]
+#[case(
+    "SELECT pg_notify('ferrofin_bus', ?1)",
+    "SELECT pg_notify('ferrofin_bus', $1)"
+)]
+#[case(
     "SELECT group_concat(a, '|') FROM t",
     "SELECT string_agg(a, '|') FROM t"
 )]

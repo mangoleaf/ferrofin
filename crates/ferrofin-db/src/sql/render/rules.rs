@@ -280,6 +280,18 @@ fn functions(statement: &mut Statement<'_>) -> Result<(), Refusal> {
                 _ => return Err("GROUP_CONCAT with these arguments".to_owned()),
             },
             "ferrofin_clean_value" => stored_clean_value(statement, whole, &arguments)?,
+            // SQLite's registered clock function; PostgreSQL has `clock_timestamp()`,
+            // the clock at statement execution (not `now()`, fixed for the transaction).
+            "ferrofin_now_ms" => {
+                if !arguments.is_empty() {
+                    return Err("ferrofin_now_ms with arguments".to_owned());
+                }
+                statement.drop(whole.clone());
+                statement.replace(
+                    whole.start,
+                    "(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint",
+                );
+            }
             "json_object" | "json_array" => {
                 refuse_as_json(statement, arguments, &name)?;
                 if !is_read_as_json(statement, at) {
