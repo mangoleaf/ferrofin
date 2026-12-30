@@ -80,6 +80,13 @@
 //! - Item pages and list pages, for the administrator, a user with a blocked
 //!   tag and an API key (gl-2331): how many statements each page runs. Many of
 //!   them at once, on a pool of one or two readers, answer as each does alone.
+//! - `GET /Shows/NextUp` and a search (`GET /Items?searchTerm=`), for the
+//!   administrator, a user and an API key naming a user (gl-2365). Both work
+//!   from the user's row the request holds and neither reads it again
+//!   (upstream's Next Up query carries the `User`, and its search looks the
+//!   user up in memory); a search that finds nothing resolves the user's
+//!   libraries once. A limit saved on the user reaches the very next request
+//!   of both.
 
 use std::sync::Mutex;
 
@@ -143,6 +150,9 @@ const PEOPLE_SPAN: &str = "gl2182_people_request";
 /// The span the recorded pages with many fields run in.
 const PAGE_SPAN: &str = "gl2331_page_request";
 
+/// The span the recorded Next Up and search requests run in.
+const SEARCH_SPAN: &str = "gl2365_search_request";
+
 /// The statements recorded inside each test's span, in order, tagged with the
 /// span: `cargo test` runs a binary's tests on threads of one process.
 static STATEMENTS: Mutex<Vec<(&'static str, String)>> = Mutex::new(Vec::new());
@@ -176,6 +186,7 @@ where
                     PLAYLIST_SPAN,
                     PEOPLE_SPAN,
                     PAGE_SPAN,
+                    SEARCH_SPAN,
                 ]
                 .into_iter()
                 .find(|name| span.name() == *name)
@@ -2111,3 +2122,129 @@ async fn limited_user(
     assert_eq!(status, StatusCode::NO_CONTENT, "{name}'s policy: {body}");
     sign_in(router, name, "limited-pw", &format!("rig-{name}")).await
 }
+
+/// Next Up and a search work from the user's row the request holds: the
+/// caller's own came with the request's authorization, and a user an API key
+/// names is read once, by the handler (upstream's Next Up query carries the
+/// `User`, and its search looks the user up in memory). A search that finds
+/// nothing asks once whether the user can see a playlist (`HasVisibleItem`,
+/// part of resolving their libraries): the providers' access filter resolves
+/// the libraries, and the repository's search after them takes that answer
+/// (gl-2365). A parental limit saved on the user still reaches the very next
+/// search and the very next Next Up.
+#[tokio::test]
+async fn next_up_and_a_search_read_the_user_s_row_and_libraries_once() {
+    record_statements();
+    let harness = boot(&PAGE_FILMS).await;
+    let router = ferrofin_api::create_router(harness.wired.state.clone());
+    let (admin, admin_id) = sign_in_and_scan(&harness, &router).await;
+    // A second episode, for Next Up to name once the first is played.
+    let second = std::path::Path::new(&harness.movies_dir)
+        .with_file_name("shows")
+        .join("Show (2008) [tmdbid-1396] [tvdbid-81189]/Season 01/Show S01E02.mkv");
+    std::fs::create_dir_all(second.parent().expect("season dir")).expect("season dir");
+    std::fs::write(&second, [0u8; 1024]).expect("episode file");
+    let series = scan_a_show(&harness, &router, &admin, &admin_id).await;
+    let all_folders = ("EnableAllFolders", serde_json::json!(true));
+    let (viewer, viewer_id) = limited_user(&router, &admin, "viewer", all_folders).await;
+    let (status, _) = send(&router, &admin, "POST", "/Auth/Keys?app=search", None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, keys) = send(&router, &admin, "GET", "/Auth/Keys", None).await;
+    let key = keys["Items"][0]["AccessToken"].as_str().expect("the key");
+    let key = format!(r#"MediaBrowser Token="{key}""#);
+
+    let uri = format!("/Shows/{series}/Episodes?userId={admin_id}");
+    let (_, episodes) = send(&router, &admin, "GET", &uri, None).await;
+    let episode = |n: usize| episodes["Items"][n]["Id"].as_str().expect("an episode");
+    let (first, next) = (episode(0).to_owned(), episode(1).to_owned());
+    for (header, id) in [(&admin, &admin_id), (&viewer, &viewer_id)] {
+        let uri = format!("/Users/{id}/PlayedItems/{first}");
+        let (status, body) = send(&router, header, "POST", &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "the first episode played: {body}");
+    }
+
+    let next_up = |id: &str| format!("/Shows/NextUp?userId={id}");
+    let search =
+        |id: &str, term: &str| format!("/Items?userId={id}&recursive=true&searchTerm={term}");
+    for (who, header, id, user_reads) in [
+        ("administrator", &admin, &admin_id, 0),
+        ("viewer", &viewer, &viewer_id, 0),
+        ("API key", &key, &viewer_id, 1),
+    ] {
+        // Each with the rows it finds and how often `HasVisibleItem` asks.
+        for (name, uri, found, probes) in [
+            ("Next Up", next_up(id), 1, None),
+            ("a search with rows", search(id, "heat"), 1, Some(1)),
+            ("a search with none", search(id, "zzz"), 0, Some(1)),
+        ] {
+            // Warm: the policy and library caches the recorded request finds.
+            let (status, warm) = send(&router, header, "GET", &uri, None).await;
+            assert_eq!(status, StatusCode::OK, "{who}, {name}: {warm}");
+            assert_eq!(
+                warm["Items"].as_array().map(Vec::len),
+                Some(found),
+                "{who}, {name}: {warm}"
+            );
+            clear_statements(SEARCH_SPAN);
+            let (status, body) = send(&router, header, "GET", &uri, None)
+                .instrument(tracing::info_span!(SEARCH_SPAN))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{who}, {name}: {body}");
+            let statements = statements_in(SEARCH_SPAN);
+            let listing = statements.join("\n");
+            let count = |part: &str| statements.iter().filter(|s| s.contains(part)).count();
+            assert_eq!(
+                count(r#"FROM "Users""#),
+                user_reads,
+                "{who}, {name}: the user's row comes with the request:\n{listing}"
+            );
+            if let Some(probes) = probes {
+                assert_eq!(
+                    count(PLAYLIST_PROBE),
+                    probes,
+                    "{who}, {name}: one read of item ids, so the user's libraries are \
+                     resolved once:\n{listing}"
+                );
+            }
+        }
+    }
+    let (_, queue) = send(&router, &viewer, "GET", &next_up(&viewer_id), None).await;
+    assert_eq!(queue["Items"][0]["Id"], next.as_str(), "{queue}");
+
+    // Heat and the episode Next Up names are rated R; a limit below it, saved
+    // on the viewer's row, hides both from the viewer's next requests.
+    let (_, films) = send(&router, &admin, "GET", &search(&admin_id, "heat"), None).await;
+    let heat = films["Items"][0]["Id"].as_str().expect("Heat").to_owned();
+    for id in [&heat, &next] {
+        let rating = ("OfficialRating", serde_json::json!("R"));
+        edit_item(&router, &admin, &admin_id, id, rating).await;
+    }
+    let (_, found) = send(&router, &viewer, "GET", &search(&viewer_id, "heat"), None).await;
+    assert_eq!(found["Items"][0]["Id"], heat.as_str(), "{found}");
+    let (_, queue) = send(&router, &viewer, "GET", &next_up(&viewer_id), None).await;
+    assert_eq!(queue["Items"][0]["Id"], next.as_str(), "{queue}");
+    let (_, user) = send(&router, &admin, "GET", &format!("/Users/{viewer_id}"), None).await;
+    let mut policy = user["Policy"].clone();
+    policy["MaxParentalRating"] = serde_json::json!(13);
+    let uri = format!("/Users/{viewer_id}/Policy");
+    let (status, body) = send(&router, &admin, "POST", &uri, Some(policy)).await;
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "the viewer's policy: {body}"
+    );
+    for header in [&viewer, &key] {
+        for uri in [search(&viewer_id, "heat"), next_up(&viewer_id)] {
+            let (status, found) = send(&router, header, "GET", &uri, None).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {found}");
+            assert_eq!(found["Items"], serde_json::json!([]), "{uri}: {found}");
+        }
+    }
+}
+
+/// Where a read of item ids alone begins. In a search by a user who has no
+/// collection library it is `HasVisibleItem`'s for the playlists folder (the
+/// ids of the playlists under the user's root folders), which runs each time
+/// the user's libraries are resolved. The log has no bound values, so the
+/// same read for box sets would count too.
+const PLAYLIST_PROBE: &str = r#"SELECT bi."Id" FROM "BaseItems" AS bi WHERE"#;

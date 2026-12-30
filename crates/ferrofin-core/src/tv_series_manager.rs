@@ -17,9 +17,10 @@
 //! - The two C# `GetNextUp` overloads collapse to the single trait method
 //!   [`TvSeriesManager::get_next_up`]; the explicit `BaseItem[] parentsFolders`
 //!   overload is folded into the query's [`NextUpQuery::parent_id`].
-//! - The C# `query.User` domain object is resolved from
+//! - The C# `query.User` domain object is the row the caller passes
+//!   ([`NextUpQuery::known_user`]), or else resolved from
 //!   [`NextUpQuery::user_id`] through the injected
-//!   [`UserManager`]; the derived
+//!   [`UserManager`]; the
 //!   [`UserEntity`] then rides the
 //!   [`InternalItemsQuery`] the way C# builds `new InternalItemsQuery(user)`.
 //! - The un-ported `Series`/`Episode` domain tree is not reconstructed: the
@@ -557,11 +558,19 @@ impl TvSeriesManager for FerrofinTvSeriesManager {
         query: &NextUpQuery,
         options: &DtoOptions,
     ) -> Result<QueryResult<BaseItemDto>, ServiceError> {
-        let user = self
-            .user_manager
-            .get_user_by_id(query.user_id)
-            .await?
-            .ok_or_else(|| ServiceError::not_found(format!("user {}", query.user_id)))?;
+        // The caller's row when it read one (the request's own user, as its
+        // authorization resolved it): upstream's query carries the `User`.
+        let read;
+        let user: &UserEntity = if let Some(user) = query.known_user() {
+            user
+        } else {
+            read = self
+                .user_manager
+                .get_user_by_id(query.user_id)
+                .await?
+                .ok_or_else(|| ServiceError::not_found(format!("user {}", query.user_id)))?;
+            &read
+        };
 
         // Single-series path: resolve its presentation key and batch just it.
         // (`GetItemById(SeriesId) is Series` — when the id does not resolve to
@@ -572,11 +581,11 @@ impl TvSeriesManager for FerrofinTvSeriesManager {
             && kind_from_type_name(&series.type_) == Some(BaseItemKind::Series)
         {
             let key = presentation_key(&series).to_owned();
-            return self.next_up_batched(query, &user, &[key], options).await;
+            return self.next_up_batched(query, user, &[key], options).await;
         }
 
         // Library-wide path: find eligible series keys under the scoped parents.
-        let Some(keys_query) = self.keys_scope(query.parent_id, &user).await? else {
+        let Some(keys_query) = self.keys_scope(query.parent_id, user).await? else {
             return Ok(QueryResult::new(query.start_index, Some(0), Vec::new()));
         };
 
@@ -594,7 +603,7 @@ impl TvSeriesManager for FerrofinTvSeriesManager {
             .get_next_up_series_keys(&keys_query, cutoff)
             .await?;
 
-        self.next_up_batched(query, &user, &series_keys, options)
+        self.next_up_batched(query, user, &series_keys, options)
             .await
     }
 }
@@ -1213,6 +1222,42 @@ mod tests {
             .await
             .expect_err("missing user");
         assert!(matches!(err, ServiceError::NotFound(_)));
+    }
+
+    /// The queue is computed from the user's row the caller read for the
+    /// request, with no lookup (gl-2365): a row the user manager does not hold
+    /// answers. A row of another user than the query's is not used.
+    #[tokio::test]
+    async fn the_callers_row_of_the_user_spares_the_lookup() {
+        let db = test_db().await;
+        let known = seed_user(&db, Uuid::new_v4()).await;
+        let unsaved_id = Uuid::new_v4();
+        let unsaved = Arc::new(UserEntity {
+            id: guid_to_db(unsaved_id),
+            ..known.clone()
+        });
+        let (_, library) = one_library();
+        let mgr = manager(
+            known,
+            library,
+            Arc::new(FakeNextUpService::new(Vec::new(), HashMap::new())),
+            false,
+        );
+        let next_up = |user_id: Uuid| {
+            let (mgr, user) = (&mgr, Arc::clone(&unsaved));
+            async move {
+                let query = NextUpQuery {
+                    user_id,
+                    user: Some(user),
+                    ..NextUpQuery::default()
+                };
+                mgr.get_next_up(&query, &DtoOptions::default()).await
+            }
+        };
+        let queue = next_up(unsaved_id).await.expect("next up");
+        assert_eq!(queue.items.len(), 0, "computed for the row given");
+        let other = next_up(Uuid::new_v4()).await.expect_err("looked up");
+        assert!(matches!(other, ServiceError::NotFound(_)), "{other:?}");
     }
 
     #[tokio::test]

@@ -46,6 +46,18 @@ pub struct DescendantQueryRoots {
     pub link_roots: Vec<Uuid>,
 }
 
+/// What an unscoped query of one user's is scoped to: the top parents of the
+/// views the user can see (`AddUserToQuery`), as a read of the same request
+/// resolved them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserLibraries {
+    /// The user they were resolved for.
+    pub user_id: Uuid,
+    /// The top parents: never empty, a user who can see nothing has the
+    /// placeholder id, which matches no row.
+    pub top_parent_ids: Vec<Uuid>,
+}
+
 /// The options [`InternalItemsQuery::default`] starts from, built once: every
 /// default query shares them instead of building the all-fields list again.
 static DEFAULT_DTO_OPTIONS: LazyLock<Arc<DtoOptions>> =
@@ -451,6 +463,14 @@ pub struct InternalItemsQuery {
     /// ([`SearchResults::none_match`](crate::library::SearchResults::none_match)).
     /// The repository may then read the virtual rows alone (gl-2240).
     pub search_only_virtual: bool,
+    /// The user's libraries as the search providers resolved them for this
+    /// request ([`SearchResults::user_libraries`](crate::library::SearchResults::user_libraries)),
+    /// so the search the repository runs after them does not resolve them
+    /// again. Read it with [`known_user_libraries`](Self::known_user_libraries),
+    /// which returns it only while the query's user is the one it was resolved
+    /// for. The repository takes it as the user's whole scope without a check
+    /// of its own: set it only from that answer, never from a request.
+    pub user_libraries: Option<Arc<UserLibraries>>,
     /// Provider ids to exclude (name → value).
     pub exclude_provider_ids: Option<HashMap<String, String>>,
     /// Whether the caller de-duplicates the rows by metadata key itself: the
@@ -685,6 +705,7 @@ impl Default for InternalItemsQuery {
             force_direct: false,
             checks_playlist_visibility: false,
             search_only_virtual: false,
+            user_libraries: None,
             exclude_provider_ids: None,
             enable_group_by_metadata_key: false,
             has_chapter_images: None,
@@ -881,6 +902,17 @@ impl InternalItemsQuery {
         self.parent_row.as_ref().filter(|row| {
             !self.parent_id.is_nil() && Uuid::parse_str(&row.id) == Ok(self.parent_id)
         })
+    }
+
+    /// The top parents of [`user_libraries`](Self::user_libraries), while the
+    /// query's [`user`](Self::user) is the one they were resolved for;
+    /// [`None`] when none were resolved, or for another user.
+    #[must_use]
+    pub fn known_user_libraries(&self) -> Option<&[Uuid]> {
+        self.user_libraries
+            .as_ref()
+            .filter(|libraries| self.user_id() == Some(libraries.user_id))
+            .map(|libraries| libraries.top_parent_ids.as_slice())
     }
 
     /// Translates a set of [`ItemFilter`] flags onto the tri-state boolean

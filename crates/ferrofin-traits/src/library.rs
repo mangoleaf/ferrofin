@@ -194,6 +194,13 @@ pub struct SearchResults {
     /// reason: a provider failed, the term or the limit asks for nothing, or a
     /// match was left out.
     pub none_match: bool,
+    /// The libraries of the user searched as, as the access filter resolved
+    /// them: what the caller's own search of the same request, the one it runs
+    /// when the providers found nothing, is scoped to. `None` whenever the
+    /// providers resolved none or cannot vouch for them (no user, no search
+    /// run, a provider that failed, a repository with no visibility evaluator
+    /// bound): the caller's search then resolves them itself.
+    pub user_libraries: Option<std::sync::Arc<crate::options::UserLibraries>>,
 }
 
 /// What the search providers are asked for.
@@ -209,6 +216,11 @@ pub struct SearchProviderQuery {
     /// The user whose libraries and restrictions bound the candidates
     /// (`UserId`); `None`, or an id no user has, bounds nothing.
     pub user_id: Option<Uuid>,
+    /// That user's row as the caller already read it for this request, so the
+    /// search works from it instead of reading the row again. Read it with
+    /// [`known_user`](Self::known_user), which returns it only while it is the
+    /// row of [`user_id`](Self::user_id).
+    pub user: Option<std::sync::Arc<UserEntity>>,
     /// Only items of these kinds (`IncludeItemTypes`); empty for any.
     pub include_item_types: Vec<BaseItemKind>,
     /// No items of these kinds (`ExcludeItemTypes`), read only when
@@ -222,6 +234,18 @@ pub struct SearchProviderQuery {
     /// Only items whose parent or ancestor this is (`ParentId`); `None` or the
     /// nil id for any.
     pub parent_id: Option<Uuid>,
+}
+
+impl SearchProviderQuery {
+    /// The [`user`](Self::user) row the caller read, while its id is
+    /// [`user_id`](Self::user_id); [`None`] when none was read.
+    #[must_use]
+    pub fn known_user(&self) -> Option<&std::sync::Arc<UserEntity>> {
+        self.user.as_ref().filter(|user| {
+            self.user_id
+                .is_some_and(|id| Uuid::parse_str(&user.id) == Ok(id))
+        })
+    }
 }
 
 /// A recommendation category derived from a baseline item.

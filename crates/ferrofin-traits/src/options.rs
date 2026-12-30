@@ -37,7 +37,7 @@ pub use delete_options::DeleteOptions;
 pub use dto_options::DtoOptions;
 pub use image_processing_options::{ImageCollageOptions, ImageProcessingOptions};
 pub use internal_items_query::{
-    ConflictingFilters, DescendantQueryRoots, InternalItemsQuery, SourceType,
+    ConflictingFilters, DescendantQueryRoots, InternalItemsQuery, SourceType, UserLibraries,
 };
 pub use internal_people_query::InternalPeopleQuery;
 pub use item_image_info::{
