@@ -617,6 +617,43 @@ pub fn supports_user_data_from_children(kind: BaseItemKind) -> bool {
     )
 }
 
+/// The kinds whose rows can store `media` as their `MediaType`, or `None` when no
+/// fixed kinds do: `Unknown`, which every other kind stores, and an unnamed value.
+///
+/// Upstream's `MediaType` is a property of the class: `Video` for `Video` and
+/// its subclasses `Movie`, `Episode`, `MusicVideo` and `Trailer` (`Video.cs:253`),
+/// `Audio` for `Audio` and `AudioBook` (`Audio.cs:68`), `Photo` (`Photo.cs:17`)
+/// and `Book` (`Book.cs:17`). A Live TV channel answers `Audio` for a radio
+/// channel and `Video` otherwise (`LiveTvChannel.cs:48`), and a playlist the
+/// media type it was made with (`Playlist.cs:87`). `BaseItem` answers `Unknown`.
+///
+/// `TvChannel` is not listed: it shares `LiveTvChannel`'s stored type name, so
+/// compare stored names, not kinds, with what a row holds.
+#[must_use]
+pub fn kinds_storing_media_type(media: MediaType) -> Option<&'static [BaseItemKind]> {
+    use BaseItemKind as Kind;
+    match media {
+        MediaType::Video => Some(&[
+            Kind::Video,
+            Kind::Movie,
+            Kind::Episode,
+            Kind::MusicVideo,
+            Kind::Trailer,
+            Kind::LiveTvChannel,
+            Kind::Playlist,
+        ]),
+        MediaType::Audio => Some(&[
+            Kind::Audio,
+            Kind::AudioBook,
+            Kind::LiveTvChannel,
+            Kind::Playlist,
+        ]),
+        MediaType::Photo => Some(&[Kind::Photo, Kind::Playlist]),
+        MediaType::Book => Some(&[Kind::Book, Kind::Playlist]),
+        MediaType::Unknown | MediaType::Unrecognized(_) => None,
+    }
+}
+
 /// `BaseItem` defaults to `false` (`BaseItem.cs:187`); `Video`
 /// (`Video.cs:54`), `Audio` (`Audio.cs:43`), `AudioBook`, `Book` and `Folder`
 /// (`Folder.cs:100`) override it to `true`, so ordinary media and the folders
@@ -806,10 +843,10 @@ mod people_tests {
 mod tests {
     use super::{
         has_media_sources, implements_has_media_sources, is_folder, is_item_by_name, is_video,
-        latest_items_index_container_kind, photo_auto_orients, presentation_unique_key,
-        saved_sort_name, series_presentation_unique_key, series_user_data_keys,
-        supports_adding_to_playlist, supports_inherited_parent_images, supports_played_status,
-        supports_position_ticks_resume, supports_similarity,
+        kinds_storing_media_type, latest_items_index_container_kind, photo_auto_orients,
+        presentation_unique_key, saved_sort_name, series_presentation_unique_key,
+        series_user_data_keys, supports_adding_to_playlist, supports_inherited_parent_images,
+        supports_played_status, supports_position_ticks_resume, supports_similarity,
     };
     use ferrofin_model::data::{BaseItemKind, MediaType};
     use ferrofin_model::entities::ExtraType;
@@ -1480,6 +1517,44 @@ mod tests {
             expected,
             "{kind:?}"
         );
+    }
+
+    /// Each class's `MediaType` override at v12.4 is in its media type's list, and
+    /// no other kind is: `Video.cs:253` (and `Movie`, `Episode`, `MusicVideo`,
+    /// `Trailer` below it), `Audio.cs:68` (and `AudioBook`), `Photo.cs:17`,
+    /// `Book.cs:17`, `LiveTvChannel.cs:48` and `Playlist.cs:87`.
+    #[rstest]
+    #[case(
+        MediaType::Video,
+        &[
+            BaseItemKind::Video, BaseItemKind::Movie, BaseItemKind::Episode,
+            BaseItemKind::MusicVideo, BaseItemKind::Trailer,
+            BaseItemKind::LiveTvChannel, BaseItemKind::Playlist,
+        ]
+    )]
+    #[case(
+        MediaType::Audio,
+        &[
+            BaseItemKind::Audio, BaseItemKind::AudioBook,
+            BaseItemKind::LiveTvChannel, BaseItemKind::Playlist,
+        ]
+    )]
+    #[case(MediaType::Photo, &[BaseItemKind::Photo, BaseItemKind::Playlist])]
+    #[case(MediaType::Book, &[BaseItemKind::Book, BaseItemKind::Playlist])]
+    fn kinds_storing_a_media_type_follow_the_class_overrides(
+        #[case] media_type: MediaType,
+        #[case] expected: &[BaseItemKind],
+    ) {
+        assert_eq!(kinds_storing_media_type(media_type), Some(expected));
+    }
+
+    /// Every other class stores `Unknown`, so no list of kinds stands for it, nor
+    /// for a value this build does not name.
+    #[rstest]
+    #[case(MediaType::Unknown)]
+    #[case(MediaType::Unrecognized(9))]
+    fn no_fixed_kinds_store_an_unknown_media_type(#[case] media_type: MediaType) {
+        assert_eq!(kinds_storing_media_type(media_type), None);
     }
 
     /// `Playlist.SupportsPlayedStatus => MediaType == Video` (`Playlist.cs:73`).

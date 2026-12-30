@@ -2442,6 +2442,32 @@ pub(crate) fn push_search_term(qb: &mut QueryBuilder<'_>, term: &str, provider_s
 /// with no limit returns.
 pub(crate) const DEFAULT_SEARCH_LIMIT: i32 = 100;
 
+/// The stored type names a search that names media types and no kind seeks
+/// (jellyfin-web's video search): those of the kinds that store the media types
+/// ([`crate::kinds::kinds_storing_media_type`]), less the excluded ones, each once.
+/// The media type alone walks every row that has it, every movie and episode for a
+/// video, and drops each on its kind (gl-2359). `None` when kinds are included, no
+/// media type is named, or one is stored by no fixed kinds; an empty list when every
+/// such kind is excluded, which matches no row. Pinned by
+/// `a_media_type_search_provider_statement_seeks_the_kinds_that_store_it`.
+fn media_search_type_names(
+    query: &ferrofin_traits::library::SearchProviderQuery,
+) -> Option<Vec<String>> {
+    if !query.include_item_types.is_empty() || query.media_types.is_empty() {
+        return None;
+    }
+    let mut kinds = Vec::new();
+    for media in &query.media_types {
+        kinds.extend_from_slice(crate::kinds::kinds_storing_media_type(*media)?);
+    }
+    let excluded = stored_type_names(&query.exclude_item_types);
+    let mut names = stored_type_names(&kinds);
+    names.retain(|name| !excluded.contains(name));
+    names.sort_unstable();
+    names.dedup();
+    Some(names)
+}
+
 /// v12.4 `SqlSearchProvider.SearchAsync`'s statement: the ids it scores, their
 /// scores and whether each is a playlist, best first, ties in `Id` order, at
 /// most `limit`. With `access` it returns as many more as it matched playlists:
@@ -2453,7 +2479,10 @@ pub(crate) const DEFAULT_SEARCH_LIMIT: i32 = 100;
 /// provider predicate matches ([`push_search_term`] with `provider_search`),
 /// within `query`'s types (`ApplyTypeFilter`: the included kinds, else not the
 /// excluded ones, each only when some kind maps to a stored type), media types
-/// and parent (its child or descendant), and, with `access`, what
+/// (`ApplyMediaTypeFilter`; with no kind included the statement also names the
+/// kinds that store those media types, [`media_search_type_names`], in place of
+/// the excluded ones, which matches the same rows) and parent (its child or
+/// descendant), and, with `access`, what
 /// `ApplyAccessFiltering` lets its user see: [`append_ancestor_predicates`]'
 /// library scope, by-name kinds exempted, then [`push_access_filter`]'s
 /// parental, version and owner rules. `ExcludeVersionsOfMatchedPrimaries` then
@@ -2471,6 +2500,7 @@ pub(crate) fn build_search_provider_query(
     access: Option<&InternalItemsQuery>,
     limit: i32,
 ) -> QueryBuilder<'static> {
+    let media_kinds = media_search_type_names(query);
     let mut qb = QueryBuilder::new(
         r#"WITH matched AS MATERIALIZED (SELECT bi."Id", bi."PrimaryVersionId", CASE WHEN bi."CleanName" = "#,
     );
@@ -2485,17 +2515,20 @@ pub(crate) fn build_search_provider_query(
         .push_bind(stored_type_name(BaseItemKind::Playlist).unwrap_or_default())
         .push(r#" AS "IsPlaylist" FROM "BaseItems" bi WHERE bi."Id" <> "#)
         .push_bind(PLACEHOLDER_ID)
-        // `+` when kinds are included, as in the item query: as a seek term it picks a
-        // `Type`-led index that reads the rows in `PresentationUniqueKey` order,
-        // one table page after another at random (gl-2240). Guide programmes are
-        // all virtual, so a search that may list them skips them in the index.
-        // Pinned by `a_typed_search_provider_statement_seeks_type_and_library` and
+        // `+` when kinds are included or a media type's kinds are sought, as in the
+        // item query: as a seek term it picks a `Type`-led index that reads the rows
+        // in `PresentationUniqueKey` order, one table page after another at random
+        // (gl-2240). Guide programmes are all virtual, so a search that may list
+        // them skips them in the index. Pinned by
+        // `a_typed_search_provider_statement_seeks_type_and_library`,
+        // `a_media_type_search_provider_statement_seeks_the_kinds_that_store_it` and
         // `an_untyped_search_provider_statement_seeks_the_libraries`.
         .push(
-            if query.include_item_types.is_empty()
-                || query
-                    .include_item_types
-                    .contains(&BaseItemKind::LiveTvProgram)
+            if media_kinds.is_none()
+                && (query.include_item_types.is_empty()
+                    || query
+                        .include_item_types
+                        .contains(&BaseItemKind::LiveTvProgram))
             {
                 r#" AND bi."IsVirtualItem" = 0"#
             } else {
@@ -2504,21 +2537,17 @@ pub(crate) fn build_search_provider_query(
         );
     push_search_term(&mut qb, &query.search_term, true);
 
-    let stored = |kinds: &[BaseItemKind]| -> Vec<String> {
-        kinds
-            .iter()
-            .filter_map(|kind| stored_type_name(*kind))
-            .map(ToOwned::to_owned)
-            .collect()
-    };
-    if query.include_item_types.is_empty() {
-        let excluded = stored(&query.exclude_item_types);
+    if let Some(kinds) = &media_kinds {
+        qb.push(" AND ");
+        push_in_list(&mut qb, r#"bi."Type""#, kinds);
+    } else if query.include_item_types.is_empty() {
+        let excluded = stored_type_names(&query.exclude_item_types);
         if !excluded.is_empty() {
             qb.push(" AND NOT ");
             push_in_list(&mut qb, r#"bi."Type""#, &excluded);
         }
     } else {
-        let included = stored(&query.include_item_types);
+        let included = stored_type_names(&query.include_item_types);
         if !included.is_empty() {
             qb.push(" AND ");
             push_in_list(&mut qb, r#"bi."Type""#, &included);
@@ -2532,7 +2561,14 @@ pub(crate) fn build_search_provider_query(
             .map(media_type_name)
             .collect();
         qb.push(" AND ");
-        push_in_list(&mut qb, r#"bi."MediaType""#, &media);
+        // `+` beside the kinds: as a seek term the media type draws the plan back to
+        // its own index, and with it to every row of that media type.
+        let column = if media_kinds.is_some() {
+            r#"+bi."MediaType""#
+        } else {
+            r#"bi."MediaType""#
+        };
+        push_in_list(&mut qb, column, &media);
     }
     if let Some(parent) = query.parent_id.filter(|id| !id.is_nil()) {
         let parent = guid_to_db(parent);
@@ -4867,7 +4903,7 @@ mod tests {
         build_latest_tv_episodes_query, build_latest_tv_series_query, build_query,
     };
     use ferrofin_db::sql::{self, QueryBuilder};
-    use ferrofin_model::data::BaseItemKind;
+    use ferrofin_model::data::{BaseItemKind, MediaType};
     use ferrofin_model::dto::SortOrder;
     use ferrofin_model::live_tv::ItemSortBy;
     use ferrofin_traits::options::InternalItemsQuery;
@@ -5602,6 +5638,115 @@ mod tests {
         found.sort_unstable();
         assert_eq!(found, seeks, "{plan:#?}");
         assert!(!plan.iter().any(|d| d.starts_with("SCAN bi")), "{plan:#?}");
+    }
+
+    /// jellyfin-web's video search names a media type and no kind
+    /// (`mediaTypes=Video&excludeItemTypes=Movie,Episode,TvChannel`). Its statement
+    /// seeks the kinds a video can be, less the excluded ones, where the media type
+    /// alone walked every movie and episode to drop each on its kind (gl-2359).
+    /// Everywhere, the library scope exempts the by-name kinds, so the plan reads the
+    /// sought kinds' rows, which are few, and tests the scope on each; inside a
+    /// library it seeks that library too. A media type no fixed kinds store keeps
+    /// its own seek.
+    #[rstest::rstest]
+    #[case::videos(
+        MediaType::Video,
+        None,
+        "IX_BaseItems_Type_TopParentId_StartDate (Type=?)"
+    )]
+    #[case::videos_inside_a_library(
+        MediaType::Video,
+        Some(0x8691),
+        "IX_BaseItems_Type_TopParentId_StartDate (Type=? AND TopParentId=?)"
+    )]
+    #[case::unknown(
+        MediaType::Unknown,
+        None,
+        "IX_BaseItems_MediaType_TopParentId_IsVirtualItem_PresentationUniqueKey (MediaType=?)"
+    )]
+    #[tokio::test]
+    async fn a_media_type_search_provider_statement_seeks_the_kinds_that_store_it(
+        #[case] media: MediaType,
+        #[case] parent: Option<u128>,
+        #[case] index: &str,
+    ) {
+        let id = uuid::Uuid::from_u128;
+        let exclude_item_types = vec![
+            BaseItemKind::Movie,
+            BaseItemKind::Episode,
+            BaseItemKind::TvChannel,
+        ];
+        let access = InternalItemsQuery {
+            exclude_item_types: exclude_item_types.clone(),
+            include_items_by_name: Some(parent.is_none()),
+            top_parent_ids: vec![id(0x8691), id(0x8692)],
+            ..InternalItemsQuery::default()
+        };
+        let query = ferrofin_traits::library::SearchProviderQuery {
+            search_term: "crimson".to_owned(),
+            exclude_item_types,
+            media_types: vec![media],
+            parent_id: parent.map(id),
+            ..Default::default()
+        };
+        let plan = provider_plan(&query, &access).await;
+        let reads: Vec<&String> = plan.iter().filter(|d| d.contains(" bi ")).collect();
+        assert_eq!(
+            reads,
+            [&format!("SEARCH bi USING INDEX {index}")],
+            "{plan:#?}"
+        );
+        assert_eq!(
+            plan.iter().filter(|d| *d == "MATERIALIZE matched").count(),
+            1,
+            "{plan:#?}"
+        );
+        assert!(!plan.iter().any(|d| d.starts_with("SCAN p")), "{plan:#?}");
+    }
+
+    /// The stored names a media-type search seeks: each kind once however many of
+    /// the media types it stores, less the excluded ones (a `TvChannel` by the name
+    /// it shares with `LiveTvChannel`), and none at all when every kind is excluded.
+    /// Included kinds, no media type, or one no fixed kinds store leave the search
+    /// to its other terms.
+    #[rstest::rstest]
+    #[case::videos_and_audio(
+        &[MediaType::Video, MediaType::Audio],
+        &[],
+        &[BaseItemKind::Movie, BaseItemKind::Episode, BaseItemKind::TvChannel],
+        Some(&[
+            BaseItemKind::Audio, BaseItemKind::AudioBook, BaseItemKind::MusicVideo,
+            BaseItemKind::Playlist, BaseItemKind::Trailer, BaseItemKind::Video,
+        ][..])
+    )]
+    #[case::photos(&[MediaType::Photo], &[], &[], Some(&[BaseItemKind::Photo, BaseItemKind::Playlist][..]))]
+    #[case::books(&[MediaType::Book], &[], &[], Some(&[BaseItemKind::Book, BaseItemKind::Playlist][..]))]
+    #[case::every_kind_excluded(
+        &[MediaType::Photo],
+        &[],
+        &[BaseItemKind::Photo, BaseItemKind::Playlist],
+        Some(&[][..])
+    )]
+    #[case::beside_unknown(&[MediaType::Video, MediaType::Unknown], &[], &[], None)]
+    #[case::kinds_included(&[MediaType::Video], &[BaseItemKind::Movie], &[], None)]
+    #[case::no_media_type(&[], &[], &[BaseItemKind::Movie], None)]
+    fn a_media_type_search_seeks_each_storing_kind_once(
+        #[case] media_types: &[MediaType],
+        #[case] include_item_types: &[BaseItemKind],
+        #[case] exclude_item_types: &[BaseItemKind],
+        #[case] expected: Option<&[BaseItemKind]>,
+    ) {
+        let query = ferrofin_traits::library::SearchProviderQuery {
+            media_types: media_types.to_vec(),
+            include_item_types: include_item_types.to_vec(),
+            exclude_item_types: exclude_item_types.to_vec(),
+            ..Default::default()
+        };
+        let mut expected = expected.map(super::stored_type_names);
+        if let Some(names) = &mut expected {
+            names.sort_unstable();
+        }
+        assert_eq!(super::media_search_type_names(&query), expected);
     }
 
     mod postgres {

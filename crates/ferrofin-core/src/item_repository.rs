@@ -15638,6 +15638,111 @@ mod tests {
         }
     }
 
+    /// A search that names a media type and no kind (jellyfin-web's video search)
+    /// finds every kind that stores it, a playlist included, and none of the
+    /// excluded kinds: its statement seeks those kinds (gl-2359). `TvChannel` and
+    /// `LiveTvChannel` are one stored type.
+    #[tokio::test]
+    async fn a_media_type_search_finds_every_kind_that_stores_it() {
+        use ferrofin_model::data::MediaType;
+        let db = test_db().await;
+        let id = Uuid::from_u128;
+        let slot = VisibilitySlot::default();
+        let evaluated = Arc::new(repo(&db).with_visibility(Arc::clone(&slot)));
+        let visibility = Arc::new(ItemVisibility::new(
+            db.clone(),
+            evaluated.clone(),
+            Arc::new(crate::localization_manager::LocalizationManager::new("US")),
+            "/server/data".to_owned(),
+        ));
+        slot.set(Arc::downgrade(&visibility)).unwrap();
+        let user = seed_user_with_defaults(&db, id(0xD200)).await;
+        let library = id(0xD201);
+        seed_named_item(&db, library, BaseItemKind::CollectionFolder, "Library").await;
+        for (n, kind, media, name) in [
+            (0xD211, BaseItemKind::Video, "Video", "Crimson Home"),
+            (0xD212, BaseItemKind::MusicVideo, "Video", "Crimson Clip"),
+            (0xD213, BaseItemKind::Trailer, "Video", "Crimson Trailer"),
+            (0xD214, BaseItemKind::Playlist, "Video", "Crimson List"),
+            (0xD215, BaseItemKind::Movie, "Video", "Crimson Movie"),
+            (0xD216, BaseItemKind::Episode, "Video", "Crimson Episode"),
+            (
+                0xD217,
+                BaseItemKind::LiveTvChannel,
+                "Video",
+                "Crimson Channel",
+            ),
+            (0xD218, BaseItemKind::Audio, "Audio", "Crimson Song"),
+            (0xD219, BaseItemKind::Playlist, "Audio", "Crimson Mix"),
+            (0xD21A, BaseItemKind::Folder, "Unknown", "Crimson Folder"),
+        ] {
+            seed_top_parented_item(&db, id(n), kind, name, library).await;
+            let mut row = crate::test_support::fetch_item(&db, id(n)).await;
+            row.media_type = Some(media.to_owned());
+            if kind == BaseItemKind::Playlist {
+                row.path = Some(format!("/server/data/playlists/{name}"));
+                row.data = Some(serde_json::json!({ "OwnerUserId": id(0xD200) }).to_string());
+            }
+            crate::test_support::save_item(&db, &row).await;
+        }
+        let found = async |media: MediaType, excluded: &[BaseItemKind]| {
+            let candidates = evaluated
+                .search_provider_candidates(
+                    &ferrofin_traits::library::SearchProviderQuery {
+                        search_term: "crimson".to_owned(),
+                        media_types: vec![media],
+                        exclude_item_types: excluded.to_vec(),
+                        ..Default::default()
+                    },
+                    Some(&user),
+                )
+                .await
+                .expect("candidates")
+                .results;
+            let mut names = Vec::new();
+            for candidate in candidates {
+                let row = crate::test_support::fetch_item(&db, candidate.item_id).await;
+                names.push(row.name.unwrap_or_default());
+            }
+            names.sort_unstable();
+            names
+        };
+        let web = [
+            BaseItemKind::Movie,
+            BaseItemKind::Episode,
+            BaseItemKind::TvChannel,
+        ];
+        assert_eq!(
+            found(MediaType::Video, &web).await,
+            [
+                "Crimson Clip",
+                "Crimson Home",
+                "Crimson List",
+                "Crimson Trailer"
+            ]
+        );
+        assert_eq!(
+            found(MediaType::Video, &[]).await,
+            [
+                "Crimson Channel",
+                "Crimson Clip",
+                "Crimson Episode",
+                "Crimson Home",
+                "Crimson List",
+                "Crimson Movie",
+                "Crimson Trailer"
+            ]
+        );
+        assert_eq!(
+            found(MediaType::Audio, &[]).await,
+            ["Crimson Mix", "Crimson Song"]
+        );
+        assert_eq!(found(MediaType::Unknown, &web).await, ["Crimson Folder"]);
+        // Every kind that stores audio excluded: the statement names no kind at all.
+        let audio = crate::kinds::kinds_storing_media_type(MediaType::Audio).unwrap_or_default();
+        assert_eq!(found(MediaType::Audio, audio).await, Vec::<String>::new());
+    }
+
     /// A provider search inside a library reads that library's rows alone: its
     /// scope is the parent's own top parents, as a browse of it. A parent that is
     /// none of the user's libraries leaves their whole scope to the parent filter,
