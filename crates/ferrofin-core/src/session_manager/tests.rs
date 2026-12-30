@@ -4653,45 +4653,61 @@ async fn playing_session(
     (session_id, item_id, user_id)
 }
 
+/// `at` rounded up to the next millisecond: the rows hold millisecond
+/// instants, so an exact boundary from `Utc::now()` must not fall below it.
+fn millisecond_ceiling(at: DateTime<Utc>) -> DateTime<Utc> {
+    DateTime::from_timestamp_millis(at.timestamp_millis() + 1).unwrap_or(at)
+}
+
 /// Moves a session's last playback check-in back to `at`.
 async fn checked_in_at(mgr: &FerrofinSessionManager, session_id: &str, at: DateTime<Utc>) {
-    let mut sessions = mgr.sessions.lock().await;
-    let session = sessions
-        .values_mut()
-        .find(|s| s.id == session_id)
-        .expect("session");
-    session.last_playback_check_in = at;
+    let at = millisecond_ceiling(at);
+    mgr.with_sessions_mut(None, |sessions| {
+        let session = sessions
+            .values_mut()
+            .find(|s| s.id == session_id)
+            .expect("session");
+        session.last_playback_check_in = at;
+    })
+    .await;
 }
 
 /// Moves a session's `LastActivityDate` back to `at`.
 async fn active_at(mgr: &FerrofinSessionManager, session_id: &str, at: DateTime<Utc>) {
-    let mut sessions = mgr.sessions.lock().await;
-    let session = sessions
-        .values_mut()
-        .find(|s| s.id == session_id)
-        .expect("session");
-    session.last_activity_date = at;
+    let at = millisecond_ceiling(at);
+    mgr.with_sessions_mut(None, |sessions| {
+        let session = sessions
+            .values_mut()
+            .find(|s| s.id == session_id)
+            .expect("session");
+        session.last_activity_date = at;
+    })
+    .await;
 }
 
 /// When the session last did something (`LastActivityDate`).
 async fn activity_of(mgr: &FerrofinSessionManager, session_id: &str) -> DateTime<Utc> {
-    mgr.sessions
-        .lock()
-        .await
-        .values()
-        .find(|s| s.id == session_id)
-        .expect("session")
-        .last_activity_date
+    mgr.with_sessions(|sessions| {
+        sessions
+            .values()
+            .find(|s| s.id == session_id)
+            .expect("session")
+            .last_activity_date
+    })
+    .await
 }
 
 /// Moves the start of a session's pause back to `at`.
 async fn paused_since(mgr: &FerrofinSessionManager, session_id: &str, at: DateTime<Utc>) {
-    let mut sessions = mgr.sessions.lock().await;
-    let session = sessions
-        .values_mut()
-        .find(|s| s.id == session_id)
-        .expect("session");
-    session.last_paused_date = Some(at);
+    let at = millisecond_ceiling(at);
+    mgr.with_sessions_mut(None, |sessions| {
+        let session = sessions
+            .values_mut()
+            .find(|s| s.id == session_id)
+            .expect("session");
+        session.last_paused_date = Some(at);
+    })
+    .await;
 }
 
 /// `IdlePlaybackTests.CheckForIdlePlayback_StopsAtLastClientReportedPosition`:
@@ -5291,5 +5307,6 @@ mod playback_events;
 /// A playing session's position between its client's reports.
 mod automatic_progress;
 
+mod durable;
 /// The session DTO members that do not follow the playback state.
 mod session_dto;

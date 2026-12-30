@@ -11,6 +11,7 @@
 
 pub mod art;
 pub mod cluster;
+pub mod cluster_sessions;
 pub mod copy;
 pub mod database;
 pub mod dialect;

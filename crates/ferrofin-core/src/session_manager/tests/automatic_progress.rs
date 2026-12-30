@@ -121,35 +121,72 @@ impl Fixture {
 #[tokio::test]
 async fn the_loop_advances_the_position_each_second_until_the_stop() {
     let f = Fixture::playing(Some(100 * SECOND), true).await;
-    // From here on the clock jumps whenever every task waits, so the reports
-    // name an item the library does not have: they wait for no database.
-    tokio::time::pause();
+    let sqlite = ferrofin_db::test_support::is_sqlite(&f.db);
+    if sqlite {
+        // On SQLite the loop does no database I/O, so paused time drives it
+        // deterministically: the clock jumps whenever every task waits.
+        tokio::time::pause();
+    }
     let running = tokio::spawn(Arc::clone(&f.mgr).run_automatic_progress());
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    assert_eq!(f.positions().await.0, Some(100 * SECOND), "paused");
-
     let report = PlaybackProgressInfo {
         item_id: Uuid::nil(),
         item: Some(BaseItemDto::default()),
         ..f.report(Some(200 * SECOND))
     };
-    f.mgr.on_playback_progress(&report, false).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(900)).await;
-    assert_eq!(f.positions().await.0, Some(200 * SECOND));
-    tokio::time::sleep(Duration::from_millis(2_300)).await;
-    assert_eq!(
-        f.positions().await,
-        (Some(203 * SECOND), Some(200 * SECOND)),
-        "the estimate moved, the reported position did not"
-    );
+    if sqlite {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(f.positions().await.0, Some(100 * SECOND), "paused");
+
+        f.mgr.on_playback_progress(&report, false).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert_eq!(f.positions().await.0, Some(200 * SECOND));
+        tokio::time::sleep(Duration::from_millis(2_300)).await;
+        assert_eq!(
+            f.positions().await,
+            (Some(203 * SECOND), Some(200 * SECOND)),
+            "the estimate moved, the reported position did not"
+        );
+    } else {
+        // On PostgreSQL the loop writes its estimate to the session row, so
+        // paused time would jump over its database awaits. Drive it in real
+        // time and poll for each state with a bounded timeout.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(f.positions().await.0, Some(100 * SECOND), "paused");
+
+        f.mgr.on_playback_progress(&report, false).await.unwrap();
+        let advanced = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let (estimate, reported) = f.positions().await;
+                if estimate.is_some_and(|ticks| ticks >= 202 * SECOND) {
+                    return (estimate, reported);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the estimate advances past the reported position");
+        assert_eq!(
+            advanced.1,
+            Some(200 * SECOND),
+            "the reported position did not move"
+        );
+    }
 
     let stop = PlaybackStopInfo {
         session_id: Some(f.session_id.clone()),
         ..PlaybackStopInfo::default()
     };
     f.mgr.on_playback_stopped(&stop).await.unwrap();
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    assert_eq!(f.positions().await.0, None);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if f.positions().await.0.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the estimate stops after the stop report");
     running.abort();
 }
 

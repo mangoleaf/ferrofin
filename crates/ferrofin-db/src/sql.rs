@@ -378,13 +378,14 @@ impl Pool {
     /// Begins a write transaction that is serialised by the row locks it takes
     /// instead of the database-wide writer lock of [`Pool::begin_write`].
     ///
-    /// Only [`Database::begin_key_write`](crate::Database::begin_key_write) uses
-    /// it, on the dedicated configuration pool: it locks its
-    /// `FerrofinConfigVersions` row and touches nothing a general write could
-    /// tear. On PostgreSQL it is an explicit `READ COMMITTED` transaction, so a
-    /// writer waiting on a row lock sees the version the other pod committed; on
-    /// SQLite it is [`Pool::begin_write`], since the single writer connection
-    /// already serialises every write.
+    /// [`Database::begin_key_write`](crate::Database::begin_key_write) uses it
+    /// on the dedicated configuration pool, and
+    /// [`Database::begin_row_write`](crate::Database::begin_row_write) on the
+    /// writer pool for row-locked session writes. On PostgreSQL it is an
+    /// explicit `READ COMMITTED` transaction serialised by the row locks the
+    /// statements take, so a writer waiting on a row lock sees the version the
+    /// other pod committed; on SQLite it is [`Pool::begin_write`], since the
+    /// single writer connection already serialises every write.
     pub(crate) async fn begin_row_locked(&self) -> Result<Tx<'static>, Error> {
         let _counted = request_time::count(true);
         match self {
@@ -393,10 +394,9 @@ impl Pool {
                 .await
                 .map(Conn::SqliteTx)
                 .map(Tx),
-            Self::Postgres(pool) => postgres::begin_row_locked(pool).await.map(Tx::on_postgres),
-            Self::PostgresWriter(_) => Err(Error::Protocol(
-                "the row-locked configuration write uses its dedicated pool".to_owned(),
-            )),
+            Self::Postgres(pool) | Self::PostgresWriter(pool) => {
+                postgres::begin_row_locked(pool).await.map(Tx::on_postgres)
+            }
         }
     }
 

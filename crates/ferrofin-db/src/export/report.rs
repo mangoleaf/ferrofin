@@ -7,7 +7,7 @@
 
 /// What each Ferrofin table holds and where Jellyfin keeps the same, if
 /// anywhere, by name.
-const TABLE_NOTES: [(&str, &str); 32] = [
+const TABLE_NOTES: [(&str, &str); 34] = [
     (
         "FerrofinAdoption",
         "which Jellyfin release Ferrofin adopted the database from; nothing Jellyfin needs",
@@ -69,6 +69,10 @@ const TABLE_NOTES: [(&str, &str); 32] = [
         "the detected Intro Skipper segments a user deleted, which kept analysis from finding them again; Jellyfin's Intro Skipper plugin can detect them again",
     ),
     (
+        "FerrofinLiveStreamSessions",
+        "which Ferrofin sessions consume each open live stream (the HA live-stream viewer pairing); Jellyfin keeps no cross-replica pairing",
+    ),
+    (
         "FerrofinLiveTvChannels",
         "Ferrofin's own copy of the Live TV channels; the channel items Jellyfin reads, which hold the users' favourites, are kept, and Jellyfin's guide refresh rebuilds the rest from the tuners",
     ),
@@ -119,6 +123,10 @@ const TABLE_NOTES: [(&str, &str); 32] = [
     (
         "FerrofinPluginOfferedItems",
         "the items each WASM plugin's media analysis was offered; WASM plugins do not run on Jellyfin",
+    ),
+    (
+        "FerrofinSessions",
+        "the HA cluster's live client sessions (the session pool a second Ferrofin replica reads); Jellyfin keeps its sessions in memory",
     ),
     (
         "FerrofinStaleContainerFiles",

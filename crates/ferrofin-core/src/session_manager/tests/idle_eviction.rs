@@ -170,15 +170,18 @@ async fn a_session_active_again_during_the_sweep_is_kept() {
     let tick = last_request + WINDOW + TimeDelta::seconds(1);
     // Whichever ends first makes the other active again, as a request landing
     // while its `SessionEnded` is consumed would.
-    let pool = Arc::clone(&mgr.sessions);
+    let callback_manager = Arc::clone(&mgr);
     events.subscribe(
         "SessionEnded",
         Arc::new(move |_: &str| {
-            let pool = Arc::clone(&pool);
+            let mgr = Arc::clone(&callback_manager);
             Box::pin(async move {
-                for session in pool.lock().await.values_mut() {
-                    session.last_activity_date = tick;
-                }
+                mgr.with_sessions_mut(None, |sessions| {
+                    for session in sessions.values_mut() {
+                        session.last_activity_date = tick;
+                    }
+                })
+                .await;
                 Ok::<(), ServiceError>(())
             }) as EventFuture
         }),

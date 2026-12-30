@@ -1449,6 +1449,22 @@ impl Database {
         ))
     }
 
+    /// Begins a `READ COMMITTED` write transaction serialised by the row locks
+    /// its statements take, instead of the database-wide writer lock.
+    ///
+    /// For the HA session writes (`FerrofinSessions`,
+    /// `FerrofinLiveStreamSessions`): the per-user admission lock and the
+    /// optimistic `RowVersion` updates are the concurrency control, so two pods
+    /// can write different sessions at once. On SQLite it is [`Pool::begin_write`],
+    /// since the single writer connection already serialises every write.
+    ///
+    /// # Errors
+    /// Returns [`DbError::Sqlx`] when no connection can be had or the
+    /// transaction cannot begin.
+    pub async fn begin_row_write(&self) -> Result<sql::Tx<'static>> {
+        Ok(self.writer().begin_row_locked().await?)
+    }
+
     /// Begins a read that never sees a number before the rows of the transaction
     /// that took it: for what the database counts itself (`sqlite_sequence`, a
     /// sequence).
