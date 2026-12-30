@@ -296,6 +296,8 @@ creates what the SQLite chain up to `0064` leaves. From there on:
   - the index on an item's path is an SP-GiST index, which has no order: a btree takes no path
     of more than about 2,700 bytes;
   - a table whose rows are read in `rowid` order gets a `"FerrofinSeq"` column;
+  - an index that only PostgreSQL needs exists there alone, and the SQLite file of its migration
+    says why SQLite needs none (`"FerrofinIX_BaseItems_SeriesKeys"`);
   - a value that SQLite computes with a Rust function while it reads is stored in a column of its
     own, which every writer fills: `"CleanTitle"` and `"CleanGenres"` of the guide
     (`src/live_tv_clean.rs`);

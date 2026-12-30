@@ -1,0 +1,23 @@
+-- 0066: add FerrofinIX_BaseItems_SeriesKeys, the type, series key and library of every item that has a series key, by id.
+--
+-- Next Up starts from the series a user has played since a date (`next_up_series_keys_sql`):
+-- their UserData rows joined to the episodes of their libraries by item id. PostgreSQL picks the
+-- way to join by the user: for a short history it looks up the item of each row, for a long one
+-- it reads every episode. Both read rows of BaseItems, which have more than seventy columns, for
+-- three of them. This index holds those three by id, so the lookup of an item and the read of
+-- every episode each come from it alone, wherever a vacuum has marked the pages of BaseItems
+-- all-visible. It is in id order, as a user's UserData rows are in their index, so the two can
+-- also be merged without a sort. The PostgreSQL tests of `next_up_service.rs` hold both plans.
+-- A TV library sorted by date played makes the same join (`push_series_date_played`), so the
+-- index can serve it too.
+--
+-- By id, not by type and library: an index led by those makes reading every episode look so
+-- cheap that PostgreSQL does it for a user with 50 played items, where 50 lookups are faster.
+--
+-- Partial: only the items of a series, its seasons and episodes, have a series key, so the index
+-- holds no other item and is written only when one of those is saved. And only a statement that
+-- asks for a series key can read it, so no other read of an item by id is drawn to it.
+--
+-- Purely additive. The build holds a lock that lets BaseItems be read but not written while it
+-- reads the table once.
+CREATE INDEX "FerrofinIX_BaseItems_SeriesKeys" ON "BaseItems" ("Id" NULLS FIRST) INCLUDE ("Type", "SeriesPresentationUniqueKey", "TopParentId") WHERE "SeriesPresentationUniqueKey" IS NOT NULL;

@@ -31,6 +31,9 @@ const ORDERED_BY_FERROFIN_SEQ: [&str; 7] = [
 /// The one index on it, for the page read that joins back on `rowid`.
 const FERROFIN_SEQ_INDEX: &str = "FerrofinIX_BaseItems_Seq";
 
+/// An index SQLite has no counterpart of: its migration says what it is for.
+const SERIES_KEYS_INDEX: &str = "FerrofinIX_BaseItems_SeriesKeys";
+
 /// The one index that is no btree. It takes a text of any length, and has no order.
 const PATH_INDEX: &str = "IX_BaseItems_Path";
 
@@ -369,6 +372,13 @@ fn without_postgres_own(mut postgres: Schema) -> Schema {
             );
         }
     }
+    let items = postgres.get_mut("BaseItems").expect("items");
+    let series_keys = items.indexes.remove(SERIES_KEYS_INDEX);
+    let filter = "\"SeriesPresentationUniqueKey\" IS NOT NULL".to_owned();
+    assert_eq!(
+        series_keys,
+        Some((false, vec!["\"Id\"".to_owned()], Some(filter)))
+    );
     let programs = postgres
         .get_mut("FerrofinLiveTvPrograms")
         .expect("programs");

@@ -5,6 +5,10 @@
 //! calls per file under `src/`, and `next_up_service.rs` is already at its
 //! ceiling. Ceilings only ratchet down, so a plan test that issues its own
 //! `EXPLAIN` belongs outside `src/`.
+//!
+//! These are SQLite's plans. PostgreSQL's plan of the series-keys statement
+//! is pinned in `next_up_service`'s own `tests::postgres`, which builds the
+//! statement with a user's binds.
 
 use ferrofin_core::next_up_service::{
     next_up_episodes_by_id_sql, next_up_last_watched_sql, next_up_projection_sql,

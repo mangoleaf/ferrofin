@@ -1775,6 +1775,18 @@ fn series_keys_query(
 ///   does, and that row holds the maximum.
 /// - `key ASC` orders series played at the same instant (marked played
 ///   together) as the walk by series key ordered them.
+/// - PostgreSQL has neither pin: its text is a plain `JOIN` without the `+`.
+///   Outside a box set its planner picks the join for the user the
+///   statement is planned for (`series_keys_query`): the item of each row
+///   for a short history, as above, every episode of the libraries for a
+///   long one. Both read three columns of rows that have more than seventy,
+///   so the index `FerrofinIX_BaseItems_SeriesKeys` holds those three by
+///   id, and the planner reads it in place of the rows once a vacuum has
+///   marked their pages all-visible. From the rows, the long history's join
+///   took 3.1 ms of a 6.9 ms request (gl-2361). The pin was tried on
+///   PostgreSQL too (`CROSS JOIN LATERAL`, the statement alone): no faster
+///   for a history of 4,096 dated rows, and for one of 12,096 it took
+///   10.1 ms where the statement without it takes 3.4.
 #[must_use]
 pub fn next_up_series_keys_sql(parents: usize, descendants: bool, limited: bool) -> String {
     let mut sql = String::from(
@@ -4201,7 +4213,7 @@ mod tests {
     }
 
     mod postgres {
-        use ferrofin_db::test_support::postgres::{TestServer, runs_with_kept_plan};
+        use ferrofin_db::test_support::postgres::{TestServer, plan, runs_with_kept_plan};
 
         use super::*;
 
@@ -4276,6 +4288,71 @@ mod tests {
                     .build()
             };
             assert_eq!(runs_with_kept_plan(db.pool(), keys).await, (0, 3));
+        }
+
+        #[tokio::test]
+        async fn the_items_of_a_long_and_a_short_history_come_from_the_series_key_index() {
+            let Some(server) = TestServer::from_env() else {
+                return;
+            };
+            let database = server.migrated().await;
+            // 4,000 episodes of 100 series, as in the test above, beside 8,000 tracks. Each row
+            // is padded with 800 bytes, to about the width of an item of the bench library (950
+            // bytes), so that reading the table costs what it does there. One user has played
+            // every episode, the other twenty of them.
+            //
+            // The last statement tells the planner that every page of the items is all-visible,
+            // as after a vacuum: only then does it read an index without the table. It is
+            // written to `pg_class`, where the planner reads it: a `VACUUM` cannot run in a
+            // fill of several statements, and what one counts depends on what else runs in the
+            // database. Autovacuum is kept off the table so that it does not count again.
+            let fill = r#"
+                SET session_replication_role = replica;
+                ALTER TABLE "BaseItems" SET (autovacuum_enabled = off);
+                INSERT INTO "BaseItems" ("Id", "Type", "SeriesPresentationUniqueKey", "TopParentId",
+                  "Data", "IsFolder", "IsInMixedFolder", "IsLocked", "IsMovie", "IsRepeat",
+                  "IsSeries", "IsVirtualItem")
+                SELECT 'episode' || n, 'Episode', 'series' || n % 100,
+                  '00000000-0000-0000-0000-000000002361', repeat('x', 800), false, false, false,
+                  false, false, false, false FROM generate_series(1, 4000) AS n
+                UNION ALL SELECT 'track' || n, 'Audio', NULL,
+                  '00000000-0000-0000-0000-000000002361', repeat('x', 800), false, false, false,
+                  false, false, false, false FROM generate_series(1, 8000) AS n;
+                INSERT INTO "UserData" ("ItemId", "UserId", "CustomDataKey", "IsFavorite",
+                  "PlayCount", "PlaybackPositionTicks", "Played", "LastPlayedDate")
+                SELECT 'episode' || n, 'long', 'key', false, 1, 0, true, '2026-01-01 00:00:00'
+                FROM generate_series(1, 4000) AS n
+                UNION ALL SELECT 'episode' || n, 'short', 'key', false, 1, 0, true,
+                  '2026-01-01 00:00:00' FROM generate_series(1, 20) AS n;
+                ANALYZE;
+                UPDATE pg_class SET relallvisible = relpages WHERE oid = '"BaseItems"'::regclass"#;
+            database.execute(fill).await;
+            let db = database.open().await;
+            let keys = |user: &str| {
+                let library = [Uuid::from_u128(0x2361)];
+                let since = DateTime::UNIX_EPOCH;
+                super::super::series_keys_query(user, "Episode", &library, None, since, None)
+                    .build()
+            };
+            let from_the_index =
+                r#"->  Index Only Scan using "FerrofinIX_BaseItems_SeriesKeys" on "BaseItems" bi"#;
+            let items = |steps: &[String]| -> Vec<String> {
+                let of_items = steps
+                    .iter()
+                    .filter(|step| step.contains(r#" on "BaseItems""#));
+                of_items.map(|step| step.trim().to_owned()).collect()
+            };
+            let by_id = r#"Index Cond: ("Id" = ud."ItemId")"#;
+
+            // The index is read through once, and no item from the table.
+            let long = plan(db.pool(), keys("long")).await;
+            assert_eq!(items(&long), [from_the_index], "{long:#?}");
+            assert!(!long.iter().any(|step| step.contains(by_id)), "{long:#?}");
+
+            // As on SQLite, the item of each of the user's rows, here from the index too.
+            let short = plan(db.pool(), keys("short")).await;
+            assert_eq!(items(&short), [from_the_index], "{short:#?}");
+            assert!(short.iter().any(|step| step.contains(by_id)), "{short:#?}");
         }
     }
 }
