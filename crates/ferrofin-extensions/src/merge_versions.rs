@@ -138,6 +138,7 @@ impl Extension for MergeVersionsExtension {
             has_image: false,
             can_uninstall: false,
             configuration_file_name: Some(CONFIGURATION_FILE_NAME.to_owned()),
+            not_supported: false,
         }
     }
 

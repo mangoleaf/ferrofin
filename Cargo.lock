@@ -1987,6 +1987,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "crc32fast",
+ "ferrofin-common",
  "ferrofin-core",
  "ferrofin-db",
  "ferrofin-health",

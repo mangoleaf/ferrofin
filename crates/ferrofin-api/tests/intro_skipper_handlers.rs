@@ -258,6 +258,7 @@ impl PluginManager for MemPlugins {
             has_image: false,
             can_uninstall: false,
             configuration_file_name: None,
+            not_supported: false,
         }))
     }
     async fn enable_plugin(&self, _id: Uuid) -> Result<(), ServiceError> {

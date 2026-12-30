@@ -16,6 +16,8 @@ use ferrofin_traits::library::LibraryManager;
 use ferrofin_traits::media_segments::MediaSegmentManager;
 use ferrofin_traits::options::InternalItemsQuery;
 use ferrofin_traits::plugins::{PluginDescriptor, PluginImage, PluginManager};
+use ferrofin_wasm::bindings::HostState;
+use ferrofin_wasm::capabilities::Collaborators;
 
 /// A one-shot loopback HTTP server: returns (url, join-handle yielding the
 /// raw request bytes). Responds with `status` and `body`.
@@ -1198,4 +1200,68 @@ pub async fn persisted_movie_library(
         persistence,
         Arc::new(ferrofin_core::FerrofinPeopleRepository::new(db.clone())),
     ))
+}
+
+/// `fixture` as a guest toolchain ships it: importing the `host` interface of
+/// the contract `version` it was built for.
+pub fn built_for(version: &str, fixture: &str) -> Vec<u8> {
+    let imports = format!(
+        "(component (import \"ferrofin:plugin/host@{version}\" \
+         (instance (export \"get-config\" (func (result string)))))"
+    );
+    wat::parse_str(fixture.replacen("(component", &imports, 1)).expect("fixture WAT must compile")
+}
+
+/// The state a plugin's store holds, with every limit wide and `collaborators`
+/// behind the capabilities.
+pub fn host_state(collaborators: Arc<std::sync::OnceLock<Collaborators>>) -> HostState {
+    HostState {
+        plugin_name: "host-impl-test".to_owned(),
+        plugin_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeff99".to_owned(),
+        config_json: r#"{"k":"v"}"#.to_owned(),
+        segment_policy_skipped: false,
+        user_data_writes: 0,
+        limits: wasmtime::StoreLimitsBuilder::new().build(),
+        memory_limit_bytes: 1024 * 1024,
+        http: Arc::new(
+            ferrofin_wasm::capabilities::GuestHttp::new(std::time::Duration::from_secs(5)).unwrap(),
+        ),
+        http_timeout: std::time::Duration::from_secs(5),
+        state_path: None,
+        state_total_cap: 8 * 1024 * 1024,
+        write_content_cap: 2 * 1024 * 1024,
+        subtitle_extract_cap: 10 * 1024 * 1024,
+        egress: std::sync::Arc::new(ferrofin_wasm::capabilities::EgressPolicy::parse(&[
+            "*".to_owned()
+        ])),
+        collaborators,
+        private_http_allowed: true, // tests hit a loopback listener
+        // Time left for the capability calls these tests make.
+        call_deadline: std::time::Instant::now() + std::time::Duration::from_secs(600),
+        wasi: HostState::empty_wasi(),
+        table: wasmtime::component::ResourceTable::new(),
+    }
+}
+
+/// Collaborators of stubs, on `handle`.
+pub fn armed(handle: tokio::runtime::Handle) -> Collaborators {
+    Collaborators {
+        lyrics: std::sync::Arc::new(StubLyrics::default()),
+        subtitles: std::sync::Arc::new(StubSubtitles::default()),
+        collections: std::sync::Arc::new(StubCollections::default()),
+
+        media_streams: std::sync::Arc::new(StubStreams),
+        extractor: std::sync::Arc::new(StubExtractor::default()),
+        analysis: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+
+        users: std::sync::Arc::new(StubUsers),
+        user_data: std::sync::Arc::new(StubUserData),
+        tv: std::sync::Arc::new(StubTv),
+        handle,
+        library: Arc::new(OneMovieLibrary {
+            seen: std::sync::Mutex::new(None),
+        }),
+        media_segments: Arc::new(RecordingSegments::default()),
+        plugins: Arc::new(EnabledStub(b"{}".to_vec())),
+    }
 }

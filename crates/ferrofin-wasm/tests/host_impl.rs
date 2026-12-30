@@ -7,40 +7,13 @@
 use std::sync::Arc;
 
 use ferrofin_wasm::bindings::host::Host as _;
-use ferrofin_wasm::bindings::{HostState, types};
+use ferrofin_wasm::bindings::types;
 use ferrofin_wasm::capabilities::Collaborators;
 
 mod common;
-use common::{EnabledStub, OneMovieLibrary, RecordingSegments, one_shot_http};
-
-fn state(collaborators: Arc<std::sync::OnceLock<Collaborators>>) -> HostState {
-    HostState {
-        plugin_name: "host-impl-test".to_owned(),
-        plugin_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeff99".to_owned(),
-        config_json: r#"{"k":"v"}"#.to_owned(),
-        segment_policy_skipped: false,
-        user_data_writes: 0,
-        limits: wasmtime::StoreLimitsBuilder::new().build(),
-        memory_limit_bytes: 1024 * 1024,
-        http: Arc::new(
-            ferrofin_wasm::capabilities::GuestHttp::new(std::time::Duration::from_secs(5)).unwrap(),
-        ),
-        http_timeout: std::time::Duration::from_secs(5),
-        state_path: None,
-        state_total_cap: 8 * 1024 * 1024,
-        write_content_cap: 2 * 1024 * 1024,
-        subtitle_extract_cap: 10 * 1024 * 1024,
-        egress: std::sync::Arc::new(ferrofin_wasm::capabilities::EgressPolicy::parse(&[
-            "*".to_owned()
-        ])),
-        collaborators,
-        private_http_allowed: true, // tests hit a loopback listener
-        // Time left for the capability calls these tests make.
-        call_deadline: std::time::Instant::now() + std::time::Duration::from_secs(600),
-        wasi: HostState::empty_wasi(),
-        table: wasmtime::component::ResourceTable::new(),
-    }
-}
+use common::{
+    EnabledStub, OneMovieLibrary, RecordingSegments, armed, host_state as state, one_shot_http,
+};
 
 #[test]
 fn log_and_get_config_work_at_every_level() {
@@ -227,29 +200,6 @@ fn http_fetch_is_denied_during_plugin_load() {
         })
         .unwrap_err();
     assert!(err.contains("not available during plugin load"), "{err}");
-}
-
-/// Collaborators of stubs, on `handle`.
-fn armed(handle: tokio::runtime::Handle) -> Collaborators {
-    Collaborators {
-        lyrics: std::sync::Arc::new(common::StubLyrics::default()),
-        subtitles: std::sync::Arc::new(common::StubSubtitles::default()),
-        collections: std::sync::Arc::new(common::StubCollections::default()),
-
-        media_streams: std::sync::Arc::new(common::StubStreams),
-        extractor: std::sync::Arc::new(common::StubExtractor::default()),
-        analysis: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-
-        users: std::sync::Arc::new(common::StubUsers),
-        user_data: std::sync::Arc::new(common::StubUserData),
-        tv: std::sync::Arc::new(common::StubTv),
-        handle,
-        library: Arc::new(OneMovieLibrary {
-            seen: std::sync::Mutex::new(None),
-        }),
-        media_segments: Arc::new(RecordingSegments::default()),
-        plugins: Arc::new(EnabledStub(b"{}".to_vec())),
-    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

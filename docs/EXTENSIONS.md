@@ -361,7 +361,9 @@ share one check of what a component says about itself (its id, name, default con
 and provider name), so an artifact is never installed only to be skipped at boot for one of
 those.
 The repository install pipeline is deliberately strict, in order: the manifest's
-`targetAbi` must equal this server's plugin ABI; the download must be **HTTPS**
+`targetAbi` must be a plugin ABI this server supports
+([Contract versions](#contract-versions); the catalog leaves out builds for any other); the
+download must be **HTTPS**
 (cleartext-to-loopback allowed only when the *configured repository* is itself loopback —
 a remote manifest can't point the server at localhost), redirects re-checked per hop; the
 size is capped while streaming (`FERROFIN_MAX_PLUGIN_DOWNLOAD_MB`, default 128 MiB); the
@@ -385,8 +387,8 @@ registered through the same plugin manager as compiled-in extensions — same da
 entry, same enable/disable toggle, same `/Plugins/{id}/Configuration` storage.
 The boot also removes the segment output (`{data_dir}/plugins/{id}.segments/`) of every
 plugin id no `*.wasm` file in that directory carries, so a plugin installed again starts
-without it. It removes none while a `*.wasm` file fails to load or the directory cannot be
-listed. A plugin taken out by moving its file away or renaming it to something other than
+without it. It removes none while a `*.wasm` file fails to load or is built for an
+unsupported contract version, or while the directory cannot be listed. A plugin taken out by moving its file away or renaming it to something other than
 `*.wasm` loses its segment output the same way and has to analyse the library again.
 
 An uninstall that cannot delete the plugin's file (a read-only `{data_dir}/plugins/`, say)
@@ -804,10 +806,42 @@ implements every export, and CI compiles it from source on every run so the cont
 cannot drift silently. It is a test fixture, not a starting point. `.wasm` artifacts are
 never committed to this repo.
 
-**Contract stability:** the world is `0.x` and explicitly unstable until a few real
-third-party plugins exist; after that it freezes like the OpenAPI contract (additive
-evolution only). The capability list above is what has shipped; proposals for new
-host capabilities are issues on this repository and land as additive WIT changes.
+### Contract versions
+
+A plugin is built against one version of the `ferrofin:plugin` contract, and Ferrofin runs
+plugins of several versions side by side. This server supports **0.6.0** and **0.5.0**.
+
+- **The support rule:** the newest version and the two before it. Each stays supported for at
+  least two feature releases, however fast newer ones follow; only a security problem that
+  cannot be fixed inside a version ends it sooner.
+- **What gets a new version:** a change that would stop built plugins from loading (a changed
+  type or function, a new required export). A new host function, or a new export a plugin may
+  leave out, does not: it is added to the newest version. A plugin that uses one needs a
+  Ferrofin release that has it. Older versions gain nothing more.
+- **Nothing in a released version changes or goes away.** Each is kept as last released at
+  `crates/ferrofin-wasm/wit/<version>/ferrofin-plugin.wit`; `wit/ferrofin-plugin.wit` is the
+  newest. 0.6.0 may still change until the first release that ships it.
+- **An older version grants nothing extra.** Its plugins run through a layer that only converts
+  types, so every check, limit and permission is the same code for every version.
+
+A WASM plugin's description, on its page in the dashboard, ends with its contract version. A
+plugin built for a version this server does not support is listed with the status `NotSupported`
+and what it needs (a plugin update, or a newer Ferrofin), and none of its code runs. It is listed
+under its file name, because its own name is inside the code, and it has no settings page. It can be
+uninstalled like any other plugin. *Update Plugins* replaces one that was installed from a
+repository with the newest build this server runs, which after going back to an older Ferrofin can
+be an older one; a file you copied in by hand is yours to replace.
+
+**Publishing for two versions.** List both builds in the repository manifest, each with its
+own `targetAbi`. The catalog, an install and *Update Plugins* take the newest version the server
+can run. Give the two builds **different version numbers**, the build for the newer contract the
+higher one (`1.4.1` for 0.6.0 and `1.4.0` for 0.5.0, say): under one number they are two sets of
+bytes for a version that may already be installed, which the installer refuses. Ferrofin
+releases that know only 0.5.0 list both builds and refuse the newer one, so there the older
+version has to be picked by hand on the plugin's page; their *Update Plugins* task picks it by
+itself.
+
+Proposals for new host capabilities are issues on this repository.
 
 ## Non-goals for the WASM tier
 
@@ -829,7 +863,7 @@ host capabilities are issues on this repository and land as additive WIT changes
 The **Update Plugins** scheduled task (`PluginUpdates`, Application category — startup
 plus every 24 h, as upstream) keeps runtime-installed WASM plugins current: for each
 installed, **enabled** plugin it asks the configured repositories for a newer version
-targeting this server's plugin ABI and installs it through the same path as
+targeting a plugin ABI this server supports and installs it through the same path as
 `POST /Packages/Installed/{name}` (HTTPS-only, size-capped download → checksum → component
 validation → identity check → staged, restart-required). Compiled-in extensions are never
 touched — they ship with the server, and the installer refuses their ids.

@@ -23,7 +23,10 @@
 
 pub mod bindings;
 pub mod capabilities;
+pub mod contract;
 pub mod runtime;
+
+pub use contract::{PLUGIN_ABI, SUPPORTED_ABIS};
 
 /// The hand-written canonical-ABI component implementing the [`PLUGIN_ABI`]
 /// world, as WAT text — the shared test fixture for
@@ -40,7 +43,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use async_trait::async_trait;
 use tracing::{error, info, warn};
 use uuid::Uuid;
-use wasmtime::component::{Component, Linker};
+use wasmtime::component::{Component, HasSelf, Linker};
 use wasmtime::{Config as WasmConfig, Engine};
 
 use ferrofin_traits::error::ServiceError;
@@ -51,6 +54,7 @@ use ferrofin_traits::plugins::{
 use ferrofin_traits::tasks::{ScanCancel, ScheduledTask, TaskProgress};
 
 use crate::bindings::HostState;
+use crate::contract::{Guest, GuestPre, Refused, abi_version, unsupported_reason};
 use crate::runtime::{EPOCH_TICK, InstanceSpec, RuntimeHandle};
 
 /// The domain events forwarded to every enabled plugin's `on-event` export —
@@ -295,6 +299,9 @@ impl WasmSettings {
 pub struct LoadedPlugin {
     /// The `/Plugins` descriptor built from the guest's `descriptor` export.
     pub descriptor: PluginDescriptor,
+    /// The contract version the plugin was built for, one of
+    /// [`SUPPORTED_ABIS`].
+    pub abi: &'static str,
     /// The guest's `default-config` JSON (validated as JSON at load).
     pub default_config: Vec<u8>,
     /// The guest's advertised tasks.
@@ -388,6 +395,9 @@ impl LoadedPlugin {
 /// The loaded plugin set plus the shared engine machinery.
 pub struct WasmPluginHost {
     plugins: Vec<Arc<LoadedPlugin>>,
+    /// The files built for a contract version this build does not speak:
+    /// listed, never started.
+    unsupported: Vec<RegisteredPlugin>,
     /// One cell shared by every plugin's `HostState` (and every rebuild):
     /// filling it arms `query-items`/`write-media-segments` host functions.
     collaborators: Arc<std::sync::OnceLock<capabilities::Collaborators>>,
@@ -406,12 +416,14 @@ impl WasmPluginHost {
     ///
     /// **Blocking** (compilation is CPU-heavy) — call via `spawn_blocking`
     /// from async contexts. A missing directory is an empty host, not an
-    /// error. A component that fails to compile, links against a different
-    /// world version, reports an invalid descriptor, or duplicates an id is
+    /// error. A component that fails to compile, does not match the contract
+    /// it names, reports an invalid descriptor, or duplicates an id is
     /// **skipped with an `error!`** — one bad file never blocks the server
-    /// or the other plugins. With no `*.wasm` file it builds nothing: no
-    /// engine, no epoch-ticker thread, no guest HTTP clients. A file in
-    /// [`WasmSettings::skipped_files`] is not loaded at all.
+    /// or the other plugins. One built for a contract version not in
+    /// [`SUPPORTED_ABIS`] is listed as not supported and never started. With
+    /// no `*.wasm` file it builds nothing: no engine, no epoch-ticker thread,
+    /// no guest HTTP clients. A file in [`WasmSettings::skipped_files`] is not
+    /// loaded at all.
     ///
     /// It also removes the segment cache (`{id}.segments/`) of every plugin
     /// not installed, unless the directory could not be listed or a file
@@ -473,15 +485,23 @@ impl WasmPluginHost {
             Arc::new(std::sync::OnceLock::new());
 
         let mut plugins: Vec<Arc<LoadedPlugin>> = Vec::new();
+        let mut unsupported: Vec<RegisteredPlugin> = Vec::new();
         // Every file's id, the refused ones' too: their caches stay.
         let mut ids: Vec<Uuid> = Vec::new();
         for path in paths {
-            let Some(mut loaded) =
-                load_one_guarded(&engine, &linker, &path, settings, &http, &collaborators)
-            else {
-                all_ids_read = false;
-                continue;
-            };
+            let mut loaded =
+                match load_one_guarded(&engine, &linker, &path, settings, &http, &collaborators) {
+                    LoadOutcome::Loaded(loaded) => *loaded,
+                    LoadOutcome::Unsupported(abi) => {
+                        unsupported.push(unsupported_plugin(&path, &abi));
+                        all_ids_read = false;
+                        continue;
+                    }
+                    LoadOutcome::Skipped => {
+                        all_ids_read = false;
+                        continue;
+                    }
+                };
             ids.push(loaded.descriptor.id);
             if settings.reserved_ids.contains(&loaded.descriptor.id) {
                 error!(
@@ -535,6 +555,7 @@ impl WasmPluginHost {
                 plugin = loaded.descriptor.name,
                 plugin_id = %loaded.descriptor.id,
                 version = loaded.descriptor.version,
+                abi = loaded.abi,
                 tasks = loaded.tasks.len(),
                 path = %path.display(),
                 "loaded wasm plugin"
@@ -547,6 +568,7 @@ impl WasmPluginHost {
 
         Ok(Self {
             plugins,
+            unsupported,
             collaborators,
             settings: settings.clone(),
             http: Some(http),
@@ -558,6 +580,7 @@ impl WasmPluginHost {
     pub fn empty() -> Self {
         Self {
             plugins: Vec::new(),
+            unsupported: Vec::new(),
             collaborators: Arc::new(std::sync::OnceLock::new()),
             settings: WasmSettings::default(),
             http: None,
@@ -645,13 +668,22 @@ impl WasmPluginHost {
 
     /// Projects every loaded plugin into a [`RegisteredPlugin`] for the
     /// shared `/Plugins` registry — the same projection
-    /// `ferrofin_extensions::registered_plugins` does for Tier 1a.
+    /// `ferrofin_extensions::registered_plugins` does for Tier 1a. Each
+    /// description ends with the contract version the plugin was built for.
+    /// The unsupported files come last, so a loaded plugin keeps its id.
     #[must_use]
     pub fn registered_plugins(&self) -> Vec<RegisteredPlugin> {
         self.plugins
             .iter()
             .map(|p| {
-                let mut registered = RegisteredPlugin::new(p.descriptor.clone(), None)
+                let mut descriptor = p.descriptor.clone();
+                let interface = format!("(plugin interface {})", abi_version(p.abi));
+                descriptor.description = if descriptor.description.is_empty() {
+                    interface
+                } else {
+                    format!("{} {interface}", descriptor.description)
+                };
+                let mut registered = RegisteredPlugin::new(descriptor, None)
                     .with_default_config(p.default_config.clone())
                     .with_artifact(p.artifact.clone());
                 for page in config_pages_for(&p.descriptor, &p.config_pages) {
@@ -659,6 +691,7 @@ impl WasmPluginHost {
                 }
                 registered
             })
+            .chain(self.unsupported.iter().cloned())
             .collect()
     }
 
@@ -916,10 +949,10 @@ struct Interrogated {
 /// Validation passes `None` and stays stateless.
 fn interrogate(
     store: &mut wasmtime::Store<HostState>,
-    instance: &bindings::Plugin,
+    guest: &Guest,
     artifact: Option<&Path>,
 ) -> Result<Interrogated, wasmtime::Error> {
-    let wire = instance.call_descriptor(&mut *store)?;
+    let wire = guest.call_descriptor(store)?;
     let id: Uuid = wire.id.parse().map_err(|_| {
         wasmtime::Error::msg(format!(
             "plugin descriptor id `{}` is not a valid UUID",
@@ -935,7 +968,7 @@ fn interrogate(
     if let Some(path) = artifact {
         store.data_mut().state_path = Some(path.with_file_name(format!("{id}.state.json")));
     }
-    let default_config = instance.call_default_config(&mut *store)?;
+    let default_config = guest.call_default_config(store)?;
     serde_json::from_str::<serde_json::Value>(&default_config).map_err(|e| {
         wasmtime::Error::msg(format!("plugin default-config is not valid JSON: {e}"))
     })?;
@@ -943,13 +976,44 @@ fn interrogate(
         id,
         wire,
         default_config,
-        tasks: instance.call_tasks(&mut *store)?,
-        config_pages: instance.call_config_pages(&mut *store)?,
-        web_transforms: instance.call_web_transforms(&mut *store)?,
-        scan_targets: instance.call_scan_targets(&mut *store)?,
-        provider_info: instance.call_provider_info(&mut *store)?,
-        declared_egress: instance.call_declared_egress(&mut *store)?,
+        tasks: guest.call_tasks(store)?,
+        config_pages: guest.call_config_pages(store)?,
+        web_transforms: guest.call_web_transforms(store)?,
+        scan_targets: guest.call_scan_targets(store)?,
+        provider_info: guest.call_provider_info(store)?,
+        declared_egress: guest.call_declared_egress(store)?,
     })
+}
+
+/// What became of one plugin file.
+enum LoadOutcome {
+    Loaded(Box<LoadedPlugin>),
+    /// Built for this contract version, which the build does not speak.
+    Unsupported(String),
+    /// Not loadable; the reason is logged.
+    Skipped,
+}
+
+/// How the plugin list shows a file built for the unsupported contract `abi`.
+/// Its name and id are inside a component that is never started, so both come
+/// from the file name, which is the id for a plugin installed from a
+/// repository. That id also lets the "Update Plugins" task replace the file.
+fn unsupported_plugin(path: &Path, abi: &str) -> RegisteredPlugin {
+    let name = path
+        .file_stem()
+        .map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
+    let descriptor = PluginDescriptor {
+        id: name
+            .parse()
+            .unwrap_or_else(|_| ferrofin_common::extensions::get_md5(&name)),
+        name,
+        version: "0.0.0.0".to_owned(),
+        description: format!("{}.", unsupported_reason(abi)),
+        enabled: true,
+        not_supported: true,
+        ..PluginDescriptor::default()
+    };
+    RegisteredPlugin::new(descriptor, None).with_artifact(path.to_path_buf())
 }
 
 /// [`load_one`] on a thread of its own under a [`runtime::CallWatch`],
@@ -967,7 +1031,7 @@ fn load_one_guarded(
     settings: &WasmSettings,
     http: &Arc<capabilities::GuestHttp>,
     collaborators: &Arc<std::sync::OnceLock<capabilities::Collaborators>>,
-) -> Option<LoadedPlugin> {
+) -> LoadOutcome {
     let watch = settings.call_watch();
     let outcome = runtime::run_watched(&watch, {
         let (engine, linker, path) = (engine.clone(), Arc::clone(linker), path.to_path_buf());
@@ -986,15 +1050,22 @@ fn load_one_guarded(
         }
     });
     match outcome {
-        Ok(Ok(loaded)) => Some(loaded),
-        Ok(Err(err)) => {
+        Ok(Ok(loaded)) => return LoadOutcome::Loaded(Box::new(loaded)),
+        Ok(Err(Refused::Unsupported(abi))) => {
+            error!(
+                path = %path.display(),
+                reason = unsupported_reason(&abi),
+                "wasm plugin not started"
+            );
+            return LoadOutcome::Unsupported(abi);
+        }
+        Ok(Err(Refused::Broken(err))) => {
             error!(
                 path = %path.display(),
                 error = format!("{err:#}"),
-                "failed to load wasm plugin (expected a ferrofin:plugin@0.5.0 \
-                 component); skipping this file"
+                supported = ?SUPPORTED_ABIS,
+                "failed to load wasm plugin; skipping this file"
             );
-            None
         }
         Err(runtime::Unwatched::Lost) => {
             error!(
@@ -1003,14 +1074,12 @@ fn load_one_guarded(
                 "wasm plugin did not finish loading within its call deadline plus the \
                  grace; skipping this file and abandoning its thread"
             );
-            None
         }
         Err(runtime::Unwatched::Panicked) => {
             error!(
                 path = %path.display(),
                 "loading this wasm plugin panicked; skipping this file"
             );
-            None
         }
         Err(runtime::Unwatched::NoThread(err)) => {
             error!(
@@ -1018,9 +1087,9 @@ fn load_one_guarded(
                 error = %err,
                 "no thread to load this wasm plugin on; skipping this file"
             );
-            None
         }
     }
+    LoadOutcome::Skipped
 }
 
 /// Compiles, instantiates and interrogates a single component file.
@@ -1032,12 +1101,13 @@ fn load_one(
     http: &Arc<capabilities::GuestHttp>,
     collaborators: &Arc<std::sync::OnceLock<capabilities::Collaborators>>,
     watch: Arc<runtime::CallWatch>,
-) -> Result<LoadedPlugin, wasmtime::Error> {
+) -> Result<LoadedPlugin, Refused> {
     let component = Component::from_file(engine, path)?;
+    let guest = GuestPre::new(engine, linker, &component)?;
+    let abi = guest.abi();
     let spec = InstanceSpec {
         engine: engine.clone(),
-        component,
-        linker: Arc::clone(linker),
+        guest,
         plugin_name: path.file_stem().map_or_else(
             || "unknown".to_owned(),
             |s| s.to_string_lossy().into_owned(),
@@ -1059,7 +1129,7 @@ fn load_one(
         subtitle_extract_cap: settings.subtitle_extract_mb as usize * 1024 * 1024,
     };
 
-    let (mut store, instance) = spec.instantiate(String::from("{}"))?;
+    let (mut store, guest) = spec.instantiate(String::from("{}"))?;
     let Interrogated {
         id,
         wire,
@@ -1070,7 +1140,7 @@ fn load_one(
         scan_targets,
         provider_info,
         declared_egress,
-    } = interrogate(&mut store, &instance, Some(path))?;
+    } = interrogate(&mut store, &guest, Some(path))?;
     let state_path = path.with_file_name(format!("{id}.state.json"));
     let egress = Arc::new(capabilities::EgressPolicy::parse(&declared_egress));
     if egress.allow_any {
@@ -1096,6 +1166,7 @@ fn load_one(
         has_image: false,
         can_uninstall: false,
         configuration_file_name: None,
+        not_supported: false,
     };
 
     // Re-tag the spec with the real identity + its private-HTTP grant, then
@@ -1117,15 +1188,11 @@ fn load_one(
     store.data_mut().egress = Arc::clone(&egress);
     let private_http_allowed = spec.private_http_allowed;
 
-    let runtime = runtime::spawn(
-        spec,
-        store,
-        instance,
-        settings.event_queue_capacity as usize,
-    );
+    let runtime = runtime::spawn(spec, store, guest, settings.event_queue_capacity as usize);
 
     Ok(LoadedPlugin {
         descriptor,
+        abi,
         default_config: default_config.into_bytes(),
         tasks,
         config_pages,
@@ -1198,12 +1265,16 @@ fn build_runtime_parts(
             .expect("spawning the wasm epoch ticker cannot fail");
     }
 
+    // Each version's interfaces have their own name, so they never collide.
     let mut linker: Linker<HostState> = Linker::new(&engine);
-    bindings::Plugin::add_to_linker::<HostState, wasmtime::component::HasSelf<HostState>>(
-        &mut linker,
-        |state| state,
-    )
-    .map_err(|e| ServiceError::backend(format!("wasm linker setup failed: {e:#}")))?;
+    bindings::Plugin::add_to_linker::<HostState, HasSelf<HostState>>(&mut linker, |state| state)
+        .and_then(|()| {
+            bindings::v0_5::Plugin::add_to_linker::<HostState, HasSelf<HostState>>(
+                &mut linker,
+                |state| state,
+            )
+        })
+        .map_err(|e| ServiceError::backend(format!("wasm linker setup failed: {e:#}")))?;
     // Locked-down WASI so std guests link (the ctx grants nothing — see
     // HostState).
     wasmtime_wasi::p2::add_to_linker_sync(&mut linker)
@@ -1370,11 +1441,6 @@ fn escape_html(text: &str) -> String {
     out
 }
 
-/// The plugin ABI this build of Ferrofin supports — the `ferrofin:plugin`
-/// world version from `wit/ferrofin-plugin.wit` (a test guards against
-/// drift). Repository manifests must declare this exact `targetAbi` at 0.x.
-pub const PLUGIN_ABI: &str = "ferrofin:plugin@0.5.0";
-
 /// The install-time artifact validator: proves a downloaded `.wasm` is a
 /// loadable `ferrofin:plugin` component and reports its self-declared id,
 /// in a throwaway store with the standard limits. The store's capability
@@ -1406,8 +1472,8 @@ impl WasmArtifactValidator {
 
 #[async_trait]
 impl ferrofin_traits::plugins::PluginArtifactValidator for WasmArtifactValidator {
-    fn supported_abi(&self) -> &str {
-        PLUGIN_ABI
+    fn supported_abis(&self) -> &[&str] {
+        &SUPPORTED_ABIS
     }
 
     async fn validate(
@@ -1473,13 +1539,21 @@ fn validate_on_this_thread(
     };
     let component = Component::new(&engine, bytes).map_err(|e| {
         ServiceError::invalid_input(format!(
-            "artifact is not a valid WebAssembly component for {PLUGIN_ABI}: {e:#}"
+            "artifact is not a valid WebAssembly component: {e:#}"
         ))
+    })?;
+    let does_not_instantiate = |e: wasmtime::Error| {
+        ServiceError::invalid_input(format!(
+            "artifact does not instantiate as a ferrofin:plugin component: {e:#}"
+        ))
+    };
+    let guest = GuestPre::new(&engine, &linker, &component).map_err(|refused| match refused {
+        Refused::Unsupported(abi) => ServiceError::invalid_input(unsupported_reason(&abi)),
+        Refused::Broken(e) => does_not_instantiate(e),
     })?;
     let spec = InstanceSpec {
         engine,
-        component,
-        linker,
+        guest,
         plugin_name: "install-validation".to_owned(),
         plugin_id: String::new(),
         memory_limit_bytes: settings.memory_limit_mb as usize * 1024 * 1024,
@@ -1496,17 +1570,15 @@ fn validate_on_this_thread(
         // all refuse during validation.
         collaborators: Arc::new(std::sync::OnceLock::new()),
     };
-    let (mut store, instance) = spec.instantiate(String::from("{}")).map_err(|e| {
-        ServiceError::invalid_input(format!(
-            "artifact does not instantiate as a {PLUGIN_ABI} plugin: {e:#}"
-        ))
-    })?;
+    let (mut store, guest) = spec
+        .instantiate(String::from("{}"))
+        .map_err(does_not_instantiate)?;
     let Interrogated {
         id,
         declared_egress,
         provider_info,
         ..
-    } = interrogate(&mut store, &instance, None).map_err(|e| {
+    } = interrogate(&mut store, &guest, None).map_err(|e| {
         ServiceError::invalid_input(format!("artifact interrogation failed: {e:#}"))
     })?;
     // Refuse an unacceptable provider name AT INSTALL, not at the
@@ -2591,6 +2663,7 @@ mod tests {
             has_image: false,
             can_uninstall: false,
             configuration_file_name: None,
+            not_supported: false,
         }
     }
 

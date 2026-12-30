@@ -867,6 +867,7 @@ impl Extension for SsoExtension {
             has_image: false,
             can_uninstall: false,
             configuration_file_name: None,
+            not_supported: false,
         }
     }
 

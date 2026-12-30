@@ -52,10 +52,10 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{Receiver, Sender};
 
 use tracing::{debug, warn};
-use wasmtime::component::{Component, Linker};
 use wasmtime::{Engine, Store, StoreLimitsBuilder};
 
-use crate::bindings::{HostState, Plugin};
+use crate::bindings::HostState;
+use crate::contract::{Guest, GuestPre};
 
 /// Consecutive guest-call failures after which a plugin is declared dead
 /// until restart. Mirrors the HLS transcode breaker's `RESTART_FAILURE_LIMIT`
@@ -321,10 +321,8 @@ impl Command {
 pub struct InstanceSpec {
     /// The shared engine (cheap to clone; one per host).
     pub engine: Engine,
-    /// The plugin's compiled component.
-    pub component: Component,
-    /// The linker with the host interface registered.
-    pub linker: Arc<Linker<HostState>>,
+    /// The plugin's compiled component, checked against its contract.
+    pub guest: GuestPre,
     /// Display name for log tagging.
     pub plugin_name: String,
     /// Stable id (canonical UUID string) for log tagging.
@@ -359,10 +357,8 @@ impl InstanceSpec {
     /// an initial config snapshot installed.
     ///
     /// # Errors
-    /// Any instantiation failure — including a component built against a
-    /// different `ferrofin:plugin` world version, which surfaces here as a
-    /// missing/mismatched import or export.
-    pub fn instantiate(&self, config_json: String) -> wasmtime::Result<(Store<HostState>, Plugin)> {
+    /// Any instantiation failure: a trap, or a limit hit.
+    pub fn instantiate(&self, config_json: String) -> wasmtime::Result<(Store<HostState>, Guest)> {
         let state = HostState {
             plugin_name: self.plugin_name.clone(),
             plugin_id: self.plugin_id.clone(),
@@ -395,8 +391,8 @@ impl InstanceSpec {
         // Instantiation itself runs guest code (start sections, allocators),
         // so it gets a deadline too. Loading's identity calls share it.
         self.arm_deadline(&mut store);
-        let plugin = Plugin::instantiate(&mut store, &self.component, &self.linker)?;
-        Ok((store, plugin))
+        let guest = self.guest.instantiate(&mut store)?;
+        Ok((store, guest))
     }
 
     /// Starts a guest call's time budget of [`timeout_ticks`](Self::timeout_ticks)
@@ -672,7 +668,7 @@ impl RuntimeHandle {
 
 /// Spawns the runtime thread for one plugin and returns its handle.
 ///
-/// `store` and `plugin` are the already-instantiated pair from loading (the
+/// `store` and `guest` are the already-instantiated pair from loading (the
 /// loader has just called `descriptor`/`default-config`/`tasks` on them), so
 /// the first command reuses the warm instance instead of paying a rebuild.
 ///
@@ -683,7 +679,7 @@ impl RuntimeHandle {
 pub fn spawn(
     spec: InstanceSpec,
     store: Store<HostState>,
-    plugin: Plugin,
+    guest: Guest,
     queue_capacity: usize,
 ) -> RuntimeHandle {
     let (sender, receiver) = tokio::sync::mpsc::channel(queue_capacity);
@@ -704,7 +700,7 @@ pub fn spawn(
         .name(format!("wasm-plugin-{}", spec.plugin_id))
         .spawn(move || {
             let mut receiver = receiver;
-            run_loop(&spec, store, plugin, &mut receiver, &dead);
+            run_loop(&spec, store, guest, &mut receiver, &dead);
         })
         .expect("spawning a wasm plugin runtime thread cannot fail");
     handle
@@ -717,11 +713,11 @@ pub fn spawn(
 fn run_loop(
     spec: &InstanceSpec,
     store: Store<HostState>,
-    plugin: Plugin,
+    guest: Guest,
     receiver: &mut Receiver<Command>,
     dead: &AtomicBool,
 ) {
-    let mut live = Some((store, plugin));
+    let mut live = Some((store, guest));
     let mut consecutive_failures: u32 = 0;
 
     loop {
@@ -765,7 +761,7 @@ fn run_loop(
             } => {
                 store.data_mut().config_json = config;
                 spec.arm_deadline(store);
-                match instance.call_run_task(&mut *store, &task_id) {
+                match instance.call_run_task(store, &task_id) {
                     // Guest-reported failure: an orderly `err(string)`, not a
                     // trap — the instance is still healthy.
                     Ok(Err(guest_err)) => {
@@ -787,7 +783,7 @@ fn run_loop(
                 config,
                 reply,
                 slot,
-            } => dispatch_request(spec, store, instance, &request, config, reply, slot),
+            } => dispatch_request(spec, store, instance, request, config, reply, slot),
             Command::RemoteImages {
                 item,
                 config,
@@ -795,7 +791,7 @@ fn run_loop(
             } => {
                 store.data_mut().config_json = config;
                 spec.arm_deadline(store);
-                match instance.call_remote_images(&mut *store, &item) {
+                match instance.call_remote_images(store, item) {
                     Ok(outcome) => {
                         let _ = reply.send(outcome);
                         false
@@ -810,7 +806,7 @@ fn run_loop(
                 item,
                 config,
                 reply,
-            } => dispatch_scan(spec, store, instance, &item, config, reply),
+            } => dispatch_scan(spec, store, instance, item, config, reply),
             Command::MetadataLookup {
                 item,
                 provider_ids,
@@ -819,7 +815,7 @@ fn run_loop(
             } => {
                 store.data_mut().config_json = config;
                 spec.arm_deadline(store);
-                match instance.call_metadata_lookup(&mut *store, &item, &provider_ids) {
+                match instance.call_metadata_lookup(store, item, &provider_ids) {
                     // An orderly guest err(string) leaves the instance healthy.
                     Ok(outcome) => {
                         let _ = reply.send(outcome);
@@ -834,7 +830,7 @@ fn run_loop(
             Command::OnEvent { name, json, config } => {
                 store.data_mut().config_json = String::from(&*config);
                 spec.arm_deadline(store);
-                match instance.call_on_event(&mut *store, &name, &json) {
+                match instance.call_on_event(store, &name, &json) {
                     Ok(()) => false,
                     Err(trap) => {
                         warn!(
@@ -906,15 +902,15 @@ fn refuse(command: Command, plugin_name: &str) {
 fn dispatch_request(
     spec: &InstanceSpec,
     store: &mut Store<HostState>,
-    instance: &Plugin,
-    request: &crate::bindings::types::PluginRequest,
+    instance: &Guest,
+    request: crate::bindings::types::PluginRequest,
     config: String,
     reply: tokio::sync::oneshot::Sender<Result<crate::bindings::types::PluginResponse, String>>,
     slot: tokio::sync::OwnedSemaphorePermit,
 ) -> bool {
     store.data_mut().config_json = config;
     spec.arm_deadline(store);
-    let outcome = instance.call_handle_request(&mut *store, request);
+    let outcome = instance.call_handle_request(store, request);
     // Free the web slot before answering, so the caller's next request never
     // finds it still taken.
     drop(slot);
@@ -936,15 +932,15 @@ fn dispatch_request(
 fn dispatch_scan(
     spec: &InstanceSpec,
     store: &mut Store<HostState>,
-    instance: &Plugin,
-    item: &crate::bindings::types::ItemSummary,
+    instance: &Guest,
+    item: crate::bindings::types::ItemSummary,
     config: String,
     reply: tokio::sync::oneshot::Sender<Result<ScanMediaOutcome, String>>,
 ) -> bool {
     store.data_mut().config_json = config;
     store.data_mut().segment_policy_skipped = false;
     spec.arm_deadline(store);
-    match instance.call_scan_media(&mut *store, item) {
+    match instance.call_scan_media(store, item) {
         Ok(outcome) => {
             let _ = reply.send(Ok(ScanMediaOutcome {
                 result: outcome,

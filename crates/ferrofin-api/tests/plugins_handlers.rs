@@ -61,6 +61,7 @@ impl RecordingPlugins {
             has_image: true,
             can_uninstall: true,
             configuration_file_name: None,
+            not_supported: false,
         }
     }
 
@@ -330,6 +331,50 @@ async fn update_configuration_takes_bodies_up_to_kestrels_default_limit() {
         .expect("resp");
     assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
     assert_eq!(fake.configs_written.lock().unwrap().len(), 1);
+}
+
+/// A file built for a plugin contract this server does not speak is listed as
+/// `NotSupported`, in the manifest too. A disable replaces that status, as
+/// upstream keeps one status per plugin.
+#[tokio::test]
+async fn an_unsupported_plugin_is_listed_as_not_supported() {
+    let fake = Arc::new(RecordingPlugins::default());
+    let unsupported = |id, enabled| PluginDescriptor {
+        id: Uuid::from_u128(id),
+        enabled,
+        not_supported: true,
+        ..RecordingPlugins::descriptor()
+    };
+    fake.extra
+        .lock()
+        .expect("extra lock")
+        .extend([unsupported(0xE1, true), unsupported(0xE2, false)]);
+    for (id, status) in [(0xE1, "NotSupported"), (0xE2, "Disabled")] {
+        let id = Uuid::from_u128(id);
+        let list = router(fake.clone())
+            .oneshot(authed("GET", "/Plugins", Body::empty()))
+            .await
+            .expect("resp");
+        let list: serde_json::Value = serde_json::from_str(&body_string(list).await).unwrap();
+        let entry = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["Id"] == id.simple().to_string())
+            .unwrap_or_else(|| panic!("{id} is not in {list}"));
+        assert_eq!(entry["Status"], status);
+        let manifest = router(fake.clone())
+            .oneshot(authed(
+                "POST",
+                &format!("/Plugins/{id}/Manifest"),
+                Body::empty(),
+            ))
+            .await
+            .expect("resp");
+        let manifest: serde_json::Value =
+            serde_json::from_str(&body_string(manifest).await).unwrap();
+        assert_eq!(manifest["status"], status);
+    }
 }
 
 /// gl-2069: `LocalPlugin.GetPluginInfo` reports `Restart` while
