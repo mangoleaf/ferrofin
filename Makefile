@@ -63,7 +63,7 @@ GATE_SCRIPTS = gates/lib.sh gates/isolation.sh gates/postgres.sh gates/run gates
 	gates/roundtrip/stage_export.sh gates/roundtrip/stage_jellyfin.sh gates/roundtrip/stage_drift.sh \
 	gates/roundtrip/stage_postgres.sh \
 	gates/roundtrip/tests/fake_docker \
-	gates/rwx-perf/run.sh gates/k8s-rolling-update/run.sh
+	gates/rwx-perf/run.sh gates/k8s-rolling-update/run.sh gates/k8s-rolling-update/lib.sh
 GATE_TESTS = gates/tests gates/verify/tests gates/adoption/tests gates/parity/tests gates/roundtrip/tests gates/rwx-perf/tests gates/k8s-rolling-update/tests
 
 test-gates-offline:

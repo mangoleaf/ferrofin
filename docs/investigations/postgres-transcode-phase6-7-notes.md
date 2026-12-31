@@ -51,18 +51,28 @@ mapped explicitly (Q-10), not forced into nextest:
   segment publish in the fenced publish pass; takeover reasons and lease age in
   `TranscodeOwnership::claim_inner`; lost fences on zero-row renew/commit,
   process-id record; rejections for placement no-candidate, admission caps,
-  draining and hash mismatch.
+  draining and hash mismatch. Takeover baselines are carried as an absolute
+  database timestamp (`takeover_since_ms`) in the remote-assignment mailbox and
+  converted back to age on adoption, so the main remote-assigned failover path
+  records the gap too; handoff/release baselines use the handoff commit/release
+  row times, and terminal failed rows are retries (no stale-expiry gap).
+  `jobs_total{result}` maps non-zero/unknown child exit and lost-fence teardown
+  to `failed`, and clean exit/stop to `finished`. All counters, including
+  `lease_lost_total`, are seeded at zero.
 - Dashboard: `contrib/metrics/grafana-transcode.json` (byte-equal copy in
   `charts/ferrofin/dashboards/grafana-transcode.json` because the existing chart
   dashboard test requires it; no chart template/values changes). The existing
   lint in `apps/ferrofin-server/tests/dashboards.rs` now includes the module's
   `METRIC_NAMES` and the `state`/`placement`/`accelerator`/`reason` labels.
 - Tests run: `cargo test -p ferrofin-mediaencoding --lib transcoding::metrics`
-  (3 passed) and `cargo test -p ferrofin-server --test dashboards` (3 passed).
-  The render test uses an isolated OTel SDK exporter and checks the exact name
-  set and bounded label values; it does not boot a full server `/metrics`
-  scrape (covered by the existing metrics/prometheus tests for the shared
-  pipeline).
+  (4 passed, including exit-code classification and lease-lost seeding),
+  `transcoding::ownership` (10 passed, including remote-assigned takeover
+  baseline and takeover classification), `ferrofin-db --test
+  cluster_transcodes` (including the new queue-depth test) and
+  `ferrofin-server --test dashboards` (3 passed). The render test uses an
+  isolated OTel SDK exporter and checks the exact name set and bounded label
+  values; it does not boot a full server `/metrics` scrape (covered by the
+  existing metrics/prometheus tests for the shared pipeline).
 
 ## DT-12/DT-14: RWX performance gate
 
@@ -78,25 +88,32 @@ mapped explicitly (Q-10), not forced into nextest:
   have no built-in three-server chaos harness in this branch and must come from
   `FERROFIN_EXTRA_MEASUREMENTS` or be added to the manual run; this is stated in
   the README and report.
-- Tests run: `python3 -m unittest discover -s gates/rwx-perf/tests` (9 passed),
-  `bats gates/rwx-perf/tests` (5 passed), `shellcheck -x
+- Tests run: `python3 -m unittest discover -s gates/rwx-perf/tests` (12
+  passed, including the aggregate-write run/no-run edge cases and hls_probe
+  host/seek handling), `bats gates/rwx-perf/tests` (5 passed), `shellcheck -x
   gates/rwx-perf/run.sh`. The live gate was NOT run in this session (no RWX
   mount, fio, PostgreSQL or ffmpeg run attempted).
 
 ## HA-12: Kubernetes rolling-update gate
 
-- `gates/k8s-rolling-update/` adds `run.sh` (namespace-scoped PostgreSQL,
-  RWX config/transcode/media PVCs, two-replica RollingUpdate deployment,
-  media copy, bootstrap, `hls_client.py`, rollout restart, psql lookup of the
-  transcode owner pod, owner pod deletion, report), `invariants.py` (playlist
-  parsing and strict contiguous progression/no duplicate checks, JSONL log
-  validation), `hls_client.py`, `bootstrap.py` and README with the kind + RWX
-  provisioner prerequisites.
+- `gates/k8s-rolling-update/` adds `run.sh` + `lib.sh` (namespace-scoped
+  PostgreSQL, RWX config/transcode/media PVCs, two-replica RollingUpdate
+  deployment, media copy, bootstrap, `hls_client.py`, rollout restart,
+  `FerrofinTranscodeJobs JOIN FerrofinInstances.PodName` lookup and deletion of
+  the resolved owner pod with no arbitrary-pod fallback, report),
+  `invariants.py` (playlist parsing and strict contiguous progression/no
+  duplicate checks, JSONL log validation), `hls_client.py`, `bootstrap.py` and
+  README with the kind + RWX provisioner prerequisites. It refuses an existing
+  namespace, creates and deletes only its own namespace, and keeps passwords
+  and the bootstrap token in a private 0700 temp directory (Secret created from
+  0600 files; nothing secret in `OUT`).
 - It is documented as manual/nightly, not CI: it needs a cluster, a real RWX
   StorageClass, an image with ffmpeg and a media file.
 - Tests run: `python3 -m unittest discover -s gates/k8s-rolling-update/tests`
-  (10 passed), `bats gates/k8s-rolling-update/tests` (5 passed), `shellcheck -x
-  gates/k8s-rolling-update/run.sh`. The live Kubernetes run was NOT executed in
+  (10 passed), `bats gates/k8s-rolling-update/tests` (12 passed, including
+  namespace safety, secret handling and owner-resolution fail-closed cases),
+  `shellcheck -x gates/k8s-rolling-update/run.sh
+  gates/k8s-rolling-update/lib.sh`. The live Kubernetes run was NOT executed in
   this session (no cluster/RWX storage in this environment).
 
 ## Not done here / final PR integration

@@ -350,7 +350,7 @@ library and asserts on these same counters.
 ## Transcode dashboard
 
 `grafana-transcode.json` (uid `ferrofin-transcode`, default range 6 h) has
-`job` and `instance` variables and charts: jobs by state, job outcomes, queue
+`job` and `instance` variables (both filter every panel) and charts: jobs by state, job outcomes, queue
 depth, starts by placement and accelerator, GPU busy per pod, start latency
 heatmap, segment publish latency heatmap, failover rate by reason, takeover gap
 p95, lease lost and rejections by reason.

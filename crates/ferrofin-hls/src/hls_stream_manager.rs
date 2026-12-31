@@ -412,6 +412,7 @@ where
         };
         let is_audio = assignment.is_audio;
         let segment_id = assignment.segment_id;
+        let takeover_since_ms = assignment.takeover_since_ms;
         let request = assignment.into_request();
         // Keep an unclaimed assignment lease alive while planning/resource
         // opening may exceed its 10 s TTL. The renewal only matches the pending
@@ -463,7 +464,12 @@ where
                 live_stream: held,
             };
             self.manager
-                .start_assigned_ffmpeg(&self.transcoder, start, job.fencing_token)
+                .start_assigned_ffmpeg(
+                    &self.transcoder,
+                    start,
+                    job.fencing_token,
+                    takeover_since_ms,
+                )
                 .await
                 .map_err(ServiceError::from)
         })

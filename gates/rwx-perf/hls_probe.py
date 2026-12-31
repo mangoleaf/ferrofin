@@ -64,7 +64,21 @@ def segment_lines(playlist):
     return [line.strip() for line in playlist.splitlines() if line.strip() and not line.startswith("#")]
 
 
-def far_seek_uri(base, line, far_index):
+def absolute_on(base, url):
+    """Resolve `url` on `base`'s origin even when the server returned an absolute URL.
+
+    A server may answer TranscodingUrl as an absolute URL naming its own pod;
+    urljoin(base, absolute) would ignore `base`, collapsing host rotation to
+    that one origin. Rewriting scheme/netloc keeps the probe on the intended pod.
+    """
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme and parts.netloc:
+        origin = urllib.parse.urlsplit(base)
+        return urllib.parse.urlunsplit((origin.scheme, origin.netloc, parts.path, parts.query, parts.fragment))
+    return urllib.parse.urljoin(base.rstrip("/") + "/", url)
+
+
+def far_seek_uri(line, far_index):
     """Rewrite a playlist segment URI to request a far-ahead segment."""
     parts = urllib.parse.urlsplit(line)
     path = re.sub(r"/(\d+)(\.[A-Za-z0-9]+)$", rf"/{far_index}\2", parts.path)
@@ -92,7 +106,6 @@ class Probe:
         self.ids = ids
         self.timeout_s = timeout_s
         self.rr = 0
-        self.lock = None
 
     def next_url(self):
         url = self.urls[self.rr % len(self.urls)].rstrip("/")
@@ -155,10 +168,11 @@ class Probe:
                 # The budget starts at the first playlist request (design 10.2).
                 t0 = time.perf_counter()
                 base_for_turl = self.next_url()
-                with self.request("GET", urllib.parse.urljoin(base_for_turl, turl)) as response:
+                turl_on = absolute_on(base_for_turl, turl)
+                with self.request("GET", turl_on) as response:
                     master = response.read().decode()
                 variant = segment_lines(master)[0]
-                vurl = urllib.parse.urljoin(urllib.parse.urljoin(base_for_turl, turl), variant)
+                vurl = urllib.parse.urljoin(turl_on, variant)
                 with self.request("GET", vurl) as response:
                     playlist = response.read().decode()
                 seg = segment_lines(playlist)[0]
@@ -184,14 +198,15 @@ class Probe:
             try:
                 turl, session = self.start_transcode(item, ps)
                 base_for_turl = self.next_url()
-                with self.request("GET", urllib.parse.urljoin(base_for_turl, turl)) as response:
+                turl_on = absolute_on(base_for_turl, turl)
+                with self.request("GET", turl_on) as response:
                     master = response.read().decode()
                 variant = segment_lines(master)[0]
-                vurl = urllib.parse.urljoin(urllib.parse.urljoin(base_for_turl, turl), variant)
+                vurl = urllib.parse.urljoin(turl_on, variant)
                 with self.request("GET", vurl) as response:
                     playlist = response.read().decode()
                 first = segment_lines(playlist)[0]
-                far = far_seek_uri(vurl, first, far_index)
+                far = far_seek_uri(first, far_index)
                 t0 = time.perf_counter()
                 with self.request("GET", urllib.parse.urljoin(vurl, far)) as response:
                     body = response.read()
@@ -238,7 +253,10 @@ def main(argv):
         json.dump(result, handle, indent=2)
     os.replace(out + ".tmp", out)
     print(f"rwx-perf hls probe: ttff1080={ttff['p95_ms']} seek={seek['p95_ms']} -> {out}")
-    return 0 if all(ttff["n"] > 0 and seek["n"] > 0 for _ in [0]) else 1
+    ok = ttff["n"] > 0 and seek["n"] > 0
+    if ids.get("stream_4k"):
+        ok = ok and result["hls"]["ttff_4k_hevc_n"] > 0
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

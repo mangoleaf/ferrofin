@@ -69,9 +69,11 @@ def main(argv):
     if not item_id:
         print("bootstrap: no movie appeared in the library before the timeout", file=sys.stderr)
         return 1
-    with open(out + ".tmp", "w", encoding="utf-8") as handle:
+    fd = os.open(out + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
         json.dump({"token": token, "user": user, "stream": item_id}, handle, indent=2)
         handle.write("\n")
+    os.chmod(out + ".tmp", 0o600)
     os.replace(out + ".tmp", out)
     print(f"bootstrap: library {library_id}, item {item_id}")
     return 0

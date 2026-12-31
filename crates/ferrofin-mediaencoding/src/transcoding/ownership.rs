@@ -15,7 +15,9 @@ pub use ferrofin_db::cluster_transcodes::TranscodeJob;
 use ferrofin_db::cluster_transcodes::{self, PublishOutcome};
 use ferrofin_db::{Database, DbError};
 use ferrofin_traits::error::ServiceError;
-use ferrofin_traits::media_encoding::{OUTPUT_HASH_VERSION, TranscodeNeed};
+use ferrofin_traits::media_encoding::{
+    OUTPUT_HASH_VERSION, TranscodeAssignmentRequest, TranscodeNeed,
+};
 
 use super::limits::{TranscodeLimits, TranscodeRefused};
 use super::metrics::{self, FailoverReason, RejectReason};
@@ -163,29 +165,44 @@ pub enum ClaimOutcome {
     },
 }
 
-/// Classifies an existing non-live row as a takeover for DT-11, with the age
-/// (ms) of the expired lease at `now_ms` (0 when there is no expired lease).
+/// Classifies an existing non-live row as a takeover for DT-11, returning the
+/// reason and the absolute database time (`since_ms`) the takeover began:
+/// the expired lease, the handoff commit (or release when owner is cleared),
+/// or the release/abandon update. Terminal failed rows are retries, not
+/// takeovers (no stale-expiry gap). `None` when this acquisition is not a
+/// takeover or the row is terminal.
 fn takeover_reason(row: &TranscodeJob, now_ms: i64) -> Option<(FailoverReason, i64)> {
+    let clamp = |since: i64| since.min(now_ms);
     match row.state.as_str() {
-        "handoff" => Some((FailoverReason::Handoff, 0)),
+        "handoff" => {
+            let since = if row.owner_instance_id.is_some() {
+                if row.heartbeat_at_ms > 0 {
+                    row.heartbeat_at_ms
+                } else {
+                    row.updated_at_ms
+                }
+            } else {
+                row.updated_at_ms
+            };
+            Some((FailoverReason::Handoff, clamp(since)))
+        }
         "starting" | "running" => {
             if row.owner_instance_id.is_some() {
-                (row.lease_expires_at_ms <= now_ms).then(|| {
-                    (
-                        FailoverReason::LeaseExpired,
-                        now_ms.saturating_sub(row.lease_expires_at_ms),
-                    )
-                })
+                (row.lease_expires_at_ms <= now_ms)
+                    .then(|| (FailoverReason::LeaseExpired, clamp(row.lease_expires_at_ms)))
             } else {
-                Some((FailoverReason::Shutdown, 0))
+                Some((FailoverReason::Shutdown, clamp(row.updated_at_ms)))
             }
         }
-        "failed" if row.error.as_deref() == Some("lease expired") => Some((
-            FailoverReason::LeaseExpired,
-            now_ms.saturating_sub(row.lease_expires_at_ms).max(0),
-        )),
+        // A terminal failed row is a retry, not a takeover; a stale lease
+        // expiry would fabricate a gap. Other terminal rows are new requests.
         _ => None,
     }
+}
+
+fn takeover_since_from_request_json(text: Option<&str>) -> Option<i64> {
+    let parsed = TranscodeAssignmentRequest::from_json(text?).ok()?;
+    parsed.takeover_since_ms.filter(|since| *since >= 0)
 }
 
 /// The pod's handle on the transcode ownership table.
@@ -326,6 +343,24 @@ impl TranscodeOwnership {
         job: &TranscodeJob,
         token: i64,
     ) -> Result<Option<OwnedTranscode>, DbError> {
+        self.adopt_assignment_with_takeover(job, token, None).await
+    }
+
+    /// [`Self::adopt_assignment`] with the takeover baseline carried in the
+    /// assignment mailbox (or derived from the row's `RequestJson`). The
+    /// baseline is an absolute database timestamp; the returned
+    /// `OwnedTranscode` records its age at adoption for the DT-11 gap.
+    ///
+    /// # Errors
+    /// A database error.
+    pub async fn adopt_assignment_with_takeover(
+        &self,
+        job: &TranscodeJob,
+        token: i64,
+        takeover_since_ms: Option<i64>,
+    ) -> Result<Option<OwnedTranscode>, DbError> {
+        let takeover_since_ms = takeover_since_ms
+            .or_else(|| takeover_since_from_request_json(job.request_json.as_deref()));
         let mut transaction = self.db.writer().begin_write().await?;
         cluster_transcodes::lock_output(&mut transaction, &job.output_id).await?;
         let Some(adopted) = cluster_transcodes::adopt_assignment(
@@ -377,6 +412,8 @@ impl TranscodeOwnership {
                 "assignment fence was lost while naming its generation".to_owned(),
             ));
         }
+        let now = cluster_transcodes::db_now_ms(&mut transaction).await?;
+        let takeover_base_ms = takeover_since_ms.map(|since| now.saturating_sub(since).max(0));
         transaction.commit().await?;
         let extension = effective_extension(job);
         Ok(Some(OwnedTranscode {
@@ -403,7 +440,7 @@ impl TranscodeOwnership {
                 segment_extension: extension.to_owned(),
                 pending_assignment: false,
             },
-            takeover_base_ms: None,
+            takeover_base_ms,
         }))
     }
 
@@ -452,6 +489,7 @@ impl TranscodeOwnership {
             ));
         }
         let takeover = existing.as_ref().and_then(|row| takeover_reason(row, now));
+        let takeover_since_ms = takeover.map(|(_, since)| since);
 
         // Cluster-wide admission (design section 6.6): count active encode rows
         // across pods under the admission lock in the same writer transaction.
@@ -532,6 +570,31 @@ impl TranscodeOwnership {
                     return Err(DbError::TranscodeOwnership(
                         "remote placement requires a request mailbox".to_owned(),
                     ));
+                };
+                let json = if let Some(since_ms) = takeover_since_ms {
+                    let mut value: serde_json::Value =
+                        serde_json::from_str(&json).map_err(|error| {
+                            DbError::TranscodeOwnership(format!(
+                                "request mailbox is not valid JSON: {error}"
+                            ))
+                        })?;
+                    let Some(object) = value.as_object_mut() else {
+                        transaction.rollback().await?;
+                        return Err(DbError::TranscodeOwnership(
+                            "request mailbox is not a JSON object".to_owned(),
+                        ));
+                    };
+                    object.insert(
+                        "takeover_since_ms".to_owned(),
+                        serde_json::Value::from(since_ms),
+                    );
+                    serde_json::to_string(&value).map_err(|error| {
+                        DbError::TranscodeOwnership(format!(
+                            "could not store the takeover baseline: {error}"
+                        ))
+                    })?
+                } else {
+                    json
                 };
                 target_owner = chosen;
                 assignment_json = Some(json);
@@ -685,7 +748,7 @@ impl TranscodeOwnership {
             token: acquired.fence,
             ttl_ms: self.ttl_ms,
             generation,
-            takeover_base_ms: takeover.map(|(_, base_ms)| base_ms),
+            takeover_base_ms: takeover_since_ms.map(|since| now.saturating_sub(since).max(0)),
         }))
     }
 
@@ -1141,7 +1204,10 @@ mod tests {
     use ferrofin_db::cluster_transcodes::{self, PublishOutcome};
     use ferrofin_db::test_support::test_db;
 
-    use super::{ClaimOutcome, TranscodeGeneration, TranscodeOwnership, job_for_output};
+    use super::{
+        ClaimOutcome, FailoverReason, TranscodeGeneration, TranscodeOwnership, job_for_output,
+        takeover_reason,
+    };
     use crate::transcoding::limits;
 
     fn job<'a>(root: &'a Path, output: &str, version: i64, hash: &'a str) -> TranscodeJob {
@@ -1156,6 +1222,133 @@ mod tests {
         .expect("job");
         job.hash_version = version;
         job
+    }
+
+    /// DT-11: takeover classification uses the real event time, and terminal
+    /// failed rows are retries (no stale-expiry gap) rather than takeovers.
+    #[test]
+    fn takeover_reason_uses_event_times_and_skips_terminal_failures() {
+        let now = 1_000_000;
+        let mut row = TranscodeJob {
+            state: "handoff".to_owned(),
+            owner_instance_id: Some("pod-a".to_owned()),
+            heartbeat_at_ms: now - 5_000,
+            updated_at_ms: now - 100,
+            lease_expires_at_ms: now + 1_000,
+            ..TranscodeJob::default()
+        };
+        assert_eq!(
+            takeover_reason(&row, now),
+            Some((FailoverReason::Handoff, now - 5_000))
+        );
+        // After release, the handoff row's updated time is the release time.
+        row.owner_instance_id = None;
+        row.updated_at_ms = now - 200;
+        assert_eq!(
+            takeover_reason(&row, now),
+            Some((FailoverReason::Handoff, now - 200))
+        );
+        // A terminal failed row with the old "lease expired" error is a retry.
+        row.state = "failed".to_owned();
+        row.error = Some("lease expired".to_owned());
+        row.lease_expires_at_ms = now - 3_600_000;
+        assert_eq!(takeover_reason(&row, now), None);
+
+        row.state = "starting".to_owned();
+        row.owner_instance_id = None;
+        row.error = None;
+        row.updated_at_ms = now - 300;
+        assert_eq!(
+            takeover_reason(&row, now),
+            Some((FailoverReason::Shutdown, now - 300))
+        );
+
+        row.state = "running".to_owned();
+        row.owner_instance_id = Some("pod-a".to_owned());
+        row.lease_expires_at_ms = now - 1_000;
+        assert_eq!(
+            takeover_reason(&row, now),
+            Some((FailoverReason::LeaseExpired, now - 1_000))
+        );
+        row.lease_expires_at_ms = now + 1_000;
+        assert_eq!(takeover_reason(&row, now), None);
+    }
+
+    /// DT-11: a remote-assigned takeover carries the baseline through the
+    /// mailbox and the adopting pod records the takeover age.
+    #[tokio::test]
+    async fn remote_assigned_takeover_carries_gap_baseline_through_mailbox() {
+        use ferrofin_traits::media_encoding::{HlsStreamRequest, TranscodeAssignmentRequest};
+
+        let db = test_db().await;
+        register_node(&db, "pod-a", r#"["libx265"]"#, 2, 0).await;
+        register_node(&db, "pod-b", r#"["libx264"]"#, 2, 0).await;
+        let root = tempfile::tempdir().expect("share");
+        let a = TranscodeOwnership::new(db.clone(), "pod-a");
+        let b = TranscodeOwnership::new(db.clone(), "pod-b");
+        let mut request = job(root.path(), "remote-takeover", 1, "args");
+        request.request_json = Some(
+            TranscodeAssignmentRequest::new(&HlsStreamRequest::default(), "vod", false, Some(0))
+                .to_json()
+                .unwrap(),
+        );
+        let mut conn = db.writer().acquire().await.expect("writer");
+        let first = cluster_transcodes::acquire(&mut conn, &request, "pod-a", 60_000)
+            .await
+            .expect("acquire")
+            .expect("fresh row");
+        let now = cluster_transcodes::db_now_ms(&mut conn).await.expect("now");
+        let expired_at = now - 3_000;
+        ferrofin_db::sql::query(
+            r#"UPDATE "FerrofinTranscodeJobs" SET "LeaseExpiresAtMs" = ?1
+               WHERE "OutputId" = ?2"#,
+        )
+        .bind(expired_at)
+        .bind("remote-takeover")
+        .execute(&mut conn)
+        .await
+        .expect("expire lease");
+        drop(conn);
+        assert_eq!(first.fence, 1);
+
+        let assigned = match a
+            .claim_with_admission(
+                &request,
+                &need_h264(),
+                false,
+                limits::TranscodeLimits::default(),
+            )
+            .await
+            .expect("claim")
+        {
+            ClaimOutcome::Assigned { owner, fence } => (owner, fence),
+            other => panic!("expected assignment to pod-b: {other:?}"),
+        };
+        assert_eq!(assigned, ("pod-b".to_owned(), 2));
+        let mut conn = db.writer().acquire().await.expect("writer");
+        let row = cluster_transcodes::by_id(&mut conn, "remote-takeover")
+            .await
+            .expect("read")
+            .expect("row");
+        let mailbox =
+            TranscodeAssignmentRequest::from_json(row.request_json.as_deref().expect("mailbox"))
+                .expect("parse mailbox");
+        assert_eq!(mailbox.takeover_since_ms, Some(expired_at));
+        drop(conn);
+
+        let pending = b.pending_assignments().await.expect("pending");
+        assert_eq!(pending.len(), 1);
+        let owned = b
+            .adopt_assignment(&pending[0], assigned.1)
+            .await
+            .expect("adopt")
+            .expect("adopted");
+        let base = owned.takeover_base_ms().expect("baseline propagated");
+        assert!(
+            (3_000..10_000).contains(&base),
+            "adoption baseline = {base} ms (expected ~3000)"
+        );
+        owned.finish_and_release("finished", None).await;
     }
 
     #[tokio::test]

@@ -1501,6 +1501,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         arguments: &[String],
         state: &EncodingJobInfo,
         fence: i64,
+        takeover_since_ms: Option<i64>,
     ) -> Result<Option<ClaimOutcome>, StartFfmpegError> {
         let Some(client) = &self.ownership else {
             return Ok(None);
@@ -1535,7 +1536,10 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         job.segment_extension = segment_file_extension(&job.segment_container).to_owned();
         job.media_source_id = state.base_request.media_source_id.clone();
         job.live_stream_id = state.base_request.live_stream_id.clone();
-        match client.adopt_assignment(&job, fence).await {
+        match client
+            .adopt_assignment_with_takeover(&job, fence, takeover_since_ms)
+            .await
+        {
             Ok(Some(owned)) => Ok(Some(ClaimOutcome::Acquired(owned))),
             Ok(None) => Err(StartFfmpegError::Busy(
                 "transcode assignment expired or was already claimed".to_owned(),
@@ -1854,11 +1858,12 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                     continue;
                 };
                 if !force && running.child.has_exited() {
+                    let exit_code = running.child.exit_code();
                     if let Some(owned) = running.ownership.take() {
                         exited.push(owned);
                     }
                     if let Some(tracker) = running.metrics.take() {
-                        tracker.finish(JobResult::Finished);
+                        tracker.finish(JobResult::from_exit_code(exit_code));
                     }
                     continue;
                 }
@@ -1923,6 +1928,14 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             };
             jobs.remove(index)
         };
+        let mut job = job;
+        if let Some(tracker) = job
+            .running
+            .as_mut()
+            .and_then(|running| running.metrics.take())
+        {
+            tracker.finish(JobResult::Failed);
+        }
         self.tear_down(
             &job.handle,
             &job.display,
@@ -2350,7 +2363,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         // Boxed: the ordered start sequence is large, and callers (including
         // the HLS orchestration and its tests) keep this future in their own
         // state machine.
-        Box::pin(self.start_ffmpeg_inner(transcoder, request, None, None)).await
+        Box::pin(self.start_ffmpeg_inner(transcoder, request, None, None, None)).await
     }
 
     /// [`Self::start_ffmpeg`] carrying the allowlist mailbox projection the
@@ -2366,7 +2379,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         request: StartFfMpegRequest<'_>,
         request_json: Option<String>,
     ) -> Result<TranscodingJobHandle, StartFfmpegError> {
-        Box::pin(self.start_ffmpeg_inner(transcoder, request, request_json, None)).await
+        Box::pin(self.start_ffmpeg_inner(transcoder, request, request_json, None, None)).await
     }
 
     /// Starts a job this pod adopted from its durable remote-assignment
@@ -2382,8 +2395,10 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         transcoder: &dyn SegmentTranscoder,
         request: StartFfMpegRequest<'_>,
         fence: i64,
+        takeover_since_ms: Option<i64>,
     ) -> Result<TranscodingJobHandle, StartFfmpegError> {
-        Box::pin(self.start_ffmpeg_inner(transcoder, request, None, Some(fence))).await
+        Box::pin(self.start_ffmpeg_inner(transcoder, request, None, Some(fence), takeover_since_ms))
+            .await
     }
 
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)] // one ordered ffmpeg start sequence
@@ -2393,6 +2408,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         request: StartFfMpegRequest<'_>,
         request_json: Option<String>,
         assigned_fence: Option<i64>,
+        assigned_takeover_since_ms: Option<i64>,
     ) -> Result<TranscodingJobHandle, StartFfmpegError> {
         let StartFfMpegRequest {
             program,
@@ -2498,8 +2514,15 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         let claim_started_at = Instant::now();
         let claim = match match assigned_fence {
             Some(fence) => {
-                self.adopt_ownership(&handle, output_path, &arguments, state, fence)
-                    .await
+                self.adopt_ownership(
+                    &handle,
+                    output_path,
+                    &arguments,
+                    state,
+                    fence,
+                    assigned_takeover_since_ms,
+                )
+                .await
             }
             None => {
                 self.acquire_ownership(
@@ -2623,11 +2646,14 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         let takeover_base_ms = ownership
             .as_ref()
             .and_then(OwnedTranscode::takeover_base_ms);
-        let mut job_tracker = Some(JobTracker::start(
-            JobTracker::placement(assigned_fence.is_some()),
-            accelerator,
-            takeover_base_ms,
-        ));
+        let mut job_tracker = Some(
+            JobTracker::start(
+                JobTracker::placement(assigned_fence.is_some()),
+                accelerator,
+                takeover_base_ms,
+            )
+            .with_started_at(claim_started_at),
+        );
 
         let prepared =
             prepare_transcode_output(program, state, output_path, &arguments, &log_dir).await;
@@ -2873,6 +2899,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                 // Awaited: a client retrying the failed start reuses the stem.
                 // A pending deletion leaves a registered retry's files alone,
                 // but not files written before it registers.
+                self.finish_job_metrics(handle, JobResult::Failed);
                 self.kill_and_remove(handle, true, false).await;
                 return Err(format!(
                     "timed out waiting for {} after {WAIT_FOR_FILE_TIMEOUT_MS}ms",
@@ -3031,6 +3058,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                 log = ?stderr_log,
                 "ffmpeg exited non-zero during transcode startup"
             );
+            self.finish_job_metrics(handle, JobResult::Failed);
             return Err(format!(
                 "FFmpeg exited with code {}{tail}",
                 code.unwrap_or(-1)
@@ -4223,6 +4251,16 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             })
             .and_then(|j| j.running.as_mut())
             .map(f)
+    }
+
+    /// Finishes the job's DT-11 tracker with the actual outcome before a
+    /// teardown path (normal teardown still finishes `Finished` itself).
+    fn finish_job_metrics(&self, handle: &TranscodingJobHandle, result: JobResult) {
+        self.with_running_mut(handle, |running| {
+            if let Some(tracker) = running.metrics.take() {
+                tracker.finish(result);
+            }
+        });
     }
 }
 

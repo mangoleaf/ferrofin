@@ -643,3 +643,100 @@ async fn transcode_activity_aggregates_across_pods_and_prunes() {
         .expect("stale");
     assert_eq!(stale.active_requests, 0, "stale active count ignored");
 }
+
+/// DT-11: queue_depth counts rows assigned to a pod, still starting with no
+/// process id and an unexpired lease; running, expired and terminal rows are
+/// excluded.
+#[tokio::test]
+async fn queue_depth_counts_only_unexpired_starting_rows_with_an_owner() {
+    let db = test_db().await;
+    let mut conn = db.writer().acquire().await.expect("acquire");
+    assert_eq!(
+        cluster_transcodes::queue_depth(&mut conn)
+            .await
+            .expect("empty"),
+        0
+    );
+    cluster_transcodes::acquire(&mut conn, &job("queued-a"), "pod-a", 60_000)
+        .await
+        .expect("acquire")
+        .expect("fresh");
+    assert_eq!(
+        cluster_transcodes::queue_depth(&mut conn)
+            .await
+            .expect("one queued"),
+        1
+    );
+
+    // Another owner's waiting row counts too.
+    cluster_transcodes::acquire(&mut conn, &job("queued-b"), "pod-b", 60_000)
+        .await
+        .expect("acquire")
+        .expect("fresh");
+    assert_eq!(
+        cluster_transcodes::queue_depth(&mut conn)
+            .await
+            .expect("two queued"),
+        2
+    );
+
+    // A started row (process id set, state running) is not queued.
+    let started = cluster_transcodes::acquire(&mut conn, &job("running-c"), "pod-a", 60_000)
+        .await
+        .expect("acquire")
+        .expect("fresh");
+    assert!(
+        cluster_transcodes::set_process_id(&mut conn, "running-c", "pod-a", started.fence, 42)
+            .await
+            .expect("pid")
+    );
+    assert_eq!(
+        cluster_transcodes::queue_depth(&mut conn)
+            .await
+            .expect("running excluded"),
+        2
+    );
+
+    // An expired starting row is not queued.
+    cluster_transcodes::acquire(&mut conn, &job("expired-d"), "pod-a", 60_000)
+        .await
+        .expect("acquire")
+        .expect("fresh");
+    sql::query(
+        r#"UPDATE "FerrofinTranscodeJobs" SET "LeaseExpiresAtMs" = 0
+           WHERE "OutputId" = 'expired-d'"#,
+    )
+    .execute(&mut conn)
+    .await
+    .expect("expire");
+    assert_eq!(
+        cluster_transcodes::queue_depth(&mut conn)
+            .await
+            .expect("expired excluded"),
+        2
+    );
+
+    // A finished row is not queued even while its lease would still be valid.
+    let queued_a = cluster_transcodes::by_id(&mut conn, "queued-a")
+        .await
+        .expect("read")
+        .expect("row");
+    assert!(
+        cluster_transcodes::finish(
+            &mut conn,
+            "queued-a",
+            "pod-a",
+            queued_a.fencing_token,
+            "finished",
+            None
+        )
+        .await
+        .expect("finish")
+    );
+    assert_eq!(
+        cluster_transcodes::queue_depth(&mut conn)
+            .await
+            .expect("terminal excluded"),
+        1
+    );
+}

@@ -87,6 +87,24 @@ class EvaluateTests(unittest.TestCase):
         check = next(c for c in report["checks"] if c["cell"] == "seek_p95_ms")
         self.assertIsNone(check["budget"])
 
+    def test_build_measurements_only_emits_aggregate_write_when_segwrite_ran(self):
+        meta_only = {"jobs": [{"jobname": "meta", "write": {"clat_ns": {"percentile": {"95.000000": 1_000_000}}}}]}
+        built = evaluate.build_measurements([meta_only])
+        self.assertNotIn("aggregate_write_mb_s", built["cells"])
+        report = evaluate.evaluate(evaluate.load_budget(BUDGET), built)
+        check = next(c for c in report["checks"] if c["cell"] == "aggregate_write_mb_s")
+        self.assertEqual(check["status"], "not_measured")
+        self.assertEqual(report["verdict"], "incomplete")
+
+        segwrite = {
+            "jobs": [
+                {"jobname": "segwrite.0", "write": {"bw_bytes": 20_000_000}},
+                {"jobname": "segwrite.1", "write": {"bw_bytes": 30_000_000}},
+            ]
+        }
+        built = evaluate.build_measurements([segwrite])
+        self.assertEqual(built["cells"]["aggregate_write_mb_s"], 50.0)
+
     def test_percentile_is_nearest_rank(self):
         values = list(range(1, 21))
         self.assertEqual(evaluate.percentile(values, 50), 10)

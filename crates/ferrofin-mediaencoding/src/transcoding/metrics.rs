@@ -154,6 +154,16 @@ impl JobResult {
             Self::Failed => "failed",
         }
     }
+
+    /// Maps a child's exit status to the `result` label: a clean exit (0) is
+    /// `finished`, every non-zero or unknown exit is `failed`.
+    #[must_use]
+    pub const fn from_exit_code(code: Option<i32>) -> Self {
+        match code {
+            Some(0) => Self::Finished,
+            _ => Self::Failed,
+        }
+    }
 }
 
 /// Which phase a tracked job is in (indices into `GaugeState::job_states`).
@@ -293,6 +303,7 @@ impl TranscodeInstruments {
         for reason in RejectReason::ALL {
             rejected_total.add(0, &[KeyValue::new("reason", reason.as_str())]);
         }
+        lease_lost_total.add(0, &[]);
 
         Self {
             jobs_total,
@@ -420,6 +431,14 @@ impl JobTracker {
     #[must_use]
     pub fn placement(remote: bool) -> &'static str {
         placement_label(remote)
+    }
+
+    /// Anchors the tracker's elapsed clock at the claim time, so a takeover
+    /// gap or start latency includes the claim-to-spawn work.
+    #[must_use]
+    pub fn with_started_at(mut self, started_at: Instant) -> Self {
+        self.started_at = started_at;
+        self
     }
 
     /// Moves the job from `starting` to `running` (its process spawned).
@@ -713,6 +732,15 @@ mod tests {
                     .contains(&("reason".to_owned(), reason.as_str().to_owned()))
             );
         }
+        assert!(observed.names.contains(TRANSCODE_LEASE_LOST_TOTAL));
+    }
+
+    #[test]
+    fn job_result_classifies_exit_codes() {
+        assert_eq!(JobResult::from_exit_code(Some(0)), JobResult::Finished);
+        assert_eq!(JobResult::from_exit_code(Some(1)), JobResult::Failed);
+        assert_eq!(JobResult::from_exit_code(Some(-9)), JobResult::Failed);
+        assert_eq!(JobResult::from_exit_code(None), JobResult::Failed);
     }
 
     #[test]

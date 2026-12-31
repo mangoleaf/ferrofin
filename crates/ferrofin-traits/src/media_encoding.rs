@@ -1470,6 +1470,12 @@ pub struct TranscodeAssignmentRequest {
     pub segment_id: Option<i32>,
     /// The request projection.
     pub request: RemoteHlsRequest,
+    /// Absolute database time (ms) when this assignment took over an expired,
+    /// handed-off or released generation, carried for the DT-11 takeover-gap
+    /// histogram; `None` for a fresh start. Metrics-only, bounded, never a
+    /// secret or request field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takeover_since_ms: Option<i64>,
 }
 
 impl TranscodeAssignmentRequest {
@@ -1490,6 +1496,7 @@ impl TranscodeAssignmentRequest {
             is_audio,
             segment_id,
             request: RemoteHlsRequest::from_request(request),
+            takeover_since_ms: None,
         }
     }
 
@@ -1906,7 +1913,9 @@ mod tests {
                     .to_owned(),
             ..super::HlsStreamRequest::default()
         };
-        let assignment = super::TranscodeAssignmentRequest::new(&request, "vod", false, Some(2));
+        let mut assignment =
+            super::TranscodeAssignmentRequest::new(&request, "vod", false, Some(2));
+        assignment.takeover_since_ms = Some(1_700_000_000_000);
         let json = assignment.to_json().expect("serialize");
         assert!(!json.contains("SECRET-TOKEN-CANARY"), "{json}");
         assert!(!json.contains("api_key"), "{json}");
@@ -1915,6 +1924,7 @@ mod tests {
         assert_eq!(parsed.kind, "vod");
         assert!(!parsed.is_audio);
         assert_eq!(parsed.segment_id, Some(2));
+        assert_eq!(parsed.takeover_since_ms, Some(1_700_000_000_000));
         let rebuilt = parsed.into_request();
         assert_eq!(rebuilt.item_id, request.item_id);
         assert_eq!(rebuilt.media_source_id, request.media_source_id);

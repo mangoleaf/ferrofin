@@ -27,12 +27,24 @@ invariants and the script's refusals.
   `FERROFIN_PREP_IMAGE` (default `alpine:3.20`, must contain `tar` for
   `kubectl cp`).
 
-The gate creates a fresh namespace (`rolling-<run id>`), deploys PostgreSQL,
-the RWX PVCs and the two-replica Deployment (RollingUpdate `maxUnavailable: 0`,
-`maxSurge: 1`, probes on `/health/live` and `/health/ready`, 120 s termination
-grace), and deletes that namespace on exit unless `KEEP_NAMESPACE=1`. It never
-touches the chart in this branch (the HA chart work lives on
-`feat/ha-helm-autoscaling`).
+The gate requires its namespace to be **new**: `FERROFIN_NAMESPACE` defaults to
+`rolling-<run id>`, and an existing namespace is refused (exit 2) before anything
+is created, so a pre-existing namespace and its unrelated workloads are never
+touched. It creates the namespace itself, labels it `ferrofin-gate=rolling-update`,
+deploys PostgreSQL, the RWX PVCs and the two-replica Deployment (RollingUpdate
+`maxUnavailable: 0`, `maxSurge: 1`, probes on `/health/live` and `/health/ready`,
+120 s termination grace), and deletes the namespace on exit only when this run
+created it (`CREATED_NS=1`, unless `KEEP_NAMESPACE=1`). It never touches the chart
+in this branch (the HA chart work lives on `feat/ha-helm-autoscaling`).
+
+Credentials never enter the run output directory: the PostgreSQL and admin
+passwords are written to 0600 files inside a private 0700 temporary directory
+outside `OUT`, the namespace Secret is created from those files with
+`kubectl create secret ... --dry-run=client | kubectl apply -f -`, and the files
+are removed afterwards; the bootstrap access token lives in the same private
+directory (`ids.json`, mode 0600) and is removed as soon as the client starts.
+`OUT` is created 0700 and holds only the manifests (no Secret), client log,
+summary and reports.
 
 ## What it runs
 
@@ -44,8 +56,12 @@ touches the chart in this branch (the HA chart work lives on
    are fetched and validated.
 3. Waits for at least two segments, runs `kubectl rollout restart` and waits
    for the rollout to finish.
-4. Finds the running transcode's owner in `FerrofinTranscodeJobs` via psql on
-   the PostgreSQL pod, deletes that pod, and waits for three more segments.
+4. Resolves the running transcode's owner pod by joining
+   `FerrofinTranscodeJobs.OwnerInstanceId` (a per-process UUID) to
+   `FerrofinInstances.PodName` via psql on the PostgreSQL pod, checks that the
+   pod exists, and deletes **that** pod (no arbitrary-pod fallback: an
+   unmapped owner or missing pod fails the gate). It then waits for three more
+   segments.
 5. Stops the client and writes `report.md` / `report.json` from the summary:
    `verdict: passed` only when at least one segment was observed and the
    fetched indices are strictly contiguous (`n, n+1, ...`). A duplicate means
@@ -73,6 +89,6 @@ anything.
 
 ```bash
 python3 -m unittest discover -s gates/k8s-rolling-update/tests  # playlist/invariant parser
-bats gates/k8s-rolling-update/tests                             # preflight refusals
-shellcheck -x gates/k8s-rolling-update/run.sh
+bats gates/k8s-rolling-update/tests                             # preflight, namespace, secret and owner-resolution tests
+shellcheck -x gates/k8s-rolling-update/run.sh gates/k8s-rolling-update/lib.sh
 ```

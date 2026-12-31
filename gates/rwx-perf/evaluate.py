@@ -146,6 +146,7 @@ def build_measurements(fio_documents, hls=None, extra=None):
     meta_p99 = []
     aggregate_bw = 0.0
     min_good_bw = None
+    segwrite_seen = False
     for job in jobs:
         name = str(job.get("jobname", "fio"))
         write = job.get("write") or {}
@@ -156,6 +157,7 @@ def build_measurements(fio_documents, hls=None, extra=None):
                 if nanos is not None:
                     bucket.append(nanos / 1_000_000.0)
         if name.startswith("segwrite"):
+            segwrite_seen = True
             bw = write.get("bw_bytes")
             if bw is not None:
                 mb_s = float(bw) / 1_000_000.0
@@ -165,7 +167,7 @@ def build_measurements(fio_documents, hls=None, extra=None):
         cells["metadata_op_p95_ms"] = max(meta_p95)
     if meta_p99:
         cells["metadata_op_p99_ms"] = max(meta_p99)
-    if jobs:
+    if segwrite_seen:
         cells["aggregate_write_mb_s"] = aggregate_bw
     if hls and isinstance(hls.get("hls"), dict):
         for key, value in hls["hls"].items():
@@ -196,7 +198,7 @@ def build_measurements(fio_documents, hls=None, extra=None):
 def measurements_from_summary(summary):
     """Flatten fio summary + HLS values into the gate's cell map."""
     cells = {}
-    meta = summary.get("meta") or summary.get("meta", {})
+    meta = summary.get("meta") or {}
     if "metadata_op_p95_ms" in meta:
         cells["metadata_op_p95_ms"] = meta["metadata_op_p95_ms"]
     if "metadata_op_p99_ms" in meta:

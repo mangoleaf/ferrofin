@@ -17,10 +17,13 @@
 #   FERROFIN_MEDIA_FILE        local path to a short H.264/AAC video (at least 30 s)
 #   FERROFIN_ADMIN_PASSWORD    password for the throwaway admin user
 # Optional: FERROFIN_ADMIN_USER (default rolling-admin), FERROFIN_NAMESPACE
-# (default rolling-$RUN_ID), FERROFIN_PG_IMAGE (postgres:17-alpine),
+# (default rolling-$RUN_ID; must not exist, this gate creates and deletes it),
+# FERROFIN_PG_IMAGE (postgres:17-alpine),
 # FERROFIN_PREP_IMAGE (alpine:3.20), ROLLING_CLIENT_SECONDS (240),
 # ROLLING_TIMEOUT_S (300), KEEP_NAMESPACE=1 to keep the namespace for debugging.
-# Writes OUT/report.md and OUT/report.json (plus client log/summary/ids).
+# Writes OUT/report.md and OUT/report.json (plus client log/summary; never a
+# password or access token: credentials live in a private 0700 temp directory
+# and the Secret is created from 0600 files).
 # Exit: 0 contiguous playback across both disruptions, 1 invariant failed, 2 refused.
 set -euo pipefail
 CALLER=$PWD
@@ -28,6 +31,8 @@ SELF=$(cd "$(dirname "$0")" && pwd)/${0##*/}
 cd "$(dirname "$0")/../.." || exit 2
 # shellcheck source=gates/lib.sh
 . gates/lib.sh
+# shellcheck source=gates/k8s-rolling-update/lib.sh
+. gates/k8s-rolling-update/lib.sh
 gates_supervise "$CALLER" "$0" "$@"
 
 usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$SELF"; }
@@ -66,10 +71,14 @@ if [ -z "$OUT" ]; then
 fi
 [ ! -e "$OUT" ] || die "$OUT exists: a run directory is never reused"
 mkdir -p "$OUT" || die "cannot create $OUT"
+chmod 700 "$OUT" || die "cannot restrict $OUT"
+umask 077
 STARTED=$(date -Iseconds)
 PG_PASSWORD=$(head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9')
 PF_PID=
 CLIENT_PID=
+CREATED_NS=0
+SECRETS=
 
 # shellcheck disable=SC2317,SC2329  # invoked by the EXIT trap
 cleanup() {
@@ -78,9 +87,10 @@ cleanup() {
   gates_ack
   if [ -n "$CLIENT_PID" ]; then kill -TERM "$CLIENT_PID" 2>/dev/null || true; wait "$CLIENT_PID" 2>/dev/null || true; fi
   if [ -n "$PF_PID" ]; then kill "$PF_PID" 2>/dev/null || true; wait "$PF_PID" 2>/dev/null || true; fi
-  if [ "${KEEP_NAMESPACE:-0}" != 1 ] && kubectl get namespace "$NS" >/dev/null 2>&1; then
+  if [ "${KEEP_NAMESPACE:-0}" != 1 ] && [ "$CREATED_NS" = 1 ]; then
     kubectl delete namespace "$NS" --wait=false >/dev/null 2>&1 || true
   fi
+  if [ -n "${SECRETS:-}" ]; then rm -rf -- "$SECRETS" 2>/dev/null || true; fi
   exit "$rc"
 }
 trap cleanup EXIT
@@ -88,23 +98,17 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
+rolling_require_new_namespace "$NS" || exit 2
+SECRETS=$(umask 077; mktemp -d "${TMPDIR:-/tmp}/ferrofin-rolling-secrets.XXXXXX") ||
+  die "cannot create a private directory for credentials"
+chmod 700 "$SECRETS" || die "cannot restrict $SECRETS"
+kubectl create namespace "$NS" >/dev/null || die "could not create namespace $NS"
+CREATED_NS=1
+kubectl label namespace "$NS" ferrofin-gate=rolling-update >/dev/null 2>&1 || true
+rolling_apply_secrets "$NS" "$PG_PASSWORD" "$ADMIN_USER" "$ADMIN_PASSWORD" "$SECRETS" ||
+  die "could not create the namespace Secret"
+
 cat > "$OUT/manifests.yaml" <<YAML
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: $NS
----
-apiVersion: v1
-kind: Secret
-metadata:
-  name: ferrofin-secrets
-  namespace: $NS
-type: Opaque
-stringData:
-  db-password: "$PG_PASSWORD"
-  admin-user: "$ADMIN_USER"
-  admin-password: "$ADMIN_PASSWORD"
----
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -352,10 +356,12 @@ for _ in $(seq 1 60); do
 done
 curl -sf --max-time 5 "$BASE/health/ready" >/dev/null || die "port-forward to ferrofin is not ready"
 
-python3 "$HERE/bootstrap.py" "$BASE" "$ADMIN_USER" "$ADMIN_PASSWORD" /media/movies "$OUT/ids.json" > "$OUT/bootstrap.log" 2>&1 ||
+IDS="$SECRETS/ids.json"
+python3 "$HERE/bootstrap.py" "$BASE" "$ADMIN_USER" "$ADMIN_PASSWORD" /media/movies "$IDS" > "$OUT/bootstrap.log" 2>&1 ||
   die "could not create the library and movie (see $OUT/bootstrap.log)"
-TOKEN=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["token"])' "$OUT/ids.json")
-ITEM=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["stream"])' "$OUT/ids.json")
+TOKEN=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["token"])' "$IDS")
+ITEM=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["stream"])' "$IDS")
+rm -f -- "$IDS"
 FERROFIN_TOKEN=$TOKEN python3 "$HERE/hls_client.py" "$BASE" - "$ITEM" "$OUT/client.jsonl" "$OUT/summary.json" "$CLIENT_SECONDS" > "$OUT/client.log" 2>&1 &
 CLIENT_PID=$!
 unset TOKEN FERROFIN_TOKEN
@@ -383,13 +389,10 @@ wait_for_segments $((BEFORE_ROLLOUT + 3)) "$K8S_TIMEOUT_S" ||
 BEFORE_DELETE=$(count_segments)
 
 echo "k8s-rolling-update: deleting the transcode owner pod at segment $BEFORE_DELETE"
-OWNER=$(kubectl exec -n "$NS" postgres-0 -- psql -U postgres -d ferrofin -tAc \
-  'SELECT "OwnerInstanceId" FROM "FerrofinTranscodeJobs" WHERE "State" IN ('"'"'starting'"'"','"'"'running'"'"') AND "OwnerInstanceId" IS NOT NULL ORDER BY "UpdatedAtMs" DESC LIMIT 1' 2>/dev/null | tr -d '[:space:]' || true)
-if [ -n "$OWNER" ] && kubectl get pod -n "$NS" "$OWNER" >/dev/null 2>&1; then
-  TARGET_POD=$OWNER
-else
-  TARGET_POD=$(kubectl get pod -n "$NS" -l app=ferrofin -o jsonpath='{.items[0].metadata.name}')
-  echo "k8s-rolling-update: owner '$OWNER' not a pod; deleting $TARGET_POD" >&2
+if ! TARGET_POD=$(rolling_resolve_owner_pod "$NS" postgres-0); then
+  echo "k8s-rolling-update: owner pod could not be resolved; failing the gate" >&2
+  kill -TERM "$CLIENT_PID" 2>/dev/null || true
+  exit 1
 fi
 echo "$TARGET_POD" > "$OUT/deleted-pod.txt"
 kubectl delete pod -n "$NS" "$TARGET_POD" --wait=false >> "$OUT/owner-delete.log" 2>&1
