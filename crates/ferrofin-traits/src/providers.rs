@@ -781,6 +781,12 @@ pub trait DynamicMetadataProvider: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// How long somebody choosing an image waits for [`images`](Self::images),
+    /// this source's earlier work included. Default: 30 seconds.
+    fn answer_limit(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(30)
+    }
+
     /// Downloads an address of [`images`](Self::images), as this source may
     /// reach it: a WASM plugin only its own destinations
     /// (`IRemoteImageProvider.GetImageResponse`). `None` when the address gives

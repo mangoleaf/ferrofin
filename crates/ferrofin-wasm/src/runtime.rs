@@ -349,13 +349,14 @@ impl Command {
     }
 
     /// Whether this is a scheduled task's call whose run was stopped, or a
-    /// search given up on, while it was queued: nobody awaits the answer, so
-    /// the guest is not called.
+    /// search or an image listing given up on, while it was queued: nobody
+    /// awaits the answer, so the guest is not called.
     fn is_abandoned(&self) -> bool {
         match self {
             Self::RunTask { reply, .. } => reply.is_closed(),
             Self::ScanMedia { reply, .. } => reply.is_closed(),
             Self::RemoteSearch { reply, .. } => reply.is_closed(),
+            Self::RemoteImages { reply, .. } => reply.is_closed(),
             _ => false,
         }
     }
@@ -698,6 +699,12 @@ impl RuntimeHandle {
         self.call(command, rx, "lookup").await
     }
 
+    /// The time limit of one guest call.
+    #[must_use]
+    pub fn call_limit(&self) -> Duration {
+        self.watch.budget
+    }
+
     /// Asks the guest what it finds for an Identify search. A guest without
     /// the export finds nothing.
     ///
@@ -718,7 +725,7 @@ impl RuntimeHandle {
             config,
             reply,
         };
-        let budget = self.watch.budget;
+        let budget = self.call_limit();
         tokio::time::timeout(budget, self.call(command, rx, "search"))
             .await
             .unwrap_or_else(|_| {
@@ -1078,7 +1085,11 @@ mod tests {
 
     use rstest::rstest;
 
-    use super::{CallWatch, Unwatched, anonymous_request_slots, run_watched, web_request_slots};
+    use ferrofin_traits::providers::DynamicMetadataLookup;
+
+    use super::{
+        CallWatch, Command, Unwatched, anonymous_request_slots, run_watched, web_request_slots,
+    };
 
     const BUDGET: Duration = Duration::from_millis(200);
     const GRACE: Duration = Duration::from_millis(800);
@@ -1095,6 +1106,21 @@ mod tests {
             std::thread::sleep(blocked);
             "done"
         }
+    }
+
+    /// An image dialog closed, or out of time, leaves no call behind for a busy
+    /// plugin.
+    #[test]
+    fn an_image_listing_given_up_on_is_not_run() {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let command = Command::RemoteImages {
+            request: crate::metadata_request(&DynamicMetadataLookup::default()),
+            config: String::new(),
+            reply,
+        };
+        assert!(!command.is_abandoned());
+        drop(answer);
+        assert!(command.is_abandoned());
     }
 
     #[test]

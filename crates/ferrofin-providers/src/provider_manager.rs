@@ -4723,7 +4723,32 @@ impl RefreshTarget {
     }
 }
 
-/// One remote image provider as the "Choose Image" flow sees it: the
+/// A remote image provider of an item: one built in, or a plugin's.
+#[derive(Clone, Copy)]
+enum ImageSource<'a> {
+    BuiltIn(RemoteImageSource),
+    Plugin(&'a dyn ferrofin_traits::providers::DynamicMetadataProvider),
+}
+
+impl<'a> ImageSource<'a> {
+    /// `IRemoteImageProvider.Name`.
+    fn name(self) -> &'a str {
+        match self {
+            Self::BuiltIn(source) => source.name(),
+            Self::Plugin(plugin) => plugin.name(),
+        }
+    }
+
+    /// `GetSupportedImages` for an item of `kind`.
+    fn supported_images(self, kind: &str) -> &'a [ImageType] {
+        match self {
+            Self::BuiltIn(source) => source.supported_images(),
+            Self::Plugin(plugin) => plugin.image_types(kind),
+        }
+    }
+}
+
+/// One built-in remote image provider as the "Choose Image" flow sees it: the
 /// `IRemoteImageProvider` implementations Jellyfin registers, keyed by the
 /// client Ferrofin wires for each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5004,18 +5029,36 @@ impl LocalProviderManager {
         sources
     }
 
-    /// The library's image order overrides the built-in default ordering.
-    async fn ordered_image_sources(&self, entity: &BaseItemEntity) -> Vec<RemoteImageSource> {
+    /// The item's remote image providers, enabled plugins' included when
+    /// `with_plugins`. The library's image order overrides the built-in
+    /// default ordering.
+    async fn ordered_image_sources(
+        &self,
+        entity: &BaseItemEntity,
+        with_plugins: bool,
+    ) -> Vec<ImageSource<'_>> {
         let library = self.library_options_for(entity).await;
         let kind = short_kind(entity);
         let global = self.global_metadata_options_for(kind);
-        let mut sources = self.image_sources_for(entity);
+        let mut sources = Vec::new();
+        for plugin in &self.dynamic_providers {
+            if with_plugins
+                && plugin.library_gated()
+                && !plugin.image_types(kind).is_empty()
+                && plugin.is_enabled().await
+            {
+                sources.push(ImageSource::Plugin(plugin.as_ref()));
+            }
+        }
+        let built_in = self.image_sources_for(entity).into_iter();
+        sources.extend(built_in.map(ImageSource::BuiltIn));
         sources.sort_by_key(|source| {
-            crate::library_options::image_fetcher_rank(
+            crate::library_options::image_provider_order(
                 library.as_ref(),
                 global.as_ref(),
                 kind,
                 source.name(),
+                None,
             )
         });
         sources
@@ -5034,15 +5077,16 @@ impl LocalProviderManager {
         // (`OrdinalIgnoreCase`) and to those whose `GetSupportedImages` lists
         // the requested `ImageType`, before any is asked for its images.
         let name_filter = Some(query.provider_name.as_str()).filter(|n| !n.is_empty());
-        let sources: Vec<RemoteImageSource> = self
-            .ordered_image_sources(entity)
+        let kind = short_kind(entity);
+        let sources: Vec<ImageSource<'_>> = self
+            .ordered_image_sources(entity, query.by_administrator)
             .await
             .into_iter()
             .filter(|source| name_filter.is_none_or(|n| source.name().eq_ignore_ascii_case(n)))
             .filter(|source| {
                 query
                     .image_type
-                    .is_none_or(|t| source.supported_images().contains(&t))
+                    .is_none_or(|t| source.supported_images(kind).contains(&t))
             })
             .collect();
         if sources.is_empty() {
@@ -5054,11 +5098,10 @@ impl LocalProviderManager {
             return Ok(Vec::new());
         }
         let library = self.library_options_for(entity).await;
-        let kind = short_kind(entity);
         let global = self.global_metadata_options_for(kind);
         let preferred = self.preferred_metadata_language(entity).await;
         let channel = channel_gate(entity);
-        let sources: Vec<RemoteImageSource> = sources
+        let sources: Vec<ImageSource<'_>> = sources
             .into_iter()
             .filter(|source| {
                 query.include_disabled_providers
@@ -5078,52 +5121,20 @@ impl LocalProviderManager {
         let fetched = futures_util::future::join_all(
             sources
                 .iter()
-                .map(|&source| self.images_from(source, entity, ids)),
+                .map(|&source| self.listed_images(source, entity, ids, &preferred)),
         )
         .await;
         let mut results = Vec::new();
-        for (source, mut images) in sources.into_iter().zip(fetched) {
-            if matches!(
-                source,
-                RemoteImageSource::TmdbTitle(_)
-                    | RemoteImageSource::TmdbBoxSet
-                    | RemoteImageSource::TmdbPerson
-                    | RemoteImageSource::TmdbSeason
-                    | RemoteImageSource::TmdbEpisode
-            ) {
-                for image in &mut images {
-                    image.language = adjust_tmdb_image_language(image.language.take(), &preferred);
-                    if matches!(image.image_type, ImageType::Backdrop | ImageType::Thumb) {
-                        image.image_type =
-                            if image.language.as_deref().is_some_and(|l| !l.is_empty()) {
-                                ImageType::Thumb
-                            } else {
-                                ImageType::Backdrop
-                            };
-                    }
-                }
-            }
+        for (source, mut block) in sources.into_iter().zip(fetched) {
             // `GetImages` runs PER PROVIDER, and so must the language filter and
             // the sort: C# concatenates each provider's already-ordered block
             // (`results.SelectMany`), it does not sort the union. Sorting the
             // union instead would interleave providers and reorder the whole
             // response.
-            let mut block: Vec<RemoteImageInfo> = images
-                .into_iter()
-                .filter(|img| query.image_type.is_none_or(|t| t == img.image_type))
-                .map(|img| RemoteImageInfo {
-                    provider_name: Some(source.name().to_owned()),
-                    url: Some(img.url),
-                    thumbnail_url: img.thumbnail_url,
-                    width: img.width,
-                    height: img.height,
-                    community_rating: img.community_rating,
-                    vote_count: img.vote_count,
-                    language: img.language,
-                    type_: img.image_type,
-                    rating_type: source.rating_type(),
-                })
-                .collect();
+            block.retain(|image| query.image_type.is_none_or(|t| t == image.type_));
+            for image in &mut block {
+                image.provider_name = Some(source.name().to_owned());
+            }
             // `if (!includeAllLanguages && hasPreferredLanguage)`: keep images
             // with no language, the preferred language, or English. Note the
             // asymmetry with the sort below — the FILTER tests
@@ -5143,6 +5154,84 @@ impl LocalProviderManager {
             results.extend(block);
         }
         Ok(results)
+    }
+
+    /// What one provider lists for `entity`. A plugin that fails lists nothing
+    /// (upstream's `GetImages` catches and logs any provider's failure).
+    async fn listed_images(
+        &self,
+        source: ImageSource<'_>,
+        entity: &BaseItemEntity,
+        ids: &[(String, String)],
+        preferred: &str,
+    ) -> Vec<RemoteImageInfo> {
+        let source = match source {
+            ImageSource::BuiltIn(source) => source,
+            ImageSource::Plugin(plugin) => {
+                let Ok(item_id) = Uuid::parse_str(&entity.id) else {
+                    return Vec::new();
+                };
+                let lookup = self.image_lookup(item_id, entity, ids).await;
+                let limit = plugin.answer_limit();
+                let answer = tokio::time::timeout(limit, plugin.images(&lookup)).await;
+                let error = match answer {
+                    Ok(Ok(mut images)) => {
+                        for image in &mut images {
+                            image.url = image
+                                .url
+                                .as_deref()
+                                .and_then(ferrofin_util::source_url::page_address);
+                        }
+                        images.retain(|image| image.url.is_some());
+                        return images;
+                    }
+                    Ok(Err(error)) => error.to_string(),
+                    Err(_) => format!("no answer within {} s", limit.as_secs()),
+                };
+                tracing::error!(
+                    provider = plugin.name(),
+                    %item_id,
+                    error,
+                    "a plugin failed to list an item's images"
+                );
+                return Vec::new();
+            }
+        };
+        let is_tmdb = matches!(
+            source,
+            RemoteImageSource::TmdbTitle(_)
+                | RemoteImageSource::TmdbBoxSet
+                | RemoteImageSource::TmdbPerson
+                | RemoteImageSource::TmdbSeason
+                | RemoteImageSource::TmdbEpisode
+        );
+        let images = self.images_from(source, entity, ids).await;
+        let listed = images.into_iter().map(|image| {
+            let mut listed = RemoteImageInfo {
+                provider_name: None,
+                url: Some(image.url),
+                thumbnail_url: image.thumbnail_url,
+                width: image.width,
+                height: image.height,
+                community_rating: image.community_rating,
+                vote_count: image.vote_count,
+                language: image.language,
+                type_: image.image_type,
+                rating_type: source.rating_type(),
+            };
+            if is_tmdb {
+                listed.language = adjust_tmdb_image_language(listed.language.take(), preferred);
+                if matches!(listed.type_, ImageType::Backdrop | ImageType::Thumb) {
+                    listed.type_ = if listed.language.as_deref().is_some_and(|l| !l.is_empty()) {
+                        ImageType::Thumb
+                    } else {
+                        ImageType::Backdrop
+                    };
+                }
+            }
+            listed
+        });
+        listed.collect()
     }
 
     /// Asks one provider for `entity`'s images (`IRemoteImageProvider.GetImages`),
@@ -6349,12 +6438,12 @@ impl ProviderManager for LocalProviderManager {
         // `GetRemoteImageProviderInfo`: each provider's name + the image types
         // its `GetSupportedImages(item)` reports.
         Ok(self
-            .ordered_image_sources(&entity)
+            .ordered_image_sources(&entity, true)
             .await
             .into_iter()
             .map(|source| ImageProviderInfo {
                 name: Some(source.name().to_owned()),
-                supported_images: source.supported_images().to_vec(),
+                supported_images: source.supported_images(short_kind(&entity)).to_vec(),
             })
             .collect())
     }
@@ -6700,7 +6789,8 @@ mod tests {
     use ferrofin_model::data::BaseItemKind;
     use ferrofin_model::entities::ImageType;
     use ferrofin_model::providers::{
-        ExternalIdInfo, ItemLookupInfo, RemoteImageQuery, RemoteSearchResult,
+        ExternalIdInfo, ImageProviderInfo, ItemLookupInfo, RemoteImageInfo, RemoteImageQuery,
+        RemoteSearchResult,
     };
     use ferrofin_traits::error::ServiceError;
     use ferrofin_traits::options::ItemImageInfo;
@@ -11562,6 +11652,206 @@ mod tests {
             available_remote_images.is_empty(),
             "{available_remote_images:?}"
         );
+    }
+
+    /// A plugin's image source.
+    struct ListedArtwork {
+        enabled: bool,
+        /// The languages of the logos it offers after its one poster; `None`
+        /// fails.
+        logos: Option<&'static [Option<&'static str>]>,
+        /// How long it takes to answer.
+        delay: Duration,
+        asked: Mutex<Vec<ferrofin_traits::providers::DynamicMetadataLookup>>,
+    }
+
+    impl Default for ListedArtwork {
+        fn default() -> Self {
+            Self {
+                enabled: true,
+                logos: Some(&[Some("sv"), None, Some("en")]),
+                delay: Duration::ZERO,
+                asked: Mutex::default(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ferrofin_traits::providers::DynamicMetadataProvider for ListedArtwork {
+        fn name(&self) -> &'static str {
+            "ArtworkPlugin"
+        }
+        fn library_gated(&self) -> bool {
+            true
+        }
+        async fn is_enabled(&self) -> bool {
+            self.enabled
+        }
+        async fn lookup(
+            &self,
+            _: &ferrofin_traits::providers::DynamicMetadataLookup,
+        ) -> Result<Option<ferrofin_traits::providers::DynamicMetadataResult>, ServiceError>
+        {
+            Ok(None)
+        }
+        fn image_types(&self, kind: &str) -> &[ImageType] {
+            if kind == "Movie" {
+                &[ImageType::Primary, ImageType::Logo]
+            } else {
+                &[]
+            }
+        }
+        async fn images(
+            &self,
+            item: &ferrofin_traits::providers::DynamicMetadataLookup,
+        ) -> Result<Vec<RemoteImageInfo>, ServiceError> {
+            self.asked.lock().expect("lock").push(item.clone());
+            tokio::time::sleep(self.delay).await;
+            let logos = self.logos.ok_or_else(|| ServiceError::backend("no"))?;
+            let image = |type_, name: &str, language: Option<&str>| RemoteImageInfo {
+                type_,
+                // jellyfin-web puts the address into the page as it is.
+                url: Some(format!("https://art.example/it's/{name}")),
+                language: language.map(str::to_owned),
+                ..Default::default()
+            };
+            let logos = logos
+                .iter()
+                .map(|language| image(ImageType::Logo, language.unwrap_or("none"), *language));
+            Ok(std::iter::once(image(ImageType::Primary, "poster", None))
+                .chain(logos)
+                .collect())
+        }
+        fn answer_limit(&self) -> Duration {
+            Duration::from_millis(200)
+        }
+    }
+
+    /// The names of the images a listing gives, each with its provider's.
+    async fn listed(
+        mgr: &LocalProviderManager,
+        item_id: Uuid,
+        query: RemoteImageQuery,
+    ) -> Vec<(String, String)> {
+        let images = mgr.get_available_remote_images(item_id, &query).await;
+        let images = images.expect("images").into_iter().map(|image| {
+            let url = image.url.expect("an address");
+            assert!(!url.contains('\''), "{url}");
+            let name = url.rsplit('/').next().unwrap_or_default().to_owned();
+            (image.provider_name.expect("a provider"), name)
+        });
+        images.collect()
+    }
+
+    /// An administrator gets a plugin's images as a provider's own block, by
+    /// the rules every block follows. Anyone else gets its name, and it is not
+    /// asked.
+    #[tokio::test]
+    async fn a_plugins_images_are_listed_for_an_administrator() {
+        let tmdb = crate::mock_http::MockServer::always(TMDB_MIXED_LANGUAGE_IMAGES).await;
+        let plugin = Arc::new(ListedArtwork::default());
+        let (item_id, mgr) = image_manager(
+            "Movies.Movie",
+            "Parity",
+            &[("Tmdb", "550")],
+            Arc::new(crate::tmdb::TmdbClient::new().with_base_url(&tmdb.base_url)),
+            |mgr| mgr.with_dynamic_providers(vec![Arc::clone(&plugin) as Arc<_>]),
+        );
+        let tmdb = |name: &str| ("TheMovieDb".to_owned(), name.to_owned());
+        let ours = |name: &str| ("ArtworkPlugin".to_owned(), name.to_owned());
+
+        let anyone = RemoteImageQuery::default();
+        let built_in = [tmdb("en.jpg"), tmdb("none.jpg")];
+        assert_eq!(listed(&mgr, item_id, anyone.clone()).await, built_in);
+        assert!(plugin.asked.lock().expect("lock").is_empty());
+
+        let administrator = RemoteImageQuery {
+            by_administrator: true,
+            ..anyone
+        };
+        assert_eq!(
+            listed(&mgr, item_id, administrator.clone()).await,
+            [
+                tmdb("en.jpg"),
+                tmdb("none.jpg"),
+                ours("en"),
+                ours("poster"),
+                ours("none"),
+            ],
+            "the plugin's Swedish logo is left out"
+        );
+        {
+            let asked = plugin.asked.lock().expect("lock");
+            assert_eq!(asked.len(), 1);
+            assert_eq!((asked[0].item_id, &*asked[0].kind), (item_id, "Movie"));
+            assert_eq!(
+                asked[0].provider_ids,
+                [("Tmdb".to_owned(), "550".to_owned())]
+            );
+        }
+
+        let its_logos = RemoteImageQuery {
+            provider_name: "artworkplugin".to_owned(),
+            image_type: Some(ImageType::Logo),
+            include_all_languages: true,
+            ..administrator.clone()
+        };
+        assert_eq!(
+            listed(&mgr, item_id, its_logos).await,
+            [ours("en"), ours("none"), ours("sv")]
+        );
+        let its_banners = RemoteImageQuery {
+            image_type: Some(ImageType::Banner),
+            ..administrator
+        };
+        assert_eq!(listed(&mgr, item_id, its_banners).await, []);
+        let asked = plugin.asked.lock().expect("lock").len();
+        assert_eq!(
+            asked, 2,
+            "it supplies no banner, so it is not asked for one"
+        );
+
+        let info = mgr.get_remote_image_provider_info(item_id).await.unwrap();
+        let names: Vec<_> = info.iter().filter_map(|i| i.name.as_deref()).collect();
+        assert_eq!(names, ["TheMovieDb", "ArtworkPlugin"]);
+        assert_eq!(
+            info[1].supported_images,
+            [ImageType::Primary, ImageType::Logo]
+        );
+    }
+
+    /// A plugin that fails or takes too long lists nothing, and one that is
+    /// disabled or has no images for the item's kind is no provider of it. The
+    /// other providers' images are listed all the same.
+    #[rstest::rstest]
+    #[case::failing("Movies.Movie", ListedArtwork { logos: None, ..Default::default() }, true)]
+    #[case::late("Movies.Movie", ListedArtwork { delay: Duration::from_secs(60), ..Default::default() }, true)]
+    #[case::disabled("Movies.Movie", ListedArtwork { enabled: false, ..Default::default() }, false)]
+    #[case::another_kind("TV.Series", ListedArtwork::default(), false)]
+    #[tokio::test]
+    async fn a_plugin_without_images_leaves_the_others(
+        #[case] kind: &str,
+        #[case] plugin: ListedArtwork,
+        #[case] named: bool,
+    ) {
+        let tmdb = crate::mock_http::MockServer::always(TMDB_MIXED_LANGUAGE_IMAGES).await;
+        let (item_id, mgr) = image_manager(
+            kind,
+            "Parity",
+            &[("Tmdb", "550")],
+            Arc::new(crate::tmdb::TmdbClient::new().with_base_url(&tmdb.base_url)),
+            |mgr| mgr.with_dynamic_providers(vec![Arc::new(plugin)]),
+        );
+        let administrator = RemoteImageQuery {
+            by_administrator: true,
+            ..Default::default()
+        };
+        let listed = listed(&mgr, item_id, administrator).await;
+        let tmdb = |name: &str| ("TheMovieDb".to_owned(), name.to_owned());
+        assert_eq!(listed, [tmdb("en.jpg"), tmdb("none.jpg")]);
+        let info = mgr.get_remote_image_provider_info(item_id).await.unwrap();
+        let of_plugin = |i: &ImageProviderInfo| i.name.as_deref() == Some("ArtworkPlugin");
+        assert_eq!(info.iter().any(of_plugin), named);
     }
 
     #[tokio::test]

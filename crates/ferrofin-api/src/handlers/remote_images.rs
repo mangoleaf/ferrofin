@@ -23,7 +23,7 @@ use ferrofin_model::providers::{
 use ferrofin_traits::error::ServiceError;
 use uuid::Uuid;
 
-use crate::auth::{RequireAdmin, RequireAuth};
+use crate::auth::{RequireAdmin, RequireAuth, is_administrator_identity};
 use crate::error::{ApiError, ProblemStatus};
 use crate::extract::{DotnetGuid, Path, Query};
 use crate::state::AppState;
@@ -82,6 +82,7 @@ async fn get_remote_images(
         image_type: query.image_type,
         include_disabled_providers: true,
         include_all_languages: query.include_all_languages.unwrap_or(false),
+        by_administrator: is_administrator_identity(&state, &auth).await?,
     };
     let mut images: Vec<RemoteImageInfo> = state
         .providers

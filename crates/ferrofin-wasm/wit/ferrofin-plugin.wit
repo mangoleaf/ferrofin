@@ -274,14 +274,19 @@ interface types {
         /// Pixel height, when known.
         height: option<u32>,
         /// BCP-47 language of any embedded text, when known. A backdrop
-        /// without one is preferred.
+        /// without one is preferred. The image dialog shows only images in
+        /// exactly the item's preferred language, in `en` or without a
+        /// language, unless all languages are asked for: give `en` or `sv`
+        /// rather than `en-US` or `sv-SE`. One with anything but letters,
+        /// digits, `-` and `_` counts as not given.
         language: option<string>,
     }
 
     /// A named metadata provider's identity: how the plugin appears in
     /// the library-options provider lists (Dashboard → Libraries).
     record provider-descriptor {
-        /// The provider's display name (e.g. `HelloDb`, `Douban`).
+        /// The provider's display name (e.g. `HelloDb`, `Douban`), without
+        /// `<`, `>` or `"`.
         name: string,
         /// The item kinds it offers metadata and images for (`Movie`,
         /// `Series`, …).
@@ -1147,6 +1152,10 @@ world plugin {
     /// image of any other type. It goes on to the next candidate when an
     /// address gives no image (a 403, a 404, a redirect), and gives the type up
     /// for this time when the server fails. At most 50 candidates of a type are read.
+    /// Also called each time an administrator opens an item's image dialog,
+    /// which lists the candidates for them to pick from. The host downloads
+    /// the picked one by its own rules, so a private address needs its
+    /// `image_private_http_allow` setting, whatever the plugin may contact.
     export remote-images: func(request: metadata-request) -> result<list<image-candidate>, string>;
 
     /// The item kinds this plugin ANALYZES (`Movie`, `Episode`, `Audio`,
