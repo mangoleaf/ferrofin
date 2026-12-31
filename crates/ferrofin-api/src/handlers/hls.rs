@@ -731,40 +731,74 @@ pub(crate) async fn transcode_stream_fallback(
         .transcode_stream_with_range(&req, is_audio, range_start)
         .await?;
     let progressive_range = file.progressive_range;
-    let mut response = if req.is_head_request {
-        Response::new(Body::empty())
-    } else {
-        crate::handlers::streaming::serve_growing_transcode_range(
-            &file.path,
-            request,
-            file.progress,
-            progressive_range,
-        )
-        .await?
-    };
-    if let Some(range) = progressive_range {
-        *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+    let mut response = if let Some(range) = progressive_range {
         let length = tokio::fs::metadata(&file.path)
             .await
             .map_or(0, |meta| meta.len());
-        let total = range
-            .start
-            .saturating_add(length.saturating_sub(range.file_offset));
-        let end = total.saturating_sub(1).max(range.start);
-        let content_range = format!("bytes {}-{}/{}", range.start, end, total.max(end + 1));
-        if let Ok(value) = header::HeaderValue::from_str(&content_range) {
-            response.headers_mut().insert(header::CONTENT_RANGE, value);
+        let available = length.saturating_sub(range.file_offset);
+        if available == 0 {
+            let total = if range.file_offset > 0 || length > 0 {
+                length
+            } else {
+                range.start
+            };
+            let mut response = Response::new(Body::empty());
+            *response.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+            if let Ok(value) = header::HeaderValue::from_str(&format!("bytes */{total}")) {
+                response.headers_mut().insert(header::CONTENT_RANGE, value);
+            }
+            response.headers_mut().insert(
+                header::ACCEPT_RANGES,
+                header::HeaderValue::from_static("bytes"),
+            );
+            response
+        } else {
+            let mut response = if req.is_head_request {
+                Response::new(Body::empty())
+            } else {
+                crate::handlers::streaming::serve_growing_transcode_range(
+                    &file.path,
+                    request,
+                    file.progress,
+                    Some(range),
+                )
+                .await?
+            };
+            *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+            let total = range.start.saturating_add(available);
+            let end = total.saturating_sub(1);
+            if let Ok(value) =
+                header::HeaderValue::from_str(&format!("bytes {}-{end}/{total}", range.start))
+            {
+                response.headers_mut().insert(header::CONTENT_RANGE, value);
+            }
+            response.headers_mut().insert(
+                header::ACCEPT_RANGES,
+                header::HeaderValue::from_static("bytes"),
+            );
+            response
         }
-        response.headers_mut().insert(
-            header::ACCEPT_RANGES,
-            header::HeaderValue::from_static("bytes"),
-        );
-    } else {
+    } else if req.is_head_request {
+        let mut response = Response::new(Body::empty());
         response.headers_mut().insert(
             header::ACCEPT_RANGES,
             header::HeaderValue::from_static("none"),
         );
-    }
+        response
+    } else {
+        let mut response = crate::handlers::streaming::serve_growing_transcode_range(
+            &file.path,
+            request,
+            file.progress,
+            None,
+        )
+        .await?;
+        response.headers_mut().insert(
+            header::ACCEPT_RANGES,
+            header::HeaderValue::from_static("none"),
+        );
+        response
+    };
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         header::HeaderValue::from_str(&file.content_type).map_err(|error| {

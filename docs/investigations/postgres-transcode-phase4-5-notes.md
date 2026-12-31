@@ -151,23 +151,28 @@ onto the approved phase 1-3 slice (migrations 0071-0075).
   planner inputs that matter are preserved as `requested_url` (path only) and
   parsed allowlisted per-codec `stream_options` (`h264-profile`,
   `h264-level`, `aac-profile`, `hevc-rangetype`, …); the canary test proves
-  token-looking query keys/values cannot enter the row. The worker renews the
-  assignment lease while planning/resource opening (so slow planning cannot
-  lose the mailbox), then adopts it once through
+  token-looking query keys/values cannot enter the row. The worker renews an
+  **unclaimed** assignment lease while planning/resource opening (`RequestJson
+  IS NOT NULL`, `starting`, `ProcessId IS NULL`, bounded to the 60 s response
+  window, via a `Weak` manager and an abort-on-drop guard so cancellation cannot
+  leak a renewing task), then adopts it once through
   `cluster_transcodes::adopt_assignment` (clears `RequestJson`, renews the
   lease), reconciles the row metadata (`Hardware`, `Encodes`, `OutputKind`,
   container/extension, ids, `ArgsHash`, `HashVersion`) with the chosen pod's
   re-plan, and starts through `start_assigned_ffmpeg` under the assigned fence
-  without bumping it. The requester polls up to 60 s (and respects its test
-  timeout), returning success only for a live, adopted, named `starting`/
-  `running` generation and waiting for that generation's first output; a
-  failed, handed-off, expired or superseded generation is a retryable `Busy`
-  that re-claims with `Fence + 1`. Rotation skips the last owner (including
-  one that adopted and then failed/released, via `LastOwnerInstanceId`), so a
-  pod that claimed the mailbox and died is not chosen again; a draining pod's
-  worker refuses the mailbox and the drain handoff releases it. On SQLite no
-  ownership table is attached, so the mailbox path is never taken and local
-  behaviour is unchanged.
+  without bumping it. The requester polls both for adoption and for the first
+  output up to `min(attached_wait_timeout_ms, 60 s)` (design's response bound),
+  returning success only for a live, adopted, named `starting`/`running`
+  generation that produced its first output. A failed, handed-off, expired or
+  superseded generation is a retryable `Busy` (503) that re-claims with
+  `Fence + 1`; if the response bound passes while a pending or adopted row is
+  still unproductive, the requester fenced-expires it (`State = 'failed'`,
+  lease 0, mailbox cleared) so the retry does not attach to the hung pod.
+  Rotation skips the last owner (including one that adopted and then
+  failed/released, via `LastOwnerInstanceId`), so a pod that claimed the mailbox
+  and died is not chosen again; a draining pod's worker refuses the mailbox and
+  the drain handoff releases it. On SQLite no ownership table is attached, so
+  the mailbox path is never taken and local behaviour is unchanged.
 - **Cluster-wide admission limits (design 6.6).** `cluster_transcodes::
   lock_admission` (PostgreSQL transaction advisory lock; SQLite's immediate
   writer transaction; on the current single writer pool it also sits inside
@@ -196,7 +201,10 @@ onto the approved phase 1-3 slice (migrations 0071-0075).
   runtime fraction (approximate, not exact container indexing), re-plans with
   that offset (carried in the mailbox too), and the HTTP handler answers 206
   with `Content-Range`; an existing live growing file answers Range by seeking
-  into the file. Stale owners can only write their old directory and lose the
+  into the file. A Range 206 is a bounded snapshot (body stops at the declared
+  end), a start past the current length is 416 with `bytes */total`, and HEAD
+  with a valid Range carries the same 206 headers with no body. Stale owners
+  can only write their old directory and lose the
   fence on their next heartbeat. Tests cover generation paths, cross-pod
   serving, live-file Range, continuation offsets, byte-to-time mapping and
   takeover; segment-number resume remains N/A for a single growing file.

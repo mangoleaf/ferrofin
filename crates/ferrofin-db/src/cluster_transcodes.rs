@@ -564,6 +564,82 @@ pub async fn set_adopted_metadata(
         == 1)
 }
 
+/// Renews an **unclaimed assignment** only: the row must still carry its
+/// mailbox (`RequestJson IS NOT NULL`), be `starting` with no process and an
+/// unexpired lease. Once the chosen pod adopts the mailbox this matches nothing,
+/// so a renewal task can never keep a pending assignment alive after adoption.
+///
+/// # Errors
+/// A database error.
+pub async fn renew_assignment(
+    conn: &mut Conn<'_>,
+    output_id: &str,
+    owner: &str,
+    token: i64,
+    ttl_ms: i64,
+) -> Result<bool> {
+    const SQL: &str = concat!(
+        r#"UPDATE "FerrofinTranscodeJobs"
+              SET "HeartbeatAtMs" = "#,
+        now_ms_sql!(),
+        r#", "LeaseExpiresAtMs" = "#,
+        now_ms_sql!(),
+        r#" + ?1, "UpdatedAtMs" = "#,
+        now_ms_sql!(),
+        r#"
+            WHERE "OutputId" = ?2 AND "OwnerInstanceId" = ?3 AND "FencingToken" = ?4
+              AND "State" = 'starting' AND "ProcessId" IS NULL
+              AND "RequestJson" IS NOT NULL
+              AND "LeaseExpiresAtMs" > "#,
+        now_ms_sql!()
+    );
+    Ok(sql::query(SQL)
+        .bind(ttl_ms)
+        .bind(output_id)
+        .bind(owner)
+        .bind(token)
+        .execute(&mut *conn)
+        .await
+        .map_err(DbError::from)?
+        .rows_affected()
+        == 1)
+}
+
+/// Expires one assigned/adopted generation that did not start in time, fenced
+/// on `(owner, token)`, so the requester's retry re-acquires `Fence + 1` on the
+/// next candidate instead of attaching to the hung pod's row. `false` means the
+/// fence was already lost/changed (nothing changed).
+///
+/// # Errors
+/// A database error.
+pub async fn expire_assignment(
+    conn: &mut Conn<'_>,
+    output_id: &str,
+    owner: &str,
+    token: i64,
+    error: &str,
+) -> Result<bool> {
+    const SQL: &str = concat!(
+        r#"UPDATE "FerrofinTranscodeJobs"
+              SET "State" = 'failed', "Error" = ?1, "LeaseExpiresAtMs" = 0,
+                  "RequestJson" = NULL, "UpdatedAtMs" = "#,
+        now_ms_sql!(),
+        r#"
+            WHERE "OutputId" = ?2 AND "OwnerInstanceId" = ?3 AND "FencingToken" = ?4
+              AND "State" IN ('starting', 'running')"#
+    );
+    Ok(sql::query(SQL)
+        .bind(error)
+        .bind(output_id)
+        .bind(owner)
+        .bind(token)
+        .execute(&mut *conn)
+        .await
+        .map_err(DbError::from)?
+        .rows_affected()
+        == 1)
+}
+
 /// Renews the lease and heartbeat for the current `(owner, token)` while the
 /// job is starting or running; `false` means the fence was lost and the owner
 /// must stop.

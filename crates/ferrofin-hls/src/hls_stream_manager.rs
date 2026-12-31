@@ -208,6 +208,22 @@ const MIN_SEGMENT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from
 const MIN_SEGMENT_WAIT_TIMEOUT: std::time::Duration =
     std::time::Duration::from_millis(WAIT_FOR_FILE_TIMEOUT_MS);
 
+/// Aborts a background assignment-lease renewal task when dropped, including
+/// on a cancelled worker future or panic.
+struct RenewalGuard(tokio::task::JoinHandle<()>);
+
+impl RenewalGuard {
+    fn new(handle: tokio::task::JoinHandle<()>) -> Self {
+        Self(handle)
+    }
+}
+
+impl Drop for RenewalGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// The MIME type for an HLS playlist, matching Jellyfin's
 /// `MimeTypes.GetMimeType("playlist.m3u8")`.
 const HLS_PLAYLIST_MIME: &str = "application/vnd.apple.mpegurl";
@@ -396,21 +412,34 @@ where
         let is_audio = assignment.is_audio;
         let segment_id = assignment.segment_id;
         let request = assignment.into_request();
-        // Keep the assignment lease alive while planning/resource opening may
-        // take longer than the 10 s assignment TTL (m3).
-        let renew = tokio::spawn({
-            let manager = Arc::clone(&self.manager);
+        // Keep an unclaimed assignment lease alive while planning/resource
+        // opening may exceed its 10 s TTL. The renewal only matches the pending
+        // mailbox (`RequestJson IS NOT NULL`, no process) and is bounded by the
+        // requester's response deadline; a Drop guard aborts it on cancellation
+        // and a Weak manager keeps it from outliving this manager (R1).
+        let renew = RenewalGuard::new(tokio::spawn({
+            let manager = std::sync::Arc::downgrade(&self.manager);
             let output_id = job.output_id.clone();
             let fence = job.fencing_token;
+            let bound = std::time::Duration::from_millis(
+                ferrofin_mediaencoding::transcoding::manager::ASSIGNMENT_RESPONSE_TIMEOUT_MS,
+            );
             async move {
+                let started = tokio::time::Instant::now();
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    if started.elapsed() >= bound {
+                        return;
+                    }
+                    let Some(manager) = manager.upgrade() else {
+                        return;
+                    };
                     if !manager.renew_remote_assignment(&output_id, fence).await {
                         return;
                     }
                 }
             }
-        });
+        }));
         let started = Box::pin(async {
             let (plan, held) = self
                 .plan_with_hold(&request, is_audio, segment_id, kind)
@@ -438,7 +467,7 @@ where
                 .map_err(ServiceError::from)
         })
         .await;
-        renew.abort();
+        drop(renew);
         match started {
             Ok(_) => {
                 tracing::info!(
@@ -509,7 +538,21 @@ where
             } else {
                 canonical.to_path_buf()
             };
-            return Ok(served(&served_path, &ext));
+            let mut file = served(&served_path, &ext);
+            let has_file = tokio::fs::try_exists(&served_path).await.unwrap_or(false);
+            if let Some(start) = range_start
+                && has_file
+                && (!owned || status.is_some())
+            {
+                let length = tokio::fs::metadata(&served_path)
+                    .await
+                    .map_or(0, |meta| meta.len());
+                file.progressive_range = Some(ferrofin_traits::media_encoding::ProgressiveRange {
+                    start,
+                    file_offset: start.min(length),
+                });
+            }
+            return Ok(file);
         }
         let lock = self.playlist_lock(&output);
         let _guard = lock.lock().await;

@@ -182,7 +182,7 @@ impl HlsStreamManager for FakeHls {
         if let Some(start) = range_start {
             file.progressive_range = Some(ferrofin_traits::media_encoding::ProgressiveRange {
                 start,
-                file_offset: 0,
+                file_offset: start,
             });
         }
         Ok(file)
@@ -2241,22 +2241,64 @@ async fn progressive_range_is_answered_with_206_and_content_range() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(response.headers().get("accept-ranges").unwrap(), "bytes");
-    assert!(
-        response
-            .headers()
-            .get("content-range")
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .starts_with("bytes 4-")
+    assert_eq!(
+        response.headers().get("content-range").unwrap(),
+        "bytes 4-9/10"
     );
     assert_eq!(
         axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap()
             .as_ref(),
-        b"0123456789",
-        "the successor generation file starts at the requested offset"
+        b"456789",
+        "the body starts at the requested byte offset and matches Content-Range"
+    );
+
+    // A Range beyond the current length is 416 with the complete length, and
+    // HEAD with a valid Range carries the same 206 headers without a body.
+    let app = router_with(
+        ok_hls(file.to_str().unwrap(), Arc::clone(&rec)),
+        Arc::new(FakeAttachments {
+            mime: None,
+            data: vec![],
+        }),
+        Arc::new(ItemLibrary { present: true }),
+    );
+    let beyond = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/Videos/{ITEM_ID}/stream.mp4?videoCodec=h264"))
+                .header("Authorization", "Bearer token")
+                .header("Range", "bytes=99-")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(beyond.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(beyond.headers().get("content-range").unwrap(), "bytes */10");
+    let head = app
+        .oneshot(
+            Request::builder()
+                .method("HEAD")
+                .uri(format!("/Videos/{ITEM_ID}/stream.mp4?videoCodec=h264"))
+                .header("Authorization", "Bearer token")
+                .header("Range", "bytes=4-")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(head.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(head.headers().get("content-range").unwrap(), "bytes 4-9/10");
+    assert_eq!(head.headers().get("accept-ranges").unwrap(), "bytes");
+    assert!(
+        axum::body::to_bytes(head.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .is_empty()
     );
 }
 

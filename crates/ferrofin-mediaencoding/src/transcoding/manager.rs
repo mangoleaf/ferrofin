@@ -47,7 +47,7 @@ pub const WAIT_FOR_FILE_TIMEOUT_MS: u64 = 180_000;
 /// the job before rotating to the next candidate (design section 6.5 bounds
 /// this at 60 s). A live chosen pod keeps renewing its assignment lease while
 /// it plans, so this bound is about the sender, not the node.
-const ASSIGNMENT_RESPONSE_TIMEOUT_MS: u64 = 60_000;
+pub const ASSIGNMENT_RESPONSE_TIMEOUT_MS: u64 = 60_000;
 
 /// The **fallback** tick of the "wait until the segment file exists" loops, in
 /// milliseconds. The loops wake on inotify ([`FsWaiter`]) the instant ffmpeg
@@ -1591,6 +1591,9 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                 Err(error) => return Err(format!("reading the assignment row failed: {error}")),
             }
             if Instant::now() >= deadline {
+                let _ = ownership
+                    .expire_assignment(output_id, owner, fence, "assignment response timed out")
+                    .await;
                 return Err("the assigned pod did not claim the job in time".to_owned());
             }
             tokio::time::sleep(Duration::from_millis(SEGMENT_READY_POLL_INTERVAL_MS)).await;
@@ -1613,7 +1616,10 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         let target = state.wait_for_path.as_deref().unwrap_or(output_path);
         let target =
             Path::new(&generation.staging_dir).join(target.file_name().unwrap_or_default());
-        let deadline = Instant::now() + Duration::from_millis(self.attached_wait_timeout_ms);
+        let wait_ms = self
+            .attached_wait_timeout_ms
+            .min(ASSIGNMENT_RESPONSE_TIMEOUT_MS);
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
         loop {
             if tokio::fs::try_exists(&target).await.unwrap_or(false) {
                 return Ok(());
@@ -1641,6 +1647,14 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                 }
             }
             if Instant::now() >= deadline {
+                let _ = ownership
+                    .expire_assignment(
+                        output_id,
+                        owner,
+                        fence,
+                        "assigned generation produced no output in time",
+                    )
+                    .await;
                 return Err(format!(
                     "assigned generation never produced {}",
                     target.display()
@@ -2508,6 +2522,12 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                 return Ok(handle);
             }
             Some(ClaimOutcome::Attached(generation)) => {
+                if generation.pending_assignment {
+                    self.remove_failed_start(&handle, std::mem::take(&mut replaced));
+                    return Err(StartFfmpegError::Busy(
+                        "transcode assignment is still pending; retry shortly".to_owned(),
+                    ));
+                }
                 self.mark_attached(&handle, generation.clone());
                 let target = state.wait_for_path.as_deref().unwrap_or(output_path);
                 let target =
@@ -7793,6 +7813,101 @@ mod start_ffmpeg_tests {
             .await
             .expect_err("failed adopted generation must not be reported live");
         assert!(error.contains("expired or ended"), "{error}");
+    }
+
+    /// R1: a chosen pod that hangs renewing its pending mailbox must not keep
+    /// the requester attached forever. The requester expires the pending row
+    /// at its bounded wait, rotates to the next candidate, and ends in a typed
+    /// Busy/503 rather than a Failed/500; the hung pod's renewal then fails.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hung_pending_assignment_rotates_and_ends_busy() {
+        use ferrofin_traits::media_encoding::{HlsStreamRequest, TranscodeAssignmentRequest};
+        use std::time::{Duration, Instant};
+        let db = test_db().await;
+        register_presence(
+            &db,
+            "pod-a",
+            r#"{"encoders":["libx265"],"hwaccels":[],"max_jobs":2,"max_hw_jobs":0}"#,
+            2,
+            0,
+        )
+        .await;
+        register_presence(
+            &db,
+            "pod-b",
+            r#"{"encoders":["libx264"],"hwaccels":[],"max_jobs":2,"max_hw_jobs":0}"#,
+            2,
+            0,
+        )
+        .await;
+        register_presence(
+            &db,
+            "pod-c",
+            r#"{"encoders":["libx264"],"hwaccels":[],"max_jobs":2,"max_hw_jobs":0}"#,
+            2,
+            0,
+        )
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let output = tmp.path().join("out.m3u8");
+        let mut st = state(&output, None);
+        st.video_stream = Some(ferrofin_model::entities_media::MediaStream {
+            codec: Some("h264".to_owned()),
+            ..Default::default()
+        });
+        st.output_video_codec = Some("h264".to_owned());
+        let mut m = managed(&db, "pod-a");
+        m.attached_wait_timeout_ms = 100;
+        let mailbox =
+            TranscodeAssignmentRequest::new(&HlsStreamRequest::default(), "vod", false, Some(0))
+                .to_json()
+                .unwrap();
+        // Pod B "hangs" planning while renewing its unclaimed mailbox.
+        let hung = {
+            let db = db.clone();
+            tokio::spawn(async move {
+                loop {
+                    let mut conn = db.writer().acquire().await.expect("writer");
+                    let renewed =
+                        cluster_transcodes::renew_assignment(&mut conn, "out", "pod-b", 1, 10_000)
+                            .await
+                            .unwrap_or(false);
+                    if !renewed {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+        };
+        let transcoder = FakeSegmentTranscoder::new(RunningScript::script());
+        let started = Instant::now();
+        let error = m
+            .start_ffmpeg_with_mailbox(
+                &transcoder,
+                ffmpeg_req(&st, &output, Vec::new()),
+                Some(mailbox),
+            )
+            .await
+            .expect_err("hung candidates end Busy");
+        assert!(matches!(error, StartFfmpegError::Busy(_)), "{error:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(transcoder.requests.lock().unwrap().is_empty());
+        hung.await.unwrap();
+        // The hung pod's denied renewal and the requester's expiry leave no
+        // live pending row behind; the next request can claim a fresh fence.
+        let mut conn = db.writer().acquire().await.unwrap();
+        let row = cluster_transcodes::by_id(&mut conn, "out")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, "failed");
+        assert_eq!(row.lease_expires_at_ms, 0);
+        assert_eq!(row.request_json, None);
+        assert!(
+            !cluster_transcodes::renew_assignment(&mut conn, "out", "pod-b", 1, 10_000)
+                .await
+                .unwrap()
+        );
     }
 
     /// Placement fails closed with no presence/channel capacity, falls back to

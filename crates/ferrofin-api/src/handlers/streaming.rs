@@ -857,17 +857,20 @@ pub(crate) async fn serve_growing_transcode_range(
     let mut file = tokio::fs::File::open(path)
         .await
         .map_err(|error| ServiceError::not_found(error.to_string()))?;
-    if let Some(range) = range
-        && range.file_offset > 0
-    {
-        file.seek(std::io::SeekFrom::Start(range.file_offset))
-            .await
-            .map_err(|error| ServiceError::backend(error.to_string()))?;
+    let mut remaining = None;
+    if let Some(range) = range {
+        let length = file.metadata().await.map_or(0, |meta| meta.len());
+        remaining = Some(length.saturating_sub(range.file_offset));
+        if range.file_offset > 0 {
+            file.seek(std::io::SeekFrom::Start(range.file_offset))
+                .await
+                .map_err(|error| ServiceError::backend(error.to_string()))?;
+        }
     }
     let body = Body::from_stream(futures_util::stream::unfold(
-        (file, completion, false),
-        |(mut file, completion, failed)| async move {
-            if failed {
+        (file, completion, false, remaining),
+        |(mut file, completion, failed, mut remaining)| async move {
+            if failed || remaining == Some(0) {
                 return None;
             }
             let mut buffer = vec![0; 32_768];
@@ -875,6 +878,12 @@ pub(crate) async fn serve_growing_transcode_range(
             loop {
                 match file.read(&mut buffer).await {
                     Ok(0) => {
+                        // A bounded Range answer is a snapshot of the bytes
+                        // already present, so it ends at that length; a whole
+                        // growing response keeps polling while the job runs.
+                        if remaining.is_some() {
+                            return None;
+                        }
                         // `StopReading`: `_job?.HasExited ?? elapsed >= _timeoutMs`.
                         let stop = match &completion.0 {
                             Some(observer) => observer.has_exited(),
@@ -889,13 +898,24 @@ pub(crate) async fn serve_growing_transcode_range(
                         tokio::time::sleep(Duration::from_millis(PROGRESSIVE_POLL_MS)).await;
                     }
                     Ok(length) => {
+                        let mut length = length;
+                        if let Some(rem) = remaining {
+                            let take = usize::try_from(rem).unwrap_or(usize::MAX).min(length);
+                            length = take;
+                            remaining = Some(rem - length as u64);
+                        }
                         buffer.truncate(length);
                         if let Some(observer) = &completion.0 {
                             observer.add_bytes(length);
                         }
-                        return Some((Ok::<_, std::io::Error>(buffer), (file, completion, false)));
+                        return Some((
+                            Ok::<_, std::io::Error>(buffer),
+                            (file, completion, false, remaining),
+                        ));
                     }
-                    Err(error) => return Some((Err(error), (file, completion, true))),
+                    Err(error) => {
+                        return Some((Err(error), (file, completion, true, remaining)));
+                    }
                 }
             }
         },

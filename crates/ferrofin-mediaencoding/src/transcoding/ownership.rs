@@ -262,10 +262,31 @@ impl TranscodeOwnership {
     /// A database error.
     pub async fn renew_assignment(&self, output_id: &str, token: i64) -> Result<bool, DbError> {
         let mut connection = self.db.writer().acquire().await?;
-        let renewed =
-            cluster_transcodes::renew(&mut connection, output_id, &self.owner, token, self.ttl_ms)
-                .await?;
-        Ok(renewed)
+        cluster_transcodes::renew_assignment(
+            &mut connection,
+            output_id,
+            &self.owner,
+            token,
+            self.ttl_ms,
+        )
+        .await
+    }
+
+    /// Expires another pod's assigned/adopted generation (fenced on the owner
+    /// and token the requester saw) after its assignment response bound passed,
+    /// so a retry rotates to the next candidate instead of attaching.
+    ///
+    /// # Errors
+    /// A database error.
+    pub async fn expire_assignment(
+        &self,
+        output_id: &str,
+        owner: &str,
+        token: i64,
+        error: &str,
+    ) -> Result<bool, DbError> {
+        let mut connection = self.db.writer().acquire().await?;
+        cluster_transcodes::expire_assignment(&mut connection, output_id, owner, token, error).await
     }
 
     /// Adopts one remote assignment row for this pod (clearing its mailbox once)
