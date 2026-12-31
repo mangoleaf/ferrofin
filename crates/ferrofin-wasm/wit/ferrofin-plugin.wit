@@ -778,6 +778,55 @@ interface types {
         /// of the same name lack (an id, a role, a photo).
         people: list<credited-person>,
     }
+
+    /// What an administrator looks for in the Identify dialog (see
+    /// `identify`).
+    record search-request {
+        /// The kind of item to find, one of the plugin's `supported-kinds`.
+        kind: string,
+        /// The title as typed, or empty when only ids were given.
+        name: string,
+        /// The release year, when one was typed.
+        production-year: option<s32>,
+        /// The language to answer in, as in `metadata-request`. The server's
+        /// own setting unless the client names one: a search does not follow
+        /// the library's.
+        language: string,
+        /// The country, as in `metadata-request`, chosen the same way.
+        country: string,
+        /// The item's number, and its season's, when the client sent them
+        /// (jellyfin-web does not).
+        index-number: option<s32>,
+        /// See `index-number`.
+        parent-index-number: option<s32>,
+        /// The external ids typed, as (provider, id) pairs. Prefer an id of
+        /// this plugin's own over the title.
+        provider-ids: list<tuple<string, string>>,
+    }
+
+    /// One thing a search found, which the administrator may pick. Picking it
+    /// gives the item these ids, then looks it up by them and by this name and
+    /// year, this plugin asked first, whatever its rank. The item's own fields
+    /// come from that `metadata-lookup`, none from this record.
+    record search-result {
+        /// The title. A result without one is left out.
+        name: string,
+        /// Release year.
+        production-year: option<s32>,
+        /// Plot/description text.
+        overview: option<string>,
+        /// Premiere or release date, in the forms of `metadata-result`.
+        premiere-date: option<string>,
+        /// An `http` or `https` address of a poster, on a host this plugin
+        /// may contact (`declared-egress`); another is left out. The
+        /// administrator's browser loads it, not the server.
+        image-url: option<string>,
+        /// The external ids the item gets, at most 50. Include this plugin's
+        /// own, which its `metadata-lookup` is then asked by. A result that
+        /// shares an id with one of a provider ranked above is shown as that
+        /// one, with the ids, and the poster, it lacked.
+        provider-ids: list<tuple<string, string>>,
+    }
 }
 
 /// Capabilities Ferrofin grants to every plugin — the ENTIRE effect surface
@@ -1132,4 +1181,27 @@ world plugin {
     /// built-in provider's failed request does: the item's refresh is not
     /// recorded as complete, so the next scan asks again.
     export metadata-lookup: func(request: metadata-request) -> result<option<metadata-result>, string>;
+}
+
+/// OPTIONAL: answers the Identify dialog. A plugin that has it includes this
+/// world beside `plugin` in a world of its own, and generates its bindings from
+/// that (`wit_bindgen::generate!` then needs `generate_all`):
+///
+///     world mine {
+///         include ferrofin:plugin/plugin@0.6.0;
+///         include ferrofin:plugin/identify@0.6.0;
+///     }
+world identify {
+    use types.{search-request, search-result};
+
+    /// Searches this plugin's source for what an administrator is identifying.
+    /// Asked for the kinds in `provider-info`'s `supported-kinds`, in the
+    /// libraries where the plugin is ticked (in every one when the client asks
+    /// for disabled providers too); a plugin without `provider-info`
+    /// is never asked, and neither is one while any other user searches. At
+    /// most 50 results are taken. An `err`, like a trap or a late answer,
+    /// leaves the other providers' results as they are. The time a call may
+    /// take covers the wait for the plugin's earlier calls here: a search
+    /// behind a long task may go unanswered.
+    export remote-search: func(request: search-request) -> result<list<search-result>, string>;
 }

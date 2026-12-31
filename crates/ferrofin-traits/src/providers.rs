@@ -243,6 +243,10 @@ pub struct RemoteSearchRequest {
     pub artists: Vec<String>,
     /// `BookInfo.SeriesName` — the book's series.
     pub series_name: Option<String>,
+    /// Whether an administrator searches. Not upstream's: a provider that may
+    /// answer with more than the asking user may see, a plugin, is asked for
+    /// nobody else.
+    pub by_administrator: bool,
 }
 
 /// Orchestrates metadata and image refreshing for library items.

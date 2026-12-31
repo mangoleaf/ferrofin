@@ -36,7 +36,7 @@ use ferrofin_traits::providers::{
 };
 use serde::Deserialize;
 
-use crate::auth::{RequireAdminWithDefault, RequireAuth};
+use crate::auth::{RequireAdminWithDefault, RequireAuth, is_administrator_identity};
 use crate::error::{ApiError, ProblemStatus};
 use crate::extract::{DotnetGuid, JsonBody, Path, Query};
 use crate::state::AppState;
@@ -168,6 +168,7 @@ impl IntoLookup for ArtistInfo {
 fn to_request<T: IntoLookup>(
     query: RemoteSearchQuery<T>,
     item_kind: BaseItemKind,
+    by_administrator: bool,
 ) -> RemoteSearchRequest {
     let (search_info, extras) = query.search_info.map_or_default(IntoLookup::into_lookup);
     RemoteSearchRequest {
@@ -181,6 +182,7 @@ fn to_request<T: IntoLookup>(
         song_infos: extras.song_infos,
         artists: extras.artists,
         series_name: extras.series_name,
+        by_administrator,
     }
 }
 
@@ -201,7 +203,7 @@ macro_rules! remote_search_handler {
     // `ItemLookupController` does at v10.11.8, so it is what we do.
     (
         $(#[$meta:meta])*
-        fn $fn_name:ident($info:ty, $kind:expr, $route:literal, $auth:ty)
+        fn $fn_name:ident($info:ty, $kind:expr, $route:literal, $auth:ident)
     ) => {
         $(#[$meta])*
         #[utoipa::path(
@@ -215,10 +217,11 @@ macro_rules! remote_search_handler {
         )]
         async fn $fn_name(
             State(state): State<AppState>,
-            _auth: $auth,
+            $auth(auth): $auth,
             JsonBody(query): JsonBody<RemoteSearchQuery<$info>>,
         ) -> Result<Json<Vec<RemoteSearchResult>>, ApiError> {
-            let request = to_request(query, $kind);
+            let by_administrator = is_administrator_identity(&state, &auth).await?;
+            let request = to_request(query, $kind, by_administrator);
             run_remote_search(&state, request).await
         }
     };

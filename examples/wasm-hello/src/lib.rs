@@ -6,7 +6,17 @@
 wit_bindgen::generate!({
     // The single source of truth for the contract — the host's WIT file.
     path: "../../crates/ferrofin-wasm/wit",
-    world: "plugin",
+    // Every plugin has the `plugin` world. `identify` is optional: it answers
+    // the Identify dialog. A plugin without it sets `world: "plugin"` alone.
+    inline: "
+        package hello:ferrofin;
+        world hello {
+            include ferrofin:plugin/plugin@0.6.0;
+            include ferrofin:plugin/identify@0.6.0;
+        }
+    ",
+    world: "hello:ferrofin/hello",
+    generate_all,
 });
 
 use ferrofin::plugin::host;
@@ -300,6 +310,30 @@ impl Guest for HelloPlugin {
             }]);
         }
         Ok(vec![])
+    }
+
+    /// The same film for the Identify dialog. Picking the result gives the
+    /// item its id, which `metadata_lookup` is then asked by.
+    fn remote_search(request: SearchRequest) -> Result<Vec<SearchResult>, String> {
+        let known = request
+            .provider_ids
+            .iter()
+            .any(|(name, id)| name == "HelloDb" && id == "bbb-1");
+        if !known && !request.name.to_lowercase().contains("bunny") {
+            return Ok(Vec::new());
+        }
+        Ok(vec![SearchResult {
+            name: "Big Buck Bunny".to_owned(),
+            production_year: Some(2008),
+            overview: Some("A big rabbit deals with three tiny bullies.".to_owned()),
+            premiere_date: Some("2008-04-10".to_owned()),
+            // The administrator's browser loads this, from a host
+            // `declared-egress` names.
+            image_url: Some(
+                "https://peach.blender.org/wp-content/uploads/bbb-splash.png".to_owned(),
+            ),
+            provider_ids: vec![("HelloDb".to_owned(), "bbb-1".to_owned())],
+        }])
     }
 
     fn metadata_lookup(

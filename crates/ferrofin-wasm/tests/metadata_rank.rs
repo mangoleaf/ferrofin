@@ -261,6 +261,10 @@ impl Library {
     /// `POST /Items/{id}/Refresh` on the item at `path`, below the library's
     /// folder: that item alone, by one of the dashboard's choices.
     async fn refresh(&self, path: &str, choice: &str) {
+        self.refresh_with(path, &dashboard(choice)).await;
+    }
+
+    async fn refresh_with(&self, path: &str, options: &MetadataRefreshOptions) {
         let path = self.tmp.path().join("media").join(path);
         let none = MetadataRefreshOptions {
             metadata_refresh_mode: MetadataRefreshMode::None,
@@ -270,8 +274,7 @@ impl Library {
         self.scanner
             .scan_target(
                 &ScanTarget::Items(vec![path.to_string_lossy().into_owned()]),
-                ScanRun::new(&dashboard(choice), &none, &ScanCancel::new())
-                    .with_passes(ScanPasses::Touched),
+                ScanRun::new(options, &none, &ScanCancel::new()).with_passes(ScanPasses::Touched),
             )
             .await
             .expect("refresh");
@@ -543,6 +546,39 @@ async fn a_wasm_source_supplies_titles_dates_and_cast() {
     library.refresh(MOVIE, "replace").await;
     let movie = library.movie_row().await;
     library.has_the_plugins_credits(&movie, "de", "CA").await;
+}
+
+/// Picking the plugin's result in the Identify dialog refreshes the item with
+/// that plugin asked first, by the id picked, though it ranks last.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picked_result_asks_its_plugin_first() {
+    let library = Library::new(movie_order(&[TMDB, WATDB]), LookupAnswer::Metadata, false).await;
+    library.scanner.scan_all().await.expect("scan");
+    let movie = library.movie_row().await;
+    assert_eq!(movie.overview.as_deref(), Some(TMDB_OVERVIEW));
+
+    let picked = MetadataRefreshOptions {
+        search_result: Some(ferrofin_model::providers::RemoteSearchResult {
+            name: Some("The Matrix".to_owned()),
+            production_year: Some(1999),
+            provider_ids: Some([(WATDB.to_owned(), "w1".to_owned())].into_iter().collect()),
+            search_provider_name: Some(WATDB.to_owned()),
+            ..Default::default()
+        }),
+        ..dashboard("replace")
+    };
+    library.refresh_with(MOVIE, &picked).await;
+    let movie = library.movie_row().await;
+    assert_eq!(movie.overview.as_deref(), Some(FIXTURE_OVERVIEW));
+    assert_eq!(movie.community_rating, Some(FIXTURE_RATING));
+    assert!(
+        library
+            .movie_ids()
+            .await
+            .contains(&(WATDB.to_owned(), "w1".to_owned())),
+        "{:?}",
+        library.movie_ids().await
+    );
 }
 
 /// Ranked after TheMovieDb, the plugin's title, date and cast change nothing

@@ -819,6 +819,30 @@ data over TheMovieDb's.
 > replace an English one from OMDb or TheAudioDB. A library created from the dashboard
 > now starts every plugin unticked. See `docs/UPGRADING.md`.
 
+<a id="identify"></a>
+A named provider can also **answer the Identify dialog**, with the optional `remote-search`
+export (contract 0.6.0). It is not part of the `plugin` world: a plugin that has it includes the
+`identify` world too, in a world of its own, as [`examples/wasm-hello`](../examples/wasm-hello/src/lib.rs)
+does (`wit_bindgen::generate!` then needs `generate_all`).
+
+- It is asked about the kinds in its `supported-kinds` that Identify can search for: movies,
+  trailers, series, box sets, music videos, artists, albums, people and books. Seasons and episodes
+  have no Identify search of their own, in Jellyfin either. As for a refresh, a library that has the
+  plugin unticked does not ask it (unless the client asks for disabled providers too, as in Jellyfin).
+- It is given the kind, the title, the year and the external ids typed, and the server's metadata
+  language and country, or those the client names. It answers with at most 50 results, each a title, a year, a description, a
+  premiere date, a poster and at most 50 external ids. The results stand among the other providers',
+  at the plugin's rank and under its provider name.
+- Picking a result gives the item its ids, then refreshes it with that plugin's `metadata-lookup`
+  first, whatever its rank. The item's title, description and the rest come from that lookup, not from
+  the result.
+- An error, a trap, a late answer or a disabled plugin leaves the other providers' results as they
+  are. They wait for a plugin that is busy, with a task say, at most as long as one of its calls may
+  take (`FERROFIN_WASM_CALL_TIMEOUT_SECS`); it is then left out of that search.
+- **Only an administrator's search asks plugins.** Jellyfin lets any signed-in user call these
+  searches, and asks its plugins then too. Here a plugin answers as in the background, for no user,
+  so what it says is not held to what that user may see.
+
 Artwork rides the `remote-images` export: for items still missing a Primary/Backdrop
 after the built-in chain, the host asks each **named** plugin (only those declaring
 `provider-info`) for **image candidates (URLs)** and downloads the winner itself through
@@ -903,7 +927,9 @@ within that it reads the library without a group: for an administrator, all of i
   collections and the playlists open to everyone, or in a user's own request those that user may
   open. The analysis functions hand out the media itself,
   decoded, for any item: its audio, still frames and subtitle text; `item-image` its pictures, a
-  photo in a photo library among them.
+  photo in a photo library among them. A named provider is also told, without a group, of the items it
+  is asked about: in a refresh, and in every administrator's [Identify](#identify) search of its kinds,
+  picked or not, with the title, year and external ids in it (the dialog starts from the item's own).
 - **Who watches what** (`now-playing`, `users`; from the library: `library-background`).
   `PlaybackStart`, `PlaybackProgress` and `PlaybackStopped` name the
   user, the device, the client, the item and the position. `SessionStarted`, `SessionEnded`
@@ -921,12 +947,15 @@ within that it reads the library without a group: for an administrator, all of i
   its artwork, and the photo and external ids of the people in its cast, when a refresh asks the
   plugin for them (a named provider is asked in the libraries whose settings enable it; one that
   names no provider is asked for the metadata of every item, which needs `library-background`);
+  the ids of an item whose [Identify](#identify) result from the plugin you pick;
   lyrics and subtitles, which the server saves as files, beside the media
   if the library says so, and its own media segments (`media-content`); its own collections
   (`own-lists`).
 - **Ways to pass it on.** These need no group. `http-fetch` sends a request on the plugin's behalf (destination
   logged, body bounded), and the server fetches the cast photos a plugin names, by addresses the
-  plugin chose. And the plugin answers its own URLs, `/Plugins/{id}/web/…`, which need
+  plugin chose. The poster of an [Identify](#identify) result is loaded by your browser, from a host
+  the plugin may contact: that host sees your address. The server rewrites the poster's address so
+  that it cannot put anything else into the page. And the plugin answers its own URLs, `/Plugins/{id}/web/…`, which need
   no sign-in unless the plugin asks for one (`web-access`): it can hand anything above to whoever
   asks there.
 

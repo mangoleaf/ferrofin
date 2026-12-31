@@ -199,6 +199,10 @@ macro_rules! call {
     };
 }
 
+/// The `remote-search` export of the `identify` world.
+pub type RemoteSearch =
+    TypedFunc<(types::SearchRequest,), (Result<Vec<types::SearchResult>, String>,)>;
+
 /// One method per world export, documented in the contract
 /// (`wit/ferrofin-plugin.wit`). Each fails only when the guest traps or
 /// overruns a limit; a guest's own error is in the answer.
@@ -365,6 +369,27 @@ impl Guest {
                     .call_metadata_lookup(store, &request.item.convert(), &ids)
                     .map(v0_5::Convert::convert)
             }
+        }
+    }
+
+    /// The plugin's Identify search. `None` for a plugin without the
+    /// `identify` world.
+    pub fn remote_search(
+        &self,
+        store: &mut Store<HostState>,
+    ) -> wasmtime::Result<Option<RemoteSearch>> {
+        self.optional_export(store, "remote-search")
+    }
+
+    /// What the plugin finds for an Identify search: nothing when it has none.
+    pub fn call_remote_search(
+        &self,
+        store: &mut Store<HostState>,
+        request: types::SearchRequest,
+    ) -> wasmtime::Result<Result<Vec<types::SearchResult>, String>> {
+        match self.remote_search(store)? {
+            Some(search) => search.call(store, (request,)).map(|(found,)| found),
+            None => Ok(Ok(Vec::new())),
         }
     }
 
