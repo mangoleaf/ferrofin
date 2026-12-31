@@ -596,6 +596,23 @@ INSERT INTO "FerrofinConfigVersions" ("Key", "Version", "UpdatedAtMs", "UpdatedB
 UPDATE "FerrofinConfigVersions" SET "Version" = "Version" WHERE "Key" = $1 RETURNING "Version"
 UPDATE "FerrofinConfigVersions" SET "Version" = "Version" + 1, "UpdatedAtMs" = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint, "UpdatedBy" = $1 WHERE "Key" = $2 RETURNING "Version"
 
+# crates/ferrofin-db/src/cluster_quick_connect.rs
+DELETE FROM "FerrofinQuickConnectRequests" WHERE "ExpiresAtMs" <= (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint
+INSERT INTO "FerrofinQuickConnectRequests" ("Code", "Secret", "UserId", "DeviceId", "DeviceName", "Client", "ApplicationVersion", "RemoteIp", "Authenticated", "ClaimedAtMs", "CreatedAtMs", "ExpiresAtMs", "Result") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, NULL, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint + $9, NULL)
+SELECT "Code", "Secret", "UserId", "DeviceId", "DeviceName", "Client", "ApplicationVersion", "RemoteIp", "Authenticated", "ClaimedAtMs", "CreatedAtMs", "ExpiresAtMs", "Result" FROM "FerrofinQuickConnectRequests" WHERE "Code" = $1
+SELECT "Code", "Secret", "UserId", "DeviceId", "DeviceName", "Client", "ApplicationVersion", "RemoteIp", "Authenticated", "ClaimedAtMs", "CreatedAtMs", "ExpiresAtMs", "Result" FROM "FerrofinQuickConnectRequests" WHERE "Secret" = $1
+SELECT "Code" FROM "FerrofinQuickConnectRequests"
+SELECT COUNT(*) FROM "FerrofinQuickConnectRequests" WHERE "Authenticated" = 0 AND "RemoteIp" = $1
+SELECT COUNT(*) FROM "FerrofinQuickConnectRequests" WHERE "Authenticated" = 0 AND "RemoteIp" IS NULL
+SELECT COUNT(*) FROM "FerrofinQuickConnectRequests" WHERE "Authenticated" = 0
+DELETE FROM "FerrofinQuickConnectRequests" WHERE "Code" IN ( SELECT "Code" FROM "FerrofinQuickConnectRequests" WHERE "Authenticated" = 0 AND "RemoteIp" = $1 ORDER BY "CreatedAtMs" NULLS FIRST, "Code" NULLS FIRST LIMIT $2)
+DELETE FROM "FerrofinQuickConnectRequests" WHERE "Code" IN ( SELECT "Code" FROM "FerrofinQuickConnectRequests" WHERE "Authenticated" = 0 AND "RemoteIp" IS NULL ORDER BY "CreatedAtMs" NULLS FIRST, "Code" NULLS FIRST LIMIT $1)
+DELETE FROM "FerrofinQuickConnectRequests" WHERE "Code" IN ( SELECT "Code" FROM "FerrofinQuickConnectRequests" WHERE "Authenticated" = 0 ORDER BY "CreatedAtMs" NULLS FIRST, "Code" NULLS FIRST LIMIT $1)
+UPDATE "FerrofinQuickConnectRequests" SET "Authenticated" = 1 WHERE "Code" = $1 AND "Authenticated" = 0 AND "ClaimedAtMs" IS NULL AND "ExpiresAtMs" > (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint RETURNING "Code", "Secret", "UserId", "DeviceId", "DeviceName", "Client", "ApplicationVersion", "RemoteIp", "Authenticated", "ClaimedAtMs", "CreatedAtMs", "ExpiresAtMs", "Result"
+UPDATE "FerrofinQuickConnectRequests" SET "UserId" = $1, "Result" = $2, "ExpiresAtMs" = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint + 60000 WHERE "Code" = $3
+UPDATE "FerrofinQuickConnectRequests" SET "Authenticated" = 0 WHERE "Code" = $1 AND "Result" IS NULL AND "ClaimedAtMs" IS NULL
+UPDATE "FerrofinQuickConnectRequests" SET "ClaimedAtMs" = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint WHERE "Secret" = $1 AND "Authenticated" = 1 AND "ClaimedAtMs" IS NULL AND "ExpiresAtMs" > (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint AND "Result" IS NOT NULL RETURNING "Code", "Secret", "UserId", "DeviceId", "DeviceName", "Client", "ApplicationVersion", "RemoteIp", "Authenticated", "ClaimedAtMs", "CreatedAtMs", "ExpiresAtMs", "Result"
+
 # crates/ferrofin-db/src/cluster_sessions.rs
 SELECT (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint
 INSERT INTO "FerrofinSessions" ("Id", "SessionKey", "UserId", "UserName", "Client", "DeviceId", "DeviceName", "ApplicationVersion", "RemoteEndPoint", "ServerId", "OwnerInstanceId", "OwnerExpiresAtMs", "SocketCount", "Capabilities", "PlayState", "NowPlayingItemId", "NowPlayingItem", "NowViewingItem", "PlaylistItemId", "NowPlayingQueue", "TranscodingInfo", "AdditionalUsers", "UserPrimaryImageTag", "HasCustomDeviceName", "IsPlaying", "LastActivityAtMs", "LastPlaybackCheckInAtMs", "LastPlaybackCheckInPositionTicks", "LastPausedAtMs", "HeartbeatAtMs", "ExpiresAtMs", "RowVersion") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32) ON CONFLICT ("SessionKey") DO UPDATE SET "UserId" = excluded."UserId", "UserName" = excluded."UserName", "Client" = excluded."Client", "DeviceId" = excluded."DeviceId", "DeviceName" = excluded."DeviceName", "ApplicationVersion" = excluded."ApplicationVersion", "RemoteEndPoint" = excluded."RemoteEndPoint", "ServerId" = excluded."ServerId", "OwnerInstanceId" = excluded."OwnerInstanceId", "OwnerExpiresAtMs" = excluded."OwnerExpiresAtMs", "SocketCount" = excluded."SocketCount", "Capabilities" = excluded."Capabilities", "PlayState" = excluded."PlayState", "NowPlayingItemId" = excluded."NowPlayingItemId", "NowPlayingItem" = excluded."NowPlayingItem", "NowViewingItem" = excluded."NowViewingItem", "PlaylistItemId" = excluded."PlaylistItemId", "NowPlayingQueue" = excluded."NowPlayingQueue", "TranscodingInfo" = excluded."TranscodingInfo", "AdditionalUsers" = excluded."AdditionalUsers", "UserPrimaryImageTag" = excluded."UserPrimaryImageTag", "HasCustomDeviceName" = excluded."HasCustomDeviceName", "IsPlaying" = excluded."IsPlaying", "LastActivityAtMs" = excluded."LastActivityAtMs", "LastPlaybackCheckInAtMs" = excluded."LastPlaybackCheckInAtMs", "LastPlaybackCheckInPositionTicks" = excluded."LastPlaybackCheckInPositionTicks", "LastPausedAtMs" = excluded."LastPausedAtMs", "HeartbeatAtMs" = excluded."HeartbeatAtMs", "ExpiresAtMs" = excluded."ExpiresAtMs", "RowVersion" = "FerrofinSessions"."RowVersion" + 1 RETURNING *
@@ -622,6 +639,18 @@ SELECT COUNT(*) FROM "FerrofinLiveStreamSessions" WHERE "LiveStreamId" = $1
 SELECT "LiveStreamId", "SessionId", "PlaySessionId" FROM "FerrofinLiveStreamSessions" WHERE "LiveStreamId" = $1 ORDER BY "SessionId" NULLS FIRST
 SELECT "LiveStreamId", "SessionId", "PlaySessionId" FROM "FerrofinLiveStreamSessions" WHERE "SessionId" = $1 ORDER BY "LiveStreamId" NULLS FIRST
 DELETE FROM "FerrofinLiveStreamSessions" WHERE "SessionId" = $1 RETURNING "LiveStreamId"
+
+# crates/ferrofin-db/src/cluster_syncplay.rs
+SELECT "Id", "Name", "State", "PlayQueue", "CreatedAtMs", "UpdatedAtMs", "RowVersion" FROM "FerrofinSyncPlayGroups" ORDER BY "Id" NULLS FIRST
+SELECT "GroupId", "SessionId", "UserId", "UserName", "JoinedAtMs" FROM "FerrofinSyncPlayMembers" ORDER BY "GroupId" NULLS FIRST, "SessionId" NULLS FIRST
+SELECT COUNT(*) FROM "FerrofinSyncPlayGroups"
+SELECT "Id" FROM "FerrofinSyncPlayGroups"
+INSERT INTO "FerrofinSyncPlayGroups" ("Id", "Name", "State", "PlayQueue", "CreatedAtMs", "UpdatedAtMs", "RowVersion") VALUES ($1, $2, $3, $4, $5, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint, 0) ON CONFLICT ("Id") DO UPDATE SET "Name" = excluded."Name", "State" = excluded."State", "PlayQueue" = excluded."PlayQueue", "UpdatedAtMs" = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint, "RowVersion" = "FerrofinSyncPlayGroups"."RowVersion" + 1
+DELETE FROM "FerrofinSyncPlayGroups" WHERE "Id" = $1
+DELETE FROM "FerrofinSyncPlayMembers"
+INSERT INTO "FerrofinSyncPlayMembers" ("GroupId", "SessionId", "UserId", "UserName", "JoinedAtMs") VALUES ($1, $2, $3, $4, $5)
+DELETE FROM "FerrofinSyncPlayMembers" WHERE "SessionId" NOT IN ( SELECT "Id" FROM "FerrofinSessions" WHERE "ExpiresAtMs" > (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint)
+DELETE FROM "FerrofinSyncPlayGroups" WHERE "Id" NOT IN (SELECT "GroupId" FROM "FerrofinSyncPlayMembers")
 
 # crates/ferrofin-db/src/database.rs
 SELECT "Kind", "Value" FROM "Permissions" WHERE "UserId" = $1

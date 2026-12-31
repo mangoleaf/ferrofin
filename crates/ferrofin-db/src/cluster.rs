@@ -736,3 +736,41 @@ pub async fn bump_config_version(
     .fetch_one(&mut *conn)
     .await?)
 }
+
+/// Serialises a named piece of work across pods for the rest of the
+/// transaction: the `sweep:syncplay`-style lease of the HA design (section
+/// 4.7), in its advisory-lock form.
+///
+/// PostgreSQL takes the transaction-scoped advisory lock, released at
+/// transaction end even on a crash; SQLite already has one writer connection,
+/// so it needs nothing. The key is a 63-bit FNV-1a of `name`, so every pod
+/// computes the same number (`hashtext` is not guaranteed stable across
+/// PostgreSQL versions).
+///
+/// `FerrofinLeases` (the design's fencing-token lease table) arrives in a later
+/// phase; this guard gives the phase-3 sweeps their single-runner property
+/// without a schema of its own.
+///
+/// # Errors
+/// A database error.
+pub async fn lock_named(conn: &mut Conn<'_>, name: &str) -> Result<()> {
+    if conn.backend() != Backend::Postgres {
+        return Ok(());
+    }
+    sql::query("SELECT pg_advisory_xact_lock(?1)")
+        .bind(named_lock_key(name))
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// The advisory-lock key of one name: a 63-bit FNV-1a, as `lock_admission`
+/// does for a user id.
+fn named_lock_key(name: &str) -> i64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in name.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    i64::try_from(hash & 0x7fff_ffff_ffff_ffff).unwrap_or(i64::MAX)
+}

@@ -50,7 +50,7 @@ use crate::error::ServiceError;
 /// Port of Jellyfin's `AuthenticationResult` as
 /// `SessionManager.AuthenticateNewSessionInternal` builds it. The API layer
 /// adds `ServerId` (the session's) to make the wire envelope.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AuthenticationResultData {
     /// The authenticated user (C# `User = _userManager.GetUserDto(user, …)`),
     /// built from the user this sign-in authenticated, not reloaded after it.
