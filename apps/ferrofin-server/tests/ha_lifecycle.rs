@@ -472,25 +472,50 @@ async fn ha_11_sigterm_hands_off_a_real_transcode_before_releasing_its_lease() {
     let handed_off = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let mut connection = db.pool().acquire().await.expect("read");
-            let row: Option<(String, Option<String>, i64)> = sql::query_as(
-                r#"SELECT "State", "OwnerInstanceId", "CompletedSegment"
-                    FROM "FerrofinTranscodeJobs"
-                    WHERE "PlaySessionId" = 'ha-11-live'"#,
-            )
-            .fetch_optional(&mut connection)
-            .await
-            .expect("row");
+            let row: Option<(String, Option<String>, i64, Option<i64>, i64, String)> =
+                sql::query_as(
+                    r#"SELECT "State", "OwnerInstanceId", "CompletedSegment", "HandoffSegment",
+                              "FencingToken", "OutputId"
+                        FROM "FerrofinTranscodeJobs"
+                        WHERE "PlaySessionId" = 'ha-11-live'"#,
+                )
+                .fetch_optional(&mut connection)
+                .await
+                .expect("row");
             drop(connection);
-            if let Some((state, owner, segment)) = row
+            if let Some((state, owner, segment, handoff, fence, output_id)) = row
                 && state == "handoff"
                 && owner.is_none()
             {
-                return segment;
+                return (segment, handoff, fence, output_id);
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
     .expect("the handoff was committed and the lease released");
+    let (handed_off, handoff_segment, fence, output_id) = handed_off;
     assert!(handed_off >= 0, "the handoff records the last segment");
+    assert_eq!(handoff_segment, Some(handed_off));
+
+    // DT-13: a successor acquires the handed-off output immediately and resumes
+    // at HandoffSegment + 1 with a higher fence.
+    let db_handle = database.open().await;
+    let mut connection = db_handle.writer().acquire().await.expect("writer");
+    let taken = ferrofin_db::cluster_transcodes::acquire(
+        &mut connection,
+        &ferrofin_db::cluster_transcodes::TranscodeJob {
+            output_id,
+            staging_dir: String::new(),
+            playlist_path: String::new(),
+            ..ferrofin_db::cluster_transcodes::TranscodeJob::default()
+        },
+        "successor-pod",
+        60_000,
+    )
+    .await
+    .expect("acquire")
+    .expect("the handed-off row is acquired at once");
+    assert!(taken.fence > fence);
+    assert_eq!(taken.run_start_segment, handed_off + 1);
 }

@@ -1302,7 +1302,52 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
     pub async fn update_transcoding_jobs(&self) {
         self.release_finished_live_streams();
         self.heartbeat_ownership(false).await;
+        if let Err(error) = self.sync_activity().await {
+            tracing::debug!(%error, "syncing cross-pod transcode activity failed");
+        }
         self.update_transcoding_jobs_with_options(None).await;
+    }
+
+    /// Writes this pod's local active-request counts and latest activity to
+    /// `FerrofinTranscodeActivity` for every registered entry (owned or
+    /// attached), so another pod's idle reaper sees this pod's consumers
+    /// (DT-08). No-op on SQLite.
+    async fn sync_activity(&self) -> Result<(), DbError> {
+        let Some(ownership) = &self.ownership else {
+            return Ok(());
+        };
+        let entries: Vec<(String, i64, i64)> = {
+            let jobs = self.jobs.lock().expect("jobs lock poisoned");
+            jobs.iter()
+                .filter_map(|job| {
+                    let output_id = Path::new(&job.handle.path)
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())?
+                        .to_owned();
+                    let age_ms =
+                        i64::try_from(job.last_activity.elapsed().as_millis()).unwrap_or(i64::MAX);
+                    Some((
+                        output_id,
+                        i64::from(job.active_request_count.max(0)),
+                        age_ms,
+                    ))
+                })
+                .collect()
+        };
+        for (output_id, active, age_ms) in entries {
+            ownership
+                .record_activity_aged(&output_id, active, age_ms)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Flushes local activity to the database now (tests and drains).
+    ///
+    /// # Errors
+    /// A database error.
+    pub async fn flush_activity(&self) -> Result<(), DbError> {
+        self.sync_activity().await
     }
 
     /// Claims this job's `FerrofinTranscodeJobs` row before ffmpeg starts, or
@@ -2068,21 +2113,34 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
 
         // A live local job (owned or attached) on this output already serves
         // the request: reuse its handle rather than insert a duplicate entry
-        // and re-enter the ownership claim.
-        {
+        // and re-enter the ownership claim. An attached entry whose owner's
+        // lease has expired (or which was handed off/finished) is dropped so
+        // this request can take the output over (DT-06).
+        let existing = {
             let jobs = self.jobs.lock().expect("jobs lock poisoned");
-            if let Some(existing) = jobs.iter().find(|job| {
-                job.handle.job_type == handle.job_type
-                    && job.handle.path.eq_ignore_ascii_case(&handle.path)
-                    && !job.superseded
-                    && (job.attached
-                        || job
-                            .running
-                            .as_ref()
-                            .is_some_and(|running| !running.child.has_exited()))
-            }) {
-                return Ok(existing.handle.clone());
+            jobs.iter()
+                .find(|job| {
+                    job.handle.job_type == handle.job_type
+                        && job.handle.path.eq_ignore_ascii_case(&handle.path)
+                        && !job.superseded
+                        && (job.attached
+                            || job
+                                .running
+                                .as_ref()
+                                .is_some_and(|running| !running.child.has_exited()))
+                })
+                .map(|job| (job.handle.clone(), job.attached))
+        };
+        if let Some((existing_handle, attached)) = existing {
+            if !attached || self.generation_live_for_path(output_path).await {
+                return Ok(existing_handle);
             }
+            let mut jobs = self.jobs.lock().expect("jobs lock poisoned");
+            jobs.retain(|job| {
+                !(job.attached
+                    && job.handle.job_type == handle.job_type
+                    && job.handle.path.eq_ignore_ascii_case(&handle.path))
+            });
         }
 
         // 0. Admission, ahead of everything else: a refused job leaves no
@@ -2162,6 +2220,31 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                 self.remove_failed_start(&handle, std::mem::take(&mut replaced));
                 return Err(StartFfmpegError::Busy(format!(
                     "transcode output was written under output hash version {existing}, this binary computes {expected}; waiting for it to end"
+                )));
+            }
+        }
+
+        // A takeover resumes at the row's `RunStartSegment`. If this start was
+        // planned below it (the client resumed from an earlier offset, or
+        // another pod moved the row between the plan and this claim), starting
+        // would rewrite published segment numbers (D4): give the row back and
+        // let the retry re-plan at the new floor.
+        if let Some(claimed) = ownership.as_ref()
+            && state.transcoding_type == TranscodingJobType::Hls
+        {
+            let explicit = arguments
+                .windows(2)
+                .find(|pair| pair[0] == "-start_number")
+                .and_then(|pair| pair[1].parse::<i64>().ok());
+            let run_start = claimed.generation().run_start_segment;
+            if explicit.is_some_and(|planned| planned < run_start) {
+                let planned = explicit.unwrap_or(0);
+                if let Err(error) = claimed.abandon().await {
+                    tracing::warn!(%error, "could not give back a start below its resume point");
+                }
+                self.remove_failed_start(&handle, std::mem::take(&mut replaced));
+                return Err(StartFfmpegError::Failed(format!(
+                    "transcode generation resumed at segment {run_start} but this start was planned at {planned}; retrying from the committed segment"
                 )));
             }
         }
@@ -3100,13 +3183,15 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             if let Err(err) = ownership.reap_expired().await {
                 tracing::warn!(%err, "reaping expired transcode ownership rows failed");
             }
-            // Consumer activity on PostgreSQL is cluster-wide: a different pod
-            // may be serving this output's segments and streaming them from the
-            // share, so a local activity timestamp cannot decide to kill the
-            // owner. Reaping waits for DB-backed activity tracking (DT-08).
-            return Vec::new();
+            if let Err(err) = self.sync_activity().await {
+                tracing::warn!(%err, "syncing transcode activity before the idle sweep failed");
+            }
         }
-        let idle: Vec<(TranscodingJobHandle, String)> = {
+        // Candidate jobs whose local consumer count and local idle clock say
+        // they may be idle. With shared ownership, the cluster-wide database
+        // activity is the authority on top of that: a reader on another pod
+        // keeps the job alive (DT-08).
+        let candidates: Vec<(TranscodingJobHandle, String, i64)> = {
             let jobs = self.jobs.lock().expect("jobs lock poisoned");
             jobs.iter()
                 .filter(|j| {
@@ -3114,9 +3199,37 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                         && i64::try_from(j.last_activity.elapsed().as_millis()).unwrap_or(i64::MAX)
                             > j.ping_timeout_ms
                 })
-                .map(|j| (j.handle.clone(), j.display.clone()))
+                .map(|j| (j.handle.clone(), j.display.clone(), j.ping_timeout_ms))
                 .collect()
         };
+        let mut idle: Vec<(TranscodingJobHandle, String)> = Vec::new();
+        for (handle, display, ping_timeout_ms) in candidates {
+            if let Some(ownership) = &self.ownership {
+                let output_id = Path::new(&handle.path)
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                match ownership.cluster_activity(&output_id).await {
+                    Ok(activity)
+                        if activity.active_requests > 0
+                            || activity.last_activity_at_ms.is_some_and(|last| {
+                                activity.now_ms.saturating_sub(last) <= ping_timeout_ms
+                            }) =>
+                    {
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        // Fail closed: without cluster activity, a remote
+                        // consumer could be reading this output right now.
+                        tracing::warn!(%err, output_id, "not reaping a transcode without cluster activity");
+                        continue;
+                    }
+                }
+            }
+            idle.push((handle, display));
+        }
         for (handle, playing_label) in &idle {
             tracing::info!(
                 path = %handle.path,
@@ -3483,6 +3596,48 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
     ) -> Option<TranscodeGeneration> {
         let output_id = canonical_playlist.file_stem()?.to_str()?;
         self.current_generation_by_id(output_id).await
+    }
+
+    /// Whether `canonical_playlist`'s output has a live owner right now, judged
+    /// on the database clock. `false` on SQLite (no shared ownership) or when
+    /// the lease expired/was released/handed off, which is when this pod may
+    /// take over (DT-06).
+    pub async fn generation_live_for_path(&self, canonical_playlist: &Path) -> bool {
+        let Some(output_id) = canonical_playlist.file_stem().and_then(|s| s.to_str()) else {
+            return false;
+        };
+        let Some(ownership) = &self.ownership else {
+            return false;
+        };
+        match ownership.current_live(output_id).await {
+            Ok(Some((_, live))) => live,
+            _ => false,
+        }
+    }
+
+    /// The current generation and whether a live owner holds it, for the HLS
+    /// request path's takeover decision.
+    pub async fn generation_status(
+        &self,
+        canonical_playlist: &Path,
+    ) -> Option<(TranscodeGeneration, bool)> {
+        let output_id = canonical_playlist.file_stem()?.to_str()?;
+        let ownership = self.ownership.as_ref()?;
+        ownership.current_live(output_id).await.ok().flatten()
+    }
+
+    /// Records this pod's activity for the output behind `canonical_playlist`
+    /// so another pod's owner sees a consumer served from the share (DT-08).
+    pub async fn touch_cluster_activity(&self, canonical_playlist: &Path) {
+        let Some(ownership) = &self.ownership else {
+            return;
+        };
+        let Some(output_id) = canonical_playlist.file_stem().and_then(|s| s.to_str()) else {
+            return;
+        };
+        if let Err(error) = ownership.touch_activity(output_id).await {
+            tracing::debug!(%error, output_id, "touching cross-pod transcode activity failed");
+        }
     }
 
     /// Resolves a committed segment file for `canonical_playlist` and
@@ -6177,6 +6332,62 @@ mod start_ffmpeg_tests {
         output.file_stem().unwrap().to_string_lossy().into_owned()
     }
 
+    /// DT-08: another pod's active consumer keeps the owner's job alive even
+    /// when the owner's local activity is stale; once the cluster refcount is
+    /// zero and the last activity is past the timeout, the job is reaped.
+    #[tokio::test]
+    async fn dt_08_cluster_activity_keeps_a_generation_served_by_another_pod() {
+        let db = test_db().await;
+        let a = ownership_manager(&db, "pod-a").await;
+        let b = TranscodeOwnership::new(db.clone(), "pod-b");
+        let tmp = tempfile::tempdir().unwrap();
+        let output = tmp.path().join("out.m3u8");
+        let st = state(&output, None);
+        let transcoder = FakeSegmentTranscoder::new(RunningScript::script());
+        a.start_ffmpeg(&transcoder, ffmpeg_req(&st, &output, Vec::new()))
+            .await
+            .unwrap();
+        let id = output_id(&output);
+
+        // Pod B is actively serving this output with an old stamp: the active
+        // count alone keeps it alive.
+        b.record_activity(&id, 1).await.unwrap();
+        {
+            let mut conn = db.writer().acquire().await.unwrap();
+            ferrofin_db::sql::query(
+                r#"UPDATE "FerrofinTranscodeActivity" SET "LastActivityAtMs" = 0
+                    WHERE "OutputId" = ?1"#,
+            )
+            .bind(&id)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        expire_idle_windows(&a);
+        assert!(
+            a.reap_idle_jobs().await.is_empty(),
+            "another pod's active consumer keeps the owner alive"
+        );
+        assert_eq!(a.active_job_count(), 1);
+
+        // Zero active requests and an old activity stamp: the cluster says idle.
+        b.record_activity(&id, 0).await.unwrap();
+        {
+            let mut conn = db.writer().acquire().await.unwrap();
+            ferrofin_db::sql::query(
+                r#"UPDATE "FerrofinTranscodeActivity" SET "LastActivityAtMs" = 0
+                    WHERE "OutputId" = ?1"#,
+            )
+            .bind(&id)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        }
+        let reaped = a.reap_idle_jobs().await;
+        assert_eq!(reaped.len(), 1, "the idle owner is reaped: {reaped:?}");
+        assert_eq!(a.active_job_count(), 0);
+    }
+
     #[tokio::test]
     async fn ownership_is_held_through_local_stop_and_flushed_before_handoff() {
         let db = test_db().await;
@@ -7028,9 +7239,16 @@ mod start_ffmpeg_tests {
                     == Some(false),
             "no local rolling cleaner on shared ownership"
         );
+        // Another pod is serving this output on the share: its DB activity
+        // keeps the owner alive even though this pod's local clock is stale.
+        let remote = TranscodeOwnership::new(db.clone(), "pod-b");
+        remote
+            .record_activity(&output_id(&output), 1)
+            .await
+            .unwrap();
         assert!(
             m.reap_idle_jobs().await.is_empty(),
-            "idle reaper leaves the shared owner alive"
+            "idle reaper leaves the shared owner alive while another pod has a consumer"
         );
         assert_eq!(m.active_job_count(), 1);
     }

@@ -198,6 +198,7 @@ pub mod file_system;
 pub mod ha_claims;
 pub mod ha_drain;
 pub mod ha_leases;
+pub mod ha_transcodes;
 pub mod intro_skipper_repository;
 pub mod item_count_service;
 pub mod item_data;

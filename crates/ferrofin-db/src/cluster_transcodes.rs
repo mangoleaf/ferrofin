@@ -114,6 +114,48 @@ pub struct AcquiredJob {
     pub completed_segment: i64,
 }
 
+/// What a request for an output should do with its row (DT-07, design 4.4).
+///
+/// The rule is one line: **a retry restarts the same generation's work; a
+/// takeover fences the old generation and starts a new one**. A `starting` row
+/// whose process never existed may be retried; a `running` row is never retried
+/// in place, because its ffmpeg may still exist and only a fenced takeover may
+/// start again. A `handoff` row is acquired immediately at `HandoffSegment + 1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryDecision {
+    /// An unexpired owner holds the row: wait for its segment, never start.
+    Attach,
+    /// `starting`, no process, lease expired: the retry may start it.
+    Retry,
+    /// `running` (or a process exists), lease expired: only the takeover path
+    /// may start, resuming at the committed segment + 1.
+    Takeover,
+    /// Drained: a successor acquires at once and resumes at the handoff
+    /// boundary + 1.
+    ResumeHandoff,
+    /// `finished`/`failed`: serve its files until retention, then reap.
+    Terminal,
+}
+
+/// Classifies `row` for a request at `now_ms` (DT-07, design section 4.4).
+#[must_use]
+pub fn retry_decision(row: &TranscodeJob, now_ms: i64) -> RetryDecision {
+    match row.state.as_str() {
+        "handoff" => return RetryDecision::ResumeHandoff,
+        "finished" | "failed" => return RetryDecision::Terminal,
+        _ => {}
+    }
+    let leased = row.owner_instance_id.is_some() && row.lease_expires_at_ms > now_ms;
+    if leased {
+        return RetryDecision::Attach;
+    }
+    if row.state == "starting" && row.process_id.is_none() {
+        RetryDecision::Retry
+    } else {
+        RetryDecision::Takeover
+    }
+}
+
 /// Every column of `FerrofinTranscodeJobs`, in projection order.
 macro_rules! columns {
     () => {
@@ -527,6 +569,38 @@ pub async fn finish(
         == 1)
 }
 
+/// Gives an acquired row back without ending the output: the owner is cleared,
+/// the lease zeroed, the process id cleared and the state is `starting` again,
+/// so the next request acquires at once. Used when a start cannot proceed under
+/// the fence it got. `false` means the fence was lost.
+///
+/// # Errors
+/// A database error.
+pub async fn abandon(
+    conn: &mut Conn<'_>,
+    output_id: &str,
+    owner: &str,
+    token: i64,
+) -> Result<bool> {
+    const SQL: &str = concat!(
+        r#"UPDATE "FerrofinTranscodeJobs"
+              SET "State" = 'starting', "OwnerInstanceId" = NULL, "LeaseExpiresAtMs" = 0,
+                  "ProcessId" = NULL, "UpdatedAtMs" = "#,
+        now_ms_sql!(),
+        r#"
+            WHERE "OutputId" = ?1 AND "OwnerInstanceId" = ?2 AND "FencingToken" = ?3"#
+    );
+    Ok(sql::query(SQL)
+        .bind(output_id)
+        .bind(owner)
+        .bind(token)
+        .execute(&mut *conn)
+        .await
+        .map_err(DbError::from)?
+        .rows_affected()
+        == 1)
+}
+
 /// Releases a job's lease; the row (and its handoff cursor) stays for the
 /// successor. `false` means the fence was lost.
 ///
@@ -667,6 +741,216 @@ pub async fn reap_expired(conn: &mut Conn<'_>) -> Result<u64> {
         .await
         .map_err(DbError::from)?
         .rows_affected())
+}
+
+/// Every job row, ordered by output id, for the cleanup sweep.
+///
+/// # Errors
+/// A database error.
+pub async fn all(conn: &mut Conn<'_>) -> Result<Vec<TranscodeJob>> {
+    const SQL: &str = concat!(
+        r#"SELECT "#,
+        columns!(),
+        r#" FROM "FerrofinTranscodeJobs" ORDER BY "OutputId""#
+    );
+    sql::query_as::<TranscodeJob>(SQL)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(DbError::from)
+}
+
+/// Deletes a terminal row whose staging is gone. Only the retention sweep calls
+/// it, after removing the output's directory: a row whose files could not be
+/// removed stays so the next sweep retries. Returns whether it went.
+///
+/// # Errors
+/// A database error.
+pub async fn delete_terminal(conn: &mut Conn<'_>, output_id: &str) -> Result<bool> {
+    const SQL: &str = r#"DELETE FROM "FerrofinTranscodeJobs"
+            WHERE "OutputId" = ?1 AND "State" IN ('finished', 'failed')
+              AND "OwnerInstanceId" IS NULL"#;
+    Ok(sql::query(SQL)
+        .bind(output_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(DbError::from)?
+        .rows_affected()
+        == 1)
+}
+
+/// One output's cross-pod consumer activity: active request marks summed over
+/// every pod and the newest activity on the database clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClusterActivity {
+    /// Active segment/playlist/progressive requests across all pods.
+    pub active_requests: i64,
+    /// Newest activity stamp across all pods, or `None` when no pod has read it.
+    pub last_activity_at_ms: Option<i64>,
+    /// The database clock at the read, so callers compare on one clock.
+    pub now_ms: i64,
+}
+
+/// Records `instance_id`'s active request count and refreshes its activity
+/// stamp for `output_id` (DT-08 cross-pod activity).
+///
+/// # Errors
+/// A database error.
+pub async fn record_activity(
+    conn: &mut Conn<'_>,
+    output_id: &str,
+    instance_id: &str,
+    active_requests: i64,
+) -> Result<()> {
+    record_activity_aged(conn, output_id, instance_id, active_requests, 0).await
+}
+
+/// Like [`record_activity`], with the activity stamped `age_ms` before the
+/// database clock: the manager's controls loop syncs a job whose local last
+/// activity may be older than its last sync, so an idle job does not look
+/// freshly consumed to another pod's reaper.
+///
+/// # Errors
+/// A database error.
+pub async fn record_activity_aged(
+    conn: &mut Conn<'_>,
+    output_id: &str,
+    instance_id: &str,
+    active_requests: i64,
+    age_ms: i64,
+) -> Result<()> {
+    const SQL: &str = concat!(
+        r#"INSERT INTO "FerrofinTranscodeActivity"
+               ("OutputId", "InstanceId", "ActiveRequests", "LastActivityAtMs")
+           VALUES (?1, ?2, ?3, "#,
+        now_ms_sql!(),
+        r#" - ?4)
+           ON CONFLICT ("OutputId", "InstanceId") DO UPDATE SET
+               "ActiveRequests" = excluded."ActiveRequests",
+               "LastActivityAtMs" = excluded."LastActivityAtMs""#
+    );
+    sql::query(SQL)
+        .bind(output_id)
+        .bind(instance_id)
+        .bind(active_requests.max(0))
+        .bind(age_ms.max(0))
+        .execute(&mut *conn)
+        .await
+        .map_err(DbError::from)?;
+    Ok(())
+}
+
+/// Refreshes `instance_id`'s activity stamp for `output_id` without changing
+/// its active count: a request served directly from the share by a pod that has
+/// no local registry entry for the output still keeps the owner alive.
+///
+/// # Errors
+/// A database error.
+pub async fn touch_activity(conn: &mut Conn<'_>, output_id: &str, instance_id: &str) -> Result<()> {
+    const SQL: &str = concat!(
+        r#"INSERT INTO "FerrofinTranscodeActivity"
+               ("OutputId", "InstanceId", "ActiveRequests", "LastActivityAtMs")
+           VALUES (?1, ?2, 0, "#,
+        now_ms_sql!(),
+        r#")
+           ON CONFLICT ("OutputId", "InstanceId") DO UPDATE SET
+               "LastActivityAtMs" = excluded."LastActivityAtMs""#
+    );
+    sql::query(SQL)
+        .bind(output_id)
+        .bind(instance_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(DbError::from)?;
+    Ok(())
+}
+
+/// Reads `output_id`'s cluster-wide activity against the database clock.
+///
+/// # Errors
+/// A database error.
+pub async fn cluster_activity(conn: &mut Conn<'_>, output_id: &str) -> Result<ClusterActivity> {
+    const SQL: &str = r#"SELECT "ActiveRequests", "LastActivityAtMs"
+           FROM "FerrofinTranscodeActivity" WHERE "OutputId" = ?1"#;
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        #[sqlx(rename = "ActiveRequests")]
+        active_requests: i64,
+        #[sqlx(rename = "LastActivityAtMs")]
+        last_activity_at_ms: Option<i64>,
+    }
+    let rows = sql::query_as::<Row>(SQL)
+        .bind(output_id)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(DbError::from)?;
+    let mut active_requests = 0_i64;
+    let mut last_activity_at_ms = None;
+    for row in rows {
+        active_requests = active_requests.saturating_add(row.active_requests);
+        if let Some(last) = row.last_activity_at_ms {
+            last_activity_at_ms =
+                Some(last_activity_at_ms.map_or(last, |current: i64| current.max(last)));
+        }
+    }
+    let now_ms = db_now_ms(conn).await?;
+    Ok(ClusterActivity {
+        active_requests,
+        last_activity_at_ms,
+        now_ms,
+    })
+}
+
+/// Removes one pod's activity row for `output_id`.
+///
+/// # Errors
+/// A database error.
+pub async fn remove_activity(
+    conn: &mut Conn<'_>,
+    output_id: &str,
+    instance_id: &str,
+) -> Result<u64> {
+    Ok(sql::query(
+        r#"DELETE FROM "FerrofinTranscodeActivity"
+            WHERE "OutputId" = ?1 AND "InstanceId" = ?2"#,
+    )
+    .bind(output_id)
+    .bind(instance_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(DbError::from)?
+    .rows_affected())
+}
+
+/// Removes every activity row of an output (its terminal row is being reaped).
+///
+/// # Errors
+/// A database error.
+pub async fn clear_activity(conn: &mut Conn<'_>, output_id: &str) -> Result<u64> {
+    Ok(
+        sql::query(r#"DELETE FROM "FerrofinTranscodeActivity" WHERE "OutputId" = ?1"#)
+            .bind(output_id)
+            .execute(&mut *conn)
+            .await
+            .map_err(DbError::from)?
+            .rows_affected(),
+    )
+}
+
+/// Deletes activity rows older than `retention_ms` on the database clock.
+///
+/// # Errors
+/// A database error.
+pub async fn prune_activity(conn: &mut Conn<'_>, retention_ms: i64) -> Result<u64> {
+    Ok(sql::query(concat!(
+        r#"DELETE FROM "FerrofinTranscodeActivity" WHERE "LastActivityAtMs" < "#,
+        now_ms_sql!(),
+        r#" - ?1"#
+    ))
+    .bind(retention_ms)
+    .execute(&mut *conn)
+    .await
+    .map_err(DbError::from)?
+    .rows_affected())
 }
 
 /// Expires one job's lease on the database clock (test/admin helper).

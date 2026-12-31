@@ -45,7 +45,7 @@ use ferrofin_traits::media_encoding::{
     AttachmentExtractor, HlsStreamManager, MediaEncoder, MediaInfoRequest,
 };
 use ferrofin_traits::persistence::KeyframeRepository;
-use ferrofin_traits::system::PathManager;
+use ferrofin_traits::system::{PathManager, ServerApplicationPaths as _};
 use ferrofin_util::http_client::HTTP_CLIENT_DEFAULT_TIMEOUT;
 use ferrofin_util::source_url::{is_remote_url, redact_url, redact_urls_in};
 use uuid::Uuid;
@@ -397,6 +397,7 @@ pub fn build_media_encoding(
     let mut manager = TranscodeManagerImpl::new(reporter)
         .with_encoding_configuration(config)
         .with_transcode_limits(extras.transcode_limits);
+    let sweep_db = extras.cluster_db.clone();
     if let Some(db) = extras.cluster_db {
         manager = manager.with_transcode_ownership(Arc::new(
             ferrofin_mediaencoding::transcoding::ownership::TranscodeOwnership::new(
@@ -420,6 +421,36 @@ pub fn build_media_encoding(
             Arc::downgrade(&manager),
             std::time::Duration::from_secs(IDLE_REAPER_SWEEP_SECS),
         ));
+        if let Some(db) = sweep_db {
+            let root = std::path::PathBuf::from(paths.transcode_path());
+            handle.spawn(async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    match ferrofin_core::ha_transcodes::sweep_transcodes(
+                        &db,
+                        &root,
+                        ferrofin_core::ha_transcodes::GENERATION_RETENTION_MS,
+                    )
+                    .await
+                    {
+                        Ok(Some(swept)) => tracing::debug!(
+                            generations_pruned = swept.generations_pruned,
+                            outputs_reaped = swept.outputs_reaped,
+                            rows_deleted = swept.rows_deleted,
+                            temp_files_removed = swept.temp_files_removed,
+                            "swept expired transcode generations"
+                        ),
+                        Ok(None) => {}
+                        Err(error) => {
+                            tracing::warn!(%error, "transcode generation sweep failed; nothing deleted")
+                        }
+                    }
+                }
+            });
+        }
     }
     // A request naming a running job's play session reads that job's source.
     let jobs: Arc<dyn ferrofin_traits::media_encoding::TranscodeManager> = manager.clone();

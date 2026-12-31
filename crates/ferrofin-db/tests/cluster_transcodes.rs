@@ -388,3 +388,194 @@ async fn schema_compatibility_level_is_seeded_and_parsed() {
         .expect("set");
     assert_eq!(schema_compat::level_of(&db).await.expect("level of"), 2);
 }
+
+/// DT-07: every row of the design's retry state table (section 4.4).
+#[test]
+fn dt_07_retry_state_machine() {
+    use ferrofin_db::cluster_transcodes::{RetryDecision, retry_decision};
+
+    let row = |state: &str, process: Option<i64>, lease: i64| TranscodeJob {
+        output_id: "out".to_owned(),
+        owner_instance_id: Some("pod-a".to_owned()),
+        state: state.to_owned(),
+        process_id: process,
+        lease_expires_at_ms: lease,
+        ..TranscodeJob::default()
+    };
+    let now = 1_000;
+    assert_eq!(
+        retry_decision(&row("starting", None, now + 1), now),
+        RetryDecision::Attach
+    );
+    assert_eq!(
+        retry_decision(&row("starting", None, now), now),
+        RetryDecision::Retry
+    );
+    assert_eq!(
+        retry_decision(&row("running", Some(42), now + 1), now),
+        RetryDecision::Attach
+    );
+    assert_eq!(
+        retry_decision(&row("running", Some(42), now), now),
+        RetryDecision::Takeover
+    );
+    assert_eq!(
+        retry_decision(&row("starting", Some(42), now), now),
+        RetryDecision::Takeover
+    );
+    assert_eq!(
+        retry_decision(&row("handoff", None, 0), now),
+        RetryDecision::ResumeHandoff
+    );
+    for state in ["finished", "failed"] {
+        assert_eq!(
+            retry_decision(&row(state, None, 0), now),
+            RetryDecision::Terminal
+        );
+    }
+    let mut released = row("starting", None, 0);
+    released.owner_instance_id = None;
+    assert_eq!(retry_decision(&released, now), RetryDecision::Retry);
+    let mut released = row("running", Some(42), 0);
+    released.owner_instance_id = None;
+    assert_eq!(retry_decision(&released, now), RetryDecision::Takeover);
+}
+
+/// DT-07 at the row: a starting row with no process is retried at 0; a running
+/// row with a process is only taken over with a higher fence at N+1; a handoff
+/// resumes at HandoffSegment + 1. `abandon` gives a row back without moving the
+/// cursor.
+#[tokio::test]
+async fn dt_07_retry_and_handoff_rows_advance_the_fence_and_cursor() {
+    let db = test_db().await;
+    let mut conn = db.writer().acquire().await.expect("acquire");
+    let first = cluster_transcodes::acquire(&mut conn, &job("dt07"), "pod-a", 60_000)
+        .await
+        .expect("acquire")
+        .expect("fresh");
+    cluster_transcodes::expire_lease(&mut conn, "dt07")
+        .await
+        .expect("expire");
+    let retried = cluster_transcodes::acquire(&mut conn, &job("dt07"), "pod-b", 60_000)
+        .await
+        .expect("acquire")
+        .expect("retry");
+    assert_eq!(retried.fence, first.fence + 1);
+    assert_eq!(
+        retried.run_start_segment, 0,
+        "a retry restarts the same work"
+    );
+    assert!(
+        cluster_transcodes::set_process_id(&mut conn, "dt07", "pod-b", retried.fence, 4321)
+            .await
+            .expect("started")
+    );
+    assert_eq!(
+        cluster_transcodes::publish_segment(&mut conn, "dt07", "pod-b", retried.fence, 6, 60_000)
+            .await
+            .expect("publish"),
+        PublishOutcome::Published
+    );
+    cluster_transcodes::expire_lease(&mut conn, "dt07")
+        .await
+        .expect("expire");
+    let taken = cluster_transcodes::acquire(&mut conn, &job("dt07"), "pod-a", 60_000)
+        .await
+        .expect("acquire")
+        .expect("takeover");
+    assert_eq!(taken.completed_segment, 6);
+    assert_eq!(taken.run_start_segment, 7);
+    let row = cluster_transcodes::by_id(&mut conn, "dt07")
+        .await
+        .expect("read")
+        .expect("row");
+    assert_eq!(
+        row.process_id, None,
+        "a takeover clears the dead process id"
+    );
+
+    assert!(
+        cluster_transcodes::abandon(&mut conn, "dt07", "pod-a", taken.fence)
+            .await
+            .expect("abandon")
+    );
+    let row = cluster_transcodes::by_id(&mut conn, "dt07")
+        .await
+        .expect("read")
+        .expect("row");
+    assert_eq!(row.state, "starting");
+    assert_eq!(row.owner_instance_id, None);
+    assert_eq!(row.completed_segment, 6, "abandon keeps the cursor");
+    let next = cluster_transcodes::acquire(&mut conn, &job("dt07"), "pod-c", 60_000)
+        .await
+        .expect("acquire")
+        .expect("free after abandon");
+    assert_eq!(next.run_start_segment, 7);
+
+    assert!(
+        cluster_transcodes::handoff(&mut conn, "dt07", "pod-c", next.fence, 9, 60_000)
+            .await
+            .expect("handoff")
+    );
+    assert!(
+        cluster_transcodes::release(&mut conn, "dt07", "pod-c", next.fence)
+            .await
+            .expect("release")
+    );
+    let resumed = cluster_transcodes::acquire(&mut conn, &job("dt07"), "pod-a", 60_000)
+        .await
+        .expect("acquire")
+        .expect("handoff resumes at once");
+    assert_eq!(resumed.completed_segment, 9);
+    assert_eq!(resumed.run_start_segment, 10);
+}
+
+/// DT-08 activity: per-pod active refcounts sum across pods, touches refresh
+/// the stamp, and removing/clearing/pruning work.
+#[tokio::test]
+async fn transcode_activity_aggregates_across_pods_and_prunes() {
+    let db = test_db().await;
+    let mut conn = db.writer().acquire().await.expect("acquire");
+    cluster_transcodes::record_activity(&mut conn, "out-a", "pod-a", 2)
+        .await
+        .expect("record a");
+    cluster_transcodes::record_activity(&mut conn, "out-a", "pod-b", 1)
+        .await
+        .expect("record b");
+    cluster_transcodes::touch_activity(&mut conn, "out-a", "pod-b")
+        .await
+        .expect("touch b");
+    let activity = cluster_transcodes::cluster_activity(&mut conn, "out-a")
+        .await
+        .expect("activity");
+    assert_eq!(activity.active_requests, 3);
+    assert!(activity.last_activity_at_ms.is_some());
+    cluster_transcodes::remove_activity(&mut conn, "out-a", "pod-a")
+        .await
+        .expect("remove a");
+    let activity = cluster_transcodes::cluster_activity(&mut conn, "out-a")
+        .await
+        .expect("activity");
+    assert_eq!(activity.active_requests, 1);
+    assert_eq!(
+        cluster_transcodes::prune_activity(&mut conn, -1)
+            .await
+            .expect("prune future"),
+        1,
+        "an activity stamp older than now + 1 is pruned"
+    );
+    cluster_transcodes::record_activity(&mut conn, "out-a", "pod-b", 0)
+        .await
+        .expect("record b");
+    assert_eq!(
+        cluster_transcodes::clear_activity(&mut conn, "out-a")
+            .await
+            .expect("clear"),
+        1
+    );
+    let empty = cluster_transcodes::cluster_activity(&mut conn, "out-a")
+        .await
+        .expect("empty");
+    assert_eq!(empty.active_requests, 0);
+    assert_eq!(empty.last_activity_at_ms, None);
+}

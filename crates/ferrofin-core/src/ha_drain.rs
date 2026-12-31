@@ -627,6 +627,11 @@ mod tests {
                 row.completed_segment, segment,
                 "pod B resumes at the cursor"
             );
+            assert_eq!(
+                row.run_start_segment,
+                segment + 1,
+                "the successor resumes at HandoffSegment + 1"
+            );
             assert_eq!(row.owner_instance_id.as_deref(), Some("pod-b"));
         }
     }

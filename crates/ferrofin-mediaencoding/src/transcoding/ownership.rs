@@ -351,6 +351,94 @@ impl TranscodeOwnership {
         let row = cluster_transcodes::by_id(&mut connection, output_id).await?;
         Ok(row.as_ref().map(TranscodeGeneration::from_row))
     }
+
+    /// The row's current generation and whether a live owner holds it, judged
+    /// on the database clock. `false` means a request may take over or acquire
+    /// the output; a `None` generation means no row exists yet.
+    ///
+    /// # Errors
+    /// A database error.
+    pub async fn current_live(
+        &self,
+        output_id: &str,
+    ) -> Result<Option<(TranscodeGeneration, bool)>, DbError> {
+        let mut connection = self.db.pool().acquire().await?;
+        let row = cluster_transcodes::by_id(&mut connection, output_id).await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let now = cluster_transcodes::db_now_ms(&mut connection).await?;
+        let live = row.owner_instance_id.is_some()
+            && row.lease_expires_at_ms > now
+            && !matches!(row.state.as_str(), "finished" | "failed");
+        Ok(Some((TranscodeGeneration::from_row(&row), live)))
+    }
+
+    /// The shared database handle, for cleanup and activity queries.
+    #[must_use]
+    pub fn database(&self) -> Database {
+        (*self.db).clone()
+    }
+
+    /// Refreshes this pod's activity stamp for `output_id` (a read served from
+    /// the share, even when this pod has no local job entry for the output).
+    ///
+    /// # Errors
+    /// A database error.
+    pub async fn touch_activity(&self, output_id: &str) -> Result<(), DbError> {
+        let mut connection = self.db.writer().acquire().await?;
+        cluster_transcodes::touch_activity(&mut connection, output_id, &self.owner).await
+    }
+
+    /// Records this pod's active request count for `output_id` and refreshes
+    /// its activity stamp. Called by the manager's controls loop for every
+    /// local (owned or attached) entry so cross-pod activity and refcounts are
+    /// DB-backed.
+    ///
+    /// # Errors
+    /// A database error.
+    pub async fn record_activity(
+        &self,
+        output_id: &str,
+        active_requests: i64,
+    ) -> Result<(), DbError> {
+        self.record_activity_aged(output_id, active_requests, 0)
+            .await
+    }
+
+    /// Like [`Self::record_activity`], with the stamp `age_ms` before the
+    /// database clock so a synced idle job keeps its true last-activity age.
+    ///
+    /// # Errors
+    /// A database error.
+    pub async fn record_activity_aged(
+        &self,
+        output_id: &str,
+        active_requests: i64,
+        age_ms: i64,
+    ) -> Result<(), DbError> {
+        let mut connection = self.db.writer().acquire().await?;
+        cluster_transcodes::record_activity_aged(
+            &mut connection,
+            output_id,
+            &self.owner,
+            active_requests,
+            age_ms,
+        )
+        .await
+    }
+
+    /// Cluster-wide activity for `output_id` against the database clock.
+    ///
+    /// # Errors
+    /// A database error.
+    pub async fn cluster_activity(
+        &self,
+        output_id: &str,
+    ) -> Result<cluster_transcodes::ClusterActivity, DbError> {
+        let mut connection = self.db.pool().acquire().await?;
+        cluster_transcodes::cluster_activity(&mut connection, output_id).await
+    }
 }
 
 /// Checks `owner` against the cluster placement snapshot on `conn` (the same
@@ -520,6 +608,17 @@ impl OwnedTranscode {
             process_id,
         )
         .await
+    }
+
+    /// Gives the row back without ending the output: owner cleared, lease
+    /// zeroed, state `starting`, so the next request acquires at once. The
+    /// committed cursor stays, so the retry resumes at the same floor.
+    ///
+    /// # Errors
+    /// A database error.
+    pub async fn abandon(&self) -> Result<bool, DbError> {
+        let mut connection = self.db.writer().acquire().await?;
+        cluster_transcodes::abandon(&mut connection, &self.output_id, &self.owner, self.token).await
     }
 
     /// Ends the job (`finished`/`failed`); `false` means the fence was lost.
