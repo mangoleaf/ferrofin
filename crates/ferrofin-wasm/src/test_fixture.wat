@@ -57,7 +57,8 @@
       (i32.store (i32.const 580) (i32.const 7))
       i32.const 576)
 
-    ;; tasks: () -> list<task-descriptor>; one element of 4 strings at 640
+    ;; tasks: () -> list<task-descriptor>; two elements of 40 bytes at 640:
+    ;; 4 strings, then the default triggers, which stay ptr 0 and len 0
     (func (export "tasks") (result i32)
       (i32.store (i32.const 640) (i32.const 144))
       (i32.store (i32.const 644) (i32.const 5))
@@ -67,18 +68,18 @@
       (i32.store (i32.const 660) (i32.const 7))
       (i32.store (i32.const 664) (i32.const 192))
       (i32.store (i32.const 668) (i32.const 4))
-      ;; element 2 (contiguous at 672): the always-ok task
-      (i32.store (i32.const 672) (i32.const 352))
-      (i32.store (i32.const 676) (i32.const 2))
-      (i32.store (i32.const 680) (i32.const 360))
-      (i32.store (i32.const 684) (i32.const 4))
-      (i32.store (i32.const 688) (i32.const 368))
-      (i32.store (i32.const 692) (i32.const 9))
-      (i32.store (i32.const 696) (i32.const 192))
-      (i32.store (i32.const 700) (i32.const 4))
-      (i32.store (i32.const 704) (i32.const 640))
-      (i32.store (i32.const 708) (i32.const 2))
-      i32.const 704)
+      ;; element 2 (contiguous at 680): the always-ok task
+      (i32.store (i32.const 680) (i32.const 352))
+      (i32.store (i32.const 684) (i32.const 2))
+      (i32.store (i32.const 688) (i32.const 360))
+      (i32.store (i32.const 692) (i32.const 4))
+      (i32.store (i32.const 696) (i32.const 368))
+      (i32.store (i32.const 700) (i32.const 9))
+      (i32.store (i32.const 704) (i32.const 192))
+      (i32.store (i32.const 708) (i32.const 4))
+      (i32.store (i32.const 720) (i32.const 640))
+      (i32.store (i32.const 724) (i32.const 2))
+      i32.const 720)
 
     ;; config-pages: () -> list<config-page>; one element (name ptr/len,
     ;; content ptr/len, enable-in-main-menu bool) at 960, list pair at 984
@@ -92,9 +93,12 @@
       (i32.store (i32.const 988) (i32.const 1))
       i32.const 984)
 
-    ;; run-task: (string) -> result<_, string>
-    ;; ret area: tag @768, err ptr @772, err len @776
-    (func (export "run-task") (param $ptr i32) (param $len i32) (result i32)
+    ;; run-task: (string, option<string>) -> result<task-step, string>
+    ;; ret area: tag @768, then err ptr @772 and len @776, or the step: tag
+    ;; @772 (0 is done), percent @776, cursor ptr @780 and len @784
+    (func (export "run-task")
+      (param $ptr i32) (param $len i32) (param $more i32) (param $cptr i32) (param $clen i32)
+      (result i32)
       ;; "ok" (len 2) -> ok
       (if (i32.eq (local.get $len) (i32.const 2))
         (then
@@ -264,9 +268,21 @@
     (field "id" string) (field "name" string)
     (field "version" string) (field "description" string)))
   (export $descriptor "plugin-descriptor" (type $descriptor0))
+  (type $day0 (enum "sunday" "monday" "tuesday" "wednesday" "thursday" "friday" "saturday"))
+  (export $day "weekday" (type $day0))
+  (type $wtime0 (record (field "day" $day) (field "minute" u32)))
+  (export $wtime "weekly-time" (type $wtime0))
+  (type $trigger0 (variant
+    (case "interval" u32) (case "daily" u32) (case "weekly" $wtime) (case "startup")))
+  (export $trigger "task-trigger" (type $trigger0))
+  (type $cont0 (record (field "percent" f32) (field "cursor" string)))
+  (export $cont "task-continuation" (type $cont0))
+  (type $step0 (variant (case "done") (case "more" $cont)))
+  (export $step "task-step" (type $step0))
   (type $task0 (record
     (field "id" string) (field "name" string)
-    (field "description" string) (field "category" string)))
+    (field "description" string) (field "category" string)
+    (field "default-triggers" (list $trigger))))
   (export $task "task-descriptor" (type $task0))
   (type $page0 (record
     (field "name" string) (field "content" (list u8))
@@ -387,7 +403,8 @@
   (func $handle-request (param "request" $req) (result $resp)
     (canon lift (core func $i "handle-request") (memory (core memory $i "memory"))
       (realloc (core func $i "realloc")) string-encoding=utf8))
-  (func $run-task (param "task-id" string) (result (result (error string)))
+  (func $run-task (param "task-id" string) (param "cursor" (option string))
+    (result (result $step (error string)))
     (canon lift (core func $i "run-task") (memory (core memory $i "memory"))
       (realloc (core func $i "realloc")) string-encoding=utf8))
   (func $on-event (param "event-name" string) (param "event-json" string)

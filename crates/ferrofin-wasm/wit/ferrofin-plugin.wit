@@ -319,6 +319,40 @@ interface types {
         image-types: list<string>,
     }
 
+    /// A day of the week.
+    enum weekday {
+        sunday,
+        monday,
+        tuesday,
+        wednesday,
+        thursday,
+        friday,
+        saturday,
+    }
+
+    /// A time in the week, on the server's clock.
+    record weekly-time {
+        /// The day.
+        day: weekday,
+        /// Minutes after midnight, below 1440.
+        minute: u32,
+    }
+
+    /// When the server runs a task without being asked.
+    variant task-trigger {
+        /// So many minutes after the task last ended, and an hour or two after
+        /// the server starts when it never ran. At least 15: a shorter
+        /// interval is raised to that.
+        interval(u32),
+        /// Every day, so many minutes after midnight on the server's clock,
+        /// below 1440.
+        daily(u32),
+        /// Every week.
+        weekly(weekly-time),
+        /// Each time the server starts.
+        startup,
+    }
+
     /// A background task the plugin offers to the scheduled-task registry.
     record task-descriptor {
         /// Stable key, unique within this plugin (the host namespaces it).
@@ -329,6 +363,29 @@ interface types {
         description: string,
         /// Dashboard category the task is grouped under.
         category: string,
+        /// The schedule the task comes with, at most 5 triggers; empty for a
+        /// task that runs only when an administrator starts it. It counts
+        /// until an administrator saves another schedule, an empty one too,
+        /// which then stays through updates of the plugin.
+        default-triggers: list<task-trigger>,
+    }
+
+    /// Where a task stands that has more to do.
+    record task-continuation {
+        /// How far the whole task is, from 0 to 100, as the dashboard shows
+        /// it.
+        percent: f32,
+        /// What the next step needs to know, at most 64 KiB. It is gone when
+        /// the run ends: keep what must last in `set-state`.
+        cursor: string,
+    }
+
+    /// The outcome of one step of a task.
+    variant task-step {
+        /// The task is finished.
+        done,
+        /// There is more to do: the host calls `run-task` again.
+        more(task-continuation),
     }
 
     /// An outbound HTTP request, executed BY THE HOST on the plugin's behalf
@@ -1225,7 +1282,7 @@ interface host {
 
 /// The contract a Ferrofin plugin component implements.
 world plugin {
-    use types.{plugin-descriptor, config-page, task-descriptor, item-summary, metadata-request, metadata-result, plugin-request, plugin-response, web-transform, web-access-rule, provider-descriptor, image-candidate};
+    use types.{plugin-descriptor, config-page, task-descriptor, task-step, item-summary, metadata-request, metadata-result, plugin-request, plugin-response, web-transform, web-access-rule, provider-descriptor, image-candidate};
 
     import host;
 
@@ -1368,10 +1425,18 @@ world plugin {
     /// The background tasks this plugin contributes (may be empty).
     export tasks: func() -> list<task-descriptor>;
 
-    /// Runs one of the plugin's tasks to completion. `task-id` is the
-    /// `task-descriptor.id` the plugin advertised. An `err` return is
-    /// recorded as a failed task run.
-    export run-task: func(task-id: string) -> result<_, string>;
+    /// Runs one step of one of the plugin's tasks. `task-id` is the
+    /// `task-descriptor.id` the plugin advertised; `cursor` is `none` in the
+    /// first step and then what the step before returned. Answer `done` when
+    /// the task is finished, in the first step if it is a short one.
+    ///
+    /// Each step has the time of one call, so do a part of a long task and
+    /// return `more`. Between steps the plugin's web requests and events are
+    /// served, and the task ends when an administrator stops it, disables the
+    /// plugin, or its time limit is up: save what is done as you go. An `err`
+    /// return ends the run as failed, and so do 100 steps in a row that repeat
+    /// the cursor and the percentage of the one before.
+    export run-task: func(task-id: string, cursor: option<string>) -> result<task-step, string>;
 
     /// Delivers one domain event. `event-name` is the server's stable event
     /// type name (`LibraryChanged`, `PlaybackStart`, …); `event-json` is its

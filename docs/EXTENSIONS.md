@@ -433,6 +433,29 @@ too, matching Jellyfin (a disabled plugin is never instantiated there). One
 caveat belongs in the trust section below: page content runs in the admin's
 browser, not in the sandbox.
 
+<a id="tasks"></a>
+**Tasks (`tasks`, `run-task`)** — a plugin's tasks stand among the server's own under
+*Dashboard → Scheduled Tasks*, where an administrator can run and stop them and change when
+they run. From contract 0.6.0:
+
+- **A task can come with a schedule** (`default-triggers`): every so many minutes, daily, weekly
+  (both on the server's clock) or at each start of the server. At most 5, and an interval of at least
+  15 minutes: a shorter one is raised to that, a time no day has is left out, and both are logged. A
+  first interval run comes an hour or two after the server starts, as for the server's own tasks.
+- **The administrator's schedule wins.** Once one is saved, an empty one too, it stays through
+  restarts and updates of the plugin. Until then an update can bring another schedule.
+- **A long task runs in steps.** Each call of `run-task` has the time of one call
+  (`FERROFIN_WASM_CALL_TIMEOUT_SECS`), so a task does a part of its work and answers `more`, with how
+  far it is in percent and a cursor (at most 64 KiB) that the next call gets back. The dashboard shows the
+  percentage. Between two steps the plugin answers its web requests and events.
+- **A run ends** when a step answers `done` or an error. A step that runs out of its time, a longer
+  cursor, and 100 steps in a row that repeat the cursor and the percentage of the one before are
+  errors too. It ends without its next step when an administrator stops it, the time limit of its
+  trigger is up, the plugin is disabled or uninstalled, or the server stops. The next run starts
+  anew, so save what is done as you go (`set-state`).
+
+A plugin built for 0.5.0 has no default schedule and runs each task in one call.
+
 **What a save fills from the default.** A configuration save is bound against the
 plugin's `default-config` document, the way Jellyfin binds it into the plugin's
 configuration class: a key the save omits takes the default's value, at the top level and
@@ -985,7 +1008,7 @@ overrun fails that one call
 and the instance is rebuilt; three consecutive failures trip a circuit breaker that
 sidelines the plugin until restart. A guest is not told that its task was stopped: a
 `run-task` or `scan-media` call in progress goes on to its end or its deadline, and one
-still queued is not made. A call still stuck in a host function
+still queued, a [step](#tasks) after it among them, is not made. A call still stuck in a host function
 `FERROFIN_WASM_CALL_GRACE_SECS` (default 10 s) past its deadline disables the plugin until
 restart at once, and its thread is abandoned; the same watch skips a plugin stuck while
 loading at startup and refuses one stuck during install validation. The server never goes
@@ -1054,6 +1077,10 @@ within that it reads the library without a group: for an administrator, all of i
   look like a site you know and lead to another. Whoever follows one tells that site their address, the
   item's external id and anything else the plugin wrote into the link, such as something it read. Links
   may lead to any host, whatever egress the plugin declares. They run nothing in the page.
+- **When it runs** (without a group). A task can come with a [schedule](#tasks), so a plugin you never
+  started by hand runs by itself, from the first start of the server with it, and uses what it has
+  access to then. A long task may go on for as long as it says it moves on. The schedule is on the
+  *Scheduled Tasks* page, where you can change it, remove it, stop a run or set its time limit.
 - **Ways to pass it on.** These need no group. `http-fetch` sends a request on the plugin's behalf (destination
   logged, body bounded), and the server fetches the cast photos and the artwork a plugin names, by
   addresses the plugin chose. The poster of an [Identify](#identify) result and the images it lists in the

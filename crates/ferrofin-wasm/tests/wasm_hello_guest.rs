@@ -204,7 +204,7 @@ async fn real_guest_loads_runs_and_reports_rss() {
         plugin.descriptor.id.to_string(),
         "3f9a2f60-88f1-4f52-b3f4-6f3a1c2d9e01"
     );
-    assert_eq!(plugin.tasks.len(), 2, "greet + analyze advertised");
+    assert_eq!(plugin.tasks.len(), 3, "greet, analyze and count advertised");
 
     // Deliver a couple of events, then run the real task through the real
     // ScheduledTask adapter (enabled-gate + config fetch + actor round-trip).
@@ -296,11 +296,21 @@ async fn real_guest_loads_runs_and_reports_rss() {
         format!(r#"{{"Greeting":"hi","ReportUrl":"{report_url}"}}"#).into_bytes(),
     ));
     let tasks = host.scheduled_tasks(&manager_with_report);
-    assert_eq!(tasks.len(), 2, "greet + analyze");
+    assert_eq!(tasks.len(), 3, "greet, analyze and count");
     tasks[1]
         .execute(&progress)
         .await
         .expect("analyze must succeed: query-items + write-media-segments + http-fetch");
+
+    // The task in steps: four kinds, each with the canned movie. Its schedule
+    // and the greeting's are the plugin's own.
+    let counting = ferrofin_core::TaskProgress::default();
+    tasks[2].execute(&counting).await.expect("all four steps");
+    assert_eq!(counting.reported(), Some(100.0));
+    let counted = ferrofin_wasm::capabilities::get_state(Some(&state_file), "item-count");
+    assert_eq!(counted.as_deref(), Some(b"4".as_slice()));
+    let schedules = tasks.iter().map(|task| task.default_triggers().len());
+    assert_eq!(schedules.collect::<Vec<_>>(), [1, 0, 1]);
 
     // query-items → the canned movie; write-media-segments → provider-scoped
     // replace with one Intro segment, under the loaded producer's Jellyfin

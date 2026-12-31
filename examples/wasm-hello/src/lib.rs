@@ -25,7 +25,10 @@ wit_bindgen::generate!({
 });
 
 use ferrofin::plugin::host;
-use ferrofin::plugin::types::{CreditedPerson, ItemQuery, ItemScope, LogLevel, PageAccess};
+use ferrofin::plugin::types::{
+    CreditedPerson, ItemQuery, ItemScope, LogLevel, PageAccess, TaskContinuation, TaskTrigger,
+    Weekday, WeeklyTime,
+};
 use std::sync::atomic::{AtomicU64, Ordering};
 // PluginDescriptor/TaskDescriptor/ItemSummary/MetadataRequest/MetadataResult are hoisted to
 // the crate root by `generate!` (the world `use`s them), so no import.
@@ -280,6 +283,8 @@ impl Guest for HelloPlugin {
                 description: "Logs the configured greeting plus the events seen so far."
                     .to_owned(),
                 category: "Examples".to_owned(),
+                // Once a day, until an administrator saves another schedule.
+                default_triggers: vec![TaskTrigger::Interval(24 * 60)],
             },
             TaskDescriptor {
                 id: "analyze".to_owned(),
@@ -288,14 +293,27 @@ impl Guest for HelloPlugin {
                               and pings the configured ReportUrl."
                     .to_owned(),
                 category: "Examples".to_owned(),
+                // Runs only when an administrator starts it.
+                default_triggers: vec![],
+            },
+            TaskDescriptor {
+                id: "count".to_owned(),
+                name: "Count library".to_owned(),
+                description: "Counts the library in steps, one kind of item each.".to_owned(),
+                category: "Examples".to_owned(),
+                default_triggers: vec![TaskTrigger::Weekly(WeeklyTime {
+                    day: Weekday::Sunday,
+                    minute: 4 * 60,
+                })],
             },
         ]
     }
 
-    fn run_task(task_id: String) -> Result<(), String> {
+    fn run_task(task_id: String, cursor: Option<String>) -> Result<TaskStep, String> {
         match task_id.as_str() {
-            "greet" => run_greet(),
-            "analyze" => run_analyze(),
+            "greet" => run_greet().map(|()| TaskStep::Done),
+            "analyze" => run_analyze().map(|()| TaskStep::Done),
+            "count" => run_count(cursor.as_deref()),
             other => Err(format!("unknown task `{other}`")),
         }
     }
@@ -513,6 +531,38 @@ fn run_greet() -> Result<(), String> {
         ),
     );
     Ok(())
+}
+
+/// A task in steps: each has the time of one call, the dashboard shows how far
+/// it is and can stop it in between. A real one would do a page of items, or
+/// one download, per step. The cursor holds the kinds counted and the items so
+/// far, as `2 140`.
+fn run_count(cursor: Option<&str>) -> Result<TaskStep, String> {
+    const KINDS: [&str; 4] = ["Movie", "Series", "Episode", "Audio"];
+    let (counted, items) = match cursor {
+        None => (0, 0),
+        Some(cursor) => cursor
+            .split_once(' ')
+            .and_then(|(kinds, items)| Some((kinds.parse().ok()?, items.parse().ok()?)))
+            .ok_or("not a cursor of this task")?,
+    };
+    let Some(kind) = KINDS.get(counted) else {
+        host::log(LogLevel::Info, &format!("counted {items} item(s)"));
+        host::set_state("item-count", Some(items.to_string().as_bytes()))?;
+        return Ok(TaskStep::Done);
+    };
+    let page = host::query_items(&ItemQuery {
+        kinds: vec![(*kind).to_owned()],
+        limit: Some(1),
+        count_total: true,
+        ..everything()
+    })?;
+    let items = items + page.total.unwrap_or_default();
+    let counted = counted + 1;
+    Ok(TaskStep::More(TaskContinuation {
+        percent: counted as f32 / KINDS.len() as f32 * 100.0,
+        cursor: format!("{counted} {items}"),
+    }))
 }
 
 /// The E2 capability demo: read the library (query-items), persist a result

@@ -50,7 +50,7 @@ fn writing_favorite(fixture: &str) -> String {
     (import "mem" "memory" (memory 1)) (export "memory" (memory 0))"#;
     let task = format!(
         r#"(data (i32.const 2300) "{USER}{ITEM}")
-    ;; run-task: (string)"#
+    ;; run-task: "#
     );
     // Its answer lands at 2208, a tag first.
     let write = ";; 'f'av
@@ -61,12 +61,13 @@ fn writing_favorite(fixture: &str) -> String {
             (i32.const 2208))
           (if (i32.load8_u (i32.const 2208)) (then unreachable))
           (i32.store (i32.const 768) (i32.const 0))
+          (i32.store (i32.const 772) (i32.const 0))
           (return (i32.const 768))))
       ;; len-4 ids dispatch on the first byte";
     fixture
         .replace("(memory (export \"memory\") 1)", "")
         .replace("(core module $m", imports)
-        .replace(";; run-task: (string)", &task)
+        .replace(";; run-task: ", &task)
         .replace(";; len-4 ids dispatch on the first byte", write)
         .replace(
             "(core instance $i (instantiate $m))",
