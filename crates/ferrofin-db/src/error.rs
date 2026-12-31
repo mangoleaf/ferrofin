@@ -40,6 +40,10 @@ pub enum DbError {
     #[error("invalid bus parameter: {0}")]
     InvalidBusParameter(String),
 
+    /// A transcode ownership operation could not take or name its generation.
+    #[error("transcode ownership: {0}")]
+    TranscodeOwnership(String),
+
     /// A session row changed concurrently and the optimistic retries ran out.
     #[error("session row {id} changed concurrently; the update was not applied")]
     SessionConflict {

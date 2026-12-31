@@ -533,36 +533,84 @@ where
         }
     }
 
-    /// Serves `segment_path` if it is already on disk, marking the owning
-    /// playlist's transcode as actively consumed (the `OnTranscodeBeginRequest`
-    /// keep-alive) so the idle reaper leaves it alone. `None` when the segment
-    /// is not there yet.
+    /// Serves segment `segment_id` if its committed generation path is on disk,
+    /// marking the owning playlist's transcode as actively consumed (the
+    /// `OnTranscodeBeginRequest` keep-alive) so the idle reaper leaves it
+    /// alone. `None` when the segment is not committed or not there yet.
     ///
-    /// Both existence checks in [`Self::resolve_dynamic_segment`] — the
-    /// pre-lock fast path and the post-lock re-check — go through here, so
-    /// neither can serve a client without restamping the job. The check runs on
-    /// the blocking pool, never as an inline `stat` on a runtime worker
-    /// (gl-1378): `false` on any error, as `Path::exists` was.
+    /// Both checks in [`Self::resolve_dynamic_segment`] — the pre-lock fast
+    /// path and the post-lock re-check — go through here. On PostgreSQL the
+    /// path is resolved from the ownership row's generation and its fenced
+    /// `CompletedSegment` marker, never from a stray file (D1, D3, D5).
     async fn serve_if_present(
         &self,
         playlist_key: &str,
-        segment_path: &Path,
+        canonical_playlist: &Path,
+        segment_id: i32,
         ext: &str,
         ending_ticks: i64,
-        segment_index: i64,
     ) -> Option<ServedFile> {
-        if !tokio::fs::try_exists(segment_path).await.unwrap_or(false) {
-            return None;
-        }
+        let segment_path = self
+            .manager
+            .resolve_committed_segment(canonical_playlist, segment_id, ext)
+            .await?;
         // The guard's drop restarts the idle countdown from now.
         let _guard = self
             .manager
             .begin_request_guard(playlist_key, TranscodingJobType::Hls);
-        let mut file = served(segment_path, ext);
-        file.progress = self
-            .manager
-            .segment_progress(playlist_key, ending_ticks, segment_index);
+        let mut file = served(&segment_path, ext);
+        file.progress =
+            self.manager
+                .segment_progress(playlist_key, ending_ticks, i64::from(segment_id));
         Some(file)
+    }
+
+    /// The playlist path a reader serves for the planner's canonical path: the
+    /// current generation's when the row names one, else the canonical path
+    /// (SQLite single process).
+    async fn served_playlist(&self, canonical: &Path) -> PathBuf {
+        self.manager
+            .transcode_generation(canonical)
+            .await
+            .map_or_else(
+                || canonical.to_path_buf(),
+                |generation| PathBuf::from(generation.playlist_path),
+            )
+    }
+
+    /// The committed path of segment `index` for `canonical_playlist`, if any.
+    async fn committed_segment(
+        &self,
+        canonical_playlist: &Path,
+        index: i32,
+        ext: &str,
+    ) -> Option<PathBuf> {
+        self.manager
+            .resolve_committed_segment(canonical_playlist, index, ext)
+            .await
+    }
+
+    /// Whether the generation's fMP4 init is complete: the init is non-empty
+    /// and its start segment exists; on PostgreSQL its start segment must also
+    /// be committed under the fence.
+    async fn init_ready(
+        &self,
+        canonical_playlist: &Path,
+        init_path: &Path,
+        start_segment: &Path,
+        start: i32,
+        ext: &str,
+    ) -> bool {
+        if !init_is_complete(init_path, start_segment).await {
+            return false;
+        }
+        if self.manager.has_transcode_ownership() {
+            self.committed_segment(canonical_playlist, start, ext)
+                .await
+                .is_some()
+        } else {
+            true
+        }
     }
 
     /// The plan of `request`. When a job of its play session, or without one
@@ -706,24 +754,16 @@ where
         let (playlist_path, segment_container) = self.planner.hls_output(request, is_audio).await?;
         let playlist_key = playlist_path.to_string_lossy().into_owned();
         let ext = segment_file_extension(&segment_container);
-        let segment_path = segment_file(&playlist_path, segment_id, ext);
         // These are the exact durations the playlist placed in the URL, also
         // for variable keyframe-based remux segments. Missing query values stay 0.
         let ending_ticks = request
             .current_runtime_ticks
             .wrapping_add(request.actual_segment_length_ticks);
 
-        // Fast path: the segment already exists (a live job produced it) → mark
-        // the consumer active (keep-alive) and serve it. Port of the
-        // `File.Exists` try-1; the guard drop restarts the idle countdown.
+        // Fast path: the segment already exists and is committed (a live job
+        // produced it) → mark the consumer active and serve it.
         if let Some(file) = self
-            .serve_if_present(
-                &playlist_key,
-                &segment_path,
-                ext,
-                ending_ticks,
-                i64::from(segment_id),
-            )
+            .serve_if_present(&playlist_key, &playlist_path, segment_id, ext, ending_ticks)
             .await
         {
             return Ok(file);
@@ -741,13 +781,7 @@ where
         // `last_activity` stale and the idle reaper free to kill a job that was
         // actively being consumed.
         if let Some(file) = self
-            .serve_if_present(
-                &playlist_key,
-                &segment_path,
-                ext,
-                ending_ticks,
-                i64::from(segment_id),
-            )
+            .serve_if_present(&playlist_key, &playlist_path, segment_id, ext, ending_ticks)
             .await
         {
             return Ok(file);
@@ -781,7 +815,11 @@ where
             // (gl-1255).
             let start = self.manager.segment_start_number(&handle).unwrap_or(0);
             let has_served = self.manager.has_served_segment_from(&handle, start);
-            let listed = playlist_path.clone();
+            let work_playlist = self
+                .manager
+                .job_playlist_path(&handle)
+                .unwrap_or_else(|| playlist_path.clone());
+            let listed = work_playlist.clone();
             let current = tokio::task::spawn_blocking(move || {
                 current_transcoding_index(&listed, ext, start, has_served)
             })
@@ -797,16 +835,21 @@ where
                     .manager
                     .wait_for_segment(&handle, &playlist_path, segment_id)
                     .await
-                    && tokio::fs::try_exists(&segment_path).await.unwrap_or(false)
                 {
-                    self.clear_restart_failures(&playlist_key);
-                    let mut file = served(&segment_path, ext);
-                    file.progress = self.manager.segment_progress(
-                        &playlist_key,
-                        ending_ticks,
-                        i64::from(segment_id),
-                    );
-                    return Ok(file);
+                    self.manager.publish_segments_now().await;
+                    if let Some(served_path) = self
+                        .committed_segment(&playlist_path, segment_id, ext)
+                        .await
+                    {
+                        self.clear_restart_failures(&playlist_key);
+                        let mut file = served(&served_path, ext);
+                        file.progress = self.manager.segment_progress(
+                            &playlist_key,
+                            ending_ticks,
+                            i64::from(segment_id),
+                        );
+                        return Ok(file);
+                    }
                 }
             }
             // A seek (or the running job died mid-wait): stop the stale job before
@@ -827,7 +870,7 @@ where
             // is about to take over (HA-11).
             self.refuse_if_draining()?;
             if !self.manager.is_superseded(&handle) {
-                self.kill_for_restart(&handle, &playlist_path, ext, start)
+                self.kill_for_restart(&handle, &work_playlist, ext, start)
                     .await?;
             }
         }
@@ -895,14 +938,28 @@ where
             .manager
             .wait_for_segment(&handle, &playlist_path, segment_id)
             .await
-            && tokio::fs::try_exists(&segment_path).await.unwrap_or(false)
         {
-            self.clear_restart_failures(&playlist_key);
-            let mut file = served(&segment_path, ext);
-            file.progress =
-                self.manager
-                    .segment_progress(&playlist_key, ending_ticks, i64::from(segment_id));
-            Ok(file)
+            self.manager.publish_segments_now().await;
+            if let Some(served_path) = self
+                .committed_segment(&playlist_path, segment_id, ext)
+                .await
+            {
+                self.clear_restart_failures(&playlist_key);
+                let mut file = served(&served_path, ext);
+                file.progress = self.manager.segment_progress(
+                    &playlist_key,
+                    ending_ticks,
+                    i64::from(segment_id),
+                );
+                Ok(file)
+            } else {
+                let failures = self.record_restart_failure(&playlist_key);
+                Err(ServiceError::backend(format!(
+                    "transcode did not commit segment {segment_id} \
+                     (consecutive failures: {failures}); see the FFmpeg.* logs in {}",
+                    self.paths.log_directory_path()
+                )))
+            }
         } else {
             // A 5xx, not a 404: HLS clients skip past a 404'd segment and walk
             // the whole playlist (each request spawning another doomed ffmpeg);
@@ -944,7 +1001,8 @@ where
             .plan_with_hold(request, is_audio, Some(0), PlaylistKind::Vod)
             .await?;
         let ext = segment_file_extension(&plan.segment_container);
-        let init_path = init_segment_file(&plan.playlist_path, ext);
+        let served_playlist = self.served_playlist(&plan.playlist_path).await;
+        let mut init_path = init_segment_file(&served_playlist, ext);
 
         // Start the transcode at the RESUME segment, not segment 0. The fMP4
         // init header (its moov edit list) encodes the job's start offset, so
@@ -972,9 +1030,12 @@ where
                     .await?
             }
         };
-        let start_segment = segment_file(&plan.playlist_path, start, ext);
+        let mut start_segment = segment_file(&served_playlist, start, ext);
 
-        if init_is_complete(&init_path, &start_segment).await {
+        if self
+            .init_ready(&plan.playlist_path, &init_path, &start_segment, start, ext)
+            .await
+        {
             // A completed/earlier job left both — complete by construction.
             let mut file = served(&init_path, ext);
             file.progress = self.manager.segment_progress(
@@ -987,9 +1048,16 @@ where
             return Ok(file);
         }
 
+        let canonical_playlist = plan.playlist_path.clone();
         let playlist_key = plan.playlist_path.to_string_lossy().into_owned();
         let lock = self.playlist_lock(&playlist_key);
         let _guard = lock.lock().await;
+
+        // The generation may have been named while this request waited on the
+        // lock; resolve the served paths again before reading or waiting.
+        let served_playlist = self.served_playlist(&plan.playlist_path).await;
+        init_path = init_segment_file(&served_playlist, ext);
+        start_segment = segment_file(&served_playlist, start, ext);
 
         // Only the request that starts a job counts it in the restart breaker,
         // so a job this one merely waited on is never counted twice.
@@ -997,7 +1065,10 @@ where
         // Not "the start segment exists": an earlier job's start segment can
         // sit beside an init that a later job recreated empty and died on, and
         // then nothing would ever start a job to fill it (gl-1417).
-        if !init_is_complete(&init_path, &start_segment).await {
+        if !self
+            .init_ready(&plan.playlist_path, &init_path, &start_segment, start, ext)
+            .await
+        {
             let mut delivered = false;
             if let Some(handle) = self
                 .manager
@@ -1012,7 +1083,11 @@ where
                 // lock until it ended (gl-1395).
                 let first = self.manager.segment_start_number(&handle).unwrap_or(start);
                 let has_served = self.manager.has_served_segment_from(&handle, first);
-                let listed = plan.playlist_path.clone();
+                let work_playlist = self
+                    .manager
+                    .job_playlist_path(&handle)
+                    .unwrap_or_else(|| served_playlist.clone());
+                let listed = work_playlist.clone();
                 let current = tokio::task::spawn_blocking(move || {
                     current_transcoding_index(&listed, ext, first, has_served)
                 })
@@ -1040,19 +1115,27 @@ where
                             .await;
                     // The init check is defensive: ffmpeg fills the init in
                     // the flush that finishes the job's first segment.
-                    delivered = first_written
+                    if first_written
                         && self
                             .manager
                             .wait_for_segment(&handle, &plan.playlist_path, start)
                             .await
-                        && init_is_complete(&init_path, &start_segment).await;
+                    {
+                        self.manager.publish_segments_now().await;
+                        let served_playlist = self.served_playlist(&plan.playlist_path).await;
+                        init_path = init_segment_file(&served_playlist, ext);
+                        start_segment = segment_file(&served_playlist, start, ext);
+                        delivered = self
+                            .init_ready(&plan.playlist_path, &init_path, &start_segment, start, ext)
+                            .await;
+                    }
                 }
                 // A seek, or the job exited without those segments, or its
                 // init is still empty: stop it and start afresh, as a
                 // segment request does, or every retry waits on it. A
                 // superseded job is stopped already, as on the segment path.
                 if !delivered && !self.manager.is_superseded(&handle) {
-                    self.kill_for_restart(&handle, &plan.playlist_path, ext, first)
+                    self.kill_for_restart(&handle, &work_playlist, ext, first)
                         .await?;
                 }
             }
@@ -1071,18 +1154,23 @@ where
                 // An earlier job's start segment would answer the start's
                 // wait below before this job has written its init (gl-1417);
                 // the job writes the segment again. If it cannot be deleted,
-                // no job is started: that wait would end at once on it.
-                match tokio::fs::remove_file(&start_segment).await {
-                    Ok(()) => tracing::debug!(
-                        path = %start_segment.display(),
-                        "deleted an earlier transcode's start segment before restarting"
-                    ),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        return Err(ServiceError::backend(format!(
-                            "cannot delete an earlier transcode's start segment {}: {error}",
-                            start_segment.display()
-                        )));
+                // no job is started: that wait would end at once on it. On
+                // PostgreSQL the new generation gets its own staging directory,
+                // so no earlier generation's file can answer it.
+                if !self.manager.has_transcode_ownership() {
+                    let canonical_start = segment_file(&plan.playlist_path, start, ext);
+                    match tokio::fs::remove_file(&canonical_start).await {
+                        Ok(()) => tracing::debug!(
+                            path = %canonical_start.display(),
+                            "deleted an earlier transcode's start segment before restarting"
+                        ),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => {
+                            return Err(ServiceError::backend(format!(
+                                "cannot delete an earlier transcode's start segment {}: {error}",
+                                canonical_start.display()
+                            )));
+                        }
                     }
                 }
                 let _starting = self.stop_play_session_jobs(request).await?;
@@ -1102,7 +1190,7 @@ where
                 // files — torn, unparsable fragments (the fragParsingError
                 // regression).
                 let mut state = self.labelled(&plan.state, request.item_id).await;
-                state.wait_for_path = Some(start_segment.clone());
+                state.wait_for_path = Some(segment_file(&plan.playlist_path, start, ext));
                 let start_request = StartFfMpegRequest {
                     program: &self.ffmpeg_path,
                     state: &state,
@@ -1123,10 +1211,19 @@ where
                     return Err(self.failed_start(&playlist_key, e));
                 }
                 started = true;
+                // The start may have fenced a new generation; the init is read
+                // from the one the row names now.
+                let served_playlist = self.served_playlist(&plan.playlist_path).await;
+                init_path = init_segment_file(&served_playlist, ext);
+                start_segment = segment_file(&served_playlist, start, ext);
+                self.manager.publish_segments_now().await;
             }
         }
 
-        if init_is_complete(&init_path, &start_segment).await {
+        if self
+            .init_ready(&canonical_playlist, &init_path, &start_segment, start, ext)
+            .await
+        {
             self.clear_restart_failures(&playlist_key);
             let mut file = served(&init_path, ext);
             file.progress = self.manager.segment_progress(
@@ -1293,6 +1390,14 @@ where
         if escapes || !candidate.starts_with(&dir) {
             return Err(ServiceError::invalid_input("invalid segment"));
         }
+        // A symlink inside the transcode directory may point outside it: resolve
+        // the existing path and refuse anything whose target leaves the root.
+        if let Ok(canonical_dir) = tokio::fs::canonicalize(&dir).await
+            && let Ok(canonical_candidate) = tokio::fs::canonicalize(&candidate).await
+            && !canonical_candidate.starts_with(&canonical_dir)
+        {
+            return Err(ServiceError::invalid_input("invalid segment"));
+        }
         if require_m3u8
             && candidate
                 .extension()
@@ -1301,6 +1406,40 @@ where
             return Err(ServiceError::invalid_input("invalid segment"));
         }
         Ok((dir, candidate))
+    }
+
+    /// The current generation's copy of `path`, for the playlist or fMP4 init
+    /// a reader asks for at the planner's canonical path. `None` when `path`
+    /// already exists, is not one of those names, or no row names a generation.
+    async fn generation_file(&self, path: &Path) -> Option<PathBuf> {
+        if tokio::fs::try_exists(path).await.unwrap_or(false) {
+            return None;
+        }
+        let name = path.file_name()?.to_str()?;
+        let output_id = if let Some(stem) = name.strip_suffix(".m3u8") {
+            stem.to_owned()
+        } else {
+            Path::new(name)
+                .file_stem()?
+                .to_str()?
+                .strip_suffix("-1")?
+                .to_owned()
+        };
+        let canonical = path.parent()?.join(format!("{output_id}.m3u8"));
+        let generation = self.manager.transcode_generation(&canonical).await?;
+        let candidate = Path::new(&generation.staging_dir).join(name);
+        let is_inside = Path::new(&generation.staging_dir)
+            .parent()
+            .is_some_and(|output_dir| {
+                candidate.starts_with(output_dir) && candidate.parent() != Some(output_dir)
+            });
+        if !is_inside {
+            return None;
+        }
+        tokio::fs::try_exists(&candidate)
+            .await
+            .unwrap_or(false)
+            .then_some(candidate)
     }
 
     /// The playlist lookup of `HlsSegmentController.GetHlsVideoSegmentLegacy`:
@@ -1397,8 +1536,11 @@ where
         // behaviour: the file exists, so nothing starts).
         // Planned only to start the job: a reload of a playlist ffmpeg is
         // writing needs just its path (gl-1254).
-        let (playlist_path, segment_container) = self.planner.hls_output(request, false).await?;
-        let playlist_key = playlist_path.to_string_lossy().into_owned();
+        let (planned_playlist, segment_container) = self.planner.hls_output(request, false).await?;
+        let playlist_key = planned_playlist.to_string_lossy().into_owned();
+        // ffmpeg writes the event playlist into the owner's generation staging
+        // directory; read the generation the row names, else the planned path.
+        let mut playlist_path = self.served_playlist(&planned_playlist).await;
         // ffmpeg's stderr goes to the server log directory (upstream's
         // `LogDirectoryPath`), so every diagnostic below points the operator at
         // the directory `GET /System/Logs` lists rather than at a temp file.
@@ -1424,6 +1566,11 @@ where
             let lock = self.playlist_lock(&playlist_key);
             let _guard = lock.lock().await;
             if !tokio::fs::try_exists(&playlist_path).await.unwrap_or(false) {
+                // The generation may have appeared while this request waited
+                // for the playlist lock.
+                playlist_path = self.served_playlist(&planned_playlist).await;
+            }
+            if !tokio::fs::try_exists(&playlist_path).await.unwrap_or(false) {
                 // An event playlist is reloaded by the client on a timer, so a
                 // source that keeps killing ffmpeg would otherwise turn every
                 // reload into a fresh spawn — the same storm the segment path
@@ -1444,7 +1591,7 @@ where
                 let (plan, held) = self
                     .plan_with_hold(request, false, Some(0), PlaylistKind::Event)
                     .await?;
-                debug_assert_eq!(plan.playlist_path, playlist_path);
+                debug_assert_eq!(plan.playlist_path, planned_playlist);
                 debug_assert_eq!(plan.segment_container, segment_container);
                 let (plan, held) = self
                     .acquire_resources(plan, held, request, false, Some(0), PlaylistKind::Event)
@@ -1453,7 +1600,7 @@ where
                 let start = StartFfMpegRequest {
                     program: &self.ffmpeg_path,
                     state: &state,
-                    output_path: &playlist_path,
+                    output_path: &planned_playlist,
                     arguments: plan.arguments.clone(),
                     log_dir: log_dir.clone(),
                     working_dir: None,
@@ -1466,6 +1613,8 @@ where
                     Ok(handle) => handle,
                     Err(e) => return Err(self.failed_start(&playlist_key, e)),
                 };
+                self.manager.publish_segments_now().await;
+                playlist_path = self.served_playlist(&planned_playlist).await;
                 // The wait for `MinSegments` IS an active consumer: without
                 // this mark the idle reaper kills the job we just started (its
                 // ping timeout is 60s, and a slow software transcode can need
@@ -1531,11 +1680,25 @@ where
         let (dir, path) = self
             .resolve_in_transcode_dir(file_name, require_m3u8)
             .await?;
+        // Segments are read from the generation the ownership row names
+        // through `dynamic_segment`; the legacy playlist/init routes resolve
+        // their file inside that generation too.
+        let path = self.generation_file(&path).await.unwrap_or(path);
         // `GetHlsVideoSegmentLegacy` serves only beside the playlist it names.
         let playlist = match playlist_id {
-            Some(id) => Self::find_legacy_playlist(dir, id, &path)
-                .await?
-                .ok_or_else(|| ServiceError::not_found("Hls segment not found."))?,
+            Some(id) => {
+                if let Some(playlist) = Self::find_legacy_playlist(dir.clone(), id, &path).await? {
+                    playlist
+                } else {
+                    let generation_dir = path
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .ok_or_else(|| ServiceError::not_found("Hls segment not found."))?;
+                    Self::find_legacy_playlist(generation_dir, id, &path)
+                        .await?
+                        .ok_or_else(|| ServiceError::not_found("Hls segment not found."))?
+                }
+            }
             None => path.clone(),
         };
         // `GetFileResult`: `OnTranscodeBeginRequest` on the playlist before the
@@ -5033,15 +5196,134 @@ mod tests {
         );
     }
 
+    /// A manager with shared transcode ownership attached (PostgreSQL runtime
+    /// shape), over `db` as `owner`, and its fake transcoder.
+    fn manager_owned(
+        dir: &Path,
+        script: FakeScript,
+        container: &str,
+        db: &ferrofin_db::Database,
+        owner: &str,
+    ) -> (Mgr, FakeSegmentTranscoder) {
+        let planner = FakePlanner {
+            dir: dir.to_path_buf(),
+            segment_container: container.to_owned(),
+            requests: Arc::new(Mutex::new(Vec::new())),
+            remux: false,
+            runtime_ticks: Arc::new(Mutex::new(Vec::new())),
+            labels: std::sync::atomic::AtomicUsize::new(0),
+            tuner: None,
+            label_gate: tokio::sync::Mutex::new(()),
+        };
+        let transcoder = FakeSegmentTranscoder::new(script);
+        let spawns = transcoder.clone();
+        let manager = Arc::new(
+            TranscodeManagerImpl::new(NoopSessionReporter).with_transcode_ownership(Arc::new(
+                ferrofin_mediaencoding::transcoding::ownership::TranscodeOwnership::new(
+                    db.clone(),
+                    owner,
+                ),
+            )),
+        );
+        let paths = Arc::new(FakePaths {
+            transcode: dir.to_string_lossy().into_owned(),
+        });
+        let mgr = HlsStreamManagerImpl::new(
+            planner,
+            transcoder,
+            manager,
+            generator(),
+            paths,
+            TEST_FFMPEG_PATH,
+        );
+        (mgr, spawns)
+    }
+
+    /// DT-05: any pod serves the playlist, init and segment from the owner's
+    /// generation on the share; a reader never spawns an encoder of its own.
+    #[tokio::test]
+    async fn dt_05_any_pod_serves_playlist_init_and_segment() {
+        let db = ferrofin_db::test_support::test_db().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let script = FakeScript {
+            segment_files: vec!["out0.ts".to_owned()],
+            extra_files: vec!["out-1.ts".to_owned(), "out.m3u8".to_owned()],
+            exits_immediately: true,
+            ..FakeScript::default()
+        };
+        let (owner, _owner_spawns) = manager_owned(tmp.path(), script, "ts", &db, "pod-a");
+        let (reader, reader_spawns) =
+            manager_owned(tmp.path(), FakeScript::default(), "ts", &db, "pod-b");
+        let canonical = tmp.path().join("out.m3u8");
+
+        let segment = owner.dynamic_segment(&req(), 0, false).await.unwrap();
+        assert!(
+            segment.path.contains("/out/gen-0000000001/out0.ts"),
+            "the owner serves from its generation: {}",
+            segment.path
+        );
+        let generation = reader
+            .manager
+            .transcode_generation(&canonical)
+            .await
+            .expect("the row names a generation");
+        assert_eq!(generation.fence, 1);
+        assert_eq!(generation.completed_segment, 0);
+
+        // Write recognisable playlist/init content into the owner's generation.
+        std::fs::write(
+            &generation.playlist_path,
+            "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1.0,\nout0.ts\n",
+        )
+        .unwrap();
+        std::fs::write(Path::new(&generation.staging_dir).join("out-1.ts"), b"init").unwrap();
+
+        let playlist = reader.live_playlist(&req()).await.unwrap();
+        assert!(playlist.contains("#EXTINF:1.0"), "{playlist}");
+        let init = reader.dynamic_segment(&req(), -1, false).await.unwrap();
+        assert_eq!(
+            init.path,
+            Path::new(&generation.staging_dir)
+                .join("out-1.ts")
+                .to_string_lossy()
+        );
+        let served = reader.dynamic_segment(&req(), 0, false).await.unwrap();
+        assert_eq!(
+            served.path,
+            Path::new(&generation.staging_dir)
+                .join("out0.ts")
+                .to_string_lossy()
+        );
+        assert!(
+            reader_spawns.requests.lock().unwrap().is_empty(),
+            "the reading pod spawned no encoder"
+        );
+    }
+
     #[tokio::test]
     async fn resolve_transcode_file_rejects_traversal() {
         let tmp = tempfile::tempdir().unwrap();
         let (mgr, _) = manager_with(tmp.path(), FakeScript::default(), "ts");
+        for name in ["../etc/passwd", "/etc/passwd"] {
+            let err = mgr
+                .resolve_transcode_file(name, false, None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, ServiceError::InvalidInput(_)),
+                "{name}: {err:?}"
+            );
+        }
+        // A symlink that points outside the transcode root is refused too.
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.ts");
+        std::fs::write(&secret, b"secret").unwrap();
+        std::os::unix::fs::symlink(&secret, tmp.path().join("escape.ts")).unwrap();
         let err = mgr
-            .resolve_transcode_file("../etc/passwd", false, None)
+            .resolve_transcode_file("escape.ts", false, None)
             .await
             .unwrap_err();
-        assert!(matches!(err, ServiceError::InvalidInput(_)));
+        assert!(matches!(err, ServiceError::InvalidInput(_)), "{err:?}");
     }
 
     #[tokio::test]

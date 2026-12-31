@@ -252,6 +252,40 @@ async fn presence_is_a_row_that_expires_on_the_database_clock() {
     short.deregister().await.expect("deregister");
 }
 
+/// DT-10/DT-04: the capabilities probe result is stored once in the pod's
+/// presence row and a heartbeat keeps it; placement reads the same row.
+#[tokio::test]
+async fn capabilities_are_recorded_once_and_survive_heartbeats() {
+    let db = test_db().await;
+    let registry = InstanceRegistry::new(
+        db,
+        InstanceIdentity {
+            id: "pod-qsv".to_owned(),
+            pod_name: None,
+            version: "0.4.1".to_owned(),
+        },
+    )
+    .with_capabilities(
+        r#"{"encoders":["h264_qsv","hevc_qsv"],"hwaccels":["qsv"],"max_jobs":3,"max_hw_jobs":1}"#
+            .to_owned(),
+        3,
+        1,
+    );
+    registry.register().await.expect("register");
+    registry.set_role(InstanceRole::Serving);
+    registry.heartbeat().await.expect("heartbeat");
+
+    let live = registry.live().await.expect("live");
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].max_jobs, 3);
+    assert_eq!(live[0].max_hw_jobs, 1);
+    assert!(
+        live[0].capabilities.contains("hevc_qsv"),
+        "the probe's set is the row's: {}",
+        live[0].capabilities
+    );
+}
+
 #[tokio::test]
 async fn a_heartbeat_loop_runs_until_shutdown() {
     let db = test_db().await;

@@ -2510,14 +2510,30 @@ pub async fn build_app_state(
     // ownership): the same instance id its leases and transcode rows use, with
     // its role mirrored from the lifecycle controller.
     let presence = (db.backend() == ferrofin_db::sql::Backend::Postgres).then(|| {
-        Arc::new(ferrofin_cluster::presence::InstanceRegistry::new(
-            db.clone(),
-            ferrofin_cluster::presence::InstanceIdentity {
-                id: ferrofin_core::ha_leases::instance_id(),
-                pod_name: std::env::var("HOSTNAME").ok(),
-                version: crate::service_version(),
-            },
-        ))
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let max_jobs = u32::try_from((cores / 2).max(1)).unwrap_or(1);
+        let probe = ferrofin_mediaencoding::transcoding::placement::FfmpegCapabilityProbe::new(
+            &ffmpeg.capabilities,
+            max_jobs,
+            0,
+        );
+        let capabilities = ferrofin_traits::media_encoding::CapabilityProbe::probe(&probe);
+        let json = serde_json::to_string(&capabilities).unwrap_or_else(|_| "{}".to_owned());
+        Arc::new(
+            ferrofin_cluster::presence::InstanceRegistry::new(
+                db.clone(),
+                ferrofin_cluster::presence::InstanceIdentity {
+                    id: ferrofin_core::ha_leases::instance_id(),
+                    pod_name: std::env::var("HOSTNAME").ok(),
+                    version: crate::service_version(),
+                },
+            )
+            .with_capabilities(
+                json,
+                i64::from(capabilities.max_jobs),
+                i64::from(capabilities.max_hw_jobs),
+            ),
+        )
     });
     // The lifecycle controller is built early so the plugin manager can flag
     // restart-required after a repository install/uninstall; the system

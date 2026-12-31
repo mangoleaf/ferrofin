@@ -190,6 +190,22 @@ async fn ha_10_and_ha_19_readiness_and_outage_recover_on_two_servers() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    // DT-04/DT-10: each pod recorded its probed transcode capabilities and slot
+    // caps in its presence row at boot.
+    let mut connection = db.pool().acquire().await.expect("read");
+    let with_capabilities: i64 = sql::query_scalar(
+        r#"SELECT COUNT(*) FROM "FerrofinInstances"
+            WHERE "Role" = 'serving' AND "MaxJobs" >= 1
+              AND "Capabilities" LIKE '%"encoders"%'"#,
+    )
+    .fetch_one(&mut connection)
+    .await
+    .expect("capabilities count");
+    drop(connection);
+    assert_eq!(
+        with_capabilities, 2,
+        "both serving pods recorded their capability probe at boot"
+    );
 
     // A schema level outside this binary's range makes both unready, restored
     // without a restart.

@@ -34,7 +34,7 @@ const TABLE_NOTES: [(&str, &str); 42] = [
     ),
     (
         "FerrofinInstances",
-        "the Ferrofin pods currently in the cluster and their roles; Jellyfin runs a single server and has none",
+        "the Ferrofin pods currently in the cluster, their roles and probed transcode capabilities; Jellyfin runs a single server and has none",
     ),
     (
         "FerrofinLeases",
@@ -154,7 +154,7 @@ const TABLE_NOTES: [(&str, &str); 42] = [
     ),
     (
         "FerrofinTranscodeJobs",
-        "which Ferrofin pod owns a transcode output, with its fence, heartbeat and handoff cursor; Jellyfin keeps this in memory and runs a single server",
+        "which Ferrofin pod owns a transcode output, with its fence, generation directory, heartbeat and handoff cursor; Jellyfin keeps this in memory and runs a single server",
     ),
     (
         "FerrofinTunerLeases",

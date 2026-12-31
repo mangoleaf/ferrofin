@@ -97,14 +97,10 @@ phases 1-4).
   ready 503 typed failure / same PIDs / session served after recovery) and has
   an `#[ignore]`d real-ffmpeg HA-11 server test (`--include-ignored`).
 
-## Remaining for Stage 3 (distributed transcode)
+## Stage 3 progress
 
-- Placement and capability detection, failover policy, and cleanup of terminal
-  rows beyond `reap_expired`.
-- Per-owner staging directories and atomic segment publication (DT-02/DT-03);
-  today `StagingDir` records the shared output parent and ffmpeg still writes
-  directly to the final paths.
-- Cross-pod find/evict/start serialisation keyed on the output id (an advisory
-  lock) and resuming a handed-off job from `CompletedSegment + 1` on the new
-  owner; the ownership row and resume cursor exist, the runtime starts fresh
-  jobs only.
+Phases 1-3 (identity/ownership, capabilities/placement, shared serving and
+single publisher) are recorded in `postgres-transcode-phase1-3-notes.md`.
+Remaining: failover/retry/cleanup (DT-06/07/08), full handoff/resume (DT-13),
+remote assignment (design 6.5), metrics (DT-11), RWX performance (DT-12/14),
+and cluster-wide admission limits.

@@ -187,7 +187,8 @@ mod tests {
         )
         .await
         .expect("acquire")
-        .expect("unowned row is acquirable");
+        .expect("unowned row is acquirable")
+        .fence;
         assert!(
             cluster_transcodes::heartbeat(
                 &mut connection,
@@ -250,7 +251,8 @@ mod tests {
         )
         .await
         .expect("acquire")
-        .expect("pod B takes over at once");
+        .expect("pod B takes over at once")
+        .fence;
         assert!(second > token, "the fence only grows");
         assert!(
             !cluster_transcodes::heartbeat(
@@ -451,7 +453,8 @@ mod tests {
             )
             .await
             .expect("acquire")
-            .expect("pod A owns the job");
+            .expect("pod A owns the job")
+            .fence;
             assert!(
                 cluster_transcodes::heartbeat(
                     &mut connection,
@@ -613,7 +616,8 @@ mod tests {
             )
             .await
             .expect("acquire")
-            .expect("pod B takes the job over");
+            .expect("pod B takes the job over")
+            .fence;
             assert!(token > row.fencing_token, "the fence only grows");
             let row = cluster_transcodes::by_id(&mut connection, output_id)
                 .await

@@ -223,6 +223,20 @@ impl FfmpegCapabilities {
         }
     }
 
+    /// Every encoder name the running ffmpeg reported, as `-encoders` lists
+    /// them. The placement record stores this bounded set per node.
+    #[must_use]
+    pub fn encoder_names(&self) -> &[String] {
+        &self.encoders
+    }
+
+    /// Every `-hwaccels` name the running ffmpeg reported. The placement
+    /// record stores this bounded set per node.
+    #[must_use]
+    pub fn hwaccel_names(&self) -> &[String] {
+        &self.hwaccels
+    }
+
     /// Port of `IMediaEncoder.SupportsDecoder` (case-insensitive).
     #[must_use]
     pub fn supports_decoder(&self, decoder: &str) -> bool {

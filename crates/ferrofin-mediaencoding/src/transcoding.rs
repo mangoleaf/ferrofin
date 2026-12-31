@@ -5,6 +5,7 @@ pub mod fs_wait;
 pub mod limits;
 pub mod manager;
 pub mod ownership;
+pub mod placement;
 pub mod progress;
 pub mod segment_cleaner;
 pub mod segment_transcoder;

@@ -1,19 +1,136 @@
-//! Transcode ownership rows on PostgreSQL (`FerrofinTranscodeJobs`, HA-11).
+//! Transcode ownership rows on PostgreSQL (`FerrofinTranscodeJobs`, HA-11,
+//! DT-01/03/15).
 //!
 //! Before an ffmpeg job starts, the manager takes the output's ownership row
-//! with a fencing token; heartbeats renew it and record the last segment the
-//! job published; stopping it finishes and releases the row. A stale owner's
-//! fenced updates change nothing. On SQLite (no ownership attached) every path
-//! stays the single-process registry (`docs/investigations/
-//! postgres-ha-state-design.md`, section 4.10).
+//! with a fencing token and a fence-qualified generation directory; heartbeats
+//! renew it, completed segments are committed under the fence, and stopping
+//! it finishes and releases the row. A stale owner's fenced updates change
+//! nothing. On SQLite (no ownership attached) every path stays the
+//! single-process registry (`docs/investigations/postgres-ha-state-design.md`,
+//! section 4.10; `docs/investigations/postgres-transcode-design.md`, 3-6).
+
+use std::path::{Path, PathBuf};
 
 use ferrofin_db::cluster_transcodes::{self, TranscodeJob};
 use ferrofin_db::{Database, DbError};
 use ferrofin_traits::error::ServiceError;
+use ferrofin_traits::media_encoding::{OUTPUT_HASH_VERSION, TranscodeNeed};
 
 /// How long a transcode ownership lease lasts without a heartbeat. Short so a
 /// crashed pod's job is recoverable quickly; renewed well inside it.
 pub const TRANSCODE_OWNERSHIP_TTL_MS: i64 = 10_000;
+
+/// One generation of a transcode output: the fence that owns it and where it
+/// writes.
+///
+/// Every acquisition gets its own directory, `{transcode_root}/{output_id}/
+/// gen-{fence:010}`, so a stale owner's writes can never land where the
+/// current generation is read from (`docs/investigations/
+/// postgres-transcode-design.md`, section 5.2, DT-02).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscodeGeneration {
+    /// The fence that owns this generation.
+    pub fence: i64,
+    /// The generation's staging directory on the share.
+    pub staging_dir: String,
+    /// The playlist this generation writes.
+    pub playlist_path: String,
+    /// The playback session id recorded on the row, when known.
+    pub play_session_id: Option<String>,
+    /// The device id recorded on the row, when known.
+    pub device_id: Option<String>,
+    /// The user id recorded on the row, when known.
+    pub user_id: Option<String>,
+    /// The first segment this generation may write (`CompletedSegment + 1`
+    /// of the previous generation).
+    pub run_start_segment: i64,
+    /// The last segment committed under the fence (`-1` = none).
+    pub completed_segment: i64,
+    /// `starting | running | handoff | finished | failed`.
+    pub state: String,
+    /// The fence's owner, if any.
+    pub owner_instance_id: Option<String>,
+    /// The job lease's expiry, in database milliseconds.
+    pub lease_expires_at_ms: i64,
+    /// The argument hash recorded when the row was acquired, for diagnostics.
+    pub args_hash: Option<String>,
+    /// The output-hash version recorded when the row was acquired.
+    pub hash_version: i64,
+    /// The segment file extension this generation writes (`.ts`, `.mp4`).
+    pub segment_extension: String,
+}
+
+impl TranscodeGeneration {
+    /// The name of `fence`'s directory: `gen-` and the fence zero-padded to ten
+    /// digits, so a lexical sort is numeric.
+    #[must_use]
+    pub fn directory_name(fence: i64) -> String {
+        format!("gen-{fence:010}")
+    }
+
+    /// `fence`'s staging directory: `{root}/{output_id}/gen-{fence:010}`.
+    #[must_use]
+    pub fn directory(root: &Path, output_id: &str, fence: i64) -> PathBuf {
+        root.join(output_id).join(Self::directory_name(fence))
+    }
+
+    /// The fence a `gen-*` directory name names, or `None` for any other name.
+    #[must_use]
+    pub fn fence_from_name(name: &str) -> Option<i64> {
+        name.strip_prefix("gen-")?.parse().ok()
+    }
+
+    /// Builds the generation a row names.
+    #[must_use]
+    pub fn from_row(row: &TranscodeJob) -> Self {
+        Self {
+            fence: row.fencing_token,
+            staging_dir: row.staging_dir.clone(),
+            playlist_path: row.playlist_path.clone(),
+            play_session_id: row.play_session_id.clone(),
+            device_id: row.device_id.clone(),
+            user_id: row.user_id.clone(),
+            run_start_segment: row.run_start_segment,
+            completed_segment: row.completed_segment,
+            state: row.state.clone(),
+            owner_instance_id: row.owner_instance_id.clone(),
+            lease_expires_at_ms: row.lease_expires_at_ms,
+            args_hash: row.args_hash.clone(),
+            hash_version: row.hash_version,
+            segment_extension: row.segment_extension.clone(),
+        }
+    }
+
+    /// This generation's init file path (`{stem}-1{ext}`), derived from the
+    /// playlist path and the segment extension when the row has none.
+    #[must_use]
+    pub fn init_path(&self, extension: &str) -> Option<PathBuf> {
+        let playlist = Path::new(&self.playlist_path);
+        let stem = playlist.file_stem()?.to_str()?;
+        let dir = playlist.parent()?;
+        Some(dir.join(format!("{stem}-1{extension}")))
+    }
+}
+
+/// What claiming one output produced.
+#[derive(Debug)]
+pub enum ClaimOutcome {
+    /// This pod owns a fresh generation and must start its encoder.
+    Acquired(OwnedTranscode),
+    /// Another live owner (or this pod's own live row) holds the output; the
+    /// request attaches to the generation the row names (DT-09).
+    Attached(TranscodeGeneration),
+    /// The existing row was written under another output-hash version and is
+    /// never attached to (DT-15).
+    HashMismatch {
+        /// The version recorded on the row.
+        existing: i64,
+        /// The version this binary computes.
+        expected: i64,
+    },
+    /// The existing row carries different ffmpeg arguments for the same id.
+    ArgsMismatch,
+}
 
 /// The pod's handle on the transcode ownership table.
 #[derive(Debug, Clone)]
@@ -51,26 +168,178 @@ impl TranscodeOwnership {
         cluster_transcodes::reap_expired(&mut connection).await
     }
 
-    /// Claims the output for this pod, returning its fencing token, or `None`
-    /// when another pod's unexpired lease holds it.
+    /// Claims the output for this pod, returning its generation, or attaches
+    /// to the generation another live owner holds.
+    ///
+    /// The acquire and its generation naming happen in one writing
+    /// transaction: on PostgreSQL the database-wide writer lock serialises two
+    /// pods racing for the same output, so exactly one acquires and the other
+    /// attaches (DT-02).
     ///
     /// # Errors
     /// A database error.
-    pub async fn acquire(&self, job: &TranscodeJob) -> Result<Option<OwnedTranscode>, DbError> {
-        let mut connection = self.db.writer().acquire().await?;
-        let token =
-            cluster_transcodes::acquire(&mut connection, job, &self.owner, self.ttl_ms).await?;
-        Ok(token.map(|token| OwnedTranscode {
+    pub async fn claim(&self, job: &TranscodeJob) -> Result<ClaimOutcome, DbError> {
+        let mut transaction = self.db.writer().begin_write().await?;
+        let acquired =
+            cluster_transcodes::acquire(&mut transaction, job, &self.owner, self.ttl_ms).await?;
+        let Some(acquired) = acquired else {
+            let existing = cluster_transcodes::by_id(&mut transaction, &job.output_id).await?;
+            transaction.commit().await?;
+            let Some(row) = existing else {
+                return Err(DbError::TranscodeOwnership(
+                    "claim matched nothing but no row exists".to_owned(),
+                ));
+            };
+            if row.hash_version != job.hash_version {
+                return Ok(ClaimOutcome::HashMismatch {
+                    existing: row.hash_version,
+                    expected: job.hash_version,
+                });
+            }
+            if row.args_hash != job.args_hash {
+                return Ok(ClaimOutcome::ArgsMismatch);
+            }
+            return Ok(ClaimOutcome::Attached(TranscodeGeneration::from_row(&row)));
+        };
+
+        let root = Path::new(&job.staging_dir);
+        let planned_playlist = Path::new(&job.playlist_path);
+        let playlist_name = planned_playlist
+            .file_name()
+            .ok_or_else(|| {
+                DbError::TranscodeOwnership("planner output has no file name".to_owned())
+            })?
+            .to_os_string();
+        let stem = planned_playlist
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or(&job.output_id);
+        let staging = TranscodeGeneration::directory(root, &job.output_id, acquired.fence);
+        let playlist = staging.join(&playlist_name);
+        let extension = if job.segment_extension.is_empty() {
+            ".ts"
+        } else {
+            &job.segment_extension
+        };
+        let init = staging.join(format!("{stem}-1{extension}"));
+        let staging_string = staging.to_string_lossy().into_owned();
+        let playlist_string = playlist.to_string_lossy().into_owned();
+        let init_string = init.to_string_lossy().into_owned();
+        let named = cluster_transcodes::set_generation(
+            &mut transaction,
+            &job.output_id,
+            &self.owner,
+            acquired.fence,
+            &staging_string,
+            &playlist_string,
+            Some(&init_string),
+        )
+        .await?;
+        if !named {
+            transaction.rollback().await?;
+            return Err(DbError::TranscodeOwnership(
+                "generation fence was lost right after acquiring it".to_owned(),
+            ));
+        }
+        transaction.commit().await?;
+        let generation = TranscodeGeneration {
+            fence: acquired.fence,
+            staging_dir: staging_string,
+            playlist_path: playlist_string,
+            play_session_id: job.play_session_id.clone(),
+            device_id: job.device_id.clone(),
+            user_id: job.user_id.clone(),
+            run_start_segment: acquired.run_start_segment,
+            completed_segment: acquired.completed_segment,
+            state: "starting".to_owned(),
+            owner_instance_id: Some(self.owner.clone()),
+            lease_expires_at_ms: 0,
+            args_hash: job.args_hash.clone(),
+            hash_version: job.hash_version,
+            segment_extension: extension.to_owned(),
+        };
+        Ok(ClaimOutcome::Acquired(OwnedTranscode {
             db: self.db.clone(),
             output_id: job.output_id.clone(),
             owner: self.owner.clone(),
-            token,
+            token: acquired.fence,
             ttl_ms: self.ttl_ms,
+            generation,
         }))
+    }
+
+    /// The generation currently named by `output_id`'s row, for a reader that
+    /// serves its playlist, init or segments.
+    ///
+    /// # Errors
+    /// A database error.
+    pub async fn current(&self, output_id: &str) -> Result<Option<TranscodeGeneration>, DbError> {
+        let mut connection = self.db.pool().acquire().await?;
+        let row = cluster_transcodes::by_id(&mut connection, output_id).await?;
+        Ok(row.as_ref().map(TranscodeGeneration::from_row))
+    }
+
+    /// Checks this pod against the cluster placement order for `need` (DT-04).
+    ///
+    /// Returns `Ok(preferred)` where `preferred` is the first candidate another
+    /// pod would be, if this pod may still execute locally. In this slice the
+    /// request executes on the pod that received it, so placement enforces the
+    /// local node's eligibility (role, encoder, slot capacity); a remote
+    /// preference is logged and left to the assignment slice. When no presence
+    /// row exists yet (tests, early boot) the check is skipped.
+    ///
+    /// # Errors
+    /// A database error.
+    pub async fn check_local_placement(
+        &self,
+        need: &TranscodeNeed<'_>,
+    ) -> Result<Option<String>, DbError> {
+        use ferrofin_traits::media_encoding::{NodeCapacity, TranscodeCapabilities};
+
+        let mut connection = self.db.pool().acquire().await?;
+        let instances = ferrofin_db::cluster::live_instances(&mut connection).await?;
+        let loads = cluster_transcodes::active_load(&mut connection).await?;
+        drop(connection);
+        if instances.is_empty() {
+            return Ok(None);
+        }
+        let mut load_by_owner: std::collections::HashMap<String, i64> = loads
+            .into_iter()
+            .map(|load| (load.owner_instance_id, load.active_jobs))
+            .collect();
+        let nodes: Vec<NodeCapacity> = instances
+            .into_iter()
+            .map(|row| {
+                let capabilities: TranscodeCapabilities =
+                    serde_json::from_str(&row.capabilities).unwrap_or_default();
+                let active_jobs = load_by_owner.remove(&row.id).unwrap_or_default().max(0);
+                NodeCapacity {
+                    instance_id: row.id,
+                    role: row.role,
+                    presence_valid: true,
+                    capabilities,
+                    active_jobs: u32::try_from(active_jobs).unwrap_or(u32::MAX),
+                    active_hw_jobs: 0,
+                }
+            })
+            .collect();
+        if !nodes.iter().any(|node| node.instance_id == self.owner) {
+            return Ok(None);
+        }
+        let ordered = crate::transcoding::placement::order_candidates(need, &nodes);
+        if ordered.iter().any(|id| id == &self.owner) {
+            Ok(ordered.into_iter().next().filter(|id| id != &self.owner))
+        } else {
+            Err(DbError::TranscodeOwnership(format!(
+                "placement has no slot or encoder for {} on this node",
+                need.output_codec.unwrap_or("copy")
+            )))
+        }
     }
 }
 
-/// One job's held ownership row: output id, owner and fencing token.
+/// One job's held ownership row: output id, owner, fencing token and
+/// generation.
 #[derive(Debug, Clone)]
 pub struct OwnedTranscode {
     db: std::sync::Arc<Database>,
@@ -78,10 +347,11 @@ pub struct OwnedTranscode {
     owner: String,
     token: i64,
     ttl_ms: i64,
+    generation: TranscodeGeneration,
 }
 
 impl OwnedTranscode {
-    /// The output id and fence for logs and tests.
+    /// The output id and its generation.
     #[must_use]
     pub fn output_id(&self) -> &str {
         &self.output_id
@@ -91,6 +361,12 @@ impl OwnedTranscode {
     #[must_use]
     pub fn token(&self) -> i64 {
         self.token
+    }
+
+    /// The generation this token owns.
+    #[must_use]
+    pub fn generation(&self) -> &TranscodeGeneration {
+        &self.generation
     }
 
     /// Renews the lease and records the last published segment when known.
@@ -111,7 +387,7 @@ impl OwnedTranscode {
     }
 
     /// Records `segment` as published in a fenced update; `false` means the
-    /// fence was lost and the segment must be discarded.
+    /// fence was lost and the segment must be discarded (DT-03).
     ///
     /// # Errors
     /// A database error.
@@ -124,6 +400,22 @@ impl OwnedTranscode {
             self.token,
             segment,
             self.ttl_ms,
+        )
+        .await
+    }
+
+    /// Records this job's ffmpeg pid once spawned.
+    ///
+    /// # Errors
+    /// A database error.
+    pub async fn set_process_id(&self, process_id: i64) -> Result<bool, DbError> {
+        let mut connection = self.db.writer().acquire().await?;
+        cluster_transcodes::set_process_id(
+            &mut connection,
+            &self.output_id,
+            &self.owner,
+            self.token,
+            process_id,
         )
         .await
     }
@@ -169,7 +461,7 @@ impl OwnedTranscode {
 /// Builds the ownership row for a transcode output path and its request facts.
 #[must_use]
 pub fn job_for_output(
-    output_path: &std::path::Path,
+    output_path: &Path,
     play_session_id: Option<&str>,
     device_id: Option<&str>,
     user_id: Option<&str>,
@@ -181,6 +473,11 @@ pub fn job_for_output(
         .map_or_default(|parent| parent.to_string_lossy().into_owned());
     Some(TranscodeJob {
         output_id,
+        hash_version: i64::from(OUTPUT_HASH_VERSION),
+        output_kind: "hls".to_owned(),
+        encodes: 1,
+        segment_container: "ts".to_owned(),
+        segment_extension: ".ts".to_owned(),
         play_session_id: play_session_id
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned),
@@ -216,4 +513,151 @@ pub fn args_hash(arguments: &[String]) -> String {
 #[must_use]
 pub fn ownership_error(action: &str, error: &DbError) -> ServiceError {
     ServiceError::backend(format!("transcode ownership {action}: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use ferrofin_db::cluster_transcodes::{self, TranscodeJob};
+    use ferrofin_db::test_support::test_db;
+
+    use super::{ClaimOutcome, TranscodeGeneration, TranscodeOwnership, job_for_output};
+
+    fn job<'a>(root: &'a Path, output: &str, version: i64, hash: &'a str) -> TranscodeJob {
+        let output_path = root.join(format!("{output}.m3u8"));
+        let mut job = job_for_output(
+            &output_path,
+            Some("sess"),
+            Some("dev"),
+            Some("USER"),
+            Some(hash),
+        )
+        .expect("job");
+        job.hash_version = version;
+        job
+    }
+
+    #[tokio::test]
+    async fn claim_attaches_under_one_row_and_names_each_generation_after_its_fence() {
+        let db = test_db().await;
+        let root = tempfile::tempdir().expect("share");
+        let a = TranscodeOwnership::new(db.clone(), "pod-a");
+        let b = TranscodeOwnership::new(db.clone(), "pod-b");
+        let request = job(root.path(), "out-1", 1, "args");
+
+        let first = match a.claim(&request).await.expect("claim") {
+            ClaimOutcome::Acquired(owned) => owned,
+            other => panic!("A owns a fresh row: {other:?}"),
+        };
+        let generation = first.generation().clone();
+        assert_eq!(generation.fence, 1);
+        assert_eq!(generation.run_start_segment, 0);
+        assert_eq!(generation.completed_segment, -1);
+        assert!(
+            generation.staging_dir.ends_with("out-1/gen-0000000001"),
+            "the directory is named by the fence: {}",
+            generation.staging_dir
+        );
+        assert_eq!(
+            generation.init_path(".ts"),
+            Some(Path::new(&generation.staging_dir).join("out-1-1.ts"),)
+        );
+
+        let attached = match b.claim(&request).await.expect("claim") {
+            ClaimOutcome::Attached(generation) => generation,
+            other => panic!("B attaches, never starts: {other:?}"),
+        };
+        assert_eq!(attached.fence, generation.fence);
+        assert_eq!(attached.staging_dir, generation.staging_dir);
+        assert_eq!(attached.playlist_path, generation.playlist_path);
+        assert_eq!(attached.completed_segment, generation.completed_segment);
+        assert_eq!(
+            b.current("out-1").await.expect("resolve"),
+            Some(attached.clone()),
+            "any pod resolves the current generation"
+        );
+
+        assert!(
+            first.publish_segment(2).await.expect("publish"),
+            "the owner commits its segment"
+        );
+        assert!(
+            !first.publish_segment(1).await.expect("monotonic"),
+            "the cursor only grows"
+        );
+        first.finish_and_release("finished", None).await;
+
+        let second = match b.claim(&request).await.expect("reclaim") {
+            ClaimOutcome::Acquired(owned) => owned,
+            other => panic!("a released row is acquirable: {other:?}"),
+        };
+        let generation = second.generation();
+        assert_eq!(generation.fence, 2);
+        assert_eq!(generation.completed_segment, 2);
+        assert_eq!(generation.run_start_segment, 3);
+        assert!(
+            generation.staging_dir.ends_with("out-1/gen-0000000002"),
+            "a new acquisition gets a new generation directory"
+        );
+        assert_ne!(generation.staging_dir, attached.staging_dir);
+        second.finish_and_release("finished", None).await;
+    }
+
+    /// DT-15: a row written under another hash version, or with different
+    /// arguments, is never attached to.
+    #[tokio::test]
+    async fn claim_refuses_another_hash_version_and_mismatched_args() {
+        let db = test_db().await;
+        let root = tempfile::tempdir().expect("share");
+        let a = TranscodeOwnership::new(db.clone(), "pod-a");
+        let b = TranscodeOwnership::new(db.clone(), "pod-b");
+        let v2 = job(root.path(), "out-v", 2, "args");
+        let owned = match a.claim(&v2).await.expect("claim") {
+            ClaimOutcome::Acquired(owned) => owned,
+            other => panic!("A owns: {other:?}"),
+        };
+        let v1 = job(root.path(), "out-v", 1, "args");
+        match b.claim(&v1).await.expect("claim") {
+            ClaimOutcome::HashMismatch { existing, expected } => {
+                assert_eq!((existing, expected), (2, 1));
+            }
+            other => panic!("hash mismatch must refuse attach: {other:?}"),
+        }
+        let other_args = job(root.path(), "out-v", 2, "other-args");
+        assert!(
+            matches!(
+                b.claim(&other_args).await.expect("claim"),
+                ClaimOutcome::ArgsMismatch
+            ),
+            "different arguments never serve a mixed stream"
+        );
+        let mut conn = db.writer().acquire().await.expect("writer");
+        let row = cluster_transcodes::by_id(&mut conn, "out-v")
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(row.owner_instance_id.as_deref(), Some("pod-a"));
+        assert_eq!(row.fencing_token, owned.token());
+        drop(conn);
+        owned.finish_and_release("finished", None).await;
+    }
+
+    #[test]
+    fn generation_directory_names_sort_numerically() {
+        let root = Path::new("/share");
+        let one = TranscodeGeneration::directory(root, "out", 9);
+        let ten = TranscodeGeneration::directory(root, "out", 10);
+        assert!(one.ends_with("gen-0000000009"));
+        assert!(ten.ends_with("gen-0000000010"));
+        assert!(
+            one.to_string_lossy() < ten.to_string_lossy(),
+            "lexical order is numeric order"
+        );
+        assert_eq!(
+            TranscodeGeneration::fence_from_name("gen-0000000010"),
+            Some(10)
+        );
+        assert_eq!(TranscodeGeneration::fence_from_name("not-a-gen"), None);
+    }
 }

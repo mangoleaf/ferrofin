@@ -6,10 +6,11 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use ferrofin_db::DbError;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::held_live_stream::HeldLiveStream;
 use ferrofin_traits::media_encoding::{
-    TranscodeManager, TranscodingJobHandle, TranscodingJobType, TranscodingProgress,
+    TranscodeManager, TranscodeNeed, TranscodingJobHandle, TranscodingJobType, TranscodingProgress,
 };
 
 use ferrofin_model::entities::HardwareAccelerationType;
@@ -22,8 +23,8 @@ use super::ffmpeg_log::shown_arguments;
 use super::fs_wait::FsWaiter;
 use super::limits::{StartFfmpegError, TranscodeLimits, TranscodeRefused};
 use super::ownership::{
-    OwnedTranscode, TRANSCODE_OWNERSHIP_TTL_MS, TranscodeOwnership, args_hash, job_for_output,
-    ownership_error,
+    ClaimOutcome, OwnedTranscode, TRANSCODE_OWNERSHIP_TTL_MS, TranscodeGeneration,
+    TranscodeOwnership, args_hash, job_for_output, ownership_error,
 };
 use super::segment_transcoder::{SegmentTranscoder, SpawnRequest, TranscodeChild};
 
@@ -537,6 +538,8 @@ struct RunningJob {
     ownership: Option<OwnedTranscode>,
     /// When [`Self::ownership`] last renewed.
     last_heartbeat: Instant,
+    /// The highest segment number this generation committed under its fence.
+    published_segment: i64,
 }
 
 impl RunningJob {
@@ -577,6 +580,7 @@ impl RunningJob {
             log_path,
             ownership: None,
             last_heartbeat: Instant::now(),
+            published_segment: -1,
         }
     }
 }
@@ -589,6 +593,65 @@ fn hls_start_number(arguments: &[String]) -> i32 {
         .find(|pair| pair[0] == "-start_number")
         .and_then(|pair| pair[1].parse().ok())
         .unwrap_or(0)
+}
+
+/// Points an HLS job's ffmpeg at its generation's staging directory instead of
+/// the planned single-process paths.
+///
+/// Only the output side moves: `-hls_segment_filename` keeps its file name and
+/// gains the staging directory, and the playlist (the last argument) becomes
+/// the generation's. `-hls_base_url` already names the client route by stem,
+/// and `-hls_fmp4_init_filename` is relative to the playlist, so both follow
+/// without a rewrite. Inputs are untouched.
+fn redirect_hls_output(arguments: &mut [String], canonical: &Path, staging: &Path) {
+    if let Some(index) = arguments
+        .iter()
+        .position(|argument| argument == "-hls_segment_filename")
+        && let Some(value) = arguments.get_mut(index + 1)
+        && let Some(name) = Path::new(value).file_name()
+    {
+        *value = staging.join(name).to_string_lossy().into_owned();
+    }
+    if let Some(last) = arguments.last_mut()
+        && Path::new(last) == canonical
+    {
+        *last = staging
+            .join(canonical.file_name().unwrap_or_default())
+            .to_string_lossy()
+            .into_owned();
+    }
+}
+
+/// The whole segments in `dir` numbered after `after`, sorted by number.
+///
+/// `-hls_flags temp_file` gives a segment its final `{stem}{n}{ext}` name only
+/// once it is complete, so a file listed here is whole. A `.tmp` still being
+/// written and the fMP4 init (`{stem}-1.{ext}`, a negative index) are skipped.
+fn complete_segments(dir: &Path, stem: &str, ext: &str, after: i64) -> Vec<(i64, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut segments: Vec<(i64, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            let number = name.strip_prefix(stem)?.strip_suffix(ext)?;
+            let index: i64 = number.parse().ok()?;
+            (index > after).then(|| (index, entry.path()))
+        })
+        .collect();
+    segments.sort_by_key(|(index, _)| *index);
+    segments
+}
+
+/// Flushes `segments` and their directory `dir` to stable storage, so the
+/// fenced commit that follows never names a file a crash can still truncate.
+fn sync_segments(segments: &[(i64, PathBuf)], dir: &Path) -> std::io::Result<()> {
+    for (_, path) in segments {
+        std::fs::File::open(path)?.sync_all()?;
+    }
+    std::fs::File::open(dir)?.sync_all()
 }
 
 /// Per-job control state, serialized with teardown.
@@ -729,6 +792,10 @@ impl<S: SessionReporter, C: FileCleaner> Drop for DownloadObserver<S, C> {
 
 /// A registered transcode job: its identifying [`TranscodingJobHandle`] plus the
 /// mutable bookkeeping the registry tracks.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "paused, encodes, superseded and attached are independent flags, not one state machine"
+)]
 struct RegisteredJob {
     handle: TranscodingJobHandle,
     /// The playing media in operator terms (`TranscodeDisplayNames::label`),
@@ -760,6 +827,11 @@ struct RegisteredJob {
     /// The live stream opened for this job, held from its registration until
     /// its ffmpeg exits (`OnFfMpegProcessExited`'s `state.Dispose()`).
     live_stream: Option<HeldLiveStream>,
+    /// Whether this entry only follows another pod's owned job (no local
+    /// process): its waits watch the shared generation instead of a child.
+    attached: bool,
+    /// The generation an attached entry follows, when known.
+    attached_generation: Option<TranscodeGeneration>,
 }
 
 impl RegisteredJob {
@@ -782,6 +854,7 @@ impl RegisteredJob {
     /// process has not exited. A job still starting counts.
     fn holds_transcode_slot(&self) -> bool {
         self.encodes
+            && !self.attached
             && self
                 .running
                 .as_ref()
@@ -875,9 +948,8 @@ fn kill_selects(
     }
 }
 
-/// One due ownership heartbeat: the job handle, its held row and the highest
-/// segment observed so far.
-type OwnershipHeartbeat = (TranscodingJobHandle, OwnedTranscode, Option<i64>);
+/// One due ownership heartbeat: the job handle and its held row.
+type OwnershipHeartbeat = (TranscodingJobHandle, OwnedTranscode);
 
 /// One local job being stopped for a drain before the ownership handoff.
 type LocalDrainJob = (
@@ -1112,20 +1184,54 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
 
     /// Claims this job's `FerrofinTranscodeJobs` row before ffmpeg starts, or
     /// `None` when no ownership table is attached (SQLite, registry tests).
+    #[allow(clippy::too_many_lines)] // one ordered ownership request projection
     async fn acquire_ownership(
         &self,
         handle: &TranscodingJobHandle,
         output_path: &Path,
         arguments: &[String],
-    ) -> Result<Option<OwnedTranscode>, StartFfmpegError> {
+        state: &EncodingJobInfo,
+        hardware_acceleration_type: HardwareAccelerationType,
+    ) -> Result<Option<ClaimOutcome>, StartFfmpegError> {
         let Some(client) = &self.ownership else {
             return Ok(None);
         };
+        // Placement checks this node's capability and capacity against the
+        // cluster snapshot before taking an ownership row (DT-04).
+        let need = TranscodeNeed {
+            output_codec: state.actual_output_video_codec(),
+            encodes: state.encodes_any_stream(),
+            hw_type: hardware_acceleration_type,
+            video_type: None,
+            enable_hardware_encoding: matches!(
+                hardware_acceleration_type,
+                HardwareAccelerationType::nvenc
+                    | HardwareAccelerationType::vaapi
+                    | HardwareAccelerationType::qsv
+            ),
+            live_stream_owner: None,
+        };
+        match client.check_local_placement(&need).await {
+            Ok(Some(preferred)) => tracing::debug!(
+                preferred = %preferred,
+                local = client.owner(),
+                "placement prefers another node; executing locally until remote assignment is wired"
+            ),
+            Ok(None) => {}
+            Err(error @ DbError::TranscodeOwnership(_)) => {
+                return Err(StartFfmpegError::Busy(format!(
+                    "placement refused: {error}"
+                )));
+            }
+            Err(error) => {
+                tracing::warn!(%error, "placement snapshot failed; proceeding with local ownership");
+            }
+        }
         let user_id = handle
             .user_id
             .map(|id| id.hyphenated().to_string().to_uppercase());
         let hash = args_hash(arguments);
-        let job = job_for_output(
+        let mut job = job_for_output(
             output_path,
             handle.play_session_id.as_deref(),
             handle.device_id.as_deref(),
@@ -1135,26 +1241,151 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         .ok_or_else(|| {
             StartFfmpegError::Failed("transcode output has no deterministic id".to_owned())
         })?;
-        match client.acquire(&job).await {
-            Ok(Some(owned)) => Ok(Some(owned)),
-            Ok(None) => Err(StartFfmpegError::Busy(
-                "transcode output is owned by another instance".to_owned(),
-            )),
+        match state.transcoding_type {
+            TranscodingJobType::Progressive => "progressive",
+            TranscodingJobType::Hls if state.video_stream.is_none() => "hls-audio",
+            TranscodingJobType::Hls | TranscodingJobType::Dash => "hls",
+        }
+        .clone_into(&mut job.output_kind);
+        job.encodes = i64::from(state.encodes_any_stream());
+        job.segment_container = state
+            .segment_container
+            .clone()
+            .filter(|container| !container.trim().is_empty())
+            .unwrap_or_else(|| "ts".to_owned());
+        job.segment_extension = segment_file_extension(&job.segment_container).to_owned();
+        job.media_source_id = state.base_request.media_source_id.clone();
+        job.live_stream_id = state.base_request.live_stream_id.clone();
+        match client.claim(&job).await {
+            Ok(outcome) => Ok(Some(outcome)),
             Err(err) => Err(StartFfmpegError::Failed(
-                ownership_error("acquire", &err).to_string(),
+                ownership_error("claim", &err).to_string(),
             )),
         }
     }
 
-    /// Renews the ownership leases that are due (or all of them when `force`),
-    /// recording each job's highest served segment as `CompletedSegment`.
-    /// Exited jobs stop renewing and release their row (M1); a lost fence
-    /// kills only the job that still owns that exact token (M2).
+    /// Publishes every finished segment of the owned HLS jobs: fsync the file
+    /// and its directory, commit the highest number under the fence, and only
+    /// then is it visible to the read path (DT-02/03).
+    ///
+    /// `-hls_flags temp_file` gives a segment its final `{stem}{n}{ext}` name
+    /// only once it is whole. The fenced commit can match nothing for a stale
+    /// owner; its files stay in its generation directory, which no row names.
+    #[allow(clippy::too_many_lines)] // one publish pass: scan, fsync, fenced commit, record
+    async fn publish_owned_segments(&self) {
+        struct Pending {
+            owned: OwnedTranscode,
+            staging: PathBuf,
+            stem: String,
+            ext: String,
+            after: i64,
+        }
+        let pending: Vec<Pending> = {
+            let jobs = self.jobs.lock().expect("jobs lock poisoned");
+            jobs.iter()
+                .filter_map(|job| {
+                    if !matches!(
+                        job.handle.job_type,
+                        TranscodingJobType::Hls | TranscodingJobType::Dash
+                    ) {
+                        return None;
+                    }
+                    let running = job.running.as_ref()?;
+                    let owned = running.ownership.clone()?;
+                    Some(Pending {
+                        staging: PathBuf::from(&owned.generation().staging_dir),
+                        stem: owned.output_id().to_owned(),
+                        ext: running.segment_extension.clone(),
+                        after: running.published_segment,
+                        owned,
+                    })
+                })
+                .collect()
+        };
+        for job in pending {
+            let (staging, stem, ext, after) = (
+                job.staging.clone(),
+                job.stem.clone(),
+                job.ext.clone(),
+                job.after,
+            );
+            let scan = tokio::task::spawn_blocking(move || {
+                complete_segments(&staging, &stem, &ext, after)
+            })
+            .await
+            .unwrap_or_default();
+            if scan.is_empty() {
+                continue;
+            }
+            let highest = scan.last().map_or(-1, |(index, _)| *index);
+            let (segments, staging) = (scan.clone(), job.staging.clone());
+            let synced = tokio::task::spawn_blocking(move || sync_segments(&segments, &staging))
+                .await
+                .unwrap_or_else(|error| Err(std::io::Error::other(error.to_string())));
+            if let Err(error) = synced {
+                tracing::warn!(
+                    path = %job.staging.display(),
+                    %error,
+                    "could not fsync a completed segment; not publishing it yet"
+                );
+                continue;
+            }
+            match job.owned.publish_segment(highest).await {
+                Ok(true) => {
+                    let mut jobs = self.jobs.lock().expect("jobs lock poisoned");
+                    if let Some(running) = jobs
+                        .iter_mut()
+                        .find(|entry| {
+                            entry
+                                .running
+                                .as_ref()
+                                .and_then(|running| running.ownership.as_ref())
+                                .is_some_and(|held| {
+                                    held.output_id() == job.owned.output_id()
+                                        && held.token() == job.owned.token()
+                                })
+                        })
+                        .and_then(|entry| entry.running.as_mut())
+                    {
+                        running.published_segment = highest;
+                    }
+                }
+                Ok(false) => {
+                    tracing::warn!(
+                        output_id = job.owned.output_id(),
+                        token = job.owned.token(),
+                        "transcode ownership fence lost before publishing; stopping the unowned ffmpeg"
+                    );
+                    self.kill_lost_ownership(&job.owned).await;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        output_id = job.owned.output_id(),
+                        %error,
+                        "publishing a completed segment failed; the next pass retries it"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Commits any whole segments waiting in an owned generation immediately,
+    /// so a just-started or just-served request does not wait for the controls
+    /// loop tick.
+    pub async fn publish_segments_now(&self) {
+        self.publish_owned_segments().await;
+    }
+
+    /// Renews the ownership leases that are due (or all of them when `force`).
+    /// Newly completed segments are published under the fence first. Exited
+    /// jobs stop renewing and release their row (M1); a lost fence kills only
+    /// the job that still owns that exact token (M2).
     async fn heartbeat_ownership(&self, force: bool) {
         use std::sync::atomic::Ordering;
         if !force && self.quiesced.load(Ordering::Acquire) {
             return;
         }
+        self.publish_owned_segments().await;
         let every = Duration::from_millis(
             u64::try_from(TRANSCODE_OWNERSHIP_TTL_MS / 3)
                 .unwrap_or(1)
@@ -1181,15 +1412,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                     continue;
                 }
                 running.last_heartbeat = Instant::now();
-                let segment = running
-                    .served_segments
-                    .lock()
-                    .expect("served segments lock poisoned")
-                    .keys()
-                    .copied()
-                    .filter(|segment| *segment >= 0)
-                    .max();
-                due.push((job.handle.clone(), ownership, segment));
+                due.push((job.handle.clone(), ownership));
             }
             (due, exited)
         };
@@ -1199,8 +1422,8 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                 .await;
         }
         let mut lost = Vec::new();
-        for (_handle, owned, segment) in due {
-            match owned.heartbeat(segment).await {
+        for (_handle, owned) in due {
+            match owned.heartbeat(None).await {
                 Ok(true) => {}
                 Ok(false) => {
                     tracing::warn!(
@@ -1520,6 +1743,8 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             encodes: false,
             superseded: false,
             live_stream: None,
+            attached: false,
+            attached_generation: None,
         };
         self.jobs.lock().expect("jobs lock poisoned").push(job);
         handle
@@ -1561,6 +1786,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                 job.handle.job_type == handle.job_type
                     && job.handle.path.eq_ignore_ascii_case(&handle.path)
                     && (job.superseded
+                        || job.attached
                         || job
                             .running
                             .as_ref()
@@ -1579,6 +1805,8 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             encodes,
             superseded: false,
             live_stream,
+            attached: false,
+            attached_generation: None,
         });
         Ok((evicted, replaced))
     }
@@ -1638,7 +1866,6 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
     /// # Panics
     ///
     /// Panics if the internal job-registry mutex has been poisoned.
-    #[allow(clippy::too_many_lines)] // one ordered ffmpeg start sequence
     #[tracing::instrument(
         name = "transcode_job",
         skip_all,
@@ -1649,6 +1876,18 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         )
     )]
     pub async fn start_ffmpeg(
+        &self,
+        transcoder: &dyn SegmentTranscoder,
+        request: StartFfMpegRequest<'_>,
+    ) -> Result<TranscodingJobHandle, StartFfmpegError> {
+        // Boxed: the ordered start sequence is large, and callers (including
+        // the HLS orchestration and its tests) keep this future in their own
+        // state machine.
+        Box::pin(self.start_ffmpeg_inner(transcoder, request)).await
+    }
+
+    #[allow(clippy::too_many_lines)] // one ordered ffmpeg start sequence
+    async fn start_ffmpeg_inner(
         &self,
         transcoder: &dyn SegmentTranscoder,
         request: StartFfMpegRequest<'_>,
@@ -1711,17 +1950,58 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         }
 
         // Take the output's ownership row before anything is spawned: another
-        // pod's live owner keeps it (HA-11).
-        let ownership = match self
-            .acquire_ownership(&handle, output_path, &arguments)
+        // pod's live owner makes this request attach to its generation (DT-09),
+        // never start a second encoder (HA-11).
+        let claim = match self
+            .acquire_ownership(
+                &handle,
+                output_path,
+                &arguments,
+                state,
+                hardware_acceleration_type,
+            )
             .await
         {
-            Ok(owned) => owned,
+            Ok(claim) => claim,
             Err(error) => {
                 self.remove_failed_start(&handle, std::mem::take(&mut replaced));
                 return Err(error);
             }
         };
+        let mut ownership = None;
+        match claim {
+            None => {}
+            Some(ClaimOutcome::Acquired(owned)) => ownership = Some(owned),
+            Some(ClaimOutcome::Attached(generation)) => {
+                self.mark_attached(&handle, generation.clone());
+                let target = state.wait_for_path.as_deref().unwrap_or(output_path);
+                let target =
+                    Path::new(&generation.staging_dir).join(target.file_name().unwrap_or_default());
+                if let Err(error) = self.wait_for_attached_output(&handle, &target).await {
+                    self.remove_failed_start(&handle, std::mem::take(&mut replaced));
+                    return Err(StartFfmpegError::Failed(error));
+                }
+                tracing::info!(
+                    output_id = %generation.fence,
+                    path = %handle.path,
+                    "attached to another owner's transcode generation"
+                );
+                return Ok(handle);
+            }
+            Some(ClaimOutcome::HashMismatch { existing, expected }) => {
+                self.remove_failed_start(&handle, std::mem::take(&mut replaced));
+                return Err(StartFfmpegError::Busy(format!(
+                    "transcode output was written under output hash version {existing}, this binary computes {expected}; waiting for it to end"
+                )));
+            }
+            Some(ClaimOutcome::ArgsMismatch) => {
+                self.remove_failed_start(&handle, std::mem::take(&mut replaced));
+                return Err(StartFfmpegError::Busy(
+                    "transcode output is owned with different arguments; refusing to mix streams"
+                        .to_owned(),
+                ));
+            }
+        }
 
         let prepared =
             prepare_transcode_output(program, state, output_path, &arguments, &log_dir).await;
@@ -1740,14 +2020,53 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         // Name what the job plays, so a later kill/reap log doesn't reduce to ids.
         self.set_job_display(&handle, &display);
 
-        // 3. Build the spawn request.
+        // 3. Build the spawn request. On PostgreSQL an HLS job writes into its
+        // fence-qualified generation directory; a single-process run keeps the
+        // planned paths (I7).
+        let mut arguments = arguments;
+        let staging = ownership
+            .as_ref()
+            .map(OwnedTranscode::generation)
+            .filter(|_| {
+                matches!(
+                    state.transcoding_type,
+                    TranscodingJobType::Hls | TranscodingJobType::Dash
+                )
+            })
+            .map(|generation| PathBuf::from(&generation.staging_dir));
+        if let Some(staging) = &staging {
+            if let Err(error) = tokio::fs::create_dir_all(staging).await {
+                if let Some(owned) = ownership {
+                    owned
+                        .finish_and_release("failed", Some("failed to create generation dir"))
+                        .await;
+                }
+                self.remove_failed_start(&handle, std::mem::take(&mut replaced));
+                return Err(StartFfmpegError::Failed(format!(
+                    "create generation {}: {error}",
+                    staging.display()
+                )));
+            }
+            redirect_hls_output(&mut arguments, output_path, staging);
+        }
+        let spawn_dir = staging.clone().unwrap_or_else(|| directory.clone());
+        let running_playlist = ownership
+            .as_ref()
+            .filter(|_| staging.is_some())
+            .map_or_else(
+                || output_path.to_path_buf(),
+                |owned| PathBuf::from(&owned.generation().playlist_path),
+            );
+        let published_segment = ownership
+            .as_ref()
+            .map_or(-1, |owned| owned.generation().completed_segment);
         let stderr_log = log_path.clone();
         let start_number = hls_start_number(&arguments);
         let req = SpawnRequest {
             program: program.to_owned(),
             arguments,
             working_dir,
-            output_dir: directory.clone(),
+            output_dir: spawn_dir.clone(),
             log_path,
             env,
         };
@@ -1786,11 +2105,12 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                 start_number,
                 ownership,
                 last_heartbeat: Instant::now(),
+                published_segment,
                 ..RunningJob::new(
                     child,
                     state,
-                    directory,
-                    output_path.to_path_buf(),
+                    spawn_dir,
+                    running_playlist,
                     segment_extension,
                     stderr_log.clone(),
                     hardware_acceleration_type,
@@ -1800,7 +2120,12 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
 
         // 7. Wait until the target file exists OR the process exits, bounded.
         let target = state.wait_for_path.as_deref().unwrap_or(output_path);
-        self.wait_for_first_output(&handle, target).await?;
+        let target = match &staging {
+            Some(staging) => staging.join(target.file_name().unwrap_or_default()),
+            None => target.to_path_buf(),
+        };
+        self.wait_for_first_output(&handle, &target).await?;
+        self.publish_segments_now().await;
 
         self.wait_for_progressive_buffer(&handle, state).await;
 
@@ -1863,6 +2188,49 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                 ));
             }
             waiter.wait().await;
+        }
+    }
+
+    /// Waits (bounded, polled) for another pod's generation to publish its
+    /// first output file. Inotify does not cross nodes, so this is a 100 ms
+    /// poll loop (D6).
+    async fn wait_for_attached_output(
+        &self,
+        handle: &TranscodingJobHandle,
+        target: &Path,
+    ) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_millis(WAIT_FOR_FILE_TIMEOUT_MS);
+        loop {
+            if tokio::fs::try_exists(target).await.unwrap_or(false) {
+                return Ok(());
+            }
+            // A stop request for this attached entry removes it: nothing left
+            // to wait for.
+            let still_registered = self.is_attached(handle);
+            if !still_registered {
+                return Err(format!(
+                    "transcode job was stopped before {} appeared",
+                    target.display()
+                ));
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "timed out waiting for {} after {WAIT_FOR_FILE_TIMEOUT_MS}ms",
+                    target.display()
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(SEGMENT_READY_POLL_INTERVAL_MS)).await;
+        }
+    }
+
+    /// Marks the registered entry for `handle` as attached to `generation`.
+    fn mark_attached(&self, handle: &TranscodingJobHandle, generation: TranscodeGeneration) {
+        let mut jobs = self.jobs.lock().expect("jobs lock poisoned");
+        if let Some(job) = jobs.iter_mut().find(|j| {
+            j.handle.job_type == handle.job_type && j.handle.path.eq_ignore_ascii_case(&handle.path)
+        }) {
+            job.attached = true;
+            job.attached_generation = Some(generation);
         }
     }
 
@@ -1984,8 +2352,22 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
     ) -> bool {
         let ext = self
             .with_running(handle, |r| r.segment_extension.clone())
+            .or_else(|| {
+                self.attached_generation(handle)
+                    .map(|generation| generation.segment_extension)
+            })
             .unwrap_or_else(|| ".ts".to_owned());
-        let seg = segment_path(playlist_path, index, &ext);
+        if self.is_attached(handle) && self.with_running(handle, |_| ()).is_none() {
+            return self
+                .wait_for_attached_segment(handle, playlist_path, index, &ext)
+                .await;
+        }
+        // A local job writes into its generation's staging playlist directory;
+        // the passed playlist path is the planner's canonical one.
+        let work_playlist = self
+            .with_running(handle, |running| running.playlist_path.clone())
+            .unwrap_or_else(|| playlist_path.to_path_buf());
+        let seg = segment_path(&work_playlist, index, &ext);
         // A segment already written needs no watch; the loop checks again once
         // the watch is armed, so one written in between is not missed.
         if tokio::fs::try_exists(&seg).await.unwrap_or(false) {
@@ -2028,6 +2410,55 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                 return false;
             }
             waiter.wait().await;
+        }
+    }
+
+    /// Waits (bounded, polled every 100 ms) for another pod's committed
+    /// generation to have segment `index`: `index <= CompletedSegment` is the
+    /// fenced completion marker, so an uncommitted file in staging is never
+    /// served (D5, D6).
+    async fn wait_for_attached_segment(
+        &self,
+        handle: &TranscodingJobHandle,
+        playlist_path: &Path,
+        index: i32,
+        ext: &str,
+    ) -> bool {
+        let Some(output_id) = playlist_path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .map(ToOwned::to_owned)
+        else {
+            return false;
+        };
+        let deadline = Instant::now() + Duration::from_millis(WAIT_FOR_FILE_TIMEOUT_MS);
+        loop {
+            if let Some(generation) = self.current_generation_by_id(&output_id).await {
+                if i64::from(index) >= generation.run_start_segment
+                    && i64::from(index) <= generation.completed_segment
+                {
+                    let seg = segment_path(Path::new(&generation.playlist_path), index, ext);
+                    if tokio::fs::try_exists(&seg).await.unwrap_or(false) {
+                        return true;
+                    }
+                }
+                if matches!(generation.state.as_str(), "failed" | "finished")
+                    && i64::from(index) > generation.completed_segment
+                {
+                    return false;
+                }
+            }
+            if !self.is_attached(handle) {
+                return false;
+            }
+            if Instant::now() >= deadline {
+                tracing::warn!(
+                    segment = index,
+                    "the owning pod produced no committed segment before the wait timed out"
+                );
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(SEGMENT_READY_POLL_INTERVAL_MS)).await;
         }
     }
 
@@ -2735,6 +3166,190 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         })
     }
 
+    /// Whether this manager has shared transcode ownership configured (the
+    /// PostgreSQL runtime). SQLite keeps the single-process registry.
+    #[must_use]
+    pub fn has_transcode_ownership(&self) -> bool {
+        self.ownership.is_some()
+    }
+
+    /// Whether the entry for `handle` only follows another pod's owned output
+    /// (no local process behind it).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal job-registry mutex has been poisoned.
+    #[must_use]
+    pub fn is_attached(&self, handle: &TranscodingJobHandle) -> bool {
+        let jobs = self.jobs.lock().expect("jobs lock poisoned");
+        jobs.iter().any(|job| {
+            job.attached
+                && job.handle.job_type == handle.job_type
+                && job.handle.path.eq_ignore_ascii_case(&handle.path)
+        })
+    }
+
+    /// The generation an attached entry follows, if any.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal job-registry mutex has been poisoned.
+    #[must_use]
+    pub fn attached_generation(
+        &self,
+        handle: &TranscodingJobHandle,
+    ) -> Option<TranscodeGeneration> {
+        let jobs = self.jobs.lock().expect("jobs lock poisoned");
+        jobs.iter()
+            .find(|job| {
+                job.handle.job_type == handle.job_type
+                    && job.handle.path.eq_ignore_ascii_case(&handle.path)
+            })
+            .and_then(|job| job.attached_generation.clone())
+    }
+
+    /// The playlist path a job writes today: its generation's when owned (or
+    /// attached), else the planner's canonical path.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal job-registry mutex has been poisoned.
+    #[must_use]
+    pub fn job_playlist_path(&self, handle: &TranscodingJobHandle) -> Option<PathBuf> {
+        let jobs = self.jobs.lock().expect("jobs lock poisoned");
+        let job = jobs.iter().find(|job| {
+            job.handle.job_type == handle.job_type
+                && job.handle.path.eq_ignore_ascii_case(&handle.path)
+        })?;
+        job.running
+            .as_ref()
+            .map(|running| running.playlist_path.clone())
+            .or_else(|| {
+                job.attached_generation
+                    .as_ref()
+                    .map(|generation| PathBuf::from(&generation.playlist_path))
+            })
+    }
+
+    /// The local job's generation for `output_id`, with its committed cursor
+    /// updated by this pod's publish pass.
+    fn local_generation(&self, output_id: &str) -> Option<TranscodeGeneration> {
+        let jobs = self.jobs.lock().expect("jobs lock poisoned");
+        let job = jobs.iter().find(|job| {
+            job.running
+                .as_ref()
+                .and_then(|running| running.ownership.as_ref())
+                .is_some_and(|owned| owned.output_id() == output_id)
+        })?;
+        let running = job.running.as_ref()?;
+        let owned = running.ownership.as_ref()?;
+        let mut generation = owned.generation().clone();
+        generation.completed_segment = running.published_segment;
+        "running".clone_into(&mut generation.state);
+        Some(generation)
+    }
+
+    /// The current generation for `output_id`: the local job first, else the
+    /// database row any pod resolves through.
+    async fn current_generation_by_id(&self, output_id: &str) -> Option<TranscodeGeneration> {
+        if let Some(generation) = self.local_generation(output_id) {
+            return Some(generation);
+        }
+        let ownership = self.ownership.as_ref()?;
+        match ownership.current(output_id).await {
+            Ok(generation) => generation,
+            Err(error) => {
+                tracing::debug!(%error, output_id, "resolving a transcode generation failed");
+                None
+            }
+        }
+    }
+
+    /// The generation the row names for the planner's canonical playlist path,
+    /// or `None` when no ownership row exists (SQLite single process).
+    pub async fn transcode_generation(
+        &self,
+        canonical_playlist: &Path,
+    ) -> Option<TranscodeGeneration> {
+        let output_id = canonical_playlist.file_stem()?.to_str()?;
+        self.current_generation_by_id(output_id).await
+    }
+
+    /// Resolves a committed segment file for `canonical_playlist` and
+    /// `index`, or `None` when it is not visible yet.
+    ///
+    /// Current-generation segments are served only up to `CompletedSegment`;
+    /// a segment below `RunStartSegment` is resolved from an older generation
+    /// directory (descending fence). A segment above the marker is `None` even
+    /// when the writer already created its file: only the fenced commit makes
+    /// it visible (D3, D5, DT-02/03).
+    pub async fn resolve_committed_segment(
+        &self,
+        canonical_playlist: &Path,
+        index: i32,
+        ext: &str,
+    ) -> Option<PathBuf> {
+        let canonical = segment_path(canonical_playlist, index, ext);
+        if self.ownership.is_none() {
+            return tokio::fs::try_exists(&canonical)
+                .await
+                .unwrap_or(false)
+                .then_some(canonical);
+        }
+        let Some(generation) = self.transcode_generation(canonical_playlist).await else {
+            return tokio::fs::try_exists(&canonical)
+                .await
+                .unwrap_or(false)
+                .then_some(canonical);
+        };
+        let extension = if ext.is_empty() {
+            generation.segment_extension.as_str()
+        } else {
+            ext
+        };
+        if i64::from(index) >= generation.run_start_segment {
+            if i64::from(index) > generation.completed_segment {
+                return None;
+            }
+            let path = segment_path(Path::new(&generation.playlist_path), index, extension);
+            return tokio::fs::try_exists(&path)
+                .await
+                .unwrap_or(false)
+                .then_some(path);
+        }
+        // An older generation's segment named by a playlist from before the
+        // takeover: scan older generations, newest fence first.
+        let (root, output_id) = (
+            canonical_playlist.parent()?.to_path_buf(),
+            canonical_playlist.file_stem()?.to_str()?.to_owned(),
+        );
+        let mut generations: Vec<(i64, PathBuf)> = std::fs::read_dir(root.join(&output_id))
+            .ok()?
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let fence = TranscodeGeneration::fence_from_name(name.to_str()?)?;
+                (fence < generation.fence).then(|| (fence, entry.path()))
+            })
+            .collect();
+        generations.sort_by_key(|generation| std::cmp::Reverse(generation.0));
+        for (_, directory) in generations {
+            let path = segment_path(
+                &directory.join(
+                    Path::new(&generation.playlist_path)
+                        .file_name()
+                        .unwrap_or_default(),
+                ),
+                index,
+                extension,
+            );
+            if tokio::fs::try_exists(&path).await.unwrap_or(false) {
+                return Some(path);
+            }
+        }
+        None
+    }
+
     /// Reads the [`RunningJob`] for `handle` under the lock, mapping it with `f`.
     fn with_running<R>(
         &self,
@@ -3437,18 +4052,16 @@ mod start_ffmpeg_tests {
     use ferrofin_model::dto::MediaSourceInfo;
     use ferrofin_traits::media_encoding::{TranscodeManager, TranscodingJobType};
 
-    use crate::encoding_helper::{BaseEncodingJobOptions, EncodingJobInfo};
-    use crate::transcoding::ownership::{TranscodeOwnership, job_for_output};
-    use crate::transcoding::segment_transcoder::{FakeScript, FakeSegmentTranscoder};
-    use ferrofin_db::cluster_transcodes;
-    use ferrofin_db::test_support::test_db;
-    use ferrofin_traits::error::ServiceError;
-
     use super::{
         FileCleaner, FsFileCleaner, HLS_PING_TIMEOUT_MS, HeldLiveStream, NoopSessionReporter,
         PartialFilesError, StartFfMpegRequest, StartFfmpegError, TranscodeManagerImpl,
         ffmpeg_log_file_name,
     };
+    use crate::encoding_helper::{BaseEncodingJobOptions, EncodingJobInfo};
+    use crate::transcoding::ownership::{ClaimOutcome, TranscodeOwnership, job_for_output};
+    use crate::transcoding::segment_transcoder::{FakeScript, FakeSegmentTranscoder};
+    use ferrofin_db::cluster_transcodes;
+    use ferrofin_db::test_support::test_db;
 
     /// Builds a `StartFfMpegRequest` for `state`/`output_path` with `args`,
     /// logging into the output directory (the real server passes its log dir).
@@ -4190,7 +4803,7 @@ mod start_ffmpeg_tests {
                 .start_ffmpeg(&fake, ffmpeg_req(&st, &playlist, vec![]))
                 .await
                 .unwrap();
-            needs_the_blocking_pool(m.wait_for_first_output(&handle, &playlist))
+            needs_the_blocking_pool(Box::pin(m.wait_for_first_output(&handle, &playlist)))
                 .await
                 .unwrap();
         });
@@ -5382,11 +5995,14 @@ mod start_ffmpeg_tests {
         // Dropping local entries keeps the shared files for the successor.
         m.finish_drain().await;
         assert_eq!(m.active_job_count(), 0);
-        assert!(output.exists(), "the shared output stays for the successor");
         let kept = cluster_transcodes::by_id(&mut conn, &id)
             .await
             .unwrap()
             .unwrap();
+        assert!(
+            std::path::Path::new(&kept.playlist_path).exists(),
+            "the generation's output stays for the successor"
+        );
         assert_eq!(kept.owner_instance_id.as_deref(), Some("pod-a"));
         assert!(
             cluster_transcodes::release(&mut conn, &id, "pod-a", token)
@@ -5437,30 +6053,39 @@ mod start_ffmpeg_tests {
     }
 
     #[tokio::test]
-    async fn another_owners_live_row_is_busy_and_untouched() {
+    async fn another_owners_live_row_attaches_without_spawning() {
         let db = test_db().await;
         let tmp = tempfile::tempdir().unwrap();
         let output = tmp.path().join("out.m3u8");
+        let hash = super::args_hash(&[]);
         let job = job_for_output(
             &output,
             Some("sess"),
             Some("dev"),
             Some("USER"),
-            Some("hash"),
+            Some(&hash),
         )
         .unwrap();
         let other = TranscodeOwnership::new(db.clone(), "pod-b");
-        let held = other.acquire(&job).await.unwrap().unwrap();
+        let held = match other.claim(&job).await.unwrap() {
+            ClaimOutcome::Acquired(owned) => owned,
+            other => panic!("expected pod-b to own the fresh row: {other:?}"),
+        };
+        let generation = held.generation();
+        std::fs::create_dir_all(&generation.staging_dir).unwrap();
+        std::fs::write(&generation.playlist_path, b"#EXTM3U\n").unwrap();
         let m = ownership_manager(&db, "pod-a");
         let st = state(&output, None);
         let transcoder = FakeSegmentTranscoder::new(RunningScript::script());
-        let error = m
+        let handle = m
             .start_ffmpeg(&transcoder, ffmpeg_req(&st, &output, Vec::new()))
             .await
-            .unwrap_err();
-        assert!(matches!(error, StartFfmpegError::Busy(_)), "{error:?}");
-        let service: ServiceError = error.into();
-        assert!(matches!(service, ServiceError::Busy { .. }), "{service:?}");
+            .expect("attaches to the live owner");
+        assert!(m.is_attached(&handle));
+        assert!(
+            transcoder.requests.lock().unwrap().is_empty(),
+            "an attached request never spawns a second encoder"
+        );
         let id = output_id(&output);
         let mut conn = db.writer().acquire().await.unwrap();
         let row = cluster_transcodes::by_id(&mut conn, &id)
@@ -5535,7 +6160,251 @@ mod start_ffmpeg_tests {
         drop(conn);
         m.flush_ownership().await;
         assert_eq!(m.active_job_count(), 0);
-        assert!(output.exists(), "lost-fence cleanup keeps shared files");
+        let mut conn = db.writer().acquire().await.unwrap();
+        let kept = cluster_transcodes::by_id(&mut conn, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            std::path::Path::new(&kept.playlist_path).exists(),
+            "lost-fence cleanup keeps the generation's shared files"
+        );
+    }
+
+    /// DT-02/DT-09: two pods race to start the same output. Exactly one
+    /// acquires and spawns an encoder; the other attaches to the same
+    /// generation and serves it without spawning.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dt_02_dt_09_simultaneous_start_runs_one_publisher_and_attaches() {
+        let db = test_db().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let output = tmp.path().join("out.m3u8");
+        let st = state(&output, None);
+        let a = ownership_manager(&db, "pod-a");
+        let b = ownership_manager(&db, "pod-b");
+        let ta = FakeSegmentTranscoder::new(RunningScript::script());
+        let tb = FakeSegmentTranscoder::new(RunningScript::script());
+        let (ra, rb) = tokio::join!(
+            a.start_ffmpeg(&ta, ffmpeg_req(&st, &output, Vec::new())),
+            b.start_ffmpeg(&tb, ffmpeg_req(&st, &output, Vec::new())),
+        );
+        let (ha, hb) = (ra.expect("A result"), rb.expect("B result"));
+        assert_eq!(ha.path, hb.path);
+        let spawned = ta.requests.lock().unwrap().len() + tb.requests.lock().unwrap().len();
+        assert_eq!(spawned, 1, "one publisher, one encoder");
+        assert_eq!(
+            u8::from(a.is_attached(&ha)) + u8::from(b.is_attached(&hb)),
+            1,
+            "one pod owns the job and the other attaches"
+        );
+        let id = output_id(&output);
+        let mut conn = db.writer().acquire().await.unwrap();
+        let row = cluster_transcodes::by_id(&mut conn, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.fencing_token, 1, "one acquisition, ever");
+        assert_eq!(row.attempt, 0);
+        let generation_dirs: Vec<_> = std::fs::read_dir(tmp.path().join(&id))
+            .expect("output dir")
+            .flatten()
+            .collect();
+        assert_eq!(generation_dirs.len(), 1, "one generation directory");
+        assert!(
+            row.staging_dir.ends_with(&format!("{id}/gen-0000000001")),
+            "{}",
+            row.staging_dir
+        );
+        drop(conn);
+        // A second identical request on the other pod attaches too.
+        let c = ownership_manager(&db, "pod-c");
+        let tc = FakeSegmentTranscoder::new(RunningScript::script());
+        let hc = c
+            .start_ffmpeg(&tc, ffmpeg_req(&st, &output, Vec::new()))
+            .await
+            .expect("second attach");
+        assert!(c.is_attached(&hc));
+        assert!(tc.requests.lock().unwrap().is_empty());
+    }
+
+    /// DT-02/DT-03: after a takeover a stale owner wakes up and writes another
+    /// segment in its old generation; its fenced publish is rejected, the job
+    /// is stopped, and the read path never serves the uncommitted file.
+    #[tokio::test]
+    async fn dt_03_stale_owner_publish_is_rejected_and_never_served() {
+        let db = test_db().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let output = tmp.path().join("out.m3u8");
+        let st = state(&output, None);
+        let a = ownership_manager(&db, "pod-a");
+        let ta = FakeSegmentTranscoder::new(RunningScript::script());
+        let ha = a
+            .start_ffmpeg(&ta, ffmpeg_req(&st, &output, Vec::new()))
+            .await
+            .unwrap();
+        let id = output_id(&output);
+        let mut conn = db.writer().acquire().await.unwrap();
+        assert_eq!(
+            cluster_transcodes::expire_lease(&mut conn, &id)
+                .await
+                .expect("expire"),
+            1
+        );
+        let row = cluster_transcodes::by_id(&mut conn, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.completed_segment, 0);
+        drop(conn);
+
+        // Pod B takes the expired row over at the committed cursor + 1.
+        let b = ownership_manager(&db, "pod-b");
+        let tb = FakeSegmentTranscoder::new(FakeScript {
+            segment_files: vec!["out1.ts".to_owned()],
+            extra_files: vec!["out.m3u8".to_owned()],
+            exits_immediately: false,
+            ..FakeScript::default()
+        });
+        let hb = b
+            .start_ffmpeg(&tb, ffmpeg_req(&st, &output, Vec::new()))
+            .await
+            .expect("takeover");
+        let mut conn = db.writer().acquire().await.unwrap();
+        let taken = cluster_transcodes::by_id(&mut conn, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(taken.fencing_token, 2);
+        assert_eq!(taken.run_start_segment, 1);
+        assert_eq!(taken.completed_segment, 1);
+        drop(conn);
+        assert!(!b.is_attached(&hb));
+
+        // The stale owner resumes and writes segment 2 into its dead generation.
+        let old_generation = a
+            .with_running(&ha, |running| running.ownership.clone())
+            .flatten()
+            .expect("A still holds its old ownership")
+            .generation()
+            .staging_dir
+            .clone();
+        std::fs::write(
+            std::path::Path::new(&old_generation).join("out2.ts"),
+            b"zombie\n",
+        )
+        .unwrap();
+        a.publish_segments_now().await;
+        assert_eq!(a.active_job_count(), 0, "the stale ffmpeg was stopped");
+
+        let mut conn = db.writer().acquire().await.unwrap();
+        let row = cluster_transcodes::by_id(&mut conn, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.completed_segment, 1, "the zombie's commit was rejected");
+        drop(conn);
+        assert!(
+            b.resolve_committed_segment(&output, 2, ".ts")
+                .await
+                .is_none(),
+            "the read path never serves an uncommitted zombie segment"
+        );
+        assert!(
+            b.resolve_committed_segment(&output, 0, ".ts")
+                .await
+                .is_some(),
+            "an older committed segment is still resolvable from its generation"
+        );
+        assert_eq!(hb.path, ha.path);
+    }
+
+    /// DT-04/DT-10: on PostgreSQL the start consults the recorded cluster
+    /// capabilities/load, and refuses to place an encode on a node that lacks
+    /// its encoder.
+    #[tokio::test]
+    async fn dt_04_placement_refuses_a_node_without_the_codec() {
+        let db = test_db().await;
+        let mut conn = db.writer().acquire().await.unwrap();
+        ferrofin_db::cluster::register_instance(
+            &mut conn, "pod-a", None, "0.4.1", "serving", 60_000,
+        )
+        .await
+        .unwrap();
+        ferrofin_db::cluster::set_instance_capabilities(
+            &mut conn,
+            "pod-a",
+            r#"{"encoders":["libx265"],"hwaccels":[],"max_jobs":2,"max_hw_jobs":0}"#,
+            2,
+            0,
+        )
+        .await
+        .unwrap();
+        drop(conn);
+
+        let m = ownership_manager(&db, "pod-a");
+        let tmp = tempfile::tempdir().unwrap();
+        let output = tmp.path().join("out.m3u8");
+        let mut st = state(&output, None);
+        st.video_stream = Some(ferrofin_model::entities_media::MediaStream {
+            codec: Some("h264".to_owned()),
+            ..Default::default()
+        });
+        st.output_video_codec = Some("h264".to_owned());
+        let transcoder = FakeSegmentTranscoder::new(RunningScript::script());
+        let error = m
+            .start_ffmpeg(&transcoder, ffmpeg_req(&st, &output, Vec::new()))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StartFfmpegError::Busy(_)), "{error:?}");
+        assert!(
+            transcoder.requests.lock().unwrap().is_empty(),
+            "no encoder is spawned when placement refuses"
+        );
+        let mut conn = db.writer().acquire().await.unwrap();
+        assert!(
+            cluster_transcodes::by_id(&mut conn, &output_id(&output))
+                .await
+                .unwrap()
+                .is_none(),
+            "no ownership row is taken when placement refuses"
+        );
+    }
+
+    /// DT-15: a live row written under another output-hash version is refused
+    /// rather than attached, and starts no encoder.
+    #[tokio::test]
+    async fn dt_15_another_hash_version_is_not_attached() {
+        let db = test_db().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let output = tmp.path().join("out.m3u8");
+        let hash = super::args_hash(&[]);
+        let mut job =
+            job_for_output(&output, Some("sess"), Some("dev"), None, Some(&hash)).unwrap();
+        job.hash_version = 2;
+        let other = TranscodeOwnership::new(db.clone(), "pod-b");
+        let held = match other.claim(&job).await.unwrap() {
+            ClaimOutcome::Acquired(owned) => owned,
+            outcome => panic!("pod-b owns: {outcome:?}"),
+        };
+        let m = ownership_manager(&db, "pod-a");
+        let st = state(&output, None);
+        let transcoder = FakeSegmentTranscoder::new(RunningScript::script());
+        let error = m
+            .start_ffmpeg(&transcoder, ffmpeg_req(&st, &output, Vec::new()))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StartFfmpegError::Busy(_)), "{error:?}");
+        assert!(transcoder.requests.lock().unwrap().is_empty());
+        let id = output_id(&output);
+        let mut conn = db.writer().acquire().await.unwrap();
+        let row = cluster_transcodes::by_id(&mut conn, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.fencing_token, 1);
+        assert_eq!(row.owner_instance_id.as_deref(), Some("pod-b"));
+        drop(conn);
+        held.finish_and_release("finished", None).await;
     }
 }
 

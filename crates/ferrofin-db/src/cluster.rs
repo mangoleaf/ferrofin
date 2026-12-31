@@ -118,6 +118,14 @@ pub struct InstanceRow {
     pub heartbeat_at_ms: i64,
     /// When it is presumed gone, in database milliseconds.
     pub expires_at_ms: i64,
+    /// What it can transcode with, as JSON
+    /// (`ferrofin_traits::media_encoding::TranscodeCapabilities`). Written once
+    /// at boot; `'{}'` for a pod that never reported any.
+    pub capabilities: String,
+    /// How many transcodes it runs at once.
+    pub max_jobs: i64,
+    /// How many of those may use a hardware encoder (`0` = no separate cap).
+    pub max_hw_jobs: i64,
 }
 
 /// A wake-up listener on PostgreSQL's bus channel, held on a connection of its
@@ -633,7 +641,8 @@ pub async fn heartbeat_instance(
 /// A database error.
 pub async fn live_instances(conn: &mut Conn<'_>) -> Result<Vec<InstanceRow>> {
     Ok(sql::query_as::<InstanceRow>(concat!(
-        r#"SELECT "Id", "PodName", "Version", "Role", "StartedAtMs", "HeartbeatAtMs", "ExpiresAtMs"
+        r#"SELECT "Id", "PodName", "Version", "Role", "StartedAtMs", "HeartbeatAtMs", "ExpiresAtMs",
+                  "Capabilities", "MaxJobs", "MaxHwJobs"
            FROM "FerrofinInstances"
            WHERE "ExpiresAtMs" > "#,
         now_ms_sql!(),
@@ -642,6 +651,33 @@ pub async fn live_instances(conn: &mut Conn<'_>) -> Result<Vec<InstanceRow>> {
     ))
     .fetch_all(&mut *conn)
     .await?)
+}
+
+/// Records what one pod can transcode with and its slot caps. Written once at
+/// boot; a heartbeat does not touch it. Zero rows means its presence row is
+/// gone.
+///
+/// # Errors
+/// A database error.
+pub async fn set_instance_capabilities(
+    conn: &mut Conn<'_>,
+    id: &str,
+    capabilities: &str,
+    max_jobs: i64,
+    max_hw_jobs: i64,
+) -> Result<u64> {
+    Ok(sql::query(
+        r#"UPDATE "FerrofinInstances"
+              SET "Capabilities" = ?1, "MaxJobs" = ?2, "MaxHwJobs" = ?3
+            WHERE "Id" = ?4"#,
+    )
+    .bind(capabilities)
+    .bind(max_jobs)
+    .bind(max_hw_jobs)
+    .bind(id)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected())
 }
 
 /// Deletes the pods whose presence has expired.
