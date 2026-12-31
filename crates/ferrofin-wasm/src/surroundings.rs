@@ -29,9 +29,9 @@ use crate::capabilities::{
 /// Documented in the WIT contract.
 const ITEMS_PER_CALL_MAX: u32 = 100;
 
-/// The most segments or lyric lines one call answers. Documented in the WIT
-/// contract.
-const ENTRIES_MAX: usize = 10_000;
+/// The most segments or lyric lines one call answers, and the most segments one
+/// writes. Documented in the WIT contract.
+pub(crate) const ENTRIES_MAX: usize = 10_000;
 
 /// The most bytes of lyrics, or of one picture, a call answers. Documented in
 /// the WIT contract.

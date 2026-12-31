@@ -33,6 +33,7 @@ use crate::bindings::types::{
     HttpRequest, HttpResponse, ItemChapter, ItemDetail, ItemPage, ItemPerson, ItemQuery, ItemScope,
     ItemStream, ItemSummary, ItemVersion, MediaSegment,
 };
+use crate::surroundings::ENTRIES_MAX;
 
 /// The most rows one `query-items` call may return, regardless of the
 /// guest's requested limit. Documented in the WIT contract; a plugin that
@@ -1263,6 +1264,9 @@ fn write_media_segments_using_provider(
     let item: Uuid = item_id
         .parse()
         .map_err(|_| format!("item-id `{item_id}` is not a valid UUID"))?;
+    if segments.len() > ENTRIES_MAX {
+        return Err(format!("at most {ENTRIES_MAX} segments for an item"));
+    }
     let mut parsed = Vec::with_capacity(segments.len());
     for segment in segments {
         let type_ = parse_segment_type(&segment.segment_type)?;

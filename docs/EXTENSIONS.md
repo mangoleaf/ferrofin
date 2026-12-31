@@ -465,8 +465,9 @@ format; no file path), the reads of [what surrounds an item](#around-an-item), `
 user's next-episodes queue),
 `get-state`/`set-state` (a small per-plugin key/value store — 256 B keys, 1 MiB values,
 8 MiB total by default (`FERROFIN_WASM_STATE_LIMIT_MB`) — for per-user settings and
-cursors; the admin never sees it), and `write-media-segments` (scoped to the plugin's
-own provider id — it can never touch another provider's or a user's segments).
+cursors; the admin never sees it), and `write-media-segments` (at most 10,000 for an item,
+scoped to the plugin's own provider id — it can never touch another provider's or a user's
+segments).
 
 **Querying for a user (`query-items`)** — every query names its `scope`. With `user` and an id
 the answer holds only items that user may open, by library access and parental limits, whichever
@@ -756,6 +757,8 @@ own, else its library's, else the server's. It can answer with a title, an origi
 sort title, an overview and a tagline, a premiere and an end date, a year, the community's and
 the critics' ratings, a parental rating, genres, studios, tags, external ids, and a cast:
 
+- An answer with more than 1 MiB of text is dropped whole, and the first one logs a warning that names
+  the plugin.
 - A date is `YYYY-MM-DD` or RFC 3339. Any other text is dropped, and the first one for each field
   logs a warning that names the plugin.
 - At most 200 people are taken from one answer. Each has a name, a role, a kind (`Actor`,

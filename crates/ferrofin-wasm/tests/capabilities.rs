@@ -218,6 +218,34 @@ async fn query_items_rejects_unknown_kinds() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_writes_at_most_10_000_segments_for_an_item() {
+    let segments = Arc::new(RecordingSegments::default());
+    let library = OneMovieLibrary {
+        seen: Mutex::new(None),
+    };
+    let cx = collaborators(Arc::new(library), segments.clone());
+    tokio::task::spawn_blocking(move || {
+        let write = |count: usize| {
+            let segment = MediaSegment {
+                segment_type: "Intro".to_owned(),
+                start_ticks: 0,
+                end_ticks: 100,
+            };
+            let item = Uuid::from_u128(0xF00D).to_string();
+            write_media_segments(&cx, "wasm:p", &item, &vec![segment; count])
+        };
+        assert!(write(10_000).is_ok());
+        let refused = write(10_001).unwrap_err();
+        assert_eq!(refused, "at most 10000 segments for an item");
+    })
+    .await
+    .unwrap();
+    // The refused list replaced nothing.
+    assert_eq!(segments.deleted.lock().unwrap().len(), 1);
+    assert_eq!(segments.created.lock().unwrap().len(), 10_000);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn write_media_segments_replaces_only_this_providers_rows() {
     let segments = Arc::new(RecordingSegments::default());
     let cx = collaborators(

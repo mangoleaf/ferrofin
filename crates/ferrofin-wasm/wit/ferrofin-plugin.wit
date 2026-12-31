@@ -769,6 +769,8 @@ interface types {
     /// provider's does (a field the user locked is never touched). Image
     /// contribution is deliberately absent from 0.x (the image pipeline is a
     /// bigger contract; it lands when a real plugin needs it).
+    ///
+    /// An answer with more than 1 MiB of text is dropped whole.
     record metadata-result {
         /// Plot/description text.
         overview: option<string>,
@@ -1216,7 +1218,7 @@ interface host {
     /// Replaces THIS plugin's media segments for an item (other providers'
     /// and user-authored segments are untouched — each plugin writes under
     /// its own provider id, like every segment provider). An empty list
-    /// erases the plugin's segments for the item.
+    /// erases the plugin's segments for the item. At most 10,000.
     write-media-segments: func(item-id: string, segments: list<media-segment>) -> result<_, string>;
 }
 
