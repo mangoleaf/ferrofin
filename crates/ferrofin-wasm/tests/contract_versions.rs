@@ -260,28 +260,15 @@ fn an_optional_export_is_found_by_name_or_absent() {
 
 /// What each function of one contract's `host` interface answers a plugin of
 /// `state`. The two contracts' types are distinct, so this is a macro.
+/// The query is `$query`, and `$items` takes the items out of its answer.
 macro_rules! every_host_function {
-    ($host:path, $types:path, $state:expr, $url:expr) => {{
+    ($host:path, $types:path, $state:expr, $url:expr, $query:expr, $items:expr) => {{
         use $host as host;
         use $types as t;
         let s: &mut HostState = $state;
         // The stub library's one movie.
         let item = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeff01".to_owned();
         let user = OLD.to_owned();
-        let query = t::ItemQuery {
-            kinds: vec!["Movie".to_owned()],
-            parent_id: None,
-            search_term: None,
-            limit: Some(5),
-            user_id: None,
-            is_played: None,
-            is_favorite: None,
-            is_resumable: None,
-            genres: Vec::new(),
-            sort_by: None,
-            sort_descending: false,
-            ids: Vec::new(),
-        };
         let fetch = t::HttpRequest {
             method: "GET".to_owned(),
             url: $url,
@@ -324,7 +311,7 @@ macro_rules! every_host_function {
             ),
             format!("{:?}", host::Host::get_config(s)),
             format!("{:?}", host::Host::http_fetch(s, fetch)),
-            format!("{:?}", host::Host::query_items(s, query)),
+            format!("{:?}", host::Host::query_items(s, $query).map($items)),
             format!(
                 "{:?}",
                 host::Host::set_state(s, "k".to_owned(), Some(b"v".to_vec()))
@@ -396,10 +383,31 @@ async fn every_host_function_answers_alike_whatever_the_contract() {
             let mut s = host_state(cell);
             s.state_path = Some(dir.path().join("p.state.json"));
             let (url, server) = common::one_shot_http("200 OK", b"pong");
+            let kinds = vec!["Movie".to_owned()];
             let answers = if old {
-                every_host_function!(v0_5::host, v0_5::types, &mut s, url)
+                let query = v0_5::types::ItemQuery {
+                    kinds,
+                    parent_id: None,
+                    search_term: None,
+                    limit: Some(5),
+                    user_id: None,
+                    is_played: None,
+                    is_favorite: None,
+                    is_resumable: None,
+                    genres: Vec::new(),
+                    sort_by: None,
+                    sort_descending: false,
+                    ids: Vec::new(),
+                };
+                every_host_function!(v0_5::host, v0_5::types, &mut s, url, query, |items| items)
             } else {
-                every_host_function!(ferrofin_wasm::bindings::host, types, &mut s, url)
+                use ferrofin_wasm::bindings::host;
+                let query = types::ItemQuery {
+                    kinds,
+                    limit: Some(5),
+                    ..common::base_item_query()
+                };
+                every_host_function!(host, types, &mut s, url, query, |page| page.items)
             };
             server.join().unwrap();
             answers

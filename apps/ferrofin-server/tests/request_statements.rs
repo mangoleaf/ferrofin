@@ -2253,19 +2253,11 @@ async fn a_plugin_reads_a_thousand_items_with_the_statements_of_one() {
         let movies = |user_id: Option<&str>, limit| {
             let query = ItemQuery {
                 kinds: vec!["Movie".to_owned()],
-                parent_id: None,
-                search_term: None,
                 limit: Some(limit),
-                user_id: user_id.map(str::to_owned),
-                is_played: None,
-                is_favorite: None,
-                is_resumable: None,
-                genres: Vec::new(),
                 sort_by: Some("SortName".to_owned()),
-                sort_descending: false,
-                ids: Vec::new(),
+                ..plugin_query(user_id)
             };
-            query_items(&cx, deadline, &query).unwrap()
+            query_items(&cx, deadline, &query).unwrap().items
         };
         let recorded = |read: &dyn Fn() -> usize, want: usize| {
             read(); // what a first read caches
@@ -2372,6 +2364,33 @@ async fn rated_library(harness: &Harness, router: &axum::Router) -> (Rated, Stri
     (Rated { heat, other, show }, admin, admin_id)
 }
 
+/// A plugin's query for everything the user may open, or the whole server.
+fn plugin_query(user_id: Option<&str>) -> ferrofin_wasm::bindings::types::ItemQuery {
+    use ferrofin_wasm::bindings::types::{ItemQuery, ItemScope};
+    ItemQuery {
+        scope: user_id.map_or(ItemScope::Server, |id| ItemScope::User(id.to_owned())),
+        kinds: Vec::new(),
+        parent_id: None,
+        recursive: false,
+        search_term: None,
+        name: None,
+        provider_ids: Vec::new(),
+        studios: Vec::new(),
+        tags: Vec::new(),
+        person: None,
+        limit: None,
+        start_index: 0,
+        count_total: false,
+        is_played: None,
+        is_favorite: None,
+        is_resumable: None,
+        genres: Vec::new(),
+        sort_by: None,
+        sort_descending: false,
+        ids: Vec::new(),
+    }
+}
+
 /// An item's name, whether it is watched, its resume position and when it was
 /// last played.
 type WatchState = (String, bool, i64, Option<chrono::DateTime<chrono::Utc>>);
@@ -2388,21 +2407,12 @@ fn read_as_plugin(
 ) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let query = ferrofin_wasm::bindings::types::ItemQuery {
-        kinds: Vec::new(),
-        parent_id: None,
-        search_term: None,
-        limit: None,
-        user_id: Some(user_id.to_owned()),
-        is_played: None,
-        is_favorite: None,
-        is_resumable: None,
-        genres: Vec::new(),
-        sort_by: None,
-        sort_descending: false,
         ids: ids.to_vec(),
+        ..plugin_query(Some(user_id))
     };
-    let items = ferrofin_wasm::capabilities::query_items(cx, deadline, &query).unwrap();
-    let mut states: Vec<WatchState> = items
+    let page = ferrofin_wasm::capabilities::query_items(cx, deadline, &query).unwrap();
+    let mut states: Vec<WatchState> = page
+        .items
         .into_iter()
         .map(|item| {
             (

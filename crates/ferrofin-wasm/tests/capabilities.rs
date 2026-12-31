@@ -16,13 +16,14 @@ use ferrofin_traits::media_segments::MediaSegmentManager;
 use ferrofin_wasm::access::{Caller, Group};
 use ferrofin_wasm::bindings::HostState;
 use ferrofin_wasm::bindings::host::Host as _;
-use ferrofin_wasm::bindings::types::{self, HttpRequest, ItemQuery, MediaSegment};
+use ferrofin_wasm::bindings::types::{self, HttpRequest, ItemQuery, ItemScope, MediaSegment};
 use ferrofin_wasm::capabilities::{
-    Collaborators, MAX_QUERY_ROWS, http_fetch, query_items, set_state, write_media_segments,
+    Collaborators, MAX_FILTER_VALUES, MAX_QUERY_ROWS, http_fetch, query_items, set_state,
+    write_media_segments,
 };
 
 mod common;
-use common::{EnabledStub, OneMovieLibrary, RecordingSegments, one_shot_http};
+use common::{EnabledStub, OneMovieLibrary, RecordingSegments, base_item_query, one_shot_http};
 
 /// A guest-call deadline no test here reaches.
 fn far_deadline() -> std::time::Instant {
@@ -154,23 +155,16 @@ async fn query_items_maps_filters_in_and_the_projection_out() {
             far_deadline(),
             &ItemQuery {
                 kinds: vec!["Movie".to_owned()],
-                parent_id: None,
                 search_term: Some("bunny".to_owned()),
-                limit: Some(9999),
-                user_id: None,
-                is_played: None,
-                is_favorite: None,
-                is_resumable: None,
-                genres: Vec::new(),
-                sort_by: None,
-                sort_descending: false,
-                ids: Vec::new(), // above the cap → clamped
+                limit: Some(9999), // above the cap → clamped
+                ..base_item_query()
             },
         )
     })
     .await
     .unwrap()
-    .expect("query succeeds");
+    .expect("query succeeds")
+    .items;
 
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].id, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeff01");
@@ -211,17 +205,7 @@ async fn query_items_rejects_unknown_kinds() {
             far_deadline(),
             &ItemQuery {
                 kinds: vec!["Blockbuster".to_owned()],
-                parent_id: None,
-                search_term: None,
-                limit: None,
-                user_id: None,
-                is_played: None,
-                is_favorite: None,
-                is_resumable: None,
-                genres: Vec::new(),
-                sort_by: None,
-                sort_descending: false,
-                ids: Vec::new(),
+                ..base_item_query()
             },
         )
     })
@@ -811,7 +795,7 @@ async fn user_scoped_query_applies_user_and_enriches_summaries() {
     let (cx, library) = recorded_query_rig();
     let user = uuid::Uuid::from_u128(0x1234);
     let mut query = base_item_query();
-    query.user_id = Some(user.to_string());
+    query.scope = ItemScope::User(user.to_string());
     query.is_played = Some(true);
     query.is_favorite = Some(false);
     query.sort_by = Some("DatePlayed".to_owned());
@@ -821,7 +805,8 @@ async fn user_scoped_query_applies_user_and_enriches_summaries() {
     })
     .await
     .unwrap()
-    .expect("user-scoped query");
+    .expect("user-scoped query")
+    .items;
 
     // Per-user enrichment came from the batch read.
     assert_eq!(items.len(), 1);
@@ -857,8 +842,11 @@ async fn user_scoped_query_applies_user_and_enriches_summaries() {
 /// a user who may open only the first and nothing rated R. `Restricted` is an
 /// R-rated movie in `Shown`; the box set `Mixed` holds the hidden movies, then
 /// the shown ones, and `Secret` only a hidden one; the playlist `Own` is the
-/// user's and `Private` another user's. The twins are two versions of one title,
-/// which a user's query that reaches both lists once, as the hidden one.
+/// user's and `Private` another user's; `Both`, the user's too, holds the twins
+/// and what comes between them by name. The twins are two versions of one title,
+/// which a user's query that reaches both lists once, as the hidden one. Every
+/// movie and `Secret` have the studio `Acme`, the tag `heist`, the genre `Crime`
+/// and the TMDB id 949, and `Kristen Wiig` in them.
 struct TwoLibraries {
     cx: Arc<std::sync::OnceLock<Collaborators>>,
     user: String,
@@ -872,7 +860,9 @@ impl TwoLibraries {
         use ferrofin_db::store::guid_to_db;
         use ferrofin_model::data::BaseItemKind;
         use ferrofin_traits::library::UserManager;
-        use ferrofin_traits::persistence::{ItemPersistenceService, LinkedChildrenService};
+        use ferrofin_traits::persistence::{
+            ItemPersistenceService, LinkedChildrenService, PeopleRepository,
+        };
 
         let db = ferrofin_db::test_support::test_db().await;
         let names = [
@@ -890,6 +880,7 @@ impl TwoLibraries {
             "Secret",
             "Own",
             "Private",
+            "Both",
         ];
         let ids: std::collections::HashMap<&str, Uuid> = names
             .into_iter()
@@ -954,16 +945,43 @@ impl TwoLibraries {
             row("Secret", BaseItemKind::BoxSet, Some("Media Folders")),
             playlist("Own", &user.id),
             playlist("Private", &Uuid::new_v4().to_string()),
+            playlist("Both", &user.id),
         ];
         let roots = ferrofin_core::RootFolderIds {
             user_root: ids["Media Folders"],
             aggregate: ids["root"],
         };
         let library = common::persisted_library(&db, &rows, Some(roots)).await;
-        ferrofin_core::FerrofinItemPersistenceService::new(db.clone())
+        let items = ferrofin_core::FerrofinItemPersistenceService::new(db.clone());
+        items
             .set_primary_version_id(ids["Shown twin"], Some(ids["Hidden twin"]))
             .await
             .unwrap();
+        for name in &names[4..10] {
+            let library = if name.contains(['h', 'H']) && *name != "Shown twin" {
+                "Hidden"
+            } else {
+                "Shown"
+            };
+            let above = [ids[library], ids["root"]];
+            items.set_ancestors(ids[*name], &above).await.unwrap();
+        }
+        let person = ferrofin_db::entities::base_items::PeopleEntity {
+            name: "Kristen Wiig".to_owned(),
+            person_type: Some("Actor".to_owned()),
+            ..Default::default()
+        };
+        let people = ferrofin_core::FerrofinPeopleRepository::new(db.clone());
+        for id in names[4..10].iter().chain(&["Secret"]).map(|name| ids[name]) {
+            use ferrofin_db::enums::ItemValueType::{Genre, Studios, Tags};
+            let values = [(Studios, "Acme"), (Tags, "heist"), (Genre, "Crime")];
+            let values = values.map(|(kind, value)| (i32::from(kind), value.to_owned()));
+            items.save_item_values(id, &values).await.unwrap();
+            let tmdb = [("Tmdb".to_owned(), "949".to_owned())];
+            items.replace_provider_ids(id, &tmdb).await.unwrap();
+            let people = people.update_people(id, std::slice::from_ref(&person));
+            people.await.unwrap();
+        }
         let links = ferrofin_core::FerrofinLinkedChildrenService::new(db);
         for (container, member) in [
             ("Mixed", "A hidden movie"),
@@ -974,6 +992,10 @@ impl TwoLibraries {
             ("Own", "A hidden movie"),
             ("Own", "Visible"),
             ("Private", "Visible"),
+            ("Both", "Hidden twin"),
+            ("Both", "Shown twin"),
+            ("Both", "Mixed"),
+            ("Both", "Visible"),
         ] {
             links
                 .upsert_linked_child(ids[container], ids[member], 0)
@@ -995,11 +1017,19 @@ impl TwoLibraries {
 
     /// The names `query` answers, in order.
     async fn names(&self, query: ItemQuery) -> Result<Vec<String>, String> {
+        Ok(self.page(query).await?.0)
+    }
+
+    /// The names on the page `query` asks for, and its total.
+    async fn page(&self, query: ItemQuery) -> Result<(Vec<String>, Option<u32>), String> {
         let cx = Arc::clone(&self.cx);
         tokio::task::spawn_blocking(move || query_items(cx.get().unwrap(), far_deadline(), &query))
             .await
             .unwrap()
-            .map(|items| items.into_iter().map(|item| item.name).collect())
+            .map(|page| {
+                let names = page.items.into_iter().map(|item| item.name);
+                (names.collect(), page.total)
+            })
     }
 
     /// `ids` and `parent-id` by name, sorted by name.
@@ -1392,20 +1422,24 @@ async fn a_users_request_acts_only_for_that_user() {
         .acting_for(server.as_user(), |host, ids, user| {
             const REFUSED: &str = "a web request acts only for the user who made it";
             let other = Uuid::new_v4().to_string();
-            let movies = |user_id: Option<&str>| types::ItemQuery {
+            let movies = |scope| types::ItemQuery {
                 kinds: vec!["Movie".to_owned()],
-                user_id: user_id.map(str::to_owned),
+                scope,
                 sort_by: Some("SortName".to_owned()),
                 ..base_item_query()
             };
-            let names = |items: Vec<types::ItemSummary>| {
-                items.into_iter().map(|item| item.name).collect::<Vec<_>>()
+            let names = |page: types::ItemPage| {
+                let names = page.items.into_iter().map(|item| item.name);
+                names.collect::<Vec<_>>()
             };
 
-            let own = names(host.query_items(movies(Some(user))).unwrap());
+            let own = movies(ItemScope::User(user.to_owned()));
+            let own = names(host.query_items(own).unwrap());
             assert_eq!(own, ["Shown twin", "Visible"]);
-            assert_eq!(names(host.query_items(movies(None)).unwrap()), own);
-            assert_eq!(host.query_items(movies(Some(&other))).unwrap_err(), REFUSED);
+            let unnamed = host.query_items(movies(ItemScope::Server)).unwrap();
+            assert_eq!(names(unnamed), own);
+            let others = movies(ItemScope::User(other.clone()));
+            assert_eq!(host.query_items(others).unwrap_err(), REFUSED);
 
             host.next_up(user.to_owned(), 5).unwrap();
             assert_eq!(host.next_up(other.clone(), 5).unwrap_err(), REFUSED);
@@ -1425,6 +1459,38 @@ async fn a_users_request_acts_only_for_that_user() {
         .await;
 }
 
+/// A plugin built for 0.5.0 that names a user, in the background too, gets that
+/// user's view, and without one the server's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_0_5_0_query_for_a_user_is_held_to_them() {
+    use ferrofin_wasm::bindings::v0_5::{host::Host as OldHost, types::ItemQuery};
+    let server = TwoLibraries::new().await;
+    server
+        .acting_for(Caller::Background, |host, _, user| {
+            let mut names = |user_id: Option<&str>| {
+                let query = ItemQuery {
+                    kinds: vec!["Movie".to_owned()],
+                    parent_id: None,
+                    search_term: None,
+                    limit: None,
+                    user_id: user_id.map(str::to_owned),
+                    is_played: None,
+                    is_favorite: None,
+                    is_resumable: None,
+                    genres: Vec::new(),
+                    sort_by: Some("SortName".to_owned()),
+                    sort_descending: false,
+                    ids: Vec::new(),
+                };
+                let items = OldHost::query_items(host, query).unwrap();
+                items.into_iter().map(|item| item.name).collect::<Vec<_>>()
+            };
+            assert_eq!(names(Some(user)), ["Shown twin", "Visible"]);
+            assert_eq!(names(None).len(), 6);
+        })
+        .await;
+}
+
 /// An administrator's request, and the server's own calls, reach everything.
 #[rstest::rstest]
 #[case::an_administrator(Caller::Administrator)]
@@ -1440,14 +1506,17 @@ async fn an_administrator_and_the_background_reach_everything(#[case] caller: Ca
                     assert_eq!(answer, Ok(()), "{name} on {item}");
                 }
             }
-            let query = |user_id: Option<String>| types::ItemQuery {
-                ids: vec![ids["A hidden movie"].clone()],
-                user_id,
-                ..base_item_query()
+            let mut query = |scope| {
+                let query = types::ItemQuery {
+                    ids: vec![ids["A hidden movie"].clone()],
+                    scope,
+                    ..base_item_query()
+                };
+                host.query_items(query).unwrap().items
             };
-            assert_eq!(host.query_items(query(None)).unwrap().len(), 1);
+            assert_eq!(query(ItemScope::Server).len(), 1);
             // For any user, and then as that user sees the library.
-            let as_user = host.query_items(query(Some(user.to_owned()))).unwrap();
+            let as_user = query(ItemScope::User(user.to_owned()));
             assert!(as_user.is_empty(), "{as_user:?}");
             host.next_up(user.to_owned(), 5).unwrap();
         })
@@ -1468,9 +1537,9 @@ async fn a_deleted_users_request_reaches_nothing() {
                 let answer = call(host, ids, &gone, ids["Visible"].clone());
                 assert_eq!(answer.unwrap_err(), refusal, "{name}");
             }
-            for user_id in [None, Some(gone.clone())] {
+            for scope in [ItemScope::Server, ItemScope::User(gone.clone())] {
                 let query = types::ItemQuery {
-                    user_id,
+                    scope,
                     ..base_item_query()
                 };
                 assert_eq!(host.query_items(query).unwrap_err(), refusal);
@@ -1503,7 +1572,7 @@ async fn nobody_reaches_no_item_and_no_user() {
         .await;
 }
 
-/// `user-id` keeps an answer to what the user may open, whatever else filters
+/// A user's scope keeps an answer to what they may open, whatever else filters
 /// it: the ids asked for, the parent, both, the kinds, or a container whose
 /// members are in another library.
 #[tokio::test(flavor = "multi_thread")]
@@ -1544,8 +1613,10 @@ async fn a_user_scoped_query_answers_only_what_the_user_may_open() {
         (server.query(&[], Some("Private")), &["Visible"], &[]),
         (
             server.query(&[], Some("Media Folders")),
-            &["Hidden", "Mixed", "Own", "Private", "Secret", "Shown"],
-            &["Mixed", "Own", "Shown"],
+            &[
+                "Both", "Hidden", "Mixed", "Own", "Private", "Secret", "Shown",
+            ],
+            &["Both", "Mixed", "Own", "Shown"],
         ),
         (server.query(&movies, Some("Mixed")), &movies, &["Visible"]),
         (server.query(&movies[..2], Some("Mixed")), &movies[..2], &[]),
@@ -1568,7 +1639,7 @@ async fn a_user_scoped_query_answers_only_what_the_user_may_open() {
         ),
     ] {
         let scoped = ItemQuery {
-            user_id: Some(server.user.clone()),
+            scope: ItemScope::User(server.user.clone()),
             ..query.clone()
         };
         let asked = format!("{query:?}");
@@ -1591,7 +1662,7 @@ async fn the_limit_of_a_user_scoped_query_counts_what_the_user_may_open() {
     let server = TwoLibraries::new().await;
     for (limit, expected) in [(0, &[][..]), (1, &["Visible"]), (2, &["Visible"])] {
         let query = ItemQuery {
-            user_id: Some(server.user.clone()),
+            scope: ItemScope::User(server.user.clone()),
             limit: Some(limit),
             ..server.query(&[], Some("Mixed"))
         };
@@ -1603,12 +1674,229 @@ async fn the_limit_of_a_user_scoped_query_counts_what_the_user_may_open() {
     }
 }
 
-/// Only `none` is the server's own view: an empty `user-id` is no user's.
+/// Sets one filter of a query.
+type Filter = fn(&TwoLibraries, &mut ItemQuery);
+
+/// The filters of [`TwoLibraries`]' items, each of which lets hidden ones pass.
+const FILTERS: [(&str, Filter); 16] = [
+    ("movies", |_, query| query.kinds = vec!["Movie".to_owned()]),
+    ("in the hidden library", |server, query| {
+        query.parent_id = Some(server.ids["Hidden"].clone());
+    }),
+    ("in the box set", |server, query| {
+        query.parent_id = Some(server.ids["Mixed"].clone());
+    }),
+    ("in the playlist", |server, query| {
+        query.parent_id = Some(server.ids["Both"].clone());
+    }),
+    ("below the libraries' root", |server, query| {
+        query.parent_id = Some(server.ids["Media Folders"].clone());
+        query.recursive = true;
+    }),
+    ("below the box set", |server, query| {
+        query.parent_id = Some(server.ids["Mixed"].clone());
+        query.recursive = true;
+    }),
+    ("search", |_, query| {
+        query.search_term = Some("i".to_owned());
+    }),
+    ("title", |_, query| {
+        query.name = Some("Hidden twin".to_owned());
+    }),
+    ("provider id", |_, query| {
+        query.provider_ids = [("Imdb", "tt1"), ("Tmdb", "949")]
+            .map(|(provider, id)| (provider.to_owned(), id.to_owned()))
+            .to_vec();
+    }),
+    ("any id of a provider", |_, query| {
+        query.provider_ids = vec![("Tmdb".to_owned(), String::new())];
+    }),
+    ("studio", |_, query| {
+        query.studios = vec!["nobody's".to_owned(), "Acme".to_owned()];
+    }),
+    ("tag", |_, query| {
+        query.tags = vec!["Heist".to_owned(), "x".to_owned()];
+    }),
+    ("person", |_, query| {
+        query.person = Some("Kristen Wiig".to_owned());
+    }),
+    ("genre", |_, query| query.genres = vec!["Crime".to_owned()]),
+    ("no watch state", |_, query| {
+        query.is_played = Some(false);
+        query.is_favorite = Some(false);
+    }),
+    ("ids", |server, query| {
+        let named = [
+            "A hidden movie",
+            "Visible",
+            "Hidden twin",
+            "Shown twin",
+            "Secret",
+            "Mixed",
+        ];
+        query.ids = named.map(|name| server.ids[name].clone()).to_vec();
+    }),
+];
+
+/// A user's pages and their total hold what the user may open and nothing
+/// else, through every filter alone and with every other one: what the server
+/// finds, without the rest. A restricted title is no gap in a page either. A
+/// box set is in no library, so only a query that names it answers it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_users_pages_and_total_hold_nothing_hidden_through_any_filter() {
+    let server = TwoLibraries::new().await;
+    let user = ItemScope::User(server.user.clone());
+    let mut found = std::collections::BTreeSet::new();
+    let pairs = FILTERS
+        .iter()
+        .enumerate()
+        .flat_map(|(index, first)| FILTERS[index..].iter().map(move |second| (first, second)));
+    for ((first, filter), (second, other)) in pairs {
+        // Backwards, the hidden twin comes after what its shown one precedes.
+        for sort_descending in [false, true] {
+            let mut query = server.query(&[], None);
+            query.sort_descending = sort_descending;
+            filter(&server, &mut query);
+            other(&server, &mut query);
+            query.count_total = true;
+            let asked = format!("{first} and {second}, descending: {sort_descending}");
+
+            let everyone = ItemQuery {
+                // Nobody's; the user has none, so these take nothing out.
+                is_played: None,
+                is_favorite: None,
+                ..query.clone()
+            };
+            let (everyone, total) = server.page(everyone).await.unwrap();
+            assert_eq!(
+                total,
+                Some(u32::try_from(everyone.len()).unwrap()),
+                "{asked}"
+            );
+            // Each filter finds something, so the pairs filter what they say.
+            assert!(first != second || !everyone.is_empty(), "{asked}");
+            let expected: Vec<String> = everyone
+                .into_iter()
+                .filter(|name| ["Mixed", "Shown twin", "Visible"].contains(&name.as_str()))
+                .filter(|name| {
+                    let playlist = query.parent_id.as_ref() == Some(&server.ids["Both"]);
+                    name != "Mixed" || !query.ids.is_empty() || playlist
+                })
+                .collect();
+
+            query.scope = user.clone();
+            query.limit = Some(1);
+            let mut listed = Vec::new();
+            loop {
+                query.start_index = u32::try_from(listed.len()).unwrap();
+                let (page, total) = server.page(query.clone()).await.unwrap();
+                assert_eq!(
+                    total,
+                    Some(u32::try_from(expected.len()).unwrap()),
+                    "{asked}"
+                );
+                // The same page when nothing is counted.
+                let uncounted = ItemQuery {
+                    count_total: false,
+                    ..query.clone()
+                };
+                let uncounted = server.page(uncounted).await.unwrap();
+                assert_eq!(uncounted, (page.clone(), None), "{asked}");
+                if page.is_empty() {
+                    break;
+                }
+                listed.extend(page);
+            }
+            assert_eq!(listed, expected, "{asked}");
+            found.extend(listed);
+        }
+    }
+    // The comparison was not of nothing with nothing.
+    assert_eq!(
+        found.into_iter().collect::<Vec<_>>(),
+        ["Mixed", "Shown twin", "Visible"]
+    );
+}
+
+/// A list filter with an unknown name finds nothing, never everything, and one
+/// that is too long is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_filter_never_becomes_no_filter() {
+    type SetList = fn(&mut ItemQuery, Vec<String>);
+    let server = TwoLibraries::new().await;
+    let filters: [(&str, SetList); 3] = [
+        ("studios", |query, names| query.studios = names),
+        ("tags", |query, names| query.tags = names),
+        ("provider-ids", |query, names| {
+            query.provider_ids = names
+                .into_iter()
+                .map(|id| ("Tmdb".to_owned(), id))
+                .collect();
+        }),
+    ];
+    for (list, set) in filters {
+        let mut query = server.query(&[], None);
+        set(&mut query, vec!["nobody's".to_owned()]);
+        assert_eq!(
+            server.names(query.clone()).await.unwrap(),
+            [""; 0],
+            "{list}"
+        );
+        set(&mut query, vec!["nobody's".to_owned(); MAX_FILTER_VALUES]);
+        assert_eq!(
+            server.names(query.clone()).await.unwrap(),
+            [""; 0],
+            "{list}"
+        );
+        set(
+            &mut query,
+            vec!["nobody's".to_owned(); MAX_FILTER_VALUES + 1],
+        );
+        let refusal = server.names(query).await.unwrap_err();
+        assert_eq!(refusal, format!("{list} takes at most 1000 entries"));
+    }
+}
+
+/// However much a guest asks for, a page holds at most [`MAX_QUERY_ROWS`]
+/// items and the next one starts where it ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn pages_of_a_large_library_meet_without_a_gap() {
+    let db = ferrofin_db::test_support::test_db().await;
+    let rows: Vec<_> = (2..=2_501)
+        .map(|n| {
+            let kind = ferrofin_model::data::BaseItemKind::Movie;
+            // Every one of the same title, so only the listing's order parts them.
+            common::item_row(Uuid::from_u128(n), "Heat", kind)
+        })
+        .collect();
+    let library = common::persisted_library(&db, &rows, None).await;
+    let cx = collaborators(library, Arc::new(RecordingSegments::default()));
+    tokio::task::spawn_blocking(move || {
+        let mut seen = std::collections::HashSet::new();
+        for (start_index, expected) in [(0, 1_000), (1_000, 1_000), (2_000, 500), (2_500, 0)] {
+            let query = ItemQuery {
+                limit: Some(9_999),
+                start_index,
+                count_total: true,
+                ..base_item_query()
+            };
+            let page = query_items(&cx, far_deadline(), &query).unwrap();
+            assert_eq!(page.items.len(), expected, "from {start_index}");
+            assert_eq!(page.total, Some(2_500));
+            seen.extend(page.items.into_iter().map(|item| item.id));
+        }
+        assert_eq!(seen.len(), 2_500, "an item was on two pages");
+    })
+    .await
+    .unwrap();
+}
+
+/// Only `server` is the server's own view: an empty user id is no user's.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_empty_user_id_is_refused() {
     let server = TwoLibraries::new().await;
     let query = ItemQuery {
-        user_id: Some(String::new()),
+        scope: ItemScope::User(String::new()),
         ..server.query(&[], None)
     };
     let err = server.names(query).await.unwrap_err();
@@ -1641,7 +1929,7 @@ async fn a_visibility_check_is_held_to_the_time_left_in_the_call() {
     for parent_id in [None, Some(movie)] {
         let (cx, library) = recorded_query_rig();
         let query = ItemQuery {
-            user_id: Some(common::STALLED_USER.to_string()),
+            scope: ItemScope::User(common::STALLED_USER.to_string()),
             parent_id: parent_id.clone(),
             ..base_item_query()
         };
@@ -1681,23 +1969,6 @@ async fn next_up_projects_through_the_entity_path() {
     .unwrap()
     .unwrap_err();
     assert!(err.contains("UUID"), "{err}");
-}
-
-fn base_item_query() -> ferrofin_wasm::bindings::types::ItemQuery {
-    ferrofin_wasm::bindings::types::ItemQuery {
-        kinds: vec![],
-        parent_id: None,
-        search_term: None,
-        limit: Some(10),
-        user_id: None,
-        is_played: None,
-        is_favorite: None,
-        is_resumable: None,
-        genres: vec![],
-        sort_by: None,
-        sort_descending: false,
-        ids: vec![],
-    }
 }
 
 #[test]

@@ -473,35 +473,71 @@ interface types {
         audio-profile: option<string>,
     }
 
-    /// Filters for `query-items`. Empty/absent fields mean "no filter".
+    /// Whose view of the library a query answers.
+    variant item-scope {
+        /// This user's (canonical UUID string): only the items they may open
+        /// are returned and counted, by library access and parental limits,
+        /// whatever the filters ask for. A parent they may not open answers
+        /// like a missing one, with no items. Fills the per-user fields of
+        /// `item-summary` and enables the per-user filters. An empty string is
+        /// an error.
+        user(string),
+        /// The server's own: every library, no parental limits. While a user's
+        /// web request is answered it is that user's view instead, and another
+        /// user's id is an error; an anonymous request cannot query at all
+        /// (see `host`).
+        server,
+    }
+
+    /// What `query-items` returns: the items that pass every filter. An absent
+    /// filter, an empty list and a blank `search-term`, `name` or `person` let
+    /// everything pass, so check what a page's visitor typed before it becomes
+    /// one. The lists `provider-ids`, `studios` and `tags` take at most 1000
+    /// entries each.
     record item-query {
+        /// Whose view of the library to answer.
+        scope: item-scope,
         /// Item kinds to include (`Movie`, `Episode`, …); empty = all kinds.
         kinds: list<string>,
-        /// Restrict to children of this parent (canonical UUID string).
+        /// Only what is directly in this item (canonical UUID string): a
+        /// library's titles, a season's episodes, a collection's members.
         parent-id: option<string>,
+        /// With `parent-id`: everything below it, as every episode of a
+        /// series, not only what is directly in it.
+        recursive: bool,
         /// Case-insensitive name search.
         search-term: option<string>,
+        /// Only items of exactly this title, ignoring case, accents and
+        /// punctuation.
+        name: option<string>,
+        /// Only items with one of these external ids, as (provider name, id)
+        /// pairs spelled as in `item-summary.provider-ids`:
+        /// `("Tmdb", "949")`. An empty id stands for any id of that provider.
+        provider-ids: list<tuple<string, string>>,
+        /// Only items of one of these studios, by name.
+        studios: list<string>,
+        /// Only items with one of these tags.
+        tags: list<string>,
+        /// Only items this person is credited in, by the name `item-details`
+        /// gives.
+        person: option<string>,
         /// Maximum number of rows (the host caps this at 1000 per call).
         limit: option<u32>,
-        /// Scope the query to this user (canonical UUID string): only the
-        /// items the user may open are returned, by library access and
-        /// parental limits, whatever `ids`, `parent-id` and the other filters
-        /// ask for, and a parent they may not open answers like a missing one,
-        /// with no items. Enables the per-user fields on item-summary and the
-        /// per-user filters below. An empty string is an error.
-        ///
-        /// `none` is the server's own view: every library, no parental limits.
-        /// While a user's web request is answered it is that user instead, and
-        /// another user's id is an error; an anonymous request cannot query at
-        /// all (see `host`).
-        user-id: option<string>,
+        /// How many items to skip: the next page starts `limit` items further
+        /// (at most 1000). Each call reads the library as it is then, so an
+        /// item added or removed in between can shift the pages; `Random`
+        /// shuffles anew each time.
+        start-index: u32,
+        /// Also count every match, for `item-page.total`. Ask on the first page
+        /// only: for a user, each match is checked against what they may open.
+        count-total: bool,
         /// Per-user filter: only played (`true`) / unplayed (`false`) items.
         is-played: option<bool>,
         /// Per-user filter: only (non-)favorites.
         is-favorite: option<bool>,
         /// Per-user filter: only items with (without) a resume position.
         is-resumable: option<bool>,
-        /// Only items carrying ALL of these genres; empty = no filter.
+        /// Only items with one of these genres.
         genres: list<string>,
         /// Sort key: `SortName`, `DateCreated`, `DatePlayed`,
         /// `PremiereDate`, `CommunityRating`, or `Random`. Unset = the
@@ -509,10 +545,18 @@ interface types {
         sort-by: option<string>,
         /// Sort descending (ignored when `sort-by` is unset).
         sort-descending: bool,
-        /// Fetch exactly these item ids (canonical UUID strings); other
-        /// filters still apply, `user-id` among them. Empty = no id
-        /// restriction.
+        /// Fetch exactly these item ids (canonical UUID strings); `scope` and
+        /// the other filters still apply. Empty = no id restriction.
         ids: list<string>,
+    }
+
+    /// One page of a query's items.
+    record item-page {
+        /// The page's items, in the query's order.
+        items: list<item-summary>,
+        /// How many items the query has on all its pages, when `count-total`
+        /// asked for it. For a user, items they may not open are not counted.
+        total: option<u32>,
     }
 
     /// A media segment to persist (`Intro`, `Outro`, `Recap`, `Preview`,
@@ -610,9 +654,9 @@ interface types {
 /// memory) carries no such limit: do not answer a request from it with more
 /// than its caller may see.
 interface host {
-    use types.{log-level, http-request, http-response, item-summary, item-query, item-detail,
-        media-segment, media-technical-info, audio-window, audio-chunk, frame-request, video-frame,
-        user-data-update};
+    use types.{log-level, http-request, http-response, item-summary, item-query, item-page,
+        item-detail, media-segment, media-technical-info, audio-window, audio-chunk,
+        frame-request, video-frame, user-data-update};
 
     /// Emits a log line into the server's tracing pipeline, tagged with the
     /// plugin's id and name.
@@ -630,8 +674,8 @@ interface host {
     http-fetch: func(request: http-request) -> result<http-response, string>;
 
     /// Read-only library queries, as a small stable projection (never the
-    /// full DTO). The host caps `limit` at 1000 rows per call.
-    query-items: func(query: item-query) -> result<list<item-summary>, string>;
+    /// full DTO), in pages of at most 1000 items.
+    query-items: func(query: item-query) -> result<item-page, string>;
 
     /// Reads THIS plugin's persisted state value for `key` (`none` when
     /// unset). State is a small local key/value store scoped to the plugin
@@ -773,7 +817,7 @@ world plugin {
     ///   asked for the metadata of every item without being a named provider
     ///   (`provider-info`). In a web request those functions need no group:
     ///   they reach what the user asking may open.
-    /// - `users`: receive `AuthenticationSucceeded`.
+    /// - `users`: receive `AuthenticationSucceeded` and `UserUpdated`.
     /// - `now-playing`: receive `PlaybackStart`, `PlaybackProgress`,
     ///   `PlaybackStopped`, `SessionStarted` and `SessionEnded`.
     /// - `watch-state-write`: `set-user-data`.
@@ -859,7 +903,12 @@ world plugin {
     /// announces, unfiltered by user, `LibraryUpdateDuration` seconds after
     /// the batch's first change. `PlaybackProgress` is each report of a
     /// client, and one a second in between while a session plays, with
-    /// `IsAutomated` true and an estimated position.
+    /// `IsAutomated` true and an estimated position. `UserUpdated` follows a
+    /// change of a user's name, permissions, library access or parental
+    /// limits, and is that user's id alone, as a JSON string: read what they
+    /// may open again with `query-items`. None is sent when an LDAP sign-in
+    /// makes a user an administrator, or no longer one, or when too many
+    /// failed sign-ins lock an account.
     export on-event: func(event-name: string, event-json: string);
 
     /// Offers metadata for one library item when the library scanner

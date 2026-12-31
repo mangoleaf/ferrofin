@@ -506,14 +506,12 @@ impl host::Host for HostState {
         crate::capabilities::extract_frames(access.cx, self.call_deadline, &request)
     }
 
-    fn query_items(
-        &mut self,
-        mut query: types::ItemQuery,
-    ) -> Result<Vec<types::ItemSummary>, String> {
+    fn query_items(&mut self, mut query: types::ItemQuery) -> Result<types::ItemPage, String> {
         let access = self.access("query-items")?;
-        match &query.user_id {
-            Some(named) => access.check_user(named)?,
-            None => query.user_id = access.own_user(),
+        match (&query.scope, access.own_user()) {
+            (types::ItemScope::User(named), _) => access.check_user(named)?,
+            (types::ItemScope::Server, Some(own)) => query.scope = types::ItemScope::User(own),
+            (types::ItemScope::Server, None) => {}
         }
         crate::capabilities::query_items(access.cx, self.call_deadline, &query)
     }

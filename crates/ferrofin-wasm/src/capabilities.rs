@@ -29,15 +29,19 @@ use ferrofin_util::file_helper::FileStamp;
 use ferrofin_util::ticks::TICKS_PER_SECOND_F64;
 
 use crate::bindings::types::{
-    HttpRequest, HttpResponse, ItemDetail, ItemPerson, ItemQuery, ItemStream, ItemSummary,
-    ItemVersion, MediaSegment,
+    HttpRequest, HttpResponse, ItemDetail, ItemPage, ItemPerson, ItemQuery, ItemScope, ItemStream,
+    ItemSummary, ItemVersion, MediaSegment,
 };
 
 /// The most rows one `query-items` call may return, regardless of the
 /// guest's requested limit. Documented in the WIT contract; a plugin that
-/// needs more should issue narrower queries (by parent id or kind).
+/// needs more asks for the next page.
 /// Self-protective cap, not a tuning knob.
 pub const MAX_QUERY_ROWS: u32 = 1000;
+
+/// The most entries `provider-ids`, `studios` and `tags` may each hold in a
+/// `query-items` call. Documented in the WIT contract.
+pub const MAX_FILTER_VALUES: usize = 1000;
 
 /// What a host function answers once the guest call it serves has no time
 /// left. The guest's epoch deadline falls at or before that moment, so the
@@ -504,75 +508,40 @@ pub fn download_image(
 /// Executes `query-items` for a guest: filters → `InternalItemsQuery`,
 /// entities → the small stable [`ItemSummary`] projection.
 ///
-/// With a `user-id` it answers only what that user may open, whatever the other
+/// For a user it answers and counts only what that user may open, whatever the
 /// filters are; a parent they may not open answers nothing, as a missing one
-/// does. Without one it is the server's own view.
+/// does. The server's scope is its own view.
 ///
 /// The reads are held to `deadline`, the guest call's.
 ///
 /// # Errors
-/// Unknown kind names, an unparsable id (an empty `user-id` among them), a
-/// repository failure, or [`OUT_OF_TIME`] — as the guest-visible error string.
+/// Unknown kind names, an unparsable id (an empty user id among them), too long
+/// a list, a repository failure, or [`OUT_OF_TIME`] — as the guest-visible
+/// error string.
 pub fn query_items(
     cx: &Collaborators,
     deadline: std::time::Instant,
     query: &ItemQuery,
-) -> Result<Vec<ItemSummary>, String> {
-    let mut internal = InternalItemsQuery::default();
-    for kind in &query.kinds {
-        let parsed: BaseItemKind = serde_json::from_value(serde_json::Value::String(kind.clone()))
-            .map_err(|_| format!("unknown item kind `{kind}`"))?;
-        internal.include_item_types.push(parsed);
-    }
-    if let Some(parent) = &query.parent_id {
-        internal.parent_id = parent
-            .parse()
-            .map_err(|_| format!("parent-id `{parent}` is not a valid UUID"))?;
-    }
-    internal.search_term = query.search_term.clone().filter(|s| !s.is_empty());
-    let limit = query.limit.unwrap_or(MAX_QUERY_ROWS).min(MAX_QUERY_ROWS);
-    internal.limit = Some(i32::try_from(limit).unwrap_or(i32::MAX));
-    internal.is_played = query.is_played;
-    internal.is_favorite = query.is_favorite;
-    internal.is_resumable = query.is_resumable;
-    internal.genres.clone_from(&query.genres);
-    for id in &query.ids {
-        internal.item_ids.push(
-            id.parse()
-                .map_err(|_| format!("item id `{id}` is not a valid UUID"))?,
-        );
-    }
-    if let Some(sort) = query.sort_by.as_deref().filter(|s| !s.is_empty()) {
-        let key = parse_sort_by(sort)?;
-        let order = if query.sort_descending {
-            ferrofin_model::dto::SortOrder::Descending
-        } else {
-            ferrofin_model::dto::SortOrder::Ascending
-        };
-        internal.order_by = vec![(key, order)];
-    }
-    // A user-scoped query applies the user's library access and parental
-    // limits and unlocks the per-user summary fields below.
-    let user_id = query
-        .user_id
-        .as_deref()
-        .map(|raw| parse_uuid("user-id", raw))
-        .transpose()?;
-    let user = user_id
-        .map(|uid| user_row(cx, deadline, uid).map(Arc::new))
-        .transpose()?;
-    let entities = match &user {
-        Some(user) => visible_items(cx, deadline, internal, user)?,
-        None => block_on_until(cx, deadline, cx.library.get_item_list(&internal))?
-            .map_err(|e| format!("item query failed: {e}"))?,
+) -> Result<ItemPage, String> {
+    let internal = filters_of(cx, deadline, query)?;
+    let user = match &query.scope {
+        ItemScope::User(raw) => {
+            let id = parse_uuid("user-id", raw)?;
+            Some(Arc::new(user_row(cx, deadline, id)?))
+        }
+        ItemScope::Server => None,
     };
+    let limit = query.limit.unwrap_or(MAX_QUERY_ROWS).min(MAX_QUERY_ROWS);
+    let page = Page {
+        start: query.start_index as usize,
+        limit: limit as usize,
+        count: query.count_total,
+    };
+    let (ids, total) = list_ids(cx, deadline, internal, user.as_ref(), page)?;
+    let entities = rows_of(cx, deadline, &ids)?;
 
     // The user's watch state and the external ids, read in batches for all
     // returned items.
-    let ids: Vec<Uuid> = entities
-        .iter()
-        .filter_map(|e| Uuid::parse_str(&e.id).ok())
-        .collect();
     let user_data: std::collections::HashMap<_, _> = match &user {
         Some(user) => {
             let options = DtoOptions {
@@ -590,14 +559,124 @@ pub fn query_items(
     let mut provider_ids = block_on_until(cx, deadline, cx.library.provider_ids_for_items(&ids))?
         .map_err(|e| format!("provider id read failed: {e}"))?;
 
-    Ok(entities
+    let items = entities
         .into_iter()
         .map(|e| {
             let id = Uuid::parse_str(&e.id).unwrap_or_default();
             let providers = provider_ids.remove(&id).unwrap_or_default();
             summarize(&e, user_data.get(&id), providers)
         })
-        .collect())
+        .collect();
+    Ok(ItemPage { items, total })
+}
+
+/// The filters and the order of `query`, without its scope and its page.
+fn filters_of(
+    cx: &Collaborators,
+    deadline: std::time::Instant,
+    query: &ItemQuery,
+) -> Result<InternalItemsQuery, String> {
+    for (list, len) in [
+        ("provider-ids", query.provider_ids.len()),
+        ("studios", query.studios.len()),
+        ("tags", query.tags.len()),
+    ] {
+        if len > MAX_FILTER_VALUES {
+            return Err(format!("{list} takes at most {MAX_FILTER_VALUES} entries"));
+        }
+    }
+    let mut internal = InternalItemsQuery {
+        recursive: query.recursive,
+        search_term: query.search_term.clone().filter(|s| !s.is_empty()),
+        name: query.name.clone(),
+        person: query.person.clone(),
+        is_played: query.is_played,
+        is_favorite: query.is_favorite,
+        is_resumable: query.is_resumable,
+        genres: query.genres.clone(),
+        tags: query.tags.clone(),
+        ..InternalItemsQuery::default()
+    };
+    for kind in &query.kinds {
+        let parsed: BaseItemKind = serde_json::from_value(serde_json::Value::String(kind.clone()))
+            .map_err(|_| format!("unknown item kind `{kind}`"))?;
+        internal.include_item_types.push(parsed);
+    }
+    if let Some(parent) = &query.parent_id {
+        internal.parent_id = parent
+            .parse()
+            .map_err(|_| format!("parent-id `{parent}` is not a valid UUID"))?;
+        if query.recursive {
+            let root = block_on_until(cx, deadline, cx.library.get_user_root_folder())?
+                .map_err(|e| format!("item query failed: {e}"))?;
+            // Everything is below the libraries' root, though no item is
+            // stored so (upstream's `Folder.QueryRecursive` sets no parent).
+            if root.is_some_and(|root| root.id.parse() == Ok(internal.parent_id)) {
+                internal.parent_id = Uuid::nil();
+            }
+        }
+    }
+    if !query.provider_ids.is_empty() {
+        let mut wanted = std::collections::HashMap::<_, Vec<_>>::new();
+        for (provider, id) in &query.provider_ids {
+            wanted.entry(provider.clone()).or_default().push(id.clone());
+        }
+        internal.has_any_provider_ids = Some(wanted);
+    }
+    if !query.studios.is_empty() {
+        let studios = cx
+            .library
+            .get_named_item_ids(BaseItemKind::Studio, &query.studios);
+        internal.studio_ids = block_on_until(cx, deadline, studios)?
+            .map_err(|e| format!("studio lookup failed: {e}"))?
+            .into_iter()
+            // An unknown studio has no items; left out, it would be no filter.
+            .map(Option::unwrap_or_default)
+            .collect();
+    }
+    for id in &query.ids {
+        internal.item_ids.push(
+            id.parse()
+                .map_err(|_| format!("item id `{id}` is not a valid UUID"))?,
+        );
+    }
+    if let Some(sort) = query.sort_by.as_deref().filter(|s| !s.is_empty()) {
+        let key = parse_sort_by(sort)?;
+        let order = if query.sort_descending {
+            ferrofin_model::dto::SortOrder::Descending
+        } else {
+            ferrofin_model::dto::SortOrder::Ascending
+        };
+        internal.order_by = vec![(key, order)];
+    }
+    Ok(internal)
+}
+
+/// The rows of `ids`, in their order.
+fn rows_of(
+    cx: &Collaborators,
+    deadline: std::time::Instant,
+    ids: &[Uuid],
+) -> Result<Vec<BaseItemEntity>, String> {
+    // A query for no ids would answer the whole library.
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Without the user, for whom the query would merge copies of a title.
+    let query = InternalItemsQuery {
+        item_ids: ids.to_vec(),
+        include_owned_items: true,
+        ..InternalItemsQuery::default()
+    };
+    let mut rows = block_on_until(cx, deadline, cx.library.get_item_list(&query))?
+        .map_err(|e| format!("item query failed: {e}"))?;
+    let places: std::collections::HashMap<Uuid, usize> =
+        ids.iter().enumerate().map(|(at, id)| (*id, at)).collect();
+    rows.sort_by_key(|row| {
+        let id = Uuid::parse_str(&row.id).unwrap_or_default();
+        places.get(&id).copied()
+    });
+    Ok(rows)
 }
 
 /// What the HTTP API answers `user` about `rows`, which they are known to open:
@@ -627,48 +706,85 @@ pub(crate) fn user_row(
         .ok_or_else(|| format!("no such user {id}"))
 }
 
-/// The rows of `query` that `user` may open, up to its limit. The repository
-/// keeps to the user's libraries only while neither ids nor a parent narrow the
-/// query, and a container's members may be in any library, so each row is
-/// checked. A page that held one the user may not open is asked for again
-/// without it: it may have taken a place under the limit, or stood for another
-/// copy of its title.
-fn visible_items(
+/// The part of a listing a guest asks for.
+#[derive(Clone, Copy)]
+struct Page {
+    /// How many items to skip.
+    start: usize,
+    /// How many to answer at most.
+    limit: usize,
+    /// Whether to count the whole listing.
+    count: bool,
+}
+
+/// The ids on `page` of what `query` lists, and how many it lists in all when
+/// the page asks. Mostly no more are listed than the page needs, so what ties
+/// comes by id: each page is a listing of another length.
+///
+/// For a user, a page is cut only from ids they are known to open. The
+/// repository keeps to their libraries only while neither ids nor a parent
+/// narrow the query, a container's members may be in any library, and an
+/// episode may be rated below its series, so each id is checked. One they may
+/// not open is taken out of the query, which then lists another copy of its
+/// title if there is one.
+///
+/// shortcut: a page checks every match before it again, and a counted one every
+/// match; remember the listing between pages if plugins page very large
+/// libraries for a user.
+fn list_ids(
     cx: &Collaborators,
     deadline: std::time::Instant,
     mut query: InternalItemsQuery,
-    user: &Arc<UserEntity>,
-) -> Result<Vec<BaseItemEntity>, String> {
+    user: Option<&Arc<UserEntity>>,
+    page: Page,
+) -> Result<(Vec<Uuid>, Option<u32>), String> {
     let failed = |e| format!("item query failed: {e}");
-    let id_of = |row: &BaseItemEntity| Uuid::parse_str(&row.id).ok();
-    query.set_user(Arc::clone(user));
-    if !query.parent_id.is_nil() {
-        let parent = cx
-            .library
-            .get_item_by_id_for_user(query.parent_id, Some(user));
-        let parent = block_on_until(cx, deadline, parent)?.map_err(failed)?;
-        if parent.is_none() {
-            return Ok(Vec::new());
+    // Named ids and a container's members come from any library: a hidden copy
+    // of a title far down the list may stand for one that belongs further up.
+    let mut any_library = false;
+    if let Some(user) = user {
+        query.set_user(Arc::clone(user));
+        any_library = !query.item_ids.is_empty();
+        if !query.parent_id.is_nil() {
+            let parent = cx
+                .library
+                .get_item_by_id_for_user(query.parent_id, Some(user));
+            let Some(parent) = block_on_until(cx, deadline, parent)?.map_err(failed)? else {
+                return Ok((Vec::new(), page.count.then_some(0)));
+            };
+            any_library |= matches!(
+                BaseItemKind::from_stored_type_name(&parent.type_),
+                Some(BaseItemKind::BoxSet | BaseItemKind::Playlist)
+            );
         }
     }
-    let limit = query
-        .limit
-        .map_or(usize::MAX, |limit| usize::try_from(limit).unwrap_or(0));
+    query.ties_by_id = true;
+    let mut open = std::collections::HashSet::new();
+    let mut checked = if page.count || any_library {
+        usize::MAX
+    } else {
+        page.start.saturating_add(page.limit)
+    };
     loop {
-        let rows =
-            block_on_until(cx, deadline, cx.library.get_item_list(&query))?.map_err(failed)?;
-        let mut hidden: std::collections::HashSet<Uuid> = rows.iter().filter_map(id_of).collect();
-        let visible = cx.library.filter_visible_items_standalone(rows, user);
-        let mut visible = block_on_until(cx, deadline, visible)?.map_err(failed)?;
-        for id in visible.iter().filter_map(id_of) {
-            hidden.remove(&id);
+        query.limit = i32::try_from(checked).ok();
+        let ids = block_on_until(cx, deadline, cx.library.get_item_ids(&query))?.map_err(failed)?;
+        let mut hidden = Vec::new();
+        if let Some(user) = user {
+            hidden.extend(ids.iter().filter(|id| !open.contains(*id)));
+            for batch in hidden.chunks(MAX_QUERY_ROWS as usize) {
+                let visible = cx.library.get_visible_item_ids(batch, user);
+                open.extend(block_on_until(cx, deadline, visible)?.map_err(failed)?);
+            }
+            hidden.retain(|id| !open.contains(id));
         }
         if hidden.is_empty() {
-            visible.truncate(limit);
-            return Ok(visible);
+            let total = u32::try_from(ids.len()).unwrap_or(u32::MAX);
+            let ids = ids.into_iter().skip(page.start).take(page.limit);
+            return Ok((ids.collect(), page.count.then_some(total)));
         }
         query.exclude_item_ids.extend(hidden);
-        query.limit = i32::try_from(MAX_QUERY_ROWS).ok();
+        // Not one more each time, should many hidden ones come first.
+        checked = checked.saturating_add(MAX_QUERY_ROWS as usize);
     }
 }
 
@@ -786,10 +902,6 @@ pub fn item_details(
     user_id: Option<&str>,
     ids: &[String],
 ) -> Result<Vec<ItemDetail>, String> {
-    // A query for no ids would answer the whole library.
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
     let ids = ids
         .iter()
         .map(|id| parse_uuid("item-id", id))
@@ -797,14 +909,7 @@ pub fn item_details(
     let user = user_id
         .map(|raw| user_row(cx, deadline, parse_uuid("user-id", raw)?))
         .transpose()?;
-    // Without the user, for whom the query would merge copies of a title.
-    let query = InternalItemsQuery {
-        item_ids: ids.clone(),
-        include_owned_items: true,
-        ..InternalItemsQuery::default()
-    };
-    let rows = block_on_until(cx, deadline, cx.library.get_item_list(&query))?
-        .map_err(|e| format!("item query failed: {e}"))?;
+    let rows = rows_of(cx, deadline, &ids)?;
     let options = DtoOptions {
         fields: vec![ItemFields::People, ItemFields::MediaSources],
         enable_user_data: false,
@@ -919,11 +1024,19 @@ pub fn next_up(
         cx,
         deadline,
         &ItemQuery {
+            scope: ItemScope::User(uid.to_string()),
             kinds: Vec::new(),
             parent_id: None,
+            recursive: false,
             search_term: None,
-            limit: Some(MAX_QUERY_ROWS),
-            user_id: Some(uid.to_string()),
+            name: None,
+            provider_ids: Vec::new(),
+            studios: Vec::new(),
+            tags: Vec::new(),
+            person: None,
+            limit: None,
+            start_index: 0,
+            count_total: false,
             is_played: None,
             is_favorite: None,
             is_resumable: None,
@@ -934,8 +1047,11 @@ pub fn next_up(
         },
     )?;
     // Restore NextUp's ordering (the id-fetch does not preserve it).
-    let by_id: std::collections::HashMap<String, ItemSummary> =
-        ordered.into_iter().map(|s| (s.id.clone(), s)).collect();
+    let by_id: std::collections::HashMap<String, ItemSummary> = ordered
+        .items
+        .into_iter()
+        .map(|s| (s.id.clone(), s))
+        .collect();
     Ok(ids.iter().filter_map(|id| by_id.get(id).cloned()).collect())
 }
 

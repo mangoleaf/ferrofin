@@ -64,7 +64,7 @@ use crate::runtime::{EPOCH_TICK, InstanceSpec, RuntimeHandle};
 /// The domain events forwarded to every enabled plugin's `on-event` export —
 /// exactly the set the server's event manager publishes today. Extend this list
 /// as new publish sites land (plan §3).
-pub const FORWARDED_EVENTS: [&str; 9] = [
+pub const FORWARDED_EVENTS: [&str; 10] = [
     "LibraryChanged",
     "RefreshProgress",
     "PlaybackStart",
@@ -73,6 +73,7 @@ pub const FORWARDED_EVENTS: [&str; 9] = [
     "SessionStarted",
     "SessionEnded",
     "AuthenticationSucceeded",
+    "UserUpdated",
     "TaskCompleted",
 ];
 

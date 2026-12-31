@@ -372,6 +372,12 @@ pub struct InternalItemsQuery {
     /// read this way without it, and its ties keep the order they had.
     /// Internal, never a client option.
     pub drive_from_parent_subtree: bool,
+    /// Sort the rows an [`order_by`](Self::order_by) ties by their id, as a
+    /// grouped list does. For a caller that pages with a
+    /// [`limit`](Self::limit) that differs from page to page: the limit can
+    /// change the plan, and with it the order of the ties.
+    /// Internal, never a client option.
+    pub ties_by_id: bool,
     /// The parent item kind, if known.
     pub parent_type: Option<BaseItemKind>,
     /// The parent's row as the caller already read it, through
@@ -660,6 +666,7 @@ impl Default for InternalItemsQuery {
             apply_folder_display_options: false,
             folder_query_recursive: false,
             drive_from_parent_subtree: false,
+            ties_by_id: false,
             parent_type: None,
             parent_row: None,
             descendant_of_id: None,
