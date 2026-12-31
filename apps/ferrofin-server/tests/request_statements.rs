@@ -258,6 +258,10 @@ async fn boot_with_readers(files: &[&str], readers: Option<u32>) -> Harness {
         server_name: "ferrofin-request-statements".to_owned(),
         admin_user: ADMIN_USER.to_owned(),
         admin_password: ADMIN_PASSWORD.to_owned(),
+        // The longest allowed: at the default 30 seconds, a slow run's caches
+        // can lapse between a warm read and the recorded one after it.
+        auth_cache_ttl_secs: Some(300),
+        row_cache_ttl_secs: Some(300),
         ..Config::test_stub(temp.path())
     };
     let movies_dir = temp.path().join("movies");
