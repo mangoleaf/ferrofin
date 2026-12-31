@@ -195,7 +195,7 @@
       (i32.store (i32.const 1176) (i32.const 0))
       i32.const 1168)
 
-    ;; remote-images: (item-summary) -> result<list<image-candidate>, string>;
+    ;; remote-images: (metadata-request) -> result<list<image-candidate>, string>;
     ;; args indirect like scan-media; always ok([]). Ret area @1216:
     ;; tag ok, list ptr/len 0.
     (func (export "remote-images") (param i32) (result i32)
@@ -324,7 +324,8 @@
     (field "body" (list u8))))
   (export $resp "plugin-response" (type $resp0))
   (type $pd0 (record
-    (field "name" string) (field "supported-kinds" (list string))))
+    (field "name" string) (field "supported-kinds" (list string))
+    (field "image-types" (list string))))
   (export $pd "provider-descriptor" (type $pd0))
   (type $wt0 (record
     (field "path-pattern" string) (field "search" string)
@@ -392,7 +393,7 @@
   (func $on-event (param "event-name" string) (param "event-json" string)
     (canon lift (core func $i "on-event") (memory (core memory $i "memory"))
       (realloc (core func $i "realloc")) string-encoding=utf8))
-  (func $remote-images (param "item" $item) (result (result (list $ic) (error string)))
+  (func $remote-images (param "request" $mreq) (result (result (list $ic) (error string)))
     (canon lift (core func $i "remote-images") (memory (core memory $i "memory"))
       (realloc (core func $i "realloc")) string-encoding=utf8))
   (func $metadata-lookup

@@ -758,17 +758,40 @@ pub trait DynamicMetadataProvider: Send + Sync {
         item: &DynamicMetadataLookup,
     ) -> Result<Option<DynamicMetadataResult>, ServiceError>;
 
-    /// Downloads remote artwork for `item`, one image per wanted slot (the
-    /// implementation fetches its own candidates and returns BYTES — for
-    /// WASM plugins the host performs the download through the plugin's
-    /// declared egress). Default: no artwork.
+    /// The image types this source can supply for an item of `kind`
+    /// (`IRemoteImageProvider.GetSupportedImages`). A source with none for the
+    /// kind is never asked for [`images`](Self::images) of one. Default: none.
+    fn image_types(&self, kind: &str) -> &[ferrofin_model::entities::ImageType] {
+        let _ = kind;
+        &[]
+    }
+
+    /// The artwork this source offers for `item`, the best of each type first
+    /// (`IRemoteImageProvider.GetImages`). The caller picks by the library's
+    /// limits and gets each pick from [`download_image`](Self::download_image).
+    /// Default: no artwork.
+    ///
+    /// # Errors
+    /// Provider-internal failure, counted as one of [`lookup`](Self::lookup).
     async fn images(
         &self,
         item: &DynamicMetadataLookup,
-        wanted: &[ferrofin_model::entities::ImageType],
-    ) -> Result<Vec<(ferrofin_model::entities::ImageType, Vec<u8>)>, ServiceError> {
-        let _ = (item, wanted);
+    ) -> Result<Vec<ferrofin_model::providers::RemoteImageInfo>, ServiceError> {
+        let _ = item;
         Ok(Vec::new())
+    }
+
+    /// Downloads an address of [`images`](Self::images), as this source may
+    /// reach it: a WASM plugin only its own destinations
+    /// (`IRemoteImageProvider.GetImageResponse`). `None` when the address gives
+    /// no image, now or later; the caller tries the next one.
+    ///
+    /// # Errors
+    /// No answer to go on. The caller leaves the image type out this time, and
+    /// the refresh counts it as a provider failure.
+    async fn download_image(&self, url: &str) -> Result<Option<Vec<u8>>, ServiceError> {
+        let _ = url;
+        Ok(None)
     }
 }
 

@@ -1297,9 +1297,9 @@ pub struct LocalProviderManager {
     /// what they were stored with.
     image_processor: Option<Arc<dyn ferrofin_traits::drawing::ImageProcessor>>,
     external_id_infos: Vec<ExternalIdInfo>,
-    /// Runtime-registered named metadata providers (WASM plugins) as
-    /// (name, supported kinds), surfaced in library options.
-    dynamic_fetchers: Vec<(String, Vec<String>)>,
+    /// Runtime-registered named metadata providers (WASM plugins), surfaced
+    /// in library options.
+    dynamic_fetchers: Vec<crate::library_options::PluginFetcher>,
     /// The plugins' (Tier-1b WASM) metadata and artwork sources, which the
     /// refresh of an item without a file asks as the scan asks them of one
     /// with a file.
@@ -1888,7 +1888,10 @@ impl LocalProviderManager {
     /// Registers runtime-loaded named metadata providers (WASM plugins)
     /// so the dashboard's library-options fetcher lists include them.
     #[must_use]
-    pub fn with_dynamic_fetchers(mut self, fetchers: Vec<(String, Vec<String>)>) -> Self {
+    pub fn with_dynamic_fetchers(
+        mut self,
+        fetchers: Vec<crate::library_options::PluginFetcher>,
+    ) -> Self {
         self.dynamic_fetchers = fetchers;
         self
     }
@@ -2071,16 +2074,18 @@ impl LocalProviderManager {
         };
         // An extra is never asked a remote image provider, a plugin's
         // included (`CanRefreshImages`' `ExtraType` check).
-        let images_allowed =
-            (!entity.is_locked || options.image_refresh_mode == MetadataRefreshMode::FullRefresh)
-                && entity.extra_type.is_none()
-                && (self
-                    .image_sources_for(entity)
-                    .iter()
-                    .any(|source| image_enabled(source.name()))
-                    || self.dynamic_providers.iter().any(|provider| {
-                        provider.library_gated() && image_enabled(provider.name())
-                    }));
+        let images_allowed = (!entity.is_locked
+            || options.image_refresh_mode == MetadataRefreshMode::FullRefresh)
+            && entity.extra_type.is_none()
+            && (self
+                .image_sources_for(entity)
+                .iter()
+                .any(|source| image_enabled(source.name()))
+                || self.dynamic_providers.iter().any(|provider| {
+                    provider.library_gated()
+                        && !provider.image_types(kind).is_empty()
+                        && image_enabled(provider.name())
+                }));
         MetadataRefreshOptions {
             metadata_refresh_mode: if metadata_allowed {
                 options.metadata_refresh_mode
@@ -2138,7 +2143,7 @@ impl LocalProviderManager {
         let declared = |name: &str| {
             self.dynamic_fetchers
                 .iter()
-                .any(|(fetcher, kinds)| fetcher == name && kinds.iter().any(|k| k == kind))
+                .any(|plugin| plugin.name == name && plugin.serves(kind))
         };
         let mut candidates: Vec<(MetadataSource, Option<&str>, i32)> =
             dynamic_sources(&self.dynamic_providers, |name| {
@@ -3955,6 +3960,40 @@ impl LocalProviderManager {
         .await
     }
 
+    /// What a plugin's image source is asked by for `row`, whose own ids are
+    /// `ids`: what its metadata source is told of the item.
+    async fn image_lookup(
+        &self,
+        item_id: Uuid,
+        row: &BaseItemEntity,
+        ids: &[(String, String)],
+    ) -> ferrofin_traits::providers::DynamicMetadataLookup {
+        let number = |n: Option<i64>| n.and_then(|n| i32::try_from(n).ok());
+        let kind = short_kind(row);
+        let series = row
+            .series_id
+            .as_deref()
+            .filter(|_| matches!(kind, "Season" | "Episode"))
+            .and_then(|id| Uuid::parse_str(id).ok());
+        ferrofin_traits::providers::DynamicMetadataLookup {
+            item_id,
+            kind: kind.to_owned(),
+            name: row.name.clone().unwrap_or_default(),
+            production_year: number(row.production_year),
+            index_number: number(row.index_number),
+            index_number_end: crate::episode::lookup_range_end(row),
+            parent_index_number: number(row.parent_index_number),
+            path: row.path.clone(),
+            provider_ids: ids.to_vec(),
+            series_provider_ids: match series {
+                Some(series) => self.stored_provider_ids(series).await,
+                None => Vec::new(),
+            },
+            language: self.preferred_metadata_language(row).await,
+            country: self.preferred_metadata_country_code(row).await,
+        }
+    }
+
     /// Remote and dynamic image providers share one ordered acquisition pass,
     /// an Identify's chosen provider (`identified_by`) first. `at_start` is
     /// what the item had when its refresh started, the images "Replace all
@@ -4007,33 +4046,36 @@ impl LocalProviderManager {
                 identified_by,
             )
         });
-        let lookup = ferrofin_traits::providers::DynamicMetadataLookup {
-            item_id,
-            kind: kind.to_owned(),
-            name: row.name.clone().unwrap_or_default(),
-            production_year: row
-                .production_year
-                .and_then(|year| i32::try_from(year).ok()),
-            path: row.path.clone(),
-            provider_ids: ids.to_vec(),
-            ..Default::default()
-        };
+        let mut lookup = None;
         let mut acquired = Vec::new();
         // One provider at a time, as `ItemImageProvider.RefreshImages`: each
         // reads `acquired` as the earlier ones left it, to skip a provider
         // whose slots are filled and to stop downloading at each type's limit.
         for (name, dynamic) in sources {
-            if let Some(provider) = dynamic {
-                fetch_plugin_images(&lookup, provider, preferences, &kept, &mut acquired).await;
+            let filled = |kind| filled_slots(kind, &kept, &acquired);
+            let candidates = if let Some(provider) = dynamic {
+                if !preferences.has_room(provider.image_types(kind), filled) {
+                    continue;
+                }
+                let lookup = match &mut lookup {
+                    Some(lookup) => lookup,
+                    None => lookup.insert(self.image_lookup(item_id, row, ids).await),
+                };
+                match provider.images(lookup).await {
+                    Ok(candidates) => candidates,
+                    Err(err) => {
+                        crate::rate_limit::note_request_failure();
+                        tracing::warn!(%err, provider = name, %item_id, "plugin image provider failed");
+                        continue;
+                    }
+                }
             } else {
                 if fetch != ImageFetch::All
                     && remote_sources
                         .iter()
                         .find(|source| source.name() == name)
                         .is_none_or(|source| {
-                            !source.supported_images().iter().any(|kind| {
-                                filled_slots(*kind, &kept, &acquired) < preferences.limit(*kind)
-                            })
+                            !preferences.has_room(source.supported_images(), filled)
                         })
                 {
                     continue;
@@ -4044,16 +4086,17 @@ impl LocalProviderManager {
                     include_disabled_providers: false,
                     ..Default::default()
                 };
-                let candidates = self.available_images_for(row, ids, &query).await?;
-                download_candidate_images(
-                    candidates,
-                    preferences,
-                    &kept,
-                    &mut acquired,
-                    fetch == ImageFetch::All,
-                )
-                .await;
-            }
+                self.available_images_for(row, ids, &query).await?
+            };
+            download_candidate_images(
+                candidates,
+                dynamic,
+                preferences,
+                &kept,
+                &mut acquired,
+                fetch == ImageFetch::All,
+            )
+            .await;
         }
         if acquired.is_empty() {
             return Ok(false);
@@ -4500,9 +4543,11 @@ fn filled_slots(kind: ImageType, kept: &[ItemImageInfo], acquired: &[AcquiredIma
             .count()
 }
 
-/// Downloads one provider's `candidates` into the slots still open.
+/// Downloads one provider's `candidates` into the slots still open; a
+/// `plugin`'s as the plugin may reach them.
 async fn download_candidate_images(
     mut candidates: Vec<RemoteImageInfo>,
+    plugin: Option<&dyn ferrofin_traits::providers::DynamicMetadataProvider>,
     policy: crate::image_policy::ImageAcquisitionPolicy<'_>,
     kept: &[ItemImageInfo],
     acquired: &mut Vec<AcquiredImage>,
@@ -4527,7 +4572,11 @@ async fn download_candidate_images(
         let Some(url) = candidate.url else {
             continue;
         };
-        let download = match crate::image_download::download_artwork(&url).await {
+        let download = match plugin {
+            Some(plugin) => crate::image_download::download_plugin_artwork(plugin, &url).await,
+            None => crate::image_download::download_artwork(&url).await,
+        };
+        let download = match download {
             Ok(download) => download,
             Err(crate::ArtworkDownloadFailure::Skip) => continue,
             Err(crate::ArtworkDownloadFailure::Stop) => {
@@ -4556,44 +4605,6 @@ async fn download_candidate_images(
             image_type: kind,
             bytes: download.bytes,
             mime: download.content_type,
-        });
-    }
-}
-
-/// Takes from a plugin the Primary and Backdrop the item still lacks.
-async fn fetch_plugin_images(
-    lookup: &ferrofin_traits::providers::DynamicMetadataLookup,
-    provider: &dyn ferrofin_traits::providers::DynamicMetadataProvider,
-    policy: crate::image_policy::ImageAcquisitionPolicy<'_>,
-    kept: &[ItemImageInfo],
-    acquired: &mut Vec<AcquiredImage>,
-) {
-    let wanted: Vec<_> = [ImageType::Primary, ImageType::Backdrop]
-        .into_iter()
-        .filter(|kind| policy.limit(*kind) > 0 && filled_slots(*kind, kept, acquired) == 0)
-        .collect();
-    if wanted.is_empty() {
-        return;
-    }
-    let contributed = match provider.images(lookup, &wanted).await {
-        Ok(images) => images,
-        Err(err) => {
-            crate::rate_limit::note_request_failure();
-            tracing::warn!(%err, provider = provider.name(), item_id = %lookup.item_id, "plugin image provider failed");
-            return;
-        }
-    };
-    for (image_type, bytes) in contributed {
-        if !wanted.contains(&image_type) || filled_slots(image_type, kept, acquired) > 0 {
-            continue;
-        }
-        let Some(ext) = crate::sniff_image_ext(&bytes) else {
-            continue;
-        };
-        acquired.push(AcquiredImage {
-            image_type,
-            bytes,
-            mime: mime_types::get_mime_type(&format!("image.{ext}")).to_owned(),
         });
     }
 }
@@ -6602,7 +6613,7 @@ impl ProviderManager for LocalProviderManager {
         let mut dynamic_fetchers = self.dynamic_fetchers.clone();
         for provider in &self.dynamic_providers {
             if provider.library_gated() && !provider.is_enabled().await {
-                dynamic_fetchers.retain(|(name, _)| name != provider.name());
+                dynamic_fetchers.retain(|plugin| plugin.name != provider.name());
             }
         }
         Ok(crate::library_options::library_options_info(
@@ -9114,7 +9125,11 @@ mod tests {
         #[case] expected: &[&str],
     ) {
         let mgr = LocalProviderManager::default()
-            .with_dynamic_fetchers(vec![("ArtworkPlugin".to_owned(), vec!["Movie".to_owned()])])
+            .with_dynamic_fetchers(vec![crate::library_options::PluginFetcher {
+                name: "ArtworkPlugin".to_owned(),
+                kinds: vec!["Movie".to_owned()],
+                image_types: vec![ferrofin_model::entities::ImageType::Primary],
+            }])
             .with_dynamic_providers(vec![Arc::new(OrderingArtwork { enabled })]);
         let options = mgr
             .get_library_options_info(&["Movie".to_owned()], false)
@@ -10445,7 +10460,11 @@ mod tests {
             });
             let kinds = kinds.iter().map(|kind| (*kind).to_owned()).collect();
             let mgr = mgr
-                .with_dynamic_fetchers(vec![(Self::NAME.to_owned(), kinds)])
+                .with_dynamic_fetchers(vec![crate::library_options::PluginFetcher {
+                    name: Self::NAME.to_owned(),
+                    kinds,
+                    image_types: Vec::new(),
+                }])
                 .with_dynamic_providers(vec![Arc::clone(&plugin) as Arc<_>]);
             (plugin, mgr)
         }
@@ -18449,20 +18468,27 @@ mod tests {
         > {
             Ok(None)
         }
+        fn image_types(&self, _: &str) -> &[ferrofin_model::entities::ImageType] {
+            &[ferrofin_model::entities::ImageType::Primary]
+        }
         async fn images(
             &self,
             _: &ferrofin_traits::providers::DynamicMetadataLookup,
-            wanted: &[ferrofin_model::entities::ImageType],
         ) -> Result<
-            Vec<(ferrofin_model::entities::ImageType, Vec<u8>)>,
+            Vec<ferrofin_model::providers::RemoteImageInfo>,
             ferrofin_traits::error::ServiceError,
         > {
-            use ferrofin_model::entities::ImageType;
-            Ok(wanted
-                .contains(&ImageType::Primary)
-                .then(|| (ImageType::Primary, b"\x89PNG\r\n\x1a\nplugin".to_vec()))
-                .into_iter()
-                .collect())
+            Ok(vec![ferrofin_model::providers::RemoteImageInfo {
+                type_: ferrofin_model::entities::ImageType::Primary,
+                url: Some("plugin:poster".to_owned()),
+                ..Default::default()
+            }])
+        }
+        async fn download_image(
+            &self,
+            _: &str,
+        ) -> Result<Option<Vec<u8>>, ferrofin_traits::error::ServiceError> {
+            Ok(Some(b"\x89PNG\r\n\x1a\nplugin".to_vec()))
         }
     }
     /// `identified_by` is an Identify → Apply's `SearchProviderName`: that

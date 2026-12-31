@@ -26,6 +26,7 @@ use ferrofin_traits::media_segments::MediaSegmentManager;
 use ferrofin_traits::options::{DtoOptions, InternalItemsQuery};
 use ferrofin_traits::plugins::{PluginFilesHold, PluginManager};
 use ferrofin_util::file_helper::FileStamp;
+use ferrofin_util::source_url::redact_url;
 use ferrofin_util::ticks::TICKS_PER_SECOND_F64;
 
 use crate::bindings::types::{
@@ -272,6 +273,33 @@ impl GuestHttp {
     }
 }
 
+/// Why a request made for a plugin has no answer, as the guest reads it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FetchError {
+    /// Asking again would be refused again.
+    Refused(String),
+    /// The body is over this many bytes.
+    TooLarge(usize),
+    /// A later attempt may work: a transport failure, a timeout, or an error
+    /// status of an image's server.
+    Failed(String),
+}
+
+impl FetchError {
+    fn refused(why: &str) -> Self {
+        Self::Refused(why.to_owned())
+    }
+
+    fn into_text(self) -> String {
+        match self {
+            Self::Refused(why) | Self::Failed(why) => why,
+            Self::TooLarge(cap) => {
+                format!("response body exceeds the plugin memory limit ({cap} bytes)")
+            }
+        }
+    }
+}
+
 /// Enforces the private-destination policy for one hostname before a
 /// proxied request: every address the host resolves to must be public, or
 /// one `private` lets it reach.
@@ -279,20 +307,28 @@ fn check_destination(
     url: &reqwest::Url,
     plugin_name: &str,
     private: &PrivateAllowList,
-) -> Result<(), String> {
-    let host = url.host_str().ok_or("url has no host")?;
+) -> Result<(), FetchError> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| FetchError::refused("url has no host"))?;
     let port = url.port_or_known_default().unwrap_or(443);
     // shortcut: this lookup is bounded by the system resolver, not by the
     // guest call's deadline (http-fetch's request is); resolve under the
     // deadline if a slow resolver behind a proxy ever trips the watchdog.
     let addrs: Vec<std::net::SocketAddr> = std::net::ToSocketAddrs::to_socket_addrs(&(host, port))
-        .map_err(|e| format!("could not resolve `{host}`: {e}"))?
+        .map_err(|e| FetchError::Failed(format!("could not resolve `{host}`: {e}")))?
         .collect();
     if addrs.is_empty() {
-        return Err(format!("`{host}` resolved to no addresses"));
+        return Err(FetchError::Failed(format!(
+            "`{host}` resolved to no addresses"
+        )));
     }
     match addrs.iter().find(|a| refused(private, host, a.ip())) {
-        Some(address) => Err(private_destination(host, address.ip(), plugin_name)),
+        Some(address) => Err(FetchError::Refused(private_destination(
+            host,
+            address.ip(),
+            plugin_name,
+        ))),
         None => Ok(()),
     }
 }
@@ -319,32 +355,33 @@ fn private_destination(host: &str, address: std::net::IpAddr, plugin_name: &str)
 /// A refusal or a failed lookup for a name other than the request's, which
 /// can only be the proxy's own, is the server's business: the transport
 /// error.
-fn request_failure(error: &reqwest::Error, plugin_name: &str) -> String {
+fn request_failure(error: reqwest::Error, plugin_name: &str) -> FetchError {
     let requested = error
         .url()
         .and_then(reqwest::Url::host_str)
         .unwrap_or_default();
-    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&error);
     while let Some(current) = cause {
         if let Some(refusal) = current.downcast_ref::<DestinationRefused>() {
             return match refusal {
                 DestinationRefused::Private { host, address }
                     if host.eq_ignore_ascii_case(requested) =>
                 {
-                    private_destination(host, *address, plugin_name)
+                    FetchError::Refused(private_destination(host, *address, plugin_name))
                 }
                 DestinationRefused::Unresolvable { host: name, .. }
                 | DestinationRefused::Empty { host: name }
                     if name.eq_ignore_ascii_case(requested) =>
                 {
-                    refusal.to_string()
+                    FetchError::Failed(refusal.to_string())
                 }
                 _ => break,
             };
         }
         cause = current.source();
     }
-    format!("request failed: {error}")
+    // The address stays out: it may carry the plugin's key for the service.
+    FetchError::Failed(format!("request failed: {}", error.without_url()))
 }
 
 /// Whether a plugin may name `host` (a URL's, a name or an IP literal) as a
@@ -380,15 +417,37 @@ pub fn http_fetch(
     call_timeout: std::time::Duration,
     request: &HttpRequest,
 ) -> Result<HttpResponse, String> {
+    fetch(
+        http,
+        plugin_name,
+        body_cap_bytes,
+        private_http_allowed,
+        egress,
+        call_timeout,
+        request,
+    )
+    .map_err(FetchError::into_text)
+}
+
+/// [`http_fetch`], telling a refusal from a failure.
+fn fetch(
+    http: &GuestHttp,
+    plugin_name: &str,
+    body_cap_bytes: usize,
+    private_http_allowed: bool,
+    egress: &EgressPolicy,
+    call_timeout: std::time::Duration,
+    request: &HttpRequest,
+) -> Result<HttpResponse, FetchError> {
     let url: reqwest::Url = request
         .url
         .parse()
-        .map_err(|e| format!("invalid url: {e}"))?;
+        .map_err(|e| FetchError::Refused(format!("invalid url: {e}")))?;
     if url.scheme() != "http" && url.scheme() != "https" {
-        return Err(format!(
+        return Err(FetchError::Refused(format!(
             "scheme `{}` is not allowed (http/https only)",
             url.scheme()
-        ));
+        )));
     }
     // The declared-egress gate runs on the HOST STRING, before any DNS
     // resolution — a denied fetch must not leak data through the query
@@ -396,15 +455,17 @@ pub fn http_fetch(
     // (that grant is the larger, explicit trust); everyone else may only
     // contact what their artifact declares and what the admin listed for it.
     // Deny-by-default.
-    let host = url.host_str().ok_or("url has no host")?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| FetchError::refused("url has no host"))?;
     if !may_name_host(http, private_http_allowed, egress, host) {
-        return Err(format!(
+        return Err(FetchError::Refused(format!(
             "destination `{host}` is not in the plugin's declared egress allowlist \
              (the plugin `{plugin_name}` declares its reachable hosts in its own \
              manifest; an empty list means no public network access). For a private \
              one, an administrator can add `<the plugin's id>=<host>` to \
              FERROFIN_WASM_PRIVATE_HTTP_ALLOW"
-        ));
+        )));
     }
     // A plugin granted all of the private network is exempt from the
     // private-address policy. For everyone else, listed destinations aside:
@@ -421,7 +482,11 @@ pub fn http_fetch(
         && let Some(literal) = literal
         && refused(&http.private, host, literal)
     {
-        return Err(private_destination(host, literal, plugin_name));
+        return Err(FetchError::Refused(private_destination(
+            host,
+            literal,
+            plugin_name,
+        )));
     }
     let client = match &http.proxied {
         Some(proxied) if !private_http_allowed && literal.is_none() => {
@@ -435,11 +500,11 @@ pub fn http_fetch(
     let method: reqwest::Method = request
         .method
         .parse()
-        .map_err(|_| format!("invalid method `{}`", request.method))?;
+        .map_err(|_| FetchError::Refused(format!("invalid method `{}`", request.method)))?;
     debug!(
         plugin = plugin_name,
         method = %method,
-        url = %url,
+        url = redact_url(url.as_str()),
         "wasm plugin http-fetch"
     );
 
@@ -452,7 +517,7 @@ pub fn http_fetch(
     }
     let response = builder
         .send()
-        .map_err(|e| request_failure(&e, plugin_name))?;
+        .map_err(|e| request_failure(e, plugin_name))?;
 
     let status = response.status().as_u16();
     let headers = response
@@ -471,11 +536,9 @@ pub fn http_fetch(
     let mut limited = response.take(body_cap_bytes as u64 + 1);
     limited
         .read_to_end(&mut body)
-        .map_err(|e| format!("reading response body failed: {e}"))?;
+        .map_err(|e| FetchError::Failed(format!("reading response body failed: {e}")))?;
     if body.len() > body_cap_bytes {
-        return Err(format!(
-            "response body exceeds the plugin memory limit ({body_cap_bytes} bytes)"
-        ));
+        return Err(FetchError::TooLarge(body_cap_bytes));
     }
     Ok(HttpResponse {
         status,
@@ -492,9 +555,15 @@ pub fn http_fetch(
 /// (`FERROFIN_WASM_IMAGE_DOWNLOAD_MB`) and `timeout` the whole GET
 /// (`FERROFIN_WASM_IMAGE_TIMEOUT_SECS`).
 ///
+/// `None` when the server answers that there is no image, as for a built-in
+/// provider's: a 403, a 404 or an empty body.
+///
 /// # Errors
-/// The same refusals as [`http_fetch`], a non-200 status, or an over-cap
-/// body — as a plain string for the scan warn line.
+/// [`Refused`](FetchError::Refused) when [`http_fetch`] refuses the address,
+/// or for a redirect, which may lead to an undeclared host;
+/// [`TooLarge`](FetchError::TooLarge) for a body over the limit; and
+/// [`Failed`](FetchError::Failed) for a transport failure, a timeout, or any
+/// other error status.
 pub fn download_image(
     http: &GuestHttp,
     plugin_name: &str,
@@ -503,8 +572,8 @@ pub fn download_image(
     size_cap: usize,
     timeout: std::time::Duration,
     url: &str,
-) -> Result<Vec<u8>, String> {
-    let response = http_fetch(
+) -> Result<Option<Vec<u8>>, FetchError> {
+    let response = fetch(
         http,
         plugin_name,
         size_cap,
@@ -518,13 +587,22 @@ pub fn download_image(
             body: None,
         },
     )?;
-    if response.status != 200 {
-        return Err(format!("image download returned HTTP {}", response.status));
+    match response.status {
+        200..300 if !response.body.is_empty() => Ok(Some(response.body)),
+        status @ (200..300 | 403 | 404) => {
+            debug!(
+                plugin = plugin_name,
+                status, "a plugin's artwork address gives no image"
+            );
+            Ok(None)
+        }
+        status @ 300..400 => Err(FetchError::Refused(format!(
+            "HTTP {status}, and a redirect is not followed"
+        ))),
+        status => Err(FetchError::Failed(format!(
+            "image download returned HTTP {status}"
+        ))),
     }
-    if response.body.is_empty() {
-        return Err(String::from("image download returned an empty body"));
-    }
-    Ok(response.body)
 }
 
 /// Executes `query-items` for a guest: filters → `InternalItemsQuery`,
@@ -2310,7 +2388,7 @@ mod tests {
             .get(format!("http://localhost:{port}/x"))
             .send()
             .expect_err("a loopback name is refused");
-        let text = super::request_failure(&error, "test-plugin");
+        let text = super::request_failure(error, "test-plugin").into_text();
         assert!(
             text.starts_with("destination `localhost` resolves to the private/loopback address"),
             "{text}"
@@ -2343,7 +2421,7 @@ mod tests {
                 .get("http://example.test/")
                 .send()
                 .expect_err("the proxy fails");
-            let text = super::request_failure(&error, "test-plugin");
+            let text = super::request_failure(error, "test-plugin").into_text();
             assert!(
                 text.starts_with("request failed:")
                     && !text.contains("proxy.invalid")

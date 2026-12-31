@@ -17,6 +17,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use ferrofin_db::entities::base_items::BaseItemEntity;
+use ferrofin_model::entities::ImageType;
 use ferrofin_traits::events::EventManager;
 use ferrofin_traits::plugins::{PluginManager, PluginRequestHandler as _};
 use ferrofin_wasm::capabilities::Collaborators;
@@ -422,6 +423,23 @@ async fn real_guest_loads_runs_and_reports_rss() {
     assert_eq!(
         offer.people[1].image_url.as_deref(),
         Some("https://peach.blender.org/wp-content/uploads/bbb-splash.png")
+    );
+    // The images it offers, of the types it declares.
+    let types = [ImageType::Primary, ImageType::Logo, ImageType::Banner];
+    assert_eq!(providers[0].image_types("Movie"), types);
+    let images = providers[0]
+        .images(&ferrofin_traits::providers::DynamicMetadataLookup {
+            kind: "Movie".to_owned(),
+            name: "Bunny".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .expect("the offer succeeds");
+    let offered: Vec<_> = images.iter().map(|image| image.type_).collect();
+    assert_eq!(offered, types);
+    assert_eq!(
+        images[1].url.as_deref(),
+        Some("https://peach.blender.org/wp-content/uploads/title_anouncement.jpg")
     );
     // An unrecognized item is politely declined.
     let none = providers[0]

@@ -624,74 +624,78 @@ fn set_state_sees_a_change_the_stamp_cannot_show() {
     assert_eq!(std::fs::read(&path).unwrap(), garbage);
 }
 
-// The artwork download runs the plugin's declared-egress gate host-side:
-// an undeclared host is refused pre-connect, a declared-but-private host is
-// refused without the grant, and with the grant the GET round-trips with a
-// non-200 refusal.
+// The artwork download runs the plugin's declared-egress gate host-side: an
+// undeclared host and a declared but private one are never connected to. A 403,
+// a 404 or an empty body is no image, a redirect is refused, and any other
+// error status is a failure.
 #[test]
-fn download_image_enforces_egress_status_and_returns_bytes() {
-    use ferrofin_wasm::capabilities::{EgressPolicy, download_image};
-    const CAP: usize = 20 * 1024 * 1024;
-    const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+fn download_image_tells_no_image_from_no_answer() {
+    use ferrofin_wasm::capabilities::{EgressPolicy, FetchError, download_image};
+    const CAP: usize = 16;
+    let download = |private: bool, egress: &[&str], url: &str| {
+        let hosts: Vec<String> = egress.iter().map(|host| (*host).to_owned()).collect();
+        download_image(
+            &client(),
+            "p",
+            private,
+            &EgressPolicy::parse(&hosts),
+            CAP,
+            std::time::Duration::from_secs(30),
+            url,
+        )
+    };
 
-    // Undeclared destination: refused before any connection.
-    let policy = EgressPolicy::parse(&["cdn.example.com".to_owned()]);
-    let err = download_image(
-        &client(),
-        "p",
-        false,
-        &policy,
-        CAP,
-        TIMEOUT,
-        "http://127.0.0.1:9/x",
-    )
-    .unwrap_err();
-    assert!(err.contains("declared egress"), "got: {err}");
+    // Refused before any connection: nothing listens there.
+    let closed = "http://127.0.0.1:9/x";
+    for (egress, setting) in [
+        ("cdn.example.com", "declared egress allowlist"),
+        ("127.0.0.1", "FERROFIN_WASM_PRIVATE_HTTP_ALLOW"),
+    ] {
+        let refused = download(false, &[egress], closed).unwrap_err();
+        assert!(
+            matches!(&refused, FetchError::Refused(why) if why.contains(setting)),
+            "{refused:?}"
+        );
+    }
+    // Reachable, but there is no answer. The log gets no address: it may hold
+    // a key.
+    let failed = download(true, &[], "http://127.0.0.1:9/x?key=secret").unwrap_err();
+    assert!(
+        matches!(&failed, FetchError::Failed(why)
+            if why.contains("request failed") && !why.contains("secret")),
+        "{failed:?}"
+    );
 
-    // Declared but loopback/private: still refused without the grant.
-    let policy = EgressPolicy::parse(&["127.0.0.1".to_owned()]);
-    let err = download_image(
-        &client(),
-        "p",
-        false,
-        &policy,
-        CAP,
-        TIMEOUT,
-        "http://127.0.0.1:9/x",
-    )
-    .unwrap_err();
-    assert!(err.contains("private"), "got: {err}");
-
-    // With the private grant: a non-200 answer loses the slot…
-    let (url, server) = one_shot_http("404 Not Found", b"nope");
-    let err = download_image(
-        &client(),
-        "p",
-        true,
-        &EgressPolicy::default(),
-        CAP,
-        TIMEOUT,
-        &url,
-    )
-    .unwrap_err();
-    assert!(err.contains("404"), "got: {err}");
-    server.join().unwrap();
-
-    // …and a 200 yields the raw bytes via a GET.
-    let (url, server) = one_shot_http("200 OK", b"IMAGEBYTES");
-    let bytes = download_image(
-        &client(),
-        "p",
-        true,
-        &EgressPolicy::default(),
-        CAP,
-        TIMEOUT,
-        &url,
-    )
-    .unwrap();
-    assert_eq!(bytes, b"IMAGEBYTES");
-    let request = server.join().unwrap();
-    assert!(request.starts_with(b"GET "), "artwork fetch must be a GET");
+    for (status, body, expected) in [
+        (
+            "200 OK",
+            b"IMAGEBYTES".as_slice(),
+            Ok(Some(b"IMAGEBYTES".to_vec())),
+        ),
+        ("200 OK", b"", Ok(None)),
+        ("200 OK", b"more than 16 bytes", Err("16 bytes")),
+        ("404 Not Found", b"nope", Ok(None)),
+        ("403 Forbidden", b"nope", Ok(None)),
+        ("302 Found", b"elsewhere", Err("HTTP 302")),
+        ("401 Unauthorized", b"no key", Err("HTTP 401")),
+        ("429 Too Many Requests", b"later", Err("HTTP 429")),
+        ("503 Service Unavailable", b"later", Err("HTTP 503")),
+    ] {
+        let (url, server) = one_shot_http(status, body);
+        match (download(true, &[], &url), expected) {
+            (Ok(answer), Ok(expected)) => assert_eq!(answer, expected, "{status}"),
+            (Err(FetchError::TooLarge(cap)), Err(_)) => {
+                assert_eq!((status, cap), ("200 OK", CAP));
+            }
+            (Err(FetchError::Refused(why)), Err(text @ "HTTP 302"))
+            | (Err(FetchError::Failed(why)), Err(text)) => {
+                assert!(why.contains(text), "{why}");
+            }
+            (answer, _) => panic!("{status}: {answer:?}"),
+        }
+        let request = server.join().unwrap();
+        assert!(request.starts_with(b"GET "), "artwork fetch must be a GET");
+    }
 }
 
 #[test]

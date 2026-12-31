@@ -10317,12 +10317,13 @@ pub const VERIFIED: &[Verified] = &[
                fetchers and the readers in GetMetadataProvidersInternal's and \
                GetImageProvidersInternal's order over new LibraryOptions(): the server-wide \
                MetadataOptions order, IHasOrder, registration; fetched_image_types in the image \
-               fetchers' order, the extractors last; the similarity providers \
+               fetchers' order, a plugin's declared types at its place, the extractors last; the \
+               similarity providers \
                remote first, only the local ones ticked) → ferrofin-model configuration.rs \
                default_image_options (TypeOptions.DefaultImageOptions). The image fetchers \
                and image types of a movie, a box set, a music video, an artist and an album \
                compared live on 12.4 with Fanart 15.0.0.0 installed",
-        date: "2026-12-24",
+        date: "2026-12-31",
         divergences: &[
             "TheTVDB (series, seasons and episodes), fanart.tv (movies, box sets, music videos, \
              series, seasons, artists and albums), Open Subtitles, LrcLib Lyrics and Intro \
@@ -10338,9 +10339,10 @@ pub const VERIFIED: &[Verified] = &[
              listed TheMovieDb first, and the season's SupportedImageTypes in that order; \
              Jellyfin registers plugin assemblies first, so with the Fanart plugin it lists \
              Fanart first (seen on 12.4 with Fanart 15). Fix path: gl-2001.",
-            "A WASM plugin's metadata source is listed as an image fetcher of its types too, \
-             and adds nothing to SupportedImageTypes: its interface names no image types. Fix \
-             path: gl-1992.",
+            "A WASM plugin built for plugin interface 0.5.0 cannot name the image types it \
+             supplies, so it is listed as an image fetcher of posters and backdrops even when \
+             it supplies none. One built for 0.6.0 names them and is listed as upstream lists \
+             a plugin.",
             "A disabled plugin's subtitle, media segment and metadata providers are dropped at \
              once, upstream's at the restart. Fix path: gl-729.",
             "HEAD is answered as GET is, where the [HttpGet]-only action answers 405. Fix \

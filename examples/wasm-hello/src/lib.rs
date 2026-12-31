@@ -141,6 +141,9 @@ impl Guest for HelloPlugin {
         Some(ProviderDescriptor {
             name: "HelloDb".to_owned(),
             supported_kinds: vec!["Movie".to_owned()],
+            // What remote_images offers. Without these the plugin would be in
+            // no library's image fetcher list and never asked for an image.
+            image_types: ["Primary", "Logo", "Banner"].map(str::to_owned).to_vec(),
         })
     }
 
@@ -296,20 +299,27 @@ impl Guest for HelloPlugin {
         }
     }
 
-    fn remote_images(item: ItemSummary) -> Result<Vec<ImageCandidate>, String> {
-        // The reference artwork source: one Primary candidate for the demo
-        // title. The HOST downloads the URL (through this plugin's declared
-        // egress) — the guest never touches image bytes.
-        if item.kind == "Movie" && item.name.contains("Bunny") {
-            return Ok(vec![ImageCandidate {
-                kind: "Primary".to_owned(),
-                url: "https://peach.blender.org/wp-content/uploads/bbb-splash.png".to_owned(),
-                width: Some(1920),
-                height: Some(1080),
-                language: None,
-            }]);
+    fn remote_images(request: MetadataRequest) -> Result<Vec<ImageCandidate>, String> {
+        // The reference artwork source for the demo title, the best image of
+        // each type first. The HOST picks by the library's settings and
+        // downloads the URL (through this plugin's declared egress) — the
+        // guest never touches image bytes. A real source would pick by
+        // `request.language` too: a logo has text on it.
+        if request.item.kind != "Movie" || !request.item.name.contains("Bunny") {
+            return Ok(Vec::new());
         }
-        Ok(vec![])
+        let image = |kind: &str, file: &str, width, height| ImageCandidate {
+            kind: kind.to_owned(),
+            url: format!("https://peach.blender.org/wp-content/uploads/{file}"),
+            width: Some(width),
+            height: Some(height),
+            language: None,
+        };
+        Ok(vec![
+            image("Primary", "bbb-splash.png", 1920, 1080),
+            image("Logo", "title_anouncement.jpg", 1920, 960),
+            image("Banner", "title_anouncement.jpg", 1920, 960),
+        ])
     }
 
     /// The same film for the Identify dialog. Picking the result gives the

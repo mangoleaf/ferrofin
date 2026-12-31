@@ -45,11 +45,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
+use tracing::field::display;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 use wasmtime::component::{Component, HasSelf, Linker};
 use wasmtime::{Config as WasmConfig, Engine};
 
+use ferrofin_model::entities::ImageType;
+use ferrofin_model::extensions::order_by_language_descending;
 use ferrofin_providers::destination::PrivateAllowList;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::events::{EventSubscriber, ITEMS_CHANGED, consumer_done};
@@ -370,6 +373,8 @@ pub struct LoadedPlugin {
     pub scan_targets: Vec<String>,
     /// The plugin's named-provider identity, when it is one.
     pub provider_info: Option<bindings::types::ProviderDescriptor>,
+    /// The image types it can supply for the kinds of its provider identity.
+    image_types: Vec<ImageType>,
     /// Whether it answers the Identify dialog (the `identify` world).
     searches: bool,
     /// The `.wasm` file the plugin was loaded from, under whatever name it was
@@ -1339,6 +1344,10 @@ fn load_one(
 
     let runtime = runtime::spawn(spec, store, guest, settings.event_queue_capacity as usize);
 
+    let image_types = provider_info
+        .as_ref()
+        .map_or_default(|info| declared_image_types(&descriptor, &info.image_types));
+
     Ok(LoadedPlugin {
         descriptor,
         abi,
@@ -1348,6 +1357,7 @@ fn load_one(
         web_transforms,
         scan_targets,
         provider_info,
+        image_types,
         searches,
         artifact: path.to_path_buf(),
         state_path,
@@ -1811,6 +1821,92 @@ const MAX_LISTED_IDS: usize = 50;
 /// `remote-search` tells plugins: an administrator picks one by eye.
 const MAX_SEARCH_RESULTS: usize = 50;
 
+/// The most images of one type one `remote-images` answer offers, as the export
+/// tells plugins: the library takes the first that fits.
+const MAX_OFFERED_IMAGES: usize = 50;
+
+/// The image types a provider supplies: upstream's `_singularImages`
+/// (`ItemImageProvider.cs`) and backdrops. A chapter's comes from its video.
+const PROVIDED_IMAGE_TYPES: [ImageType; 10] = [
+    ImageType::Primary,
+    ImageType::Art,
+    ImageType::Backdrop,
+    ImageType::Banner,
+    ImageType::Logo,
+    ImageType::Thumb,
+    ImageType::Disc,
+    ImageType::Box,
+    ImageType::BoxRear,
+    ImageType::Menu,
+];
+
+/// The image types `plugin` declares by `names`, each once and without the
+/// names of no such type.
+fn declared_image_types(plugin: &PluginDescriptor, names: &[String]) -> Vec<ImageType> {
+    let mut types = Vec::new();
+    let mut unknown = names.iter().filter(|name| {
+        let kind = PROVIDED_IMAGE_TYPES
+            .into_iter()
+            .find(|kind| format!("{kind:?}") == **name);
+        types.extend(kind.filter(|kind| !types.contains(kind)));
+        kind.is_none()
+    });
+    let first_unknown = unknown.next();
+    let others = unknown.count();
+    if let Some(name) = first_unknown {
+        warn!(
+            plugin = plugin.name,
+            plugin_id = %plugin.id,
+            name,
+            others,
+            "wasm plugin declares image types no provider supplies; ignoring them"
+        );
+    }
+    types
+}
+
+/// The images a guest offers of the `types` its plugin declares, without those
+/// that cannot be used (see [`answered`]), in the order every provider's are
+/// taken for a library in `language` (upstream's `ProviderManager.GetImages`).
+fn offered_images(
+    offered: Vec<bindings::types::ImageCandidate>,
+    types: &[ImageType],
+    language: &str,
+    may_name_host: impl Fn(&str) -> bool,
+    dropped: impl Fn(&'static str, &str),
+) -> Vec<ferrofin_model::providers::RemoteImageInfo> {
+    let mut images: Vec<ferrofin_model::providers::RemoteImageInfo> = Vec::new();
+    for image in offered {
+        let Some(kind) = types
+            .iter()
+            .copied()
+            .find(|kind| format!("{kind:?}") == image.kind)
+        else {
+            dropped("kind", "an image type the plugin does not declare");
+            continue;
+        };
+        if images.iter().filter(|other| other.type_ == kind).count() >= MAX_OFFERED_IMAGES {
+            dropped("remote-images", "more than 50 images of a type");
+            continue;
+        }
+        let Some(url) = answered_image("url", Some(image.url), &may_name_host, &dropped) else {
+            continue;
+        };
+        images.push(ferrofin_model::providers::RemoteImageInfo {
+            type_: kind,
+            url: Some(url.into()),
+            width: image.width.and_then(|width| i32::try_from(width).ok()),
+            height: image.height.and_then(|height| i32::try_from(height).ok()),
+            language: image.language,
+            ..Default::default()
+        });
+    }
+    order_by_language_descending(&mut images, language, |image| {
+        (image.language.as_deref(), None, None)
+    });
+    images
+}
+
 /// A date of a plugin's answer: a full RFC 3339 time, or a plain `YYYY-MM-DD`,
 /// midnight UTC as every provider's plain date. The year is one a .NET client's
 /// `DateTime` holds.
@@ -1889,7 +1985,12 @@ impl WasmMetadataProvider {
     /// Logs that a value of the guest's answer cannot be used: a warning the
     /// first time for each `field`, then `debug`, as a plugin that gets one
     /// wrong gets it wrong for every item of a scan.
-    fn drop_value(&self, item_id: Uuid, field: &'static str, why: &str) {
+    fn drop_value(
+        &self,
+        item_id: Option<&tracing::field::DisplayValue<Uuid>>,
+        field: &'static str,
+        why: &str,
+    ) {
         let plugin = self.plugin.descriptor.id;
         let name = &self.plugin.descriptor.name;
         let first = self
@@ -1898,9 +1999,9 @@ impl WasmMetadataProvider {
             .expect("dropped fields lock poisoned")
             .insert(field);
         if first {
-            warn!(%plugin, name, %item_id, field, why, "wasm plugin metadata value ignored; further ones for this field are logged at debug");
+            warn!(%plugin, name, item_id, field, why, "part of a wasm plugin's answer cannot be used; more for this field goes to debug");
         } else {
-            debug!(%plugin, name, %item_id, field, why, "wasm plugin metadata value ignored");
+            debug!(%plugin, name, item_id, field, why, "part of a wasm plugin's answer cannot be used");
         }
     }
 }
@@ -1950,16 +2051,17 @@ fn answered(
                     .into_iter()
                     .take(MAX_LISTED_IDS)
                     .collect(),
-                image_url: answered_image(person.image_url, &may_name_host, &dropped)
+                image_url: answered_image("image-url", person.image_url, &may_name_host, &dropped)
                     .map(String::from),
             })
             .collect(),
     }
 }
 
-/// An image address of a plugin's answer: `http` or `https`, on a host
-/// `may_name_host` allows the plugin.
+/// The image address in `field` of a plugin's answer: `http` or `https`, on a
+/// host `may_name_host` allows the plugin.
 fn answered_image(
+    field: &'static str,
     text: Option<String>,
     may_name_host: impl Fn(&str) -> bool,
     dropped: impl Fn(&'static str, &str),
@@ -1969,11 +2071,11 @@ fn answered_image(
         .ok()
         .filter(|url| matches!(url.scheme(), "http" | "https"));
     let Some(url) = url else {
-        dropped("image-url", "not an http or https address");
+        dropped(field, "not an http or https address");
         return None;
     };
     if !url.host_str().is_some_and(may_name_host) {
-        dropped("image-url", "on a host the plugin does not declare");
+        dropped(field, "on a host the plugin does not declare");
         return None;
     }
     Some(url)
@@ -2019,7 +2121,8 @@ fn search_results(
             production_year: result.production_year,
             overview: result.overview,
             premiere_date: answered_day("premiere-date", result.premiere_date, &dropped),
-            image_url: answered_image(result.image_url, &may_name_host, &dropped).map(page_address),
+            image_url: answered_image("image-url", result.image_url, &may_name_host, &dropped)
+                .map(page_address),
             provider_ids: Some(
                 result
                     .provider_ids
@@ -2084,6 +2187,18 @@ fn scan_wire_item(
     }
 }
 
+/// What `metadata-lookup` and `remote-images` are asked about `item`.
+fn metadata_request(
+    item: &ferrofin_traits::providers::DynamicMetadataLookup,
+) -> bindings::types::MetadataRequest {
+    bindings::types::MetadataRequest {
+        item: scan_wire_item(item),
+        language: item.language.to_lowercase(),
+        country: item.country.to_uppercase(),
+        series_provider_ids: item.series_provider_ids.clone(),
+    }
+}
+
 #[async_trait]
 impl ferrofin_traits::providers::DynamicMetadataProvider for WasmMetadataProvider {
     fn name(&self) -> &str {
@@ -2124,87 +2239,92 @@ impl ferrofin_traits::providers::DynamicMetadataProvider for WasmMetadataProvide
         let Some(config) = self.gate().await? else {
             return Ok(None);
         };
-        let request = bindings::types::MetadataRequest {
-            item: scan_wire_item(item),
-            language: item.language.to_lowercase(),
-            country: item.country.to_uppercase(),
-            series_provider_ids: item.series_provider_ids.clone(),
-        };
         let offer = self
             .plugin
             .runtime
-            .metadata_lookup(request, config)
+            .metadata_lookup(metadata_request(item), config)
             .await
             .map_err(ServiceError::backend)?;
         Ok(offer.map(|found| {
             answered(
                 found,
                 |host| self.may_name_host(host),
-                |field, why| self.drop_value(item.item_id, field, why),
+                |field, why| self.drop_value(Some(&display(item.item_id)), field, why),
             )
         }))
+    }
+
+    fn image_types(&self, kind: &str) -> &[ImageType] {
+        let serves = self
+            .plugin
+            .provider_info
+            .as_ref()
+            .is_some_and(|info| info.supported_kinds.iter().any(|k| k == kind));
+        if serves {
+            &self.plugin.image_types
+        } else {
+            &[]
+        }
     }
 
     async fn images(
         &self,
         item: &ferrofin_traits::providers::DynamicMetadataLookup,
-        wanted: &[ferrofin_model::entities::ImageType],
-    ) -> Result<Vec<(ferrofin_model::entities::ImageType, Vec<u8>)>, ServiceError> {
-        if wanted.is_empty() {
-            return Ok(Vec::new());
-        }
+    ) -> Result<Vec<ferrofin_model::providers::RemoteImageInfo>, ServiceError> {
         let Some(config) = self.gate().await? else {
             return Ok(Vec::new());
         };
-        let candidates = self
+        let offered = self
             .plugin
             .runtime
-            .remote_images(scan_wire_item(item), config)
+            .remote_images(metadata_request(item), config)
             .await
             .map_err(ServiceError::backend)?;
+        Ok(offered_images(
+            offered,
+            &self.plugin.image_types,
+            &item.language,
+            |host| self.may_name_host(host),
+            |field, why| self.drop_value(Some(&display(item.item_id)), field, why),
+        ))
+    }
 
-        let mut out = Vec::new();
-        for kind in wanted {
-            // Candidate kinds arrive as strings; parse against the model
-            // enum's serde names so unknown kinds are skipped, not errors.
-            let Some(candidate) = candidates.iter().find(|c| {
-                serde_json::from_value::<ferrofin_model::entities::ImageType>(
-                    serde_json::Value::String(c.kind.clone()),
-                )
-                .is_ok_and(|parsed| parsed == *kind)
-            }) else {
-                continue;
+    async fn download_image(&self, url: &str) -> Result<Option<Vec<u8>>, ServiceError> {
+        let plugin = Arc::clone(&self.plugin);
+        let (cap, timeout) = (self.image_download_cap, self.image_download_timeout);
+        let from = ferrofin_util::source_url::redact_url(url);
+        let url = url.to_owned();
+        tokio::task::spawn_blocking(move || {
+            capabilities::download_image(
+                &plugin.http,
+                &plugin.descriptor.name,
+                plugin.private_http_allowed,
+                &plugin.egress,
+                cap,
+                timeout,
+                &url,
+            )
+        })
+        .await
+        .map_err(|e| ServiceError::backend(format!("image download task failed: {e}")))?
+        .or_else(|error| {
+            let item_id = ferrofin_providers::rate_limit::request_item();
+            let drop = |field, why: &str| {
+                self.drop_value(item_id.as_ref(), field, &format!("{from}: {why}"));
             };
-            let plugin = Arc::clone(&self.plugin);
-            let url = candidate.url.clone();
-            let (cap, timeout) = (self.image_download_cap, self.image_download_timeout);
-            let downloaded = tokio::task::spawn_blocking(move || {
-                capabilities::download_image(
-                    &plugin.http,
-                    &plugin.descriptor.name,
-                    plugin.private_http_allowed,
-                    &plugin.egress,
-                    cap,
-                    timeout,
-                    &url,
-                )
-            })
-            .await
-            .map_err(|e| ServiceError::backend(format!("image download task failed: {e}")))?;
-            match downloaded {
-                Ok(bytes) => out.push((*kind, bytes)),
-                // A refused/failed candidate loses its slot but never the
-                // scan — same rule as every other plugin offer.
-                Err(reason) => warn!(
-                    plugin = %self.plugin.descriptor.id,
-                    item_id = %item.item_id,
-                    kind = ?kind,
-                    reason,
-                    "wasm plugin artwork candidate refused/failed; skipping"
+            match error {
+                capabilities::FetchError::Refused(why) => drop("refused image address", &why),
+                capabilities::FetchError::TooLarge(cap) => drop(
+                    "image size",
+                    &format!("over FERROFIN_WASM_IMAGE_DOWNLOAD_MB ({cap} bytes)"),
                 ),
+                capabilities::FetchError::Failed(why) => {
+                    drop("image download", &why);
+                    return Err(ServiceError::backend(why));
+                }
             }
-        }
-        Ok(out)
+            Ok(None)
+        })
     }
 }
 
@@ -2269,7 +2389,7 @@ impl ferrofin_providers::RemoteSearchProvider for WasmMetadataProvider {
         Ok(search_results(
             found,
             |host| self.may_name_host(host),
-            |field, why| self.drop_value(request.item_id, field, why),
+            |field, why| self.drop_value(Some(&display(request.item_id)), field, why),
         ))
     }
 }
@@ -2843,14 +2963,19 @@ impl WasmMediaAnalysisTask {
 
 impl WasmPluginHost {
     /// The named-provider identities of every loaded plugin that declares
-    /// one, as (name, supported kinds) — surfaced in the dashboard's
-    /// library-options fetcher lists.
+    /// one — surfaced in the dashboard's library-options fetcher lists.
     #[must_use]
-    pub fn provider_names(&self) -> Vec<(String, Vec<String>)> {
+    pub fn provider_names(&self) -> Vec<ferrofin_providers::library_options::PluginFetcher> {
         self.plugins
             .iter()
-            .filter_map(|p| p.provider_info.as_ref())
-            .map(|info| (info.name.clone(), info.supported_kinds.clone()))
+            .filter_map(|p| {
+                let info = p.provider_info.as_ref()?;
+                Some(ferrofin_providers::library_options::PluginFetcher {
+                    name: info.name.clone(),
+                    kinds: info.supported_kinds.clone(),
+                    image_types: p.image_types.clone(),
+                })
+            })
             .collect()
     }
 
@@ -3457,6 +3582,60 @@ mod tests {
         assert_eq!(kept[0].provider_ids.as_ref().unwrap().len(), 50);
         assert_eq!(kept[0].premiere_date, None);
         assert_eq!(dropped, ["name", "premiere-date"]);
+    }
+
+    #[test]
+    fn an_offer_gives_at_most_50_images_of_a_type() {
+        use crate::bindings::types::ImageCandidate;
+        let image = |kind: &str, n: usize| ImageCandidate {
+            kind: kind.to_owned(),
+            url: format!("https://a.example/{n}"),
+            width: Some(u32::MAX),
+            height: None,
+            language: None,
+        };
+        let dropped = std::cell::RefCell::new(Vec::new());
+        let kept = offered_images(
+            (0..51)
+                .map(|n| image("Logo", n))
+                .chain([image("Banner", 51)])
+                .collect(),
+            &[ImageType::Logo, ImageType::Banner],
+            "",
+            |_| true,
+            |field, _| dropped.borrow_mut().push(field),
+        );
+        let addresses: Vec<_> = kept.iter().filter_map(|image| image.url.clone()).collect();
+        let first_50_and_the_banner: Vec<_> = (0..50)
+            .chain([51])
+            .map(|n| format!("https://a.example/{n}"))
+            .collect();
+        assert_eq!(addresses, first_50_and_the_banner);
+        assert_eq!(dropped.into_inner(), ["remote-images"]);
+        assert_eq!(kept[0].width, None, "wider than any image is not known");
+    }
+
+    /// An image in the library's language goes first, then an English one, then
+    /// one without a language; within a language the plugin's order stands.
+    #[test]
+    fn an_offer_goes_by_the_librarys_language() {
+        let offered = [Some("de"), None, Some("en"), Some("fr"), Some("FR")]
+            .into_iter()
+            .enumerate()
+            .map(|(n, language)| crate::bindings::types::ImageCandidate {
+                kind: "Logo".to_owned(),
+                url: format!("https://a.example/{n}"),
+                width: None,
+                height: None,
+                language: language.map(str::to_owned),
+            })
+            .collect();
+        let kept = offered_images(offered, &[ImageType::Logo], "fr", |_| true, |_, _| {});
+        let languages: Vec<_> = kept.iter().map(|image| image.language.as_deref()).collect();
+        assert_eq!(
+            languages,
+            [Some("fr"), Some("FR"), Some("en"), None, Some("de")]
+        );
     }
 
     #[test]
