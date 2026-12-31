@@ -2150,6 +2150,9 @@ fn plugin_collaborators(harness: &Harness) -> ferrofin_wasm::capabilities::Colla
         similar_items: Arc::clone(&state.similar_items),
         sessions: Arc::clone(&state.sessions),
         images: Arc::clone(state.image_processor.as_ref().expect("an image processor")),
+        page_rules: Arc::new(ferrofin_core::page_rules::FerrofinPageRuleStore::new(
+            Arc::clone(&state.plugins),
+        )),
         extractor: Arc::new(ferrofin_mediaencoding::FfmpegMediaExtractor::new(
             "ffmpeg".to_owned(),
         )),

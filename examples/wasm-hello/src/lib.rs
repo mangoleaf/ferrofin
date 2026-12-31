@@ -121,13 +121,19 @@ impl Guest for HelloPlugin {
 
     fn declared_access() -> Vec<String> {
         // All the host lets this plugin do beyond what every plugin may: the
-        // analyze task reads the library and writes a segment, the `/around`
-        // page reads a poster, and the `/people` page lists users and what they
-        // play. The pages need no group for the rest, as they read for whoever
-        // asks.
-        ["library-background", "media-content", "users", "now-playing"]
-            .map(str::to_owned)
-            .to_vec()
+        // analyze task reads the library, writes a segment and puts a link on
+        // item pages, the `/around` page reads a poster, and the `/people` page
+        // lists users and what they play. The pages need no group for the
+        // rest, as they read for whoever asks.
+        [
+            "library-background",
+            "media-content",
+            "users",
+            "now-playing",
+            "page-rules",
+        ]
+        .map(str::to_owned)
+        .to_vec()
     }
 
     fn web_access() -> Vec<WebAccessRule> {
@@ -504,7 +510,17 @@ fn run_greet() -> Result<(), String> {
 /// The E2 capability demo: read the library (query-items), persist a result
 /// (write-media-segments), and report out (http-fetch).
 fn run_analyze() -> Result<(), String> {
-    use ferrofin::plugin::types::{HttpRequest, MediaSegment};
+    use ferrofin::plugin::types::{HttpRequest, ItemLink, MediaSegment};
+
+    // A link on the page of every movie with this plugin's own id. The host
+    // saves it and fills the id in, so once is enough: setting it here again
+    // only replaces it with the same.
+    host::set_item_links(&[ItemLink {
+        name: "HelloDb".to_owned(),
+        item_kinds: vec!["Movie".to_owned()],
+        provider: "HelloDb".to_owned(),
+        template: "https://peach.blender.org/?s={id}".to_owned(),
+    }])?;
 
     let movies = host::query_items(&ItemQuery {
         kinds: vec!["Movie".to_owned()],

@@ -70,7 +70,7 @@ pub enum Group {
     Messages,
     /// Collections the plugin made.
     OwnLists,
-    /// Links and hidden details on item pages. No host function yet.
+    /// Links on item pages.
     PageRules,
     /// Changing the web client's files.
     WebScripts,
@@ -134,6 +134,7 @@ impl Group {
             | "SessionStarted" | "SessionEnded" => Self::NowPlaying,
             "set-user-data" => Self::WatchStateWrite,
             "create-collection" | "update-collection" => Self::OwnLists,
+            "set-item-links" => Self::PageRules,
             "web-transforms" => Self::WebScripts,
             "extract-audio"
             | "extract-frames"

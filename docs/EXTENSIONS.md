@@ -396,8 +396,8 @@ still succeeds, as on Jellyfin: the file is marked in `{config_dir}/plugins/stat
 each start deletes it before loading the directory and does not load it while it cannot.
 
 An uninstall takes effect at once, also while the plugin runs. A guest call in progress goes on,
-but the plugin's own storage takes nothing more from it (`set-state` and `create-collection`
-return an error), and the "Plugin media analysis" task offers the plugin no more than the page
+but the plugin's own storage takes nothing more from it (`set-state`, `create-collection` and
+`set-item-links` return an error), and the "Plugin media analysis" task offers the plugin no more than the page
 of items it is on. The plugin installed again starts clean after the restart. A second server on
 the same data directory (the old one during a rolling update) does not know of the uninstall:
 what its copy of the plugin stores until it stops can stay behind.
@@ -574,7 +574,7 @@ artwork wherever the library's settings enable it.
 | `watch-state-write` | `set-user-data`: marking an item watched, a favorite, or partly watched. |
 | `messages` | Nothing yet. |
 | `own-lists` | `create-collection` and `update-collection`: collections the plugin made. |
-| `page-rules` | Nothing yet. |
+| `page-rules` | `set-item-links`: [links on item pages](#item-links). |
 | `web-scripts` | `web-transforms`: changing the web client for every user. |
 | `media-content` | What is in the media files: `extract-audio`, `extract-frames` and `extract-subtitle-track`; an item's pictures (`item-image`); and adding to an item with `write-lyrics`, `write-subtitles` and `write-media-segments`. |
 
@@ -922,6 +922,27 @@ plugin offers image addresses, never bytes; the server picks and downloads them.
 > Libraries migrated from a real Jellyfin database are unaffected (the names match), as
 > are libraries created after the upgrade.
 
+<a id="item-links"></a>
+**Links on item pages (`set-item-links`, contract 0.6.0)** — a plugin puts links beside those to
+IMDb and TMDB, in every client that shows them. It hands over templates and the server fills them in,
+so no plugin code runs when somebody opens a page.
+
+- A link has a name (at most 40 characters), the item kinds it is for (none = all), the external id
+  it is made of (`Tmdb`, or the plugin's own) and an address with `{id}` where that id goes:
+  `https://example.org/movies/{id}`. Only items that have the id get the link, and only when it is at
+  most 512 bytes. The server percent-encodes it.
+- An address must be `https` on a fixed host, at most 500 bytes, with `{id}` once and not in the host.
+  It takes no user name, only ASCII, and no spaces, quotes, backticks, backslashes, angle brackets or
+  other braces. A name takes no `<`, `>` or `"`, no control characters and none that turn the direction
+  of text, and neither does the name of the external id (at most 40 characters too). An item kind has
+  to be one Ferrofin knows. At most 20 links per plugin. A list with a link that breaks a rule is refused whole, and the
+  links before it stay.
+- Each call replaces the plugin's whole list; an empty one removes it. The links are saved with the
+  plugin's state, so they are back after a restart before the plugin has run. They are the same for every
+  user, and gone at once when the plugin is disabled or uninstalled, or has failed for good.
+- It needs the group `page-rules`. A plugin sets its links in a task, an event or a signed-in
+  person's request, not while it loads.
+
 **Scoped writes (the 0.5 write family)** — all collaborator-armed, denied during load,
 and size-capped:
 
@@ -1020,6 +1041,10 @@ within that it reads the library without a group: for an administrator, all of i
   if the library says so, and its own media segments (`media-content`); its own collections
   (`own-lists`). Without a group: the subtitles and lyrics you or the download tasks take from a
   plugin that is a [source](#media-sources) of them.
+- **Links on item pages** (`page-rules`), seen by every user and named as the plugin likes: one may
+  look like a site you know and lead to another. Whoever follows one tells that site their address, the
+  item's external id and anything else the plugin wrote into the link, such as something it read. Links
+  may lead to any host, whatever egress the plugin declares. They run nothing in the page.
 - **Ways to pass it on.** These need no group. `http-fetch` sends a request on the plugin's behalf (destination
   logged, body bounded), and the server fetches the cast photos and the artwork a plugin names, by
   addresses the plugin chose. The poster of an [Identify](#identify) result and the images it lists in the

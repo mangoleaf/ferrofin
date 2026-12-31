@@ -252,7 +252,9 @@ async fn real_guest_loads_runs_and_reports_rss() {
     let library = Arc::new(OneMovieLibrary {
         seen: std::sync::Mutex::new(None),
     });
+    let page_rules = common::page_rules();
     host.set_runtime_collaborators(Collaborators {
+        page_rules: Arc::clone(&page_rules),
         lyrics: std::sync::Arc::new(common::StubLyrics::default()),
         subtitles: std::sync::Arc::new(common::StubSubtitles::default()),
         collections: std::sync::Arc::new(common::StubCollections::default()),
@@ -300,6 +302,14 @@ async fn real_guest_loads_runs_and_reports_rss() {
         assert_eq!(created[0].0.end_ticks, 30 * 10_000_000);
         assert_eq!(created[0].1, expected_provider);
     }
+    // set-item-links → the link the task put on the pages of movies.
+    let rules = page_rules.in_effect().await.expect("the page rules");
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].item_links.len(), 1);
+    assert_eq!(
+        rules[0].item_links[0].template,
+        "https://peach.blender.org/?s={id}"
+    );
     // http-fetch → the report reached the loopback listener.
     let raw = String::from_utf8_lossy(&report_server.join().unwrap()).into_owned();
     assert!(raw.starts_with("POST /hook"), "report posted: {raw}");

@@ -62,7 +62,7 @@ pub mod xbmc;
 
 pub use books::{BookMetadata, read_book_cover, read_book_metadata};
 pub use error::ProvidersError;
-pub use external_ids::{ExternalIdItem, external_id_infos, external_urls};
+pub use external_ids::{ExternalIdItem, add_plugin_links, external_id_infos, external_urls};
 pub use local_xml::{
     LocalContainerXml, LocalLinkedChild, parse_container_xml, playlist_media_type,
     save_collection_xml, save_playlist_xml,

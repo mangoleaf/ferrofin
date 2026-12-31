@@ -2934,6 +2934,11 @@ pub async fn build_app_state(
     background.push(task_manager.start_scheduler());
 
     // ---- dto (consumes many of the above) ---------------------------------
+    // What plugins put on item pages: the plugin host fills it, the DTO service
+    // reads it.
+    let page_rules: Arc<dyn ferrofin_traits::page_rules::PageRuleStore> = Arc::new(
+        ferrofin_core::page_rules::FerrofinPageRuleStore::new(Arc::clone(&plugins)),
+    );
     let dto_impl = Arc::new(
         FerrofinDtoService::new(
             db.clone(),
@@ -2955,7 +2960,8 @@ pub async fn build_app_state(
         // row is created with (gl-1597).
         .with_by_name_identity(by_name_identity.clone())
         // `GetMappedPath` maps `Path` and the sources through `PathSubstitutions`.
-        .with_configuration(Arc::clone(&config_trait)),
+        .with_configuration(Arc::clone(&config_trait))
+        .with_page_rules(Arc::clone(&page_rules)),
     );
     // `DtoService` finishes a Live TV channel's DTO itself (C#
     // `DtoService.LivetvManager.AddChannelInfo`), so it needs the Live TV
@@ -3314,6 +3320,7 @@ pub async fn build_app_state(
         similar_items: Arc::clone(&similar_items),
         sessions: Arc::clone(&sessions),
         images: Arc::clone(&image_processor),
+        page_rules,
         extractor: Arc::new(ferrofin_mediaencoding::FfmpegMediaExtractor::new(
             ffmpeg.ffmpeg.to_string_lossy().into_owned(),
         )),

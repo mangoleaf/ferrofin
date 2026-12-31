@@ -81,6 +81,7 @@ use ferrofin_traits::library::{
 use ferrofin_traits::options::{
     DtoOptions, InternalItemsQuery, ItemImageInfo, live_tv_image_is_internal,
 };
+use ferrofin_traits::page_rules::{PageRuleStore, PageRules};
 use ferrofin_traits::persistence::{ExtraCounts, ItemCountService, NameItemRow};
 use ferrofin_traits::trickplay::TrickplayManager;
 use ferrofin_util::directory_path::DirectoryPath;
@@ -136,6 +137,9 @@ struct Prefetched {
     /// The configured `PathSubstitutions`, read once per page when the `Path`
     /// or `MediaSources` field is requested.
     path_substitutions: Vec<PathSubstitution>,
+    /// What plugins put on item pages, read once per page when the
+    /// `ExternalUrls` field is requested.
+    page_rules: Vec<Arc<PageRules>>,
     /// Image rows per item id, by type then insertion order (`rowid`).
     images: HashMap<Uuid, Vec<ItemImageInfo>>,
     /// The requesting user's play-state per item id.
@@ -1358,6 +1362,8 @@ pub struct FerrofinDtoService {
     /// is `Clone` and the composition root wires the seam after the clones
     /// exist — every copy must see the value once it lands.
     live_tv: Arc<OnceLock<Arc<dyn ferrofin_traits::stubs::LiveTvManager>>>,
+    /// What plugins put on item pages: their links in the "Links" row.
+    page_rules: Option<Arc<dyn PageRuleStore>>,
     /// The server configuration whose `PathSubstitutions` the `Path` field and
     /// the static media sources go through (`DtoService.GetMappedPath`).
     /// Without it, paths are served as stored.
@@ -1405,8 +1411,17 @@ impl FerrofinDtoService {
             by_name_identity: None,
             musicbrainz_server: ferrofin_providers::musicbrainz::DEFAULT_BASE_URL.to_owned(),
             live_tv: Arc::new(OnceLock::new()),
+            page_rules: None,
             configuration: None,
         }
+    }
+
+    /// Installs what plugins put on item pages. Called once by the composition
+    /// root; without it the links are the built-in ones.
+    #[must_use]
+    pub fn with_page_rules(mut self, page_rules: Arc<dyn PageRuleStore>) -> Self {
+        self.page_rules = Some(page_rules);
+        self
     }
 
     /// Installs the internal metadata directory, the only place a Live TV
@@ -2852,19 +2867,22 @@ impl FerrofinDtoService {
                 .as_deref()
                 .and_then(|id| Uuid::parse_str(id).ok())
                 .and_then(|id| prefetched.series_display_order.get(&id));
-            dto.external_urls = Some(ferrofin_providers::external_urls(
-                &ferrofin_providers::ExternalIdItem {
-                    kind,
-                    provider_ids: prefetched.provider_ids.get(&item_id).unwrap_or(&empty),
-                    index_number: item.index_number.and_then(|n| i32::try_from(n).ok()),
-                    parent_index_number: item
-                        .parent_index_number
-                        .and_then(|n| i32::try_from(n).ok()),
-                    series_provider_ids: series_ids,
-                    series_display_order: display_order.map(String::as_str),
-                    musicbrainz_server: &self.musicbrainz_server,
-                },
-            ));
+            let linked = ferrofin_providers::ExternalIdItem {
+                kind,
+                provider_ids: prefetched.provider_ids.get(&item_id).unwrap_or(&empty),
+                index_number: item.index_number.and_then(|n| i32::try_from(n).ok()),
+                parent_index_number: item.parent_index_number.and_then(|n| i32::try_from(n).ok()),
+                series_provider_ids: series_ids,
+                series_display_order: display_order.map(String::as_str),
+                musicbrainz_server: &self.musicbrainz_server,
+            };
+            let mut external_urls = ferrofin_providers::external_urls(&linked);
+            ferrofin_providers::add_plugin_links(
+                &mut external_urls,
+                &linked,
+                prefetched.page_rules.iter().flat_map(|r| &r.item_links),
+            );
+            dto.external_urls = Some(external_urls);
         }
 
         if options.contains_field(ItemFields::Tags) {
@@ -5406,9 +5424,14 @@ impl FerrofinDtoService {
             }
             _ => Vec::new(),
         };
+        let page_rules = match &self.page_rules {
+            Some(page_rules) if want_external_urls => page_rules.in_effect().await?,
+            _ => Vec::new(),
+        };
         Ok(Prefetched {
             extra_counts,
             path_substitutions,
+            page_rules,
             images,
             user_data,
             media_streams,
@@ -10717,6 +10740,61 @@ mod tests {
 
         assert_eq!(dto.provider_ids.as_ref().unwrap()["Imdb"], "tt1375666");
         assert_eq!(dto.external_urls.as_ref().unwrap().len(), 1);
+    }
+
+    /// The links of plugins are in the page only when it shows links, and only
+    /// on the items with the id.
+    #[tokio::test]
+    async fn plugin_links_are_added_to_the_items_with_the_id() {
+        struct Rules;
+        #[async_trait]
+        impl PageRuleStore for Rules {
+            fn add_plugin(&self, _: Uuid, _: PageRules, _: ferrofin_traits::page_rules::IsRunning) {
+            }
+            fn set_item_links(&self, _: Uuid, _: Vec<ferrofin_traits::page_rules::ItemLink>) {}
+            async fn in_effect(&self) -> Result<Vec<Arc<PageRules>>, ServiceError> {
+                let link = ferrofin_traits::page_rules::ItemLink {
+                    name: "Hello".to_owned(),
+                    item_kinds: vec![BaseItemKind::Movie],
+                    provider: "HelloDb".to_owned(),
+                    template: "https://example.org/{id}".to_owned(),
+                };
+                Ok(vec![Arc::new(PageRules {
+                    item_links: vec![link],
+                })])
+            }
+        }
+        let db = test_db().await;
+        let (with, without) = (Uuid::new_v4(), Uuid::new_v4());
+        for id in [with, without] {
+            seed_named_item(&db, id, BaseItemKind::Movie, "M").await;
+            seed_provider_id(&db, id, "Imdb", "tt1375666").await;
+        }
+        seed_provider_id(&db, with, "HelloDb", "bbb-1").await;
+        let items = [fetch_item(&db, with).await, fetch_item(&db, without).await];
+        let svc = service(db).with_page_rules(Arc::new(Rules));
+        let links = |dto: &BaseItemDto| -> Vec<String> {
+            let urls = dto.external_urls.as_deref().unwrap();
+            urls.iter().filter_map(|url| url.url.clone()).collect()
+        };
+
+        let page = svc
+            .get_base_item_dtos(&items, &DtoOptions::default(), None, None, false)
+            .await
+            .unwrap();
+        let imdb = "https://www.imdb.com/title/tt1375666";
+        assert_eq!(links(&page[0]), ["https://example.org/bbb-1", imdb]);
+        assert_eq!(links(&page[1]), [imdb]);
+
+        let plain = DtoOptions {
+            fields: Vec::new(),
+            ..DtoOptions::default()
+        };
+        let page = svc
+            .get_base_item_dtos(&items, &plain, None, None, false)
+            .await
+            .unwrap();
+        assert!(page[0].external_urls.is_none());
     }
 
     #[tokio::test]

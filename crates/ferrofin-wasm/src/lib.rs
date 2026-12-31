@@ -25,6 +25,7 @@ pub mod access;
 pub mod bindings;
 pub mod capabilities;
 pub mod contract;
+mod item_links;
 mod media_sources;
 mod page_access;
 mod people;
@@ -57,6 +58,7 @@ use ferrofin_model::extensions::order_by_language_descending;
 use ferrofin_providers::destination::PrivateAllowList;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::events::{EventSubscriber, ITEMS_CHANGED, consumer_done};
+use ferrofin_traits::page_rules::PageRules;
 use ferrofin_traits::plugins::{
     PluginConfigPage, PluginDescriptor, PluginManager, PluginOfferedItemStore, RegisteredPlugin,
 };
@@ -784,10 +786,39 @@ impl WasmPluginHost {
     }
 
     /// Arms the `query-items` / `write-media-segments` host functions with
-    /// their backing managers. Called once by the composition root after the
-    /// managers exist; a guest calling these before that (i.e. during its
-    /// own load) gets a clean error, never a hang. A second call is a no-op.
+    /// their backing managers, and hands over the page rules saved for each
+    /// plugin, so they count before the plugin has run. Called once by the
+    /// composition root after the managers exist; a guest calling these before
+    /// that (i.e. during its own load) gets a clean error, never a hang. A
+    /// second call is a no-op.
     pub fn set_runtime_collaborators(&self, collaborators: capabilities::Collaborators) {
+        if self.collaborators.get().is_some() {
+            return;
+        }
+        for plugin in &self.plugins {
+            if !plugin.may_use("set-item-links") {
+                continue;
+            }
+            let rules = PageRules {
+                item_links: item_links::saved_links(
+                    &plugin.descriptor.name,
+                    plugin.descriptor.id,
+                    &plugin.state_path,
+                ),
+            };
+            // Weak: the plugin's thread holds the collaborators, and with them
+            // this store.
+            let running = Arc::downgrade(plugin);
+            collaborators.page_rules.add_plugin(
+                plugin.descriptor.id,
+                rules,
+                Arc::new(move || {
+                    running
+                        .upgrade()
+                        .is_some_and(|plugin| !plugin.runtime.is_dead())
+                }),
+            );
+        }
         let _ = self.collaborators.set(collaborators);
     }
 

@@ -447,6 +447,17 @@ impl host::Host for HostState {
         )
     }
 
+    fn set_item_links(&mut self, links: Vec<types::ItemLink>) -> Result<(), String> {
+        let access = self.access("set-item-links")?;
+        crate::item_links::set_item_links(
+            access.cx,
+            &self.plugin_id,
+            self.state_path.as_deref(),
+            self.state_total_cap,
+            links,
+        )
+    }
+
     fn extract_subtitle_track(
         &mut self,
         item_id: String,

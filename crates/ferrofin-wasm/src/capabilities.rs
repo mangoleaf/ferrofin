@@ -113,6 +113,8 @@ pub struct Collaborators {
     pub similar_items: Arc<dyn ferrofin_traits::library::SimilarItemsManager>,
     /// Who is connected, and what they play.
     pub sessions: Arc<dyn ferrofin_traits::session::SessionManager>,
+    /// What plugins put on item pages, behind `set-item-links`.
+    pub page_rules: Arc<dyn ferrofin_traits::page_rules::PageRuleStore>,
     /// The resizer behind `item-image`.
     pub images: Arc<dyn ferrofin_traits::drawing::ImageProcessor>,
     /// Global analysis-decode budget shared by every plugin (per-plugin
