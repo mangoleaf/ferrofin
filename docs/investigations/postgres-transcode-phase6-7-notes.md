@@ -127,3 +127,22 @@ mapped explicitly (Q-10), not forced into nextest:
 - The requirement traceability files/scripts from the design branch are not in
   this worktree; when they are integrated, mark DT-11 `proof`, DT-12/DT-14
   `gate` and HA-12 `gate` as listed above.
+
+## Review fix: shared-volume startup and cleanup ownership
+
+`build_media_encoding` no longer clears the transcode directory on boot when
+cluster ownership is attached (`cluster_db: Some`). On the shared PostgreSQL /
+RWX deployment the root may hold another pod's live generation, playlist, init
+and segments; boot leaves them untouched. The upstream
+`DeleteEncodedMediaCache` clear stays only for SQLite / single-process mode
+(`cluster_db: None`).
+
+Cleanup ownership on the shared root is the DB fence plus the lease-held
+sweep (`ha_transcodes`): `sweep:transcodes` prunes only sealed old generations
+past the client window, terminal rows past retention, stale `.tmp` files and
+orphan trees without a row; a live row's current generation is never deleted,
+and reap/recovery transactions are row-locked/fenced. Test:
+`build_media_encoding_with_cluster_ownership_keeps_another_pods_generation`
+boots a second server configuration against the same root while pod A owns an
+active generation and asserts its playlist/segments/init stay intact along with
+a foreign temp file pending sweep.

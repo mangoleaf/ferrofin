@@ -368,12 +368,7 @@ impl Bus {
                 "retention_ms must not be negative".to_owned(),
             ));
         }
-        let mut transaction = self
-            .db
-            .writer()
-            .begin_write()
-            .await
-            .map_err(DbError::from)?;
+        let mut transaction = self.db.begin_coordination_write().await?;
         let id = cluster::publish(
             &mut transaction,
             self.max_payload_bytes,
@@ -455,12 +450,7 @@ impl Bus {
     /// # Errors
     /// A database error.
     pub async fn save_cursor(&self, topic: &str, last_seen_id: i64) -> Result<(), Error> {
-        let mut transaction = self
-            .db
-            .writer()
-            .begin_write()
-            .await
-            .map_err(DbError::from)?;
+        let mut transaction = self.db.begin_coordination_write().await?;
         cluster::save_cursor(&mut transaction, &self.instance_id, topic, last_seen_id).await?;
         transaction.commit().await.map_err(DbError::from)?;
         Ok(())
@@ -472,12 +462,7 @@ impl Bus {
     /// # Errors
     /// A database error.
     pub async fn prune(&self) -> Result<u64, Error> {
-        let mut transaction = self
-            .db
-            .writer()
-            .begin_write()
-            .await
-            .map_err(DbError::from)?;
+        let mut transaction = self.db.begin_coordination_write().await?;
         let deleted = cluster::prune(&mut transaction).await?;
         transaction.commit().await.map_err(DbError::from)?;
         Ok(deleted)

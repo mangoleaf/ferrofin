@@ -98,9 +98,9 @@ impl ClaimWorker {
         requested_by: Option<&str>,
         payload: Option<&str>,
     ) -> Result<Option<i64>, ServiceError> {
-        let mut connection = self.connect().await?;
-        cluster_scan_requests::enqueue(
-            &mut connection,
+        let mut transaction = self.begin_coordination().await?;
+        let queued = cluster_scan_requests::enqueue(
+            &mut transaction,
             &ScanRequestRecord {
                 request_key: request_key.to_owned(),
                 target_kind: target_kind.to_owned(),
@@ -112,7 +112,12 @@ impl ClaimWorker {
             },
         )
         .await
-        .map_err(|err| ServiceError::backend(format!("scan queue: {err}")))
+        .map_err(|err| ServiceError::backend(format!("scan queue: {err}")))?;
+        transaction
+            .commit()
+            .await
+            .map_err(|err| ServiceError::backend(format!("scan queue: {err}")))?;
+        Ok(queued)
     }
 
     /// Deletes finished scan rows past their 24 h retention.
@@ -120,10 +125,15 @@ impl ClaimWorker {
     /// # Errors
     /// A database error.
     pub async fn prune_finished_scans(&self) -> Result<u64, ServiceError> {
-        let mut connection = self.connect().await?;
-        cluster_scan_requests::prune_finished(&mut connection)
+        let mut transaction = self.begin_coordination().await?;
+        let pruned = cluster_scan_requests::prune_finished(&mut transaction)
             .await
-            .map_err(|err| ServiceError::backend(format!("scan queue: {err}")))
+            .map_err(|err| ServiceError::backend(format!("scan queue: {err}")))?;
+        transaction
+            .commit()
+            .await
+            .map_err(|err| ServiceError::backend(format!("scan queue: {err}")))?;
+        Ok(pruned)
     }
 
     /// Claims the next pending scan for this pod, bumping its fence and
@@ -132,10 +142,15 @@ impl ClaimWorker {
     /// # Errors
     /// A database error.
     pub async fn claim_scan(&self, ttl_ms: i64) -> Result<Option<ScanRequestRecord>, ServiceError> {
-        let mut connection = self.connect().await?;
-        cluster_scan_requests::claim(&mut connection, &self.owner, ttl_ms)
+        let mut transaction = self.begin_coordination().await?;
+        let claimed = cluster_scan_requests::claim(&mut transaction, &self.owner, ttl_ms)
             .await
-            .map_err(|err| ServiceError::backend(format!("scan queue: {err}")))
+            .map_err(|err| ServiceError::backend(format!("scan queue: {err}")))?;
+        transaction
+            .commit()
+            .await
+            .map_err(|err| ServiceError::backend(format!("scan queue: {err}")))?;
+        Ok(claimed)
     }
 
     /// Claims one specific pending scan for this pod, bumping its fence and
@@ -148,10 +163,15 @@ impl ClaimWorker {
         id: i64,
         ttl_ms: i64,
     ) -> Result<Option<ScanRequestRecord>, ServiceError> {
-        let mut connection = self.connect().await?;
-        cluster_scan_requests::claim_by_id(&mut connection, id, &self.owner, ttl_ms)
+        let mut transaction = self.begin_coordination().await?;
+        let claimed = cluster_scan_requests::claim_by_id(&mut transaction, id, &self.owner, ttl_ms)
             .await
-            .map_err(|err| ServiceError::backend(format!("scan queue: {err}")))
+            .map_err(|err| ServiceError::backend(format!("scan queue: {err}")))?;
+        transaction
+            .commit()
+            .await
+            .map_err(|err| ServiceError::backend(format!("scan queue: {err}")))?;
+        Ok(claimed)
     }
 
     /// The active (pending or running) row for `request_key`, if any.
@@ -162,7 +182,7 @@ impl ClaimWorker {
         &self,
         request_key: &str,
     ) -> Result<Option<ScanRequestRecord>, ServiceError> {
-        let mut connection = self.connect().await?;
+        let mut connection = self.read_connection().await?;
         cluster_scan_requests::active(&mut connection, request_key)
             .await
             .map_err(|err| ServiceError::backend(format!("scan queue: {err}")))
@@ -176,7 +196,7 @@ impl ClaimWorker {
         &self,
         request_key: &str,
     ) -> Result<Option<ScanRequestRecord>, ServiceError> {
-        let mut connection = self.connect().await?;
+        let mut connection = self.read_connection().await?;
         cluster_scan_requests::latest_for_key(&mut connection, request_key)
             .await
             .map_err(|err| ServiceError::backend(format!("scan queue: {err}")))
@@ -191,16 +211,21 @@ impl ClaimWorker {
         claim: &ScanRequestRecord,
         ttl_ms: i64,
     ) -> Result<bool, ServiceError> {
-        let mut connection = self.connect().await?;
-        cluster_scan_requests::heartbeat(
-            &mut connection,
+        let mut transaction = self.begin_coordination().await?;
+        let renewed = cluster_scan_requests::heartbeat(
+            &mut transaction,
             claim.id,
             &self.owner,
             claim.fencing_token,
             ttl_ms,
         )
         .await
-        .map_err(|err| ServiceError::backend(format!("scan queue: {err}")))
+        .map_err(|err| ServiceError::backend(format!("scan queue: {err}")))?;
+        transaction
+            .commit()
+            .await
+            .map_err(|err| ServiceError::backend(format!("scan queue: {err}")))?;
+        Ok(renewed)
     }
 
     /// Ends a claimed scan; `false` means the claim was lost and the outcome
@@ -214,9 +239,9 @@ impl ClaimWorker {
         status: &str,
         result: Option<&str>,
     ) -> Result<bool, ServiceError> {
-        let mut connection = self.connect().await?;
-        cluster_scan_requests::finish(
-            &mut connection,
+        let mut transaction = self.begin_coordination().await?;
+        let finished = cluster_scan_requests::finish(
+            &mut transaction,
             claim.id,
             &self.owner,
             claim.fencing_token,
@@ -224,7 +249,12 @@ impl ClaimWorker {
             result,
         )
         .await
-        .map_err(|err| ServiceError::backend(format!("scan queue: {err}")))
+        .map_err(|err| ServiceError::backend(format!("scan queue: {err}")))?;
+        transaction
+            .commit()
+            .await
+            .map_err(|err| ServiceError::backend(format!("scan queue: {err}")))?;
+        Ok(finished)
     }
 
     /// Returns a crashed worker's running scans to pending.
@@ -232,10 +262,15 @@ impl ClaimWorker {
     /// # Errors
     /// A database error.
     pub async fn reset_expired_scans(&self) -> Result<u64, ServiceError> {
-        let mut connection = self.connect().await?;
-        cluster_scan_requests::reset_expired(&mut connection)
+        let mut transaction = self.begin_coordination().await?;
+        let reset = cluster_scan_requests::reset_expired(&mut transaction)
             .await
-            .map_err(|err| ServiceError::backend(format!("scan queue: {err}")))
+            .map_err(|err| ServiceError::backend(format!("scan queue: {err}")))?;
+        transaction
+            .commit()
+            .await
+            .map_err(|err| ServiceError::backend(format!("scan queue: {err}")))?;
+        Ok(reset)
     }
 
     /// Claims a recording for this pod, or `None` while a live owner holds it.
@@ -248,9 +283,9 @@ impl ClaimWorker {
         channel_id: Option<&str>,
         ttl_ms: i64,
     ) -> Result<Option<i64>, ServiceError> {
-        let mut connection = self.connect().await?;
-        cluster_livetv::claim_recording(
-            &mut connection,
+        let mut transaction = self.begin_coordination().await?;
+        let claimed = cluster_livetv::claim_recording(
+            &mut transaction,
             recording_id,
             &self.owner,
             channel_id,
@@ -258,7 +293,12 @@ impl ClaimWorker {
             ttl_ms,
         )
         .await
-        .map_err(|err| ServiceError::backend(format!("live tv ownership: {err}")))
+        .map_err(|err| ServiceError::backend(format!("live tv ownership: {err}")))?;
+        transaction
+            .commit()
+            .await
+            .map_err(|err| ServiceError::backend(format!("live tv ownership: {err}")))?;
+        Ok(claimed)
     }
 
     /// Claims a tuner for `recording_id`, or `None` while a live lease (or the
@@ -272,22 +312,37 @@ impl ClaimWorker {
         recording_id: &str,
         ttl_ms: i64,
     ) -> Result<Option<i64>, ServiceError> {
-        let mut connection = self.connect().await?;
-        cluster_livetv::claim_tuner(
-            &mut connection,
+        let mut transaction = self.begin_coordination().await?;
+        let claimed = cluster_livetv::claim_tuner(
+            &mut transaction,
             tuner_key,
             recording_id,
             &self.owner,
             ttl_ms,
         )
         .await
-        .map_err(|err| ServiceError::backend(format!("live tv ownership: {err}")))
+        .map_err(|err| ServiceError::backend(format!("live tv ownership: {err}")))?;
+        transaction
+            .commit()
+            .await
+            .map_err(|err| ServiceError::backend(format!("live tv ownership: {err}")))?;
+        Ok(claimed)
     }
 
-    /// A connection to the shared database.
-    async fn connect(&self) -> Result<Conn<'static>, ServiceError> {
+    /// A row-locked transaction on the dedicated coordination pool: claim
+    /// heartbeats and ownership writes never wait for the database-wide writer
+    /// lock, so a long scan batch cannot block them past their claim TTL.
+    async fn begin_coordination(&self) -> Result<ferrofin_db::sql::Tx<'static>, ServiceError> {
         self.db
-            .writer()
+            .begin_coordination_write()
+            .await
+            .map_err(|err| ServiceError::backend(format!("claim database: {err}")))
+    }
+
+    /// A reader connection, for queries that only read claims.
+    async fn read_connection(&self) -> Result<Conn<'static>, ServiceError> {
+        self.db
+            .pool()
             .acquire()
             .await
             .map_err(|err| ServiceError::backend(format!("claim database: {err}")))
@@ -312,9 +367,9 @@ impl RecordingOwnership for ClaimWorker {
         state: &str,
         ttl_ms: i64,
     ) -> Result<bool, ServiceError> {
-        let mut connection = self.connect().await?;
-        cluster_livetv::heartbeat_recording(
-            &mut connection,
+        let mut transaction = self.begin_coordination().await?;
+        let renewed = cluster_livetv::heartbeat_recording(
+            &mut transaction,
             recording_id,
             &self.owner,
             token,
@@ -322,7 +377,12 @@ impl RecordingOwnership for ClaimWorker {
             ttl_ms,
         )
         .await
-        .map_err(|err| ServiceError::backend(format!("live tv ownership: {err}")))
+        .map_err(|err| ServiceError::backend(format!("live tv ownership: {err}")))?;
+        transaction
+            .commit()
+            .await
+            .map_err(|err| ServiceError::backend(format!("live tv ownership: {err}")))?;
+        Ok(renewed)
     }
 
     async fn release_recording(
@@ -330,10 +390,16 @@ impl RecordingOwnership for ClaimWorker {
         recording_id: &str,
         token: i64,
     ) -> Result<bool, ServiceError> {
-        let mut connection = self.connect().await?;
-        cluster_livetv::release_recording(&mut connection, recording_id, &self.owner, token)
+        let mut transaction = self.begin_coordination().await?;
+        let released =
+            cluster_livetv::release_recording(&mut transaction, recording_id, &self.owner, token)
+                .await
+                .map_err(|err| ServiceError::backend(format!("live tv ownership: {err}")))?;
+        transaction
+            .commit()
             .await
-            .map_err(|err| ServiceError::backend(format!("live tv ownership: {err}")))
+            .map_err(|err| ServiceError::backend(format!("live tv ownership: {err}")))?;
+        Ok(released)
     }
 
     async fn claim_tuner(
@@ -352,9 +418,9 @@ impl RecordingOwnership for ClaimWorker {
         token: i64,
         ttl_ms: i64,
     ) -> Result<bool, ServiceError> {
-        let mut connection = self.connect().await?;
-        cluster_livetv::heartbeat_tuner(
-            &mut connection,
+        let mut transaction = self.begin_coordination().await?;
+        let renewed = cluster_livetv::heartbeat_tuner(
+            &mut transaction,
             tuner_key,
             recording_id,
             &self.owner,
@@ -362,14 +428,25 @@ impl RecordingOwnership for ClaimWorker {
             ttl_ms,
         )
         .await
-        .map_err(|err| ServiceError::backend(format!("live tv ownership: {err}")))
+        .map_err(|err| ServiceError::backend(format!("live tv ownership: {err}")))?;
+        transaction
+            .commit()
+            .await
+            .map_err(|err| ServiceError::backend(format!("live tv ownership: {err}")))?;
+        Ok(renewed)
     }
 
     async fn release_tuner(&self, tuner_key: &str, token: i64) -> Result<bool, ServiceError> {
-        let mut connection = self.connect().await?;
-        cluster_livetv::release_tuner(&mut connection, tuner_key, &self.owner, token)
+        let mut transaction = self.begin_coordination().await?;
+        let released =
+            cluster_livetv::release_tuner(&mut transaction, tuner_key, &self.owner, token)
+                .await
+                .map_err(|err| ServiceError::backend(format!("live tv ownership: {err}")))?;
+        transaction
+            .commit()
             .await
-            .map_err(|err| ServiceError::backend(format!("live tv ownership: {err}")))
+            .map_err(|err| ServiceError::backend(format!("live tv ownership: {err}")))?;
+        Ok(released)
     }
     async fn lock_recording(
         &self,

@@ -443,15 +443,27 @@ pub fn build_media_encoding(
     };
     // `TranscodeManager`'s constructor clears the transcode cache before any
     // job can start (`DeleteEncodedMediaCache`, `TranscodeManager.cs:94`).
-    let cleared = ferrofin_core::scheduled_tasks::maintenance::delete_encoded_media_cache(&*paths);
-    if cleared > 0 {
-        tracing::info!(deleted = cleared, "cleared the transcode cache");
-    }
+    // That is the single-process behaviour only: on shared PostgreSQL / cluster
+    // ownership the transcode root is an RWX volume another pod's live
+    // generation may be writing to. Its cleanup is the DB-fenced, lease-held
+    // sweep (`ha_transcodes`), which prunes only owned/sealed/terminal/tmp/
+    // orphan entries.
     let sweep_config = Arc::clone(&config);
     let mut manager = TranscodeManagerImpl::new(reporter)
         .with_encoding_configuration(config)
         .with_transcode_limits(extras.transcode_limits);
     let sweep_db = extras.cluster_db.clone();
+    if extras.cluster_db.is_some() {
+        tracing::info!(
+            "shared transcode volume: keeping existing generations; the fenced sweep prunes them"
+        );
+    } else {
+        let cleared =
+            ferrofin_core::scheduled_tasks::maintenance::delete_encoded_media_cache(&*paths);
+        if cleared > 0 {
+            tracing::info!(deleted = cleared, "cleared the transcode cache");
+        }
+    }
     if let Some(db) = extras.cluster_db {
         manager = manager.with_transcode_ownership(Arc::new(
             ferrofin_mediaencoding::transcoding::ownership::TranscodeOwnership::new(
@@ -1527,6 +1539,105 @@ mod tests {
         assert!(!job.join("0123abcd0.mp4").exists());
         assert!(!tmp.path().join("cache/transcodes/0123abcd.m3u8").exists());
         assert!(job.is_dir(), "directories stay");
+    }
+
+    /// On shared PostgreSQL/cluster ownership a second server's boot must not
+    /// clear the shared transcode root: another pod's active generation
+    /// (playlist + segments) stays where its ownership row points, and only
+    /// the lease-held fenced sweep may prune it.
+    #[tokio::test]
+    async fn build_media_encoding_with_cluster_ownership_keeps_another_pods_generation() {
+        use ferrofin_mediaencoding::transcoding::ownership::{
+            ClaimOutcome, TranscodeOwnership, job_for_output,
+        };
+
+        let db = ferrofin_db::test_support::test_db().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (config, paths) = config_and_paths_in(tmp.path());
+        let output_path = std::path::PathBuf::from(paths.transcode_path()).join("shared-out.m3u8");
+        let job = job_for_output(
+            &output_path,
+            Some("sess-1"),
+            Some("dev-1"),
+            Some("user-1"),
+            None,
+        )
+        .expect("job");
+        let ownership = TranscodeOwnership::new(db.clone(), "pod-a");
+        let owned = match ownership.claim(&job).await.expect("claim by pod A") {
+            ClaimOutcome::Acquired(owned) => owned,
+            other => panic!("pod A should acquire the fresh row: {other:?}"),
+        };
+        let generation = owned.generation();
+        let staging = std::path::PathBuf::from(&generation.staging_dir);
+        std::fs::create_dir_all(&staging).unwrap();
+        let playlist = std::path::PathBuf::from(&generation.playlist_path);
+        let segment = staging.join("shared-out0.ts");
+        std::fs::write(&playlist, b"#EXTM3U\n#EXT-X-TARGETDURATION:6\n").unwrap();
+        std::fs::write(&segment, b"segment-bytes").unwrap();
+        let init = staging.join("shared-out-1.ts");
+        std::fs::write(&init, b"init-bytes").unwrap();
+        // A foreign temp file in the shared root is also left for the sweep:
+        // boot has no ownership over it and must not delete across pods.
+        let stale = std::path::PathBuf::from(paths.transcode_path()).join("other-pod.tmp");
+        std::fs::write(&stale, b"x").unwrap();
+
+        // Boot a second server (pod B) against the same shared transcode root
+        // and the cluster database: it must leave pod A's generation intact.
+        let ffmpeg = FfmpegPaths {
+            encoder_app_path_display: None,
+            ffmpeg: "ffmpeg".into(),
+            ffprobe: "ffprobe".into(),
+            capabilities: ferrofin_mediaencoding::FfmpegCapabilities::default(),
+            chromaprint_muxer: false,
+        };
+        let _ = build_media_encoding(
+            Arc::new(FakeSources {
+                sources: Vec::new(),
+                ..FakeSources::default()
+            }),
+            Arc::new(RecordingEncoder),
+            config,
+            paths,
+            Arc::new(FakePathManager {
+                root: tmp.path().join("att").to_string_lossy().into_owned(),
+            }),
+            &ffmpeg,
+            MediaEncodingExtras {
+                library: None,
+                virtual_folders: None,
+                trickplay: None,
+                sessions: None,
+                keyframes: None,
+                transcode_limits: TranscodeLimits::default(),
+                input_analysis: InputAnalysis::default(),
+                vaapi_prober: None,
+                cluster_db: Some(db.clone()),
+            },
+        );
+        assert!(playlist.is_file(), "pod A's live playlist is untouched");
+        assert_eq!(
+            std::fs::read(&segment).unwrap(),
+            b"segment-bytes",
+            "pod A's live segments are untouched"
+        );
+        assert_eq!(std::fs::read(&init).unwrap(), b"init-bytes");
+        assert!(
+            stale.is_file(),
+            "another pod's temp entry is left to the sweep"
+        );
+
+        // The ownership row still names pod A's generation and fence.
+        let current = ownership
+            .current("shared-out")
+            .await
+            .unwrap()
+            .expect("row still present");
+        assert_eq!(current.fence, generation.fence);
+        assert_eq!(current.staging_dir, generation.staging_dir);
+        assert_eq!(current.playlist_path, generation.playlist_path);
+        assert_eq!(current.owner_instance_id.as_deref(), Some("pod-a"));
+        owned.finish_and_release("finished", None).await;
     }
 
     /// Records what job teardown asked the session layer to release.

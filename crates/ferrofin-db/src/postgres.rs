@@ -91,6 +91,13 @@ pub struct PostgresSettings {
 /// database-wide writer connection.
 const CONFIG_POOL_CONNECTIONS: u32 = 4;
 
+/// How many connections the dedicated coordination pool holds: lease and
+/// transcode ownership heartbeats, claims and fenced writes run in
+/// `READ COMMITTED` row-locked transactions on it, so a long writer
+/// transaction (a scan batch, a migration, an admin write) that holds the
+/// database-wide writer lock cannot block them past their TTL.
+const COORDINATION_POOL_CONNECTIONS: u32 = 8;
+
 /// The connection pools of a PostgreSQL database.
 #[derive(Debug, Clone)]
 pub struct PostgresPools {
@@ -102,6 +109,10 @@ pub struct PostgresPools {
     /// The dedicated pool of the per-key configuration write, serialised by its
     /// row lock rather than the database-wide writer lock.
     pub config: PgPool,
+    /// The dedicated pool of the HA coordination hot paths: leases, claims,
+    /// ownership and presence heartbeats, serialised by row locks and fences
+    /// instead of the database-wide writer lock.
+    pub coord: PgPool,
 }
 
 /// The `[database]` setting `field` by its key and its variable.
@@ -151,6 +162,15 @@ impl PostgresPools {
             .map_err(connect_error)?;
         let config = pool_options()
             .max_connections(CONFIG_POOL_CONNECTIONS)
+            .connect_with(
+                options
+                    .clone()
+                    .options([("lock_timeout", WRITER_LOCK_TIMEOUT)]),
+            )
+            .await
+            .map_err(connect_error)?;
+        let coord = pool_options()
+            .max_connections(COORDINATION_POOL_CONNECTIONS)
             .connect_with(options.options([("lock_timeout", WRITER_LOCK_TIMEOUT)]))
             .await
             .map_err(connect_error)?;
@@ -158,11 +178,13 @@ impl PostgresPools {
             read,
             write,
             config,
+            coord,
         })
     }
 
     /// Closes every pool, waiting for checked-out connections to be returned.
     pub async fn close(&self) {
+        self.coord.close().await;
         self.config.close().await;
         self.write.close().await;
         self.read.close().await;

@@ -310,7 +310,7 @@ async fn reap_terminal(
     let original = root.join(&expected.output_id);
     let quarantine = quarantine_path(root, &expected.output_id);
     let renamed = {
-        let mut transaction = db.writer().begin_write().await.ok()?;
+        let mut transaction = db.begin_coordination_write().await.ok()?;
         cluster_transcodes::lock_output(&mut transaction, &expected.output_id)
             .await
             .ok()?;
@@ -363,29 +363,33 @@ async fn reap_terminal(
     let (renamed, generations) = renamed;
     if renamed && let Err(error) = std::fs::remove_dir_all(&quarantine) {
         tracing::warn!(path = %quarantine.display(), %error, "could not remove a quarantined expired transcode generation; restoring");
-        if std::fs::rename(&quarantine, &original).is_ok() {
-            let mut short = db.writer().acquire().await.ok()?;
+        if std::fs::rename(&quarantine, &original).is_ok()
+            && let Ok(mut transaction) = db.begin_coordination_write().await
+        {
+            let _ = cluster_transcodes::lock_output(&mut transaction, &expected.output_id).await;
             let _ = cluster_transcodes::restore_reaped(
-                &mut short,
+                &mut transaction,
                 &expected.output_id,
                 expected.fencing_token,
                 expected.attempt,
                 &expected.state,
             )
             .await;
+            let _ = transaction.commit().await;
         }
         return None;
     }
-    let mut short = db.writer().acquire().await.ok()?;
-    if let Some(lease) = lease
-        && !lease_still_owned_conn(lease, &mut short).await
-    {
+    let mut transaction = db.begin_coordination_write().await.ok()?;
+    cluster_transcodes::lock_output(&mut transaction, &expected.output_id)
+        .await
+        .ok()?;
+    if !lease_still_owned(lease, &mut transaction).await {
         // The tree is already quarantined away; restoring under a lost lease
         // would let a new sweep race us. Leave the row reaping for recovery.
         return None;
     }
-    match cluster_transcodes::finish_reap(
-        &mut short,
+    let finished = match cluster_transcodes::finish_reap(
+        &mut transaction,
         &expected.output_id,
         expected.fencing_token,
         expected.attempt,
@@ -393,10 +397,15 @@ async fn reap_terminal(
     .await
     {
         Ok(true) => {
-            let _ = cluster_transcodes::clear_activity(&mut short, &expected.output_id).await;
-            Some(generations)
+            let _ = cluster_transcodes::clear_activity(&mut transaction, &expected.output_id).await;
+            true
         }
-        _ => None,
+        _ => false,
+    };
+    if finished && transaction.commit().await.is_ok() {
+        Some(generations)
+    } else {
+        None
     }
 }
 
@@ -412,17 +421,19 @@ async fn recover_reaping(
     if lease_lost(lease) {
         return;
     }
-    let Ok(mut connection) = db.writer().acquire().await else {
+    let Ok(mut transaction) = db.begin_coordination_write().await else {
         return;
     };
-    if let Some(lease) = lease
-        && !lease_still_owned_conn(lease, &mut connection).await
+    if cluster_transcodes::lock_output(&mut transaction, &row.output_id)
+        .await
+        .is_err()
+        || !lease_still_owned(lease, &mut transaction).await
     {
         return;
     }
     if root.join(&row.output_id).exists() {
         let _ = cluster_transcodes::restore_reaped(
-            &mut connection,
+            &mut transaction,
             &row.output_id,
             row.fencing_token,
             row.attempt,
@@ -430,25 +441,16 @@ async fn recover_reaping(
         )
         .await;
     } else if let Ok(true) = cluster_transcodes::finish_reap(
-        &mut connection,
+        &mut transaction,
         &row.output_id,
         row.fencing_token,
         row.attempt,
     )
     .await
     {
-        let _ = cluster_transcodes::clear_activity(&mut connection, &row.output_id).await;
+        let _ = cluster_transcodes::clear_activity(&mut transaction, &row.output_id).await;
     }
-}
-
-async fn lease_still_owned_conn(
-    lease: &HeldLease,
-    connection: &mut ferrofin_db::sql::Conn<'_>,
-) -> bool {
-    if lease.lost() {
-        return false;
-    }
-    lease.still_owned(connection).await.unwrap_or(false)
+    let _ = transaction.commit().await;
 }
 
 /// Reaps an output directory no row names. The absence check and the rename
@@ -464,7 +466,7 @@ async fn reap_orphan_output(
     let original = root.join(output_id);
     let quarantine = quarantine_path(root, output_id);
     let generations = {
-        let mut transaction = db.writer().begin_write().await.ok()?;
+        let mut transaction = db.begin_coordination_write().await.ok()?;
         cluster_transcodes::lock_output(&mut transaction, output_id)
             .await
             .ok()?;
@@ -509,20 +511,22 @@ async fn prune_activity(
     if lease_lost(lease) {
         return 0;
     }
-    let Ok(mut connection) = db.writer().acquire().await else {
+    let Ok(mut transaction) = db.begin_coordination_write().await else {
         return 0;
     };
-    if let Some(lease) = lease
-        && !lease_still_owned_conn(lease, &mut connection).await
-    {
+    if !lease_still_owned(lease, &mut transaction).await {
         return 0;
     }
-    cluster_transcodes::prune_activity(
-        &mut connection,
+    let pruned = cluster_transcodes::prune_activity(
+        &mut transaction,
         ACTIVITY_RETENTION_MS.max(retention.terminal_ms),
     )
     .await
-    .unwrap_or(0)
+    .unwrap_or(0);
+    if transaction.commit().await.is_err() {
+        return 0;
+    }
+    pruned
 }
 
 /// The fence a row's current generation directory names, if any.

@@ -117,6 +117,10 @@ pub struct Database {
     /// Per-key configuration writes, on their own pool so one held key never
     /// occupies the single writer connection. On SQLite it is the writer pool.
     config: Pool,
+    /// HA lease/ownership/presence heartbeats and fenced writes, on their own
+    /// pool so a long writer transaction cannot block them past their lease
+    /// TTL. On SQLite it is the writer pool, which already serialises writes.
+    coord: Pool,
     pub(crate) backend: BackendParts,
     /// One snapshot or one vacuum-and-checkpoint pass at a time
     /// ([`Database::try_maintenance_turn`]), shared by every clone.
@@ -136,7 +140,7 @@ pub struct Database {
 pub(crate) enum BackendParts {
     /// SQLite's.
     Sqlite(SqliteParts),
-    /// PostgreSQL has nothing besides its two pools.
+    /// PostgreSQL has nothing besides its pools.
     Postgres,
 }
 
@@ -417,6 +421,7 @@ impl Database {
             pool: Pool::Postgres(pools.read),
             writer: Pool::PostgresWriter(pools.write),
             config: Pool::Postgres(pools.config),
+            coord: Pool::Postgres(pools.coord),
             backend: BackendParts::Postgres,
             maintenance: Arc::default(),
             rows: Arc::new(crate::row_cache::RowCache::new()),
@@ -483,6 +488,7 @@ impl Database {
             pool: Pool::Sqlite(pool.clone()),
             writer: Pool::Sqlite(pool.clone()),
             config: Pool::Sqlite(pool.clone()),
+            coord: Pool::Sqlite(pool.clone()),
             backend: BackendParts::Sqlite(SqliteParts {
                 snapshotter: pool.clone(),
                 checkpointer: pool,
@@ -560,6 +566,7 @@ impl Database {
         Ok(Self {
             pool: Pool::Sqlite(pool),
             config: Pool::Sqlite(writer.clone()),
+            coord: Pool::Sqlite(writer.clone()),
             writer: Pool::Sqlite(writer),
             backend: BackendParts::Sqlite(SqliteParts {
                 snapshotter,
@@ -1465,6 +1472,24 @@ impl Database {
         Ok(self.writer().begin_row_locked().await?)
     }
 
+    /// Begins a `READ COMMITTED` write transaction on the dedicated
+    /// coordination pool, serialised by the row locks and fences its statements
+    /// take rather than the database-wide writer lock.
+    ///
+    /// The lease, claim, transcode-ownership and presence hot paths use this so
+    /// a long writer transaction (a scan batch, a migration, an admin write)
+    /// holding the single writer connection or the database-wide advisory lock
+    /// cannot block a heartbeat past its TTL. On SQLite it is
+    /// [`Pool::begin_write`], which already serialises every write on the one
+    /// writer connection.
+    ///
+    /// # Errors
+    /// Returns [`DbError::Sqlx`] when no connection can be had or the
+    /// transaction cannot begin.
+    pub async fn begin_coordination_write(&self) -> Result<sql::Tx<'static>> {
+        Ok(self.coord.begin_row_locked().await?)
+    }
+
     /// Begins a read that never sees a number before the rows of the transaction
     /// that took it: for what the database counts itself (`sqlite_sequence`, a
     /// sequence).
@@ -1520,6 +1545,7 @@ impl Database {
         self.writer.close().await;
         if matches!(&self.backend, BackendParts::Postgres) {
             self.config.close().await;
+            self.coord.close().await;
         }
         if let BackendParts::Sqlite(sqlite) = &self.backend {
             sqlite.snapshotter.close().await;

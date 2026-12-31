@@ -840,6 +840,35 @@ new owner starts ffmpeg at that offset. `CompletedSegment` stays -1;
 `HandoffSegment` is unused. This is documented so nobody builds segment
 failover for a single growing file.
 
+### 8.7 Shared-volume startup semantics and cleanup ownership
+
+With cluster ownership (PostgreSQL) the transcode root is a shared ReadWriteMany
+volume: several pods read and write it at once. A server must therefore **not**
+clear the directory on boot. The old upstream `DeleteEncodedMediaCache` call in
+`TranscodeManager`'s constructor is kept only for SQLite / single-process mode
+(`cluster_db: None`), where this process is the sole writer and stale crash
+files are unowned. When `cluster_db` is present, `build_media_encoding` skips
+the boot clear and logs that existing generations are left to the sweep.
+
+Cleanup ownership on the share belongs to the database fence and the
+lease-held sweep (`ha_transcodes`, section 8.5):
+
+- the booting pod does not touch another pod's active generation directory,
+  playlist, init or segments;
+- `sweep:transcodes` is a database lease; only its holder prunes, and only
+  entries the rows fence off - sealed old generations past the client window,
+  terminal rows past retention, stale `.tmp` files, or orphan directories with
+  no row (quarantined and renamed under the per-output lock);
+- a live row's current generation (`fence == row.FencingToken`) is never
+  deleted, and every reap/recovery transaction is row-locked/fenced against
+  concurrent acquire.
+
+The unit test
+`build_media_encoding_with_cluster_ownership_keeps_another_pods_generation`
+boots a second server configuration against the same shared root while pod A
+owns an active generation and asserts the playlist, segment, init and foreign
+temp file are all untouched, with the ownership row still naming pod A.
+
 ## 9. Shutdown and handoff
 
 ### 9.1 The drain sequence

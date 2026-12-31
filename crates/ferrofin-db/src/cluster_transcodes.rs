@@ -980,6 +980,35 @@ pub async fn by_id(conn: &mut Conn<'_>, output_id: &str) -> Result<Option<Transc
         .map_err(DbError::from)
 }
 
+/// The job row, if any, locked for the rest of the transaction on PostgreSQL
+/// (`SELECT ... FOR UPDATE`), so a concurrent heartbeat or reclaim waits for
+/// the drain's handoff to commit; on SQLite the writer transaction already
+/// serialises every write.
+///
+/// # Errors
+/// A database error.
+pub async fn by_id_for_update(
+    conn: &mut Conn<'_>,
+    output_id: &str,
+) -> Result<Option<TranscodeJob>> {
+    const SQLITE: &str = concat!(
+        r#"SELECT "#,
+        columns!(),
+        r#" FROM "FerrofinTranscodeJobs" WHERE "OutputId" = ?1"#
+    );
+    const POSTGRES: &str = concat!(
+        r#"SELECT "#,
+        columns!(),
+        r#" FROM "FerrofinTranscodeJobs" WHERE "OutputId" = $1 FOR UPDATE"#
+    );
+    sql::query_as::<TranscodeJob>(SQLITE)
+        .on_postgres(POSTGRES)
+        .bind(output_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(DbError::from)
+}
+
 /// One owner's active transcode load: rows in `starting`, `running` or
 /// `handoff` with an unexpired lease that re-encode (hold a slot).
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]

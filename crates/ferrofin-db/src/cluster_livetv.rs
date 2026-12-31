@@ -257,24 +257,57 @@ pub async fn claim_tuner(
         .execute(&mut *conn)
         .await
         .map_err(DbError::from)?;
-    let rows = match sql::query_scalar::<i64>(SQL)
-        .bind(tuner_key)
-        .bind(recording_id)
-        .bind(owner)
-        .bind(ttl_ms)
-        .fetch_optional(&mut *conn)
-        .await
-    {
-        Ok(rows) => rows,
-        // The unique RecordingId index: this recording already holds a tuner.
-        Err(err)
-            if err
-                .as_database_error()
-                .is_some_and(DatabaseError::is_unique_violation) =>
+    // The unique RecordingId index is the conflict rule for "this recording
+    // already holds a tuner". Catching that error inside a caller's
+    // transaction would leave PostgreSQL's transaction aborted, so wrap the
+    // statement in a savepoint when the connection is already in one: the
+    // violation rolls back only the attempt and leaves the caller's
+    // transaction usable.
+    let in_transaction = matches!(conn, Conn::PostgresTx { .. } | Conn::SqliteTx(_));
+    let rows = if in_transaction {
+        let mut savepoint = conn.begin().await.map_err(DbError::from)?;
+        match sql::query_scalar::<i64>(SQL)
+            .bind(tuner_key)
+            .bind(recording_id)
+            .bind(owner)
+            .bind(ttl_ms)
+            .fetch_optional(&mut *savepoint)
+            .await
         {
-            return Ok(None);
+            Ok(rows) => {
+                savepoint.commit().await.map_err(DbError::from)?;
+                rows
+            }
+            Err(err)
+                if err
+                    .as_database_error()
+                    .is_some_and(DatabaseError::is_unique_violation) =>
+            {
+                savepoint.rollback().await.map_err(DbError::from)?;
+                return Ok(None);
+            }
+            Err(err) => return Err(DbError::from(err)),
         }
-        Err(err) => return Err(DbError::from(err)),
+    } else {
+        match sql::query_scalar::<i64>(SQL)
+            .bind(tuner_key)
+            .bind(recording_id)
+            .bind(owner)
+            .bind(ttl_ms)
+            .fetch_optional(&mut *conn)
+            .await
+        {
+            Ok(rows) => rows,
+            // The unique RecordingId index: this recording already holds a tuner.
+            Err(err)
+                if err
+                    .as_database_error()
+                    .is_some_and(DatabaseError::is_unique_violation) =>
+            {
+                return Ok(None);
+            }
+            Err(err) => return Err(DbError::from(err)),
+        }
     };
     Ok(rows)
 }

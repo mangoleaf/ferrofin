@@ -22,6 +22,13 @@ use ferrofin_traits::media_encoding::{
 use super::limits::{TranscodeLimits, TranscodeRefused};
 use super::metrics::{self, FailoverReason, RejectReason};
 
+/// A row-locked transaction on the dedicated coordination pool: ownership
+/// heartbeats, fenced publishes and transitions never wait for the
+/// database-wide writer lock.
+async fn coordination(db: &Database) -> Result<ferrofin_db::sql::Tx<'static>, DbError> {
+    db.begin_coordination_write().await
+}
+
 /// How long a transcode ownership lease lasts without a heartbeat. Short so a
 /// crashed pod's job is recoverable quickly; renewed well inside it.
 pub const TRANSCODE_OWNERSHIP_TTL_MS: i64 = 10_000;
@@ -237,8 +244,10 @@ impl TranscodeOwnership {
     /// # Errors
     /// A database error.
     pub async fn reap_expired(&self) -> Result<u64, DbError> {
-        let mut connection = self.db.writer().acquire().await?;
-        cluster_transcodes::reap_expired(&mut connection).await
+        let mut transaction = coordination(&self.db).await?;
+        let reaped = cluster_transcodes::reap_expired(&mut transaction).await?;
+        transaction.commit().await?;
+        Ok(reaped)
     }
 
     /// Claims the output for this pod, returning its generation, or attaches
@@ -304,15 +313,17 @@ impl TranscodeOwnership {
     /// # Errors
     /// A database error.
     pub async fn renew_assignment(&self, output_id: &str, token: i64) -> Result<bool, DbError> {
-        let mut connection = self.db.writer().acquire().await?;
-        cluster_transcodes::renew_assignment(
-            &mut connection,
+        let mut transaction = coordination(&self.db).await?;
+        let renewed = cluster_transcodes::renew_assignment(
+            &mut transaction,
             output_id,
             &self.owner,
             token,
             self.ttl_ms,
         )
-        .await
+        .await?;
+        transaction.commit().await?;
+        Ok(renewed)
     }
 
     /// Expires another pod's assigned/adopted generation (fenced on the owner
@@ -328,8 +339,12 @@ impl TranscodeOwnership {
         token: i64,
         error: &str,
     ) -> Result<bool, DbError> {
-        let mut connection = self.db.writer().acquire().await?;
-        cluster_transcodes::expire_assignment(&mut connection, output_id, owner, token, error).await
+        let mut transaction = coordination(&self.db).await?;
+        let expired =
+            cluster_transcodes::expire_assignment(&mut transaction, output_id, owner, token, error)
+                .await?;
+        transaction.commit().await?;
+        Ok(expired)
     }
 
     /// Adopts one remote assignment row for this pod (clearing its mailbox once)
@@ -361,7 +376,7 @@ impl TranscodeOwnership {
     ) -> Result<Option<OwnedTranscode>, DbError> {
         let takeover_since_ms = takeover_since_ms
             .or_else(|| takeover_since_from_request_json(job.request_json.as_deref()));
-        let mut transaction = self.db.writer().begin_write().await?;
+        let mut transaction = coordination(&self.db).await?;
         cluster_transcodes::lock_output(&mut transaction, &job.output_id).await?;
         let Some(adopted) = cluster_transcodes::adopt_assignment(
             &mut transaction,
@@ -450,7 +465,7 @@ impl TranscodeOwnership {
         job: &TranscodeJob,
         placement: Option<(&TranscodeNeed<'_>, bool, TranscodeLimits)>,
     ) -> Result<ClaimOutcome, DbError> {
-        let mut transaction = self.db.writer().begin_write().await?;
+        let mut transaction = coordination(&self.db).await?;
         cluster_transcodes::lock_output(&mut transaction, &job.output_id).await?;
         let existing = cluster_transcodes::by_id(&mut transaction, &job.output_id).await?;
         let now = cluster_transcodes::db_now_ms(&mut transaction).await?;
@@ -797,8 +812,10 @@ impl TranscodeOwnership {
     /// # Errors
     /// A database error.
     pub async fn touch_activity(&self, output_id: &str) -> Result<(), DbError> {
-        let mut connection = self.db.writer().acquire().await?;
-        cluster_transcodes::touch_activity(&mut connection, output_id, &self.owner).await
+        let mut transaction = coordination(&self.db).await?;
+        cluster_transcodes::touch_activity(&mut transaction, output_id, &self.owner).await?;
+        transaction.commit().await?;
+        Ok(())
     }
 
     /// Records this pod's active request count for `output_id` and refreshes
@@ -828,15 +845,17 @@ impl TranscodeOwnership {
         active_requests: i64,
         age_ms: i64,
     ) -> Result<(), DbError> {
-        let mut connection = self.db.writer().acquire().await?;
+        let mut transaction = coordination(&self.db).await?;
         cluster_transcodes::record_activity_aged(
-            &mut connection,
+            &mut transaction,
             output_id,
             &self.owner,
             active_requests,
             age_ms,
         )
-        .await
+        .await?;
+        transaction.commit().await?;
+        Ok(())
     }
 
     /// Cluster-wide activity for `output_id` against the database clock.
@@ -1029,9 +1048,9 @@ impl OwnedTranscode {
         if let Some(segment) = completed_segment {
             Ok(self.publish_segment(segment).await? != PublishOutcome::LostFence)
         } else {
-            let mut connection = self.db.writer().acquire().await?;
+            let mut transaction = coordination(&self.db).await?;
             let renewed = cluster_transcodes::heartbeat(
-                &mut connection,
+                &mut transaction,
                 &self.output_id,
                 &self.owner,
                 self.token,
@@ -1039,6 +1058,7 @@ impl OwnedTranscode {
                 self.ttl_ms,
             )
             .await?;
+            transaction.commit().await?;
             if !renewed {
                 metrics::record_lease_lost();
             }
@@ -1054,9 +1074,9 @@ impl OwnedTranscode {
     /// # Errors
     /// A database error.
     pub async fn publish_segment(&self, segment: i64) -> Result<PublishOutcome, DbError> {
-        let mut connection = self.db.writer().acquire().await?;
+        let mut transaction = coordination(&self.db).await?;
         let outcome = cluster_transcodes::publish_segment(
-            &mut connection,
+            &mut transaction,
             &self.output_id,
             &self.owner,
             self.token,
@@ -1064,6 +1084,7 @@ impl OwnedTranscode {
             self.ttl_ms,
         )
         .await?;
+        transaction.commit().await?;
         if outcome == PublishOutcome::LostFence {
             metrics::record_lease_lost();
         }
@@ -1075,15 +1096,16 @@ impl OwnedTranscode {
     /// # Errors
     /// A database error.
     pub async fn set_process_id(&self, process_id: i64) -> Result<bool, DbError> {
-        let mut connection = self.db.writer().acquire().await?;
+        let mut transaction = coordination(&self.db).await?;
         let updated = cluster_transcodes::set_process_id(
-            &mut connection,
+            &mut transaction,
             &self.output_id,
             &self.owner,
             self.token,
             process_id,
         )
         .await?;
+        transaction.commit().await?;
         if !updated {
             metrics::record_lease_lost();
         }
@@ -1097,8 +1119,12 @@ impl OwnedTranscode {
     /// # Errors
     /// A database error.
     pub async fn abandon(&self) -> Result<bool, DbError> {
-        let mut connection = self.db.writer().acquire().await?;
-        cluster_transcodes::abandon(&mut connection, &self.output_id, &self.owner, self.token).await
+        let mut transaction = coordination(&self.db).await?;
+        let abandoned =
+            cluster_transcodes::abandon(&mut transaction, &self.output_id, &self.owner, self.token)
+                .await?;
+        transaction.commit().await?;
+        Ok(abandoned)
     }
 
     /// Ends the job (`finished`/`failed`); `false` means the fence was lost.
@@ -1106,16 +1132,18 @@ impl OwnedTranscode {
     /// # Errors
     /// A database error.
     pub async fn finish(&self, state: &str, error: Option<&str>) -> Result<bool, DbError> {
-        let mut connection = self.db.writer().acquire().await?;
-        cluster_transcodes::finish(
-            &mut connection,
+        let mut transaction = coordination(&self.db).await?;
+        let finished = cluster_transcodes::finish(
+            &mut transaction,
             &self.output_id,
             &self.owner,
             self.token,
             state,
             error,
         )
-        .await
+        .await?;
+        transaction.commit().await?;
+        Ok(finished)
     }
 
     /// Releases the lease (the row and handoff cursor remain).
@@ -1123,8 +1151,12 @@ impl OwnedTranscode {
     /// # Errors
     /// A database error.
     pub async fn release(&self) -> Result<bool, DbError> {
-        let mut connection = self.db.writer().acquire().await?;
-        cluster_transcodes::release(&mut connection, &self.output_id, &self.owner, self.token).await
+        let mut transaction = coordination(&self.db).await?;
+        let released =
+            cluster_transcodes::release(&mut transaction, &self.output_id, &self.owner, self.token)
+                .await?;
+        transaction.commit().await?;
+        Ok(released)
     }
 
     /// Ends the job and releases its lease, logging any database failure
@@ -1880,6 +1912,66 @@ mod tests {
             error,
             ferrofin_db::DbError::Sqlx(_) | ferrofin_db::DbError::TranscodeOwnership(_)
         ));
+    }
+
+    /// On PostgreSQL a transcode owner's heartbeat and fenced publish survive
+    /// another connection holding the database-wide writer advisory lock past
+    /// the job TTL: ownership stays with the same fence and the db-clock lease
+    /// stays live.
+    #[tokio::test]
+    async fn owned_transcode_heartbeat_survives_global_writer_lock_on_postgres() {
+        let Some(server) = ferrofin_db::test_support::postgres::TestServer::from_env() else {
+            return;
+        };
+        let test = server.migrated().await;
+        let db_new = test.open().await;
+        let db_holder = test.open().await;
+        let root = tempfile::tempdir().expect("share");
+        let mut ownership = TranscodeOwnership::new(db_new.clone(), "pod-a");
+        ownership.ttl_ms = 300;
+        let request = job(root.path(), "lock-out", 1, "args");
+        let owned = match ownership.claim(&request).await.expect("claim") {
+            ClaimOutcome::Acquired(owned) => owned,
+            other => panic!("fresh row should be acquired: {other:?}"),
+        };
+        let fence = owned.token();
+
+        let holder = db_holder
+            .writer()
+            .begin_write()
+            .await
+            .expect("hold database-wide writer lock");
+        for step in 0..6_i64 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if step % 2 == 0 {
+                assert_eq!(
+                    owned.publish_segment(step).await.expect("publish"),
+                    PublishOutcome::Published
+                );
+            } else {
+                assert!(
+                    owned.heartbeat(None).await.expect("heartbeat"),
+                    "the transcode fence stayed live past the TTL under the global writer lock"
+                );
+            }
+        }
+        let mut reader = db_new.pool().acquire().await.expect("reader");
+        let row = cluster_transcodes::by_id(&mut reader, "lock-out")
+            .await
+            .expect("read")
+            .expect("row");
+        let now = cluster_transcodes::db_now_ms(&mut reader)
+            .await
+            .expect("clock");
+        assert_eq!(row.owner_instance_id.as_deref(), Some("pod-a"));
+        assert_eq!(row.fencing_token, fence);
+        assert!(
+            row.lease_expires_at_ms > now,
+            "the lease is still live after 600 ms > 300 ms TTL"
+        );
+        assert_eq!(row.completed_segment, 4);
+        holder.rollback().await.expect("release writer lock");
+        owned.finish_and_release("finished", None).await;
     }
 
     #[test]

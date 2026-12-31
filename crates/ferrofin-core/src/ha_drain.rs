@@ -85,27 +85,56 @@ impl DrainCoordinator {
     /// # Errors
     /// A database error. A drain treats that as "hand off what we can, then
     /// exit": the lease expiry recovers the rest.
+    #[allow(clippy::too_many_lines)]
     pub async fn hand_off_transcodes(&self, ttl_ms: i64) -> Result<HandoffSummary, ServiceError> {
-        // One writing transaction holds the database's writer lock from the
-        // first read to the commit: no heartbeat can update the row between
-        // the handoff cursor and the lease release (C1).
-        let mut transaction = self
-            .db
-            .writer()
-            .begin_write()
-            .await
-            .map_err(|err| ServiceError::backend(format!("drain database: {err}")))?;
-        let jobs = cluster_transcodes::owned(&mut transaction, &self.owner)
-            .await
-            .map_err(|err| ServiceError::backend(format!("drain transcode rows: {err}")))?;
+        // Read the owned rows on the reader pool, then hand each off in its own
+        // short row-locked transaction on the dedicated coordination pool. The
+        // row lock (`by_id_for_update`) + output lock serialise it with a
+        // heartbeat: the heartbeat waits while handoff commits, then its fenced
+        // update sees `handoff`/unowned and touches nothing. No database-wide
+        // writer lock is taken, so a long scan or migration cannot block a
+        // drain or the heartbeats it races.
+        let jobs = {
+            let mut connection = self
+                .db
+                .pool()
+                .acquire()
+                .await
+                .map_err(|err| ServiceError::backend(format!("drain database: {err}")))?;
+            cluster_transcodes::owned(&mut connection, &self.owner)
+                .await
+                .map_err(|err| ServiceError::backend(format!("drain transcode rows: {err}")))?
+        };
         let mut summary = HandoffSummary::default();
         for job in jobs {
-            if matches!(job.state.as_str(), "finished" | "failed") {
+            let mut transaction = self
+                .db
+                .begin_coordination_write()
+                .await
+                .map_err(|err| ServiceError::backend(format!("drain database: {err}")))?;
+            cluster_transcodes::lock_output(&mut transaction, &job.output_id)
+                .await
+                .map_err(|err| ServiceError::backend(format!("drain output lock: {err}")))?;
+            let row = cluster_transcodes::by_id_for_update(&mut transaction, &job.output_id)
+                .await
+                .map_err(|err| ServiceError::backend(format!("drain transcode row: {err}")))?;
+            let Some(row) = row.filter(|row| {
+                row.owner_instance_id.as_deref() == Some(self.owner.as_str())
+                    && row.fencing_token == job.fencing_token
+            }) else {
+                summary.lost += 1;
+                transaction
+                    .rollback()
+                    .await
+                    .map_err(|err| ServiceError::backend(format!("drain rollback: {err}")))?;
+                continue;
+            };
+            if matches!(row.state.as_str(), "finished" | "failed") {
                 if cluster_transcodes::release(
                     &mut transaction,
-                    &job.output_id,
+                    &row.output_id,
                     &self.owner,
-                    job.fencing_token,
+                    row.fencing_token,
                 )
                 .await
                 .map_err(|err| ServiceError::backend(format!("drain release: {err}")))?
@@ -114,15 +143,20 @@ impl DrainCoordinator {
                 } else {
                     summary.lost += 1;
                 }
+                transaction
+                    .commit()
+                    .await
+                    .map_err(|err| ServiceError::backend(format!("drain commit: {err}")))?;
                 continue;
             }
-            // The cursor first, still owned: this is the handoff commit.
+            // The cursor first, still owned: this is the handoff commit. Its
+            // value is the row's cursor under the row lock, not the snapshot's.
             let committed = cluster_transcodes::handoff(
                 &mut transaction,
-                &job.output_id,
+                &row.output_id,
                 &self.owner,
-                job.fencing_token,
-                job.completed_segment,
+                row.fencing_token,
+                row.completed_segment,
                 ttl_ms,
             )
             .await
@@ -130,19 +164,23 @@ impl DrainCoordinator {
             if !committed {
                 summary.lost += 1;
                 tracing::warn!(
-                    output_id = %job.output_id,
+                    output_id = %row.output_id,
                     owner = %self.owner,
                     "transcode lease was lost before the drain could hand it off"
                 );
+                transaction
+                    .commit()
+                    .await
+                    .map_err(|err| ServiceError::backend(format!("drain commit: {err}")))?;
                 continue;
             }
             summary.handed_off += 1;
             // Only now, with the resume boundary durable, release the row.
             if cluster_transcodes::release(
                 &mut transaction,
-                &job.output_id,
+                &row.output_id,
                 &self.owner,
-                job.fencing_token,
+                row.fencing_token,
             )
             .await
             .map_err(|err| ServiceError::backend(format!("drain release: {err}")))?
@@ -151,16 +189,16 @@ impl DrainCoordinator {
             } else {
                 summary.unreleased += 1;
                 tracing::warn!(
-                    output_id = %job.output_id,
+                    output_id = %row.output_id,
                     owner = %self.owner,
                     "transcode handoff committed but its lease was not released"
                 );
             }
+            transaction
+                .commit()
+                .await
+                .map_err(|err| ServiceError::backend(format!("drain commit: {err}")))?;
         }
-        transaction
-            .commit()
-            .await
-            .map_err(|err| ServiceError::backend(format!("drain commit: {err}")))?;
         Ok(summary)
     }
 }

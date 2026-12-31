@@ -150,12 +150,7 @@ impl InstanceRegistry {
     /// # Errors
     /// A database error.
     pub async fn register(&self) -> Result<(), ClusterError> {
-        let mut transaction = self
-            .db
-            .writer()
-            .begin_write()
-            .await
-            .map_err(DbError::from)?;
+        let mut transaction = self.db.begin_coordination_write().await?;
         cluster::register_instance(
             &mut transaction,
             &self.identity.id,
@@ -184,12 +179,7 @@ impl InstanceRegistry {
     /// # Errors
     /// A database error.
     pub async fn heartbeat(&self) -> Result<u64, ClusterError> {
-        let mut transaction = self
-            .db
-            .writer()
-            .begin_write()
-            .await
-            .map_err(DbError::from)?;
+        let mut transaction = self.db.begin_coordination_write().await?;
         let changed = cluster::heartbeat_instance(
             &mut transaction,
             &self.identity.id,
@@ -207,12 +197,7 @@ impl InstanceRegistry {
     /// # Errors
     /// A database error.
     pub async fn deregister(&self) -> Result<u64, ClusterError> {
-        let mut transaction = self
-            .db
-            .writer()
-            .begin_write()
-            .await
-            .map_err(DbError::from)?;
+        let mut transaction = self.db.begin_coordination_write().await?;
         cluster::remove_cursors(&mut transaction, &self.identity.id).await?;
         let removed = cluster::remove_instance(&mut transaction, &self.identity.id).await?;
         transaction.commit().await.map_err(DbError::from)?;
@@ -233,12 +218,7 @@ impl InstanceRegistry {
     /// # Errors
     /// A database error.
     pub async fn prune(&self) -> Result<u64, ClusterError> {
-        let mut transaction = self
-            .db
-            .writer()
-            .begin_write()
-            .await
-            .map_err(DbError::from)?;
+        let mut transaction = self.db.begin_coordination_write().await?;
         let deleted = cluster::prune_instances(&mut transaction).await?;
         transaction.commit().await.map_err(DbError::from)?;
         Ok(deleted)

@@ -623,6 +623,71 @@ version every pod reads. On SQLite the existing process-wide
 | `FerrofinTranscodeJobs` | transcode ownership | HA-11, DT-01 | transcode owner | terminal rows expire |
 | `FerrofinConfigVersions` | config serialisation | HA-09 | config writers | none (one row per key) |
 
+### 4.13 Lease heartbeats survive the database-wide writer lock
+
+`BEGIN_WRITE` takes the database-wide advisory lock `7378429400337246574` for
+the whole transaction, and the writer pool has one connection. A long writer
+transaction (a scan batch, an admin write, a migration that holds its own lock)
+must therefore never be on the path of a lease or transcode-ownership deadline:
+a 10 s transcode TTL renewed every 3 s would otherwise expire after one long
+scan and every owner would self-fence.
+
+The HA coordination hot paths run in `READ COMMITTED` row-locked transactions
+on a dedicated PostgreSQL coordination pool (`PostgresPools::coord`, the writer
+pool unchanged on SQLite), entered through
+`Database::begin_coordination_write()`:
+
+- lease acquire, renew, release and `still_owned` fence checks
+  (`ha_leases`, `cluster_leases`);
+- scan/recording/tuner claims and heartbeats (`ha_claims`,
+  `cluster_scan_requests`, `cluster_livetv`);
+- transcode acquire/heartbeat/fenced segment publish/assignment
+  renew/adoption/finish/release (`ownership.rs`, `cluster_transcodes`);
+- drain handoff: each owned row is locked with `SELECT ... FOR UPDATE`
+  (`by_id_for_update`) and the per-output advisory lock, the handoff cursor is
+  read under that lock, then `handoff` and `release` commit together in one
+  short transaction (`ha_drain`);
+- fenced sweep claim/rename/restore/prune transactions (`ha_transcodes`);
+- pod presence and bus cursor/prune sweeps (`ferrofin-cluster`).
+
+Concurrency control is the row lock, the per-output/admission advisory lock and
+the monotonic fence predicates (`OwnerInstanceId`, `FencingToken`, unexpired
+`LeaseExpiresAtMs`), never the global writer lock. On PostgreSQL a conflicting
+heartbeat or takeover waits on the row and re-evaluates its `WHERE` at
+`READ COMMITTED`; a stale owner matches zero rows and self-fences. All deadlines
+still compare against the database clock (`now_ms`), so pod clock skew does not
+change expiry.
+
+**Long scans and migrations.**
+
+- A scan pass does not wrap the walk in one write transaction: scanned items
+  are persisted one bounded statement per item (`save_scanned_items` /
+  `upsert_item`), with a short transaction only for a playlist row's metadata,
+  and boot repair/partition passes commit fixed `REPAIR_PARTITION` (10,000
+  row) slices. The writer lock is held for short statements, not the scan.
+  Even when a batch or admin operation does hold it, lease/ownership heartbeats
+  are on the coordination pool and keep renewing.
+- PostgreSQL migrations run on their own connection under sqlx's migrator lock,
+  each migration in its own short transaction with a 3 s `lock_timeout` and a
+  bounded retry/pause loop. Expand migrations never alter `FerrofinLeases` or
+  `FerrofinTranscodeJobs`: they only `CREATE TABLE`/`CREATE INDEX` (plus an
+  idempotent `FerrofinMeta` seed), so lease tables are not locked or rewritten
+  and the previous version remains compatible (schema compatibility level
+  unchanged, section 5.3).
+- If the database is truly unreachable or a row lock is held past the TTL, the
+  existing fail-closed deadline applies: the renewal task marks the lease lost
+  and the work stops (`ha_leases::HeartbeatDeadline`, `OwnedTranscode` lost-fence
+  handling). A heartbeat is never allowed to extend a lease it can no longer
+  prove it holds.
+
+The PostgreSQL regression test
+`postgres_heartbeats_survive_the_database_wide_writer_lock_past_ttl` holds the
+global writer advisory lock on one connection past a short TTL, shows the old
+`writer().begin_write()` path blocks past that TTL and later renews too late
+(fence lost), and proves the lease renewal and transcode fenced publish keep
+owning their rows through the coordination pool. The shared-volume startup
+behaviour is documented in `postgres-transcode-design.md` section 8.7.
+
 ## 5. Migrations and expand/contract (HA-13)
 
 ### 5.1 The rule today
