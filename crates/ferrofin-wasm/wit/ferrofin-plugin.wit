@@ -370,7 +370,8 @@ interface types {
         album-artists: list<string>,
         /// Album name (music).
         album: option<string>,
-        /// Episode number in its season, or track number on its disc.
+        /// Number of a season, of an episode in its season, or of a track on
+        /// its disc.
         index-number: option<s32>,
         /// Last episode number of a file that holds several episodes.
         index-number-end: option<s32>,
@@ -656,6 +657,50 @@ interface types {
         end-ticks: s64,
     }
 
+    /// What `metadata-lookup` is asked: one item, and what a metadata source
+    /// needs to find it.
+    record metadata-request {
+        /// The item as the refresh knows it: its id, name, kind, path and
+        /// year, its numbers (`index-number` of a season; that,
+        /// `index-number-end` and `parent-index-number` of an episode), and in
+        /// `provider-ids` its own external ids plus every id a provider ranked
+        /// above this one answered with in the same pass. Every other field is
+        /// empty.
+        item: item-summary,
+        /// The language to answer in: the item's own setting, else its
+        /// library's, else the server's. A language code in lower case, as
+        /// Jellyfin's settings hold it: `en`, `de`, `pt-br`, `zh-tw`.
+        language: string,
+        /// The country, chosen the same way: a two-letter code in capitals,
+        /// e.g. `US`.
+        country: string,
+        /// The external ids of the series a season or an episode belongs to,
+        /// as (provider, id) pairs. Empty for every other kind.
+        series-provider-ids: list<tuple<string, string>>,
+    }
+
+    /// Someone a plugin credits on an item (see `metadata-result.people`).
+    record credited-person {
+        /// Their name. It is who they are: everyone credited under this name
+        /// is one person in the library. A person without one is left out.
+        name: string,
+        /// The character played, or the job done.
+        role: option<string>,
+        /// The kind of credit, spelled as here: `Actor`, `Director`,
+        /// `Writer`, `Producer`, `GuestStar`, `Composer`, `Creator`, … Any
+        /// other text is stored as `Unknown`.
+        kind: string,
+        /// Their own external ids, as (provider, id) pairs: `("Tmdb", "6384")`.
+        /// They are stored on the person, at most 50.
+        provider-ids: list<tuple<string, string>>,
+        /// An `http` or `https` address of their photo, on a host this plugin
+        /// may contact (`declared-egress`); any other is ignored. FERROFIN
+        /// downloads it, once, for a person who has no photo yet, when it
+        /// scans the item. It follows no redirect, and reaches a private or
+        /// local address only where the administrator allows it for images.
+        image-url: option<string>,
+    }
+
     /// Metadata a plugin contributes for one item from `metadata-lookup`:
     /// one remote provider's answer. FOLDED AT THE PROVIDER'S CONFIGURED
     /// RANK, like any provider's (Jellyfin's `ExecuteRemoteProviders`): the
@@ -713,8 +758,25 @@ interface types {
         tags: list<string>,
         /// Parental/official rating, e.g. `PG-13`.
         official-rating: option<string>,
-        /// End date, ISO-8601 / RFC 3339 (series/albums).
+        /// End date (series/albums): `2008-05-30`, or a full RFC 3339 time.
+        /// Another form is ignored.
         end-date: option<string>,
+        /// The title. The name Ferrofin read from the file or folder is no
+        /// answer and gives way to it; a title from an NFO does not.
+        name: option<string>,
+        /// The title in its original language.
+        original-title: option<string>,
+        /// The name to sort the item by, where that is not its title.
+        sort-name: option<string>,
+        /// Premiere or release date, in the forms of `end-date`.
+        premiere-date: option<string>,
+        /// Critics' rating on Jellyfin's 0–100 scale.
+        critic-rating: option<f64>,
+        /// The cast and crew, in the order to list them: at most 200, the
+        /// rest are left out. Taken only when no provider ranked above
+        /// supplied any; otherwise they only add what that provider's people
+        /// of the same name lack (an id, a role, a photo).
+        people: list<credited-person>,
     }
 }
 
@@ -912,7 +974,7 @@ interface host {
 
 /// The contract a Ferrofin plugin component implements.
 world plugin {
-    use types.{plugin-descriptor, config-page, task-descriptor, item-summary, metadata-result, plugin-request, plugin-response, web-transform, web-access-rule, provider-descriptor, image-candidate};
+    use types.{plugin-descriptor, config-page, task-descriptor, item-summary, metadata-request, metadata-result, plugin-request, plugin-response, web-transform, web-access-rule, provider-descriptor, image-candidate};
 
     import host;
 
@@ -1063,14 +1125,11 @@ world plugin {
 
     /// Offers metadata for one library item when the library scanner
     /// refreshes it, as one of the item kind's remote providers, at this
-    /// plugin's rank among them
-    /// (see `metadata-result`). `item` identifies the item (id, name, kind,
-    /// path); `provider-ids` are the item's known external ids plus every id
-    /// a provider ranked above this one answered with in the same pass.
+    /// plugin's rank among them (see `metadata-result`).
     /// Return `none` when this plugin has nothing to offer (the common case
     /// — a plugin that is not a metadata source returns `none`
     /// unconditionally). An `err` counts as a provider failure, as a
     /// built-in provider's failed request does: the item's refresh is not
     /// recorded as complete, so the next scan asks again.
-    export metadata-lookup: func(item: item-summary, provider-ids: list<tuple<string, string>>) -> result<option<metadata-result>, string>;
+    export metadata-lookup: func(request: metadata-request) -> result<option<metadata-result>, string>;
 }

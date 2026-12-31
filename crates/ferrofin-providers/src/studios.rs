@@ -274,7 +274,7 @@ impl StudiosClient {
     /// `None` on any failure, a response that is no image included
     /// (best-effort, like the metadata clients' image downloads).
     pub async fn download(&self, url: &str) -> Option<(Vec<u8>, String)> {
-        crate::image_download::download_image_or_none(url).await
+        crate::image_download::download_image_or_none(url, true).await
     }
 
     /// The thumb URL for `studio_name`, or `None` when the repository has no

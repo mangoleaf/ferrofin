@@ -345,14 +345,25 @@ async fn real_guest_loads_runs_and_reports_rss() {
     // ── E3: the metadata-lookup export through the scanner's seam ──────
     let providers = host.metadata_providers();
     assert_eq!(providers.len(), 1);
+    // By the id it gave the film before, under any title.
+    let renamed = providers[0]
+        .lookup(&ferrofin_traits::providers::DynamicMetadataLookup {
+            kind: "Movie".to_owned(),
+            name: "Mein Titel".to_owned(),
+            provider_ids: vec![("HelloDb".to_owned(), "bbb-1".to_owned())],
+            ..Default::default()
+        })
+        .await
+        .expect("lookup succeeds");
+    assert!(renamed.is_some(), "the guest reads the item's own ids");
     let offer = providers[0]
         .lookup(&ferrofin_traits::providers::DynamicMetadataLookup {
             item_id: uuid::Uuid::from_u128(0xB0B),
             kind: "Movie".to_owned(),
-            name: "Big Buck Bunny".to_owned(),
-            production_year: None,
-            path: None,
+            name: "Bunny".to_owned(),
             provider_ids: vec![("Imdb".to_owned(), "tt1254207".to_owned())],
+            language: "de".to_owned(),
+            ..Default::default()
         })
         .await
         .expect("lookup succeeds")
@@ -368,6 +379,26 @@ async fn real_guest_loads_runs_and_reports_rss() {
         vec![("HelloDb".to_owned(), "bbb-1".to_owned())]
     );
     assert!(offer.overview.unwrap_or_default().contains("WASM plugin"));
+    assert_eq!(offer.name.as_deref(), Some("Big Buck Bunny"));
+    assert_eq!(
+        offer.premiere_date,
+        Some("2008-04-10T00:00:00Z".parse().unwrap())
+    );
+    // In the language asked for.
+    assert_eq!(
+        offer.tagline.as_deref(),
+        Some("Ein großer Hase, drei Rüpel.")
+    );
+    let director = &offer.people[0];
+    assert_eq!(
+        (director.name.as_str(), director.kind.as_str()),
+        ("Sacha Goedegebure", "Director")
+    );
+    // On the host the example declares, so the server may download it.
+    assert_eq!(
+        offer.people[1].image_url.as_deref(),
+        Some("https://peach.blender.org/wp-content/uploads/bbb-splash.png")
+    );
     // An unrecognized item is politely declined.
     let none = providers[0]
         .lookup(&ferrofin_traits::providers::DynamicMetadataLookup {

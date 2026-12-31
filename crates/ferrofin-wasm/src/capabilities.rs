@@ -347,6 +347,20 @@ fn request_failure(error: &reqwest::Error, plugin_name: &str) -> String {
     format!("request failed: {error}")
 }
 
+/// Whether a plugin may name `host` (a URL's, a name or an IP literal) as a
+/// destination at all: its artifact declares it, or the admin listed it for the
+/// plugin or granted it all of the private network. Whether the host's address
+/// may then be reached is decided when it is connected to.
+#[must_use]
+pub fn may_name_host(
+    http: &GuestHttp,
+    private_http_allowed: bool,
+    egress: &EgressPolicy,
+    host: &str,
+) -> bool {
+    private_http_allowed || egress.allows(host) || http.private.names(host)
+}
+
 /// Executes `http-fetch` for a guest: http/https only, private/loopback
 /// destinations denied unless `http` lists them for the plugin or it may
 /// reach all of them (`private_http_allowed`), response body capped at the
@@ -383,7 +397,7 @@ pub fn http_fetch(
     // contact what their artifact declares and what the admin listed for it.
     // Deny-by-default.
     let host = url.host_str().ok_or("url has no host")?;
-    if !private_http_allowed && !egress.allows(host) && !http.private.names(host) {
+    if !may_name_host(http, private_http_allowed, egress, host) {
         return Err(format!(
             "destination `{host}` is not in the plugin's declared egress allowlist \
              (the plugin `{plugin_name}` declares its reachable hosts in its own \

@@ -333,7 +333,10 @@ mod tests {
         let people = answer.people.expect("credits");
         assert_eq!(people.len(), 1);
         assert_eq!(people[0].name, "Sean Bean");
-        assert_eq!(people[0].provider_id, Some(7));
+        assert_eq!(
+            people[0].provider_ids,
+            [("Tmdb".to_owned(), "7".to_owned())]
+        );
         assert_eq!(people[0].sort_order, Some(0));
     }
 

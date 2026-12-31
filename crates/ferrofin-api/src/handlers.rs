@@ -3573,7 +3573,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    pass leaves it, TheTVDB's own Tvdb id first, else the series itself), \
                    remote_sources and provider_order \
                    (GetMetadataProvidersInternal: MetadataFetcherOrder, then IHasOrder, then \
-                   registration, the plugins' sources among them; the chosen result's provider \
+                   registration, the plugins' sources among them, asked by DynamicMetadataLookup: \
+                   ItemLookupInfo's name, year, ids, numbers, language and country, and \
+                   SeriesProviderIds; the chosen result's provider \
                    first, a stable OrderBy) and the artwork chain by FetcherPolicy::image_order \
                    (GetImageProvidersInternal's ImageFetcherOrder, GetNonLocalImageProviders' \
                    chosen provider first, every provider on an image FullRefresh or a first \
@@ -3639,7 +3641,12 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    supports_people in scan_item and library_manager.rs update_people, \
                    ferrofin-providers metadata_merge.rs supports_people in provider_manager.rs \
                    refresh_item, so an artist.nfo's or a playlist.xml's credits are read and \
-                   dropped (credits an earlier build stored for such a kind stay: gl-1955); \
+                   dropped (credits an earlier build stored for such a kind stay: gl-1955), and \
+                   people_repository.rs person_ids_to_store and store_person_ids set the \
+                   external ids the credits name on each person's own item \
+                   (SavePeopleMetadataAsync: an id that differs ignoring case, by \
+                   TrySetProviderId's rules, every credit in order, DateLastSaved with it), \
+                   whether or not the credits changed; \
                    and the NFO and XML savers write the credits LibraryManager.GetPeople(item) \
                    reads, none for such a kind (metadata_merge.rs stored_people from nfo_save.rs \
                    and container_xml.rs). A file item's own refresh (ScanTarget::Items; \

@@ -141,9 +141,9 @@
       (i32.store (i32.const 776) (i32.const 6))
       i32.const 768)
 
-    ;; metadata-lookup: (item-summary, list) -> result<option<metadata-result>, string>
-    ;; item-summary's flat size now exceeds 16, so the canonical ABI passes
-    ;; the args INDIRECTLY: one pointer to the arg area. We ignore the args.
+    ;; metadata-lookup: (metadata-request) -> result<option<metadata-result>, string>
+    ;; The request's flat size exceeds 16, so the canonical ABI passes it
+    ;; INDIRECTLY: one pointer to it. We ignore it.
     ;; Always ok(none): result tag 0 @832, option tag 0 @840 (payload is
     ;; 8-aligned because metadata-result carries an f64).
     (func (export "metadata-lookup")
@@ -334,13 +334,25 @@
   (export $pa "page-access" (type $pa0))
   (type $war0 (record (field "path-prefix" string) (field "access" $pa)))
   (export $war "web-access-rule" (type $war0))
+  (type $person0 (record
+    (field "name" string) (field "role" (option string)) (field "kind" string)
+    (field "provider-ids" (list (tuple string string)))
+    (field "image-url" (option string))))
+  (export $person "credited-person" (type $person0))
+  (type $mreq0 (record
+    (field "item" $item) (field "language" string) (field "country" string)
+    (field "series-provider-ids" (list (tuple string string)))))
+  (export $mreq "metadata-request" (type $mreq0))
   (type $meta0 (record
     (field "overview" (option string)) (field "production-year" (option s32))
     (field "community-rating" (option f64)) (field "genres" (list string))
     (field "provider-ids" (list (tuple string string)))
     (field "tagline" (option string)) (field "studios" (list string))
     (field "tags" (list string)) (field "official-rating" (option string))
-    (field "end-date" (option string))))
+    (field "end-date" (option string))
+    (field "name" (option string)) (field "original-title" (option string))
+    (field "sort-name" (option string)) (field "premiere-date" (option string))
+    (field "critic-rating" (option f64)) (field "people" (list $person))))
   (export $meta "metadata-result" (type $meta0))
   (type $ic0 (record
     (field "kind" string) (field "url" string)
@@ -384,7 +396,7 @@
     (canon lift (core func $i "remote-images") (memory (core memory $i "memory"))
       (realloc (core func $i "realloc")) string-encoding=utf8))
   (func $metadata-lookup
-    (param "item" $item) (param "provider-ids" (list (tuple string string)))
+    (param "request" $mreq)
     (result (result (option $meta) (error string)))
     (canon lift (core func $i "metadata-lookup") (memory (core memory $i "memory"))
       (realloc (core func $i "realloc")) string-encoding=utf8))

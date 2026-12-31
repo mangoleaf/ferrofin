@@ -10,9 +10,9 @@ wit_bindgen::generate!({
 });
 
 use ferrofin::plugin::host;
-use ferrofin::plugin::types::{ItemQuery, ItemScope, LogLevel, PageAccess};
+use ferrofin::plugin::types::{CreditedPerson, ItemQuery, ItemScope, LogLevel, PageAccess};
 use std::sync::atomic::{AtomicU64, Ordering};
-// PluginDescriptor/TaskDescriptor/ItemSummary/MetadataResult are hoisted to
+// PluginDescriptor/TaskDescriptor/ItemSummary/MetadataRequest/MetadataResult are hoisted to
 // the crate root by `generate!` (the world `use`s them), so no import.
 
 /// Events observed since load (the host delivers only while enabled).
@@ -303,12 +303,17 @@ impl Guest for HelloPlugin {
     }
 
     fn metadata_lookup(
-        item: ItemSummary,
-        _provider_ids: Vec<(String, String)>,
+        request: MetadataRequest,
     ) -> Result<Option<MetadataResult>, String> {
-        // The reference "metadata source": recognizes one demo title. Real
+        let item = request.item;
+        // The reference "metadata source": recognizes one demo title, or the
+        // id it gave the film before, whatever a user has named it since. Real
         // plugins would consult their database (via http-fetch) here.
-        if item.kind == "Movie" && item.name.contains("Bunny") {
+        let known = item
+            .provider_ids
+            .iter()
+            .any(|(name, id)| name == "HelloDb" && id == "bbb-1");
+        if item.kind == "Movie" && (known || item.name.contains("Bunny")) {
             return Ok(Some(MetadataResult {
                 overview: Some("A big rabbit deals with three tiny bullies. (Metadata \
                                 contributed by the Hello Ferrofin WASM plugin.)"
@@ -317,15 +322,44 @@ impl Guest for HelloPlugin {
                 community_rating: Some(7.9),
                 genres: vec!["Animation".to_owned(), "Short".to_owned()],
                 provider_ids: vec![("HelloDb".to_owned(), "bbb-1".to_owned())],
-                // The 0.5.0 additions — demo a tagline and a studio; the
-                // rest stay empty. The scan folds this answer at HelloDb's
-                // rank in the library's fetcher order: ranked first it wins
-                // these fields, ranked after TheMovieDb it fills its gaps.
-                tagline: Some("A big bunny, three bullies.".to_owned()),
+                // The scan folds this answer at HelloDb's rank in the
+                // library's fetcher order: ranked first it wins these fields,
+                // ranked after TheMovieDb it fills its gaps. Text is best
+                // given in the library's language.
+                tagline: Some(match request.language.as_str() {
+                    "de" => "Ein großer Hase, drei Rüpel.".to_owned(),
+                    _ => "A big bunny, three bullies.".to_owned(),
+                }),
                 studios: vec!["Blender Foundation".to_owned()],
                 tags: vec![],
                 official_rating: None,
                 end_date: None,
+                name: Some("Big Buck Bunny".to_owned()),
+                original_title: Some("Project Peach".to_owned()),
+                sort_name: None,
+                premiere_date: Some("2008-04-10".to_owned()),
+                critic_rating: None,
+                people: vec![
+                    CreditedPerson {
+                        name: "Sacha Goedegebure".to_owned(),
+                        role: None,
+                        kind: "Director".to_owned(),
+                        provider_ids: vec![("HelloDb".to_owned(), "sacha".to_owned())],
+                        image_url: None,
+                    },
+                    CreditedPerson {
+                        name: "The Bunny".to_owned(),
+                        role: Some("Big Buck Bunny".to_owned()),
+                        kind: "Actor".to_owned(),
+                        provider_ids: vec![],
+                        // The server downloads this itself, and only from a host
+                        // `declared-egress` names.
+                        image_url: Some(
+                            "https://peach.blender.org/wp-content/uploads/bbb-splash.png"
+                                .to_owned(),
+                        ),
+                    },
+                ],
             }));
         }
         Ok(None)

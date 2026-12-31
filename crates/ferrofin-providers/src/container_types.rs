@@ -19,6 +19,8 @@
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 
+use ferrofin_db::entities::base_items::PeopleEntity;
+use ferrofin_db::store::guid_to_db;
 use ferrofin_model::data::PersonKind;
 use ferrofin_model::entities::ImageType;
 use ferrofin_model::entities_media::MetadataProvider;
@@ -47,6 +49,8 @@ pub struct PersonInfo {
     pub sort_order: Option<i32>,
     /// A URL to an image of the person.
     pub image_url: Option<String>,
+    /// Whether a plugin named `image_url` (`PeopleEntity::image_from_plugin`).
+    pub image_from_plugin: bool,
     /// External provider ids keyed by provider name.
     pub provider_ids: HashMap<String, String>,
 }
@@ -61,6 +65,7 @@ impl Default for PersonInfo {
             type_: PersonKind::Unknown,
             sort_order: None,
             image_url: None,
+            image_from_plugin: false,
             provider_ids: HashMap::new(),
         }
     }
@@ -97,6 +102,24 @@ impl PersonInfo {
                 .role
                 .as_deref()
                 .is_some_and(|r| r.eq_ignore_ascii_case(&type_.json_name()))
+    }
+}
+
+impl From<PersonInfo> for PeopleEntity {
+    /// The credit as the row `update_people` writes, its ids in name order.
+    fn from(person: PersonInfo) -> Self {
+        let mut provider_ids: Vec<_> = person.provider_ids.into_iter().collect();
+        provider_ids.sort();
+        Self {
+            id: guid_to_db(person.id),
+            person_type: Some(person.type_.json_name().into_owned()),
+            provider_ids,
+            sort_order: person.sort_order.map(i64::from),
+            name: person.name,
+            role: person.role,
+            primary_image_url: person.image_url,
+            image_from_plugin: person.image_from_plugin,
+        }
     }
 }
 
