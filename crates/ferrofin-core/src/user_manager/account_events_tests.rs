@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use ferrofin_db::sql;
+use ferrofin_model::users::UserPolicy;
 use ferrofin_traits::events::{USER_CREATED, USER_DELETED, USER_LOCKED_OUT, USER_PASSWORD_CHANGED};
 use ferrofin_traits::library::UserManager as _;
 use uuid::Uuid;
@@ -33,7 +33,7 @@ async fn an_account_is_announced_from_its_creation_to_its_removal() {
             }),
         );
     }
-    let users = FerrofinUserManager::new(db.clone()).with_events(Arc::new(bus));
+    let users = FerrofinUserManager::new(db).with_events(Arc::new(bus));
     users.create_first_admin("root").await.expect("an admin");
     seen.lock().unwrap().clear();
 
@@ -41,11 +41,11 @@ async fn an_account_is_announced_from_its_creation_to_its_removal() {
     assert!(users.create_user("dan").await.is_err(), "taken");
     let id = Uuid::parse_str(&dan.id).expect("uuid");
     users.change_password(id, "pw").await.expect("changed");
-    sql::query(r#"UPDATE "Users" SET "LoginAttemptsBeforeLockout" = 2 WHERE "Id" = ?1"#)
-        .bind(&dan.id)
-        .execute(db.writer())
-        .await
-        .expect("a threshold");
+    let policy = UserPolicy {
+        login_attempts_before_lockout: 2,
+        ..UserPolicy::default()
+    };
+    users.update_policy(id, &policy).await.expect("a threshold");
     for _ in 0..2 {
         let refused = users.authenticate_user("dan", "bad", "127.0.0.1", true);
         assert!(refused.await.expect("an answer").is_none());
