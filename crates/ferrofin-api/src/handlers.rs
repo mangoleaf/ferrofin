@@ -4842,7 +4842,8 @@ macro_rules! similar_items_path {
          are set, Random order, ExcludeArtistIds for the music kinds, and for a movie-like \
          programme EnableGroupByMetadataKey, so item_repository.rs grouped_by_metadata_key \
          reads 4 more); remote_results (the \
-         reference cache at {cache}/{provider}-similar-{type}/{id:N}.json, batches of 20, the \
+         reference cache at {cache}/{provider}-similar-{type}/{id:N}.json, a character of a \
+         plugin's provider name that no folder can have a space; batches of 20, the \
          500-reference cap, the cache write) and resolve_remote_references (the best \
          reference per provider id, one user-scoped query of the seed's kind, the highest \
          score per presentation key); the stable score sort, then Take; no \
@@ -4923,7 +4924,31 @@ const SIMILAR_ITEMS_DIVERGENCES: &[&str] = &[
      provider answers nothing; the oversample saturates here. Jellyfin bug not ported.",
     "A malformed id in excludeArtistIds is a 400; upstream's \
      CommaDelimitedCollectionModelBinder drops it. Fix path: gl-884.",
+    "A WASM plugin's titles are waited for 2 seconds, and not at all while the plugin works on \
+     another item's: a later answer shows at the next view, where upstream waits for every \
+     provider. Its first 100 are taken, where upstream takes 500, without one whose provider or \
+     id is empty or over 512 bytes. An answer that names nothing is held for a day and a \
+     failed lookup for 10 minutes, where upstream asks again at every view. Kept: a plugin may \
+     take 30 seconds for an answer. A disabled plugin's are \
+     dropped at once, cached ones too, upstream's at the restart (fix path: gl-729).",
 ];
+
+/// Where a WASM plugin that finds subtitles differs from an `ISubtitleProvider`.
+const WASM_SUBTITLES: &str = "A WASM plugin's results are the first 50, without one whose id is \
+     empty or over 512 bytes or whose format is none of NamingOptions.SubtitleFileExtensions; a \
+     download in another format, or over FERROFIN_WASM_WRITE_CONTENT_MB, fails. Upstream lists \
+     and serves all that an ISubtitleProvider gives, and refuses the format when the subtitle \
+     is saved. Kept: jellyfin-web writes the format into its page unescaped, and GET \
+     /Providers/Subtitles/Subtitles/{subtitleId} serves the file as its type.";
+
+/// Where a WASM plugin that finds lyrics differs from an `ILyricProvider`.
+const WASM_LYRICS: &str = "A WASM plugin's results are the first 50, holding no more text \
+     between them than one lyrics file may (FERROFIN_WASM_WRITE_CONTENT_MB), without one whose \
+     id is empty or over 512 bytes or whose format is not lrc, elrc or txt; a download over \
+     that size or in another format fails. Upstream lists and saves all that its parsers read, \
+     and they go by what follows the format's last dot. Kept: the format is part of the \
+     path the lyrics are saved to. A disabled plugin's lyrics are dropped at once, upstream's at \
+     the restart. Fix path: gl-729.";
 
 /// How a movie or trailer seed's score pass differs from upstream's, for the
 /// similar-items rows and the recommendations row (whose baselines all take it).
@@ -5386,7 +5411,7 @@ pub const VERIFIED: &[Verified] = &[
         upstream_file: "Jellyfin.Api/Controllers/LibraryController.cs",
         upstream_method: "GetSimilarItems",
         ferrofin: similar_items_path!(),
-        date: "2026-11-26",
+        date: "2026-12-31",
         divergences: SIMILAR_ITEMS_DIVERGENCES,
         refs: &["images", "access-filtering"],
     },
@@ -5396,7 +5421,7 @@ pub const VERIFIED: &[Verified] = &[
         upstream_file: "Jellyfin.Api/Controllers/LibraryController.cs",
         upstream_method: "GetSimilarItems",
         ferrofin: similar_items_path!(),
-        date: "2026-11-26",
+        date: "2026-12-31",
         divergences: SIMILAR_ITEMS_DIVERGENCES,
         refs: &["images", "access-filtering"],
     },
@@ -5406,7 +5431,7 @@ pub const VERIFIED: &[Verified] = &[
         upstream_file: "Jellyfin.Api/Controllers/LibraryController.cs",
         upstream_method: "GetSimilarItems",
         ferrofin: similar_items_path!(),
-        date: "2026-11-26",
+        date: "2026-12-31",
         divergences: SIMILAR_ITEMS_DIVERGENCES,
         refs: &["images", "access-filtering"],
     },
@@ -5416,7 +5441,7 @@ pub const VERIFIED: &[Verified] = &[
         upstream_file: "Jellyfin.Api/Controllers/LibraryController.cs",
         upstream_method: "GetSimilarItems",
         ferrofin: similar_items_path!(),
-        date: "2026-11-26",
+        date: "2026-12-31",
         divergences: SIMILAR_ITEMS_DIVERGENCES,
         refs: &["images", "access-filtering"],
     },
@@ -5507,7 +5532,7 @@ pub const VERIFIED: &[Verified] = &[
         upstream_file: "Jellyfin.Api/Controllers/LibraryController.cs",
         upstream_method: "GetSimilarItems",
         ferrofin: similar_items_path!(),
-        date: "2026-11-26",
+        date: "2026-12-31",
         divergences: SIMILAR_ITEMS_DIVERGENCES,
         refs: &["images", "access-filtering"],
     },
@@ -5553,7 +5578,7 @@ pub const VERIFIED: &[Verified] = &[
         upstream_file: "Jellyfin.Api/Controllers/LibraryController.cs",
         upstream_method: "GetSimilarItems",
         ferrofin: similar_items_path!(),
-        date: "2026-11-26",
+        date: "2026-12-31",
         divergences: SIMILAR_ITEMS_DIVERGENCES,
         refs: &["images", "access-filtering"],
     },
@@ -6448,9 +6473,13 @@ pub const VERIFIED: &[Verified] = &[
         upstream_method: "SearchRemoteLyrics",
         ferrofin: "handlers/lyrics.rs search_remote_lyrics (require_item: GetItemById's 400 \
                for a nil id) → ferrofin-core lyric_manager.rs search_lyrics \
-               (search_request_for, search_request, search_provider)",
-        date: "2026-11-11",
-        divergences: &[],
+               (search_request_for; request_for adds the item's ProviderIds, which upstream \
+               leaves empty and LrcLib does not read; search_request, search_provider, \
+               enabled_providers) → \
+               ferrofin-providers lrclib.rs and ferrofin-wasm media_sources.rs search (a WASM \
+               plugin's ILyricProvider, behind LrcLib)",
+        date: "2026-12-31",
+        divergences: &[WASM_LYRICS],
         refs: &[],
     },
     Verified {
@@ -6463,10 +6492,11 @@ pub const VERIFIED: &[Verified] = &[
                a nil id; the download and queue_high_priority_refresh on handlers.rs \
                run_detached's task, so they finish for a client that hangs up, as \
                DownloadLyricsAsync gets CancellationToken.None) → ferrofin-core \
-               lyric_manager.rs download_lyrics (fetch_remote, save_targets, \
-               try_save_to_files)",
-        date: "2026-11-11",
-        divergences: &[],
+               lyric_manager.rs download_lyrics (fetch_remote, GetProvider and \
+               Split('_', 2), from LrcLib or a WASM plugin's ILyricProvider, ferrofin-wasm \
+               media_sources.rs get_lyrics; save_targets, try_save_to_files)",
+        date: "2026-12-31",
+        divergences: &[WASM_LYRICS],
         refs: &[],
     },
     Verified {
@@ -6476,9 +6506,11 @@ pub const VERIFIED: &[Verified] = &[
         upstream_method: "GetRemoteLyrics",
         ferrofin: "handlers/lyrics.rs get_remote_lyrics (RequiredRouteString lyricId: \
                ConvertEmptyStringToNull, then [Required]) → ferrofin-core lyric_manager.rs \
-               get_remote_lyrics (fetch_remote, parse_by_format)",
-        date: "2026-10-30",
-        divergences: &[],
+               get_remote_lyrics (fetch_remote, GetProvider and Split('_', 2), from LrcLib or \
+               a WASM plugin's ILyricProvider, ferrofin-wasm media_sources.rs get_lyrics; \
+               parse_by_format)",
+        date: "2026-12-31",
+        divergences: &[WASM_LYRICS],
         refs: &[],
     },
     Verified {
@@ -9430,6 +9462,8 @@ pub const VERIFIED: &[Verified] = &[
                contributing none; Normalize's MD5 provider-name prefix on each id; \
                isPerfectMatch's hash-match filter applied to every provider's results, \
                where upstream leaves it to the provider, as the plugin's MatchFilter does) → \
+               ferrofin-wasm media_sources.rs search (a WASM plugin's ISubtitleProvider, \
+               behind OpenSubtitles) and \
                ferrofin-providers opensubtitles.rs search (the OpenSubtitles plugin's Search, \
                jellyfin-plugin-opensubtitles master @ 3e1ea64: [] at \
                once after OpenSubtitles answered 426 (_backoff.UpgradeRequired); \
@@ -9464,7 +9498,7 @@ pub const VERIFIED: &[Verified] = &[
                ratelimit-reset, else 1, 2, 4 … s by the 429s in a row, at most 15 minutes; at \
                most 3 tries on a 429 or a 502, POSTs included, a 502's after 500 ms × the try; \
                a 426 latched until restart and logged once at error)",
-        date: "2026-12-17",
+        date: "2026-12-31",
         divergences: &[
             "With an OpenSubtitles API key and no account, a manual search still searches; \
          the plugin's Login throws without an account, so it finds nothing. Fix path: gl-808 \
@@ -9472,6 +9506,7 @@ pub const VERIFIED: &[Verified] = &[
             LEGACY_LANGUAGE_CODES_DIVERGENCE,
             OPENSUBTITLES_MARKED_ACCOUNT,
             OPENSUBTITLES_CHECK_CLEARS_MARK,
+            WASM_SUBTITLES,
         ],
         refs: &["access-filtering"],
     },
@@ -9508,6 +9543,8 @@ pub const VERIFIED: &[Verified] = &[
                item id, the error message as ShortOverview) → handlers.rs \
                queue_high_priority_refresh (QueueRefresh at RefreshPriority.High, whose \
                probe records the new file as a stream) → \
+               ferrofin-wasm media_sources.rs get_subtitles (a WASM plugin's \
+               ISubtitleProvider) or \
                ferrofin-providers opensubtitles.rs get_subtitles and download_link (the \
                OpenSubtitles plugin's GetSubtitles and GetSubtitlesInternal, \
                jellyfin-plugin-opensubtitles master @ 3e1ea64: a blank id's ArgumentException, \
@@ -9547,7 +9584,7 @@ pub const VERIFIED: &[Verified] = &[
                ratelimit-reset, else 1, 2, 4 … s by the 429s in a row, at most 15 minutes; at \
                most 3 tries on a 429 or a 502, POSTs included, a 502's after 500 ms × the try; \
                a 426 latched until restart and logged once at error)",
-        date: "2026-12-18",
+        date: "2026-12-31",
         divergences: &[
             MALFORMED_ACTIVITY_TEMPLATE,
             "OpenSubtitles: the plugin's ApiResponse reads no data from a failed /download \
@@ -9581,6 +9618,7 @@ pub const VERIFIED: &[Verified] = &[
             "A whitespace-only subtitleId is taken (a logged failed download and a 204, or a \
          404 for a missing or hidden item); upstream's model validation answers 400 before \
          the action runs. Fix path: gl-1061.",
+            WASM_SUBTITLES,
         ],
         refs: &["access-filtering"],
     },
@@ -9597,7 +9635,8 @@ pub const VERIFIED: &[Verified] = &[
                restart; SubtitleManager.\
                GetRemoteSubtitles and GetProvider: Split('_', 2), the first provider whose MD5 \
                name id equals the prefix, ordinally, handed the rest of the id, or the whole id \
-               when it holds no _) → ferrofin-providers opensubtitles.rs get_subtitles and \
+               when it holds no _) → ferrofin-wasm media_sources.rs get_subtitles (a WASM \
+               plugin's ISubtitleProvider) or ferrofin-providers opensubtitles.rs get_subtitles and \
                download_link (the \
                OpenSubtitles plugin's GetSubtitles and GetSubtitlesInternal, \
                jellyfin-plugin-opensubtitles master @ 3e1ea64: a blank id's ArgumentException, \
@@ -9640,7 +9679,7 @@ pub const VERIFIED: &[Verified] = &[
                MimeTypes.GetMimeType(\"file.\" + result.Format)): ferrofin-model \
                mime_types::get_mime_type, application/octet-stream for a format the table \
                does not name; the body whole, no Range, no Content-Disposition)",
-        date: "2026-12-18",
+        date: "2026-12-31",
         divergences: &[
             "OpenSubtitles: the plugin's ApiResponse reads no data from a failed /download \
          reply, so its 406 branch never runs: a spent quota fails as a generic Invalid \
@@ -9669,6 +9708,7 @@ pub const VERIFIED: &[Verified] = &[
             OPENSUBTITLES_UPDATE_FERROFIN,
             "An id naming no provider is a 400; upstream's GetProvider (First) throws \
          InvalidOperationException, a 500. Jellyfin bug not ported.",
+            WASM_SUBTITLES,
         ],
         refs: &[],
     },
@@ -10320,7 +10360,8 @@ pub const VERIFIED: &[Verified] = &[
                MetadataOptions order, IHasOrder, registration; fetched_image_types in the image \
                fetchers' order, a plugin's declared types at its place, the extractors last; the \
                similarity providers \
-               remote first, only the local ones ticked) → ferrofin-model configuration.rs \
+               remote first, only the local ones ticked; a WASM plugin that finds subtitles, \
+               lyrics or similar titles behind the built-in source of them) → ferrofin-model configuration.rs \
                default_image_options (TypeOptions.DefaultImageOptions). The image fetchers \
                and image types of a movie, a box set, a music video, an artist and an album \
                compared live on 12.4 with Fanart 15.0.0.0 installed",
@@ -10344,7 +10385,7 @@ pub const VERIFIED: &[Verified] = &[
              supplies, so it is listed as an image fetcher of posters and backdrops even when \
              it supplies none. One built for 0.6.0 names them and is listed as upstream lists \
              a plugin.",
-            "A disabled plugin's subtitle, media segment and metadata providers are dropped at \
+            "A disabled plugin's subtitle, lyrics, similarity, media segment and metadata providers are dropped at \
              once, upstream's at the restart. Fix path: gl-729.",
             "HEAD is answered as GET is, where the [HttpGet]-only action answers 405. Fix \
              path: gl-1840.",

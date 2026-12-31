@@ -9219,6 +9219,7 @@ mod tests {
                 name: "ArtworkPlugin".to_owned(),
                 kinds: vec!["Movie".to_owned()],
                 image_types: vec![ferrofin_model::entities::ImageType::Primary],
+                ..crate::library_options::PluginFetcher::default()
             }])
             .with_dynamic_providers(vec![Arc::new(OrderingArtwork { enabled })]);
         let options = mgr
@@ -10553,7 +10554,7 @@ mod tests {
                 .with_dynamic_fetchers(vec![crate::library_options::PluginFetcher {
                     name: Self::NAME.to_owned(),
                     kinds,
-                    image_types: Vec::new(),
+                    ..crate::library_options::PluginFetcher::default()
                 }])
                 .with_dynamic_providers(vec![Arc::clone(&plugin) as Arc<_>]);
             (plugin, mgr)

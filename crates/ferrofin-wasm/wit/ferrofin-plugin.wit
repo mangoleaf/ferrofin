@@ -842,6 +842,160 @@ interface types {
         /// one, with the ids, and the poster, it lacked.
         provider-ids: list<tuple<string, string>>,
     }
+
+    /// The video subtitles are looked for (see `subtitles`).
+    record subtitle-request {
+        /// The language to find, as a three-letter ISO 639-2 code (`eng`).
+        language: string,
+        /// The same as an ISO 639-1 code (`en`), for a language that has one.
+        two-letter-language: option<string>,
+        /// `Episode`, or `Movie` for any other video.
+        kind: string,
+        /// The title.
+        name: string,
+        /// The series, for an episode.
+        series-name: option<string>,
+        /// The release year.
+        production-year: option<s32>,
+        /// The episode's number.
+        index-number: option<s32>,
+        /// The last number of a file that holds several episodes.
+        index-number-end: option<s32>,
+        /// The episode's season.
+        parent-index-number: option<s32>,
+        /// The external ids of the video, as (provider, id) pairs.
+        provider-ids: list<tuple<string, string>>,
+        /// Its length in ticks (100 ns).
+        run-time-ticks: option<s64>,
+        /// The file's name, without the folders it is in.
+        file-name: option<string>,
+        /// The file's size in bytes.
+        file-size: option<u64>,
+        /// The file's OpenSubtitles hash, 16 hexadecimal digits.
+        file-hash: option<string>,
+        /// Whether only subtitles made for exactly this file are wanted: a
+        /// result without `is-hash-match` is then left out.
+        is-perfect-match: bool,
+    }
+
+    /// One subtitle a search found. The host shows it under the plugin's
+    /// provider name and in the language asked for.
+    record subtitle-result {
+        /// What `subtitle-download` is called with: any text up to 512 bytes. A
+        /// client sends it back, so check it like any other input.
+        id: string,
+        /// The release or file name to choose it by.
+        name: string,
+        /// The file format: `srt`, `ass`, `ssa`, `vtt`, `sub`, `smi`, `sami`,
+        /// `sup` or `mks`. A result in another one is left out.
+        format: string,
+        /// Who made it.
+        author: option<string>,
+        /// Notes on it.
+        comment: option<string>,
+        /// How it is rated, by this source's own measure.
+        community-rating: option<f32>,
+        /// How often it was downloaded.
+        download-count: option<u32>,
+        /// The frame rate it is timed for.
+        frame-rate: option<f32>,
+        /// Whether it was made for exactly this file (`file-hash`).
+        is-hash-match: bool,
+        /// Whether it holds only the foreign-language parts.
+        is-forced: bool,
+        /// Whether it is for the hearing impaired.
+        is-hearing-impaired: bool,
+        /// Whether a language model translated it.
+        is-ai-translated: bool,
+        /// Whether a translation program did.
+        is-machine-translated: bool,
+    }
+
+    /// A subtitle file.
+    record subtitle-file {
+        /// Its language, as a three-letter ISO 639-2 code (`eng`): part of the
+        /// name the file is saved under.
+        language: string,
+        /// Its format, one of those of `subtitle-result`.
+        format: string,
+        /// Whether it holds only the foreign-language parts.
+        is-forced: bool,
+        /// Whether it is for the hearing impaired.
+        is-hearing-impaired: bool,
+        /// The file, at most 2 MiB by default (the operator can raise it).
+        content: list<u8>,
+    }
+
+    /// The track lyrics are looked for (see `lyrics`).
+    record lyric-request {
+        /// The song's title.
+        name: string,
+        /// Its artists.
+        artists: list<string>,
+        /// Its album.
+        album: option<string>,
+        /// The album's artists.
+        album-artists: list<string>,
+        /// Its length in ticks (100 ns).
+        run-time-ticks: option<s64>,
+        /// The external ids of the track, as (provider, id) pairs.
+        provider-ids: list<tuple<string, string>>,
+        /// The file's name, without the folders it is in.
+        file-name: option<string>,
+    }
+
+    /// Lyrics, as text.
+    record lyric-file {
+        /// `lrc` or `elrc` for lyrics with times, `txt` for plain ones. Another
+        /// format is left out.
+        format: string,
+        /// The text, at most 2 MiB by default (the operator can raise it).
+        text: string,
+    }
+
+    /// One set of lyrics a search found. The host shows it under the plugin's
+    /// provider name.
+    record lyric-result {
+        /// What `lyric-download` is called with: any text up to 512 bytes. A
+        /// client sends it back, so check it like any other input.
+        id: string,
+        /// The song's title at this source.
+        title: option<string>,
+        /// Its artist.
+        artist: option<string>,
+        /// Its album.
+        album: option<string>,
+        /// Its length in ticks (100 ns).
+        run-time-ticks: option<s64>,
+        /// Whether the lyrics have times.
+        is-synced: bool,
+        /// The lyrics themselves, which the search shows.
+        lyrics: lyric-file,
+    }
+
+    /// The item similar ones are looked for (see `similar`).
+    record similar-request {
+        /// The kind of item, one of the plugin's `supported-kinds`. Only items
+        /// of this kind are shown.
+        kind: string,
+        /// The title.
+        name: string,
+        /// The release year.
+        production-year: option<s32>,
+        /// The external ids of the item, as (provider, id) pairs.
+        provider-ids: list<tuple<string, string>>,
+    }
+
+    /// One title that is like the item asked about. The host shows it when the
+    /// library holds an item with this id that the viewer may open.
+    record similar-result {
+        /// Whose id it is, as in `provider-ids`: `Tmdb`, `Imdb`, `Tvdb`.
+        provider: string,
+        /// The id. A result with an id over 512 bytes is left out.
+        id: string,
+        /// How alike they are, 0 to 1. Without one, the order counts.
+        score: option<f32>,
+    }
 }
 
 /// Capabilities Ferrofin grants to every plugin — the ENTIRE effect surface
@@ -1230,4 +1384,62 @@ world identify {
     /// take covers the wait for the plugin's earlier calls here: a search
     /// behind a long task may go unanswered.
     export remote-search: func(request: search-request) -> result<list<search-result>, string>;
+}
+
+/// OPTIONAL: a source of subtitles, in the subtitle search and for the
+/// libraries' own downloads. Included like `identify`; `lyrics` and `similar`
+/// are too.
+///
+/// These three worlds show under the name in `provider-info`, and a plugin
+/// without `provider-info` is never asked. `similar` is asked for the kinds in
+/// its `supported-kinds` only, which also list the plugin among the metadata
+/// downloaders for them; a plugin that is only a source of subtitles or lyrics
+/// leaves them empty. An administrator turns the source on or off and orders it
+/// for each library; a search by hand asks every source, one turned off too.
+///
+/// Their calls act for nobody: every function that takes an item or a user is an
+/// error in them, whatever `declared-access` says, because a user who is no
+/// administrator may be the one searching. Answer from the request.
+///
+/// An `err`, like a trap or a late answer, leaves the other sources' results as
+/// they are. The time a call may take covers the wait for the plugin's earlier
+/// calls.
+world subtitles {
+    use types.{subtitle-request, subtitle-result, subtitle-file};
+
+    /// Finds subtitles for a video. At most 50 results are taken.
+    export subtitle-search: func(request: subtitle-request) -> result<list<subtitle-result>, string>;
+
+    /// Hands over the subtitle a search called `id`. The host stores it as it
+    /// stores an uploaded one, or shows it.
+    export subtitle-download: func(id: string) -> result<subtitle-file, string>;
+}
+
+/// OPTIONAL: a source of lyrics, in the lyrics search and for the libraries' own
+/// downloads. See `subtitles`.
+world lyrics {
+    use types.{lyric-request, lyric-result, lyric-file};
+
+    /// Finds lyrics for a track. At most 50 results are taken, with at most as
+    /// much text between them as one file may have.
+    export lyric-search: func(request: lyric-request) -> result<list<lyric-result>, string>;
+
+    /// Hands over the lyrics a search called `id`, or `none` when there are
+    /// none by it. The host stores them as it stores uploaded ones, or shows
+    /// them.
+    export lyric-download: func(id: string) -> result<option<lyric-file>, string>;
+}
+
+/// OPTIONAL: suggests titles for the similar items of a page. See `subtitles`.
+world similar {
+    use types.{similar-request, similar-result};
+
+    /// Names titles like the given one, most alike first; at most 100 are
+    /// taken. Asked in the libraries where the plugin is ticked as a similarity
+    /// provider. The host keeps an answer for a week from when it first shows,
+    /// whoever looks, and one that names nothing for a day. A page waits 2 seconds for it, and not at
+    /// all when it is this plugin that asks (`similar-items`); a later
+    /// answer is shown the next time. While the plugin works on one item's
+    /// answer it is not asked for another's.
+    export similar-lookup: func(request: similar-request) -> result<list<similar-result>, string>;
 }

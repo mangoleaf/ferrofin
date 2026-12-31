@@ -6,13 +6,18 @@
 wit_bindgen::generate!({
     // The single source of truth for the contract — the host's WIT file.
     path: "../../crates/ferrofin-wasm/wit",
-    // Every plugin has the `plugin` world. `identify` is optional: it answers
-    // the Identify dialog. A plugin without it sets `world: "plugin"` alone.
+    // Every plugin has the `plugin` world. The others are optional: `identify`
+    // answers the Identify dialog, and the next three are sources of subtitles,
+    // lyrics and similar titles. A plugin without any sets `world: "plugin"`
+    // alone.
     inline: "
         package hello:ferrofin;
         world hello {
             include ferrofin:plugin/plugin@0.6.0;
             include ferrofin:plugin/identify@0.6.0;
+            include ferrofin:plugin/subtitles@0.6.0;
+            include ferrofin:plugin/lyrics@0.6.0;
+            include ferrofin:plugin/similar@0.6.0;
         }
     ",
     world: "hello:ferrofin/hello",
@@ -346,6 +351,78 @@ impl Guest for HelloPlugin {
         }])
     }
 
+    /// Subtitles for the demo film, in whatever language is asked for: the id
+    /// carries it to the download.
+    fn subtitle_search(request: SubtitleRequest) -> Result<Vec<SubtitleResult>, String> {
+        if !request.name.contains("Bunny") {
+            return Ok(Vec::new());
+        }
+        Ok(vec![SubtitleResult {
+            id: format!("bbb-1/{}", request.language),
+            name: "Big Buck Bunny (2008)".to_owned(),
+            format: "srt".to_owned(),
+            author: Some("Hello Ferrofin".to_owned()),
+            comment: request.file_name.map(|file| format!("For {file}")),
+            community_rating: None,
+            download_count: None,
+            frame_rate: None,
+            is_hash_match: false,
+            is_forced: false,
+            is_hearing_impaired: false,
+            is_ai_translated: false,
+            is_machine_translated: false,
+        }])
+    }
+
+    fn subtitle_download(id: String) -> Result<SubtitleFile, String> {
+        // A client sends the id back: take nothing in it for granted.
+        let language = id.strip_prefix("bbb-1/").ok_or("no such subtitle")?;
+        Ok(SubtitleFile {
+            language: language.to_owned(),
+            format: "srt".to_owned(),
+            is_forced: false,
+            is_hearing_impaired: false,
+            content: b"1\n00:00:01,000 --> 00:00:04,000\nHello from a plugin\n".to_vec(),
+        })
+    }
+
+    fn lyric_search(request: LyricRequest) -> Result<Vec<LyricResult>, String> {
+        if !request.name.contains("Bunny") {
+            return Ok(Vec::new());
+        }
+        Ok(vec![LyricResult {
+            id: "bunny-song".to_owned(),
+            title: Some("Bunny Song".to_owned()),
+            artist: request.artists.into_iter().next(),
+            album: request.album,
+            run_time_ticks: request.run_time_ticks,
+            is_synced: true,
+            lyrics: bunny_song(),
+        }])
+    }
+
+    fn lyric_download(id: String) -> Result<Option<LyricFile>, String> {
+        Ok((id == "bunny-song").then(bunny_song))
+    }
+
+    /// Two films like the demo one. The host shows those the library has.
+    fn similar_lookup(request: SimilarRequest) -> Result<Vec<SimilarResult>, String> {
+        host::log(
+            LogLevel::Info,
+            &format!("asked for titles like {}", request.name),
+        );
+        if !request.name.contains("Bunny") {
+            return Ok(Vec::new());
+        }
+        let title = |id: &str, score| SimilarResult {
+            provider: "Tmdb".to_owned(),
+            id: id.to_owned(),
+            score: Some(score),
+        };
+        // Sintel, Tears of Steel.
+        Ok(vec![title("45745", 0.9), title("133701", 0.7)])
+    }
+
     fn metadata_lookup(
         request: MetadataRequest,
     ) -> Result<Option<MetadataResult>, String> {
@@ -623,6 +700,14 @@ fn everything() -> ItemQuery {
         sort_by: None,
         sort_descending: false,
         ids: vec![],
+    }
+}
+
+/// The one song this plugin knows.
+fn bunny_song() -> LyricFile {
+    LyricFile {
+        format: "lrc".to_owned(),
+        text: "[00:01.00]Hop, hop\n[00:03.00]hello from a plugin\n".to_owned(),
     }
 }
 

@@ -391,6 +391,12 @@ pub mod fetcher_names {
     pub const COMIC_COVERS: &str = "Comic Book Archive Cover Extractor";
     /// Sidecar OPF metadata reader.
     pub const OPF: &str = "Open Packaging Format";
+    /// The built-in subtitle source.
+    pub const OPEN_SUBTITLES: &str = "Open Subtitles";
+    /// The built-in source of similar artists.
+    pub const LISTENBRAINZ: &str = "ListenBrainz";
+    /// The scorer of similar items in the library itself.
+    pub const LOCAL_SIMILARITY: &str = "Local Genre/Tag";
 
     /// Every built-in fetcher name — the reserved set a dynamically
     /// registered (WASM) provider name must not collide with: a plugin
@@ -413,6 +419,10 @@ pub mod fetcher_names {
         COMIC_COVERS,
         EPUB,
         OPF,
+        OPEN_SUBTITLES,
+        crate::lrclib::PROVIDER_NAME,
+        LISTENBRAINZ,
+        LOCAL_SIMILARITY,
     ];
 }
 
@@ -793,7 +803,7 @@ fn extractor_and_local_providers() -> Vec<Provider> {
             images: Some(audio_extractor_images),
         },
         Provider {
-            name: "Open Subtitles",
+            name: fetcher_names::OPEN_SUBTITLES,
             caps: &[Cap::Subtitle],
             types: &["Movie", "Episode"],
             default_enabled: true,
@@ -824,7 +834,7 @@ fn extractor_and_local_providers() -> Vec<Provider> {
             // same thing, so it is advertised once for every kind it serves.
             // Their `Supports` is `IsAssignableFrom`, so `AudioBook : Audio`
             // is served by the audio one.
-            name: "Local Genre/Tag",
+            name: fetcher_names::LOCAL_SIMILARITY,
             caps: &[Cap::LocalSimilarity],
             types: &[
                 "Movie",
@@ -857,7 +867,7 @@ fn similarity_providers() -> Vec<Provider> {
             images: NO_IMAGES,
         },
         Provider {
-            name: "ListenBrainz",
+            name: fetcher_names::LISTENBRAINZ,
             caps: &[Cap::Similarity],
             types: &["MusicArtist"],
             default_enabled: false,
@@ -1065,8 +1075,8 @@ const DYNAMIC_IMAGE_PROVIDERS: &[&str] = &[
     fetcher_names::EPUB,
 ];
 
-/// A plugin as a named metadata provider, and an image provider when it
-/// declares image types.
+/// A plugin as a named metadata provider, an image provider when it declares
+/// image types, and each of the other sources it is.
 #[derive(Debug, Clone, Default)]
 pub struct PluginFetcher {
     /// The name the lists show and the library options save.
@@ -1075,6 +1085,12 @@ pub struct PluginFetcher {
     pub kinds: Vec<String>,
     /// The image types it can supply for those kinds.
     pub image_types: Vec<ImageType>,
+    /// Whether it finds subtitles.
+    pub subtitles: bool,
+    /// Whether it finds lyrics.
+    pub lyrics: bool,
+    /// Whether it names similar items for those kinds.
+    pub similar: bool,
 }
 
 impl PluginFetcher {
@@ -1196,6 +1212,15 @@ pub fn library_options_info(
             .map(|p| p.info_for(cap, "", defaults))
             .collect()
     };
+    // Behind the built-in source, in the libraries that list one.
+    let with_plugins = |cap: Cap, offers: fn(&PluginFetcher) -> bool| {
+        let mut listed = flat(cap);
+        if !listed.is_empty() {
+            let plugins = dynamic_fetchers.iter().filter(|plugin| offers(plugin));
+            listed.extend(plugins.map(|plugin| dynamic_info(&plugin.name, cap, "")));
+        }
+        listed
+    };
     // Only a book has more than one reader. Its server-wide
     // `LocalMetadataReaderOrder` orders them (`GetPluginSummary` →
     // `GetMetadataProvidersInternal`): jellyfin-web saves the order it is shown
@@ -1236,10 +1261,15 @@ pub fn library_options_info(
                 global.map_or(&[][..], |g| g.image_fetcher_order.as_slice()),
                 type_name,
             );
-            let similar_item_providers = ordered_similar_item_providers(
-                per_type(Cap::Similarity),
-                per_type(Cap::LocalSimilarity),
+            let mut similar = per_type(Cap::Similarity);
+            similar.extend(
+                dynamic_fetchers
+                    .iter()
+                    .filter(|plugin| plugin.similar && plugin.serves(type_name))
+                    .map(|plugin| dynamic_info(&plugin.name, Cap::Similarity, type_name)),
             );
+            let similar_item_providers =
+                ordered_similar_item_providers(similar, per_type(Cap::LocalSimilarity));
             LibraryTypeOptionsDto {
                 type_: Some(type_name.clone()),
                 metadata_fetchers,
@@ -1262,8 +1292,8 @@ pub fn library_options_info(
     LibraryOptionsResultDto {
         metadata_savers: flat(Cap::MetadataSaver),
         metadata_readers,
-        subtitle_fetchers: flat(Cap::Subtitle),
-        lyric_fetchers: flat(Cap::Lyric),
+        subtitle_fetchers: with_plugins(Cap::Subtitle, |plugin| plugin.subtitles),
+        lyric_fetchers: with_plugins(Cap::Lyric, |plugin| plugin.lyrics),
         media_segment_providers: flat(Cap::MediaSegment),
         type_options,
     }
@@ -1783,7 +1813,68 @@ mod tests {
             name: "PluginDb".to_owned(),
             kinds: kinds.iter().map(|kind| (*kind).to_owned()).collect(),
             image_types: vec![ImageType::Primary, ImageType::Logo],
+            ..super::PluginFetcher::default()
         }
+    }
+
+    /// The names in `list` with whether each starts ticked.
+    fn choices(list: &[super::LibraryOptionInfoDto]) -> Vec<(&str, bool)> {
+        list.iter()
+            .map(|choice| {
+                (
+                    choice.name.as_deref().unwrap_or_default(),
+                    choice.default_enabled,
+                )
+            })
+            .collect()
+    }
+
+    /// A plugin is a source of subtitles, of lyrics and of similar items only
+    /// when it is one, each behind the built-in source. Similar items are
+    /// opt-in (`GetPluginSummary` ticks only the local scorer).
+    #[test]
+    fn a_plugins_other_sources_stand_behind_the_built_in_ones() {
+        let info = |kind: &str, plugin: super::PluginFetcher| {
+            library_options_info(&[kind.to_owned()], true, &[plugin], &[])
+        };
+        let source = |kind: &str| super::PluginFetcher {
+            subtitles: true,
+            lyrics: true,
+            similar: true,
+            ..plugin_db(&[kind])
+        };
+        let movie = info("Movie", source("Movie"));
+        assert_eq!(
+            choices(&movie.subtitle_fetchers),
+            [("Open Subtitles", true), ("PluginDb", true)]
+        );
+        assert_eq!(choices(&movie.lyric_fetchers), []);
+        assert_eq!(
+            choices(&movie.type_options[0].similar_item_providers),
+            [
+                ("TheMovieDb", false),
+                ("PluginDb", false),
+                ("Local Genre/Tag", true)
+            ]
+        );
+        let audio = info("Audio", source("Audio"));
+        assert_eq!(choices(&audio.subtitle_fetchers), []);
+        assert_eq!(
+            choices(&audio.lyric_fetchers),
+            [("LrcLib Lyrics", true), ("PluginDb", true)]
+        );
+        // Its similar titles are of the kinds it serves.
+        let series = info("Series", source("Movie"));
+        let similar = &series.type_options[0].similar_item_providers;
+        assert!(!choices(similar).iter().any(|(name, _)| *name == "PluginDb"));
+
+        let plain = info("Movie", plugin_db(&["Movie"]));
+        assert_eq!(
+            choices(&plain.subtitle_fetchers),
+            [("Open Subtitles", true)]
+        );
+        let similar = &plain.type_options[0].similar_item_providers;
+        assert!(!choices(similar).iter().any(|(name, _)| *name == "PluginDb"));
     }
 
     /// A plugin is an image fetcher only when it declares image types, and the

@@ -65,8 +65,10 @@ use uuid::Uuid;
 use ferrofin_model::entities::MediaStreamType;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::library::{SelfWrite, SelfWriteGuard, VirtualFolderManager};
-use ferrofin_traits::persistence::{ItemRepository, MediaStreamQuery, MediaStreamRepository};
-use ferrofin_traits::stubs::{LyricManager, LyricProvider};
+use ferrofin_traits::persistence::{
+    ItemPersistenceService, ItemRepository, MediaStreamQuery, MediaStreamRepository,
+};
+use ferrofin_traits::stubs::{LYRIC_FORMATS, LyricManager, LyricProvider};
 use ferrofin_util::ticks::TICKS_PER_MS;
 
 use crate::item_type_lookup::kind_from_type_name;
@@ -100,6 +102,9 @@ pub struct FerrofinLyricManager {
     /// takes them for the server's own writes (`ILibraryMonitor`). `None` in
     /// unit tests.
     self_writes: Option<Arc<dyn SelfWriteGuard>>,
+    /// The items' external ids, for a provider that looks a track up by them.
+    /// Absent → searches carry none (unit-test default).
+    provider_ids: Option<Arc<dyn ItemPersistenceService>>,
 }
 
 impl std::fmt::Debug for FerrofinLyricManager {
@@ -124,7 +129,16 @@ impl FerrofinLyricManager {
             virtual_folders: None,
             media_streams: None,
             self_writes: None,
+            provider_ids: None,
         }
+    }
+
+    /// Reads the external ids a search carries from `ids`. Called once by the
+    /// composition root.
+    #[must_use]
+    pub fn with_provider_ids(mut self, ids: Arc<dyn ItemPersistenceService>) -> Self {
+        self.provider_ids = Some(ids);
+        self
     }
 
     /// Brackets each lyric file written or deleted, as `LyricManager` does
@@ -257,13 +271,41 @@ impl FerrofinLyricManager {
             .collect())
     }
 
+    /// The search for `item`'s lyrics. Upstream leaves its `ProviderIds` empty,
+    /// so no provider there can look a track up by its id.
+    async fn request_for(
+        &self,
+        item_id: Uuid,
+        item: &BaseItemEntity,
+    ) -> Result<LyricSearchRequest, ServiceError> {
+        let mut request = search_request_for(item);
+        if let Some(service) = &self.provider_ids {
+            let ids = service.provider_ids_for_items(&[item_id]).await?;
+            request.provider_ids = ids.into_values().flatten().collect();
+        }
+        Ok(request)
+    }
+
+    /// The registered providers that take part: upstream loads none of a
+    /// disabled plugin's.
+    async fn enabled_providers(&self) -> Vec<&Arc<dyn LyricProvider>> {
+        let mut enabled = Vec::with_capacity(self.providers.len());
+        for provider in &self.providers {
+            if provider.is_enabled().await {
+                enabled.push(provider);
+            }
+        }
+        enabled
+    }
+
     /// The request overload of LyricManager.SearchLyricsAsync: disabled names
     /// compare without case, but provider order uses exact names and keeps
     /// intrinsic/default order when two providers have the same configured rank.
     async fn search_request(&self, request: &LyricSearchRequest) -> Vec<RemoteLyricInfoDto> {
         let mut providers: Vec<_> = self
-            .providers
-            .iter()
+            .enabled_providers()
+            .await
+            .into_iter()
             .filter(|provider| {
                 !request
                     .disabled_lyric_fetchers
@@ -311,8 +353,9 @@ impl FerrofinLyricManager {
         // provider id, the remainder is the provider-local id.
         let (namespace, local_id) = lyric_id.split_once('_').unwrap_or((lyric_id, lyric_id));
         let Some(provider) = self
-            .providers
-            .iter()
+            .enabled_providers()
+            .await
+            .into_iter()
             .find(|p| provider_id(p.name()) == namespace)
         else {
             tracing::warn!(lyric_id, "unknown lyric provider id");
@@ -473,7 +516,7 @@ fn parse_by_name(name: &str, content: &str) -> Option<LyricDto> {
     {
         return Some(dto);
     }
-    if matches!(ext.as_str(), "lrc" | "elrc" | "txt") {
+    if LYRIC_FORMATS.contains(&ext.as_str()) {
         return Some(parse_txt(content));
     }
     None
@@ -482,7 +525,14 @@ fn parse_by_name(name: &str, content: &str) -> Option<LyricDto> {
 /// The parser chain for a bare format string — `new LyricFile($"lyric.{format}")`,
 /// the format as given. Neither parser trims the extension it compares, so a
 /// padded `"lrc "` or a `"lrc\n"` matches none (gl-1027).
+///
+/// One with a path separator is no format either: the lyrics are saved under
+/// it, so `/../other.lrc` would be another track's file. An upload's never has
+/// one; a plugin's may.
 fn parse_by_format(format: &str, text: &str) -> Option<LyricDto> {
+    if format.contains(std::path::is_separator) {
+        return None;
+    }
     parse_by_name(&format!("lyric.{format}"), text)
 }
 
@@ -547,7 +597,8 @@ impl LyricManager for FerrofinLyricManager {
         };
         // The Audio overload used by LyricsController intentionally leaves
         // disabled/order switches at their defaults for a manual search.
-        Ok(self.search_request(&search_request_for(&item)).await)
+        let request = self.request_for(item_id, &item).await?;
+        Ok(self.search_request(&request).await)
     }
 
     async fn search_lyrics_automatically(
@@ -557,7 +608,7 @@ impl LyricManager for FerrofinLyricManager {
         let Some(item) = self.item(item_id).await? else {
             return Ok(Vec::new());
         };
-        let mut request = search_request_for(&item);
+        let mut request = self.request_for(item_id, &item).await?;
         request.is_automated = true;
         if let Some(folders) = &self.virtual_folders {
             let folders = folders.library_folders().await?;
@@ -686,8 +737,9 @@ impl LyricManager for FerrofinLyricManager {
             return Ok(Vec::new());
         }
         Ok(self
-            .providers
-            .iter()
+            .enabled_providers()
+            .await
+            .into_iter()
             .map(|p| LyricProviderInfo {
                 name: p.name().to_owned(),
                 id: provider_id(p.name()),
@@ -1144,6 +1196,7 @@ mod tests {
     struct FakeLyricProvider {
         name: &'static str,
         order: i32,
+        enabled: bool,
         search_barrier: Option<Arc<tokio::sync::Barrier>>,
         search_results: Vec<RemoteLyricInfo>,
         fetch_response: Option<LyricResponse>,
@@ -1157,6 +1210,7 @@ mod tests {
             Self {
                 name,
                 order: 0,
+                enabled: true,
                 search_barrier: None,
                 search_results: Vec::new(),
                 fetch_response: None,
@@ -1175,6 +1229,10 @@ mod tests {
 
         fn order(&self) -> i32 {
             self.order
+        }
+
+        async fn is_enabled(&self) -> bool {
+            self.enabled
         }
 
         async fn search(
@@ -1316,6 +1374,9 @@ mod tests {
             Arc::new(ItemTypeLookup::new());
         FerrofinLyricManager::new()
             .with_items(Arc::new(FerrofinItemRepository::new(db.clone(), lookup)))
+            .with_provider_ids(Arc::new(
+                crate::item_persistence_service::FerrofinItemPersistenceService::new(db.clone()),
+            ))
             .with_providers(providers)
             .with_media_streams(Arc::new(
                 crate::media_stream_repository::FerrofinMediaStreamRepository::new(db.clone()),
@@ -1451,6 +1512,7 @@ mod tests {
         let second = Arc::new(second);
         let mgr = manager_over(&db, vec![first.clone(), second.clone()])
             .with_virtual_folders(folders.clone());
+        test_support::seed_provider_id(&db, item_id, "MusicBrainzTrack", "mbid").await;
         let expected = |name: &str| provider_id(name);
         let automated = mgr.search_lyrics_automatically(item_id).await.unwrap();
         assert!(automated[0].id.starts_with(&expected("Second")));
@@ -1460,6 +1522,7 @@ mod tests {
         );
         let request = second.last_request.lock().unwrap().clone().unwrap();
         assert!(request.is_automated);
+        assert_eq!(request.provider_ids["MusicBrainzTrack"], "mbid");
         assert_eq!(
             request.disabled_lyric_fetchers,
             options.disabled_lyric_fetchers
@@ -1525,6 +1588,39 @@ mod tests {
         assert!(lyrics.is_empty(), "{lyrics:?}");
         assert!(first.last_request.lock().unwrap().is_none());
         assert!(second.last_request.lock().unwrap().is_none());
+    }
+
+    /// Upstream never loads a disabled plugin's `ILyricProvider`: it is not
+    /// searched, and an id it gave out before is a miss.
+    #[tokio::test]
+    async fn a_disabled_provider_is_neither_searched_nor_downloaded_from() {
+        let mut off = FakeLyricProvider::new("Off");
+        off.enabled = false;
+        off.search_results = vec![synced_result("1", "Off")];
+        off.fetch_response = Some(LyricResponse {
+            format: "txt".to_owned(),
+            text: "la".to_owned(),
+        });
+        let mut on = FakeLyricProvider::new("On");
+        on.search_results = vec![synced_result("2", "On")];
+        let off = Arc::new(off);
+        let manager = FerrofinLyricManager::new().with_providers(vec![
+            Arc::clone(&off) as Arc<dyn LyricProvider>,
+            Arc::new(on),
+        ]);
+        let found = manager
+            .search_request(&LyricSearchRequest {
+                search_all_providers: true,
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(found.len(), 1);
+        assert!(found[0].id.starts_with(&provider_id("On")));
+        assert!(off.last_request.lock().unwrap().is_none());
+
+        let id = format!("{}_1", provider_id("Off"));
+        assert!(manager.get_remote_lyrics(&id).await.unwrap().is_none());
+        assert!(off.last_fetch_id.lock().unwrap().is_none());
     }
 
     #[tokio::test]
@@ -2010,6 +2106,7 @@ mod tests {
     #[case::upper_case("LRC", Some("lrc"))]
     #[case::mixed_case_txt("TxT", Some("txt"))]
     #[case::leading_dot(".lrc", Some(".lrc"))]
+    #[case::another_track("/../other.lrc", None)]
     #[tokio::test]
     async fn save_lyric_reads_the_format_as_given(
         #[case] format: &str,

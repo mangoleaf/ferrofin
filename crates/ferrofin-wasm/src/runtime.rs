@@ -258,6 +258,45 @@ pub struct ScanMediaOutcome {
     pub policy_skipped: bool,
 }
 
+/// How the runtime calls one of a plugin's optional exports: with a question,
+/// for the guest's answer or its error text. A trap is the outer error.
+type Export<Q, A> = fn(&Guest, &mut Store<HostState>, Q) -> wasmtime::Result<Result<A, String>>;
+
+/// A question for one of a plugin's optional exports, and who awaits the answer.
+struct Question<Q, A> {
+    asked: Q,
+    export: Export<Q, A>,
+    reply: tokio::sync::oneshot::Sender<Result<A, String>>,
+}
+
+/// A [`Question`] of any type, as the queue holds it.
+pub trait Ask: Send {
+    /// Calls the guest and answers. Returns whether the call trapped.
+    fn run(self: Box<Self>, guest: &Guest, store: &mut Store<HostState>) -> bool;
+    /// Answers without calling the guest.
+    fn refuse(self: Box<Self>, why: String);
+    /// Whether nobody awaits the answer any more.
+    fn is_abandoned(&self) -> bool;
+}
+
+impl<Q: Send, A: Send> Ask for Question<Q, A> {
+    fn run(self: Box<Self>, guest: &Guest, store: &mut Store<HostState>) -> bool {
+        let called = (self.export)(guest, store, self.asked);
+        let trapped = called.is_err();
+        let answer = called.unwrap_or_else(|trap| Err(format!("plugin call failed: {trap:#}")));
+        let _ = self.reply.send(answer);
+        trapped
+    }
+
+    fn refuse(self: Box<Self>, why: String) {
+        let _ = self.reply.send(Err(why));
+    }
+
+    fn is_abandoned(&self) -> bool {
+        self.reply.is_closed()
+    }
+}
+
 /// A command sent to a plugin's runtime thread.
 pub enum Command {
     /// Run the guest task with the given id and reply with its outcome.
@@ -332,6 +371,13 @@ pub enum Command {
         reply:
             tokio::sync::oneshot::Sender<Result<Vec<crate::bindings::types::SearchResult>, String>>,
     },
+    /// Ask the guest as a source of subtitles, lyrics or similar titles.
+    Ask {
+        /// The question, with where its answer goes.
+        question: Box<dyn Ask>,
+        /// Fresh configuration JSON to snapshot before the call.
+        config: String,
+    },
 }
 
 impl Command {
@@ -339,6 +385,9 @@ impl Command {
     fn caller(&self) -> Caller {
         match self {
             Self::HandleRequest { request, .. } => Caller::of(request),
+            // Any user may be the one searching, so what the guest answers must
+            // not come from what only some of them may see.
+            Self::Ask { .. } => Caller::Nobody,
             Self::RunTask { .. }
             | Self::RemoteImages { .. }
             | Self::ScanMedia { .. }
@@ -357,6 +406,7 @@ impl Command {
             Self::ScanMedia { reply, .. } => reply.is_closed(),
             Self::RemoteSearch { reply, .. } => reply.is_closed(),
             Self::RemoteImages { reply, .. } => reply.is_closed(),
+            Self::Ask { question, .. } => question.is_abandoned(),
             _ => false,
         }
     }
@@ -477,9 +527,18 @@ pub struct RuntimeHandle {
     anonymous_slots: Arc<tokio::sync::Semaphore>,
     plugin_name: String,
     plugin_id: String,
+    /// The plugin's thread.
+    thread: std::thread::ThreadId,
 }
 
 impl RuntimeHandle {
+    /// Whether the caller runs on the plugin's own thread, inside a function the
+    /// guest called: a question asked there waits for itself.
+    #[must_use]
+    pub fn is_this_thread(&self) -> bool {
+        std::thread::current().id() == self.thread
+    }
+
     /// Whether the plugin is disabled until restart: the breaker tripped, or
     /// a call was lost. Asking is enough to find a lost call, so no reader
     /// (event delivery, the analysis pass) takes a stuck plugin for alive
@@ -736,6 +795,32 @@ impl RuntimeHandle {
             })
     }
 
+    /// Asks one of the guest's optional `export`s, for nobody. As with
+    /// [`remote_search`](Self::remote_search), the time limit of a call covers
+    /// the wait for the plugin's earlier calls.
+    ///
+    /// # Errors
+    /// The guest's error text, no answer in time, the plugin being disabled, a
+    /// lost call, or the runtime thread being gone.
+    pub async fn ask<Q: Send + 'static, A: Send + 'static>(
+        &self,
+        asked: Q,
+        config: String,
+        export: Export<Q, A>,
+    ) -> Result<A, String> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let question = Box::new(Question {
+            asked,
+            export,
+            reply,
+        });
+        let budget = self.call_limit();
+        let call = self.call(Command::Ask { question, config }, rx, "source");
+        tokio::time::timeout(budget, call)
+            .await
+            .unwrap_or_else(|_| Err(format!("no answer within {} s", budget.as_secs())))
+    }
+
     /// Delivers an event without waiting. A full queue or dead plugin drops
     /// the event (debug-logged) — event delivery must never apply
     /// back-pressure to the server. `config` is the plugin's configuration,
@@ -779,29 +864,34 @@ pub fn spawn(
 ) -> RuntimeHandle {
     let (sender, receiver) = tokio::sync::mpsc::channel(queue_capacity);
     let dead = Arc::new(AtomicBool::new(false));
-    let handle = RuntimeHandle {
+    let watch = Arc::clone(&spec.watch);
+    let (plugin_name, plugin_id) = (spec.plugin_name.clone(), spec.plugin_id.clone());
+    // Named from the validated id: the descriptor name is guest-controlled,
+    // and an interior NUL in a thread name panics `spawn`.
+    let thread = std::thread::Builder::new()
+        .name(format!("wasm-plugin-{}", spec.plugin_id))
+        .spawn({
+            let dead = Arc::clone(&dead);
+            move || {
+                let mut receiver = receiver;
+                run_loop(&spec, store, guest, &mut receiver, &dead);
+            }
+        })
+        .expect("spawning a wasm plugin runtime thread cannot fail");
+    RuntimeHandle {
         sender,
-        dead: Arc::clone(&dead),
-        watch: Arc::clone(&spec.watch),
+        dead,
+        watch,
         web_slots: Arc::new(tokio::sync::Semaphore::new(web_request_slots(
             queue_capacity,
         ))),
         anonymous_slots: Arc::new(tokio::sync::Semaphore::new(anonymous_request_slots(
             queue_capacity,
         ))),
-        plugin_name: spec.plugin_name.clone(),
-        plugin_id: spec.plugin_id.clone(),
-    };
-    // Named from the validated id: the descriptor name is guest-controlled,
-    // and an interior NUL in a thread name panics `spawn`.
-    std::thread::Builder::new()
-        .name(format!("wasm-plugin-{}", spec.plugin_id))
-        .spawn(move || {
-            let mut receiver = receiver;
-            run_loop(&spec, store, guest, &mut receiver, &dead);
-        })
-        .expect("spawning a wasm plugin runtime thread cannot fail");
-    handle
+        plugin_name,
+        plugin_id,
+        thread: thread.thread().id(),
+    }
 }
 
 /// The actor loop: execute commands against the live instance, rebuilding it
@@ -943,6 +1033,11 @@ fn run_loop(
                     }
                 }
             }
+            Command::Ask { question, config } => {
+                store.data_mut().config_json = config;
+                spec.arm_deadline(store);
+                question.run(instance, store)
+            }
             Command::OnEvent { name, json, config } => {
                 store.data_mut().config_json = String::from(&*config);
                 spec.arm_deadline(store);
@@ -1013,6 +1108,7 @@ fn refuse(command: Command, plugin_name: &str) {
         Command::RemoteSearch { reply, .. } => {
             let _ = reply.send(Err(message));
         }
+        Command::Ask { question, .. } => question.refuse(message),
         Command::OnEvent { .. } => {}
     }
 }
@@ -1121,6 +1217,30 @@ mod tests {
         assert!(!command.is_abandoned());
         drop(answer);
         assert!(command.is_abandoned());
+    }
+
+    /// A search acts for nobody, and one given up on leaves no call behind.
+    #[tokio::test]
+    async fn a_question_acts_for_nobody_and_is_dropped_with_its_asker() {
+        let ask = || {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            let question = Box::new(super::Question {
+                asked: "1".to_owned(),
+                export: super::Guest::call_subtitle_download,
+                reply,
+            });
+            let config = String::new();
+            (Command::Ask { question, config }, answer)
+        };
+        let (command, answer) = ask();
+        assert!(matches!(command.caller(), super::Caller::Nobody));
+        assert!(!command.is_abandoned());
+        drop(answer);
+        assert!(command.is_abandoned());
+
+        let (command, answer) = ask();
+        super::refuse(command, "Test plugin");
+        assert!(answer.await.expect("answered").is_err());
     }
 
     #[test]

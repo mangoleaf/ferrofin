@@ -203,6 +203,17 @@ macro_rules! call {
 pub type RemoteSearch =
     TypedFunc<(types::SearchRequest,), (Result<Vec<types::SearchResult>, String>,)>;
 
+/// The optional sources a plugin is, each a world of the contract.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Sources {
+    /// It has the `subtitles` world.
+    pub subtitles: bool,
+    /// It has the `lyrics` world.
+    pub lyrics: bool,
+    /// It has the `similar` world.
+    pub similar: bool,
+}
+
 /// One method per world export, documented in the contract
 /// (`wit/ferrofin-plugin.wit`). Each fails only when the guest traps or
 /// overruns a limit; a guest's own error is in the answer.
@@ -390,6 +401,98 @@ impl Guest {
         match self.remote_search(store)? {
             Some(search) => search.call(store, (request,)).map(|(found,)| found),
             None => Ok(Ok(Vec::new())),
+        }
+    }
+
+    /// The optional sources a plugin is: each of the `subtitles`, `lyrics` and
+    /// `similar` worlds it has.
+    pub fn sources(&self, store: &mut Store<HostState>) -> wasmtime::Result<Sources> {
+        Ok(Sources {
+            subtitles: self.answers::<types::SubtitleRequest, Vec<types::SubtitleResult>>(
+                store,
+                "subtitle-search",
+            )? && self
+                .answers::<String, types::SubtitleFile>(store, "subtitle-download")?,
+            lyrics: self
+                .answers::<types::LyricRequest, Vec<types::LyricResult>>(store, "lyric-search")?
+                && self.answers::<String, Option<types::LyricFile>>(store, "lyric-download")?,
+            similar: self.answers::<types::SimilarRequest, Vec<types::SimilarResult>>(
+                store,
+                "similar-lookup",
+            )?,
+        })
+    }
+
+    /// Subtitles for a video, when it is a source of them.
+    pub fn call_subtitle_search(
+        &self,
+        store: &mut Store<HostState>,
+        request: types::SubtitleRequest,
+    ) -> wasmtime::Result<Result<Vec<types::SubtitleResult>, String>> {
+        self.call_optional(store, "subtitle-search", request)
+    }
+
+    /// The subtitle a search called `id`.
+    pub fn call_subtitle_download(
+        &self,
+        store: &mut Store<HostState>,
+        id: String,
+    ) -> wasmtime::Result<Result<types::SubtitleFile, String>> {
+        self.call_optional(store, "subtitle-download", id)
+    }
+
+    /// Lyrics for a track, when it is a source of them.
+    pub fn call_lyric_search(
+        &self,
+        store: &mut Store<HostState>,
+        request: types::LyricRequest,
+    ) -> wasmtime::Result<Result<Vec<types::LyricResult>, String>> {
+        self.call_optional(store, "lyric-search", request)
+    }
+
+    /// The lyrics a search called `id`.
+    pub fn call_lyric_download(
+        &self,
+        store: &mut Store<HostState>,
+        id: String,
+    ) -> wasmtime::Result<Result<Option<types::LyricFile>, String>> {
+        self.call_optional(store, "lyric-download", id)
+    }
+
+    /// Titles like the given one, when it names any.
+    pub fn call_similar_lookup(
+        &self,
+        store: &mut Store<HostState>,
+        request: types::SimilarRequest,
+    ) -> wasmtime::Result<Result<Vec<types::SimilarResult>, String>> {
+        self.call_optional(store, "similar-lookup", request)
+    }
+
+    /// Whether the plugin has the optional export `name`, which takes a `Q` and
+    /// answers with an `A` or an error.
+    fn answers<Q, A>(&self, store: &mut Store<HostState>, name: &str) -> wasmtime::Result<bool>
+    where
+        (Q,): ComponentNamedList + Lower,
+        (Result<A, String>,): ComponentNamedList + Lift,
+    {
+        self.optional_export::<(Q,), (Result<A, String>,)>(store, name)
+            .map(|export| export.is_some())
+    }
+
+    /// Calls the optional export `name`.
+    fn call_optional<Q, A>(
+        &self,
+        store: &mut Store<HostState>,
+        name: &str,
+        asked: Q,
+    ) -> wasmtime::Result<Result<A, String>>
+    where
+        (Q,): ComponentNamedList + Lower,
+        (Result<A, String>,): ComponentNamedList + Lift,
+    {
+        match self.optional_export::<(Q,), (Result<A, String>,)>(store, name)? {
+            Some(export) => export.call(store, (asked,)).map(|(answer,)| answer),
+            None => Ok(Err(format!("the plugin has no `{name}`"))),
         }
     }
 

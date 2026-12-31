@@ -99,6 +99,13 @@ pub struct ProviderLogin {
     pub allowed_downloads: i32,
 }
 
+/// The subtitle formats a provider may hand over, which are the extensions they
+/// are saved with: `NamingOptions.SubtitleFileExtensions` at the pinned upstream
+/// revision.
+pub const SUBTITLE_FORMATS: &[&str] = &[
+    "ass", "mks", "sami", "smi", "srt", "ssa", "sub", "sup", "vtt",
+];
+
 /// The raw content of a downloaded subtitle.
 ///
 /// Port of `SubtitleResponse` — the C# stream-plus-metadata envelope returned by
@@ -263,7 +270,7 @@ fn _assert_object_safe_subtitle_manager(_: &dyn SubtitleManager) {}
 #[async_trait]
 pub trait SubtitleProvider: Send + Sync {
     /// The provider's stable display name; also the id namespace prefix.
-    fn name(&self) -> &'static str;
+    fn name(&self) -> &str;
 
     /// The media kinds this provider supports. Existing providers serve both
     /// movies and episodes; providers with narrower support override this.
