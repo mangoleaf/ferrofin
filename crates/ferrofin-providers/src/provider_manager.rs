@@ -1239,6 +1239,12 @@ pub trait RemoteSearchProvider: Send + Sync {
         50
     }
 
+    /// Whether it is asked only when an administrator searches
+    /// ([`RemoteSearchRequest::by_administrator`]).
+    fn administrators_only(&self) -> bool {
+        false
+    }
+
     /// Runs the search, returning raw candidate results (name/provider-ids set).
     /// `request` carries the shared
     /// [`ItemLookupInfo`](ferrofin_model::providers::ItemLookupInfo)
@@ -6486,6 +6492,7 @@ impl ProviderManager for LocalProviderManager {
             .iter()
             .filter(|p| {
                 p.supports(request.item_kind)
+                    && (request.by_administrator || !p.administrators_only())
                     && name_filter.is_none_or(|n| p.name().eq_ignore_ascii_case(n))
                     && can_refresh(p.name())
             })

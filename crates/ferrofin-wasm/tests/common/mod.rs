@@ -1361,6 +1361,102 @@ pub fn metadata_provider_fixture(
         .replace(original_lookup, &lookup)
 }
 
+/// `fixture` with the `identify` world: its `remote-search` tells back what it
+/// was asked in two results. The first has the title and year searched for, the
+/// language as its overview, the premiere date [`FIXTURE_PREMIERE`], a poster
+/// on a host the plugin does not declare, and the ids searched for; the second
+/// the kind, the number and the country. Asked for `down` it answers an error,
+/// for `trap` it traps, and for `spin` it never answers.
+pub fn searching(fixture: &str) -> String {
+    const RESULTS: usize = 2064;
+    let poster = "https://elsewhere.example/a.jpg";
+    let mut stores = String::new();
+    let mut store = |at: usize, value: &str| {
+        write!(stores, "(i32.store (i32.const {at}) {value})").unwrap();
+    };
+    // The request's 16 flat values, in the order of its fields.
+    let asked = |n: usize| format!("(local.get {n})");
+    let fixed = |n: usize| format!("(i32.const {n})");
+    // The first result, 60 bytes: name, production-year, overview,
+    // premiere-date, image-url, provider-ids.
+    for (at, value) in [
+        (0, asked(2)),
+        (4, asked(3)),
+        (8, asked(4)),
+        (12, asked(5)),
+        (16, fixed(1)),
+        (20, asked(6)),
+        (24, asked(7)),
+        (28, fixed(1)),
+        (32, fixed(2208)),
+        (36, fixed(FIXTURE_PREMIERE.len())),
+        (40, fixed(1)),
+        (44, fixed(2224)),
+        (48, fixed(poster.len())),
+        (52, asked(14)),
+        (56, asked(15)),
+        // The second.
+        (60, asked(0)),
+        (64, asked(1)),
+        (68, asked(10)),
+        (72, asked(11)),
+        (76, fixed(1)),
+        (80, asked(8)),
+        (84, asked(9)),
+    ] {
+        store(RESULTS + at, &value);
+    }
+    let core = format!(
+        "    (data (i32.const 2200) \"down\")
+    (data (i32.const 2208) \"{FIXTURE_PREMIERE}\")
+    (data (i32.const 2224) \"{poster}\")
+    (func (export \"remote-search\") (param {params}) (result i32)
+      (if (i32.eq (local.get 3) (i32.const 4)) (then
+        (if (i32.eq (i32.load8_u (local.get 2)) (i32.const 116)) (then unreachable)) ;; 't'rap
+        (if (i32.eq (i32.load8_u (local.get 2)) (i32.const 115)) (then (loop $l (br $l)))) ;; 's'pin
+        (if (i32.eq (i32.load8_u (local.get 2)) (i32.const 100)) (then ;; 'd'own
+          (i32.store (i32.const 2048) (i32.const 1))
+          (i32.store (i32.const 2052) (i32.const 2200))
+          (i32.store (i32.const 2056) (i32.const 4))
+          (return (i32.const 2048))))))
+      {stores}
+      (i32.store (i32.const 2048) (i32.const 0))
+      (i32.store (i32.const 2052) (i32.const {RESULTS}))
+      (i32.store (i32.const 2056) (i32.const 2))
+      i32.const 2048)
+
+",
+        params = "i32 ".repeat(16)
+    );
+    let types = "  (type $sreq0 (record
+    (field \"kind\" string) (field \"name\" string)
+    (field \"production-year\" (option s32))
+    (field \"language\" string) (field \"country\" string)
+    (field \"index-number\" (option s32)) (field \"parent-index-number\" (option s32))
+    (field \"provider-ids\" (list (tuple string string)))))
+  (export $sreq \"search-request\" (type $sreq0))
+  (type $sres0 (record
+    (field \"name\" string) (field \"production-year\" (option s32))
+    (field \"overview\" (option string)) (field \"premiere-date\" (option string))
+    (field \"image-url\" (option string))
+    (field \"provider-ids\" (list (tuple string string)))))
+  (export $sres \"search-result\" (type $sres0))
+  (func $remote-search (param \"request\" $sreq) (result (result (list $sres) (error string)))
+    (canon lift (core func $i \"remote-search\") (memory (core memory $i \"memory\"))
+      (realloc (core func $i \"realloc\")) string-encoding=utf8))
+  (export \"remote-search\" (func $remote-search))
+";
+    let mut out = fixture.to_owned();
+    for (before, addition) in [
+        ("    ;; declared-access: ()", core.as_str()),
+        ("  (export \"descriptor\" (func $descriptor))", types),
+    ] {
+        assert_eq!(out.matches(before).count(), 1, "{before}");
+        out = out.replace(before, &format!("{addition}{before}"));
+    }
+    out
+}
+
 /// Stores a real movie under an isolated library path for live policy tests.
 pub async fn persisted_movie_library(
     db: &ferrofin_db::Database,

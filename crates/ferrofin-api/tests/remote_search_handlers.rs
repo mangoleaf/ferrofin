@@ -231,6 +231,8 @@ impl ProviderManager for SearchProviders {
                 .clone()
                 .map(|ids| ids.into_iter().collect()),
             search_provider_name: Some("TheMovieDb".to_owned()),
+            // Who asks: 1 for an administrator.
+            index_number: Some(i32::from(request.by_administrator)),
             ..RemoteSearchResult::default()
         }])
     }
@@ -373,21 +375,41 @@ async fn send_to(state: AppState, method: &str, uri: &str, body: Body) -> (Statu
     (status, bytes)
 }
 
+/// The nine typed searches.
+const SEARCHES: [&str; 9] = [
+    "/Items/RemoteSearch/Movie",
+    "/Items/RemoteSearch/Trailer",
+    "/Items/RemoteSearch/MusicVideo",
+    "/Items/RemoteSearch/Series",
+    "/Items/RemoteSearch/BoxSet",
+    "/Items/RemoteSearch/MusicArtist",
+    "/Items/RemoteSearch/MusicAlbum",
+    "/Items/RemoteSearch/Person",
+    "/Items/RemoteSearch/Book",
+];
+
+/// Each search tells the manager whether an administrator asks: plugins answer
+/// nobody else.
+#[tokio::test]
+async fn every_remote_search_route_says_whether_an_administrator_asks() {
+    for route in SEARCHES {
+        for (state, administrator) in [(state(), 1), (user_state(), 0)] {
+            if administrator == 0 && route.ends_with("/Person") {
+                continue; // administrators only
+            }
+            let body = Body::from(r#"{"SearchInfo":{"Name":"The Matrix"}}"#);
+            let (status, bytes) = send_to(state, "POST", route, body).await;
+            assert_eq!(status, StatusCode::OK, "{route}");
+            let results: Vec<RemoteSearchResult> = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(results[0].index_number, Some(administrator), "{route}");
+        }
+    }
+}
+
 /// Every typed search route decodes its query and returns the provider's result.
 #[tokio::test]
 async fn every_remote_search_route_returns_provider_results() {
-    let routes = [
-        "/Items/RemoteSearch/Movie",
-        "/Items/RemoteSearch/Trailer",
-        "/Items/RemoteSearch/MusicVideo",
-        "/Items/RemoteSearch/Series",
-        "/Items/RemoteSearch/BoxSet",
-        "/Items/RemoteSearch/MusicArtist",
-        "/Items/RemoteSearch/MusicAlbum",
-        "/Items/RemoteSearch/Person",
-        "/Items/RemoteSearch/Book",
-    ];
-    for route in routes {
+    for route in SEARCHES {
         let body = Body::from(r#"{"SearchInfo":{"Name":"The Matrix","Year":1999}}"#);
         let (status, bytes) = send("POST", route, body).await;
         assert_eq!(status, StatusCode::OK, "route {route} should return 200");

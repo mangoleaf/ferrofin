@@ -342,6 +342,30 @@ async fn real_guest_loads_runs_and_reports_rss() {
         assert!(got.starts_with(answer), "{who}: {got}");
     }
 
+    // ── The optional `identify` world ──────────────────────────────────
+    let search = host.remote_search_providers();
+    assert_eq!(search.len(), 1);
+    let found = search[0]
+        .get_search_results(&ferrofin_traits::providers::RemoteSearchRequest {
+            item_kind: ferrofin_model::data::BaseItemKind::Movie,
+            search_info: ferrofin_model::providers::ItemLookupInfo {
+                name: Some("Bunny".to_owned()),
+                ..Default::default()
+            },
+            by_administrator: true,
+            ..Default::default()
+        })
+        .await
+        .expect("the search succeeds");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].name.as_deref(), Some("Big Buck Bunny"));
+    assert_eq!(found[0].production_year, Some(2008));
+    assert_eq!(
+        found[0].image_url.as_deref(),
+        Some("https://peach.blender.org/wp-content/uploads/bbb-splash.png")
+    );
+    assert_eq!(found[0].provider_ids.as_ref().unwrap()["HelloDb"], "bbb-1");
+
     // ── E3: the metadata-lookup export through the scanner's seam ──────
     let providers = host.metadata_providers();
     assert_eq!(providers.len(), 1);

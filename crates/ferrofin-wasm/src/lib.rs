@@ -370,6 +370,8 @@ pub struct LoadedPlugin {
     pub scan_targets: Vec<String>,
     /// The plugin's named-provider identity, when it is one.
     pub provider_info: Option<bindings::types::ProviderDescriptor>,
+    /// Whether it answers the Identify dialog (the `identify` world).
+    searches: bool,
     /// The `.wasm` file the plugin was loaded from, under whatever name it was
     /// dropped in as; uninstalling the plugin deletes it.
     pub artifact: std::path::PathBuf,
@@ -666,18 +668,38 @@ impl WasmPluginHost {
             // provider; any other is handed every item, which needs its group.
             .filter(|plugin| plugin.provider_info.is_some() || plugin.may_use("metadata-lookup"))
             .map(|plugin| {
-                Arc::new(WasmMetadataProvider {
-                    plugin: Arc::clone(plugin),
-                    collaborators: Arc::clone(&self.collaborators),
-                    gate_cache: std::sync::Mutex::new(None),
-                    dropped: std::sync::Mutex::default(),
-                    image_download_cap: self.settings.image_download_mb as usize * 1024 * 1024,
-                    image_download_timeout: std::time::Duration::from_secs(u64::from(
-                        self.settings.image_timeout_secs,
-                    )),
-                }) as Arc<dyn ferrofin_traits::providers::DynamicMetadataProvider>
+                Arc::new(self.provider(plugin))
+                    as Arc<dyn ferrofin_traits::providers::DynamicMetadataProvider>
             })
             .collect()
+    }
+
+    /// The plugins that answer the Identify dialog, as search providers. Inert
+    /// under the same conditions as [`metadata_providers`](Self::metadata_providers).
+    #[must_use]
+    pub fn remote_search_providers(
+        &self,
+    ) -> Vec<Arc<dyn ferrofin_providers::RemoteSearchProvider>> {
+        self.plugins
+            .iter()
+            .filter(|plugin| plugin.searches)
+            .map(|plugin| {
+                Arc::new(self.provider(plugin)) as Arc<dyn ferrofin_providers::RemoteSearchProvider>
+            })
+            .collect()
+    }
+
+    fn provider(&self, plugin: &Arc<LoadedPlugin>) -> WasmMetadataProvider {
+        WasmMetadataProvider {
+            plugin: Arc::clone(plugin),
+            collaborators: Arc::clone(&self.collaborators),
+            gate_cache: std::sync::Mutex::new(None),
+            dropped: std::sync::Mutex::default(),
+            image_download_cap: self.settings.image_download_mb as usize * 1024 * 1024,
+            image_download_timeout: std::time::Duration::from_secs(u64::from(
+                self.settings.image_timeout_secs,
+            )),
+        }
     }
 
     /// Actual loaded producers proven by their own persisted output/identity.
@@ -993,6 +1015,7 @@ struct Interrogated {
     web_transforms: Vec<bindings::types::WebTransform>,
     scan_targets: Vec<String>,
     provider_info: Option<bindings::types::ProviderDescriptor>,
+    searches: bool,
     declared_egress: Vec<String>,
     access: access::Groups,
     page_rules: page_access::PageRules,
@@ -1062,6 +1085,7 @@ fn interrogate(
         web_transforms,
         scan_targets,
         provider_info,
+        searches: guest.remote_search(store)?.is_some(),
         declared_egress: guest.call_declared_egress(store)?,
         access,
         page_rules,
@@ -1267,6 +1291,7 @@ fn load_one(
         web_transforms,
         scan_targets,
         provider_info,
+        searches,
         declared_egress,
         access,
         page_rules,
@@ -1323,6 +1348,7 @@ fn load_one(
         web_transforms,
         scan_targets,
         provider_info,
+        searches,
         artifact: path.to_path_buf(),
         state_path,
         egress,
@@ -1777,8 +1803,13 @@ const METADATA_GATE_CACHE_TTL: std::time::Duration = std::time::Duration::from_s
 /// download, and TheMovieDb's longest casts are cut far shorter.
 const MAX_CREDITED_PEOPLE: usize = 200;
 
-/// The most external ids it takes of one of those people: each is a row.
-const MAX_PERSON_IDS: usize = 50;
+/// The most external ids it takes of one of those people, each a row, and of
+/// one search result.
+const MAX_LISTED_IDS: usize = 50;
+
+/// The most results one Identify search takes from a plugin, as
+/// `remote-search` tells plugins: an administrator picks one by eye.
+const MAX_SEARCH_RESULTS: usize = 50;
 
 /// A date of a plugin's answer: a full RFC 3339 time, or a plain `YYYY-MM-DD`,
 /// midnight UTC as every provider's plain date. The year is one a .NET client's
@@ -1793,7 +1824,32 @@ fn answered_date(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
         .filter(|date| (1..=9999).contains(&date.year()))
 }
 
+/// The date of a plugin's answer in `field`, with one that is no date told to
+/// `dropped`.
+fn answered_day(
+    field: &'static str,
+    text: Option<String>,
+    dropped: impl Fn(&'static str, &str),
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let text = text.filter(|text| !text.trim().is_empty())?;
+    let date = answered_date(&text);
+    if date.is_none() {
+        dropped(field, "not a YYYY-MM-DD or RFC 3339 date");
+    }
+    date
+}
+
 impl WasmMetadataProvider {
+    /// Whether the plugin may contact `host` itself.
+    fn may_name_host(&self, host: &str) -> bool {
+        capabilities::may_name_host(
+            &self.plugin.http,
+            self.plugin.private_http_allowed,
+            &self.plugin.egress,
+            host,
+        )
+    }
+
     /// The shared per-item gate: `None` while the collaborators are unarmed
     /// or the plugin is disabled, otherwise the fresh config JSON to hand
     /// the guest. Snapshot-cached per [`METADATA_GATE_CACHE_TTL`].
@@ -1861,29 +1917,7 @@ fn answered(
     may_name_host: impl Fn(&str) -> bool,
     dropped: impl Fn(&'static str, &str),
 ) -> ferrofin_traits::providers::DynamicMetadataResult {
-    let date = |field, text: Option<String>| {
-        let text = text.filter(|text| !text.trim().is_empty())?;
-        let date = answered_date(&text);
-        if date.is_none() {
-            dropped(field, "not a YYYY-MM-DD or RFC 3339 date");
-        }
-        date
-    };
-    let photo = |text: Option<String>| {
-        let text = text.filter(|text| !text.trim().is_empty())?;
-        let url = reqwest::Url::parse(&text)
-            .ok()
-            .filter(|url| matches!(url.scheme(), "http" | "https"));
-        let Some(url) = url else {
-            dropped("image-url", "not an http or https address");
-            return None;
-        };
-        if !url.host_str().is_some_and(&may_name_host) {
-            dropped("image-url", "on a host the plugin does not declare");
-            return None;
-        }
-        Some(url.to_string())
-    };
+    let date = |field, text| answered_day(field, text, &dropped);
     if found.people.len() > MAX_CREDITED_PEOPLE {
         dropped("people", "more than 200 people");
     }
@@ -1914,12 +1948,88 @@ fn answered(
                 provider_ids: person
                     .provider_ids
                     .into_iter()
-                    .take(MAX_PERSON_IDS)
+                    .take(MAX_LISTED_IDS)
                     .collect(),
-                image_url: photo(person.image_url),
+                image_url: answered_image(person.image_url, &may_name_host, &dropped)
+                    .map(String::from),
             })
             .collect(),
     }
+}
+
+/// An image address of a plugin's answer: `http` or `https`, on a host
+/// `may_name_host` allows the plugin.
+fn answered_image(
+    text: Option<String>,
+    may_name_host: impl Fn(&str) -> bool,
+    dropped: impl Fn(&'static str, &str),
+) -> Option<reqwest::Url> {
+    let text = text.filter(|text| !text.trim().is_empty())?;
+    let url = reqwest::Url::parse(&text)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https"));
+    let Some(url) = url else {
+        dropped("image-url", "not an http or https address");
+        return None;
+    };
+    if !url.host_str().is_some_and(may_name_host) {
+        dropped("image-url", "on a host the plugin does not declare");
+        return None;
+    }
+    Some(url)
+}
+
+/// `url` in a form that cannot leave the places jellyfin-web's Identify dialog
+/// puts it without escaping it: an HTML attribute, and a CSS `url('…')` within
+/// one. `Url` leaves quotes in a host and `'` in a path, and `&#39;` or
+/// `&apos;` would be one again: without `#` and `;` neither is.
+fn page_address(mut url: reqwest::Url) -> String {
+    url.set_fragment(None);
+    url.as_str()
+        .chars()
+        .map(|c| match c {
+            '"' | '\'' | '<' | '>' | ';' | '\\' => format!("%{:02X}", u32::from(c)),
+            _ => c.to_string(),
+        })
+        .collect()
+}
+
+/// The guest's search results as the Identify dialog lists them, without the
+/// values that cannot be used (see [`answered`]).
+fn search_results(
+    found: Vec<bindings::types::SearchResult>,
+    may_name_host: impl Fn(&str) -> bool,
+    dropped: impl Fn(&'static str, &str),
+) -> Vec<ferrofin_model::providers::RemoteSearchResult> {
+    if found.len() > MAX_SEARCH_RESULTS {
+        dropped("results", "more than 50 results");
+    }
+    found
+        .into_iter()
+        .take(MAX_SEARCH_RESULTS)
+        .filter(|result| {
+            let named = !result.name.trim().is_empty();
+            if !named {
+                dropped("name", "a search result without a title");
+            }
+            named
+        })
+        .map(|result| ferrofin_model::providers::RemoteSearchResult {
+            name: Some(result.name),
+            production_year: result.production_year,
+            overview: result.overview,
+            premiere_date: answered_day("premiere-date", result.premiere_date, &dropped),
+            image_url: answered_image(result.image_url, &may_name_host, &dropped).map(page_address),
+            provider_ids: Some(
+                result
+                    .provider_ids
+                    .into_iter()
+                    .take(MAX_LISTED_IDS)
+                    .collect(),
+            ),
+            ..Default::default()
+        })
+        .collect()
 }
 
 /// Projects a scanner lookup into the wire [`ItemSummary`] a scan offer
@@ -2026,18 +2136,10 @@ impl ferrofin_traits::providers::DynamicMetadataProvider for WasmMetadataProvide
             .metadata_lookup(request, config)
             .await
             .map_err(ServiceError::backend)?;
-        let plugin = &self.plugin;
         Ok(offer.map(|found| {
             answered(
                 found,
-                |host| {
-                    capabilities::may_name_host(
-                        &plugin.http,
-                        plugin.private_http_allowed,
-                        &plugin.egress,
-                        host,
-                    )
-                },
+                |host| self.may_name_host(host),
                 |field, why| self.drop_value(item.item_id, field, why),
             )
         }))
@@ -2103,6 +2205,72 @@ impl ferrofin_traits::providers::DynamicMetadataProvider for WasmMetadataProvide
             }
         }
         Ok(out)
+    }
+}
+
+#[async_trait]
+impl ferrofin_providers::RemoteSearchProvider for WasmMetadataProvider {
+    fn name(&self) -> &str {
+        ferrofin_traits::providers::DynamicMetadataProvider::name(self)
+    }
+
+    fn supports(&self, item_kind: ferrofin_model::data::BaseItemKind) -> bool {
+        self.plugin.provider_info.as_ref().is_some_and(|info| {
+            let kind = format!("{item_kind:?}");
+            info.supported_kinds.contains(&kind)
+        })
+    }
+
+    /// The plugin reads the library in this call as in the background, for
+    /// nobody, so what it finds is not held to what a user may see.
+    fn administrators_only(&self) -> bool {
+        true
+    }
+
+    async fn get_search_results(
+        &self,
+        request: &ferrofin_traits::providers::RemoteSearchRequest,
+    ) -> Result<Vec<ferrofin_model::providers::RemoteSearchResult>, ServiceError> {
+        let Some(config) = self.gate().await? else {
+            return Ok(Vec::new());
+        };
+        let info = &request.search_info;
+        let mut provider_ids: Vec<_> = info
+            .provider_ids
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        provider_ids.sort();
+        let asked = bindings::types::SearchRequest {
+            kind: format!("{:?}", request.item_kind),
+            name: info.name.clone().unwrap_or_default(),
+            production_year: info.year,
+            language: info
+                .metadata_language
+                .as_deref()
+                .unwrap_or_default()
+                .to_lowercase(),
+            country: info
+                .metadata_country_code
+                .as_deref()
+                .unwrap_or_default()
+                .to_uppercase(),
+            index_number: info.index_number,
+            parent_index_number: info.parent_index_number,
+            provider_ids,
+        };
+        let found = self
+            .plugin
+            .runtime
+            .remote_search(asked, config)
+            .await
+            .map_err(ServiceError::backend)?;
+        Ok(search_results(
+            found,
+            |host| self.may_name_host(host),
+            |field, why| self.drop_value(request.item_id, field, why),
+        ))
     }
 }
 
@@ -3202,6 +3370,93 @@ mod tests {
         assert_eq!(answer.people[0].name, "A");
         assert_eq!(answer.people[0].image_url.as_deref(), kept);
         assert_eq!(dropped.len(), usize::from(kept.is_none()));
+    }
+
+    fn searched(name: &str, image_url: Option<&str>) -> crate::bindings::types::SearchResult {
+        crate::bindings::types::SearchResult {
+            name: name.to_owned(),
+            production_year: None,
+            overview: None,
+            premiere_date: None,
+            image_url: image_url.map(str::to_owned),
+            provider_ids: Vec::new(),
+        }
+    }
+
+    /// jellyfin-web writes a result's poster into
+    /// `style="background-image:url('…')"` and `<img src="…">` as it is, so
+    /// nothing in it may end the attribute or the string.
+    #[rstest::rstest]
+    #[case::plain(
+        "https://a.example/p/x.jpg?w=1&h=2",
+        Some("https://a.example/p/x.jpg?w=1&h=2")
+    )]
+    #[case::attribute(
+        "https://a.example/x\"onerror=\"alert(1)",
+        Some("https://a.example/x%22onerror=%22alert(1)")
+    )]
+    #[case::css_string(
+        "https://a.example/x');position:fixed;y:url('",
+        Some("https://a.example/x%27)%3Bposition:fixed%3By:url(%27")
+    )]
+    #[case::numeric_reference(
+        "https://a.example/x?a=&#39;);position:fixed",
+        Some("https://a.example/x?a=&")
+    )]
+    #[case::named_reference(
+        "https://a.example/x?a=&apos;)&quot;",
+        Some("https://a.example/x?a=&apos%3B)&quot%3B")
+    )]
+    #[case::escaped_end("https://a.example/x?a\\", Some("https://a.example/x?a%5C"))]
+    #[case::host(
+        "https://x\"onerror=\"alert(1).a.example/",
+        Some("https://x%22onerror=%22alert(1).a.example/")
+    )]
+    #[case::script("javascript:alert(1)//a.example", None)]
+    #[case::inline("data:image/svg+xml,<svg onload=alert(1)>", None)]
+    #[case::a_file("file://a.example/etc/passwd", None)]
+    #[case::elsewhere("https://b.example/x.jpg", None)]
+    fn a_searchs_poster_cannot_leave_its_place_in_the_page(
+        #[case] url: &str,
+        #[case] kept: Option<&str>,
+    ) {
+        let dropped = std::cell::RefCell::new(Vec::new());
+        let results = search_results(
+            vec![searched("A", Some(url))],
+            |host| host.ends_with("a.example"),
+            |field, _| dropped.borrow_mut().push(field),
+        );
+        assert_eq!(results[0].name.as_deref(), Some("A"));
+        assert_eq!(results[0].image_url.as_deref(), kept);
+        assert_eq!(dropped.into_inner().len(), usize::from(kept.is_none()));
+    }
+
+    #[test]
+    fn a_search_gives_at_most_50_titled_results() {
+        let search = |results| {
+            let dropped = std::cell::RefCell::new(Vec::new());
+            let kept = search_results(
+                results,
+                |_| true,
+                |field, _| dropped.borrow_mut().push(field),
+            );
+            (kept, dropped.into_inner())
+        };
+        let titled = |n: usize| (0..n).map(|i| searched(&i.to_string(), None)).collect();
+        let (kept, dropped) = search(titled(50));
+        assert_eq!((kept.len(), dropped.len()), (50, 0));
+        let (kept, dropped) = search(titled(51));
+        assert_eq!((kept.len(), dropped), (50, vec!["results"]));
+        assert_eq!(kept[49].name.as_deref(), Some("49"), "the first 50");
+
+        let mut many = searched("A", None);
+        many.provider_ids = (0..51).map(|i| (i.to_string(), "1".to_owned())).collect();
+        many.premiere_date = Some("soon".to_owned());
+        let (kept, dropped) = search(vec![searched(" \t", None), many]);
+        assert_eq!(kept.len(), 1, "a result without a title is left out");
+        assert_eq!(kept[0].provider_ids.as_ref().unwrap().len(), 50);
+        assert_eq!(kept[0].premiere_date, None);
+        assert_eq!(dropped, ["name", "premiere-date"]);
     }
 
     #[test]

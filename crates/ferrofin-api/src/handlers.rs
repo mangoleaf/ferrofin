@@ -10384,8 +10384,9 @@ pub const VERIFIED: &[Verified] = &[
                default order; the server's language and country for blank ones; each \
                provider's results stamped with its name and merged by a shared provider id, \
                ImageUrl filled; a failing provider logged and skipped. The providers run \
-               together and merge in provider order, which gives the C# loop's list) → \
-               MusicBrainzAlbumSearchProvider \
+               together and merge in provider order, which gives the C# loop's list. A WASM \
+               plugin's Identify search is one of them, as an IRemoteSearchProvider plugin \
+               is in Jellyfin) → MusicBrainzAlbumSearchProvider \
                (MusicBrainzAlbumProvider.GetSearchResults: album_id_or_song_id and \
                album_artist_mbid are AlbumInfoExtensions' GetReleaseId, GetReleaseGroupId and \
                GetMusicBrainzArtistId, each id through IsValidProviderId; or_failed fails the \
@@ -10399,6 +10400,9 @@ pub const VERIFIED: &[Verified] = &[
                AudioDbSearchProvider (AudioDbAlbumProvider: no results)",
         date: "2026-11-14",
         divergences: &[
+            "A WASM plugin that supports the kind is asked only when an administrator searches; \
+         upstream asks a plugin's IRemoteSearchProvider for any signed-in user. A plugin \
+         answers for no user, so its results are not held to what that user may see.",
             "The search by album and artist name drops the stray `c` the C# appends after the \
          artist phrase (`artist:\"…\"c`), a typo that adds a bare term to the lucene query.",
             "A body with no SearchInfo is searched as an empty lookup (200); upstream \
@@ -10437,6 +10441,9 @@ pub const VERIFIED: &[Verified] = &[
                NumberStyles.Integer)",
         date: "2026-11-26",
         divergences: &[
+            "A WASM plugin that supports the kind is asked only when an administrator searches; \
+         upstream asks a plugin's IRemoteSearchProvider for any signed-in user. A plugin \
+         answers for no user, so its results are not held to what that user may see.",
             "TheAudioDB's answer to a MusicBrainz id is kept only when it is a success that \
          parses as an artist answer and the id is only ASCII letters, digits and hyphens, \
          and a kept file that does not parse is asked for again; upstream keeps any success, \
@@ -10473,6 +10480,9 @@ pub const VERIFIED: &[Verified] = &[
                N/A, and the lookup's IndexNumber and ParentIndexNumber)",
         date: "2026-11-15",
         divergences: &[
+            "A WASM plugin that supports the kind is asked only when an administrator searches; \
+         upstream asks a plugin's IRemoteSearchProvider for any signed-in user. A plugin \
+         answers for no user, so its results are not held to what that user may see.",
             "A TMDb id with surrounding whitespace or a leading sign (` 603 `, `+603`) pins \
          the title, where v12.4's TryParseTmdbId (NumberStyles.None) reads it as no id and \
          goes on to the IMDb and TVDB ids and the name search; and a padded IMDb or TVDB id \
@@ -10499,11 +10509,14 @@ pub const VERIFIED: &[Verified] = &[
                [Authorize]; JsonBody for the [Required] body, TrailerInfo adding nothing to \
                ItemLookupInfo; to_request) → ferrofin-providers provider_manager.rs \
                remote_search (as for MusicAlbum: ProviderManager.GetRemoteSearchResults) → \
-               OmdbSearchProvider::for_trailers, the one trailer provider (OmdbItemProvider's \
+               OmdbSearchProvider::for_trailers, the one built-in trailer provider (OmdbItemProvider's \
                IRemoteMetadataProvider<Trailer, TrailerInfo>, Order 2: GetSearchResultsInternal's \
                `_ => \"movie\"` arm, so type=movie, the search otherwise as Movie's OMDb one)",
         date: "2026-11-14",
         divergences: &[
+            "A WASM plugin that supports the kind is asked only when an administrator searches; \
+         upstream asks a plugin's IRemoteSearchProvider for any signed-in user. A plugin \
+         answers for no user, so its results are not held to what that user may see.",
             "A padded IMDb id is trimmed before OMDb's i=; v12.4 sends it as typed. Fix \
          path: gl-1774.",
             "A body with no SearchInfo is searched as an empty lookup (200); upstream \
@@ -10520,10 +10533,13 @@ pub const VERIFIED: &[Verified] = &[
                controller's [Authorize]; JsonBody for the [Required] body; to_request carries \
                MusicVideoInfo's Artists) → ferrofin-providers provider_manager.rs \
                remote_search (as for MusicAlbum: ProviderManager.GetRemoteSearchResults), where \
-               no registered provider supports MusicVideo, so the answer is []: v12.4 has no \
-               IRemoteSearchProvider<MusicVideoInfo>",
+               no built-in provider supports MusicVideo, so without a plugin the answer is []: \
+               v12.4 has no IRemoteSearchProvider<MusicVideoInfo>",
         date: "2026-11-14",
         divergences: &[
+            "A WASM plugin that supports the kind is asked only when an administrator searches; \
+         upstream asks a plugin's IRemoteSearchProvider for any signed-in user. A plugin \
+         answers for no user, so its results are not held to what that user may see.",
             "A body with no SearchInfo is searched as an empty lookup (200); upstream \
          dereferences the null SearchInfo and answers 500.",
         ],
@@ -10554,6 +10570,9 @@ pub const VERIFIED: &[Verified] = &[
                results ranked as FindSeriesInternal ranks them and kept within a year of Year)",
         date: "2026-11-15",
         divergences: &[
+            "A WASM plugin that supports the kind is asked only when an administrator searches; \
+         upstream asks a plugin's IRemoteSearchProvider for any signed-in user. A plugin \
+         answers for no user, so its results are not held to what that user may see.",
             "TheTVDB's results are listed too (SearchProviderName TheTVDB, ProviderIds.Tvdb): \
          Ferrofin compiles its remote providers in (CLAUDE.md, Current scope), where stock \
          v12.4 lists TheTVDB only with jellyfin-plugin-tvdb installed.",
@@ -10690,6 +10709,9 @@ pub const VERIFIED: &[Verified] = &[
                each row's Name, poster and Tmdb id, with no Overview)",
         date: "2026-11-14",
         divergences: &[
+            "A WASM plugin that supports the kind is asked only when an administrator searches; \
+         upstream asks a plugin's IRemoteSearchProvider for any signed-in user. A plugin \
+         answers for no user, so its results are not held to what that user may see.",
             "A TMDb id with surrounding whitespace or a leading `+` (` 119 `, `+119`) pins \
          the collection, and one past the 32-bit range answers nothing; v12.4's \
          TryParseTmdbId (NumberStyles.None into an int) reads both as no id and searches by \
@@ -10736,12 +10758,15 @@ pub const VERIFIED: &[Verified] = &[
         ferrofin: "handlers/item_lookup.rs book_remote_search (RequireAuth, the controller's \
                [Authorize]; JsonBody for the [Required] body; to_request carries BookInfo's \
                SeriesName) → ferrofin-providers provider_manager.rs remote_search (as for \
-               MusicAlbum: ProviderManager.GetRemoteSearchResults), where no registered \
-               provider supports Book, so the answer is []: v12.4's book providers \
+               MusicAlbum: ProviderManager.GetRemoteSearchResults), where no built-in \
+               provider supports Book, so without a plugin the answer is []: v12.4's book providers \
                (MediaBrowser.Providers/Books) are local readers, with no \
                IRemoteSearchProvider<BookInfo>",
         date: "2026-11-14",
         divergences: &[
+            "A WASM plugin that supports the kind is asked only when an administrator searches; \
+         upstream asks a plugin's IRemoteSearchProvider for any signed-in user. A plugin \
+         answers for no user, so its results are not held to what that user may see.",
             "A body with no SearchInfo is searched as an empty lookup (200); upstream \
          dereferences the null SearchInfo and answers 500.",
         ],

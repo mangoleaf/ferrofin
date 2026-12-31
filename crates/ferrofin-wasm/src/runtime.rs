@@ -322,6 +322,16 @@ pub enum Command {
             Result<Option<crate::bindings::types::MetadataResult>, String>,
         >,
     },
+    /// Ask the guest what it finds for an administrator's Identify search.
+    RemoteSearch {
+        /// What is searched for.
+        request: crate::bindings::types::SearchRequest,
+        /// Fresh configuration JSON to snapshot before the call.
+        config: String,
+        /// Receives the guest's results (or its error text).
+        reply:
+            tokio::sync::oneshot::Sender<Result<Vec<crate::bindings::types::SearchResult>, String>>,
+    },
 }
 
 impl Command {
@@ -333,16 +343,19 @@ impl Command {
             | Self::RemoteImages { .. }
             | Self::ScanMedia { .. }
             | Self::MetadataLookup { .. }
+            | Self::RemoteSearch { .. }
             | Self::OnEvent { .. } => Caller::Background,
         }
     }
 
-    /// Whether this is a scheduled task's call whose run was stopped while it
-    /// was queued: nobody awaits the answer, so the guest is not called.
+    /// Whether this is a scheduled task's call whose run was stopped, or a
+    /// search given up on, while it was queued: nobody awaits the answer, so
+    /// the guest is not called.
     fn is_abandoned(&self) -> bool {
         match self {
             Self::RunTask { reply, .. } => reply.is_closed(),
             Self::ScanMedia { reply, .. } => reply.is_closed(),
+            Self::RemoteSearch { reply, .. } => reply.is_closed(),
             _ => false,
         }
     }
@@ -685,6 +698,37 @@ impl RuntimeHandle {
         self.call(command, rx, "lookup").await
     }
 
+    /// Asks the guest what it finds for an Identify search. A guest without
+    /// the export finds nothing.
+    ///
+    /// The other providers' results wait for this one, so the time limit of a
+    /// call covers the wait for the plugin's earlier calls too.
+    ///
+    /// # Errors
+    /// The guest's error text, no answer in time, the plugin being disabled, a
+    /// lost call, or the runtime thread being gone.
+    pub async fn remote_search(
+        &self,
+        request: crate::bindings::types::SearchRequest,
+        config: String,
+    ) -> Result<Vec<crate::bindings::types::SearchResult>, String> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        let command = Command::RemoteSearch {
+            request,
+            config,
+            reply,
+        };
+        let budget = self.watch.budget;
+        tokio::time::timeout(budget, self.call(command, rx, "search"))
+            .await
+            .unwrap_or_else(|_| {
+                Err(format!(
+                    "no answer to a search within {} s",
+                    budget.as_secs()
+                ))
+            })
+    }
+
     /// Delivers an event without waiting. A full queue or dead plugin drops
     /// the event (debug-logged) — event delivery must never apply
     /// back-pressure to the server. `config` is the plugin's configuration,
@@ -874,6 +918,24 @@ fn run_loop(
                     }
                 }
             }
+            Command::RemoteSearch {
+                request,
+                config,
+                reply,
+            } => {
+                store.data_mut().config_json = config;
+                spec.arm_deadline(store);
+                match instance.call_remote_search(store, request) {
+                    Ok(outcome) => {
+                        let _ = reply.send(outcome);
+                        false
+                    }
+                    Err(trap) => {
+                        let _ = reply.send(Err(format!("plugin call failed: {trap:#}")));
+                        true
+                    }
+                }
+            }
             Command::OnEvent { name, json, config } => {
                 store.data_mut().config_json = String::from(&*config);
                 spec.arm_deadline(store);
@@ -939,6 +1001,9 @@ fn refuse(command: Command, plugin_name: &str) {
             let _ = reply.send(Err(message));
         }
         Command::MetadataLookup { reply, .. } => {
+            let _ = reply.send(Err(message));
+        }
+        Command::RemoteSearch { reply, .. } => {
             let _ = reply.send(Err(message));
         }
         Command::OnEvent { .. } => {}

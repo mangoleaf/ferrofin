@@ -998,7 +998,7 @@ pub async fn build_app_state(
     );
     let localization: Arc<dyn ferrofin_traits::localization::LocalizationManager> =
         localization_impl.clone();
-    let search_providers: Vec<Arc<dyn ferrofin_providers::RemoteSearchProvider>> = vec![
+    let built_in_search: Vec<Arc<dyn ferrofin_providers::RemoteSearchProvider>> = vec![
         Arc::new(ferrofin_providers::TmdbSearchProvider::new(
             Arc::clone(&tmdb_client),
             ferrofin_providers::TmdbKind::Movie,
@@ -1048,6 +1048,12 @@ pub async fn build_app_state(
             Arc::clone(&audiodb_client),
         )),
     ];
+    // Plugins first, which decides a full tie, as for a refresh's providers.
+    let search_providers = wasm_host
+        .remote_search_providers()
+        .into_iter()
+        .chain(built_in_search)
+        .collect();
     let item_visibility = Arc::new(
         ferrofin_core::item_visibility::ItemVisibility::new(
             db.clone(),
