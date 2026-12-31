@@ -86,6 +86,9 @@ pub struct TranscodeJob {
     /// The durable assignment mailbox for a remotely placed job: an allowlist
     /// projection of the request (`None` for a local job).
     pub request_json: Option<String>,
+    /// The last pod that owned/adopted the row, kept across release so a retry
+    /// can rotate past a pod that failed after adoption.
+    pub last_owner_instance_id: Option<String>,
     /// How many acquisitions this output has had.
     pub attempt: i64,
     /// When the row was first created, in database milliseconds.
@@ -167,7 +170,8 @@ macro_rules! columns {
     "LiveStreamId", "OwnerInstanceId", "FencingToken", "State", "LeaseExpiresAtMs",
     "HeartbeatAtMs", "StartedAtMs", "ProcessId", "LastSegmentAtMs", "RunStartSegment",
     "CompletedSegment", "HandoffSegment", "StagingDir", "PlaylistPath", "InitPath",
-    "ArgsHash", "SupersededBy", "Error", "RequestJson", "Attempt", "CreatedAtMs", "UpdatedAtMs""#
+    "ArgsHash", "SupersededBy", "Error", "RequestJson", "LastOwnerInstanceId", "Attempt",
+    "CreatedAtMs", "UpdatedAtMs""#
     };
 }
 
@@ -224,7 +228,7 @@ pub async fn acquire(
                 "LeaseExpiresAtMs", "HeartbeatAtMs", "StartedAtMs", "ProcessId",
                 "LastSegmentAtMs", "RunStartSegment", "CompletedSegment", "HandoffSegment",
                 "StagingDir", "PlaylistPath", "InitPath", "ArgsHash", "SupersededBy", "Error",
-                "RequestJson", "Attempt", "CreatedAtMs", "UpdatedAtMs")
+                "RequestJson", "LastOwnerInstanceId", "Attempt", "CreatedAtMs", "UpdatedAtMs")
            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 1, 'starting',
                    "#,
         now_ms_sql!(),
@@ -232,7 +236,7 @@ pub async fn acquire(
         now_ms_sql!(),
         r#", "#,
         now_ms_sql!(),
-        r#", NULL, NULL, 0, -1, NULL, ?16, ?17, ?18, ?19, NULL, NULL, ?20, 0, "#,
+        r#", NULL, NULL, 0, -1, NULL, ?16, ?17, ?18, ?19, NULL, NULL, ?20, ?14, 0, "#,
         now_ms_sql!(),
         r#", "#,
         now_ms_sql!(),
@@ -266,6 +270,7 @@ pub async fn acquire(
                "SupersededBy"     = NULL,
                "Error"            = NULL,
                "RequestJson"      = excluded."RequestJson",
+               "LastOwnerInstanceId" = excluded."LastOwnerInstanceId",
                "Attempt"          = "FerrofinTranscodeJobs"."Attempt" + 1,
                "UpdatedAtMs"      = excluded."UpdatedAtMs"
             WHERE ("FerrofinTranscodeJobs"."State" IN ('starting', 'running')
@@ -500,6 +505,55 @@ pub async fn set_generation(
         .bind(staging_dir)
         .bind(playlist_path)
         .bind(init_path)
+        .bind(output_id)
+        .bind(owner)
+        .bind(token)
+        .execute(&mut *conn)
+        .await
+        .map_err(DbError::from)?
+        .rows_affected()
+        == 1)
+}
+
+/// Reconciles the row's effective job metadata with the chosen pod's re-plan
+/// during adoption: hardware/copy flags, container, ids and the planned
+/// argument hash. Fenced on the assignment's `(owner, token)` while still
+/// unstarted (`starting`, no process). `false` means the fence was lost.
+///
+/// # Errors
+/// A database error.
+pub async fn set_adopted_metadata(
+    conn: &mut Conn<'_>,
+    output_id: &str,
+    owner: &str,
+    token: i64,
+    job: &TranscodeJob,
+) -> Result<bool> {
+    const SQL: &str = concat!(
+        r#"UPDATE "FerrofinTranscodeJobs"
+              SET "HashVersion" = ?1, "OutputKind" = ?2, "Encodes" = ?3, "Hardware" = ?4,
+                  "SegmentContainer" = ?5, "SegmentExtension" = ?6, "PlaySessionId" = ?7,
+                  "DeviceId" = ?8, "UserId" = ?9, "ItemId" = ?10, "MediaSourceId" = ?11,
+                  "LiveStreamId" = ?12, "ArgsHash" = ?13, "UpdatedAtMs" = "#,
+        now_ms_sql!(),
+        r#"
+            WHERE "OutputId" = ?14 AND "OwnerInstanceId" = ?15 AND "FencingToken" = ?16
+              AND "State" = 'starting' AND "ProcessId" IS NULL"#
+    );
+    Ok(sql::query(SQL)
+        .bind(job.hash_version)
+        .bind(&job.output_kind)
+        .bind(job.encodes)
+        .bind(job.hardware)
+        .bind(&job.segment_container)
+        .bind(&job.segment_extension)
+        .bind(job.play_session_id.as_deref())
+        .bind(job.device_id.as_deref())
+        .bind(job.user_id.as_deref())
+        .bind(job.item_id.as_deref())
+        .bind(job.media_source_id.as_deref())
+        .bind(job.live_stream_id.as_deref())
+        .bind(job.args_hash.as_deref())
         .bind(output_id)
         .bind(owner)
         .bind(token)

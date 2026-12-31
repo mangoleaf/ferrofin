@@ -625,7 +625,7 @@ const MAX_INT64_DIGITS: usize = 19;
 /// leading zeros. The unit must be `bytes`, in any case: ASP.NET never checks
 /// it and reads any unit as bytes, where RFC 9110 section 14.2 says to ignore
 /// one not understood.
-fn one_byte_range(headers: &HeaderMap) -> Option<(Option<u64>, Option<u64>)> {
+pub(crate) fn one_byte_range(headers: &HeaderMap) -> Option<(Option<u64>, Option<u64>)> {
     let mut values = headers.get_all(header::RANGE).iter();
     let (Some(value), None) = (values.next(), values.next()) else {
         return None;
@@ -829,9 +829,22 @@ pub(crate) async fn serve_growing_transcode(
     request: Request,
     observer: Option<std::sync::Arc<dyn ferrofin_traits::media_encoding::TranscodeStreamProgress>>,
 ) -> Result<Response, ApiError> {
+    serve_growing_transcode_range(path, request, observer, None).await
+}
+
+/// [`serve_growing_transcode`], optionally starting at a client Range offset.
+/// `range.file_offset` seeks the opened file before streaming when it names
+/// an existing growing file; a successor generation that already started at
+/// the offset passes 0.
+pub(crate) async fn serve_growing_transcode_range(
+    path: &str,
+    request: Request,
+    observer: Option<std::sync::Arc<dyn ferrofin_traits::media_encoding::TranscodeStreamProgress>>,
+    range: Option<ferrofin_traits::media_encoding::ProgressiveRange>,
+) -> Result<Response, ApiError> {
     use crate::handlers::live_tv::{PROGRESSIVE_POLL_MS, PROGRESSIVE_TIMEOUT_MS};
     use std::time::Duration;
-    use tokio::io::AsyncReadExt as _;
+    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
     let completion = ResponseCompletion(observer);
     if request.method() == axum::http::Method::HEAD {
         let mut response = Response::new(Body::empty());
@@ -841,9 +854,16 @@ pub(crate) async fn serve_growing_transcode(
         );
         return Ok(response);
     }
-    let file = tokio::fs::File::open(path)
+    let mut file = tokio::fs::File::open(path)
         .await
         .map_err(|error| ServiceError::not_found(error.to_string()))?;
+    if let Some(range) = range
+        && range.file_offset > 0
+    {
+        file.seek(std::io::SeekFrom::Start(range.file_offset))
+            .await
+            .map_err(|error| ServiceError::backend(error.to_string()))?;
+    }
     let body = Body::from_stream(futures_util::stream::unfold(
         (file, completion, false),
         |(mut file, completion, failed)| async move {

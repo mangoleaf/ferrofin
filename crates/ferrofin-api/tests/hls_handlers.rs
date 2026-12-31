@@ -66,6 +66,7 @@ impl FakeHls {
             path: self.served_path.clone(),
             content_type: ct.to_owned(),
             progress: Some(Arc::new(RecordingStream(Arc::clone(&self.rec)))),
+            progressive_range: None,
         })
     }
     fn playlist(&self, body: &str) -> Result<String, ServiceError> {
@@ -169,6 +170,22 @@ impl HlsStreamManager for FakeHls {
     ) -> Result<ServedFile, ServiceError> {
         *self.rec.last.lock().unwrap() = Some(request.clone());
         self.served("video/mp4")
+    }
+
+    async fn transcode_stream_with_range(
+        &self,
+        request: &HlsStreamRequest,
+        _is_audio: bool,
+        range_start: Option<u64>,
+    ) -> Result<ServedFile, ServiceError> {
+        let mut file = self.transcode_stream(request, false).await?;
+        if let Some(start) = range_start {
+            file.progressive_range = Some(ferrofin_traits::media_encoding::ProgressiveRange {
+                start,
+                file_offset: 0,
+            });
+        }
+        Ok(file)
     }
 
     async fn stop_encoding(&self, request: &HlsStreamRequest) -> Result<(), ServiceError> {
@@ -2193,6 +2210,53 @@ async fn ordinary_stream_default_and_head_forward_progressive_delivery() {
     assert_eq!(
         rec.last.lock().unwrap().as_ref().unwrap().context,
         Some(ferrofin_model::dlna::EncodingContext::Static)
+    );
+}
+
+#[tokio::test]
+async fn progressive_range_is_answered_with_206_and_content_range() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("output.mp4");
+    std::fs::write(&file, b"0123456789").unwrap();
+    let rec = Arc::new(Recorded::default());
+    let app = router_with(
+        ok_hls(file.to_str().unwrap(), Arc::clone(&rec)),
+        Arc::new(FakeAttachments {
+            mime: None,
+            data: vec![],
+        }),
+        Arc::new(ItemLibrary { present: true }),
+    );
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/Videos/{ITEM_ID}/stream.mp4?videoCodec=h264"))
+                .header("Authorization", "Bearer token")
+                .header("Range", "bytes=4-")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(response.headers().get("accept-ranges").unwrap(), "bytes");
+    assert!(
+        response
+            .headers()
+            .get("content-range")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("bytes 4-")
+    );
+    assert_eq!(
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .as_ref(),
+        b"0123456789",
+        "the successor generation file starts at the requested offset"
     );
 }
 

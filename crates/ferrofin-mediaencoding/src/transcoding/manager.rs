@@ -43,6 +43,12 @@ use super::segment_transcoder::{SegmentTranscoder, SpawnRequest, TranscodeChild}
 /// began. Jellyfin waits as long as the request stays open.
 pub const WAIT_FOR_FILE_TIMEOUT_MS: u64 = 180_000;
 
+/// How long a requester waits for a remotely assigned pod to claim and start
+/// the job before rotating to the next candidate (design section 6.5 bounds
+/// this at 60 s). A live chosen pod keeps renewing its assignment lease while
+/// it plans, so this bound is about the sender, not the node.
+const ASSIGNMENT_RESPONSE_TIMEOUT_MS: u64 = 60_000;
+
 /// The **fallback** tick of the "wait until the segment file exists" loops, in
 /// milliseconds. The loops wake on inotify ([`FsWaiter`]) the instant ffmpeg
 /// writes the file; this tick only bounds how late a process exit that produced
@@ -1412,7 +1418,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             live_stream_owner: has_held_live_stream.then_some(client.owner()),
         };
         let hardware_job = job.hardware != 0;
-        for attempt in 0..=4 {
+        for attempt in 0..=8 {
             match client
                 .claim_with_admission(&job, &need, hardware_job, self.limits)
                 .await
@@ -1423,14 +1429,27 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                         .and_then(|stem| stem.to_str())
                         .unwrap_or_default()
                         .to_owned();
-                    match self
+                    let ready = match self
                         .wait_for_assignment_generation(&output_id, &owner, fence)
                         .await
                     {
+                        Ok(generation) => self
+                            .wait_for_assigned_output(
+                                output_path,
+                                state,
+                                &generation,
+                                &owner,
+                                fence,
+                            )
+                            .await
+                            .map(|()| generation),
+                        Err(error) => Err(error),
+                    };
+                    match ready {
                         Ok(generation) => {
                             return Ok(Some(ClaimOutcome::Attached(generation)));
                         }
-                        Err(error) if attempt == 4 => {
+                        Err(error) if attempt == 8 => {
                             return Err(StartFfmpegError::Busy(format!(
                                 "assigned transcode pod did not start the job: {error}"
                             )));
@@ -1440,12 +1459,8 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                                 output_id = %job.output_id,
                                 owner = %owner,
                                 %error,
-                                "remote assignment expired; retrying the next candidate"
+                                "remote assignment did not start; retrying the next candidate"
                             );
-                            // The row's expired assignment is now re-acquired
-                            // with Fence + 1 on the next ordered candidate.
-                            let mut refreshed = job.clone();
-                            refreshed.request_json = job.request_json.clone();
                             // Waiting a beat avoids a busy loop on a clock race.
                             tokio::time::sleep(Duration::from_millis(
                                 SEGMENT_READY_POLL_INTERVAL_MS,
@@ -1527,8 +1542,10 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         }
     }
 
-    /// Waits (bounded, polled) until the assigned pod names its generation on
-    /// the row, or the assignment expires/fails so the requester can retry.
+    /// Waits (bounded, polled) until the assigned pod has adopted its mailbox
+    /// and named a live generation. A row still carrying `RequestJson` is not
+    /// adopted yet; a terminal, handed-off, expired or superseded fence is a
+    /// retryable error so the caller rotates to the next candidate.
     async fn wait_for_assignment_generation(
         &self,
         output_id: &str,
@@ -1538,26 +1555,35 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         let Some(ownership) = &self.ownership else {
             return Err("no shared ownership table".to_owned());
         };
-        let deadline = Instant::now() + Duration::from_millis(self.attached_wait_timeout_ms);
+        let wait_ms = self
+            .attached_wait_timeout_ms
+            .min(ASSIGNMENT_RESPONSE_TIMEOUT_MS);
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
         loop {
             match ownership.current_live(output_id).await {
                 Ok(Some((generation, live))) => {
-                    if generation.owner_instance_id.as_deref() == Some(owner)
-                        && generation.fence == fence
-                        && Path::new(&generation.staging_dir)
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .is_some_and(|name| name.starts_with("gen-"))
+                    let claimed = !generation.pending_assignment;
+                    let named = Path::new(&generation.staging_dir)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("gen-"));
+                    let same = generation.owner_instance_id.as_deref() == Some(owner)
+                        && generation.fence == fence;
+                    if same
+                        && named
+                        && claimed
+                        && live
+                        && matches!(generation.state.as_str(), "starting" | "running")
                     {
                         return Ok(generation);
                     }
                     if generation.fence > fence
-                        || generation.state == "failed"
-                        || generation.state == "finished"
+                        || matches!(generation.state.as_str(), "failed" | "finished" | "handoff")
                         || !live
                     {
                         return Err(
-                            "the assignment expired before the chosen pod claimed it".to_owned()
+                            "the assignment expired or ended before the chosen pod started it"
+                                .to_owned(),
                         );
                     }
                 }
@@ -1566,6 +1592,59 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             }
             if Instant::now() >= deadline {
                 return Err("the assigned pod did not claim the job in time".to_owned());
+            }
+            tokio::time::sleep(Duration::from_millis(SEGMENT_READY_POLL_INTERVAL_MS)).await;
+        }
+    }
+
+    /// Waits for the assigned pod's generation to publish its first output
+    /// file, failing fast (for rotation) when that generation dies first.
+    async fn wait_for_assigned_output(
+        &self,
+        output_path: &Path,
+        state: &EncodingJobInfo,
+        generation: &TranscodeGeneration,
+        owner: &str,
+        fence: i64,
+    ) -> Result<(), String> {
+        let Some(ownership) = &self.ownership else {
+            return Ok(());
+        };
+        let target = state.wait_for_path.as_deref().unwrap_or(output_path);
+        let target =
+            Path::new(&generation.staging_dir).join(target.file_name().unwrap_or_default());
+        let deadline = Instant::now() + Duration::from_millis(self.attached_wait_timeout_ms);
+        loop {
+            if tokio::fs::try_exists(&target).await.unwrap_or(false) {
+                return Ok(());
+            }
+            let output_id = output_path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or_default();
+            match ownership.current_live(output_id).await {
+                Ok(Some((current, live))) => {
+                    if current.fence > fence
+                        || !live
+                        || matches!(current.state.as_str(), "failed" | "finished" | "handoff")
+                        || current.owner_instance_id.as_deref() != Some(owner)
+                    {
+                        return Err(format!(
+                            "assigned transcode generation ended before {} appeared",
+                            target.display()
+                        ));
+                    }
+                }
+                Ok(None) => return Err("the assignment row disappeared".to_owned()),
+                Err(error) => {
+                    return Err(format!("reading the assignment row failed: {error}"));
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "assigned generation never produced {}",
+                    target.display()
+                ));
             }
             tokio::time::sleep(Duration::from_millis(SEGMENT_READY_POLL_INTERVAL_MS)).await;
         }
@@ -3783,6 +3862,18 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                 Vec::new()
             }
         }
+    }
+
+    /// Renews this pod's unclaimed remote assignment while it plans, so slow
+    /// resource acquisition cannot let the assignment TTL expire.
+    pub async fn renew_remote_assignment(&self, output_id: &str, fence: i64) -> bool {
+        let Some(ownership) = &self.ownership else {
+            return false;
+        };
+        ownership
+            .renew_assignment(output_id, fence)
+            .await
+            .unwrap_or(false)
     }
 
     /// Marks a failed remote assignment terminal so the requester stops waiting
@@ -7622,6 +7713,86 @@ mod start_ffmpeg_tests {
             "idle reaper leaves the shared owner alive while another pod has a consumer"
         );
         assert_eq!(m.active_job_count(), 1);
+    }
+
+    /// M1: a chosen pod that adopted its mailbox and then failed must not look
+    /// like a live generation the requester can attach to; the wait errors so
+    /// acquisition rotates to the next candidate.
+    #[tokio::test]
+    async fn wait_for_assignment_generation_rejects_an_adopted_then_failed_row() {
+        use crate::transcoding::limits::TranscodeLimits;
+        use ferrofin_traits::media_encoding::{
+            HlsStreamRequest, TranscodeAssignmentRequest, TranscodeNeed,
+        };
+        let db = test_db().await;
+        register_presence(
+            &db,
+            "pod-a",
+            r#"{"encoders":["libx265"],"hwaccels":[],"max_jobs":2,"max_hw_jobs":0}"#,
+            2,
+            0,
+        )
+        .await;
+        register_presence(
+            &db,
+            "pod-b",
+            r#"{"encoders":["libx264"],"hwaccels":[],"max_jobs":2,"max_hw_jobs":0}"#,
+            2,
+            0,
+        )
+        .await;
+        register_presence(
+            &db,
+            "pod-c",
+            r#"{"encoders":["libx264"],"hwaccels":[],"max_jobs":2,"max_hw_jobs":0}"#,
+            2,
+            0,
+        )
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let request = HlsStreamRequest {
+            item_id: uuid::Uuid::from_u128(1),
+            video_codec: Some("h264".to_owned()),
+            ..HlsStreamRequest::default()
+        };
+        let mailbox = TranscodeAssignmentRequest::new(&request, "vod", false, Some(0))
+            .to_json()
+            .unwrap();
+        let mut job =
+            job_for_output(&root.join("out.m3u8"), None, None, None, Some("args")).unwrap();
+        job.request_json = Some(mailbox);
+        let need = TranscodeNeed {
+            output_codec: Some("h264"),
+            encodes: true,
+            hw_type: HardwareAccelerationType::none,
+            video_type: None,
+            enable_hardware_encoding: false,
+            live_stream_owner: None,
+        };
+        let a = TranscodeOwnership::new(db.clone(), "pod-a");
+        let b = TranscodeOwnership::new(db.clone(), "pod-b");
+        let assigned = match a
+            .claim_with_admission(&job, &need, false, TranscodeLimits::default())
+            .await
+            .unwrap()
+        {
+            ClaimOutcome::Assigned { owner, fence } => (owner, fence),
+            other => panic!("expected assignment: {other:?}"),
+        };
+        assert_eq!(assigned.0, "pod-b");
+        let owned = b
+            .adopt_assignment(&job, assigned.1)
+            .await
+            .unwrap()
+            .expect("adopt");
+        owned.finish_and_release("failed", Some("boom")).await;
+        let m = managed(&db, "pod-a");
+        let error = m
+            .wait_for_assignment_generation("out", "pod-b", assigned.1)
+            .await
+            .expect_err("failed adopted generation must not be reported live");
+        assert!(error.contains("expired or ended"), "{error}");
     }
 
     /// Placement fails closed with no presence/channel capacity, falls back to

@@ -351,6 +351,7 @@ where
 
     /// Starts one job from a remote-assignment mailbox row this pod owns,
     /// re-planning the stored projection and adopting the assigned fence.
+    #[allow(clippy::too_many_lines)] // one ordered mailbox claim/renew/plan/start path
     async fn process_assignment(
         &self,
         job: &ferrofin_mediaencoding::transcoding::ownership::TranscodeJob,
@@ -395,6 +396,21 @@ where
         let is_audio = assignment.is_audio;
         let segment_id = assignment.segment_id;
         let request = assignment.into_request();
+        // Keep the assignment lease alive while planning/resource opening may
+        // take longer than the 10 s assignment TTL (m3).
+        let renew = tokio::spawn({
+            let manager = Arc::clone(&self.manager);
+            let output_id = job.output_id.clone();
+            let fence = job.fencing_token;
+            async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    if !manager.renew_remote_assignment(&output_id, fence).await {
+                        return;
+                    }
+                }
+            }
+        });
         let started = Box::pin(async {
             let (plan, held) = self
                 .plan_with_hold(&request, is_audio, segment_id, kind)
@@ -422,6 +438,7 @@ where
                 .map_err(ServiceError::from)
         })
         .await;
+        renew.abort();
         match started {
             Ok(_) => {
                 tracing::info!(
@@ -456,6 +473,167 @@ where
             }
         }
         started
+    }
+
+    /// Progressive transcode implementation shared by the whole and Range
+    /// entry points. A Range offset on a successor generation re-plans with
+    /// the corresponding `start_time_ticks` so ffmpeg starts at that offset
+    /// (design section 8.6); an existing live file serves the requested bytes
+    /// directly.
+    #[allow(clippy::too_many_lines)] // one ordered progressive resolve/start/range path
+    async fn transcode_stream_inner(
+        &self,
+        request: &HlsStreamRequest,
+        is_audio: bool,
+        range_start: Option<u64>,
+    ) -> Result<ServedFile, ServiceError> {
+        let range_start = range_start.filter(|start| *start > 0);
+        let (initial_plan, initial_held) = self
+            .plan_with_hold(request, is_audio, None, PlaylistKind::Progressive)
+            .await?;
+        let output = initial_plan.state.output_file_path.clone();
+        let canonical = Path::new(&output);
+        self.manager.touch_cluster_activity(canonical).await;
+        let ext = canonical
+            .extension()
+            .map_or_default(|ext| format!(".{}", ext.to_string_lossy()));
+        let owned = self.manager.has_transcode_ownership();
+        // Source GetTranscodedFile answers HEAD before starting ffmpeg.
+        if request.is_head_request {
+            let status = self.generation_status(canonical).await;
+            let served_path = if owned {
+                status.as_ref().map_or_else(
+                    || canonical.to_path_buf(),
+                    |(generation, _)| PathBuf::from(&generation.playlist_path),
+                )
+            } else {
+                canonical.to_path_buf()
+            };
+            return Ok(served(&served_path, &ext));
+        }
+        let lock = self.playlist_lock(&output);
+        let _guard = lock.lock().await;
+        // Read the output through the current generation (design 8.6): a
+        // takeover fences a new generation directory, so a zombie writer on an
+        // old generation can never be served from the canonical path. With
+        // shared ownership enabled a missing row never falls back to a stray
+        // canonical file; it re-acquires instead (m1).
+        let status = self.generation_status(canonical).await;
+        let terminal = status.as_ref().is_some_and(|(generation, _)| {
+            matches!(generation.state.as_str(), "finished" | "failed")
+        });
+        let live = status.as_ref().is_some_and(|(_, live)| *live);
+        let mut served_path = status.as_ref().map_or_else(
+            || canonical.to_path_buf(),
+            |(generation, _)| PathBuf::from(&generation.playlist_path),
+        );
+        let exists = tokio::fs::try_exists(&served_path).await.unwrap_or(false);
+        let should_start = if owned {
+            status.is_none() || !exists || (!live && !terminal)
+        } else {
+            !exists
+        };
+        let mut progressive_range = None;
+        if !should_start {
+            if let Some(start) = range_start {
+                let length = tokio::fs::metadata(&served_path)
+                    .await
+                    .map_or(0, |meta| meta.len());
+                progressive_range = Some(ferrofin_traits::media_encoding::ProgressiveRange {
+                    start,
+                    file_offset: start.min(length),
+                });
+            }
+            let mut file = served(&served_path, &ext);
+            file.progress = self
+                .manager
+                .stream_progress(served_path.to_string_lossy().as_ref());
+            file.progressive_range = progressive_range;
+            return Ok(file);
+        }
+        // The file does not exist yet (or the generation is stale/expired),
+        // so this request is refused while draining: the drain starts none.
+        self.refuse_if_draining()?;
+        let mut effective_request = request.clone();
+        let mut plan = initial_plan;
+        let held = initial_held;
+        if let Some(start) = range_start {
+            let old_length = tokio::fs::metadata(&served_path)
+                .await
+                .map_or(0, |meta| meta.len());
+            let ticks = progressive_resume_ticks(&plan, old_length, start);
+            effective_request.start_time_ticks = Some(ticks);
+            let resumed = match &held {
+                Some(held_stream) => {
+                    self.plan_over(
+                        held_stream,
+                        &effective_request,
+                        is_audio,
+                        None,
+                        PlaylistKind::Progressive,
+                    )
+                    .await?
+                }
+                None => {
+                    self.planner
+                        .plan(
+                            &effective_request,
+                            is_audio,
+                            None,
+                            PlaylistKind::Progressive,
+                        )
+                        .await?
+                }
+            };
+            plan = resumed;
+            progressive_range = Some(ferrofin_traits::media_encoding::ProgressiveRange {
+                start,
+                file_offset: 0,
+            });
+        }
+        let (plan, held) = self
+            .acquire_resources(
+                plan,
+                held,
+                &effective_request,
+                is_audio,
+                None,
+                PlaylistKind::Progressive,
+            )
+            .await?;
+        let state = self.labelled(&plan.state, request.item_id).await;
+        let start = StartFfMpegRequest {
+            program: &self.ffmpeg_path,
+            state: &state,
+            output_path: canonical,
+            arguments: plan.arguments.clone(),
+            log_dir: self.log_dir(),
+            working_dir: None,
+            env: plan.ffmpeg_env.clone(),
+            hardware_acceleration_type: plan.encoding_options.hardware_acceleration_type,
+            enable_hardware_encoding: plan.encoding_options.enable_hardware_encoding,
+            user_id: request.user_id,
+            live_stream: held,
+        };
+        let mailbox = self.assignment_mailbox(&effective_request, "progressive", is_audio, None);
+        self.manager
+            .start_ffmpeg_with_mailbox(&self.transcoder, start, mailbox)
+            .await
+            .map_err(ServiceError::from)?;
+        served_path = self
+            .manager
+            .transcode_generation(canonical)
+            .await
+            .map_or_else(
+                || canonical.to_path_buf(),
+                |generation| PathBuf::from(generation.playlist_path),
+            );
+        let mut file = served(&served_path, &ext);
+        file.progress = self
+            .manager
+            .stream_progress(served_path.to_string_lossy().as_ref());
+        file.progressive_range = progressive_range;
+        Ok(file)
     }
 
     /// The pod's remote-assignment worker: polls the durable mailbox every
@@ -2247,92 +2425,16 @@ where
         request: &HlsStreamRequest,
         is_audio: bool,
     ) -> Result<ServedFile, ServiceError> {
-        let (plan, held) = self
-            .plan_with_hold(request, is_audio, None, PlaylistKind::Progressive)
-            .await?;
-        let output = plan.state.output_file_path.clone();
-        let canonical = Path::new(&output);
-        self.manager.touch_cluster_activity(canonical).await;
-        let ext = canonical
-            .extension()
-            .map_or_default(|ext| format!(".{}", ext.to_string_lossy()));
-        // Source GetTranscodedFile answers HEAD before starting ffmpeg.
-        if request.is_head_request {
-            let served_path = self
-                .manager
-                .transcode_generation(canonical)
-                .await
-                .map_or_else(
-                    || canonical.to_path_buf(),
-                    |generation| PathBuf::from(generation.playlist_path),
-                );
-            return Ok(served(&served_path, &ext));
-        }
-        let lock = self.playlist_lock(&output);
-        let _guard = lock.lock().await;
-        // Read the output through the current generation (design 8.6): a
-        // takeover fences a new generation directory, so a zombie writer on an
-        // old generation can never be served from the canonical path. An
-        // expired/handed-off progressive row starts a successor at the client's
-        // Range offset instead of serving a file that will never grow again.
-        let status = self.generation_status(canonical).await;
-        let terminal = status.as_ref().is_some_and(|(generation, _)| {
-            matches!(generation.state.as_str(), "finished" | "failed")
-        });
-        let live = status.as_ref().is_some_and(|(_, live)| *live);
-        let mut served_path = status.as_ref().map_or_else(
-            || canonical.to_path_buf(),
-            |(generation, _)| PathBuf::from(&generation.playlist_path),
-        );
-        let exists = tokio::fs::try_exists(&served_path).await.unwrap_or(false);
-        if !exists || (status.is_some() && !live && !terminal) {
-            // The file does not exist yet (or the generation is stale/expired),
-            // so this request would start or take over a job; the drain starts
-            // none.
-            self.refuse_if_draining()?;
-            let (plan, held) = self
-                .acquire_resources(
-                    plan,
-                    held,
-                    request,
-                    is_audio,
-                    None,
-                    PlaylistKind::Progressive,
-                )
-                .await?;
-            let state = self.labelled(&plan.state, request.item_id).await;
-            let start = StartFfMpegRequest {
-                program: &self.ffmpeg_path,
-                state: &state,
-                output_path: canonical,
-                arguments: plan.arguments.clone(),
-                log_dir: self.log_dir(),
-                working_dir: None,
-                env: plan.ffmpeg_env.clone(),
-                hardware_acceleration_type: plan.encoding_options.hardware_acceleration_type,
-                enable_hardware_encoding: plan.encoding_options.enable_hardware_encoding,
-                user_id: request.user_id,
-                live_stream: held,
-            };
-            let mailbox = self.assignment_mailbox(request, "progressive", is_audio, None);
-            self.manager
-                .start_ffmpeg_with_mailbox(&self.transcoder, start, mailbox)
-                .await
-                .map_err(ServiceError::from)?;
-            served_path = self
-                .manager
-                .transcode_generation(canonical)
-                .await
-                .map_or_else(
-                    || canonical.to_path_buf(),
-                    |generation| PathBuf::from(generation.playlist_path),
-                );
-        }
-        let mut file = served(&served_path, &ext);
-        file.progress = self
-            .manager
-            .stream_progress(served_path.to_string_lossy().as_ref());
-        Ok(file)
+        Box::pin(self.transcode_stream_inner(request, is_audio, None)).await
+    }
+
+    async fn transcode_stream_with_range(
+        &self,
+        request: &HlsStreamRequest,
+        is_audio: bool,
+        range_start: Option<u64>,
+    ) -> Result<ServedFile, ServiceError> {
+        Box::pin(self.transcode_stream_inner(request, is_audio, range_start)).await
     }
 
     async fn stop_encoding(&self, request: &HlsStreamRequest) -> Result<(), ServiceError> {
@@ -2647,6 +2749,38 @@ fn first_segment_index(text: &str) -> Option<i64> {
 }
 
 /// The on-disk path of segment `index` for `playlist` (`GetSegmentPath`).
+/// The media time (ticks) a progressive Range byte offset corresponds to on
+/// takeover, from the planned output bitrate, else the runtime fraction of the
+/// old file, else a conservative 5 Mbit/s fallback. Never negative; bounded by
+/// the known runtime when there is one.
+fn progressive_resume_ticks(plan: &TranscodePlan, old_length: u64, start: u64) -> i64 {
+    let state = &plan.state;
+    let bitrate = i64::from(state.output_video_bitrate.unwrap_or(0).max(0))
+        + i64::from(state.output_audio_bitrate.unwrap_or(0).max(0));
+    let ticks = if bitrate > 0 {
+        i64::try_from(start)
+            .unwrap_or(i64::MAX / 8)
+            .saturating_mul(8)
+            .saturating_mul(10_000_000)
+            / bitrate
+    } else if let Some(runtime) = state.run_time_ticks.filter(|runtime| *runtime > 0)
+        && old_length > 0
+    {
+        runtime.saturating_mul(i64::try_from(start.min(old_length)).unwrap_or(i64::MAX))
+            / i64::try_from(old_length).unwrap_or(1)
+    } else {
+        i64::try_from(start)
+            .unwrap_or(i64::MAX / 8)
+            .saturating_mul(8)
+            .saturating_mul(10_000_000)
+            / 5_000_000
+    };
+    match state.run_time_ticks.filter(|runtime| *runtime > 0) {
+        Some(runtime) => ticks.clamp(0, runtime),
+        None => ticks.max(0),
+    }
+}
+
 fn segment_file(playlist: &Path, index: i32, extension: &str) -> PathBuf {
     let folder = playlist.parent().unwrap_or_else(|| Path::new(""));
     let stem = playlist
@@ -2957,6 +3091,7 @@ fn served(path: &Path, ext: &str) -> ServedFile {
         path: path.to_string_lossy().into_owned(),
         content_type,
         progress: None,
+        progressive_range: None,
     }
 }
 
@@ -6328,6 +6463,23 @@ mod tests {
         assert!(reader_spawns.requests.lock().unwrap().is_empty());
     }
 
+    #[tokio::test]
+    async fn progressive_resume_ticks_maps_bytes_to_media_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mgr, _) = manager_with(tmp.path(), FakeScript::default(), "ts");
+        let mut plan = mgr
+            .planner
+            .plan(&req(), false, None, PlaylistKind::Progressive)
+            .await
+            .unwrap();
+        // Runtime fraction: 60 s runtime, 250 of 1000 old bytes = 15 s.
+        assert_eq!(progressive_resume_ticks(&plan, 1000, 250), 15 * 10_000_000);
+        // Output bitrate wins when known: 1 Mbit/s, 125_000 bytes = 1 s.
+        plan.state.output_video_bitrate = Some(1_000_000);
+        plan.state.run_time_ticks = None;
+        assert_eq!(progressive_resume_ticks(&plan, 1000, 125_000), 10_000_000);
+    }
+
     /// Design 8.6: progressive jobs resolve the current generation's growing
     /// file on every pod and a takeover fences the successor's file path.
     #[tokio::test]
@@ -6357,13 +6509,26 @@ mod tests {
         assert_eq!(on_reader.path, first.path);
         assert!(reader_spawns.requests.lock().unwrap().is_empty());
 
+        // A Range on the live generation reads the existing file at that offset.
+        let live_range = reader
+            .transcode_stream_with_range(&req(), false, Some(2))
+            .await
+            .expect("live generation answers a Range from the file");
+        assert_eq!(live_range.path, first.path);
+        assert_eq!(
+            live_range.progressive_range,
+            Some(ferrofin_traits::media_encoding::ProgressiveRange {
+                start: 2,
+                file_offset: 2,
+            })
+        );
         let mut conn = db.writer().acquire().await.unwrap();
         ferrofin_db::cluster_transcodes::expire_lease(&mut conn, "out")
             .await
             .unwrap();
         drop(conn);
         let takeover = reader
-            .transcode_stream(&req(), false)
+            .transcode_stream_with_range(&req(), false, Some(2))
             .await
             .expect("expired progressive generation is taken over");
         assert!(
@@ -6372,6 +6537,14 @@ mod tests {
             takeover.path
         );
         assert_ne!(takeover.path, first.path);
+        assert_eq!(
+            takeover.progressive_range,
+            Some(ferrofin_traits::media_encoding::ProgressiveRange {
+                start: 2,
+                file_offset: 0,
+            }),
+            "a successor generation starts at the offset, so the body starts at byte 0"
+        );
         assert_eq!(reader_spawns.requests.lock().unwrap().len(), 1);
         let row = reader
             .manager

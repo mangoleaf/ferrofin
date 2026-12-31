@@ -724,17 +724,47 @@ pub(crate) async fn transcode_stream_fallback(
         RequireAuth::from_request_parts(&mut parts, state).await?;
         Request::from_parts(parts, body)
     };
-    let file = state.hls.transcode_stream(&req, is_audio).await?;
+    let range_start =
+        crate::handlers::streaming::one_byte_range(request.headers()).and_then(|(first, _)| first);
+    let file = state
+        .hls
+        .transcode_stream_with_range(&req, is_audio, range_start)
+        .await?;
+    let progressive_range = file.progressive_range;
     let mut response = if req.is_head_request {
         Response::new(Body::empty())
     } else {
-        crate::handlers::streaming::serve_growing_transcode(&file.path, request, file.progress)
-            .await?
+        crate::handlers::streaming::serve_growing_transcode_range(
+            &file.path,
+            request,
+            file.progress,
+            progressive_range,
+        )
+        .await?
     };
-    response.headers_mut().insert(
-        header::ACCEPT_RANGES,
-        header::HeaderValue::from_static("none"),
-    );
+    if let Some(range) = progressive_range {
+        *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+        let length = tokio::fs::metadata(&file.path)
+            .await
+            .map_or(0, |meta| meta.len());
+        let total = range
+            .start
+            .saturating_add(length.saturating_sub(range.file_offset));
+        let end = total.saturating_sub(1).max(range.start);
+        let content_range = format!("bytes {}-{}/{}", range.start, end, total.max(end + 1));
+        if let Ok(value) = header::HeaderValue::from_str(&content_range) {
+            response.headers_mut().insert(header::CONTENT_RANGE, value);
+        }
+        response.headers_mut().insert(
+            header::ACCEPT_RANGES,
+            header::HeaderValue::from_static("bytes"),
+        );
+    } else {
+        response.headers_mut().insert(
+            header::ACCEPT_RANGES,
+            header::HeaderValue::from_static("none"),
+        );
+    }
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         header::HeaderValue::from_str(&file.content_type).map_err(|error| {

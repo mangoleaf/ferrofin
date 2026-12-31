@@ -95,6 +95,7 @@ impl HlsStreamManager for FakeHls {
             path: self.path.clone(),
             content_type: "audio/mpeg".to_owned(),
             progress: None,
+            progressive_range: None,
         })
     }
     async fn stop_encoding(&self, _request: &HlsStreamRequest) -> Result<(), ServiceError> {

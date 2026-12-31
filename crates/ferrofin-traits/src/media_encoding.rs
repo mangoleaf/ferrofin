@@ -1021,6 +1021,147 @@ impl Default for HlsStreamRequest {
     }
 }
 
+/// Splits a query string into raw `(key, value)` pairs, decoding `+` and
+/// percent escapes like the HLS query reader does.
+fn query_pairs_decoded(query: &str) -> Vec<(String, String)> {
+    fn decode(part: &str) -> String {
+        let bytes = part.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'+' => {
+                    out.push(b' ');
+                    index += 1;
+                }
+                b'%' if index + 2 < bytes.len() => {
+                    let hex = |b: u8| -> Option<u8> {
+                        match b {
+                            b'0'..=b'9' => Some(b - b'0'),
+                            b'a'..=b'f' => Some(b - b'a' + 10),
+                            b'A'..=b'F' => Some(b - b'A' + 10),
+                            _ => None,
+                        }
+                    };
+                    if let (Some(hi), Some(lo)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
+                        out.push((hi << 4) | lo);
+                        index += 3;
+                    } else {
+                        out.push(b'%');
+                        index += 1;
+                    }
+                }
+                byte => {
+                    out.push(byte);
+                    index += 1;
+                }
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+    query
+        .trim_start_matches('?')
+        .split('&')
+        .filter(|segment| !segment.is_empty())
+        .map(|segment| {
+            let (key, value) = segment.split_once('=').unwrap_or((segment, ""));
+            (decode(key), decode(value))
+        })
+        .collect()
+}
+
+/// Percent-encodes one query component, leaving the RFC 3986 unreserved set.
+fn query_encode(part: &str) -> String {
+    let mut out = String::with_capacity(part.len());
+    for byte in part.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+/// The codec qualifiers whose lowercase query keys are per-codec stream
+/// options (`h264-profile`, `hevc-rangetype`, `aac-profile`, …). Any other
+/// lowercase key (a token or a client bookkeeping key) is dropped from the
+/// allowlist.
+const STREAM_OPTION_QUALIFIERS: &[&str] = &[
+    "h264",
+    "hevc",
+    "h265",
+    "av1",
+    "vp8",
+    "vp9",
+    "mpeg1video",
+    "mpeg2video",
+    "mpeg4",
+    "vc1",
+    "wmv3",
+    "aac",
+    "ac3",
+    "eac3",
+    "opus",
+    "flac",
+    "mp3",
+    "dts",
+    "truehd",
+    "vorbis",
+    "alac",
+    "wmapro",
+    "wmav2",
+    "pcm",
+    "srt",
+    "subrip",
+    "ass",
+    "webvtt",
+];
+
+/// The allowlisted per-codec stream options parsed from the raw query string.
+/// Only lowercase `<known-qualifier>-<option>` keys with a bounded, controlled
+/// value are kept; anything token-shaped (including `api_key`/`token`) is not.
+#[must_use]
+pub fn allowlisted_stream_options(query_string: &str) -> Vec<(String, String)> {
+    let mut options: Vec<(String, String)> = Vec::new();
+    for (key, value) in query_pairs_decoded(query_string) {
+        let Some((qualifier, rest)) = key.split_once('-') else {
+            continue;
+        };
+        if !key.chars().next().is_some_and(char::is_lowercase)
+            || rest.is_empty()
+            || !rest
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            || !STREAM_OPTION_QUALIFIERS
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(qualifier))
+            || value.len() > 256
+            || value.chars().any(char::is_control)
+        {
+            continue;
+        }
+        if let Some((_, existing)) = options.iter_mut().find(|(k, _)| *k == key) {
+            *existing = value;
+        } else {
+            options.push((key, value));
+        }
+    }
+    options
+}
+
+/// Keeps only the path part of a requested URL (`/Audio/<id>/stream.mp3`):
+/// no query string, fragment or control bytes can enter the mailbox.
+fn allowlisted_requested_url(url: Option<&str>) -> Option<String> {
+    let url = url?;
+    let path = url.split(['?', '#']).next()?.trim();
+    (path.starts_with('/')
+        && path.len() <= 2048
+        && !path.chars().any(|c| c.is_control() || c.is_whitespace()))
+    .then(|| path.to_owned())
+}
+
 /// The safe, durable projection of an [`HlsStreamRequest`] stored in a job
 /// row's `RequestJson` for remote placement (design section 6.5).
 ///
@@ -1128,6 +1269,12 @@ pub struct RemoteHlsRequest {
     pub enable_adaptive_bitrate_streaming: bool,
     /// Whether trickplay playlists are listed.
     pub enable_trickplay: bool,
+    /// The requesting URL path only (no query string), for progressive
+    /// native-audio codec inference.
+    pub requested_url: Option<String>,
+    /// Allowlisted per-codec stream options parsed from the original query
+    /// string (`h264-profile`, `aac-profile`, …), never the raw query.
+    pub stream_options: Vec<(String, String)>,
     /// Saved playback permissions (server-side authorization facts, not secrets).
     pub playback_permissions: Option<crate::library::PlaybackPermissions>,
     /// Authenticated user the stream is for.
@@ -1209,6 +1356,8 @@ impl RemoteHlsRequest {
             enable_subtitles_in_manifest: request.enable_subtitles_in_manifest,
             enable_adaptive_bitrate_streaming: request.enable_adaptive_bitrate_streaming,
             enable_trickplay: request.enable_trickplay,
+            requested_url: allowlisted_requested_url(request.requested_url.as_deref()),
+            stream_options: allowlisted_stream_options(&request.query_string),
             playback_permissions: request.playback_permissions,
             user_id: request.user_id,
             is_in_local_network: request.is_in_local_network,
@@ -1241,7 +1390,7 @@ impl RemoteHlsRequest {
             device_id: self.device_id,
             segment_container: self.segment_container,
             output_container: self.output_container,
-            requested_url: None,
+            requested_url: self.requested_url,
             is_head_request: false,
             context: self.context,
             segment_length: self.segment_length,
@@ -1284,7 +1433,16 @@ impl RemoteHlsRequest {
             api_key: None,
             playback_permissions: self.playback_permissions,
             is_in_local_network: self.is_in_local_network,
-            query_string: String::new(),
+            query_string: if self.stream_options.is_empty() {
+                String::new()
+            } else {
+                let pairs: Vec<String> = self
+                    .stream_options
+                    .iter()
+                    .map(|(key, value)| format!("{}={}", query_encode(key), query_encode(value)))
+                    .collect();
+                format!("?{}", pairs.join("&"))
+            },
             audio_channels: self.audio_channels,
             max_audio_channels: self.max_audio_channels,
             max_audio_bit_depth: self.max_audio_bit_depth,
@@ -1349,10 +1507,16 @@ impl TranscodeAssignmentRequest {
     /// Invalid JSON, or a version this build does not read.
     pub fn from_json(text: &str) -> Result<Self, String> {
         let parsed: Self = serde_json::from_str(text).map_err(|error| error.to_string())?;
-        if parsed.version != Self::VERSION || parsed.request.version != RemoteHlsRequest::VERSION {
+        if parsed.version != Self::VERSION {
             return Err(format!(
                 "unsupported transcode assignment version {}",
                 parsed.version
+            ));
+        }
+        if parsed.request.version != RemoteHlsRequest::VERSION {
+            return Err(format!(
+                "unsupported remote transcode request version {}",
+                parsed.request.version
             ));
         }
         Ok(parsed)
@@ -1382,6 +1546,21 @@ pub struct ServedFile {
     /// the job's active request, released when the response body ends or is
     /// dropped.
     pub progress: Option<std::sync::Arc<dyn TranscodeStreamProgress>>,
+    /// For a progressive response answering an HTTP Range: which byte of the
+    /// original progressive stream the response starts at, and which byte of
+    /// `path` to read first.
+    pub progressive_range: Option<ProgressiveRange>,
+}
+
+/// A progressive Range answer: the client-visible starting byte and the offset
+/// inside `ServedFile::path` the body starts reading from (0 for a successor
+/// generation that began at that offset, `start` for an existing file).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgressiveRange {
+    /// The first byte position of the original progressive stream.
+    pub start: u64,
+    /// The first byte to read from the file at `ServedFile::path`.
+    pub file_offset: u64,
 }
 
 impl std::fmt::Debug for ServedFile {
@@ -1391,6 +1570,7 @@ impl std::fmt::Debug for ServedFile {
             .field("path", &self.path)
             .field("content_type", &self.content_type)
             .field("has_progress", &self.progress.is_some())
+            .field("progressive_range", &self.progressive_range)
             .finish()
     }
 }
@@ -1530,6 +1710,22 @@ pub trait HlsStreamManager: Send + Sync {
         request: &HlsStreamRequest,
         is_audio: bool,
     ) -> Result<ServedFile, ServiceError>;
+
+    /// [`Self::transcode_stream`], told the first byte of an HTTP `Range`
+    /// request (`None` for a whole response). A successor generation starts
+    /// ffmpeg at the time that offset corresponds to; an existing growing file
+    /// seeks to the offset.
+    ///
+    /// # Errors
+    /// As [`Self::transcode_stream`].
+    async fn transcode_stream_with_range(
+        &self,
+        request: &HlsStreamRequest,
+        is_audio: bool,
+        _range_start: Option<u64>,
+    ) -> Result<ServedFile, ServiceError> {
+        self.transcode_stream(request, is_audio).await
+    }
 
     /// Stops the active encoding(s) for `request`'s device / play session,
     /// deleting their partial files once it has returned (unless a job takes
@@ -1703,8 +1899,11 @@ mod tests {
             current_runtime_ticks: 30_000_000,
             max_width: Some(1920),
             allow_video_stream_copy: false,
+            requested_url: Some("/Videos/abc/stream.mp4?api_key=SECRET-TOKEN-CANARY".to_owned()),
             api_key: Some("SECRET-TOKEN-CANARY".to_owned()),
-            query_string: "?api_key=SECRET-TOKEN-CANARY&videoCodec=h264".to_owned(),
+            query_string:
+                "?api_key=SECRET-TOKEN-CANARY&videoCodec=h264&h264-profile=high&h264-level=51"
+                    .to_owned(),
             ..super::HlsStreamRequest::default()
         };
         let assignment = super::TranscodeAssignmentRequest::new(&request, "vod", false, Some(2));
@@ -1724,7 +1923,14 @@ mod tests {
         assert_eq!(rebuilt.max_width, Some(1920));
         assert!(!rebuilt.allow_video_stream_copy);
         assert_eq!(rebuilt.api_key, None);
-        assert_eq!(rebuilt.query_string, "");
+        assert_eq!(
+            rebuilt.requested_url.as_deref(),
+            Some("/Videos/abc/stream.mp4")
+        );
+        assert_eq!(
+            rebuilt.query_string, "?h264-profile=high&h264-level=51",
+            "only allowlisted codec options are reconstructed"
+        );
     }
 
     #[test]

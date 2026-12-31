@@ -71,6 +71,9 @@ pub struct TranscodeGeneration {
     pub hash_version: i64,
     /// The segment file extension this generation writes (`.ts`, `.mp4`).
     pub segment_extension: String,
+    /// Whether this row is a remote assignment still waiting for its chosen
+    /// pod to claim the mailbox (`RequestJson IS NOT NULL`).
+    pub pending_assignment: bool,
 }
 
 impl TranscodeGeneration {
@@ -112,6 +115,7 @@ impl TranscodeGeneration {
             args_hash: row.args_hash.clone(),
             hash_version: row.hash_version,
             segment_extension: row.segment_extension.clone(),
+            pending_assignment: row.request_json.is_some(),
         }
     }
 
@@ -250,6 +254,20 @@ impl TranscodeOwnership {
         cluster_transcodes::pending_assignments(&mut connection, &self.owner).await
     }
 
+    /// Renews an unclaimed assignment's lease while the chosen pod plans it
+    /// (slow resource acquisition must not let the 10 s assignment expire).
+    /// `false` means the assignment was lost, taken over, or already adopted.
+    ///
+    /// # Errors
+    /// A database error.
+    pub async fn renew_assignment(&self, output_id: &str, token: i64) -> Result<bool, DbError> {
+        let mut connection = self.db.writer().acquire().await?;
+        let renewed =
+            cluster_transcodes::renew(&mut connection, output_id, &self.owner, token, self.ttl_ms)
+                .await?;
+        Ok(renewed)
+    }
+
     /// Adopts one remote assignment row for this pod (clearing its mailbox once)
     /// and names its generation like a local acquisition. `None` when the
     /// assignment expired or another worker already claimed it.
@@ -282,6 +300,20 @@ impl TranscodeOwnership {
             .map(|path| path.to_string_lossy().into_owned());
         let staging_string = named.staging.to_string_lossy().into_owned();
         let playlist_string = named.playlist.to_string_lossy().into_owned();
+        let metadata = cluster_transcodes::set_adopted_metadata(
+            &mut transaction,
+            &job.output_id,
+            &self.owner,
+            adopted.fence,
+            job,
+        )
+        .await?;
+        if !metadata {
+            transaction.rollback().await?;
+            return Err(DbError::TranscodeOwnership(
+                "assignment fence was lost while reconciling its metadata".to_owned(),
+            ));
+        }
         let updated = cluster_transcodes::set_generation(
             &mut transaction,
             &job.output_id,
@@ -322,6 +354,7 @@ impl TranscodeOwnership {
                 args_hash: job.args_hash.clone(),
                 hash_version: job.hash_version,
                 segment_extension: extension.to_owned(),
+                pending_assignment: false,
             },
         }))
     }
@@ -409,8 +442,12 @@ impl TranscodeOwnership {
                 // the pod that let it expire so one stuck pod cannot pin it.
                 let previous = existing
                     .as_ref()
-                    .filter(|row| row.request_json.is_some())
-                    .and_then(|row| row.owner_instance_id.as_deref());
+                    .filter(|row| row.state != "finished")
+                    .and_then(|row| {
+                        row.owner_instance_id
+                            .as_deref()
+                            .or(row.last_owner_instance_id.as_deref())
+                    });
                 let candidates: Vec<&String> = ordered
                     .iter()
                     .filter(|id| id.as_str() != self.owner)
@@ -485,6 +522,32 @@ impl TranscodeOwnership {
         };
 
         if target_owner != self.owner {
+            // Name the generation now too, so readers during the mailbox
+            // window see `gen-{fence}` paths and wait for the chosen pod's
+            // adoption instead of a canonical path it will never write.
+            let named = generation_paths(&owned_job, acquired.fence)?;
+            let staging_string = named.staging.to_string_lossy().into_owned();
+            let playlist_string = named.playlist.to_string_lossy().into_owned();
+            let init_string = named
+                .init
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned());
+            let named_row = cluster_transcodes::set_generation(
+                &mut transaction,
+                &job.output_id,
+                &target_owner,
+                acquired.fence,
+                &staging_string,
+                &playlist_string,
+                init_string.as_deref(),
+            )
+            .await?;
+            if !named_row {
+                transaction.rollback().await?;
+                return Err(DbError::TranscodeOwnership(
+                    "assignment fence was lost while naming its generation".to_owned(),
+                ));
+            }
             let payload = serde_json::json!({
                 "v": 1,
                 "kind": "transcode",
@@ -555,6 +618,7 @@ impl TranscodeOwnership {
             args_hash: job.args_hash.clone(),
             hash_version: job.hash_version,
             segment_extension: extension.to_owned(),
+            pending_assignment: false,
         };
         Ok(ClaimOutcome::Acquired(OwnedTranscode {
             db: self.db.clone(),
@@ -795,7 +859,7 @@ fn generation_paths(job: &TranscodeJob, fence: i64) -> Result<GenerationPaths, D
     })
 }
 
-/// One job's held ownership row: output id, owner, fencing token and/// One job's held ownership row: output id, owner, fencing token and
+/// One job's held ownership row: output id, owner, fencing token and
 /// generation.
 #[derive(Debug, Clone)]
 pub struct OwnedTranscode {
@@ -1207,6 +1271,7 @@ mod tests {
     /// mailbox; the chosen pod claims it, adopts the fence and gets its own
     /// generation, and the requester attaches to the row.
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn remote_placement_assigns_through_the_mailbox_and_chosen_pod_adopts() {
         use super::ClaimOutcome;
         use ferrofin_traits::media_encoding::HlsStreamRequest;
@@ -1267,17 +1332,51 @@ mod tests {
         assert_eq!(bus, 1);
         drop(conn);
 
-        // The chosen pod sees and adopts its mailbox exactly once.
+        // The row is already named at assignment time (m2), but is still
+        // marked pending until the chosen pod clears its mailbox.
+        let mut conn = db.writer().acquire().await.unwrap();
+        let assigned_row = cluster_transcodes::by_id(&mut conn, "remote-out")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            assigned_row.staging_dir,
+            super::TranscodeGeneration::directory(root.path(), "remote-out", 1).to_string_lossy()
+        );
+        drop(conn);
+        assert!(
+            a.current("remote-out")
+                .await
+                .unwrap()
+                .unwrap()
+                .pending_assignment
+        );
+
+        // The chosen pod sees and adopts its mailbox exactly once, reconciling
+        // its re-planned metadata (M3): different hardware/args/container/ids.
         let pending = b.pending_assignments().await.unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].output_id, "remote-out");
-        let owned = b.adopt_assignment(&job, 1).await.unwrap().expect("adopt");
+        let mut chosen_job = job.clone();
+        chosen_job.hardware = 1;
+        chosen_job.args_hash = Some("chosen-args".to_owned());
+        chosen_job.segment_container = "mp4".to_owned();
+        chosen_job.segment_extension = ".mp4".to_owned();
+        chosen_job.item_id = Some("item-1".to_owned());
+        chosen_job.media_source_id = Some("chosen-source".to_owned());
+        chosen_job.live_stream_id = Some("live-1".to_owned());
+        let owned = b
+            .adopt_assignment(&chosen_job, 1)
+            .await
+            .unwrap()
+            .expect("adopt");
         assert_eq!(owned.token(), 1);
         assert_eq!(
             owned.generation().staging_dir,
             super::TranscodeGeneration::directory(root.path(), "remote-out", 1).to_string_lossy()
         );
-        assert!(b.adopt_assignment(&job, 1).await.unwrap().is_none());
+        assert!(!owned.generation().pending_assignment);
+        assert!(b.adopt_assignment(&chosen_job, 1).await.unwrap().is_none());
         assert_eq!(b.pending_assignments().await.unwrap().len(), 0);
         let mut conn = db.writer().acquire().await.unwrap();
         let row = cluster_transcodes::by_id(&mut conn, "remote-out")
@@ -1286,6 +1385,13 @@ mod tests {
             .unwrap();
         assert_eq!(row.request_json, None);
         assert_eq!(row.fencing_token, 1);
+        assert_eq!(row.hardware, 1, "chosen pod's hardware flag wins");
+        assert_eq!(row.args_hash.as_deref(), Some("chosen-args"));
+        assert_eq!(row.segment_container, "mp4");
+        assert_eq!(row.segment_extension, ".mp4");
+        assert_eq!(row.item_id.as_deref(), Some("item-1"));
+        assert_eq!(row.media_source_id.as_deref(), Some("chosen-source"));
+        assert_eq!(row.live_stream_id.as_deref(), Some("live-1"));
         drop(conn);
 
         // A second request attaches to the assigned owner's live row.
@@ -1303,6 +1409,68 @@ mod tests {
         {
             ClaimOutcome::Attached(generation) => assert_eq!(generation.fence, 1),
             other => panic!("expected attach: {other:?}"),
+        }
+    }
+
+    /// A pod that adopted the mailbox and then died/failed is rotated past on
+    /// the next claim, even though adoption cleared RequestJson (M2).
+    #[tokio::test]
+    async fn rotation_skips_an_adopting_pod_that_failed() {
+        use super::ClaimOutcome;
+        use ferrofin_traits::media_encoding::{HlsStreamRequest, TranscodeAssignmentRequest};
+
+        let db = test_db().await;
+        register_node(&db, "pod-a", r#"["libx265"]"#, 2, 0).await;
+        register_node(&db, "pod-b", r#"["libx264"]"#, 2, 0).await;
+        register_node(&db, "pod-c", r#"["libx264"]"#, 2, 0).await;
+        let root = tempfile::tempdir().expect("share");
+        let a = TranscodeOwnership::new(db.clone(), "pod-a");
+        let b = TranscodeOwnership::new(db.clone(), "pod-b");
+        let request = HlsStreamRequest {
+            item_id: uuid::Uuid::from_u128(1),
+            video_codec: Some("h264".to_owned()),
+            ..HlsStreamRequest::default()
+        };
+        let mailbox = TranscodeAssignmentRequest::new(&request, "vod", false, Some(0))
+            .to_json()
+            .unwrap();
+        let mut job = job(root.path(), "rotate-out", 1, "args");
+        job.request_json = Some(mailbox);
+        let need = need_h264();
+        let limits = limits::TranscodeLimits::default();
+        match a
+            .claim_with_admission(&job, &need, false, limits)
+            .await
+            .unwrap()
+        {
+            ClaimOutcome::Assigned { owner, fence } => {
+                assert_eq!((owner.as_str(), fence), ("pod-b", 1));
+            }
+            other => panic!("expected assignment to pod-b: {other:?}"),
+        }
+        // Pod B adopts (clears RequestJson) and then dies/fails before output.
+        let owned = b.adopt_assignment(&job, 1).await.unwrap().expect("adopt");
+        owned.finish_and_release("failed", Some("boom")).await;
+        let mut conn = db.writer().acquire().await.unwrap();
+        let row = cluster_transcodes::by_id(&mut conn, "rotate-out")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, "failed");
+        assert_eq!(row.owner_instance_id, None);
+        assert_eq!(row.last_owner_instance_id.as_deref(), Some("pod-b"));
+        assert_eq!(row.request_json, None);
+        drop(conn);
+        // The retry advances to pod-c at Fence + 1, never pod-b again.
+        match a
+            .claim_with_admission(&job, &need, false, limits)
+            .await
+            .unwrap()
+        {
+            ClaimOutcome::Assigned { owner, fence } => {
+                assert_eq!((owner.as_str(), fence), ("pod-c", 2));
+            }
+            other => panic!("expected rotation to pod-c: {other:?}"),
         }
     }
 
