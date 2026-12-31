@@ -16,6 +16,18 @@ repairs; the round trip for any change to the export command, the configuration 
 migration chain or a writer of a Jellyfin-owned table, on the routes the change touches (`roundtrip/run.sh --only`).
 Both run on every route before every release, in the `Adoption` workflow ([`../RELEASE.md`](../RELEASE.md)).
 
+## Manual and nightly gates
+
+Two distributed-transcode gates are not part of `gates/run`: they need real infrastructure beyond a local image.
+
+| Gate | Answers | Needs | When |
+|---|---|---|---|
+| [`rwx-perf/`](rwx-perf/README.md) | Does a real RWX share meet the DT-12/DT-14 first-frame, seek, publish, failover, metadata and throughput budgets? | a mounted `ReadWriteMany` volume, `fio`, ffmpeg, three Ferrofin servers on one PostgreSQL | manual / release (O-7 proposed budget) |
+| [`k8s-rolling-update/`](k8s-rolling-update/README.md) | Does a rolling restart and owner-pod deletion keep an HLS client's segments contiguous (no gap, no duplicate)? | a cluster (kind + RWX provisioner), `kubectl`, image with ffmpeg, a media file | nightly / manual |
+
+Their offline tests (playlist/invariant parser, budget evaluator, preflight refusals) run in
+`make test-gates-offline`; their live phases are documented in each README.
+
 [`gates/supply-chain/`](supply-chain) is not a gate. It is cargo-vet's store (`config.toml`, `audits.toml`,
 `imports.lock`), which CI's `vet` job reads and `gates/run` never runs.
 

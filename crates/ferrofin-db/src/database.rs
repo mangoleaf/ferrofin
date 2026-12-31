@@ -93,12 +93,13 @@ pub struct ImageParentRow {
     pub normalization_gain: Option<f64>,
 }
 
-/// A handle to Ferrofin's database, wrapping two connection pools: a
-/// multi-connection **reader** pool ([`Database::pool`]) and a
-/// single-connection **writer** pool ([`Database::writer`]). SQLite adds private
-/// one-connection pools for [`Database::snapshot_to`] and for the WAL
-/// checkpoints, which a background task runs so that no commit on the writer
-/// waits for one.
+/// A handle to Ferrofin's database, wrapping its connection pools: a
+/// multi-connection **reader** pool ([`Database::pool`]), a single-connection
+/// **writer** pool ([`Database::writer`]), a per-key **configuration** pool
+/// and, on PostgreSQL, a **coordination** pool for row-locked HA heartbeats and
+/// fenced writes. SQLite adds private one-connection pools for
+/// [`Database::snapshot_to`] and for the WAL checkpoints, which a background
+/// task runs so that no commit on the writer waits for one.
 ///
 /// SQLite under WAL serves many concurrent readers but exactly one writer at a
 /// time. Funnelling every write through a 1-connection pool turns would-be
@@ -114,6 +115,13 @@ pub struct ImageParentRow {
 pub struct Database {
     pool: Pool,
     writer: Pool,
+    /// Per-key configuration writes, on their own pool so one held key never
+    /// occupies the single writer connection. On SQLite it is the writer pool.
+    config: Pool,
+    /// HA lease/ownership/presence heartbeats and fenced writes, on their own
+    /// pool so a long writer transaction cannot block them past their lease
+    /// TTL. On SQLite it is the writer pool, which already serialises writes.
+    coord: Pool,
     pub(crate) backend: BackendParts,
     /// One snapshot or one vacuum-and-checkpoint pass at a time
     /// ([`Database::try_maintenance_turn`]), shared by every clone.
@@ -121,6 +129,10 @@ pub struct Database {
     /// The cross-request caches of policy and library rows and of whether a tuner host exists
     /// ([`crate::row_cache`]), shared by every clone.
     rows: Arc<crate::row_cache::RowCache>,
+    /// Where committed invalidations are announced beyond this process
+    /// ([`crate::invalidation`]); `None` in a single process, so the local
+    /// clears stay the whole behaviour.
+    invalidation: Arc<std::sync::RwLock<Option<Arc<dyn crate::invalidation::InvalidationSink>>>>,
 }
 
 /// What only one backend has, in that backend's arm, so that nothing reaches it
@@ -129,7 +141,7 @@ pub struct Database {
 pub(crate) enum BackendParts {
     /// SQLite's.
     Sqlite(SqliteParts),
-    /// PostgreSQL has nothing besides its two pools.
+    /// PostgreSQL has nothing besides its pools.
     Postgres,
 }
 
@@ -146,7 +158,7 @@ impl BackendParts {
     }
 }
 
-/// What a [`Database`] on SQLite has besides its two pools.
+/// What a [`Database`] on SQLite has besides its reader/writer pools.
 #[derive(Debug, Clone)]
 pub(crate) struct SqliteParts {
     /// One connection, opened on first use, for [`Database::snapshot_to`], so
@@ -404,14 +416,17 @@ impl Database {
         Ok(Self::on_postgres(pools))
     }
 
-    /// The handle over PostgreSQL's two pools.
+    /// The handle over PostgreSQL's pools.
     pub(crate) fn on_postgres(pools: PostgresPools) -> Self {
         Self {
             pool: Pool::Postgres(pools.read),
             writer: Pool::PostgresWriter(pools.write),
+            config: Pool::Postgres(pools.config),
+            coord: Pool::Postgres(pools.coord),
             backend: BackendParts::Postgres,
             maintenance: Arc::default(),
             rows: Arc::new(crate::row_cache::RowCache::new()),
+            invalidation: Arc::default(),
         }
     }
 
@@ -473,6 +488,8 @@ impl Database {
         Ok(Self {
             pool: Pool::Sqlite(pool.clone()),
             writer: Pool::Sqlite(pool.clone()),
+            config: Pool::Sqlite(pool.clone()),
+            coord: Pool::Sqlite(pool.clone()),
             backend: BackendParts::Sqlite(SqliteParts {
                 snapshotter: pool.clone(),
                 checkpointer: pool,
@@ -482,6 +499,7 @@ impl Database {
             }),
             maintenance: Arc::default(),
             rows: Arc::new(crate::row_cache::RowCache::new()),
+            invalidation: Arc::default(),
         })
     }
 
@@ -548,6 +566,8 @@ impl Database {
         );
         Ok(Self {
             pool: Pool::Sqlite(pool),
+            config: Pool::Sqlite(writer.clone()),
+            coord: Pool::Sqlite(writer.clone()),
             writer: Pool::Sqlite(writer),
             backend: BackendParts::Sqlite(SqliteParts {
                 snapshotter,
@@ -558,6 +578,7 @@ impl Database {
             }),
             maintenance: Arc::default(),
             rows: Arc::new(crate::row_cache::RowCache::new()),
+            invalidation: Arc::default(),
         })
     }
 
@@ -693,6 +714,37 @@ impl Database {
         self.rows.enabled()
     }
 
+    /// Announces this handle's committed invalidations to `sink`, for every clone: the
+    /// composition root installs one that publishes them on the cross-pod bus
+    /// ([`crate::invalidation`]). Without one, an invalidation clears only this process.
+    pub fn set_invalidation_sink(&self, sink: Arc<dyn crate::invalidation::InvalidationSink>) {
+        *self
+            .invalidation
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
+    }
+
+    /// Stops announcing invalidations (shutdown, or a single-process test).
+    pub fn clear_invalidation_sink(&self) {
+        *self
+            .invalidation
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Hands one invalidation to the sink, if one is installed. Called after the local
+    /// cache was already cleared, never instead of it.
+    fn announce_invalidation(&self, cache: &str, key: &str) {
+        let sink = self
+            .invalidation
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(sink) = sink {
+            sink.invalidated(crate::invalidation::Invalidation { cache, key });
+        }
+    }
+
     /// A user's `Permissions` and `Preferences` rows, from the cross-request cache or, on a miss,
     /// the database ([`crate::row_cache`]).
     ///
@@ -727,11 +779,13 @@ impl Database {
     /// `Permissions`, `Preferences` or `Users` row.
     pub fn invalidate_user_policy(&self, user_id: &str) {
         self.rows.invalidate_policy(Some(user_id));
+        self.announce_invalidation("rows", &format!("user:{user_id}"));
     }
 
     /// Drops every user's cached policy rows, after a write that touched several users.
     pub fn invalidate_all_user_policies(&self) {
         self.rows.invalidate_policy(None);
+        self.announce_invalidation("rows", "all");
     }
 
     /// The cached library set, when one is live ([`crate::row_cache`]).
@@ -751,6 +805,7 @@ impl Database {
     /// or edits a library, its row or its options, or a view's or the playlists folder's row.
     pub fn invalidate_libraries(&self) {
         self.rows.invalidate_libraries();
+        self.announce_invalidation("rows", "libraries");
     }
 
     /// Called after a committed write to the `BaseItems` rows `ids` (stored GUID form): drops the
@@ -812,6 +867,7 @@ impl Database {
     /// committed write to `FerrofinLiveTvTunerHosts`.
     pub fn invalidate_live_tv_tuner_hosts(&self) {
         self.rows.invalidate_tuner_hosts();
+        self.announce_invalidation("rows", "tuners");
     }
 
     /// Writes a `FerrofinMeta` value, replacing any existing one.
@@ -1381,6 +1437,60 @@ impl Database {
         &self.writer
     }
 
+    /// Begins the per-key configuration write transaction: a `READ COMMITTED`
+    /// transaction on the dedicated configuration pool (the writer pool on
+    /// SQLite), serialised by the `FerrofinConfigVersions` row lock instead of
+    /// the database-wide writer lock. Holding one key's lock does not occupy the
+    /// single writer connection or block another key on this pod.
+    ///
+    /// For `ferrofin-cluster`'s `KeyWrite` only: the returned
+    /// [`KeyWriteTransaction`](crate::cluster::KeyWriteTransaction) can only
+    /// touch the configuration version row and the bus. Other writes take
+    /// [`Database::writer`] and its write lock.
+    ///
+    /// # Errors
+    /// Returns [`DbError::Sqlx`] when no connection can be had or the
+    /// transaction cannot begin.
+    pub async fn begin_key_write(&self) -> Result<crate::cluster::KeyWriteTransaction> {
+        Ok(crate::cluster::KeyWriteTransaction::new(
+            self.config.begin_row_locked().await?,
+        ))
+    }
+
+    /// Begins a `READ COMMITTED` write transaction serialised by the row locks
+    /// its statements take, instead of the database-wide writer lock.
+    ///
+    /// For the HA session writes (`FerrofinSessions`,
+    /// `FerrofinLiveStreamSessions`): the per-user admission lock and the
+    /// optimistic `RowVersion` updates are the concurrency control, so two pods
+    /// can write different sessions at once. On SQLite it is [`Pool::begin_write`],
+    /// since the single writer connection already serialises every write.
+    ///
+    /// # Errors
+    /// Returns [`DbError::Sqlx`] when no connection can be had or the
+    /// transaction cannot begin.
+    pub async fn begin_row_write(&self) -> Result<sql::Tx<'static>> {
+        Ok(self.writer().begin_row_locked().await?)
+    }
+
+    /// Begins a `READ COMMITTED` write transaction on the dedicated
+    /// coordination pool, serialised by the row locks and fences its statements
+    /// take rather than the database-wide writer lock.
+    ///
+    /// The lease, claim, transcode-ownership and presence hot paths use this so
+    /// a long writer transaction (a scan batch, a migration, an admin write)
+    /// holding the single writer connection or the database-wide advisory lock
+    /// cannot block a heartbeat past its TTL. On SQLite it is
+    /// [`Pool::begin_write`], which already serialises every write on the one
+    /// writer connection.
+    ///
+    /// # Errors
+    /// Returns [`DbError::Sqlx`] when no connection can be had or the
+    /// transaction cannot begin.
+    pub async fn begin_coordination_write(&self) -> Result<sql::Tx<'static>> {
+        Ok(self.coord.begin_row_locked().await?)
+    }
+
     /// Begins a read that never sees a number before the rows of the transaction
     /// that took it: for what the database counts itself (`sqlite_sequence`, a
     /// sequence).
@@ -1434,6 +1544,10 @@ impl Database {
     pub async fn close(&self) {
         self.pool.close().await;
         self.writer.close().await;
+        if matches!(&self.backend, BackendParts::Postgres) {
+            self.config.close().await;
+            self.coord.close().await;
+        }
         if let BackendParts::Sqlite(sqlite) = &self.backend {
             sqlite.snapshotter.close().await;
             // After the writer, whose commits start checkpoints. It waits for a
@@ -3000,6 +3114,7 @@ pub fn init_sqlite() -> bool {
         // auto-extension initializes SQLite, and `sqlite3_config` is refused
         // once that has happened.
         crate::sqlite_random::register_random_function();
+        crate::sqlite_now::register();
         crate::sqlite_casing::register();
         crate::sqlite_plans::register();
         #[cfg(target_os = "linux")]

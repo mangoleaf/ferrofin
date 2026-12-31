@@ -7,14 +7,38 @@
 
 /// What each Ferrofin table holds and where Jellyfin keeps the same, if
 /// anywhere, by name.
-const TABLE_NOTES: [(&str, &str); 27] = [
+const TABLE_NOTES: [(&str, &str); 43] = [
     (
         "FerrofinAdoption",
         "which Jellyfin release Ferrofin adopted the database from; nothing Jellyfin needs",
     ),
     (
+        "FerrofinBusCursors",
+        "each Ferrofin pod's read position on the cross-pod bus; Jellyfin has no bus",
+    ),
+    (
+        "FerrofinBusMessages",
+        "the cross-pod bus (cache invalidations and commands between Ferrofin replicas), kept until it expires; Jellyfin runs a single server and has none",
+    ),
+    (
+        "FerrofinBusRetention",
+        "each bus topic's pruned-before watermark, so a Ferrofin pod resuming behind retention flushes its caches; Jellyfin has no bus",
+    ),
+    (
+        "FerrofinConfigVersions",
+        "the per-key version and cross-pod write lock of Ferrofin's configuration files; Jellyfin keeps its configuration in files only",
+    ),
+    (
         "FerrofinExternalIdentities",
         "the links from LDAP-Auth and Single Sign-On identities to users. LDAP-Auth's are written into its settings for Jellyfin's LDAP-Auth plugin (LdapUsers in plugins/configurations/LDAP-Auth.xml). Jellyfin does not know Single Sign-On's provider, so an account Single Sign-On created cannot sign in there until it has the default provider, which saving its profile page in Jellyfin's dashboard gives it; from then on it signs in with a password an administrator sets after saving (one set before is ignored), and with no other, an empty one included",
+    ),
+    (
+        "FerrofinInstances",
+        "the Ferrofin pods currently in the cluster, their roles and probed transcode capabilities; Jellyfin runs a single server and has none",
+    ),
+    (
+        "FerrofinLeases",
+        "which Ferrofin pod runs a scheduled task or sweep, with a fencing token; Jellyfin runs a single server and needs none",
     ),
     (
         "FerrofinIntroSkipperAnalyzedItems",
@@ -47,6 +71,10 @@ const TABLE_NOTES: [(&str, &str); 27] = [
     (
         "FerrofinIntroSkipperTombstones",
         "the detected Intro Skipper segments a user deleted, which kept analysis from finding them again; Jellyfin's Intro Skipper plugin can detect them again",
+    ),
+    (
+        "FerrofinLiveStreamSessions",
+        "which Ferrofin sessions consume each open live stream (the HA live-stream viewer pairing); Jellyfin keeps no cross-replica pairing",
     ),
     (
         "FerrofinLiveTvChannels",
@@ -99,6 +127,42 @@ const TABLE_NOTES: [(&str, &str); 27] = [
     (
         "FerrofinPluginOfferedItems",
         "the items each WASM plugin's media analysis was offered; WASM plugins do not run on Jellyfin",
+    ),
+    (
+        "FerrofinQuickConnectRequests",
+        "the pending and authorized Quick Connect pairing requests Ferrofin pods share (one-time exchange, database-clock expiry, no session token stored); Jellyfin keeps them in memory and runs a single server",
+    ),
+    (
+        "FerrofinRecordingOwners",
+        "which Ferrofin pod captures each Live TV recording, with its fence and expiry; Jellyfin keeps this in memory and runs a single server",
+    ),
+    (
+        "FerrofinScanRequests",
+        "the shared library-scan queue Ferrofin pods claim from; Jellyfin keeps it in memory and runs a single server",
+    ),
+    (
+        "FerrofinSessions",
+        "the HA cluster's live client sessions (the session pool a second Ferrofin replica reads); Jellyfin keeps its sessions in memory",
+    ),
+    (
+        "FerrofinSyncPlayGroups",
+        "the SyncPlay groups Ferrofin pods share (state and play queue); Jellyfin keeps them in memory and runs a single server",
+    ),
+    (
+        "FerrofinSyncPlayMembers",
+        "which session belongs to which shared SyncPlay group; Jellyfin keeps this in memory and runs a single server",
+    ),
+    (
+        "FerrofinTranscodeActivity",
+        "which Ferrofin pods are serving each transcode output and when they last did, so an idle owner is reaped only when no pod has a consumer; Jellyfin keeps this in memory and runs a single server",
+    ),
+    (
+        "FerrofinTranscodeJobs",
+        "which Ferrofin pod owns a transcode output, with its fence, generation directory, heartbeat, handoff cursor and durable placement mailbox (RequestJson, an allowlist projection of the request with client tokens omitted); Jellyfin keeps this in memory and runs a single server",
+    ),
+    (
+        "FerrofinTunerLeases",
+        "which Ferrofin recording holds each Live TV tuner; Jellyfin keeps this in memory and runs a single server",
     ),
     (
         "FerrofinStaleContainerFiles",

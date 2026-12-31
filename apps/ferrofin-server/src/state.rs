@@ -257,6 +257,22 @@ pub struct WiredApp {
     pub configuration: Arc<FerrofinServerConfigurationManager>,
 }
 
+/// How long one readiness checker may wait for the database before reporting
+/// it unavailable: probes fail fast during an outage (M3).
+const READINESS_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The process's lifecycle role (`HA-10`): the local half of
+/// `FerrofinInstances.Role`. Readiness refuses anything but [`Self::Serving`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessRole {
+    /// Booting: not ready to serve.
+    Starting,
+    /// Serving requests.
+    Serving,
+    /// A stop began: readiness fails while the drain finishes.
+    Draining,
+}
+
 /// The concrete [`LifecycleController`] for the running server.
 ///
 /// Port of the slice of `IHostApplicationLifetime` the system manager drives:
@@ -268,6 +284,11 @@ pub struct WiredApp {
 pub struct FerrofinLifecycleController {
     /// Fires the axum `with_graceful_shutdown` future; taken on the first stop.
     shutdown: tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    /// The lifecycle role, for the readiness check and `FerrofinInstances`.
+    role: std::sync::atomic::AtomicU8,
+    /// This pod's presence row on PostgreSQL (`FerrofinInstances`), mirrored
+    /// with the local role; `None` on SQLite.
+    presence: Option<Arc<ferrofin_cluster::presence::InstanceRegistry>>,
     /// Set once a stop or a signal began the drain (the server is winding down).
     shutting_down: std::sync::atomic::AtomicBool,
     /// Set when a change takes a restart to apply (`NotifyPendingRestart`): a
@@ -287,9 +308,76 @@ impl FerrofinLifecycleController {
     pub fn new(shutdown: tokio::sync::oneshot::Sender<()>) -> Self {
         Self {
             shutdown: tokio::sync::Mutex::new(Some(shutdown)),
+            role: std::sync::atomic::AtomicU8::new(0),
+            presence: None,
             shutting_down: std::sync::atomic::AtomicBool::new(false),
             restart_pending: std::sync::atomic::AtomicBool::new(false),
             restart_requested: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Attaches the pod presence registry so role changes also update
+    /// `FerrofinInstances.Role` on PostgreSQL.
+    #[must_use]
+    pub fn with_presence(
+        mut self,
+        presence: Arc<ferrofin_cluster::presence::InstanceRegistry>,
+    ) -> Self {
+        self.presence = Some(presence);
+        self
+    }
+
+    /// [`Self::with_presence`] with an optional registry.
+    #[must_use]
+    pub fn with_presence_opt(
+        mut self,
+        presence: Option<Arc<ferrofin_cluster::presence::InstanceRegistry>>,
+    ) -> Self {
+        self.presence = presence;
+        self
+    }
+
+    /// The lifecycle role, for the readiness check.
+    #[must_use]
+    pub fn role(&self) -> ProcessRole {
+        match self.role.load(std::sync::atomic::Ordering::SeqCst) {
+            1 => ProcessRole::Serving,
+            2 => ProcessRole::Draining,
+            _ => ProcessRole::Starting,
+        }
+    }
+
+    /// The router is up: the process is serving.
+    pub fn set_serving(&self) {
+        self.role.store(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(presence) = &self.presence {
+            presence.set_role(ferrofin_cluster::presence::InstanceRole::Serving);
+        }
+    }
+
+    /// A stop began: readiness fails while the drain finishes.
+    pub fn mark_draining(&self) {
+        self.role.store(2, std::sync::atomic::Ordering::SeqCst);
+        if let Some(presence) = &self.presence {
+            presence.set_role(ferrofin_cluster::presence::InstanceRole::Draining);
+        }
+    }
+
+    /// Writes this pod's presence row with its current role (best effort).
+    pub async fn write_presence(&self) {
+        if let Some(presence) = &self.presence
+            && let Err(error) = presence.register().await
+        {
+            tracing::warn!(%error, "could not write this pod's presence row");
+        }
+    }
+
+    /// Removes this pod's presence row on a clean shutdown (best effort).
+    pub async fn deregister_presence(&self) {
+        if let Some(presence) = &self.presence
+            && let Err(error) = presence.deregister().await
+        {
+            tracing::warn!(%error, "could not remove this pod's presence row");
         }
     }
 
@@ -307,6 +395,7 @@ impl FerrofinLifecycleController {
     pub fn mark_shutting_down(&self) {
         self.shutting_down
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.mark_draining();
     }
 }
 
@@ -316,6 +405,7 @@ impl LifecycleController for FerrofinLifecycleController {
         use std::sync::atomic::Ordering;
         self.restart_requested.store(restart, Ordering::SeqCst);
         self.shutting_down.store(true, Ordering::SeqCst);
+        self.mark_draining();
         // Fire the graceful-shutdown trigger once; a second stop is a no-op.
         if let Some(tx) = self.shutdown.lock().await.take() {
             let _ = tx.send(());
@@ -1261,13 +1351,23 @@ pub async fn build_app_state(
     // built before the monitor, which fills it once it exists, below.
     let self_writes = Arc::new(ferrofin_traits::library::SelfWriteSlot::default());
     let self_writes_guard: Arc<dyn ferrofin_traits::library::SelfWriteGuard> = self_writes.clone();
+    // One claim worker for this pod: the shared scan queue and the Live TV
+    // recording/tuner ownership both claim as this instance id. On SQLite
+    // there is no cluster, so neither is attached.
+    let claim_worker = if db.backend() == ferrofin_db::sql::Backend::Postgres {
+        Some(Arc::new(ferrofin_core::ha_claims::ClaimWorker::new(
+            db.clone(),
+        )))
+    } else {
+        None
+    };
     // Live TV. Built after `users` (EnabledUsers needs the user manager) and
     // kept concrete: the DTO service the channel/programme projections need is
     // built later — it consumes the media-source manager, which consumes this
     // manager — so `set_dto` closes that cycle below once the DTO service
     // exists (the C# equivalent is its `Lazy<ILiveTvManager>`).
-    let live_tv_impl = Arc::new(
-        FerrofinLiveTvManager::new(
+    let live_tv_impl = Arc::new({
+        let manager = FerrofinLiveTvManager::new(
             db.clone(),
             Arc::new(ferrofin_livetv::ReqwestFetcher::new()),
             server_id.clone(),
@@ -1340,8 +1440,18 @@ pub async fn build_app_state(
             options_file: std::path::PathBuf::from(paths.configuration_directory_path())
                 .join("livetv.json"),
             metadata_dir: metadata_root.clone(),
-        }),
-    );
+        });
+        // On PostgreSQL one pod owns a capture and its tuner (HA-07);
+        // SQLite stays single-process.
+        match &claim_worker {
+            Some(worker) => {
+                let ownership: Arc<dyn ferrofin_traits::stubs::RecordingOwnership> =
+                    Arc::clone(worker) as _;
+                manager.with_recording_ownership(ownership)
+            }
+            None => manager,
+        }
+    });
     let live_tv: Arc<dyn ferrofin_traits::stubs::LiveTvManager> = live_tv_impl.clone();
     // What image downloads may reach beyond the public internet (gl-1096):
     // the configuration's allow-list, and the configured tuners' hosts, read
@@ -2076,8 +2186,8 @@ pub async fn build_app_state(
         )
         .with_virtual_paths(virtual_paths.clone()),
     );
-    let library_impl = Arc::new(
-        FerrofinLibraryManager::new(
+    let library_impl = Arc::new({
+        let manager = FerrofinLibraryManager::new(
             Arc::clone(&item_repository),
             Arc::clone(&item_count_service),
             Arc::clone(&item_persistence_service),
@@ -2120,8 +2230,14 @@ pub async fn build_app_state(
         // extracted data first.
         .with_item_data_cleanup(Arc::clone(&item_data_cleanup))
         // How many items' links one transaction of a batched save rewrites.
-        .with_item_values_write_chunk(config.item_values_write_chunk as usize),
-    );
+        .with_item_values_write_chunk(config.item_values_write_chunk as usize);
+        // On PostgreSQL a queued scan claims its shared row before it runs
+        // (HA-06); SQLite keeps its single-process queue.
+        match &claim_worker {
+            Some(worker) => manager.with_claim_worker(Arc::clone(worker)),
+            None => manager,
+        }
+    });
     let library: Arc<dyn ferrofin_traits::library::LibraryManager> = library_impl.clone();
     // Marking a series, season, box set or folder played marks the items
     // under it (`Folder.MarkPlayed`/`BoxSet.MarkPlayed`), listed through here.
@@ -2217,7 +2333,13 @@ pub async fn build_app_state(
     // "Scheduled Tasks" page. Trigger overrides persist across restarts; the
     // full Library/Maintenance task set is registered below once its backing
     // managers exist, and the scheduler starts after registration.
-    let task_manager = FerrofinTaskManager::new();
+    // On PostgreSQL one run of a task is exclusive across pods through its
+    // `task:<key>` lease (HA-05); SQLite stays single-process.
+    let task_manager = if db.backend() == ferrofin_db::sql::Backend::Postgres {
+        FerrofinTaskManager::new().with_cluster(db.clone())
+    } else {
+        FerrofinTaskManager::new()
+    };
     task_manager.set_trigger_store(config.config_dir.join("task_triggers.json"));
     // A task with no override there takes an adopted Jellyfin's saved
     // `{ConfigurationDirectoryPath}/ScheduledTasks/{id}.js` (read only).
@@ -2395,10 +2517,69 @@ pub async fn build_app_state(
         &mut registered_plugins,
         wasm_host.registered_plugins(),
     );
+    // On PostgreSQL this pod is a row in FerrofinInstances (presence, not
+    // ownership): the same instance id its leases and transcode rows use, with
+    // its role mirrored from the lifecycle controller.
+    let presence = (db.backend() == ferrofin_db::sql::Backend::Postgres).then(|| {
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let max_jobs = if config.max_transcodes > 0 {
+            config.max_transcodes
+        } else {
+            u32::try_from((cores / 2).max(1)).unwrap_or(1)
+        };
+        let probe = ferrofin_mediaencoding::transcoding::placement::FfmpegCapabilityProbe::new(
+            &ffmpeg.capabilities,
+            max_jobs,
+            0,
+        );
+        let capabilities = ferrofin_traits::media_encoding::CapabilityProbe::probe(&probe);
+        let json = serde_json::to_string(&capabilities).unwrap_or_else(|_| "{}".to_owned());
+        Arc::new(
+            ferrofin_cluster::presence::InstanceRegistry::new(
+                db.clone(),
+                ferrofin_cluster::presence::InstanceIdentity {
+                    id: ferrofin_core::ha_leases::instance_id(),
+                    pod_name: std::env::var("HOSTNAME").ok(),
+                    version: crate::service_version(),
+                },
+            )
+            .with_capabilities(
+                json,
+                i64::from(capabilities.max_jobs),
+                i64::from(capabilities.max_hw_jobs),
+            ),
+        )
+    });
     // The lifecycle controller is built early so the plugin manager can flag
     // restart-required after a repository install/uninstall; the system
     // manager receives the same handle further down.
-    let lifecycle_concrete = Arc::new(FerrofinLifecycleController::new(shutdown));
+    let lifecycle_concrete =
+        Arc::new(FerrofinLifecycleController::new(shutdown).with_presence_opt(presence.clone()));
+    if let Some(registry) = &presence {
+        let registry = Arc::clone(registry);
+        background.push(tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                if let Err(error) = registry.register().await {
+                    tracing::warn!(%error, "could not register this pod's presence row");
+                }
+                if let Err(error) = registry
+                    .run_heartbeat(
+                        ferrofin_cluster::presence::DEFAULT_HEARTBEAT_EVERY,
+                        std::future::pending::<()>(),
+                    )
+                    .await
+                {
+                    tracing::warn!(%error, "pod presence heartbeat ended");
+                }
+            },
+            tracing::info_span!(
+                parent: None,
+                "pod_presence",
+                task = "pod_presence",
+                trigger = "startup"
+            ),
+        )));
+    }
     let lifecycle: Arc<dyn ferrofin_core::system_manager::LifecycleController> =
         lifecycle_concrete.clone();
     {
@@ -3023,6 +3204,19 @@ pub async fn build_app_state(
             trigger = "startup"
         ),
     )));
+    // Refresh this pod's session-socket ownership well within its 60 s TTL.
+    background.push(tokio::spawn(tracing::Instrument::instrument(
+        Arc::clone(&sessions_impl).run_session_heartbeat(
+            ferrofin_core::session_manager::SESSION_HEARTBEAT_PERIOD,
+            std::future::pending::<()>(),
+        ),
+        tracing::info_span!(
+            parent: None,
+            "session_heartbeat",
+            task = "session_heartbeat",
+            trigger = "startup"
+        ),
+    )));
     // Each playing session's position between its client's reports (C#
     // `SessionInfo.StartAutomaticProgress`), for this host's lifetime.
     background.push(tokio::spawn(tracing::Instrument::instrument(
@@ -3422,13 +3616,21 @@ pub async fn build_app_state(
     let auth_context: Arc<dyn ferrofin_traits::net::AuthorizationContext> =
         Arc::new(auth_context_concrete);
 
-    let quick_connect: Arc<dyn ferrofin_traits::security::QuickConnect> =
-        Arc::new(FerrofinQuickConnect::with_pending_limits(
+    let quick_connect: Arc<dyn ferrofin_traits::security::QuickConnect> = {
+        let manager = FerrofinQuickConnect::with_pending_limits(
             Arc::clone(&config_trait),
             Arc::clone(&sessions),
             config.quick_connect_pending_per_ip.unwrap_or(0) as usize,
             config.quick_connect_pending_total.unwrap_or(0) as usize,
-        ));
+        );
+        // On PostgreSQL the pairing requests are shared rows (HA-04); SQLite
+        // stays single-process.
+        if db.backend() == ferrofin_db::sql::Backend::Postgres {
+            Arc::new(manager.with_cluster(db.clone()))
+        } else {
+            Arc::new(manager)
+        }
+    };
 
     // Clone the collaborators the media-encoding pair needs before they are
     // moved into `AppState::new` below.
@@ -3525,6 +3727,7 @@ pub async fn build_app_state(
                 analyze_duration: config.ffmpeg_analyze_duration,
                 probe_size: config.ffmpeg_probe_size,
             },
+            cluster_db: (db.backend() == ferrofin_db::sql::Backend::Postgres).then(|| db.clone()),
         },
     );
     subscribe_transcode_keep_alive(&event_bus, &hls);
@@ -3580,15 +3783,60 @@ pub async fn build_app_state(
     let state = state.with_image_processor(Arc::clone(&image_processor));
 
     // `/health` and `/health/ready` check the database, as upstream's
-    // `DbContextFactoryHealthCheck` does.
+    // `DbContextFactoryHealthCheck` does; the HA design adds the schema's
+    // compatibility level and the pod's lifecycle role (HA-10, section 7.3).
     let health_db = db.clone();
-    let state = state.with_health_checkers(vec![Arc::new(ferrofin_health::FnChecker::new(
-        "database",
-        move || {
+    let schema_db = db.clone();
+    let role_lifecycle = Arc::clone(&lifecycle_concrete);
+    let mut health_checkers: Vec<Arc<dyn ferrofin_health::HealthChecker>> = vec![
+        Arc::new(ferrofin_health::FnChecker::new("database", move || {
             let db = health_db.clone();
-            async move { db.can_connect().await.map_err(|e| e.to_string()) }
-        },
-    ))]);
+            async move {
+                match tokio::time::timeout(READINESS_CHECK_TIMEOUT, db.can_connect()).await {
+                    Ok(result) => result.map_err(|e| e.to_string()),
+                    Err(_) => Err("database check timed out".to_owned()),
+                }
+            }
+        })),
+        Arc::new(ferrofin_health::FnChecker::new("schema", move || {
+            let db = schema_db.clone();
+            async move {
+                let level = match tokio::time::timeout(
+                    READINESS_CHECK_TIMEOUT,
+                    ferrofin_db::schema_compat::level_of(&db),
+                )
+                .await
+                {
+                    Ok(Ok(level)) => level,
+                    Ok(Err(err)) => {
+                        return Err(format!("schema compatibility unreadable: {err}"));
+                    }
+                    Err(_) => return Err("schema compatibility check timed out".to_owned()),
+                };
+                if ferrofin_db::schema_compat::is_compatible(level) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "schema compatibility level {level} is outside {}..={}",
+                        ferrofin_db::schema_compat::MIN_SCHEMA_COMPAT,
+                        ferrofin_db::schema_compat::MAX_SCHEMA_COMPAT
+                    ))
+                }
+            }
+        })),
+        Arc::new(ferrofin_health::FnChecker::new("role", move || {
+            let role = role_lifecycle.role();
+            async move {
+                if role == ProcessRole::Serving {
+                    Ok(())
+                } else {
+                    Err(format!("instance role is {role:?}"))
+                }
+            }
+        })),
+    ];
+    health_checkers.shrink_to_fit();
+    let state = state.with_health_checkers(health_checkers);
 
     // Replace the `NoopLibraryMonitor` default with the webhook-driven monitor
     // built above, so `POST /Library/*/{Added,Updated}` actually refreshes.
@@ -3624,12 +3872,19 @@ pub async fn build_app_state(
     // ---- SyncPlay ---------------------------------------------------------
     // The SyncPlay manager shares the session message bus (created with the
     // session manager above) to deliver group commands to member sockets.
-    let sync_play_core = Arc::new(
-        ferrofin_core::FerrofinSyncPlayManager::new(Arc::clone(&session_bus))
+    let sync_play_core = Arc::new({
+        let manager = ferrofin_core::FerrofinSyncPlayManager::new(Arc::clone(&session_bus))
             // So a group whose queue a user cannot see is hidden from them and
             // refuses their join (C# `Group.HasAccessToPlayQueue`).
-            .with_library_access(sync_play_users, sync_play_library),
-    );
+            .with_library_access(sync_play_users, sync_play_library);
+        // On PostgreSQL the groups are shared rows (HA-03); SQLite stays
+        // single-process.
+        if db.backend() == ferrofin_db::sql::Backend::Postgres {
+            manager.with_cluster(db.clone())
+        } else {
+            manager
+        }
+    });
     let sync_play: Arc<dyn ferrofin_traits::stubs::SyncPlayManager> =
         Arc::clone(&sync_play_core) as _;
     // A session that ended (its last socket closed, or it logged out) leaves its
@@ -4785,6 +5040,8 @@ mod tests {
         let wired = build_app_state(&db, &config, &ffmpeg, None, tx)
             .await
             .expect("app state wires");
+        // The role the server reaches once its listeners answer.
+        wired.lifecycle.set_serving();
         let router = ferrofin_api::create_router(wired.state.clone());
         let status = |path: &'static str| {
             let router = router.clone();
@@ -4810,6 +5067,96 @@ mod tests {
             status("/health").await,
             axum::http::StatusCode::SERVICE_UNAVAILABLE
         );
+        assert_eq!(
+            status("/health/ready").await,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    /// `HA-10`: readiness reflects the database, the schema compatibility
+    /// level and the instance role; liveness stays 200 through all of it.
+    #[tokio::test]
+    async fn ha_10_readiness_reflects_database_schema_and_role() {
+        use ferrofin_db::schema_compat;
+        use tower::ServiceExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("config")).unwrap();
+        let config = test_config(tmp.path());
+        let db = ferrofin_db::test_support::test_db().await;
+        let ffmpeg = FfmpegPaths {
+            encoder_app_path_display: None,
+            ffmpeg: PathBuf::from("ffmpeg"),
+            ffprobe: PathBuf::from("ffprobe"),
+            capabilities: ferrofin_mediaencoding::FfmpegCapabilities::default(),
+            chromaprint_muxer: false,
+        };
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let wired = build_app_state(&db, &config, &ffmpeg, None, tx)
+            .await
+            .expect("app state wires");
+        let router = ferrofin_api::create_router(wired.state.clone());
+        let status = |path: &'static str| {
+            let router = router.clone();
+            async move {
+                router
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .uri(path)
+                            .body(axum::body::Body::empty())
+                            .expect("request"),
+                    )
+                    .await
+                    .expect("infallible router")
+                    .status()
+            }
+        };
+
+        // Booting is not ready; serving is; draining is not again.
+        assert_eq!(
+            status("/health/ready").await,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "a starting pod is not ready"
+        );
+        wired.lifecycle.set_serving();
+        assert_eq!(status("/health/ready").await, axum::http::StatusCode::OK);
+        wired.lifecycle.mark_draining();
+        assert_eq!(
+            status("/health/ready").await,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "a draining pod is not ready"
+        );
+        assert_eq!(
+            status("/health/live").await,
+            axum::http::StatusCode::OK,
+            "liveness never checks anything"
+        );
+
+        // A schema this binary cannot serve is not ready; the seeded level is.
+        wired.lifecycle.set_serving();
+        db.meta_set(
+            schema_compat::SCHEMA_COMPAT_KEY,
+            &(schema_compat::MAX_SCHEMA_COMPAT + 1).to_string(),
+        )
+        .await
+        .expect("level");
+        assert_eq!(
+            status("/health/ready").await,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "a schema past the binary's maximum is refused"
+        );
+        db.meta_set(
+            schema_compat::SCHEMA_COMPAT_KEY,
+            &schema_compat::MIN_SCHEMA_COMPAT.to_string(),
+        )
+        .await
+        .expect("level");
+        assert_eq!(status("/health/ready").await, axum::http::StatusCode::OK);
+
+        // A dead database is live but unready, and recovery needs no restart
+        // in the real server: the pool reconnects (HA-19).
+        db.close().await;
+        assert_eq!(status("/health/live").await, axum::http::StatusCode::OK);
         assert_eq!(
             status("/health/ready").await,
             axum::http::StatusCode::SERVICE_UNAVAILABLE

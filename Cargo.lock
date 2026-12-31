@@ -1477,6 +1477,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ferrofin-cluster"
+version = "0.4.1"
+dependencies = [
+ "async-trait",
+ "ferrofin-db",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "ferrofin-common"
 version = "0.4.1"
 dependencies = [
@@ -1733,12 +1747,16 @@ dependencies = [
  "chrono",
  "encoding_rs",
  "ferrofin-common",
+ "ferrofin-core",
+ "ferrofin-db",
  "ferrofin-model",
  "ferrofin-traits",
  "ferrofin-util",
  "futures-util",
  "image",
  "notify",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "quick-xml",
  "regex",
  "rstest",
@@ -1877,6 +1895,7 @@ dependencies = [
  "clap_mangen",
  "config",
  "ferrofin-api",
+ "ferrofin-cluster",
  "ferrofin-common",
  "ferrofin-core",
  "ferrofin-db",

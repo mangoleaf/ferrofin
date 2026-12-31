@@ -3334,6 +3334,10 @@ impl ItemPersistenceService for FerrofinItemPersistenceService {
         Ok(())
     }
 
+    /// Persists scanned items one bounded statement at a time (a short
+    /// transaction only for a playlist row): a scan pass must not hold the
+    /// database-wide writer lock across its whole walk, so a long scan cannot
+    /// block lease/ownership heartbeats past their TTL.
     async fn save_scanned_items(&self, items: &[BaseItemEntity]) -> Result<(), ServiceError> {
         for item in items {
             self.upsert_item(item, scan_upsert_sql(), true).await?;

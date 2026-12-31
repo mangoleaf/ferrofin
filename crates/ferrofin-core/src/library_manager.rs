@@ -37,8 +37,10 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
+use sha2::Digest as _;
 use tracing::Instrument as _;
 
+use ferrofin_db::cluster_scan_requests::ScanRequestRecord;
 use ferrofin_db::entities::base_items::{BaseItemEntity, PeopleEntity};
 use ferrofin_db::store::guid_to_db;
 use ferrofin_model::data::{BaseItemKind, CollectionType};
@@ -57,6 +59,7 @@ use ferrofin_traits::persistence::{
 };
 use ferrofin_traits::providers::{MetadataRefreshMode, MetadataRefreshOptions};
 
+use crate::ha_claims::{CLAIM_TTL_MS, ClaimWorker};
 use crate::library_scan::{LaneRefresh, PriorityLane, ScanCancel, ScanPasses, ScanRun};
 use ferrofin_traits::library::ScanProgressSink;
 
@@ -175,6 +178,10 @@ pub struct FerrofinLibraryManager {
     /// covers the item ([`LibraryManager::queue_item_refresh`]). Set by the
     /// composition root; `None` (unit tests) refuses such a refresh.
     providers: Option<Arc<dyn ferrofin_traits::providers::ProviderManager>>,
+    /// The shared scan queue's worker side, on PostgreSQL: a scan runs only
+    /// in the pod holding its row (HA-06). `None` on SQLite, whose single
+    /// process keeps the local queue alone.
+    claims: Option<Arc<ClaimWorker>>,
     /// The files Live TV is writing right now
     /// ([`FerrofinLibraryManager::with_recording_paths`]); `None` (unit tests)
     /// has none.
@@ -307,7 +314,7 @@ pub(crate) use ferrofin_providers::season_episodes::{
 
 /// One scan request: what it covers, the options its items refresh with,
 /// and why it was made.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct ScanRequest {
     /// The libraries, library or paths it covers.
     scope: ScanTarget,
@@ -453,6 +460,90 @@ impl ScanRequest {
             && self.passes == other.passes
             && self.priority == other.priority
             && self.aggregate == other.aggregate
+    }
+}
+
+impl ScanRequest {
+    /// The shared scan queue row this request runs as: its coalescing key,
+    /// target kind and target id.
+    ///
+    /// The key names the scope *and* how the run refreshes it, so two pods
+    /// coalesce exactly when running either request would do the same work
+    /// (the local queue's [`ScanQueue::enqueue`] rule) — a "replace all
+    /// metadata" never vanishes behind a default scan of the same library.
+    /// The refresh options are hashed rather than stored: the row's
+    /// `TargetId` is the scope, and the key only has to be equal for equal
+    /// requests.
+    fn claim_row(&self) -> (String, String, Option<String>) {
+        let (kind, target_id) = match &self.scope {
+            ScanTarget::All => ("all", None),
+            ScanTarget::Library(id) => ("library", Some(id.to_string())),
+            ScanTarget::Paths(paths) => ("paths", Some(path_list(paths))),
+            ScanTarget::Changed(paths) => ("changed", Some(path_list(paths))),
+            ScanTarget::Items(paths) => ("items", Some(path_list(paths))),
+            ScanTarget::Artist { id, path, folders } => (
+                "artist",
+                Some(format!(
+                    "{id}:{}",
+                    serde_json::to_string(&(path, folders)).unwrap_or_default()
+                )),
+            ),
+        };
+        let mut digest = sha2::Sha256::new();
+        for value in [
+            format!("{:?}", self.options),
+            format!("{:?}", self.ancestors),
+            format!("{:?}", self.passes),
+            self.aggregate.to_string(),
+        ] {
+            digest.update(value.as_bytes());
+            digest.update([0]);
+        }
+        let fingerprint: String = {
+            let digest = digest.finalize();
+            let mut hex = String::with_capacity(digest.len() * 2);
+            for byte in digest {
+                use std::fmt::Write as _;
+                let _ = write!(hex, "{byte:02x}");
+            }
+            hex
+        };
+        let key = format!(
+            "{kind}:{}:{fingerprint}",
+            target_id.as_deref().unwrap_or_default()
+        );
+        (key, kind.to_owned(), target_id)
+    }
+
+    /// Rebuilds a queued request from its shared row: the stored payload when
+    /// present, or the default request for the row's target when an older row
+    /// has none.
+    fn from_claim_record(record: &ScanRequestRecord) -> Option<Self> {
+        if let Some(payload) = &record.payload
+            && let Ok(request) = serde_json::from_str::<Self>(payload)
+        {
+            return Some(request);
+        }
+        let target_id = record.target_id.as_deref();
+        let scope = match record.target_kind.as_str() {
+            "all" => ScanTarget::All,
+            "library" => ScanTarget::Library(Uuid::parse_str(target_id?).ok()?),
+            "paths" => ScanTarget::Paths(serde_json::from_str(target_id?).ok()?),
+            "changed" => ScanTarget::Changed(serde_json::from_str(target_id?).ok()?),
+            "items" => ScanTarget::Items(serde_json::from_str(target_id?).ok()?),
+            "artist" => {
+                let (id, rest) = target_id?.split_once(':')?;
+                let (path, folders) =
+                    serde_json::from_str::<(Option<String>, Vec<String>)>(rest).ok()?;
+                ScanTarget::Artist {
+                    id: Uuid::parse_str(id).ok()?,
+                    path,
+                    folders,
+                }
+            }
+            _ => return None,
+        };
+        Some(Self::defaults(ScanTrigger::Api, scope))
     }
 }
 
@@ -851,25 +942,48 @@ fn scope_label(scope: &ScanTarget) -> &'static str {
     }
 }
 
+/// A path list as one text key: JSON, so no path can run into the next.
+fn path_list(paths: &[String]) -> String {
+    serde_json::to_string(paths).unwrap_or_default()
+}
+
 /// The queue's worker: it runs the queued scans one at a time, each on a
 /// task of its own, until the queue is empty.
 ///
-/// The scan is never run on — and so never dropped with — a caller's
-/// future. Cancelling a caller only withdraws its request
-/// ([`ScanQueue::withdraw`]); a running scan nobody wants any more stops
-/// cooperatively (between two items, or in a wait before an item writes
-/// anything), and only then does the next request run. A scan that fails
-/// or panics is contained in its own task: the worker records it for the
-/// scan's waiters and goes on with the queue.
+/// On PostgreSQL it also drains the shared scan queue: any pending row (a
+/// crashed owner's reset row, or another pod's request) is claimed and rebuilt
+/// from its stored payload, so crash recovery needs no matching local request.
+/// The priority lane stays local: item refreshes are served by whichever pod
+/// runs them, and never coalesce into the shared queue.
 struct ScanWorker {
     runner: Arc<dyn ScanRunner>,
     queue: Arc<Mutex<ScanQueue>>,
     progress: Arc<tokio::sync::watch::Sender<u64>>,
+    /// The shared queue's worker side, on PostgreSQL.
+    claims: Option<Arc<ClaimWorker>>,
+}
+
+/// The terminal result a shared scan row's status stands for.
+fn terminal_scan_result(status: &str, result: Option<String>) -> ScanResult {
+    match status {
+        "cancelled" => ScanResult::Stopped,
+        "failed" => ScanResult::Failed(result.unwrap_or_default()),
+        _ => ScanResult::Completed,
+    }
+}
+
+/// What claiming a local request's shared row produced.
+enum ClaimedScan {
+    /// This pod owns the row and runs the scan.
+    Run(Box<HeldScan>),
+    /// Another pod owns the row; this is its terminal outcome.
+    Finished(ScanResult),
 }
 
 impl ScanWorker {
     /// Drains the queue, then stands down. Runs inside the `library_scan`
     /// span of the request that started it.
+    #[allow(clippy::too_many_lines)]
     async fn drain(self) {
         let mut release = WorkerRelease {
             queue: Arc::clone(&self.queue),
@@ -882,41 +996,123 @@ impl ScanWorker {
         // `ferrofin_library_scan_in_progress` while the queue drains.
         let _in_progress = crate::scan_metrics::ScanInProgress::enter();
         tracing::info!("library scan started");
+        // Crashed owners' running rows go back to pending, and finished rows
+        // past retention are pruned before this drain reads the shared queue.
+        if let Some(claims) = &self.claims {
+            match claims.reset_expired_scans().await {
+                Ok(0) => {}
+                Ok(reset) => {
+                    tracing::info!(reset, "library scan: returned expired scans to the queue");
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "library scan: resetting expired scans failed");
+                }
+            }
+            match claims.prune_finished_scans().await {
+                Ok(0) => {}
+                Ok(pruned) => {
+                    tracing::info!(pruned, "library scan: pruned finished shared scans");
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "library scan: pruning finished shared scans failed");
+                }
+            }
+        }
         let mut total = crate::library_scan::ScanOutcome::default();
         loop {
-            let next = {
-                let mut queue = lock_queue(&self.queue);
-                // The priority lane runs ahead of every queued scan.
-                let next = match queue.lane.pop_front() {
-                    Some(pending) => Some(pending),
-                    None => queue.pending.pop_front(),
-                };
-                if let Some(pending) = next {
-                    let cancel = ScanCancel::new();
-                    let waited = !pending.waiters.tickets.is_empty();
-                    queue.running = Some(RunningScan {
-                        waiters: pending.waiters,
-                        cancel: cancel.clone(),
-                        validation: pending.request.is_library_validation(),
-                    });
-                    // It reads every row afresh, even after a scan that
-                    // ended without `finish_running`.
-                    queue.edited.clear();
-                    queue.last_edits.clear();
-                    Some((pending.request, cancel, waited))
-                } else {
-                    // Standing down under the same lock that a new request
-                    // checks, so it is never left queued with no worker.
-                    queue.worker = false;
-                    queue.running = None;
-                    None
+            // A shared pending row (a crashed scan, or another pod's queued
+            // request) is claimed first on PostgreSQL, without needing a
+            // matching local request.
+            let mut job = None;
+            if let Some(claims) = &self.claims {
+                match Self::claim_arbitrary(claims).await {
+                    Ok(Some((request, held))) => {
+                        let cancel = ScanCancel::new();
+                        {
+                            let mut queue = lock_queue(&self.queue);
+                            queue.running = Some(RunningScan {
+                                waiters: Waiters::default(),
+                                cancel: cancel.clone(),
+                                validation: request.is_library_validation(),
+                            });
+                            queue.edited.clear();
+                            queue.last_edits.clear();
+                        }
+                        job = Some((request, cancel, false, Some(held)));
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "claiming a pending shared scan failed");
+                    }
                 }
+            }
+            if job.is_none() {
+                let next = {
+                    let mut queue = lock_queue(&self.queue);
+                    // The priority lane runs ahead of every queued scan.
+                    let next = match queue.lane.pop_front() {
+                        Some(pending) => Some(pending),
+                        None => queue.pending.pop_front(),
+                    };
+                    if let Some(pending) = next {
+                        let cancel = ScanCancel::new();
+                        let waited = !pending.waiters.tickets.is_empty();
+                        queue.running = Some(RunningScan {
+                            waiters: pending.waiters,
+                            cancel: cancel.clone(),
+                            validation: pending.request.is_library_validation(),
+                        });
+                        // It reads every row afresh, even after a scan that
+                        // ended without `finish_running`.
+                        queue.edited.clear();
+                        queue.last_edits.clear();
+                        Some((pending.request, cancel, waited))
+                    } else {
+                        // Standing down under the same lock that a new request
+                        // checks, so it is never left queued with no worker.
+                        queue.worker = false;
+                        queue.running = None;
+                        None
+                    }
+                };
+                let Some((request, cancel, waited)) = next else {
+                    release.done = true;
+                    self.progress.send_modify(|n| *n = n.wrapping_add(1));
+                    break;
+                };
+                job = Some((request, cancel, waited, None));
+            }
+            let Some((request, cancel, waited, mut held)) = job else {
+                continue;
             };
-            let Some((request, cancel, waited)) = next else {
-                release.done = true;
-                self.progress.send_modify(|n| *n = n.wrapping_add(1));
-                break;
-            };
+            // On PostgreSQL a non-priority scan runs only in the pod holding
+            // its shared row. If another pod owns the same work, wait for its
+            // outcome (or take over once its claim expires) instead of
+            // reporting the local request completed early.
+            if held.is_none()
+                && !request.priority
+                && let Some(claims) = &self.claims
+            {
+                match Self::claim_or_wait(claims, &request, &cancel).await {
+                    Ok(ClaimedScan::Run(scan)) => held = Some(*scan),
+                    Ok(ClaimedScan::Finished(result)) => {
+                        lock_queue(&self.queue).finish_running(&result);
+                        self.progress.send_modify(|n| *n = n.wrapping_add(1));
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            %error,
+                            "claiming the shared scan row failed; the scan does not run"
+                        );
+                        lock_queue(&self.queue).finish_running(&ScanResult::Failed(format!(
+                            "the scan claim failed: {error}"
+                        )));
+                        self.progress.send_modify(|n| *n = n.wrapping_add(1));
+                        continue;
+                    }
+                }
+            }
             let span = tracing::info_span!(
                 "library_scan_pass",
                 trigger = request.trigger.as_str(),
@@ -944,6 +1140,11 @@ impl ScanWorker {
                 // A scan that ends normally has handed every refresh it
                 // served back; one that panicked has not.
                 queue.fail_serving();
+            }
+            if let Some(mut scan) = held.take()
+                && !scan.finish(&result).await
+            {
+                tracing::warn!("the scan's shared queue row was lost; its outcome was discarded");
             }
             self.progress.send_modify(|n| *n = n.wrapping_add(1));
         }
@@ -976,6 +1177,87 @@ impl ScanWorker {
                 elapsed_ms,
                 "library scan complete"
             );
+        }
+    }
+
+    /// Claims any pending shared row (not tied to a local request).
+    async fn claim_arbitrary(
+        claims: &Arc<ClaimWorker>,
+    ) -> Result<Option<(ScanRequest, HeldScan)>, ServiceError> {
+        loop {
+            let Some(record) = claims.claim_scan(CLAIM_TTL_MS).await? else {
+                return Ok(None);
+            };
+            let Some(request) = ScanRequest::from_claim_record(&record) else {
+                let _ = claims
+                    .finish_scan(&record, "failed", Some("unreadable scan request payload"))
+                    .await;
+                continue;
+            };
+            let cancel = ScanCancel::new();
+            let held = HeldScan::start(Arc::clone(claims), record, cancel);
+            return Ok(Some((request, held)));
+        }
+    }
+
+    /// Enqueues `request` (with its serialized payload) and claims its shared
+    /// row, or waits for the pod that owns the coalesced row and returns its
+    /// outcome. A row that expires while waiting is reset and claimed.
+    async fn claim_or_wait(
+        claims: &Arc<ClaimWorker>,
+        request: &ScanRequest,
+        cancel: &ScanCancel,
+    ) -> Result<ClaimedScan, ServiceError> {
+        let (key, kind, target_id) = request.claim_row();
+        let payload = serde_json::to_string(request).ok();
+        claims
+            .enqueue_scan_payload(
+                &key,
+                &kind,
+                target_id.as_deref(),
+                1,
+                Some("scan"),
+                payload.as_deref(),
+            )
+            .await?;
+        loop {
+            let Some(active) = claims.active_scan(&key).await? else {
+                let Some(latest) = claims.latest_scan(&key).await? else {
+                    return Ok(ClaimedScan::Finished(ScanResult::Failed(
+                        "the shared scan row disappeared".to_owned(),
+                    )));
+                };
+                return Ok(ClaimedScan::Finished(terminal_scan_result(
+                    &latest.status,
+                    latest.result,
+                )));
+            };
+            match active.status.as_str() {
+                "pending" => {
+                    if let Some(record) = claims.claim_scan_row(active.id, CLAIM_TTL_MS).await? {
+                        return Ok(ClaimedScan::Run(Box::new(HeldScan::start(
+                            Arc::clone(claims),
+                            record,
+                            cancel.clone(),
+                        ))));
+                    }
+                }
+                "running" => {
+                    if cancel.is_cancelled() {
+                        return Ok(ClaimedScan::Finished(ScanResult::Stopped));
+                    }
+                    // A crashed owner's row is reset to pending here, so this
+                    // waiting pod can take it over after the claim TTL.
+                    let _ = claims.reset_expired_scans().await;
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                status => {
+                    return Ok(ClaimedScan::Finished(terminal_scan_result(
+                        status,
+                        active.result,
+                    )));
+                }
+            }
         }
     }
 
@@ -1072,6 +1354,84 @@ impl ScanWorker {
                 )
             }
             Err(_) => (ScanResult::Stopped, None),
+        }
+    }
+}
+
+/// A scan's shared queue row held while it runs: the fence plus its
+/// heartbeat.
+struct HeldScan {
+    worker: Arc<ClaimWorker>,
+    record: ScanRequestRecord,
+    renewal: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl HeldScan {
+    fn start(worker: Arc<ClaimWorker>, record: ScanRequestRecord, cancel: ScanCancel) -> Self {
+        let renewal_worker = Arc::clone(&worker);
+        let renewal_record = record.clone();
+        let renewal = tokio::spawn(async move {
+            let mut deadline = crate::ha_leases::HeartbeatDeadline::new(CLAIM_TTL_MS);
+            let mut ticker = tokio::time::interval(crate::ha_leases::renew_every(CLAIM_TTL_MS));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                match renewal_worker
+                    .heartbeat_scan(&renewal_record, CLAIM_TTL_MS)
+                    .await
+                {
+                    Ok(true) => deadline.mark_ok(),
+                    Ok(false) => {
+                        tracing::warn!("the scan's shared queue claim was lost; stopping it");
+                        cancel.cancel();
+                        return;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "scan queue heartbeat failed");
+                        if deadline.expired() {
+                            tracing::warn!(
+                                "scan queue heartbeat failed past its TTL; stopping the scan"
+                            );
+                            cancel.cancel();
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            worker,
+            record,
+            renewal: Some(renewal),
+        }
+    }
+
+    /// Ends the row with the scan's outcome; `false` means the claim was lost
+    /// and the outcome was discarded.
+    async fn finish(&mut self, result: &ScanResult) -> bool {
+        if let Some(renewal) = self.renewal.take() {
+            renewal.abort();
+        }
+        let (status, detail) = match result {
+            ScanResult::Completed => ("completed", None),
+            ScanResult::Stopped => ("cancelled", None),
+            ScanResult::Failed(message) => ("failed", Some(message.as_str())),
+        };
+        match self.worker.finish_scan(&self.record, status, detail).await {
+            Ok(finished) => finished,
+            Err(error) => {
+                tracing::warn!(%error, "ending the shared scan row failed");
+                false
+            }
+        }
+    }
+}
+
+impl Drop for HeldScan {
+    fn drop(&mut self) {
+        if let Some(renewal) = self.renewal.take() {
+            renewal.abort();
         }
     }
 }
@@ -1309,6 +1669,7 @@ impl FerrofinLibraryManager {
             item_data: None,
             item_values_write_chunk: DEFAULT_ITEM_VALUES_WRITE_CHUNK as usize,
             providers: None,
+            claims: None,
             recording_paths: None,
         }
     }
@@ -2118,6 +2479,15 @@ impl FerrofinLibraryManager {
     #[cfg(test)]
     pub(crate) fn with_scan_runner(mut self, runner: Arc<dyn ScanRunner>) -> Self {
         self.scanner = Some(runner);
+        self
+    }
+
+    /// Attaches the shared scan queue's worker side (PostgreSQL): a queued
+    /// scan claims its database row first and runs only in the pod holding it
+    /// (HA-06). SQLite keeps its single-process queue.
+    #[must_use]
+    pub fn with_claim_worker(mut self, claims: Arc<ClaimWorker>) -> Self {
+        self.claims = Some(claims);
         self
     }
 }
@@ -4243,6 +4613,7 @@ impl FerrofinLibraryManager {
             runner,
             queue: Arc::clone(&self.scan_queue),
             progress: Arc::clone(&self.scan_progress),
+            claims: self.claims.clone(),
         };
         let span = tracing::info_span!(parent: None, "library_scan", trigger = trigger.as_str());
         // Source Task.Run captures the culture of the caller that starts the
@@ -4446,7 +4817,6 @@ mod tests {
         seed_item, seed_item_genre, seed_named_item, set_clean_name, test_db,
     };
     use ferrofin_db::Database;
-    use ferrofin_db::sql;
     use ferrofin_model::data::BaseItemKind;
     use ferrofin_model::entities::ImageType;
 
@@ -6622,6 +6992,274 @@ mod tests {
         );
     }
 
+    struct ScanPodGuard(Option<std::process::Child>);
+
+    impl ScanPodGuard {
+        fn kill_and_wait(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    impl Drop for ScanPodGuard {
+        fn drop(&mut self) {
+            self.kill_and_wait();
+        }
+    }
+
+    const HA06_POD_MODE: &str = "FERROFIN_HA_POD";
+
+    async fn ha06_pod_db() -> Database {
+        let mut settings = ferrofin_db::postgres::PostgresSettings {
+            host: std::env::var("FERROFIN_HA_HOST").expect("pod host"),
+            port: Some(
+                std::env::var("FERROFIN_HA_PORT")
+                    .expect("pod port")
+                    .parse()
+                    .expect("port"),
+            ),
+            user: std::env::var("FERROFIN_HA_USER").expect("pod user"),
+            name: std::env::var("FERROFIN_HA_DB").expect("pod database"),
+            password: None,
+            ssl_mode: None,
+            ssl_root_cert: None,
+        };
+        let password = std::env::var("FERROFIN_HA_PASS").unwrap_or_default();
+        if !password.is_empty() {
+            settings.password = Some(ferrofin_model::secret::Secret::new(password));
+        }
+        Database::connect_postgres(&settings, Some(2), Some(128))
+            .await
+            .expect("pod database")
+    }
+
+    /// `HA-06`: the production worker claims an arbitrary pending shared row
+    /// (no matching local request), holds it until a real process is SIGKILLed,
+    /// and after expiry the surviving pod's worker resets and re-claims it
+    /// (`Attempt = 2`, fence + 1) and finishes it.
+    #[allow(clippy::too_many_lines)] // real child process, crash, takeover by worker
+    #[tokio::test]
+    async fn ha_06_scan_is_claimed_once_and_reclaimed_after_a_crash() {
+        use ferrofin_db::cluster_scan_requests;
+        use ferrofin_db::test_support::postgres::TestServer;
+
+        if std::env::var(HA06_POD_MODE).is_ok() {
+            let db = ha06_pod_db().await;
+            let runner = GatedRunner::new();
+            let worker = Arc::new(crate::ha_claims::ClaimWorker::with_owner(
+                db.clone(),
+                "ha-06-a",
+            ));
+            let mgr = manager(&db)
+                .with_scan_runner(runner)
+                .with_claim_worker(worker);
+            let _ = mgr.run_library_scan(ScanTrigger::Api, None).await;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }
+        let Some(server) = TestServer::from_env() else {
+            return;
+        };
+        let test = server.migrated().await;
+        let db_a = test.open().await;
+        let db_b = test.open().await;
+
+        // The crashed work is a library scan seeded as a shared row; neither
+        // pod has a matching local request for it.
+        let crashed_library = Uuid::new_v4();
+        let crashed_request =
+            ScanRequest::defaults(ScanTrigger::Api, ScanTarget::Library(crashed_library));
+        let (key, kind, target_id) = crashed_request.claim_row();
+        let payload = serde_json::to_string(&crashed_request).expect("payload");
+        let seed = crate::ha_claims::ClaimWorker::with_owner(db_a.clone(), "ha-06-seed");
+        let row_id = seed
+            .enqueue_scan_payload(
+                &key,
+                &kind,
+                target_id.as_deref(),
+                1,
+                Some("test"),
+                Some(&payload),
+            )
+            .await
+            .expect("enqueue")
+            .expect("new row");
+
+        let module = module_path!();
+        let test_name = format!(
+            "{}::ha_06_scan_is_claimed_once_and_reclaimed_after_a_crash",
+            module.split_once("::").map_or(module, |(_, rest)| rest)
+        );
+        let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .arg("--exact")
+            .arg(test_name)
+            .arg("--nocapture")
+            .env(HA06_POD_MODE, "hold")
+            .env("FERROFIN_HA_HOST", &test.settings.host)
+            .env(
+                "FERROFIN_HA_PORT",
+                test.settings.port.unwrap_or(5432).to_string(),
+            )
+            .env("FERROFIN_HA_USER", &test.settings.user)
+            .env("FERROFIN_HA_DB", &test.settings.name)
+            .env(
+                "FERROFIN_HA_PASS",
+                test.settings
+                    .password
+                    .as_ref()
+                    .map_or("", ferrofin_model::secret::Secret::expose),
+            )
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn pod A");
+        let mut pod = ScanPodGuard(Some(child));
+
+        // Pod A's production worker claims the arbitrary pending row.
+        let mut conn = db_a.writer().acquire().await.expect("acquire");
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                let row = cluster_scan_requests::by_id(&mut conn, row_id)
+                    .await
+                    .expect("by id")
+                    .expect("row");
+                if row.status == "running" && row.claimed_by.as_deref() == Some("ha-06-a") {
+                    assert_eq!(row.attempt, 1);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("pod A claimed the shared scan");
+        drop(conn);
+
+        // SIGKILL the worker, inject expiry on the database clock.
+        pod.kill_and_wait();
+        {
+            let mut conn = db_a.writer().acquire().await.expect("acquire");
+            ferrofin_db::cluster_scan_requests::expire(&mut conn, row_id)
+                .await
+                .expect("expire");
+        }
+
+        // The survivor's production worker starts on an unrelated local scan,
+        // recovers the crashed shared row first, and runs it.
+        let runner = GatedRunner::new();
+        let mgr = manager(&db_b)
+            .with_scan_runner(runner.clone())
+            .with_claim_worker(Arc::new(crate::ha_claims::ClaimWorker::with_owner(
+                db_b.clone(),
+                "ha-06-b",
+            )));
+        let scan = tokio::spawn({
+            let mgr = mgr.clone();
+            async move { mgr.run_library_scan(ScanTrigger::Api, None).await }
+        });
+        runner.started(1).await;
+        let first_run = runner.runs().remove(0);
+        assert_eq!(
+            first_run.scope,
+            ScanTarget::Library(crashed_library),
+            "the survivor runs the crashed row without a matching local request"
+        );
+        runner.release(GatedRunner::ITEMS);
+        runner.started(2).await;
+        assert_eq!(
+            runner.runs().last().expect("second run").scope,
+            ScanTarget::All
+        );
+        runner.release(GatedRunner::ITEMS);
+        let completed = tokio::time::timeout(std::time::Duration::from_secs(10), scan)
+            .await
+            .expect("the local scan finishes")
+            .expect("task")
+            .expect("scan");
+        assert!(completed);
+        until_idle(&mgr).await;
+        let mut conn = db_a.writer().acquire().await.expect("acquire");
+        let row = cluster_scan_requests::by_id(&mut conn, row_id)
+            .await
+            .expect("by id")
+            .expect("row");
+        assert_eq!(row.status, "completed");
+        assert_eq!(row.attempt, 2, "the crash re-claim is attempt 2");
+        assert_eq!(row.fencing_token, 2, "the fence grew");
+        assert_eq!(row.claimed_by.as_deref(), Some("ha-06-b"));
+    }
+
+    /// `HA-06` at the manager: of two pods queuing the same library scan, one
+    /// claims the shared row and walks the library; the other coalesces onto
+    /// it, leaves the walk to the owner and reports its request done.
+    #[allow(clippy::too_many_lines)] // two pods on one database, gated scan
+    #[tokio::test]
+    async fn two_pods_run_one_shared_scan() {
+        use ferrofin_db::test_support::postgres::TestServer;
+
+        let Some(server) = TestServer::from_env() else {
+            return;
+        };
+        let test = server.migrated().await;
+        let db_a = test.open().await;
+        let db_b = test.open().await;
+        let runner_a = GatedRunner::new();
+        let runner_b = GatedRunner::new();
+        let worker = |db: &Database, owner: &str| {
+            Arc::new(crate::ha_claims::ClaimWorker::with_owner(db.clone(), owner))
+        };
+        let mgr_a = manager(&db_a)
+            .with_scan_runner(runner_a.clone())
+            .with_claim_worker(worker(&db_a, "pod-a"));
+        let mgr_b = manager(&db_b)
+            .with_scan_runner(runner_b.clone())
+            .with_claim_worker(worker(&db_b, "pod-b"));
+
+        // Pod A queues the scan and holds it mid-walk.
+        let scan_a = tokio::spawn({
+            let mgr = mgr_a.clone();
+            async move { mgr.run_library_scan(ScanTrigger::Api, None).await }
+        });
+        runner_a.started(1).await;
+
+        // Pod B queues the same scan: it coalesces onto A's running row and
+        // waits for A to finish it, without walking the library itself.
+        let mut scan_b = tokio::spawn({
+            let mgr = mgr_b.clone();
+            async move { mgr.run_library_scan(ScanTrigger::Api, None).await }
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut scan_b)
+                .await
+                .is_err(),
+            "pod B waits for the shared scan's outcome instead of reporting early"
+        );
+        assert!(
+            runner_b.runs().is_empty(),
+            "pod B never walks the library: {:?}",
+            runner_b.runs()
+        );
+
+        runner_a.release(GatedRunner::ITEMS);
+        let a = scan_a.await.expect("task").expect("scan");
+        assert!(a);
+        let b = tokio::time::timeout(std::time::Duration::from_secs(10), scan_b)
+            .await
+            .expect("pod B returns once pod A finishes")
+            .expect("task");
+        assert!(b.expect("scan"), "pod B sees the shared scan completed");
+        assert_eq!(runner_a.runs().len(), 1, "pod A walked it once");
+        assert!(
+            runner_b.runs().is_empty(),
+            "pod B never walked it: {:?}",
+            runner_b.runs()
+        );
+        until_idle(&mgr_a).await;
+        until_idle(&mgr_b).await;
+    }
+
     /// Builds a manager backed by real repositories over the given database.
     fn manager(db: &Database) -> FerrofinLibraryManager {
         let lookup: Arc<dyn ferrofin_traits::persistence::ItemTypeLookup> =
@@ -7411,17 +8049,13 @@ mod tests {
         std::fs::write(&one, "ONE").unwrap();
         std::fs::write(&two, "TWO").unwrap();
         for (n, path) in [(0u128, &one), (1, &two)] {
-            sql::query(
-                r#"INSERT INTO "BaseItemImageInfos"
-                    ("Id", "Blurhash", "DateModified", "Height", "ImageType", "ItemId", "Path", "Width")
-                    VALUES (?1, NULL, NULL, 0, 2, ?2, ?3, 0)"#,
+            ferrofin_db::test_support::writes::insert_backdrop_image(
+                &db,
+                &ferrofin_db::store::guid_to_db(Uuid::from_u128(0xA110 + n)),
+                &ferrofin_db::store::guid_to_db(item),
+                path.to_string_lossy().as_ref(),
             )
-            .bind(ferrofin_db::store::guid_to_db(Uuid::from_u128(0xA110 + n)))
-            .bind(ferrofin_db::store::guid_to_db(item))
-            .bind(path.to_string_lossy().as_ref())
-            .execute(db.writer())
-            .await
-            .expect("insert backdrop");
+            .await;
         }
         let mgr = manager(&db);
 
@@ -7941,12 +8575,12 @@ mod tests {
         seed_named_item(&db, parent, BaseItemKind::Series, "Show").await;
         seed_named_item(&db, child, BaseItemKind::Episode, "Pilot").await;
         for (id, parent_id) in [(child, parent), (parent, grandparent)] {
-            sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
-                .bind(ferrofin_db::store::guid_to_db(id))
-                .bind(ferrofin_db::store::guid_to_db(parent_id))
-                .execute(db.writer())
-                .await
-                .expect("set parent");
+            ferrofin_db::test_support::writes::set_base_item_parent(
+                &db,
+                &ferrofin_db::store::guid_to_db(id),
+                &ferrofin_db::store::guid_to_db(parent_id),
+            )
+            .await;
         }
         let mgr = manager(&db);
 
@@ -7991,12 +8625,12 @@ mod tests {
         seed_named_item(&db, child, BaseItemKind::Episode, "C").await;
         // child -> A -> B -> A (cycle)
         for (id, parent_id) in [(child, a), (a, b), (b, a)] {
-            sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
-                .bind(ferrofin_db::store::guid_to_db(id))
-                .bind(ferrofin_db::store::guid_to_db(parent_id))
-                .execute(db.writer())
-                .await
-                .expect("set parent");
+            ferrofin_db::test_support::writes::set_base_item_parent(
+                &db,
+                &ferrofin_db::store::guid_to_db(id),
+                &ferrofin_db::store::guid_to_db(parent_id),
+            )
+            .await;
         }
         let mgr = manager(&db);
         let anc = mgr
@@ -8062,18 +8696,13 @@ mod tests {
         seed_item(&db, item, BaseItemKind::Movie).await;
         // One English audio stream plus one with no language (→ 'und').
         for (idx, lang) in [(0_i64, Some("eng")), (1, None)] {
-            sql::query(
-                r#"INSERT INTO "MediaStreamInfos"
-                   ("ItemId", "StreamIndex", "IsDefault", "IsExternal", "IsForced",
-                    "StreamType", "Language")
-                   VALUES (?1, ?2, 0, 0, 0, 0, ?3)"#,
+            ferrofin_db::test_support::writes::insert_media_stream_language(
+                &db,
+                &ferrofin_db::store::guid_to_db(item),
+                idx,
+                lang,
             )
-            .bind(ferrofin_db::store::guid_to_db(item))
-            .bind(idx)
-            .bind(lang)
-            .execute(db.writer())
-            .await
-            .expect("insert stream");
+            .await;
         }
         let mgr = manager(&db);
 
@@ -8094,31 +8723,14 @@ mod tests {
         let value_id = ferrofin_db::store::guid_to_db(Uuid::from_u128(0x401));
         let song = Uuid::from_u128(0x402);
         seed_named_item(&db, song, BaseItemKind::Audio, "So What").await;
-        sql::query(
-            r#"INSERT INTO "ItemValues" ("ItemValueId","Type","Value","CleanValue")
-               VALUES (?1, 1, 'Miles Davis', 'miles davis')"#,
+        ferrofin_db::test_support::writes::insert_album_artist(
+            &db,
+            &value_id,
+            &ferrofin_db::store::guid_to_db(song),
+            "Miles Davis",
+            "miles davis",
         )
-        .bind(&value_id)
-        .execute(db.writer())
-        .await
-        .expect("value");
-        sql::query(r#"INSERT INTO "ItemValuesMap" ("ItemId","ItemValueId") VALUES (?1,?2)"#)
-            .bind(ferrofin_db::store::guid_to_db(song))
-            .bind(&value_id)
-            .execute(db.writer())
-            .await
-            .expect("map");
-        sql::query(
-            r#"INSERT INTO "BaseItems"
-               ("Id","Type","Name","CleanName","IsFolder","IsInMixedFolder",
-                "IsLocked","IsMovie","IsRepeat","IsSeries","IsVirtualItem")
-               VALUES (?1,'MediaBrowser.Controller.Entities.Audio.MusicArtist',
-                       'Miles Davis','miles davis',0,0,0,0,0,0,0)"#,
-        )
-        .bind(&value_id)
-        .execute(db.writer())
-        .await
-        .expect("by-name row");
+        .await;
         let mgr = manager(&db);
 
         let result = mgr
@@ -8237,12 +8849,12 @@ mod tests {
     /// Sets a row's `Width` column so the merge primary-selection heuristic has a
     /// deterministic winner.
     async fn set_width(db: &Database, id: Uuid, width: i64) {
-        sql::query(r#"UPDATE "BaseItems" SET "Width" = ?1 WHERE "Id" = ?2"#)
-            .bind(width)
-            .bind(ferrofin_db::store::guid_to_db(id))
-            .execute(db.writer())
-            .await
-            .expect("set width");
+        ferrofin_db::test_support::writes::set_base_item_width(
+            db,
+            &ferrofin_db::store::guid_to_db(id),
+            width,
+        )
+        .await;
     }
 
     #[tokio::test]

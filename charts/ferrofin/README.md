@@ -39,11 +39,21 @@ registry, set `image.repository` and `imagePullSecrets` in your values.
 | `persistence.config.enabled` | `true` | Persist the data dir; `false` → emptyDir |
 | `persistence.config.mountPath` | `/data` | Where the data dir mounts |
 | `persistence.config.existingClaim` | `""` | Use an existing PVC instead of a chart-created one |
-| `persistence.config.accessMode` | `ReadWriteOnce` | Access mode of the chart-created PVC; RWX does not make a rolling update safe across nodes (see [Upgrades and the database](#upgrades-and-the-database)) |
+| `persistence.config.accessMode` | `ReadWriteOnce` | Access mode of the chart-created PVC; must be `ReadWriteMany` when multiple replicas can run (see [High availability](#high-availability)) |
 | `volumes` / `volumeMounts` | `[]` | Extra media/host volumes |
 | `ferrofin.env` / `ferrofin.envFrom` / `ferrofin.args` | `[]` | Config via `FERROFIN_*` env or CLI flags |
 | `livenessProbe` / `readinessProbe` | `/health/live` / `/health/ready` | Ferrofin's health endpoints |
-| `strategy` | RollingUpdate, surge 1 / unavailable 0 | Upgrade without dropping playback, with two versions on one database until the new pod is ready; `type: Recreate` stops the old pod first (see [Upgrades and the database](#upgrades-and-the-database)) |
+| `strategy` | `Recreate` | SQLite runs one process, so the old pod stops first. With PostgreSQL and several replicas use `RollingUpdate` with `maxUnavailable: 0` (see [Upgrades and the database](#upgrades-and-the-database) and [High availability](#high-availability)) |
+| `persistence.transcode` | disabled | Shared `ReadWriteMany` transcode cache PVC (mounted at `/transcode`, sets `FERROFIN_CACHE_DIR` unless config/env sets it); required for multiple replicas |
+| `highAvailability.enabled` | `false` | Gate for the HA templates/guards; default off because the HA runtime is not in this release (see [High availability](#high-availability)) |
+| `podDisruptionBudget` | `minAvailable: 1`, disabled | Rendered automatically when multiple replicas can run; `maxUnavailable` overrides `minAvailable` when set; on a single replica `minAvailable: 1` is refused |
+| `preStop.sleepSeconds` | `10` | Sleep before SIGTERM so endpoints stop routing to the pod; `0` renders no hook; the HA drain runtime is not in this release |
+| `terminationGracePeriodSeconds` | `120` | Grace period; must be greater than `preStop.sleepSeconds` (HA drain/handoff budget reserved for the HA build) |
+| `autoscaling.enabled` | `false` | Opt-in `autoscaling/v2` HorizontalPodAutoscaler; requires `highAvailability.enabled: true` on an HA-capable PostgreSQL build (see [Autoscaling](#autoscaling)) |
+| `autoscaling.minReplicas` / `maxReplicas` | `1` / `3` | HPA bounds; `maxReplicas > 1` obeys the multiple-replica guards |
+| `autoscaling.targetCPUUtilizationPercentage` / `targetMemoryUtilizationPercentage` | `70` / `null` | Utilization targets (percent of `resources.requests`), `null` omits the metric |
+| `autoscaling.customMetrics` | `[]` | Extra `autoscaling/v2` Metric entries (Pods / Object / External metrics) |
+| `autoscaling.behavior` | `{}` | HPA `behavior` (scale up/down stabilization windows and policies) |
 | `ferrofin.database` | `backend: sqlite` | The database Ferrofin runs on (see [PostgreSQL](#postgresql)) |
 | `ingress.enabled` | `false` | Standard `Ingress` (most clusters expose Ferrofin this way) |
 | `httpRoute.enabled` | `false` | Gateway API `HTTPRoute` (alternative to ingress) |
@@ -133,56 +143,28 @@ ferrofin:
 - **`backend: sqlite` is not the way back on its own.** An install that has run on PostgreSQL does not
   start on SQLite, whose file holds nothing done since the move
   ([Go back to SQLite](../../docs/POSTGRESQL.md#go-back-to-sqlite)).
-- **One pod.** Leave `replicaCount` at 1. PostgreSQL does not make Ferrofin highly available: it
-  keeps state in memory that a second running server would not see.
+- **One pod in this release.** Leave `replicaCount` at 1. PostgreSQL alone does not make Ferrofin
+  highly available: it keeps state in memory that a second running server would not see. The
+  multi-replica HA runtime is not part of this Ferrofin release. The chart carries the HA guards
+  and manifests for an HA-capable build behind `highAvailability.enabled: false`; see
+  [High availability](#high-availability).
 
 ## Upgrades and the database
 
-The default `RollingUpdate` (surge 1, unavailable 0) keeps playback going through an
-upgrade because the old pod runs until the new one is ready. Both pods open the same database,
-so the two versions overlap, and that has a cost. This section describes SQLite, Ferrofin's
-default; [PostgreSQL](#upgrades-on-postgresql) differs in a few points.
+The default `strategy.type` is `Recreate`: the old pod stops before the new one starts, and
+playback stops for the whole boot. The chart refuses `RollingUpdate` on SQLite with a named error,
+because SQLite is single-process and two pods must never open one database file at once. Only one
+version ever touches the database, so there is no overlap window and a migration cannot race an
+older binary. A process-wide exclusive SQLite lock belongs to the HA runtime and is not part of
+this release.
 
-**The old version keeps serving and writing for the whole of the new pod's boot.** The new
-pod binds its port, then adopts and migrates the database and runs its one-shot repairs, and
-only then does `/health/ready` pass. On a small database with nothing to migrate that takes
-seconds; a heavy migration on a large database can take minutes. Nothing makes one version
-wait for the other: SQLite's locks keep the file intact on one node, but they protect the
-file, not the logic. During that window:
-
-- **Rows the old version writes can miss a one-shot repair or data migration for good.**
-  Each runs once. A row saved after it ran stays in the old shape; many of these heal on the
-  next scan or save.
-- **The old version can answer with errors.** A write waits for the lock, 30 seconds by default
-  (`FERROFIN_DB_BUSY_TIMEOUT_SECS`), and then fails, so a migration or repair transaction longer
-  than that surfaces as a `500`. A transaction that read before it writes can fail straight away
-  when the other version commits in between. The old version also runs against a schema it was
-  not built for once a migration has changed a table it reads.
-- **The old version cannot restart once a migration has been applied.** A database migrated by
-  a newer version does not open under an older one, so an old pod that restarts after that point
-  stays down until the new pod is ready. For the same reason, `helm rollback` after a migration
-  also needs the database restored from a backup.
-- **The new pod can fail and restart.** If a repair loses a race with the old version, the boot
-  fails and Kubernetes starts the pod again, while the old pod keeps serving. Each migration is
-  a transaction, and one that fails leaves nothing behind.
-
-To opt out, stop the old pod first with `type: Recreate`. Only one version ever touches the
-database, and playback stops for the whole boot:
-
-```yaml
-strategy:
-  type: Recreate
-```
-
-You can keep the default and stop first only for an upgrade that needs it, by adding
-`--set strategy.type=Recreate` to that one `helm upgrade` (with `--reuse-values` it stays set
-for later upgrades too). [`docs/UPGRADING.md`](../../docs/UPGRADING.md#kubernetes-stop-the-old-pod-first-for-heavy-migrations)
-says when to do that.
-
-### Upgrades on PostgreSQL
-
-The versions overlap on [PostgreSQL](#postgresql) too, and what is said above about the old
-version's rows and its restart holds there as well. What differs:
+A single-replica PostgreSQL install also uses `Recreate` by default. On an HA-capable build that
+opts in with `highAvailability.enabled: true` and several replicas, use `RollingUpdate` with
+`maxUnavailable: 0` (a plain integer 0; see [High availability](#high-availability)): the new pod
+starts, adopts and migrates the database and passes `/health/ready` before the old pod is torn
+down. The chart reserves `preStop.sleepSeconds` and `terminationGracePeriodSeconds` for the HA
+runtime's drain sequence, which is not part of this release. The versions overlap during the new
+pod's boot, with these points to keep in mind:
 
 - **Make a dump first.** Ferrofin takes no copy of a PostgreSQL database before it migrates it, and
   the old version does not start on the migrated one. The dump is what `helm rollback` needs
@@ -194,41 +176,136 @@ version's rows and its restart holds there as well. What differs:
   3 seconds at a time, in which the old version's queries on the same table wait too. In the pauses
   between the tries they go on. After the last try the new pod exits with an error that says so, and
   Kubernetes starts it again.
-- **The next section is about SQLite.** On PostgreSQL the two pods share no database file. They still
-  share the data volume, so a surge pod on another node can start only if the volume can be mounted
-  there. A rolling update across two nodes has not been tested.
+- **A heavy migration can stop the old pod first.** On an HA-capable PostgreSQL build add
+  `--set strategy.type=Recreate` to that one `helm upgrade` (with `--reuse-values` it stays set for
+  later upgrades too). [`docs/UPGRADING.md`](../../docs/UPGRADING.md#kubernetes-stop-the-old-pod-first-for-heavy-migrations)
+  says when to do that.
 
-### Storage: one node at a time
+### Storage
 
-**Never let two nodes run Ferrofin on one database.** SQLite's WAL mode keeps a shared-memory
-index (the `-shm` file) that every process using the database must share, so
-[all of them must be on the same host](https://www.sqlite.org/wal.html). Over NFS, CephFS or
-any other RWX volume, a surge pod on a second node sees a different index from the old pod,
-and that can corrupt the database. The chart cannot tell where your volume lives and does not
-check this. What keeps you safe:
+With SQLite the chart keeps one pod at a time and refuses `RollingUpdate`, so the volume access
+mode does not matter for upgrade safety. Do not patch the Deployment to bypass the `Recreate`
+guard: SQLite's WAL mode keeps a shared-memory index (the `-shm` file) that two processes on
+different nodes cannot share, and that can corrupt the database. With the HA PostgreSQL path, both
+the data volume (`persistence.config`) and the transcode cache (`persistence.transcode`) must be
+`ReadWriteMany` so every pod can mount them. The chart checks the chart-created PVCs' access mode;
+an `existingClaim` is trusted to be RWX and cannot be inspected by the chart.
 
-| Your volume | Rolling update | What happens |
-|---|---|---|
-| `ReadWriteOnce` | Works if the surge pod lands on the old pod's node, which the scheduler does not aim for: use the `affinity` below | On any other node the surge pod waits for the volume and the rollout stalls, which does no harm but needs you to fix it |
-| `ReadWriteOnce` on node-local storage, or a pod pinned to one node | Works | Both pods are on that node |
-| `ReadWriteOncePod` | Stalls | The volume admits one pod, so use `Recreate` |
-| `ReadWriteMany` (NFS, CephFS) | **Only with both pods held on one node** | Otherwise the surge pod can land on a second node: use `Recreate` |
+## High availability
 
-To keep a surge pod on the old pod's node, use the `affinity` value. The first pod of a release
-still schedules: Kubernetes lets a pod satisfy its own affinity when nothing matches yet. Use
-your release's name:
+> **Not available in this Ferrofin release.** Ferrofin v1.7.0 does not include the multi-replica
+> HA runtime. The chart carries the guards and templates from the HA design ahead of that runtime
+> port, gated behind `highAvailability.enabled: false`. Do not enable the gate on a build without
+> the HA runtime: two replicas sharing only PostgreSQL tables still keep sessions, SyncPlay
+> groups, scan queues, Live TV ownership, scheduled tasks, WebSocket sinks, transcode ownership
+> and caches in process memory, so state is lost silently. PostgreSQL alone does not make
+> Ferrofin highly available today.
+
+With that warning in mind, the HA render is gated behind `highAvailability.enabled: true` (only
+for an HA-capable build). Without the gate, `replicaCount > 1` or `autoscaling.enabled` fails with
+a named error. With the gate, multiple replicas can render only when all of these hold:
+
+- `ferrofin.database.backend: postgres` (SQLite is refused: single-process database file);
+- `strategy.type: RollingUpdate` with `rollingUpdate.maxUnavailable: 0` as a plain integer 0
+  (percentages, floats and strings are refused);
+- `persistence.config.enabled: true` and a `ReadWriteMany` data volume (an `existingClaim` is
+  trusted to be RWX);
+- `persistence.transcode.enabled: true` with a `ReadWriteMany` transcode volume (an
+  `existingClaim` is trusted to be RWX);
+- `hostNetwork: false` (one node's ports cannot be shared by two pods).
+
+The same guards apply when `autoscaling.enabled` is true and `autoscaling.maxReplicas > 1`.
+`replicaCount` itself may stay at 1 for an HPA-managed release; the chart omits
+`Deployment.spec.replicas` when the HPA owns it.
 
 ```yaml
-affinity:
-  podAffinity:
-    requiredDuringSchedulingIgnoredDuringExecution:
-      - labelSelector:
-          matchLabels:
-            app.kubernetes.io/instance: <release>
-        topologyKey: kubernetes.io/hostname
+highAvailability:
+  enabled: true          # HA-capable builds only; not supported by v1.7.0 runtime
+replicaCount: 2
+ferrofin:
+  database:
+    backend: postgres
+    host: postgres.example.com
+    user: ferrofin
+    name: ferrofin
+    passwordSecret:
+      name: ferrofin-database
+persistence:
+  config:
+    accessMode: ReadWriteMany
+  transcode:
+    enabled: true
+    size: 20Gi
+strategy:
+  type: RollingUpdate
+  rollingUpdate:
+    maxSurge: 1
+    maxUnavailable: 0
+podDisruptionBudget:
+  enabled: true          # rendered automatically when multiple replicas can run
+preStop:
+  sleepSeconds: 10
+terminationGracePeriodSeconds: 120
 ```
 
-The surge pod then waits if that node has no room for it, so leave room or use `Recreate`.
+With the HA settings the chart renders a `PodDisruptionBudget` (`minAvailable: 1` by default), a
+preferred pod anti-affinity on `kubernetes.io/hostname` when `affinity` is empty, the transcode
+PVC and mount, `FERROFIN_CACHE_DIR` pointing at the transcode mount (unless `ferrofin.config` or
+`ferrofin.env` already sets `FERROFIN_CACHE_DIR` inside that mount; the user value is kept), the
+preStop sleep and the grace period. On a single replica, `podDisruptionBudget.enabled` with
+`minAvailable: 1` is refused because it would block node drains; set `maxUnavailable` or leave it
+disabled. Readiness (`/health/ready`) fails after 2 failed probes 5 s apart. These are chart
+templates and guards for the HA build; the runtime drain/handoff and exclusive SQLite lock are not
+part of this release.
+
+`charts/ferrofin/tests/render.sh` checks every guard and the HA/HPA renders.
+
+## Autoscaling
+
+Autoscaling is opt-in and off by default. Like the HA render it requires
+`highAvailability.enabled: true` on an HA-capable build (the chart fails with a named error when
+`autoscaling.enabled` is true on SQLite or with the gate off). Set CPU and/or memory utilization
+targets or add custom metric entries:
+
+```yaml
+highAvailability:
+  enabled: true          # HA-capable builds only
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 4
+  targetCPUUtilizationPercentage: 70
+  targetMemoryUtilizationPercentage: 80
+  customMetrics:
+    - type: Pods
+      pods:
+        metric:
+          name: ferrofin_active_transcodes
+        target:
+          type: AverageValue
+          averageValue: "2"
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300
+resources:
+  requests:
+    cpu: 500m
+    memory: 512Mi
+```
+
+CPU and memory utilization targets require the matching `resources.requests.cpu` and
+`resources.requests.memory`; the chart refuses a utilization target without its request because
+the HPA cannot compute it. Resource metrics need `metrics-server`; `Pods`, `Object` and `External`
+custom metrics need an adapter (for example Prometheus Adapter). The chart renders an
+`autoscaling/v2` `HorizontalPodAutoscaler` targeting the Deployment. When it is enabled the HPA
+owns the replica count (`replicaCount` is ignored and `Deployment.spec.replicas` is omitted).
+
+For transcoding and session load, prefer **KEDA or a custom metric** over CPU utilization: CPU is
+a poor proxy for active transcodes or playback sessions, and a Prometheus Adapter `Pods`/`External`
+metric or a KEDA `ScaledObject` scales on the real load. KEDA creates and manages its own HPA, so
+leave `autoscaling.enabled: false` and point the `ScaledObject` at the Deployment when KEDA owns
+scaling; the HA gate, PostgreSQL database, RWX volumes and rolling-update strategy are still
+required.
 
 ## Grafana dashboards
 

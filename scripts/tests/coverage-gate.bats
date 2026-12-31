@@ -79,6 +79,21 @@ gated() { awk '{print $4}' "$BATS_TEST_TMPDIR/calls" | sort | paste -sd' '; }
   [ "$(gated)" = "ferrofin-api ferrofin-extensions ferrofin-livetv ferrofin-wasm" ]
 }
 
+@test "with a PostgreSQL server ferrofin-core is measured over a run on each database" {
+  # shellcheck disable=SC2016  # expands when the stub runs, not here
+  printf '#!/bin/sh\necho "${FERROFIN_TEST_DATABASE_URL-sqlite} $*" >>"%s/calls"\n' \
+    "$BATS_TEST_TMPDIR" >"$BATS_TEST_TMPDIR/bin/cargo"
+  chmod +x "$BATS_TEST_TMPDIR/bin/cargo"
+  FERROFIN_TEST_DATABASE_URL=postgres://here run "$SCRIPT" core
+  [ "$status" -eq 0 ]
+  mapfile -t calls <"$BATS_TEST_TMPDIR/calls"
+  [ "${#calls[@]}" -eq 4 ]
+  [ "${calls[0]}" = "sqlite llvm-cov clean --profraw-only" ]
+  [ "${calls[1]}" = "sqlite llvm-cov nextest -p ferrofin-core --locked --no-report" ]
+  [ "${calls[2]}" = "postgres://here llvm-cov nextest -p ferrofin-core --locked --no-report -E binary(/^postgres/) | test(/(^|::)postgres::/)" ]
+  [[ "${calls[3]}" == "sqlite llvm-cov report -p ferrofin-core --fail-under-lines 80 "* ]]
+}
+
 @test "an unknown shard is a usage error" {
   run "$SCRIPT" bogus
   [ "$status" -eq 2 ]

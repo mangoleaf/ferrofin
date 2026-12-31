@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration as StdDuration, Instant};
+use std::time::Duration as StdDuration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -24,6 +24,7 @@ use serde_json::json;
 use tracing::Instrument;
 use uuid::Uuid;
 
+use ferrofin_db::{Database, cluster, cluster_sessions, cluster_syncplay};
 use ferrofin_model::sync_play::{
     GroupDoesNotExistUpdate, GroupInfoDto, GroupJoinedUpdate, GroupLeftUpdate, GroupQueueMode,
     GroupRepeatMode, GroupShuffleMode, GroupStateType, GroupStateUpdate, GroupUpdate,
@@ -42,6 +43,7 @@ use ferrofin_util::shuffle_extensions::shuffle;
 use ferrofin_util::ticks::TICKS_PER_MS;
 
 use crate::collection_manager::require_user;
+use crate::ha_leases::{HeldLease, OPERATION_TTL_MS};
 
 /// Default latency cushion added when scheduling a command's `When`, in ms.
 /// ponytail: Jellyfin's `Group.DefaultPing`; surface as a setting if tuned.
@@ -76,6 +78,10 @@ const GROUP_WAIT_SWEEP_INTERVAL: StdDuration = StdDuration::from_secs(1);
 
 /// The `task` field of the group-wait sweep's span and events.
 const SWEEP_TASK: &str = "sync_play_group_wait_sweep";
+/// How often the cluster-backed manager polls the `syncplay` bus when no
+/// notification wakes it. Phase 4 replaces this fallback with the shared bus
+/// listener (`cluster::Listener`); the interval bounds delivery latency now.
+const CLUSTER_BUS_POLL_INTERVAL: StdDuration = StdDuration::from_millis(100);
 
 /// A .NET tick count as a [`Duration`]. Ticks are 100 ns, so ten to the
 /// microsecond; going through microseconds keeps the full resolution that
@@ -149,7 +155,7 @@ impl Outbound {
 }
 
 /// A member session of a group (port of `GroupMember`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct GroupMember {
     session_id: String,
     /// The signed-in user behind the session — the grain the library-access
@@ -160,6 +166,8 @@ struct GroupMember {
     ping_ms: i64,
     is_buffering: bool,
     ignore_wait: bool,
+    /// When the session joined the group: the member row's `JoinedAtMs`.
+    joined_at: DateTime<Utc>,
 }
 
 /// The group's play queue (port of `PlayQueueManager`).
@@ -171,7 +179,7 @@ struct GroupMember {
 /// ([`PlayQueue::playlist`]), and that list is the one every `PlayQueue`
 /// update sends. Moves change only the active list; additions and removals
 /// change both.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct PlayQueue {
     sorted: Vec<SyncPlayQueueItem>,
     shuffled: Vec<SyncPlayQueueItem>,
@@ -557,8 +565,12 @@ struct Group {
     /// `Group.GroupWaitTimeout` (12.1).
     wait_timeout: StdDuration,
     /// `Group.GroupWaitDeadline` (12.1): when the group gives up waiting for
-    /// its members, or `None` when it is not waiting for anyone.
-    wait_deadline: Option<Instant>,
+    /// its members, or `None` when it is not waiting for anyone. UTC, so it
+    /// serialises into the group row and another pod compares it with its own
+    /// clock.
+    wait_deadline: Option<DateTime<Utc>>,
+    /// When the group was created: the row's `CreatedAtMs`.
+    created_at: DateTime<Utc>,
 }
 
 impl Group {
@@ -578,6 +590,7 @@ impl Group {
             item_runtimes: HashMap::new(),
             wait_timeout: DEFAULT_GROUP_WAIT_TIMEOUT,
             wait_deadline: None,
+            created_at: now,
         }
     }
 
@@ -629,7 +642,7 @@ impl Group {
         self.members.iter_mut().find(|m| m.session_id == session_id)
     }
 
-    fn add_member(&mut self, session: &SyncPlaySession) {
+    fn add_member(&mut self, session: &SyncPlaySession, now: DateTime<Utc>) {
         if self.member_mut(&session.session_id).is_none() {
             self.members.push(GroupMember {
                 session_id: session.session_id.clone(),
@@ -644,21 +657,22 @@ impl Group {
                 ping_ms: DEFAULT_PING_MS,
                 is_buffering: false,
                 ignore_wait: false,
+                joined_at: now,
             });
         }
     }
 
-    fn remove_member(&mut self, session_id: &str) {
+    fn remove_member(&mut self, session_id: &str, now: DateTime<Utc>) {
         self.members.retain(|m| m.session_id != session_id);
-        self.update_group_wait_deadline(false);
+        self.update_group_wait_deadline(false, now);
     }
 
     /// Port of `IGroupStateContext.SetBuffering(session, buffering)`.
-    fn set_buffering(&mut self, session_id: &str, buffering: bool) {
+    fn set_buffering(&mut self, session_id: &str, buffering: bool, now: DateTime<Utc>) {
         if let Some(m) = self.member_mut(session_id) {
             m.is_buffering = buffering;
         }
-        self.update_group_wait_deadline(false);
+        self.update_group_wait_deadline(false, now);
     }
 
     /// Whether the group is still waiting on anybody — port of
@@ -722,12 +736,12 @@ impl Group {
         self.last_activity = now;
     }
 
-    fn set_all_buffering(&mut self, buffering: bool) {
+    fn set_all_buffering(&mut self, buffering: bool, now: DateTime<Utc>) {
         for m in &mut self.members {
             m.is_buffering = buffering;
         }
         // Resetting the status of every member starts a new waiting period.
-        self.update_group_wait_deadline(buffering);
+        self.update_group_wait_deadline(buffering, now);
     }
 
     /// Port of `Group.UpdateGroupWaitDeadline` (12.1): the group has a
@@ -735,13 +749,14 @@ impl Group {
     /// the wait. A running deadline covers the waiting period as a whole, so
     /// members that keep reporting buffering while they load do not push it
     /// back; only a new waiting period restarts it.
-    fn update_group_wait_deadline(&mut self, start_new_waiting_period: bool) {
+    fn update_group_wait_deadline(&mut self, start_new_waiting_period: bool, now: DateTime<Utc>) {
         if self.state != GroupStateType::Waiting || !self.is_buffering() {
             self.wait_deadline = None;
             return;
         }
         if self.wait_deadline.is_none() || start_new_waiting_period {
-            self.wait_deadline = Some(Instant::now() + self.wait_timeout);
+            let timeout = i64::try_from(self.wait_timeout.as_millis()).unwrap_or(i64::MAX);
+            self.wait_deadline = Some(now + Duration::milliseconds(timeout));
         }
     }
 
@@ -754,11 +769,10 @@ impl Group {
     /// the whole group) and the messages to deliver.
     fn handle_group_wait_timeout(
         &mut self,
-        now: Instant,
         now_utc: DateTime<Utc>,
     ) -> Option<(String, Vec<Outbound>)> {
         let deadline = self.wait_deadline?;
-        if deadline > now {
+        if deadline > now_utc {
             return None;
         }
         self.wait_deadline = None;
@@ -772,7 +786,7 @@ impl Group {
             .map(|m| m.session_id.clone())
             .collect();
         let session = blocking.first()?.clone();
-        let waited = self.wait_timeout + now.saturating_duration_since(deadline);
+        let waited = self.wait_timeout + (now_utc - deadline).to_std().unwrap_or(StdDuration::ZERO);
         tracing::warn!(
             group_id = %self.id,
             waited_ms = waited.as_millis(),
@@ -789,7 +803,7 @@ impl Group {
         }
         // The members have been paused for the whole waiting period, so the
         // playback position stays where the wait started.
-        self.set_all_buffering(false);
+        self.set_all_buffering(false, now_utc);
         self.set_state(GroupStateType::Paused);
         let outbound = vec![
             Outbound::all(self.command_env(SendCommandType::Pause, self.last_activity, now_utc)),
@@ -1194,7 +1208,7 @@ impl Group {
         )];
         // Sent BEFORE the members are reset to buffering, as upstream does — the
         // update is `AllGroup`, so the order is only visible to `AllReady` peers.
-        self.set_all_buffering(true);
+        self.set_all_buffering(true, now);
         out
     }
 
@@ -1233,7 +1247,7 @@ impl Group {
         let out = vec![Outbound::all(
             self.play_queue_env(PlayQueueUpdateReason::SetCurrentItem, now),
         )];
-        self.set_all_buffering(true);
+        self.set_all_buffering(true, now);
         out
     }
 
@@ -1273,7 +1287,7 @@ impl Group {
             PlayQueueUpdateReason::PreviousItem
         };
         let out = vec![Outbound::all(self.play_queue_env(reason, now))];
-        self.set_all_buffering(true);
+        self.set_all_buffering(true, now);
         out
     }
 
@@ -1292,7 +1306,7 @@ impl Group {
                 let out = vec![Outbound::all(
                     self.play_queue_env(PlayQueueUpdateReason::NewPlaylist, now),
                 )];
-                self.set_all_buffering(true);
+                self.set_all_buffering(true, now);
                 out
             }
             GroupStateType::Waiting => {
@@ -1300,7 +1314,7 @@ impl Group {
                     // WaitingGroupState.cs:228-242: force the playback to start,
                     // ignoring members that are not ready — group-wait stays off
                     // until the next state change.
-                    self.set_all_buffering(false);
+                    self.set_all_buffering(false, now);
                     self.set_state(GroupStateType::Playing);
                     self.ignore_buffering = true;
                     self.last_activity = self.unpause_when(now);
@@ -1401,7 +1415,7 @@ impl Group {
         self.last_activity = now;
         self.position_jumped = true;
         let seek = Outbound::all(self.command_env(SendCommandType::Seek, self.last_activity, now));
-        self.set_all_buffering(true);
+        self.set_all_buffering(true, now);
         vec![
             seek,
             Outbound::all(self.state_update_env(PlaybackRequestType::Seek)),
@@ -1439,7 +1453,7 @@ impl Group {
             if prev != GroupStateType::Waiting {
                 self.resume_playing = false;
             }
-            self.set_buffering(session_id, true);
+            self.set_buffering(session_id, true, now);
             return vec![Outbound::to(
                 Target::CurrentSession,
                 self.play_queue_env(PlayQueueUpdateReason::SetCurrentItem, now),
@@ -1450,7 +1464,7 @@ impl Group {
             // WaitingGroupState.cs:356-378.
             GroupStateType::Playing => {
                 self.resume_playing = true;
-                self.set_buffering(session_id, true);
+                self.set_buffering(session_id, true, now);
                 self.advance_position(now);
                 self.last_activity = now;
                 out.push(Outbound::to(
@@ -1461,7 +1475,7 @@ impl Group {
             // WaitingGroupState.cs:379-389.
             GroupStateType::Paused => {
                 self.resume_playing = false;
-                self.set_buffering(session_id, true);
+                self.set_buffering(session_id, true, now);
                 out.push(Outbound::to(
                     Target::CurrentSession,
                     self.command_env(SendCommandType::Pause, self.last_activity, now),
@@ -1470,7 +1484,7 @@ impl Group {
             // WaitingGroupState.cs:390-401 — the flag is LEFT ALONE here; only a
             // group that will not resume force-updates the new buffering client.
             GroupStateType::Waiting => {
-                self.set_buffering(session_id, true);
+                self.set_buffering(session_id, true, now);
                 if !self.resume_playing {
                     out.push(Outbound::to(
                         Target::CurrentSession,
@@ -1520,7 +1534,7 @@ impl Group {
         }
         // WaitingGroupState.cs:407-418 — wrong item: resync the caller's queue.
         if report.playlist_item_id != self.queue.playing_item_id() {
-            self.set_buffering(session_id, true);
+            self.set_buffering(session_id, true, now);
             return vec![Outbound::to(
                 Target::CurrentSession,
                 self.play_queue_env(PlayQueueUpdateReason::SetCurrentItem, now),
@@ -1547,7 +1561,7 @@ impl Group {
                 max_playback_offset_ticks
             };
             if delay_ticks.abs() > max_offset_ticks {
-                self.set_buffering(session_id, true);
+                self.set_buffering(session_id, true, now);
                 return vec![
                     Outbound::to(
                         Target::CurrentSession,
@@ -1556,7 +1570,7 @@ impl Group {
                     Outbound::all(self.state_update_env(PlaybackRequestType::Ready)),
                 ];
             }
-            self.set_buffering(session_id, false);
+            self.set_buffering(session_id, false, now);
             // :471-479 — others are still buffering: this one is told to pause
             // when it reaches the group's position.
             if self.is_buffering() {
@@ -1595,7 +1609,7 @@ impl Group {
             // :522-535 — the group is settling into Paused, so the only question
             // is whether this client seeked to the right place.
             if (self.position_ticks - request_ticks).abs() > max_playback_offset_ticks {
-                self.set_buffering(session_id, true);
+                self.set_buffering(session_id, true, now);
                 return vec![
                     Outbound::to(
                         Target::CurrentSession,
@@ -1604,7 +1618,7 @@ impl Group {
                     Outbound::all(self.state_update_env(PlaybackRequestType::Ready)),
                 ];
             }
-            self.set_buffering(session_id, false);
+            self.set_buffering(session_id, false, now);
             if self.is_buffering() {
                 return Vec::new();
             }
@@ -1700,7 +1714,7 @@ impl Group {
         let queue = self.play_queue_env(PlayQueueUpdateReason::NewPlaylist, now);
         // Marked buffering BEFORE the AllReady command is addressed, so the
         // joiner is not one of the sessions told to pause.
-        self.set_buffering(session_id, true);
+        self.set_buffering(session_id, true, now);
         // `NewSyncPlayCommand` stamps `When = LastActivity`: now for a group
         // that was playing (moved above), the group's unchanged one otherwise.
         vec![
@@ -1723,7 +1737,7 @@ impl Group {
         if self.state != GroupStateType::Waiting {
             return Vec::new();
         }
-        self.set_buffering(session_id, false);
+        self.set_buffering(session_id, false, now);
         if self.is_buffering() {
             return Vec::new();
         }
@@ -1785,6 +1799,331 @@ struct Registry {
     sweeping: bool,
 }
 
+// ── the durable half of a group (HA-03) ─────────────────────────────────────
+
+/// The durable half of a group: everything `State` holds, plus each member's
+/// mutable extras. Membership itself is rows in `FerrofinSyncPlayMembers`; the
+/// unique index on `SessionId` is "one session, one group".
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedGroup {
+    state: GroupStateType,
+    position_ticks: i64,
+    last_activity: DateTime<Utc>,
+    resume_playing: bool,
+    initial_state: Option<GroupStateType>,
+    position_jumped: bool,
+    ignore_buffering: bool,
+    item_runtimes: std::collections::BTreeMap<Uuid, i64>,
+    wait_timeout_ms: i64,
+    wait_deadline: Option<DateTime<Utc>>,
+    members: Vec<PersistedMember>,
+}
+
+/// The per-member state that is not a column of `FerrofinSyncPlayMembers`.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedMember {
+    session_id: String,
+    ping_ms: i64,
+    is_buffering: bool,
+    ignore_wait: bool,
+}
+
+impl Group {
+    /// The row projection: the group's state into `State`, its queue into
+    /// `PlayQueue`, and one member row per session.
+    fn record(
+        &self,
+    ) -> (
+        cluster_syncplay::GroupRecord,
+        Vec<cluster_syncplay::MemberRecord>,
+    ) {
+        let persisted = PersistedGroup {
+            state: self.state,
+            position_ticks: self.position_ticks,
+            last_activity: self.last_activity,
+            resume_playing: self.resume_playing,
+            initial_state: self.initial_state,
+            position_jumped: self.position_jumped,
+            ignore_buffering: self.ignore_buffering,
+            item_runtimes: self
+                .item_runtimes
+                .iter()
+                .map(|(id, ticks)| (*id, *ticks))
+                .collect(),
+            wait_timeout_ms: i64::try_from(self.wait_timeout.as_millis()).unwrap_or(i64::MAX),
+            wait_deadline: self.wait_deadline,
+            members: {
+                let mut members: Vec<_> = self
+                    .members
+                    .iter()
+                    .map(|member| PersistedMember {
+                        session_id: member.session_id.clone(),
+                        ping_ms: member.ping_ms,
+                        is_buffering: member.is_buffering,
+                        ignore_wait: member.ignore_wait,
+                    })
+                    .collect();
+                members.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+                members
+            },
+        };
+        let record = cluster_syncplay::GroupRecord {
+            id: self.id.to_string(),
+            name: Some(self.name.clone()).filter(|name| !name.is_empty()),
+            state: serde_json::to_string(&persisted).unwrap_or_else(|_| "{}".to_owned()),
+            play_queue: serde_json::to_string(&self.queue).unwrap_or_else(|_| "{}".to_owned()),
+            created_at_ms: self.created_at.timestamp_millis(),
+            updated_at_ms: self.last_activity.timestamp_millis(),
+            row_version: 0,
+        };
+        let members = self
+            .members
+            .iter()
+            .map(|member| cluster_syncplay::MemberRecord {
+                group_id: record.id.clone(),
+                session_id: member.session_id.clone(),
+                user_id: Some(member.user_id)
+                    .filter(|user| *user != Uuid::nil())
+                    .map(|user| user.to_string()),
+                user_name: member.user_name.clone(),
+                joined_at_ms: member.joined_at.timestamp_millis(),
+            })
+            .collect();
+        (record, members)
+    }
+
+    /// Rebuilds a group from its rows, or `None` when the JSON cannot be read
+    /// (a row written by another version, say).
+    fn from_record(
+        record: &cluster_syncplay::GroupRecord,
+        members: &[cluster_syncplay::MemberRecord],
+    ) -> Option<Self> {
+        let persisted: PersistedGroup = serde_json::from_str(&record.state).ok()?;
+        let queue: PlayQueue = serde_json::from_str(&record.play_queue).ok()?;
+        let id = Uuid::parse_str(&record.id).ok()?;
+        let extras: HashMap<&str, &PersistedMember> = persisted
+            .members
+            .iter()
+            .map(|member| (member.session_id.as_str(), member))
+            .collect();
+        let members = members
+            .iter()
+            .map(|member| {
+                let extra = extras.get(member.session_id.as_str());
+                GroupMember {
+                    session_id: member.session_id.clone(),
+                    user_id: member
+                        .user_id
+                        .as_deref()
+                        .and_then(|user| Uuid::parse_str(user).ok())
+                        .unwrap_or(Uuid::nil()),
+                    user_name: member.user_name.clone(),
+                    ping_ms: extra.map_or(DEFAULT_PING_MS, |extra| extra.ping_ms),
+                    is_buffering: extra.is_some_and(|extra| extra.is_buffering),
+                    ignore_wait: extra.is_some_and(|extra| extra.ignore_wait),
+                    joined_at: DateTime::from_timestamp_millis(member.joined_at_ms)
+                        .unwrap_or_default(),
+                }
+            })
+            .collect();
+        Some(Self {
+            id,
+            name: record.name.clone().unwrap_or_default(),
+            state: persisted.state,
+            members,
+            queue,
+            position_ticks: persisted.position_ticks,
+            last_activity: persisted.last_activity,
+            resume_playing: persisted.resume_playing,
+            initial_state: persisted.initial_state,
+            position_jumped: persisted.position_jumped,
+            ignore_buffering: persisted.ignore_buffering,
+            item_runtimes: persisted.item_runtimes.into_iter().collect(),
+            wait_timeout: StdDuration::from_millis(
+                u64::try_from(persisted.wait_timeout_ms).unwrap_or(u64::MAX),
+            ),
+            wait_deadline: persisted.wait_deadline,
+            created_at: DateTime::from_timestamp_millis(record.created_at_ms).unwrap_or_default(),
+        })
+    }
+}
+
+/// Replaces the registry's group truth with rows, keeping the process-local
+/// sweep flag (it says whether this process's sweep task runs, not a group).
+fn install_groups(
+    reg: &mut Registry,
+    groups: &[cluster_syncplay::GroupRecord],
+    members: &[cluster_syncplay::MemberRecord],
+) {
+    let sweeping = reg.sweeping;
+    reg.groups.clear();
+    reg.session_to_group.clear();
+    reg.active_users.clear();
+    for record in groups {
+        let group_members: Vec<_> = members
+            .iter()
+            .filter(|member| member.group_id == record.id)
+            .cloned()
+            .collect();
+        let Some(group) = Group::from_record(record, &group_members) else {
+            tracing::warn!(group_id = %record.id, "sync-play: unreadable group row; skipping");
+            continue;
+        };
+        for member in &group.members {
+            reg.session_to_group
+                .insert(member.session_id.clone(), group.id);
+            *reg.active_users.entry(member.user_id).or_default() += 1;
+        }
+        reg.groups.insert(group.id, group);
+    }
+    reg.sweeping = sweeping;
+}
+
+/// The registry as rows: one group record and its member records each.
+fn registry_records(
+    reg: &Registry,
+) -> Vec<(
+    cluster_syncplay::GroupRecord,
+    Vec<cluster_syncplay::MemberRecord>,
+)> {
+    reg.groups.values().map(Group::record).collect()
+}
+
+/// One `syncplay` bus message: the outbound envelopes and who they go to.
+///
+/// Every pod receives it and delivers to the sessions it owns; `origin` is the
+/// publishing pod, which has already delivered locally and skips its own echo.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct BusBroadcast {
+    origin: String,
+    targets: Vec<(String, bool)>,
+    from: String,
+    outbound: Vec<(Target, String)>,
+}
+
+/// The cluster half of the SyncPlay manager: the shared rows and this pod's
+/// identity.
+struct SyncPlayCluster {
+    db: Database,
+    /// This process's id, so a pod does not deliver its own bus message twice.
+    origin: String,
+    /// Serialises this process's cluster operations: the registry is shared
+    /// between concurrent requests, and each operation loads, mutates and
+    /// saves it as a whole.
+    operation: Arc<tokio::sync::Mutex<()>>,
+    /// The last bus id this process delivered, so a poll does not replay.
+    bus_cursor: Mutex<Option<i64>>,
+    /// Set once at startup/start of the first operation, before any membership
+    /// can exist, so no broadcast written after startup is skipped.
+    bus_ready: tokio::sync::OnceCell<()>,
+    /// Serialises cursor reads, delivery and cursor advancement in this pod.
+    bus_poll: tokio::sync::Mutex<()>,
+}
+
+/// A cluster write in flight: this process's operation guard and the row
+/// leases it holds.
+struct ClusterOperation {
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    leases: Vec<HeldLease>,
+}
+
+/// Releases every held lease.
+async fn release_all(leases: &mut Vec<HeldLease>) {
+    for lease in leases.iter_mut() {
+        lease.release().await;
+    }
+    leases.clear();
+}
+
+impl SyncPlayCluster {
+    /// Anchors this pod's cursor at the current tip exactly once, before the
+    /// pod can acquire SyncPlay membership.
+    async fn ensure_bus_ready(&self) -> Result<(), ServiceError> {
+        self.bus_ready
+            .get_or_try_init(|| async {
+                let mut connection = self
+                    .db
+                    .pool()
+                    .acquire()
+                    .await
+                    .map_err(ferrofin_db::DbError::Sqlx)?;
+                let tip = cluster::max_id(&mut connection).await?;
+                *self
+                    .bus_cursor
+                    .lock()
+                    .map_err(|_| ServiceError::backend("sync-play bus cursor poisoned"))? =
+                    Some(tip);
+                Ok::<(), ServiceError>(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Polls every available `syncplay` broadcast after the cursor, delivering
+    /// other pods' broadcasts to this pod's sockets. One lock covers the cursor
+    /// read, delivery and advancement, so concurrent polls cannot replay a
+    /// message or move the cursor backwards; batches are drained until empty.
+    async fn poll_bus(&self, bus: &dyn SessionMessageBus) -> Result<usize, ServiceError> {
+        let _poll = self.bus_poll.lock().await;
+        self.ensure_bus_ready().await?;
+        let mut cursor = self
+            .bus_cursor
+            .lock()
+            .map_err(|_| ServiceError::backend("sync-play bus cursor poisoned"))?
+            .unwrap_or(0);
+        let mut delivered = 0;
+        loop {
+            let messages = {
+                let mut connection = self
+                    .db
+                    .pool()
+                    .acquire()
+                    .await
+                    .map_err(ferrofin_db::DbError::Sqlx)?;
+                cluster::read_since(&mut connection, cursor, &["syncplay"], 256).await?
+            };
+            let count = messages.len();
+            if count == 0 {
+                break;
+            }
+            for message in messages {
+                cursor = message.id;
+                let Ok(broadcast) = serde_json::from_str::<BusBroadcast>(&message.payload) else {
+                    continue;
+                };
+                if broadcast.origin == self.origin {
+                    continue;
+                }
+                let outbound: Vec<Outbound> = broadcast
+                    .outbound
+                    .into_iter()
+                    .map(|(target, body)| Outbound::to(target, body))
+                    .collect();
+                deliver_to(bus, &broadcast.targets, &broadcast.from, &outbound);
+                delivered += 1;
+            }
+            *self
+                .bus_cursor
+                .lock()
+                .map_err(|_| ServiceError::backend("sync-play bus cursor poisoned"))? =
+                Some(cursor);
+            if count < 256 {
+                break;
+            }
+        }
+        *self
+            .bus_cursor
+            .lock()
+            .map_err(|_| ServiceError::backend("sync-play bus cursor poisoned"))? = Some(cursor);
+        Ok(delivered)
+    }
+}
+
+/// Converts a database-clock millisecond value to UTC for the state machine.
+fn datetime_from_ms(ms: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp_millis(ms).unwrap_or_else(Utc::now)
+}
+
 /// The user + library seams a group needs to answer "may this user see the
 /// items in that play queue?" (the C# `Group`'s `_userManager`/`_libraryManager`).
 struct LibraryAccess {
@@ -1809,6 +2148,12 @@ pub struct FerrofinSyncPlayManager {
     /// change the group while it runs.
     #[cfg(test)]
     access_check_pause: Mutex<Option<Arc<AccessCheckPause>>>,
+    /// When the server runs PostgreSQL, the shared group rows (HA-03); `None`
+    /// keeps the registry as the only truth (SQLite, unit tests).
+    cluster: Option<Arc<SyncPlayCluster>>,
+    /// The broadcasts made since the current cluster operation loaded, to be
+    /// published on the bus with its transaction.
+    pending: Arc<Mutex<Vec<BusBroadcast>>>,
 }
 
 /// Holds one access check open: it signals `entered`, then waits for `release`.
@@ -1838,7 +2183,216 @@ impl FerrofinSyncPlayManager {
             access: None,
             #[cfg(test)]
             access_check_pause: Mutex::default(),
+            cluster: None,
+            pending: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// Shares the groups through `db`'s rows (PostgreSQL): every operation
+    /// loads them, mutates them under the cross-pod lock and writes them back
+    /// with a `syncplay` bus message. Without this the registry is the only
+    /// truth, as on SQLite.
+    #[must_use]
+    pub fn with_cluster(mut self, db: Database) -> Self {
+        let cluster = Arc::new(SyncPlayCluster {
+            db,
+            origin: Uuid::new_v4().to_string(),
+            operation: Arc::new(tokio::sync::Mutex::new(())),
+            bus_cursor: Mutex::new(None),
+            bus_ready: tokio::sync::OnceCell::new(),
+            bus_poll: tokio::sync::Mutex::new(()),
+        });
+        self.cluster = Some(Arc::clone(&cluster));
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let registry = Arc::downgrade(&self.registry);
+            let bus = Arc::clone(&self.bus);
+            runtime.spawn(run_bus_consumer(registry, bus, cluster).instrument(
+                tracing::info_span!(
+                    parent: None,
+                    "sync_play_bus_consumer",
+                    task = "sync_play_bus_consumer"
+                ),
+            ));
+        }
+        self
+    }
+
+    /// Loads the group rows under the cross-pod write lock and installs them.
+    async fn begin_cluster(
+        &self,
+    ) -> Result<
+        (
+            ferrofin_db::sql::Tx<'static>,
+            ClusterOperation,
+            DateTime<Utc>,
+        ),
+        ServiceError,
+    > {
+        let Some(cluster) = &self.cluster else {
+            return Err(ServiceError::backend("sync-play cluster is not configured"));
+        };
+        let guard = Arc::clone(&cluster.operation).lock_owned().await;
+        cluster.ensure_bus_ready().await?;
+        // The row lease is the cross-pod lock; in this process the guard above
+        // already serialises, so this wait is only ever for another pod.
+        let Some(mut write) = HeldLease::acquire_waiting(
+            &cluster.db,
+            "syncplay",
+            &cluster.origin,
+            OPERATION_TTL_MS,
+            StdDuration::from_secs(60),
+        )
+        .await?
+        else {
+            return Err(ServiceError::busy("the sync-play write lease is held", 1));
+        };
+        write.start_renewal();
+        let mut transaction = match cluster.db.begin_row_write().await {
+            Ok(transaction) => transaction,
+            Err(err) => {
+                write.release().await;
+                return Err(ServiceError::backend(format!(
+                    "sync-play transaction: {err}"
+                )));
+            }
+        };
+        let loaded = async {
+            let groups = cluster_syncplay::groups(&mut transaction).await?;
+            let members = cluster_syncplay::members(&mut transaction).await?;
+            let now_ms = cluster_sessions::database_now_ms(&mut transaction).await?;
+            Ok::<_, ferrofin_db::DbError>((groups, members, now_ms))
+        }
+        .await;
+        let (groups, members, now_ms) = match loaded {
+            Ok(rows) => rows,
+            Err(err) => {
+                let _ = transaction.rollback().await;
+                write.release().await;
+                return Err(ServiceError::backend(format!("sync-play rows: {err}")));
+            }
+        };
+        {
+            let mut registry = self.lock();
+            install_groups(&mut registry, &groups, &members);
+        }
+        self.pending.lock().expect("sync-play pending").clear();
+        Ok((
+            transaction,
+            ClusterOperation {
+                _guard: guard,
+                leases: vec![write],
+            },
+            datetime_from_ms(now_ms),
+        ))
+    }
+
+    /// Loads the group rows for a read-only operation in one consistent read
+    /// transaction under the local operation lock and installs them.
+    async fn begin_cluster_read(
+        &self,
+    ) -> Result<(tokio::sync::OwnedMutexGuard<()>, DateTime<Utc>), ServiceError> {
+        let Some(cluster) = &self.cluster else {
+            return Err(ServiceError::backend("sync-play cluster is not configured"));
+        };
+        let guard = Arc::clone(&cluster.operation).lock_owned().await;
+        cluster.ensure_bus_ready().await?;
+        let mut transaction = cluster
+            .db
+            .pool()
+            .begin()
+            .await
+            .map_err(ferrofin_db::DbError::Sqlx)?;
+        let loaded = async {
+            let groups = cluster_syncplay::groups(&mut transaction).await?;
+            let members = cluster_syncplay::members(&mut transaction).await?;
+            let now_ms = cluster_sessions::database_now_ms(&mut transaction).await?;
+            Ok::<_, ferrofin_db::DbError>((groups, members, now_ms))
+        }
+        .await;
+        let _ = transaction.rollback().await;
+        let (groups, members, now_ms) =
+            loaded.map_err(|err| ServiceError::backend(format!("sync-play rows: {err}")))?;
+        {
+            let mut registry = self.lock();
+            install_groups(&mut registry, &groups, &members);
+        }
+        self.pending.lock().expect("sync-play pending").clear();
+        Ok((guard, datetime_from_ms(now_ms)))
+    }
+
+    /// Writes the registry back, publishes the recorded broadcasts and
+    /// commits. On any failure it rolls back and drops the in-memory changes,
+    /// so the next operation reloads the rows.
+    async fn finish_cluster<T>(
+        &self,
+        transaction: ferrofin_db::sql::Tx<'static>,
+        operation: ClusterOperation,
+        out: Result<T, ServiceError>,
+    ) -> Result<T, ServiceError> {
+        let mut leases = operation.leases;
+        let value = match out {
+            Ok(value) => value,
+            Err(err) => {
+                let _ = transaction.rollback().await;
+                release_all(&mut leases).await;
+                self.discard_cluster_changes();
+                return Err(err);
+            }
+        };
+        if let Err(err) = commit_cluster(
+            transaction,
+            &self.registry,
+            &self.pending,
+            self.bus.as_ref(),
+            &mut leases,
+        )
+        .await
+        {
+            self.discard_cluster_changes();
+            return Err(err);
+        }
+        Ok(value)
+    }
+
+    /// Drops the in-memory group state after a rolled-back operation; the next
+    /// operation reloads it from the rows.
+    fn discard_cluster_changes(&self) {
+        let mut registry = self.lock();
+        let sweeping = registry.sweeping;
+        *registry = Registry {
+            sweeping,
+            ..Registry::default()
+        };
+    }
+
+    /// One `syncplay` bus poll, delivering this pod's messages.
+    ///
+    /// # Errors
+    /// A database or bus error.
+    pub async fn poll_cluster_bus(&self) -> Result<usize, ServiceError> {
+        let Some(cluster) = &self.cluster else {
+            return Ok(0);
+        };
+        cluster.poll_bus(self.bus.as_ref()).await
+    }
+
+    /// One cluster sweep pass: takes the `sweep:syncplay` lease, reloads the
+    /// groups, times out the expired waits, saves and publishes. Returns
+    /// whether any group is left.
+    ///
+    /// # Errors
+    /// A database error.
+    pub async fn sweep_cluster_once(&self) -> Result<bool, ServiceError> {
+        let Some(cluster) = &self.cluster else {
+            return Ok(false);
+        };
+        let parts = ClusterParts {
+            registry: Arc::downgrade(&self.registry),
+            bus: Arc::clone(&self.bus),
+            pending: Arc::clone(&self.pending),
+            cluster: Arc::clone(cluster),
+        };
+        cluster_sweep_once(&parts).await
     }
 
     /// Wires the user + library seams (composition root only), enabling the
@@ -1932,7 +2486,7 @@ impl FerrofinSyncPlayManager {
                 data: String::new(),
             },
         ));
-        self.bus.send(session_id, env);
+        self.send(session_id, env);
     }
 
     /// Whether every member of the group may see `items` (C#
@@ -1994,6 +2548,21 @@ impl FerrofinSyncPlayManager {
     /// its group as [`SyncPlayManager::leave_group`] does, and one in no group
     /// is told nothing, where `leave_group` pushes it `NotInGroup`.
     pub fn session_ended(&self, session: &SyncPlaySession) {
+        if let Some(cluster) = &self.cluster {
+            let parts = ClusterParts {
+                registry: Arc::downgrade(&self.registry),
+                bus: Arc::clone(&self.bus),
+                pending: Arc::clone(&self.pending),
+                cluster: Arc::clone(cluster),
+            };
+            let session = session.clone();
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    session_ended_cluster(&parts, &session).await;
+                });
+            }
+            return;
+        }
         let notices = leave_locked_with_notices(&mut self.lock(), session, Utc::now());
         if let Some(n) = notices {
             self.deliver_leave(&session.session_id, n);
@@ -2012,15 +2581,56 @@ impl FerrofinSyncPlayManager {
         // The state hook runs (and broadcasts) BEFORE the member is removed,
         // so the leaver still receives the group-wide resume it triggered.
         self.deliver(&notices.targets, session_id, &notices.outbound);
-        self.bus.send(session_id, notices.left_env);
+        self.send(session_id, notices.left_env);
         for sid in notices.others {
-            self.bus.send(&sid, notices.user_left_env.clone());
+            self.send(&sid, notices.user_left_env.clone());
         }
+    }
+
+    /// Delivers one message to one session, recording it for the bus.
+    fn send(&self, session_id: &str, body: String) {
+        if self.cluster.is_some() {
+            self.record_broadcast(
+                &[(session_id.to_owned(), false)],
+                session_id,
+                &[Outbound::to(Target::CurrentSession, body)],
+            );
+            return;
+        }
+        self.bus.send(session_id, body);
+    }
+
+    /// Records a broadcast for the cluster bus (no-op without a cluster).
+    fn record_broadcast(&self, targets: &[(String, bool)], from: &str, outbound: &[Outbound]) {
+        let Some(cluster) = &self.cluster else {
+            return;
+        };
+        if outbound.is_empty() {
+            return;
+        }
+        self.pending
+            .lock()
+            .expect("sync-play pending")
+            .push(BusBroadcast {
+                origin: cluster.origin.clone(),
+                targets: targets.to_vec(),
+                from: from.to_owned(),
+                outbound: outbound
+                    .iter()
+                    .map(|msg| (msg.target, msg.body.clone()))
+                    .collect(),
+            });
     }
 
     /// Delivers `outbound` to the resolved target sessions. Called after the
     /// registry lock is released (delivery is a non-blocking sink invocation).
     fn deliver(&self, members: &[(String, bool)], from_session: &str, outbound: &[Outbound]) {
+        // With shared rows the delivery waits for the transaction that records
+        // the broadcast: a rolled-back request must not have told anyone.
+        if self.cluster.is_some() {
+            self.record_broadcast(members, from_session, outbound);
+            return;
+        }
         deliver_to(self.bus.as_ref(), members, from_session, outbound);
     }
 
@@ -2037,6 +2647,24 @@ impl FerrofinSyncPlayManager {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        if let Some(cluster) = &self.cluster {
+            let parts = ClusterParts {
+                registry: Arc::downgrade(&self.registry),
+                bus: Arc::clone(&self.bus),
+                pending: Arc::clone(&self.pending),
+                cluster: Arc::clone(cluster),
+            };
+            runtime.spawn(
+                run_cluster_sweep(parts, every).instrument(tracing::info_span!(
+                    parent: None,
+                    "sync_play_group_wait_sweep",
+                    task = SWEEP_TASK,
+                    trigger = "schedule"
+                )),
+            );
+            reg.sweeping = true;
+            return;
+        }
         runtime.spawn(
             run_group_wait_sweep(Arc::downgrade(&self.registry), self.bus.clone(), every)
                 .instrument(tracing::info_span!(
@@ -2097,7 +2725,6 @@ type GroupWaitDeliveries = Vec<(Vec<(String, bool)>, String, Vec<Outbound>)>;
 /// `None`, with the sweep marked stopped, once no group is left.
 fn sweep_group_waits(
     registry: &Mutex<Registry>,
-    now: Instant,
     now_utc: DateTime<Utc>,
 ) -> Option<GroupWaitDeliveries> {
     let mut reg = lock_registry(registry);
@@ -2109,7 +2736,7 @@ fn sweep_group_waits(
         reg.groups
             .values_mut()
             .filter_map(|group| {
-                let (from, outbound) = group.handle_group_wait_timeout(now, now_utc)?;
+                let (from, outbound) = group.handle_group_wait_timeout(now_utc)?;
                 Some((member_targets(group), from, outbound))
             })
             .collect(),
@@ -2147,7 +2774,7 @@ async fn run_group_wait_sweep(
         let Some(registry) = registry.upgrade() else {
             return;
         };
-        let Some(deliveries) = sweep_group_waits(&registry, Instant::now(), Utc::now()) else {
+        let Some(deliveries) = sweep_group_waits(&registry, Utc::now()) else {
             return;
         };
         drop(registry);
@@ -2167,13 +2794,405 @@ fn member_targets(group: &Group) -> Vec<(String, bool)> {
         .collect()
 }
 
-#[async_trait]
-impl SyncPlayManager for FerrofinSyncPlayManager {
-    async fn new_group(
+// ── the cluster-backed registry (HA-03) ─────────────────────────────────────
+
+/// The pieces a cluster sweep or session-ended operation needs, cloned out of
+/// the manager.
+struct ClusterParts {
+    registry: Weak<Mutex<Registry>>,
+    bus: Arc<dyn SessionMessageBus>,
+    pending: Arc<Mutex<Vec<BusBroadcast>>>,
+    cluster: Arc<SyncPlayCluster>,
+}
+
+/// Checks every held lease still owns its row inside `transaction` (I3),
+/// taking the PostgreSQL row locks that keep a takeover waiting for this
+/// transaction's commit.
+async fn check_fences(
+    leases: &[HeldLease],
+    transaction: &mut ferrofin_db::sql::Tx<'static>,
+) -> Result<(), ServiceError> {
+    for lease in leases {
+        if !lease.still_owned(&mut *transaction).await? {
+            return Err(ServiceError::busy(
+                format!("the lease {} was lost", lease.name()),
+                1,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Saves the registry, publishes the recorded broadcasts and commits; rolls
+/// back on any failure.
+async fn commit_cluster(
+    mut transaction: ferrofin_db::sql::Tx<'static>,
+    registry: &Mutex<Registry>,
+    pending: &Mutex<Vec<BusBroadcast>>,
+    bus: &dyn SessionMessageBus,
+    leases: &mut Vec<HeldLease>,
+) -> Result<(), ServiceError> {
+    // The fence (I3): a holder whose lease expired or moved must not write.
+    if let Err(err) = check_fences(leases, &mut transaction).await {
+        let _ = transaction.rollback().await;
+        release_all(leases).await;
+        return Err(err);
+    }
+    let records = {
+        let registry = lock_registry(registry);
+        registry_records(&registry)
+    };
+    if let Err(err) = cluster_syncplay::save_all(&mut transaction, &records).await {
+        let _ = transaction.rollback().await;
+        release_all(leases).await;
+        return Err(ServiceError::backend(format!("sync-play rows: {err}")));
+    }
+    let broadcasts = std::mem::take(&mut *pending.lock().expect("sync-play pending"));
+    for broadcast in &broadcasts {
+        let payload = match serde_json::to_string(broadcast) {
+            Ok(payload) => payload,
+            Err(err) => {
+                let _ = transaction.rollback().await;
+                release_all(leases).await;
+                return Err(ServiceError::backend(format!("sync-play broadcast: {err}")));
+            }
+        };
+        if let Err(err) = cluster::publish(
+            &mut transaction,
+            cluster::BUS_MAX_PAYLOAD_BYTES,
+            "syncplay",
+            None,
+            &payload,
+            60_000,
+        )
+        .await
+        {
+            let _ = transaction.rollback().await;
+            release_all(leases).await;
+            return Err(ServiceError::backend(format!("sync-play bus: {err}")));
+        }
+    }
+    if let Err(err) = transaction.commit().await {
+        release_all(leases).await;
+        return Err(ServiceError::backend(format!("sync-play commit: {err}")));
+    }
+    release_all(leases).await;
+    // Delivered only now, after the rows and the bus message are durable: this
+    // pod is the one consumer that skips its own message.
+    for broadcast in broadcasts {
+        let outbound: Vec<Outbound> = broadcast
+            .outbound
+            .into_iter()
+            .map(|(target, body)| Outbound::to(target, body))
+            .collect();
+        deliver_to(bus, &broadcast.targets, &broadcast.from, &outbound);
+    }
+    Ok(())
+}
+
+/// One cluster sweep pass: takes the `sweep:syncplay` lease, reloads the
+/// groups, times out the expired waits, saves and publishes. Returns whether
+/// any group is left.
+async fn cluster_sweep_once(parts: &ClusterParts) -> Result<bool, ServiceError> {
+    let _operation = parts.cluster.operation.lock().await;
+    let Some(registry) = parts.registry.upgrade() else {
+        return Ok(false);
+    };
+    parts.pending.lock().expect("sync-play pending").clear();
+    // The sweep lease makes one pod time the groups out; the write lease then
+    // serialises it with requests.
+    let Some(mut sweep) =
+        HeldLease::acquire(&parts.cluster.db, "sweep:syncplay", &parts.cluster.origin).await?
+    else {
+        return Ok(true);
+    };
+    sweep.start_renewal();
+    let mut leases = vec![sweep];
+    let outcome = match HeldLease::acquire_waiting(
+        &parts.cluster.db,
+        "syncplay",
+        &parts.cluster.origin,
+        OPERATION_TTL_MS,
+        StdDuration::from_secs(60),
+    )
+    .await
+    {
+        Ok(Some(mut write)) => {
+            write.start_renewal();
+            leases.push(write);
+            cluster_sweep_locked(parts, &registry, &mut leases).await
+        }
+        Ok(None) => Ok(true),
+        Err(err) => Err(err),
+    };
+    release_all(&mut leases).await;
+    outcome
+}
+
+/// One sweep with the leases held.
+async fn cluster_sweep_locked(
+    parts: &ClusterParts,
+    registry: &Arc<Mutex<Registry>>,
+    leases: &mut Vec<HeldLease>,
+) -> Result<bool, ServiceError> {
+    let mut transaction = parts
+        .cluster
+        .db
+        .begin_row_write()
+        .await
+        .map_err(|err| ServiceError::backend(format!("sync-play sweep: {err}")))?;
+    // A pod that died leaves its members behind; the session row's expiry is
+    // what says they are gone, and a group left with nobody goes with them.
+    let pruned = async {
+        let members = cluster_syncplay::prune_expired_members(&mut transaction).await?;
+        let groups = cluster_syncplay::delete_empty_groups(&mut transaction).await?;
+        Ok::<_, ferrofin_db::DbError>((members, groups))
+    }
+    .await;
+    if let Err(err) = pruned {
+        let _ = transaction.rollback().await;
+        return Err(ServiceError::backend(format!("sync-play sweep: {err}")));
+    }
+    let loaded = async {
+        let groups = cluster_syncplay::groups(&mut transaction).await?;
+        let members = cluster_syncplay::members(&mut transaction).await?;
+        let now_ms = cluster_sessions::database_now_ms(&mut transaction).await?;
+        Ok::<_, ferrofin_db::DbError>((groups, members, now_ms))
+    }
+    .await;
+    let (groups, members, now_ms) = match loaded {
+        Ok(rows) => rows,
+        Err(err) => {
+            let _ = transaction.rollback().await;
+            return Err(ServiceError::backend(format!("sync-play sweep: {err}")));
+        }
+    };
+    if groups.is_empty() {
+        // Commit the pruning; also clear local memory so deleted groups do not
+        // linger here until another operation reloads the rows.
+        if let Err(err) = check_fences(leases, &mut transaction).await {
+            let _ = transaction.rollback().await;
+            return Err(err);
+        }
+        let _ = transaction.commit().await;
+        let mut guard = lock_registry(registry);
+        install_groups(&mut guard, &[], &[]);
+        guard.sweeping = false;
+        return Ok(false);
+    }
+    {
+        let mut guard = lock_registry(registry);
+        install_groups(&mut guard, &groups, &members);
+    }
+    let deliveries = sweep_group_waits(registry, datetime_from_ms(now_ms)).unwrap_or_default();
+    if deliveries.is_empty() {
+        // Nothing timed out: only the pruning above may have changed rows, so
+        // skip rewriting the registry and publishing.
+        if let Err(err) = check_fences(leases, &mut transaction).await {
+            let _ = transaction.rollback().await;
+            return Err(err);
+        }
+        let _ = transaction.commit().await;
+        return Ok(true);
+    }
+    for (targets, from, outbound) in deliveries {
+        if !outbound.is_empty() {
+            parts
+                .pending
+                .lock()
+                .expect("sync-play pending")
+                .push(BusBroadcast {
+                    origin: parts.cluster.origin.clone(),
+                    targets,
+                    from,
+                    outbound: outbound
+                        .iter()
+                        .map(|msg| (msg.target, msg.body.clone()))
+                        .collect(),
+                });
+        }
+    }
+    commit_cluster(
+        transaction,
+        registry,
+        &parts.pending,
+        parts.bus.as_ref(),
+        leases,
+    )
+    .await?;
+    Ok(true)
+}
+
+/// The group-wait sweep task for a cluster-backed registry: sweep under the
+/// `sweep:syncplay` lease and end when no group is left. The manager-lifetime
+/// bus consumer runs independently (`run_bus_consumer`).
+async fn run_cluster_sweep(parts: ClusterParts, every: StdDuration) {
+    let mut ticker = tokio::time::interval(every);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
+    loop {
+        ticker.tick().await;
+        match cluster_sweep_once(&parts).await {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(err) => {
+                tracing::warn!(%err, task = SWEEP_TASK, "sync-play cluster sweep failed; retrying");
+            }
+        }
+    }
+}
+
+/// The manager-lifetime `syncplay` bus consumer: polls and delivers other
+/// pods' broadcasts until the manager drops (its registry weak handle fails).
+/// It runs regardless of whether any group exists, so a pod that only joined a
+/// group and a pod whose last group disappeared both keep receiving commands.
+async fn run_bus_consumer(
+    registry: Weak<Mutex<Registry>>,
+    bus: Arc<dyn SessionMessageBus>,
+    cluster: Arc<SyncPlayCluster>,
+) {
+    let mut ticker = tokio::time::interval(CLUSTER_BUS_POLL_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
+    loop {
+        if registry.upgrade().is_none() {
+            return;
+        }
+        if let Err(err) = cluster.poll_bus(bus.as_ref()).await {
+            tracing::warn!(%err, "sync-play bus poll failed; retrying");
+        }
+        if registry.upgrade().is_none() {
+            return;
+        }
+        ticker.tick().await;
+    }
+}
+
+impl ClusterParts {
+    /// Records the broadcast; [`commit_cluster`] delivers it once the rows and
+    /// the bus message are durable.
+    fn deliver(&self, targets: &[(String, bool)], from: &str, outbound: &[Outbound]) {
+        if outbound.is_empty() {
+            return;
+        }
+        self.pending
+            .lock()
+            .expect("sync-play pending")
+            .push(BusBroadcast {
+                origin: self.cluster.origin.clone(),
+                targets: targets.to_vec(),
+                from: from.to_owned(),
+                outbound: outbound
+                    .iter()
+                    .map(|msg| (msg.target, msg.body.clone()))
+                    .collect(),
+            });
+    }
+
+    /// Records one message to one session for the bus.
+    fn send(&self, session_id: &str, body: String) {
+        self.deliver(
+            &[(session_id.to_owned(), false)],
+            session_id,
+            &[Outbound::to(Target::CurrentSession, body)],
+        );
+    }
+}
+
+/// Applies a session-ended leave in the cluster rows: the async replacement for
+/// [`FerrofinSyncPlayManager::session_ended`] when the groups are shared.
+async fn session_ended_cluster(parts: &ClusterParts, session: &SyncPlaySession) {
+    let _operation = parts.cluster.operation.lock().await;
+    let Some(registry) = parts.registry.upgrade() else {
+        return;
+    };
+    let Ok(Some(mut write)) = HeldLease::acquire_waiting(
+        &parts.cluster.db,
+        "syncplay",
+        &parts.cluster.origin,
+        OPERATION_TTL_MS,
+        StdDuration::from_secs(60),
+    )
+    .await
+    else {
+        tracing::warn!("sync-play: the write lease stayed held; dropping a session-ended leave");
+        return;
+    };
+    write.start_renewal();
+    let mut leases = vec![write];
+    let outcome = session_ended_locked(parts, &registry, session, &mut leases).await;
+    release_all(&mut leases).await;
+    if let Err(err) = outcome {
+        tracing::warn!(%err, "sync-play: session-ended write failed");
+    }
+}
+
+/// The leave itself, with the write lease held.
+async fn session_ended_locked(
+    parts: &ClusterParts,
+    registry: &Arc<Mutex<Registry>>,
+    session: &SyncPlaySession,
+    leases: &mut Vec<HeldLease>,
+) -> Result<(), ServiceError> {
+    let mut transaction = parts
+        .cluster
+        .db
+        .begin_row_write()
+        .await
+        .map_err(|err| ServiceError::backend(format!("sync-play session-ended: {err}")))?;
+    let loaded = async {
+        let groups = cluster_syncplay::groups(&mut transaction).await?;
+        let members = cluster_syncplay::members(&mut transaction).await?;
+        let now_ms = cluster_sessions::database_now_ms(&mut transaction).await?;
+        Ok::<_, ferrofin_db::DbError>((groups, members, now_ms))
+    }
+    .await;
+    let (groups, members, now_ms) = match loaded {
+        Ok(rows) => rows,
+        Err(err) => {
+            let _ = transaction.rollback().await;
+            return Err(ServiceError::backend(format!(
+                "sync-play session-ended load: {err}"
+            )));
+        }
+    };
+    {
+        let mut guard = lock_registry(registry);
+        install_groups(&mut guard, &groups, &members);
+    }
+    parts.pending.lock().expect("sync-play pending").clear();
+    let notices = {
+        let mut guard = lock_registry(registry);
+        leave_locked_with_notices(&mut guard, session, datetime_from_ms(now_ms))
+    };
+    if let Some(notices) = notices {
+        parts.deliver(&notices.targets, &session.session_id, &notices.outbound);
+        parts.send(&session.session_id, notices.left_env);
+        for sid in notices.others {
+            parts.send(&sid, notices.user_left_env.clone());
+        }
+        commit_cluster(
+            transaction,
+            registry,
+            &parts.pending,
+            parts.bus.as_ref(),
+            leases,
+        )
+        .await
+    } else {
+        check_fences(leases, &mut transaction).await?;
+        let _ = transaction.commit().await;
+        Ok(())
+    }
+}
+
+impl FerrofinSyncPlayManager {
+    async fn new_group_inner(
         &self,
         session: &SyncPlaySession,
         group_name: &str,
         now_playing: Option<&SyncPlayNowPlaying>,
+        now: DateTime<Utc>,
     ) -> Result<GroupInfoDto, ServiceError> {
         // Resolved off the registry lock, as `handle_request` does for a new queue.
         let runtimes = match now_playing {
@@ -2184,7 +3203,6 @@ impl SyncPlayManager for FerrofinSyncPlayManager {
             }
             None => HashMap::new(),
         };
-        let now = Utc::now();
         let (info, joined_env, targets, outbound, left) = {
             let mut reg = self.lock();
             // A session may be in at most one group — leave the old one first,
@@ -2193,7 +3211,7 @@ impl SyncPlayManager for FerrofinSyncPlayManager {
             let group_id = Uuid::new_v4();
             let mut group = Group::new(group_id, group_name.trim().to_owned(), now);
             group.wait_timeout = self.group_wait_timeout;
-            group.add_member(session);
+            group.add_member(session, now);
             if let Some(np) = now_playing {
                 group.item_runtimes = runtimes;
                 group.seed_from_now_playing(np);
@@ -2225,20 +3243,20 @@ impl SyncPlayManager for FerrofinSyncPlayManager {
         if let Some(n) = left {
             self.deliver_leave(&session.session_id, n);
         }
-        self.bus.send(&session.session_id, joined_env);
+        self.send(&session.session_id, joined_env);
         self.deliver(&targets, &session.session_id, &outbound);
         Ok(info)
     }
 
-    async fn join_group(
+    async fn join_group_inner(
         &self,
         session: &SyncPlaySession,
         group_id: Uuid,
+        now: DateTime<Utc>,
     ) -> Result<(), ServiceError> {
         // `JoinGroup` looks the user up before anything else, and that throws
         // for an API key's session (no user).
         require_user(session.user_id)?;
-        let now = Utc::now();
         let joined_env;
         let user_joined_env;
         let others: Vec<String>;
@@ -2282,7 +3300,7 @@ impl SyncPlayManager for FerrofinSyncPlayManager {
                     data: String::new(),
                 }));
                 drop(reg);
-                self.bus.send(&session.session_id, env);
+                self.send(&session.session_id, env);
                 return Ok(());
             }
             // `JoinGroup`'s "Restore session" branch: a join to the group the
@@ -2302,7 +3320,7 @@ impl SyncPlayManager for FerrofinSyncPlayManager {
                     "sync-play group vanished during join",
                 ));
             };
-            group.add_member(session);
+            group.add_member(session, now);
             let info = group.info(now);
             joined_env = render_update(GroupUpdate::GroupJoined(GroupJoinedUpdate {
                 group_id,
@@ -2326,20 +3344,27 @@ impl SyncPlayManager for FerrofinSyncPlayManager {
                     .insert(session.session_id.clone(), group_id);
                 *reg.active_users.entry(session.user_id).or_insert(0) += 1;
             }
+            self.arm_group_wait_sweep(&mut reg);
         }
         if let Some(n) = left {
             self.deliver_leave(&session.session_id, n);
         }
-        self.bus.send(&session.session_id, joined_env);
+        self.send(&session.session_id, joined_env);
         for sid in others {
-            self.bus.send(&sid, user_joined_env.clone());
+            self.send(&sid, user_joined_env.clone());
         }
         self.deliver(&targets, &session.session_id, &outbound);
         Ok(())
     }
 
-    async fn leave_group(&self, session: &SyncPlaySession) -> Result<(), ServiceError> {
-        let now = Utc::now();
+    // Kept in the trait's shape so the cluster wrapper reads the same with and
+    // without rows.
+    #[allow(clippy::unnecessary_wraps)]
+    fn leave_group_inner(
+        &self,
+        session: &SyncPlaySession,
+        now: DateTime<Utc>,
+    ) -> Result<(), ServiceError> {
         let notices = {
             let mut reg = self.lock();
             leave_locked_with_notices(&mut reg, session, now)
@@ -2356,20 +3381,20 @@ impl SyncPlayManager for FerrofinSyncPlayManager {
                 }))
                 .unwrap_or_else(|_| json!({})),
             );
-            self.bus.send(&session.session_id, env);
+            self.send(&session.session_id, env);
         }
         Ok(())
     }
 
-    async fn list_groups(
+    async fn list_groups_inner(
         &self,
         session: &SyncPlaySession,
+        now: DateTime<Utc>,
     ) -> Result<Vec<GroupInfoDto>, ServiceError> {
         // As in `JoinGroup`, the user lookup comes first.
         require_user(session.user_id)?;
         // A group is only listed when the caller could actually join it — C#
         // `ListGroups` filters on `HasAccessToPlayQueue`.
-        let now = Utc::now();
         let mut candidates: Vec<(GroupInfoDto, Vec<Uuid>)> = {
             let reg = self.lock();
             reg.groups
@@ -2401,14 +3426,14 @@ impl SyncPlayManager for FerrofinSyncPlayManager {
             .collect())
     }
 
-    async fn get_group(
+    async fn get_group_inner(
         &self,
         session: &SyncPlaySession,
         group_id: Uuid,
+        now: DateTime<Utc>,
     ) -> Result<GroupInfoDto, ServiceError> {
         // As in `JoinGroup`, the user lookup comes first.
         require_user(session.user_id)?;
-        let now = Utc::now();
         let found = {
             let reg = self.lock();
             reg.groups
@@ -2426,12 +3451,12 @@ impl SyncPlayManager for FerrofinSyncPlayManager {
         }
     }
 
-    async fn handle_request(
+    async fn handle_request_inner(
         &self,
         session: &SyncPlaySession,
         request: PlaybackRequest,
+        now: DateTime<Utc>,
     ) -> Result<(), ServiceError> {
-        let now = Utc::now();
         // A request that puts new items in the queue is refused unless *every*
         // member can see them (C# `SetPlayQueue`/`AddToPlayQueue` ->
         // `AllUsersHaveAccessToQueue`, which return false and broadcast nothing).
@@ -2519,7 +3544,7 @@ impl SyncPlayManager for FerrofinSyncPlayManager {
                     }))
                     .unwrap_or_else(|_| json!({})),
                 );
-                self.bus.send(&session.session_id, env);
+                self.send(&session.session_id, env);
                 return Ok(());
             };
             let Some(group) = reg.groups.get_mut(&group_id) else {
@@ -2538,7 +3563,7 @@ impl SyncPlayManager for FerrofinSyncPlayManager {
                         m.ignore_wait = *ignore_wait;
                     }
                     // `Group.SetIgnoreGroupWait` (12.1).
-                    group.update_group_wait_deadline(false);
+                    group.update_group_wait_deadline(false, now);
                 }
                 _ => {}
             }
@@ -2557,8 +3582,110 @@ impl SyncPlayManager for FerrofinSyncPlayManager {
         Ok(())
     }
 
-    async fn is_user_active(&self, user_id: Uuid) -> Result<bool, ServiceError> {
+    // Kept in the trait's shape so the cluster wrapper reads the same with and
+    // without rows.
+    #[allow(clippy::unnecessary_wraps)]
+    fn is_user_active_inner(&self, user_id: Uuid) -> Result<bool, ServiceError> {
         Ok(self.lock().active_users.get(&user_id).copied().unwrap_or(0) > 0)
+    }
+}
+
+#[async_trait]
+impl SyncPlayManager for FerrofinSyncPlayManager {
+    async fn new_group(
+        &self,
+        session: &SyncPlaySession,
+        group_name: &str,
+        now_playing: Option<&SyncPlayNowPlaying>,
+    ) -> Result<GroupInfoDto, ServiceError> {
+        if self.cluster.is_none() {
+            return self
+                .new_group_inner(session, group_name, now_playing, Utc::now())
+                .await;
+        }
+        let (transaction, guard, now) = self.begin_cluster().await?;
+        let out = self
+            .new_group_inner(session, group_name, now_playing, now)
+            .await;
+        let info = self.finish_cluster(transaction, guard, out).await?;
+        let _ = self.poll_cluster_bus().await;
+        Ok(info)
+    }
+
+    async fn join_group(
+        &self,
+        session: &SyncPlaySession,
+        group_id: Uuid,
+    ) -> Result<(), ServiceError> {
+        if self.cluster.is_none() {
+            return self.join_group_inner(session, group_id, Utc::now()).await;
+        }
+        let (transaction, guard, now) = self.begin_cluster().await?;
+        let out = self.join_group_inner(session, group_id, now).await;
+        self.finish_cluster(transaction, guard, out).await?;
+        let _ = self.poll_cluster_bus().await;
+        Ok(())
+    }
+
+    async fn leave_group(&self, session: &SyncPlaySession) -> Result<(), ServiceError> {
+        if self.cluster.is_none() {
+            return self.leave_group_inner(session, Utc::now());
+        }
+        let (transaction, guard, now) = self.begin_cluster().await?;
+        let out = self.leave_group_inner(session, now);
+        self.finish_cluster(transaction, guard, out).await
+    }
+
+    async fn list_groups(
+        &self,
+        session: &SyncPlaySession,
+    ) -> Result<Vec<GroupInfoDto>, ServiceError> {
+        if self.cluster.is_none() {
+            return self.list_groups_inner(session, Utc::now()).await;
+        }
+        let (guard, now) = self.begin_cluster_read().await?;
+        let out = self.list_groups_inner(session, now).await;
+        drop(guard);
+        out
+    }
+
+    async fn get_group(
+        &self,
+        session: &SyncPlaySession,
+        group_id: Uuid,
+    ) -> Result<GroupInfoDto, ServiceError> {
+        if self.cluster.is_none() {
+            return self.get_group_inner(session, group_id, Utc::now()).await;
+        }
+        let (guard, now) = self.begin_cluster_read().await?;
+        let out = self.get_group_inner(session, group_id, now).await;
+        drop(guard);
+        out
+    }
+
+    async fn handle_request(
+        &self,
+        session: &SyncPlaySession,
+        request: PlaybackRequest,
+    ) -> Result<(), ServiceError> {
+        if self.cluster.is_none() {
+            return self
+                .handle_request_inner(session, request, Utc::now())
+                .await;
+        }
+        let (transaction, guard, now) = self.begin_cluster().await?;
+        let out = self.handle_request_inner(session, request, now).await;
+        self.finish_cluster(transaction, guard, out).await
+    }
+
+    async fn is_user_active(&self, user_id: Uuid) -> Result<bool, ServiceError> {
+        if self.cluster.is_none() {
+            return self.is_user_active_inner(user_id);
+        }
+        let (guard, _now) = self.begin_cluster_read().await?;
+        let out = self.is_user_active_inner(user_id);
+        drop(guard);
+        out
     }
 }
 
@@ -2592,7 +3719,7 @@ fn leave_locked_with_notices(
     // a participant — so the targets it broadcasts to include it.
     let outbound = group.session_leaving(&session.session_id, now);
     let targets = member_targets(group);
-    group.remove_member(&session.session_id);
+    group.remove_member(&session.session_id, now);
     let left_env = render_update(GroupUpdate::GroupLeft(GroupLeftUpdate {
         group_id,
         data: group_id.to_string(),
@@ -2627,6 +3754,7 @@ fn decrement_user(reg: &mut Registry, user_id: Uuid) {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex as StdMutex;
+    use std::time::Instant;
 
     use super::*;
 
@@ -3648,7 +4776,7 @@ mod tests {
     fn playing_pair(now: DateTime<Utc>) -> (Group, Uuid, Uuid) {
         let mut g = Group::new(Uuid::new_v4(), "g".into(), now);
         for (id, name) in [("s1", "first"), ("s2", "second")] {
-            g.add_member(&session(id, name));
+            g.add_member(&session(id, name), Utc::now());
         }
         let items = [Uuid::new_v4(), Uuid::new_v4()];
         for item in items {
@@ -3812,8 +4940,8 @@ mod tests {
         g.position_ticks = minutes(30);
         g.state = GroupStateType::Waiting;
         g.resume_playing = true;
-        g.set_buffering("s1", true);
-        g.set_buffering("s2", true);
+        g.set_buffering("s1", true, Utc::now());
+        g.set_buffering("s2", true, Utc::now());
 
         let out = g.handle("s1", &ready_now(pli, position_ticks, is_playing, now), now);
 
@@ -6133,7 +7261,8 @@ mod tests {
 
     /// Pumps the sweep once the group's wait has run out.
     fn after_the_wait(m: &FerrofinSyncPlayManager) {
-        m.sweep_group_waits_at(Instant::now() + TEST_GROUP_WAIT + StdDuration::from_millis(1));
+        let past = TEST_GROUP_WAIT + StdDuration::from_millis(1);
+        m.sweep_group_waits_at(Utc::now() + Duration::from_std(past).unwrap_or_default());
     }
 
     async fn state_of(
@@ -6154,8 +7283,8 @@ mod tests {
         }
 
         /// One sweep as of `now`, delivered as the sweep task delivers it.
-        fn sweep_group_waits_at(&self, now: Instant) {
-            if let Some(deliveries) = sweep_group_waits(&self.registry, now, Utc::now()) {
+        fn sweep_group_waits_at(&self, now: DateTime<Utc>) {
+            if let Some(deliveries) = sweep_group_waits(&self.registry, now) {
                 for (targets, from, outbound) in deliveries {
                     self.deliver(&targets, &from, &outbound);
                 }
@@ -6179,7 +7308,7 @@ mod tests {
 
         // A session joins while the group is playing: it pauses and waits.
         let joiner = session("s3", "joiner");
-        let before_the_join = Instant::now();
+        let before_the_join = Utc::now();
         m.join_group(&joiner, info.group_id).await.unwrap();
         assert_eq!(
             state_of(&m, &a, info.group_id).await,
@@ -6426,5 +7555,217 @@ mod tests {
             state_of(&m, &a, info.group_id).await,
             GroupStateType::Playing
         );
+    }
+
+    // ── HA-03: a SyncPlay group across pods ───────────────────────────────
+
+    mod postgres {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use ferrofin_db::cluster_sessions::{self, SessionRecord};
+        use ferrofin_db::cluster_syncplay;
+        use ferrofin_db::test_support::postgres::TestServer;
+        use ferrofin_traits::stubs::{
+            PlaybackRequest, SyncPlayManager, SyncPlayNowPlaying, SyncPlaySession,
+        };
+        use uuid::Uuid;
+
+        use super::super::super::FerrofinSyncPlayManager;
+        use super::RecordingBus;
+
+        fn session_record(id: &str) -> SessionRecord {
+            SessionRecord {
+                id: id.to_owned(),
+                session_key: id.to_owned(),
+                user_id: None,
+                user_name: None,
+                client: Some("Web".to_owned()),
+                device_id: id.to_owned(),
+                device_name: None,
+                application_version: None,
+                remote_end_point: None,
+                server_id: None,
+                owner_instance_id: None,
+                owner_expires_at_ms: 0,
+                socket_count: 0,
+                capabilities: "{}".to_owned(),
+                play_state: "{}".to_owned(),
+                now_playing_item_id: None,
+                now_playing_item: None,
+                now_viewing_item: None,
+                playlist_item_id: None,
+                now_playing_queue: "[]".to_owned(),
+                transcoding_info: None,
+                additional_users: "[]".to_owned(),
+                user_primary_image_tag: None,
+                has_custom_device_name: 0,
+                is_playing: 0,
+                last_activity_at_ms: 1_000,
+                last_playback_check_in_at_ms: 0,
+                last_playback_check_in_position_ticks: None,
+                last_paused_at_ms: None,
+                heartbeat_at_ms: 1_000,
+                expires_at_ms: 9_999_999_999_999,
+                row_version: 0,
+            }
+        }
+
+        /// `HA-03`: a group lives in rows, a command from one pod reaches a
+        /// member on another, it survives a pod's death, and the sweep under
+        /// the `sweep:syncplay` lease clears a member whose session expired.
+        #[allow(clippy::too_many_lines)] // join, command, death, expire, sweep
+        #[tokio::test]
+        async fn ha_03_syncplay_group_crosses_pods_and_survives_pod_death() {
+            let Some(server) = TestServer::from_env() else {
+                return;
+            };
+            let test = server.migrated().await;
+            let db_a = test.open().await;
+            let db_b = test.open().await;
+
+            // The two member sessions exist as live session rows: that is what
+            // says a member is still around after its pod dies.
+            for id in ["ha-s1", "ha-s2"] {
+                let mut transaction = db_a.begin_row_write().await.expect("begin");
+                cluster_sessions::upsert(&mut transaction, &session_record(id))
+                    .await
+                    .expect("session row");
+                transaction.commit().await.expect("commit");
+            }
+
+            // Pod A creates a group with s1.
+            let bus_a = Arc::new(RecordingBus::default());
+            let pod_a = FerrofinSyncPlayManager::new(bus_a.clone())
+                .with_group_wait(Duration::from_secs(30), Some(Duration::from_secs(3600)))
+                .with_cluster(db_a.clone());
+            let a = SyncPlaySession {
+                session_id: "ha-s1".to_owned(),
+                user_id: Uuid::new_v4(),
+                user_name: Some("alice".to_owned()),
+            };
+            let info = pod_a
+                .new_group(
+                    &a,
+                    "ha",
+                    Some(&SyncPlayNowPlaying {
+                        item_id: Uuid::new_v4(),
+                        position_ticks: Some(0),
+                        is_paused: false,
+                        queue: Vec::new(),
+                    }),
+                )
+                .await
+                .expect("pod A creates the group");
+
+            // Pod B joins from its own pool, then waits for a command sent on
+            // pod A.
+            let bus_b = Arc::new(RecordingBus::default());
+            let pod_b = FerrofinSyncPlayManager::new(bus_b.clone())
+                .with_group_wait(Duration::from_secs(30), Some(Duration::from_secs(3600)))
+                .with_cluster(db_b.clone());
+            let b = SyncPlaySession {
+                session_id: "ha-s2".to_owned(),
+                user_id: Uuid::new_v4(),
+                user_name: Some("bob".to_owned()),
+            };
+            pod_b
+                .join_group(&b, info.group_id)
+                .await
+                .expect("pod B joins");
+            bus_b.sent.lock().unwrap().clear();
+
+            {
+                let mut connection = db_a.pool().acquire().await.expect("acquire");
+                let members = cluster_syncplay::members(&mut connection)
+                    .await
+                    .expect("members");
+                assert_eq!(members.len(), 2, "both pods' members are rows");
+                assert_eq!(
+                    cluster_syncplay::group_count(&mut connection)
+                        .await
+                        .expect("count"),
+                    1
+                );
+            }
+
+            pod_a
+                .handle_request(&a, PlaybackRequest::Pause)
+                .await
+                .expect("pause");
+
+            // Pod B's manager-lifetime consumer delivers the command with no
+            // manual poll and no group-wait sweep driving it.
+            let delivered = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let sent = bus_b.sent.lock().unwrap().clone();
+                    if sent.iter().any(|(session, _)| session == "ha-s2") {
+                        break sent;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("pod B's member received the command");
+            assert!(delivered.iter().any(|(session, _)| session == "ha-s2"));
+
+            // Pod B dies: its pool and manager are gone, its session row is
+            // still live, and the group is still readable on A.
+            drop(pod_b);
+            db_b.close().await;
+            let still = pod_a
+                .get_group(&a, info.group_id)
+                .await
+                .expect("the group survives the pod");
+            assert_eq!(still.group_id, info.group_id);
+
+            // Pod A leaves; only the dead pod's member is left.
+            pod_a.leave_group(&a).await.expect("leave");
+            {
+                let mut connection = db_a.pool().acquire().await.expect("acquire");
+                let members = cluster_syncplay::members(&mut connection)
+                    .await
+                    .expect("members");
+                assert_eq!(members.len(), 1);
+                assert_eq!(members[0].session_id, "ha-s2");
+            }
+
+            // Its session expires (injected, never slept); the sweep under the
+            // lease removes the dead pod's member and the empty group.
+            let mut transaction = db_a.begin_row_write().await.expect("begin");
+            let mut expired = cluster_sessions::by_id(&mut transaction, "ha-s2")
+                .await
+                .expect("by id")
+                .expect("row");
+            expired.expires_at_ms = 0;
+            let version = expired.row_version;
+            cluster_sessions::update(&mut transaction, &expired, version)
+                .await
+                .expect("expire")
+                .expect("version matched");
+            transaction.commit().await.expect("commit");
+
+            assert!(!pod_a.sweep_cluster_once().await.expect("sweep"));
+            let mut connection = db_a.pool().acquire().await.expect("acquire");
+            assert!(
+                cluster_syncplay::members(&mut connection)
+                    .await
+                    .expect("members")
+                    .is_empty(),
+                "the sweep removed the dead pod's member"
+            );
+            assert!(
+                cluster_syncplay::groups(&mut connection)
+                    .await
+                    .expect("groups")
+                    .is_empty(),
+                "the sweep removed the empty group"
+            );
+            drop(connection);
+            assert!(
+                pod_a.lock().groups.is_empty(),
+                "the sweep cleared the local registry too"
+            );
+        }
     }
 }

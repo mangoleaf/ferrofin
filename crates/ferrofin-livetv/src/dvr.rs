@@ -313,8 +313,33 @@ pub async fn record_direct(
     duration: Duration,
     cancel: &AtomicBool,
 ) -> Result<(), ServiceError> {
+    record_direct_with(tuner, input, target, duration, cancel, false).await
+}
+
+/// [`record_direct`], appending at the file's current length when `append` is
+/// true (a takeover of another pod's partial recording).
+///
+/// # Errors
+///
+/// As [`record_direct`].
+pub async fn record_direct_with(
+    tuner: &dyn TunerStreamSource,
+    input: &RecordingInput,
+    target: &Path,
+    duration: Duration,
+    cancel: &AtomicBool,
+    append: bool,
+) -> Result<(), ServiceError> {
     create_target_dir(target).await?;
-    let mut output = tokio::fs::File::create(target)
+    let mut options = tokio::fs::OpenOptions::new();
+    options.create(true).write(true);
+    if append {
+        options.append(true);
+    } else {
+        options.truncate(true);
+    }
+    let mut output = options
+        .open(target)
         .await
         .map_err(|e| LiveTvError::io(format!("create {}", target.display()), e))?;
     let deadline = tokio::time::Instant::now() + duration;
@@ -529,6 +554,51 @@ pub fn encoded_recorder_args(source: &MediaSourceInfo, input: &str, target: &Pat
 ///
 /// Fails when ffmpeg cannot be spawned or exits without producing anything.
 pub async fn record_encoded(
+    ffmpeg_path: &str,
+    source: &MediaSourceInfo,
+    input: &RecordingInput,
+    target: &Path,
+    duration: Duration,
+    cancel: &AtomicBool,
+) -> Result<(), ServiceError> {
+    record_encoded_with(ffmpeg_path, source, input, target, duration, cancel, false).await
+}
+
+/// [`record_encoded`], appending the new segment to `target` when `append` is
+/// true: ffmpeg writes a fresh temporary file which is appended byte for byte
+/// to the existing recording before it is removed.
+///
+/// # Errors
+///
+/// As [`record_encoded`].
+pub async fn record_encoded_with(
+    ffmpeg_path: &str,
+    source: &MediaSourceInfo,
+    input: &RecordingInput,
+    target: &Path,
+    duration: Duration,
+    cancel: &AtomicBool,
+    append: bool,
+) -> Result<(), ServiceError> {
+    if append {
+        let temp = target.with_extension("takeover.ts");
+        let result = record_encoded_impl(ffmpeg_path, source, input, &temp, duration, cancel).await;
+        if let Ok(mut incoming) = tokio::fs::File::open(&temp).await
+            && let Ok(mut existing) = tokio::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(target)
+                .await
+        {
+            let _ = tokio::io::copy(&mut incoming, &mut existing).await;
+        }
+        let _ = tokio::fs::remove_file(&temp).await;
+        return result;
+    }
+    record_encoded_impl(ffmpeg_path, source, input, target, duration, cancel).await
+}
+
+async fn record_encoded_impl(
     ffmpeg_path: &str,
     source: &MediaSourceInfo,
     input: &RecordingInput,

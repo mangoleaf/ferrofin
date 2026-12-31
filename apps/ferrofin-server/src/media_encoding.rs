@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use ferrofin_core::FerrofinServerApplicationPaths;
+use ferrofin_db::Database;
 use ferrofin_hls::{DynamicHlsPlaylistGenerator, EncodingOptionsProvider, HlsStreamManagerImpl};
 use ferrofin_mediaencoding::attachments::{AttachmentIo, MediaSourceResolver};
 use ferrofin_mediaencoding::encoder::media_encoder::InputAnalysis;
@@ -44,7 +45,7 @@ use ferrofin_traits::media_encoding::{
     AttachmentExtractor, HlsStreamManager, MediaEncoder, MediaInfoRequest,
 };
 use ferrofin_traits::persistence::KeyframeRepository;
-use ferrofin_traits::system::PathManager;
+use ferrofin_traits::system::{PathManager, ServerApplicationPaths as _};
 use ferrofin_util::http_client::HTTP_CLIENT_DEFAULT_TIMEOUT;
 use ferrofin_util::source_url::{is_remote_url, redact_url, redact_urls_in};
 use uuid::Uuid;
@@ -83,6 +84,9 @@ pub struct MediaEncodingExtras {
     /// The VAAPI device probe the trickplay extractor shares, so a render node
     /// is probed once. Without it the planner builds its own.
     pub vaapi_prober: Option<Arc<crate::vaapi_probe::VaapiProber>>,
+    /// The database whose `FerrofinTranscodeJobs` rows track transcode
+    /// ownership on PostgreSQL; `None` on SQLite.
+    pub cluster_db: Option<Database>,
 }
 
 /// The playlist generator's encoding options: the live configuration, as
@@ -280,6 +284,58 @@ fn spawn_pause_key_probe(
     ));
 }
 
+/// Spawns the periodic fence-aware transcode sweep on PostgreSQL, threading
+/// the configured segment retention into the sweep (design 8.5).
+fn spawn_transcode_sweep(
+    handle: &tokio::runtime::Handle,
+    db: Database,
+    root: std::path::PathBuf,
+    config: Arc<dyn ServerConfigurationManager>,
+) {
+    handle.spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let retention = sweep_retention(&config).await;
+            match ferrofin_core::ha_transcodes::sweep_transcodes_with_retention(
+                &db, &root, retention,
+            )
+            .await
+            {
+                Ok(Some(swept)) => tracing::debug!(
+                    generations_pruned = swept.generations_pruned,
+                    segments_pruned = swept.segments_pruned,
+                    outputs_reaped = swept.outputs_reaped,
+                    rows_deleted = swept.rows_deleted,
+                    temp_files_removed = swept.temp_files_removed,
+                    "swept expired transcode generations"
+                ),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "transcode generation sweep failed; nothing deleted");
+                }
+            }
+        }
+    });
+}
+
+/// The configured client segment window plus a margin, and terminal retention
+/// at least 24 h or the segment window when longer.
+async fn sweep_retention(
+    config: &Arc<dyn ServerConfigurationManager>,
+) -> ferrofin_core::ha_transcodes::SweepRetention {
+    let options = config.get_encoding_options().await.unwrap_or_default();
+    let keep_ms = i64::from(options.segment_keep_seconds.max(20)) * 1000
+        + ferrofin_core::ha_transcodes::SEGMENT_RETENTION_MARGIN_MS;
+    ferrofin_core::ha_transcodes::SweepRetention {
+        terminal_ms: ferrofin_core::ha_transcodes::GENERATION_RETENTION_MS.max(keep_ms),
+        segment_ms: keep_ms,
+        deletion_enabled: options.enable_segment_deletion,
+    }
+}
+
 /// Builds the concrete media-encoding pair injected via
 /// [`AppState::with_media_encoding`](ferrofin_api::AppState::with_media_encoding).
 ///
@@ -305,6 +361,7 @@ fn spawn_pause_key_probe(
 /// `aac_at`/`libfdk_aac` over native `aac`, and the hardware lists and version
 /// gates drive the whole hardware-acceleration matrix.
 #[must_use]
+#[allow(clippy::too_many_lines)] // one ordered composition root wiring
 pub fn build_media_encoding(
     media_sources: Arc<dyn MediaSourceManager>,
     encoder: Arc<dyn MediaEncoder>,
@@ -386,15 +443,36 @@ pub fn build_media_encoding(
     };
     // `TranscodeManager`'s constructor clears the transcode cache before any
     // job can start (`DeleteEncodedMediaCache`, `TranscodeManager.cs:94`).
-    let cleared = ferrofin_core::scheduled_tasks::maintenance::delete_encoded_media_cache(&*paths);
-    if cleared > 0 {
-        tracing::info!(deleted = cleared, "cleared the transcode cache");
+    // That is the single-process behaviour only: on shared PostgreSQL / cluster
+    // ownership the transcode root is an RWX volume another pod's live
+    // generation may be writing to. Its cleanup is the DB-fenced, lease-held
+    // sweep (`ha_transcodes`), which prunes only owned/sealed/terminal/tmp/
+    // orphan entries.
+    let sweep_config = Arc::clone(&config);
+    let mut manager = TranscodeManagerImpl::new(reporter)
+        .with_encoding_configuration(config)
+        .with_transcode_limits(extras.transcode_limits);
+    let sweep_db = extras.cluster_db.clone();
+    if extras.cluster_db.is_some() {
+        tracing::info!(
+            "shared transcode volume: keeping existing generations; the fenced sweep prunes them"
+        );
+    } else {
+        let cleared =
+            ferrofin_core::scheduled_tasks::maintenance::delete_encoded_media_cache(&*paths);
+        if cleared > 0 {
+            tracing::info!(deleted = cleared, "cleared the transcode cache");
+        }
     }
-    let manager = Arc::new(
-        TranscodeManagerImpl::new(reporter)
-            .with_encoding_configuration(config)
-            .with_transcode_limits(extras.transcode_limits),
-    );
+    if let Some(db) = extras.cluster_db {
+        manager = manager.with_transcode_ownership(Arc::new(
+            ferrofin_mediaencoding::transcoding::ownership::TranscodeOwnership::new(
+                db,
+                ferrofin_core::ha_leases::instance_id(),
+            ),
+        ));
+    }
+    let manager = Arc::new(manager);
     // The idle reaper kills any transcode whose consumers vanished without a
     // stop report (a disconnected cast receiver, a killed browser tab): no
     // active segment request and no session ping within the job's ping timeout
@@ -409,7 +487,12 @@ pub fn build_media_encoding(
             Arc::downgrade(&manager),
             std::time::Duration::from_secs(IDLE_REAPER_SWEEP_SECS),
         ));
+        if let Some(db) = sweep_db {
+            let root = std::path::PathBuf::from(paths.transcode_path());
+            spawn_transcode_sweep(&handle, db, root, sweep_config);
+        }
     }
+    let has_transcode_ownership = manager.has_transcode_ownership();
     // A request naming a running job's play session reads that job's source.
     let jobs: Arc<dyn ferrofin_traits::media_encoding::TranscodeManager> = manager.clone();
     let mut hls_impl = HlsStreamManagerImpl::new(
@@ -425,7 +508,13 @@ pub fn build_media_encoding(
     if let Some(trickplay) = extras.trickplay {
         hls_impl = hls_impl.with_trickplay(trickplay);
     }
-    let hls: Arc<dyn HlsStreamManager> = Arc::new(hls_impl);
+    let hls_impl = Arc::new(hls_impl);
+    if has_transcode_ownership && let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(HlsStreamManagerImpl::run_assignment_worker(Arc::downgrade(
+            &hls_impl,
+        )));
+    }
+    let hls: Arc<dyn HlsStreamManager> = hls_impl;
 
     (hls, attachments, subtitles)
 }
@@ -1395,6 +1484,7 @@ mod tests {
                 transcode_limits: TranscodeLimits::default(),
                 input_analysis: InputAnalysis::default(),
                 vaapi_prober: None,
+                cluster_db: None,
             },
         );
     }
@@ -1443,11 +1533,112 @@ mod tests {
                 transcode_limits: TranscodeLimits::default(),
                 input_analysis: InputAnalysis::default(),
                 vaapi_prober: None,
+                cluster_db: None,
             },
         );
         assert!(!job.join("0123abcd0.mp4").exists());
         assert!(!tmp.path().join("cache/transcodes/0123abcd.m3u8").exists());
         assert!(job.is_dir(), "directories stay");
+    }
+
+    /// On shared PostgreSQL/cluster ownership a second server's boot must not
+    /// clear the shared transcode root: another pod's active generation
+    /// (playlist + segments) stays where its ownership row points, and only
+    /// the lease-held fenced sweep may prune it.
+    #[tokio::test]
+    async fn build_media_encoding_with_cluster_ownership_keeps_another_pods_generation() {
+        use ferrofin_mediaencoding::transcoding::ownership::{
+            ClaimOutcome, TranscodeOwnership, job_for_output,
+        };
+
+        let db = ferrofin_db::test_support::test_db().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (config, paths) = config_and_paths_in(tmp.path());
+        let output_path = std::path::PathBuf::from(paths.transcode_path()).join("shared-out.m3u8");
+        let job = job_for_output(
+            &output_path,
+            Some("sess-1"),
+            Some("dev-1"),
+            Some("user-1"),
+            None,
+        )
+        .expect("job");
+        let ownership = TranscodeOwnership::new(db.clone(), "pod-a");
+        let owned = match ownership.claim(&job).await.expect("claim by pod A") {
+            ClaimOutcome::Acquired(owned) => owned,
+            other => panic!("pod A should acquire the fresh row: {other:?}"),
+        };
+        let generation = owned.generation();
+        let staging = std::path::PathBuf::from(&generation.staging_dir);
+        std::fs::create_dir_all(&staging).unwrap();
+        let playlist = std::path::PathBuf::from(&generation.playlist_path);
+        let segment = staging.join("shared-out0.ts");
+        std::fs::write(&playlist, b"#EXTM3U\n#EXT-X-TARGETDURATION:6\n").unwrap();
+        std::fs::write(&segment, b"segment-bytes").unwrap();
+        let init = staging.join("shared-out-1.ts");
+        std::fs::write(&init, b"init-bytes").unwrap();
+        // A foreign root-level temp file is also left untouched: boot has no
+        // ownership over it, and the sweep only prunes inside known output
+        // generation directories, never unknown files at the shared root.
+        let root_tmp = std::path::PathBuf::from(paths.transcode_path()).join("other-pod.tmp");
+        std::fs::write(&root_tmp, b"x").unwrap();
+
+        // Boot a second server (pod B) against the same shared transcode root
+        // and the cluster database: it must leave pod A's generation intact.
+        let ffmpeg = FfmpegPaths {
+            encoder_app_path_display: None,
+            ffmpeg: "ffmpeg".into(),
+            ffprobe: "ffprobe".into(),
+            capabilities: ferrofin_mediaencoding::FfmpegCapabilities::default(),
+            chromaprint_muxer: false,
+        };
+        let _ = build_media_encoding(
+            Arc::new(FakeSources {
+                sources: Vec::new(),
+                ..FakeSources::default()
+            }),
+            Arc::new(RecordingEncoder),
+            config,
+            paths,
+            Arc::new(FakePathManager {
+                root: tmp.path().join("att").to_string_lossy().into_owned(),
+            }),
+            &ffmpeg,
+            MediaEncodingExtras {
+                library: None,
+                virtual_folders: None,
+                trickplay: None,
+                sessions: None,
+                keyframes: None,
+                transcode_limits: TranscodeLimits::default(),
+                input_analysis: InputAnalysis::default(),
+                vaapi_prober: None,
+                cluster_db: Some(db.clone()),
+            },
+        );
+        assert!(playlist.is_file(), "pod A's live playlist is untouched");
+        assert_eq!(
+            std::fs::read(&segment).unwrap(),
+            b"segment-bytes",
+            "pod A's live segments are untouched"
+        );
+        assert_eq!(std::fs::read(&init).unwrap(), b"init-bytes");
+        assert!(
+            root_tmp.is_file(),
+            "a foreign root-level file is left untouched by boot"
+        );
+
+        // The ownership row still names pod A's generation and fence.
+        let current = ownership
+            .current("shared-out")
+            .await
+            .unwrap()
+            .expect("row still present");
+        assert_eq!(current.fence, generation.fence);
+        assert_eq!(current.staging_dir, generation.staging_dir);
+        assert_eq!(current.playlist_path, generation.playlist_path);
+        assert_eq!(current.owner_instance_id.as_deref(), Some("pod-a"));
+        owned.finish_and_release("finished", None).await;
     }
 
     /// Records what job teardown asked the session layer to release.
@@ -1769,6 +1960,7 @@ mod tests {
                 transcode_limits: TranscodeLimits::default(),
                 input_analysis: InputAnalysis::default(),
                 vaapi_prober: None,
+                cluster_db: None,
             },
         );
 

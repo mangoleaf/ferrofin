@@ -22,7 +22,7 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-ferrofin-db.workspace = true
+ferrofin-db = { workspace = true, features = ["test-util"] }
 rstest.workspace = true
 tempfile.workspace = true
 # Paused time: the partial-file deletion's waits and retries without real waits.

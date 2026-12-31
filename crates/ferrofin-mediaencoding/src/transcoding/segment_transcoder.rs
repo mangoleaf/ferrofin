@@ -91,6 +91,12 @@ pub trait TranscodeChild: Send + Sync {
     ///
     /// Returns an error string if the process cannot be signalled.
     async fn kill(&self) -> Result<(), String>;
+
+    /// The OS process id, when this child is a real process (diagnostics and
+    /// the DT-07 `ProcessId` fence marker).
+    fn process_id(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// Compile-time assertion that [`TranscodeChild`] is object-safe.
@@ -137,6 +143,8 @@ pub struct FakeScript {
     /// Files to write when a still-running child is killed: what ffmpeg's
     /// graceful `q` exit finalises, cut short.
     pub kill_files: Vec<String>,
+    /// The synthetic OS process id this fake child reports, if any.
+    pub process_id: Option<u32>,
 }
 
 /// A [`SegmentTranscoder`] that writes fake segment files instead of spawning
@@ -195,6 +203,7 @@ impl SegmentTranscoder for FakeSegmentTranscoder {
             self.script.exit_code,
             self.script.exits_immediately,
             self.script.write_after_polls,
+            self.script.process_id,
         );
         Ok(Box::new(child))
     }
@@ -212,6 +221,7 @@ pub struct FakeTranscodeChild {
     exit_code: i32,
     exited: Arc<AtomicBool>,
     polls_remaining: Arc<AtomicUsize>,
+    process_id: Option<u32>,
 }
 
 impl FakeTranscodeChild {
@@ -221,6 +231,7 @@ impl FakeTranscodeChild {
         exit_code: i32,
         exits_immediately: bool,
         write_after_polls: usize,
+        process_id: Option<u32>,
     ) -> Self {
         Self {
             fake,
@@ -228,6 +239,7 @@ impl FakeTranscodeChild {
             exit_code,
             exited: Arc::new(AtomicBool::new(exits_immediately)),
             polls_remaining: Arc::new(AtomicUsize::new(write_after_polls)),
+            process_id,
         }
     }
 
@@ -266,6 +278,10 @@ impl TranscodeChild for FakeTranscodeChild {
     async fn wait(&self) -> i32 {
         self.finish();
         self.exit_code
+    }
+
+    fn process_id(&self) -> Option<u32> {
+        self.process_id
     }
 
     async fn kill(&self) -> Result<(), String> {

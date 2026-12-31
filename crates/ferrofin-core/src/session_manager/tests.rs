@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use ferrofin_db::Database;
+use ferrofin_db::cluster_sessions;
 use ferrofin_db::entities::base_items::BaseItemEntity;
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_db::enums::PermissionKind;
@@ -509,8 +510,11 @@ async fn attaching_an_attached_or_primary_user_never_reads_the_user() {
     mgr.add_additional_user(&session_id, guest_id)
         .await
         .unwrap();
-    // Every read fails from here on, as a database error would.
-    db.pool().close().await;
+    // On SQLite every read fails from here on, as the single-process cache
+    // answers; on PostgreSQL the session rows stay the truth and fail closed.
+    if ferrofin_db::test_support::is_sqlite(&db) {
+        db.pool().close().await;
+    }
     mgr.add_additional_user(&session_id, guest_id)
         .await
         .unwrap();
@@ -857,6 +861,49 @@ async fn refused_logins_log_their_reason() {
         })
         .collect();
     assert!(missing.is_empty(), "no line for {missing:?} in: {log}");
+}
+
+#[tokio::test]
+async fn a_draining_session_manager_refuses_new_logins_and_keeps_the_existing_session() {
+    let db = test_db().await;
+    let mgr = manager(&db);
+    let user_id = Uuid::new_v4();
+    let user = seed_named_user(&db, user_id, "draining").await;
+    for permission in [
+        PermissionKind::EnableAllDevices,
+        PermissionKind::EnableRemoteAccess,
+    ] {
+        set_permission(&db, &user.id, permission, true)
+            .await
+            .unwrap();
+    }
+    let request = |device: &str| AuthenticationRequest {
+        username: Some("draining".to_owned()),
+        password: Some(Secret::new("")),
+        app: Some("Web".to_owned()),
+        app_version: Some("1.0".to_owned()),
+        device_id: Some(device.to_owned()),
+        device_name: Some("Firefox".to_owned()),
+        remote_endpoint: Some("127.0.0.1".to_owned()),
+        ..AuthenticationRequest::default()
+    };
+
+    let existing = mgr
+        .authenticate_new_session(&request("dev-1"))
+        .await
+        .unwrap();
+    mgr.begin_draining();
+    let refused = mgr.authenticate_new_session(&request("dev-2")).await;
+    assert!(
+        matches!(refused, Err(ServiceError::Busy { .. })),
+        "a new session is refused during the drain: {refused:?}"
+    );
+    // The session admitted before the drain keeps its token.
+    let continued = mgr
+        .get_session_by_authentication_token(existing.access_token.expose(), "dev-1", "127.0.0.1")
+        .await
+        .expect("the existing session continues");
+    assert_eq!(continued.user_id, user_id);
 }
 
 #[tokio::test]
@@ -1337,11 +1384,13 @@ async fn an_admin_push_reads_only_the_uncached_policies_it_can_reach() {
             .await
             .unwrap()
     );
-    db.pool().close().await;
+    if ferrofin_db::test_support::is_sqlite(&db) {
+        db.pool().close().await;
+    }
 
     mgr.send_message_to_admin_sessions(SessionMessageType::RefreshProgress, "{}")
         .await
-        .expect("the push reads nothing from the database");
+        .expect("the push reads no uncached policies");
     assert_eq!(pushes.lock().unwrap().len(), 1);
 }
 
@@ -2730,10 +2779,18 @@ async fn a_logout_or_an_already_stopped_stream_is_not_released_on_session_end() 
     mgr.report_session_ended(logged_out.id.as_deref().expect("id"))
         .await
         .unwrap();
-    assert!(
-        sources.closed.lock().expect("closed mutex").is_empty(),
-        "a logout releases nothing"
-    );
+    if ferrofin_db::test_support::is_sqlite(&db) {
+        assert!(
+            sources.closed.lock().expect("closed mutex").is_empty(),
+            "SQLite keeps the single-process logout behaviour: releases nothing"
+        );
+    } else {
+        assert_eq!(
+            *sources.closed.lock().expect("closed mutex"),
+            vec!["live-out".to_owned()],
+            "on PostgreSQL deleting the last viewer releases its stream"
+        );
+    }
 
     let stopped = mgr
         .log_session_activity("Web", "1.0", "dev-stop", "TV", "e", Some(&user))
@@ -2762,10 +2819,15 @@ async fn a_logout_or_an_already_stopped_stream_is_not_released_on_session_end() 
     mgr.close_if_needed(stopped.id.as_deref().expect("id"))
         .await
         .unwrap();
+    let expected = if ferrofin_db::test_support::is_sqlite(&db) {
+        vec!["live-stop".to_owned()]
+    } else {
+        vec!["live-out".to_owned(), "live-stop".to_owned()]
+    };
     assert_eq!(
         *sources.closed.lock().expect("closed mutex"),
-        vec!["live-stop".to_owned()],
-        "released once, by the stop"
+        expected,
+        "each viewer's stream is released once"
     );
 }
 
@@ -4653,45 +4715,127 @@ async fn playing_session(
     (session_id, item_id, user_id)
 }
 
-/// Moves a session's last playback check-in back to `at`.
+/// `at` rounded up to the next millisecond: the rows hold millisecond
+/// instants, so an exact boundary from `Utc::now()` must not fall below it.
+fn millisecond_ceiling(at: DateTime<Utc>) -> DateTime<Utc> {
+    DateTime::from_timestamp_millis(at.timestamp_millis() + 1).unwrap_or(at)
+}
+
+/// Moves a session's last playback check-in back to `at`, directly in the
+/// stored row on PostgreSQL (bypassing the database-clock write normalization).
 async fn checked_in_at(mgr: &FerrofinSessionManager, session_id: &str, at: DateTime<Utc>) {
-    let mut sessions = mgr.sessions.lock().await;
-    let session = sessions
-        .values_mut()
-        .find(|s| s.id == session_id)
-        .expect("session");
-    session.last_playback_check_in = at;
+    let at = millisecond_ceiling(at);
+    if mgr.durable_sessions() {
+        let mut transaction = mgr.db.begin_row_write().await.expect("begin");
+        let mut record = cluster_sessions::by_id_any(&mut transaction, session_id)
+            .await
+            .expect("read")
+            .expect("session row");
+        let version = record.row_version;
+        record.last_playback_check_in_at_ms = at.timestamp_millis();
+        cluster_sessions::update(&mut transaction, &record, version)
+            .await
+            .expect("update")
+            .expect("row version");
+        transaction.commit().await.expect("commit");
+    } else {
+        let mut sessions = mgr.sessions.lock().await;
+        let session = sessions
+            .values_mut()
+            .find(|s| s.id == session_id)
+            .expect("session");
+        session.last_playback_check_in = at;
+    }
 }
 
 /// Moves a session's `LastActivityDate` back to `at`.
 async fn active_at(mgr: &FerrofinSessionManager, session_id: &str, at: DateTime<Utc>) {
-    let mut sessions = mgr.sessions.lock().await;
-    let session = sessions
-        .values_mut()
-        .find(|s| s.id == session_id)
-        .expect("session");
-    session.last_activity_date = at;
+    let at = millisecond_ceiling(at);
+    if mgr.durable_sessions() {
+        let mut transaction = mgr.db.begin_row_write().await.expect("begin");
+        let mut record = cluster_sessions::by_id_any(&mut transaction, session_id)
+            .await
+            .expect("read")
+            .expect("session row");
+        let version = record.row_version;
+        record.last_activity_at_ms = at.timestamp_millis();
+        cluster_sessions::update(&mut transaction, &record, version)
+            .await
+            .expect("update")
+            .expect("row version");
+        transaction.commit().await.expect("commit");
+    } else {
+        let mut sessions = mgr.sessions.lock().await;
+        let session = sessions
+            .values_mut()
+            .find(|s| s.id == session_id)
+            .expect("session");
+        session.last_activity_date = at;
+    }
+}
+
+/// Moves every session's `LastActivityDate` to `at`.
+async fn backdate_all_activity(mgr: &FerrofinSessionManager, at: DateTime<Utc>) {
+    let at = millisecond_ceiling(at);
+    if mgr.durable_sessions() {
+        let mut transaction = mgr.db.begin_row_write().await.expect("begin");
+        let records = cluster_sessions::live(&mut transaction)
+            .await
+            .expect("live sessions");
+        for mut record in records {
+            let version = record.row_version;
+            record.last_activity_at_ms = at.timestamp_millis();
+            cluster_sessions::update(&mut transaction, &record, version)
+                .await
+                .expect("update")
+                .expect("row version");
+        }
+        transaction.commit().await.expect("commit");
+    } else {
+        let mut sessions = mgr.sessions.lock().await;
+        for session in sessions.values_mut() {
+            session.last_activity_date = at;
+        }
+    }
 }
 
 /// When the session last did something (`LastActivityDate`).
 async fn activity_of(mgr: &FerrofinSessionManager, session_id: &str) -> DateTime<Utc> {
-    mgr.sessions
-        .lock()
-        .await
-        .values()
-        .find(|s| s.id == session_id)
-        .expect("session")
-        .last_activity_date
+    mgr.with_sessions(|sessions| {
+        sessions
+            .values()
+            .find(|s| s.id == session_id)
+            .expect("session")
+            .last_activity_date
+    })
+    .await
+    .expect("read activity")
 }
 
 /// Moves the start of a session's pause back to `at`.
 async fn paused_since(mgr: &FerrofinSessionManager, session_id: &str, at: DateTime<Utc>) {
-    let mut sessions = mgr.sessions.lock().await;
-    let session = sessions
-        .values_mut()
-        .find(|s| s.id == session_id)
-        .expect("session");
-    session.last_paused_date = Some(at);
+    let at = millisecond_ceiling(at);
+    if mgr.durable_sessions() {
+        let mut transaction = mgr.db.begin_row_write().await.expect("begin");
+        let mut record = cluster_sessions::by_id_any(&mut transaction, session_id)
+            .await
+            .expect("read")
+            .expect("session row");
+        let version = record.row_version;
+        record.last_paused_at_ms = Some(at.timestamp_millis());
+        cluster_sessions::update(&mut transaction, &record, version)
+            .await
+            .expect("update")
+            .expect("row version");
+        transaction.commit().await.expect("commit");
+    } else {
+        let mut sessions = mgr.sessions.lock().await;
+        let session = sessions
+            .values_mut()
+            .find(|s| s.id == session_id)
+            .expect("session");
+        session.last_paused_date = Some(at);
+    }
 }
 
 /// `IdlePlaybackTests.CheckForIdlePlayback_StopsAtLastClientReportedPosition`:
@@ -5291,5 +5435,6 @@ mod playback_events;
 /// A playing session's position between its client's reports.
 mod automatic_progress;
 
+mod postgres;
 /// The session DTO members that do not follow the playback state.
 mod session_dto;

@@ -1,0 +1,23 @@
+[package]
+name = "ferrofin-cluster"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Multi-replica coordination for Ferrofin on PostgreSQL: the cross-pod bus, pod presence, cache versions and per-key configuration locks."
+
+[lints]
+workspace = true
+
+[dependencies]
+ferrofin-db.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+ferrofin-db = { workspace = true, features = ["test-util"] }

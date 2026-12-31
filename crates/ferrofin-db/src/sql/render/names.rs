@@ -124,6 +124,7 @@ const FUNCTIONS: &[(&str, &str)] = &[
     // PostgreSQL has none: `stored_clean_value` reads what it made, or refuses it.
     ("ferrofin_clean_value", "ferrofin_clean_value"),
     ("ferrofin_lower_invariant", "ferrofin_lower_invariant"),
+    ("ferrofin_now_ms", "ferrofin_now_ms"),
     ("ferrofin_random", "ferrofin_random"),
     ("ferrofin_upper_invariant", "ferrofin_upper_invariant"),
     ("group_concat", "string_agg"),
@@ -144,6 +145,8 @@ const FUNCTIONS: &[(&str, &str)] = &[
     ("max", "max"),
     ("min", "min"),
     ("nullif", "nullif"),
+    ("pg_advisory_xact_lock", "pg_advisory_xact_lock"),
+    ("pg_notify", "pg_notify"),
     ("printf", "ferrofin_printf"),
     ("row_number", "row_number"),
     ("substr", "substr"),

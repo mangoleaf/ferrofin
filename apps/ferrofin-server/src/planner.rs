@@ -2920,9 +2920,91 @@ fn push_split(args: &mut Vec<String>, fragment: &str) {
 /// `MD5("{MediaPath}-{UserAgent}-{DeviceId}-{PlaySessionId}")`, so a
 /// same-session request of another shape reuses the old job's segments. No
 /// client depends on the name; keep the shape in the key.
+/// The frozen hasher behind [`output_id`] (`DT-15`): FNV-1a 64 over the hashed
+/// fields, with fixed little-endian numeric encodings. It replaces the
+/// unspecified `DefaultHasher` so two binaries in a rolling update agree on an
+/// output id; changing it requires bumping
+/// [`OUTPUT_HASH_VERSION`](ferrofin_traits::media_encoding::OUTPUT_HASH_VERSION)
+/// and re-pinning the golden values.
+struct StableOutputHasher(u64);
+
+impl StableOutputHasher {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    fn new() -> Self {
+        Self(Self::OFFSET)
+    }
+
+    fn mix(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 ^= u64::from(*byte);
+            self.0 = self.0.wrapping_mul(Self::PRIME);
+        }
+    }
+}
+
+impl std::hash::Hasher for StableOutputHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        self.mix(bytes);
+    }
+
+    fn write_u8(&mut self, value: u8) {
+        self.mix(&value.to_le_bytes());
+    }
+
+    fn write_u16(&mut self, value: u16) {
+        self.mix(&value.to_le_bytes());
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.mix(&value.to_le_bytes());
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.mix(&value.to_le_bytes());
+    }
+
+    fn write_u128(&mut self, value: u128) {
+        self.mix(&value.to_le_bytes());
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.mix(&(value as u64).to_le_bytes());
+    }
+
+    fn write_i8(&mut self, value: i8) {
+        self.mix(&value.to_le_bytes());
+    }
+
+    fn write_i16(&mut self, value: i16) {
+        self.mix(&value.to_le_bytes());
+    }
+
+    fn write_i32(&mut self, value: i32) {
+        self.mix(&value.to_le_bytes());
+    }
+
+    fn write_i64(&mut self, value: i64) {
+        self.mix(&value.to_le_bytes());
+    }
+
+    fn write_i128(&mut self, value: i128) {
+        self.mix(&value.to_le_bytes());
+    }
+
+    fn write_isize(&mut self, value: isize) {
+        self.mix(&(value as i64).to_le_bytes());
+    }
+}
+
 fn output_id(request: &HlsStreamRequest, segment_container: &str, is_audio: bool) -> String {
     use std::hash::{Hash as _, Hasher as _};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = StableOutputHasher::new();
     request.item_id.hash(&mut hasher);
     request.media_source_id.hash(&mut hasher);
     request.play_session_id.hash(&mut hasher);
@@ -8073,6 +8155,29 @@ mod tests {
         let c = output_id(&req, "mp4", false);
         assert_eq!(a, b);
         assert_ne!(a, c);
+    }
+
+    /// DT-15: the output-id hash is pinned with golden values and a version, so
+    /// two binaries in a rolling update agree on the row they rendezvous on.
+    #[test]
+    fn dt_15_output_hash_is_versioned_and_stable() {
+        assert_eq!(
+            ferrofin_traits::media_encoding::OUTPUT_HASH_VERSION,
+            1,
+            "bump only with new golden values"
+        );
+        let req = request("abc");
+        let video = output_id(&req, "ts", false);
+        let mp4 = output_id(&req, "mp4", false);
+        let audio = output_id(&req, "ts", true);
+        assert_eq!(video, "fcef1536c39087e2");
+        assert_eq!(mp4, "8a098c1ff70ed88c");
+        assert_eq!(audio, "fcef1636c3908995");
+        // The query string is not part of the key: attachments survive a
+        // different token ordering in the URL.
+        let mut reordered = req;
+        reordered.query_string = "?other=2".to_owned();
+        assert_eq!(output_id(&reordered, "ts", false), video);
     }
 
     #[test]

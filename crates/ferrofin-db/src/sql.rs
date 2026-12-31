@@ -375,6 +375,31 @@ impl Pool {
         }
     }
 
+    /// Begins a write transaction that is serialised by the row locks it takes
+    /// instead of the database-wide writer lock of [`Pool::begin_write`].
+    ///
+    /// [`Database::begin_key_write`](crate::Database::begin_key_write) uses it
+    /// on the dedicated configuration pool, and
+    /// [`Database::begin_row_write`](crate::Database::begin_row_write) on the
+    /// writer pool for row-locked session writes. On PostgreSQL it is an
+    /// explicit `READ COMMITTED` transaction serialised by the row locks the
+    /// statements take, so a writer waiting on a row lock sees the version the
+    /// other pod committed; on SQLite it is [`Pool::begin_write`], since the
+    /// single writer connection already serialises every write.
+    pub(crate) async fn begin_row_locked(&self) -> Result<Tx<'static>, Error> {
+        let _counted = request_time::count(true);
+        match self {
+            Self::Sqlite(pool) => pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map(Conn::SqliteTx)
+                .map(Tx),
+            Self::Postgres(pool) | Self::PostgresWriter(pool) => {
+                postgres::begin_row_locked(pool).await.map(Tx::on_postgres)
+            }
+        }
+    }
+
     /// How many connections it holds, idle ones included.
     #[must_use]
     pub fn size(&self) -> u32 {

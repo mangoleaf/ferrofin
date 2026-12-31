@@ -93,7 +93,6 @@ const CEILINGS: &[(&str, usize)] = &[
         11,
     ),
     ("crates/ferrofin-core/src/dto_service.rs", 10),
-    ("crates/ferrofin-core/src/library_manager.rs", 8),
     ("crates/ferrofin-core/src/library_scan.rs", 24),
     ("crates/ferrofin-core/src/linked_children_service.rs", 9),
     ("crates/ferrofin-core/src/lyric_manager.rs", 1),
@@ -112,7 +111,7 @@ const CEILINGS: &[(&str, usize)] = &[
     ("crates/ferrofin-core/src/user_entity_ext.rs", 11),
     ("crates/ferrofin-core/src/user_manager.rs", 20),
     ("crates/ferrofin-core/src/virtual_folder_manager.rs", 4),
-    ("crates/ferrofin-livetv/src/manager.rs", 7),
+    ("crates/ferrofin-livetv/src/manager.rs", 6),
 ];
 
 /// Collects every `.rs` file under `dir`, recursively.
@@ -253,6 +252,10 @@ const BOUND_LIMITS: &[(&str, usize)] = &[
     ("crates/ferrofin-core/src/similar_items_repository.rs", 1),
     // The trickplay list.
     ("crates/ferrofin-core/src/trickplay_manager.rs", 1),
+    // Quick Connect's per-IP and overall pending request caps.
+    ("crates/ferrofin-db/src/cluster_quick_connect.rs", 3),
+    // The bus read and pending read, each with and without a topic filter.
+    ("crates/ferrofin-db/src/cluster.rs", 4),
     // The planner-stability test's own statement.
     ("crates/ferrofin-db/src/sqlite_plans.rs", 1),
 ];

@@ -77,6 +77,8 @@ async fn start(
             target,
             &MediaSourceInfo::default(),
             (series, options),
+            &crate::ownership::HeldCapture::local(),
+            None,
         )
         .await
         .expect("started");

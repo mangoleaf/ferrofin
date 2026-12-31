@@ -101,7 +101,26 @@ fn condition(sql: &str) -> String {
         }
     }
     let flat: Vec<&str> = open[0].0.split_whitespace().collect();
-    flat.join(" ").replace("\" = 1", "\"")
+    let flat = flat.join(" ").replace("\" = 1", "\"");
+    // PostgreSQL renders `x IN (a, b)` as `x = ANY ARRAY[a::text, b::text]`;
+    // SQLite keeps the `IN` form. Compare them as the same predicate, keeping
+    // anything after the array's closing bracket.
+    let mut normalized = String::with_capacity(flat.len());
+    let mut rest = flat.as_str();
+    while let Some((before, after)) = rest.split_once(" = ANY ARRAY[") {
+        normalized.push_str(before);
+        normalized.push_str(" IN ");
+        if let Some((inside, tail)) = after.split_once(']') {
+            normalized.push_str(&inside.replace("::text", ""));
+            rest = tail;
+        } else {
+            normalized.push_str(&after.replace("::text", ""));
+            rest = "";
+            break;
+        }
+    }
+    normalized.push_str(rest);
+    normalized
 }
 
 async fn sqlite_schema(pool: &SqlitePool) -> Schema {
@@ -243,7 +262,14 @@ async fn postgres_schema(pool: &PgPool) -> Schema {
         let default = row.default.map(|sql| match sql.as_str() {
             "false" => "0".to_owned(),
             "true" => "1".to_owned(),
-            sql => sql.trim_end_matches("::text").to_owned(),
+            sql => {
+                let sql = sql.trim_end_matches("::text");
+                let sql = sql.strip_suffix("::integer").unwrap_or(sql);
+                sql.strip_prefix('\'')
+                    .and_then(|inner| inner.strip_suffix('\''))
+                    .filter(|inner| inner.parse::<i64>().is_ok())
+                    .map_or_else(|| sql.to_owned(), ToOwned::to_owned)
+            }
         });
         schema.entry(row.table).or_default().columns.insert(
             row.name,

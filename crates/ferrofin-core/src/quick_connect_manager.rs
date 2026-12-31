@@ -34,8 +34,9 @@ use std::net::IpAddr;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use ferrofin_common::cryptography::constant_time_eq;
+use ferrofin_db::{Database, cluster_quick_connect};
 use ferrofin_model::quick_connect::QuickConnectResult;
 use ferrofin_util::address_key::address_key;
 use uuid::Uuid;
@@ -45,6 +46,8 @@ use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::options::AuthorizationInfo;
 use ferrofin_traits::security::QuickConnect;
 use ferrofin_traits::session::{AuthenticationRequest, AuthenticationResultData, SessionManager};
+
+use crate::ha_leases::{HeldLease, OPERATION_TTL_MS};
 
 use std::sync::Arc;
 
@@ -138,6 +141,11 @@ pub struct FerrofinQuickConnect {
     pending_per_ip: usize,
     /// Unauthorized requests the server holds at once.
     pending_total: usize,
+    /// When the server runs PostgreSQL, the shared request rows (HA-04);
+    /// `None` keeps the maps as the only truth (SQLite, unit tests).
+    cluster: Option<Database>,
+    /// This process's instance id, the write lease's owner.
+    origin: String,
 }
 
 impl std::fmt::Debug for FerrofinQuickConnect {
@@ -176,7 +184,19 @@ impl FerrofinQuickConnect {
             authorized_secrets: Mutex::new(HashMap::new()),
             pending_per_ip: or_default(pending_per_ip, DEFAULT_PENDING_PER_IP),
             pending_total: or_default(pending_total, DEFAULT_PENDING_TOTAL),
+            cluster: None,
+            origin: crate::ha_leases::instance_id(),
         }
+    }
+
+    /// Shares the requests through `db`'s rows (PostgreSQL): initiate, poll,
+    /// authorize and the one-time claim all run against
+    /// `FerrofinQuickConnectRequests`, with expiry on the database clock.
+    /// Without this the maps are the only truth, as on SQLite.
+    #[must_use]
+    pub fn with_cluster(mut self, db: Database) -> Self {
+        self.cluster = Some(db);
+        self
     }
 
     /// Errors unless Quick Connect is enabled in configuration (C#
@@ -232,6 +252,350 @@ impl FerrofinQuickConnect {
             secrets.retain(|_, s| s.authorized_at >= cutoff);
         }
     }
+
+    /// The shared-row backend, when the server runs PostgreSQL.
+    fn cluster_db(&self) -> Option<&Database> {
+        self.cluster.as_ref()
+    }
+
+    /// Takes the cross-pod `quickconnect` write lease, waiting briefly for a
+    /// peer's operation to finish (the advisory lock's phase-3 stand-in is the
+    /// fenced row lease, section 4.7 of the HA design).
+    async fn acquire_write_lease(&self, db: &Database) -> Result<HeldLease, ServiceError> {
+        let Some(mut lease) = HeldLease::acquire_waiting(
+            db,
+            "quickconnect",
+            &self.origin,
+            OPERATION_TTL_MS,
+            std::time::Duration::from_secs(60),
+        )
+        .await?
+        else {
+            return Err(ServiceError::busy(
+                "the quick connect write lease is held",
+                1,
+            ));
+        };
+        lease.start_renewal();
+        Ok(lease)
+    }
+
+    /// The wire DTO of one row.
+    fn result_from_record(record: &cluster_quick_connect::RequestRecord) -> QuickConnectResult {
+        let created =
+            DateTime::from_timestamp_millis(record.created_at_ms).unwrap_or_else(Utc::now);
+        let expires =
+            DateTime::from_timestamp_millis(record.expires_at_ms).unwrap_or_else(Utc::now);
+        QuickConnectResult {
+            authenticated: record.authenticated != 0,
+            secret: record.secret.clone().into(),
+            code: record.code.clone(),
+            device_id: record.device_id.clone().unwrap_or_default(),
+            device_name: record.device_name.clone().unwrap_or_default(),
+            app_name: record.client.clone().unwrap_or_default(),
+            app_version: record.application_version.clone().unwrap_or_default(),
+            // As the in-memory path pushes DateAdded one minute out on
+            // authorization, the row's DateAdded is its expiry once authorized.
+            date_added: if record.authenticated != 0 {
+                expires
+            } else {
+                created
+            },
+        }
+    }
+
+    /// [`QuickConnect::try_connect`] against the shared rows.
+    async fn try_connect_rows(
+        &self,
+        db: &Database,
+        remote_ip: Option<String>,
+        device_id: String,
+        device: String,
+        client: String,
+        version: String,
+    ) -> Result<QuickConnectResult, ServiceError> {
+        let mut lease = self.acquire_write_lease(db).await?;
+        let outcome = self
+            .try_connect_rows_locked(
+                db, remote_ip, device_id, device, client, version, &mut lease,
+            )
+            .await;
+        lease.release().await;
+        outcome
+    }
+
+    /// [`try_connect_rows`](Self::try_connect_rows) with the `quickconnect`
+    /// write lease held; the token is checked in the writing transaction (I3).
+    #[allow(clippy::too_many_arguments)]
+    async fn try_connect_rows_locked(
+        &self,
+        db: &Database,
+        remote_ip: Option<String>,
+        device_id: String,
+        device: String,
+        client: String,
+        version: String,
+        lease: &mut HeldLease,
+    ) -> Result<QuickConnectResult, ServiceError> {
+        let mut transaction = db
+            .begin_row_write()
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        cluster_quick_connect::expire(&mut transaction)
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        let per_ip = i64::try_from(self.pending_per_ip).unwrap_or(i64::MAX);
+        let held = cluster_quick_connect::pending_for_ip(&mut transaction, remote_ip.as_deref())
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        if held >= per_ip {
+            cluster_quick_connect::drop_oldest_for_ip(
+                &mut transaction,
+                remote_ip.as_deref(),
+                held - per_ip + 1,
+            )
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        }
+        let total = i64::try_from(self.pending_total).unwrap_or(i64::MAX);
+        let held_total = cluster_quick_connect::pending_total(&mut transaction)
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        if held_total >= total {
+            cluster_quick_connect::drop_oldest(&mut transaction, held_total - total + 1)
+                .await
+                .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        }
+        let taken: std::collections::HashSet<String> =
+            cluster_quick_connect::codes(&mut transaction)
+                .await
+                .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?
+                .into_iter()
+                .collect();
+        if taken.len() >= CODE_SPACE {
+            return Err(ServiceError::backend("every quick connect code is in use"));
+        }
+        let code = loop {
+            let drawn = Self::generate_code();
+            if !taken.contains(&drawn) {
+                break drawn;
+            }
+        };
+        let secret = Self::generate_secret();
+        let record = cluster_quick_connect::RequestRecord {
+            code: code.clone(),
+            secret: secret.clone(),
+            device_id: Some(device_id.clone()),
+            device_name: Some(device.clone()),
+            client: Some(client.clone()),
+            application_version: Some(version.clone()),
+            remote_ip,
+            ..cluster_quick_connect::RequestRecord::default()
+        };
+        let created_at_ms = cluster_quick_connect::insert(
+            &mut transaction,
+            &record,
+            REQUEST_TIMEOUT_MINUTES * 60 * 1000,
+        )
+        .await
+        .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        if !lease
+            .still_owned(&mut transaction)
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?
+        {
+            let _ = transaction.rollback().await;
+            return Err(ServiceError::busy(
+                "the quick connect write lease was lost",
+                1,
+            ));
+        }
+        transaction
+            .commit()
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        Ok(QuickConnectResult {
+            authenticated: false,
+            secret: secret.into(),
+            code,
+            device_id,
+            device_name: device,
+            app_name: client,
+            app_version: version,
+            date_added: DateTime::from_timestamp_millis(created_at_ms).unwrap_or_else(Utc::now),
+        })
+    }
+
+    /// [`QuickConnect::check_request_status`] against the shared rows.
+    async fn check_request_status_rows(
+        &self,
+        db: &Database,
+        secret: &str,
+    ) -> Result<QuickConnectResult, ServiceError> {
+        let mut transaction = db
+            .begin_row_write()
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        cluster_quick_connect::expire(&mut transaction)
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        let record = cluster_quick_connect::by_secret(&mut transaction, secret)
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        transaction
+            .commit()
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        let record = record
+            .filter(|record| constant_time_eq(record.secret.as_bytes(), secret.as_bytes()))
+            .ok_or_else(|| {
+                ServiceError::not_found("unable to find request with provided secret")
+            })?;
+        Ok(Self::result_from_record(&record))
+    }
+
+    /// [`QuickConnect::authorize_request`] against the shared rows. The
+    /// authorization is one guarded statement that records both the flag and
+    /// the authorizing user, so a crash leaves a complete authorized request,
+    /// never an authenticated shell without a user.
+    async fn authorize_request_rows(
+        &self,
+        db: &Database,
+        user_id: Uuid,
+        code: &str,
+    ) -> Result<bool, ServiceError> {
+        let mut lease = self.acquire_write_lease(db).await?;
+        let outcome = self
+            .authorize_request_rows_locked(db, user_id, code, &mut lease)
+            .await;
+        lease.release().await;
+        outcome
+    }
+
+    /// [`authorize_request_rows`](Self::authorize_request_rows) with the
+    /// `quickconnect` write lease held; the token is checked in the writing
+    /// transaction (I3).
+    async fn authorize_request_rows_locked(
+        &self,
+        db: &Database,
+        user_id: Uuid,
+        code: &str,
+        lease: &mut HeldLease,
+    ) -> Result<bool, ServiceError> {
+        let mut transaction = db
+            .begin_row_write()
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        cluster_quick_connect::expire(&mut transaction)
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        let record = cluster_quick_connect::by_code(&mut transaction, code)
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        let Some(record) = record else {
+            return Err(ServiceError::not_found("unable to find request"));
+        };
+        if record.authenticated != 0 {
+            return Err(ServiceError::invalid_input("request is already authorized"));
+        }
+        let authorized =
+            cluster_quick_connect::authorize(&mut transaction, code, &user_id.to_string())
+                .await
+                .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        if !lease
+            .still_owned(&mut transaction)
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?
+        {
+            let _ = transaction.rollback().await;
+            return Err(ServiceError::busy(
+                "the quick connect write lease was lost",
+                1,
+            ));
+        }
+        transaction
+            .commit()
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        if authorized.is_none() {
+            return Err(ServiceError::invalid_input("request is already authorized"));
+        }
+        Ok(true)
+    }
+
+    /// Releases a claim whose session mint failed, so the device can retry
+    /// until the request expires.
+    async fn release_claim_rows(&self, db: &Database, secret: &str, claimed_at_ms: i64) {
+        let result = async {
+            let mut transaction = db.begin_row_write().await?;
+            let released =
+                cluster_quick_connect::release_claim(&mut transaction, secret, claimed_at_ms)
+                    .await?;
+            transaction.commit().await?;
+            Ok::<u64, ferrofin_db::DbError>(released)
+        }
+        .await;
+        if let Err(err) = result {
+            tracing::warn!(%err, "quick connect: failed to release a claim after mint failure");
+        }
+    }
+
+    /// [`QuickConnect::get_authorized_request`] against the shared rows: the
+    /// claim is the one-time use and the session and access token are minted
+    /// only now, after the claim commits, so no token is ever stored in the
+    /// database. A mint failure releases the claim for a retry.
+    async fn get_authorized_request_rows(
+        &self,
+        db: &Database,
+        secret: &str,
+    ) -> Result<AuthenticationResultData, ServiceError> {
+        let mut transaction = db
+            .begin_row_write()
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        cluster_quick_connect::expire(&mut transaction)
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        let record = cluster_quick_connect::claim(&mut transaction, secret)
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        transaction
+            .commit()
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        let Some(record) = record else {
+            return Err(ServiceError::not_found("unable to find request"));
+        };
+        let Some(user_id) = record
+            .user_id
+            .as_deref()
+            .and_then(|text| Uuid::parse_str(text).ok())
+        else {
+            if let Some(claimed_at_ms) = record.claimed_at_ms {
+                self.release_claim_rows(db, secret, claimed_at_ms).await;
+            }
+            return Err(ServiceError::backend(
+                "quick connect request has no authorizing user",
+            ));
+        };
+        let request = AuthenticationRequest {
+            user_id: Some(user_id),
+            device_id: record.device_id.clone(),
+            device_name: record.device_name.clone(),
+            app: record.client.clone(),
+            app_version: record.application_version.clone(),
+            ..AuthenticationRequest::default()
+        };
+        match self.session_manager.authenticate_direct(&request).await {
+            Ok(result) => Ok(result),
+            Err(err) => {
+                if let Some(claimed_at_ms) = record.claimed_at_ms {
+                    self.release_claim_rows(db, secret, claimed_at_ms).await;
+                }
+                Err(err)
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -267,13 +631,18 @@ impl QuickConnect for FerrofinQuickConnect {
             .ok_or_else(|| ServiceError::invalid_input("client version is required"))?;
 
         self.assert_active().await?;
-        self.expire_stale();
-
         let address = authorization_info
             .remote_endpoint
             .as_deref()
             .and_then(|ip| ip.parse().ok())
             .map(address_key);
+        let remote_ip = address.map(|key| key.to_string());
+        if let Some(db) = self.cluster_db() {
+            return self
+                .try_connect_rows(db, remote_ip, device_id, device, client, version)
+                .await;
+        }
+        self.expire_stale();
         let mut requests = self
             .current_requests
             .lock()
@@ -306,6 +675,9 @@ impl QuickConnect for FerrofinQuickConnect {
 
     async fn check_request_status(&self, secret: &str) -> Result<QuickConnectResult, ServiceError> {
         self.assert_active().await?;
+        if let Some(db) = self.cluster_db() {
+            return self.check_request_status_rows(db, secret).await;
+        }
         self.expire_stale();
 
         let requests = self
@@ -325,6 +697,9 @@ impl QuickConnect for FerrofinQuickConnect {
 
     async fn authorize_request(&self, user_id: Uuid, code: &str) -> Result<bool, ServiceError> {
         self.assert_active().await?;
+        if let Some(db) = self.cluster_db() {
+            return self.authorize_request_rows(db, user_id, code).await;
+        }
         self.expire_stale();
 
         // Snapshot the pending request AND claim it in the same critical
@@ -406,6 +781,9 @@ impl QuickConnect for FerrofinQuickConnect {
         secret: &str,
     ) -> Result<AuthenticationResultData, ServiceError> {
         self.assert_active().await?;
+        if let Some(db) = self.cluster_db() {
+            return self.get_authorized_request_rows(db, secret).await;
+        }
         self.expire_stale();
 
         let secrets = self
@@ -495,6 +873,7 @@ mod tests {
     struct FakeSessionManager {
         entered: Option<Arc<tokio::sync::Notify>>,
         release: Option<Arc<tokio::sync::Notify>>,
+        fail: bool,
     }
 
     #[async_trait]
@@ -503,6 +882,9 @@ mod tests {
             &self,
             request: &AuthenticationRequest,
         ) -> Result<AuthenticationResultData, ServiceError> {
+            if self.fail {
+                return Err(ServiceError::backend("session mint failed"));
+            }
             if let Some(entered) = &self.entered {
                 entered.notify_one();
             }
@@ -836,6 +1218,7 @@ mod tests {
             Arc::new(FakeSessionManager {
                 entered: Some(Arc::clone(&entered)),
                 release: Some(Arc::clone(&release)),
+                fail: false,
             }),
         ));
 
@@ -1126,5 +1509,327 @@ mod tests {
             pending.push(is_pending(&mgr, request).await);
         }
         assert_eq!(pending, kept);
+    }
+
+    mod postgres {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use ferrofin_db::Database;
+        use ferrofin_db::cluster_quick_connect;
+        use ferrofin_db::test_support::postgres::TestServer;
+        use ferrofin_traits::error::ServiceError;
+        use ferrofin_traits::options::AuthorizationInfo;
+        use ferrofin_traits::security::QuickConnect;
+        use uuid::Uuid;
+
+        use super::{FakeSessionManager, FixedConfig};
+        use crate::FerrofinQuickConnect;
+
+        fn cluster_manager(db: &Database) -> FerrofinQuickConnect {
+            FerrofinQuickConnect::new(
+                Arc::new(FixedConfig { enabled: true }),
+                Arc::new(FakeSessionManager::default()),
+            )
+            .with_cluster(db.clone())
+        }
+
+        fn auth_from(ip: &str) -> AuthorizationInfo {
+            AuthorizationInfo {
+                device_id: Some("ha-device".to_owned()),
+                device: Some("HA pod".to_owned()),
+                client: Some("Web".to_owned()),
+                version: Some("1.0".to_owned()),
+                remote_endpoint: Some(ip.to_owned()),
+                ..AuthorizationInfo::default()
+            }
+        }
+
+        async fn row_by_code(db: &Database, code: &str) -> cluster_quick_connect::RequestRecord {
+            let mut connection = db.pool().acquire().await.expect("acquire");
+            cluster_quick_connect::by_code(&mut connection, code)
+                .await
+                .expect("by code")
+                .expect("row")
+        }
+
+        /// `HA-04`: a request initiated on one pod is authorized on another,
+        /// its secret exchanges once, an expired one cannot, and the minted
+        /// session is the authorizing user's.
+        #[allow(clippy::too_many_lines)] // one linear scenario: initiate, authorize, claim twice, expire
+        #[tokio::test]
+        async fn ha_04_quick_connect_crosses_pods() {
+            let Some(server) = TestServer::from_env() else {
+                return;
+            };
+            let test = server.migrated().await;
+            let db_a = test.open().await;
+            let db_b = test.open().await;
+            let pod_a = cluster_manager(&db_a);
+            let pod_b = cluster_manager(&db_b);
+            let user = Uuid::new_v4();
+
+            // Pod A initiates; pod B sees and authorizes the code.
+            let initiated = pod_a
+                .try_connect(&auth_from("10.9.9.9"))
+                .await
+                .expect("initiate on A");
+            let status = pod_b
+                .check_request_status(initiated.secret.expose())
+                .await
+                .expect("status on B");
+            assert!(!status.authenticated);
+            assert!(
+                pod_b
+                    .authorize_request(user, &initiated.code)
+                    .await
+                    .expect("authorize on B")
+            );
+
+            // The authorizing user is recorded, and no token is stored.
+            let stored = row_by_code(&db_a, &initiated.code).await;
+            let user_text = user.to_string();
+            assert_eq!(stored.user_id.as_deref(), Some(user_text.as_str()));
+            assert_eq!(stored.claimed_at_ms, None);
+
+            // The first exchange on A mints and returns the authorizing user's
+            // session; a second on B gets nothing.
+            let first = pod_a
+                .get_authorized_request(initiated.secret.expose())
+                .await
+                .expect("first claim on A");
+            assert_eq!(first.session.user_id, user);
+            assert_eq!(first.access_token.expose(), "quick-connect-token");
+            let second = pod_b
+                .get_authorized_request(initiated.secret.expose())
+                .await
+                .expect_err("the secret is one-time");
+            assert!(matches!(second, ServiceError::NotFound(_)), "{second:?}");
+            let claimed = row_by_code(&db_a, &initiated.code).await;
+            assert!(claimed.claimed_at_ms.is_some());
+
+            // An authorized request past its expiry cannot be claimed, even
+            // though the secret was never used.
+            let fresh = pod_a
+                .try_connect(&auth_from("10.9.9.10"))
+                .await
+                .expect("initiate again on A");
+            pod_b
+                .authorize_request(user, &fresh.code)
+                .await
+                .expect("authorize again on B");
+            let mut transaction = db_b.begin_row_write().await.expect("begin");
+            cluster_quick_connect::expire_code(&mut transaction, &fresh.code)
+                .await
+                .expect("expire");
+            transaction.commit().await.expect("commit");
+            assert!(
+                pod_a
+                    .get_authorized_request(fresh.secret.expose())
+                    .await
+                    .is_err(),
+                "an expired authorized request cannot be claimed"
+            );
+            assert!(
+                cluster_quick_connect::by_code(
+                    &mut db_a.pool().acquire().await.expect("acquire"),
+                    &fresh.code
+                )
+                .await
+                .expect("by code")
+                .is_none(),
+                "the expired request was swept"
+            );
+
+            // Pending expire by the database clock too: a short request is
+            // swept by another pod's status poll.
+            let pending = pod_a
+                .try_connect(&auth_from("10.9.9.11"))
+                .await
+                .expect("pending");
+            let mut transaction = db_a.begin_row_write().await.expect("begin");
+            cluster_quick_connect::expire_code(&mut transaction, &pending.code)
+                .await
+                .expect("expire pending");
+            transaction.commit().await.expect("commit");
+            assert!(
+                pod_b
+                    .check_request_status(pending.secret.expose())
+                    .await
+                    .is_err()
+            );
+
+            // The per-IP cap is shared across pods, keyed by the normalized
+            // client address.
+            let limited = FerrofinQuickConnect::with_pending_limits(
+                Arc::new(FixedConfig { enabled: true }),
+                Arc::new(FakeSessionManager::default()),
+                2,
+                0,
+            )
+            .with_cluster(db_a.clone());
+            let other = cluster_manager(&db_b);
+            let mut sent = Vec::new();
+            for host in 1..=3 {
+                let auth = auth_from(&format!("2001:db8:1:2::{host}"));
+                let pod = if host % 2 == 0 { &other } else { &limited };
+                sent.push(pod.try_connect(&auth).await.expect("connect"));
+            }
+            let mut pending = Vec::new();
+            for request in &sent {
+                pending.push(
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        limited.check_request_status(request.secret.expose()),
+                    )
+                    .await
+                    .expect("status poll bounded")
+                    .is_ok(),
+                );
+            }
+            assert!(
+                pending[2],
+                "the newest request was kept after evicting the /64's oldest"
+            );
+            assert_eq!(
+                pending.iter().filter(|present| **present).count(),
+                2,
+                "the /64's cap is shared across pods: {pending:?}"
+            );
+        }
+
+        /// A failed mint releases the one-time claim, and the next exchange
+        /// succeeds; an eviction never removes an authorized request.
+        #[allow(clippy::too_many_lines)] // failure, retry, and eviction in one scenario
+        #[tokio::test]
+        async fn ha_04_quick_connect_claim_releases_on_failure_and_eviction_keeps_authorized() {
+            let Some(server) = TestServer::from_env() else {
+                return;
+            };
+            let test = server.migrated().await;
+            let db = test.open().await;
+            let user = Uuid::new_v4();
+            let failing = FerrofinQuickConnect::new(
+                Arc::new(FixedConfig { enabled: true }),
+                Arc::new(FakeSessionManager {
+                    fail: true,
+                    ..FakeSessionManager::default()
+                }),
+            )
+            .with_cluster(db.clone());
+            let healthy = cluster_manager(&db);
+            let initiated = failing
+                .try_connect(&auth_from("10.9.9.20"))
+                .await
+                .expect("initiate");
+            healthy
+                .authorize_request(user, &initiated.code)
+                .await
+                .expect("authorize");
+            assert!(
+                failing
+                    .get_authorized_request(initiated.secret.expose())
+                    .await
+                    .is_err()
+            );
+            let after_failure = row_by_code(&db, &initiated.code).await;
+            assert_eq!(
+                after_failure.claimed_at_ms, None,
+                "a failed mint must release the claim"
+            );
+            let first = healthy
+                .get_authorized_request(initiated.secret.expose())
+                .await
+                .expect("retry succeeds");
+            assert_eq!(first.session.user_id, user);
+
+            // One IP's pending cap evicts the oldest pending request, never an
+            // authorized one.
+            let limited = FerrofinQuickConnect::with_pending_limits(
+                Arc::new(FixedConfig { enabled: true }),
+                Arc::new(FakeSessionManager::default()),
+                1,
+                0,
+            )
+            .with_cluster(db.clone());
+            let authorized = limited
+                .try_connect(&auth_from("10.9.9.21"))
+                .await
+                .expect("authorized request");
+            limited
+                .authorize_request(user, &authorized.code)
+                .await
+                .expect("authorize before eviction");
+            let pending = limited
+                .try_connect(&auth_from("10.9.9.21"))
+                .await
+                .expect("pending request");
+            let _newer = limited
+                .try_connect(&auth_from("10.9.9.21"))
+                .await
+                .expect("evicts the pending request");
+            assert!(
+                limited
+                    .check_request_status(pending.secret.expose())
+                    .await
+                    .is_err(),
+                "the oldest pending request was evicted"
+            );
+            let kept = limited
+                .get_authorized_request(authorized.secret.expose())
+                .await
+                .expect("authorized request survives eviction");
+            assert_eq!(kept.session.user_id, user);
+        }
+
+        /// Two concurrent exchanges of one secret: exactly one claims it, and
+        /// the second neither mints nor replays it.
+        #[tokio::test]
+        async fn ha_04_quick_connect_claim_is_one_time_under_concurrency() {
+            let Some(server) = TestServer::from_env() else {
+                return;
+            };
+            let test = server.migrated().await;
+            let db = test.open().await;
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let mgr = Arc::new(
+                FerrofinQuickConnect::new(
+                    Arc::new(FixedConfig { enabled: true }),
+                    Arc::new(FakeSessionManager {
+                        entered: Some(Arc::clone(&entered)),
+                        release: Some(Arc::clone(&release)),
+                        fail: false,
+                    }),
+                )
+                .with_cluster(db.clone()),
+            );
+            let user = Uuid::new_v4();
+            let initiated = mgr
+                .try_connect(&auth_from("10.9.9.22"))
+                .await
+                .expect("initiate");
+            mgr.authorize_request(user, &initiated.code)
+                .await
+                .expect("authorize");
+            let secret = initiated.secret.expose().to_owned();
+            let first = tokio::spawn({
+                let mgr = Arc::clone(&mgr);
+                let secret = secret.clone();
+                async move { mgr.get_authorized_request(&secret).await }
+            });
+            entered.notified().await;
+            let second =
+                tokio::time::timeout(Duration::from_secs(5), mgr.get_authorized_request(&secret))
+                    .await
+                    .expect("the loser returns while the winner mints");
+            assert!(
+                matches!(second, Err(ServiceError::NotFound(_))),
+                "the second claimant must lose: {second:?}"
+            );
+            release.notify_one();
+            let first = first.await.expect("join").expect("first claim");
+            assert_eq!(first.session.user_id, user);
+        }
     }
 }

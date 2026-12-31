@@ -121,6 +121,93 @@ impl TranscodingJobHandle {
     }
 }
 
+/// The version of the deterministic output-id hash (`DT-15`).
+///
+/// The algorithm is frozen in `output_id` in the server planner; a row written
+/// under another version never attaches to a request with this one.
+pub const OUTPUT_HASH_VERSION: u32 = 1;
+
+/// What one node can transcode with, as `FerrofinInstances` records it.
+///
+/// Probed once at boot from the running ffmpeg ([`CapabilityProbe`]) and stored
+/// as JSON in the instance row, so placement on any pod sees the same set. The
+/// lists are bounded by ffmpeg's own encoder and hwaccel names, never by
+/// request data.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct TranscodeCapabilities {
+    /// The ffmpeg encoder names the node has (`libx264`, `h264_qsv`, …).
+    pub encoders: Vec<String>,
+    /// The `-hwaccels` names it has (`qsv`, `vaapi`, `cuda`, …).
+    pub hwaccels: Vec<String>,
+    /// How many transcodes it runs at once.
+    pub max_jobs: u32,
+    /// How many of those may use a hardware encoder (`0` = no separate cap).
+    pub max_hw_jobs: u32,
+}
+
+impl TranscodeCapabilities {
+    /// Whether the node carries `encoder`, ignoring ASCII case as ffmpeg's
+    /// capability lists do.
+    #[must_use]
+    pub fn supports_encoder(&self, encoder: &str) -> bool {
+        self.encoders
+            .iter()
+            .any(|own| own.eq_ignore_ascii_case(encoder))
+    }
+}
+
+/// What a node can transcode with, injectable so CI without a GPU can test
+/// placement with scripted sets (`DT-10`).
+///
+/// The real implementation reads the probed ffmpeg; tests return a fake.
+pub trait CapabilityProbe: Send + Sync {
+    /// The capabilities of the node this probe runs on. Pure data: no ffmpeg
+    /// runs here.
+    fn probe(&self) -> TranscodeCapabilities;
+}
+
+/// One node as placement sees it: what it can run and how loaded it is.
+///
+/// The load counts come from the transcode jobs table, never from a pod's
+/// self-report: a pod is stale about itself exactly when it is dying.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeCapacity {
+    /// `FerrofinInstances.Id`.
+    pub instance_id: String,
+    /// `starting`, `serving` or `draining`.
+    pub role: String,
+    /// Whether its presence row has not expired. A hint for placement only:
+    /// the job lease is what decides who may publish.
+    pub presence_valid: bool,
+    /// What it can transcode with.
+    pub capabilities: TranscodeCapabilities,
+    /// Jobs it owns that hold a slot.
+    pub active_jobs: u32,
+    /// Hardware-encoding jobs among them.
+    pub active_hw_jobs: u32,
+}
+
+/// What one transcode needs from a node, for placement (`DT-04`).
+#[derive(Debug, Clone, Copy)]
+pub struct TranscodeNeed<'a> {
+    /// The requested output video codec (`h264`, `hevc`, …), or `copy`/`None`
+    /// when the video is not re-encoded.
+    pub output_codec: Option<&'a str>,
+    /// Whether the job re-encodes any stream (a copy/remux holds no slot and
+    /// needs no encoder).
+    pub encodes: bool,
+    /// The accelerator the server is configured for.
+    pub hw_type: ferrofin_model::entities::HardwareAccelerationType,
+    /// The media's video type, as the encoder matrix takes it.
+    pub video_type: Option<ferrofin_model::entities::VideoType>,
+    /// Whether hardware encoding is enabled at all.
+    pub enable_hardware_encoding: bool,
+    /// The pod that already owns a live stream (Live TV), if any: a hard
+    /// affinity.
+    pub live_stream_owner: Option<&'a str>,
+}
+
 /// The play session whose running job a stream request reads its source from
 /// (`StreamingHelpers.GetStreamingState`): its `PlaySessionId` when that is not
 /// blank and no live stream is named, else `None`.
@@ -934,6 +1021,521 @@ impl Default for HlsStreamRequest {
     }
 }
 
+/// Splits a query string into raw `(key, value)` pairs, decoding `+` and
+/// percent escapes like the HLS query reader does.
+fn query_pairs_decoded(query: &str) -> Vec<(String, String)> {
+    fn decode(part: &str) -> String {
+        let bytes = part.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'+' => {
+                    out.push(b' ');
+                    index += 1;
+                }
+                b'%' if index + 2 < bytes.len() => {
+                    let hex = |b: u8| -> Option<u8> {
+                        match b {
+                            b'0'..=b'9' => Some(b - b'0'),
+                            b'a'..=b'f' => Some(b - b'a' + 10),
+                            b'A'..=b'F' => Some(b - b'A' + 10),
+                            _ => None,
+                        }
+                    };
+                    if let (Some(hi), Some(lo)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
+                        out.push((hi << 4) | lo);
+                        index += 3;
+                    } else {
+                        out.push(b'%');
+                        index += 1;
+                    }
+                }
+                byte => {
+                    out.push(byte);
+                    index += 1;
+                }
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+    query
+        .trim_start_matches('?')
+        .split('&')
+        .filter(|segment| !segment.is_empty())
+        .map(|segment| {
+            let (key, value) = segment.split_once('=').unwrap_or((segment, ""));
+            (decode(key), decode(value))
+        })
+        .collect()
+}
+
+/// Percent-encodes one query component, leaving the RFC 3986 unreserved set.
+fn query_encode(part: &str) -> String {
+    let mut out = String::with_capacity(part.len());
+    for byte in part.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+/// The codec qualifiers whose lowercase query keys are per-codec stream
+/// options (`h264-profile`, `hevc-rangetype`, `aac-profile`, …). Any other
+/// lowercase key (a token or a client bookkeeping key) is dropped from the
+/// allowlist.
+const STREAM_OPTION_QUALIFIERS: &[&str] = &[
+    "h264",
+    "hevc",
+    "h265",
+    "av1",
+    "vp8",
+    "vp9",
+    "mpeg1video",
+    "mpeg2video",
+    "mpeg4",
+    "vc1",
+    "wmv3",
+    "aac",
+    "ac3",
+    "eac3",
+    "opus",
+    "flac",
+    "mp3",
+    "dts",
+    "truehd",
+    "vorbis",
+    "alac",
+    "wmapro",
+    "wmav2",
+    "pcm",
+    "srt",
+    "subrip",
+    "ass",
+    "webvtt",
+];
+
+/// The allowlisted per-codec stream options parsed from the raw query string.
+/// Only lowercase `<known-qualifier>-<option>` keys with a bounded, controlled
+/// value are kept; anything token-shaped (including `api_key`/`token`) is not.
+#[must_use]
+pub fn allowlisted_stream_options(query_string: &str) -> Vec<(String, String)> {
+    let mut options: Vec<(String, String)> = Vec::new();
+    for (key, value) in query_pairs_decoded(query_string) {
+        let Some((qualifier, rest)) = key.split_once('-') else {
+            continue;
+        };
+        if !key.chars().next().is_some_and(char::is_lowercase)
+            || rest.is_empty()
+            || !rest
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            || !STREAM_OPTION_QUALIFIERS
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(qualifier))
+            || value.len() > 256
+            || value.chars().any(char::is_control)
+        {
+            continue;
+        }
+        if let Some((_, existing)) = options.iter_mut().find(|(k, _)| *k == key) {
+            *existing = value;
+        } else {
+            options.push((key, value));
+        }
+    }
+    options
+}
+
+/// Keeps only the path part of a requested URL (`/Audio/<id>/stream.mp3`):
+/// no query string, fragment or control bytes can enter the mailbox.
+fn allowlisted_requested_url(url: Option<&str>) -> Option<String> {
+    let url = url?;
+    let path = url.split(['?', '#']).next()?.trim();
+    (path.starts_with('/')
+        && path.len() <= 2048
+        && !path.chars().any(|c| c.is_control() || c.is_whitespace()))
+    .then(|| path.to_owned())
+}
+
+/// The safe, durable projection of an [`HlsStreamRequest`] stored in a job
+/// row's `RequestJson` for remote placement (design section 6.5).
+///
+/// It is an explicit allowlist: every field the planner needs to rebuild the
+/// same plan on another pod is copied, while client secrets and verbatim input
+/// (`api_key`, the raw `query_string`, `params`, the requesting URL and an
+/// already-opened live stream handle) are deliberately absent. The raw query
+/// string can carry an access token, so it never reaches a database row
+/// (Q-04).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "allowlist projection of the request's flags"
+)]
+pub struct RemoteHlsRequest {
+    /// The only format version this build writes and reads.
+    pub version: u32,
+    /// The item being streamed.
+    pub item_id: Uuid,
+    /// The chosen media source id, if any.
+    pub media_source_id: Option<String>,
+    /// The open live stream the request reads, if any.
+    pub live_stream_id: Option<String>,
+    /// The playback-session id.
+    pub play_session_id: Option<String>,
+    /// The requesting device id.
+    pub device_id: Option<String>,
+    /// The desired segment container.
+    pub segment_container: Option<String>,
+    /// The progressive output container.
+    pub output_container: Option<String>,
+    /// Explicit encoding context.
+    pub context: Option<ferrofin_model::dlna::EncodingContext>,
+    /// Desired segment length in seconds.
+    pub segment_length: Option<i32>,
+    /// Request user agent (affects copied segment length).
+    pub user_agent: Option<String>,
+    /// Requested segment start position in ticks.
+    pub current_runtime_ticks: i64,
+    /// Requested segment exact duration in ticks.
+    pub actual_segment_length_ticks: i64,
+    /// Desired output audio codec.
+    pub audio_codec: Option<String>,
+    /// Desired output video codec.
+    pub video_codec: Option<String>,
+    /// Output audio channel cap.
+    pub transcoding_max_audio_channels: Option<i32>,
+    /// Output video bitrate cap.
+    pub video_bitrate: Option<i32>,
+    /// Output audio bitrate cap.
+    pub audio_bitrate: Option<i32>,
+    /// Per-request encoding thread limit.
+    pub cpu_core_limit: Option<i32>,
+    /// Maximum output width.
+    pub max_width: Option<i32>,
+    /// Maximum output height.
+    pub max_height: Option<i32>,
+    /// Maximum output framerate.
+    pub max_framerate: Option<f32>,
+    /// Whether video stream copy is permitted.
+    pub allow_video_stream_copy: bool,
+    /// Whether audio stream copy is permitted.
+    pub allow_audio_stream_copy: bool,
+    /// Whether automatic stream copy is enabled.
+    pub enable_auto_stream_copy: bool,
+    /// Whether non-avc H.264 must be re-encoded.
+    pub require_avc: bool,
+    /// Whether anamorphic video must be re-encoded.
+    pub require_non_anamorphic: bool,
+    /// Whether progressive video keeps timestamps.
+    pub copy_timestamps: bool,
+    /// Whether progressive MPEG-TS uses M2TS packet mode.
+    pub enable_mpegts_m2ts_mode: bool,
+    /// Whether VBR audio encoding is enabled.
+    pub enable_audio_vbr_encoding: bool,
+    /// Whether the client asked for a static stream.
+    pub is_static: bool,
+    /// Resume offset in ticks.
+    pub start_time_ticks: Option<i64>,
+    /// Requested video profile.
+    pub profile: Option<String>,
+    /// Requested video level.
+    pub level: Option<String>,
+    /// Requested output framerate.
+    pub framerate: Option<f32>,
+    /// Requested fixed output width.
+    pub width: Option<i32>,
+    /// Requested fixed output height.
+    pub height: Option<i32>,
+    /// Minimum segment count for live playlists.
+    pub min_segments: Option<i32>,
+    /// Subtitle stream index.
+    pub subtitle_stream_index: Option<i32>,
+    /// Subtitle delivery method name.
+    pub subtitle_method: Option<String>,
+    /// Subtitle codecs for embedded delivery.
+    pub subtitle_codec: Option<String>,
+    /// Whether text subtitles are always burned in.
+    pub always_burn_in_subtitle_when_transcoding: bool,
+    /// Client transcode reasons.
+    pub transcode_reasons: Option<String>,
+    /// Whether subtitles are listed in the manifest.
+    pub enable_subtitles_in_manifest: bool,
+    /// Whether adaptive bitrate variants are listed.
+    pub enable_adaptive_bitrate_streaming: bool,
+    /// Whether trickplay playlists are listed.
+    pub enable_trickplay: bool,
+    /// The requesting URL path only (no query string), for progressive
+    /// native-audio codec inference.
+    pub requested_url: Option<String>,
+    /// Allowlisted per-codec stream options parsed from the original query
+    /// string (`h264-profile`, `aac-profile`, …), never the raw query.
+    pub stream_options: Vec<(String, String)>,
+    /// Saved playback permissions (server-side authorization facts, not secrets).
+    pub playback_permissions: Option<crate::library::PlaybackPermissions>,
+    /// Authenticated user the stream is for.
+    pub user_id: Option<Uuid>,
+    /// Whether the request came from the local network.
+    pub is_in_local_network: bool,
+    /// Requested output audio channels.
+    pub audio_channels: Option<i32>,
+    /// Maximum output audio channels.
+    pub max_audio_channels: Option<i32>,
+    /// Maximum output audio bit depth.
+    pub max_audio_bit_depth: Option<i32>,
+    /// Maximum reference frame count.
+    pub max_ref_frames: Option<i32>,
+    /// Maximum output video bit depth.
+    pub max_video_bit_depth: Option<i32>,
+    /// Whether the input is deinterlaced.
+    pub deinterlace: bool,
+    /// Audio stream index to transcode.
+    pub audio_stream_index: Option<i32>,
+    /// Video stream index to transcode.
+    pub video_stream_index: Option<i32>,
+    /// Requested output audio sample rate.
+    pub audio_sample_rate: Option<i32>,
+}
+
+impl RemoteHlsRequest {
+    /// The projection version this build writes.
+    pub const VERSION: u32 = 1;
+
+    /// Projects `request` into the allowlist form stored on a job row.
+    #[must_use]
+    pub fn from_request(request: &HlsStreamRequest) -> Self {
+        Self {
+            version: Self::VERSION,
+            item_id: request.item_id,
+            media_source_id: request.media_source_id.clone(),
+            live_stream_id: request.live_stream_id.clone(),
+            play_session_id: request.play_session_id.clone(),
+            device_id: request.device_id.clone(),
+            segment_container: request.segment_container.clone(),
+            output_container: request.output_container.clone(),
+            context: request.context,
+            segment_length: request.segment_length,
+            user_agent: request.user_agent.clone(),
+            current_runtime_ticks: request.current_runtime_ticks,
+            actual_segment_length_ticks: request.actual_segment_length_ticks,
+            audio_codec: request.audio_codec.clone(),
+            video_codec: request.video_codec.clone(),
+            transcoding_max_audio_channels: request.transcoding_max_audio_channels,
+            video_bitrate: request.video_bitrate,
+            audio_bitrate: request.audio_bitrate,
+            cpu_core_limit: request.cpu_core_limit,
+            max_width: request.max_width,
+            max_height: request.max_height,
+            max_framerate: request.max_framerate,
+            allow_video_stream_copy: request.allow_video_stream_copy,
+            allow_audio_stream_copy: request.allow_audio_stream_copy,
+            enable_auto_stream_copy: request.enable_auto_stream_copy,
+            require_avc: request.require_avc,
+            require_non_anamorphic: request.require_non_anamorphic,
+            copy_timestamps: request.copy_timestamps,
+            enable_mpegts_m2ts_mode: request.enable_mpegts_m2ts_mode,
+            enable_audio_vbr_encoding: request.enable_audio_vbr_encoding,
+            is_static: request.is_static,
+            start_time_ticks: request.start_time_ticks,
+            profile: request.profile.clone(),
+            level: request.level.clone(),
+            framerate: request.framerate,
+            width: request.width,
+            height: request.height,
+            min_segments: request.min_segments,
+            subtitle_stream_index: request.subtitle_stream_index,
+            subtitle_method: request.subtitle_method.clone(),
+            subtitle_codec: request.subtitle_codec.clone(),
+            always_burn_in_subtitle_when_transcoding: request
+                .always_burn_in_subtitle_when_transcoding,
+            transcode_reasons: request.transcode_reasons.clone(),
+            enable_subtitles_in_manifest: request.enable_subtitles_in_manifest,
+            enable_adaptive_bitrate_streaming: request.enable_adaptive_bitrate_streaming,
+            enable_trickplay: request.enable_trickplay,
+            requested_url: allowlisted_requested_url(request.requested_url.as_deref()),
+            stream_options: allowlisted_stream_options(&request.query_string),
+            playback_permissions: request.playback_permissions,
+            user_id: request.user_id,
+            is_in_local_network: request.is_in_local_network,
+            audio_channels: request.audio_channels,
+            max_audio_channels: request.max_audio_channels,
+            max_audio_bit_depth: request.max_audio_bit_depth,
+            max_ref_frames: request.max_ref_frames,
+            max_video_bit_depth: request.max_video_bit_depth,
+            deinterlace: request.deinterlace,
+            audio_stream_index: request.audio_stream_index,
+            video_stream_index: request.video_stream_index,
+            audio_sample_rate: request.audio_sample_rate,
+        }
+    }
+
+    /// Rebuilds an [`HlsStreamRequest`] from this projection. Fields that are
+    /// never stored (client token, raw query string, legacy params, requesting
+    /// URL, already-opened stream handle) come back cleared; the chosen pod
+    /// plans afresh and opens any live stream itself.
+    #[must_use]
+    pub fn into_request(self) -> HlsStreamRequest {
+        HlsStreamRequest {
+            item_id: self.item_id,
+            params: None,
+            user_id: self.user_id,
+            media_source_id: self.media_source_id,
+            live_stream_id: self.live_stream_id,
+            opened_live_stream_id: None,
+            play_session_id: self.play_session_id,
+            device_id: self.device_id,
+            segment_container: self.segment_container,
+            output_container: self.output_container,
+            requested_url: self.requested_url,
+            is_head_request: false,
+            context: self.context,
+            segment_length: self.segment_length,
+            user_agent: self.user_agent,
+            current_runtime_ticks: self.current_runtime_ticks,
+            actual_segment_length_ticks: self.actual_segment_length_ticks,
+            audio_codec: self.audio_codec,
+            video_codec: self.video_codec,
+            transcoding_max_audio_channels: self.transcoding_max_audio_channels,
+            video_bitrate: self.video_bitrate,
+            audio_bitrate: self.audio_bitrate,
+            cpu_core_limit: self.cpu_core_limit,
+            max_width: self.max_width,
+            max_height: self.max_height,
+            max_framerate: self.max_framerate,
+            allow_video_stream_copy: self.allow_video_stream_copy,
+            allow_audio_stream_copy: self.allow_audio_stream_copy,
+            enable_auto_stream_copy: self.enable_auto_stream_copy,
+            require_avc: self.require_avc,
+            require_non_anamorphic: self.require_non_anamorphic,
+            copy_timestamps: self.copy_timestamps,
+            enable_mpegts_m2ts_mode: self.enable_mpegts_m2ts_mode,
+            enable_audio_vbr_encoding: self.enable_audio_vbr_encoding,
+            is_static: self.is_static,
+            start_time_ticks: self.start_time_ticks,
+            profile: self.profile,
+            level: self.level,
+            framerate: self.framerate,
+            width: self.width,
+            height: self.height,
+            min_segments: self.min_segments,
+            subtitle_stream_index: self.subtitle_stream_index,
+            subtitle_method: self.subtitle_method,
+            subtitle_codec: self.subtitle_codec,
+            always_burn_in_subtitle_when_transcoding: self.always_burn_in_subtitle_when_transcoding,
+            transcode_reasons: self.transcode_reasons,
+            enable_subtitles_in_manifest: self.enable_subtitles_in_manifest,
+            enable_adaptive_bitrate_streaming: self.enable_adaptive_bitrate_streaming,
+            enable_trickplay: self.enable_trickplay,
+            api_key: None,
+            playback_permissions: self.playback_permissions,
+            is_in_local_network: self.is_in_local_network,
+            query_string: if self.stream_options.is_empty() {
+                String::new()
+            } else {
+                let pairs: Vec<String> = self
+                    .stream_options
+                    .iter()
+                    .map(|(key, value)| format!("{}={}", query_encode(key), query_encode(value)))
+                    .collect();
+                format!("?{}", pairs.join("&"))
+            },
+            audio_channels: self.audio_channels,
+            max_audio_channels: self.max_audio_channels,
+            max_audio_bit_depth: self.max_audio_bit_depth,
+            max_ref_frames: self.max_ref_frames,
+            max_video_bit_depth: self.max_video_bit_depth,
+            deinterlace: self.deinterlace,
+            audio_stream_index: self.audio_stream_index,
+            video_stream_index: self.video_stream_index,
+            audio_sample_rate: self.audio_sample_rate,
+        }
+    }
+}
+
+/// The durable body of a job row's `RequestJson`: the allowlist projection of
+/// the request plus how the chosen pod must plan and start it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TranscodeAssignmentRequest {
+    /// Format version.
+    pub version: u32,
+    /// `vod` (segment/init), `event` (live playlist) or `progressive`.
+    pub kind: String,
+    /// Whether the request is the audio variant.
+    pub is_audio: bool,
+    /// The requested segment (or `-1` for an fMP4 init, `0` for live/init).
+    pub segment_id: Option<i32>,
+    /// The request projection.
+    pub request: RemoteHlsRequest,
+    /// Absolute database time (ms) when this assignment took over an expired,
+    /// handed-off or released generation, carried for the DT-11 takeover-gap
+    /// histogram; `None` for a fresh start. Metrics-only, bounded, never a
+    /// secret or request field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takeover_since_ms: Option<i64>,
+}
+
+impl TranscodeAssignmentRequest {
+    /// The only version this build writes and reads.
+    pub const VERSION: u32 = 1;
+
+    /// Builds an assignment request for `request`.
+    #[must_use]
+    pub fn new(
+        request: &HlsStreamRequest,
+        kind: &str,
+        is_audio: bool,
+        segment_id: Option<i32>,
+    ) -> Self {
+        Self {
+            version: Self::VERSION,
+            kind: kind.to_owned(),
+            is_audio,
+            segment_id,
+            request: RemoteHlsRequest::from_request(request),
+            takeover_since_ms: None,
+        }
+    }
+
+    /// Serialises this mailbox body for storage.
+    ///
+    /// # Errors
+    /// A serialisation failure (not possible for this plain data).
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
+
+    /// Parses a stored mailbox body, refusing an unsupported version.
+    ///
+    /// # Errors
+    /// Invalid JSON, or a version this build does not read.
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        let parsed: Self = serde_json::from_str(text).map_err(|error| error.to_string())?;
+        if parsed.version != Self::VERSION {
+            return Err(format!(
+                "unsupported transcode assignment version {}",
+                parsed.version
+            ));
+        }
+        if parsed.request.version != RemoteHlsRequest::VERSION {
+            return Err(format!(
+                "unsupported remote transcode request version {}",
+                parsed.request.version
+            ));
+        }
+        Ok(parsed)
+    }
+
+    /// Rebuilds the projected request on the chosen pod.
+    #[must_use]
+    pub fn into_request(self) -> HlsStreamRequest {
+        self.request.into_request()
+    }
+}
+
 /// A resolved on-disk artifact to serve, with the MIME type to serve it as.
 ///
 /// Port of the `(path, MimeTypes.GetMimeType(path))` pair the streaming
@@ -951,6 +1553,21 @@ pub struct ServedFile {
     /// the job's active request, released when the response body ends or is
     /// dropped.
     pub progress: Option<std::sync::Arc<dyn TranscodeStreamProgress>>,
+    /// For a progressive response answering an HTTP Range: which byte of the
+    /// original progressive stream the response starts at, and which byte of
+    /// `path` to read first.
+    pub progressive_range: Option<ProgressiveRange>,
+}
+
+/// A progressive Range answer: the client-visible starting byte and the offset
+/// inside `ServedFile::path` the body starts reading from (0 for a successor
+/// generation that began at that offset, `start` for an existing file).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgressiveRange {
+    /// The first byte position of the original progressive stream.
+    pub start: u64,
+    /// The first byte to read from the file at `ServedFile::path`.
+    pub file_offset: u64,
 }
 
 impl std::fmt::Debug for ServedFile {
@@ -960,6 +1577,7 @@ impl std::fmt::Debug for ServedFile {
             .field("path", &self.path)
             .field("content_type", &self.content_type)
             .field("has_progress", &self.progress.is_some())
+            .field("progressive_range", &self.progressive_range)
             .finish()
     }
 }
@@ -1100,6 +1718,22 @@ pub trait HlsStreamManager: Send + Sync {
         is_audio: bool,
     ) -> Result<ServedFile, ServiceError>;
 
+    /// [`Self::transcode_stream`], told the first byte of an HTTP `Range`
+    /// request (`None` for a whole response). A successor generation starts
+    /// ffmpeg at the time that offset corresponds to; an existing growing file
+    /// seeks to the offset.
+    ///
+    /// # Errors
+    /// As [`Self::transcode_stream`].
+    async fn transcode_stream_with_range(
+        &self,
+        request: &HlsStreamRequest,
+        is_audio: bool,
+        _range_start: Option<u64>,
+    ) -> Result<ServedFile, ServiceError> {
+        self.transcode_stream(request, is_audio).await
+    }
+
     /// Stops the active encoding(s) for `request`'s device / play session,
     /// deleting their partial files once it has returned (unless a job takes
     /// the output meanwhile, gl-1876): upstream does not await
@@ -1164,6 +1798,28 @@ pub trait HlsStreamManager: Send + Sync {
         &self,
         play_session_id: &str,
     ) -> Result<Option<TranscodingJobHandle>, ServiceError>;
+
+    /// Refuses to start new transcodes from here on (the HA drain's step 2):
+    /// segments an existing job already produced keep being served, and a
+    /// request that would (re)start one answers `503` with `Retry-After`.
+    ///
+    /// A manager with no transcode runtime starts nothing, so the default
+    /// does nothing.
+    fn begin_draining(&self) {}
+
+    /// Stops local ffmpeg processes and quiesces heartbeats before a drain
+    /// hands ownership off (C1). Idempotent: a timeout path calls it again to
+    /// guarantee no local ffmpeg keeps writing the shared output.
+    async fn stop_local_transcodes_for_drain(&self) {}
+
+    /// Flushes every owned transcode's heartbeat and latest segment to its
+    /// ownership row before the drain hands it off (HA-11). A manager without
+    /// ownership rows has nothing to flush.
+    async fn flush_transcode_ownership(&self) {}
+
+    /// Drops the drained local jobs after the ownership handoff, keeping their
+    /// files for the successor.
+    async fn finish_drain(&self) {}
 
     /// Kills every transcode job as the host tears down, so no ffmpeg
     /// outlives the server lifetime that started it (gl-141), and returns once
@@ -1233,6 +1889,58 @@ mod tests {
                 "{session:?} {live:?}"
             );
         }
+    }
+
+    /// Q-04 canary: the durable RequestJson projection never carries the raw
+    /// query string or an access token, and rebuilds the planning inputs.
+    #[test]
+    fn assignment_mailbox_projection_drops_tokens_and_round_trips_safe_fields() {
+        let request = super::HlsStreamRequest {
+            item_id: Uuid::from_u128(0x1234),
+            media_source_id: Some("source-1".to_owned()),
+            play_session_id: Some("session-1".to_owned()),
+            device_id: Some("device-1".to_owned()),
+            user_id: Some(Uuid::from_u128(0x5678)),
+            video_codec: Some("h264".to_owned()),
+            audio_codec: Some("aac".to_owned()),
+            current_runtime_ticks: 30_000_000,
+            max_width: Some(1920),
+            allow_video_stream_copy: false,
+            requested_url: Some("/Videos/abc/stream.mp4?api_key=SECRET-TOKEN-CANARY".to_owned()),
+            api_key: Some("SECRET-TOKEN-CANARY".to_owned()),
+            query_string:
+                "?api_key=SECRET-TOKEN-CANARY&videoCodec=h264&h264-profile=high&h264-level=51"
+                    .to_owned(),
+            ..super::HlsStreamRequest::default()
+        };
+        let mut assignment =
+            super::TranscodeAssignmentRequest::new(&request, "vod", false, Some(2));
+        assignment.takeover_since_ms = Some(1_700_000_000_000);
+        let json = assignment.to_json().expect("serialize");
+        assert!(!json.contains("SECRET-TOKEN-CANARY"), "{json}");
+        assert!(!json.contains("api_key"), "{json}");
+        assert!(!json.contains("query_string"), "{json}");
+        let parsed = super::TranscodeAssignmentRequest::from_json(&json).expect("parse");
+        assert_eq!(parsed.kind, "vod");
+        assert!(!parsed.is_audio);
+        assert_eq!(parsed.segment_id, Some(2));
+        assert_eq!(parsed.takeover_since_ms, Some(1_700_000_000_000));
+        let rebuilt = parsed.into_request();
+        assert_eq!(rebuilt.item_id, request.item_id);
+        assert_eq!(rebuilt.media_source_id, request.media_source_id);
+        assert_eq!(rebuilt.user_id, request.user_id);
+        assert_eq!(rebuilt.current_runtime_ticks, 30_000_000);
+        assert_eq!(rebuilt.max_width, Some(1920));
+        assert!(!rebuilt.allow_video_stream_copy);
+        assert_eq!(rebuilt.api_key, None);
+        assert_eq!(
+            rebuilt.requested_url.as_deref(),
+            Some("/Videos/abc/stream.mp4")
+        );
+        assert_eq!(
+            rebuilt.query_string, "?h264-profile=high&h264-level=51",
+            "only allowlisted codec options are reconstructed"
+        );
     }
 
     #[test]

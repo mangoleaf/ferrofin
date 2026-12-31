@@ -136,6 +136,8 @@ async fn a_starting_recording_deletes_the_oldest_past_keep_up_to() {
         &target,
         &MediaSourceInfo::default(),
         (Some(&series), &options),
+        &crate::ownership::HeldCapture::local(),
+        None,
     )
     .await
     .expect("started");

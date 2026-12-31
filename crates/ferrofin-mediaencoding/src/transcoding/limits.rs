@@ -65,6 +65,10 @@ pub enum StartFfmpegError {
     /// may play once a job ends, so this is no evidence of a bad source.
     #[error(transparent)]
     Refused(#[from] TranscodeRefused),
+    /// Another live owner holds this output's ownership row. Busy/503 with
+    /// `Retry-After`, not a failed source and not a restart-breaker strike.
+    #[error("{0}")]
+    Busy(String),
     /// The job could not start, or died starting.
     #[error("{0}")]
     Failed(String),
@@ -80,6 +84,7 @@ impl From<StartFfmpegError> for ServiceError {
     fn from(error: StartFfmpegError) -> Self {
         match error {
             StartFfmpegError::Refused(refused) => refused.into(),
+            StartFfmpegError::Busy(message) => Self::busy(message, TRANSCODE_RETRY_AFTER_SECS),
             StartFfmpegError::Failed(message) => {
                 Self::backend(format!("failed to start transcode: {message}"))
             }
@@ -111,6 +116,18 @@ mod tests {
                 }
             ),
             "{refused:?}"
+        );
+        let busy: ServiceError =
+            StartFfmpegError::Busy("another instance owns it".to_owned()).into();
+        assert!(
+            matches!(
+                busy,
+                ServiceError::Busy {
+                    retry_after_secs: TRANSCODE_RETRY_AFTER_SECS,
+                    ..
+                }
+            ),
+            "{busy:?}"
         );
         let failed: ServiceError = StartFfmpegError::from("no input".to_owned()).into();
         assert!(matches!(failed, ServiceError::Backend(_)), "{failed:?}");

@@ -984,6 +984,7 @@ mod tests {
             let task = tokio::spawn(serving.drain(
                 async move {
                     let _ = stopped.await;
+                    std::time::Instant::now()
                 },
                 1,
             ));

@@ -909,6 +909,72 @@ pub trait LiveTvManager: Send + Sync {
 
 fn _assert_object_safe_live_tv_manager(_: &dyn LiveTvManager) {}
 
+/// The cross-pod ownership of a DVR capture: which pod records a showing, and
+/// which tuner it holds while it does (HA-07).
+///
+/// Implemented by the claim worker over the `FerrofinRecordingOwners` and
+/// `FerrofinTunerLeases` tables on PostgreSQL; absent on SQLite, where the one
+/// process already owns every capture. A claim is fenced: a heartbeat or
+/// release with a stale token is refused, and an expired owner's claim is
+/// taken over with a higher fence.
+#[async_trait]
+pub trait RecordingOwnership: Send + Sync {
+    /// Claims `recording_id` for this pod, returning its fence, or `None`
+    /// while a live owner holds it (an expired owner is taken over).
+    async fn claim_recording(
+        &self,
+        recording_id: &str,
+        channel_id: Option<&str>,
+        ttl_ms: i64,
+    ) -> Result<Option<i64>, ServiceError>;
+
+    /// Pushes the recording claim's expiry out; `false` means it was lost.
+    async fn heartbeat_recording(
+        &self,
+        recording_id: &str,
+        token: i64,
+        state: &str,
+        ttl_ms: i64,
+    ) -> Result<bool, ServiceError>;
+
+    /// Releases the recording claim if `token` still holds it.
+    async fn release_recording(&self, recording_id: &str, token: i64)
+    -> Result<bool, ServiceError>;
+
+    /// Claims `tuner_key` for `recording_id`, returning its fence, or `None`
+    /// while a live lease holds it.
+    async fn claim_tuner(
+        &self,
+        tuner_key: &str,
+        recording_id: &str,
+        ttl_ms: i64,
+    ) -> Result<Option<i64>, ServiceError>;
+
+    /// Pushes the tuner lease's expiry out; `false` means it was lost.
+    async fn heartbeat_tuner(
+        &self,
+        tuner_key: &str,
+        recording_id: &str,
+        token: i64,
+        ttl_ms: i64,
+    ) -> Result<bool, ServiceError>;
+
+    /// Releases the tuner lease if `token` still holds it.
+    async fn release_tuner(&self, tuner_key: &str, token: i64) -> Result<bool, ServiceError>;
+
+    /// Locks and checks that `token` still owns `recording_id` inside the
+    /// caller's transaction, before settling its shared timer/recording rows
+    /// (the fence write, I3).
+    async fn lock_recording(
+        &self,
+        conn: &mut ferrofin_db::sql::Conn<'_>,
+        recording_id: &str,
+        token: i64,
+    ) -> Result<bool, ServiceError>;
+}
+
+fn _assert_object_safe_recording_ownership(_: &dyn RecordingOwnership) {}
+
 /// What a caller does with an image after a failed download: upstream's
 /// `MediaBrowser.Controller.LiveTv.ImageDownloadFailureAction`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

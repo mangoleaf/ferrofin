@@ -56,9 +56,11 @@ case $shard in
     ;;
 esac
 
-# FERROFIN_TEST_DATABASE_URL, when set, names a PostgreSQL server, and ferrofin-db is then measured over
-# two runs: its whole suite on SQLite, as without the variable, and its PostgreSQL tests. No other run sees
-# the variable: it moves every test that opens `test_db()` or `file_db()` to PostgreSQL.
+# FERROFIN_TEST_DATABASE_URL, when set, names a PostgreSQL server. ferrofin-db and
+# ferrofin-core are then measured over two runs: the whole suite on SQLite (as without the
+# variable) and the tests whose binary is named `postgres*` or whose module is `postgres`.
+# No other run sees the variable: it moves every test that opens `test_db()` or `file_db()`
+# to PostgreSQL.
 postgres_url=${FERROFIN_TEST_DATABASE_URL:-}
 unset FERROFIN_TEST_DATABASE_URL
 
@@ -69,7 +71,7 @@ for crate in "${crates[@]}"; do
   # the TOTAL the gate compares against. Exclude every sibling.
   others=$(printf '%s\n' "${all[@]}" | grep -vx "$crate" | paste -sd'|')
   gate=(--fail-under-lines 80 --summary-only --ignore-filename-regex "(crates/($others)|apps)/|$SCAFFOLDING")
-  if [ "$crate" = ferrofin-db ] && [ -n "$postgres_url" ]; then
+  if { [ "$crate" = ferrofin-db ] || [ "$crate" = ferrofin-core ]; } && [ -n "$postgres_url" ]; then
     cargo llvm-cov clean --profraw-only &&
       cargo llvm-cov nextest -p "$crate" --locked --no-report &&
       FERROFIN_TEST_DATABASE_URL=$postgres_url cargo llvm-cov nextest -p "$crate" --locked --no-report \

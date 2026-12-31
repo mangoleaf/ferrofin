@@ -10,12 +10,22 @@
 //! (Movie/Episode/Metadata tables) is NOT active upstream and is not ported.
 
 pub mod art;
+pub mod cluster;
+pub mod cluster_leases;
+pub mod cluster_livetv;
+pub mod cluster_quick_connect;
+pub mod cluster_scan_requests;
+pub mod cluster_sessions;
+pub mod cluster_syncplay;
+pub mod cluster_transcodes;
 pub mod copy;
 pub mod database;
+pub mod dialect;
 pub mod entities;
 pub mod enums;
 pub mod error;
 pub mod export;
+pub mod invalidation;
 pub mod item_data;
 pub mod live_tv_clean;
 pub mod normalized_usernames;
@@ -25,10 +35,12 @@ pub mod presentation_key;
 pub mod repair_markers;
 pub mod request_time;
 pub mod row_cache;
+pub mod schema_compat;
 pub mod sql;
 mod sqlite_casing;
 #[cfg(target_os = "linux")]
 mod sqlite_mapping;
+mod sqlite_now;
 mod sqlite_plans;
 pub mod sqlite_random;
 pub mod store;

@@ -27,6 +27,11 @@ use crate::request_time;
 const BEGIN_WRITE: &str = "BEGIN ISOLATION LEVEL READ COMMITTED; \
                            SELECT pg_advisory_xact_lock(7378429400337246574)";
 
+/// Begins a transaction serialised by its own row locks rather than the
+/// database-wide writer lock. `READ COMMITTED` is explicit: a transaction that
+/// waits for another pod's row lock must see the version that pod committed.
+pub(super) const BEGIN_ROW_LOCKED: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
+
 /// Begins a transaction whose reads all see the same rows, as SQLite's do. It
 /// refuses to write, since it does not hold the lock.
 pub(super) const BEGIN_READ: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
@@ -127,6 +132,13 @@ impl On<'_> {
 /// Begins a transaction that writes, on a pool.
 pub(super) async fn begin_write(pool: &PgPool) -> Result<Transaction<'static, Postgres>, Error> {
     pool.begin_with(BEGIN_WRITE).await
+}
+
+/// Begins a transaction serialised by row locks, on its own pool.
+pub(super) async fn begin_row_locked(
+    pool: &PgPool,
+) -> Result<Transaction<'static, Postgres>, Error> {
+    pool.begin_with(BEGIN_ROW_LOCKED).await
 }
 
 /// Begins a transaction that writes, on a connection that is in none.

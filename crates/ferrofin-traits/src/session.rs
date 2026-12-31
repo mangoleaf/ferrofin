@@ -245,6 +245,37 @@ pub trait SessionManager: Send + Sync {
         self.report_session_ended(session_id).await
     }
 
+    /// Refuses new sessions from here on: an authentication for a session key
+    /// the pool does not hold yet answers `503` with `Retry-After`, while
+    /// existing sessions keep working (the HA drain's step 2,
+    /// `docs/investigations/postgres-ha-state-design.md` section 7.5).
+    ///
+    /// Defaulted to a no-op for lightweight test doubles; the concrete session
+    /// manager overrides it.
+    fn begin_draining(&self) {}
+
+    /// A live WebSocket opened for `session_id` with its unique registration
+    /// `token`; on PostgreSQL the manager counts it and claims the session's
+    /// socket ownership. The default is a no-op for lightweight test doubles.
+    async fn session_socket_opened(
+        &self,
+        _session_id: &str,
+        _token: u64,
+    ) -> Result<(), ServiceError> {
+        Ok(())
+    }
+
+    /// A live WebSocket for `session_id` closed with its registration `token`;
+    /// on PostgreSQL the manager releases one socket it actually opened and
+    /// clears ownership on that pod's last one.
+    async fn session_socket_closed(
+        &self,
+        _session_id: &str,
+        _token: u64,
+    ) -> Result<(), ServiceError> {
+        Ok(())
+    }
+
     /// Sends a general command to a controlled session.
     async fn send_general_command(
         &self,

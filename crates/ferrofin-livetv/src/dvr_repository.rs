@@ -6,7 +6,7 @@
 
 use chrono::{DateTime, Utc};
 use ferrofin_db::Database;
-use ferrofin_db::sql::{self, QueryBuilder};
+use ferrofin_db::sql::{self, Conn, QueryBuilder};
 use ferrofin_db::store::{datetime_to_db, guid_to_db};
 use ferrofin_model::live_tv::{RecordingQuery, RecordingStatus, SeriesTimerInfoDto, TimerInfoDto};
 use uuid::Uuid;
@@ -52,6 +52,19 @@ pub async fn upsert_timer(
     timer: &TimerInfoDto,
     is_manual: bool,
 ) -> Result<String, ServiceError> {
+    let mut conn = db.writer().acquire().await.map_err(db_err)?;
+    upsert_timer_on(&mut conn, timer, is_manual).await
+}
+
+/// [`upsert_timer`] inside an existing connection/transaction.
+///
+/// # Errors
+/// As [`upsert_timer`].
+pub async fn upsert_timer_on(
+    conn: &mut Conn<'_>,
+    timer: &TimerInfoDto,
+    is_manual: bool,
+) -> Result<String, ServiceError> {
     let id = timer.base.id.clone().unwrap_or_default();
     let data = serde_json::to_string(timer).map_err(|e| {
         ServiceError::from(crate::error::LiveTvError::serialize("serialize timer", e))
@@ -80,7 +93,7 @@ pub async fn upsert_timer(
     .bind(timer.base.post_padding_seconds)
     .bind(&data)
     .bind(i32::from(is_manual))
-    .execute(db.writer())
+    .execute(&mut *conn)
     .await
     .map_err(db_err)?;
     Ok(id)
@@ -98,6 +111,18 @@ pub async fn upsert_timer(
 /// Fails when the write fails, or when the DTO cannot be serialized.
 pub async fn update_uncancelled_timer(
     db: &Database,
+    timer: &TimerInfoDto,
+) -> Result<bool, ServiceError> {
+    let mut conn = db.writer().acquire().await.map_err(db_err)?;
+    update_uncancelled_timer_on(&mut conn, timer).await
+}
+
+/// [`update_uncancelled_timer`] inside an existing connection/transaction.
+///
+/// # Errors
+/// As [`update_uncancelled_timer`].
+pub async fn update_uncancelled_timer_on(
+    conn: &mut Conn<'_>,
     timer: &TimerInfoDto,
 ) -> Result<bool, ServiceError> {
     let data = serde_json::to_string(timer).map_err(|e| {
@@ -118,7 +143,7 @@ pub async fn update_uncancelled_timer(
     .bind(datetime_to_db(timer.base.end_date))
     .bind(status_name(timer.status))
     .bind(&data)
-    .execute(db.writer())
+    .execute(&mut *conn)
     .await
     .map_err(db_err)?;
     Ok(updated.rows_affected() > 0)
@@ -384,6 +409,22 @@ pub async fn insert_recording(
     path: &std::path::Path,
     created: DateTime<Utc>,
 ) -> Result<(), ServiceError> {
+    let mut conn = db.writer().acquire().await.map_err(db_err)?;
+    insert_recording_on(&mut conn, recording_id, timer, path, created).await
+}
+
+/// [`insert_recording`] inside an existing connection/transaction.
+///
+/// # Errors
+/// As [`insert_recording`].
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_recording_on(
+    conn: &mut Conn<'_>,
+    recording_id: Uuid,
+    timer: &crate::dvr::TimerRecordingInfo,
+    path: &std::path::Path,
+    created: DateTime<Utc>,
+) -> Result<(), ServiceError> {
     sql::query(
         r#"INSERT INTO "FerrofinLiveTvRecordings"
            ("Id","ChannelId","TimerId","SeriesTimerId","Name","Overview","StartDate","EndDate",
@@ -421,7 +462,7 @@ pub async fn insert_recording(
     .bind(timer.is_live)
     .bind(timer.is_repeat)
     .bind(timer.is_premiere)
-    .execute(db.writer())
+    .execute(&mut *conn)
     .await
     .map_err(db_err)?;
     Ok(())
@@ -438,13 +479,27 @@ pub async fn finish_recording(
     status: RecordingStatus,
     path: Option<&str>,
 ) -> Result<(), ServiceError> {
+    let mut conn = db.writer().acquire().await.map_err(db_err)?;
+    finish_recording_on(&mut conn, recording_id, status, path).await
+}
+
+/// [`finish_recording`] inside an existing connection/transaction.
+///
+/// # Errors
+/// As [`finish_recording`].
+pub async fn finish_recording_on(
+    conn: &mut Conn<'_>,
+    recording_id: Uuid,
+    status: RecordingStatus,
+    path: Option<&str>,
+) -> Result<(), ServiceError> {
     sql::query(
         r#"UPDATE "FerrofinLiveTvRecordings" SET "Status" = ?2, "Path" = ?3 WHERE "Id" = ?1"#,
     )
     .bind(guid_to_db(recording_id))
     .bind(status_name(status))
     .bind(path)
-    .execute(db.writer())
+    .execute(&mut *conn)
     .await
     .map_err(db_err)?;
     Ok(())
@@ -456,11 +511,86 @@ pub async fn finish_recording(
 ///
 /// Fails when the write fails.
 pub async fn delete_recording(db: &Database, recording_id: Uuid) -> Result<(), ServiceError> {
+    let mut conn = db.writer().acquire().await.map_err(db_err)?;
+    delete_recording_on(&mut conn, recording_id).await
+}
+
+/// [`delete_recording`] inside an existing connection/transaction.
+///
+/// # Errors
+/// As [`delete_recording`].
+pub async fn delete_recording_on(
+    conn: &mut Conn<'_>,
+    recording_id: Uuid,
+) -> Result<(), ServiceError> {
     sql::query(r#"DELETE FROM "FerrofinLiveTvRecordings" WHERE "Id" = ?1"#)
         .bind(guid_to_db(recording_id))
-        .execute(db.writer())
+        .execute(&mut *conn)
         .await
         .map_err(db_err)?;
+    Ok(())
+}
+
+/// The in-progress recording row of `timer_id`, if any: `(Id, Path)`. Used
+/// when a new owner takes over a crashed capture and appends to its file.
+///
+/// # Errors
+/// Fails when the read fails.
+pub async fn in_progress_recording_for_timer(
+    db: &Database,
+    timer_id: &str,
+) -> Result<Option<(Uuid, String)>, ServiceError> {
+    let row: Option<(String, String)> = sql::query_as(
+        r#"SELECT "Id","Path" FROM "FerrofinLiveTvRecordings"
+           WHERE "TimerId" = ?1 AND "Status" = 'InProgress'
+           ORDER BY "DateCreated" DESC LIMIT 1"#,
+    )
+    .bind(timer_id)
+    .fetch_optional(db.pool())
+    .await
+    .map_err(db_err)?;
+    Ok(row.and_then(|(id, path)| {
+        Uuid::parse_str(&id)
+            .ok()
+            .filter(|_| !path.trim().is_empty())
+            .map(|id| (id, path))
+    }))
+}
+
+/// Reopens an existing recording row for a takeover capture: resets its
+/// `Status` to `InProgress` and its `Path`, while keeping its id, start date
+/// and creation time.
+///
+/// # Errors
+/// Fails when the write fails.
+pub async fn reopen_recording(
+    db: &Database,
+    recording_id: Uuid,
+    path: &std::path::Path,
+) -> Result<(), ServiceError> {
+    let mut conn = db.writer().acquire().await.map_err(db_err)?;
+    reopen_recording_on(&mut conn, recording_id, path).await
+}
+
+/// [`reopen_recording`] inside an existing connection/transaction.
+///
+/// # Errors
+/// As [`reopen_recording`].
+pub async fn reopen_recording_on(
+    conn: &mut Conn<'_>,
+    recording_id: Uuid,
+    path: &std::path::Path,
+) -> Result<(), ServiceError> {
+    sql::query(
+        r#"UPDATE "FerrofinLiveTvRecordings"
+              SET "Status" = 'InProgress', "Path" = ?2
+            WHERE "Id" = ?1"#,
+    )
+    .bind(guid_to_db(recording_id))
+    .bind(path.display().to_string())
+    .execute(&mut *conn)
+    .await
+    .map_err(db_err)?;
     Ok(())
 }
 

@@ -11,9 +11,11 @@
 //!
 //! Of the URL only the host, the port, the login (written plainly, not
 //! percent-encoded) and the database count. The user has to be a superuser, as
-//! the image's `postgres` is. Each running test holds up to seven connections,
-//! so a run of many tests at once needs the higher `max_connections`. Without
-//! `fsync`, creating a database is quick on a busy disk too.
+//! the image's `postgres` is. Each open database handle can hold up to 15
+//! connections (2 readers, 1 writer, 4 configuration, 8 coordination) and many
+//! tests open more than one, so a run of many tests at once needs the higher
+//! `max_connections`. Without `fsync`, creating a database is quick on a busy
+//! disk too.
 //!
 //! With the variable set, [`test_db`](super::test_db) and
 //! [`file_db`](super::file_db) open a PostgreSQL database too. The script

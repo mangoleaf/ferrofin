@@ -8,37 +8,87 @@
 #   - the app config block is `ferrofin:` (not `jellyfin:`), and has no enableDLNA (Ferrofin has no DLNA).
 #   - config mounts at /data (Ferrofin's data dir), not /config.
 
-# -- Number of Ferrofin replicas. One running Ferrofin per database, on SQLite and on
-# PostgreSQL alike; leave at 1.
+# -- Number of Ferrofin replicas. Leave at 1 in this release: multi-replica HA needs
+# the HA runtime (shared sessions, leases, transcode ownership and drain/handoff), which
+# is not part of Ferrofin v1.7.0. More than 1 (or autoscaling.maxReplicas > 1) requires
+# highAvailability.enabled: true AND an HA-capable build, plus PostgreSQL, a
+# ReadWriteMany data volume, the shared transcode volume and RollingUpdate with
+# maxUnavailable: 0; the chart refuses the rest. SQLite runs one process only.
 replicaCount: 1
 
-# -- Deployment update strategy. RollingUpdate + maxUnavailable 0 starts the new pod
-# and waits for its readiness probe (/health/ready) before the old one is torn down,
-# so an upgrade doesn't drop playback. The cost is an overlap: the old version keeps
-# serving and writing the database for the whole of the new pod's boot, migrations and
-# one-shot repairs included. On one node SQLite's locks protect the file, not the logic:
-# rows the old version writes in that window can miss a one-shot repair for good, it can
-# answer with errors while a long transaction holds the write lock (past the busy
-# timeout, 30s by default) or a migration changes a table it reads, and it cannot
-# restart once the database has been migrated. `type: Recreate` opts out: only one
-# version ever touches the database, and playback stops for the whole boot. See
-# "Upgrades and the database" in the chart README.
-#
-# Two pods may share the database only from ONE node. SQLite's WAL needs a shared-memory
-# index that two nodes cannot share, so a surge pod on a second node over an RWX volume
-# (NFS, CephFS) can corrupt the database. Use RWO on one node, or keep both pods on one
-# node (podAffinity or a node pin, see the README), or use Recreate. The surge pod must
-# also schedule: with RWO it has to land on the old pod's node, and any exclusive
-# resource in `resources` (e.g. nvidia.com/gpu) must have a spare unit. If that cannot
-# hold, use Recreate.
-#
-# With `ferrofin.database.backend: postgres` the versions overlap in the same way; the
-# chart README says what differs.
+# -- Gate for the HA chart templates and guards. Default false. This release does not
+# include the multi-replica HA runtime; the chart carries the guards, PDB, RWX volume
+# wiring and probes from the HA design for an HA-capable build. Do not enable it on a
+# build without the HA runtime: two replicas sharing only PostgreSQL tables lose
+# process-local state (sessions, SyncPlay, scans, live TV, transcode ownership).
+highAvailability:
+  enabled: false
+
+# -- Opt-in HorizontalPodAutoscaler (autoscaling/v2). Disabled by default. It requires
+# highAvailability.enabled: true (an HA-capable build), ferrofin.database.backend:
+# postgres and the HA render (RWX data and transcode volumes, RollingUpdate); the chart
+# refuses it on SQLite and when highAvailability is off. When enabled, the HPA owns
+# Deployment.spec.replicas and maxReplicas is subject to the multiple-replica guards.
+# Resource utilization targets need matching resources.requests and a metrics-server;
+# custom Metrics need an adapter (Prometheus Adapter, KEDA). Transcode and session load
+# are usually better scaled with KEDA or a custom metric (see the chart README); leave
+# this disabled when KEDA owns the HPA.
+autoscaling:
+  enabled: false
+  # -- Lower and upper bounds of the HPA.
+  minReplicas: 1
+  maxReplicas: 3
+  # -- Target average CPU utilization (percent of requests), or null to omit the metric.
+  targetCPUUtilizationPercentage: 70
+  # -- Target average memory utilization (percent of requests), or null to omit the metric.
+  targetMemoryUtilizationPercentage: null
+  # -- Extra autoscaling/v2 Metric entries (Pods, Object or External metrics) appended to
+  # the HPA's metrics list. Example:
+  #   - type: Pods
+  #     pods:
+  #       metric:
+  #         name: ferrofin_active_transcodes
+  #       target:
+  #         type: AverageValue
+  #         averageValue: "2"
+  customMetrics: []
+  # -- HPA scale up/down behavior (the autoscaling/v2 `behavior` block).
+  behavior: {}
+
+# -- Deployment update strategy. The default is Recreate, and the chart refuses
+# RollingUpdate on SQLite: SQLite is single-process, so only one version may touch the
+# database file and playback stops for the whole boot. With highAvailability.enabled:
+# true on an HA-capable build using ferrofin.database.backend: postgres, use
+# RollingUpdate with maxUnavailable: 0 (a plain integer 0). See "Upgrades and the
+# database" and "High availability" in the chart README.
 strategy:
-  type: RollingUpdate
+  type: Recreate
   rollingUpdate:
     maxSurge: 1
     maxUnavailable: 0
+
+# -- Pod disruption budget. Rendered automatically when multiple replicas can run
+# (replicaCount > 1 or autoscaling.maxReplicas > 1), or when enabled explicitly. With
+# multiple replicas minAvailable: 1 keeps at least one pod through a node drain; on a
+# single replica minAvailable: 1 blocks drains, so the chart refuses that combination
+# unless maxUnavailable is set. Stay disabled on a single replica.
+podDisruptionBudget:
+  enabled: false
+  # -- minAvailable or maxUnavailable, exactly one (maxUnavailable wins when set).
+  minAvailable: 1
+  maxUnavailable: null
+
+# -- Seconds to sleep before SIGTERM (preStop), so endpoints stop routing to the pod
+# before it stops. 0 renders no preStop hook. The chart checks it is less than
+# terminationGracePeriodSeconds. The drain/handoff runtime itself is not in this release.
+preStop:
+  sleepSeconds: 10
+
+# -- Grace period for the container. Must be greater than preStop.sleepSeconds. The
+# service's own shutdown timeout defaults to 30 s in this release (configurable in the
+# app); the design's HA budget plans 10 s preStop + 60 s drain + 50 s margin = 120 s,
+# reserved here for when the HA runtime lands.
+terminationGracePeriodSeconds: 120
 
 image:
   # -- Container image repository. Override if you mirror the image elsewhere.
@@ -134,15 +184,20 @@ httpRoute:
             type: PathPrefix
             value: /
 
-# -- Resource requests/limits.
+# -- Resource requests/limits. HPA utilization targets need matching requests under
+# resources.requests (cpu and/or memory) or the HPA cannot compute them.
 resources: {}
 
 # -- Node selector.
 nodeSelector: {}
 # -- Tolerations.
 tolerations: []
-# -- Affinity rules.
+# -- Affinity rules. Empty with multiple replicas renders a preferred pod anti-affinity
+# on kubernetes.io/hostname so replicas spread across nodes when they can.
 affinity: {}
+
+# -- Topology spread constraints passed through to the pod (e.g. DoNotSchedule).
+topologySpreadConstraints: []
 
 # -- Extra volumes on the pod (media PVCs, hostPath /dev/dri, etc.).
 volumes: []
@@ -160,10 +215,25 @@ persistence:
     existingClaim: ""
     # -- Size for the chart-created PVC (ignored when existingClaim is set).
     size: 10Gi
-    # -- Access mode for the chart-created PVC. RWX does not make a rolling update safe
-    # across nodes: see `strategy`.
+    # -- Access mode for the chart-created PVC. Must be ReadWriteMany with multiple
+    # replicas (every pod mounts the data volume). An existingClaim is trusted to be
+    # ReadWriteMany; the chart cannot inspect it.
     accessMode: ReadWriteOnce
     # -- StorageClass for the chart-created PVC. "" → cluster default. null → no storageClassName field.
+    storageClass: ""
+    annotations: {}
+  # -- Transcode cache volume for HA: a ReadWriteMany volume so a segment one pod writes
+  # can be served by any pod (the transcode handoff runtime is not in this release).
+  # Required when multiple replicas can run. Enabling it sets FERROFIN_CACHE_DIR to
+  # mountPath unless ferrofin.config or ferrofin.env already sets FERROFIN_CACHE_DIR
+  # (a user value must be inside mountPath; the chart does not add an overriding env).
+  # An existingClaim is trusted to be ReadWriteMany; the chart cannot inspect it.
+  transcode:
+    enabled: false
+    mountPath: /transcode
+    existingClaim: ""
+    size: 20Gi
+    accessMode: ReadWriteMany
     storageClass: ""
     annotations: {}
 
@@ -231,14 +301,16 @@ livenessProbe:
   failureThreshold: 4
 
 # -- Readiness probe. Ferrofin serves GET /health/ready (503 when the database does not answer).
+# 2 failures x 5 s removes a draining pod from endpoints within about 10 s, before the
+# preStop sleep ends.
 readinessProbe:
   httpGet:
     path: /health/ready
     port: http
   initialDelaySeconds: 10
-  periodSeconds: 10
+  periodSeconds: 5
   timeoutSeconds: 5
-  failureThreshold: 6
+  failureThreshold: 2
 
 # -- Startup probe. Ferrofin binds its port before it adopts or migrates the database
 # (a scheduled backup restore runs first, and on PostgreSQL the port closes for a moment after it), and answers while it does (/health/live 200, /health/ready 503, other

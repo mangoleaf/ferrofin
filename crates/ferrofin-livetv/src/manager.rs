@@ -48,7 +48,7 @@ use ferrofin_traits::persistence::{ItemPersistenceService, ItemRepository, Paren
 use ferrofin_traits::providers::{ItemUpdateType, ParentalRatingScorer, ProviderManager};
 use ferrofin_traits::session::SessionManager;
 use ferrofin_traits::stubs::{
-    LiveStreamFile, LiveTvChannelQuery, LiveTvManager, SchedulesDirectImages,
+    LiveStreamFile, LiveTvChannelQuery, LiveTvManager, RecordingOwnership, SchedulesDirectImages,
 };
 use ferrofin_traits::system::LocalApiAccess;
 use ferrofin_traits::tasks::{ScanCancel, TaskProgress};
@@ -64,6 +64,7 @@ use crate::mapping::{
     eq_ordinal_ignore_case, is_listing_provider_enabled_for_tuner, ordinal_ignore_case_key,
     tuner_channel_mapping,
 };
+use crate::ownership::{CAPTURE_CLAIM_TTL_MS, ClaimOutcome, HeldCapture};
 use crate::projection::{
     ChannelAggregate, ChannelRow, ProgramImages, ProgramRow as GuideProgramRow, carries_tags,
     channel_aggregate_update, channel_entity, channel_images_update, channel_item_update,
@@ -465,6 +466,14 @@ const PROGRAM_UPSERT_GUARD: &str = r#"
                        excluded."Audio",excluded."IsHD",excluded."OriginalAirDate",
                        excluded."SeriesZap2It")"#;
 
+/// How long a pod whose capture claim was refused waits before trying again:
+/// a surviving pod takes over after the owner's lease expires, or retries a
+/// tuner that another capture holds.
+const CAPTURE_CONFLICT_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Ceiling for the exponential retry delay of a refused cluster claim.
+const CAPTURE_CONFLICT_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// The on-disk locations the Live TV engine reads and writes.
 ///
 /// Ports the three application paths the C# Live TV code reaches for:
@@ -657,6 +666,13 @@ pub struct FerrofinLiveTvManager {
     /// media-source/stream paths — so a tuner kind is added by registering an
     /// implementation, never by adding a `match`.
     hosts: Vec<Arc<dyn crate::tuner_host::TunerHost>>,
+    /// The cluster ownership a capture claims before its tuner opens (HA-07).
+    /// Absent on SQLite, where the single process owns every capture.
+    ownership: Option<Arc<dyn RecordingOwnership>>,
+    /// Per-timer attempts of the short retry loop after a refused cluster
+    /// claim (another pod's recording, or a busy tuner), for exponential
+    /// backoff.
+    conflict_retries: Arc<Mutex<HashMap<String, u32>>>,
 }
 
 /// The item-layer services the guide refresh needs to keep `BaseItems` in step
@@ -1531,7 +1547,18 @@ impl FerrofinLiveTvManager {
             refresh_generation: Arc::new(AtomicU64::new(0)),
             schedules_direct,
             xmltv,
+            ownership: None,
+            conflict_retries: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Attaches the cluster ownership a capture claims before its tuner
+    /// opens (PostgreSQL, HA-07). Without one (SQLite) the single process
+    /// owns every capture.
+    #[must_use]
+    pub fn with_recording_ownership(mut self, ownership: Arc<dyn RecordingOwnership>) -> Self {
+        self.ownership = Some(ownership);
+        self
     }
 
     /// Brackets each recording on `guard` from the moment its file is chosen
@@ -4015,19 +4042,14 @@ impl LiveTvManager for FerrofinLiveTvManager {
     async fn get_listing_providers(&self) -> Result<Vec<ListingsProviderInfo>, ServiceError> {
         // In the order they were added, as `get_tuner_hosts`: the order the
         // guide refresh asks them in.
-        let rows = sql::query(
-            r#"SELECT "Id", "Data" FROM "FerrofinLiveTvListingProviders" ORDER BY rowid"#,
-        )
-        .fetch_all(self.db.pool())
-        .await
-        .map_err(db_err)?;
+        let rows = crate::guide_repository::listing_provider_rows(&self.db).await?;
         Ok(rows
             .iter()
-            .filter_map(|r| {
+            .filter_map(|(id, data)| {
                 self.parse_stored_row(
                     crate::guide_repository::LISTING_PROVIDERS_TABLE,
-                    r.get::<String, _>("Id").as_str(),
-                    r.get::<String, _>("Data").as_str(),
+                    id.as_str(),
+                    data.as_str(),
                 )
             })
             .collect())
@@ -4063,13 +4085,7 @@ impl LiveTvManager for FerrofinLiveTvManager {
 
     async fn delete_listing_provider(&self, id: &str) -> Result<(), ServiceError> {
         // `ListingsManager.DeleteListingsProvider` filters OrdinalIgnoreCase.
-        sql::query(
-            r#"DELETE FROM "FerrofinLiveTvListingProviders" WHERE "Id" = ?1 COLLATE NOCASE"#,
-        )
-        .bind(id)
-        .execute(self.db.writer())
-        .await
-        .map_err(db_err)?;
+        crate::guide_repository::delete_listing_provider(&self.db, id).await?;
         self.xmltv.invalidate(id).await;
         self.spawn_recording_folders();
         Ok(())
@@ -7470,6 +7486,10 @@ impl FerrofinLiveTvManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(id);
         self.read_retry_counts_lock().remove(id);
+        self.conflict_retries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(id);
         for rows in self
             .unparseable_rows
             .lock()
@@ -7494,16 +7514,157 @@ impl FerrofinLiveTvManager {
     /// never an error that silently leaves a timer armed at nothing.
     async fn record_stream(
         &self,
-        mut timer: TimerInfoDto,
+        timer: TimerInfoDto,
         info: TimerRecordingInfo,
     ) -> Result<(), ServiceError> {
+        if self.ownership.is_some() {
+            let mut connection = self.db.writer().acquire().await.map_err(db_err)?;
+            if let Err(error) = ferrofin_db::cluster_livetv::expire(&mut connection).await {
+                tracing::warn!(%error, "live tv: expiring stale capture ownership rows failed");
+            }
+        }
+        // Before the tuner opens: on PostgreSQL one pod owns the recording
+        // and holds its tuner (HA-07). On SQLite there is no tuner ownership to
+        // claim, and the existing capture path resolves the channel itself.
+        let tuner_key = if self.ownership.is_some() {
+            self.capture_tuner_key(&info).await
+        } else {
+            None
+        };
+        let active = Arc::clone(&self.active_recordings);
+        let firing_id = info.id.clone();
+        let channel_id = info.channel_id.to_string();
+        let claims = match HeldCapture::acquire(
+            self.ownership.as_ref(),
+            &info.id,
+            Some(channel_id.as_str()),
+            tuner_key.as_deref(),
+            CAPTURE_CLAIM_TTL_MS,
+            move || {
+                if let Some(recording) = active
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&firing_id)
+                {
+                    recording.cancel();
+                }
+            },
+        )
+        .await?
+        {
+            ClaimOutcome::Acquired(claims) => {
+                self.conflict_retries
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&info.id);
+                claims
+            }
+            ClaimOutcome::RecordingHeldByPeer => {
+                tracing::info!(
+                    timer_id = %info.id,
+                    "live tv: another pod owns this recording; retrying after its lease may expire"
+                );
+                self.retry_capture_later(&info);
+                return Ok(());
+            }
+            ClaimOutcome::TunerBusy => {
+                tracing::info!(
+                    timer_id = %info.id,
+                    tuner = tuner_key.as_deref().unwrap_or_default(),
+                    "live tv: the tuner is held by another capture; retrying"
+                );
+                self.retry_capture_later(&info);
+                return Ok(());
+            }
+        };
+        let settled = self.record_owned(timer, info, &claims).await;
+        claims.release().await;
+        settled
+    }
+
+    /// Schedules another attempt for a timer whose claim was refused (another
+    /// pod's recording or a busy tuner), while the programme is still on.
+    fn retry_capture_later(&self, info: &TimerRecordingInfo) {
+        if *self.stopped.borrow() || info.recording_end_date() <= Utc::now() {
+            return;
+        }
+        let id = info.id.clone();
+        let attempt = {
+            let mut retries = self
+                .conflict_retries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let attempt = retries.entry(id.clone()).or_insert(0);
+            *attempt = attempt.saturating_add(1);
+            *attempt
+        };
+        let multiplier = 1_u32 << (attempt.min(5) - 1);
+        let delay = CAPTURE_CONFLICT_RETRY
+            .saturating_mul(multiplier)
+            .min(CAPTURE_CONFLICT_RETRY_MAX);
+        tracing::info!(
+            timer_id = %id,
+            attempt,
+            retry_in = ?delay,
+            "live tv: retrying the recording's capture claim"
+        );
+        self.schedule_fire(id, delay);
+    }
+
+    /// The tuner a capture of `info` would hold, as the ownership's tuner
+    /// key: the tuner host plus the channel, so one channel on one host is one
+    /// tuner and different channels on different hosts do not conflict.
+    /// `None` when the channel is unknown or gone (the open itself reports
+    /// that).
+    async fn capture_tuner_key(&self, info: &TimerRecordingInfo) -> Option<String> {
+        match crate::guide_repository::channel_stream_source(&self.db, info.channel_id).await {
+            Ok(Some((_, tuner_host_id))) => Some(format!("{tuner_host_id}:{}", info.channel_id)),
+            Ok(None) => None,
+            Err(error) => {
+                // The capture itself re-reads the channel and turns a
+                // resolution or database error into the normal failed-capture
+                // retry budget and backoff.
+                tracing::debug!(
+                    channel_id = %info.channel_id,
+                    %error,
+                    "live tv: cannot read the channel's tuner for the capture claim"
+                );
+                None
+            }
+        }
+    }
+
+    /// [`record_stream`](Self::record_stream) once this pod owns the capture:
+    /// the claim is held until it ends.
+    async fn record_owned(
+        &self,
+        mut timer: TimerInfoDto,
+        info: TimerRecordingInfo,
+        claims: &HeldCapture,
+    ) -> Result<(), ServiceError> {
         let options = self.live_tv_options().await;
-        let (target, series_path) =
+        let (default_target, series_path) =
             crate::dvr::recording_path(&info, &options, &self.paths.data_dir);
-        let target = {
-            let active: Vec<ActiveRecording> =
-                self.active_recordings_lock().values().cloned().collect();
-            crate::dvr::ensure_file_unique(&target, &info.id, &active)
+        let active: Vec<ActiveRecording> =
+            self.active_recordings_lock().values().cloned().collect();
+        let unique_target = crate::dvr::ensure_file_unique(&default_target, &info.id, &active);
+        // A takeover continues the previous owner's recording file from its
+        // current length instead of creating a second file.
+        let (target, append, reuse_recording) = if claims.is_takeover() {
+            match crate::dvr_repository::in_progress_recording_for_timer(&self.db, &info.id).await {
+                Ok(Some((recording_id, path))) => (PathBuf::from(path), true, Some(recording_id)),
+                Ok(None) => (unique_target, false, None),
+                Err(error) => {
+                    tracing::warn!(
+                        timer_id = %info.id,
+                        %error,
+                        "live tv: cannot read the previous recording row for takeover"
+                    );
+                    (unique_target, false, None)
+                }
+            }
+        } else {
+            (unique_target, false, None)
         };
         // `ReportFileSystemChangeBeginning(recordingPath)`, completed once the
         // empty-file cleanup and the refresh are done (`RecordingsManager.cs:342,400`).
@@ -7515,6 +7676,9 @@ impl FerrofinLiveTvManager {
                 &info,
                 &target,
                 (series_path.as_deref(), &options),
+                claims,
+                append,
+                reuse_recording,
             )
             .await;
         let (recording_id, outcome) = match capture {
@@ -7524,7 +7688,38 @@ impl FerrofinLiveTvManager {
             // a recording that never happens.
             Err(error) => (None, Err(error)),
         };
+        // The capture's ownership was taken over while it ran: the new owner
+        // settles the timer, so this pod must not clobber its state or refresh
+        // the path as complete. The partial file and its recording row stay
+        // for the user (and the library scan) to see.
+        if claims.lost() {
+            tracing::warn!(
+                timer_id = %info.id,
+                path = %target.display(),
+                "live tv: the capture's cluster ownership was lost; leaving the timer to its new owner"
+            );
+            return Ok(());
+        }
 
+        // Keep side effects behind the ownership fence: re-check the token
+        // before touching the target or the library path, then settle under
+        // the same fence in its transaction.
+        if self.ownership.is_some() {
+            let mut transaction = self.db.begin_row_write().await.map_err(|error| {
+                ServiceError::backend(format!("live tv settlement transaction: {error}"))
+            })?;
+            let owned = claims.fence(&mut transaction).await?;
+            if owned {
+                let _ = transaction.commit().await;
+            } else {
+                let _ = transaction.rollback().await;
+                tracing::warn!(
+                    timer_id = %info.id,
+                    "live tv: recording ownership was lost before settlement; discarding it"
+                );
+                return Ok(());
+            }
+        }
         // A zero-byte file is a failed capture, not a recording.
         if crate::dvr::is_empty_file(&target).await {
             let _ = tokio::fs::remove_file(&target).await;
@@ -7535,8 +7730,16 @@ impl FerrofinLiveTvManager {
         let recorded = tokio::fs::try_exists(&target).await.unwrap_or(false);
         // External post-processors must not remain inside our own-write span.
         drop(write);
-        self.settle_timer(timer, &info, recording_id, &target, recorded, outcome)
-            .await
+        self.settle_timer(
+            timer,
+            &info,
+            recording_id,
+            &target,
+            recorded,
+            outcome,
+            Some(claims),
+        )
+        .await
     }
 
     /// Opens the channel, registers the capture and runs the recorder,
@@ -7544,12 +7747,16 @@ impl FerrofinLiveTvManager {
     ///
     /// Reports the recording row it created (when it got that far) and how the
     /// capture itself ended.
+    #[allow(clippy::too_many_arguments)]
     async fn capture(
         &self,
         timer: &mut TimerInfoDto,
         info: &TimerRecordingInfo,
         target: &std::path::Path,
         sidecars: (Option<&std::path::Path>, &LiveTvOptions),
+        claims: &HeldCapture,
+        append: bool,
+        reuse_recording: Option<Uuid>,
     ) -> Result<(Option<Uuid>, Result<(), ServiceError>), ServiceError> {
         // The tuner source, opened if it needs opening.
         let sources = self.get_channel_media_sources(info.channel_id).await?;
@@ -7573,7 +7780,15 @@ impl FerrofinLiveTvManager {
         // From here on the tuner is open: every exit goes through
         // `finish_capture`, which closes it and de-registers.
         let started = self
-            .start_capture(timer, info, target, &opened, sidecars)
+            .start_capture(
+                timer,
+                info,
+                target,
+                &opened,
+                sidecars,
+                claims,
+                reuse_recording,
+            )
             .await;
         let (recording_id, outcome) = match started {
             // Cancelled before the first byte: there is nothing to record.
@@ -7581,8 +7796,25 @@ impl FerrofinLiveTvManager {
                 (Some(recording_id), Ok(()))
             }
             Ok((recording_id, cancel)) => {
+                // The claim may have lapsed between its last heartbeat and the
+                // capture's registration: stop it now rather than write beside
+                // the pod that took over.
+                if claims.lost() {
+                    tracing::warn!(
+                        timer_id = %info.id,
+                        "live tv: the capture's cluster ownership was lost; stopping it"
+                    );
+                    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
                 let outcome = self
-                    .run_recorder(info, target, &opened, &cancel, live_stream_id.as_deref())
+                    .run_recorder(
+                        info,
+                        target,
+                        &opened,
+                        &cancel,
+                        live_stream_id.as_deref(),
+                        append,
+                    )
                     .await;
                 (Some(recording_id), outcome)
             }
@@ -7600,6 +7832,7 @@ impl FerrofinLiveTvManager {
     /// A timer cancelled since it fired is not started: the capture answered
     /// is cancelled already. Upstream's `AddOrUpdate` puts that timer back and
     /// records it (Jellyfin bug not ported, gl-2319).
+    #[allow(clippy::too_many_arguments)]
     async fn start_capture(
         &self,
         timer: &mut TimerInfoDto,
@@ -7607,20 +7840,41 @@ impl FerrofinLiveTvManager {
         target: &std::path::Path,
         opened: &MediaSourceInfo,
         (series, options): (Option<&std::path::Path>, &LiveTvOptions),
+        claims: &HeldCapture,
+        reuse_recording: Option<Uuid>,
     ) -> Result<(Uuid, Arc<std::sync::atomic::AtomicBool>), ServiceError> {
         let _ = opened;
-        let recording_id = Uuid::new_v4();
+        let recording_id = reuse_recording.unwrap_or_else(Uuid::new_v4);
         let recording =
             ActiveRecording::new(info.id.clone(), target.to_path_buf()).with_info(info.clone());
         let cancel = recording.cancellation();
-        crate::dvr_repository::insert_recording(
-            &self.db,
-            recording_id,
-            info,
-            target,
-            recording.started_at,
-        )
-        .await?;
+        let mut transaction = self.db.begin_row_write().await.map_err(|error| {
+            ServiceError::backend(format!("live tv start transaction: {error}"))
+        })?;
+        if !claims.fence(&mut transaction).await? {
+            let _ = transaction.rollback().await;
+            return Err(ServiceError::busy(
+                "the recording ownership was lost before the capture started",
+                1,
+            ));
+        }
+        if reuse_recording.is_some() {
+            crate::dvr_repository::reopen_recording_on(&mut transaction, recording_id, target)
+                .await?;
+        } else {
+            crate::dvr_repository::insert_recording_on(
+                &mut transaction,
+                recording_id,
+                info,
+                target,
+                recording.started_at,
+            )
+            .await?;
+        }
+        transaction
+            .commit()
+            .await
+            .map_err(|error| ServiceError::backend(format!("live tv start commit: {error}")))?;
         self.active_recordings_lock()
             .insert(info.id.clone(), recording);
         timer.status = RecordingStatus::InProgress;
@@ -7803,6 +8057,7 @@ impl FerrofinLiveTvManager {
     }
 
     /// Runs the recorder upstream's `GetRecorder` would have chosen.
+    #[allow(clippy::too_many_arguments)]
     async fn run_recorder(
         &self,
         info: &TimerRecordingInfo,
@@ -7810,6 +8065,7 @@ impl FerrofinLiveTvManager {
         opened: &MediaSourceInfo,
         cancel: &std::sync::atomic::AtomicBool,
         live_stream_id: Option<&str>,
+        append: bool,
     ) -> Result<(), ServiceError> {
         let _ = live_stream_id;
         // C# reads the buffered copy through the direct-stream provider rather
@@ -7850,24 +8106,26 @@ impl FerrofinLiveTvManager {
 
         match RecorderKind::choose(opened) {
             RecorderKind::Direct => {
-                crate::dvr::record_direct(
+                crate::dvr::record_direct_with(
                     self.tuner_source.as_ref(),
                     &input,
                     target,
                     duration,
                     cancel,
+                    append,
                 )
                 .await
             }
             RecorderKind::Encoded => match self.encoder.as_ref() {
                 Some(encoder) => {
-                    crate::dvr::record_encoded(
+                    crate::dvr::record_encoded_with(
                         &encoder.encoder_path(),
                         opened,
                         &input,
                         target,
                         duration,
                         cancel,
+                        append,
                     )
                     .await
                 }
@@ -7897,6 +8155,7 @@ impl FerrofinLiveTvManager {
     /// Port of the tail of `RecordingsManager.RecordStream`, but a cancelled
     /// timer is never scheduled again and its `Cancelled` row stays, where
     /// upstream's retry and delete ignore a cancel that beat them (gl-2319).
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     async fn settle_timer(
         &self,
         mut timer: TimerInfoDto,
@@ -7905,6 +8164,7 @@ impl FerrofinLiveTvManager {
         target: &std::path::Path,
         recorded: bool,
         outcome: Result<(), ServiceError>,
+        claims: Option<&HeldCapture>,
     ) -> Result<(), ServiceError> {
         let failed = outcome.is_err();
         if let Err(error) = outcome {
@@ -7918,6 +8178,22 @@ impl FerrofinLiveTvManager {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             *counts.entry(info.id.clone()).or_insert(0)
         };
+        let mut transaction = self.db.begin_row_write().await.map_err(|error| {
+            ServiceError::backend(format!("live tv settlement transaction: {error}"))
+        })?;
+        // The settlement is fenced on the recording ownership token inside the
+        // same transaction: a new owner's takeover waits for this commit, and
+        // a zombie whose token moved writes nothing.
+        if let Some(claims) = claims
+            && !claims.fence(&mut transaction).await?
+        {
+            let _ = transaction.rollback().await;
+            tracing::warn!(
+                timer_id = %info.id,
+                "live tv: recording ownership was lost before settlement; discarding it"
+            );
+            return Ok(());
+        }
         if failed && Utc::now() < info.end_date && retries < crate::dvr::MAX_RETRY_COUNT {
             // Try again shortly, without the pre-padding that has already
             // elapsed (C# `RetryIntervalSeconds`).
@@ -7926,14 +8202,16 @@ impl FerrofinLiveTvManager {
             retry.base.pre_padding_seconds = 0;
             retry.base.start_date =
                 Utc::now() + chrono::Duration::seconds(crate::dvr::RETRY_INTERVAL_SECONDS);
-            if crate::dvr_repository::update_uncancelled_timer(&self.db, &retry).await? {
+            if crate::dvr_repository::update_uncancelled_timer_on(&mut transaction, &retry).await? {
                 // The failed attempt's row goes: upstream has no row at all
                 // until the recording is in the library, and a fileless
                 // "recording" per retry would fill the client's list with ten
                 // ghosts.
                 if let Some(recording_id) = recording_id {
-                    crate::dvr_repository::delete_recording(&self.db, recording_id).await?;
+                    crate::dvr_repository::delete_recording_on(&mut transaction, recording_id)
+                        .await?;
                 }
+                transaction.commit().await.map_err(db_err)?;
                 self.retry_counts
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -7950,17 +8228,19 @@ impl FerrofinLiveTvManager {
             .remove(&info.id);
         match (recorded, recording_id) {
             (true, Some(recording_id)) => {
-                crate::dvr_repository::finish_recording(
-                    &self.db,
+                let path = target.display().to_string();
+                crate::dvr_repository::finish_recording_on(
+                    &mut transaction,
                     recording_id,
                     RecordingStatus::Completed,
-                    Some(target.display().to_string().as_str()),
+                    Some(path.as_str()),
                 )
                 .await?;
                 timer.status = RecordingStatus::Completed;
                 // Written over a cancel too, as upstream: a capture that was
                 // stopped is a finished recording, and arms nothing.
-                self.persist_timer(&timer).await?;
+                crate::dvr_repository::upsert_timer_on(&mut transaction, &timer, false).await?;
+                transaction.commit().await.map_err(db_err)?;
                 tracing::info!(timer_id = info.id, path = %target.display(), "live tv: recording completed");
                 // Jellyfin v12.4 RecordingsManager.RecordStream calls
                 // PostProcessRecording only after retaining the capture and
@@ -7990,10 +8270,16 @@ impl FerrofinLiveTvManager {
             // that showing again.
             (_, recording_id) => {
                 if let Some(recording_id) = recording_id {
-                    crate::dvr_repository::delete_recording(&self.db, recording_id).await?;
+                    crate::dvr_repository::delete_recording_on(&mut transaction, recording_id)
+                        .await?;
                 }
-                self.delete_by_id(DELETE_UNCANCELLED_TIMER_SQL, &info.id)
-                    .await?;
+                sql::query(DELETE_UNCANCELLED_TIMER_SQL)
+                    .bind(&info.id)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(db_err)?;
+                transaction.commit().await.map_err(db_err)?;
+                self.forget_row_state(&info.id);
             }
         }
         Ok(())
@@ -13486,9 +13772,17 @@ mod tests {
         } else {
             Ok(())
         };
-        mgr.settle_timer(timer, &info, Some(recording_id), &target, recorded, outcome)
-            .await
-            .expect("settled regardless of hook failure");
+        mgr.settle_timer(
+            timer,
+            &info,
+            Some(recording_id),
+            &target,
+            recorded,
+            outcome,
+            None,
+        )
+        .await
+        .expect("settled regardless of hook failure");
         if retry {
             mgr.disarm_timer(&info.id);
             assert_eq!(
@@ -14105,9 +14399,17 @@ mod tests {
         mgr.cancel_timer(&id).await.expect("cancel");
 
         let failure = Err(ServiceError::backend("the tuner hung up".to_owned()));
-        mgr.settle_timer(timer, &info, Some(recording), &target, recorded, failure)
-            .await
-            .expect("settle");
+        mgr.settle_timer(
+            timer,
+            &info,
+            Some(recording),
+            &target,
+            recorded,
+            failure,
+            None,
+        )
+        .await
+        .expect("settle");
 
         let timer = mgr.get_timer(&id).await.expect("read").expect("row");
         assert_eq!(timer.status, settles_as);
@@ -20174,6 +20476,290 @@ mod tests {
         })
         .await
         .expect("test timed out");
+    }
+    /// A tuner that serves a tiny chunk slowly, so a capture the test drives
+    /// writes little before it is stopped.
+    struct SlowTuner;
+
+    struct SlowBody;
+
+    #[async_trait::async_trait]
+    impl crate::stream::TunerStreamBody for SlowBody {
+        async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, ServiceError> {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            Ok(Some(vec![0x47; 188]))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::stream::TunerStreamSource for SlowTuner {
+        async fn open(
+            &self,
+            _url: &str,
+            _headers: &HashMap<String, String>,
+        ) -> Result<Box<dyn crate::stream::TunerStreamBody>, ServiceError> {
+            Ok(Box::new(SlowBody))
+        }
+
+        async fn content_type(
+            &self,
+            _url: &str,
+            _headers: &HashMap<String, String>,
+        ) -> Option<String> {
+            Some("video/MP2T".to_owned())
+        }
+    }
+
+    struct CapturePodGuard(Option<std::process::Child>);
+
+    impl CapturePodGuard {
+        fn kill_and_wait(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    impl Drop for CapturePodGuard {
+        fn drop(&mut self) {
+            self.kill_and_wait();
+        }
+    }
+
+    async fn capture_pod_db() -> Database {
+        let mut settings = ferrofin_db::postgres::PostgresSettings {
+            host: std::env::var("FERROFIN_HA_HOST").expect("pod host"),
+            port: Some(
+                std::env::var("FERROFIN_HA_PORT")
+                    .expect("pod port")
+                    .parse()
+                    .expect("port"),
+            ),
+            user: std::env::var("FERROFIN_HA_USER").expect("pod user"),
+            name: std::env::var("FERROFIN_HA_DB").expect("pod database"),
+            password: None,
+            ssl_mode: None,
+            ssl_root_cert: None,
+        };
+        let password = std::env::var("FERROFIN_HA_PASS").unwrap_or_default();
+        if !password.is_empty() {
+            settings.password = Some(ferrofin_model::secret::Secret::new(password));
+        }
+        Database::connect_postgres(&settings, Some(2), Some(128))
+            .await
+            .expect("pod database")
+    }
+
+    /// `HA-07` at the manager: a real pod process owns the capture; the
+    /// surviving pod's timer fires, gets refused, and keeps retrying. After
+    /// SIGKILL and expiry injection the survivor takes over, appends to the
+    /// existing recording file, and its settlement is fenced.
+    #[allow(clippy::too_many_lines)] // child process, SIGKILL, expiry, append takeover
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_pods_capture_one_recording() {
+        use std::path::PathBuf;
+
+        use ferrofin_db::cluster_livetv;
+        use ferrofin_db::test_support::postgres::TestServer;
+        use ferrofin_traits::stubs::RecordingOwnership;
+
+        if std::env::var("FERROFIN_HA_POD").is_ok() {
+            let db = capture_pod_db().await;
+            let root = PathBuf::from(std::env::var("FERROFIN_HA_ROOT").expect("root"));
+            let timer_id = std::env::var("FERROFIN_HA_TIMER").expect("timer");
+            let mgr = manager_on(db.clone(), Arc::new(FakeFetcher(HashMap::new())))
+                .with_tuner_source(Arc::new(SlowTuner))
+                .with_paths(LiveTvPaths {
+                    transcode_dir: root.join("transcodes").into(),
+                    data_dir: root.join("data"),
+                    options_file: root.join("named").join("livetv.json"),
+                    ..LiveTvPaths::default()
+                })
+                .with_recording_ownership(Arc::new(
+                    ferrofin_core::ha_claims::ClaimWorker::with_owner(db, "pod-a"),
+                ) as Arc<dyn RecordingOwnership>);
+            mgr.set_local_api_access(Arc::new(LoopbackApi));
+            mgr.on_timer_fired(timer_id).await;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }
+        let Some(server) = TestServer::from_env() else {
+            return;
+        };
+        let test = server.migrated().await;
+        let db_a = test.open().await;
+        let db_b = test.open().await;
+        let dir = tempfile::tempdir().expect("shared data dir");
+        // One guide, one tuner, one timer table, one shared data dir (RWX):
+        // the two pods differ only in their in-process state and owner id.
+        let _guide = manager_with_guide_on(db_a.clone(), relative_guide()).await;
+        let build = |db: Database, owner: &str| {
+            let mgr = manager_on(db.clone(), Arc::new(FakeFetcher(HashMap::new())))
+                .with_tuner_source(Arc::new(SlowTuner))
+                .with_paths(LiveTvPaths {
+                    transcode_dir: dir.path().join("transcodes").into(),
+                    data_dir: dir.path().join("data"),
+                    options_file: dir.path().join("named").join("livetv.json"),
+                    ..LiveTvPaths::default()
+                })
+                .with_recording_ownership(Arc::new(
+                    ferrofin_core::ha_claims::ClaimWorker::with_owner(db, owner),
+                ) as Arc<dyn RecordingOwnership>);
+            mgr.set_local_api_access(Arc::new(LoopbackApi));
+            mgr
+        };
+        let seed = build(db_a.clone(), "seed");
+        let program = now_playing(&seed).await;
+        let defaults = seed
+            .get_new_timer_defaults(Some(Uuid::parse_str(&program.id).expect("guid")))
+            .await
+            .expect("defaults");
+        let timer = timer_from_defaults(&defaults);
+        let timer_id = timer.base.id.clone().expect("timer id");
+        // Store the armed timer directly: creating it through a manager would
+        // arm that manager's local process timer too.
+        crate::dvr_repository::upsert_timer(&db_a, &timer, false)
+            .await
+            .expect("timer row");
+        drop(seed);
+
+        let module = module_path!();
+        let test_name = format!(
+            "{}::two_pods_capture_one_recording",
+            module.split_once("::").map_or(module, |(_, rest)| rest)
+        );
+        let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .arg("--exact")
+            .arg(test_name)
+            .arg("--nocapture")
+            .env("FERROFIN_HA_POD", "capture")
+            .env("FERROFIN_HA_ROOT", dir.path())
+            .env("FERROFIN_HA_TIMER", &timer_id)
+            .env("FERROFIN_HA_HOST", &test.settings.host)
+            .env(
+                "FERROFIN_HA_PORT",
+                test.settings.port.unwrap_or(5432).to_string(),
+            )
+            .env("FERROFIN_HA_USER", &test.settings.user)
+            .env("FERROFIN_HA_DB", &test.settings.name)
+            .env(
+                "FERROFIN_HA_PASS",
+                test.settings
+                    .password
+                    .as_ref()
+                    .map_or("", ferrofin_model::secret::Secret::expose),
+            )
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn pod A capture");
+        let mut pod = CapturePodGuard(Some(child));
+
+        // Wait for pod A's ownership row and its partial recording file.
+        let mut connection = db_a.writer().acquire().await.expect("acquire");
+        let path = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                let owner = cluster_livetv::recording_owner(&mut connection, &timer_id)
+                    .await
+                    .expect("owner");
+                if let Some(owner) = owner
+                    && owner.owner_instance_id == "pod-a"
+                    && let Ok(Some((_, path))) =
+                        crate::dvr_repository::in_progress_recording_for_timer(&db_a, &timer_id)
+                            .await
+                {
+                    return PathBuf::from(path);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("pod A owns and starts the recording");
+        drop(connection);
+        wait_for(|| async {
+            tokio::fs::metadata(&path)
+                .await
+                .ok()
+                .filter(|meta| meta.len() > 0)
+                .map(|meta| meta.len())
+        })
+        .await
+        .expect("pod A wrote bytes");
+
+        let mgr_b = build(db_b.clone(), "pod-b");
+        // Pod B's fire is refused because A owns it, and schedules a retry.
+        mgr_b.on_timer_fired(timer_id.clone()).await;
+        assert!(
+            mgr_b
+                .active_recording_paths()
+                .await
+                .expect("paths")
+                .is_empty(),
+            "pod B must not capture beside pod A"
+        );
+
+        // SIGKILL A and expire its ownership rows on the database clock.
+        pod.kill_and_wait();
+        {
+            let mut connection = db_a.writer().acquire().await.expect("acquire");
+            cluster_livetv::expire_recording_owners(&mut connection)
+                .await
+                .expect("expire recording owners");
+            cluster_livetv::expire_tuner_leases(&mut connection)
+                .await
+                .expect("expire tuner leases");
+        }
+
+        // B's retry takes over the expired recording and appends to the same
+        // file, which keeps growing.
+        let size_before = tokio::fs::metadata(&path).await.expect("metadata").len();
+        let takeover = wait_for(|| async {
+            let active = mgr_b.active_recording_paths().await.ok()?;
+            if !active
+                .iter()
+                .any(|active| std::path::Path::new(active) == path)
+            {
+                return None;
+            }
+            let meta = tokio::fs::metadata(&path).await.ok()?;
+            (meta.len() > size_before).then_some(meta.len())
+        })
+        .await;
+        if takeover.is_none() {
+            let mut connection = db_a.writer().acquire().await.expect("acquire");
+            let owner = cluster_livetv::recording_owner(&mut connection, &timer_id)
+                .await
+                .expect("owner");
+            let meta = tokio::fs::metadata(&path).await.map(|m| m.len());
+            let active = mgr_b.active_recording_paths().await;
+            let recording_row =
+                crate::dvr_repository::in_progress_recording_for_timer(&db_a, &timer_id).await;
+            panic!(
+                "pod B did not take over: owner={owner:?} meta={meta:?} size_before={size_before} active={active:?} row={recording_row:?} paths={:?}",
+                mgr_b.active_recordings_lock().keys().collect::<Vec<_>>()
+            );
+        }
+        let active_paths = mgr_b.active_recording_paths().await.expect("paths");
+        assert!(
+            active_paths
+                .iter()
+                .any(|active| std::path::Path::new(active) == path),
+            "the takeover capture continues the same path: active={active_paths:?} expected={}",
+            path.display()
+        );
+        mgr_b.shutdown().await;
+
+        // Nothing is left owned.
+        let mut connection = db_a.writer().acquire().await.expect("acquire");
+        assert!(
+            cluster_livetv::recording_owner(&mut connection, &timer_id)
+                .await
+                .expect("owner")
+                .is_none(),
+            "a finished capture releases its ownership"
+        );
     }
 }
 

@@ -625,7 +625,7 @@ const MAX_INT64_DIGITS: usize = 19;
 /// leading zeros. The unit must be `bytes`, in any case: ASP.NET never checks
 /// it and reads any unit as bytes, where RFC 9110 section 14.2 says to ignore
 /// one not understood.
-fn one_byte_range(headers: &HeaderMap) -> Option<(Option<u64>, Option<u64>)> {
+pub(crate) fn one_byte_range(headers: &HeaderMap) -> Option<(Option<u64>, Option<u64>)> {
     let mut values = headers.get_all(header::RANGE).iter();
     let (Some(value), None) = (values.next(), values.next()) else {
         return None;
@@ -829,9 +829,22 @@ pub(crate) async fn serve_growing_transcode(
     request: Request,
     observer: Option<std::sync::Arc<dyn ferrofin_traits::media_encoding::TranscodeStreamProgress>>,
 ) -> Result<Response, ApiError> {
+    serve_growing_transcode_range(path, request, observer, None).await
+}
+
+/// [`serve_growing_transcode`], optionally starting at a client Range offset.
+/// `range.file_offset` seeks the opened file before streaming when it names
+/// an existing growing file; a successor generation that already started at
+/// the offset passes 0.
+pub(crate) async fn serve_growing_transcode_range(
+    path: &str,
+    request: Request,
+    observer: Option<std::sync::Arc<dyn ferrofin_traits::media_encoding::TranscodeStreamProgress>>,
+    range: Option<ferrofin_traits::media_encoding::ProgressiveRange>,
+) -> Result<Response, ApiError> {
     use crate::handlers::live_tv::{PROGRESSIVE_POLL_MS, PROGRESSIVE_TIMEOUT_MS};
     use std::time::Duration;
-    use tokio::io::AsyncReadExt as _;
+    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
     let completion = ResponseCompletion(observer);
     if request.method() == axum::http::Method::HEAD {
         let mut response = Response::new(Body::empty());
@@ -841,13 +854,23 @@ pub(crate) async fn serve_growing_transcode(
         );
         return Ok(response);
     }
-    let file = tokio::fs::File::open(path)
+    let mut file = tokio::fs::File::open(path)
         .await
         .map_err(|error| ServiceError::not_found(error.to_string()))?;
+    let mut remaining = None;
+    if let Some(range) = range {
+        let length = file.metadata().await.map_or(0, |meta| meta.len());
+        remaining = Some(length.saturating_sub(range.file_offset));
+        if range.file_offset > 0 {
+            file.seek(std::io::SeekFrom::Start(range.file_offset))
+                .await
+                .map_err(|error| ServiceError::backend(error.to_string()))?;
+        }
+    }
     let body = Body::from_stream(futures_util::stream::unfold(
-        (file, completion, false),
-        |(mut file, completion, failed)| async move {
-            if failed {
+        (file, completion, false, remaining),
+        |(mut file, completion, failed, mut remaining)| async move {
+            if failed || remaining == Some(0) {
                 return None;
             }
             let mut buffer = vec![0; 32_768];
@@ -855,6 +878,12 @@ pub(crate) async fn serve_growing_transcode(
             loop {
                 match file.read(&mut buffer).await {
                     Ok(0) => {
+                        // A bounded Range answer is a snapshot of the bytes
+                        // already present, so it ends at that length; a whole
+                        // growing response keeps polling while the job runs.
+                        if remaining.is_some() {
+                            return None;
+                        }
                         // `StopReading`: `_job?.HasExited ?? elapsed >= _timeoutMs`.
                         let stop = match &completion.0 {
                             Some(observer) => observer.has_exited(),
@@ -869,13 +898,24 @@ pub(crate) async fn serve_growing_transcode(
                         tokio::time::sleep(Duration::from_millis(PROGRESSIVE_POLL_MS)).await;
                     }
                     Ok(length) => {
+                        let mut length = length;
+                        if let Some(rem) = remaining {
+                            let take = usize::try_from(rem).unwrap_or(usize::MAX).min(length);
+                            length = take;
+                            remaining = Some(rem - length as u64);
+                        }
                         buffer.truncate(length);
                         if let Some(observer) = &completion.0 {
                             observer.add_bytes(length);
                         }
-                        return Some((Ok::<_, std::io::Error>(buffer), (file, completion, false)));
+                        return Some((
+                            Ok::<_, std::io::Error>(buffer),
+                            (file, completion, false, remaining),
+                        ));
                     }
-                    Err(error) => return Some((Err(error), (file, completion, true))),
+                    Err(error) => {
+                        return Some((Err(error), (file, completion, true, remaining)));
+                    }
                 }
             }
         },

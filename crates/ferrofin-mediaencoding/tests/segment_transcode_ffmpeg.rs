@@ -199,6 +199,7 @@ fn start_req<'a>(
         hardware_acceleration_type: ferrofin_model::entities::HardwareAccelerationType::none,
         user_id: None,
         live_stream: None,
+        enable_hardware_encoding: false,
         program: "ffmpeg",
         state,
         output_path,
