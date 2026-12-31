@@ -26,6 +26,7 @@ pub mod bindings;
 pub mod capabilities;
 pub mod contract;
 mod page_access;
+mod people;
 pub mod runtime;
 mod surroundings;
 

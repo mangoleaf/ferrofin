@@ -110,6 +110,8 @@ pub struct Collaborators {
     pub linked_children: Arc<dyn ferrofin_traits::persistence::LinkedChildrenService>,
     /// The "more like this" algorithm behind `similar-items`.
     pub similar_items: Arc<dyn ferrofin_traits::library::SimilarItemsManager>,
+    /// Who is connected, and what they play.
+    pub sessions: Arc<dyn ferrofin_traits::session::SessionManager>,
     /// The resizer behind `item-image`.
     pub images: Arc<dyn ferrofin_traits::drawing::ImageProcessor>,
     /// Global analysis-decode budget shared by every plugin (per-plugin

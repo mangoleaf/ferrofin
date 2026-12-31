@@ -31,9 +31,9 @@ pub enum Caller {
     Nobody,
     /// A web request by this user, who is not an administrator.
     User(Uuid),
-    /// A web request by an administrator or an API key: any user, and the
-    /// whole server.
-    Administrator,
+    /// A web request by an administrator, or by an API key, which is no user:
+    /// any user, and the whole server.
+    Administrator(Option<Uuid>),
     /// The server itself: a task, an event, a scan, a metadata lookup.
     Background,
 }
@@ -45,14 +45,12 @@ impl Caller {
         if !request.is_authenticated {
             return Self::Nobody;
         }
+        let user = request.user_id.as_deref();
+        let user = user.and_then(|id| Uuid::parse_str(id).ok());
         if request.is_admin {
-            return Self::Administrator;
+            return Self::Administrator(user);
         }
-        request
-            .user_id
-            .as_deref()
-            .and_then(|id| Uuid::parse_str(id).ok())
-            .map_or(Self::Nobody, Self::User)
+        user.map_or(Self::Nobody, Self::User)
     }
 }
 
@@ -62,7 +60,7 @@ impl Caller {
 pub enum Group {
     /// The whole library, and any user's view of it, while no user is asking.
     LibraryBackground,
-    /// Who signs in.
+    /// Who has an account, and who signs in.
     Users,
     /// What is playing, and the sessions that play it.
     NowPlaying,
@@ -131,9 +129,9 @@ impl Group {
             "query-items" | "next-up" | "item-details" | "media-info" | "item-segments"
             | "item-lyrics" | "item-containers" | "container-items" | "similar-items"
             | "libraries" | "scan-targets" | "metadata-lookup" => Self::LibraryBackground,
-            "AuthenticationSucceeded" | "UserUpdated" => Self::Users,
-            "PlaybackStart" | "PlaybackProgress" | "PlaybackStopped" | "SessionStarted"
-            | "SessionEnded" => Self::NowPlaying,
+            "users" | "AuthenticationSucceeded" | "UserUpdated" => Self::Users,
+            "now-playing" | "PlaybackStart" | "PlaybackProgress" | "PlaybackStopped"
+            | "SessionStarted" | "SessionEnded" => Self::NowPlaying,
             "set-user-data" => Self::WatchStateWrite,
             "create-collection" | "update-collection" => Self::OwnLists,
             "web-transforms" => Self::WebScripts,
@@ -234,7 +232,7 @@ impl HostState {
         let user = match self.caller {
             Caller::Nobody => return Err(format!("{function} needs a signed-in user")),
             Caller::User(id) => Some(id),
-            Caller::Administrator | Caller::Background => None,
+            Caller::Administrator(_) | Caller::Background => None,
         };
         Ok(Access {
             cx,

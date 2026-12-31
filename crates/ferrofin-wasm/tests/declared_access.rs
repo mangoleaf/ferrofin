@@ -16,13 +16,15 @@ mod common;
 use common::{EnabledStub, built_for, declaring, named_provider_fixture, with_0_5_types};
 
 /// What a plugin may use without declaring it.
-const FREE: [&str; 8] = [
+const FREE: [&str; 9] = [
     "log",
     "get-config",
     // Has its own declaration, `declared-egress`.
     "http-fetch",
     "get-state",
     "set-state",
+    // Answers only the person asking, about themselves.
+    "caller-limits",
     // Name items by id and no person.
     "LibraryChanged",
     "RefreshProgress",
@@ -41,7 +43,7 @@ fn every_host_function_and_event_is_classified() {
         .filter_map(|line| line.strip_prefix("    ")?.split_once(": func("))
         .map(|(name, _)| name)
         .collect();
-    assert_eq!(functions.len(), 25, "{functions:?}");
+    assert_eq!(functions.len(), 28, "{functions:?}");
     for name in functions.into_iter().chain(FORWARDED_EVENTS) {
         assert_ne!(
             Group::behind(name).is_some(),
@@ -49,6 +51,36 @@ fn every_host_function_and_event_is_classified() {
             "{name} must have a group or be free, not both and not neither"
         );
     }
+}
+
+/// What a plugin learns of a person and of what they play: no address, device,
+/// token or permission. A field added here is a decision, not an oversight.
+#[test]
+fn the_records_about_people_hold_no_more_than_agreed() {
+    let wit = include_str!("../wit/ferrofin-plugin.wit");
+    let fields = |record: &str| -> Vec<&str> {
+        let record = wit
+            .split(&format!("    record {record} {{\n"))
+            .nth(1)
+            .unwrap();
+        let record = record.split("\n    }\n").next().unwrap();
+        let lines = record.lines().map(str::trim);
+        let lines = lines.filter(|line| !line.starts_with("///"));
+        lines.map(|line| line.split(':').next().unwrap()).collect()
+    };
+    let user = ["id", "name", "is-administrator", "is-disabled"];
+    assert_eq!(fields("user-info"), user);
+    let playing = [
+        "user-id",
+        "user-name",
+        "item-id",
+        "item-name",
+        "client",
+        "position-ticks",
+        "is-paused",
+        "is-transcoding",
+    ];
+    assert_eq!(fields("playing-info"), playing);
 }
 
 /// The names the contract documents are the names the host knows.

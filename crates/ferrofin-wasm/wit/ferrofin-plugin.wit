@@ -593,6 +593,58 @@ interface types {
         collection-type: option<string>,
     }
 
+    /// One user of the server.
+    record user-info {
+        /// Canonical UUID string.
+        id: string,
+        /// The name they sign in with.
+        name: string,
+        /// Whether they manage the server.
+        is-administrator: bool,
+        /// Whether their account is turned off.
+        is-disabled: bool,
+    }
+
+    /// One client that plays something.
+    record playing-info {
+        /// The user signed in there; `none` for an API key.
+        user-id: option<string>,
+        /// Their name.
+        user-name: option<string>,
+        /// What plays, for `item-details`. `none` when it is not in the
+        /// library, or whoever asks may not open it.
+        item-id: option<string>,
+        /// Its name in the library, by the same rule.
+        item-name: option<string>,
+        /// The app, by the name it gives itself, e.g. `Jellyfin Web`.
+        client: string,
+        /// How far it has played, in ticks.
+        position-ticks: option<s64>,
+        /// Whether it is paused.
+        is-paused: bool,
+        /// Whether the server converts the stream for the client.
+        is-transcoding: bool,
+    }
+
+    /// What a person may not open.
+    record user-limits {
+        /// Whether some libraries are closed to them.
+        libraries-limited: bool,
+        /// The highest parental rating they may open, as the score
+        /// `GET /Localization/ParentalRatings` gives it; `none` without a
+        /// limit.
+        max-parental-rating: option<s32>,
+        /// Among titles of exactly that score, the highest sub-score; `none`
+        /// without a limit.
+        max-parental-sub-rating: option<s32>,
+        /// The kinds of title closed to them when they have no rating:
+        /// `Movie`, `Trailer`, `Series`, `Music`, `Book`, `LiveTvChannel`,
+        /// `LiveTvProgram`, `ChannelContent`, `Other`.
+        blocks-unrated: list<string>,
+        /// Whether titles are closed to them by tag.
+        tags-limited: bool,
+    }
+
     /// A media segment (`Intro`, `Outro`, `Recap`, `Preview`, `Commercial`).
     /// Ticks are 100 ns units.
     record media-segment {
@@ -689,8 +741,8 @@ interface types {
 /// than its caller may see.
 interface host {
     use types.{log-level, http-request, http-response, item-summary, item-query, item-page,
-        item-scope, item-detail, lyric-line, library-info, media-segment, media-technical-info,
-        audio-window, audio-chunk, frame-request, video-frame, user-data-update};
+        item-scope, item-detail, lyric-line, library-info, user-info, playing-info, user-limits,
+        media-segment, media-technical-info, audio-window, audio-chunk, frame-request, video-frame, user-data-update};
 
     /// Emits a log line into the server's tracing pipeline, tagged with the
     /// plugin's id and name.
@@ -781,6 +833,21 @@ interface host {
     /// of (a GIF, a damaged file) are errors, as is one that is still a link,
     /// or a Live TV channel's or programme's: the host downloads nothing here.
     item-image: func(item-id: string, image-type: string, index: u32, max-dimension: u32) -> result<list<u8>, string>;
+
+    /// The server's users, by name; more than 10,000 are an error. In a user's
+    /// web request, that user alone.
+    users: func() -> result<list<user-info>, string>;
+
+    /// What is playing, the client active last first, at most 1,000. In a
+    /// user's web request, only where that user is signed in.
+    now-playing: func() -> result<list<playing-info>, string>;
+
+    /// What the person whose web request this is may not open, so that a page
+    /// can hold back titles the library does not have, which the host cannot
+    /// check. It needs no access group, and answers for nobody else: outside a
+    /// web request, or when nobody is signed in, it is an error. An API key has
+    /// no limits.
+    caller-limits: func() -> result<user-limits, string>;
 
     /// The technical facts of one library item (duration, stream kinds).
     /// Collaborator-armed: refused during plugin load, like `query-items`.
@@ -897,9 +964,11 @@ world plugin {
     ///   asked for the metadata of every item without being a named provider
     ///   (`provider-info`). In a web request those functions need no group:
     ///   they reach what the user asking may open.
-    /// - `users`: receive `AuthenticationSucceeded` and `UserUpdated`.
-    /// - `now-playing`: receive `PlaybackStart`, `PlaybackProgress`,
-    ///   `PlaybackStopped`, `SessionStarted` and `SessionEnded`.
+    /// - `users`: list the users (`users`), and receive
+    ///   `AuthenticationSucceeded` and `UserUpdated`.
+    /// - `now-playing`: list what is playing (`now-playing`), and receive
+    ///   `PlaybackStart`, `PlaybackProgress`, `PlaybackStopped`,
+    ///   `SessionStarted` and `SessionEnded`.
     /// - `watch-state-write`: `set-user-data`.
     /// - `messages`: no function yet.
     /// - `own-lists`: `create-collection`, `update-collection`.

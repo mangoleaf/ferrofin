@@ -540,6 +540,20 @@ impl host::Host for HostState {
         crate::surroundings::item_image(&view, &item_id, &image_type, index, max_dimension)
     }
 
+    fn users(&mut self) -> Result<Vec<types::UserInfo>, String> {
+        let view = self.access("users")?.view(types::ItemScope::Server)?;
+        crate::people::users(&view)
+    }
+
+    fn now_playing(&mut self) -> Result<Vec<types::PlayingInfo>, String> {
+        let view = self.access("now-playing")?.view(types::ItemScope::Server)?;
+        crate::people::now_playing(&view)
+    }
+
+    fn caller_limits(&mut self) -> Result<types::UserLimits, String> {
+        crate::people::caller_limits(self)
+    }
+
     fn media_info(&mut self, item_id: String) -> Result<types::MediaTechnicalInfo, String> {
         let access = self.access("media-info")?;
         access.check_items(std::slice::from_ref(&item_id))?;

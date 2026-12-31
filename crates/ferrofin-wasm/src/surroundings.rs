@@ -47,7 +47,7 @@ const IMAGE_QUALITY: i32 = 85;
 
 /// The ones of `ids` that are in `view`, in their order, with repeats: what its
 /// user may open, or everything on the server.
-fn open_to(view: &View<'_>, mut ids: Vec<Uuid>) -> Result<Vec<Uuid>, String> {
+pub(crate) fn open_to(view: &View<'_>, mut ids: Vec<Uuid>) -> Result<Vec<Uuid>, String> {
     let mut open = HashSet::new();
     for batch in ids.chunks(MAX_QUERY_ROWS as usize) {
         let mut shown = batch.to_vec();

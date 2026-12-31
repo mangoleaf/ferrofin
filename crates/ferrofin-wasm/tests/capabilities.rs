@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use uuid::Uuid;
 
+use ferrofin_model::data::UnratedItem;
 use ferrofin_model::media_segments::MediaSegmentType;
 use ferrofin_model::users::UserPolicy;
 use ferrofin_traits::library::LibraryManager;
@@ -1242,8 +1243,8 @@ enum Needs {
     Administrator,
 }
 
-/// The host functions that name no item but reach the library.
-const LIBRARY_READS: [(&str, HostCall); 3] = [
+/// The host functions that name no item but reach the library or its users.
+const LIBRARY_READS: [(&str, HostCall); 5] = [
     ("query-items", |host, _, _, item| {
         let query = ItemQuery {
             ids: vec![item],
@@ -1257,6 +1258,8 @@ const LIBRARY_READS: [(&str, HostCall); 3] = [
     ("libraries", |host, _, _, _| {
         host.libraries(ItemScope::Server).map(drop)
     }),
+    ("users", |host, _, _, _| host.users().map(drop)),
+    ("now-playing", |host, _, _, _| host.now_playing().map(drop)),
 ];
 
 /// The access group a function of the tables above needs.
@@ -1266,6 +1269,8 @@ fn group_for(function: &str) -> Group {
         | "item-lyrics" | "item-containers" | "container-items" | "similar-items" | "libraries" => {
             Group::LibraryBackground
         }
+        "users" => Group::Users,
+        "now-playing" => Group::NowPlaying,
         "set-user-data" => Group::WatchStateWrite,
         "create-collection" | "update-collection" => Group::OwnLists,
         _ => Group::MediaContent,
@@ -1277,7 +1282,7 @@ fn group_for(function: &str) -> Group {
 /// library for the person asking needs none.
 #[rstest::rstest]
 #[case::background(|_: &TwoLibraries| Caller::Background)]
-#[case::administrator(|_: &TwoLibraries| Caller::Administrator)]
+#[case::administrator(|_: &TwoLibraries| Caller::Administrator(None))]
 #[case::user(TwoLibraries::as_user)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_needs_its_declared_group_and_no_other(#[case] of: fn(&TwoLibraries) -> Caller) {
@@ -1399,7 +1404,11 @@ async fn item_details_are_projected_for_the_person_asking() {
     cx.dto = dto.clone();
     let cx = Arc::new(std::sync::OnceLock::from(cx));
     let server = TwoLibraries { cx, user, ids };
-    for caller in [server.as_user(), Caller::Administrator, Caller::Background] {
+    for caller in [
+        server.as_user(),
+        Caller::Administrator(None),
+        Caller::Background,
+    ] {
         let read = |host: &mut HostState, ids: &ItemIds, _: &str| {
             host.item_details(vec![ids["Visible"].clone()]).unwrap()
         };
@@ -1565,7 +1574,7 @@ async fn a_0_5_0_query_for_a_user_is_held_to_them() {
 
 /// An administrator's request, and the server's own calls, reach everything.
 #[rstest::rstest]
-#[case::an_administrator(Caller::Administrator)]
+#[case::an_administrator(Caller::Administrator(None))]
 #[case::in_the_background(Caller::Background)]
 #[tokio::test(flavor = "multi_thread")]
 async fn an_administrator_and_the_background_reach_everything(#[case] caller: Caller) {
@@ -1616,9 +1625,11 @@ async fn a_deleted_users_request_reaches_nothing() {
                 };
                 assert_eq!(host.query_items(query).unwrap_err(), refusal);
             }
-            assert_eq!(host.next_up(gone, 5).unwrap_err(), refusal);
-            let answer = host.libraries(ItemScope::Server);
-            assert_eq!(answer.unwrap_err(), refusal);
+            for (name, call) in LIBRARY_READS {
+                let answer = call(host, ids, &gone, ids["Visible"].clone());
+                assert_eq!(answer.unwrap_err(), refusal, "{name}");
+            }
+            assert_eq!(host.caller_limits().unwrap_err(), refusal);
         })
         .await;
 }
@@ -1637,12 +1648,11 @@ async fn nobody_reaches_no_item_and_no_user() {
                     "{name}: {refusal}"
                 );
             };
-            for (name, _, call) in ITEM_CALLS {
+            let calls = ITEM_CALLS.map(|(name, _, call)| (name, call));
+            for (name, call) in calls.into_iter().chain(LIBRARY_READS) {
                 refused(call(host, ids, user, ids["Visible"].clone()), name);
             }
-            refused(host.query_items(base_item_query()).map(drop), "query-items");
-            refused(host.next_up(user.to_owned(), 5).map(drop), "next-up");
-            refused(host.libraries(ItemScope::Server).map(drop), "libraries");
+            refused(host.caller_limits().map(drop), "caller-limits");
         })
         .await;
 }
@@ -1906,6 +1916,8 @@ fn no_item_is_reached_during_plugin_load() {
     let mut host = common::host_state(Arc::new(std::sync::OnceLock::new()));
     let id = Uuid::from_u128(2).to_string();
     let ids = ItemIds::from([("Mixed", id.clone())]);
+    let limits = host.caller_limits().unwrap_err();
+    assert_eq!(limits, "caller-limits is not available during plugin load");
     let calls = ITEM_CALLS.map(|(name, _, call)| (name, call));
     for (name, call) in calls.into_iter().chain(LIBRARY_READS) {
         let refusal = call(&mut host, &ids, &id, id.clone()).unwrap_err();
@@ -1919,7 +1931,7 @@ fn no_item_is_reached_during_plugin_load() {
 /// named by an administrator or a task, or nobody, whose view is the server's.
 #[rstest::rstest]
 #[case::their_request(TwoLibraries::as_user, false)]
-#[case::an_administrator_for_them(|_: &TwoLibraries| Caller::Administrator, true)]
+#[case::an_administrator_for_them(|_: &TwoLibraries| Caller::Administrator(None), true)]
 // They did not ask, so it does not get the playlists only they may open.
 #[case::a_task_for_them(|_: &TwoLibraries| Caller::Background, true)]
 #[tokio::test(flavor = "multi_thread")]
@@ -1983,7 +1995,7 @@ async fn a_user_finds_nothing_hidden_around_an_item(
 /// The server's own view leaves out only the playlists that are not open to
 /// every user, whoever asks for it.
 #[rstest::rstest]
-#[case::an_administrator(Caller::Administrator)]
+#[case::an_administrator(Caller::Administrator(None))]
 #[case::in_the_background(Caller::Background)]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_servers_view_leaves_out_private_playlists(#[case] caller: Caller) {
@@ -2933,5 +2945,314 @@ fn concurrent_guest_and_host_state_writes_preserve_policy_pending_and_independen
             get_state(Some(&path), &format!("guest:{writer}")),
             Some(b"29".to_vec())
         );
+    }
+}
+
+/// `users` names everybody to an administrator and to background work, and to a
+/// user's own request only that user.
+#[tokio::test(flavor = "multi_thread")]
+async fn users_are_listed_to_whoever_manages_them() {
+    let server = TwoLibraries::new().await;
+    let users = Arc::clone(&server.cx.get().unwrap().users);
+    for (name, change) in [
+        (
+            "admin",
+            (|policy| policy.is_administrator = true) as fn(&mut UserPolicy),
+        ),
+        ("Zoe", |policy| policy.is_disabled = true),
+    ] {
+        let user = users.create_user(name).await.unwrap();
+        let mut policy = users
+            .get_user_dto(&user, None)
+            .await
+            .unwrap()
+            .policy
+            .unwrap();
+        change(&mut policy);
+        users
+            .update_policy(user.id.parse().unwrap(), &policy)
+            .await
+            .unwrap();
+    }
+    for (caller, expected) in [
+        (server.as_user(), &[("viewer", false, false)][..]),
+        (
+            Caller::Administrator(None),
+            &[
+                ("Zoe", false, true),
+                ("admin", true, false),
+                ("viewer", false, false),
+            ],
+        ),
+        (
+            Caller::Background,
+            &[
+                ("Zoe", false, true),
+                ("admin", true, false),
+                ("viewer", false, false),
+            ],
+        ),
+    ] {
+        let listed = server
+            .acting_for(caller, |host, _, _| host.users().unwrap())
+            .await;
+        let listed: Vec<_> = listed
+            .iter()
+            .map(|user| (user.name.as_str(), user.is_administrator, user.is_disabled))
+            .collect();
+        assert_eq!(listed, expected, "{caller:?}");
+    }
+    let own = server
+        .acting_for(server.as_user(), |host, _, _| host.users().unwrap())
+        .await;
+    assert_eq!(own[0].id.parse::<Uuid>(), server.user.parse());
+}
+
+/// `now-playing` shows a user only where they are signed in, whatever the
+/// session list answers, and names an item only to someone who may open it.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_playing_is_shown_to_who_may_know() {
+    use ferrofin_model::dto::{BaseItemDto, SessionInfoDto};
+    use ferrofin_model::session::SessionUserInfo;
+
+    let TwoLibraries { cx, user, ids } = TwoLibraries::new().await;
+    let mut cx = Arc::into_inner(cx).unwrap().into_inner().unwrap();
+    let viewer: Uuid = user.parse().unwrap();
+    let stranger = Uuid::from_u128(0x57a9);
+    let session = |user_id: Uuid, name: &str, client: &str, item: Option<Uuid>| SessionInfoDto {
+        user_id,
+        user_name: (!name.is_empty()).then(|| name.to_owned()),
+        client: Some(client.to_owned()),
+        now_playing_item: item.map(|id| BaseItemDto {
+            id,
+            // What a client may claim, whatever the item is.
+            name: Some("<b>made up</b>".to_owned()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let item = |name: &str| Some(ids[name].parse().unwrap());
+    let mut watching = session(viewer, "viewer", "tv", item("Visible"));
+    watching.play_state = Some(ferrofin_model::session::PlayerStateInfo {
+        position_ticks: Some(42),
+        is_paused: true,
+        ..Default::default()
+    });
+    watching.transcoding_info = Some(ferrofin_model::session::TranscodingInfo::default());
+    // The viewer joined this one, so the server lists it to them as well.
+    let mut joined = session(stranger, "stranger", "joined", item("Visible"));
+    joined.additional_users = Some(vec![SessionUserInfo {
+        user_id: viewer,
+        user_name: Some("viewer".to_owned()),
+    }]);
+    cx.sessions = Arc::new(common::StubSessions(vec![
+        watching,
+        session(viewer, "viewer", "idle", None),
+        session(viewer, "viewer", "closed since", item("A hidden movie")),
+        session(viewer, "viewer", "rated", item("Restricted")),
+        joined,
+        session(Uuid::nil(), "", "key", item("Visible")),
+        session(stranger, "stranger", "gone", Some(Uuid::from_u128(0xdead))),
+    ]));
+    let server = TwoLibraries {
+        cx: Arc::new(std::sync::OnceLock::from(cx)),
+        user,
+        ids,
+    };
+
+    let title = |name: &str| Some(name.to_owned());
+    let own = [
+        ("tv", Some("viewer"), title("Visible")),
+        ("closed since", Some("viewer"), None),
+        ("rated", Some("viewer"), None),
+    ];
+    let everything = [
+        ("tv", Some("viewer"), title("Visible")),
+        ("closed since", Some("viewer"), title("A hidden movie")),
+        ("rated", Some("viewer"), title("Restricted")),
+        ("joined", Some("stranger"), title("Visible")),
+        ("key", None, title("Visible")),
+        // Nothing in the library.
+        ("gone", Some("stranger"), None),
+    ];
+    for (caller, expected) in [
+        (server.as_user(), &own[..]),
+        (Caller::Administrator(None), &everything),
+        (Caller::Background, &everything),
+    ] {
+        let playing = server
+            .acting_for(caller, |host, _, _| host.now_playing().unwrap())
+            .await;
+        let listed: Vec<_> = playing
+            .iter()
+            .map(|one| {
+                (
+                    one.client.as_str(),
+                    one.user_name.as_deref(),
+                    one.item_name.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(listed, expected, "{caller:?}");
+        for one in &playing {
+            assert_eq!(one.item_id.is_some(), one.item_name.is_some(), "{one:?}");
+            assert_eq!(one.user_id.is_some(), one.user_name.is_some(), "{one:?}");
+        }
+        let tv = &playing[0];
+        assert_eq!(tv.item_id.as_ref(), Some(&server.ids["Visible"]));
+        assert_eq!(
+            (tv.position_ticks, tv.is_paused, tv.is_transcoding),
+            (Some(42), true, true)
+        );
+        assert_eq!(
+            (playing[1].position_ticks, playing[1].is_transcoding),
+            (None, false)
+        );
+    }
+}
+
+/// A server with more people than one call lists says so, and one with more
+/// clients playing shows those active last.
+#[tokio::test(flavor = "multi_thread")]
+async fn lists_of_people_have_an_end() {
+    let TwoLibraries { cx, user, ids } = TwoLibraries::new().await;
+    let mut cx = Arc::into_inner(cx).unwrap().into_inner().unwrap();
+    cx.users = Arc::new(common::StubUsers);
+    let playing = |n: u32| ferrofin_model::dto::SessionInfoDto {
+        client: Some(n.to_string()),
+        now_playing_item: Some(ferrofin_model::dto::BaseItemDto::default()),
+        ..Default::default()
+    };
+    cx.sessions = Arc::new(common::StubSessions((0..=1_000).map(playing).collect()));
+    let cx = Arc::new(std::sync::OnceLock::from(cx));
+    let server = TwoLibraries { cx, user, ids };
+    let (users, playing) = server
+        .acting_for(Caller::Background, |host, _, _| {
+            (host.users(), host.now_playing().unwrap())
+        })
+        .await;
+    assert_eq!(users.unwrap_err(), "the server has more than 10000 users");
+    assert_eq!(playing.len(), 1_000);
+    assert_eq!(playing[999].client, "999");
+}
+
+/// `caller-limits` tells what the person asking may not open, by each thing
+/// that can limit them, an administrator too, and needs no access group.
+#[rstest::rstest]
+#[case::nothing(|_: &mut UserPolicy| {}, |_: &mut types::UserLimits| {})]
+#[case::libraries(|policy: &mut UserPolicy| policy.enable_all_folders = false, |limits: &mut types::UserLimits| limits.libraries_limited = true)]
+#[case::a_rating(|policy: &mut UserPolicy| policy.max_parental_rating = Some(10), |limits: &mut types::UserLimits| limits.max_parental_rating = Some(10))]
+#[case::a_sub_rating(
+    |policy: &mut UserPolicy| {
+        (policy.max_parental_rating, policy.max_parental_sub_rating) = (Some(17), Some(1));
+    },
+    |limits: &mut types::UserLimits| {
+        (limits.max_parental_rating, limits.max_parental_sub_rating) = (Some(17), Some(1));
+    }
+)]
+#[case::unrated(
+    |policy: &mut UserPolicy| policy.block_unrated_items = vec![UnratedItem::Movie, UnratedItem::Series],
+    |limits: &mut types::UserLimits| limits.blocks_unrated = vec!["Movie".to_owned(), "Series".to_owned()]
+)]
+#[case::blocked_tags(|policy: &mut UserPolicy| policy.blocked_tags = vec!["horror".to_owned()], |limits: &mut types::UserLimits| limits.tags_limited = true)]
+#[case::allowed_tags(|policy: &mut UserPolicy| policy.allowed_tags = vec!["kids".to_owned()], |limits: &mut types::UserLimits| limits.tags_limited = true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_learns_what_its_viewer_may_not_open(
+    #[case] change: fn(&mut UserPolicy),
+    #[case] limit: fn(&mut types::UserLimits),
+) {
+    let mut server = TwoLibraries::new().await;
+    let users = Arc::clone(&server.cx.get().unwrap().users);
+    server.user = users.create_user("another").await.unwrap().id;
+    let free = |policy: &mut UserPolicy| policy.enable_all_folders = true;
+    server.set_policy(free).await;
+    server.set_policy(change).await;
+    let mut expected = no_limits();
+    limit(&mut expected);
+
+    let id = server.user.parse().unwrap();
+    for caller in [Caller::User(id), Caller::Administrator(Some(id))] {
+        let limits = server.acting_for(caller, |host, _, _| {
+            host.groups.clear();
+            host.caller_limits().unwrap()
+        });
+        let limits = limits.await;
+        assert_eq!(format!("{limits:?}"), format!("{expected:?}"), "{caller:?}");
+    }
+}
+
+fn no_limits() -> types::UserLimits {
+    types::UserLimits {
+        libraries_limited: false,
+        max_parental_rating: None,
+        max_parental_sub_rating: None,
+        blocks_unrated: vec![],
+        tags_limited: false,
+    }
+}
+
+/// A library blocked by name limits as one not allowed does. An API key is no
+/// person and has no limits, and a task has no person asking.
+#[tokio::test(flavor = "multi_thread")]
+async fn limits_are_those_of_a_person_asking() {
+    let server = TwoLibraries::new().await;
+    let limits = async |caller| {
+        let limits = server.acting_for(caller, |host, _, _| host.caller_limits());
+        limits.await.map(|limits| format!("{limits:?}"))
+    };
+    // The fixture's user has one library blocked, and a limit of 10.
+    let theirs = types::UserLimits {
+        libraries_limited: true,
+        max_parental_rating: Some(10),
+        ..no_limits()
+    };
+    assert_eq!(limits(server.as_user()).await, Ok(format!("{theirs:?}")));
+    let key = limits(Caller::Administrator(None)).await;
+    assert_eq!(key, Ok(format!("{:?}", no_limits())));
+    let task = limits(Caller::Background).await.unwrap_err();
+    assert_eq!(task, "caller-limits answers only a web request");
+}
+
+/// A user whose permissions cannot be read is an error, never one without
+/// limits.
+#[tokio::test(flavor = "multi_thread")]
+async fn unreadable_permissions_are_not_no_limits() {
+    let TwoLibraries { cx, user, ids } = TwoLibraries::new().await;
+    let mut cx = Arc::into_inner(cx).unwrap().into_inner().unwrap();
+    cx.users = Arc::new(common::StubUsers);
+    let cx = Arc::new(std::sync::OnceLock::from(cx));
+    let server = TwoLibraries { cx, user, ids };
+    let (users, limits) = server
+        .acting_for(server.as_user(), |host, _, _| {
+            (host.users(), host.caller_limits())
+        })
+        .await;
+    assert!(users.unwrap_err().contains("the user has no policy"));
+    assert!(limits.unwrap_err().contains("the user has no policy"));
+}
+
+/// Who a web request acts for is what the server resolved: an administrator is
+/// still a person, an API key is not, and a sign-in without a user is nobody.
+#[test]
+fn a_request_acts_for_whoever_sent_it() {
+    let id = Uuid::from_u128(7);
+    for (user_id, is_admin, is_authenticated, expected) in [
+        (Some(id), false, true, Caller::User(id)),
+        (Some(id), true, true, Caller::Administrator(Some(id))),
+        (None, true, true, Caller::Administrator(None)),
+        (None, false, true, Caller::Nobody),
+        (Some(id), true, false, Caller::Nobody),
+    ] {
+        let request = types::PluginRequest {
+            method: "GET".to_owned(),
+            path: "/".to_owned(),
+            query: String::new(),
+            headers: vec![],
+            body: None,
+            user_id: user_id.map(|id| id.to_string()),
+            is_admin,
+            is_authenticated,
+        };
+        assert_eq!(Caller::of(&request), expected);
     }
 }
