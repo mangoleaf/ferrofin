@@ -126,7 +126,7 @@ const TABLE_NOTES: [(&str, &str); 37] = [
     ),
     (
         "FerrofinQuickConnectRequests",
-        "the pending and authorized Quick Connect pairing requests Ferrofin pods share (one-time exchange, database-clock expiry); Jellyfin keeps them in memory and runs a single server",
+        "the pending and authorized Quick Connect pairing requests Ferrofin pods share (one-time exchange, database-clock expiry, no session token stored); Jellyfin keeps them in memory and runs a single server",
     ),
     (
         "FerrofinSessions",

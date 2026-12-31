@@ -108,15 +108,38 @@ async fn syncplay_groups_bump_versions_prune_dead_sessions_and_cascade() {
     );
     drop(conn);
 
-    // Saving again bumps the version of existing groups; a removed group goes
-    // away with its members.
+    // Saving an unchanged registry writes nothing and does not bump versions.
+    let before = {
+        let mut conn = db.pool().acquire().await.expect("acquire");
+        cluster_syncplay::groups(&mut conn).await.expect("groups")
+    };
     let mut tx = db.begin_row_write().await.expect("begin");
     cluster_syncplay::save_all(
         &mut tx,
-        &[(group("g1"), vec![member("g1", "s1"), member("g1", "s2")])],
+        &[
+            (group("g1"), vec![member("g1", "s1"), member("g1", "s2")]),
+            (group("g2"), vec![member("g2", "s3")]),
+        ],
     )
     .await
-    .expect("save again");
+    .expect("save unchanged");
+    tx.commit().await.expect("commit");
+    {
+        let mut conn = db.pool().acquire().await.expect("acquire");
+        let after = cluster_syncplay::groups(&mut conn).await.expect("groups");
+        assert_eq!(after, before, "an unchanged save did not rewrite rows");
+    }
+
+    // Changing g1 bumps only its version; removing g2 cascades its members.
+    let mut changed = group("g1");
+    changed.state = r#"{"changed":true}"#.to_owned();
+    let mut tx = db.begin_row_write().await.expect("begin");
+    cluster_syncplay::save_all(
+        &mut tx,
+        &[(changed, vec![member("g1", "s1"), member("g1", "s2")])],
+    )
+    .await
+    .expect("save changed");
     tx.commit().await.expect("commit");
 
     {
@@ -124,6 +147,7 @@ async fn syncplay_groups_bump_versions_prune_dead_sessions_and_cascade() {
         let groups = cluster_syncplay::groups(&mut conn).await.expect("groups");
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].id, "g1");
+        assert_eq!(groups[0].state, r#"{"changed":true}"#);
         assert_eq!(groups[0].row_version, 1);
         assert_eq!(
             cluster_syncplay::members(&mut conn)

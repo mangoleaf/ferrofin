@@ -104,38 +104,41 @@ async fn quick_connect_rows_expire_claim_and_enforce_one_time_use() {
     );
     drop(conn);
 
-    // Authorization is guarded: a claim succeeds once and sets the result.
+    // Authorization is guarded, records the user in the same statement, and
+    // a second authorization changes nothing.
     let mut tx = db.begin_row_write().await.expect("begin");
-    let claimed = cluster_quick_connect::claim_authorization(&mut tx, "222222")
-        .await
-        .expect("claim auth")
-        .expect("pending row");
-    assert_eq!(claimed.authenticated, 1);
-    assert!(
-        cluster_quick_connect::claim_authorization(&mut tx, "222222")
+    let claimed =
+        cluster_quick_connect::authorize(&mut tx, "222222", "01234567-89AB-CDEF-0123-456789ABCDEF")
             .await
-            .expect("claim again")
-            .is_none()
+            .expect("authorize")
+            .expect("pending row");
+    assert_eq!(claimed.authenticated, 1);
+    assert_eq!(
+        claimed.user_id.as_deref(),
+        Some("01234567-89AB-CDEF-0123-456789ABCDEF")
+    );
+    assert!(
+        cluster_quick_connect::authorize(
+            &mut tx,
+            "222222",
+            "01234567-89AB-CDEF-0123-456789ABCDEF",
+        )
+        .await
+        .expect("authorize again")
+        .is_none()
     );
     tx.commit().await.expect("commit");
 
-    // Before the result is stored the secret cannot be claimed.
-    let mut tx = db.begin_row_write().await.expect("begin");
-    assert!(
-        cluster_quick_connect::claim(&mut tx, "secret-b")
-            .await
-            .expect("claim before result")
-            .is_none()
+    let mut conn = db.pool().acquire().await.expect("acquire");
+    let authorized = cluster_quick_connect::by_secret(&mut conn, "secret-b")
+        .await
+        .expect("by secret")
+        .expect("row");
+    assert_eq!(
+        authorized.user_id.as_deref(),
+        Some("01234567-89AB-CDEF-0123-456789ABCDEF")
     );
-    cluster_quick_connect::finish_authorization(
-        &mut tx,
-        "222222",
-        "01234567-89AB-CDEF-0123-456789ABCDEF",
-        r#"{"ok":true}"#,
-    )
-    .await
-    .expect("finish");
-    tx.commit().await.expect("commit");
+    drop(conn);
 
     let mut tx = db.begin_row_write().await.expect("begin");
     let one = cluster_quick_connect::claim(&mut tx, "secret-b")
@@ -146,8 +149,7 @@ async fn quick_connect_rows_expire_claim_and_enforce_one_time_use() {
         one.user_id.as_deref(),
         Some("01234567-89AB-CDEF-0123-456789ABCDEF")
     );
-    assert_eq!(one.result.as_deref(), Some(r#"{"ok":true}"#));
-    assert!(one.claimed_at_ms.is_some());
+    let claimed_at_ms = one.claimed_at_ms.expect("claim time");
     assert!(
         cluster_quick_connect::claim(&mut tx, "secret-b")
             .await
@@ -155,26 +157,28 @@ async fn quick_connect_rows_expire_claim_and_enforce_one_time_use() {
             .is_none(),
         "the second caller gets no row"
     );
-    tx.commit().await.expect("commit");
-
-    // Reverting a failed authorization lets the code be authorized again.
-    let mut tx = db.begin_row_write().await.expect("begin");
-    cluster_quick_connect::claim_authorization(&mut tx, "333333")
-        .await
-        .expect("claim c")
-        .expect("row c");
     assert_eq!(
-        cluster_quick_connect::revert_authorization(&mut tx, "333333")
+        cluster_quick_connect::release_claim(&mut tx, "secret-b", claimed_at_ms)
             .await
-            .expect("revert"),
+            .expect("release"),
         1
     );
-    let reverted = cluster_quick_connect::by_code(&mut tx, "333333")
+    let retried = cluster_quick_connect::claim(&mut tx, "secret-b")
         .await
-        .expect("by code")
-        .expect("row");
-    assert_eq!(reverted.authenticated, 0);
+        .expect("retry claim")
+        .expect("released claim is claimable again");
+    assert!(retried.claimed_at_ms.is_some());
     tx.commit().await.expect("commit");
+
+    // A failed authorization leaves the pending request unchanged.
+    let mut tx = db.begin_row_write().await.expect("begin");
+    assert!(
+        cluster_quick_connect::authorize(&mut tx, "999999", "user")
+            .await
+            .expect("missing code")
+            .is_none()
+    );
+    tx.rollback().await.expect("rollback");
 
     // Expiry is sweep-based and uses the database clock.
     let mut tx = db.begin_row_write().await.expect("begin");

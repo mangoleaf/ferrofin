@@ -345,7 +345,7 @@ impl FerrofinQuickConnect {
             remote_ip,
             ..cluster_quick_connect::RequestRecord::default()
         };
-        cluster_quick_connect::insert(
+        let created_at_ms = cluster_quick_connect::insert(
             &mut transaction,
             &record,
             REQUEST_TIMEOUT_MINUTES * 60 * 1000,
@@ -364,7 +364,7 @@ impl FerrofinQuickConnect {
             device_name: device,
             app_name: client,
             app_version: version,
-            date_added: Utc::now(),
+            date_added: DateTime::from_timestamp_millis(created_at_ms).unwrap_or_else(Utc::now),
         })
     }
 
@@ -388,101 +388,78 @@ impl FerrofinQuickConnect {
             .commit()
             .await
             .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
-        let record = record.ok_or_else(|| {
-            ServiceError::not_found("unable to find request with provided secret")
-        })?;
+        let record = record
+            .filter(|record| constant_time_eq(record.secret.as_bytes(), secret.as_bytes()))
+            .ok_or_else(|| {
+                ServiceError::not_found("unable to find request with provided secret")
+            })?;
         Ok(Self::result_from_record(&record))
     }
 
-    /// [`QuickConnect::authorize_request`] against the shared rows.
+    /// [`QuickConnect::authorize_request`] against the shared rows. The
+    /// authorization is one guarded statement that records both the flag and
+    /// the authorizing user, so a crash leaves a complete authorized request,
+    /// never an authenticated shell without a user.
     async fn authorize_request_rows(
         &self,
         db: &Database,
         user_id: Uuid,
         code: &str,
     ) -> Result<bool, ServiceError> {
-        let claimed = {
-            let mut transaction = db
-                .begin_row_write()
-                .await
-                .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
-            cluster_quick_connect::expire(&mut transaction)
-                .await
-                .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
-            let record = cluster_quick_connect::by_code(&mut transaction, code)
-                .await
-                .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?
-                .ok_or_else(|| ServiceError::not_found("unable to find request"))?;
-            if record.authenticated != 0 {
-                return Err(ServiceError::invalid_input("request is already authorized"));
-            }
-            // The update is the guard: the winner of two concurrent
-            // authorizations is decided by the database.
-            let claimed = cluster_quick_connect::claim_authorization(&mut transaction, code)
-                .await
-                .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
-            transaction
-                .commit()
-                .await
-                .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
-            claimed
-        };
-        let Some(claimed) = claimed else {
-            return Err(ServiceError::invalid_input("request is already authorized"));
-        };
-        let result = match self
-            .session_manager
-            .authenticate_direct(&AuthenticationRequest {
-                user_id: Some(user_id),
-                device_id: claimed.device_id.clone(),
-                device_name: claimed.device_name.clone(),
-                app: claimed.client.clone(),
-                app_version: claimed.application_version.clone(),
-                ..AuthenticationRequest::default()
-            })
-            .await
-        {
-            Ok(result) => result,
-            Err(err) => {
-                // The claim must not outlive a failed authorization, or a
-                // transient error would burn the code for good.
-                let mut transaction = db
-                    .begin_row_write()
-                    .await
-                    .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
-                cluster_quick_connect::revert_authorization(&mut transaction, code)
-                    .await
-                    .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
-                transaction
-                    .commit()
-                    .await
-                    .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
-                return Err(err);
-            }
-        };
-        let stored = serde_json::to_string(&result)
-            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
         let mut transaction = db
             .begin_row_write()
             .await
             .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
-        cluster_quick_connect::finish_authorization(
-            &mut transaction,
-            code,
-            &user_id.to_string(),
-            &stored,
-        )
-        .await
-        .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        cluster::lock_named(&mut transaction, "quickconnect")
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        cluster_quick_connect::expire(&mut transaction)
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        let record = cluster_quick_connect::by_code(&mut transaction, code)
+            .await
+            .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        let Some(record) = record else {
+            return Err(ServiceError::not_found("unable to find request"));
+        };
+        if record.authenticated != 0 {
+            return Err(ServiceError::invalid_input("request is already authorized"));
+        }
+        let authorized =
+            cluster_quick_connect::authorize(&mut transaction, code, &user_id.to_string())
+                .await
+                .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
         transaction
             .commit()
             .await
             .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
+        if authorized.is_none() {
+            return Err(ServiceError::invalid_input("request is already authorized"));
+        }
         Ok(true)
     }
 
+    /// Releases a claim whose session mint failed, so the device can retry
+    /// until the request expires.
+    async fn release_claim_rows(&self, db: &Database, secret: &str, claimed_at_ms: i64) {
+        let result = async {
+            let mut transaction = db.begin_row_write().await?;
+            let released =
+                cluster_quick_connect::release_claim(&mut transaction, secret, claimed_at_ms)
+                    .await?;
+            transaction.commit().await?;
+            Ok::<u64, ferrofin_db::DbError>(released)
+        }
+        .await;
+        if let Err(err) = result {
+            tracing::warn!(%err, "quick connect: failed to release a claim after mint failure");
+        }
+    }
+
     /// [`QuickConnect::get_authorized_request`] against the shared rows: the
-    /// claim is the one-time use.
+    /// claim is the one-time use and the session and access token are minted
+    /// only now, after the claim commits, so no token is ever stored in the
+    /// database. A mint failure releases the claim for a retry.
     async fn get_authorized_request_rows(
         &self,
         db: &Database,
@@ -502,11 +479,38 @@ impl FerrofinQuickConnect {
             .commit()
             .await
             .map_err(|err| ServiceError::backend(format!("quick connect: {err}")))?;
-        let stored = record
-            .and_then(|record| record.result)
-            .ok_or_else(|| ServiceError::not_found("unable to find request"))?;
-        serde_json::from_str(&stored)
-            .map_err(|err| ServiceError::backend(format!("quick connect result: {err}")))
+        let Some(record) = record else {
+            return Err(ServiceError::not_found("unable to find request"));
+        };
+        let Some(user_id) = record
+            .user_id
+            .as_deref()
+            .and_then(|text| Uuid::parse_str(text).ok())
+        else {
+            if let Some(claimed_at_ms) = record.claimed_at_ms {
+                self.release_claim_rows(db, secret, claimed_at_ms).await;
+            }
+            return Err(ServiceError::backend(
+                "quick connect request has no authorizing user",
+            ));
+        };
+        let request = AuthenticationRequest {
+            user_id: Some(user_id),
+            device_id: record.device_id.clone(),
+            device_name: record.device_name.clone(),
+            app: record.client.clone(),
+            app_version: record.application_version.clone(),
+            ..AuthenticationRequest::default()
+        };
+        match self.session_manager.authenticate_direct(&request).await {
+            Ok(result) => Ok(result),
+            Err(err) => {
+                if let Some(claimed_at_ms) = record.claimed_at_ms {
+                    self.release_claim_rows(db, secret, claimed_at_ms).await;
+                }
+                Err(err)
+            }
+        }
     }
 }
 
@@ -785,6 +789,7 @@ mod tests {
     struct FakeSessionManager {
         entered: Option<Arc<tokio::sync::Notify>>,
         release: Option<Arc<tokio::sync::Notify>>,
+        fail: bool,
     }
 
     #[async_trait]
@@ -793,6 +798,9 @@ mod tests {
             &self,
             request: &AuthenticationRequest,
         ) -> Result<AuthenticationResultData, ServiceError> {
+            if self.fail {
+                return Err(ServiceError::backend("session mint failed"));
+            }
             if let Some(entered) = &self.entered {
                 entered.notify_one();
             }
@@ -1126,6 +1134,7 @@ mod tests {
             Arc::new(FakeSessionManager {
                 entered: Some(Arc::clone(&entered)),
                 release: Some(Arc::clone(&release)),
+                fail: false,
             }),
         ));
 
@@ -1493,16 +1502,14 @@ mod tests {
                     .expect("authorize on B")
             );
 
-            // The minted result belongs to the user who authorized it.
+            // The authorizing user is recorded, and no token is stored.
             let stored = row_by_code(&db_a, &initiated.code).await;
             let user_text = user.to_string();
             assert_eq!(stored.user_id.as_deref(), Some(user_text.as_str()));
-            let result: ferrofin_traits::session::AuthenticationResultData =
-                serde_json::from_str(stored.result.as_deref().expect("stored result"))
-                    .expect("result json");
-            assert_eq!(result.session.user_id, user, "scoped to the authorizer");
+            assert_eq!(stored.claimed_at_ms, None);
 
-            // The first exchange on A wins; a second on B gets nothing.
+            // The first exchange on A mints and returns the authorizing user's
+            // session; a second on B gets nothing.
             let first = pod_a
                 .get_authorized_request(initiated.secret.expose())
                 .await
@@ -1514,6 +1521,8 @@ mod tests {
                 .await
                 .expect_err("the secret is one-time");
             assert!(matches!(second, ServiceError::NotFound(_)), "{second:?}");
+            let claimed = row_by_code(&db_a, &initiated.code).await;
+            assert!(claimed.claimed_at_ms.is_some());
 
             // An authorized request past its expiry cannot be claimed, even
             // though the secret was never used.
@@ -1613,6 +1622,140 @@ mod tests {
                 2,
                 "the /64's cap is shared across pods: {pending:?}"
             );
+        }
+
+        /// A failed mint releases the one-time claim, and the next exchange
+        /// succeeds; an eviction never removes an authorized request.
+        #[allow(clippy::too_many_lines)] // failure, retry, and eviction in one scenario
+        #[tokio::test]
+        async fn ha_04_quick_connect_claim_releases_on_failure_and_eviction_keeps_authorized() {
+            let Some(server) = TestServer::from_env() else {
+                return;
+            };
+            let test = server.migrated().await;
+            let db = test.open().await;
+            let user = Uuid::new_v4();
+            let failing = FerrofinQuickConnect::new(
+                Arc::new(FixedConfig { enabled: true }),
+                Arc::new(FakeSessionManager {
+                    fail: true,
+                    ..FakeSessionManager::default()
+                }),
+            )
+            .with_cluster(db.clone());
+            let healthy = cluster_manager(&db);
+            let initiated = failing
+                .try_connect(&auth_from("10.9.9.20"))
+                .await
+                .expect("initiate");
+            healthy
+                .authorize_request(user, &initiated.code)
+                .await
+                .expect("authorize");
+            assert!(
+                failing
+                    .get_authorized_request(initiated.secret.expose())
+                    .await
+                    .is_err()
+            );
+            let after_failure = row_by_code(&db, &initiated.code).await;
+            assert_eq!(
+                after_failure.claimed_at_ms, None,
+                "a failed mint must release the claim"
+            );
+            let first = healthy
+                .get_authorized_request(initiated.secret.expose())
+                .await
+                .expect("retry succeeds");
+            assert_eq!(first.session.user_id, user);
+
+            // One IP's pending cap evicts the oldest pending request, never an
+            // authorized one.
+            let limited = FerrofinQuickConnect::with_pending_limits(
+                Arc::new(FixedConfig { enabled: true }),
+                Arc::new(FakeSessionManager::default()),
+                1,
+                0,
+            )
+            .with_cluster(db.clone());
+            let authorized = limited
+                .try_connect(&auth_from("10.9.9.21"))
+                .await
+                .expect("authorized request");
+            limited
+                .authorize_request(user, &authorized.code)
+                .await
+                .expect("authorize before eviction");
+            let pending = limited
+                .try_connect(&auth_from("10.9.9.21"))
+                .await
+                .expect("pending request");
+            let _newer = limited
+                .try_connect(&auth_from("10.9.9.21"))
+                .await
+                .expect("evicts the pending request");
+            assert!(
+                limited
+                    .check_request_status(pending.secret.expose())
+                    .await
+                    .is_err(),
+                "the oldest pending request was evicted"
+            );
+            let kept = limited
+                .get_authorized_request(authorized.secret.expose())
+                .await
+                .expect("authorized request survives eviction");
+            assert_eq!(kept.session.user_id, user);
+        }
+
+        /// Two concurrent exchanges of one secret: exactly one claims it, and
+        /// the second neither mints nor replays it.
+        #[tokio::test]
+        async fn ha_04_quick_connect_claim_is_one_time_under_concurrency() {
+            let Some(server) = TestServer::from_env() else {
+                return;
+            };
+            let test = server.migrated().await;
+            let db = test.open().await;
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let mgr = Arc::new(
+                FerrofinQuickConnect::new(
+                    Arc::new(FixedConfig { enabled: true }),
+                    Arc::new(FakeSessionManager {
+                        entered: Some(Arc::clone(&entered)),
+                        release: Some(Arc::clone(&release)),
+                        fail: false,
+                    }),
+                )
+                .with_cluster(db.clone()),
+            );
+            let user = Uuid::new_v4();
+            let initiated = mgr
+                .try_connect(&auth_from("10.9.9.22"))
+                .await
+                .expect("initiate");
+            mgr.authorize_request(user, &initiated.code)
+                .await
+                .expect("authorize");
+            let secret = initiated.secret.expose().to_owned();
+            let first = tokio::spawn({
+                let mgr = Arc::clone(&mgr);
+                let secret = secret.clone();
+                async move { mgr.get_authorized_request(&secret).await }
+            });
+            entered.notified().await;
+            let second =
+                tokio::time::timeout(Duration::from_secs(5), mgr.get_authorized_request(&secret))
+                    .await
+                    .expect("the loser returns while the winner mints");
+            assert!(
+                matches!(second, Err(ServiceError::NotFound(_))),
+                "the second claimant must lose: {second:?}"
+            );
+            release.notify_one();
+            let first = first.await.expect("join").expect("first claim");
+            assert_eq!(first.session.user_id, user);
         }
     }
 }

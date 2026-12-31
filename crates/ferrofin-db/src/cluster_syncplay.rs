@@ -76,7 +76,7 @@ pub async fn groups(conn: &mut Conn<'_>) -> Result<Vec<GroupRecord>> {
 pub async fn members(conn: &mut Conn<'_>) -> Result<Vec<MemberRecord>> {
     sql::query_as::<MemberRecord>(
         r#"SELECT "GroupId", "SessionId", "UserId", "UserName", "JoinedAtMs"
-           FROM "FerrofinSyncPlayMembers" ORDER BY "GroupId", "SessionId""#,
+           FROM "FerrofinSyncPlayMembers" ORDER BY "GroupId", "JoinedAtMs", "SessionId""#,
     )
     .fetch_all(&mut *conn)
     .await
@@ -94,33 +94,37 @@ pub async fn group_count(conn: &mut Conn<'_>) -> Result<i64> {
         .map_err(DbError::from)
 }
 
-/// Writes the whole registry: upserts every group (bumping `RowVersion`),
-/// deletes the groups that are gone, and replaces the member rows.
+/// Writes the changes from the registry: inserts new groups, updates only the
+/// groups whose fields or membership changed (bumping `RowVersion` only for
+/// those), deletes the groups that are gone, and replaces the member rows only
+/// when some membership changed.
 ///
 /// The caller holds the cross-pod `syncplay` lock, so the registry it saved is
-/// the only writer: replacing the member table wholesale is safe and keeps the
-/// unique `SessionId` index satisfied while a session moves groups.
+/// the only writer: replacing the member table wholesale on a change is safe
+/// and keeps the unique `SessionId` index satisfied while a session moves
+/// groups. An unchanged registry writes nothing.
 ///
 /// # Errors
 /// A database error.
+#[allow(clippy::too_many_lines)] // one diffed transaction over both tables
 pub async fn save_all(
     conn: &mut Conn<'_>,
-    groups: &[(GroupRecord, Vec<MemberRecord>)],
+    records: &[(GroupRecord, Vec<MemberRecord>)],
 ) -> Result<()> {
-    const UPSERT_GROUP: &str = concat!(
+    const INSERT_GROUP: &str = concat!(
         r#"INSERT INTO "FerrofinSyncPlayGroups"
                ("Id", "Name", "State", "PlayQueue", "CreatedAtMs", "UpdatedAtMs", "RowVersion")
            VALUES (?1, ?2, ?3, ?4, ?5, "#,
         now_ms_sql!(),
-        r#", 0)
-           ON CONFLICT ("Id") DO UPDATE SET
-               "Name" = excluded."Name",
-               "State" = excluded."State",
-               "PlayQueue" = excluded."PlayQueue",
-               "UpdatedAtMs" = "#,
+        r#", 0)"#
+    );
+    const UPDATE_GROUP: &str = concat!(
+        r#"UPDATE "FerrofinSyncPlayGroups"
+              SET "Name" = ?1, "State" = ?2, "PlayQueue" = ?3,
+                  "UpdatedAtMs" = "#,
         now_ms_sql!(),
-        r#",
-               "RowVersion" = "FerrofinSyncPlayGroups"."RowVersion" + 1"#
+        r#", "RowVersion" = "FerrofinSyncPlayGroups"."RowVersion" + 1
+            WHERE "Id" = ?4"#
     );
     const DELETE_GROUP: &str = r#"DELETE FROM "FerrofinSyncPlayGroups" WHERE "Id" = ?1"#;
     const CLEAR_MEMBERS: &str = r#"DELETE FROM "FerrofinSyncPlayMembers""#;
@@ -128,43 +132,92 @@ pub async fn save_all(
            ("GroupId", "SessionId", "UserId", "UserName", "JoinedAtMs")
            VALUES (?1, ?2, ?3, ?4, ?5)"#;
 
-    let existing: Vec<String> =
-        sql::query_scalar::<String>(r#"SELECT "Id" FROM "FerrofinSyncPlayGroups""#)
-            .fetch_all(&mut *conn)
-            .await?;
-    for (group, _) in groups {
-        sql::query(UPSERT_GROUP)
-            .bind(group.id.as_str())
-            .bind(group.name.as_deref())
-            .bind(group.state.as_str())
-            .bind(group.play_queue.as_str())
-            .bind(group.created_at_ms)
-            .execute(&mut *conn)
-            .await?;
+    let existing_groups = groups(conn).await?;
+    let existing_members = members(conn).await?;
+    let existing_by_id: std::collections::HashMap<&str, &GroupRecord> = existing_groups
+        .iter()
+        .map(|group| (group.id.as_str(), group))
+        .collect();
+    let existing_members_by_group: std::collections::HashMap<&str, Vec<MemberRecord>> = {
+        let mut by_group: std::collections::HashMap<&str, Vec<MemberRecord>> =
+            std::collections::HashMap::new();
+        for member in &existing_members {
+            by_group
+                .entry(member.group_id.as_str())
+                .or_default()
+                .push(member.clone());
+        }
+        by_group
+    };
+    let sorted_members = |mut rows: Vec<MemberRecord>| {
+        rows.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+        rows
+    };
+
+    let mut members_changed = false;
+    for (group, group_members) in records {
+        let existing = existing_by_id.get(group.id.as_str()).copied();
+        let old_members = existing_members_by_group
+            .get(group.id.as_str())
+            .cloned()
+            .unwrap_or_default();
+        let membership_changed =
+            sorted_members(old_members) != sorted_members(group_members.clone());
+        members_changed |= membership_changed;
+        match existing {
+            None => {
+                sql::query(INSERT_GROUP)
+                    .bind(group.id.as_str())
+                    .bind(group.name.as_deref())
+                    .bind(group.state.as_str())
+                    .bind(group.play_queue.as_str())
+                    .bind(group.created_at_ms)
+                    .execute(&mut *conn)
+                    .await?;
+            }
+            Some(current) => {
+                let fields_changed = current.name != group.name
+                    || current.state != group.state
+                    || current.play_queue != group.play_queue
+                    || current.created_at_ms != group.created_at_ms;
+                if fields_changed || membership_changed {
+                    sql::query(UPDATE_GROUP)
+                        .bind(group.name.as_deref())
+                        .bind(group.state.as_str())
+                        .bind(group.play_queue.as_str())
+                        .bind(group.id.as_str())
+                        .execute(&mut *conn)
+                        .await?;
+                }
+            }
+        }
     }
     // Delete the groups the registry no longer has (members cascade).
     let kept: std::collections::HashSet<&str> =
-        groups.iter().map(|(group, _)| group.id.as_str()).collect();
-    for id in &existing {
-        if !kept.contains(id.as_str()) {
+        records.iter().map(|(group, _)| group.id.as_str()).collect();
+    for group in &existing_groups {
+        if !kept.contains(group.id.as_str()) {
             sql::query(DELETE_GROUP)
-                .bind(id.as_str())
+                .bind(group.id.as_str())
                 .execute(&mut *conn)
                 .await?;
         }
     }
-    // Members: one session is in at most one group, so replace them together.
-    sql::query(CLEAR_MEMBERS).execute(&mut *conn).await?;
-    for (_, members) in groups {
-        for member in members {
-            sql::query(INSERT_MEMBER)
-                .bind(member.group_id.as_str())
-                .bind(member.session_id.as_str())
-                .bind(member.user_id.as_deref())
-                .bind(member.user_name.as_deref())
-                .bind(member.joined_at_ms)
-                .execute(&mut *conn)
-                .await?;
+    // Members: one session is in at most one group, so replace them together
+    // only when membership actually changed.
+    if members_changed {
+        sql::query(CLEAR_MEMBERS).execute(&mut *conn).await?;
+        for (_, members) in records {
+            for member in members {
+                sql::query(INSERT_MEMBER)
+                    .bind(member.group_id.as_str())
+                    .bind(member.session_id.as_str())
+                    .bind(member.user_id.as_deref())
+                    .bind(member.user_name.as_deref())
+                    .bind(member.joined_at_ms)
+                    .execute(&mut *conn)
+                    .await?;
+            }
         }
     }
     Ok(())

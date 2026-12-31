@@ -35,8 +35,7 @@ CREATE TABLE "FerrofinQuickConnectRequests" (
     "Authenticated" BIGINT NOT NULL DEFAULT 0,
     "ClaimedAtMs" BIGINT,
     "CreatedAtMs" BIGINT NOT NULL,
-    "ExpiresAtMs" BIGINT NOT NULL,
-    "Result" TEXT COLLATE "C"
+    "ExpiresAtMs" BIGINT NOT NULL
 );
 CREATE UNIQUE INDEX "FerrofinIX_QuickConnect_Secret"
     ON "FerrofinQuickConnectRequests" ("Secret" NULLS FIRST);
