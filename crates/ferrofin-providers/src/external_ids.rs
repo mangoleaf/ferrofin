@@ -208,17 +208,17 @@ const ID_ESCAPED: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'~');
 
-/// Adds the links of plugins to the [`external_urls`] of `item`, in the same
-/// order by name. An item without the id a link is made of, whatever the case
-/// of the provider's name, or with one too long for a link, does not get it.
-pub fn add_plugin_links<'a>(
-    out: &mut Vec<ExternalUrl>,
-    item: &ExternalIdItem<'_>,
-    links: impl IntoIterator<Item = &'a ItemLink>,
-) {
+/// Adds the links of one plugin to the [`external_urls`] of `item`, in the
+/// same order by name. An item without the id a link is made of, whatever the
+/// case of the provider's name, or with one too long for a link, does not get
+/// it. Of several links with one name it gets the first it has the id for.
+pub fn add_plugin_links(out: &mut Vec<ExternalUrl>, item: &ExternalIdItem<'_>, links: &[ItemLink]) {
     let before = out.len();
     for link in links {
-        if !link.item_kinds.is_empty() && !link.item_kinds.contains(&item.kind) {
+        let of_the_name = |url: &ExternalUrl| url.name.as_deref() == Some(link.name.as_str());
+        if !link.item_kinds.is_empty() && !link.item_kinds.contains(&item.kind)
+            || out[before..].iter().any(of_the_name)
+        {
             continue;
         }
         let id = item
@@ -638,6 +638,34 @@ mod tests {
                 ("Zebra", filled),
             ]
         );
+    }
+
+    /// `ExternalUrlProvider` of jellyfin-plugin-simkl: one link, made of the
+    /// first id it knows that the item has.
+    #[test]
+    fn a_plugins_links_of_one_name_are_tried_in_order() {
+        let simkl = |provider: &str| ItemLink {
+            name: "Simkl".to_owned(),
+            item_kinds: Vec::new(),
+            provider: provider.to_owned(),
+            template: format!("https://api.simkl.com/redirect?to=Simkl&{provider}={{id}}"),
+        };
+        let links = ["imdb", "tmdb", "tvdb"].map(simkl);
+        let shown = |have: &[(&str, &str)]| {
+            let have = ids(have);
+            let item = ExternalIdItem::new(BaseItemKind::Movie, &have);
+            let mut out = Vec::new();
+            // A second plugin may use the name too.
+            add_plugin_links(&mut out, &item, &links);
+            add_plugin_links(&mut out, &item, &links[1..2]);
+            let urls = out.into_iter().filter_map(|link| link.url);
+            urls.map(|url| url.rsplit('&').next().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shown(&[("Tvdb", "3"), ("Imdb", "tt1")]), ["imdb=tt1"]);
+        assert_eq!(shown(&[("Tvdb", "3"), ("Imdb", " ")]), ["tvdb=3"]);
+        let both = shown(&[("Tvdb", "3"), ("Tmdb", "2"), ("Imdb", "tt1")]);
+        assert_eq!(both, ["imdb=tt1", "tmdb=2"]);
     }
 
     #[test]

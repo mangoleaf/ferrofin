@@ -258,7 +258,8 @@ interface types {
         playback-position-ticks: option<s64>,
     }
 
-    /// A link `set-item-links` puts on item pages.
+    /// A link `set-item-links` puts on item pages. Of a plugin's links with the
+    /// same name an item gets only the first it has the id for.
     record item-link {
         /// What the link is called: 1 to 40 characters, without `<`, `>`, `"`,
         /// control characters or any that turn the direction of text.

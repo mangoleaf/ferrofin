@@ -169,6 +169,7 @@ mod tests {
     #[rstest]
     #[case("https://example.org/movies/{id}")]
     #[case("https://example.org:8443/?id={id}&x=1#top")]
+    #[case("https://api.simkl.com/redirect?to=Simkl&client_id=1&imdb={id}")]
     #[case("https://192.0.2.1?{id}")]
     #[case("https://[2001:db8::1]/{id}")]
     fn a_template_on_a_fixed_https_host_is_kept(#[case] template: &str) {

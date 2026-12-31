@@ -934,12 +934,15 @@ so no plugin code runs when somebody opens a page.
   it is made of (`Tmdb`, or the plugin's own) and an address with `{id}` where that id goes:
   `https://example.org/movies/{id}`. Only items that have the id get the link, and only when it is at
   most 512 bytes. The server percent-encodes it.
+- Give several links the same name to try one id after another: an item gets the first of them it has
+  the id for (Simkl's link is made of the IMDb id, else the TMDB id, and so on). A built-in link of
+  that name, or another plugin's, does not count.
 - An address must be `https` on a fixed host, at most 500 bytes, with `{id}` once and not in the host.
   It takes no user name, only ASCII, and no spaces, quotes, backticks, backslashes, angle brackets or
   other braces. A name takes no `<`, `>` or `"`, no control characters and none that turn the direction
   of text, and neither does the name of the external id (at most 40 characters too). An item kind has
-  to be one Ferrofin knows. At most 20 links per plugin. A list with a link that breaks a rule is refused whole, and the
-  links before it stay.
+  to be one Ferrofin knows. At most 20 links per plugin. A list with a link that breaks a rule is
+  refused whole, and the links before it stay.
 - Each call replaces the plugin's whole list; an empty one removes it. The links are saved with the
   plugin's state, so they are back after a restart before the plugin has run. They are the same for every
   user, and gone at once when the plugin is disabled or uninstalled, or has failed for good.

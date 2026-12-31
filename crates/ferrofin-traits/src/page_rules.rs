@@ -30,7 +30,8 @@ pub struct ItemLink {
 /// Everything one plugin does to item pages.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PageRules {
-    /// The links it puts there.
+    /// The links it puts there; of those with one name, an item gets the first
+    /// it has the id for.
     pub item_links: Vec<ItemLink>,
 }
 

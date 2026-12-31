@@ -2877,11 +2877,13 @@ impl FerrofinDtoService {
                 musicbrainz_server: &self.musicbrainz_server,
             };
             let mut external_urls = ferrofin_providers::external_urls(&linked);
-            ferrofin_providers::add_plugin_links(
-                &mut external_urls,
-                &linked,
-                prefetched.page_rules.iter().flat_map(|r| &r.item_links),
-            );
+            for rules in &prefetched.page_rules {
+                ferrofin_providers::add_plugin_links(
+                    &mut external_urls,
+                    &linked,
+                    &rules.item_links,
+                );
+            }
             dto.external_urls = Some(external_urls);
         }
 
