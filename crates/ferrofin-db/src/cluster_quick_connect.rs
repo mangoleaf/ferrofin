@@ -323,3 +323,18 @@ pub async fn release_claim(conn: &mut Conn<'_>, secret: &str, claimed_at_ms: i64
     .await?
     .rows_affected())
 }
+
+/// Expires one Quick Connect request (test/admin helper).
+///
+/// # Errors
+/// A database error.
+pub async fn expire_code(conn: &mut Conn<'_>, code: &str) -> Result<u64> {
+    Ok(sql::query(
+        r#"UPDATE "FerrofinQuickConnectRequests" SET "ExpiresAtMs" = 0 WHERE "Code" = ?1"#,
+    )
+    .bind(code)
+    .execute(&mut *conn)
+    .await
+    .map_err(DbError::from)?
+    .rows_affected())
+}

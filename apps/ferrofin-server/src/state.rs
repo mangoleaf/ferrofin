@@ -257,6 +257,10 @@ pub struct WiredApp {
     pub configuration: Arc<FerrofinServerConfigurationManager>,
 }
 
+/// How long one readiness checker may wait for the database before reporting
+/// it unavailable: probes fail fast during an outage (M3).
+const READINESS_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The process's lifecycle role (`HA-10`): the local half of
 /// `FerrofinInstances.Role`. Readiness refuses anything but [`Self::Serving`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3750,14 +3754,28 @@ pub async fn build_app_state(
     let mut health_checkers: Vec<Arc<dyn ferrofin_health::HealthChecker>> = vec![
         Arc::new(ferrofin_health::FnChecker::new("database", move || {
             let db = health_db.clone();
-            async move { db.can_connect().await.map_err(|e| e.to_string()) }
+            async move {
+                match tokio::time::timeout(READINESS_CHECK_TIMEOUT, db.can_connect()).await {
+                    Ok(result) => result.map_err(|e| e.to_string()),
+                    Err(_) => Err("database check timed out".to_owned()),
+                }
+            }
         })),
         Arc::new(ferrofin_health::FnChecker::new("schema", move || {
             let db = schema_db.clone();
             async move {
-                let level = ferrofin_db::schema_compat::level_of(&db)
-                    .await
-                    .map_err(|err| format!("schema compatibility unreadable: {err}"))?;
+                let level = match tokio::time::timeout(
+                    READINESS_CHECK_TIMEOUT,
+                    ferrofin_db::schema_compat::level_of(&db),
+                )
+                .await
+                {
+                    Ok(Ok(level)) => level,
+                    Ok(Err(err)) => {
+                        return Err(format!("schema compatibility unreadable: {err}"));
+                    }
+                    Err(_) => return Err("schema compatibility check timed out".to_owned()),
+                };
                 if ferrofin_db::schema_compat::is_compatible(level) {
                     Ok(())
                 } else {

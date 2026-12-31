@@ -4810,7 +4810,6 @@ mod tests {
         seed_item, seed_item_genre, seed_named_item, set_clean_name, test_db,
     };
     use ferrofin_db::Database;
-    use ferrofin_db::sql;
     use ferrofin_model::data::BaseItemKind;
     use ferrofin_model::entities::ImageType;
 
@@ -7037,7 +7036,6 @@ mod tests {
     #[tokio::test]
     async fn ha_06_scan_is_claimed_once_and_reclaimed_after_a_crash() {
         use ferrofin_db::cluster_scan_requests;
-        use ferrofin_db::cluster_sessions;
         use ferrofin_db::test_support::postgres::TestServer;
 
         if std::env::var(HA06_POD_MODE).is_ok() {
@@ -7136,13 +7134,7 @@ mod tests {
         pod.kill_and_wait();
         {
             let mut conn = db_a.writer().acquire().await.expect("acquire");
-            let now = cluster_sessions::database_now_ms(&mut conn)
-                .await
-                .expect("clock");
-            sql::query(r#"UPDATE "FerrofinScanRequests" SET "ExpiresAtMs" = ?1 WHERE "Id" = ?2"#)
-                .bind(now - 1)
-                .bind(row_id)
-                .execute(&mut conn)
+            ferrofin_db::cluster_scan_requests::expire(&mut conn, row_id)
                 .await
                 .expect("expire");
         }
@@ -8050,17 +8042,13 @@ mod tests {
         std::fs::write(&one, "ONE").unwrap();
         std::fs::write(&two, "TWO").unwrap();
         for (n, path) in [(0u128, &one), (1, &two)] {
-            sql::query(
-                r#"INSERT INTO "BaseItemImageInfos"
-                    ("Id", "Blurhash", "DateModified", "Height", "ImageType", "ItemId", "Path", "Width")
-                    VALUES (?1, NULL, NULL, 0, 2, ?2, ?3, 0)"#,
+            ferrofin_db::test_support::writes::insert_backdrop_image(
+                &db,
+                &ferrofin_db::store::guid_to_db(Uuid::from_u128(0xA110 + n)),
+                &ferrofin_db::store::guid_to_db(item),
+                path.to_string_lossy().as_ref(),
             )
-            .bind(ferrofin_db::store::guid_to_db(Uuid::from_u128(0xA110 + n)))
-            .bind(ferrofin_db::store::guid_to_db(item))
-            .bind(path.to_string_lossy().as_ref())
-            .execute(db.writer())
-            .await
-            .expect("insert backdrop");
+            .await;
         }
         let mgr = manager(&db);
 
@@ -8580,12 +8568,12 @@ mod tests {
         seed_named_item(&db, parent, BaseItemKind::Series, "Show").await;
         seed_named_item(&db, child, BaseItemKind::Episode, "Pilot").await;
         for (id, parent_id) in [(child, parent), (parent, grandparent)] {
-            sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
-                .bind(ferrofin_db::store::guid_to_db(id))
-                .bind(ferrofin_db::store::guid_to_db(parent_id))
-                .execute(db.writer())
-                .await
-                .expect("set parent");
+            ferrofin_db::test_support::writes::set_base_item_parent(
+                &db,
+                &ferrofin_db::store::guid_to_db(id),
+                &ferrofin_db::store::guid_to_db(parent_id),
+            )
+            .await;
         }
         let mgr = manager(&db);
 
@@ -8630,12 +8618,12 @@ mod tests {
         seed_named_item(&db, child, BaseItemKind::Episode, "C").await;
         // child -> A -> B -> A (cycle)
         for (id, parent_id) in [(child, a), (a, b), (b, a)] {
-            sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
-                .bind(ferrofin_db::store::guid_to_db(id))
-                .bind(ferrofin_db::store::guid_to_db(parent_id))
-                .execute(db.writer())
-                .await
-                .expect("set parent");
+            ferrofin_db::test_support::writes::set_base_item_parent(
+                &db,
+                &ferrofin_db::store::guid_to_db(id),
+                &ferrofin_db::store::guid_to_db(parent_id),
+            )
+            .await;
         }
         let mgr = manager(&db);
         let anc = mgr
@@ -8701,18 +8689,13 @@ mod tests {
         seed_item(&db, item, BaseItemKind::Movie).await;
         // One English audio stream plus one with no language (→ 'und').
         for (idx, lang) in [(0_i64, Some("eng")), (1, None)] {
-            sql::query(
-                r#"INSERT INTO "MediaStreamInfos"
-                   ("ItemId", "StreamIndex", "IsDefault", "IsExternal", "IsForced",
-                    "StreamType", "Language")
-                   VALUES (?1, ?2, 0, 0, 0, 0, ?3)"#,
+            ferrofin_db::test_support::writes::insert_media_stream_language(
+                &db,
+                &ferrofin_db::store::guid_to_db(item),
+                idx,
+                lang,
             )
-            .bind(ferrofin_db::store::guid_to_db(item))
-            .bind(idx)
-            .bind(lang)
-            .execute(db.writer())
-            .await
-            .expect("insert stream");
+            .await;
         }
         let mgr = manager(&db);
 
@@ -8733,31 +8716,14 @@ mod tests {
         let value_id = ferrofin_db::store::guid_to_db(Uuid::from_u128(0x401));
         let song = Uuid::from_u128(0x402);
         seed_named_item(&db, song, BaseItemKind::Audio, "So What").await;
-        sql::query(
-            r#"INSERT INTO "ItemValues" ("ItemValueId","Type","Value","CleanValue")
-               VALUES (?1, 1, 'Miles Davis', 'miles davis')"#,
+        ferrofin_db::test_support::writes::insert_album_artist(
+            &db,
+            &value_id,
+            &ferrofin_db::store::guid_to_db(song),
+            "Miles Davis",
+            "miles davis",
         )
-        .bind(&value_id)
-        .execute(db.writer())
-        .await
-        .expect("value");
-        sql::query(r#"INSERT INTO "ItemValuesMap" ("ItemId","ItemValueId") VALUES (?1,?2)"#)
-            .bind(ferrofin_db::store::guid_to_db(song))
-            .bind(&value_id)
-            .execute(db.writer())
-            .await
-            .expect("map");
-        sql::query(
-            r#"INSERT INTO "BaseItems"
-               ("Id","Type","Name","CleanName","IsFolder","IsInMixedFolder",
-                "IsLocked","IsMovie","IsRepeat","IsSeries","IsVirtualItem")
-               VALUES (?1,'MediaBrowser.Controller.Entities.Audio.MusicArtist',
-                       'Miles Davis','miles davis',0,0,0,0,0,0,0)"#,
-        )
-        .bind(&value_id)
-        .execute(db.writer())
-        .await
-        .expect("by-name row");
+        .await;
         let mgr = manager(&db);
 
         let result = mgr
@@ -8876,12 +8842,12 @@ mod tests {
     /// Sets a row's `Width` column so the merge primary-selection heuristic has a
     /// deterministic winner.
     async fn set_width(db: &Database, id: Uuid, width: i64) {
-        sql::query(r#"UPDATE "BaseItems" SET "Width" = ?1 WHERE "Id" = ?2"#)
-            .bind(width)
-            .bind(ferrofin_db::store::guid_to_db(id))
-            .execute(db.writer())
-            .await
-            .expect("set width");
+        ferrofin_db::test_support::writes::set_base_item_width(
+            db,
+            &ferrofin_db::store::guid_to_db(id),
+            width,
+        )
+        .await;
     }
 
     #[tokio::test]

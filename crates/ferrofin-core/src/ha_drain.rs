@@ -86,20 +86,23 @@ impl DrainCoordinator {
     /// A database error. A drain treats that as "hand off what we can, then
     /// exit": the lease expiry recovers the rest.
     pub async fn hand_off_transcodes(&self, ttl_ms: i64) -> Result<HandoffSummary, ServiceError> {
-        let mut connection = self
+        // One writing transaction holds the database's writer lock from the
+        // first read to the commit: no heartbeat can update the row between
+        // the handoff cursor and the lease release (C1).
+        let mut transaction = self
             .db
             .writer()
-            .acquire()
+            .begin_write()
             .await
             .map_err(|err| ServiceError::backend(format!("drain database: {err}")))?;
-        let jobs = cluster_transcodes::owned(&mut connection, &self.owner)
+        let jobs = cluster_transcodes::owned(&mut transaction, &self.owner)
             .await
             .map_err(|err| ServiceError::backend(format!("drain transcode rows: {err}")))?;
         let mut summary = HandoffSummary::default();
         for job in jobs {
             if matches!(job.state.as_str(), "finished" | "failed") {
                 if cluster_transcodes::release(
-                    &mut connection,
+                    &mut transaction,
                     &job.output_id,
                     &self.owner,
                     job.fencing_token,
@@ -115,7 +118,7 @@ impl DrainCoordinator {
             }
             // The cursor first, still owned: this is the handoff commit.
             let committed = cluster_transcodes::handoff(
-                &mut connection,
+                &mut transaction,
                 &job.output_id,
                 &self.owner,
                 job.fencing_token,
@@ -136,7 +139,7 @@ impl DrainCoordinator {
             summary.handed_off += 1;
             // Only now, with the resume boundary durable, release the row.
             if cluster_transcodes::release(
-                &mut connection,
+                &mut transaction,
                 &job.output_id,
                 &self.owner,
                 job.fencing_token,
@@ -154,6 +157,10 @@ impl DrainCoordinator {
                 );
             }
         }
+        transaction
+            .commit()
+            .await
+            .map_err(|err| ServiceError::backend(format!("drain commit: {err}")))?;
         Ok(summary)
     }
 }
@@ -161,7 +168,6 @@ impl DrainCoordinator {
 #[cfg(test)]
 mod tests {
     use ferrofin_db::cluster_transcodes::{self, TranscodeJob};
-    use ferrofin_db::sql;
     use ferrofin_db::test_support::test_db;
 
     use super::{DrainCoordinator, HandoffSummary, TRANSCODE_HANDOFF_TTL_MS};
@@ -261,20 +267,65 @@ mod tests {
         );
     }
 
+    /// A heartbeat racing the drain cannot move a handed-off row back to
+    /// running, and the handoff+release transaction leaves the final state
+    /// `handoff` with no owner.
+    #[tokio::test]
+    async fn concurrent_heartbeats_do_not_overwrite_a_handoff() {
+        let db = test_db().await;
+        let token = own(&db, "drain-race", "pod-a", 4).await;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let beat_stop = std::sync::Arc::clone(&stop);
+        let beat_db = db.clone();
+        let heartbeat = tokio::spawn(async move {
+            let mut segment = 5;
+            while !beat_stop.load(std::sync::atomic::Ordering::Acquire) {
+                let mut connection = beat_db.writer().acquire().await.expect("writer");
+                let _ = cluster_transcodes::publish_segment(
+                    &mut connection,
+                    "drain-race",
+                    "pod-a",
+                    token,
+                    segment,
+                    60_000,
+                )
+                .await;
+                drop(connection);
+                segment += 1;
+                tokio::task::yield_now().await;
+            }
+        });
+        let summary = DrainCoordinator::new(db.clone(), "pod-a")
+            .hand_off_transcodes(TRANSCODE_HANDOFF_TTL_MS)
+            .await
+            .expect("drain");
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        heartbeat.await.expect("heartbeat task");
+        assert_eq!(summary.handed_off, 1);
+        assert_eq!(summary.released, 1);
+        let mut connection = db.writer().acquire().await.expect("writer");
+        let row = cluster_transcodes::by_id(&mut connection, "drain-race")
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(row.state, "handoff");
+        assert_eq!(row.owner_instance_id, None);
+    }
+
     /// A pod whose lease already expired hands off nothing: the handoff is
+    /// fenced on the unexpired lease, and the row is left for whoever takes it.    /// A pod whose lease already expired hands off nothing: the handoff is
     /// fenced on the unexpired lease, and the row is left for whoever takes it.
     #[tokio::test]
     async fn drain_leaves_a_row_whose_lease_expired() {
         let db = test_db().await;
         own(&db, "drain-2", "pod-a", 2).await;
         let mut connection = db.writer().acquire().await.expect("writer");
-        sql::query(
-            r#"UPDATE "FerrofinTranscodeJobs" SET "LeaseExpiresAtMs" = 0
-                WHERE "OutputId" = 'drain-2'"#,
-        )
-        .execute(&mut connection)
-        .await
-        .expect("expire");
+        assert_eq!(
+            cluster_transcodes::expire_lease(&mut connection, "drain-2")
+                .await
+                .expect("expire"),
+            1
+        );
         drop(connection);
 
         let summary = DrainCoordinator::new(db.clone(), "pod-a")

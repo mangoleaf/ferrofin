@@ -41,6 +41,16 @@ impl TranscodeOwnership {
         &self.owner
     }
 
+    /// Marks expired `starting`/`running` rows failed and frees them for
+    /// takeover.
+    ///
+    /// # Errors
+    /// A database error.
+    pub async fn reap_expired(&self) -> Result<u64, DbError> {
+        let mut connection = self.db.writer().acquire().await?;
+        cluster_transcodes::reap_expired(&mut connection).await
+    }
+
     /// Claims the output for this pod, returning its fencing token, or `None`
     /// when another pod's unexpired lease holds it.
     ///

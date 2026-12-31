@@ -725,6 +725,37 @@ pub async fn store_listing_provider(
     tx.commit().await.map_err(db_err)
 }
 
+/// The listing-provider rows in insertion order: `(Id, Data)`.
+///
+/// # Errors
+///
+/// Fails when the database read fails.
+pub async fn listing_provider_rows(db: &Database) -> Result<Vec<(String, String)>, ServiceError> {
+    let rows =
+        sql::query(r#"SELECT "Id", "Data" FROM "FerrofinLiveTvListingProviders" ORDER BY rowid"#)
+            .fetch_all(db.pool())
+            .await
+            .map_err(db_err)?;
+    Ok(rows
+        .iter()
+        .map(|row| (row.get::<String, _>("Id"), row.get::<String, _>("Data")))
+        .collect())
+}
+
+/// Deletes one listing provider by id, matching ASCII case-insensitively.
+///
+/// # Errors
+///
+/// Fails when the database write fails.
+pub async fn delete_listing_provider(db: &Database, id: &str) -> Result<(), ServiceError> {
+    sql::query(r#"DELETE FROM "FerrofinLiveTvListingProviders" WHERE "Id" = ?1 COLLATE NOCASE"#)
+        .bind(id)
+        .execute(db.writer())
+        .await
+        .map_err(db_err)?;
+    Ok(())
+}
+
 /// Stores a tuner host's row (`Url`, `Type` and the JSON `Data`), first
 /// renaming the stored row, and every channel row that names it, to `id` when
 /// `renamed_from` is the same id spelled differently.

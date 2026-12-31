@@ -4042,19 +4042,14 @@ impl LiveTvManager for FerrofinLiveTvManager {
     async fn get_listing_providers(&self) -> Result<Vec<ListingsProviderInfo>, ServiceError> {
         // In the order they were added, as `get_tuner_hosts`: the order the
         // guide refresh asks them in.
-        let rows = sql::query(
-            r#"SELECT "Id", "Data" FROM "FerrofinLiveTvListingProviders" ORDER BY rowid"#,
-        )
-        .fetch_all(self.db.pool())
-        .await
-        .map_err(db_err)?;
+        let rows = crate::guide_repository::listing_provider_rows(&self.db).await?;
         Ok(rows
             .iter()
-            .filter_map(|r| {
+            .filter_map(|(id, data)| {
                 self.parse_stored_row(
                     crate::guide_repository::LISTING_PROVIDERS_TABLE,
-                    r.get::<String, _>("Id").as_str(),
-                    r.get::<String, _>("Data").as_str(),
+                    id.as_str(),
+                    data.as_str(),
                 )
             })
             .collect())
@@ -4090,13 +4085,7 @@ impl LiveTvManager for FerrofinLiveTvManager {
 
     async fn delete_listing_provider(&self, id: &str) -> Result<(), ServiceError> {
         // `ListingsManager.DeleteListingsProvider` filters OrdinalIgnoreCase.
-        sql::query(
-            r#"DELETE FROM "FerrofinLiveTvListingProviders" WHERE "Id" = ?1 COLLATE NOCASE"#,
-        )
-        .bind(id)
-        .execute(self.db.writer())
-        .await
-        .map_err(db_err)?;
+        crate::guide_repository::delete_listing_provider(&self.db, id).await?;
         self.xmltv.invalidate(id).await;
         self.spawn_recording_folders();
         Ok(())
@@ -20572,8 +20561,6 @@ mod tests {
         use std::path::PathBuf;
 
         use ferrofin_db::cluster_livetv;
-        use ferrofin_db::cluster_sessions;
-        use ferrofin_db::sql;
         use ferrofin_db::test_support::postgres::TestServer;
         use ferrofin_traits::stubs::RecordingOwnership;
 
@@ -20717,25 +20704,12 @@ mod tests {
         pod.kill_and_wait();
         {
             let mut connection = db_a.writer().acquire().await.expect("acquire");
-            let now = cluster_sessions::database_now_ms(&mut connection)
+            cluster_livetv::expire_recording_owners(&mut connection)
                 .await
-                .expect("clock");
-            sql::query(
-                r#"UPDATE "FerrofinRecordingOwners" SET "ExpiresAtMs" = ?1 WHERE "ExpiresAtMs" > ?2"#,
-            )
-            .bind(now - 1)
-            .bind(now)
-            .execute(&mut connection)
-            .await
-            .expect("expire recording owners");
-            sql::query(
-                r#"UPDATE "FerrofinTunerLeases" SET "ExpiresAtMs" = ?1 WHERE "ExpiresAtMs" > ?2"#,
-            )
-            .bind(now - 1)
-            .bind(now)
-            .execute(&mut connection)
-            .await
-            .expect("expire tuner leases");
+                .expect("expire recording owners");
+            cluster_livetv::expire_tuner_leases(&mut connection)
+                .await
+                .expect("expire tuner leases");
         }
 
         // B's retry takes over the expired recording and appends to the same

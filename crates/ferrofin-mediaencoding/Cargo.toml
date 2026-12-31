@@ -34,6 +34,8 @@ tracing.workspace = true
 notify.workspace = true
 
 [dev-dependencies]
+# `test_support::test_db`, the database the ownership tests open.
+ferrofin-db = { workspace = true, features = ["test-util"] }
 # Decodes trickplay frames and extracted images, to check their colours.
 image.workspace = true
 rstest.workspace = true

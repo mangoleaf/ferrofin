@@ -382,3 +382,53 @@ pub async fn by_id(conn: &mut Conn<'_>, id: i64) -> Result<Option<ScanRequestRec
         .await
         .map_err(DbError::from)
 }
+
+/// Expires one scan request's claim (test/admin helper).
+///
+/// # Errors
+/// A database error.
+pub async fn expire(conn: &mut Conn<'_>, id: i64) -> Result<u64> {
+    Ok(
+        sql::query(r#"UPDATE "FerrofinScanRequests" SET "ExpiresAtMs" = 0 WHERE "Id" = ?1"#)
+            .bind(id)
+            .execute(&mut *conn)
+            .await
+            .map_err(DbError::from)?
+            .rows_affected(),
+    )
+}
+
+/// Test helper for the HA-14 stale-fence probe: sets `result` on a scan
+/// request only while the named lease is held by `(owner, token)`.
+///
+/// # Errors
+/// A database error.
+pub async fn set_result_if_lease_owned(
+    conn: &mut Conn<'_>,
+    request_key: &str,
+    lease_name: &str,
+    owner: &str,
+    token: i64,
+    result: &str,
+) -> Result<u64> {
+    const SQL: &str = concat!(
+        r#"UPDATE "FerrofinScanRequests" SET "Result" = ?1
+            WHERE "RequestKey" = ?2
+              AND EXISTS (SELECT 1 FROM "FerrofinLeases"
+                           WHERE "Name" = ?3 AND "OwnerInstanceId" = ?4
+                             AND "FencingToken" = ?5
+                             AND "ExpiresAtMs" > "#,
+        now_ms_sql!(),
+        r#")"#
+    );
+    Ok(sql::query(SQL)
+        .bind(result)
+        .bind(request_key)
+        .bind(lease_name)
+        .bind(owner)
+        .bind(token)
+        .execute(&mut *conn)
+        .await
+        .map_err(DbError::from)?
+        .rows_affected())
+}

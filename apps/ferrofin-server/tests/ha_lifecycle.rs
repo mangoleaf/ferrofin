@@ -231,6 +231,18 @@ async fn ha_10_and_ha_19_readiness_and_outage_recover_on_two_servers() {
             "{base}: database outage not reported as typed failure: {body}"
         );
     }
+    // The API process still answers a normal request during the outage (a
+    // public endpoint reads no database), while readiness reports the typed
+    // 503 above; no panic or dropped listener.
+    let outage = client
+        .get(format!("{base_a}/System/Info/Public"))
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .expect("API answered during outage");
+    assert_eq!(outage.status().as_u16(), 200);
+    let body: Value = outage.json().await.expect("JSON body");
+    assert!(body.is_object(), "API body is typed JSON: {body}");
     let mut child_a = child_a;
     let mut child_b = child_b;
     assert_eq!(
@@ -288,8 +300,8 @@ fn generate_movie(ffmpeg: &Path, folder: &Path) {
     std::fs::create_dir_all(folder).expect("media folder");
     let status = std::process::Command::new(ffmpeg)
         .args(["-loglevel", "error", "-y"])
-        .args(["-f", "lavfi", "-i", "testsrc2=s=320x180:r=10:d=30"])
-        .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=30"])
+        .args(["-f", "lavfi", "-i", "testsrc2=s=320x180:r=10:d=180"])
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=180"])
         .args(["-map", "0:v", "-map", "1:a"])
         .args(["-c:v", "mpeg4", "-g", "50", "-c:a", "ac3"])
         .arg(folder.join("Movie (2020).mkv"))
@@ -420,7 +432,7 @@ async fn ha_11_sigterm_hands_off_a_real_transcode_before_releasing_its_lease() {
     let running = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let mut connection = db.pool().acquire().await.expect("read");
-            let owner: Option<String> = sql::query_scalar(
+            let owner: Option<Option<String>> = sql::query_scalar(
                 r#"SELECT "OwnerInstanceId" FROM "FerrofinTranscodeJobs"
                     WHERE "PlaySessionId" = 'ha-11-live'"#,
             )
@@ -428,7 +440,7 @@ async fn ha_11_sigterm_hands_off_a_real_transcode_before_releasing_its_lease() {
             .await
             .expect("row");
             drop(connection);
-            if owner.is_some() {
+            if owner.flatten().is_some() {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;

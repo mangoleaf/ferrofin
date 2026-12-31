@@ -7,22 +7,26 @@
 //! 1. every HA migration declares `-- expand:` or `-- contract:` in its first
 //!    line;
 //! 2. an expand migration uses no destructive statement (a drop, a rename, a
-//!    table rebuild, a narrowing type change, `SET NOT NULL`, a column added
-//!    `NOT NULL` without a default, `VACUUM`, `ATTACH`);
-//! 3. a `CREATE INDEX` on a table that already has rows is `CONCURRENTLY`, and
-//!    a `CONCURRENTLY` lives in a `-- no-transaction` file that says why;
+//!    table rebuild, a non-widening type change, `SET NOT NULL`, a column
+//!    added `NOT NULL` without a default, `VACUUM`, `ATTACH`, destructive DML);
+//! 3. indexes stay transactional: `CONCURRENTLY`/`-- no-transaction` are
+//!    refused because `migration_versions` runs every migration in a
+//!    transaction, and an index on an existing table is refused;
 //! 4. an added foreign key is `NOT VALID` (validated later);
-//! 5. a contract migration raises `SchemaCompatLevel` and carries an upgrade
-//!    note.
+//! 5. a contract migration raises `SchemaCompatLevel` with a numeric UPDATE to a
+//!    higher value and carries an explicit upgrade note.
 //!
 //! Both chains are checked from the HA series (0066) on. The Jellyfin-owned
-//! chain before it predates the convention.
+//! chain before it predates the convention (recorded in the phase 5 notes).
 
 use std::collections::HashSet;
 use std::path::Path;
 
 /// The first migration the lint governs: the HA series starts at 0066.
 const FIRST_HA_MIGRATION: u32 = 66;
+
+/// The seeded compatibility level before any contract migration.
+const INITIAL_COMPAT_LEVEL: i64 = 1;
 
 /// One migration file.
 struct Migration {
@@ -51,25 +55,59 @@ fn migrations_in(directory: &str) -> Vec<Migration> {
     migrations
 }
 
-/// The SQL with `--` comment lines removed, so prose about a drop is not a drop.
-fn statements(sql: &str) -> String {
-    sql.lines()
-        .filter(|line| !line.trim_start().starts_with("--"))
-        .collect::<Vec<_>>()
-        .join("\n")
+/// Splits text into SQL statements at semicolons outside quotes.
+fn split_statements(body: &str) -> Vec<String> {
+    let mut statements = Vec::new();
+    let mut current = String::new();
+    let mut single = false;
+    let mut double = false;
+    for ch in body.chars() {
+        match ch {
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
+            ';' if !single && !double => {
+                let trimmed = current.trim();
+                if !trimmed.is_empty() {
+                    statements.push(trimmed.to_owned());
+                }
+                current.clear();
+                continue;
+            }
+            _ => {}
+        }
+        current.push(ch);
+    }
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        statements.push(trimmed.to_owned());
+    }
+    statements
 }
 
-/// The tables a migration creates.
-fn created_tables(body: &str) -> HashSet<String> {
-    let upper = body.to_uppercase();
+/// The SQL statements with `--` comment lines removed.
+fn statements(sql: &str) -> Vec<String> {
+    let body = sql
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("--"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    split_statements(&body)
+}
+
+/// The tables a migration creates, including `CREATE TABLE IF NOT EXISTS`.
+fn created_tables(statements: &[String]) -> HashSet<String> {
     let mut tables = HashSet::new();
-    let mut rest = upper.as_str();
-    while let Some(at) = rest.find("CREATE TABLE ") {
-        rest = &rest[at + "CREATE TABLE ".len()..];
+    for statement in statements {
+        let Some(rest) = statement.strip_prefix("CREATE TABLE ") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let rest = rest
+            .strip_prefix("IF NOT EXISTS ")
+            .map_or(rest, str::trim_start);
+        let rest = rest.strip_prefix('"').unwrap_or(rest);
         let name = rest
-            .trim_start()
-            .trim_start_matches('"')
-            .split('"')
+            .split(|c: char| c == '"' || c.is_whitespace() || c == '(')
             .next()
             .unwrap_or("");
         if !name.is_empty() {
@@ -79,41 +117,108 @@ fn created_tables(body: &str) -> HashSet<String> {
     tables
 }
 
-/// Every `CREATE [UNIQUE] INDEX` statement in lowercased SQL.
-fn index_statements(upper: &str) -> Vec<String> {
-    let mut found = Vec::new();
-    let mut offset = 0;
-    while offset < upper.len() {
-        let rest = &upper[offset..];
-        let next = rest
-            .find("CREATE INDEX")
-            .map(|at| (at, "CREATE INDEX".len()))
-            .into_iter()
-            .chain(
-                rest.find("CREATE UNIQUE INDEX")
-                    .map(|at| (at, "CREATE UNIQUE INDEX".len())),
-            )
-            .min_by_key(|(at, _)| *at);
-        let Some((at, len)) = next else {
-            break;
-        };
-        let start = offset + at + len;
-        let end = upper[start..]
-            .find(';')
-            .map_or(upper.len(), |tail| start + tail);
-        found.push(upper[start..end].to_owned());
-        offset = end;
+/// The table an index statement targets, if it creates one.
+fn index_target(statement: &str) -> Option<(String, bool)> {
+    let rest = statement
+        .strip_prefix("CREATE INDEX ")
+        .or_else(|| statement.strip_prefix("CREATE UNIQUE INDEX "))?;
+    let concurrently = rest.trim_start().starts_with("CONCURRENTLY ");
+    let rest = rest.trim_start();
+    let rest = rest
+        .strip_prefix("CONCURRENTLY ")
+        .map_or(rest, str::trim_start);
+    let rest = rest
+        .strip_prefix("IF NOT EXISTS ")
+        .map_or(rest, str::trim_start);
+    let rest = rest.strip_prefix('"').unwrap_or(rest);
+    let _index = rest
+        .split(|c: char| c == '"' || c.is_whitespace() || c == '(')
+        .next()?;
+    let table_start = statement.find(" ON ")? + " ON ".len();
+    let table = statement[table_start..].trim_start();
+    let table = table.strip_prefix('"').unwrap_or(table);
+    let table = table
+        .split(|c: char| c == '"' || c.is_whitespace() || c == '(')
+        .next()?;
+    Some((table.to_lowercase(), concurrently))
+}
+
+/// Whether a target column type is a statically recognised widening.
+fn is_widening_type(target: &str) -> bool {
+    matches!(target, "BIGINT" | "TEXT" | "DOUBLE PRECISION")
+}
+
+/// The `Value` numeric assignment from a `FerrofinMeta` update statement.
+fn schema_compat_update(statement: &str) -> Option<Result<i64, String>> {
+    let contains = |needle: &str| statement.contains(needle);
+    if !contains("UPDATE \"FERROFINMETA\"") || !contains("SCHEMACOMPATLEVEL") {
+        return None;
     }
-    found
+    let Some(value_at) = statement.find("\"VALUE\"") else {
+        return Some(Err(
+            "contract UPDATE sets SchemaCompatLevel without \"Value\"".to_owned(),
+        ));
+    };
+    let tail = &statement[value_at + "\"VALUE\"".len()..];
+    let Some(equals) = tail.find('=') else {
+        return Some(Err("contract UPDATE has no `Value =` assignment".to_owned()));
+    };
+    let raw = tail[equals + 1..]
+        .trim_start()
+        .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .next()
+        .unwrap_or("")
+        .trim_matches('\'')
+        .trim_matches('"');
+    match raw.parse::<i64>() {
+        Ok(level) => Some(Ok(level)),
+        Err(_) => Some(Err(format!(
+            "contract UPDATE's SchemaCompatLevel value `{raw}` is not numeric"
+        ))),
+    }
+}
+
+/// Parses `ALTER TABLE ... ALTER COLUMN ... TYPE <type>` targets.
+fn altered_types(statement: &str) -> Vec<String> {
+    let mut types = Vec::new();
+    let mut rest = statement;
+    while let Some(at) = rest.find("ALTER COLUMN ") {
+        rest = &rest[at + "ALTER COLUMN ".len()..];
+        let Some(type_at) = rest.find(" TYPE ") else {
+            continue;
+        };
+        let tail = rest[type_at + " TYPE ".len()..].trim_start();
+        let mut ty = String::new();
+        let mut parens = 0_u32;
+        for ch in tail.chars() {
+            match ch {
+                '(' => {
+                    parens += 1;
+                    ty.push(ch);
+                }
+                ')' => {
+                    parens = parens.saturating_sub(1);
+                    ty.push(ch);
+                }
+                ch if parens == 0 && (ch.is_whitespace() || ch == ',' || ch == ';') => break,
+                ch => ty.push(ch),
+            }
+        }
+        if !ty.is_empty() {
+            types.push(ty.to_uppercase());
+        }
+        rest = &rest[type_at + " TYPE ".len()..];
+    }
+    types
 }
 
 /// The checks one migration fails.
-fn problems(migration: &Migration) -> Vec<String> {
+#[allow(clippy::too_many_lines)] // one table of independent statement rules
+fn problems(migration: &Migration, previous_level: i64) -> Vec<String> {
     if migration.version < FIRST_HA_MIGRATION {
         return Vec::new();
     }
     let mut problems = Vec::new();
-    let body = statements(&migration.sql);
     let first = migration
         .sql
         .lines()
@@ -126,79 +231,144 @@ fn problems(migration: &Migration) -> Vec<String> {
         problems.push("no `-- expand:` or `-- contract:` header".to_owned());
         return problems;
     }
-    let upper = body.to_uppercase();
-    let new_tables = created_tables(&body);
+    if migration.sql.contains("-- no-transaction") {
+        problems.push(
+            "`-- no-transaction` is forbidden: migration_versions runs every migration in a transaction"
+                .to_owned(),
+        );
+    }
+    let statements: Vec<String> = statements(&migration.sql)
+        .into_iter()
+        .map(|statement| {
+            statement
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_uppercase()
+        })
+        .collect();
+    let new_tables = created_tables(&statements);
 
     if expand {
-        for forbidden in ["DROP TABLE", "DROP COLUMN", "RENAME", "VACUUM", "ATTACH "] {
-            if upper.contains(forbidden) {
-                problems.push(format!("expand migration contains `{forbidden}`"));
-            }
-        }
-        if upper.contains("SET NOT NULL") {
-            problems.push("expand migration sets NOT NULL on an existing column".to_owned());
-        }
-        if let Some(at) = upper.find("ALTER COLUMN") {
-            let tail = &upper[at..];
-            if tail.contains(" TYPE ") && !tail.contains("VARCHAR") {
-                problems.push("expand migration changes a column's type".to_owned());
-            }
-        }
-        // ADD COLUMN ... NOT NULL without a DEFAULT.
-        let mut rest = upper.as_str();
-        while let Some(at) = rest.find("ADD COLUMN") {
-            rest = &rest[at + "ADD COLUMN".len()..];
-            let end = rest.find(';').unwrap_or(rest.len());
-            let statement = &rest[..end];
-            if statement.contains("NOT NULL") && !statement.contains("DEFAULT") {
-                problems
-                    .push("expand migration adds a NOT NULL column without a default".to_owned());
-                break;
-            }
-        }
-        // CREATE INDEX on an existing table must be CONCURRENTLY.
-        for statement in index_statements(&upper) {
-            let concurrently = statement.contains("CONCURRENTLY");
-            let table = statement
-                .split(" ON ")
-                .nth(1)
-                .map_or_else(String::new, |after| {
-                    after
-                        .trim_start()
-                        .trim_start_matches('"')
-                        .split('"')
-                        .next()
-                        .unwrap_or("")
-                        .to_lowercase()
-                });
-            if !concurrently && !new_tables.contains(&table) {
+        for statement in &statements {
+            let starts = |prefix: &str| statement.starts_with(prefix);
+            if [
+                "DROP TABLE ",
+                "DROP INDEX ",
+                "TRUNCATE ",
+                "VACUUM",
+                "ATTACH ",
+                "DELETE FROM ",
+                "UPDATE ",
+            ]
+            .iter()
+            .any(|prefix| starts(prefix))
+                || statement.contains(" DROP COLUMN ")
+                || statement.contains(" DROP CONSTRAINT ")
+                || statement.contains(" RENAME ")
+                || statement.contains(" RENAME COLUMN ")
+            {
                 problems.push(format!(
-                    "CREATE INDEX on existing table `{table}` is not CONCURRENTLY"
+                    "expand migration contains destructive statement: {statement}"
                 ));
             }
-        }
-        if upper.contains("CONCURRENTLY") && !migration.sql.contains("-- no-transaction") {
-            problems.push("CONCURRENTLY outside a `-- no-transaction` file".to_owned());
-        }
-        // ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY needs NOT VALID.
-        let mut rest = upper.as_str();
-        while let Some(at) = rest.find("FOREIGN KEY") {
-            rest = &rest[at + "FOREIGN KEY".len()..];
-            let end = rest.find(';').unwrap_or(rest.len());
-            if !rest[..end].contains("NOT VALID") && upper[..at].contains("ADD CONSTRAINT") {
+            if starts("INSERT ") && !statement.contains("\"FERROFINMETA\"") {
+                problems.push(format!(
+                    "expand migration inserts outside the FerrofinMeta seed: {statement}"
+                ));
+            }
+            if statement.contains("SET NOT NULL") {
+                problems.push("expand migration sets NOT NULL on an existing column".to_owned());
+            }
+            for target in altered_types(statement) {
+                if !is_widening_type(&target) {
+                    problems.push(format!(
+                        "expand migration changes a column to non-widening type `{target}`"
+                    ));
+                }
+            }
+            if statement.contains("ADD COLUMN")
+                && statement.contains("NOT NULL")
+                && !statement.contains("DEFAULT")
+            {
+                problems
+                    .push("expand migration adds a NOT NULL column without a default".to_owned());
+            }
+            if let Some((table, concurrently)) = index_target(statement) {
+                if concurrently {
+                    problems.push(format!(
+                        "CONCURRENTLY index on `{table}` is forbidden in a transactional migration"
+                    ));
+                }
+                if !new_tables.contains(&table) {
+                    problems.push(format!(
+                        "CREATE INDEX on existing table `{table}` cannot run in this migration model"
+                    ));
+                }
+            }
+            if statement.contains("FOREIGN KEY")
+                && statement.contains("ADD CONSTRAINT")
+                && !statement.contains("NOT VALID")
+            {
                 problems.push("an added foreign key is not NOT VALID".to_owned());
             }
         }
     } else {
-        if !upper.contains("SCHEMACOMPATLEVEL") {
-            problems.push("contract migration does not set SchemaCompatLevel".to_owned());
+        let mut level_update = None;
+        let mut level_error = None;
+        for statement in &statements {
+            if let Some(update) = schema_compat_update(statement) {
+                match update {
+                    Ok(level) => level_update = Some(level),
+                    Err(error) => level_error = Some(error),
+                }
+            }
         }
-        if !migration.sql.to_lowercase().contains("upgrade") {
-            problems.push("contract migration has no upgrade note".to_owned());
+        if let Some(error) = level_error {
+            problems.push(error);
+        } else {
+            match level_update {
+                Some(level) if level > previous_level => {}
+                Some(level) => problems.push(format!(
+                    "contract migration sets SchemaCompatLevel to {level}, not above {previous_level}"
+                )),
+                None => problems.push(
+                    "contract migration does not UPDATE FerrofinMeta.SchemaCompatLevel".to_owned(),
+                ),
+            }
+        }
+        let has_upgrade_note = migration.sql.lines().any(|line| {
+            let line = line.trim_start().to_lowercase();
+            line.starts_with("-- upgrade")
+        });
+        if !has_upgrade_note {
+            problems.push("contract migration has no `-- upgrade` note".to_owned());
         }
     }
-    let _ = &migration.name;
     problems
+}
+
+/// The compatibility level in effect just before `version` in `migrations`.
+fn compatibility_level_before(migrations: &[Migration], version: u32) -> i64 {
+    let mut level = INITIAL_COMPAT_LEVEL;
+    for migration in migrations.iter().filter(|m| m.version < version) {
+        let statements: Vec<String> = statements(&migration.sql)
+            .into_iter()
+            .map(|statement| {
+                statement
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_uppercase()
+            })
+            .collect();
+        for statement in &statements {
+            if let Some(Ok(next)) = schema_compat_update(statement) {
+                level = level.max(next);
+            }
+        }
+    }
+    level
 }
 
 #[test]
@@ -206,12 +376,16 @@ fn ha_13_migrations_are_expand_contract() {
     let failures: Vec<String> = ["migrations", "migrations-postgres"]
         .into_iter()
         .flat_map(|directory| {
-            migrations_in(directory)
-                .into_iter()
-                .flat_map(move |migration| {
-                    problems(&migration)
-                        .into_iter()
-                        .map(move |problem| format!("{directory}/{}: {problem}", migration.name))
+            let migrations = migrations_in(directory);
+            migrations
+                .iter()
+                .flat_map(|migration| {
+                    problems(
+                        migration,
+                        compatibility_level_before(&migrations, migration.version),
+                    )
+                    .into_iter()
+                    .map(move |problem| format!("{directory}/{}: {problem}", migration.name))
                 })
                 .collect::<Vec<_>>()
         })
@@ -221,6 +395,7 @@ fn ha_13_migrations_are_expand_contract() {
         "migration lint:\n{}",
         failures.join("\n")
     );
+    let _ = &FIRST_HA_MIGRATION;
 }
 
 fn synthetic(sql: &str) -> Migration {
@@ -234,7 +409,7 @@ fn synthetic(sql: &str) -> Migration {
 #[test]
 fn lint_requires_a_header() {
     assert_ne!(
-        problems(&synthetic("CREATE TABLE \"T\" (\"Id\" TEXT);")),
+        problems(&synthetic("CREATE TABLE \"T\" (\"Id\" TEXT);"), 1),
         Vec::<String>::new()
     );
 }
@@ -243,47 +418,75 @@ fn lint_requires_a_header() {
 fn lint_refuses_destructive_expand_statements() {
     for body in [
         "-- expand: x\nDROP TABLE \"Old\";",
+        "-- expand: x\nDROP INDEX \"IX_Old\";",
+        "-- expand: x\nALTER TABLE \"T\" DROP CONSTRAINT \"FK_T\";",
         "-- expand: x\nALTER TABLE \"T\" DROP COLUMN \"C\";",
         "-- expand: x\nALTER TABLE \"T\" RENAME TO \"U\";",
+        "-- expand: x\nALTER TABLE \"T\" RENAME COLUMN \"C\" TO \"D\";",
+        "-- expand: x\nTRUNCATE \"T\";",
+        "-- expand: x\nDELETE FROM \"T\";",
+        "-- expand: x\nUPDATE \"T\" SET \"C\" = 1;",
         "-- expand: x\nALTER TABLE \"T\" ALTER COLUMN \"C\" SET NOT NULL;",
         "-- expand: x\nALTER TABLE \"T\" ADD COLUMN \"C\" TEXT NOT NULL;",
         "-- expand: x\nVACUUM;",
         "-- expand: x\nATTACH DATABASE 'x' AS y;",
     ] {
-        assert!(!problems(&synthetic(body)).is_empty(), "{body}");
+        assert_ne!(
+            problems(&synthetic(body), 1),
+            Vec::<String>::new(),
+            "{body}"
+        );
     }
+}
+
+#[test]
+fn lint_refuses_non_widening_type_changes_everywhere() {
+    for body in [
+        "-- expand: x\nALTER TABLE \"T\" ALTER COLUMN \"C\" TYPE VARCHAR(10);",
+        "-- expand: x\nALTER TABLE \"T\" ALTER COLUMN \"A\" TYPE BIGINT, \
+         ALTER COLUMN \"B\" TYPE VARCHAR(10);",
+        "-- expand: x\nALTER TABLE \"T\" ALTER COLUMN \"C\" TYPE INTEGER;",
+    ] {
+        assert_ne!(
+            problems(&synthetic(body), 1),
+            Vec::<String>::new(),
+            "{body}"
+        );
+    }
+    let widening = synthetic("-- expand: x\nALTER TABLE \"T\" ALTER COLUMN \"C\" TYPE BIGINT;");
+    assert!(
+        problems(&widening, 1).is_empty(),
+        "{:?}",
+        problems(&widening, 1)
+    );
 }
 
 #[test]
 fn lint_allows_new_table_indexes_and_column_with_default() {
     let migration = synthetic(
-        "-- expand: x\nCREATE TABLE \"T\" (\"Id\" TEXT);\n\
+        "-- expand: x\nCREATE TABLE IF NOT EXISTS \"T\" (\"Id\" TEXT);\n\
          CREATE INDEX \"IX_T\" ON \"T\" (\"Id\");\n\
          ALTER TABLE \"U\" ADD COLUMN \"C\" TEXT NOT NULL DEFAULT '';",
     );
     assert!(
-        problems(&migration).is_empty(),
+        problems(&migration, 1).is_empty(),
         "{:?}",
-        problems(&migration)
+        problems(&migration, 1)
     );
 }
 
 #[test]
-fn lint_requires_concurrent_index_on_existing_table() {
-    let migration = synthetic("-- expand: x\nCREATE INDEX \"IX_T\" ON \"Existing\" (\"Id\");");
-    assert_ne!(problems(&migration), Vec::<String>::new());
+fn lint_refuses_indexes_that_cannot_run_in_the_transactional_model() {
+    let existing = synthetic("-- expand: x\nCREATE INDEX \"IX_T\" ON \"Existing\" (\"Id\");");
+    assert_ne!(problems(&existing, 1), Vec::<String>::new());
     let concurrent =
         synthetic("-- expand: x\nCREATE INDEX CONCURRENTLY \"IX_T\" ON \"Existing\" (\"Id\");");
-    assert!(!problems(&concurrent).is_empty(), "needs -- no-transaction");
-    let with_header = synthetic(
+    assert_ne!(problems(&concurrent, 1), Vec::<String>::new());
+    let no_transaction = synthetic(
         "-- expand: x\n-- no-transaction: a large table\n\
-         CREATE INDEX CONCURRENTLY \"IX_T\" ON \"Existing\" (\"Id\");",
+         CREATE INDEX CONCURRENTLY \"IX_T\" ON \"T\" (\"Id\");",
     );
-    assert!(
-        problems(&with_header).is_empty(),
-        "{:?}",
-        problems(&with_header)
-    );
+    assert_ne!(problems(&no_transaction, 1), Vec::<String>::new());
 }
 
 #[test]
@@ -292,23 +495,39 @@ fn lint_requires_foreign_keys_to_be_not_valid() {
         "-- expand: x\nCREATE TABLE \"T\" (\"Id\" TEXT);\n\
          ALTER TABLE \"T\" ADD CONSTRAINT \"FK_T\" FOREIGN KEY (\"Id\") REFERENCES \"U\" (\"Id\");",
     );
-    assert_ne!(problems(&invalid), Vec::<String>::new());
+    assert_ne!(problems(&invalid, 1), Vec::<String>::new());
     let valid = synthetic(
         "-- expand: x\nCREATE TABLE \"T\" (\"Id\" TEXT);\n\
          ALTER TABLE \"T\" ADD CONSTRAINT \"FK_T\" FOREIGN KEY (\"Id\") REFERENCES \"U\" (\"Id\") NOT VALID;",
     );
-    assert!(problems(&valid).is_empty(), "{:?}", problems(&valid));
+    assert_eq!(problems(&valid, 1), Vec::<String>::new());
 }
 
 #[test]
 fn lint_requires_contract_bump_and_upgrade_note() {
     let bare = synthetic("-- contract: x\nDROP TABLE \"T\";");
-    assert_ne!(problems(&bare), Vec::<String>::new());
+    assert_ne!(problems(&bare, 1), Vec::<String>::new());
+    let not_higher = synthetic(
+        "-- contract: x\n-- Upgrade: deploy N-2 first.\n\
+         UPDATE \"FerrofinMeta\" SET \"Value\" = '1' WHERE \"Key\" = 'SchemaCompatLevel';",
+    );
+    assert_ne!(problems(&not_higher, 1), Vec::<String>::new());
+    let not_numeric = synthetic(
+        "-- contract: x\n-- Upgrade: deploy N-2 first.\n\
+         UPDATE \"FerrofinMeta\" SET \"Value\" = 'two' WHERE \"Key\" = 'SchemaCompatLevel';",
+    );
+    assert_ne!(problems(&not_numeric, 1), Vec::<String>::new());
+    let no_note = synthetic(
+        "-- contract: x\n\
+         UPDATE \"FerrofinMeta\" SET \"Value\" = '2' WHERE \"Key\" = 'SchemaCompatLevel';",
+    );
+    assert_ne!(problems(&no_note, 1), Vec::<String>::new());
     let noted = synthetic(
         "-- contract: x\n-- Upgrade note: deploy N-2 first.\n\
          UPDATE \"FerrofinMeta\" SET \"Value\" = '2' WHERE \"Key\" = 'SchemaCompatLevel';",
     );
-    assert!(problems(&noted).is_empty(), "{:?}", problems(&noted));
+    assert_eq!(problems(&noted, 1), Vec::<String>::new());
+    assert_ne!(problems(&noted, 2), Vec::<String>::new());
 }
 
 #[test]
@@ -318,5 +537,5 @@ fn lint_does_not_govern_jellyfin_migrations() {
         name: "0062_old.sql".to_owned(),
         sql: "DROP TABLE \"Old\";".to_owned(),
     };
-    assert_eq!(problems(&old), Vec::<String>::new());
+    assert_eq!(problems(&old, 1), Vec::<String>::new());
 }

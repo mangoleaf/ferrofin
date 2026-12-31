@@ -5547,8 +5547,6 @@ mod tests {
     #[tokio::test]
     async fn ha_05_scheduled_task_runs_once_per_cluster_and_fails_over() {
         use ferrofin_db::cluster_leases;
-        use ferrofin_db::cluster_sessions;
-        use ferrofin_db::sql;
         use ferrofin_db::test_support::postgres::TestServer;
 
         if std::env::var(HA05_POD_MODE).is_ok() {
@@ -5641,13 +5639,7 @@ mod tests {
         pod.kill_and_wait();
         {
             let mut connection = db_a.writer().acquire().await.expect("writer");
-            let now = cluster_sessions::database_now_ms(&mut connection)
-                .await
-                .expect("clock");
-            sql::query(r#"UPDATE "FerrofinLeases" SET "ExpiresAtMs" = ?1 WHERE "Name" = ?2"#)
-                .bind(now - 1)
-                .bind("task:ha-05-task")
-                .execute(&mut connection)
+            cluster_leases::expire(&mut connection, "task:ha-05-task")
                 .await
                 .expect("expire");
         }

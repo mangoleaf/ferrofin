@@ -1173,10 +1173,19 @@ pub trait HlsStreamManager: Send + Sync {
     /// does nothing.
     fn begin_draining(&self) {}
 
+    /// Stops local ffmpeg processes and quiesces heartbeats before a drain
+    /// hands ownership off (C1). Idempotent: a timeout path calls it again to
+    /// guarantee no local ffmpeg keeps writing the shared output.
+    async fn stop_local_transcodes_for_drain(&self) {}
+
     /// Flushes every owned transcode's heartbeat and latest segment to its
     /// ownership row before the drain hands it off (HA-11). A manager without
     /// ownership rows has nothing to flush.
     async fn flush_transcode_ownership(&self) {}
+
+    /// Drops the drained local jobs after the ownership handoff, keeping their
+    /// files for the successor.
+    async fn finish_drain(&self) {}
 
     /// Kills every transcode job as the host tears down, so no ffmpeg
     /// outlives the server lifetime that started it (gl-141), and returns once

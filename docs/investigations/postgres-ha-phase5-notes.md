@@ -29,18 +29,27 @@ phases 1-4).
   (1 s bounded best effort), and teardown deregisters (1 s bounded best effort).
   On SQLite no presence registry is attached and readiness still uses the local
   role plus the seeded schema level.
-- **Drain.** `ferrofin-core::ha_drain::DrainCoordinator` performs the durable
-  handoff: for every row owned by this pod it commits `State = 'handoff'` with
-  `CompletedSegment` (and a fresh short lease) while still the owner, then
-  releases the lease; terminal rows are only released, and rows whose fence was
-  lost are left with their new owner. The server shutdown future runs steps
-  2-4 before axum's drain: `SessionManager::begin_draining` refuses new logins
-  (existing tokens continue), `HlsStreamManager::begin_draining` refuses new
-  transcode starts while serving already-produced segments, tasks/scans/Live TV
-  captures/attachments stop taking work, HLS flushes ownership, the coordinator
-  hands off transcodes, and HLS kills local jobs. The whole step is bounded by
-  `shutdown_timeout_secs`. On PostgreSQL WebSocket close moves after the axum
-  drain (SQLite keeps the old immediate close).
+- **Drain.** The local transcode runtime is quiesced and its ffmpeg processes
+  are stopped first, before ownership is released: `stop_local_transcodes_for_drain`
+  marks the controls loop quiesced (no heartbeat/renew after this point), kills
+  and waits for every local ffmpeg, releases its live streams and keeps the
+  shared files for a successor. Only then `flush_transcode_ownership` records
+  the last served segment, and `ferrofin-core::ha_drain::DrainCoordinator`
+  commits `State = 'handoff'` and releases the lease inside one writing
+  transaction; terminal rows are only released, and rows whose fence was lost
+  are left with their new owner. `finish_drain` drops the local registry
+  entries without deleting files or touching the released rows. Every database
+  transition is state-guarded: `publish_segment`/`renew`/`finish` only touch
+  `starting`/`running`, and `handoff` only `starting`/`running`/`handoff`, so a
+  racing heartbeat cannot put `running` back after handoff. The whole shutdown
+  (announcement, steps 2-4, axum drain) uses one deadline anchored at the
+  signal (`shutdown_timeout_secs` total); the announcement's presence and
+  session broadcasts are each bounded to 1 s, transcode stop/flush/handoff runs
+  before background service shutdowns, and a timeout still re-runs the local
+  stop before returning. On PostgreSQL WebSocket close moves after the axum
+  drain; on SQLite the same drain still refuses new logins/transcodes and
+  readiness requires `Serving`, so SQLite keeps single-process behaviour but
+  not the old immediate-close timing exactly.
 - **Transcode ownership wiring.**
   `ferrofin_mediaencoding::transcoding::ownership::TranscodeOwnership` wraps
   the new repo. `TranscodeManagerImpl` claims the row before ffmpeg starts
@@ -48,11 +57,35 @@ phases 1-4).
   output's parent for now), refuses a start when another live owner holds it,
   heartbeats every TTL/3 from the controls loop with the highest served segment
   as `CompletedSegment`, kills a job when a heartbeat returns a lost fence, and
-  finishes+releases on teardown/supersede/failed start. Every update is fenced
-  on `(OwnerInstanceId, FencingToken)` and an unexpired database-clock lease;
+  finishes+releases on teardown/supersede/failed start. Exited children stop
+  being heartbeated and release their row, and a replaced exited job releases
+  its row before the same-pod restart acquires the next fence (M1). A lost
+  fence kills only the registry entry still holding that exact output id and
+  token, keeping shared files (M2). Another live owner is a typed
+  `StartFfmpegError::Busy` -> `ServiceError::Busy` (503 + `Retry-After`) and
+  does not feed the HLS restart breaker (M6). The idle reaper also calls
+  `reap_expired` on PostgreSQL (m1). Every update is fenced on
+  `(OwnerInstanceId, FencingToken)` and an unexpired database-clock lease;
   a successor inherits `CompletedSegment` and resumes at `+ 1`. Cross-pod
   acquire serialises through the existing PostgreSQL writer transaction lock;
-  in-process `segment_locks` keep their local role.
+  in-process `segment_locks` keep their local role. `ferrofin-mediaencoding`
+  now depends directly on `ferrofin-db` for this ownership row (db is still the
+  only SQL owner; the traits crate only carries the manager lifecycle hooks).
+- **Readiness probes bound database waits.** The `database` and `schema`
+  checkers each time a database call out after 2 s, so a PostgreSQL outage
+  answers a prompt typed 503 instead of waiting out the pool acquire timeout.
+- **Migration lint scope and model (HA-13).** The lint scans both chains from
+  0066 (the HA series); the preceding Jellyfin-owned chain predates the
+  header/expand conventions and is pinned by its own immutability tests. It
+  parses statements individually: expand rejects destructive statements and
+  destructive DML, non-widening type changes (only `BIGINT`, `TEXT`, `DOUBLE
+  PRECISION` targets are accepted statically), `SET NOT NULL`, `NOT NULL`
+  columns without defaults, unvalidated foreign keys, and any index on an
+  existing table; `CONCURRENTLY` and `-- no-transaction` files are refused
+  because `migration_versions` runs every migration in a transaction. A
+  contract migration must carry a `-- upgrade` comment line and a numeric
+  `UPDATE` of `FerrofinMeta.SchemaCompatLevel` above the level in effect before
+  it.
 - **Tests.** `migration_lint` checks both chains plus synthetic rule cases
   (HA-13). `cluster_transcodes` covers acquire/renew/publish/handoff/finish/
   release/takeover/reap and schema level parsing on both backends by default.

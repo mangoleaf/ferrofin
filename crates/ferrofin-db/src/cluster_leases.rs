@@ -154,6 +154,21 @@ pub async fn release(conn: &mut Conn<'_>, name: &str, owner: &str, token: i64) -
         == 1)
 }
 
+/// Expires `name` on the database clock (test/admin helper).
+///
+/// # Errors
+/// A database error.
+pub async fn expire(conn: &mut Conn<'_>, name: &str) -> Result<u64> {
+    Ok(
+        sql::query(r#"UPDATE "FerrofinLeases" SET "ExpiresAtMs" = 0 WHERE "Name" = ?1"#)
+            .bind(name)
+            .execute(&mut *conn)
+            .await
+            .map_err(DbError::from)?
+            .rows_affected(),
+    )
+}
+
 /// The lease row, if it exists.
 ///
 /// # Errors

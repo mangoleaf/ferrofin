@@ -1515,9 +1515,9 @@ mod tests {
         use std::sync::Arc;
         use std::time::Duration;
 
+        use ferrofin_db::Database;
         use ferrofin_db::cluster_quick_connect;
         use ferrofin_db::test_support::postgres::TestServer;
-        use ferrofin_db::{Database, sql};
         use ferrofin_traits::error::ServiceError;
         use ferrofin_traits::options::AuthorizationInfo;
         use ferrofin_traits::security::QuickConnect;
@@ -1619,14 +1619,9 @@ mod tests {
                 .await
                 .expect("authorize again on B");
             let mut transaction = db_b.begin_row_write().await.expect("begin");
-            sql::query(
-                r#"UPDATE "FerrofinQuickConnectRequests" SET "ExpiresAtMs" = 0
-                    WHERE "Code" = ?1"#,
-            )
-            .bind(fresh.code.as_str())
-            .execute(&mut *transaction)
-            .await
-            .expect("expire");
+            cluster_quick_connect::expire_code(&mut transaction, &fresh.code)
+                .await
+                .expect("expire");
             transaction.commit().await.expect("commit");
             assert!(
                 pod_a
@@ -1653,14 +1648,9 @@ mod tests {
                 .await
                 .expect("pending");
             let mut transaction = db_a.begin_row_write().await.expect("begin");
-            sql::query(
-                r#"UPDATE "FerrofinQuickConnectRequests" SET "ExpiresAtMs" = 0
-                    WHERE "Code" = ?1"#,
-            )
-            .bind(pending.code.as_str())
-            .execute(&mut *transaction)
-            .await
-            .expect("expire pending");
+            cluster_quick_connect::expire_code(&mut transaction, &pending.code)
+                .await
+                .expect("expire pending");
             transaction.commit().await.expect("commit");
             assert!(
                 pod_b

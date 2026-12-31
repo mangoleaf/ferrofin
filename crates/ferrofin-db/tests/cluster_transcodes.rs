@@ -4,7 +4,6 @@
 
 use ferrofin_db::cluster_transcodes::{self, TranscodeJob};
 use ferrofin_db::schema_compat;
-use ferrofin_db::sql;
 use ferrofin_db::test_support::test_db;
 
 fn job(output_id: &str) -> TranscodeJob {
@@ -119,6 +118,53 @@ async fn transcode_jobs_are_exclusive_fenced_and_resumable() {
 }
 
 #[tokio::test]
+async fn a_handoff_state_cannot_be_overwritten_by_stale_heartbeats_or_finish() {
+    let db = test_db().await;
+    let mut conn = db.writer().acquire().await.expect("acquire");
+    let token = cluster_transcodes::acquire(&mut conn, &job("out-handoff"), "pod-a", 60_000)
+        .await
+        .expect("acquire")
+        .expect("row");
+    assert!(
+        cluster_transcodes::publish_segment(&mut conn, "out-handoff", "pod-a", token, 2, 60_000)
+            .await
+            .expect("publish")
+    );
+    assert!(
+        cluster_transcodes::handoff(&mut conn, "out-handoff", "pod-a", token, 2, 60_000)
+            .await
+            .expect("handoff")
+    );
+    // Before the release, a concurrent heartbeat/finish must not move the
+    // state back to running/finished.
+    assert!(
+        !cluster_transcodes::publish_segment(&mut conn, "out-handoff", "pod-a", token, 3, 60_000)
+            .await
+            .expect("stale publish"),
+        "publish_segment is fenced on the running state"
+    );
+    assert!(
+        !cluster_transcodes::heartbeat(&mut conn, "out-handoff", "pod-a", token, Some(3), 60_000)
+            .await
+            .expect("stale heartbeat"),
+        "heartbeat cannot overwrite handoff"
+    );
+    assert!(
+        !cluster_transcodes::finish(&mut conn, "out-handoff", "pod-a", token, "finished", None)
+            .await
+            .expect("stale finish"),
+        "finish cannot overwrite handoff"
+    );
+    let row = cluster_transcodes::by_id(&mut conn, "out-handoff")
+        .await
+        .expect("read")
+        .expect("row");
+    assert_eq!(row.state, "handoff");
+    assert_eq!(row.completed_segment, 2);
+    assert_eq!(row.owner_instance_id.as_deref(), Some("pod-a"));
+}
+
+#[tokio::test]
 async fn expired_transcode_jobs_are_reaped_and_reacquirable() {
     let db = test_db().await;
     let mut conn = db.writer().acquire().await.expect("acquire");
@@ -126,12 +172,12 @@ async fn expired_transcode_jobs_are_reaped_and_reacquirable() {
         .await
         .expect("acquire")
         .expect("row");
-    sql::query(
-        r#"UPDATE "FerrofinTranscodeJobs" SET "LeaseExpiresAtMs" = 0 WHERE "OutputId" = 'out-2'"#,
-    )
-    .execute(&mut conn)
-    .await
-    .expect("expire");
+    assert_eq!(
+        cluster_transcodes::expire_lease(&mut conn, "out-2")
+            .await
+            .expect("expire"),
+        1
+    );
     assert!(
         !cluster_transcodes::renew(&mut conn, "out-2", "pod-a", token, 60_000)
             .await

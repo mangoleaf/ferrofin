@@ -391,8 +391,6 @@ mod tests {
     use ferrofin_db::cluster_leases::DEFAULT_TTL_MS;
     use ferrofin_db::cluster_livetv;
     use ferrofin_db::cluster_scan_requests;
-    use ferrofin_db::cluster_sessions;
-    use ferrofin_db::sql;
     use ferrofin_db::test_support::postgres::TestServer;
 
     use super::ClaimWorker;
@@ -567,15 +565,12 @@ mod tests {
         pod.kill_and_wait();
         {
             let mut connection = db.writer().acquire().await.expect("writer");
-            let now = cluster_sessions::database_now_ms(&mut connection)
-                .await
-                .expect("clock");
-            sql::query(r#"UPDATE "FerrofinScanRequests" SET "ExpiresAtMs" = ?1 WHERE "Id" = ?2"#)
-                .bind(now - 1)
-                .bind(queued)
-                .execute(&mut connection)
-                .await
-                .expect("expire");
+            assert_eq!(
+                cluster_scan_requests::expire(&mut connection, queued)
+                    .await
+                    .expect("expire"),
+                1
+            );
         }
         assert_eq!(parent.reset_expired_scans().await.expect("reset"), 1);
         let reclaimed = parent
@@ -649,17 +644,10 @@ mod tests {
         // fence; A's heartbeat is then refused.
         {
             let mut connection = db_a.writer().acquire().await.expect("writer");
-            let now = cluster_sessions::database_now_ms(&mut connection)
-                .await
-                .expect("clock");
-            sql::query(r#"UPDATE "FerrofinRecordingOwners" SET "ExpiresAtMs" = ?1"#)
-                .bind(now - 1)
-                .execute(&mut connection)
+            cluster_livetv::expire_recording_owners(&mut connection)
                 .await
                 .expect("expire owners");
-            sql::query(r#"UPDATE "FerrofinTunerLeases" SET "ExpiresAtMs" = ?1"#)
-                .bind(now - 1)
-                .execute(&mut connection)
+            cluster_livetv::expire_tuner_leases(&mut connection)
                 .await
                 .expect("expire tuners");
         }

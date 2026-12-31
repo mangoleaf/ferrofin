@@ -257,9 +257,10 @@ async fn announce_shutdown(
     signals: Signals,
     discovery: Option<tokio::task::AbortHandle>,
     close_sockets: bool,
-) {
+) -> std::time::Instant {
     use ferrofin_model::session::SessionMessageType;
     let reason = shutdown_signal(shutdown_rx, &signals).await;
+    let started = std::time::Instant::now();
     // `IsShuttingDown` is `ApplicationStopping`, which a signal cancels too.
     lifecycle.mark_shutting_down();
     // Step 1 of the HA drain: write the Draining role, best effort and short:
@@ -280,10 +281,17 @@ async fn announce_shutdown(
     } else {
         SessionMessageType::ServerShuttingDown
     };
-    let _ = sessions.send_message_to_all_sessions(message, "").await;
+    // A PostgreSQL session broadcast reads the session table; bound it so an
+    // outage cannot stall the drain before local work stops (M3).
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        sessions.send_message_to_all_sessions(message, ""),
+    )
+    .await;
     if close_sockets {
         ferrofin_api::handlers::websocket::close_all_sockets();
     }
+    started
 }
 
 /// Whether the stop that drained this lifetime restarts the host: an API
@@ -314,27 +322,35 @@ struct DrainWork {
 }
 
 impl DrainWork {
-    /// Runs the steps, bounded by the shutdown timeout: a drain never wedges on
-    /// a peer, a tuner or the database.
-    async fn run(self) {
+    /// Runs the steps within one overall deadline anchored at `started` (the
+    /// signal): local ffmpeg stops first, then the final cursor is flushed and
+    /// ownership handed off, then the remaining background services. A timeout
+    /// still guarantees the local kill before returning (C1, M3).
+    async fn run(self, started: std::time::Instant) {
+        use tokio::time::Instant as TokioInstant;
         // Step 2: readiness already answers 503 (the role is Draining); refuse
         // the work a client could otherwise still start on this pod.
         // Existing sessions and already-produced segments keep being served.
         self.sessions.begin_draining();
         self.hls.begin_draining();
-        let timeout = self.timeout;
-        let work = async {
-            // Step 3: nothing new starts: scheduled tasks, scans, Live TV
-            // captures and attachment extractions stop taking work.
-            self.tasks.shutdown().await;
-            self.library.shutdown_scans().await;
-            if let Some(live_tv) = &self.live_tv {
-                live_tv.shutdown().await;
-            }
-            self.attachments.shutdown().await;
-            // Step 4: flush the latest segment cursor, commit each owned
-            // transcode's resume cursor, then release its lease; only then
-            // kill the local ffmpeg (HA-11).
+        let deadline = TokioInstant::from_std(started) + self.timeout;
+        let timeout_secs = self.timeout.as_secs();
+
+        // Step 3a: stop local ffmpeg before any ownership release (C1).
+        if tokio::time::timeout_at(deadline, self.hls.stop_local_transcodes_for_drain())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                timeout_secs,
+                "stopping local transcodes passed the drain deadline; finishing the local kill first"
+            );
+            self.hls.stop_local_transcodes_for_drain().await;
+        }
+
+        // Step 4: flush the last served segment and commit handoff+release in
+        // one transaction while the local runtime is quiesced.
+        let transcode = async {
             self.hls.flush_transcode_ownership().await;
             match self
                 .coordinator
@@ -355,12 +371,38 @@ impl DrainWork {
                     tracing::warn!(%error, "could not hand off the transcode ownership; leases will expire");
                 }
             }
-            self.hls.shutdown().await;
+            self.hls.finish_drain().await;
         };
-        if tokio::time::timeout(timeout, work).await.is_err() {
+        if tokio::time::timeout_at(deadline, transcode).await.is_err() {
             tracing::warn!(
-                timeout_secs = timeout.as_secs(),
-                "the drain did not finish in time; going on with the remaining teardown"
+                timeout_secs,
+                "the transcode handoff did not finish before the drain deadline; dropping local entries"
+            );
+            self.hls.finish_drain().await;
+        }
+
+        // Step 3b: remaining background shutdowns only use what budget is left;
+        // the teardown after axum stops whatever did not fit.
+        let remaining = deadline.saturating_duration_since(TokioInstant::now());
+        if remaining.is_zero() {
+            tracing::warn!(
+                timeout_secs,
+                "the drain deadline elapsed before background services could stop"
+            );
+            return;
+        }
+        let background = async {
+            self.tasks.shutdown().await;
+            self.library.shutdown_scans().await;
+            if let Some(live_tv) = &self.live_tv {
+                live_tv.shutdown().await;
+            }
+            self.attachments.shutdown().await;
+        };
+        if tokio::time::timeout(remaining, background).await.is_err() {
+            tracing::warn!(
+                timeout_secs,
+                "background services did not stop in the remaining drain budget"
             );
         }
     }
@@ -1060,7 +1102,7 @@ async fn serve_once(
         .drain(
             async move {
                 // Step 1: role Draining, readiness fails, clients are told.
-                announce_shutdown(
+                let started = announce_shutdown(
                     shutdown_rx,
                     announce_sessions,
                     announce_lifecycle,
@@ -1069,7 +1111,8 @@ async fn serve_once(
                     !ha_mode,
                 )
                 .await;
-                drain_work.run().await;
+                drain_work.run(started).await;
+                started
             },
             config.shutdown_timeout_secs,
         )
@@ -1190,7 +1233,13 @@ async fn serve_until_drained(
     https_redirect: Option<Arc<tls::HttpsRedirect>>,
 ) -> anyhow::Result<()> {
     Serving::start(listeners, &lifetime_app(router, base, https_redirect))
-        .drain(shutdown, timeout_secs)
+        .drain(
+            async move {
+                shutdown.await;
+                std::time::Instant::now()
+            },
+            timeout_secs,
+        )
         .await
 }
 
@@ -1541,21 +1590,26 @@ impl Serving {
     /// future past the deadline aborts the remaining connections.
     async fn drain(
         self,
-        shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+        shutdown: impl std::future::Future<Output = std::time::Instant> + Send + 'static,
         timeout_secs: u32,
     ) -> anyhow::Result<()> {
         let Self {
             mut servers, stop, ..
         } = self;
-        let (drain_started_tx, drain_started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (drain_started_tx, drain_started_rx) =
+            tokio::sync::oneshot::channel::<std::time::Instant>();
         tokio::spawn(async move {
-            shutdown.await;
+            let started = shutdown.await;
             let _ = stop.send(true);
-            let _ = drain_started_tx.send(());
+            let _ = drain_started_tx.send(started);
         });
         let deadline = async move {
-            let _ = drain_started_rx.await;
-            tokio::time::sleep(std::time::Duration::from_secs(u64::from(timeout_secs))).await;
+            let started = drain_started_rx
+                .await
+                .unwrap_or_else(|_| std::time::Instant::now());
+            let target = tokio::time::Instant::from_std(started)
+                + std::time::Duration::from_secs(u64::from(timeout_secs));
+            tokio::time::sleep_until(target).await;
         };
         let serve = async {
             while let Some(finished) = servers.join_next().await {

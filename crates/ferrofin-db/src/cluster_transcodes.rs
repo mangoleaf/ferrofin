@@ -190,6 +190,7 @@ pub async fn publish_segment(
         now_ms_sql!(),
         r#"
             WHERE "OutputId" = ?3 AND "OwnerInstanceId" = ?4 AND "FencingToken" = ?5
+              AND "State" IN ('starting', 'running')
               AND "LeaseExpiresAtMs" > "#,
         now_ms_sql!()
     );
@@ -247,6 +248,7 @@ pub async fn handoff(
         now_ms_sql!(),
         r#" + ?2
             WHERE "OutputId" = ?3 AND "OwnerInstanceId" = ?4 AND "FencingToken" = ?5
+              AND "State" IN ('starting', 'running', 'handoff')
               AND "LeaseExpiresAtMs" > "#,
         now_ms_sql!()
     );
@@ -282,6 +284,7 @@ pub async fn finish(
         now_ms_sql!(),
         r#"
             WHERE "OutputId" = ?3 AND "OwnerInstanceId" = ?4 AND "FencingToken" = ?5
+              AND "State" IN ('starting', 'running')
               AND "LeaseExpiresAtMs" > "#,
         now_ms_sql!()
     );
@@ -300,6 +303,11 @@ pub async fn finish(
 
 /// Releases a job's lease; the row (and its handoff cursor) stays for the
 /// successor. `false` means the fence was lost.
+///
+/// Deliberately fences on `(owner, token)` only, not lease expiry: a draining
+/// owner may release its own expired row so a successor sees it free without
+/// waiting for a sweep. A stale owner after takeover has a different token, so
+/// it still matches nothing.
 ///
 /// # Errors
 /// A database error.
@@ -378,4 +386,20 @@ pub async fn reap_expired(conn: &mut Conn<'_>) -> Result<u64> {
         .await
         .map_err(DbError::from)?
         .rows_affected())
+}
+
+/// Expires one job's lease on the database clock (test/admin helper).
+///
+/// # Errors
+/// A database error.
+pub async fn expire_lease(conn: &mut Conn<'_>, output_id: &str) -> Result<u64> {
+    Ok(sql::query(
+        r#"UPDATE "FerrofinTranscodeJobs" SET "LeaseExpiresAtMs" = 0
+            WHERE "OutputId" = ?1"#,
+    )
+    .bind(output_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(DbError::from)?
+    .rows_affected())
 }

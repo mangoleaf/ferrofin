@@ -293,3 +293,114 @@ async fn names(db: &Database, sqlite: &str, postgres: &str) -> Vec<String> {
     };
     names.unwrap_or_else(|error| panic!("{error}: {sql}"))
 }
+
+/// Sets `BaseItems.ParentId` for a test fixture (database GUID spellings).
+///
+/// # Panics
+/// When the write fails.
+pub async fn set_base_item_parent(db: &Database, id: &str, parent_id: &str) {
+    sql::query(r#"UPDATE "BaseItems" SET "ParentId" = ?2 WHERE "Id" = ?1"#)
+        .bind(id)
+        .bind(parent_id)
+        .execute(db.writer())
+        .await
+        .expect("set parent");
+}
+
+/// Inserts a backdrop image row for a test fixture (database GUID spellings).
+///
+/// # Panics
+/// When the write fails.
+pub async fn insert_backdrop_image(db: &Database, id: &str, item_id: &str, path: &str) {
+    sql::query(
+        r#"INSERT INTO "BaseItemImageInfos"
+            ("Id", "Blurhash", "DateModified", "Height", "ImageType", "ItemId", "Path", "Width")
+            VALUES (?1, NULL, NULL, 0, 2, ?2, ?3, 0)"#,
+    )
+    .bind(id)
+    .bind(item_id)
+    .bind(path)
+    .execute(db.writer())
+    .await
+    .expect("insert backdrop");
+}
+
+/// Inserts one media-stream language row for a test fixture.
+///
+/// # Panics
+/// When the write fails.
+pub async fn insert_media_stream_language(
+    db: &Database,
+    item_id: &str,
+    stream_index: i64,
+    language: Option<&str>,
+) {
+    sql::query(
+        r#"INSERT INTO "MediaStreamInfos"
+           ("ItemId", "StreamIndex", "IsDefault", "IsExternal", "IsForced",
+            "StreamType", "Language")
+           VALUES (?1, ?2, 0, 0, 0, 0, ?3)"#,
+    )
+    .bind(item_id)
+    .bind(stream_index)
+    .bind(language)
+    .execute(db.writer())
+    .await
+    .expect("insert stream");
+}
+
+/// Inserts an album-artist value, its item-value map and its by-name item row
+/// for a test fixture (database GUID spellings).
+///
+/// # Panics
+/// When a write fails.
+pub async fn insert_album_artist(
+    db: &Database,
+    value_id: &str,
+    item_id: &str,
+    name: &str,
+    clean_name: &str,
+) {
+    sql::query(
+        r#"INSERT INTO "ItemValues" ("ItemValueId","Type","Value","CleanValue")
+           VALUES (?1, 1, ?2, ?3)"#,
+    )
+    .bind(value_id)
+    .bind(name)
+    .bind(clean_name)
+    .execute(db.writer())
+    .await
+    .expect("value");
+    sql::query(r#"INSERT INTO "ItemValuesMap" ("ItemId","ItemValueId") VALUES (?1,?2)"#)
+        .bind(item_id)
+        .bind(value_id)
+        .execute(db.writer())
+        .await
+        .expect("map");
+    sql::query(
+        r#"INSERT INTO "BaseItems"
+           ("Id","Type","Name","CleanName","IsFolder","IsInMixedFolder",
+            "IsLocked","IsMovie","IsRepeat","IsSeries","IsVirtualItem")
+           VALUES (?1,'MediaBrowser.Controller.Entities.Audio.MusicArtist',
+                   ?2,?3,0,0,0,0,0,0,0)"#,
+    )
+    .bind(value_id)
+    .bind(name)
+    .bind(clean_name)
+    .execute(db.writer())
+    .await
+    .expect("by-name row");
+}
+
+/// Sets `BaseItems.Width` for a test fixture.
+///
+/// # Panics
+/// When the write fails.
+pub async fn set_base_item_width(db: &Database, id: &str, width: i64) {
+    sql::query(r#"UPDATE "BaseItems" SET "Width" = ?1 WHERE "Id" = ?2"#)
+        .bind(width)
+        .bind(id)
+        .execute(db.writer())
+        .await
+        .expect("set width");
+}

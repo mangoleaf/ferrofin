@@ -384,3 +384,31 @@ pub async fn expire(conn: &mut Conn<'_>) -> Result<u64> {
         .rows_affected();
     Ok(dropped)
 }
+
+/// Expires every active recording owner row (test/admin helper).
+///
+/// # Errors
+/// A database error.
+pub async fn expire_recording_owners(conn: &mut Conn<'_>) -> Result<u64> {
+    Ok(sql::query(
+        r#"UPDATE "FerrofinRecordingOwners" SET "ExpiresAtMs" = 0 WHERE "ExpiresAtMs" > 0"#,
+    )
+    .execute(&mut *conn)
+    .await
+    .map_err(DbError::from)?
+    .rows_affected())
+}
+
+/// Expires every active tuner lease row (test/admin helper).
+///
+/// # Errors
+/// A database error.
+pub async fn expire_tuner_leases(conn: &mut Conn<'_>) -> Result<u64> {
+    Ok(
+        sql::query(r#"UPDATE "FerrofinTunerLeases" SET "ExpiresAtMs" = 0 WHERE "ExpiresAtMs" > 0"#)
+            .execute(&mut *conn)
+            .await
+            .map_err(DbError::from)?
+            .rows_affected(),
+    )
+}

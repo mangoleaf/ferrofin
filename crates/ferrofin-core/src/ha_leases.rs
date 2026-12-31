@@ -307,8 +307,6 @@ mod tests {
 
     use ferrofin_db::cluster_leases::{self, DEFAULT_TTL_MS};
     use ferrofin_db::cluster_scan_requests::{self, ScanRequestRecord};
-    use ferrofin_db::cluster_sessions;
-    use ferrofin_db::sql;
     use ferrofin_db::test_support::postgres::TestServer;
     use ferrofin_db::test_support::test_db;
 
@@ -456,20 +454,16 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
                 let mut connection = db.writer().acquire().await.expect("writer");
-                let changed = sql::query(
-                    r#"UPDATE "FerrofinScanRequests" SET "Result" = 'stale'
-                        WHERE "RequestKey" = 'ha14-probe'
-                          AND EXISTS (SELECT 1 FROM "FerrofinLeases"
-                                       WHERE "Name" = ?1 AND "OwnerInstanceId" = 'pod-a'
-                                         AND "FencingToken" = ?2
-                                         AND "ExpiresAtMs" > ferrofin_now_ms())"#,
+                let changed = cluster_scan_requests::set_result_if_lease_owned(
+                    &mut connection,
+                    "ha14-probe",
+                    &lease_name,
+                    "pod-a",
+                    token,
+                    "stale",
                 )
-                .bind(&lease_name)
-                .bind(token)
-                .execute(&mut connection)
                 .await
-                .expect("probe write")
-                .rows_affected();
+                .expect("probe write");
                 std::fs::write(marker.join("result"), changed.to_string()).expect("result marker");
             }
             other => panic!("unknown pod mode {other}"),
@@ -479,13 +473,7 @@ mod tests {
     /// Expires `name`'s lease on the database clock, as a TTL would.
     async fn expire(db: &Database, name: &str) {
         let mut connection = db.writer().acquire().await.expect("acquire");
-        let now = cluster_sessions::database_now_ms(&mut connection)
-            .await
-            .expect("database clock");
-        sql::query(r#"UPDATE "FerrofinLeases" SET "ExpiresAtMs" = ?1 WHERE "Name" = ?2"#)
-            .bind(now - 1)
-            .bind(name)
-            .execute(&mut connection)
+        cluster_leases::expire(&mut connection, name)
             .await
             .expect("expire");
     }
@@ -752,8 +740,7 @@ mod tests {
         assert!(held.still_owned(&mut transaction).await.expect("fence"));
         // Expire the row inside the locking transaction: a takeover now has to
         // wait for the lock to be released at commit.
-        sql::query(r#"UPDATE "FerrofinLeases" SET "ExpiresAtMs" = 0 WHERE "Name" = 'ha:locked'"#)
-            .execute(&mut *transaction)
+        cluster_leases::expire(&mut transaction, "ha:locked")
             .await
             .expect("expire in lock transaction");
 

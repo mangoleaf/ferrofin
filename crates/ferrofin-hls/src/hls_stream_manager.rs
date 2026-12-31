@@ -1664,8 +1664,16 @@ where
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
+    async fn stop_local_transcodes_for_drain(&self) {
+        self.manager.stop_local_transcodes_for_drain().await;
+    }
+
     async fn flush_transcode_ownership(&self) {
         self.manager.flush_ownership().await;
+    }
+
+    async fn finish_drain(&self) {
+        self.manager.finish_drain().await;
     }
 
     async fn shutdown(&self) {
@@ -3484,6 +3492,18 @@ mod tests {
         mgr.dynamic_segment(&req(), 0, false)
             .await
             .expect("the refused stream plays once a slot frees");
+    }
+
+    /// Another live owner of the output is a busy refusal, not a failed
+    /// source: it returns 503 with Retry-After and leaves the breaker closed.
+    #[tokio::test]
+    async fn a_busy_start_does_not_feed_the_restart_breaker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mgr, _) = manager_with(tmp.path(), FakeScript::default(), "ts");
+        let key = "/cache/out.m3u8";
+        let error = mgr.failed_start(key, StartFfmpegError::Busy("owned".to_owned()));
+        assert!(matches!(error, ServiceError::Busy { .. }), "{error:?}");
+        assert!(mgr.restart_failures.lock().unwrap().is_empty());
     }
 
     /// The other half of the rule: a start that really failed still counts.
