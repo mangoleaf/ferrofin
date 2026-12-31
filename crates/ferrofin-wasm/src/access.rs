@@ -9,14 +9,16 @@
 
 use std::collections::BTreeSet;
 
+use std::sync::Arc;
+
 use ferrofin_db::entities::users::UserEntity;
 use ferrofin_model::users::UserPolicy;
 use uuid::Uuid;
 
-use crate::bindings::types::PluginRequest;
+use crate::bindings::types::{ItemScope, PluginRequest};
 use crate::bindings::{HostState, guest_log_text};
 use crate::capabilities::{
-    COLLECTION_IDS_MAX, Collaborators, block_on_until, parse_uuid, user_row,
+    COLLECTION_IDS_MAX, Collaborators, block_on_until, parse_uuid, user_row, viewer,
 };
 
 /// Who a guest call acts for. The runtime sets it before each call and
@@ -126,8 +128,9 @@ impl Group {
         Some(match name {
             // `metadata-lookup` only for a plugin that is no named provider: it
             // is asked about every scanned item.
-            "query-items" | "next-up" | "item-details" | "media-info" | "scan-targets"
-            | "metadata-lookup" => Self::LibraryBackground,
+            "query-items" | "next-up" | "item-details" | "media-info" | "item-segments"
+            | "item-lyrics" | "item-containers" | "container-items" | "similar-items"
+            | "libraries" | "scan-targets" | "metadata-lookup" => Self::LibraryBackground,
             "AuthenticationSucceeded" | "UserUpdated" => Self::Users,
             "PlaybackStart" | "PlaybackProgress" | "PlaybackStopped" | "SessionStarted"
             | "SessionEnded" => Self::NowPlaying,
@@ -137,6 +140,7 @@ impl Group {
             "extract-audio"
             | "extract-frames"
             | "extract-subtitle-track"
+            | "item-image"
             | "write-lyrics"
             | "write-subtitles"
             | "write-media-segments" => Self::MediaContent,
@@ -182,6 +186,21 @@ pub(crate) struct Access<'a> {
     deadline: std::time::Instant,
     /// The one user the call is held to, `None` when it may reach everything.
     user: Option<Uuid>,
+    /// Whether nobody asks: a task, an event, a scan or a metadata lookup.
+    background: bool,
+}
+
+/// A view of the library, as the current guest call may have it.
+pub(crate) struct View<'a> {
+    /// The managers behind the capabilities.
+    pub cx: &'a Collaborators,
+    /// When the guest call must be over.
+    pub deadline: std::time::Instant,
+    /// Whose view it is, `None` for the server's own.
+    pub user: Option<Arc<UserEntity>>,
+    /// Whether it has the playlists not open to every user, those the user may
+    /// open. Not while nobody asks: a user named by a task did not.
+    pub private_playlists: bool,
 }
 
 impl HostState {
@@ -221,6 +240,20 @@ impl HostState {
             cx,
             deadline: self.call_deadline,
             user,
+            background: self.caller == Caller::Background,
+        })
+    }
+}
+
+impl<'a> Access<'a> {
+    /// The view of the library that is `asked` for.
+    pub fn view(&self, asked: ItemScope) -> Result<View<'a>, String> {
+        let user = viewer(self.cx, self.deadline, &self.scope(asked)?)?;
+        Ok(View {
+            cx: self.cx,
+            deadline: self.deadline,
+            private_playlists: user.is_some() && !self.background,
+            user,
         })
     }
 }
@@ -229,6 +262,15 @@ impl Access<'_> {
     /// The user this call is held to, for a function that may leave it out.
     pub fn own_user(&self) -> Option<String> {
         self.user.map(|id| id.to_string())
+    }
+
+    /// Whose view of the library `asked` is in this call: a user's web request
+    /// has no view but that user's.
+    pub fn scope(&self, asked: ItemScope) -> Result<ItemScope, String> {
+        match asked {
+            ItemScope::User(named) => self.check_user(&named).map(|()| ItemScope::User(named)),
+            ItemScope::Server => Ok(self.own_user().map_or(ItemScope::Server, ItemScope::User)),
+        }
     }
 
     /// Checks that the call may act for the user `named`.

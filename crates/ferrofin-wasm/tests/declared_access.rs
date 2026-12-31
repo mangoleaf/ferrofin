@@ -41,7 +41,7 @@ fn every_host_function_and_event_is_classified() {
         .filter_map(|line| line.strip_prefix("    ")?.split_once(": func("))
         .map(|(name, _)| name)
         .collect();
-    assert_eq!(functions.len(), 18, "{functions:?}");
+    assert_eq!(functions.len(), 25, "{functions:?}");
     for name in functions.into_iter().chain(FORWARDED_EVENTS) {
         assert_ne!(
             Group::behind(name).is_some(),

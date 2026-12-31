@@ -29,8 +29,8 @@ use ferrofin_util::file_helper::FileStamp;
 use ferrofin_util::ticks::TICKS_PER_SECOND_F64;
 
 use crate::bindings::types::{
-    HttpRequest, HttpResponse, ItemDetail, ItemPage, ItemPerson, ItemQuery, ItemScope, ItemStream,
-    ItemSummary, ItemVersion, MediaSegment,
+    HttpRequest, HttpResponse, ItemChapter, ItemDetail, ItemPage, ItemPerson, ItemQuery, ItemScope,
+    ItemStream, ItemSummary, ItemVersion, MediaSegment,
 };
 
 /// The most rows one `query-items` call may return, regardless of the
@@ -106,6 +106,12 @@ pub struct Collaborators {
     pub subtitles: Arc<dyn ferrofin_traits::subtitles::SubtitleManager>,
     /// Collection creation/updates behind the plugin-owned collection fns.
     pub collections: Arc<dyn ferrofin_traits::collections::CollectionManager>,
+    /// What collections and playlists hold, in their order.
+    pub linked_children: Arc<dyn ferrofin_traits::persistence::LinkedChildrenService>,
+    /// The "more like this" algorithm behind `similar-items`.
+    pub similar_items: Arc<dyn ferrofin_traits::library::SimilarItemsManager>,
+    /// The resizer behind `item-image`.
+    pub images: Arc<dyn ferrofin_traits::drawing::ImageProcessor>,
     /// Global analysis-decode budget shared by every plugin (per-plugin
     /// concurrency is already 1 — each plugin's calls serialize on its own
     /// runtime thread).
@@ -524,13 +530,7 @@ pub fn query_items(
     query: &ItemQuery,
 ) -> Result<ItemPage, String> {
     let internal = filters_of(cx, deadline, query)?;
-    let user = match &query.scope {
-        ItemScope::User(raw) => {
-            let id = parse_uuid("user-id", raw)?;
-            Some(Arc::new(user_row(cx, deadline, id)?))
-        }
-        ItemScope::Server => None,
-    };
+    let user = viewer(cx, deadline, &query.scope)?;
     let limit = query.limit.unwrap_or(MAX_QUERY_ROWS).min(MAX_QUERY_ROWS);
     let page = Page {
         start: query.start_index as usize,
@@ -538,11 +538,35 @@ pub fn query_items(
         count: query.count_total,
     };
     let (ids, total) = list_ids(cx, deadline, internal, user.as_ref(), page)?;
-    let entities = rows_of(cx, deadline, &ids)?;
+    let items = summaries(cx, deadline, user.as_ref(), &ids)?;
+    Ok(ItemPage { items, total })
+}
 
-    // The user's watch state and the external ids, read in batches for all
-    // returned items.
-    let user_data: std::collections::HashMap<_, _> = match &user {
+/// The user whose view of the library `scope` is, `None` for the server's own.
+pub(crate) fn viewer(
+    cx: &Collaborators,
+    deadline: std::time::Instant,
+    scope: &ItemScope,
+) -> Result<Option<Arc<UserEntity>>, String> {
+    match scope {
+        ItemScope::User(raw) => {
+            let id = parse_uuid("user-id", raw)?;
+            Ok(Some(Arc::new(user_row(cx, deadline, id)?)))
+        }
+        ItemScope::Server => Ok(None),
+    }
+}
+
+/// The summaries of `ids`, which `user` is known to open, in their order and
+/// each once. The user's watch state and the external ids are read in batches.
+pub(crate) fn summaries(
+    cx: &Collaborators,
+    deadline: std::time::Instant,
+    user: Option<&Arc<UserEntity>>,
+    ids: &[Uuid],
+) -> Result<Vec<ItemSummary>, String> {
+    let entities = rows_of(cx, deadline, ids)?;
+    let user_data: std::collections::HashMap<_, _> = match user {
         Some(user) => {
             let options = DtoOptions {
                 enable_images: false,
@@ -556,18 +580,17 @@ pub fn query_items(
         }
         None => std::collections::HashMap::new(),
     };
-    let mut provider_ids = block_on_until(cx, deadline, cx.library.provider_ids_for_items(&ids))?
+    let mut provider_ids = block_on_until(cx, deadline, cx.library.provider_ids_for_items(ids))?
         .map_err(|e| format!("provider id read failed: {e}"))?;
 
-    let items = entities
+    Ok(entities
         .into_iter()
         .map(|e| {
             let id = Uuid::parse_str(&e.id).unwrap_or_default();
             let providers = provider_ids.remove(&id).unwrap_or_default();
             summarize(&e, user_data.get(&id), providers)
         })
-        .collect();
-    Ok(ItemPage { items, total })
+        .collect())
 }
 
 /// The filters and the order of `query`, without its scope and its page.
@@ -653,7 +676,7 @@ fn filters_of(
 }
 
 /// The rows of `ids`, in their order.
-fn rows_of(
+pub(crate) fn rows_of(
     cx: &Collaborators,
     deadline: std::time::Instant,
     ids: &[Uuid],
@@ -684,7 +707,7 @@ fn rows_of(
 /// episode is. Read in batches, but for a folder with nothing to count in it
 /// (a season of missing episodes), which is counted by itself as in
 /// `GET /Items`.
-fn project(
+pub(crate) fn project(
     cx: &Collaborators,
     deadline: std::time::Instant,
     rows: &[BaseItemEntity],
@@ -911,7 +934,11 @@ pub fn item_details(
         .transpose()?;
     let rows = rows_of(cx, deadline, &ids)?;
     let options = DtoOptions {
-        fields: vec![ItemFields::People, ItemFields::MediaSources],
+        fields: vec![
+            ItemFields::People,
+            ItemFields::MediaSources,
+            ItemFields::Chapters,
+        ],
         enable_user_data: false,
         add_current_program: false,
         ..DtoOptions::with_all_fields(false)
@@ -965,6 +992,16 @@ fn details_of(dto: ferrofin_model::dto::BaseItemDto) -> ItemDetail {
                 size: source.size,
                 bitrate: source.bitrate,
                 streams: source.media_streams.into_iter().map(stream_of).collect(),
+            })
+            .collect(),
+        chapters: dto
+            .chapters
+            .unwrap_or_default()
+            .into_iter()
+            .map(|chapter| ItemChapter {
+                name: chapter.name,
+                start_ticks: chapter.start_position_ticks,
+                image_tag: chapter.image_tag,
             })
             .collect(),
     }

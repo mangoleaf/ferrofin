@@ -234,6 +234,7 @@ async fn armed_capabilities_flow_through_the_trait_with_provider_scoping() {
         }),
         media_segments: segments.clone(),
         plugins: Arc::new(EnabledStub(b"{}".to_vec())),
+        ..common::armed(tokio::runtime::Handle::current())
     })
     .ok()
     .expect("fresh cell");
@@ -313,6 +314,7 @@ async fn state_and_next_up_flow_through_the_host_trait() {
             }),
             media_segments: Arc::new(RecordingSegments::default()),
             plugins: Arc::new(EnabledStub(b"{}".to_vec())),
+            ..common::armed(tokio::runtime::Handle::current())
         })
         .ok()
         .unwrap();

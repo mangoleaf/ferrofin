@@ -459,9 +459,10 @@ ids, and whether it is listed without a file; for a user, their library access a
 limits apply, and their played, favorite and resume state, play count, last played date and
 likes are filled in as the web client shows them),
 `item-details`
-(for at most 100 items by id: cast and crew, image tags, and each file version's container,
-size, bitrate and streams with their codecs, resolution, dynamic range and audio format; no
-file path), `next-up` (the user's next-episodes queue),
+(for at most 100 items by id: cast and crew, image tags, chapters, and each file version's
+container, size, bitrate and streams with their codecs, resolution, dynamic range and audio
+format; no file path), the reads of [what surrounds an item](#around-an-item), `next-up` (the
+user's next-episodes queue),
 `get-state`/`set-state` (a small per-plugin key/value store — 256 B keys, 1 MiB values,
 8 MiB total by default (`FERROFIN_WASM_STATE_LIMIT_MB`) — for per-user settings and
 cursors; the admin never sees it), and `write-media-segments` (scoped to the plugin's
@@ -488,10 +489,38 @@ address allowed for calling its own server:
   settings page, which has the administrator's session;
 - a task keeps collections up to date with `create-collection` and `update-collection`.
 
+<a id="around-an-item"></a>
+**What surrounds an item** — read-only, and held to
+[who the plugin acts for](#who-a-plugin-acts-for) like the queries:
+
+| Function | Answers |
+|---|---|
+| `item-segments` | The intro, outro and other segments of an item, from every provider its library uses. Intro Skipper's option to hide the intro of a season's first episode applies to clients, not here. |
+| `item-lyrics` | The stored lyrics of an audio item, line by line, with their times. |
+| `item-containers` | The collections and playlists an item is in, by name. |
+| `container-items` | What a collection or playlist holds, in its own order, an item as often as it is in there. |
+| `similar-items` | The server's "More like this". |
+| `libraries` | The libraries: id, name and type, no folder paths. |
+| `item-image` | One stored picture of an item, made into a JPEG of at most 1280 pixels a side and 5 MiB under the server's own image limits. Never the stored file, so not what its metadata says of a photo. It needs `media-content`. |
+
+`item-containers`, `container-items` and `similar-items` answer at most 100 items a call,
+`item-segments` and `item-lyrics` at most 10,000 entries. `item-containers` and `container-items` always give the
+total, and both list and total leave out what the viewer may not open. A playlist belongs to its
+owner. In a web request, a user's view has those they own, were given or that are open to everyone.
+The server's view has only the last, and so has every view in a task, an event or a scan, whichever
+user it names. An administrator's request has the server's view unless it names their id in `scope`;
+`item-image` takes no scope, so it does not answer an administrator's own private playlist.
+This holds for the functions of this table: `query-items`, in a task or for an administrator, still
+lists every playlist and what is in it.
+
+There is no function for what `query-items` already answers: search (`search-term`), a person's
+titles (`person`), and the seasons, episodes or tracks in an item (`parent-id`).
+
 <a id="who-a-plugin-acts-for"></a>
 **Who a plugin acts for** — the server decides what a plugin's call may reach; the plugin
 can neither lift the limit nor forget it. It holds for every function that takes an item or
-a user (`query-items`, `item-details`, `next-up`, `media-info`, the `extract-*` functions,
+a user (`query-items`, `item-details`, `next-up`, `media-info`,
+[what surrounds an item](#around-an-item), the `extract-*` functions,
 `set-user-data` and the writes below), and for plugins built against 0.5.0 as well:
 
 | The plugin is answering | It reaches |
@@ -519,7 +548,7 @@ the library's settings enable it.
 
 | Group | What it opens |
 |---|---|
-| `library-background` | Reading the whole library, and any user's view of it, while no user is asking: `query-items`, `next-up`, `item-details` and `media-info` in a task, an event, a scan or a metadata lookup. Analyzing items (`scan-targets`). Being asked for the metadata of every item without being a named provider (`provider-info`). |
+| `library-background` | Reading the whole library, and any user's view of it, while no user is asking: `query-items`, `next-up`, `item-details`, `media-info`, `item-segments`, `item-lyrics`, `item-containers`, `container-items`, `similar-items` and `libraries` in a task, an event, a scan or a metadata lookup. Analyzing items (`scan-targets`). Being asked for the metadata of every item without being a named provider (`provider-info`). |
 | `users` | The `AuthenticationSucceeded` event: who signed in, on which device, from where. The `UserUpdated` event: the id of a user whose name or permissions were changed. |
 | `now-playing` | The events `PlaybackStart`, `PlaybackProgress`, `PlaybackStopped`, `SessionStarted` and `SessionEnded`. |
 | `watch-state-write` | `set-user-data`: marking an item watched, a favorite, or partly watched. |
@@ -527,10 +556,10 @@ the library's settings enable it.
 | `own-lists` | `create-collection` and `update-collection`: collections the plugin made. |
 | `page-rules` | Nothing yet. |
 | `web-scripts` | `web-transforms`: changing the web client for every user. |
-| `media-content` | What is in the media files: `extract-audio`, `extract-frames` and `extract-subtitle-track`, and adding to an item with `write-lyrics`, `write-subtitles` and `write-media-segments`. |
+| `media-content` | What is in the media files: `extract-audio`, `extract-frames` and `extract-subtitle-track`; an item's pictures (`item-image`); and adding to an item with `write-lyrics`, `write-subtitles` and `write-media-segments`. |
 
-While a plugin answers a web request, `query-items`, `next-up`, `item-details` and `media-info`
-need no group: they return only [what the caller may reach](#who-a-plugin-acts-for). The other
+While a plugin answers a web request, the functions `library-background` lists need no group:
+they return only [what the caller may reach](#who-a-plugin-acts-for). The other
 functions need their group there too, on top of that limit. A name the server does not know, or a
 `web-transforms` or `scan-targets` answer without its group, makes the plugin invalid, so a
 typo is found when it is installed.
@@ -825,8 +854,11 @@ within that it reads the library without a group: for an administrator, all of i
 - **Your library** (`library-background`; the media itself: `media-content`). `query-items`
   answers the catalog (titles, descriptions, ids, filesystem paths): for a user only what they may
   open, for the server everything on it. `item-details` adds who is in an
-  item and what its files are. The analysis functions hand out the media itself, decoded, for
-  any item: its audio, still frames and subtitle text.
+  item and what its files are. [What surrounds it](#around-an-item) adds its segments, lyrics,
+  collections and the playlists open to everyone, or in a user's own request those that user may
+  open. The analysis functions hand out the media itself,
+  decoded, for any item: its audio, still frames and subtitle text; `item-image` its pictures, a
+  photo in a photo library among them.
 - **Who watches what** (`now-playing`, `users`; from the library: `library-background`).
   `PlaybackStart`, `PlaybackProgress` and `PlaybackStopped` name the
   user, the device, the client, the item and the position. `SessionStarted`, `SessionEnded`

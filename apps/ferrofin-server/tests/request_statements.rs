@@ -2143,6 +2143,11 @@ fn plugin_collaborators(harness: &Harness) -> ferrofin_wasm::capabilities::Colla
         lyrics: Arc::clone(&state.lyrics),
         subtitles: Arc::clone(&state.subtitles),
         collections: Arc::clone(&state.collections),
+        linked_children: Arc::new(ferrofin_core::FerrofinLinkedChildrenService::new(
+            harness.db.clone(),
+        )),
+        similar_items: Arc::clone(&state.similar_items),
+        images: Arc::clone(state.image_processor.as_ref().expect("an image processor")),
         extractor: Arc::new(ferrofin_mediaencoding::FfmpegMediaExtractor::new(
             "ffmpeg".to_owned(),
         )),

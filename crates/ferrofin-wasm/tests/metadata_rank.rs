@@ -154,6 +154,7 @@ async fn load_host(plugins: &Path) -> WasmPluginHost {
         }),
         media_segments: Arc::new(common::RecordingSegments::default()),
         plugins: Arc::new(EnabledStub(b"{}".to_vec())),
+        ..common::armed(tokio::runtime::Handle::current())
     });
     host
 }

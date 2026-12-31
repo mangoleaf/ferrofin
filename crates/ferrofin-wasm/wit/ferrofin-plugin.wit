@@ -427,6 +427,19 @@ interface types {
         /// one the user asking is part-way through. An item that `is-missing`
         /// may have one that says nothing.
         versions: list<item-version>,
+        /// Its chapters, by start.
+        chapters: list<item-chapter>,
+    }
+
+    /// One chapter of an item.
+    record item-chapter {
+        /// Its name.
+        name: option<string>,
+        /// Where it starts, in ticks.
+        start-ticks: s64,
+        /// Its picture's tag, when one was made: read the picture with
+        /// `item-image`, type `Chapter`, by the chapter's place in the list.
+        image-tag: option<string>,
     }
 
     /// Someone credited on an item.
@@ -559,8 +572,29 @@ interface types {
         total: option<u32>,
     }
 
-    /// A media segment to persist (`Intro`, `Outro`, `Recap`, `Preview`,
-    /// `Commercial`). Ticks are 100 ns units.
+    /// One line of an item's lyrics.
+    record lyric-line {
+        /// What is sung.
+        text: string,
+        /// When it starts, in ticks; `none` in lyrics without times.
+        start-ticks: option<s64>,
+    }
+
+    /// One library.
+    record library-info {
+        /// Canonical UUID string: the `parent-id` of an `item-query` for its
+        /// titles, or with `recursive` for everything in it.
+        id: string,
+        /// Its name.
+        name: string,
+        /// What it holds: `movies`, `tvshows`, `music`, `musicvideos`,
+        /// `homevideos`, `books`, or `boxsets` for the collections; `none` for
+        /// one of mixed content.
+        collection-type: option<string>,
+    }
+
+    /// A media segment (`Intro`, `Outro`, `Recap`, `Preview`, `Commercial`).
+    /// Ticks are 100 ns units.
     record media-segment {
         /// The segment type name (one of the five above).
         segment-type: string,
@@ -655,8 +689,8 @@ interface types {
 /// than its caller may see.
 interface host {
     use types.{log-level, http-request, http-response, item-summary, item-query, item-page,
-        item-detail, media-segment, media-technical-info, audio-window, audio-chunk,
-        frame-request, video-frame, user-data-update};
+        item-scope, item-detail, lyric-line, library-info, media-segment, media-technical-info,
+        audio-window, audio-chunk, frame-request, video-frame, user-data-update};
 
     /// Emits a log line into the server's tracing pipeline, tagged with the
     /// plugin's id and name.
@@ -695,13 +729,58 @@ interface host {
     /// During a user's web request, only that user's.
     next-up: func(user-id: string, limit: u32) -> result<list<item-summary>, string>;
 
-    /// Cast, images, and file versions with their streams, for at most 100
-    /// items per call, in the order asked for: what costs too much to be part
+    /// Cast, images, chapters, and file versions with their streams, for at
+    /// most 100 items per call, in the order asked for: what costs too much to be part
     /// of every `item-summary`. Only the versions and people the caller may
     /// see. An id that is no item is an error, as is one the caller may not
     /// open. No file path is among it. Collaborator-armed: refused during
     /// plugin load, like `query-items`.
     item-details: func(ids: list<string>) -> result<list<item-detail>, string>;
+
+    /// The segments of an item by start, from every provider its library uses:
+    /// what a client offers to skip. Empty when it has none. More than 10000 is
+    /// an error. Of every episode: that Intro Skipper can hide the intro of a
+    /// season's first one from clients does not show here.
+    item-segments: func(item-id: string) -> result<list<media-segment>, string>;
+
+    /// The lyrics stored for an audio item, in order; empty when it has none.
+    /// More than 10000 lines, or 5 MiB, is an error.
+    item-lyrics: func(item-id: string) -> result<list<lyric-line>, string>;
+
+    /// The collections and playlists that hold an item, by name, in pages of at
+    /// most 100, always with the total. For a user, only what they may open is
+    /// listed and counted, and an item they may not open is an error. A
+    /// playlist is its owner's: for the server, and while nobody asks whatever
+    /// the scope, only those open to every user are among them. In an
+    /// administrator's request name them in the scope to find their own. The
+    /// functions without a scope have the server's view, or in a user's request
+    /// that user's.
+    item-containers: func(item-id: string, scope: item-scope, start-index: u32, limit: u32) -> result<item-page, string>;
+
+    /// What a collection or playlist holds, in its own order, an item as often
+    /// as it is in there: for any other order use `query-items` with
+    /// `parent-id`. Pages, total and `scope` are as for `item-containers`; a
+    /// playlist the scope leaves out is an error, as a missing one is.
+    container-items: func(container-id: string, scope: item-scope, start-index: u32, limit: u32) -> result<item-page, string>;
+
+    /// What the server calls similar to an item ("More like this"), at most
+    /// 100, in the order it gives them: for a movie the most similar first, for
+    /// a series or music what shares a genre or a tag, in random order. For a
+    /// user, only what they may open. Asks the similarity providers the item's
+    /// library uses, which may go online.
+    similar-items: func(item-id: string, scope: item-scope, limit: u32) -> result<list<item-summary>, string>;
+
+    /// The libraries, by name; for a user, those they may open.
+    libraries: func(scope: item-scope) -> result<list<library-info>, string>;
+
+    /// One stored picture of an item, as a JPEG whose longest side is at most
+    /// `max-dimension` pixels (clamped to 16..=1280) and which has at most
+    /// 5 MiB. `image-type` is one of `item-detail.image-tags`, or `Chapter`,
+    /// and `index` its place among those of its type, from 0. An unknown type,
+    /// an image the item does not have, and one the server cannot make a JPEG
+    /// of (a GIF, a damaged file) are errors, as is one that is still a link,
+    /// or a Live TV channel's or programme's: the host downloads nothing here.
+    item-image: func(item-id: string, image-type: string, index: u32, max-dimension: u32) -> result<list<u8>, string>;
 
     /// The technical facts of one library item (duration, stream kinds).
     /// Collaborator-armed: refused during plugin load, like `query-items`.
@@ -812,8 +891,9 @@ world plugin {
     ///
     /// - `library-background`: read the whole library, and any user's view of
     ///   it, while no user is asking: `query-items`, `next-up`,
-    ///   `item-details` and `media-info` in a task, an event, a scan or a
-    ///   metadata lookup. Also to analyze items (`scan-targets`), and to be
+    ///   `item-details`, `media-info`, `item-segments`, `item-lyrics`,
+    ///   `item-containers`, `container-items`, `similar-items` and `libraries`
+    ///   in a task, an event, a scan or a metadata lookup. Also to analyze items (`scan-targets`), and to be
     ///   asked for the metadata of every item without being a named provider
     ///   (`provider-info`). In a web request those functions need no group:
     ///   they reach what the user asking may open.
@@ -826,8 +906,9 @@ world plugin {
     /// - `page-rules`: no function yet.
     /// - `web-scripts`: change the web client's files (`web-transforms`).
     /// - `media-content`: read what is in the media files (`extract-audio`,
-    ///   `extract-frames`, `extract-subtitle-track`) and add to it
-    ///   (`write-lyrics`, `write-subtitles`, `write-media-segments`).
+    ///   `extract-frames`, `extract-subtitle-track`) and the pictures of an
+    ///   item (`item-image`), and add to it (`write-lyrics`,
+    ///   `write-subtitles`, `write-media-segments`).
     ///
     /// Internet destinations are declared in `declared-egress`.
     export declared-access: func() -> list<string>;

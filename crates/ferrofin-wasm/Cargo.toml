@@ -37,7 +37,9 @@ ferrofin-db = { workspace = true, features = ["test-util"] }
 # The concrete managers the tests run the host against; the host itself sees
 # only `ferrofin-traits`.
 ferrofin-core.workspace = true
+ferrofin-drawing.workspace = true
 wat.workspace = true
 tempfile.workspace = true
 tracing-subscriber.workspace = true
 rstest.workspace = true
+image.workspace = true

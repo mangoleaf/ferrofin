@@ -480,6 +480,66 @@ impl host::Host for HostState {
         )
     }
 
+    fn item_segments(&mut self, item_id: String) -> Result<Vec<types::MediaSegment>, String> {
+        let view = self
+            .access("item-segments")?
+            .view(types::ItemScope::Server)?;
+        crate::surroundings::item_segments(&view, &item_id)
+    }
+
+    fn item_lyrics(&mut self, item_id: String) -> Result<Vec<types::LyricLine>, String> {
+        let view = self.access("item-lyrics")?.view(types::ItemScope::Server)?;
+        crate::surroundings::item_lyrics(&view, &item_id)
+    }
+
+    fn item_containers(
+        &mut self,
+        item_id: String,
+        scope: types::ItemScope,
+        start_index: u32,
+        limit: u32,
+    ) -> Result<types::ItemPage, String> {
+        let view = self.access("item-containers")?.view(scope)?;
+        crate::surroundings::item_containers(&view, &item_id, start_index, limit)
+    }
+
+    fn container_items(
+        &mut self,
+        container_id: String,
+        scope: types::ItemScope,
+        start_index: u32,
+        limit: u32,
+    ) -> Result<types::ItemPage, String> {
+        let view = self.access("container-items")?.view(scope)?;
+        crate::surroundings::container_items(&view, &container_id, start_index, limit)
+    }
+
+    fn similar_items(
+        &mut self,
+        item_id: String,
+        scope: types::ItemScope,
+        limit: u32,
+    ) -> Result<Vec<types::ItemSummary>, String> {
+        let view = self.access("similar-items")?.view(scope)?;
+        crate::surroundings::similar_items(&view, &item_id, limit)
+    }
+
+    fn libraries(&mut self, scope: types::ItemScope) -> Result<Vec<types::LibraryInfo>, String> {
+        let view = self.access("libraries")?.view(scope)?;
+        crate::surroundings::libraries(&view)
+    }
+
+    fn item_image(
+        &mut self,
+        item_id: String,
+        image_type: String,
+        index: u32,
+        max_dimension: u32,
+    ) -> Result<Vec<u8>, String> {
+        let view = self.access("item-image")?.view(types::ItemScope::Server)?;
+        crate::surroundings::item_image(&view, &item_id, &image_type, index, max_dimension)
+    }
+
     fn media_info(&mut self, item_id: String) -> Result<types::MediaTechnicalInfo, String> {
         let access = self.access("media-info")?;
         access.check_items(std::slice::from_ref(&item_id))?;
@@ -508,11 +568,7 @@ impl host::Host for HostState {
 
     fn query_items(&mut self, mut query: types::ItemQuery) -> Result<types::ItemPage, String> {
         let access = self.access("query-items")?;
-        match (&query.scope, access.own_user()) {
-            (types::ItemScope::User(named), _) => access.check_user(named)?,
-            (types::ItemScope::Server, Some(own)) => query.scope = types::ItemScope::User(own),
-            (types::ItemScope::Server, None) => {}
-        }
+        query.scope = access.scope(query.scope)?;
         crate::capabilities::query_items(access.cx, self.call_deadline, &query)
     }
 

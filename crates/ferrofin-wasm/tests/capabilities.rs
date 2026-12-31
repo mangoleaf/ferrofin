@@ -138,6 +138,7 @@ fn collaborators(
         user_data: std::sync::Arc::new(common::StubUserData),
         dto: std::sync::Arc::new(common::StubDto::default()),
         tv: std::sync::Arc::new(common::StubTv),
+        ..common::armed(tokio::runtime::Handle::current())
     }
 }
 
@@ -785,6 +786,7 @@ fn recorded_query_rig() -> (Collaborators, std::sync::Arc<common::OneMovieLibrar
             library: library.clone(),
             media_segments: std::sync::Arc::new(common::RecordingSegments::default()),
             plugins: std::sync::Arc::new(common::EnabledStub(b"{}".to_vec())),
+            ..common::armed(tokio::runtime::Handle::current())
         },
         library,
     )
@@ -881,6 +883,7 @@ impl TwoLibraries {
             "Own",
             "Private",
             "Both",
+            "Open",
         ];
         let ids: std::collections::HashMap<&str, Uuid> = names
             .into_iter()
@@ -946,6 +949,10 @@ impl TwoLibraries {
             playlist("Own", &user.id),
             playlist("Private", &Uuid::new_v4().to_string()),
             playlist("Both", &user.id),
+            BaseItemEntity {
+                data: Some(r#"{"OwnerUserId":null,"OpenAccess":true}"#.to_owned()),
+                ..playlist("Open", "")
+            },
         ];
         let roots = ferrofin_core::RootFolderIds {
             user_root: ids["Media Folders"],
@@ -982,7 +989,7 @@ impl TwoLibraries {
             let people = people.update_people(id, std::slice::from_ref(&person));
             people.await.unwrap();
         }
-        let links = ferrofin_core::FerrofinLinkedChildrenService::new(db);
+        let links = ferrofin_core::FerrofinLinkedChildrenService::new(db.clone());
         for (container, member) in [
             ("Mixed", "A hidden movie"),
             ("Mixed", "B hidden movie"),
@@ -996,15 +1003,37 @@ impl TwoLibraries {
             ("Both", "Shown twin"),
             ("Both", "Mixed"),
             ("Both", "Visible"),
+            ("Open", "Visible"),
+            ("Open", "A hidden movie"),
+            ("Open", "Shown twin"),
         ] {
             links
                 .upsert_linked_child(ids[container], ids[member], 0)
                 .await
                 .unwrap();
         }
+        // A playlist may hold an item twice.
+        ferrofin_db::sql::query(
+            r#"INSERT INTO "LinkedChildren" ("ParentId", "SortOrder", "ChildId", "ChildType")
+               VALUES (?1, 3, ?2, 0)"#,
+        )
+        .bind(guid_to_db(ids["Open"]))
+        .bind(guid_to_db(ids["Visible"]))
+        .execute(db.writer())
+        .await
+        .unwrap();
 
         let mut cx = collaborators(library, Arc::new(RecordingSegments::default()));
         cx.users = users;
+        cx.linked_children = Arc::new(links);
+        let items = ferrofin_core::FerrofinItemRepository::new(
+            db.clone(),
+            Arc::new(ferrofin_core::ItemTypeLookup::new()),
+        );
+        cx.similar_items = Arc::new(ferrofin_core::FerrofinSimilarItemsManager::new(
+            db,
+            Arc::new(items.with_root_ids(roots)),
+        ));
         Self {
             cx: Arc::new(std::sync::OnceLock::from(cx)),
             user: user.id,
@@ -1100,13 +1129,38 @@ type HostCall = fn(&mut HostState, &ItemIds, &str, String) -> Result<(), String>
 
 /// Every host function that names an item, and what a user needs for it over
 /// the HTTP API beyond a sign-in.
-const ITEM_CALLS: [(&str, Needs, HostCall); 13] = [
+const ITEM_CALLS: [(&str, Needs, HostCall); 19] = [
     ("item-details", Needs::Nothing, |host, _, _, item| {
         host.item_details(vec![item]).map(drop)
     }),
     ("media-info", Needs::Nothing, |host, _, _, item| {
         host.media_info(item).map(drop)
     }),
+    ("item-segments", Needs::Nothing, |host, _, _, item| {
+        host.item_segments(item).map(drop)
+    }),
+    ("item-lyrics", Needs::Nothing, |host, _, _, item| {
+        host.item_lyrics(item).map(drop)
+    }),
+    ("item-containers", Needs::Nothing, |host, _, _, item| {
+        host.item_containers(item, ItemScope::Server, 0, 5)
+            .map(drop)
+    }),
+    ("container-items", Needs::Nothing, |host, _, _, item| {
+        host.container_items(item, ItemScope::Server, 0, 5)
+            .map(drop)
+    }),
+    ("similar-items", Needs::Nothing, |host, _, _, item| {
+        host.similar_items(item, ItemScope::Server, 5).map(drop)
+    }),
+    (
+        "item-image",
+        Needs::Nothing,
+        |host, _, _, item| match host.item_image(item, "Primary".to_owned(), 0, 300) {
+            Err(refusal) if refusal.contains("has no stored image") => Ok(()),
+            answer => answer.map(drop),
+        },
+    ),
     ("extract-audio", Needs::Nothing, |host, _, _, item_id| {
         host.extract_audio(types::AudioWindow {
             item_id,
@@ -1189,7 +1243,7 @@ enum Needs {
 }
 
 /// The host functions that name no item but reach the library.
-const LIBRARY_READS: [(&str, HostCall); 2] = [
+const LIBRARY_READS: [(&str, HostCall); 3] = [
     ("query-items", |host, _, _, item| {
         let query = ItemQuery {
             ids: vec![item],
@@ -1200,12 +1254,18 @@ const LIBRARY_READS: [(&str, HostCall); 2] = [
     ("next-up", |host, _, user, _| {
         host.next_up(user.to_owned(), 5).map(drop)
     }),
+    ("libraries", |host, _, _, _| {
+        host.libraries(ItemScope::Server).map(drop)
+    }),
 ];
 
 /// The access group a function of the tables above needs.
 fn group_for(function: &str) -> Group {
     match function.split(',').next().unwrap() {
-        "query-items" | "next-up" | "item-details" | "media-info" => Group::LibraryBackground,
+        "query-items" | "next-up" | "item-details" | "media-info" | "item-segments"
+        | "item-lyrics" | "item-containers" | "container-items" | "similar-items" | "libraries" => {
+            Group::LibraryBackground
+        }
         "set-user-data" => Group::WatchStateWrite,
         "create-collection" | "update-collection" => Group::OwnLists,
         _ => Group::MediaContent,
@@ -1444,6 +1504,18 @@ async fn a_users_request_acts_only_for_that_user() {
             host.next_up(user.to_owned(), 5).unwrap();
             assert_eq!(host.next_up(other.clone(), 5).unwrap_err(), REFUSED);
 
+            let item = ids["Visible"].clone();
+            let others = ItemScope::User(other.clone());
+            let refusals = [
+                host.item_containers(item.clone(), others.clone(), 0, 5)
+                    .unwrap_err(),
+                host.container_items(ids["Open"].clone(), others.clone(), 0, 5)
+                    .unwrap_err(),
+                host.similar_items(item, others.clone(), 5).unwrap_err(),
+                host.libraries(others).unwrap_err(),
+            ];
+            assert_eq!(refusals, [REFUSED; 4]);
+
             let update = types::UserDataUpdate {
                 played: Some(true),
                 favorite: None,
@@ -1545,6 +1617,8 @@ async fn a_deleted_users_request_reaches_nothing() {
                 assert_eq!(host.query_items(query).unwrap_err(), refusal);
             }
             assert_eq!(host.next_up(gone, 5).unwrap_err(), refusal);
+            let answer = host.libraries(ItemScope::Server);
+            assert_eq!(answer.unwrap_err(), refusal);
         })
         .await;
 }
@@ -1568,6 +1642,7 @@ async fn nobody_reaches_no_item_and_no_user() {
             }
             refused(host.query_items(base_item_query()).map(drop), "query-items");
             refused(host.next_up(user.to_owned(), 5).map(drop), "next-up");
+            refused(host.libraries(ItemScope::Server).map(drop), "libraries");
         })
         .await;
 }
@@ -1614,9 +1689,9 @@ async fn a_user_scoped_query_answers_only_what_the_user_may_open() {
         (
             server.query(&[], Some("Media Folders")),
             &[
-                "Both", "Hidden", "Mixed", "Own", "Private", "Secret", "Shown",
+                "Both", "Hidden", "Mixed", "Open", "Own", "Private", "Secret", "Shown",
             ],
-            &["Both", "Mixed", "Own", "Shown"],
+            &["Both", "Mixed", "Open", "Own", "Shown"],
         ),
         (server.query(&movies, Some("Mixed")), &movies, &["Visible"]),
         (server.query(&movies[..2], Some("Mixed")), &movies[..2], &[]),
@@ -1818,6 +1893,440 @@ async fn a_users_pages_and_total_hold_nothing_hidden_through_any_filter() {
     );
 }
 
+/// The names and the total of a page.
+fn listed(page: Result<types::ItemPage, String>) -> (Vec<String>, u32) {
+    let page = page.unwrap();
+    let names = page.items.into_iter().map(|item| item.name).collect();
+    (names, page.total.unwrap())
+}
+
+/// No call that reads or changes an item works while a plugin is being loaded.
+#[test]
+fn no_item_is_reached_during_plugin_load() {
+    let mut host = common::host_state(Arc::new(std::sync::OnceLock::new()));
+    let id = Uuid::from_u128(2).to_string();
+    let ids = ItemIds::from([("Mixed", id.clone())]);
+    let calls = ITEM_CALLS.map(|(name, _, call)| (name, call));
+    for (name, call) in calls.into_iter().chain(LIBRARY_READS) {
+        let refusal = call(&mut host, &ids, &id, id.clone()).unwrap_err();
+        let function = name.split(',').next().unwrap();
+        let expected = format!("{function} is not available during plugin load");
+        assert_eq!(refusal, expected);
+    }
+}
+
+/// Who asks for what surrounds an item: the user, by a request of their own or
+/// named by an administrator or a task, or nobody, whose view is the server's.
+#[rstest::rstest]
+#[case::their_request(TwoLibraries::as_user, false)]
+#[case::an_administrator_for_them(|_: &TwoLibraries| Caller::Administrator, true)]
+// They did not ask, so it does not get the playlists only they may open.
+#[case::a_task_for_them(|_: &TwoLibraries| Caller::Background, true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_finds_nothing_hidden_around_an_item(
+    #[case] of: fn(&TwoLibraries) -> Caller,
+    #[case] named: bool,
+) {
+    let server = TwoLibraries::new().await;
+    let calls = move |host: &mut HostState, ids: &ItemIds, user: &str| {
+        let theirs = host.caller != Caller::Background;
+        let scope = || {
+            if named {
+                ItemScope::User(user.to_owned())
+            } else {
+                ItemScope::Server
+            }
+        };
+        let around = host.item_containers(ids["Visible"].clone(), scope(), 0, 100);
+        let mut expected = ["Both", "Mixed", "Open", "Own"].map(str::to_owned).to_vec();
+        expected.retain(|name| theirs || ["Mixed", "Open"].contains(&name.as_str()));
+        let total = u32::try_from(expected.len()).unwrap();
+        assert_eq!(listed(around), (expected, total), "not Private");
+        // In the playlist's order, with its repeat.
+        for (container, members) in [
+            ("Open", &["Visible", "Shown twin", "Visible"][..]),
+            ("Mixed", &["Visible"]),
+            ("Own", &["Visible"]),
+        ] {
+            if container == "Own" && !theirs {
+                continue;
+            }
+            let held = host.container_items(ids[container].clone(), scope(), 0, 100);
+            let total = u32::try_from(members.len()).unwrap();
+            assert_eq!(listed(held).0, members, "{container}");
+            let held = host.container_items(ids[container].clone(), scope(), 0, 0);
+            assert_eq!(listed(held), (vec![], total), "{container}");
+        }
+        let similar = host.similar_items(ids["Visible"].clone(), scope(), 100);
+        let similar: Vec<_> = similar.unwrap().into_iter().map(|item| item.name).collect();
+        assert_eq!(similar, ["Shown twin"]);
+        let libraries = host.libraries(scope()).unwrap();
+        let libraries: Vec<_> = libraries.iter().map(|library| &library.name).collect();
+        assert_eq!(libraries, ["Shown"]);
+
+        let own = (!theirs).then_some("Own");
+        let hidden = ["A hidden movie", "Restricted", "Secret", "Private"];
+        for hidden in hidden.into_iter().chain(own) {
+            let id = &ids[hidden];
+            let missing = format!("no such library item {id}");
+            let refusals = [
+                host.item_containers(id.clone(), scope(), 0, 5).unwrap_err(),
+                host.container_items(id.clone(), scope(), 0, 5).unwrap_err(),
+                host.similar_items(id.clone(), scope(), 5).unwrap_err(),
+            ];
+            assert_eq!(refusals, [(); 3].map(|()| missing.clone()), "{hidden}");
+        }
+    };
+    server.acting_for(of(&server), calls).await;
+}
+
+/// The server's own view leaves out only the playlists that are not open to
+/// every user, whoever asks for it.
+#[rstest::rstest]
+#[case::an_administrator(Caller::Administrator)]
+#[case::in_the_background(Caller::Background)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_servers_view_leaves_out_private_playlists(#[case] caller: Caller) {
+    let server = TwoLibraries::new().await;
+    server
+        .acting_for(caller, |host, ids, _| {
+            let scope = || ItemScope::Server;
+            let around = host.item_containers(ids["Visible"].clone(), scope(), 0, 100);
+            let expected = ["Mixed", "Open"].map(str::to_owned);
+            assert_eq!(listed(around), (expected.to_vec(), 2));
+            let around = host.item_containers(ids["Mixed"].clone(), scope(), 0, 100);
+            assert_eq!(listed(around), (vec![], 0), "only in a private one");
+
+            let held = |host: &mut HostState, start, limit| {
+                listed(host.container_items(ids["Open"].clone(), scope(), start, limit))
+            };
+            let members = ["Visible", "A hidden movie", "Shown twin", "Visible"].map(str::to_owned);
+            assert_eq!(held(host, 0, u32::MAX), (members.to_vec(), 4));
+            assert_eq!(held(host, 1, 2), (members[1..3].to_vec(), 4));
+            assert_eq!(held(host, 3, 2), (members[3..].to_vec(), 4));
+            assert_eq!(held(host, u32::MAX, 2), (vec![], 4));
+
+            let similar = host.similar_items(ids["Visible"].clone(), scope(), 100);
+            let similar = similar.unwrap().into_iter().map(|item| item.name);
+            let similar: std::collections::BTreeSet<_> = similar.collect();
+            // Two versions of one film are one, by its first.
+            let others = [
+                "A hidden movie",
+                "B hidden movie",
+                "Hidden twin",
+                "Restricted",
+            ];
+            assert_eq!(similar, others.map(str::to_owned).into());
+            let similar = host.similar_items(ids["Visible"].clone(), scope(), 2);
+            assert_eq!(similar.unwrap().len(), 2);
+
+            let libraries = host.libraries(scope()).unwrap();
+            let libraries = libraries.iter().map(|library| {
+                let kind = library.collection_type.as_deref();
+                (library.name.as_str(), &library.id, kind)
+            });
+            assert_eq!(
+                libraries.collect::<Vec<_>>(),
+                [
+                    ("Hidden", &ids["Hidden"], Some("movies")),
+                    ("Shown", &ids["Shown"], Some("movies")),
+                ]
+            );
+
+            for private in ["Private", "Own"] {
+                let id = &ids[private];
+                let missing = format!("no such library item {id}");
+                let refusals = [
+                    host.container_items(id.clone(), scope(), 0, 5).unwrap_err(),
+                    host.item_image(id.clone(), "Primary".to_owned(), 0, 300)
+                        .unwrap_err(),
+                ];
+                assert_eq!(refusals, [missing.clone(), missing], "{private}");
+            }
+        })
+        .await;
+}
+
+/// A page holds at most 100 items, and the next one starts where it ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_playlist_comes_in_pages_of_a_hundred() {
+    let TwoLibraries { cx, user, ids } = TwoLibraries::new().await;
+    let mut cx = Arc::into_inner(cx).unwrap().into_inner().unwrap();
+    let members = vec![ids["Visible"].parse().unwrap(); 150];
+    cx.linked_children = Arc::new(common::StubRelations { members });
+    let cx = Arc::new(std::sync::OnceLock::from(cx));
+    let server = TwoLibraries { cx, user, ids };
+    server
+        .acting_for(server.as_user(), |host, ids, _| {
+            for (start, expected) in [(0, 100), (100, 50), (150, 0)] {
+                let open = ids["Open"].clone();
+                let page = host.container_items(open, ItemScope::Server, start, u32::MAX);
+                let (names, total) = listed(page);
+                assert_eq!((names.len(), total), (expected, 150), "from {start}");
+            }
+        })
+        .await;
+}
+
+/// Hidden titles take no place among the similar ones asked for.
+#[tokio::test(flavor = "multi_thread")]
+async fn hidden_titles_take_no_place_among_similar_ones() {
+    use ferrofin_db::entities::base_items::BaseItemEntity;
+    /// Every item of a library, the hidden ones first, for any user.
+    struct Ranked(Vec<BaseItemEntity>, std::sync::Mutex<Vec<i32>>);
+    #[async_trait::async_trait]
+    impl ferrofin_traits::library::SimilarItemsManager for Ranked {
+        async fn get_similar_items(
+            &self,
+            _: Uuid,
+            _: &[Uuid],
+            _: Option<Uuid>,
+            _: &ferrofin_traits::options::DtoOptions,
+            limit: Option<i32>,
+        ) -> Result<Option<Vec<BaseItemEntity>>, ferrofin_traits::error::ServiceError> {
+            let limit = limit.unwrap();
+            self.1.lock().unwrap().push(limit);
+            let ranked = self.0.iter().take(usize::try_from(limit).unwrap());
+            Ok(Some(ranked.cloned().collect()))
+        }
+        async fn get_movie_recommendations(
+            &self,
+            _: Option<Uuid>,
+            _: Uuid,
+            _: i32,
+            _: i32,
+            _: &ferrofin_traits::options::DtoOptions,
+        ) -> Result<
+            Vec<ferrofin_traits::library::SimilarItemsRecommendation>,
+            ferrofin_traits::error::ServiceError,
+        > {
+            unreachable!()
+        }
+    }
+
+    let TwoLibraries { cx, user, ids } = TwoLibraries::new().await;
+    let ranked = ["A hidden movie", "Restricted", "Shown twin", "Visible"].map(|name| {
+        let id = ids[name].parse().unwrap();
+        common::item_row(id, name, ferrofin_model::data::BaseItemKind::Movie)
+    });
+    let ranked = Arc::new(Ranked(ranked.to_vec(), std::sync::Mutex::default()));
+    let mut cx = Arc::into_inner(cx).unwrap().into_inner().unwrap();
+    cx.similar_items = ranked.clone();
+    let cx = Arc::new(std::sync::OnceLock::from(cx));
+    let server = TwoLibraries { cx, user, ids };
+    server
+        .acting_for(server.as_user(), |host, ids, _| {
+            let mut similar = |limit| {
+                let similar = host.similar_items(ids["Visible"].clone(), ItemScope::Server, limit);
+                let similar = similar.unwrap().into_iter().map(|item| item.name);
+                similar.collect::<Vec<_>>()
+            };
+            assert_eq!(similar(0), [""; 0]);
+            assert_eq!(similar(1), ["Shown twin"]);
+            assert_eq!(similar(2), ["Shown twin", "Visible"]);
+            assert_eq!(similar(500), ["Shown twin", "Visible"]);
+        })
+        .await;
+    assert_eq!(*ranked.1.lock().unwrap(), [0, 1, 2, 4, 2, 4, 100]);
+}
+
+/// The segments and lyrics of an item, and none where it has no lyrics. Lyrics
+/// too long to hand over are refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn segments_and_lyrics_are_read_and_bounded() {
+    use ferrofin_model::lyrics::{LyricDto, LyricLine};
+    let TwoLibraries { cx, user, ids } = TwoLibraries::new().await;
+    let mut cx = Arc::into_inner(cx).unwrap().into_inner().unwrap();
+    let found = Arc::new(RecordingSegments::default());
+    cx.media_segments = found.clone();
+    let lyrics = Arc::new(common::StubLyrics::default());
+    cx.lyrics = lyrics.clone();
+    let cx = Arc::new(std::sync::OnceLock::from(cx));
+    let server = TwoLibraries { cx, user, ids };
+    server
+        .acting_for(server.as_user(), move |host, ids, _| {
+            let item = || ids["Visible"].clone();
+            let segments = host.item_segments(item()).unwrap();
+            let segment = &segments[0];
+            assert_eq!(
+                (
+                    segment.segment_type.as_str(),
+                    segment.start_ticks,
+                    segment.end_ticks
+                ),
+                ("Intro", 50_000_000, 900_000_000)
+            );
+            *found.more.lock().unwrap() = 9_999;
+            assert_eq!(host.item_segments(item()).unwrap().len(), 10_000);
+            *found.more.lock().unwrap() = 10_000;
+            let too_many = format!("item {} has more than 10000 segments", item());
+            assert_eq!(host.item_segments(item()).unwrap_err(), too_many);
+
+            assert!(host.item_lyrics(item()).unwrap().is_empty());
+            let line = |text: &str, start| LyricLine {
+                text: text.to_owned(),
+                start,
+                ..LyricLine::default()
+            };
+            let mut store = |lines| {
+                *lyrics.stored.lock().unwrap() = Some(LyricDto {
+                    lyrics: lines,
+                    ..LyricDto::default()
+                });
+                let lines = host.item_lyrics(item())?.into_iter();
+                Ok::<_, String>(
+                    lines
+                        .map(|line| (line.text, line.start_ticks))
+                        .collect::<Vec<_>>(),
+                )
+            };
+            assert_eq!(
+                store(vec![
+                    line("New dawn", Some(10_000_000)),
+                    line("fades", None)
+                ]),
+                Ok(vec![
+                    ("New dawn".to_owned(), Some(10_000_000)),
+                    ("fades".to_owned(), None)
+                ])
+            );
+            let too_long = Err(format!("the lyrics of item {} are too long", item()));
+            assert_eq!(store(vec![line("", None); 10_000]).unwrap().len(), 10_000);
+            assert_eq!(store(vec![line("", None); 10_001]), too_long);
+            let half = "a".repeat(5 * 1024 * 1024 / 2);
+            assert_eq!(store(vec![line(&half, None); 2]).unwrap().len(), 2);
+            assert_eq!(store(vec![line(&half, None); 3]), too_long);
+        })
+        .await;
+}
+
+/// `item-image` answers a JPEG no larger than asked, or than 1280 pixels, of
+/// the picture of that type and place, and refuses what it cannot make one of.
+#[tokio::test(flavor = "multi_thread")]
+// The stored pictures, then what each must answer: splitting it would hide which
+// is which.
+#[allow(clippy::too_many_lines)]
+async fn item_image_answers_a_bounded_jpeg() {
+    use ferrofin_model::data::BaseItemKind;
+    use ferrofin_model::entities::ImageType;
+    use ferrofin_traits::options::ItemImageInfo;
+    use ferrofin_traits::persistence::{ChapterRepository as _, ItemPersistenceService as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let picture = |name: &str, width, height| {
+        let path = file(name);
+        image::RgbImage::from_pixel(width, height, image::Rgb([200, 30, 30]))
+            .save(&path)
+            .unwrap();
+        path
+    };
+    std::fs::write(file("broken.png"), b"not a picture").unwrap();
+    std::fs::write(file("broken.jpg"), b"not a picture").unwrap();
+    let row = |image_type, path: &str| ItemImageInfo {
+        path: path.to_owned(),
+        image_type,
+        date_modified: chrono::DateTime::UNIX_EPOCH,
+        width: 0,
+        height: 0,
+        blur_hash: None,
+    };
+    let [movie, channel] = [2, 3].map(Uuid::from_u128);
+    let db = ferrofin_db::test_support::test_db().await;
+    let rows = [
+        common::item_row(movie, "Heat", BaseItemKind::Movie),
+        common::item_row(channel, "BBC One", BaseItemKind::LiveTvChannel),
+    ];
+    let library = common::persisted_library(&db, &rows, None).await;
+    let chapters = ferrofin_core::FerrofinChapterRepository::new(db.clone());
+    let items = ferrofin_core::FerrofinItemPersistenceService::new(db);
+    let poster = picture("poster.png", 2_000, 3_000);
+    // A PNG by the wrong name, and a JPEG that says where it was taken.
+    std::fs::copy(&poster, file("misnamed.jpg")).unwrap();
+    let small = picture("small.jpg", 320, 180);
+    let mut photo = std::fs::read(&small).unwrap();
+    photo.splice(2..2, *b"\xFF\xE1\x00\x0Btaken at");
+    std::fs::write(&small, photo).unwrap();
+    let stored = [
+        row(ImageType::Primary, &poster),
+        ItemImageInfo {
+            width: 320,
+            height: 180,
+            ..row(ImageType::Backdrop, &small)
+        },
+        row(ImageType::Backdrop, &picture("wide.jpg", 400, 100)),
+        row(ImageType::Box, &file("misnamed.jpg")),
+        row(ImageType::Logo, &picture("logo.gif", 50, 50)),
+        row(ImageType::Thumb, "https://example.invalid/token/thumb.jpg"),
+        row(ImageType::Art, &file("broken.png")),
+        row(ImageType::Banner, &file("broken.jpg")),
+        row(ImageType::Disc, &file("gone.jpg")),
+    ];
+    items.save_item_images(movie, &stored).await.unwrap();
+    // The second chapter has a picture.
+    let chapter = |place: i64, image_path| ferrofin_db::entities::base_items::ChapterEntity {
+        item_id: ferrofin_db::store::guid_to_db(movie),
+        chapter_index: place,
+        image_date_modified: None,
+        image_path,
+        name: None,
+        start_position_ticks: place * 600_000_000,
+    };
+    let scene = picture("scene.jpg", 640, 360);
+    let stored = [chapter(0, None), chapter(1, Some(scene))];
+    chapters.save_chapters(movie, &stored).await.unwrap();
+    let logo = [row(ImageType::Primary, &poster)];
+    items.save_item_images(channel, &logo).await.unwrap();
+
+    let mut cx = collaborators(library, Arc::new(RecordingSegments::default()));
+    cx.images = common::image_processor(&dir.path().join("cache"));
+    tokio::task::spawn_blocking(move || {
+        let mut host = common::host_state(Arc::new(std::sync::OnceLock::from(cx)));
+        host.caller = Caller::Background;
+        let mut size = |item: Uuid, kind: &str, index, longest| {
+            let jpeg = host.item_image(item.to_string(), kind.to_owned(), index, longest)?;
+            let format = image::guess_format(&jpeg).unwrap();
+            assert_eq!(format, image::ImageFormat::Jpeg, "{kind} {index}");
+            let place = jpeg.windows(8).any(|bytes| bytes == b"taken at");
+            assert!(!place, "the stored file's metadata");
+            let picture = image::load_from_memory(&jpeg).unwrap();
+            Ok::<_, String>((picture.width(), picture.height()))
+        };
+        assert_eq!(size(movie, "Primary", 0, 300), Ok((200, 300)));
+        assert_eq!(size(movie, "Primary", 0, u32::MAX), Ok((853, 1280)));
+        assert_eq!(size(movie, "Primary", 0, 0), Ok((11, 16)));
+        assert_eq!(size(movie, "Backdrop", 0, 1280), Ok((320, 180)));
+        assert_eq!(size(movie, "Backdrop", 1, 200), Ok((200, 50)));
+        assert_eq!(size(movie, "Box", 0, 300), Ok((200, 300)));
+        assert_eq!(size(movie, "Chapter", 1, 320), Ok((320, 180)));
+
+        for kind in ["primary", "", "Poster"] {
+            let refusal = size(movie, kind, 0, 300).unwrap_err();
+            assert_eq!(refusal, format!("unknown image type `{kind}`"));
+        }
+        for (item, kind, index) in [
+            (movie, "Primary", 1),
+            (movie, "Backdrop", 2),
+            (movie, "Backdrop", u32::MAX),
+            (movie, "Chapter", 0),
+            (movie, "Chapter", 2),
+            (movie, "Thumb", 0),
+            (channel, "Primary", 0),
+        ] {
+            let refusal = size(item, kind, index, 300).unwrap_err();
+            let missing = format!("item {item} has no stored image {kind} {index}");
+            assert_eq!(refusal, missing);
+        }
+        for kind in ["Logo", "Art", "Banner", "Disc"] {
+            let refusal = size(movie, kind, 0, 300).unwrap_err();
+            let unusable = format!("image {kind} 0 of item {movie} cannot be made into a JPEG");
+            assert_eq!(refusal, unusable);
+        }
+    })
+    .await
+    .unwrap();
+}
+
 /// A list filter with an unknown name finds nothing, never everything, and one
 /// that is too long is refused.
 #[tokio::test(flavor = "multi_thread")]
@@ -2016,6 +2525,7 @@ async fn analysis_capabilities_cap_resolve_and_extract() {
         }),
         media_segments: std::sync::Arc::new(common::RecordingSegments::default()),
         plugins: std::sync::Arc::new(common::EnabledStub(b"{}".to_vec())),
+        ..common::armed(tokio::runtime::Handle::current())
     };
     let window = |dur_secs: i64| AudioWindow {
         item_id: ITEM.to_owned(),
@@ -2129,6 +2639,7 @@ async fn write_family_caps_ownership_and_plumbing() {
         }),
         media_segments: std::sync::Arc::new(common::RecordingSegments::default()),
         plugins: std::sync::Arc::new(common::EnabledStub(b"{}".to_vec())),
+        ..common::armed(tokio::runtime::Handle::current())
     };
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("p.state.json");
