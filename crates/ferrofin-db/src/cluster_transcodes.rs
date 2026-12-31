@@ -83,6 +83,9 @@ pub struct TranscodeJob {
     pub superseded_by: Option<String>,
     /// Why it failed, if it did.
     pub error: Option<String>,
+    /// The durable assignment mailbox for a remotely placed job: an allowlist
+    /// projection of the request (`None` for a local job).
+    pub request_json: Option<String>,
     /// How many acquisitions this output has had.
     pub attempt: i64,
     /// When the row was first created, in database milliseconds.
@@ -164,7 +167,7 @@ macro_rules! columns {
     "LiveStreamId", "OwnerInstanceId", "FencingToken", "State", "LeaseExpiresAtMs",
     "HeartbeatAtMs", "StartedAtMs", "ProcessId", "LastSegmentAtMs", "RunStartSegment",
     "CompletedSegment", "HandoffSegment", "StagingDir", "PlaylistPath", "InitPath",
-    "ArgsHash", "SupersededBy", "Error", "Attempt", "CreatedAtMs", "UpdatedAtMs""#
+    "ArgsHash", "SupersededBy", "Error", "RequestJson", "Attempt", "CreatedAtMs", "UpdatedAtMs""#
     };
 }
 
@@ -221,7 +224,7 @@ pub async fn acquire(
                 "LeaseExpiresAtMs", "HeartbeatAtMs", "StartedAtMs", "ProcessId",
                 "LastSegmentAtMs", "RunStartSegment", "CompletedSegment", "HandoffSegment",
                 "StagingDir", "PlaylistPath", "InitPath", "ArgsHash", "SupersededBy", "Error",
-                "Attempt", "CreatedAtMs", "UpdatedAtMs")
+                "RequestJson", "Attempt", "CreatedAtMs", "UpdatedAtMs")
            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 1, 'starting',
                    "#,
         now_ms_sql!(),
@@ -229,7 +232,7 @@ pub async fn acquire(
         now_ms_sql!(),
         r#", "#,
         now_ms_sql!(),
-        r#", NULL, NULL, 0, -1, NULL, ?16, ?17, ?18, ?19, NULL, NULL, 0, "#,
+        r#", NULL, NULL, 0, -1, NULL, ?16, ?17, ?18, ?19, NULL, NULL, ?20, 0, "#,
         now_ms_sql!(),
         r#", "#,
         now_ms_sql!(),
@@ -262,6 +265,7 @@ pub async fn acquire(
                "ArgsHash"         = excluded."ArgsHash",
                "SupersededBy"     = NULL,
                "Error"            = NULL,
+               "RequestJson"      = excluded."RequestJson",
                "Attempt"          = "FerrofinTranscodeJobs"."Attempt" + 1,
                "UpdatedAtMs"      = excluded."UpdatedAtMs"
             WHERE ("FerrofinTranscodeJobs"."State" IN ('starting', 'running')
@@ -294,10 +298,159 @@ pub async fn acquire(
         .bind(&job.playlist_path)
         .bind(job.init_path.as_deref())
         .bind(job.args_hash.as_deref())
+        .bind(job.request_json.as_deref())
         .fetch_optional(&mut *conn)
         .await
         .map_err(DbError::from)
         .map(|row| row.map(AcquiredJob::from))
+}
+
+/// Takes the cluster-wide admission lock for the rest of the transaction
+/// (PostgreSQL transaction advisory lock; SQLite's `BEGIN IMMEDIATE` writer
+/// transaction already serialises every writer). Admission counts and the
+/// acquire of the new row share one transaction under it, so two pods cannot
+/// both pass the server or per-user cap.
+///
+/// # Errors
+/// A database error.
+pub async fn lock_admission(conn: &mut Conn<'_>) -> Result<()> {
+    if conn.backend() == crate::sql::Backend::Postgres {
+        sql::query("SELECT pg_advisory_xact_lock(?1)")
+            .bind(0x4F4C_4455_4144_4D54_i64)
+            .execute(&mut *conn)
+            .await
+            .map_err(DbError::from)?;
+    }
+    Ok(())
+}
+
+/// One userless/one-user admission picture across the cluster's active rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, sqlx::FromRow)]
+#[sqlx(rename_all = "PascalCase")]
+pub struct ActiveCounts {
+    /// Active encode jobs (every owner) holding a server slot.
+    pub active_jobs: i64,
+    /// Active encode jobs of the requested user (`0` for a userless API key).
+    pub active_user_jobs: i64,
+}
+
+/// Counts the active encode jobs (unexpired lease, re-encoding) other than
+/// `exclude_output` across every pod, on the database clock. Admission checks
+/// these under [`lock_admission`] before acquiring a row.
+///
+/// # Errors
+/// A database error.
+pub async fn active_counts(
+    conn: &mut Conn<'_>,
+    user_id: Option<&str>,
+    exclude_output: &str,
+) -> Result<ActiveCounts> {
+    const SQL: &str = concat!(
+        r#"SELECT COUNT(*) AS "ActiveJobs",
+                  COALESCE(SUM(CASE WHEN ?2 IS NOT NULL AND "UserId" = ?2 THEN 1 ELSE 0 END), 0) AS "ActiveUserJobs"
+           FROM "FerrofinTranscodeJobs"
+           WHERE "OutputId" <> ?1
+             AND "Encodes" = 1
+             AND "OwnerInstanceId" IS NOT NULL
+             AND "State" IN ('starting', 'running', 'handoff')
+             AND "LeaseExpiresAtMs" > "#,
+        now_ms_sql!()
+    );
+    let counts = sql::query_as::<ActiveCounts>(SQL)
+        .bind(exclude_output)
+        .bind(user_id)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(DbError::from)?;
+    Ok(ActiveCounts {
+        active_jobs: counts.active_jobs,
+        active_user_jobs: counts.active_user_jobs.max(0),
+    })
+}
+
+/// The rows assigned to `owner` whose mailbox is still unclaimed and whose
+/// assignment lease has not expired, for the placement worker.
+///
+/// # Errors
+/// A database error.
+pub async fn pending_assignments(conn: &mut Conn<'_>, owner: &str) -> Result<Vec<TranscodeJob>> {
+    const SQL: &str = concat!(
+        r#"SELECT "#,
+        columns!(),
+        r#" FROM "FerrofinTranscodeJobs"
+           WHERE "OwnerInstanceId" = ?1
+             AND "State" = 'starting'
+             AND "ProcessId" IS NULL
+             AND "RequestJson" IS NOT NULL
+             AND "LeaseExpiresAtMs" > "#,
+        now_ms_sql!(),
+        r#"
+           ORDER BY "OutputId""#
+    );
+    sql::query_as::<TranscodeJob>(SQL)
+        .bind(owner)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(DbError::from)
+}
+
+/// The fence/cursor returned when a pod adopts its assigned row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdoptedAssignment {
+    /// The assignment's fence.
+    pub fence: i64,
+    /// The first segment this generation may write.
+    pub run_start_segment: i64,
+    /// The committed cursor inherited from the previous generation.
+    pub completed_segment: i64,
+}
+
+/// Adopts the assignment row `(output_id, owner, token)` exactly once: clears
+/// its `RequestJson` mailbox, renews its lease and returns its fence/cursor.
+/// `None` when the assignment expired, was taken over, or another worker
+/// already claimed the mailbox.
+///
+/// # Errors
+/// A database error.
+pub async fn adopt_assignment(
+    conn: &mut Conn<'_>,
+    output_id: &str,
+    owner: &str,
+    token: i64,
+    ttl_ms: i64,
+) -> Result<Option<AdoptedAssignment>> {
+    const SQL: &str = concat!(
+        r#"UPDATE "FerrofinTranscodeJobs"
+              SET "RequestJson" = NULL, "HeartbeatAtMs" = "#,
+        now_ms_sql!(),
+        r#", "LeaseExpiresAtMs" = "#,
+        now_ms_sql!(),
+        r#" + ?1, "UpdatedAtMs" = "#,
+        now_ms_sql!(),
+        r#"
+            WHERE "OutputId" = ?2 AND "OwnerInstanceId" = ?3 AND "FencingToken" = ?4
+              AND "State" = 'starting' AND "ProcessId" IS NULL
+              AND "RequestJson" IS NOT NULL
+              AND "LeaseExpiresAtMs" > "#,
+        now_ms_sql!(),
+        r#"
+            RETURNING "FencingToken", "RunStartSegment", "CompletedSegment""#
+    );
+    sql::query_as::<AcquiredJobRow>(SQL)
+        .bind(ttl_ms)
+        .bind(output_id)
+        .bind(owner)
+        .bind(token)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(DbError::from)
+        .map(|row| {
+            row.map(|row| AdoptedAssignment {
+                fence: row.fence,
+                run_start_segment: row.run_start_segment,
+                completed_segment: row.completed_segment,
+            })
+        })
 }
 
 /// The `RETURNING` row of [`acquire`].
@@ -577,7 +730,7 @@ pub async fn finish(
 ) -> Result<bool> {
     const SQL: &str = concat!(
         r#"UPDATE "FerrofinTranscodeJobs"
-              SET "State" = ?1, "Error" = ?2, "ProcessId" = NULL,
+              SET "State" = ?1, "Error" = ?2, "ProcessId" = NULL, "RequestJson" = NULL,
                   "HeartbeatAtMs" = "#,
         now_ms_sql!(),
         r#", "UpdatedAtMs" = "#,
@@ -617,7 +770,7 @@ pub async fn abandon(
     const SQL: &str = concat!(
         r#"UPDATE "FerrofinTranscodeJobs"
               SET "State" = 'starting', "OwnerInstanceId" = NULL, "LeaseExpiresAtMs" = 0,
-                  "ProcessId" = NULL, "UpdatedAtMs" = "#,
+                  "ProcessId" = NULL, "RequestJson" = NULL, "UpdatedAtMs" = "#,
         now_ms_sql!(),
         r#"
             WHERE "OutputId" = ?1 AND "OwnerInstanceId" = ?2 AND "FencingToken" = ?3"#
@@ -652,7 +805,7 @@ pub async fn release(
     const SQL: &str = concat!(
         r#"UPDATE "FerrofinTranscodeJobs"
               SET "OwnerInstanceId" = NULL, "LeaseExpiresAtMs" = 0, "ProcessId" = NULL,
-                  "UpdatedAtMs" = "#,
+                  "RequestJson" = NULL, "UpdatedAtMs" = "#,
         now_ms_sql!(),
         r#"
             WHERE "OutputId" = ?1 AND "OwnerInstanceId" = ?2 AND "FencingToken" = ?3"#

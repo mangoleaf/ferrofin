@@ -1686,7 +1686,7 @@ fn _assert_object_safe_library_manager(_: &dyn LibraryManager) {}
 /// `EnableVideoPlaybackTranscoding`, and its `SupportsDirectStream` becomes
 /// `EnablePlaybackRemuxing`. Everything else (photos, books, unknown media)
 /// is left as the source built it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct PlaybackPermissions {
     /// `PermissionKind.EnableVideoPlaybackTranscoding`.
     pub video_transcoding: bool,

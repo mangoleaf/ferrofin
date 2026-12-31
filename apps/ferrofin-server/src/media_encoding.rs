@@ -361,6 +361,7 @@ async fn sweep_retention(
 /// `aac_at`/`libfdk_aac` over native `aac`, and the hardware lists and version
 /// gates drive the whole hardware-acceleration matrix.
 #[must_use]
+#[allow(clippy::too_many_lines)] // one ordered composition root wiring
 pub fn build_media_encoding(
     media_sources: Arc<dyn MediaSourceManager>,
     encoder: Arc<dyn MediaEncoder>,
@@ -479,6 +480,7 @@ pub fn build_media_encoding(
             spawn_transcode_sweep(&handle, db, root, sweep_config);
         }
     }
+    let has_transcode_ownership = manager.has_transcode_ownership();
     // A request naming a running job's play session reads that job's source.
     let jobs: Arc<dyn ferrofin_traits::media_encoding::TranscodeManager> = manager.clone();
     let mut hls_impl = HlsStreamManagerImpl::new(
@@ -494,7 +496,13 @@ pub fn build_media_encoding(
     if let Some(trickplay) = extras.trickplay {
         hls_impl = hls_impl.with_trickplay(trickplay);
     }
-    let hls: Arc<dyn HlsStreamManager> = Arc::new(hls_impl);
+    let hls_impl = Arc::new(hls_impl);
+    if has_transcode_ownership && let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(HlsStreamManagerImpl::run_assignment_worker(Arc::downgrade(
+            &hls_impl,
+        )));
+    }
+    let hls: Arc<dyn HlsStreamManager> = hls_impl;
 
     (hls, attachments, subtitles)
 }

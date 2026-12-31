@@ -1,0 +1,11 @@
+-- expand: record the durable placement mailbox on transcode job rows.
+--
+-- The DT design (docs/investigations/postgres-transcode-design.md, section
+-- 6.5) assigns a job to another pod through its ownership row: the requester
+-- writes OwnerInstanceId = chosen node, State = 'starting', ProcessId = NULL
+-- and RequestJson (an allowlist projection of the transcode request, never the
+-- raw query string). The chosen pod claims that row and starts its encoder.
+--
+-- Purely additive: existing rows keep NULL (a local job or an old row), and
+-- the previous binary ignores the column.
+ALTER TABLE "FerrofinTranscodeJobs" ADD COLUMN "RequestJson" TEXT NULL;

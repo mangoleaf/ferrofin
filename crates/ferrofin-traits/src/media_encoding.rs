@@ -1021,6 +1021,350 @@ impl Default for HlsStreamRequest {
     }
 }
 
+/// The safe, durable projection of an [`HlsStreamRequest`] stored in a job
+/// row's `RequestJson` for remote placement (design section 6.5).
+///
+/// It is an explicit allowlist: every field the planner needs to rebuild the
+/// same plan on another pod is copied, while client secrets and verbatim input
+/// (`api_key`, the raw `query_string`, `params`, the requesting URL and an
+/// already-opened live stream handle) are deliberately absent. The raw query
+/// string can carry an access token, so it never reaches a database row
+/// (Q-04).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "allowlist projection of the request's flags"
+)]
+pub struct RemoteHlsRequest {
+    /// The only format version this build writes and reads.
+    pub version: u32,
+    /// The item being streamed.
+    pub item_id: Uuid,
+    /// The chosen media source id, if any.
+    pub media_source_id: Option<String>,
+    /// The open live stream the request reads, if any.
+    pub live_stream_id: Option<String>,
+    /// The playback-session id.
+    pub play_session_id: Option<String>,
+    /// The requesting device id.
+    pub device_id: Option<String>,
+    /// The desired segment container.
+    pub segment_container: Option<String>,
+    /// The progressive output container.
+    pub output_container: Option<String>,
+    /// Explicit encoding context.
+    pub context: Option<ferrofin_model::dlna::EncodingContext>,
+    /// Desired segment length in seconds.
+    pub segment_length: Option<i32>,
+    /// Request user agent (affects copied segment length).
+    pub user_agent: Option<String>,
+    /// Requested segment start position in ticks.
+    pub current_runtime_ticks: i64,
+    /// Requested segment exact duration in ticks.
+    pub actual_segment_length_ticks: i64,
+    /// Desired output audio codec.
+    pub audio_codec: Option<String>,
+    /// Desired output video codec.
+    pub video_codec: Option<String>,
+    /// Output audio channel cap.
+    pub transcoding_max_audio_channels: Option<i32>,
+    /// Output video bitrate cap.
+    pub video_bitrate: Option<i32>,
+    /// Output audio bitrate cap.
+    pub audio_bitrate: Option<i32>,
+    /// Per-request encoding thread limit.
+    pub cpu_core_limit: Option<i32>,
+    /// Maximum output width.
+    pub max_width: Option<i32>,
+    /// Maximum output height.
+    pub max_height: Option<i32>,
+    /// Maximum output framerate.
+    pub max_framerate: Option<f32>,
+    /// Whether video stream copy is permitted.
+    pub allow_video_stream_copy: bool,
+    /// Whether audio stream copy is permitted.
+    pub allow_audio_stream_copy: bool,
+    /// Whether automatic stream copy is enabled.
+    pub enable_auto_stream_copy: bool,
+    /// Whether non-avc H.264 must be re-encoded.
+    pub require_avc: bool,
+    /// Whether anamorphic video must be re-encoded.
+    pub require_non_anamorphic: bool,
+    /// Whether progressive video keeps timestamps.
+    pub copy_timestamps: bool,
+    /// Whether progressive MPEG-TS uses M2TS packet mode.
+    pub enable_mpegts_m2ts_mode: bool,
+    /// Whether VBR audio encoding is enabled.
+    pub enable_audio_vbr_encoding: bool,
+    /// Whether the client asked for a static stream.
+    pub is_static: bool,
+    /// Resume offset in ticks.
+    pub start_time_ticks: Option<i64>,
+    /// Requested video profile.
+    pub profile: Option<String>,
+    /// Requested video level.
+    pub level: Option<String>,
+    /// Requested output framerate.
+    pub framerate: Option<f32>,
+    /// Requested fixed output width.
+    pub width: Option<i32>,
+    /// Requested fixed output height.
+    pub height: Option<i32>,
+    /// Minimum segment count for live playlists.
+    pub min_segments: Option<i32>,
+    /// Subtitle stream index.
+    pub subtitle_stream_index: Option<i32>,
+    /// Subtitle delivery method name.
+    pub subtitle_method: Option<String>,
+    /// Subtitle codecs for embedded delivery.
+    pub subtitle_codec: Option<String>,
+    /// Whether text subtitles are always burned in.
+    pub always_burn_in_subtitle_when_transcoding: bool,
+    /// Client transcode reasons.
+    pub transcode_reasons: Option<String>,
+    /// Whether subtitles are listed in the manifest.
+    pub enable_subtitles_in_manifest: bool,
+    /// Whether adaptive bitrate variants are listed.
+    pub enable_adaptive_bitrate_streaming: bool,
+    /// Whether trickplay playlists are listed.
+    pub enable_trickplay: bool,
+    /// Saved playback permissions (server-side authorization facts, not secrets).
+    pub playback_permissions: Option<crate::library::PlaybackPermissions>,
+    /// Authenticated user the stream is for.
+    pub user_id: Option<Uuid>,
+    /// Whether the request came from the local network.
+    pub is_in_local_network: bool,
+    /// Requested output audio channels.
+    pub audio_channels: Option<i32>,
+    /// Maximum output audio channels.
+    pub max_audio_channels: Option<i32>,
+    /// Maximum output audio bit depth.
+    pub max_audio_bit_depth: Option<i32>,
+    /// Maximum reference frame count.
+    pub max_ref_frames: Option<i32>,
+    /// Maximum output video bit depth.
+    pub max_video_bit_depth: Option<i32>,
+    /// Whether the input is deinterlaced.
+    pub deinterlace: bool,
+    /// Audio stream index to transcode.
+    pub audio_stream_index: Option<i32>,
+    /// Video stream index to transcode.
+    pub video_stream_index: Option<i32>,
+    /// Requested output audio sample rate.
+    pub audio_sample_rate: Option<i32>,
+}
+
+impl RemoteHlsRequest {
+    /// The projection version this build writes.
+    pub const VERSION: u32 = 1;
+
+    /// Projects `request` into the allowlist form stored on a job row.
+    #[must_use]
+    pub fn from_request(request: &HlsStreamRequest) -> Self {
+        Self {
+            version: Self::VERSION,
+            item_id: request.item_id,
+            media_source_id: request.media_source_id.clone(),
+            live_stream_id: request.live_stream_id.clone(),
+            play_session_id: request.play_session_id.clone(),
+            device_id: request.device_id.clone(),
+            segment_container: request.segment_container.clone(),
+            output_container: request.output_container.clone(),
+            context: request.context,
+            segment_length: request.segment_length,
+            user_agent: request.user_agent.clone(),
+            current_runtime_ticks: request.current_runtime_ticks,
+            actual_segment_length_ticks: request.actual_segment_length_ticks,
+            audio_codec: request.audio_codec.clone(),
+            video_codec: request.video_codec.clone(),
+            transcoding_max_audio_channels: request.transcoding_max_audio_channels,
+            video_bitrate: request.video_bitrate,
+            audio_bitrate: request.audio_bitrate,
+            cpu_core_limit: request.cpu_core_limit,
+            max_width: request.max_width,
+            max_height: request.max_height,
+            max_framerate: request.max_framerate,
+            allow_video_stream_copy: request.allow_video_stream_copy,
+            allow_audio_stream_copy: request.allow_audio_stream_copy,
+            enable_auto_stream_copy: request.enable_auto_stream_copy,
+            require_avc: request.require_avc,
+            require_non_anamorphic: request.require_non_anamorphic,
+            copy_timestamps: request.copy_timestamps,
+            enable_mpegts_m2ts_mode: request.enable_mpegts_m2ts_mode,
+            enable_audio_vbr_encoding: request.enable_audio_vbr_encoding,
+            is_static: request.is_static,
+            start_time_ticks: request.start_time_ticks,
+            profile: request.profile.clone(),
+            level: request.level.clone(),
+            framerate: request.framerate,
+            width: request.width,
+            height: request.height,
+            min_segments: request.min_segments,
+            subtitle_stream_index: request.subtitle_stream_index,
+            subtitle_method: request.subtitle_method.clone(),
+            subtitle_codec: request.subtitle_codec.clone(),
+            always_burn_in_subtitle_when_transcoding: request
+                .always_burn_in_subtitle_when_transcoding,
+            transcode_reasons: request.transcode_reasons.clone(),
+            enable_subtitles_in_manifest: request.enable_subtitles_in_manifest,
+            enable_adaptive_bitrate_streaming: request.enable_adaptive_bitrate_streaming,
+            enable_trickplay: request.enable_trickplay,
+            playback_permissions: request.playback_permissions,
+            user_id: request.user_id,
+            is_in_local_network: request.is_in_local_network,
+            audio_channels: request.audio_channels,
+            max_audio_channels: request.max_audio_channels,
+            max_audio_bit_depth: request.max_audio_bit_depth,
+            max_ref_frames: request.max_ref_frames,
+            max_video_bit_depth: request.max_video_bit_depth,
+            deinterlace: request.deinterlace,
+            audio_stream_index: request.audio_stream_index,
+            video_stream_index: request.video_stream_index,
+            audio_sample_rate: request.audio_sample_rate,
+        }
+    }
+
+    /// Rebuilds an [`HlsStreamRequest`] from this projection. Fields that are
+    /// never stored (client token, raw query string, legacy params, requesting
+    /// URL, already-opened stream handle) come back cleared; the chosen pod
+    /// plans afresh and opens any live stream itself.
+    #[must_use]
+    pub fn into_request(self) -> HlsStreamRequest {
+        HlsStreamRequest {
+            item_id: self.item_id,
+            params: None,
+            user_id: self.user_id,
+            media_source_id: self.media_source_id,
+            live_stream_id: self.live_stream_id,
+            opened_live_stream_id: None,
+            play_session_id: self.play_session_id,
+            device_id: self.device_id,
+            segment_container: self.segment_container,
+            output_container: self.output_container,
+            requested_url: None,
+            is_head_request: false,
+            context: self.context,
+            segment_length: self.segment_length,
+            user_agent: self.user_agent,
+            current_runtime_ticks: self.current_runtime_ticks,
+            actual_segment_length_ticks: self.actual_segment_length_ticks,
+            audio_codec: self.audio_codec,
+            video_codec: self.video_codec,
+            transcoding_max_audio_channels: self.transcoding_max_audio_channels,
+            video_bitrate: self.video_bitrate,
+            audio_bitrate: self.audio_bitrate,
+            cpu_core_limit: self.cpu_core_limit,
+            max_width: self.max_width,
+            max_height: self.max_height,
+            max_framerate: self.max_framerate,
+            allow_video_stream_copy: self.allow_video_stream_copy,
+            allow_audio_stream_copy: self.allow_audio_stream_copy,
+            enable_auto_stream_copy: self.enable_auto_stream_copy,
+            require_avc: self.require_avc,
+            require_non_anamorphic: self.require_non_anamorphic,
+            copy_timestamps: self.copy_timestamps,
+            enable_mpegts_m2ts_mode: self.enable_mpegts_m2ts_mode,
+            enable_audio_vbr_encoding: self.enable_audio_vbr_encoding,
+            is_static: self.is_static,
+            start_time_ticks: self.start_time_ticks,
+            profile: self.profile,
+            level: self.level,
+            framerate: self.framerate,
+            width: self.width,
+            height: self.height,
+            min_segments: self.min_segments,
+            subtitle_stream_index: self.subtitle_stream_index,
+            subtitle_method: self.subtitle_method,
+            subtitle_codec: self.subtitle_codec,
+            always_burn_in_subtitle_when_transcoding: self.always_burn_in_subtitle_when_transcoding,
+            transcode_reasons: self.transcode_reasons,
+            enable_subtitles_in_manifest: self.enable_subtitles_in_manifest,
+            enable_adaptive_bitrate_streaming: self.enable_adaptive_bitrate_streaming,
+            enable_trickplay: self.enable_trickplay,
+            api_key: None,
+            playback_permissions: self.playback_permissions,
+            is_in_local_network: self.is_in_local_network,
+            query_string: String::new(),
+            audio_channels: self.audio_channels,
+            max_audio_channels: self.max_audio_channels,
+            max_audio_bit_depth: self.max_audio_bit_depth,
+            max_ref_frames: self.max_ref_frames,
+            max_video_bit_depth: self.max_video_bit_depth,
+            deinterlace: self.deinterlace,
+            audio_stream_index: self.audio_stream_index,
+            video_stream_index: self.video_stream_index,
+            audio_sample_rate: self.audio_sample_rate,
+        }
+    }
+}
+
+/// The durable body of a job row's `RequestJson`: the allowlist projection of
+/// the request plus how the chosen pod must plan and start it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TranscodeAssignmentRequest {
+    /// Format version.
+    pub version: u32,
+    /// `vod` (segment/init), `event` (live playlist) or `progressive`.
+    pub kind: String,
+    /// Whether the request is the audio variant.
+    pub is_audio: bool,
+    /// The requested segment (or `-1` for an fMP4 init, `0` for live/init).
+    pub segment_id: Option<i32>,
+    /// The request projection.
+    pub request: RemoteHlsRequest,
+}
+
+impl TranscodeAssignmentRequest {
+    /// The only version this build writes and reads.
+    pub const VERSION: u32 = 1;
+
+    /// Builds an assignment request for `request`.
+    #[must_use]
+    pub fn new(
+        request: &HlsStreamRequest,
+        kind: &str,
+        is_audio: bool,
+        segment_id: Option<i32>,
+    ) -> Self {
+        Self {
+            version: Self::VERSION,
+            kind: kind.to_owned(),
+            is_audio,
+            segment_id,
+            request: RemoteHlsRequest::from_request(request),
+        }
+    }
+
+    /// Serialises this mailbox body for storage.
+    ///
+    /// # Errors
+    /// A serialisation failure (not possible for this plain data).
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
+
+    /// Parses a stored mailbox body, refusing an unsupported version.
+    ///
+    /// # Errors
+    /// Invalid JSON, or a version this build does not read.
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        let parsed: Self = serde_json::from_str(text).map_err(|error| error.to_string())?;
+        if parsed.version != Self::VERSION || parsed.request.version != RemoteHlsRequest::VERSION {
+            return Err(format!(
+                "unsupported transcode assignment version {}",
+                parsed.version
+            ));
+        }
+        Ok(parsed)
+    }
+
+    /// Rebuilds the projected request on the chosen pod.
+    #[must_use]
+    pub fn into_request(self) -> HlsStreamRequest {
+        self.request.into_request()
+    }
+}
+
 /// A resolved on-disk artifact to serve, with the MIME type to serve it as.
 ///
 /// Port of the `(path, MimeTypes.GetMimeType(path))` pair the streaming
@@ -1342,6 +1686,45 @@ mod tests {
                 "{session:?} {live:?}"
             );
         }
+    }
+
+    /// Q-04 canary: the durable RequestJson projection never carries the raw
+    /// query string or an access token, and rebuilds the planning inputs.
+    #[test]
+    fn assignment_mailbox_projection_drops_tokens_and_round_trips_safe_fields() {
+        let request = super::HlsStreamRequest {
+            item_id: Uuid::from_u128(0x1234),
+            media_source_id: Some("source-1".to_owned()),
+            play_session_id: Some("session-1".to_owned()),
+            device_id: Some("device-1".to_owned()),
+            user_id: Some(Uuid::from_u128(0x5678)),
+            video_codec: Some("h264".to_owned()),
+            audio_codec: Some("aac".to_owned()),
+            current_runtime_ticks: 30_000_000,
+            max_width: Some(1920),
+            allow_video_stream_copy: false,
+            api_key: Some("SECRET-TOKEN-CANARY".to_owned()),
+            query_string: "?api_key=SECRET-TOKEN-CANARY&videoCodec=h264".to_owned(),
+            ..super::HlsStreamRequest::default()
+        };
+        let assignment = super::TranscodeAssignmentRequest::new(&request, "vod", false, Some(2));
+        let json = assignment.to_json().expect("serialize");
+        assert!(!json.contains("SECRET-TOKEN-CANARY"), "{json}");
+        assert!(!json.contains("api_key"), "{json}");
+        assert!(!json.contains("query_string"), "{json}");
+        let parsed = super::TranscodeAssignmentRequest::from_json(&json).expect("parse");
+        assert_eq!(parsed.kind, "vod");
+        assert!(!parsed.is_audio);
+        assert_eq!(parsed.segment_id, Some(2));
+        let rebuilt = parsed.into_request();
+        assert_eq!(rebuilt.item_id, request.item_id);
+        assert_eq!(rebuilt.media_source_id, request.media_source_id);
+        assert_eq!(rebuilt.user_id, request.user_id);
+        assert_eq!(rebuilt.current_runtime_ticks, 30_000_000);
+        assert_eq!(rebuilt.max_width, Some(1920));
+        assert!(!rebuilt.allow_video_stream_copy);
+        assert_eq!(rebuilt.api_key, None);
+        assert_eq!(rebuilt.query_string, "");
     }
 
     #[test]

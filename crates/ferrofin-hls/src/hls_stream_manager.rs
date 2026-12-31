@@ -50,7 +50,8 @@ use ferrofin_mediaencoding::{EncodingJobInfo, TranscodeDisplayNames, TranscodeMa
 use ferrofin_model::configuration::EncodingOptions;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::media_encoding::{
-    HlsStreamManager, HlsStreamRequest, ServedFile, TranscodingJobHandle, TranscodingJobType,
+    HlsStreamManager, HlsStreamRequest, ServedFile, TranscodeAssignmentRequest,
+    TranscodingJobHandle, TranscodingJobType,
 };
 use ferrofin_traits::system::ServerApplicationPaths;
 use ferrofin_traits::trickplay::TrickplayManager;
@@ -323,6 +324,154 @@ where
         let mut state = state.clone();
         state.display = self.planner.display_names(item_id).await;
         state
+    }
+
+    /// The allowlist mailbox body for a start that placement may assign to
+    /// another pod (design section 6.5). `None` on SQLite (no shared
+    /// ownership) or when serialisation fails.
+    fn assignment_mailbox(
+        &self,
+        request: &HlsStreamRequest,
+        kind: &str,
+        is_audio: bool,
+        segment_id: Option<i32>,
+    ) -> Option<String> {
+        if !self.manager.has_transcode_ownership() {
+            return None;
+        }
+        let mailbox = TranscodeAssignmentRequest::new(request, kind, is_audio, segment_id);
+        match mailbox.to_json() {
+            Ok(json) => Some(json),
+            Err(error) => {
+                tracing::warn!(%error, "could not serialise a transcode assignment mailbox");
+                None
+            }
+        }
+    }
+
+    /// Starts one job from a remote-assignment mailbox row this pod owns,
+    /// re-planning the stored projection and adopting the assigned fence.
+    async fn process_assignment(
+        &self,
+        job: &ferrofin_mediaencoding::transcoding::ownership::TranscodeJob,
+    ) -> bool {
+        let Some(json) = job.request_json.as_deref() else {
+            return false;
+        };
+        let assignment = match TranscodeAssignmentRequest::from_json(json) {
+            Ok(assignment) => assignment,
+            Err(error) => {
+                tracing::warn!(
+                    output_id = %job.output_id,
+                    %error,
+                    "remote transcode assignment has an unreadable mailbox"
+                );
+                self.manager
+                    .fail_remote_assignment(&job.output_id, job.fencing_token, &error)
+                    .await;
+                return false;
+            }
+        };
+        if self.refuse_if_draining().is_err() {
+            tracing::debug!(
+                output_id = %job.output_id,
+                "draining pod leaves a remote transcode assignment for another pod"
+            );
+            return false;
+        }
+        let kind = match assignment.kind.as_str() {
+            "vod" => PlaylistKind::Vod,
+            "event" => PlaylistKind::Event,
+            "progressive" => PlaylistKind::Progressive,
+            other => {
+                let error = format!("unknown transcode assignment kind {other}");
+                tracing::warn!(output_id = %job.output_id, %error, "bad remote assignment");
+                self.manager
+                    .fail_remote_assignment(&job.output_id, job.fencing_token, &error)
+                    .await;
+                return false;
+            }
+        };
+        let is_audio = assignment.is_audio;
+        let segment_id = assignment.segment_id;
+        let request = assignment.into_request();
+        let started = Box::pin(async {
+            let (plan, held) = self
+                .plan_with_hold(&request, is_audio, segment_id, kind)
+                .await?;
+            let (plan, held) = self
+                .acquire_resources(plan, held, &request, is_audio, segment_id, kind)
+                .await?;
+            let state = self.labelled(&plan.state, request.item_id).await;
+            let start = StartFfMpegRequest {
+                program: &self.ffmpeg_path,
+                state: &state,
+                output_path: &plan.playlist_path,
+                arguments: plan.arguments.clone(),
+                log_dir: self.log_dir(),
+                working_dir: None,
+                env: plan.ffmpeg_env.clone(),
+                hardware_acceleration_type: plan.encoding_options.hardware_acceleration_type,
+                enable_hardware_encoding: plan.encoding_options.enable_hardware_encoding,
+                user_id: request.user_id,
+                live_stream: held,
+            };
+            self.manager
+                .start_assigned_ffmpeg(&self.transcoder, start, job.fencing_token)
+                .await
+                .map_err(ServiceError::from)
+        })
+        .await;
+        match started {
+            Ok(_) => {
+                tracing::info!(
+                    output_id = %job.output_id,
+                    fence = job.fencing_token,
+                    "started a remotely assigned transcode"
+                );
+                self.manager.publish_segments_now().await;
+                true
+            }
+            Err(error) => {
+                tracing::warn!(
+                    output_id = %job.output_id,
+                    %error,
+                    "remotely assigned transcode could not start"
+                );
+                self.manager
+                    .fail_remote_assignment(&job.output_id, job.fencing_token, &error.to_string())
+                    .await;
+                false
+            }
+        }
+    }
+
+    /// One worker pass over this pod's unclaimed remote assignments.
+    pub async fn process_pending_assignments_once(&self) -> usize {
+        let pending = self.manager.pending_remote_assignments().await;
+        let mut started = 0;
+        for job in &pending {
+            if Box::pin(self.process_assignment(job)).await {
+                started += 1;
+            }
+        }
+        started
+    }
+
+    /// The pod's remote-assignment worker: polls the durable mailbox every
+    /// second (the bus notification is only a hint; the row is the truth) and
+    /// stops when this manager is dropped or its drain begins.
+    pub async fn run_assignment_worker(manager: std::sync::Weak<Self>) {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let Some(manager) = manager.upgrade() else {
+                return;
+            };
+            if manager.draining.load(std::sync::atomic::Ordering::Acquire) {
+                continue;
+            }
+            let _ = Box::pin(manager.process_pending_assignments_once()).await;
+        }
     }
 
     /// Wires the trickplay store so master playlists advertise the
@@ -1113,7 +1262,12 @@ where
             user_id: request.user_id,
             live_stream: held,
         };
-        let handle = match self.manager.start_ffmpeg(&self.transcoder, start).await {
+        let mailbox = self.assignment_mailbox(request, "vod", is_audio, Some(plan_segment));
+        let handle = match self
+            .manager
+            .start_ffmpeg_with_mailbox(&self.transcoder, start, mailbox)
+            .await
+        {
             Ok(handle) => handle,
             Err(e) => return Err(self.failed_start(&playlist_key, e)),
         };
@@ -1429,9 +1583,10 @@ where
                     user_id: request.user_id,
                     live_stream: held,
                 };
+                let mailbox = self.assignment_mailbox(request, "vod", is_audio, Some(start));
                 if let Err(e) = self
                     .manager
-                    .start_ffmpeg(&self.transcoder, start_request)
+                    .start_ffmpeg_with_mailbox(&self.transcoder, start_request, mailbox)
                     .await
                 {
                     return Err(self.failed_start(&playlist_key, e));
@@ -1887,7 +2042,12 @@ where
                     user_id: request.user_id,
                     live_stream: held,
                 };
-                let handle = match self.manager.start_ffmpeg(&self.transcoder, start).await {
+                let mailbox = self.assignment_mailbox(request, "event", false, Some(plan_segment));
+                let handle = match self
+                    .manager
+                    .start_ffmpeg_with_mailbox(&self.transcoder, start, mailbox)
+                    .await
+                {
                     Ok(handle) => handle,
                     Err(e) => return Err(self.failed_start(&playlist_key, e)),
                 };
@@ -2091,21 +2251,44 @@ where
             .plan_with_hold(request, is_audio, None, PlaylistKind::Progressive)
             .await?;
         let output = plan.state.output_file_path.clone();
-        self.manager
-            .touch_cluster_activity(Path::new(&output))
-            .await;
-        let ext = Path::new(&output)
+        let canonical = Path::new(&output);
+        self.manager.touch_cluster_activity(canonical).await;
+        let ext = canonical
             .extension()
             .map_or_default(|ext| format!(".{}", ext.to_string_lossy()));
         // Source GetTranscodedFile answers HEAD before starting ffmpeg.
         if request.is_head_request {
-            return Ok(served(Path::new(&output), &ext));
+            let served_path = self
+                .manager
+                .transcode_generation(canonical)
+                .await
+                .map_or_else(
+                    || canonical.to_path_buf(),
+                    |generation| PathBuf::from(generation.playlist_path),
+                );
+            return Ok(served(&served_path, &ext));
         }
         let lock = self.playlist_lock(&output);
         let _guard = lock.lock().await;
-        if !tokio::fs::try_exists(&output).await.unwrap_or(false) {
-            // The file does not exist yet, so this request would start a job;
-            // the drain starts none (HA-11).
+        // Read the output through the current generation (design 8.6): a
+        // takeover fences a new generation directory, so a zombie writer on an
+        // old generation can never be served from the canonical path. An
+        // expired/handed-off progressive row starts a successor at the client's
+        // Range offset instead of serving a file that will never grow again.
+        let status = self.generation_status(canonical).await;
+        let terminal = status.as_ref().is_some_and(|(generation, _)| {
+            matches!(generation.state.as_str(), "finished" | "failed")
+        });
+        let live = status.as_ref().is_some_and(|(_, live)| *live);
+        let mut served_path = status.as_ref().map_or_else(
+            || canonical.to_path_buf(),
+            |(generation, _)| PathBuf::from(&generation.playlist_path),
+        );
+        let exists = tokio::fs::try_exists(&served_path).await.unwrap_or(false);
+        if !exists || (status.is_some() && !live && !terminal) {
+            // The file does not exist yet (or the generation is stale/expired),
+            // so this request would start or take over a job; the drain starts
+            // none.
             self.refuse_if_draining()?;
             let (plan, held) = self
                 .acquire_resources(
@@ -2121,7 +2304,7 @@ where
             let start = StartFfMpegRequest {
                 program: &self.ffmpeg_path,
                 state: &state,
-                output_path: Path::new(&output),
+                output_path: canonical,
                 arguments: plan.arguments.clone(),
                 log_dir: self.log_dir(),
                 working_dir: None,
@@ -2131,13 +2314,24 @@ where
                 user_id: request.user_id,
                 live_stream: held,
             };
+            let mailbox = self.assignment_mailbox(request, "progressive", is_audio, None);
             self.manager
-                .start_ffmpeg(&self.transcoder, start)
+                .start_ffmpeg_with_mailbox(&self.transcoder, start, mailbox)
                 .await
                 .map_err(ServiceError::from)?;
+            served_path = self
+                .manager
+                .transcode_generation(canonical)
+                .await
+                .map_or_else(
+                    || canonical.to_path_buf(),
+                    |generation| PathBuf::from(generation.playlist_path),
+                );
         }
-        let mut file = served(Path::new(&output), &ext);
-        file.progress = self.manager.stream_progress(&output);
+        let mut file = served(&served_path, &ext);
+        file.progress = self
+            .manager
+            .stream_progress(served_path.to_string_lossy().as_ref());
         Ok(file)
     }
 
@@ -6062,6 +6256,135 @@ mod tests {
             .unwrap();
         assert!(remote_new.exists(), "remote owner's segment untouched");
         assert!(staging.join("out0.ts").exists());
+    }
+
+    /// Design 6.5: a pod that cannot start (draining) assigns the HLS job
+    /// through the row mailbox; the chosen pod's worker re-plans and starts it,
+    /// the requester serves the assigned generation, and another pod serves the
+    /// committed segment without spawning. SQLite never takes this path.
+    #[tokio::test]
+    async fn dt_remote_assignment_worker_starts_job_and_any_pod_serves() {
+        let db = ferrofin_db::test_support::test_db().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let (requester, requester_spawns) =
+            manager_owned(tmp.path(), FakeScript::default(), "ts", &db, "pod-a").await;
+        let script = FakeScript {
+            segment_files: vec!["out0.ts".to_owned()],
+            extra_files: vec!["out.m3u8".to_owned()],
+            exits_immediately: false,
+            ..FakeScript::default()
+        };
+        let (worker, worker_spawns) = manager_owned(tmp.path(), script, "ts", &db, "pod-b").await;
+        let (reader, reader_spawns) =
+            manager_owned(tmp.path(), FakeScript::default(), "ts", &db, "pod-c").await;
+        // Pod A is draining in the cluster snapshot: it is not a candidate.
+        let mut conn = db.writer().acquire().await.unwrap();
+        ferrofin_db::sql::query(
+            r#"UPDATE "FerrofinInstances" SET "Role" = 'draining' WHERE "Id" = 'pod-a'"#,
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        drop(conn);
+
+        let worker_loop = async {
+            for _ in 0..500 {
+                if Box::pin(worker.process_pending_assignments_once()).await > 0 {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("worker never saw the assigned mailbox");
+        };
+        let request = req();
+        let (served, ()) = tokio::join!(requester.dynamic_segment(&request, 0, false), worker_loop);
+        let served = served.expect("requester serves the remotely started segment");
+        assert!(
+            served.path.contains("/out/gen-0000000001/out0.ts"),
+            "{}",
+            served.path
+        );
+        assert!(
+            requester_spawns.requests.lock().unwrap().is_empty(),
+            "requester never spawns on a non-candidate node"
+        );
+        assert_eq!(worker_spawns.requests.lock().unwrap().len(), 1);
+        let mut conn = db.writer().acquire().await.unwrap();
+        let row = ferrofin_db::cluster_transcodes::by_id(&mut conn, "out")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.owner_instance_id.as_deref(), Some("pod-b"));
+        assert_eq!(row.request_json, None);
+        assert_eq!(row.state, "running");
+        drop(conn);
+
+        // Any pod serves the committed segment from the share without spawning.
+        let from_c = reader
+            .dynamic_segment(&req(), 0, false)
+            .await
+            .expect("another pod serves the committed segment");
+        assert_eq!(from_c.path, served.path);
+        assert!(reader_spawns.requests.lock().unwrap().is_empty());
+    }
+
+    /// Design 8.6: progressive jobs resolve the current generation's growing
+    /// file on every pod and a takeover fences the successor's file path.
+    #[tokio::test]
+    async fn progressive_generation_is_served_and_fenced_across_pods() {
+        let db = ferrofin_db::test_support::test_db().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let script = FakeScript {
+            extra_files: vec!["out.ts".to_owned()],
+            exits_immediately: false,
+            ..FakeScript::default()
+        };
+        let (owner, _) = manager_owned(tmp.path(), script.clone(), "ts", &db, "pod-a").await;
+        let (reader, reader_spawns) = manager_owned(tmp.path(), script, "ts", &db, "pod-b").await;
+        let first = owner
+            .transcode_stream(&req(), false)
+            .await
+            .expect("progressive starts");
+        assert!(
+            first.path.contains("/out/gen-0000000001/out.ts"),
+            "{}",
+            first.path
+        );
+        let on_reader = reader
+            .transcode_stream(&req(), false)
+            .await
+            .expect("another pod serves the live generation");
+        assert_eq!(on_reader.path, first.path);
+        assert!(reader_spawns.requests.lock().unwrap().is_empty());
+
+        let mut conn = db.writer().acquire().await.unwrap();
+        ferrofin_db::cluster_transcodes::expire_lease(&mut conn, "out")
+            .await
+            .unwrap();
+        drop(conn);
+        let takeover = reader
+            .transcode_stream(&req(), false)
+            .await
+            .expect("expired progressive generation is taken over");
+        assert!(
+            takeover.path.contains("/out/gen-0000000002/out.ts"),
+            "{}",
+            takeover.path
+        );
+        assert_ne!(takeover.path, first.path);
+        assert_eq!(reader_spawns.requests.lock().unwrap().len(), 1);
+        let row = reader
+            .manager
+            .transcode_generation(&tmp.path().join("out.ts"))
+            .await
+            .expect("row");
+        assert_eq!(row.fence, 2);
+        let mut conn = db.writer().acquire().await.unwrap();
+        let db_row = ferrofin_db::cluster_transcodes::by_id(&mut conn, "out")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(db_row.output_kind, "progressive");
     }
 
     /// DT-06: a segment request on another pod after the owner's lease expired

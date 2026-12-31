@@ -158,7 +158,7 @@ const TABLE_NOTES: [(&str, &str); 43] = [
     ),
     (
         "FerrofinTranscodeJobs",
-        "which Ferrofin pod owns a transcode output, with its fence, generation directory, heartbeat and handoff cursor; Jellyfin keeps this in memory and runs a single server",
+        "which Ferrofin pod owns a transcode output, with its fence, generation directory, heartbeat, handoff cursor and durable placement mailbox (RequestJson, an allowlist projection of the request with client tokens omitted); Jellyfin keeps this in memory and runs a single server",
     ),
     (
         "FerrofinTunerLeases",

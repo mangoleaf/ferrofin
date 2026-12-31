@@ -131,19 +131,73 @@ onto the approved phase 1-3 slice (migrations 0071-0075).
   both chains, with pinned checksums and the regenerated PostgreSQL statement
   snapshot; the export loss report has a table note for the new table.
 
+## Stage 3 close-out: remote placement, cluster admission and progressive isolation
+
+- **Remote placement assignment (DT-04 / design 6.5).** Migration 0077 adds
+  `FerrofinTranscodeJobs.RequestJson` (nullable, additive, both chains).
+  `TranscodeOwnership::claim_with_admission` computes the same deterministic
+  `order_candidates` snapshot. When this pod cannot start (no encoder, no free
+  slot, draining, or its hardware slots full) it acquires the row with
+  `OwnerInstanceId = <first other candidate>`, a 10 s assignment TTL,
+  `State = 'starting'`, `ProcessId = NULL` and the allowlist
+  `TranscodeAssignmentRequest` JSON in `RequestJson`, then publishes a
+  `transcode` bus message in the same transaction. `TranscodeAssignmentRequest`
+  / `RemoteHlsRequest` are an explicit allowlist: the raw `query_string`,
+  `api_key` and opened live-stream handle are never stored (canary test). The
+  chosen pod's assignment worker (`HlsStreamManagerImpl::
+  process_pending_assignments_once` / `run_assignment_worker`, polling every
+  1 s as the bus fallback) claims the mailbox once through
+  `cluster_transcodes::adopt_assignment` (clears `RequestJson`, renews the
+  lease), re-plans the projection, and starts through
+  `start_assigned_ffmpeg` under the assigned fence without bumping it. The
+  requester waits for that generation, attaches to it and serves from the
+  shared directory; any pod resolves the row and serves the committed output.
+  An expired assignment rotates to the next candidate on retry with
+  `Fence + 1`; a draining pod's worker refuses the mailbox and the drain
+  handoff releases it; a crash before adoption expires and rotates, and a
+  crash after adoption is recovered by lease expiry/takeover. On SQLite no
+  ownership table is attached, so the mailbox path is never taken and local
+  behaviour is unchanged.
+- **Cluster-wide admission limits (design 6.6).** `cluster_transcodes::
+  lock_admission` (PostgreSQL transaction advisory lock; SQLite's immediate
+  writer transaction) plus `active_counts` count `Encodes = 1` rows in
+  `starting | running | handoff` with an unexpired lease across every pod,
+  excluding the output being acquired. `claim_with_admission` checks the
+  configured `TranscodeLimits` server cap and per-user cap (API keys have no
+  user) in the same transaction as the acquire; a refusal is
+  `ClaimOutcome::Refused(TranscodeRefused::{Server,User})`, mapped to the
+  existing typed `503` with `Retry-After: 10`. Copy/remux rows hold no slot.
+  Database errors propagate (fail closed), never falling back to a local
+  count. Local per-node capacity remains placement's `MaxJobs`/`MaxHwJobs`.
+  Tests cover concurrent multi-pod starts/caps, per-user and API-key
+  cases, copies and a closed-database refusal.
+- **Progressive single-file per-generation isolation (design 8.6).**
+  Progressive jobs no longer write the canonical output: `ownership` names
+  `{root}/{output_id}/gen-{fence}/<file>` like segmented jobs (no init file),
+  `start_ffmpeg` redirects the planned progressive output argument into that
+  directory, and `HlsStreamManager::transcode_stream` resolves the current
+  row's generation path on every pod. An expired/handed-off progressive
+  owner starts a successor in a new generation directory at the client's
+  Range offset; stale owners can only write their old directory and lose the
+  fence on their next heartbeat. Tests cover generation paths, cross-pod
+  serving, takeover and zombie isolation; segment resume is still not built
+  for progressive files.
+- **HTTP harness.** `apps/ferrofin-server/tests/dt_http_harness.rs` starts
+  three real `ferrofin-server` processes against one disposable PostgreSQL
+  and a shared cache/transcode directory, with deterministic shell
+  encoder/prober stubs (no real ffmpeg): pod A has no free slot, placement
+  assigns to B/C, the chosen pod's mailbox worker starts the scripted encoder,
+  any pod serves the committed segments, then the owner is SIGKILLed with
+  SQL-injected lease/presence expiry and the remaining capable pod takes over
+  at `CompletedSegment + 1` in a new generation. It skips without
+  `FERROFIN_TEST_DATABASE_URL`.
+- **Migrations and notes.** `0077_transcode_assignment.sql` is the only new
+  migration, in both chains, with pinned checksums and the regenerated
+  PostgreSQL statement snapshot; the export loss report's `FerrofinTranscodeJobs`
+  note mentions the placement mailbox.
+
 ## Not in this slice
 
-- Remote placement assignment (design 6.5: `RequestJson` mailbox worker, bus
-  wake-up) and cluster-wide admission limits over the jobs table (6.6) remain
-  unimplemented. The local placement check still gates acquisition; a
-  request arriving on a non-optimal pod runs there, and the takeover sweep
-  does not pre-acquire a new generation on another pod.
-- Progressive single-file jobs keep the phase 3 canonical output path; their
-  row still takes over with a new fence and the stale owner is killed by its
-  lost lease, but a zombie process writing the same canonical file is not
-  isolated by a generation directory (design 8.6 documents no segment resume).
-  Per-generation progressive paths remain an open blocker/risk for Phase 4-5
-  sign-off: the row fence does not fence the file target for progressive jobs.
-- DT-11 metrics/dashboard and DT-12/14 RWX performance gates, the real
-  rolling-update gate with an active HLS client, and the three-server HTTP
-  harness remain for the metrics/perf and PR integration slices.
+- DT-11 metrics/dashboard, DT-12/DT-14 RWX performance gates, the real
+  rolling-update gate with an active HLS client, and final PR integration
+  remain for the metrics/perf and PR slices.
