@@ -3,6 +3,7 @@
 //! recording segment store) and a loopback one-shot HTTP server.
 #![allow(dead_code)] // each test binary uses a subset
 
+use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
@@ -1167,6 +1168,15 @@ pub enum LookupAnswer {
     /// rating [`FIXTURE_RATING`], tagline [`FIXTURE_TAGLINE`] and the
     /// provider id `WatDb` = `w1`; every other field empty.
     Metadata,
+    /// [`Metadata`](Self::Metadata)'s overview and tagline, the title
+    /// [`FIXTURE_TITLE`], the premiere date [`FIXTURE_PREMIERE`], the actor
+    /// [`FIXTURE_ACTOR`] playing [`FIXTURE_ROLE`], whose TMDB id is
+    /// [`FIXTURE_ACTOR_ID`], and what the plugin was asked, told back: the
+    /// language as the original title, the country as the sort name, the
+    /// item's number as the year, its last number as the community rating, its
+    /// parent's as the critics', and its series' ids as its own. For a plugin
+    /// built for 0.6.0.
+    Credits,
     /// `err("down")`: an orderly guest error (no trap, so the plugin's
     /// breaker never opens and every offer fails the same way).
     Down,
@@ -1178,19 +1188,72 @@ pub const FIXTURE_OVERVIEW: &str = "WatDb overview.";
 pub const FIXTURE_TAGLINE: &str = "WatDb tagline.";
 /// The community rating a [`LookupAnswer::Metadata`] fixture answers with.
 pub const FIXTURE_RATING: f64 = 6.5;
+/// The title a [`LookupAnswer::Credits`] fixture answers with.
+pub const FIXTURE_TITLE: &str = "WatDb Title";
+/// The premiere date a [`LookupAnswer::Credits`] fixture answers with.
+pub const FIXTURE_PREMIERE: &str = "2001-02-03";
+/// The person a [`LookupAnswer::Credits`] fixture credits.
+pub const FIXTURE_ACTOR: &str = "Wat Actor";
+/// The role of [`FIXTURE_ACTOR`].
+pub const FIXTURE_ROLE: &str = "Lead";
+/// The TMDB id of [`FIXTURE_ACTOR`].
+pub const FIXTURE_ACTOR_ID: &str = "77";
+
+/// The bytes of the fixture's memory from [`ANSWER_AT`] to 4096, where its
+/// bump allocator starts: a `metadata-lookup` answer, then what it points to.
+struct AnswerMemory {
+    bytes: Vec<u8>,
+    /// Where the next string or list goes.
+    free: usize,
+}
+
+/// Where [`metadata_provider_fixture`]'s `metadata-lookup` answers.
+const ANSWER_AT: usize = 3648;
+
+impl AnswerMemory {
+    fn put(&mut self, at: usize, bytes: &[u8]) {
+        self.bytes[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+
+    fn word(&mut self, at: usize, value: usize) {
+        self.put(at, &u32::try_from(value).unwrap().to_le_bytes());
+    }
+
+    /// Claims `len` bytes and writes their address, then `count`, at `at`.
+    fn list(&mut self, at: usize, len: usize, count: usize) -> usize {
+        let start = self.free;
+        self.free = (start + len).next_multiple_of(4);
+        self.word(at, ANSWER_AT + start);
+        self.word(at + 4, count);
+        start
+    }
+
+    fn text(&mut self, at: usize, text: &str) {
+        let start = self.list(at, text.len(), text.len());
+        self.put(start, text.as_bytes());
+    }
+
+    fn some_text(&mut self, at: usize, text: &str) {
+        self.word(at, 1);
+        self.text(at + 4, text);
+    }
+
+    /// A list of one (provider, id) pair.
+    fn one_id(&mut self, at: usize, provider: &str, id: &str) {
+        let pair = self.list(at, 16, 1);
+        self.text(pair, provider);
+        self.text(pair + 8, id);
+    }
+}
 
 /// A NAMED metadata provider built from the shared WAT fixture: its
 /// `provider-info` is `some({name: provider_name, supported-kinds:
 /// [kind]})` and its `metadata-lookup` answers as `answer` says.
 ///
-/// Canonical-ABI layout of the `result<option<metadata-result>, string>`
-/// ret area at 832 (8-aligned, the record carries an f64): result tag @832;
-/// `ok` → option tag @840, record @848 (overview tag/ptr/len @848/852/856,
-/// production-year tag @860, community-rating tag @872 + f64 @880, genres
-/// @888/892, provider-ids @896/900, tagline tag/ptr/len @904/908/912,
-/// studios @916/920, tags @924/928, official-rating tag @932, end-date tag
-/// @944); `err` → string ptr/len @840/844. The strings live in otherwise
-/// unused memory from 1280 (below the bump allocator's 4096).
+/// Canonical-ABI layout of the `result<option<metadata-result>, string>`,
+/// from [`ANSWER_AT`] (8-aligned, the record carries an f64): the result's
+/// tag at 0; `ok` → the option's tag at 8, the record at 16; `err` → the
+/// string at 8. The offsets of the record's fields are named below.
 pub fn metadata_provider_fixture(
     id: &str,
     provider_name: &str,
@@ -1198,15 +1261,71 @@ pub fn metadata_provider_fixture(
     answer: LookupAnswer,
 ) -> String {
     assert_eq!(id.len(), 36, "must byte-replace the 36-char fixture id");
+    let mut memory = AnswerMemory {
+        bytes: vec![0; 4096 - ANSWER_AT],
+        free: 200, // past the record's 184 bytes
+    };
+    if let LookupAnswer::Down = answer {
+        memory.word(0, 1);
+        memory.text(8, "down");
+    } else {
+        memory.word(8, 1);
+        memory.some_text(16, FIXTURE_OVERVIEW); // overview
+        memory.word(40, 1); // community-rating
+        memory.put(48, &FIXTURE_RATING.to_le_bytes());
+        memory.some_text(72, FIXTURE_TAGLINE); // tagline
+    }
+    // Copies what the request says into the answer.
+    let mut told_back = String::new();
+    match answer {
+        LookupAnswer::Down => {}
+        LookupAnswer::Metadata => memory.one_id(64, "WatDb", "w1"), // provider-ids
+        LookupAnswer::Credits => {
+            memory.some_text(124, FIXTURE_TITLE); // name
+            memory.word(136, 1); // original-title
+            memory.word(148, 1); // sort-name
+            memory.some_text(160, FIXTURE_PREMIERE); // premiere-date
+            let person = memory.list(192, 48, 1); // people
+            memory.text(person, FIXTURE_ACTOR);
+            memory.some_text(person + 8, FIXTURE_ROLE);
+            memory.text(person + 20, "Actor");
+            memory.one_id(person + 28, "Tmdb", FIXTURE_ACTOR_ID);
+            let mut tell = |to: usize, value: &str| {
+                let to = ANSWER_AT + to;
+                write!(told_back, "(i32.store (i32.const {to}) {value})").unwrap();
+            };
+            let asked = |at: usize| format!("(i32.load (i32.add (local.get 0) (i32.const {at})))");
+            tell(28, &asked(196)); // production-year: item.index-number, its tag
+            tell(32, &asked(200)); // and its value
+            tell(40, &asked(204)); // community-rating: item.index-number-end's tag
+            tell(64, &asked(416)); // provider-ids: series-provider-ids
+            tell(68, &asked(420));
+            tell(140, &asked(400)); // original-title: language
+            tell(144, &asked(404));
+            tell(152, &asked(408)); // sort-name: country
+            tell(156, &asked(412));
+            tell(176, &asked(212)); // critic-rating: item.parent-index-number's tag
+            // The two ratings' values: item.index-number-end and
+            // item.parent-index-number.
+            for (to, from) in [(48, 208), (184, 216)] {
+                let (to, from) = (ANSWER_AT + to, asked(from));
+                write!(
+                    told_back,
+                    "(f64.store (i32.const {to}) (f64.convert_i32_s {from}))"
+                )
+                .unwrap();
+            }
+        }
+    }
+    let answer = memory.bytes.iter().fold(String::new(), |mut text, b| {
+        write!(text, "\\{b:02x}").unwrap();
+        text
+    });
     let data = format!(
         "(data (i32.const 488) \"Movie\")\n    \
          (data (i32.const 1280) \"{provider_name}\")\n    \
-         (data (i32.const 1344) \"{FIXTURE_OVERVIEW}\")\n    \
-         (data (i32.const 1376) \"{FIXTURE_TAGLINE}\")\n    \
-         (data (i32.const 1408) \"WatDb\")\n    \
-         (data (i32.const 1416) \"w1\")\n    \
-         (data (i32.const 1456) \"down\")\n    \
-         (data (i32.const 1472) \"{kind}\")"
+         (data (i32.const 1472) \"{kind}\")\n    \
+         (data (i32.const {ANSWER_AT}) \"{answer}\")"
     );
     let provider_info = format!(
         "    (func (export \"provider-info\") (result i32)\n      \
@@ -1221,44 +1340,9 @@ pub fn metadata_provider_fixture(
         len = provider_name.len(),
         kind_len = kind.len()
     );
-    let lookup_body = match answer {
-        LookupAnswer::Metadata => format!(
-            "(i32.store (i32.const 832) (i32.const 0))\n      \
-             (i32.store (i32.const 840) (i32.const 1))\n      \
-             (i32.store (i32.const 848) (i32.const 1))\n      \
-             (i32.store (i32.const 852) (i32.const 1344))\n      \
-             (i32.store (i32.const 856) (i32.const {overview}))\n      \
-             (i32.store (i32.const 860) (i32.const 0))\n      \
-             (i32.store (i32.const 872) (i32.const 1))\n      \
-             (f64.store (i32.const 880) (f64.const {FIXTURE_RATING}))\n      \
-             (i32.store (i32.const 888) (i32.const 0))\n      \
-             (i32.store (i32.const 892) (i32.const 0))\n      \
-             (i32.store (i32.const 1424) (i32.const 1408))\n      \
-             (i32.store (i32.const 1428) (i32.const 5))\n      \
-             (i32.store (i32.const 1432) (i32.const 1416))\n      \
-             (i32.store (i32.const 1436) (i32.const 2))\n      \
-             (i32.store (i32.const 896) (i32.const 1424))\n      \
-             (i32.store (i32.const 900) (i32.const 1))\n      \
-             (i32.store (i32.const 904) (i32.const 1))\n      \
-             (i32.store (i32.const 908) (i32.const 1376))\n      \
-             (i32.store (i32.const 912) (i32.const {tagline}))\n      \
-             (i32.store (i32.const 916) (i32.const 0))\n      \
-             (i32.store (i32.const 920) (i32.const 0))\n      \
-             (i32.store (i32.const 924) (i32.const 0))\n      \
-             (i32.store (i32.const 928) (i32.const 0))\n      \
-             (i32.store (i32.const 932) (i32.const 0))\n      \
-             (i32.store (i32.const 944) (i32.const 0))",
-            overview = FIXTURE_OVERVIEW.len(),
-            tagline = FIXTURE_TAGLINE.len(),
-        ),
-        LookupAnswer::Down => "(i32.store (i32.const 832) (i32.const 1))\n      \
-             (i32.store (i32.const 840) (i32.const 1456))\n      \
-             (i32.store (i32.const 844) (i32.const 4))"
-            .to_owned(),
-    };
     let lookup = format!(
         "    (func (export \"metadata-lookup\")\n      (param i32)\n      (result i32)\n      \
-         {lookup_body}\n      i32.const 832)"
+         {told_back}i32.const {ANSWER_AT})"
     );
     let fixture = ferrofin_wasm::TEST_FIXTURE_WAT;
     let original_lookup = "    (func (export \"metadata-lookup\")\n      (param i32)\n      \
@@ -1373,15 +1457,36 @@ pub fn base_item_query() -> ferrofin_wasm::bindings::types::ItemQuery {
     }
 }
 
-/// `fixture` with the types of the 0.5.0 contract, whose `item-summary` ends
-/// at the watch position.
+/// `fixture` with the types of the 0.5.0 contract: its `item-summary` ends at
+/// the watch position and its `metadata-result` at the end date, and
+/// `metadata-lookup` takes the item and its external ids.
 pub fn with_0_5_types(fixture: &str) -> String {
-    let last = "(field \"playback-position-ticks\" (option s64))";
-    let start = fixture.find(last).expect("the summary's fields") + last.len();
-    let end = fixture
-        .find("))\n  (export $item \"item-summary\"")
-        .expect("the summary's end");
-    format!("{}{}", &fixture[..start], &fixture[end..])
+    let mut out = fixture.to_owned();
+    // What stands between each pair is not in 0.5.0.
+    for (after, until) in [
+        (
+            "(field \"playback-position-ticks\" (option s64))",
+            "))\n  (export $item \"item-summary\"",
+        ),
+        (
+            "(export $war \"web-access-rule\" (type $war0))",
+            "\n  (type $meta0 (record",
+        ),
+        (
+            "(field \"end-date\" (option string))",
+            "))\n  (export $meta \"metadata-result\"",
+        ),
+    ] {
+        let start = out.find(after).expect("the last field of 0.5.0") + after.len();
+        let end = out.find(until).expect("the type's end");
+        out.replace_range(start..end, "");
+    }
+    let request = "(param \"request\" $mreq)";
+    assert!(out.contains(request), "the lookup's parameter");
+    out.replace(
+        request,
+        "(param \"item\" $item) (param \"provider-ids\" (list (tuple string string)))",
+    )
 }
 
 /// `fixture` as a guest toolchain ships it: importing the `host` interface of

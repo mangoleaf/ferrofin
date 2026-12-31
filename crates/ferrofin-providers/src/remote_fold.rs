@@ -12,11 +12,13 @@
 use std::sync::Arc;
 
 use ferrofin_db::entities::base_items::{BaseItemEntity, PeopleEntity};
+use ferrofin_model::data::PersonKind;
 use ferrofin_traits::providers::{
     DynamicMetadataLookup, DynamicMetadataProvider, DynamicMetadataResult,
 };
 use ferrofin_util::string_extensions::equals_ordinal_ignore_case;
 
+use crate::container_types::{PersonInfo, add_person};
 use crate::library_options::DEFAULT_ORDER;
 use crate::metadata_merge::{
     MetadataResult, is_valid_provider_id, matches_preferred_language, merge_data,
@@ -262,15 +264,22 @@ pub fn fill_ids(target: &mut Vec<(String, String)>, ids: &[(String, String)]) {
 /// provider's own fresh item (`new TItemType()` carrying only what it
 /// supplied), for [`RemoteFold::take`] to fold like a built-in provider's.
 /// A plugin reports no `ResultLanguage` ("a provider that doesn't report a
-/// language cannot be judged, assume it honored the request") and no
-/// credits (a null `People`). Blank strings and lists supply nothing; an
-/// end date that is not RFC 3339 is dropped.
+/// language cannot be judged, assume it honored the request"). It credits
+/// people with `MetadataResult.AddPerson`, as TheMovieDb's providers do, so
+/// one that credits nobody leaves `People` null. Blank strings and lists
+/// supply nothing.
 #[must_use]
 pub fn dynamic_answer(row: &BaseItemEntity, result: DynamicMetadataResult) -> RemoteAnswer {
-    let text = |value: Option<String>| value.filter(|v| !v.is_empty());
+    let text = |value: Option<String>| value.filter(|v| !v.trim().is_empty());
     let list = |values: &[String]| (!values.is_empty()).then(|| values.join("|"));
     let mut answer = RemoteAnswer::for_row(row, None);
     let item = &mut answer.item;
+    item.name = text(result.name);
+    item.original_title = text(result.original_title);
+    item.forced_sort_name = text(result.sort_name);
+    item.premiere_date = result.premiere_date;
+    item.end_date = result.end_date;
+    item.critic_rating = ferrofin_util::finite::finite_or_none(result.critic_rating);
     item.overview = text(result.overview);
     item.production_year = result.production_year.map(i64::from);
     // The fresh item's `CommunityRating` setter runs `FiniteOrNull`.
@@ -280,12 +289,22 @@ pub fn dynamic_answer(row: &BaseItemEntity, result: DynamicMetadataResult) -> Re
     item.studios = list(&result.studios);
     item.tags = list(&result.tags);
     item.official_rating = text(result.official_rating);
-    item.end_date = result
-        .end_date
-        .as_deref()
-        .and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok())
-        .map(|d| d.with_timezone(&chrono::Utc));
     answer.provider_ids = result.provider_ids;
+    let mut people = Vec::new();
+    for credited in result.people {
+        let mut person = PersonInfo {
+            role: credited.role,
+            type_: PersonKind::from_stored(&credited.kind),
+            image_url: text(credited.image_url),
+            image_from_plugin: true,
+            ..PersonInfo::new(credited.name)
+        };
+        for (provider, id) in &credited.provider_ids {
+            person.set_provider_id(provider, id);
+        }
+        add_person(&mut people, person);
+    }
+    answer.people = (!people.is_empty()).then(|| people.into_iter().map(Into::into).collect());
     answer
 }
 

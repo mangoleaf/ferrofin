@@ -114,9 +114,41 @@ records! {
     types => now ProviderDescriptor { name, supported_kinds }
     types => now ImageCandidate { kind, url, width, height, language }
     types => now TaskDescriptor { id, name, description, category }
-    types => now MetadataResult {
-        overview, production_year, community_rating, genres, provider_ids, tagline, studios, tags,
-        official_rating, end_date
+}
+
+impl Convert for types::MetadataResult {
+    type To = now::MetadataResult;
+    fn convert(self) -> now::MetadataResult {
+        let Self {
+            overview,
+            production_year,
+            community_rating,
+            genres,
+            provider_ids,
+            tagline,
+            studios,
+            tags,
+            official_rating,
+            end_date,
+        } = self;
+        now::MetadataResult {
+            overview,
+            production_year,
+            community_rating,
+            genres,
+            provider_ids,
+            tagline,
+            studios,
+            tags,
+            official_rating,
+            end_date,
+            name: None,
+            original_title: None,
+            sort_name: None,
+            premiere_date: None,
+            critic_rating: None,
+            people: Vec::new(),
+        }
     }
 }
 

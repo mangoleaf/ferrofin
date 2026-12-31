@@ -3029,7 +3029,14 @@ impl TmdbClient {
     /// Downloads an image URL: its bytes and the media type they are stored
     /// under, or `None` on any failure, a response that is no image included.
     pub async fn download(&self, url: &str) -> Option<(Vec<u8>, String)> {
-        crate::image_download::download_image_or_none(url).await
+        crate::image_download::download_image_or_none(url, true).await
+    }
+
+    /// [`download`](Self::download) for an address a plugin named: one that
+    /// answers with a redirect gives no image, since the redirect may lead to
+    /// a host the plugin may not contact.
+    pub async fn download_unredirected(&self, url: &str) -> Option<(Vec<u8>, String)> {
+        crate::image_download::download_image_or_none(url, false).await
     }
 }
 

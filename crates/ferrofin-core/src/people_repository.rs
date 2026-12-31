@@ -1095,6 +1095,7 @@ fn written_person(
             .as_deref()
             .filter(|u| !u.is_empty())
             .map(str::to_owned),
+        image_from_plugin: person.image_from_plugin,
         provider_id: person
             .provider_ids
             .iter()
@@ -2162,6 +2163,7 @@ impl FerrofinPeopleRepository {
                 person_type: r.person_type,
                 role: None,
                 primary_image_url: None,
+                image_from_plugin: false,
                 provider_ids: Vec::new(),
                 sort_order: None,
             })
@@ -4537,6 +4539,7 @@ mod tests {
             person_type: Some("Actor".to_owned()),
             role: Some("Chani".to_owned()),
             primary_image_url: Some("https://img/zendaya.jpg".to_owned()),
+            image_from_plugin: false,
             provider_ids: vec![("Tmdb".to_owned(), "505710".to_owned())],
             sort_order: None,
         };

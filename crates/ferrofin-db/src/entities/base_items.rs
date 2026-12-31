@@ -361,6 +361,11 @@ pub struct PeopleEntity {
     /// path. Not a column; `#[sqlx(default)]` so reads ignore it.
     #[sqlx(default)]
     pub primary_image_url: Option<String>,
+    /// Whether a plugin named `primary_image_url`, on the write path: its
+    /// download follows no redirect, which could lead past the hosts the
+    /// plugin declared. Not a column.
+    #[sqlx(skip)]
+    pub image_from_plugin: bool,
     /// The person's external ids, as (provider name, id) pairs
     /// (`PersonInfo.ProviderIds`), on the write path. Not a column:
     /// `update_people` stores them on the person's own item.

@@ -291,12 +291,31 @@ pub(crate) async fn download_image(url: &str) -> Result<(Vec<u8>, String), Image
     Ok((image.into_bytes().await?, content_type))
 }
 
+/// [`download_image`] through `http`, following no redirect.
+async fn download_unredirected(
+    http: &GuardedHttp,
+    url: &str,
+) -> Result<(Vec<u8>, String), ImageFetchError> {
+    let limit = request_limits().download_max_bytes;
+    let image = read_image(http.send_unredirected(url).await?, url, limit, None).await?;
+    let content_type = image.content_type.clone();
+    Ok((image.into_bytes().await?, content_type))
+}
+
 /// [`download_image`] for a caller that goes on without the image (the scan's
 /// download of a person's profile photo, a studio's thumb or an NFO's
 /// artwork): `None` on any failure, its reason logged at debug. A refusal
-/// counts no request failure.
-pub(crate) async fn download_image_or_none(url: &str) -> Option<(Vec<u8>, String)> {
-    match download_image(url).await {
+/// counts no request failure. Unless `follow_redirects`, a redirect is one.
+pub(crate) async fn download_image_or_none(
+    url: &str,
+    follow_redirects: bool,
+) -> Option<(Vec<u8>, String)> {
+    let image = if follow_redirects {
+        download_image(url).await
+    } else {
+        download_unredirected(image_http(), url).await
+    };
+    match image {
         Ok(image) => Some(image),
         Err(error) => {
             tracing::debug!(
@@ -929,6 +948,28 @@ mod destination_tests {
             "{err:?}"
         );
         assert_eq!(server.requests(), 2, "the redirect was followed");
+    }
+
+    /// The photo of a person a plugin credits: from the host it names, or not
+    /// at all.
+    #[tokio::test]
+    async fn an_unredirected_download_follows_no_redirect() {
+        let elsewhere = MockServer::start_raw(vec![MockServer::raw_ok(PNG_HEADER, PNG)]).await;
+        let http = GuardedHttp::open(&IMAGE_FETCH);
+        let direct = download_unredirected(&http, &format!("{}/a.png", elsewhere.base_url)).await;
+        assert_eq!(direct.expect("no redirect").0, PNG);
+        assert_eq!(elsewhere.requests(), 1);
+
+        let target = format!("{}/b.png", elsewhere.base_url);
+        for location in [target.as_str(), "/b.png"] {
+            let named = MockServer::start_raw(vec![redirect(location)]).await;
+            let err = download_unredirected(&http, &format!("{}/a.png", named.base_url))
+                .await
+                .expect_err("a redirect");
+            assert!(matches!(err, ImageFetchError::Unavailable), "{err:?}");
+            assert_eq!(named.requests(), 1, "{location}: not followed");
+        }
+        assert_eq!(elsewhere.requests(), 1, "nothing was sent there");
     }
 
     /// A redirect with the response's own image type is kept.

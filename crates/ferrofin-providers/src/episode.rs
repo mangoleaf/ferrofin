@@ -401,6 +401,7 @@ pub fn omdb_people(item: &OmdbItem) -> Vec<PeopleEntity> {
             ),
             role: None,
             primary_image_url: None,
+            image_from_plugin: false,
             provider_ids: Vec::new(),
             sort_order: None,
         })

@@ -748,6 +748,31 @@ refresh is not recorded as complete, so the next scan asks again. Albums and art
 their providers in the music pass, after their tracks, plugins included; an `album.nfo` /
 `artist.nfo` comes first there too.
 
+**What a plugin is asked, and what it can answer** (`metadata-request` and `metadata-result` in
+the contract). It is given the item's name, kind, path, year and external ids; a season's
+number, or an episode's (first and last, when one file holds several) and its season's; for
+those two also the ids of their series; and the language and country to answer in: the item's
+own, else its library's, else the server's. It can answer with a title, an original title and a
+sort title, an overview and a tagline, a premiere and an end date, a year, the community's and
+the critics' ratings, a parental rating, genres, studios, tags, external ids, and a cast:
+
+- A date is `YYYY-MM-DD` or RFC 3339. Any other text is dropped, and the first one for each field
+  logs a warning that names the plugin.
+- At most 200 people are taken from one answer. Each has a name, a role, a kind (`Actor`,
+  `Director`, …), at most 50 external ids, stored on the person, and the address of a photo. As
+  with TheMovieDb's, the people of the first provider that names any are kept; a later one
+  only adds what a person of the same name lacks. An album credits its artists instead, unless
+  its tracks name none.
+- The server downloads a photo itself, for a person who has none, and only from a host the
+  plugin may contact: an address elsewhere, or one that is not `http` or `https`, is dropped, and
+  a redirect is not followed. A private or local address is refused, as for every image, unless
+  [`FERROFIN_IMAGE_PRIVATE_HTTP_ALLOW`](CONFIG.md) lists it or it is a Live TV tuner's, even for a
+  plugin that `FERROFIN_WASM_PRIVATE_HTTP_ALLOW` lets into your network. Only the scan downloads
+  photos: people credited on an item it does not read from a file (below) get none.
+
+A plugin built for 0.5.0 is asked by the item and its ids alone, and cannot answer with a title of
+any kind, a premiere date, a critics' rating or a cast.
+
 **Items the scan does not read from a file** (box sets, people, genres, studios, playlists, the
 seasons and episodes a library lists but does not have, and an item whose path is a web
 address) ask plugins too, when they are refreshed, by the same order and the same fold. Two
@@ -892,14 +917,16 @@ within that it reads the library without a group: for an administrator, all of i
   `caller-limits` tells a page whether the person asking has library, rating or tag limits: enough
   to guess that an account is a child's.
 - **Changes to your data.** Any user's watched state, favorites and resume position
-  (`watch-state-write`); an item's metadata (its parental rating among it) and artwork, when a
-  refresh asks the plugin for them (a named provider is asked in the libraries whose settings
-  enable it; one that names no provider is asked for the metadata of every item, which needs
-  `library-background`); lyrics and subtitles, which the server saves as files, beside the media
+  (`watch-state-write`); an item's metadata (its title, dates, cast and parental rating among it),
+  its artwork, and the photo and external ids of the people in its cast, when a refresh asks the
+  plugin for them (a named provider is asked in the libraries whose settings enable it; one that
+  names no provider is asked for the metadata of every item, which needs `library-background`);
+  lyrics and subtitles, which the server saves as files, beside the media
   if the library says so, and its own media segments (`media-content`); its own collections
   (`own-lists`).
 - **Ways to pass it on.** These need no group. `http-fetch` sends a request on the plugin's behalf (destination
-  logged, body bounded). And the plugin answers its own URLs, `/Plugins/{id}/web/…`, which need
+  logged, body bounded), and the server fetches the cast photos a plugin names, by addresses the
+  plugin chose. And the plugin answers its own URLs, `/Plugins/{id}/web/…`, which need
   no sign-in unless the plugin asks for one (`web-access`): it can hand anything above to whoever
   asks there.
 

@@ -2570,12 +2570,7 @@ impl LocalProviderManager {
             return Fetched::default();
         }
         let language = self.preferred_metadata_language(row).await;
-        // A plugin is not told a country, so without a built-in provider to ask
-        // none is read.
-        let country = match lookup.target {
-            Some(_) => self.preferred_metadata_country_code(row).await,
-            None => String::new(),
-        };
+        let country = self.preferred_metadata_country_code(row).await;
         let mut fold = RemoteFold::new(lookup.own_ids, &language);
         let mut temp = RemoteAnswer::for_row(row, None).item;
         for source in sources {
@@ -2594,8 +2589,16 @@ impl LocalProviderManager {
                             .unwrap_or_default()
                             .to_owned(),
                         production_year: lookup.year,
+                        index_number: row.index_number.and_then(|n| i32::try_from(n).ok()),
+                        index_number_end: crate::episode::lookup_range_end(row),
+                        parent_index_number: row
+                            .parent_index_number
+                            .and_then(|n| i32::try_from(n).ok()),
                         path: row.path.clone(),
                         provider_ids: fold.lookup.clone(),
+                        series_provider_ids: lookup.series_ids.to_vec(),
+                        language: language.clone(),
+                        country: country.clone(),
                     };
                     ask_dynamic(self.dynamic_providers[index].as_ref(), &request, row).await
                 }
@@ -4007,6 +4010,7 @@ impl LocalProviderManager {
                 .and_then(|year| i32::try_from(year).ok()),
             path: row.path.clone(),
             provider_ids: ids.to_vec(),
+            ..Default::default()
         };
         let mut acquired = Vec::new();
         // One provider at a time, as `ItemImageProvider.RefreshImages`: each
@@ -18102,8 +18106,10 @@ mod tests {
 
     /// gl-1773: a path-less season and a missing episode ask a plugin's metadata
     /// source at its rank too. The ids it gets are the item's own and those
-    /// answered before it. Under an Identify of the series it gets the item's own
-    /// name and year and none of the series' ids (`ApplySearchResult`).
+    /// answered before it, beside its numbers, the series' ids and the metadata
+    /// language and country. Under an Identify of the series it gets the item's
+    /// own name and year, the chosen ids as the series' and none of them as the
+    /// item's (`ApplySearchResult`).
     #[rstest::rstest]
     #[case::season("Season", None, "Plugin.")]
     #[case::season_after_tmdb("Season", Some(&["TheMovieDb", "MetadataPlugin"][..]), "TMDB season.")]
@@ -18116,15 +18122,21 @@ mod tests {
     ) {
         let options = order.map_or_else(Default::default, |names| fetchers_of(kind, names, names));
         let ids = [("Tmdb", "1399")];
+        let stored = |r: &mut BaseItemEntity| {
+            r.production_year = Some(2011);
+            r.preferred_metadata_language = Some("de".to_owned());
+            r.preferred_metadata_country_code = Some("AT".to_owned());
+        };
         let (item_id, store, mgr) = if kind == "Season" {
             let (base, _log) = spawn_season_providers(false);
-            let season =
-                VirtualSeason::new(&base, &ids, options, |r| r.production_year = Some(2011));
+            let season = VirtualSeason::new(&base, &ids, options, stored);
             (season.season_id, season.store, season.mgr)
         } else {
             let (base, _log) = spawn_episode_providers(false);
-            let episode =
-                VirtualEpisode::new(&base, &ids, options, |r| r.production_year = Some(2011));
+            let episode = VirtualEpisode::new(&base, &ids, options, |r| {
+                stored(r);
+                r.data = Some(r#"{"IndexNumberEnd":3}"#.to_owned());
+            });
             (episode.episode_id, episode.store, episode.mgr)
         };
         let (plugin, mgr) = MetadataPlugin::attach(mgr, &["Season", "Episode"], true, false);
@@ -18149,6 +18161,23 @@ mod tests {
         };
         let own = only(plugin.asked());
         assert_eq!(own.provider_ids.is_empty(), order.is_none());
+        let pairs = |ids: &[(&str, &str)]| -> Vec<(String, String)> {
+            let owned = |&(name, id): &(&str, &str)| (name.to_owned(), id.to_owned());
+            ids.iter().map(owned).collect()
+        };
+        assert_eq!(own.series_provider_ids, pairs(&ids));
+        assert_eq!((&*own.language, &*own.country), ("de", "AT"));
+        assert_eq!(
+            (
+                own.index_number,
+                own.index_number_end,
+                own.parent_index_number
+            ),
+            match kind {
+                "Season" => (Some(1), None, None),
+                _ => (Some(2), Some(3), Some(1)),
+            }
+        );
 
         plugin.asked.lock().expect("lock").clear();
         mgr.refresh_full_item(item_id, &identify_series(CHOSEN))
@@ -18160,6 +18189,7 @@ mod tests {
             (own.name, Some(2011)),
             "its own name and year, not the series'"
         );
+        assert_eq!(identified.series_provider_ids, pairs(CHOSEN));
         let known = identified.provider_ids;
         assert!(
             CHOSEN

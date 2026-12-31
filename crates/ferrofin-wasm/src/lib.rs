@@ -45,7 +45,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 use wasmtime::component::{Component, HasSelf, Linker};
 use wasmtime::{Config as WasmConfig, Engine};
@@ -670,6 +670,7 @@ impl WasmPluginHost {
                     plugin: Arc::clone(plugin),
                     collaborators: Arc::clone(&self.collaborators),
                     gate_cache: std::sync::Mutex::new(None),
+                    dropped: std::sync::Mutex::default(),
                     image_download_cap: self.settings.image_download_mb as usize * 1024 * 1024,
                     image_download_timeout: std::time::Duration::from_secs(u64::from(
                         self.settings.image_timeout_secs,
@@ -1757,6 +1758,9 @@ struct WasmMetadataProvider {
     /// flag/config read per interval instead of two per item. The TTL only
     /// delays a mid-scan dashboard toggle taking effect — never correctness.
     gate_cache: std::sync::Mutex<Option<(std::time::Instant, bool, String)>>,
+    /// The answer fields a value was dropped from since the start
+    /// ([`Self::drop_value`]).
+    dropped: std::sync::Mutex<std::collections::HashSet<&'static str>>,
     /// Operator cap on one artwork candidate (`FERROFIN_WASM_IMAGE_DOWNLOAD_MB`).
     image_download_cap: usize,
     /// Operator bound on one artwork GET (`FERROFIN_WASM_IMAGE_TIMEOUT_SECS`).
@@ -1767,6 +1771,27 @@ struct WasmMetadataProvider {
 /// snapshot before re-reading. Seconds-scale: any value ≫ per-item cost and
 /// ≪ human toggle latency works; not worth a setting.
 const METADATA_GATE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The most people one [`WasmMetadataProvider`] answer credits, as
+/// `metadata-result.people` tells plugins: each is a row and maybe a photo
+/// download, and TheMovieDb's longest casts are cut far shorter.
+const MAX_CREDITED_PEOPLE: usize = 200;
+
+/// The most external ids it takes of one of those people: each is a row.
+const MAX_PERSON_IDS: usize = 50;
+
+/// A date of a plugin's answer: a full RFC 3339 time, or a plain `YYYY-MM-DD`,
+/// midnight UTC as every provider's plain date. The year is one a .NET client's
+/// `DateTime` holds.
+fn answered_date(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    use chrono::{DateTime, Datelike as _};
+    let text = text.trim();
+    DateTime::parse_from_rfc3339(text)
+        .or_else(|_| DateTime::parse_from_rfc3339(&format!("{text}T00:00:00Z")))
+        .map(|date| date.to_utc())
+        .ok()
+        .filter(|date| (1..=9999).contains(&date.year()))
+}
 
 impl WasmMetadataProvider {
     /// The shared per-item gate: `None` while the collaborators are unarmed
@@ -1804,11 +1829,102 @@ impl WasmMetadataProvider {
         };
         Ok(enabled.then_some(config))
     }
+
+    /// Logs that a value of the guest's answer cannot be used: a warning the
+    /// first time for each `field`, then `debug`, as a plugin that gets one
+    /// wrong gets it wrong for every item of a scan.
+    fn drop_value(&self, item_id: Uuid, field: &'static str, why: &str) {
+        let plugin = self.plugin.descriptor.id;
+        let name = &self.plugin.descriptor.name;
+        let first = self
+            .dropped
+            .lock()
+            .expect("dropped fields lock poisoned")
+            .insert(field);
+        if first {
+            warn!(%plugin, name, %item_id, field, why, "wasm plugin metadata value ignored; further ones for this field are logged at debug");
+        } else {
+            debug!(%plugin, name, %item_id, field, why, "wasm plugin metadata value ignored");
+        }
+    }
+}
+
+/// The guest's answer as the scanner folds it, without the values that cannot
+/// be used, each of which `dropped` is told of: the field, then why.
+///
+/// `may_name_host` says whether the plugin may contact a host itself. The
+/// server downloads a person's photo on the plugin's word, so only from there,
+/// and any text but an `http(s)` address would be read as a file on this
+/// machine.
+fn answered(
+    found: bindings::types::MetadataResult,
+    may_name_host: impl Fn(&str) -> bool,
+    dropped: impl Fn(&'static str, &str),
+) -> ferrofin_traits::providers::DynamicMetadataResult {
+    let date = |field, text: Option<String>| {
+        let text = text.filter(|text| !text.trim().is_empty())?;
+        let date = answered_date(&text);
+        if date.is_none() {
+            dropped(field, "not a YYYY-MM-DD or RFC 3339 date");
+        }
+        date
+    };
+    let photo = |text: Option<String>| {
+        let text = text.filter(|text| !text.trim().is_empty())?;
+        let url = reqwest::Url::parse(&text)
+            .ok()
+            .filter(|url| matches!(url.scheme(), "http" | "https"));
+        let Some(url) = url else {
+            dropped("image-url", "not an http or https address");
+            return None;
+        };
+        if !url.host_str().is_some_and(&may_name_host) {
+            dropped("image-url", "on a host the plugin does not declare");
+            return None;
+        }
+        Some(url.to_string())
+    };
+    if found.people.len() > MAX_CREDITED_PEOPLE {
+        dropped("people", "more than 200 people");
+    }
+    ferrofin_traits::providers::DynamicMetadataResult {
+        name: found.name,
+        original_title: found.original_title,
+        sort_name: found.sort_name,
+        overview: found.overview,
+        tagline: found.tagline,
+        production_year: found.production_year,
+        premiere_date: date("premiere-date", found.premiere_date),
+        end_date: date("end-date", found.end_date),
+        community_rating: found.community_rating,
+        critic_rating: found.critic_rating,
+        official_rating: found.official_rating,
+        genres: found.genres,
+        studios: found.studios,
+        tags: found.tags,
+        provider_ids: found.provider_ids,
+        people: found
+            .people
+            .into_iter()
+            .take(MAX_CREDITED_PEOPLE)
+            .map(|person| ferrofin_traits::providers::DynamicPerson {
+                name: person.name,
+                role: person.role,
+                kind: person.kind,
+                provider_ids: person
+                    .provider_ids
+                    .into_iter()
+                    .take(MAX_PERSON_IDS)
+                    .collect(),
+                image_url: photo(person.image_url),
+            })
+            .collect(),
+    }
 }
 
 /// Projects a scanner lookup into the wire [`ItemSummary`] a scan offer
-/// carries — identity only; the plugin queries for anything richer, and
-/// per-user fields never apply to a scan.
+/// carries — what identifies the item only; the plugin queries for anything
+/// richer, and per-user fields never apply to a scan.
 fn scan_wire_item(
     item: &ferrofin_traits::providers::DynamicMetadataLookup,
 ) -> bindings::types::ItemSummary {
@@ -1825,7 +1941,7 @@ fn scan_wire_item(
         premiere_date: None,
         date_created: None,
         community_rating: None,
-        production_year: None,
+        production_year: item.production_year,
         is_folder: false,
         played: None,
         is_favorite: None,
@@ -1836,9 +1952,9 @@ fn scan_wire_item(
         artists: Vec::new(),
         album_artists: Vec::new(),
         album: None,
-        index_number: None,
-        index_number_end: None,
-        parent_index_number: None,
+        index_number: item.index_number,
+        index_number_end: item.index_number_end,
+        parent_index_number: item.parent_index_number,
         tags: Vec::new(),
         provider_ids,
         media_type: None,
@@ -1898,28 +2014,33 @@ impl ferrofin_traits::providers::DynamicMetadataProvider for WasmMetadataProvide
         let Some(config) = self.gate().await? else {
             return Ok(None);
         };
-        let wire_item = scan_wire_item(item);
+        let request = bindings::types::MetadataRequest {
+            item: scan_wire_item(item),
+            language: item.language.to_lowercase(),
+            country: item.country.to_uppercase(),
+            series_provider_ids: item.series_provider_ids.clone(),
+        };
         let offer = self
             .plugin
             .runtime
-            .metadata_lookup(wire_item, item.provider_ids.clone(), config)
+            .metadata_lookup(request, config)
             .await
             .map_err(ServiceError::backend)?;
-
-        Ok(
-            offer.map(|m| ferrofin_traits::providers::DynamicMetadataResult {
-                tagline: m.tagline,
-                studios: m.studios,
-                tags: m.tags,
-                official_rating: m.official_rating,
-                end_date: m.end_date,
-                overview: m.overview,
-                production_year: m.production_year,
-                community_rating: m.community_rating,
-                genres: m.genres,
-                provider_ids: m.provider_ids,
-            }),
-        )
+        let plugin = &self.plugin;
+        Ok(offer.map(|found| {
+            answered(
+                found,
+                |host| {
+                    capabilities::may_name_host(
+                        &plugin.http,
+                        plugin.private_http_allowed,
+                        &plugin.egress,
+                        host,
+                    )
+                },
+                |field, why| self.drop_value(item.item_id, field, why),
+            )
+        }))
     }
 
     async fn images(
@@ -2966,6 +3087,142 @@ mod tests {
         assert!(!html.contains("<img"), "unescaped guest name: {html}");
         assert!(html.contains("&lt;img"), "{html}");
         assert!(html.contains("&amp;"), "{html}");
+    }
+
+    fn found() -> crate::bindings::types::MetadataResult {
+        crate::bindings::types::MetadataResult {
+            overview: None,
+            production_year: None,
+            community_rating: None,
+            genres: Vec::new(),
+            provider_ids: Vec::new(),
+            tagline: None,
+            studios: Vec::new(),
+            tags: Vec::new(),
+            official_rating: None,
+            end_date: None,
+            name: None,
+            original_title: None,
+            sort_name: None,
+            premiere_date: None,
+            critic_rating: None,
+            people: Vec::new(),
+        }
+    }
+
+    /// [`super::answered`] for a plugin that may contact `photos.example`, with
+    /// the fields a value was dropped from.
+    fn answered(
+        found: crate::bindings::types::MetadataResult,
+    ) -> (
+        ferrofin_traits::providers::DynamicMetadataResult,
+        Vec<&'static str>,
+    ) {
+        let dropped = std::cell::RefCell::new(Vec::new());
+        let answer = super::answered(
+            found,
+            |host| host == "photos.example",
+            |field, _| dropped.borrow_mut().push(field),
+        );
+        (answer, dropped.into_inner())
+    }
+
+    #[rstest::rstest]
+    #[case("1999-03-30", Some("1999-03-30T00:00:00Z"))]
+    #[case(" 1999-03-30 ", Some("1999-03-30T00:00:00Z"))]
+    #[case("1999-03-30T22:00:00-04:00", Some("1999-03-31T02:00:00Z"))]
+    #[case("1999-02-30", None)]
+    #[case("30/03/1999", None)]
+    #[case("1999", None)]
+    #[case("99-1-2", None)]
+    #[case("+20000-01-01", None)]
+    #[case("-0044-03-15", None)]
+    #[case("0000-01-01", None)]
+    #[case("9999-12-31T23:00:00-04:00", None)]
+    #[case("0001-01-01", Some("0001-01-01T00:00:00Z"))]
+    fn an_answered_date_is_plain_or_rfc_3339(#[case] text: &str, #[case] stored: Option<&str>) {
+        let (answer, dropped) = answered(crate::bindings::types::MetadataResult {
+            premiere_date: Some(text.to_owned()),
+            end_date: Some(text.to_owned()),
+            ..found()
+        });
+        let stored = stored.map(|text| text.parse::<chrono::DateTime<chrono::Utc>>().unwrap());
+        assert_eq!((answer.premiere_date, answer.end_date), (stored, stored));
+        let expected: &[&str] = match stored {
+            Some(_) => &[],
+            None => &["premiere-date", "end-date"],
+        };
+        assert_eq!(dropped, expected);
+    }
+
+    /// A date or a photo left blank is one the plugin does not have, not one
+    /// it got wrong.
+    #[test]
+    fn a_blank_value_is_dropped_silently() {
+        let (answer, dropped) = answered(crate::bindings::types::MetadataResult {
+            premiere_date: Some(String::new()),
+            people: vec![credited("A", Some(" "))],
+            ..found()
+        });
+        assert_eq!(answer.premiere_date, None);
+        assert_eq!(answer.people[0].image_url, None);
+        assert_eq!(dropped, [""; 0]);
+    }
+
+    fn credited(name: &str, image_url: Option<&str>) -> crate::bindings::types::CreditedPerson {
+        crate::bindings::types::CreditedPerson {
+            name: name.to_owned(),
+            role: None,
+            kind: "Actor".to_owned(),
+            provider_ids: Vec::new(),
+            image_url: image_url.map(str::to_owned),
+        }
+    }
+
+    /// The server fetches a photo for the plugin, so only from where the
+    /// plugin may fetch itself; a path would be read as a file here. The person
+    /// is credited either way.
+    #[rstest::rstest]
+    #[case("https://photos.example/a.jpg", Some("https://photos.example/a.jpg"))]
+    #[case("HTTP://Photos.Example/a.jpg", Some("http://photos.example/a.jpg"))]
+    #[case("https://elsewhere.example/a.jpg", None)]
+    #[case("https://photos.example@elsewhere.example/a.jpg", None)]
+    #[case("http://127.0.0.1/a.jpg", None)]
+    #[case("file://photos.example/etc/passwd", None)]
+    #[case("/etc/passwd", None)]
+    #[case("photos.example/a.jpg", None)]
+    fn a_photo_comes_from_a_host_the_plugin_may_contact(
+        #[case] url: &str,
+        #[case] kept: Option<&str>,
+    ) {
+        let (answer, dropped) = answered(crate::bindings::types::MetadataResult {
+            people: vec![credited("A", Some(url))],
+            ..found()
+        });
+        assert_eq!(answer.people[0].name, "A");
+        assert_eq!(answer.people[0].image_url.as_deref(), kept);
+        assert_eq!(dropped.len(), usize::from(kept.is_none()));
+    }
+
+    #[test]
+    fn an_answer_credits_at_most_200_people() {
+        let people = |n: usize| crate::bindings::types::MetadataResult {
+            people: (0..n).map(|i| credited(&i.to_string(), None)).collect(),
+            ..found()
+        };
+        let (answer, dropped) = answered(people(200));
+        assert_eq!((answer.people.len(), dropped.len()), (200, 0));
+        let (answer, dropped) = answered(people(201));
+        assert_eq!((answer.people.len(), dropped), (200, vec!["people"]));
+        assert_eq!(answer.people[199].name, "199", "the first 200");
+
+        let mut person = credited("A", None);
+        person.provider_ids = (0..51).map(|i| (i.to_string(), "1".to_owned())).collect();
+        let (answer, _) = answered(crate::bindings::types::MetadataResult {
+            people: vec![person],
+            ..found()
+        });
+        assert_eq!(answer.people[0].provider_ids.len(), 50);
     }
 
     #[test]

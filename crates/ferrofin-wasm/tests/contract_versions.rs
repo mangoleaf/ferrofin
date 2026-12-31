@@ -183,6 +183,12 @@ fn every_export(version: &str) -> Vec<String> {
         episode_title: None,
         is_missing: false,
     };
+    let lookup = types::MetadataRequest {
+        item: item(),
+        language: "en".to_owned(),
+        country: "US".to_owned(),
+        series_provider_ids: Vec::new(),
+    };
     let request = types::PluginRequest {
         method: "GET".to_owned(),
         path: "/ping".to_owned(),
@@ -208,7 +214,7 @@ fn every_export(version: &str) -> Vec<String> {
         format!("{:?}", guest.call_handle_request(s, request).unwrap()),
         format!("{:?}", guest.call_remote_images(s, item()).unwrap()),
         format!("{:?}", guest.call_scan_media(s, item()).unwrap()),
-        format!("{:?}", guest.call_metadata_lookup(s, item(), &[]).unwrap()),
+        format!("{:?}", guest.call_metadata_lookup(s, lookup).unwrap()),
     ]
 }
 

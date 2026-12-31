@@ -618,6 +618,7 @@ fn person(name: &str) -> PeopleEntity {
         person_type: Some("Actor".into()),
         role: None,
         primary_image_url: None,
+        image_from_plugin: false,
         provider_ids: Vec::new(),
         sort_order: None,
     }
@@ -849,6 +850,7 @@ fn pass_credits_enrich_the_local_credits_from_the_remote_ones() {
             provider_ids: ids(&[("Tmdb", "6384")]),
             role: Some("Neo".into()),
             primary_image_url: Some("https://img/keanu.jpg".into()),
+            image_from_plugin: true,
             sort_order: Some(0),
             ..person("Keanu Reeves")
         },
@@ -885,6 +887,7 @@ fn pass_credits_enrich_the_local_credits_from_the_remote_ones() {
         merged[0].primary_image_url.as_deref(),
         Some("https://img/keanu.jpg")
     );
+    assert!(merged[0].image_from_plugin, "goes with the address");
     assert_eq!(merged[1].role.as_deref(), Some("Self"));
     assert_eq!(
         merged[1].provider_ids,

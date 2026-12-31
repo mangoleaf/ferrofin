@@ -313,10 +313,8 @@ pub enum Command {
     },
     /// Ask the guest for metadata on one item (the scan's dynamic pass).
     MetadataLookup {
-        /// The item as scanned so far.
-        item: crate::bindings::types::ItemSummary,
-        /// The item's known external ids.
-        provider_ids: Vec<(String, String)>,
+        /// The item as scanned so far, and what helps find it.
+        request: crate::bindings::types::MetadataRequest,
         /// Fresh configuration JSON to snapshot before the call.
         config: String,
         /// Receives the guest's offer (or its error text).
@@ -675,14 +673,12 @@ impl RuntimeHandle {
     /// runtime thread being gone.
     pub async fn metadata_lookup(
         &self,
-        item: crate::bindings::types::ItemSummary,
-        provider_ids: Vec<(String, String)>,
+        request: crate::bindings::types::MetadataRequest,
         config: String,
     ) -> Result<Option<crate::bindings::types::MetadataResult>, String> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         let command = Command::MetadataLookup {
-            item,
-            provider_ids,
+            request,
             config,
             reply,
         };
@@ -860,14 +856,13 @@ fn run_loop(
                 reply,
             } => dispatch_scan(spec, store, instance, item, config, reply),
             Command::MetadataLookup {
-                item,
-                provider_ids,
+                request,
                 config,
                 reply,
             } => {
                 store.data_mut().config_json = config;
                 spec.arm_deadline(store);
-                match instance.call_metadata_lookup(store, item, &provider_ids) {
+                match instance.call_metadata_lookup(store, request) {
                     // An orderly guest err(string) leaves the instance healthy.
                     Ok(outcome) => {
                         let _ = reply.send(outcome);

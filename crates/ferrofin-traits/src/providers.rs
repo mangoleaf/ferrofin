@@ -591,12 +591,44 @@ pub struct DynamicMetadataLookup {
     pub name: String,
     /// Release year, when known.
     pub production_year: Option<i32>,
+    /// A season's own number, or an episode's (`IndexNumber`).
+    pub index_number: Option<i32>,
+    /// The last episode of a file that holds several (`IndexNumberEnd`).
+    pub index_number_end: Option<i32>,
+    /// An episode's season number (`ParentIndexNumber`).
+    pub parent_index_number: Option<i32>,
     /// Filesystem path, when the item has one.
     pub path: Option<String>,
     /// External ids known so far, as (provider name, id) pairs: the item's
     /// own, then every id a provider that ran before this one in the same
     /// pass answered with (`MergeNewData`).
     pub provider_ids: Vec<(String, String)>,
+    /// The external ids of a season's or an episode's series
+    /// (`SeriesProviderIds`); empty for another kind.
+    pub series_provider_ids: Vec<(String, String)>,
+    /// The language the answer should be in (`MetadataLanguage`): the item's
+    /// own, else its library's, else the server's. Empty in an artwork
+    /// request, as the country is.
+    pub language: String,
+    /// The country, chosen the same way (`MetadataCountryCode`).
+    pub country: String,
+}
+
+/// Someone a [`DynamicMetadataResult`] credits, as upstream's `PersonInfo`.
+#[derive(Debug, Clone, Default)]
+pub struct DynamicPerson {
+    /// The person's name.
+    pub name: String,
+    /// The character played, or the job done.
+    pub role: Option<String>,
+    /// The kind of credit, by its `PersonKind` name (`Actor`, `Director`, …;
+    /// any other is an unknown kind).
+    pub kind: String,
+    /// The person's external ids, as (provider name, id) pairs.
+    pub provider_ids: Vec<(String, String)>,
+    /// A photo the server may download for a person who has none: an
+    /// `http(s)` address the implementation has checked it may use.
+    pub image_url: Option<String>,
 }
 
 /// Metadata a dynamic provider contributes: one remote provider's answer
@@ -609,12 +641,25 @@ pub struct DynamicMetadataLookup {
 /// merged onto the stored item by the refresh mode, as every provider's is.
 #[derive(Debug, Clone, Default)]
 pub struct DynamicMetadataResult {
+    /// The title.
+    pub name: Option<String>,
+    /// The title in the original language.
+    pub original_title: Option<String>,
+    /// The title to sort by, where the item has none set
+    /// (`ForcedSortName`).
+    pub sort_name: Option<String>,
     /// Plot/description text.
     pub overview: Option<String>,
     /// Release year.
     pub production_year: Option<i32>,
+    /// When it first came out, or was first broadcast.
+    pub premiere_date: Option<chrono::DateTime<chrono::Utc>>,
+    /// End date.
+    pub end_date: Option<chrono::DateTime<chrono::Utc>>,
     /// Community rating on the 0–10 scale.
     pub community_rating: Option<f64>,
+    /// Critics' rating, in percent.
+    pub critic_rating: Option<f64>,
     /// Genre names (taken only where no provider ranked above supplied any).
     pub genres: Vec<String>,
     /// External ids to record, as (provider name, id) pairs. An id of a name
@@ -628,8 +673,10 @@ pub struct DynamicMetadataResult {
     pub tags: Vec<String>,
     /// Parental rating.
     pub official_rating: Option<String>,
-    /// End date, ISO-8601 (RFC 3339; another shape is ignored).
-    pub end_date: Option<String>,
+    /// Cast and crew, in billing order (taken only where no provider ranked
+    /// above credited anybody; otherwise they complete the people already
+    /// credited, by name: role, photo and ids). Empty means no answer.
+    pub people: Vec<DynamicPerson>,
 }
 
 /// A dynamically-registered remote metadata provider — the seam Tier-1b WASM

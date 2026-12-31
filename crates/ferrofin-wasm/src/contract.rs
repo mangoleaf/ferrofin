@@ -355,14 +355,16 @@ impl Guest {
     pub fn call_metadata_lookup(
         &self,
         store: &mut Store<HostState>,
-        item: types::ItemSummary,
-        provider_ids: &[(String, String)],
+        request: types::MetadataRequest,
     ) -> wasmtime::Result<Result<Option<types::MetadataResult>, String>> {
         match &self.exports {
-            Exports::V0_6(plugin) => plugin.call_metadata_lookup(store, &item, provider_ids),
-            Exports::V0_5(plugin) => plugin
-                .call_metadata_lookup(store, &item.convert(), provider_ids)
-                .map(v0_5::Convert::convert),
+            Exports::V0_6(plugin) => plugin.call_metadata_lookup(store, &request),
+            Exports::V0_5(plugin) => {
+                let ids = request.item.provider_ids.clone();
+                plugin
+                    .call_metadata_lookup(store, &request.item.convert(), &ids)
+                    .map(v0_5::Convert::convert)
+            }
         }
     }
 

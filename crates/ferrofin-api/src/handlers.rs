@@ -3573,7 +3573,9 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
                    pass leaves it, TheTVDB's own Tvdb id first, else the series itself), \
                    remote_sources and provider_order \
                    (GetMetadataProvidersInternal: MetadataFetcherOrder, then IHasOrder, then \
-                   registration, the plugins' sources among them; the chosen result's provider \
+                   registration, the plugins' sources among them, asked by DynamicMetadataLookup: \
+                   ItemLookupInfo's name, year, ids, numbers, language and country, and \
+                   SeriesProviderIds; the chosen result's provider \
                    first, a stable OrderBy) and the artwork chain by FetcherPolicy::image_order \
                    (GetImageProvidersInternal's ImageFetcherOrder, GetNonLocalImageProviders' \
                    chosen provider first, every provider on an image FullRefresh or a first \

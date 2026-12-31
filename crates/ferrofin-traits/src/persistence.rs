@@ -3161,6 +3161,8 @@ pub struct WrittenPerson {
     /// The credit's remote profile-image URL, when present: the caller gives
     /// it to a person that has no `Primary` yet.
     pub image_url: Option<String>,
+    /// Whether a plugin named `image_url`: its download follows no redirect.
+    pub image_from_plugin: bool,
     /// The remote provider id (TMDB person id) for a biography lookup.
     pub provider_id: Option<i64>,
 }

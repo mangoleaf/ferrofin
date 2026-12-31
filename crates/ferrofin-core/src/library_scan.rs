@@ -689,11 +689,14 @@ fn lookup_series_tvdb_id(
 ///
 /// Idempotent per file: an image already on disk is referenced without a
 /// re-download. A failed download or write is skipped (best-effort): `None`.
+/// The download follows no redirect for an address a plugin named
+/// (`from_plugin`).
 async fn download_image(
     tmdb: &TmdbClient,
     (item_dir, stem): (&Path, &str),
     item_id: &str,
     image: RemoteImage,
+    from_plugin: bool,
 ) -> Option<ItemImageInfo> {
     // Reuse any on-disk file of this stem regardless of extension — it is
     // either this download from an earlier scan or a user upload (which
@@ -701,7 +704,11 @@ async fn download_image(
     let dest = if let Some(existing) = existing_art_file(item_dir, stem) {
         existing
     } else {
-        let (bytes, content_type) = tmdb.download(&image.url).await?;
+        let (bytes, content_type) = if from_plugin {
+            tmdb.download_unredirected(&image.url).await?
+        } else {
+            tmdb.download(&image.url).await?
+        };
         let dest = item_dir.join(format!("{stem}{}", art_extension(&content_type)));
         if let Err(err) =
             off_runtime(|| ferrofin_util::file_helper::atomic_write_media(&dest, &bytes))
@@ -13278,15 +13285,16 @@ impl LibraryScanner {
 
     /// A dynamic (Tier-1b WASM plugin) metadata source's turn in the fold
     /// for `row`: it is asked by the lookup info every provider of the pass
-    /// is asked by — the item's name and year as they stood before the first
-    /// provider ran, and the ids `known_ids` holds by now (the item's own,
-    /// then each earlier answer's). A row whose id is not a UUID is never
-    /// offered to a plugin (it could not be addressed back).
+    /// is asked by — the item's name, year and numbers as they stood before
+    /// the first provider ran, the ids `known_ids` holds by now (the item's
+    /// own, then each earlier answer's), and the ids its series resolves by.
+    /// A row whose id is not a UUID is never offered to a plugin (it could not
+    /// be addressed back).
     async fn fetch_dynamic_metadata(
         &self,
         index: usize,
-        row: &BaseItemEntity,
-        short: &str,
+        (row, short): (&BaseItemEntity, &str),
+        (cache, policy): (&ArtworkCache, FetcherPolicy<'_>),
         known_ids: &[(String, String)],
         lookup: &ResolverGuesses,
     ) -> Option<RemoteAnswer> {
@@ -13297,13 +13305,26 @@ impl LibraryScanner {
             );
             return None;
         };
+        let series_ids = match short {
+            "Season" | "Episode" => lookup.identified_series_ids().or_else(|| {
+                let series = row.series_id.as_deref()?;
+                cache.item_provider_ids.get(series).map(Vec::as_slice)
+            }),
+            _ => None,
+        };
         let request = ferrofin_traits::providers::DynamicMetadataLookup {
             item_id,
             kind: short.to_owned(),
             name: lookup.name(row).unwrap_or_default(),
             production_year: lookup.year(row),
+            index_number: lookup.index(row),
+            index_number_end: lookup.index_number_end,
+            parent_index_number: lookup.parent_index(row),
             path: row.path.clone(),
             provider_ids: known_ids.to_vec(),
+            series_provider_ids: series_ids.unwrap_or_default().to_vec(),
+            language: lookup.metadata_language(policy),
+            country: lookup.metadata_country(policy),
         };
         ask_dynamic(self.dynamic_providers[index].as_ref(), &request, row).await
     }
@@ -13399,7 +13420,8 @@ impl LibraryScanner {
                         .await
                 }
                 RemoteSource::Dynamic(index) => {
-                    self.fetch_dynamic_metadata(index, &row, &short, &fold.lookup, lookup)
+                    let asked = (&row, short.as_str());
+                    self.fetch_dynamic_metadata(index, asked, (cache, policy), &fold.lookup, lookup)
                         .await
                 }
             };
@@ -14727,6 +14749,7 @@ impl LibraryScanner {
                             url: url.clone(),
                             ..Default::default()
                         },
+                        person.image_from_plugin,
                     );
                     // The person's own provider work, though its credit's
                     // item's refresh runs it.
@@ -16012,7 +16035,7 @@ impl LibraryScanner {
             name: entity.name.clone().unwrap_or_default(),
             production_year: entity.production_year.and_then(|y| i32::try_from(y).ok()),
             path: entity.path.clone(),
-            provider_ids: Vec::new(),
+            ..Default::default()
         };
         // Artwork is a NAMED-provider surface (the plan scopes it to plugins
         // that declared provider-info — everything else always returns `[]`,
@@ -22013,6 +22036,7 @@ fn book_people(book: &ferrofin_providers::BookMetadata) -> Vec<PeopleEntity> {
             person_type: Some(kind.clone()),
             role: None,
             primary_image_url: None,
+            image_from_plugin: false,
             provider_ids: Vec::new(),
             sort_order: None,
         })
@@ -25175,6 +25199,7 @@ fn embedded_video_people(info: &MediaInfo) -> Vec<PeopleEntity> {
                     .filter(|role| !role.is_empty())
                     .map(str::to_owned),
                 primary_image_url: None,
+                image_from_plugin: false,
                 provider_ids: Vec::new(),
                 sort_order: None,
             })
@@ -26480,6 +26505,7 @@ fn audio_credits(
             person_type: Some(kind.to_owned()),
             role: None,
             primary_image_url: None,
+            image_from_plugin: false,
             provider_ids: Vec::new(),
             sort_order: None,
         })
@@ -30519,7 +30545,7 @@ mod tests {
         assert_eq!(people.len(), 2);
         assert_eq!(people[0].name, "Alan Moore");
         assert_eq!(people[0].person_type.as_deref(), Some("Author"));
-        assert!(people[1].provider_ids.is_empty());
+        assert_eq!(people[1].provider_ids, Vec::<(String, String)>::new());
     }
 
     /// An OMDb record parsed from a body shaped like the real API's.
@@ -31778,6 +31804,7 @@ mod tests {
             id,
             needs_details: true,
             image_url: None,
+            image_from_plugin: false,
             provider_id: Some(1),
         };
         scanner
@@ -31965,6 +31992,7 @@ mod tests {
             id: person,
             needs_details: true,
             image_url: None,
+            image_from_plugin: false,
             provider_id,
         };
 
@@ -32340,6 +32368,7 @@ mod tests {
                     // would reach the network.
                     needs_details: false,
                     image_url: Some("https://image.tmdb.invalid/ada.jpg".into()),
+                    image_from_plugin: false,
                     provider_id: None,
                 }],
             )
@@ -32434,6 +32463,7 @@ mod tests {
             // reach the network.
             needs_details: false,
             image_url: Some("https://image.tmdb.invalid/ada.jpg".into()),
+            image_from_plugin: false,
             provider_id: None,
         };
 
@@ -34635,7 +34665,7 @@ mod tests {
         assert_eq!(people.len(), 1);
         assert_eq!(people[0].name, "Emilia Clarke");
         assert_eq!(people[0].person_type.as_deref(), Some("Actor"));
-        assert!(people[0].provider_ids.is_empty());
+        assert_eq!(people[0].provider_ids, Vec::<(String, String)>::new());
         assert_eq!(
             people[0].primary_image_url.as_deref(),
             Some("https://artworks.thetvdb.com/e.jpg")
@@ -42095,7 +42125,7 @@ mod tests {
         assert_eq!(e.name, "Jane Doe");
         assert_eq!(e.person_type.as_deref(), Some("Director"));
         assert_eq!(e.role.as_deref(), Some("Self"));
-        assert!(e.provider_ids.is_empty());
+        assert_eq!(e.provider_ids, Vec::<(String, String)>::new());
         assert_eq!(e.primary_image_url.as_deref(), Some("https://img/jane.jpg"));
         // No `<thumb>`, or one naming no local file, carries none.
         for thumb in [
@@ -44697,16 +44727,12 @@ mod tests {
             > {
                 assert_eq!(item.kind, "Movie");
                 Ok(Some(ferrofin_traits::providers::DynamicMetadataResult {
-                    tagline: None,
-                    studios: Vec::new(),
-                    tags: Vec::new(),
-                    official_rating: None,
-                    end_date: None,
                     overview: Some("From the dynamic provider".to_owned()),
                     production_year: Some(1980), // must NOT overwrite the NFO's 2020
                     community_rating: Some(6.5),
                     genres: vec!["Docufiction".to_owned()],
                     provider_ids: vec![("HelloDb".to_owned(), "x1".to_owned())],
+                    ..Default::default()
                 }))
             }
         }
@@ -44726,11 +44752,6 @@ mod tests {
                 ferrofin_traits::error::ServiceError,
             > {
                 Ok(Some(ferrofin_traits::providers::DynamicMetadataResult {
-                    tagline: None,
-                    studios: Vec::new(),
-                    tags: Vec::new(),
-                    official_rating: None,
-                    end_date: None,
                     provider_ids: vec![("helloDB".to_owned(), "stolen".to_owned())],
                     ..Default::default()
                 }))
@@ -51569,6 +51590,7 @@ mod metadata_default_person_locale_tests {
                         id,
                         needs_details: true,
                         image_url: None,
+                        image_from_plugin: false,
                         provider_id: Some(287),
                     }],
                 )

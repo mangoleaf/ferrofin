@@ -49,6 +49,8 @@ pub struct PersonInfo {
     pub sort_order: Option<i32>,
     /// A URL to an image of the person.
     pub image_url: Option<String>,
+    /// Whether a plugin named `image_url` (`PeopleEntity::image_from_plugin`).
+    pub image_from_plugin: bool,
     /// External provider ids keyed by provider name.
     pub provider_ids: HashMap<String, String>,
 }
@@ -63,6 +65,7 @@ impl Default for PersonInfo {
             type_: PersonKind::Unknown,
             sort_order: None,
             image_url: None,
+            image_from_plugin: false,
             provider_ids: HashMap::new(),
         }
     }
@@ -115,6 +118,7 @@ impl From<PersonInfo> for PeopleEntity {
             name: person.name,
             role: person.role,
             primary_image_url: person.image_url,
+            image_from_plugin: person.image_from_plugin,
         }
     }
 }

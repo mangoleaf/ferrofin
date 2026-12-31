@@ -1174,6 +1174,7 @@ pub fn merge_people(source: &[PeopleEntity], target: &mut [PeopleEntity]) {
             person
                 .primary_image_url
                 .clone_from(&in_source.primary_image_url);
+            person.image_from_plugin = in_source.image_from_plugin;
         }
         if !is_blank(in_source.role.as_deref()) && is_blank(person.role.as_deref()) {
             person.role.clone_from(&in_source.role);
