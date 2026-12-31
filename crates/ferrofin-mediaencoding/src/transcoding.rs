@@ -4,6 +4,7 @@ mod ffmpeg_log;
 pub mod fs_wait;
 pub mod limits;
 pub mod manager;
+pub mod ownership;
 pub mod progress;
 pub mod segment_cleaner;
 pub mod segment_transcoder;

@@ -21,6 +21,10 @@ use crate::encoding_helper::helper::segment_file_extension;
 use super::ffmpeg_log::shown_arguments;
 use super::fs_wait::FsWaiter;
 use super::limits::{StartFfmpegError, TranscodeLimits, TranscodeRefused};
+use super::ownership::{
+    OwnedTranscode, TRANSCODE_OWNERSHIP_TTL_MS, TranscodeOwnership, args_hash, job_for_output,
+    ownership_error,
+};
 use super::segment_transcoder::{SegmentTranscoder, SpawnRequest, TranscodeChild};
 
 /// How long `start_ffmpeg` blocks for the first segment before erroring, in
@@ -528,6 +532,11 @@ struct RunningJob {
     /// log directory, so a diagnostic can name a file the operator can actually
     /// fetch from `GET /System/Logs/Log`.
     log_path: PathBuf,
+    /// The `FerrofinTranscodeJobs` ownership row this job holds on PostgreSQL;
+    /// `None` on SQLite or in registry-only tests.
+    ownership: Option<OwnedTranscode>,
+    /// When [`Self::ownership`] last renewed.
+    last_heartbeat: Instant,
 }
 
 impl RunningJob {
@@ -566,6 +575,8 @@ impl RunningJob {
             // `start_ffmpeg` sets it from the job's arguments.
             start_number: 0,
             log_path,
+            ownership: None,
+            last_heartbeat: Instant::now(),
         }
     }
 }
@@ -884,6 +895,8 @@ pub struct TranscodeManagerImpl<S: SessionReporter, C: FileCleaner = FsFileClean
     /// The caps on concurrent re-encoding jobs; off unless
     /// [`Self::with_transcode_limits`] sets them.
     limits: TranscodeLimits,
+    /// The shared transcode ownership table on PostgreSQL; `None` on SQLite.
+    ownership: Option<std::sync::Arc<TranscodeOwnership>>,
 }
 
 /// An active-consumer mark on a transcode job, released on drop.
@@ -925,7 +938,20 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             ),
             pause_keys: super::throttler::PauseKeySlot::default(),
             limits: TranscodeLimits::default(),
+            ownership: None,
         }
+    }
+
+    /// Attaches the shared `FerrofinTranscodeJobs` ownership rows (HA-11): a
+    /// job claims its output row before ffmpeg starts, heartbeats it while it
+    /// runs, and finishes/releases it on teardown.
+    #[must_use]
+    pub fn with_transcode_ownership(
+        mut self,
+        ownership: std::sync::Arc<TranscodeOwnership>,
+    ) -> Self {
+        self.ownership = Some(ownership);
+        self
     }
 
     /// Caps the concurrent re-encoding jobs, server-wide and per user. A start
@@ -1064,7 +1090,108 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
     /// Panics if the registry mutex has been poisoned.
     pub async fn update_transcoding_jobs(&self) {
         self.release_finished_live_streams();
+        self.heartbeat_ownership(false).await;
         self.update_transcoding_jobs_with_options(None).await;
+    }
+
+    /// Claims this job's `FerrofinTranscodeJobs` row before ffmpeg starts, or
+    /// `None` when no ownership table is attached (SQLite, registry tests).
+    async fn acquire_ownership(
+        &self,
+        handle: &TranscodingJobHandle,
+        output_path: &Path,
+        arguments: &[String],
+    ) -> Result<Option<OwnedTranscode>, StartFfmpegError> {
+        let Some(client) = &self.ownership else {
+            return Ok(None);
+        };
+        let user_id = handle
+            .user_id
+            .map(|id| id.hyphenated().to_string().to_uppercase());
+        let hash = args_hash(arguments);
+        let job = job_for_output(
+            output_path,
+            handle.play_session_id.as_deref(),
+            handle.device_id.as_deref(),
+            user_id.as_deref(),
+            Some(&hash),
+        )
+        .ok_or_else(|| {
+            StartFfmpegError::Failed("transcode output has no deterministic id".to_owned())
+        })?;
+        match client.acquire(&job).await {
+            Ok(Some(owned)) => Ok(Some(owned)),
+            Ok(None) => Err(StartFfmpegError::Failed(
+                "transcode output is owned by another instance".to_owned(),
+            )),
+            Err(err) => Err(StartFfmpegError::Failed(
+                ownership_error("acquire", &err).to_string(),
+            )),
+        }
+    }
+
+    /// Renews the ownership leases that are due (or all of them when `force`),
+    /// recording each job's highest served segment as `CompletedSegment`. A
+    /// lost fence kills the job: a stale owner must not keep publishing (I3).
+    async fn heartbeat_ownership(&self, force: bool) {
+        let every = Duration::from_millis(
+            u64::try_from(TRANSCODE_OWNERSHIP_TTL_MS / 3)
+                .unwrap_or(1)
+                .max(1),
+        );
+        let due: Vec<(TranscodingJobHandle, OwnedTranscode, Option<i64>)> = {
+            let mut jobs = self.jobs.lock().expect("jobs lock poisoned");
+            jobs.iter_mut()
+                .filter_map(|job| {
+                    let running = job.running.as_mut()?;
+                    let ownership = running.ownership.clone()?;
+                    if !force && running.last_heartbeat.elapsed() < every {
+                        return None;
+                    }
+                    running.last_heartbeat = Instant::now();
+                    let segment = running
+                        .served_segments
+                        .lock()
+                        .expect("served segments lock poisoned")
+                        .keys()
+                        .copied()
+                        .filter(|segment| *segment >= 0)
+                        .max();
+                    Some((job.handle.clone(), ownership, segment))
+                })
+                .collect()
+        };
+        let mut lost = Vec::new();
+        for (handle, owned, segment) in due {
+            match owned.heartbeat(segment).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::warn!(
+                        path = %handle.path,
+                        output_id = owned.output_id(),
+                        "transcode ownership was lost; stopping the job"
+                    );
+                    lost.push(handle);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        path = %handle.path,
+                        %err,
+                        "transcode ownership heartbeat failed"
+                    );
+                }
+            }
+        }
+        for handle in lost {
+            self.kill_and_remove(&handle, true, true).await;
+        }
+    }
+
+    /// Flushes every owned transcode's heartbeat and progress before a drain
+    /// hands its row off (`HA-11`): the handoff cursor committed by
+    /// `DrainCoordinator` is then the latest segment this pod published.
+    pub async fn flush_ownership(&self) {
+        self.heartbeat_ownership(true).await;
     }
 
     async fn update_transcoding_jobs_with_options(
@@ -1378,6 +1505,7 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
     /// # Panics
     ///
     /// Panics if the internal job-registry mutex has been poisoned.
+    #[allow(clippy::too_many_lines)] // one ordered ffmpeg start sequence
     #[tracing::instrument(
         name = "transcode_job",
         skip_all,
@@ -1436,12 +1564,33 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             self.evict_job(job, &handle).await;
         }
 
-        let (log_path, directory, display) =
-            prepare_transcode_output(program, state, output_path, &arguments, &log_dir)
-                .await
-                .inspect_err(|_| {
-                    self.remove_failed_start(&handle, std::mem::take(&mut replaced));
-                })?;
+        // Take the output's ownership row before anything is spawned: another
+        // pod's live owner keeps it (HA-11).
+        let ownership = match self
+            .acquire_ownership(&handle, output_path, &arguments)
+            .await
+        {
+            Ok(owned) => owned,
+            Err(error) => {
+                self.remove_failed_start(&handle, std::mem::take(&mut replaced));
+                return Err(error);
+            }
+        };
+
+        let prepared =
+            prepare_transcode_output(program, state, output_path, &arguments, &log_dir).await;
+        let (log_path, directory, display) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                if let Some(owned) = ownership {
+                    owned
+                        .finish_and_release("failed", Some("failed to prepare output"))
+                        .await;
+                }
+                self.remove_failed_start(&handle, std::mem::take(&mut replaced));
+                return Err(error.into());
+            }
+        };
         // Name what the job plays, so a later kill/reap log doesn't reduce to ids.
         self.set_job_display(&handle, &display);
 
@@ -1473,6 +1622,11 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         let child = match transcoder.start_transcode(&req).await {
             Ok(child) => child,
             Err(e) => {
+                if let Some(owned) = ownership {
+                    owned
+                        .finish_and_release("failed", Some("ffmpeg could not start"))
+                        .await;
+                }
                 self.remove_failed_start(&handle, replaced);
                 self.reporter.on_job_failed_to_start(&handle).await;
                 return Err(e.into());
@@ -1484,6 +1638,8 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             &handle,
             RunningJob {
                 start_number,
+                ownership,
+                last_heartbeat: Instant::now(),
                 ..RunningJob::new(
                     child,
                     state,
@@ -1903,22 +2059,30 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
                         && j.handle.path.eq_ignore_ascii_case(&handle.path)
                 })
                 .and_then(|job| {
-                    let running = job.running.as_mut()?;
-                    // Stop rolling deletion with the process, as a teardown does.
-                    drop(running.segment_cleaner.take());
+                    let (child, controller, ownership) = {
+                        let running = job.running.as_mut()?;
+                        // Stop rolling deletion with the process, as a teardown does.
+                        drop(running.segment_cleaner.take());
+                        (
+                            std::sync::Arc::clone(&running.child),
+                            std::sync::Arc::clone(&running.controller),
+                            running.ownership.take(),
+                        )
+                    };
                     job.superseded = true;
                     // Its idle countdown starts over: the reaper must not take it,
                     // and the live stream with it, under the start it was stopped for.
                     job.last_activity = std::time::Instant::now();
                     Some((
-                        std::sync::Arc::clone(&running.child),
-                        std::sync::Arc::clone(&running.controller),
+                        child,
+                        controller,
                         job.take_live_stream(),
                         job.display.clone(),
+                        ownership,
                     ))
                 })
         };
-        let Some((child, controller, live_stream, playing_label)) = process else {
+        let Some((child, controller, live_stream, playing_label, ownership)) = process else {
             self.kill_and_remove(handle, false, false).await;
             return;
         };
@@ -1930,6 +2094,9 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
             "transcode job superseded by a later start; its files stay until a stop or its idle timeout"
         );
         Self::stop_process(handle, &child, &controller).await;
+        if let Some(owned) = ownership {
+            owned.finish_and_release("finished", None).await;
+        }
         if let Some(live_stream) = live_stream {
             live_stream.release().await;
         }
@@ -2052,13 +2219,16 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         &self,
         handle: &TranscodingJobHandle,
         playing_label: &str,
-        running: Option<RunningJob>,
+        mut running: Option<RunningJob>,
         live_stream: Option<HeldLiveStream>,
         files: PartialFiles,
         close_live_stream: bool,
     ) -> Option<tokio::task::JoinHandle<()>> {
         let delete_files = files != PartialFiles::Keep;
         let mut detached = None;
+        let ownership = running
+            .as_mut()
+            .and_then(|running| running.ownership.take());
         if let Some(mut running) = running {
             // Stop rolling deletion before process and partial-file teardown.
             drop(running.segment_cleaner.take());
@@ -2105,6 +2275,9 @@ impl<S: SessionReporter, C: FileCleaner> TranscodeManagerImpl<S, C> {
         } else if let Some(live_stream) = live_stream {
             // Its start was still in flight.
             live_stream.release().await;
+        }
+        if let Some(owned) = ownership {
+            owned.finish_and_release("finished", None).await;
         }
         self.reporter
             .on_job_killed(handle, delete_files, close_live_stream)

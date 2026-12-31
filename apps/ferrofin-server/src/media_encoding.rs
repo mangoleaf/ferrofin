@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use ferrofin_core::FerrofinServerApplicationPaths;
+use ferrofin_db::Database;
 use ferrofin_hls::{DynamicHlsPlaylistGenerator, EncodingOptionsProvider, HlsStreamManagerImpl};
 use ferrofin_mediaencoding::attachments::{AttachmentIo, MediaSourceResolver};
 use ferrofin_mediaencoding::encoder::media_encoder::InputAnalysis;
@@ -83,6 +84,9 @@ pub struct MediaEncodingExtras {
     /// The VAAPI device probe the trickplay extractor shares, so a render node
     /// is probed once. Without it the planner builds its own.
     pub vaapi_prober: Option<Arc<crate::vaapi_probe::VaapiProber>>,
+    /// The database whose `FerrofinTranscodeJobs` rows track transcode
+    /// ownership on PostgreSQL; `None` on SQLite.
+    pub cluster_db: Option<Database>,
 }
 
 /// The playlist generator's encoding options: the live configuration, as
@@ -390,11 +394,18 @@ pub fn build_media_encoding(
     if cleared > 0 {
         tracing::info!(deleted = cleared, "cleared the transcode cache");
     }
-    let manager = Arc::new(
-        TranscodeManagerImpl::new(reporter)
-            .with_encoding_configuration(config)
-            .with_transcode_limits(extras.transcode_limits),
-    );
+    let mut manager = TranscodeManagerImpl::new(reporter)
+        .with_encoding_configuration(config)
+        .with_transcode_limits(extras.transcode_limits);
+    if let Some(db) = extras.cluster_db {
+        manager = manager.with_transcode_ownership(Arc::new(
+            ferrofin_mediaencoding::transcoding::ownership::TranscodeOwnership::new(
+                db,
+                ferrofin_core::ha_leases::instance_id(),
+            ),
+        ));
+    }
+    let manager = Arc::new(manager);
     // The idle reaper kills any transcode whose consumers vanished without a
     // stop report (a disconnected cast receiver, a killed browser tab): no
     // active segment request and no session ping within the job's ping timeout
@@ -1395,6 +1406,7 @@ mod tests {
                 transcode_limits: TranscodeLimits::default(),
                 input_analysis: InputAnalysis::default(),
                 vaapi_prober: None,
+                cluster_db: None,
             },
         );
     }
@@ -1443,6 +1455,7 @@ mod tests {
                 transcode_limits: TranscodeLimits::default(),
                 input_analysis: InputAnalysis::default(),
                 vaapi_prober: None,
+                cluster_db: None,
             },
         );
         assert!(!job.join("0123abcd0.mp4").exists());
@@ -1769,6 +1782,7 @@ mod tests {
                 transcode_limits: TranscodeLimits::default(),
                 input_analysis: InputAnalysis::default(),
                 vaapi_prober: None,
+                cluster_db: None,
             },
         );
 

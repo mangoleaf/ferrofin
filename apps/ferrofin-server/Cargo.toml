@@ -39,6 +39,7 @@ ferrofin-extensions.workspace = true
 ferrofin-wasm.workspace = true
 ferrofin-livetv.workspace = true
 ferrofin-metrics.workspace = true
+ferrofin-cluster.workspace = true
 
 axum = { workspace = true, features = ["ws", "macros"] }
 tower.workspace = true        # outer path-canonicalization layer (case-insensitive routing)

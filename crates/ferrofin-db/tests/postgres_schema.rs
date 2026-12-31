@@ -262,7 +262,14 @@ async fn postgres_schema(pool: &PgPool) -> Schema {
         let default = row.default.map(|sql| match sql.as_str() {
             "false" => "0".to_owned(),
             "true" => "1".to_owned(),
-            sql => sql.trim_end_matches("::text").to_owned(),
+            sql => {
+                let sql = sql.trim_end_matches("::text");
+                let sql = sql.strip_suffix("::integer").unwrap_or(sql);
+                sql.strip_prefix('\'')
+                    .and_then(|inner| inner.strip_suffix('\''))
+                    .filter(|inner| inner.parse::<i64>().is_ok())
+                    .map_or_else(|| sql.to_owned(), ToOwned::to_owned)
+            }
         });
         schema.entry(row.table).or_default().columns.insert(
             row.name,

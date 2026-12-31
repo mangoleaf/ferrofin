@@ -1165,6 +1165,19 @@ pub trait HlsStreamManager: Send + Sync {
         play_session_id: &str,
     ) -> Result<Option<TranscodingJobHandle>, ServiceError>;
 
+    /// Refuses to start new transcodes from here on (the HA drain's step 2):
+    /// segments an existing job already produced keep being served, and a
+    /// request that would (re)start one answers `503` with `Retry-After`.
+    ///
+    /// A manager with no transcode runtime starts nothing, so the default
+    /// does nothing.
+    fn begin_draining(&self) {}
+
+    /// Flushes every owned transcode's heartbeat and latest segment to its
+    /// ownership row before the drain hands it off (HA-11). A manager without
+    /// ownership rows has nothing to flush.
+    async fn flush_transcode_ownership(&self) {}
+
     /// Kills every transcode job as the host tears down, so no ffmpeg
     /// outlives the server lifetime that started it (gl-141), and returns once
     /// they are gone.

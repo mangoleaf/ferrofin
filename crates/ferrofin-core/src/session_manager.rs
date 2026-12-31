@@ -762,6 +762,9 @@ pub struct FerrofinSessionManager {
     /// one broadcast ([`SessionManager::subscribe_session_events`]). Raised by
     /// [`Self::raise`] after each state change, outside the sessions lock.
     session_events: tokio::sync::broadcast::Sender<SessionEvent>,
+    /// Set by [`SessionManager::begin_draining`]: no new session is admitted
+    /// while the HA drain finishes. Existing sessions are untouched.
+    draining: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl std::fmt::Debug for FerrofinSessionManager {
@@ -814,6 +817,7 @@ impl FerrofinSessionManager {
             bus: None,
             automatic_progress_restarted: Arc::new(tokio::sync::Notify::new()),
             session_events: tokio::sync::broadcast::channel(SESSION_EVENT_CAPACITY).0,
+            draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -3428,6 +3432,11 @@ impl SessionManager for FerrofinSessionManager {
         .await?
     }
 
+    fn begin_draining(&self) {
+        self.draining
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     async fn authenticate_new_session(
         &self,
         request: &AuthenticationRequest,
@@ -4002,6 +4011,13 @@ impl FerrofinSessionManager {
         request: &AuthenticationRequest,
         enforce_password: bool,
     ) -> Result<AuthenticationResultData, ServiceError> {
+        // Step 2 of the HA drain: no new session is admitted while the pod
+        // winds down. Existing sessions keep their tokens and continue; only a
+        // new authentication is refused, with the `Retry-After` a client
+        // should honour.
+        if self.draining.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(ServiceError::busy("server is shutting down", 5));
+        }
         let app = require(request.app.as_deref(), "app")?;
         let device_id = require(request.device_id.as_deref(), "deviceId")?;
         let device_name = require(request.device_name.as_deref(), "deviceName")?;

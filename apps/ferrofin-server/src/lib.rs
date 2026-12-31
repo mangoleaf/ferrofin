@@ -256,11 +256,19 @@ async fn announce_shutdown(
     lifecycle: Arc<state::FerrofinLifecycleController>,
     signals: Signals,
     discovery: Option<tokio::task::AbortHandle>,
+    close_sockets: bool,
 ) {
     use ferrofin_model::session::SessionMessageType;
     let reason = shutdown_signal(shutdown_rx, &signals).await;
     // `IsShuttingDown` is `ApplicationStopping`, which a signal cancels too.
     lifecycle.mark_shutting_down();
+    // Step 1 of the HA drain: write the Draining role, best effort and short:
+    // a dead database must not hold the drain before axum even stops.
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        lifecycle.write_presence(),
+    )
+    .await;
     if let Some(discovery) = discovery {
         discovery.abort();
     }
@@ -273,7 +281,9 @@ async fn announce_shutdown(
         SessionMessageType::ServerShuttingDown
     };
     let _ = sessions.send_message_to_all_sessions(message, "").await;
-    ferrofin_api::handlers::websocket::close_all_sockets();
+    if close_sockets {
+        ferrofin_api::handlers::websocket::close_all_sockets();
+    }
 }
 
 /// Whether the stop that drained this lifetime restarts the host: an API
@@ -281,6 +291,79 @@ async fn announce_shutdown(
 /// signal raced. A signal exits the process whatever was asked.
 fn restarts_host(lifecycle: &state::FerrofinLifecycleController, signal_fired: bool) -> bool {
     lifecycle.restart_requested() && !signal_fired
+}
+
+/// Steps 2-4 of the HA drain (`docs/investigations/postgres-ha-state-design.md`,
+/// section 7.5), run inside the graceful-shutdown future: before axum drains
+/// in-flight requests, refuse new sessions and transcodes, stop starting new
+/// background work, and hand this pod's transcode ownership off.
+///
+/// Step 1 (role `Draining`, which fails readiness) already ran in
+/// [`announce_shutdown`]; step 5 is axum's drain, and step 6 closes the sockets
+/// after it. Every piece here is idempotent with the later
+/// [`tear_down_host`], which stops whatever the timeout cut short.
+struct DrainWork {
+    sessions: Arc<dyn ferrofin_traits::session::SessionManager>,
+    hls: Arc<dyn ferrofin_traits::media_encoding::HlsStreamManager>,
+    attachments: Arc<dyn ferrofin_traits::media_encoding::AttachmentExtractor>,
+    library: Arc<dyn ferrofin_traits::library::LibraryManager>,
+    live_tv: Option<Arc<dyn ferrofin_traits::stubs::LiveTvManager>>,
+    tasks: ferrofin_core::scheduled_tasks::FerrofinTaskManager,
+    coordinator: ferrofin_core::ha_drain::DrainCoordinator,
+    timeout: std::time::Duration,
+}
+
+impl DrainWork {
+    /// Runs the steps, bounded by the shutdown timeout: a drain never wedges on
+    /// a peer, a tuner or the database.
+    async fn run(self) {
+        // Step 2: readiness already answers 503 (the role is Draining); refuse
+        // the work a client could otherwise still start on this pod.
+        // Existing sessions and already-produced segments keep being served.
+        self.sessions.begin_draining();
+        self.hls.begin_draining();
+        let timeout = self.timeout;
+        let work = async {
+            // Step 3: nothing new starts: scheduled tasks, scans, Live TV
+            // captures and attachment extractions stop taking work.
+            self.tasks.shutdown().await;
+            self.library.shutdown_scans().await;
+            if let Some(live_tv) = &self.live_tv {
+                live_tv.shutdown().await;
+            }
+            self.attachments.shutdown().await;
+            // Step 4: flush the latest segment cursor, commit each owned
+            // transcode's resume cursor, then release its lease; only then
+            // kill the local ffmpeg (HA-11).
+            self.hls.flush_transcode_ownership().await;
+            match self
+                .coordinator
+                .hand_off_transcodes(ferrofin_core::ha_drain::TRANSCODE_HANDOFF_TTL_MS)
+                .await
+            {
+                Ok(summary) if summary != ferrofin_core::ha_drain::HandoffSummary::default() => {
+                    tracing::info!(
+                        handed_off = summary.handed_off,
+                        released = summary.released,
+                        lost = summary.lost,
+                        unreleased = summary.unreleased,
+                        "handed off this pod's transcode ownership"
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "could not hand off the transcode ownership; leases will expire");
+                }
+            }
+            self.hls.shutdown().await;
+        };
+        if tokio::time::timeout(timeout, work).await.is_err() {
+            tracing::warn!(
+                timeout_secs = timeout.as_secs(),
+                "the drain did not finish in time; going on with the remaining teardown"
+            );
+        }
+    }
 }
 
 /// Boots the server from a resolved [`Config`] and serves until shutdown.
@@ -932,6 +1015,14 @@ async fn serve_once(
     // beside it, gone now that this one takes over; this lifetime's stay
     // until the next.
     ferrofin_core::named_configuration_files::remove_links(&config.config_dir, &named_links);
+    // The listeners are about to answer the lifetime's router: the role is
+    // Serving from here (readiness refuses anything else, HA-10).
+    wired.lifecycle.set_serving();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        wired.lifecycle.write_presence(),
+    )
+    .await;
     serving.serve(https_listeners, &app);
     // `ready` is this lifetime's own, so this is its only `set`.
     let _ = ready.set(app);
@@ -943,18 +1034,49 @@ async fn serve_once(
         "ferrofin-server ready"
     );
 
+    // On PostgreSQL (HA) the sockets stay open for the whole drain, so SyncPlay
+    // and remote control keep working; they are closed only after it (design
+    // section 7.5, step 6). On SQLite the drain keeps its old behaviour.
+    let ha_mode = db.backend() != ferrofin_db::sql::Backend::Sqlite;
+    let announce_sessions = Arc::clone(&wired.state.sessions);
+    let announce_lifecycle = Arc::clone(&wired.lifecycle);
+    let announce_signals = signals.clone();
+    // Steps 2-4 of the drain, handed to the graceful-shutdown future so they run
+    // before axum drains in-flight requests (step 5).
+    let drain_work = DrainWork {
+        sessions: Arc::clone(&wired.state.sessions),
+        hls: Arc::clone(&wired.state.hls),
+        attachments: Arc::clone(&wired.state.attachments),
+        library: Arc::clone(&wired.state.library),
+        live_tv: wired.state.live_tv.clone(),
+        tasks: wired.task_manager.clone(),
+        coordinator: ferrofin_core::ha_drain::DrainCoordinator::new(
+            db.clone(),
+            ferrofin_core::ha_leases::instance_id(),
+        ),
+        timeout: std::time::Duration::from_secs(u64::from(config.shutdown_timeout_secs)),
+    };
     let serve_result = serving
         .drain(
-            announce_shutdown(
-                shutdown_rx,
-                Arc::clone(&wired.state.sessions),
-                Arc::clone(&wired.lifecycle),
-                signals.clone(),
-                discovery_abort,
-            ),
+            async move {
+                // Step 1: role Draining, readiness fails, clients are told.
+                announce_shutdown(
+                    shutdown_rx,
+                    announce_sessions,
+                    announce_lifecycle,
+                    announce_signals,
+                    discovery_abort,
+                    !ha_mode,
+                )
+                .await;
+                drain_work.run().await;
+            },
             config.shutdown_timeout_secs,
         )
         .await;
+    if ha_mode {
+        ferrofin_api::handlers::websocket::close_all_sockets();
+    }
 
     // Tear the host down (Jellyfin: `using CoreAppHost` per iteration): stop
     // every background task, then close the pools so nothing from this lifetime
@@ -1013,6 +1135,13 @@ async fn tear_down_host(
         );
     }
     stop_background_tasks(wired.background).await;
+    // The pod left the cluster cleanly: remove its presence row (best effort,
+    // bounded so a dead database cannot hold the shutdown).
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        wired.lifecycle.deregister_presence(),
+    )
+    .await;
 }
 
 /// Binds discovery only for an enabled server lifetime. Failure leaves HTTP up.

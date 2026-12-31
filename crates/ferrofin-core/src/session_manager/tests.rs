@@ -864,6 +864,49 @@ async fn refused_logins_log_their_reason() {
 }
 
 #[tokio::test]
+async fn a_draining_session_manager_refuses_new_logins_and_keeps_the_existing_session() {
+    let db = test_db().await;
+    let mgr = manager(&db);
+    let user_id = Uuid::new_v4();
+    let user = seed_named_user(&db, user_id, "draining").await;
+    for permission in [
+        PermissionKind::EnableAllDevices,
+        PermissionKind::EnableRemoteAccess,
+    ] {
+        set_permission(&db, &user.id, permission, true)
+            .await
+            .unwrap();
+    }
+    let request = |device: &str| AuthenticationRequest {
+        username: Some("draining".to_owned()),
+        password: Some(Secret::new("")),
+        app: Some("Web".to_owned()),
+        app_version: Some("1.0".to_owned()),
+        device_id: Some(device.to_owned()),
+        device_name: Some("Firefox".to_owned()),
+        remote_endpoint: Some("127.0.0.1".to_owned()),
+        ..AuthenticationRequest::default()
+    };
+
+    let existing = mgr
+        .authenticate_new_session(&request("dev-1"))
+        .await
+        .unwrap();
+    mgr.begin_draining();
+    let refused = mgr.authenticate_new_session(&request("dev-2")).await;
+    assert!(
+        matches!(refused, Err(ServiceError::Busy { .. })),
+        "a new session is refused during the drain: {refused:?}"
+    );
+    // The session admitted before the drain keeps its token.
+    let continued = mgr
+        .get_session_by_authentication_token(existing.access_token.expose(), "dev-1", "127.0.0.1")
+        .await
+        .expect("the existing session continues");
+    assert_eq!(continued.user_id, user_id);
+}
+
+#[tokio::test]
 async fn authenticate_new_session_enforces_password_and_returns_the_token() {
     // The interactive path (`authenticate_new_session`) runs the password check
     // (empty password authenticates a passwordless user) and must return the same

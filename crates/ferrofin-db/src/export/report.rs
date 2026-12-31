@@ -7,7 +7,7 @@
 
 /// What each Ferrofin table holds and where Jellyfin keeps the same, if
 /// anywhere, by name.
-const TABLE_NOTES: [(&str, &str); 41] = [
+const TABLE_NOTES: [(&str, &str); 42] = [
     (
         "FerrofinAdoption",
         "which Jellyfin release Ferrofin adopted the database from; nothing Jellyfin needs",
@@ -151,6 +151,10 @@ const TABLE_NOTES: [(&str, &str); 41] = [
     (
         "FerrofinSyncPlayMembers",
         "which session belongs to which shared SyncPlay group; Jellyfin keeps this in memory and runs a single server",
+    ),
+    (
+        "FerrofinTranscodeJobs",
+        "which Ferrofin pod owns a transcode output, with its fence, heartbeat and handoff cursor; Jellyfin keeps this in memory and runs a single server",
     ),
     (
         "FerrofinTunerLeases",

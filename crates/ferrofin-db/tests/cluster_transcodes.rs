@@ -1,0 +1,181 @@
+//! The HA transcode ownership and schema compatibility SQL
+//! (`ferrofin_db::cluster_transcodes`, `ferrofin_db::schema_compat`), on
+//! `test_db()`: SQLite by default, PostgreSQL when the suite names a server.
+
+use ferrofin_db::cluster_transcodes::{self, TranscodeJob};
+use ferrofin_db::schema_compat;
+use ferrofin_db::sql;
+use ferrofin_db::test_support::test_db;
+
+fn job(output_id: &str) -> TranscodeJob {
+    TranscodeJob {
+        output_id: output_id.to_owned(),
+        play_session_id: Some("session-1".to_owned()),
+        device_id: Some("device-1".to_owned()),
+        user_id: Some("user-1".to_owned()),
+        staging_dir: format!("/transcodes/{output_id}"),
+        playlist_path: format!("/transcodes/{output_id}.m3u8"),
+        args_hash: Some("args-hash".to_owned()),
+        ..TranscodeJob::default()
+    }
+}
+
+#[tokio::test]
+async fn transcode_jobs_are_exclusive_fenced_and_resumable() {
+    let db = test_db().await;
+    let mut conn = db.writer().acquire().await.expect("acquire");
+
+    let first = cluster_transcodes::acquire(&mut conn, &job("out-1"), "pod-a", 60_000)
+        .await
+        .expect("acquire")
+        .expect("free row");
+    assert_eq!(first, 1);
+    let row = cluster_transcodes::by_id(&mut conn, "out-1")
+        .await
+        .expect("read")
+        .expect("row");
+    assert_eq!(row.state, "starting");
+    assert_eq!(row.completed_segment, -1);
+    assert_eq!(row.owner_instance_id.as_deref(), Some("pod-a"));
+
+    assert!(
+        cluster_transcodes::acquire(&mut conn, &job("out-1"), "pod-b", 60_000)
+            .await
+            .expect("acquire")
+            .is_none(),
+        "a live owner's job is exclusive"
+    );
+    assert!(
+        cluster_transcodes::renew(&mut conn, "out-1", "pod-a", first, 60_000)
+            .await
+            .expect("renew")
+    );
+    assert!(
+        !cluster_transcodes::renew(&mut conn, "out-1", "pod-b", first, 60_000)
+            .await
+            .expect("renew"),
+        "another pod cannot renew"
+    );
+    assert!(
+        cluster_transcodes::publish_segment(&mut conn, "out-1", "pod-a", first, 4, 60_000)
+            .await
+            .expect("publish")
+    );
+    assert!(
+        !cluster_transcodes::publish_segment(&mut conn, "out-1", "pod-a", first + 1, 5, 60_000)
+            .await
+            .expect("stale publish"),
+        "a stale fence publishes nothing"
+    );
+    assert!(
+        cluster_transcodes::handoff(&mut conn, "out-1", "pod-a", first, 4, 60_000)
+            .await
+            .expect("handoff")
+    );
+    assert!(
+        cluster_transcodes::release(&mut conn, "out-1", "pod-a", first)
+            .await
+            .expect("release")
+    );
+
+    let second = cluster_transcodes::acquire(&mut conn, &job("out-1"), "pod-b", 60_000)
+        .await
+        .expect("acquire")
+        .expect("a released handoff is acquirable");
+    assert_eq!(second, 2, "the fence grows on each acquire");
+    let resumed = cluster_transcodes::by_id(&mut conn, "out-1")
+        .await
+        .expect("read")
+        .expect("row");
+    assert_eq!(resumed.state, "starting");
+    assert_eq!(
+        resumed.completed_segment, 4,
+        "the successor resumes at the cursor"
+    );
+    assert_eq!(resumed.owner_instance_id.as_deref(), Some("pod-b"));
+
+    assert!(
+        !cluster_transcodes::publish_segment(&mut conn, "out-1", "pod-a", first, 5, 60_000)
+            .await
+            .expect("zombie publish"),
+        "the old owner cannot publish after takeover"
+    );
+    assert!(
+        cluster_transcodes::finish(&mut conn, "out-1", "pod-b", second, "finished", None)
+            .await
+            .expect("finish")
+    );
+    assert!(
+        cluster_transcodes::release(&mut conn, "out-1", "pod-b", second)
+            .await
+            .expect("release")
+    );
+    let done = cluster_transcodes::by_id(&mut conn, "out-1")
+        .await
+        .expect("read")
+        .expect("row");
+    assert_eq!(done.state, "finished");
+    assert_eq!(done.owner_instance_id, None);
+}
+
+#[tokio::test]
+async fn expired_transcode_jobs_are_reaped_and_reacquirable() {
+    let db = test_db().await;
+    let mut conn = db.writer().acquire().await.expect("acquire");
+    let token = cluster_transcodes::acquire(&mut conn, &job("out-2"), "pod-a", 60_000)
+        .await
+        .expect("acquire")
+        .expect("row");
+    sql::query(
+        r#"UPDATE "FerrofinTranscodeJobs" SET "LeaseExpiresAtMs" = 0 WHERE "OutputId" = 'out-2'"#,
+    )
+    .execute(&mut conn)
+    .await
+    .expect("expire");
+    assert!(
+        !cluster_transcodes::renew(&mut conn, "out-2", "pod-a", token, 60_000)
+            .await
+            .expect("renew"),
+        "an expired lease cannot renew"
+    );
+    assert_eq!(
+        cluster_transcodes::reap_expired(&mut conn)
+            .await
+            .expect("reap"),
+        1
+    );
+    let reaped = cluster_transcodes::by_id(&mut conn, "out-2")
+        .await
+        .expect("read")
+        .expect("row");
+    assert_eq!(reaped.state, "failed");
+    assert_eq!(reaped.owner_instance_id, None);
+    let second = cluster_transcodes::acquire(&mut conn, &job("out-2"), "pod-b", 60_000)
+        .await
+        .expect("acquire")
+        .expect("a reaped row is acquirable");
+    assert!(second > token);
+}
+
+#[tokio::test]
+async fn schema_compatibility_level_is_seeded_and_parsed() {
+    let db = test_db().await;
+    let mut conn = db.pool().acquire().await.expect("acquire");
+    let level = schema_compat::level(&mut conn).await.expect("level");
+    drop(conn);
+    assert_eq!(level, 1);
+    assert!(schema_compat::is_compatible(level));
+    assert_eq!(schema_compat::level_of(&db).await.expect("level of"), 1);
+    assert!(!schema_compat::is_compatible(
+        schema_compat::MAX_SCHEMA_COMPAT + 1
+    ));
+    assert!(!schema_compat::is_compatible(
+        schema_compat::MIN_SCHEMA_COMPAT - 1
+    ));
+    assert_eq!(schema_compat::parse_level(None), 0);
+    assert_eq!(schema_compat::parse_level(Some("not-a-number")), 0);
+    db.meta_set(schema_compat::SCHEMA_COMPAT_KEY, "2")
+        .await
+        .expect("set");
+    assert_eq!(schema_compat::level_of(&db).await.expect("level of"), 2);
+}

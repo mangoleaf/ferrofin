@@ -686,6 +686,17 @@ INSERT INTO "FerrofinSyncPlayMembers" ("GroupId", "SessionId", "UserId", "UserNa
 DELETE FROM "FerrofinSyncPlayMembers" WHERE "SessionId" NOT IN ( SELECT "Id" FROM "FerrofinSessions" WHERE "ExpiresAtMs" > (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint)
 DELETE FROM "FerrofinSyncPlayGroups" WHERE "Id" NOT IN (SELECT "GroupId" FROM "FerrofinSyncPlayMembers")
 
+# crates/ferrofin-db/src/cluster_transcodes.rs
+INSERT INTO "FerrofinTranscodeJobs" ("OutputId", "PlaySessionId", "DeviceId", "UserId", "OwnerInstanceId", "FencingToken", "State", "LeaseExpiresAtMs", "HeartbeatAtMs", "StartedAtMs", "LastSegmentAtMs", "CompletedSegment", "StagingDir", "PlaylistPath", "ArgsHash", "SupersededBy", "Error") VALUES ($1, $2, $3, $4, $5, 1, 'starting', (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint + $6, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint, (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint, NULL, -1, $7, $8, $9, NULL, NULL) ON CONFLICT ("OutputId") DO UPDATE SET "PlaySessionId" = excluded."PlaySessionId", "DeviceId" = excluded."DeviceId", "UserId" = excluded."UserId", "OwnerInstanceId" = excluded."OwnerInstanceId", "FencingToken" = "FerrofinTranscodeJobs"."FencingToken" + 1, "State" = excluded."State", "LeaseExpiresAtMs" = excluded."LeaseExpiresAtMs", "HeartbeatAtMs" = excluded."HeartbeatAtMs", "StagingDir" = excluded."StagingDir", "PlaylistPath" = excluded."PlaylistPath", "ArgsHash" = excluded."ArgsHash", "SupersededBy" = NULL, "Error" = NULL WHERE "FerrofinTranscodeJobs"."OwnerInstanceId" IS NULL OR "FerrofinTranscodeJobs"."LeaseExpiresAtMs" <= (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint RETURNING "FencingToken"
+UPDATE "FerrofinTranscodeJobs" SET "HeartbeatAtMs" = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint, "LeaseExpiresAtMs" = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint + $1 WHERE "OutputId" = $2 AND "OwnerInstanceId" = $3 AND "FencingToken" = $4 AND "State" IN ('starting', 'running') AND "LeaseExpiresAtMs" > (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint
+UPDATE "FerrofinTranscodeJobs" SET "State" = 'running', "HeartbeatAtMs" = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint, "LeaseExpiresAtMs" = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint + $1, "CompletedSegment" = $2, "LastSegmentAtMs" = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint WHERE "OutputId" = $3 AND "OwnerInstanceId" = $4 AND "FencingToken" = $5 AND "LeaseExpiresAtMs" > (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint
+UPDATE "FerrofinTranscodeJobs" SET "State" = 'handoff', "CompletedSegment" = $1, "HeartbeatAtMs" = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint, "LeaseExpiresAtMs" = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint + $2 WHERE "OutputId" = $3 AND "OwnerInstanceId" = $4 AND "FencingToken" = $5 AND "LeaseExpiresAtMs" > (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint
+UPDATE "FerrofinTranscodeJobs" SET "State" = $1, "Error" = $2, "HeartbeatAtMs" = (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint WHERE "OutputId" = $3 AND "OwnerInstanceId" = $4 AND "FencingToken" = $5 AND "LeaseExpiresAtMs" > (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint
+UPDATE "FerrofinTranscodeJobs" SET "OwnerInstanceId" = NULL, "LeaseExpiresAtMs" = 0 WHERE "OutputId" = $1 AND "OwnerInstanceId" = $2 AND "FencingToken" = $3
+SELECT "OutputId", "PlaySessionId", "DeviceId", "UserId", "OwnerInstanceId", "FencingToken", "State", "LeaseExpiresAtMs", "HeartbeatAtMs", "StartedAtMs", "LastSegmentAtMs", "CompletedSegment", "StagingDir", "PlaylistPath", "ArgsHash", "SupersededBy", "Error" FROM "FerrofinTranscodeJobs" WHERE "OutputId" = $1
+SELECT "OutputId", "PlaySessionId", "DeviceId", "UserId", "OwnerInstanceId", "FencingToken", "State", "LeaseExpiresAtMs", "HeartbeatAtMs", "StartedAtMs", "LastSegmentAtMs", "CompletedSegment", "StagingDir", "PlaylistPath", "ArgsHash", "SupersededBy", "Error" FROM "FerrofinTranscodeJobs" WHERE "OwnerInstanceId" = $1 ORDER BY "OutputId" NULLS FIRST
+UPDATE "FerrofinTranscodeJobs" SET "State" = 'failed', "Error" = 'lease expired', "OwnerInstanceId" = NULL WHERE "LeaseExpiresAtMs" <= (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint AND "State" IN ('starting', 'running')
+
 # crates/ferrofin-db/src/database.rs
 SELECT "Kind", "Value" FROM "Permissions" WHERE "UserId" = $1
 SELECT "Kind", "Value" FROM "Preferences" WHERE "UserId" = $1
@@ -707,6 +718,9 @@ SELECT 1
 
 # crates/ferrofin-db/src/presentation_key.rs
 UPDATE "BaseItems" SET "PresentationUniqueKey" = $1 WHERE "Id" = $2
+
+# crates/ferrofin-db/src/schema_compat.rs
+SELECT "Value" FROM "FerrofinMeta" WHERE "Key" = $1
 
 # crates/ferrofin-livetv/src/dvr_repository.rs
 INSERT INTO "FerrofinLiveTvTimers" ("Id","ChannelId","ProgramId","SeriesTimerId","Name","StartDate","EndDate","Status", "PrePaddingSeconds","PostPaddingSeconds","Data","IsManual") VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT("Id") DO UPDATE SET "ChannelId"=excluded."ChannelId","ProgramId"=excluded."ProgramId", "SeriesTimerId"=excluded."SeriesTimerId","Name"=excluded."Name", "StartDate"=excluded."StartDate","EndDate"=excluded."EndDate", "Status"=excluded."Status","Data"=excluded."Data", "IsManual"=CASE WHEN ("FerrofinLiveTvTimers"."IsManual") IS NULL OR (excluded."IsManual") IS NULL THEN NULL ELSE GREATEST("FerrofinLiveTvTimers"."IsManual", excluded."IsManual") END

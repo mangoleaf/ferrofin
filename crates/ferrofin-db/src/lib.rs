@@ -17,6 +17,7 @@ pub mod cluster_quick_connect;
 pub mod cluster_scan_requests;
 pub mod cluster_sessions;
 pub mod cluster_syncplay;
+pub mod cluster_transcodes;
 pub mod copy;
 pub mod database;
 pub mod dialect;
@@ -34,6 +35,7 @@ pub mod presentation_key;
 pub mod repair_markers;
 pub mod request_time;
 pub mod row_cache;
+pub mod schema_compat;
 pub mod sql;
 mod sqlite_casing;
 #[cfg(target_os = "linux")]

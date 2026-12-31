@@ -48,7 +48,7 @@ pub struct SeededRow {
 /// Every row the migrations insert. A database that holds these and no other row
 /// is empty: a server that starts on it has nothing to serve, and a copy or a
 /// restore may fill it.
-pub const SEEDED_ROWS: [SeededRow; 2] = [
+pub const SEEDED_ROWS: [SeededRow; 3] = [
     SeededRow {
         table: "BaseItems",
         key_column: "Id",
@@ -58,6 +58,11 @@ pub const SEEDED_ROWS: [SeededRow; 2] = [
         table: "FerrofinMeta",
         key_column: "Key",
         key: "item_id_derivation",
+    },
+    SeededRow {
+        table: "FerrofinMeta",
+        key_column: "Key",
+        key: "SchemaCompatLevel",
     },
 ];
 

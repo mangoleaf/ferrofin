@@ -78,6 +78,7 @@ ferrofin-naming = { path = "crates/ferrofin-naming" }
 ferrofin-networking = { path = "crates/ferrofin-networking" }
 ferrofin-health = { path = "crates/ferrofin-health" }
 ferrofin-db = { path = "crates/ferrofin-db" }
+ferrofin-cluster = { path = "crates/ferrofin-cluster" }
 ferrofin-traits = { path = "crates/ferrofin-traits" }
 ferrofin-mediaencoding = { path = "crates/ferrofin-mediaencoding" }
 ferrofin-hls = { path = "crates/ferrofin-hls" }
