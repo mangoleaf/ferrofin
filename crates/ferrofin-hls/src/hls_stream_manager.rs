@@ -528,6 +528,9 @@ where
         if ticks.is_none() && floor <= 0 {
             return (0, 0);
         }
+        let segment_ms = i64::from(plan.segment_length_ms.max(1_000));
+        let ticks_per_segment = segment_ms * 10_000;
+        let derived = |index: i32| i64::from(index) * ticks_per_segment;
         match self
             .generator
             .segment_lengths(&main_playlist_request(request, plan))
@@ -544,16 +547,26 @@ where
                     let start = usize::try_from(index)
                         .ok()
                         .and_then(|index| starts.get(index).copied())
-                        .unwrap_or(start);
+                        .unwrap_or_else(|| derived(index));
                     return (index, start);
                 }
                 (index, start)
             }
             Err(error) => {
-                // The init then starts at segment 0, as for a client not
-                // resuming; the playlist request reports the same error.
-                tracing::debug!(error = %error, "no playlist segments to resume in");
-                (0, 0)
+                // Live streams have an unknown (zero) runtime, so equal-length
+                // segments cannot be computed. Never fall back to segment 0
+                // when a takeover floor exists: derive the segment index and
+                // its seek time from the configured segment length.
+                tracing::debug!(error = %error, "no playlist segments to resume in; deriving from segment length");
+                let requested = ticks.map_or(0, |ticks| {
+                    i32::try_from(ticks / ticks_per_segment.max(1)).unwrap_or(0)
+                });
+                let index = requested.max(i32::try_from(floor.max(0)).unwrap_or(0));
+                if index == 0 && ticks.is_none() && floor <= 0 {
+                    (0, 0)
+                } else {
+                    (index, derived(index))
+                }
             }
         }
     }
@@ -1832,18 +1845,19 @@ where
                 let (plan, held, plan_segment) = if run_start > 0 {
                     let (start, ticks) =
                         self.resume_segment(request, &initial_plan, run_start).await;
-                    if start > 0 {
-                        let resume = HlsStreamRequest {
-                            current_runtime_ticks: ticks,
-                            ..request.clone()
-                        };
-                        let (plan, held) = self
-                            .plan_with_hold(&resume, false, Some(start), PlaylistKind::Event)
-                            .await?;
-                        (plan, held.or(initial_held), start)
+                    let start = if start > 0 {
+                        start
                     } else {
-                        (initial_plan, initial_held, 0)
-                    }
+                        i32::try_from(run_start).unwrap_or(0)
+                    };
+                    let resume = HlsStreamRequest {
+                        current_runtime_ticks: ticks,
+                        ..request.clone()
+                    };
+                    let (plan, held) = self
+                        .plan_with_hold(&resume, false, Some(start), PlaylistKind::Event)
+                        .await?;
+                    (plan, held.or(initial_held), start)
                 } else {
                     (initial_plan, initial_held, 0)
                 };
@@ -2850,6 +2864,8 @@ mod tests {
         remux: bool,
         /// Each plan's segment and the `runtimeTicks` its request carried.
         runtime_ticks: PlanTicks,
+        /// Overrides the plan's total runtime (None = 60 s; Some(0) = live).
+        run_time_ticks_override: Option<i64>,
         /// How often the manager asked for display names.
         labels: std::sync::atomic::AtomicUsize,
         /// The channel's tuner, when the item is a channel.
@@ -2956,6 +2972,7 @@ mod tests {
             let playlist = self
                 .dir
                 .join(format!("{}.{extension}", Self::stem(request)));
+            let run_time_ticks = self.run_time_ticks_override.unwrap_or(60 * 10_000_000);
             let state = EncodingJobInfo {
                 display: TranscodeDisplayNames::default(),
                 base_request: BaseEncodingJobOptions {
@@ -2981,7 +2998,7 @@ mod tests {
                 subtitle_delivery_method: ferrofin_model::dlna::SubtitleDeliveryMethod::Encode,
                 trimmed_subtitle_path: None,
                 transcode_reasons: ferrofin_model::session::TranscodeReasons::empty(),
-                run_time_ticks: Some(60 * 10_000_000),
+                run_time_ticks: Some(run_time_ticks),
                 transcoding_type: if kind == PlaylistKind::Progressive {
                     TranscodingJobType::Progressive
                 } else {
@@ -3016,7 +3033,7 @@ mod tests {
                 playlist_path: playlist,
                 arguments,
                 media_path: "/media/in.mkv".to_owned(),
-                run_time_ticks: 60 * 10_000_000,
+                run_time_ticks,
                 segment_length_ms: 6000,
                 is_remuxing_video: self.remux,
                 segment_container: self.segment_container.clone(),
@@ -3127,6 +3144,7 @@ mod tests {
             requests: requests.clone(),
             remux: keyframes.is_some(),
             runtime_ticks: Arc::clone(&runtime_ticks),
+            run_time_ticks_override: None,
             labels: std::sync::atomic::AtomicUsize::new(0),
             tuner: None,
             label_gate: tokio::sync::Mutex::new(()),
@@ -5702,6 +5720,7 @@ mod tests {
             requests: Arc::new(Mutex::new(Vec::new())),
             remux: false,
             runtime_ticks: Arc::new(Mutex::new(Vec::new())),
+            run_time_ticks_override: None,
             labels: std::sync::atomic::AtomicUsize::new(0),
             tuner: None,
             label_gate: tokio::sync::Mutex::new(()),
@@ -6097,6 +6116,7 @@ mod tests {
                 requests: Arc::new(Mutex::new(Vec::new())),
                 remux: false,
                 runtime_ticks: Arc::new(Mutex::new(Vec::new())),
+                run_time_ticks_override: None,
                 labels: std::sync::atomic::AtomicUsize::new(0),
                 tuner: None,
                 label_gate: tokio::sync::Mutex::new(()),
@@ -6244,6 +6264,7 @@ mod tests {
                 requests: Arc::clone(&plans),
                 remux: false,
                 runtime_ticks: Arc::new(Mutex::new(Vec::new())),
+                run_time_ticks_override: None,
                 labels: std::sync::atomic::AtomicUsize::new(0),
                 tuner: None,
                 label_gate: tokio::sync::Mutex::new(()),
@@ -6282,6 +6303,99 @@ mod tests {
         assert_eq!(generation.run_start_segment, 1);
         let text = std::fs::read_to_string(&generation.playlist_path).unwrap();
         assert!(text.contains("#EXTINF"), "{text}");
+    }
+
+    /// DT-06: live event-playlist takeover with unknown runtime (live stream
+    /// `run_time_ticks == 0`): resume_segment derives the floor index/time from
+    /// the configured segment length instead of falling back to 0, so the
+    /// takeover succeeds once and does not bump fence/attempt in a loop.
+    #[tokio::test]
+    async fn dt_06_live_event_takeover_with_unknown_runtime_does_not_loop() {
+        let db = ferrofin_db::test_support::test_db().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let owner_script = FakeScript {
+            segment_files: vec!["out0.ts".to_owned()],
+            extra_files: vec!["out.m3u8".to_owned()],
+            exits_immediately: false,
+            ..FakeScript::default()
+        };
+        let (owner, _) = manager_owned(tmp.path(), owner_script, "ts", &db, "pod-a").await;
+        owner.dynamic_segment(&req(), 0, false).await.unwrap();
+        std::fs::remove_file(tmp.path().join("out/gen-0000000001/out.m3u8")).unwrap();
+        let gen2 = tmp.path().join("out/gen-0000000002");
+        std::fs::create_dir_all(&gen2).unwrap();
+        std::fs::write(gen2.join("out1.ts"), b"seg1").unwrap();
+        std::fs::write(
+            gen2.join("out.m3u8"),
+            "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nhls/out/out1.ts\n\
+             #EXTINF:2.0,\nhls/out/out1.ts\n#EXTINF:2.0,\nhls/out/out1.ts\n",
+        )
+        .unwrap();
+        let mut conn = db.writer().acquire().await.unwrap();
+        ferrofin_db::cluster_transcodes::expire_lease(&mut conn, "out")
+            .await
+            .unwrap();
+        drop(conn);
+        let _ = manager_owned(tmp.path(), FakeScript::default(), "ts", &db, "pod-b").await;
+        let plans: PlanCalls = Arc::new(Mutex::new(Vec::new()));
+        let reader = HlsStreamManagerImpl::new(
+            FakePlanner {
+                dir: tmp.path().to_path_buf(),
+                segment_container: "ts".to_owned(),
+                requests: Arc::clone(&plans),
+                remux: false,
+                runtime_ticks: Arc::new(Mutex::new(Vec::new())),
+                run_time_ticks_override: Some(0),
+                labels: std::sync::atomic::AtomicUsize::new(0),
+                tuner: None,
+                label_gate: tokio::sync::Mutex::new(()),
+            },
+            FakeSegmentTranscoder::new(FakeScript::default()),
+            Arc::new(
+                TranscodeManagerImpl::new(NoopSessionReporter).with_transcode_ownership(Arc::new(
+                    ferrofin_mediaencoding::transcoding::ownership::TranscodeOwnership::new(
+                        db.clone(),
+                        "pod-b",
+                    ),
+                )),
+            ),
+            generator(),
+            Arc::new(FakePaths {
+                transcode: tmp.path().to_string_lossy().into_owned(),
+            }),
+            TEST_FFMPEG_PATH,
+        );
+        assert!(reader.live_playlist(&req()).await.is_ok());
+        let row = reader
+            .manager
+            .transcode_generation(&tmp.path().join("out.m3u8"))
+            .await
+            .expect("generation");
+        assert_eq!(row.fence, 2);
+        assert_eq!(row.run_start_segment, 1);
+        assert!(
+            plans
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, segment, kind)| *segment == Some(1) && *kind == PlaylistKind::Event),
+            "event plan at floor 1: {:?}",
+            plans.lock().unwrap()
+        );
+        // A second reload serves the published playlist without another claim.
+        let _ = reader.live_playlist(&req()).await;
+        let again = reader
+            .manager
+            .transcode_generation(&tmp.path().join("out.m3u8"))
+            .await
+            .expect("generation");
+        assert_eq!(again.fence, 2, "no fence bump loop");
+        let mut conn = db.writer().acquire().await.unwrap();
+        let db_row = ferrofin_db::cluster_transcodes::by_id(&mut conn, "out")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(db_row.attempt, 1, "no attempt bump loop");
     }
 
     /// DT-06: a handoff row with gen-1 RunStartSegment 0 and CompletedSegment
@@ -6343,6 +6457,7 @@ mod tests {
                 requests: Arc::clone(&plans),
                 remux: false,
                 runtime_ticks: Arc::new(Mutex::new(Vec::new())),
+                run_time_ticks_override: None,
                 labels: std::sync::atomic::AtomicUsize::new(0),
                 tuner: None,
                 label_gate: tokio::sync::Mutex::new(()),

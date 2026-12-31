@@ -168,6 +168,35 @@ macro_rules! columns {
     };
 }
 
+/// Takes the per-output database lock for the rest of the current transaction
+/// (PostgreSQL transaction advisory lock; SQLite's `BEGIN IMMEDIATE` writer
+/// transaction already serialises every writer). Acquire/claim and the sweep's
+/// check-and-rename transactions take it so a reap cannot race an acquisition.
+///
+/// # Errors
+/// A database error.
+pub async fn lock_output(conn: &mut Conn<'_>, output_id: &str) -> Result<()> {
+    if conn.backend() == crate::sql::Backend::Postgres {
+        sql::query("SELECT pg_advisory_xact_lock(?1)")
+            .bind(output_lock_key(output_id))
+            .execute(&mut *conn)
+            .await
+            .map_err(DbError::from)?;
+    }
+    Ok(())
+}
+
+/// A stable 64-bit key for one output's advisory lock, distinct from the
+/// database-wide writer lock and the bus publish lock by its FNV-1a seed.
+fn output_lock_key(output_id: &str) -> i64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ 0x4f55_5450_5554_4c4b;
+    for byte in output_id.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    i64::from_ne_bytes(hash.to_ne_bytes())
+}
+
 /// Claims `job.output_id` for `owner`, returning the new generation's fence
 /// and resume cursor, or `None` when another owner's unexpired lease holds it
 /// (or this owner already holds it).
@@ -235,14 +264,16 @@ pub async fn acquire(
                "Error"            = NULL,
                "Attempt"          = "FerrofinTranscodeJobs"."Attempt" + 1,
                "UpdatedAtMs"      = excluded."UpdatedAtMs"
-            WHERE ("FerrofinTranscodeJobs"."State" IN ('starting', 'running', 'handoff')
+            WHERE ("FerrofinTranscodeJobs"."State" IN ('starting', 'running')
                    AND ("FerrofinTranscodeJobs"."OwnerInstanceId" IS NULL
                         OR "FerrofinTranscodeJobs"."LeaseExpiresAtMs" <= "#,
         now_ms_sql!(),
         r#"))
+               OR "FerrofinTranscodeJobs"."State" = 'handoff'
                OR "FerrofinTranscodeJobs"."State" IN ('finished', 'failed')
            RETURNING "FencingToken", "RunStartSegment", "CompletedSegment""#
     );
+    lock_output(conn, &job.output_id).await?;
     sql::query_as::<AcquiredJobRow>(SQL)
         .bind(&job.output_id)
         .bind(job.hash_version)
@@ -794,9 +825,7 @@ pub async fn begin_reap(
 ) -> Result<bool> {
     const SQL: &str = concat!(
         r#"UPDATE "FerrofinTranscodeJobs"
-              SET "State" = 'reaping', "UpdatedAtMs" = "#,
-        now_ms_sql!(),
-        r#"
+              SET "State" = 'reaping'
             WHERE "OutputId" = ?1 AND "FencingToken" = ?2 AND "Attempt" = ?3
               AND "State" IN ('finished', 'failed')
               AND "OwnerInstanceId" IS NULL
@@ -851,14 +880,10 @@ pub async fn restore_reaped(
     attempt: i64,
     state: &str,
 ) -> Result<bool> {
-    const SQL: &str = concat!(
-        r#"UPDATE "FerrofinTranscodeJobs"
-              SET "State" = ?1, "UpdatedAtMs" = "#,
-        now_ms_sql!(),
-        r#"
+    const SQL: &str = r#"UPDATE "FerrofinTranscodeJobs"
+              SET "State" = ?1
             WHERE "OutputId" = ?2 AND "State" = 'reaping'
-              AND "FencingToken" = ?3 AND "Attempt" = ?4"#
-    );
+              AND "FencingToken" = ?3 AND "Attempt" = ?4"#;
     Ok(sql::query(SQL)
         .bind(state)
         .bind(output_id)

@@ -367,6 +367,35 @@ async fn dt_03_stale_owner_commit_is_rejected() {
     assert_eq!(row.segment_extension, ".ts");
 }
 
+/// A handoff row is acquirable immediately even while its old owner's short
+/// lease is still valid (`retry_decision` treats handoff as ResumeHandoff).
+#[tokio::test]
+async fn handoff_row_is_acquirable_before_release_with_valid_lease() {
+    let db = test_db().await;
+    let mut conn = db.writer().acquire().await.expect("acquire");
+    let first = cluster_transcodes::acquire(&mut conn, &job("handoff-live"), "pod-a", 60_000)
+        .await
+        .expect("acquire")
+        .expect("row");
+    assert!(
+        cluster_transcodes::handoff(&mut conn, "handoff-live", "pod-a", first.fence, 5, 60_000)
+            .await
+            .expect("handoff")
+    );
+    let second = cluster_transcodes::acquire(&mut conn, &job("handoff-live"), "pod-b", 60_000)
+        .await
+        .expect("acquire")
+        .expect("handoff is not live even with a valid lease");
+    assert_eq!(second.fence, first.fence + 1);
+    assert_eq!(second.run_start_segment, 6);
+    assert!(
+        !cluster_transcodes::release(&mut conn, "handoff-live", "pod-a", first.fence)
+            .await
+            .expect("stale release"),
+        "the old owner's release matches nothing after takeover"
+    );
+}
+
 #[tokio::test]
 async fn schema_compatibility_level_is_seeded_and_parsed() {
     let db = test_db().await;

@@ -332,6 +332,7 @@ async fn sweep_retention(
     ferrofin_core::ha_transcodes::SweepRetention {
         terminal_ms: ferrofin_core::ha_transcodes::GENERATION_RETENTION_MS.max(keep_ms),
         segment_ms: keep_ms,
+        deletion_enabled: options.enable_segment_deletion,
     }
 }
 

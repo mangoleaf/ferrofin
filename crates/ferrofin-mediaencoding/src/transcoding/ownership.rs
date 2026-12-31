@@ -208,6 +208,7 @@ impl TranscodeOwnership {
         placement: Option<(&TranscodeNeed<'_>, bool)>,
     ) -> Result<ClaimOutcome, DbError> {
         let mut transaction = self.db.writer().begin_write().await?;
+        cluster_transcodes::lock_output(&mut transaction, &job.output_id).await?;
         let existing = cluster_transcodes::by_id(&mut transaction, &job.output_id).await?;
         let now = cluster_transcodes::db_now_ms(&mut transaction).await?;
         if let Some(row) = &existing {
@@ -217,7 +218,7 @@ impl TranscodeOwnership {
         let live = existing.as_ref().is_some_and(|row| {
             row.owner_instance_id.is_some()
                 && row.lease_expires_at_ms > now
-                && !matches!(row.state.as_str(), "finished" | "failed")
+                && matches!(row.state.as_str(), "starting" | "running")
         });
         if live {
             let row = existing.expect("a live row exists");
@@ -254,6 +255,12 @@ impl TranscodeOwnership {
             cluster_transcodes::acquire(&mut transaction, job, &self.owner, self.ttl_ms).await?;
         let Some(acquired) = acquired else {
             let existing = cluster_transcodes::by_id(&mut transaction, &job.output_id).await?;
+            if existing.as_ref().is_some_and(|row| row.state == "reaping") {
+                transaction.rollback().await?;
+                return Err(DbError::TranscodeOwnership(
+                    "transcode output is being reaped; retry shortly".to_owned(),
+                ));
+            }
             transaction.commit().await?;
             let Some(row) = existing else {
                 return Err(DbError::TranscodeOwnership(
@@ -380,7 +387,7 @@ impl TranscodeOwnership {
         let now = cluster_transcodes::db_now_ms(&mut connection).await?;
         let live = row.owner_instance_id.is_some()
             && row.lease_expires_at_ms > now
-            && !matches!(row.state.as_str(), "finished" | "failed");
+            && matches!(row.state.as_str(), "starting" | "running");
         Ok(Some((TranscodeGeneration::from_row(&row), live)))
     }
 
@@ -868,6 +875,53 @@ mod tests {
         assert_eq!(row.fencing_token, owned.token());
         drop(conn);
         owned.finish_and_release("finished", None).await;
+    }
+
+    /// A `reaping` row is a typed refusal, never Attached, and a handoff row
+    /// with a valid short lease is acquired immediately at HandoffSegment + 1.
+    #[tokio::test]
+    async fn claim_refuses_reaping_and_acquires_handoff_before_release() {
+        let db = test_db().await;
+        let root = tempfile::tempdir().expect("share");
+        let request = job(root.path(), "out-handoff-claim", 1, "args");
+        let a = TranscodeOwnership::new(db.clone(), "pod-a");
+        let b = TranscodeOwnership::new(db.clone(), "pod-b");
+        let owned = match a.claim(&request).await.expect("claim") {
+            ClaimOutcome::Acquired(owned) => owned,
+            other => panic!("A owns: {other:?}"),
+        };
+        let mut conn = db.writer().acquire().await.expect("writer");
+        assert!(
+            cluster_transcodes::handoff(
+                &mut conn,
+                "out-handoff-claim",
+                "pod-a",
+                owned.token(),
+                5,
+                60_000
+            )
+            .await
+            .expect("handoff")
+        );
+        drop(conn);
+        let acquired = match b.claim(&request).await.expect("claim") {
+            ClaimOutcome::Acquired(owned) => owned,
+            other => panic!("handoff acquired immediately: {other:?}"),
+        };
+        assert_eq!(acquired.token(), owned.token() + 1);
+        assert_eq!(acquired.generation().run_start_segment, 6);
+        let token = acquired.token();
+        acquired.finish_and_release("finished", None).await;
+
+        let mut conn = db.writer().acquire().await.expect("writer");
+        assert!(
+            cluster_transcodes::begin_reap(&mut conn, "out-handoff-claim", token, 1)
+                .await
+                .expect("begin reap")
+        );
+        drop(conn);
+        let error = b.claim(&request).await.expect_err("reaping refuses attach");
+        assert!(matches!(error, ferrofin_db::DbError::TranscodeOwnership(_)));
     }
 
     #[test]
