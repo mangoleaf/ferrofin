@@ -940,7 +940,8 @@ fn a_descriptor_waiting_on_a_wasi_clock_cannot_hang_loading() {
 /// `run-task` ids: `hold` reads a state key (`get-state`, a file read with no
 /// bound of its own) and succeeds; `xsub` extracts a subtitle track
 /// (`extract-subtitle-track`, a bounded host wait) and answers with its
-/// error, if any.
+/// error, if any. The web path `/xsub` does the same and answers 403 for an
+/// error.
 fn host_caller_wat() -> String {
     let prelude = r#"
   (type $host-interface (instance
@@ -995,6 +996,15 @@ fn host_caller_wat() -> String {
         )
         .replace("(core module $m", imports)
         .replace(";; len-4 ids dispatch on the first byte", tasks)
+        .replace(
+            "(i32.store (i32.const 1088) (i32.const 200))",
+            "(i32.store (i32.const 1088) (i32.const 200))
+      (if (i32.eq (i32.load8_u (i32.add (local.get 2) (i32.const 1))) (i32.const 120))
+        (then
+          (call $extract (i32.const 2048) (i32.const 36) (i32.const 0) (i32.const 2176))
+          (if (i32.load8_u (i32.const 2176))
+            (then (i32.store (i32.const 1088) (i32.const 403))))))",
+        )
         .replace(
             "(core instance $i (instantiate $m))",
             "(core instance $i (instantiate $m (with \"mem\" (instance $mem)) (with \"host\" (instance $host-lowered))))",
@@ -1758,6 +1768,58 @@ async fn anonymous_requests_leave_web_slots_to_signed_in_users() {
         let reply = answer.expect(who).expect("known plugin");
         assert_eq!(reply.status, 200, "{who}");
     }
+}
+
+/// A web request reaches the library as whoever sent it, whatever ran before
+/// it: a call that answered, trapped or ran out of time leaves nothing of its
+/// caller behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_request_reaches_the_library_as_its_own_caller() {
+    use ferrofin_traits::plugins::{PluginRequestHandler as _, PluginWebRequest};
+    let dir = tempfile::tempdir().unwrap();
+    write_fixture(dir.path(), "caller", &host_caller_wat());
+    let host = tokio::task::spawn_blocking({
+        let dir = dir.path().to_path_buf();
+        move || WasmPluginHost::load(&dir, &tight_settings())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    host.set_runtime_collaborators(common::armed(tokio::runtime::Handle::current()));
+    let dispatcher = ferrofin_wasm::WasmRequestDispatcher::new(
+        &host,
+        Arc::new(common::EnabledStub(b"{}".to_vec())),
+    );
+    let plugin = &host.plugins()[0];
+    let status = async |request: PluginWebRequest| {
+        let reply = dispatcher.handle(plugin.descriptor.id, request).await;
+        reply.map(|reply| reply.expect("known plugin").status).ok()
+    };
+    let administrator = |path| PluginWebRequest {
+        is_admin: true,
+        ..signed_in_get(path)
+    };
+    let user = |path| PluginWebRequest {
+        user_id: Some(uuid::Uuid::from_u128(1)),
+        ..signed_in_get(path)
+    };
+
+    for before in ["/xsub", "/boom", "/spin"] {
+        let answered = status(administrator(before)).await;
+        assert_eq!(answered, (before == "/xsub").then_some(200), "{before}");
+        assert_eq!(status(web_get("/xsub")).await, Some(403), "after {before}");
+        assert_eq!(status(user("/xsub")).await, Some(200), "after {before}");
+    }
+    plugin.run_task_for_test("xsub".to_owned()).await.unwrap();
+    assert_eq!(status(web_get("/xsub")).await, Some(403), "after a task");
+    // Signed in, but neither an administrator nor a user: nobody.
+    assert_eq!(status(signed_in_get("/xsub")).await, Some(403));
+    // What an anonymous caller claims counts for nothing.
+    let claims = PluginWebRequest {
+        is_authenticated: false,
+        ..administrator("/xsub")
+    };
+    assert_eq!(status(claims).await, Some(403));
 }
 
 /// Each item of the plugin's scan targets is offered once, undated ones too,
