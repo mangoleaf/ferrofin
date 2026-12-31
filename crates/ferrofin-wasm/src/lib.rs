@@ -1001,6 +1001,9 @@ fn provider_name_violation(name: &str) -> Option<String> {
     if let Some(why) = display_name_violation(name) {
         return Some(why);
     }
+    if name.contains(['<', '>', '"']) {
+        return Some("contains markup, which the image dialog would not escape".to_owned());
+    }
     if ferrofin_providers::library_options::fetcher_names::ALL
         .iter()
         .any(|r| r.eq_ignore_ascii_case(name))
@@ -1897,7 +1900,14 @@ fn offered_images(
             url: Some(url.into()),
             width: image.width.and_then(|width| i32::try_from(width).ok()),
             height: image.height.and_then(|height| i32::try_from(height).ok()),
-            language: image.language,
+            language: image.language.filter(|language| {
+                let code = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+                let is_code = language.chars().all(code);
+                if !is_code {
+                    dropped("language", "not a language code");
+                }
+                is_code
+            }),
             ..Default::default()
         });
     }
@@ -2081,21 +2091,6 @@ fn answered_image(
     Some(url)
 }
 
-/// `url` in a form that cannot leave the places jellyfin-web's Identify dialog
-/// puts it without escaping it: an HTML attribute, and a CSS `url('…')` within
-/// one. `Url` leaves quotes in a host and `'` in a path, and `&#39;` or
-/// `&apos;` would be one again: without `#` and `;` neither is.
-fn page_address(mut url: reqwest::Url) -> String {
-    url.set_fragment(None);
-    url.as_str()
-        .chars()
-        .map(|c| match c {
-            '"' | '\'' | '<' | '>' | ';' | '\\' => format!("%{:02X}", u32::from(c)),
-            _ => c.to_string(),
-        })
-        .collect()
-}
-
 /// The guest's search results as the Identify dialog lists them, without the
 /// values that cannot be used (see [`answered`]).
 fn search_results(
@@ -2122,7 +2117,7 @@ fn search_results(
             overview: result.overview,
             premiere_date: answered_day("premiere-date", result.premiere_date, &dropped),
             image_url: answered_image("image-url", result.image_url, &may_name_host, &dropped)
-                .map(page_address),
+                .and_then(|url| ferrofin_util::source_url::page_address(url.as_str())),
             provider_ids: Some(
                 result
                     .provider_ids
@@ -2287,6 +2282,10 @@ impl ferrofin_traits::providers::DynamicMetadataProvider for WasmMetadataProvide
             |host| self.may_name_host(host),
             |field, why| self.drop_value(Some(&display(item.item_id)), field, why),
         ))
+    }
+
+    fn answer_limit(&self) -> std::time::Duration {
+        self.plugin.runtime.call_limit()
     }
 
     async fn download_image(&self, url: &str) -> Result<Option<Vec<u8>>, ServiceError> {
@@ -3318,8 +3317,12 @@ mod tests {
                 .unwrap()
                 .contains("exceeds")
         );
+        for markup in ["<b>Db", "Db\"", "Db>"] {
+            let why = provider_name_violation(markup).expect(markup);
+            assert!(why.contains("markup"), "{why}");
+        }
         // A distinct, right-sized name is accepted.
-        assert!(provider_name_violation("AcmeDb").is_none());
+        assert!(provider_name_violation("Bob's & Ann's Db").is_none());
         assert!(provider_name_violation(&"x".repeat(PROVIDER_NAME_MAX)).is_none());
     }
 
@@ -3636,6 +3639,29 @@ mod tests {
             languages,
             [Some("fr"), Some("FR"), Some("en"), None, Some("de")]
         );
+    }
+
+    /// jellyfin-web's image dialog puts an image's language into the page as
+    /// it is.
+    #[test]
+    fn an_offered_language_holds_no_markup() {
+        let offered = vec![crate::bindings::types::ImageCandidate {
+            kind: "Logo".to_owned(),
+            url: "https://a.example/logo.png".to_owned(),
+            width: None,
+            height: None,
+            language: Some("en\"><script>".to_owned()),
+        }];
+        let dropped = std::cell::RefCell::new(Vec::new());
+        let kept = offered_images(
+            offered,
+            &[ImageType::Logo],
+            "",
+            |_| true,
+            |field, _| dropped.borrow_mut().push(field),
+        );
+        assert_eq!(kept[0].language, None);
+        assert_eq!(dropped.into_inner(), ["language"]);
     }
 
     #[test]

@@ -4986,9 +4986,6 @@ macro_rules! remote_image_provider_divergences {
              listed and asked TheMovieDb first when no image order is saved; Jellyfin registers \
              plugin assemblies first, so with the Fanart plugin it lists Fanart first (seen on \
              12.4 with Fanart 15). Fix path: gl-2001.",
-            "A WASM plugin's remote-images candidates are neither listed nor asked (they serve \
-             the refresh's automatic pick only), where upstream lists and asks every installed \
-             plugin's IRemoteImageProvider. Fix path: gl-1992.",
             "A nil itemId is a 404; upstream's GetItemById(Guid.Empty) throws, a 400. Fix path: \
              gl-1695.",
             $($own),*
@@ -5002,6 +4999,10 @@ const REMOTE_IMAGE_PROVIDERS_DIVERGENCES: &[&str] = remote_image_provider_diverg
 /// What `GET /Items/{itemId}/RemoteImages` does unlike upstream: which
 /// providers are offered, then the providers' candidates.
 const REMOTE_IMAGES_DIVERGENCES: &[&str] = remote_image_provider_divergences!(
+    "A WASM plugin is asked for its images only when an administrator lists them: it answers \
+     for no user, so what it says is not held to what the caller may see. Everyone sees its \
+     name among the providers. Upstream asks every installed plugin for any signed-in user. A \
+     plugin with no answer within its call limit lists nothing that time; upstream waits.",
     "TheMovieDb's image providers read a Tmdb id with a sign or surrounding whitespace, one of \
      0 or less and one past the 32-bit range as an id; v12.4's TryParseTmdbId takes digits \
      only, within an int and above 0. Anything else is no id there, so a movie goes on to its \
@@ -10620,7 +10621,8 @@ pub const VERIFIED: &[Verified] = &[
                ordered_image_sources, GetRemoteImageProviders through \
                GetImageProvidersInternal: image_sources_for's Supports per kind in \
                registration order (a season's fanart.tv and TheMovieDb tie excepted, see the \
-               divergences), then the library's TypeOptions ImageFetcherOrder, else the \
+               divergences), an enabled WASM plugin that supplies images of the kind among \
+               them, Order 50, then the library's TypeOptions ImageFetcherOrder, else the \
                server's, matched exactly, \
                then library_options.rs default_image_order's IHasOrder, a stable sort; \
                providerName matched OrdinalIgnoreCase; type matched against \
@@ -10631,7 +10633,9 @@ pub const VERIFIED: &[Verified] = &[
                its language filter unless includeAllLanguages (no language, the preferred \
                one, or en, when the preferred language is not blank) and ferrofin-model \
                extensions.rs order_by_language_descending, OrderByLanguageDescending) → \
-               images_from, each provider's GetImages: tmdb_images through tmdb.rs \
+               listed_images, each provider's GetImages, a failed plugin logged and listing \
+               nothing, as upstream's GetImages does: a WASM plugin's remote-images, else \
+               images_from: tmdb_images through tmdb.rs \
                all_images, season_images, episode_images, collection_images and \
                person_images (TmdbMovieImageProvider, Order 0, a Tmdb id else an Imdb id \
                through /find; TmdbSeriesImageProvider, 2, a Tmdb id alone; \
@@ -10673,7 +10677,7 @@ pub const VERIFIED: &[Verified] = &[
                StudiosImageProvider through studios.rs, GetComparableName against the \
                repository's thumbs.txt, kept a day). Compared at the pinned v12.4 tag, and \
                live on 12.4 with Fanart 15.0.0.0 installed",
-        date: "2026-12-24",
+        date: "2026-12-31",
         divergences: REMOTE_IMAGES_DIVERGENCES,
         refs: &[],
     },
@@ -10688,9 +10692,9 @@ pub const VERIFIED: &[Verified] = &[
                (ProviderManager.GetRemoteImageProviderInfo: GetRemoteImageProviders(item, \
                true) in ordered_image_sources' order, each provider's Name and \
                GetSupportedImages, RemoteImageSource::supported_images, each list verbatim \
-               from the C# provider). Compared at the pinned v12.4 tag, and live on 12.4 \
+               from the C# provider, and a WASM plugin's declared types). Compared at the pinned v12.4 tag, and live on 12.4 \
                with Fanart 15.0.0.0 installed",
-        date: "2026-12-24",
+        date: "2026-12-31",
         divergences: REMOTE_IMAGE_PROVIDERS_DIVERGENCES,
         refs: &[],
     },

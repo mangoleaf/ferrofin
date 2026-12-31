@@ -797,7 +797,8 @@ provider name that collides with a built-in fetcher or another loaded plugin
 (case-insensitively) is refused at load — it would ride that fetcher's checkbox/order and be
 impossible to toggle apart. "Screen Grabber", the built-in frame grab, is one of those
 names; it is also on Jellyfin's new-library image allowlist, so a plugin by that name would
-start ticked where every other plugin starts unticked.
+start ticked where every other plugin starts unticked. A name with `<`, `>` or `"` in it is refused
+too: the web client's image dialog puts it into the page as it is.
 
 The rank changes what a plugin's answer can do to the data, not what the plugin can do:
 the sandbox is the same (no filesystem, network only through `http-fetch` and the
@@ -866,6 +867,16 @@ plugin offers image addresses, never bytes; the server picks and downloads them.
   DNS. When an address gives no image (a 404 or a 403, a redirect, a file that is not a recognizable
   image, one over the cap) the next is tried; when the server fails (a timeout, any other error) the
   type is left for the next refresh.
+- **An administrator can also pick one by hand.** An item's image dialog names the plugin among the
+  sources, whether or not the library ticks it, and lists its images at its place in the library's
+  image fetcher order. Unless all languages are asked for, an image shows only when its language is
+  exactly the item's preferred one, is `en`, or is not given. It is asked again each time the dialog
+  loads, but only for an administrator: it answers for no user, so what it says is not held to what
+  somebody else may see. A plugin that fails, or gives no answer in `FERROFIN_WASM_CALL_TIMEOUT_SECS`
+  (a busy one, say), lists nothing that time.
+- The picked image is downloaded as any other provider's, under the server's own limits. One at a
+  private address is refused unless [`image_private_http_allow`](CONFIG.md#remote-images) lists it,
+  whatever the plugin itself may contact.
 
 > **Upgrade note (0.5):** per-library fetcher enforcement is new, and this release also
 > advertises five fetcher names that older Ferrofin builds did not (TheTVDB, FanArt,
@@ -945,7 +956,8 @@ within that it reads the library without a group: for an administrator, all of i
   decoded, for any item: its audio, still frames and subtitle text; `item-image` its pictures, a
   photo in a photo library among them. A named provider is also told, without a group, of the items it
   is asked about: in a refresh, and in every administrator's [Identify](#identify) search of its kinds,
-  picked or not, with the title, year and external ids in it (the dialog starts from the item's own).
+  picked or not, with the title, year and external ids in it (the dialog starts from the item's own),
+  and whenever an administrator opens the [image dialog](#plugin-artwork) of an item of its kinds.
 - **Who watches what** (`now-playing`, `users`; from the library: `library-background`).
   `PlaybackStart`, `PlaybackProgress` and `PlaybackStopped` name the
   user, the device, the client, the item and the position. `SessionStarted`, `SessionEnded`
@@ -969,9 +981,10 @@ within that it reads the library without a group: for an administrator, all of i
   (`own-lists`).
 - **Ways to pass it on.** These need no group. `http-fetch` sends a request on the plugin's behalf (destination
   logged, body bounded), and the server fetches the cast photos and the artwork a plugin names, by
-  addresses the plugin chose. The poster of an [Identify](#identify) result is loaded by your browser, from a host
-  the plugin may contact: that host sees your address. The server rewrites the poster's address so
-  that it cannot put anything else into the page. And the plugin answers its own URLs, `/Plugins/{id}/web/…`, which need
+  addresses the plugin chose. The poster of an [Identify](#identify) result and the images it lists in the
+  [image dialog](#plugin-artwork) are loaded by your browser, from a host the plugin may contact: that
+  host sees your address. The server rewrites their addresses so that they cannot put anything else
+  into the page. And the plugin answers its own URLs, `/Plugins/{id}/web/…`, which need
   no sign-in unless the plugin asks for one (`web-access`): it can hand anything above to whoever
   asks there.
 

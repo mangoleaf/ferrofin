@@ -54,6 +54,22 @@ pub fn redact_url(source: &str) -> String {
     }
 }
 
+/// The URL `source` in a form that cannot leave the places jellyfin-web's
+/// Identify and image dialogs put it without escaping it: an HTML attribute,
+/// and a CSS `url('…')` within one. `Url` leaves quotes in a host and `'` in a
+/// path, and `&#39;` or `&apos;` would be one again: without `#` and `;`
+/// neither is. `None` when it is no URL.
+#[must_use]
+pub fn page_address(source: &str) -> Option<String> {
+    let mut url = Url::parse(source).ok()?;
+    url.set_fragment(None);
+    let escaped = url.as_str().chars().map(|c| match c {
+        '"' | '\'' | '<' | '>' | ';' | '\\' => format!("%{:02X}", u32::from(c)),
+        _ => c.to_string(),
+    });
+    Some(escaped.collect())
+}
+
 /// Whether `value`, as a whole, is a URL naming something remote: it starts
 /// with `<scheme>://`, a `file` URL aside, or with `http:` or `https:`, which
 /// ffmpeg and [`redact_url`] both read without the slashes.
@@ -150,7 +166,7 @@ mod tests {
 
     use rstest::rstest;
 
-    use super::{is_http, is_remote_url, redact_url, redact_urls_in};
+    use super::{is_http, is_remote_url, page_address, redact_url, redact_urls_in};
 
     /// `StartsWith("http", StringComparison.OrdinalIgnoreCase)`: the scheme in
     /// any case is remote; a path, `file://` and anything shorter are not.
@@ -167,6 +183,20 @@ mod tests {
     #[case("htté://x", false)]
     fn a_source_is_remote_when_it_starts_with_http(#[case] url: &str, #[case] remote: bool) {
         assert_eq!(is_http(url), remote, "{url}");
+    }
+
+    #[rstest]
+    #[case(
+        "https://a.example/b.png?w=1&h=2",
+        Some("https://a.example/b.png?w=1&h=2")
+    )]
+    #[case(
+        "https://a.example/it's;\"><img src=x>#&#39;",
+        Some("https://a.example/it%27s%3B%22%3E%3Cimg%20src=x%3E")
+    )]
+    #[case("not an address", None)]
+    fn an_address_in_a_page_holds_no_markup(#[case] source: &str, #[case] page: Option<&str>) {
+        assert_eq!(page_address(source).as_deref(), page);
     }
 
     /// A URL keeps its scheme, host and port and nothing else, wherever the

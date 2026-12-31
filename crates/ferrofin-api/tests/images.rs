@@ -739,9 +739,11 @@ impl ProviderManager for StubProviders {
     async fn get_available_remote_images(
         &self,
         _item_id: Uuid,
-        _query: &RemoteImageQuery,
+        query: &RemoteImageQuery,
     ) -> Result<Vec<RemoteImageInfo>, ServiceError> {
         Ok(vec![RemoteImageInfo {
+            // Who asks: 1 for an administrator.
+            vote_count: Some(i32::from(query.by_administrator)),
             provider_name: Some("TheMovieDb".to_owned()),
             url: Some("https://img.example/1.jpg".to_owned()),
             type_: ImageType::Primary,
@@ -1809,6 +1811,21 @@ async fn remote_images_returns_result() {
     assert_eq!(value["TotalRecordCount"], 1);
     assert_eq!(value["Images"][0]["ProviderName"], "TheMovieDb");
     assert_eq!(value["Providers"][0], "TheMovieDb");
+}
+
+/// The listing tells the manager whether an administrator asks: plugins answer
+/// nobody else.
+#[tokio::test]
+async fn remote_images_say_whether_an_administrator_asks() {
+    for (stubs, administrator) in [
+        (stubs(String::new(), String::new()), 0),
+        (elevated_stubs(String::new(), String::new()), 1),
+    ] {
+        let uri = format!("/Items/{ITEM_ID}/RemoteImages");
+        let (_, body) = send(&stubs, "GET", &uri, None).await;
+        let value: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(value["Images"][0]["VoteCount"], administrator);
+    }
 }
 
 #[tokio::test]
