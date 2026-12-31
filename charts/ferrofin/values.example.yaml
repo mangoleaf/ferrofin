@@ -324,9 +324,10 @@ ferrofin:
     # FERROFIN_WASM_IMAGE_TIMEOUT_SECS: "30"    # bound on one plugin-artwork GET
     # FERROFIN_WASM_WRITE_CONTENT_MB: "2"       # cap on one lyric/subtitle write
     # FERROFIN_WASM_SUBTITLE_EXTRACT_MB: "10"   # cap on one extracted subtitle track
-    # Let SPECIFIC trusted plugins http-fetch private/LAN destinations
-    # (default: denied for all; public internet is always allowed):
-    # FERROFIN_WASM_PRIVATE_HTTP_ALLOW: "<plugin-uuid>,<plugin-uuid>"
+    # Let a plugin http-fetch a private/LAN destination (default: denied for
+    # all, so a plugin reaches only the public hosts it declares). An id alone
+    # allows it every private and public destination:
+    # FERROFIN_WASM_PRIVATE_HTTP_ALLOW: "<plugin-uuid>=192.168.1.20,<plugin-uuid>=nas.lan"
 
 # -----------------------------------------------------------------------------
 # Metrics — Ferrofin exposes a Prometheus /metrics endpoint (enable it above via

@@ -57,8 +57,9 @@ pub struct HostState {
     /// (a body that can't fit in guest memory is refused before the host
     /// buffers it).
     pub memory_limit_bytes: usize,
-    /// The shared blocking HTTP client behind `http-fetch` (per host, with
-    /// the call timeout baked in at construction).
+    /// The blocking HTTP clients behind `http-fetch`, with the call timeout
+    /// and the private destinations listed for this plugin baked in at
+    /// construction.
     pub http: std::sync::Arc<crate::capabilities::GuestHttp>,
     /// The per-call timeout (the shared clients' is not readable). A fetch
     /// gets the smaller of it and the time left in the call
@@ -78,8 +79,9 @@ pub struct HostState {
     /// known (during the identity calls at load) and in throwaway
     /// validation stores — state ops fail cleanly there.
     pub state_path: Option<std::path::PathBuf>,
-    /// Whether THIS plugin may reach private/loopback destinations
-    /// (`FERROFIN_WASM_PRIVATE_HTTP_ALLOW` names it or is `*`).
+    /// Whether THIS plugin may reach every private/loopback destination
+    /// (`FERROFIN_WASM_PRIVATE_HTTP_ALLOW` holds its id alone, or `*`). The
+    /// ones listed for it are in `http`.
     pub private_http_allowed: bool,
     /// The plugin's declared public-egress allowlist (deny-by-default).
     pub egress: std::sync::Arc<crate::capabilities::EgressPolicy>,

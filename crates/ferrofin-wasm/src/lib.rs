@@ -46,6 +46,7 @@ use uuid::Uuid;
 use wasmtime::component::{Component, HasSelf, Linker};
 use wasmtime::{Config as WasmConfig, Engine};
 
+use ferrofin_providers::destination::PrivateAllowList;
 use ferrofin_traits::error::ServiceError;
 use ferrofin_traits::events::{EventSubscriber, ITEMS_CHANGED, consumer_done};
 use ferrofin_traits::plugins::{
@@ -107,7 +108,8 @@ pub struct WasmSettings {
     /// Per-plugin event queue depth (`FERROFIN_WASM_EVENT_QUEUE_CAPACITY`,
     /// default 256 — inherits the approved bus-capacity setting). Web
     /// requests may hold at most half of it
-    /// ([`runtime::web_request_slots`]).
+    /// ([`runtime::web_request_slots`]), those without a sign-in half of that
+    /// ([`runtime::anonymous_request_slots`]).
     pub event_queue_capacity: u32,
     /// Per-plugin total KV-state cap in MiB
     /// (`FERROFIN_WASM_STATE_LIMIT_MB`, default 8 — settings/cursors fit
@@ -129,9 +131,11 @@ pub struct WasmSettings {
     /// (`FERROFIN_WASM_SUBTITLE_EXTRACT_MB`, default 10 — generous for SRT
     /// text).
     pub subtitle_extract_mb: u32,
-    /// Plugin ids allowed to reach private/loopback HTTP destinations
-    /// (`FERROFIN_WASM_PRIVATE_HTTP_ALLOW`: comma-separated plugin UUIDs, or
-    /// `*` for every plugin). Default empty: private destinations denied.
+    /// The private/loopback HTTP destinations plugins may reach
+    /// (`FERROFIN_WASM_PRIVATE_HTTP_ALLOW`, comma-separated): `<plugin
+    /// id>=<host, address or network>` for one destination of one plugin, a
+    /// plugin id alone for all of them, or `*` for all of them and every
+    /// plugin. Default empty: private destinations denied.
     /// KNOWN UX DEBT: UUIDs are hard to audit later — accepting plugin
     /// names here too is a planned improvement.
     pub private_http_allow: Vec<String>,
@@ -249,7 +253,8 @@ impl WasmSettings {
         self
     }
 
-    /// Whether the allowlist grants plugin `id` private-HTTP access.
+    /// Whether the allowlist lets plugin `id` reach every destination, private
+    /// or not: it holds the id alone, or `*`.
     #[must_use]
     pub fn allows_private_http(&self, id: Uuid) -> bool {
         self.private_http_allow.iter().any(|entry| {
@@ -257,6 +262,48 @@ impl WasmSettings {
             entry == "*" || Uuid::parse_str(entry).is_ok_and(|u| u == id)
         })
     }
+
+    /// The private destinations the allowlist names for plugin `id`.
+    #[must_use]
+    pub fn private_destinations(&self, id: Uuid) -> PrivateAllowList {
+        let named: Vec<&str> = self
+            .private_http_allow
+            .iter()
+            .filter_map(|entry| entry.split_once('='))
+            .filter(|(plugin, _)| Uuid::parse_str(plugin.trim()).is_ok_and(|u| u == id))
+            .map(|(_, destination)| destination)
+            .collect();
+        PrivateAllowList::parse(&named.join(",")).0
+    }
+}
+
+/// The entries of `raw` (`FERROFIN_WASM_PRIVATE_HTTP_ALLOW`) that allow
+/// nothing because they are malformed, each with the reason, for the
+/// configuration to warn about.
+#[must_use]
+pub fn refused_private_http_entries(raw: &str) -> Vec<(String, &'static str)> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty() && *entry != "*")
+        .filter_map(|entry| {
+            let (plugin, destination) = match entry.split_once('=') {
+                Some((plugin, destination)) => (plugin.trim(), Some(destination.trim())),
+                None => (entry, None),
+            };
+            let reason = if Uuid::parse_str(plugin).is_err() {
+                "does not start with a plugin id (write <plugin id>=<destination> for each \
+                 destination)"
+            } else {
+                match destination {
+                    None => return None,
+                    Some("") => "names no destination after the `=`",
+                    Some("*") => "names every destination; write the plugin id alone for that",
+                    Some(destination) => PrivateAllowList::parse(destination).1.pop()?.1,
+                }
+            };
+            Some((entry.to_owned(), reason))
+        })
+        .collect()
 }
 
 impl WasmSettings {
@@ -327,9 +374,12 @@ pub struct LoadedPlugin {
     /// The plugin's parsed declared-egress policy — the artwork-download
     /// path re-checks it host-side (the guest only names URLs).
     egress: Arc<capabilities::EgressPolicy>,
-    /// Whether the admin granted this plugin private-network HTTP (the
+    /// Whether the admin granted this plugin all of the private network (the
     /// grant supersedes declared egress, exactly as in `http-fetch`).
     private_http_allowed: bool,
+    /// The HTTP clients this plugin fetches with, for host-side downloads made
+    /// on its behalf (artwork) too.
+    http: Arc<capabilities::GuestHttp>,
     runtime: RuntimeHandle,
     /// Short-lived snapshot of the enabled flag and configuration for the
     /// event fan-out. Events fire often (`PlaybackProgress` per session per
@@ -404,11 +454,6 @@ pub struct WasmPluginHost {
     /// The resolved host settings — kept for host-side work done outside a
     /// guest store (the artwork download cap/timeout).
     settings: WasmSettings,
-    /// The shared guest HTTP clients, for host-side downloads made on a
-    /// plugin's behalf (artwork) as well as every `HostState`. `None` only
-    /// when no plugin file was found (and for [`WasmPluginHost::empty`]): there
-    /// is no plugin to download for.
-    http: Option<Arc<capabilities::GuestHttp>>,
 }
 
 impl WasmPluginHost {
@@ -480,7 +525,7 @@ impl WasmPluginHost {
         let (engine, linker) = build_runtime_parts(settings)?;
         // load() runs on a blocking thread (spawn_blocking at the composition
         // root), so eager client construction is safe here.
-        let http = build_guest_http_client(settings)?;
+        let http = build_guest_http_client(settings, PrivateAllowList::default())?;
         let collaborators: Arc<std::sync::OnceLock<capabilities::Collaborators>> =
             Arc::new(std::sync::OnceLock::new());
 
@@ -571,7 +616,6 @@ impl WasmPluginHost {
             unsupported,
             collaborators,
             settings: settings.clone(),
-            http: Some(http),
         })
     }
 
@@ -583,7 +627,6 @@ impl WasmPluginHost {
             unsupported: Vec::new(),
             collaborators: Arc::new(std::sync::OnceLock::new()),
             settings: WasmSettings::default(),
-            http: None,
         }
     }
 
@@ -600,16 +643,11 @@ impl WasmPluginHost {
     pub fn metadata_providers(
         &self,
     ) -> Vec<Arc<dyn ferrofin_traits::providers::DynamicMetadataProvider>> {
-        // Only the empty host has no clients, and it has no plugins either.
-        let Some(http) = &self.http else {
-            return Vec::new();
-        };
         self.plugins
             .iter()
             .map(|plugin| {
                 Arc::new(WasmMetadataProvider {
                     plugin: Arc::clone(plugin),
-                    http: Arc::clone(http),
                     collaborators: Arc::clone(&self.collaborators),
                     gate_cache: std::sync::Mutex::new(None),
                     image_download_cap: self.settings.image_download_mb as usize * 1024 * 1024,
@@ -1169,11 +1207,14 @@ fn load_one(
         not_supported: false,
     };
 
+    let http = http_client_for(settings, id, spec.http)?;
+
     // Re-tag the spec with the real identity + its private-HTTP grant, then
     // hand the warm instance to its runtime thread.
     let spec = InstanceSpec {
         plugin_name: wire.name,
         plugin_id: id.to_string(),
+        http: Arc::clone(&http),
         private_http_allowed: settings.allows_private_http(id),
         state_path: Some(state_path.clone()),
         egress: Arc::clone(&egress),
@@ -1184,6 +1225,7 @@ fn load_one(
     // the real network grant.
     store.data_mut().plugin_name.clone_from(&spec.plugin_name);
     store.data_mut().plugin_id.clone_from(&spec.plugin_id);
+    store.data_mut().http = Arc::clone(&http);
     store.data_mut().private_http_allowed = spec.private_http_allowed;
     store.data_mut().egress = Arc::clone(&egress);
     let private_http_allowed = spec.private_http_allowed;
@@ -1203,6 +1245,7 @@ fn load_one(
         state_path,
         egress,
         private_http_allowed,
+        http,
         runtime,
         event_cache: std::sync::Mutex::new(None),
     })
@@ -1293,16 +1336,33 @@ fn build_runtime_parts(
     Ok((engine, linker))
 }
 
-/// The shared guest HTTP clients ([`capabilities::GuestHttp`]): call-timeout
-/// bound, redirects off, private destinations vetted at connect time. MUST be
+/// The HTTP clients of plugin `id`: its own when the admin listed private
+/// destinations for it, else the `shared` ones. MUST run on a blocking thread
+/// ([`build_guest_http_client`]).
+fn http_client_for(
+    settings: &WasmSettings,
+    id: Uuid,
+    shared: Arc<capabilities::GuestHttp>,
+) -> Result<Arc<capabilities::GuestHttp>, wasmtime::Error> {
+    let private = settings.private_destinations(id);
+    if private.is_empty() {
+        return Ok(shared);
+    }
+    Ok(build_guest_http_client(settings, private)?)
+}
+
+/// The guest HTTP clients ([`capabilities::GuestHttp`]): call-timeout bound,
+/// redirects off, private destinations but `private` refused. MUST be
 /// built on a blocking thread — `reqwest::blocking::Client` construction (and
 /// drop) panics inside an async runtime context.
 fn build_guest_http_client(
     settings: &WasmSettings,
+    private: PrivateAllowList,
 ) -> Result<Arc<capabilities::GuestHttp>, ServiceError> {
-    capabilities::GuestHttp::new(std::time::Duration::from_secs(u64::from(
-        settings.call_timeout_secs,
-    )))
+    capabilities::GuestHttp::new(
+        std::time::Duration::from_secs(u64::from(settings.call_timeout_secs)),
+        private,
+    )
     .map(Arc::new)
     .map_err(|e| ServiceError::backend(format!("wasm http client init: {e}")))
 }
@@ -1533,7 +1593,7 @@ fn validate_on_this_thread(
     let http = if let Some(client) = http_cell.get() {
         Arc::clone(client)
     } else {
-        let client = build_guest_http_client(settings)?;
+        let client = build_guest_http_client(settings, PrivateAllowList::default())?;
         let _ = http_cell.set(Arc::clone(&client));
         client
     };
@@ -1606,8 +1666,6 @@ fn validate_on_this_thread(
 /// [`DynamicMetadataProvider`]: ferrofin_traits::providers::DynamicMetadataProvider
 struct WasmMetadataProvider {
     plugin: Arc<LoadedPlugin>,
-    /// The shared guest HTTP clients the artwork downloads go through.
-    http: Arc<capabilities::GuestHttp>,
     collaborators: Arc<std::sync::OnceLock<capabilities::Collaborators>>,
     /// Short-lived (enabled, config) snapshot so a 100k-item scan does one
     /// flag/config read per interval instead of two per item. The TTL only
@@ -1782,12 +1840,11 @@ impl ferrofin_traits::providers::DynamicMetadataProvider for WasmMetadataProvide
                 continue;
             };
             let plugin = Arc::clone(&self.plugin);
-            let http = Arc::clone(&self.http);
             let url = candidate.url.clone();
             let (cap, timeout) = (self.image_download_cap, self.image_download_timeout);
             let downloaded = tokio::task::spawn_blocking(move || {
                 capabilities::download_image(
-                    &http,
+                    &plugin.http,
                     &plugin.descriptor.name,
                     plugin.private_http_allowed,
                     &plugin.egress,

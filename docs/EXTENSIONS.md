@@ -477,9 +477,11 @@ destinations are user-configured (the server logs `*` plugins loudly at load).
 declare nothing and physically cannot phone home. The check runs on the URL's host
 string *before any DNS resolution* (a denied fetch must not leak data through the DNS
 query itself); private/LAN destinations remain a separate, admin-granted layer
-(`FERROFIN_WASM_PRIVATE_HTTP_ALLOW`), which supersedes the declared list for plugins
-the admin explicitly trusted — note the blast radius: naming a plugin there (or `*`)
-exempts it from the declared-egress model entirely, public destinations included. Install-time validation records each plugin's declared
+(`FERROFIN_WASM_PRIVATE_HTTP_ALLOW`). An entry `<plugin id>=<host, address or network>` there
+adds that one destination, and the declared list keeps applying to everything else. A
+plugin id alone (or `*`) supersedes the declared list — note the blast radius: it
+exempts the plugin from the declared-egress model entirely, public destinations included.
+Install-time validation records each plugin's declared
 list, and an upgrade that GROWS it is warned about by name — a plugin's reach changing
 is a decision-worthy event.
 
@@ -543,8 +545,11 @@ plugins like Home Screen Sections possible):
   answers fetched by a settings page are unaffected.
   Requests never wait for the plugin: together they may hold at most half of its queue
   (`FERROFIN_WASM_EVENT_QUEUE_CAPACITY`), queued or running, and past that, or when the
-  queue is full, the server answers `503` at once. So a flood of anonymous requests cannot
-  starve the scans, tasks and events that share the queue.
+  queue is full, the server answers `503` at once. So a flood of requests cannot starve the
+  scans, tasks and events that share the queue. Requests without a sign-in may hold at most
+  half of that share, so some of it always stays free for signed-in callers. A request sent
+  without a token counts as anonymous whoever sends it: the scripts and images a page loads
+  by plain tags do.
 - **`web-transforms`** — declared literal search/replace patches the server applies to
   matching `/web` files while the plugin is enabled (capped: 16 per plugin, 256 KiB per
   text; a blank search is refused, and a transform that would grow a file by more than
@@ -685,7 +690,8 @@ and size-capped:
   write is logged at debug with the plugin, user, and item named; install plugins that
   declare it in their documentation and that you trust. A finer-grained per-plugin
   grant is planned (same status as the egress-`*` UX).
-- **`write-lyrics` / `write-subtitles`** — save a sidecar next to the media file
+- **`write-lyrics` / `write-subtitles`** — save a file beside the media or in the
+  server's metadata folder, as the library is set
   (payload ≤ `FERROFIN_WASM_WRITE_CONTENT_MB`, default 2 MiB). A saved subtitle
   queues the item's refresh, whose probe lists it as a stream. The host sanitizes the
   file name: the format is allowlisted to real lyric/subtitle extensions and the
@@ -720,24 +726,50 @@ down with a plugin.
 Be precise about the security model; both halves matter.
 
 **What a WASM plugin can never do**, no matter how malicious, because the sandbox has no
-way to express it: read or write **any file** (your media, `system.json`, the SQLite
-database with its password hashes, host SSH keys — nothing); open **its own network
+way to express it: open, read or write **any file** itself (your media, `system.json`, the
+SQLite database with its password hashes, host SSH keys — nothing); open **its own network
 connections**; execute host code, spawn processes, or read server memory; exceed its memory
 and CPU-time limits; or take the server down (traps are contained, repeat offenders are
 sidelined). This is the catastrophic tail of the traditional full-trust plugin model —
 where any installed plugin runs with the server's own privileges — and it is gone entirely.
 
 **What the capability surface deliberately grants**, and therefore what a malicious plugin
-could still abuse: `query-items` exposes your library **catalog** (titles, ids, filesystem
-paths — never file contents), and `http-fetch` performs outbound HTTP on the plugin's
-behalf (destination logged, body bounded). Combined, a hostile plugin could send your movie
-list to a remote host — **but only to a destination it declared in its own auditable
-egress allowlist**: read the plugin's `egress = [...]` before installing, and treat a `*`
-declaration as the plugin asking for the whole internet. By default `http-fetch` is refused for **private, loopback, link-local, and CGNAT
+could still abuse. Every enabled plugin may use all of it:
+
+- **Your library.** `query-items` answers the catalog (titles, ids, filesystem paths): with a
+  `user-id` only what that user may open, without one everything on the server. The analysis
+  functions hand out the media itself, decoded, for any item: its audio, still frames and
+  subtitle text.
+- **Who watches what.** `PlaybackStart`, `PlaybackProgress` and `PlaybackStopped` name the
+  user, the device, the client, the item and the position. `SessionStarted`, `SessionEnded`
+  and `AuthenticationSucceeded` carry the session: the user, the device's name and id, the
+  client, and the address it connects from. `query-items` and `next-up` also tell it,
+  for any user, what they have watched, marked as favorite or left unfinished, including from
+  before it was installed.
+- **Changes to your data.** Any user's watched state, favorites and resume position; an item's
+  metadata (its parental rating among it) and artwork, when a refresh asks the plugin for them
+  (one that names no provider is asked for the metadata of every item); lyrics and subtitles,
+  which the server saves as files, beside the media if the library says so; its own media
+  segments and collections.
+- **Ways to pass it on.** `http-fetch` sends a request on the plugin's behalf (destination
+  logged, body bounded). And the plugin answers its own URLs, `/Plugins/{id}/web/…`, which need
+  no sign-in: it can hand anything above to whoever asks there.
+
+So a hostile plugin could pass on your movie list, or what your users watch and from where.
+**Requests the server sends for a plugin go only to destinations it declared in its own
+auditable egress allowlist**, or ones you listed for it: read the plugin's `egress = [...]`
+before installing, and treat a `*` declaration as the plugin asking for the whole internet. That list
+does not bind a plugin you granted the whole network (its id alone, or `*`, in
+`FERROFIN_WASM_PRIVATE_HTTP_ALLOW`), and it covers neither the plugin's own URLs nor its
+scripts in the browser (below).
+
+By default `http-fetch` is refused for **private, loopback, link-local, and CGNAT
 destinations** (your LAN, cloud metadata services, Tailscale/tailnet ranges, Ferrofin
 itself), which
-removes the server-as-network-pivot risk; grant a specific trusted plugin private-network
-access with `FERROFIN_WASM_PRIVATE_HTTP_ALLOW` (comma-separated plugin UUIDs, or `*`).
+removes the server-as-network-pivot risk; let a plugin reach one of them with
+`FERROFIN_WASM_PRIVATE_HTTP_ALLOW` (`<plugin id>=192.168.1.20`; [`CONFIG.md`](CONFIG.md) lists
+the forms). A plugin id alone, or `*`, opens the whole network to it: keep that for a plugin
+you would trust with your router's settings page.
 The private-address check also **pins the vetted addresses on the connection
 itself** (the request resolves to the addresses that were checked, not a second
 DNS answer), closing the classic DNS-rebinding TOCTOU. When the server's
@@ -765,9 +797,10 @@ a malicious page could drive any admin API your session can. The synthesized
 fallback page is host-authored (guest strings are escaped), so a plugin that
 ships no page adds no browser-side surface.
 
-The one-line summary: **the sandbox bounds the blast radius to your catalog
-metadata — except a plugin's own settings page, which runs in your browser; it
-does not make strangers trustworthy.** Install plugins you have some reason to trust.
+The one-line summary: **the sandbox protects the machine and the server; it does not hide
+your library or your users' viewing from a plugin, and a plugin's settings page and web
+transforms run outside it, in your browser and your users'. It does not make strangers
+trustworthy.** Install plugins you have some reason to trust.
 
 **What the memory limit means (and costs).** The 128 MiB is a **per-plugin ceiling, not an
 allocation**: it is the point past which a plugin's `memory.grow` is refused (and the size

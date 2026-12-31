@@ -1387,6 +1387,68 @@ fn settings_resolve_applies_defaults_and_ignores_zero() {
     );
 }
 
+/// `<plugin id>=<destination>` lists one private destination for one plugin,
+/// and grants nothing else to it or to any other.
+#[test]
+fn a_listed_destination_belongs_to_its_plugin() {
+    let one: uuid::Uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeffff".parse().unwrap();
+    let (two, three) = (uuid::Uuid::from_u128(2), uuid::Uuid::from_u128(3));
+    let (server, nas): (std::net::IpAddr, std::net::IpAddr) =
+        ("192.168.1.20".parse().unwrap(), "10.0.0.5".parse().unwrap());
+    let s = WasmSettings::resolve(
+        None,
+        None,
+        None,
+        Some(&format!(
+            "{one}=192.168.1.20, {} = nas.lan ,{two}=10.0.0.0/8,{three}",
+            one.simple()
+        )),
+    );
+    assert!(!s.allows_private_http(one) && !s.allows_private_http(two));
+    assert!(s.allows_private_http(three), "an id alone still allows all");
+
+    let listed = s.private_destinations(one);
+    assert!(listed.allows("anything", server) && listed.allows("nas.lan", nas));
+    assert!(
+        !listed.allows("router.lan", nas),
+        "listed for another plugin"
+    );
+    let listed = s.private_destinations(two);
+    assert!(listed.allows("x", nas) && !listed.allows("x", server));
+    assert!(s.private_destinations(three).is_empty());
+}
+
+/// A malformed entry allows nothing and is reported with the reason; the
+/// others apply.
+#[rstest::rstest]
+#[case::not_an_id("some-uuid", "plugin id")]
+#[case::every_plugin_for_one_destination("*=192.168.1.20", "plugin id")]
+#[case::no_plugin("=192.168.1.20", "plugin id")]
+#[case::a_destination_alone("192.168.1.20", "plugin id")]
+#[case::no_destination("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeffff=", "no destination")]
+#[case::a_port("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeffff=nas.lan:8080", "no port")]
+#[case::every_destination("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeffff=*", "id alone")]
+#[case::a_wildcard("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeffff=*.lan", "wildcard")]
+fn a_malformed_private_http_entry_is_reported_and_allows_nothing(
+    #[case] entry: &str,
+    #[case] reason: &str,
+) {
+    let id: uuid::Uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeffff".parse().unwrap();
+    let refused = ferrofin_wasm::refused_private_http_entries(entry);
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(refused[0].0, entry);
+    assert!(refused[0].1.contains(reason), "{}", refused[0].1);
+    let s = WasmSettings::resolve(None, None, None, Some(entry));
+    assert!(!s.allows_private_http(id) && s.private_destinations(id).is_empty());
+
+    let with_good_ones = format!("*, {id}, {entry}, {id}=nas.lan, {id}=10.0.0.0/8");
+    assert_eq!(
+        ferrofin_wasm::refused_private_http_entries(&with_good_ones),
+        refused,
+        "only the malformed entry is reported"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn handle_request_answers_traps_and_trips_the_breaker() {
     use ferrofin_wasm::bindings::types::PluginRequest;
@@ -1546,6 +1608,14 @@ fn web_get(path: &str) -> ferrofin_traits::plugins::PluginWebRequest {
     }
 }
 
+/// [`web_get`] by a signed-in user.
+fn signed_in_get(path: &str) -> ferrofin_traits::plugins::PluginWebRequest {
+    ferrofin_traits::plugins::PluginWebRequest {
+        is_authenticated: true,
+        ..web_get(path)
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_full_plugin_queue_turns_a_web_request_away_at_once() {
     use ferrofin_traits::plugins::PluginRequestHandler as _;
@@ -1594,7 +1664,7 @@ async fn web_requests_hold_at_most_half_the_plugin_queue() {
     let plugin_id = host.plugins()[0].descriptor.id;
     let send = |path: &'static str| {
         let dispatcher = Arc::clone(&dispatcher);
-        tokio::spawn(async move { dispatcher.handle(plugin_id, web_get(path)).await })
+        tokio::spawn(async move { dispatcher.handle(plugin_id, signed_in_get(path)).await })
     };
 
     // One web request spins on the runtime thread and a second queues
@@ -1606,9 +1676,12 @@ async fn web_requests_hold_at_most_half_the_plugin_queue() {
 
     // A third is turned away at once, though the queue still has room: that
     // room stays for scans, tasks and events.
-    let answer = tokio::time::timeout(AT_ONCE, dispatcher.handle(plugin_id, web_get("/ping")))
-        .await
-        .expect("the third web request was queued instead of turned away");
+    let answer = tokio::time::timeout(
+        AT_ONCE,
+        dispatcher.handle(plugin_id, signed_in_get("/ping")),
+    )
+    .await
+    .expect("the third web request was queued instead of turned away");
     assert!(
         matches!(answer, Err(ServiceError::Unavailable(_))),
         "{answer:?}"
@@ -1627,11 +1700,64 @@ async fn web_requests_hold_at_most_half_the_plugin_queue() {
         .expect("known plugin");
     assert_eq!(queued.status, 200);
     let reply = dispatcher
-        .handle(plugin_id, web_get("/ping"))
+        .handle(plugin_id, signed_in_get("/ping"))
         .await
         .expect("the web slots were released")
         .expect("known plugin");
     assert_eq!(reply.status, 200);
+}
+
+/// Anonymous requests may hold only half of the web slots (one of the two
+/// here), so however many come, a signed-in user's request is still taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn anonymous_requests_leave_web_slots_to_signed_in_users() {
+    use ferrofin_traits::plugins::PluginRequestHandler as _;
+    let dir = tempfile::tempdir().unwrap();
+    let (host, dispatcher) = backpressure_host(dir.path()).await;
+    let plugin_id = host.plugins()[0].descriptor.id;
+    let send = |request| {
+        let dispatcher = Arc::clone(&dispatcher);
+        tokio::spawn(async move { dispatcher.handle(plugin_id, request).await })
+    };
+
+    let spinning = send(web_get("/spin"));
+    tokio::time::sleep(SETTLE).await;
+    let answer = tokio::time::timeout(AT_ONCE, dispatcher.handle(plugin_id, web_get("/ping")))
+        .await
+        .expect("a second anonymous request was queued instead of turned away");
+    assert!(
+        matches!(answer, Err(ServiceError::Unavailable(_))),
+        "{answer:?}"
+    );
+    let signed_in = send(signed_in_get("/ping"));
+    tokio::time::sleep(SETTLE).await;
+    // An anonymous request counts among the web slots too: with it and the
+    // signed-in one, both are taken.
+    let third = tokio::time::timeout(
+        AT_ONCE,
+        dispatcher.handle(plugin_id, signed_in_get("/ping")),
+    )
+    .await
+    .expect("a request past the web slots was queued instead of turned away");
+    assert!(
+        matches!(third, Err(ServiceError::Unavailable(_))),
+        "{third:?}"
+    );
+
+    assert!(
+        spinning.await.unwrap().is_err(),
+        "the spin hits its deadline"
+    );
+    for (who, answer) in [
+        ("signed in", signed_in.await.unwrap()),
+        (
+            "anonymous, its slot back",
+            dispatcher.handle(plugin_id, web_get("/ping")).await,
+        ),
+    ] {
+        let reply = answer.expect(who).expect("known plugin");
+        assert_eq!(reply.status, 200, "{who}");
+    }
 }
 
 /// Each item of the plugin's scan targets is offered once, undated ones too,

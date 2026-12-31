@@ -347,23 +347,27 @@ two tiers, and no third:
   [Single Sign-On](docs/SINGLE_SIGN_ON.md) through OpenID Connect and the Ferrofin Settings page.
   They surface through the normal `/Plugins` API: dashboard entries, settings pages,
   enable/disable.
-- **Sandboxed WASM plugins** are how code this repository has never seen gets installed:
-  drop a `.wasm` component into `{data_dir}/plugins/` (or install from a configured plugin
+- **Sandboxed WASM plugins** are how code this repository has never seen gets installed: drop
+  a `.wasm` component into `{data_dir}/plugins/` (or install from a configured plugin
   repository over HTTPS, checksum-verified) and restart. A WASM plugin runs with **no
-  filesystem access, no network sockets, and no view of server memory**. Its whole world
-  is a short, reviewable list of capabilities Ferrofin explicitly exports: logging, its own
-  settings, host-mediated HTTP, read-only library queries, and writing its own media
-  segments. Memory and CPU time are capped per plugin; one that misbehaves is interrupted
-  and disabled while the server keeps serving. One artifact runs on every platform, and
-  plugins can be written in any language that targets the WASM component model.
+  filesystem access, no network sockets, and no view of server memory**. Its whole world is a
+  short, reviewable list of capabilities Ferrofin explicitly exports: logging, its own
+  settings, host-mediated HTTP, library queries, media analysis, the server's events, and
+  some changes: metadata and artwork, watched state, lyrics and subtitles, its own media
+  segments and collections. Memory and CPU time are capped per plugin; one that misbehaves is
+  interrupted and disabled while the server keeps serving. One artifact runs on every
+  platform, and plugins can be written in any language that targets the WASM component model.
 
-Be precise about what the sandbox does *not* remove: a plugin acting as a metadata source
-can read your library's catalogue (titles, ids, file paths) and can ask Ferrofin to make
-outbound HTTP requests on its behalf (destinations logged, bodies bounded, private and
-loopback addresses refused unless you allowlist the plugin). So an actively malicious
-plugin could still ship your movie list somewhere, and you should install plugins you have
-some reason to trust. What it removes is the catastrophic tail every full-trust plugin
-system carries: file access, raw sockets, and the run-anything blast radius.
+Be precise about what the sandbox does *not* remove: a plugin can read your library (titles,
+ids, file paths, and decoded audio, frames and subtitles) and learns who plays what, on which
+device and from which address. It can ask Ferrofin to make outbound HTTP requests
+(destinations logged, bodies bounded, only to the public hosts it declares unless you allow it
+more), it answers its own URLs on your server without a sign-in, and its settings page and
+the scripts it adds to the web client run in the browser, outside the sandbox. So an actively
+malicious plugin could still ship your movie list or your users' viewing history somewhere,
+and you should install plugins you have some reason to trust. What it removes is the
+catastrophic tail every full-trust plugin system carries: file access, raw sockets, and the
+run-anything blast radius.
 
 Rust has no stable ABI, so a .NET-style native loader was never on the table, but that is
 not why the design is this way. Ferrofin will not load untrusted native code into the

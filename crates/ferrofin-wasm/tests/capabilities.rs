@@ -26,7 +26,17 @@ fn far_deadline() -> std::time::Instant {
 }
 
 fn client() -> ferrofin_wasm::capabilities::GuestHttp {
-    ferrofin_wasm::capabilities::GuestHttp::new(std::time::Duration::from_secs(5)).unwrap()
+    client_reaching("")
+}
+
+/// The clients of a plugin the admin listed the private destinations `listed`
+/// for.
+fn client_reaching(listed: &str) -> ferrofin_wasm::capabilities::GuestHttp {
+    ferrofin_wasm::capabilities::GuestHttp::new(
+        std::time::Duration::from_secs(5),
+        ferrofin_providers::destination::PrivateAllowList::parse(listed).0,
+    )
+    .unwrap()
 }
 
 #[test]
@@ -336,6 +346,66 @@ fn http_fetch_denies_private_destinations_unless_allowlisted() {
     assert!(
         err.contains("private/loopback") && err.contains("FERROFIN_WASM_PRIVATE_HTTP_ALLOW"),
         "got: {err}"
+    );
+}
+
+/// `GET url` for a plugin that declares only `declared` and whose admin
+/// listed the private destinations `listed` for it.
+fn listed_fetch(listed: &str, declared: &str, url: String) -> Result<Vec<u8>, String> {
+    http_fetch(
+        &client_reaching(listed),
+        "some-plugin",
+        1024,
+        false,
+        &ferrofin_wasm::capabilities::EgressPolicy::parse(&[declared.to_owned()]),
+        std::time::Duration::from_secs(5),
+        &HttpRequest {
+            method: "GET".to_owned(),
+            url,
+            headers: Vec::new(),
+            body: None,
+        },
+    )
+    .map(|response| response.body)
+}
+
+/// A private destination the admin listed for a plugin is reached without the
+/// plugin declaring it, by address and by name.
+#[rstest::rstest]
+#[case::address("127.0.0.1", "127.0.0.1")]
+#[case::network("127.0.0.0/8", "127.0.0.1")]
+#[case::name("localhost", "localhost")]
+fn a_listed_private_destination_is_reached(#[case] listed: &str, #[case] host: &str) {
+    let (url, _server) = one_shot_http("200 OK", b"in");
+    let body = listed_fetch(listed, "", url.replace("127.0.0.1", host));
+    assert_eq!(body.as_deref(), Ok(b"in".as_slice()));
+}
+
+/// Listing one destination opens no other: not another private address, by
+/// literal or by name, and not a public host the plugin did not declare. The
+/// last is refused before any lookup, though the network listed would hold
+/// whatever address it has.
+#[rstest::rstest]
+#[case::another_address("192.168.1.20", "*", "127.0.0.1", "=127.0.0.1`")]
+#[case::a_name_at_another_address("192.168.1.20", "*", "localhost", "private/loopback")]
+#[case::an_address_spelled_as_ipv6("192.168.1.20", "*", "[::ffff:127.0.0.1]", "=127.0.0.1`")]
+#[case::an_undeclared_host("nas.lan", "", "example.com", "declared egress")]
+#[case::an_undeclared_public_address("0.0.0.0/0", "", "203.0.113.9", "declared egress")]
+#[case::an_undeclared_name_in_a_listed_network("0.0.0.0/0", "", "localhost", "declared egress")]
+fn a_listed_destination_opens_nothing_else(
+    #[case] listed: &str,
+    #[case] declared: &str,
+    #[case] host: &str,
+    #[case] refusal: &str,
+) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let err = listed_fetch(listed, declared, format!("http://{host}:{port}/x")).unwrap_err();
+    assert!(err.contains(refusal), "got: {err}");
+    assert!(
+        matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "no connection was opened"
     );
 }
 

@@ -1428,14 +1428,16 @@ pub static SETTINGS: &[SettingSpec] = &[
         // Owner decision D5: granting it must take host access, not just an
         // admin session.
         access: SettingAccess::ReadOnly(
-            "Lets the named WASM plugins reach your LAN, loopback and cloud-metadata addresses, \
-             bypassing their declared egress. Set it by hand in config.toml \
+            "Lets the named WASM plugins reach LAN, loopback and cloud-metadata addresses: the \
+             ones listed for a plugin or, for an id alone, all of them, bypassing its declared \
+             egress. Set it by hand in config.toml \
              (wasm_private_http_allow) or FERROFIN_WASM_PRIVATE_HTTP_ALLOW, so an admin session \
              alone cannot grant it.",
         ),
         default: "denied for every plugin",
-        description: "Plugins allowed to reach private and loopback addresses: plugin ids, \
-                      comma-separated, or * for all.",
+        description: "Private and loopback addresses plugins may reach, comma-separated: \
+                      <plugin id>=<host, address or network> for one, a plugin id alone for \
+                      all of them, or * for every plugin.",
         running: |c| json!(c.wasm_private_http_allow),
         ..ROW
     },
