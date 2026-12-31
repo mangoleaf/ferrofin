@@ -661,22 +661,33 @@ async fn handle_socket(
     let mut registration = register_sink(&state, caller.as_ref().ok(), &tx, &overflowed, connected);
     log_connect(caller.as_ref(), registration.is_some());
     let caller = caller.ok();
+    let mut socket_opened = false;
 
     // A sign-out while the upgrade was under way found no sink to drop, so the
     // token is resolved again now that there is one. Only the sink goes: the
     // device may have signed in again, and its new session has the same id.
+    // Nothing was counted in the session rows yet, so nothing is released.
     if let Some((session_id, bus, token)) = &registration
         && resolve_caller(&state, &info).await.is_err()
     {
         bus.unregister(session_id, *token);
-        let _ = state.sessions.session_socket_closed(session_id).await;
         registration = None;
     }
-    if let Some((session_id, bus, _)) = &registration
+    if let Some((session_id, bus, token)) = &registration
         && bus.is_connected(session_id)
-        && let Err(err) = state.sessions.session_socket_opened(session_id).await
     {
-        tracing::warn!(%err, session_id, "could not record the session socket owner");
+        match state
+            .sessions
+            .session_socket_opened(session_id, *token)
+            .await
+        {
+            Ok(()) => socket_opened = true,
+            Err(err) => {
+                tracing::warn!(%err, session_id, "could not record the session socket owner");
+                bus.unregister(session_id, *token);
+                registration = None;
+            }
+        }
     }
     let ended = tokio::select! {
         biased;
@@ -687,7 +698,7 @@ async fn handle_socket(
         ) => false,
     };
 
-    unregister_socket(&state, registration).await;
+    unregister_socket(&state, registration, socket_opened).await;
     drop(tx);
     if ended {
         close_ended(&mut socket).await;
@@ -837,13 +848,16 @@ fn log_task_subscription(inbound: Inbound, session: bool) {
     }
 }
 
-async fn unregister_socket(state: &AppState, registration: Option<Registration>) {
+async fn unregister_socket(state: &AppState, registration: Option<Registration>, opened: bool) {
     if let Some((sid, bus, token)) = registration {
         let last = !bus.unregister(&sid, token);
-        if let Err(err) = state.sessions.session_socket_closed(&sid).await {
+        if opened && let Err(err) = state.sessions.session_socket_closed(&sid, token).await {
             tracing::warn!(%err, session_id = %sid, "could not release the session socket owner");
         }
-        if last && let Err(err) = state.sessions.close_if_needed(&sid).await {
+        if opened
+            && last
+            && let Err(err) = state.sessions.close_if_needed(&sid).await
+        {
             tracing::debug!(session_id = %sid, %err, "session already ended");
         }
     }
@@ -2011,7 +2025,7 @@ mod tests {
             bus.clone() as std::sync::Arc<dyn ferrofin_traits::session_bus::SessionMessageBus>,
             7,
         );
-        super::unregister_socket(&state, Some(registration)).await;
+        super::unregister_socket(&state, Some(registration), true).await;
         assert_eq!(
             *bus.removed.lock().expect("fake bus mutex"),
             vec![("sess-1".to_owned(), 7)]

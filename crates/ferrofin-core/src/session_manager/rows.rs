@@ -208,7 +208,6 @@ impl SessionInfo {
         let rich = self.now_playing_item.clone();
         let old_report = rich.as_ref().map(|item| item.report.clone());
         let progress = self.automatic_progress.clone();
-        let check_in_position = self.last_playback_check_in_position_ticks;
         *self = Self::from_record(record);
         if self.now_playing_item_id == item_id {
             let same_report = old_report.as_ref().is_some_and(|report| {
@@ -230,7 +229,6 @@ impl SessionInfo {
                     }
                 }
                 self.automatic_progress = progress;
-                self.last_playback_check_in_position_ticks = check_in_position;
             }
         }
     }

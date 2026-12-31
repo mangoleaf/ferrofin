@@ -536,35 +536,6 @@ pub async fn add_socket(
         .rows_affected())
 }
 
-/// Refreshes ownership of every unexpired session this instance owns.
-///
-/// # Errors
-/// A database error.
-pub async fn heartbeat_owned(
-    conn: &mut Conn<'_>,
-    instance_id: &str,
-    owner_ttl_ms: i64,
-) -> Result<u64> {
-    const SQL: &str = concat!(
-        r#"UPDATE "FerrofinSessions"
-              SET "OwnerExpiresAtMs" = "#,
-        now_ms_sql!(),
-        r#" + ?1, "HeartbeatAtMs" = "#,
-        now_ms_sql!(),
-        r#",
-                  "RowVersion" = "RowVersion" + 1
-            WHERE "OwnerInstanceId" = ?2 AND "OwnerExpiresAtMs" > "#,
-        now_ms_sql!()
-    );
-    Ok(sql::query(SQL)
-        .bind(owner_ttl_ms)
-        .bind(instance_id)
-        .execute(&mut *conn)
-        .await
-        .map_err(DbError::from)?
-        .rows_affected())
-}
-
 /// Claims a session whose owner is absent or lapsed for `instance_id` without
 /// changing its socket count (a live socket already counted by `add_socket`).
 ///
@@ -581,7 +552,6 @@ pub async fn take_over_owner(
               SET "OwnerInstanceId" = ?1, "OwnerExpiresAtMs" = "#,
         now_ms_sql!(),
         r#" + ?2,
-                  "SocketCount" = CASE WHEN "SocketCount" > 0 THEN "SocketCount" ELSE 1 END,
                   "HeartbeatAtMs" = "#,
         now_ms_sql!(),
         r#",
@@ -601,18 +571,33 @@ pub async fn take_over_owner(
         .rows_affected())
 }
 
-/// Drops one socket from the session's owner; the last one clears ownership.
+/// Drops one socket that was opened on this instance. `last_local` says this
+/// was the instance's last open socket for the session: when it also owns the
+/// row, ownership clears even if another pod's socket remains so that pod can
+/// take over on its next heartbeat. Sockets never counted (a failed open or a
+/// stale close) are filtered before reaching here by the manager's token set.
 ///
 /// # Errors
 /// A database error.
-pub async fn release_socket(conn: &mut Conn<'_>, id: &str) -> Result<u64> {
+pub async fn release_socket(
+    conn: &mut Conn<'_>,
+    id: &str,
+    instance_id: &str,
+    last_local: bool,
+) -> Result<u64> {
     const SQL: &str = r#"UPDATE "FerrofinSessions"
               SET "SocketCount" = CASE WHEN "SocketCount" > 0 THEN "SocketCount" - 1 ELSE 0 END,
-                  "OwnerInstanceId" = CASE WHEN "SocketCount" <= 1 THEN NULL ELSE "OwnerInstanceId" END,
-                  "OwnerExpiresAtMs" = CASE WHEN "SocketCount" <= 1 THEN 0 ELSE "OwnerExpiresAtMs" END,
+                  "OwnerInstanceId" = CASE
+                      WHEN ?2 AND "OwnerInstanceId" = ?1 THEN NULL
+                      ELSE "OwnerInstanceId" END,
+                  "OwnerExpiresAtMs" = CASE
+                      WHEN ?2 AND "OwnerInstanceId" = ?1 THEN 0
+                      ELSE "OwnerExpiresAtMs" END,
                   "RowVersion" = "RowVersion" + 1
-            WHERE "Id" = ?1"#;
+            WHERE "Id" = ?3"#;
     Ok(sql::query(SQL)
+        .bind(instance_id)
+        .bind(last_local)
         .bind(id)
         .execute(&mut *conn)
         .await
@@ -630,7 +615,7 @@ pub async fn release_socket(conn: &mut Conn<'_>, id: &str) -> Result<u64> {
 pub async fn expire_owners(conn: &mut Conn<'_>) -> Result<u64> {
     const SQL: &str = concat!(
         r#"UPDATE "FerrofinSessions"
-              SET "OwnerInstanceId" = NULL, "OwnerExpiresAtMs" = 0, "SocketCount" = 0,
+              SET "OwnerInstanceId" = NULL, "OwnerExpiresAtMs" = 0,
                   "RowVersion" = "RowVersion" + 1
             WHERE "OwnerInstanceId" IS NOT NULL AND "OwnerExpiresAtMs" <= "#,
         now_ms_sql!()

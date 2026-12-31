@@ -201,7 +201,7 @@ async fn ha_01_owner_claim_release_heartbeat_and_two_pod_takeover() {
         .expect("id");
     bus_a.register(id.clone(), Box::new(|_| {}));
 
-    pod_a.session_socket_opened(&id).await.expect("open one");
+    pod_a.session_socket_opened(&id, 1).await.expect("open one");
     let mut connection = db_a.pool().acquire().await.expect("acquire");
     let row = cluster_sessions::by_id(&mut connection, &id)
         .await
@@ -212,8 +212,11 @@ async fn ha_01_owner_claim_release_heartbeat_and_two_pod_takeover() {
     assert!(row.owner_expires_at_ms > row.heartbeat_at_ms.saturating_sub(1));
     drop(connection);
 
-    pod_a.session_socket_opened(&id).await.expect("open two");
-    pod_a.session_socket_closed(&id).await.expect("close one");
+    pod_a.session_socket_opened(&id, 2).await.expect("open two");
+    pod_a
+        .session_socket_closed(&id, 1)
+        .await
+        .expect("close one");
     let mut connection = db_a.pool().acquire().await.expect("acquire");
     let row = cluster_sessions::by_id(&mut connection, &id)
         .await
@@ -233,7 +236,7 @@ async fn ha_01_owner_claim_release_heartbeat_and_two_pod_takeover() {
     );
     bus_b.register(id.clone(), Box::new(|_| {}));
     pod_b
-        .session_socket_opened(&id)
+        .session_socket_opened(&id, 3)
         .await
         .expect("pod b socket");
     let mut connection = db_b.pool().acquire().await.expect("acquire");
@@ -245,7 +248,8 @@ async fn ha_01_owner_claim_release_heartbeat_and_two_pod_takeover() {
     assert_eq!(row.socket_count, 2);
     drop(connection);
 
-    // The owner lapses; pod B's heartbeat takes over instead of flapping.
+    // The owner lapses; pod B's heartbeat takes over without losing the
+    // existing second socket's count.
     expire_column(&db_b, &id, |record| record.owner_expires_at_ms = 0).await;
     pod_b.heartbeat_sessions().await.expect("heartbeat");
     let mut connection = db_b.pool().acquire().await.expect("acquire");
@@ -255,13 +259,25 @@ async fn ha_01_owner_claim_release_heartbeat_and_two_pod_takeover() {
         .expect("row lives until idle expiry");
     let owner_b = row.owner_instance_id.clone().expect("new owner");
     assert_ne!(owner_b, owner_a, "pod B took ownership after the lapse");
-    assert_eq!(row.socket_count, 1);
+    assert_eq!(
+        row.socket_count, 2,
+        "takeover preserves the existing socket count"
+    );
     assert!(row.owner_expires_at_ms > 0);
     drop(connection);
 
-    // The last socket close clears the owner.
-    pod_a.session_socket_closed(&id).await.expect("close a");
-    pod_b.session_socket_closed(&id).await.expect("close b");
+    // The old owner closing its last socket decrements the count but does not
+    // clear pod B's ownership; pod B's last close clears both.
+    pod_a.session_socket_closed(&id, 2).await.expect("close a");
+    let mut connection = db_b.pool().acquire().await.expect("acquire");
+    let row = cluster_sessions::by_id(&mut connection, &id)
+        .await
+        .expect("row")
+        .expect("row");
+    assert_eq!(row.owner_instance_id.as_deref(), Some(owner_b.as_str()));
+    assert_eq!(row.socket_count, 1);
+    drop(connection);
+    pod_b.session_socket_closed(&id, 3).await.expect("close b");
     let mut connection = db_b.pool().acquire().await.expect("acquire");
     let row = cluster_sessions::by_id(&mut connection, &id)
         .await
@@ -604,5 +620,183 @@ async fn ha_01_authentication_admission_is_serialised_across_pods() {
             .iter()
             .all(|error| matches!(error, ServiceError::Forbidden(_))),
         "{rejected:?}"
+    );
+}
+
+#[tokio::test]
+async fn ha_01_owner_closing_while_other_pod_holds_a_socket_transfers_ownership() {
+    let Some(server) = TestServer::from_env() else {
+        return;
+    };
+    let test = server.migrated().await;
+    let db_a = test.open().await;
+    let db_b = test.open().await;
+    let user = seed_named_user(&db_a, Uuid::new_v4(), "transfer").await;
+
+    let bus_a = Arc::new(crate::FerrofinSessionMessageBus::new());
+    let pod_a = Arc::new(
+        manager(&db_a)
+            .as_ref()
+            .clone()
+            .with_session_bus(bus_a.clone() as Arc<dyn SessionMessageBus>),
+    );
+    let id = pod_a
+        .log_session_activity("Web", "1.0", "dev-transfer", "TV", "e", Some(&user))
+        .await
+        .expect("login")
+        .id
+        .expect("id");
+    let token_a = bus_a.register(id.clone(), Box::new(|_| {}));
+    pod_a.session_socket_opened(&id, 11).await.expect("a opens");
+
+    let bus_b = Arc::new(crate::FerrofinSessionMessageBus::new());
+    let pod_b = Arc::new(
+        manager(&db_b)
+            .as_ref()
+            .clone()
+            .with_session_bus(bus_b.clone() as Arc<dyn SessionMessageBus>),
+    );
+    assert_eq!(
+        pod_b
+            .get_sessions(Uuid::nil(), None, None, None, true)
+            .await
+            .expect("list")
+            .len(),
+        1
+    );
+    bus_b.register(id.clone(), Box::new(|_| {}));
+    pod_b.session_socket_opened(&id, 22).await.expect("b opens");
+
+    pod_a
+        .session_socket_closed(&id, 11)
+        .await
+        .expect("a closes");
+    bus_a.unregister(&id, token_a);
+    pod_a.heartbeat_sessions().await.expect("a heartbeat");
+    let mut connection = db_a.pool().acquire().await.expect("acquire");
+    let row = cluster_sessions::by_id(&mut connection, &id)
+        .await
+        .expect("row")
+        .expect("row");
+    assert_eq!(row.owner_instance_id, None);
+    assert_eq!(row.socket_count, 1);
+    drop(connection);
+
+    pod_b.heartbeat_sessions().await.expect("b heartbeat");
+    let mut connection = db_b.pool().acquire().await.expect("acquire");
+    let row = cluster_sessions::by_id(&mut connection, &id)
+        .await
+        .expect("row")
+        .expect("row");
+    assert!(row.owner_instance_id.is_some());
+    assert_eq!(row.socket_count, 1);
+}
+
+#[tokio::test]
+async fn ha_01_unopened_or_stale_socket_close_cannot_release_the_owner() {
+    let Some(server) = TestServer::from_env() else {
+        return;
+    };
+    let test = server.migrated().await;
+    let db_a = test.open().await;
+    let db_b = test.open().await;
+    let user = seed_named_user(&db_a, Uuid::new_v4(), "stale").await;
+    let bus = Arc::new(crate::FerrofinSessionMessageBus::new());
+    let pod_a = Arc::new(
+        manager(&db_a)
+            .as_ref()
+            .clone()
+            .with_session_bus(bus.clone() as Arc<dyn SessionMessageBus>),
+    );
+    let pod_b = manager(&db_b);
+    let id = pod_a
+        .log_session_activity("Web", "1.0", "dev-stale", "TV", "e", Some(&user))
+        .await
+        .expect("login")
+        .id
+        .expect("id");
+    bus.register(id.clone(), Box::new(|_| {}));
+    pod_a.session_socket_opened(&id, 7).await.expect("open");
+
+    // A close for a token never opened on this manager leaves the row alone.
+    pod_b
+        .session_socket_closed(&id, 999)
+        .await
+        .expect("no-op close");
+    pod_a
+        .session_socket_closed(&id, 999)
+        .await
+        .expect("no-op close");
+    let mut connection = db_a.pool().acquire().await.expect("acquire");
+    let row = cluster_sessions::by_id(&mut connection, &id)
+        .await
+        .expect("row")
+        .expect("row");
+    assert!(row.owner_instance_id.is_some());
+    assert_eq!(row.socket_count, 1);
+    drop(connection);
+
+    // End and recreate the same session id on the same pod: the old socket's
+    // token cannot decrement the recreated row.
+    pod_a.report_session_ended(&id).await.expect("end");
+    let recreated = pod_a
+        .log_session_activity("Web", "1.0", "dev-stale", "TV", "e", Some(&user))
+        .await
+        .expect("recreate")
+        .id
+        .expect("id");
+    assert_eq!(recreated, id);
+    bus.register(id.clone(), Box::new(|_| {}));
+    pod_a.session_socket_opened(&id, 8).await.expect("new open");
+    pod_a
+        .session_socket_closed(&id, 7)
+        .await
+        .expect("stale close");
+    let mut connection = db_a.pool().acquire().await.expect("acquire");
+    let row = cluster_sessions::by_id(&mut connection, &id)
+        .await
+        .expect("row")
+        .expect("row");
+    assert!(row.owner_instance_id.is_some());
+    assert_eq!(row.socket_count, 1);
+}
+
+#[tokio::test]
+async fn ha_01_refresh_keeps_the_newer_stored_playback_position() {
+    let Some(server) = TestServer::from_env() else {
+        return;
+    };
+    let test = server.migrated().await;
+    let db = test.open().await;
+    let user = seed_named_user(&db, Uuid::new_v4(), "position").await;
+    let pod = manager(&db);
+    let id = pod
+        .log_session_activity("Web", "1.0", "dev-position", "TV", "e", Some(&user))
+        .await
+        .expect("login")
+        .id
+        .expect("id");
+    pod.on_playback_start(&PlaybackStartInfo {
+        session_id: Some(id.clone()),
+        item_id: Uuid::nil(),
+        item: Some(ferrofin_model::dto::BaseItemDto::default()),
+        position_ticks: Some(111),
+        ..PlaybackStartInfo::default()
+    })
+    .await
+    .expect("start");
+    // Another pod advanced the stored position; this pod still holds 111.
+    expire_column(&db, &id, |record| {
+        record.last_playback_check_in_position_ticks = Some(222);
+    })
+    .await;
+    let session = pod
+        .get_session_snapshot(&id)
+        .await
+        .expect("refresh snapshot");
+    assert_eq!(
+        session.last_playback_check_in_position_ticks,
+        Some(222),
+        "the stored row's newer position wins over the stale local value"
     );
 }

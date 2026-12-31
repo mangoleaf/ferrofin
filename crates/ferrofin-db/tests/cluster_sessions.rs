@@ -300,7 +300,7 @@ async fn owner_claim_heartbeat_release_and_lapse_keep_the_row() {
         1
     );
     assert_eq!(
-        cluster_sessions::release_socket(&mut transaction, "id-owner")
+        cluster_sessions::release_socket(&mut transaction, "id-owner", "pod-a", false)
             .await
             .expect("release one"),
         1
@@ -312,7 +312,7 @@ async fn owner_claim_heartbeat_release_and_lapse_keep_the_row() {
     assert_eq!(one.socket_count, 1);
     assert_eq!(one.owner_instance_id.as_deref(), Some("pod-a"));
     assert_eq!(
-        cluster_sessions::release_socket(&mut transaction, "id-owner")
+        cluster_sessions::release_socket(&mut transaction, "id-owner", "pod-a", true)
             .await
             .expect("release last"),
         1
@@ -350,7 +350,10 @@ async fn owner_claim_heartbeat_release_and_lapse_keep_the_row() {
         .expect("by id")
         .expect("row still lives");
     assert_eq!(cleared.owner_instance_id, None);
-    assert_eq!(cleared.socket_count, 0);
+    assert_eq!(
+        cleared.socket_count, 1,
+        "lapsing an owner keeps the socket count for takeover"
+    );
 
     cluster_sessions::lock_admission(&mut transaction, "user-1")
         .await
@@ -433,4 +436,33 @@ async fn upsert_never_changes_the_primary_key_on_a_session_key_conflict() {
             .expect("read"),
         None
     );
+}
+
+#[tokio::test]
+async fn merge_change_recomputed_from_the_original_delta_keeps_both_newer_conflicts() {
+    let base = session("id-multi", "KEY-MULTI");
+    let mut desired = base.clone();
+    desired.user_name = Some("desired".to_owned());
+
+    let mut first = base.clone();
+    first.application_version = Some("2.0".to_owned());
+    first.capabilities = "first".to_owned();
+    let merged_once = cluster_sessions::merge_change(&base, &desired, &first);
+    assert_eq!(merged_once.user_name.as_deref(), Some("desired"));
+    assert_eq!(merged_once.capabilities, "first");
+
+    let mut second = base.clone();
+    second.application_version = Some("3.0".to_owned());
+    second.capabilities = "second".to_owned();
+    second.client = Some("newer-client".to_owned());
+    let merged_twice = cluster_sessions::merge_change(&base, &desired, &second);
+    assert_eq!(merged_twice.user_name.as_deref(), Some("desired"));
+    assert_eq!(
+        merged_twice.application_version.as_deref(),
+        Some("3.0"),
+        "the second writer's version is not overwritten by the first merge's copy"
+    );
+    assert_eq!(merged_twice.capabilities, "second");
+    assert_eq!(merged_twice.client.as_deref(), Some("newer-client"));
+    assert_eq!(merged_twice.row_version, second.row_version);
 }

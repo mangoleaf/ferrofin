@@ -709,6 +709,10 @@ pub struct FerrofinSessionManager {
     /// release after the last holder's closes again, which costs nothing unless
     /// an unregistered viewer shares the stream.
     active_live_stream_sessions: Arc<Mutex<HashMap<String, HashMap<String, String>>>>,
+    /// The live socket tokens this process has opened per session, so a close
+    /// only releases a socket this process actually counted, and a close from
+    /// a previous session instance cannot touch a recreated row.
+    local_sockets: Arc<Mutex<HashMap<String, std::collections::HashSet<u64>>>>,
     /// Serializes the `MaxActiveSessions` admission decision with the session
     /// creation that satisfies it.
     ///
@@ -798,6 +802,7 @@ impl FerrofinSessionManager {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             active_live_stream_sessions: Arc::new(Mutex::new(HashMap::new())),
             session_limit_gate: Arc::new(Mutex::new(())),
+            local_sockets: Arc::new(Mutex::new(HashMap::new())),
             instance_id: Uuid::new_v4().to_string(),
             idle_session_window_ms: Arc::new(std::sync::atomic::AtomicI64::new(
                 DEFAULT_IDLE_SESSION_WINDOW_MS,
@@ -937,7 +942,6 @@ impl FerrofinSessionManager {
             let Some(session) = sessions.get_mut(&key) else {
                 continue;
             };
-            live.insert(session.id.clone());
             let mut record = session.to_record(&key);
             normalize_record_times(
                 &mut record,
@@ -954,12 +958,14 @@ impl FerrofinSessionManager {
                     session.pending_idle_window_ms = None;
                 }
                 Some(old) => {
-                    let mut desired = record;
+                    let base = old.clone();
+                    let original = record;
+                    let mut attempt = original.clone();
                     let mut expected = old.row_version;
                     let mut stored = None;
                     for _ in 0..MAX_CONFLICTS {
                         if let Some(updated) =
-                            cluster_sessions::update(conn, &desired, expected).await?
+                            cluster_sessions::update(conn, &attempt, expected).await?
                         {
                             stored = Some(updated);
                             break;
@@ -970,7 +976,7 @@ impl FerrofinSessionManager {
                                 id: session.id.clone(),
                             });
                         };
-                        desired = cluster_sessions::merge_change(old, &desired, &current);
+                        attempt = cluster_sessions::merge_change(&base, &original, &current);
                         expected = current.row_version;
                     }
                     let stored = stored.ok_or_else(|| ferrofin_db::DbError::SessionConflict {
@@ -979,6 +985,7 @@ impl FerrofinSessionManager {
                     session.apply_stored(&stored);
                 }
             }
+            live.insert(session.id.clone());
         }
         let mut deleted: Vec<String> = loaded
             .keys()
@@ -1107,6 +1114,7 @@ impl FerrofinSessionManager {
             })
             .await?;
         if let Some(session) = removed {
+            self.local_sockets.lock().await.remove(session_id);
             let payload = self.event_payload(&session, socket_closed);
             // Before the event, whose consumers are awaited: a revoked token's
             // socket must not stay open for as long as they take.
@@ -1382,6 +1390,7 @@ impl FerrofinSessionManager {
             (expired, emptied)
         };
         for record in expired {
+            self.local_sockets.lock().await.remove(&record.id);
             let removed = {
                 let mut sessions = self.sessions.lock().await;
                 let key = sessions
@@ -1411,9 +1420,10 @@ impl FerrofinSessionManager {
         }
     }
 
-    /// Refreshes ownership of every session owned by this pod, clears lapsed
-    /// owners, and reclaims rows this pod still holds a live socket for. Runs
-    /// from [`Self::run_session_heartbeat`] and the one-minute sweep.
+    /// Refreshes ownership only of sessions this pod still holds live sockets
+    /// for, clears lapsed owners (preserving their socket count), and claims
+    /// rows whose owner is absent or lapsed. Runs from
+    /// [`Self::run_session_heartbeat`] and the one-minute sweep.
     ///
     /// # Errors
     /// A database error.
@@ -1421,13 +1431,7 @@ impl FerrofinSessionManager {
         if !self.durable_sessions() {
             return Ok(());
         }
-        let instance_id = self.instance_id.clone();
-        let mut transaction = self.db.begin_row_write().await?;
-        cluster_sessions::heartbeat_owned(&mut transaction, &instance_id, OWNER_TTL_MS).await?;
-        cluster_sessions::expire_owners(&mut transaction).await?;
-        transaction.commit().await.map_err(db_err)?;
-
-        let ids: Vec<String> = self
+        let mut ids: Vec<String> = self
             .with_sessions(|sessions| {
                 sessions
                     .values()
@@ -1436,19 +1440,19 @@ impl FerrofinSessionManager {
                     .collect()
             })
             .await?;
-        if !ids.is_empty() {
-            let mut transaction = self.db.begin_row_write().await?;
-            for id in ids {
-                cluster_sessions::take_over_owner(
-                    &mut transaction,
-                    &id,
-                    &instance_id,
-                    OWNER_TTL_MS,
-                )
+        ids.sort();
+        let instance_id = self.instance_id.clone();
+        let mut transaction = self.db.begin_row_write().await?;
+        for id in &ids {
+            cluster_sessions::heartbeat_owner(&mut transaction, id, &instance_id, OWNER_TTL_MS)
                 .await?;
-            }
-            transaction.commit().await.map_err(db_err)?;
         }
+        cluster_sessions::expire_owners(&mut transaction).await?;
+        for id in &ids {
+            cluster_sessions::take_over_owner(&mut transaction, id, &instance_id, OWNER_TTL_MS)
+                .await?;
+        }
+        transaction.commit().await.map_err(db_err)?;
         Ok(())
     }
 
@@ -1470,32 +1474,74 @@ impl FerrofinSessionManager {
     }
 
     /// Registers one live socket on the session's row: claims ownership when
-    /// unowned/lapsed and increments `SocketCount`.
+    /// unowned/lapsed and increments `SocketCount`. `token` is this
+    /// connection's unique registration token; closing it later only releases
+    /// a socket that was successfully opened.
     ///
     /// # Errors
     /// A database error.
-    async fn record_socket_opened(&self, session_id: &str) -> Result<(), ServiceError> {
+    async fn record_socket_opened(&self, session_id: &str, token: u64) -> Result<(), ServiceError> {
         if !self.durable_sessions() {
             return Ok(());
         }
-        let mut transaction = self.db.begin_row_write().await?;
-        let instance_id = self.instance_id.clone();
-        cluster_sessions::add_socket(&mut transaction, session_id, &instance_id, OWNER_TTL_MS)
-            .await?;
-        transaction.commit().await.map_err(db_err)?;
-        Ok(())
+        {
+            let mut sockets = self.local_sockets.lock().await;
+            sockets
+                .entry(session_id.to_owned())
+                .or_default()
+                .insert(token);
+        }
+        let result = async {
+            let mut transaction = self.db.begin_row_write().await?;
+            let instance_id = self.instance_id.clone();
+            cluster_sessions::add_socket(&mut transaction, session_id, &instance_id, OWNER_TTL_MS)
+                .await?;
+            transaction.commit().await.map_err(db_err)?;
+            Ok::<(), ServiceError>(())
+        }
+        .await;
+        if result.is_err() {
+            let mut sockets = self.local_sockets.lock().await;
+            if let Some(set) = sockets.get_mut(session_id) {
+                set.remove(&token);
+                if set.is_empty() {
+                    sockets.remove(session_id);
+                }
+            }
+        }
+        result
     }
 
-    /// Releases one live socket from the session's row.
+    /// Releases one live socket from the session's row. A token this process
+    /// never opened (or already released, or cleared when its session ended)
+    /// is a no-op, so a stale close cannot affect a recreated session. The
+    /// database update also carries the owning instance, and `last_local`
+    /// clears ownership when this was the pod's last socket.
     ///
     /// # Errors
     /// A database error.
-    async fn record_socket_closed(&self, session_id: &str) -> Result<(), ServiceError> {
+    async fn record_socket_closed(&self, session_id: &str, token: u64) -> Result<(), ServiceError> {
         if !self.durable_sessions() {
             return Ok(());
         }
+        let last_local = {
+            let mut sockets = self.local_sockets.lock().await;
+            let Some(set) = sockets.get_mut(session_id) else {
+                return Ok(());
+            };
+            if !set.remove(&token) {
+                return Ok(());
+            }
+            let last = set.is_empty();
+            if last {
+                sockets.remove(session_id);
+            }
+            last
+        };
         let mut transaction = self.db.begin_row_write().await?;
-        cluster_sessions::release_socket(&mut transaction, session_id).await?;
+        let instance_id = self.instance_id.clone();
+        cluster_sessions::release_socket(&mut transaction, session_id, &instance_id, last_local)
+            .await?;
         transaction.commit().await.map_err(db_err)?;
         Ok(())
     }
@@ -1517,8 +1563,8 @@ impl FerrofinSessionManager {
             {
                 Ok(next) => next,
                 Err(err) => {
-                    warn!(%err, "cannot read sessions for automatic progress");
-                    None
+                    warn!(%err, "cannot read sessions for automatic progress; retrying");
+                    Some(tokio::time::Instant::now() + std::time::Duration::from_secs(1))
                 }
             };
             let due = async {
@@ -3782,12 +3828,20 @@ impl SessionManager for FerrofinSessionManager {
         Ok(())
     }
 
-    async fn session_socket_opened(&self, session_id: &str) -> Result<(), ServiceError> {
-        self.record_socket_opened(session_id).await
+    async fn session_socket_opened(
+        &self,
+        session_id: &str,
+        token: u64,
+    ) -> Result<(), ServiceError> {
+        self.record_socket_opened(session_id, token).await
     }
 
-    async fn session_socket_closed(&self, session_id: &str) -> Result<(), ServiceError> {
-        self.record_socket_closed(session_id).await
+    async fn session_socket_closed(
+        &self,
+        session_id: &str,
+        token: u64,
+    ) -> Result<(), ServiceError> {
+        self.record_socket_closed(session_id, token).await
     }
 
     fn subscribe_session_events(&self) -> Option<tokio::sync::broadcast::Receiver<SessionEvent>> {
