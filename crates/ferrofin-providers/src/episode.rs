@@ -401,7 +401,7 @@ pub fn omdb_people(item: &OmdbItem) -> Vec<PeopleEntity> {
             ),
             role: None,
             primary_image_url: None,
-            provider_id: None,
+            provider_ids: Vec::new(),
             sort_order: None,
         })
         .collect()
@@ -428,18 +428,7 @@ pub fn tvdb_people(people: &[TvdbPerson]) -> Vec<PeopleEntity> {
             },
         );
     }
-    credits
-        .into_iter()
-        .map(|person| PeopleEntity {
-            id: guid_to_db(person.id),
-            name: person.name,
-            person_type: Some(person.type_.json_name().into_owned()),
-            role: person.role,
-            primary_image_url: person.image_url,
-            provider_id: None,
-            sort_order: None,
-        })
-        .collect()
+    credits.into_iter().map(Into::into).collect()
 }
 
 /// `TvdbEpisodeProvider.GetMetadata`'s answer for episode `episode_number` of

@@ -20,9 +20,14 @@
 //!   `UserData` row for with that flag, and the `access_filter` keeps only
 //!   people credited on an item the user can see.
 
-use ferrofin_util::string_extensions::{lower_invariant, upper_invariant};
+use ferrofin_util::string_extensions::{
+    equals_ordinal_ignore_case, lower_invariant, ordinal_ignore_case_key, upper_invariant,
+};
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+
+use ferrofin_providers::metadata_merge::set_provider_ids;
 
 use async_trait::async_trait;
 use ferrofin_db::Database;
@@ -1076,7 +1081,7 @@ fn credits_unchanged(stored: &[StoredCredit], credits: &[&PeopleEntity]) -> bool
 }
 
 /// What `update_people` hands back for one credited person: the item, whether
-/// it still lacks a biography, and the credit's artwork and provider id.
+/// it still lacks a biography, and the credit's artwork and TMDB id.
 fn written_person(
     item_id: &str,
     person: &PeopleEntity,
@@ -1090,8 +1095,129 @@ fn written_person(
             .as_deref()
             .filter(|u| !u.is_empty())
             .map(str::to_owned),
-        provider_id: person.provider_id.filter(|id| *id > 0),
+        provider_id: person
+            .provider_ids
+            .iter()
+            .find(|(provider, _)| equals_ordinal_ignore_case(provider, "Tmdb"))
+            .and_then(|(_, id)| id.parse().ok())
+            .filter(|id| *id > 0),
     })
+}
+
+/// One external id of a person's item: (item id, provider, id).
+type PersonId = (String, String, String);
+
+/// The external ids `credits` name that the people's items do not hold yet:
+/// what `SavePeopleMetadataAsync` sets on each `personEntity`
+/// (v12.4 `LibraryManager.cs:3904-3911`), by `TrySetProviderId`'s rules
+/// ([`set_provider_ids`]). It takes every credit in order, so of two ids of
+/// one provider for one person the last stands; an id is compared ignoring
+/// case, and one already there under another spelling of its provider's name
+/// keeps that spelling, as in the `OrdinalIgnoreCase` dictionary.
+///
+/// `item_ids` are the `Person` items of `persons` (`credits`, distinct by name
+/// and type). One read for the whole cast, and none when no credit has an id
+/// (an NFO's have none).
+async fn person_ids_to_store(
+    conn: &mut sql::Conn<'_>,
+    credits: &[PeopleEntity],
+    persons: &[&PeopleEntity],
+    item_ids: &[&str],
+) -> Result<Vec<PersonId>, ServiceError> {
+    if credits.iter().all(|person| person.provider_ids.is_empty()) {
+        return Ok(Vec::new());
+    }
+    let item_of: HashMap<(String, String), &str> = persons
+        .iter()
+        .map(|person| person_key(person))
+        .zip(item_ids.iter().copied())
+        .collect();
+    let mut named: Vec<(&str, String, String)> = Vec::new();
+    let mut slot_of: HashMap<(&str, String), usize> = HashMap::new();
+    for person in credits {
+        let Some(&item) = item_of.get(&person_key(person)) else {
+            continue;
+        };
+        let ids = person.provider_ids.iter();
+        for (provider, id) in set_provider_ids(ids.map(|(p, id)| (p.as_str(), id.as_str()))) {
+            match slot_of.entry((item, ordinal_ignore_case_key(&provider))) {
+                Entry::Occupied(slot) => named[*slot.get()].2 = id,
+                Entry::Vacant(slot) => {
+                    slot.insert(named.len());
+                    named.push((item, provider, id));
+                }
+            }
+        }
+    }
+    let items: Vec<&str> = named.iter().map(|&(item, ..)| item).collect();
+    let mut stored: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    for binds in ferrofin_db::padded_in_chunks(&items, conn.backend().list_max()) {
+        let mut query = sql::query_as::<PersonId>(sql::AssertSqlSafe(person_ids_sql(binds.len())));
+        for id in binds {
+            query = query.bind(*id);
+        }
+        for (item, provider, id) in query.fetch_all(&mut *conn).await.map_err(db_err)? {
+            stored.entry(item).or_default().push((provider, id));
+        }
+    }
+    Ok(named
+        .into_iter()
+        .filter_map(|(item, provider, id)| {
+            let held = stored
+                .get(item)
+                .into_iter()
+                .flatten()
+                .find(|(name, _)| equals_ordinal_ignore_case(name, &provider));
+            match held {
+                Some((_, held)) if equals_ordinal_ignore_case(held, &id) => None,
+                Some((name, _)) => Some((item.to_owned(), name.clone(), id)),
+                None => Some((item.to_owned(), provider, id)),
+            }
+        })
+        .collect())
+}
+
+/// The external ids of the items among `count` ids (`?1`…).
+fn person_ids_sql(count: usize) -> String {
+    format!(
+        r#"SELECT "ItemId", "ProviderId", "ProviderValue" FROM "BaseItemProviders"
+           WHERE "ItemId" IN ({})"#,
+        ferrofin_db::numbered_placeholders(1..=count)
+    )
+}
+
+/// Stores `ids` ([`person_ids_to_store`]'s, so no item and provider twice),
+/// many rows per statement, and stamps each person as saved
+/// (`personEntity.DateLastSaved = DateTime.UtcNow`).
+async fn store_person_ids(tx: &mut sql::Tx<'_>, ids: &[PersonId]) -> Result<(), ServiceError> {
+    for chunk in ferrofin_db::power_of_two_chunks(ids, ferrofin_db::BATCH_BIND_CHUNK / 3) {
+        let sql = format!(
+            r#"INSERT INTO "BaseItemProviders" ("ItemId", "ProviderId", "ProviderValue")
+               VALUES {}
+               ON CONFLICT ("ItemId", "ProviderId")
+               DO UPDATE SET "ProviderValue" = excluded."ProviderValue""#,
+            ferrofin_db::values_rows(chunk.len(), 3)
+        );
+        let mut query = sql::query(sql::AssertSqlSafe(sql));
+        for (item, provider, id) in chunk {
+            query = query.bind(item).bind(provider).bind(id);
+        }
+        query.execute(&mut **tx).await.map_err(db_err)?;
+    }
+    let people: Vec<&str> = ids.iter().map(|(item, ..)| item.as_str()).collect();
+    let now = datetime_to_db(chrono::Utc::now());
+    for binds in ferrofin_db::padded_in_chunks(&people, tx.backend().list_max()) {
+        let sql = format!(
+            r#"UPDATE "BaseItems" SET "DateLastSaved" = ?1 WHERE "Id" IN ({})"#,
+            ferrofin_db::numbered_placeholders(2..=binds.len() + 1)
+        );
+        let mut query = sql::query(sql::AssertSqlSafe(sql)).bind(&now);
+        for id in binds {
+            query = query.bind(*id);
+        }
+        query.execute(&mut **tx).await.map_err(db_err)?;
+    }
+    Ok(())
 }
 
 /// Inserts `item_id`'s credit rows in credit order, each `credits[i]` mapped
@@ -1862,12 +1988,15 @@ impl FerrofinPeopleRepository {
     /// A few reads for the whole cast (each in chunks of the people),
     /// [`stored_person_item_ids`](Self::stored_person_item_ids) and the
     /// biographies, as the write path reads them (gl-1194), not two per
-    /// person; without the identity seam, only the biographies.
+    /// person; without the identity seam, only the biographies. With them, the
+    /// external ids the credits name that their people do not hold yet
+    /// ([`person_ids_to_store`]).
     async fn unchanged_people(
         &self,
+        people: &[PeopleEntity],
         credits: &[&PeopleEntity],
         stored: &[StoredCredit],
-    ) -> Result<Option<Vec<WrittenPerson>>, ServiceError> {
+    ) -> Result<Option<(Vec<WrittenPerson>, Vec<PersonId>)>, ServiceError> {
         let mut seen = HashSet::new();
         let persons: Vec<&PeopleEntity> = credits
             .iter()
@@ -1875,7 +2004,7 @@ impl FerrofinPeopleRepository {
             .filter(|person| seen.insert(person_key(person)))
             .collect();
         if persons.is_empty() {
-            return Ok(Some(Vec::new()));
+            return Ok(Some((Vec::new(), Vec::new())));
         }
         let mut conn = self.db.pool().acquire().await.map_err(db_err)?;
         let item_ids: Option<Vec<String>> = if self.identity.is_some() {
@@ -1910,7 +2039,9 @@ impl FerrofinPeopleRepository {
             };
             written.extend(written_person(item_id, person, overview.as_deref()));
         }
-        Ok(Some(written))
+        let item_ids: Vec<&str> = item_ids.iter().map(String::as_str).collect();
+        let ids = person_ids_to_store(&mut conn, people, &persons, &item_ids).await?;
+        Ok(Some((written, ids)))
     }
 
     /// `Directory.CreateDirectory(path)` for each credited person of a written
@@ -2031,7 +2162,7 @@ impl FerrofinPeopleRepository {
                 person_type: r.person_type,
                 role: None,
                 primary_image_url: None,
-                provider_id: None,
+                provider_ids: Vec::new(),
                 sort_order: None,
             })
             .collect();
@@ -2195,12 +2326,17 @@ impl PeopleRepository for FerrofinPeopleRepository {
         // v12.2 `UpdatePeople`: "Most library scans refresh unchanged local
         // metadata. Avoid opening a write transaction when the item's people
         // mappings, order and roles are unchanged." What upstream's caller
-        // still does then (`SavePeopleMetadataAsync`) is answered by reads;
-        // like it, nothing is created for a person whose item already exists,
-        // folder included.
+        // still does then (`SavePeopleMetadataAsync`) is answered by reads,
+        // and a write only for a new external id; like it, nothing is created
+        // for a person whose item already exists, folder included.
         if credits_unchanged(&stored, &deduped)
-            && let Some(written) = self.unchanged_people(&deduped, &stored).await?
+            && let Some((written, ids)) = self.unchanged_people(people, &deduped, &stored).await?
         {
+            if !ids.is_empty() {
+                let mut tx = self.db.writer().begin_write().await.map_err(db_err)?;
+                store_person_ids(&mut tx, &ids).await?;
+                tx.commit().await.map_err(db_err)?;
+            }
             return Ok(written);
         }
         let stored_roles: HashMap<CreditKey, String> = stored
@@ -2253,6 +2389,9 @@ impl PeopleRepository for FerrofinPeopleRepository {
             .collect();
         let people_ids: Vec<String> = slots.iter().map(|&slot| person_ids[slot].clone()).collect();
 
+        let item_ids: Vec<&str> = items.iter().map(|(id, _)| id.as_str()).collect();
+        let ids = person_ids_to_store(&mut tx, people, &persons, &item_ids).await?;
+        store_person_ids(&mut tx, &ids).await?;
         insert_credit_rows(&mut tx, item_id, &people_ids, &deduped, &stored_roles).await?;
         delete_credits_without_mapping(&mut tx, &unmapped).await?;
         tx.commit().await.map_err(db_err)?;
@@ -4112,7 +4251,7 @@ mod tests {
         let credits = [
             PeopleEntity {
                 primary_image_url: Some("https://img/a.jpg".to_owned()),
-                provider_id: Some(7),
+                provider_ids: vec![("Tmdb".to_owned(), "7".to_owned())],
                 ..credit("Person A", "Actor", "Hero")
             },
             credit("Person A", "Actor", "Villain"),
@@ -4168,6 +4307,163 @@ mod tests {
         assert_eq!(people_writes(&db).await, Vec::<String>::new());
         let needs: Vec<(Uuid, bool)> = again.iter().map(|w| (w.id, w.needs_details)).collect();
         assert_eq!(needs, [(first[0].id, false), (first[1].id, true)]);
+    }
+
+    /// The external ids stored on the item `person`, in provider order.
+    async fn stored_person_ids(db: &ferrofin_db::Database, person: Uuid) -> Vec<(String, String)> {
+        sql::query_as(
+            r#"SELECT "ProviderId", "ProviderValue" FROM "BaseItemProviders"
+               WHERE "ItemId" = ?1 ORDER BY "ProviderId""#,
+        )
+        .bind(guid_to_db(person))
+        .fetch_all(db.pool())
+        .await
+        .expect("person ids")
+    }
+
+    fn ids(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|&(provider, id)| (provider.to_owned(), id.to_owned()))
+            .collect()
+    }
+
+    /// `SavePeopleMetadataAsync` sets each id a credit names on the person's
+    /// own item (v12.4 `LibraryManager.cs:3904-3911`), whether or not the
+    /// credits changed, trimmed and under its provider's own spelling
+    /// (`TrySetProviderId`, which refuses an id that cannot be the provider's).
+    /// An id the item holds already, compared ignoring case, is not written
+    /// again; one the credit does not name stays, and one held under another
+    /// spelling of its provider's name keeps that spelling.
+    #[rstest::rstest]
+    #[case(false)]
+    #[case(true)]
+    #[tokio::test]
+    async fn update_people_stores_the_ids_a_credit_names(#[case] identity: bool) {
+        let (db, item, repo) = people_lab(identity).await;
+        let with = |role: &str, pairs: &[(&str, &str)]| PeopleEntity {
+            provider_ids: ids(pairs),
+            ..credit("Keanu Reeves", "Actor", role)
+        };
+        let first = repo
+            .update_people(
+                item,
+                &[
+                    with(
+                        "Neo",
+                        &[("Imdb", "nm0000206"), ("tmdb", " 6384 "), ("a=b", "1")],
+                    ),
+                    PeopleEntity {
+                        provider_ids: ids(&[("Tmdb", "nm0000123")]),
+                        ..credit("Unidentified", "Actor", "Agent")
+                    },
+                ],
+            )
+            .await
+            .expect("first");
+        let (keanu, other) = (first[0].id, first[1].id);
+        assert_eq!(
+            stored_person_ids(&db, keanu).await,
+            ids(&[("Imdb", "nm0000206"), ("Tmdb", "6384")])
+        );
+        assert_eq!(stored_person_ids(&db, other).await, ids(&[]));
+        sql::query(
+            r#"UPDATE "BaseItemProviders" SET "ProviderId" = 'tmdb' WHERE "ProviderId" = 'Tmdb'"#,
+        )
+        .execute(db.writer())
+        .await
+        .expect("another spelling");
+
+        // The same credits: nothing new, so nothing is written.
+        log_people_writes(&db).await;
+        for event in ["INSERT", "UPDATE", "DELETE"] {
+            let event = format!(r#"{event} ON "BaseItemProviders""#);
+            record_writes(&db, &event, "TRUE", "NULL").await;
+        }
+        let again = [
+            with("Neo", &[("Imdb", "NM0000206"), ("Tmdb", "6384")]),
+            credit("Unidentified", "Actor", "Agent"),
+        ];
+        repo.update_people(item, &again).await.expect("again");
+        assert_eq!(people_writes(&db).await, Vec::<String>::new());
+
+        // The same credits with another id, and one more: only those two rows.
+        let corrected = [
+            with("Neo", &[("Tmdb", "6385"), ("Tvdb", "12")]),
+            credit("Unidentified", "Actor", "Agent"),
+        ];
+        let saved_at = || async {
+            sql::query_scalar::<Option<String>>(
+                r#"SELECT "DateLastSaved" FROM "BaseItems" WHERE "Id" = ?1"#,
+            )
+            .bind(guid_to_db(keanu))
+            .fetch_one(db.pool())
+            .await
+            .expect("saved")
+        };
+        let before = saved_at().await;
+        repo.update_people(item, &corrected).await.expect("ids");
+        // The id held already is an upsert's update, the new one its insert.
+        assert_eq!(
+            people_writes(&db).await,
+            [
+                r#"UPDATE ON "BaseItemProviders""#,
+                r#"INSERT ON "BaseItemProviders""#,
+                r#"UPDATE ON "BaseItems""#,
+            ]
+        );
+        assert!(saved_at().await > before, "the person is stamped as saved");
+        let expected = ids(&[("Imdb", "nm0000206"), ("Tvdb", "12"), ("tmdb", "6385")]);
+        assert_eq!(stored_person_ids(&db, keanu).await, expected);
+
+        // Changed credits that name no id leave the stored ones alone.
+        repo.update_people(item, &[with("The One", &[])])
+            .await
+            .expect("changed credits");
+        assert_eq!(stored_person_ids(&db, keanu).await, expected);
+    }
+
+    /// One person credited twice is one item: `foreach` over the credits, so
+    /// the last one's id stands, even that of a repeated credit, which is
+    /// stored once.
+    #[rstest::rstest]
+    #[case("Twin B")]
+    #[case("Twin A")]
+    #[tokio::test]
+    async fn the_last_credits_id_stands_for_a_person_credited_twice(#[case] role: &str) {
+        let (db, item, repo) = people_lab(true).await;
+        let with = |role: &str, id: &str| PeopleEntity {
+            provider_ids: ids(&[("Tmdb", id)]),
+            ..credit("Lee Pace", "Actor", role)
+        };
+        let written = repo
+            .update_people(item, &[with("Twin A", "1"), with(role, "2")])
+            .await
+            .expect("update");
+        assert_eq!(written.len(), 1);
+        assert_eq!(
+            stored_person_ids(&db, written[0].id).await,
+            ids(&[("Tmdb", "2")])
+        );
+    }
+
+    /// The read before an id write seeks each person by the table's key.
+    #[tokio::test]
+    async fn person_ids_are_read_by_key() {
+        let db = test_db().await;
+        let plan: Vec<(i64, i64, i64, String)> = sql::query_as(sql::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {}",
+            super::person_ids_sql(4)
+        )))
+        .fetch_all(db.pool())
+        .await
+        .expect("plan");
+        let plan: Vec<String> = plan.into_iter().map(|(.., detail)| detail).collect();
+        assert_eq!(plan.len(), 1, "{plan:?}");
+        assert!(
+            plan[0].starts_with("SEARCH BaseItemProviders") && plan[0].contains("(ItemId=?)"),
+            "{plan:?}"
+        );
     }
 
     /// Unchanged credits whose person item has gone (a by-name cleanup, a
@@ -4241,7 +4537,7 @@ mod tests {
             person_type: Some("Actor".to_owned()),
             role: Some("Chani".to_owned()),
             primary_image_url: Some("https://img/zendaya.jpg".to_owned()),
-            provider_id: Some(505_710),
+            provider_ids: vec![("Tmdb".to_owned(), "505710".to_owned())],
             sort_order: None,
         };
         let refs = repo

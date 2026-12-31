@@ -22013,7 +22013,7 @@ fn book_people(book: &ferrofin_providers::BookMetadata) -> Vec<PeopleEntity> {
             person_type: Some(kind.clone()),
             role: None,
             primary_image_url: None,
-            provider_id: None,
+            provider_ids: Vec::new(),
             sort_order: None,
         })
         .collect()
@@ -25175,7 +25175,7 @@ fn embedded_video_people(info: &MediaInfo) -> Vec<PeopleEntity> {
                     .filter(|role| !role.is_empty())
                     .map(str::to_owned),
                 primary_image_url: None,
-                provider_id: None,
+                provider_ids: Vec::new(),
                 sort_order: None,
             })
         })
@@ -25864,18 +25864,11 @@ fn adopted_version_name(stored: &BaseItemEntity) -> Option<String> {
 /// photo URL for the credit fills it (`merge_people`): upstream keeps any text
 /// there, and a file since removed then costs the person that photo.
 fn person_to_entity(p: ferrofin_providers::container_types::PersonInfo) -> PeopleEntity {
-    PeopleEntity {
-        id: guid_to_db(Uuid::new_v4()),
-        name: p.name,
-        person_type: Some(p.type_.json_name().into_owned()),
-        role: p.role,
-        primary_image_url: p
-            .image_url
-            .filter(|url| is_http(url) || off_runtime(|| nfo_image_file(url)).is_some()),
-        provider_id: None,
-        // `<sortorder>` / `<order>` (`XmlReaderExtensions.GetPersonFromXmlNode`).
-        sort_order: p.sort_order.map(i64::from),
-    }
+    let mut person = PeopleEntity::from(p);
+    person
+        .primary_image_url
+        .take_if(|url| !is_http(url) && off_runtime(|| nfo_image_file(url)).is_none());
+    person
 }
 
 /// Applies fetched TMDB [`TmdbDetails`] onto a row, filling only fields the scan
@@ -26487,7 +26480,7 @@ fn audio_credits(
             person_type: Some(kind.to_owned()),
             role: None,
             primary_image_url: None,
-            provider_id: None,
+            provider_ids: Vec::new(),
             sort_order: None,
         })
         .collect()
@@ -30526,7 +30519,7 @@ mod tests {
         assert_eq!(people.len(), 2);
         assert_eq!(people[0].name, "Alan Moore");
         assert_eq!(people[0].person_type.as_deref(), Some("Author"));
-        assert!(people[1].provider_id.is_none());
+        assert!(people[1].provider_ids.is_empty());
     }
 
     /// An OMDb record parsed from a body shaped like the real API's.
@@ -30888,7 +30881,7 @@ mod tests {
             .collect();
         assert_eq!(kinds, ["Director", "Writer", "Actor", "Actor"]);
         assert_eq!(people[3].name, "Elliot Page");
-        assert!(people.iter().all(|p| p.provider_id.is_none()));
+        assert!(people.iter().all(|p| p.provider_ids.is_empty()));
     }
 
     // A library that saved no TypeOptions gets Jellyfin's own defaults, so the
@@ -34642,7 +34635,7 @@ mod tests {
         assert_eq!(people.len(), 1);
         assert_eq!(people[0].name, "Emilia Clarke");
         assert_eq!(people[0].person_type.as_deref(), Some("Actor"));
-        assert!(people[0].provider_id.is_none());
+        assert!(people[0].provider_ids.is_empty());
         assert_eq!(
             people[0].primary_image_url.as_deref(),
             Some("https://artworks.thetvdb.com/e.jpg")
@@ -42102,7 +42095,7 @@ mod tests {
         assert_eq!(e.name, "Jane Doe");
         assert_eq!(e.person_type.as_deref(), Some("Director"));
         assert_eq!(e.role.as_deref(), Some("Self"));
-        assert!(e.provider_id.is_none());
+        assert!(e.provider_ids.is_empty());
         assert_eq!(e.primary_image_url.as_deref(), Some("https://img/jane.jpg"));
         // No `<thumb>`, or one naming no local file, carries none.
         for thumb in [

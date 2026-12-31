@@ -149,6 +149,7 @@ ferrofin-core people_repository::tests::appears_in_item_is_driven_by_the_items_c
 ferrofin-core people_repository::tests::favorite_filter_reads_the_favourite_set_once::*  # query plan
 ferrofin-core people_repository::tests::must_have_item_page_seeks_the_name_index  # query plan
 ferrofin-core people_repository::tests::narrowed_by_name_dedup_keeps_the_name_index_plan  # query plan
+ferrofin-core people_repository::tests::person_ids_are_read_by_key  # query plan
 ferrofin-core people_repository::tests::the_cast_reads_stay_on_their_indexes  # query plan
 ferrofin-core people_repository::tests::the_uncredited_person_delete_seeks_by_key  # query plan
 ferrofin-core people_repository::tests::unnarrowed_by_name_page_has_no_second_aggregate_pass  # query plan

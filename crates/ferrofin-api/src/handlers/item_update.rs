@@ -404,7 +404,7 @@ impl PersonRequest {
             ),
             role: self.role.clone(),
             primary_image_url: None,
-            provider_id: None,
+            provider_ids: Vec::new(),
             sort_order: None,
         })
     }

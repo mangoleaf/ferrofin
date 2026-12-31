@@ -1059,19 +1059,15 @@ fn merge_people_field(
     }
 }
 
-/// `RemoveInvalidProviderIds` over Ferrofin's one person id (the TMDB id):
-/// kept only when `IsValidProviderId(Tmdb, id)` holds — a positive number
-/// that fits an `int` ([`is_positive_number`]).
+/// `RemoveInvalidProviderIds`: each person keeps the ids that can belong to
+/// their provider ([`is_valid_provider_id`]).
 fn remove_invalid_provider_ids(people: &[PeopleEntity]) -> Vec<PeopleEntity> {
     people
         .iter()
         .cloned()
         .map(|mut p| {
-            if p.provider_id
-                .is_some_and(|id| !i32::try_from(id).is_ok_and(|id| id > 0))
-            {
-                p.provider_id = None;
-            }
+            p.provider_ids
+                .retain(|(name, id)| is_valid_provider_id(name, id));
             p
         })
         .collect()
@@ -1105,7 +1101,7 @@ fn person_key(name: &str) -> String {
 ///   folds each into `temp` by `MergeData(result, temp, [], false, false)`
 ///   (`:1003`, people half `:1235-1249`): when `temp`'s credits are null or
 ///   empty they become the answer's, even a null one; otherwise a non-empty
-///   answer enriches them through `MergePeople` (a missing TMDB person id,
+///   answer enriches them through `MergePeople` (a missing external id,
 ///   image, role or sort order) and adds nobody.
 /// - `keep_existing`: [`RefreshMerge::keep_existing`]. "Add existing metadata
 ///   to provider result" (`MergeData(metadata, temp, [], false, false)`,
@@ -1138,7 +1134,7 @@ pub fn pass_credits(
 
 /// `MergePeople` (`:1429-1470`): for each target person, the same-named
 /// source person at the same position (or the first one) fills the
-/// target's missing provider id, image, role and sort order. Nobody is
+/// target's missing external ids, image, role and sort order. Nobody is
 /// added. People pair by name alone, whatever their type: a director who
 /// also acts can take the actor credit's role, as upstream's lookup does.
 ///
@@ -1164,8 +1160,15 @@ pub fn merge_people(source: &[PeopleEntity], target: &mut [PeopleEntity]) {
         let Some(in_source) = in_source else {
             continue;
         };
-        if person.provider_id.is_none() {
-            person.provider_id = in_source.provider_id;
+        for (name, id) in &in_source.provider_ids {
+            // `TryAdd` on the `OrdinalIgnoreCase` dictionary.
+            if !person
+                .provider_ids
+                .iter()
+                .any(|(known, _)| equals_ordinal_ignore_case(known, name))
+            {
+                person.provider_ids.push((name.clone(), id.clone()));
+            }
         }
         if is_blank(person.primary_image_url.as_deref()) {
             person

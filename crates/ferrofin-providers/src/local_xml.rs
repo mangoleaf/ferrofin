@@ -565,17 +565,11 @@ fn parse_date_time(text: &str) -> Option<DateTime<Utc>> {
         .map(|date| date.and_time(chrono::NaiveTime::MIN).and_utc())
 }
 
-/// A parsed person as the people table stores one: its kind by name
-/// (`PersonInfo.Type.ToString()`), no remote id or image.
+/// A parsed person as the people table stores one, with no image.
 fn person_entity(person: PersonInfo) -> PeopleEntity {
     PeopleEntity {
-        id: ferrofin_db::store::guid_to_db(uuid::Uuid::new_v4()),
-        name: person.name,
-        person_type: Some(person.type_.json_name().into_owned()),
-        role: person.role,
         primary_image_url: None,
-        provider_id: None,
-        sort_order: person.sort_order.map(i64::from),
+        ..person.into()
     }
 }
 

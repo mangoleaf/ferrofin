@@ -618,14 +618,14 @@ fn person(name: &str) -> PeopleEntity {
         person_type: Some("Actor".into()),
         role: None,
         primary_image_url: None,
-        provider_id: None,
+        provider_ids: Vec::new(),
         sort_order: None,
     }
 }
 
 fn old_people() -> Vec<PeopleEntity> {
     vec![PeopleEntity {
-        provider_id: Some(1234),
+        provider_ids: ids(&[("Tmdb", "1234")]),
         ..person("Name 1")
     }]
 }
@@ -680,14 +680,14 @@ fn merge_people_merges_appropriately() {
 
     // Ids merge but don't overwrite the target's.
     let merge_new = vec![PeopleEntity {
-        provider_id: Some(5678),
+        provider_ids: ids(&[("Tmdb", "5678")]),
         role: Some("Role".into()),
         ..person("Name 1")
     }];
     let (_, result) = merge_people_case(Some(old_people()), Some(merge_new), None, false);
     let result = result.expect("people");
     assert_eq!(result.len(), 1);
-    assert_eq!(result[0].provider_id, Some(1234));
+    assert_eq!(result[0].provider_ids, ids(&[("Tmdb", "1234")]));
     assert_eq!(
         result[0].role.as_deref(),
         Some("Role"),
@@ -696,13 +696,30 @@ fn merge_people_merges_appropriately() {
     let (_, result) = merge_people_case(
         Some(vec![person("Name 1")]),
         Some(vec![PeopleEntity {
-            provider_id: Some(5678),
+            provider_ids: ids(&[("Tmdb", "5678")]),
             ..person("Name 1")
         }]),
         None,
         false,
     );
-    assert_eq!(result.expect("people")[0].provider_id, Some(5678));
+    assert_eq!(
+        result.expect("people")[0].provider_ids,
+        ids(&[("Tmdb", "5678")])
+    );
+    // Another provider's id joins; a held one is held under any spelling.
+    let (_, result) = merge_people_case(
+        Some(old_people()),
+        Some(vec![PeopleEntity {
+            provider_ids: ids(&[("Imdb", "nm0000206"), ("tmdb", "5678")]),
+            ..person("Name 1")
+        }]),
+        None,
+        false,
+    );
+    assert_eq!(
+        result.expect("people")[0].provider_ids,
+        ids(&[("Tmdb", "1234"), ("Imdb", "nm0000206")])
+    );
 
     // A picture fills when missing but never overwrites.
     let picture = |url: &str| {
@@ -733,17 +750,20 @@ fn merge_people_merges_appropriately() {
 fn merge_people_matches_names_loosely_and_drops_invalid_ids() {
     let (_, result) = merge_people_case(
         Some(vec![PeopleEntity {
-            provider_id: Some(0),
+            provider_ids: ids(&[("Tmdb", "0")]),
             ..person("Zoë Kravitz")
         }]),
         Some(vec![PeopleEntity {
-            provider_id: Some(37_917),
+            provider_ids: ids(&[("Tmdb", "37917")]),
             ..person("zoe kravitz")
         }]),
         None,
         false,
     );
-    assert_eq!(result.expect("people")[0].provider_id, Some(37_917));
+    assert_eq!(
+        result.expect("people")[0].provider_ids,
+        ids(&[("Tmdb", "37917")])
+    );
 }
 
 /// `MergePeople` pairs same-named people by position: the n-th target
@@ -753,16 +773,16 @@ fn merge_people_matches_names_loosely_and_drops_invalid_ids() {
 /// rest (`:1465-1468`) and a present one is kept.
 #[test]
 fn merge_people_pairs_same_named_people_by_position() {
-    let credited = |name: &str, id: i64, role: &str, order: i64| PeopleEntity {
-        provider_id: Some(id),
+    let credited = |name: &str, id: &str, role: &str, order: i64| PeopleEntity {
+        provider_ids: ids(&[("Tmdb", id)]),
         role: Some(role.into()),
         sort_order: Some(order),
         ..person(name)
     };
     let source = vec![
-        credited("John Smith", 1, "First", 10),
-        credited("Jane Doe", 3, "Lead", 30),
-        credited("JOHN SMITH", 2, "Second", 20),
+        credited("John Smith", "1", "First", 10),
+        credited("Jane Doe", "3", "Lead", 30),
+        credited("JOHN SMITH", "2", "Second", 20),
     ];
     let mut target = vec![
         person("John Smith"),
@@ -774,17 +794,20 @@ fn merge_people_pairs_same_named_people_by_position() {
         person("John Smith"),
     ];
     merge_people(&source, &mut target);
-    let got: Vec<(Option<i64>, Option<&str>, Option<i64>)> = target
+    let got: Vec<(Option<&str>, Option<&str>, Option<i64>)> = target
         .iter()
-        .map(|p| (p.provider_id, p.role.as_deref(), p.sort_order))
+        .map(|p| {
+            let id = p.provider_ids.first().map(|(_, id)| id.as_str());
+            (id, p.role.as_deref(), p.sort_order)
+        })
         .collect();
     assert_eq!(
         got,
         [
-            (Some(1), Some("First"), Some(10)),
+            (Some("1"), Some("First"), Some(10)),
             (None, None, None),
-            (Some(2), Some("Second"), Some(99)),
-            (Some(1), Some("First"), Some(10)),
+            (Some("2"), Some("Second"), Some(99)),
+            (Some("1"), Some("First"), Some(10)),
         ]
     );
 }
@@ -798,7 +821,7 @@ fn merge_people_pairs_same_named_people_by_position() {
 fn merge_people_pairs_by_name_across_person_types() {
     let source = vec![PeopleEntity {
         role: Some("Himself".into()),
-        provider_id: Some(7),
+        provider_ids: ids(&[("Tmdb", "7")]),
         ..person("Clint Eastwood")
     }];
     let mut target = vec![PeopleEntity {
@@ -808,7 +831,7 @@ fn merge_people_pairs_by_name_across_person_types() {
     merge_people(&source, &mut target);
     assert_eq!(target[0].person_type.as_deref(), Some("Director"));
     assert_eq!(target[0].role.as_deref(), Some("Himself"));
-    assert_eq!(target[0].provider_id, Some(7));
+    assert_eq!(target[0].provider_ids, ids(&[("Tmdb", "7")]));
 }
 
 /// The credits a pass saves (`metadata.People` after `RefreshWithProviders`,
@@ -823,14 +846,14 @@ fn merge_people_pairs_by_name_across_person_types() {
 fn pass_credits_enrich_the_local_credits_from_the_remote_ones() {
     let remote = vec![
         PeopleEntity {
-            provider_id: Some(6384),
+            provider_ids: ids(&[("Tmdb", "6384")]),
             role: Some("Neo".into()),
             primary_image_url: Some("https://img/keanu.jpg".into()),
             sort_order: Some(0),
             ..person("Keanu Reeves")
         },
         PeopleEntity {
-            provider_id: Some(i64::from(i32::MAX) + 1),
+            provider_ids: ids(&[("Tmdb", "2147483648")]),
             role: Some("Morpheus".into()),
             ..person("Laurence Fishburne")
         },
@@ -838,8 +861,8 @@ fn pass_credits_enrich_the_local_credits_from_the_remote_ones() {
 
     let only_remote = pass_credits(None, &[Some(remote.clone())], true).expect("remote credits");
     assert_eq!(only_remote.len(), 2);
-    assert_eq!(only_remote[0].provider_id, Some(6384));
-    assert_eq!(only_remote[1].provider_id, None, "past int.MaxValue");
+    assert_eq!(only_remote[0].provider_ids, ids(&[("Tmdb", "6384")]));
+    assert_eq!(only_remote[1].provider_ids, ids(&[]), "past int.MaxValue");
 
     let local = vec![
         PeopleEntity {
@@ -848,7 +871,7 @@ fn pass_credits_enrich_the_local_credits_from_the_remote_ones() {
         },
         PeopleEntity {
             role: Some("Self".into()),
-            provider_id: Some(-4),
+            provider_ids: ids(&[("Tmdb", "-4")]),
             ..person("Nfo Only")
         },
     ];
@@ -856,7 +879,7 @@ fn pass_credits_enrich_the_local_credits_from_the_remote_ones() {
     assert_eq!(merged.len(), 2, "nobody is added: {merged:?}");
     assert_eq!(merged[0].name, "keanu reeves", "the local name stands");
     assert_eq!(merged[0].role.as_deref(), Some("Neo"));
-    assert_eq!(merged[0].provider_id, Some(6384));
+    assert_eq!(merged[0].provider_ids, ids(&[("Tmdb", "6384")]));
     assert_eq!(merged[0].sort_order, Some(0));
     assert_eq!(
         merged[0].primary_image_url.as_deref(),
@@ -864,7 +887,8 @@ fn pass_credits_enrich_the_local_credits_from_the_remote_ones() {
     );
     assert_eq!(merged[1].role.as_deref(), Some("Self"));
     assert_eq!(
-        merged[1].provider_id, None,
+        merged[1].provider_ids,
+        ids(&[]),
         "an invalid local id is dropped"
     );
 }
@@ -1990,20 +2014,15 @@ fn refresh_with_providers_foreign_provider_id_not_stored() {
 
 /// `RefreshWithProviders_ForeignPersonProviderId_NotStored`
 /// (`[InlineData(true)]`, `[InlineData(false)]` for `ReplaceAllMetadata`):
-/// the merged credit keeps no TMDB id that cannot be one.
-///
-/// Ferrofin's credit carries one person id, TMDB's, as a number, so
-/// upstream's `nm0000123` has no form here; the ids `IsValidProviderId(Tmdb,
-/// …)` rejects that it can hold stand in for it (`#[values]`: zero and
-/// `-11`, as in `IsValidProviderId_ChecksKnownFormats`, and one past
-/// `int.MaxValue`). The case's other half — the credit keeps its valid IMDb
-/// id — has no counterpart: a credit carries no IMDb id.
+/// the merged credit keeps no TMDB id that cannot be one (upstream's
+/// `nm0000123`, and the numbers `IsValidProviderId` rejects), and keeps its
+/// valid IMDb id.
 #[rstest]
 #[case(true)]
 #[case(false)]
 fn refresh_with_providers_foreign_person_provider_id_not_stored(
     #[case] replace_all_metadata: bool,
-    #[values(0, -11, i64::from(i32::MAX) + 1)] foreign_id: i64,
+    #[values("nm0000123", "0", "-11", "2147483648")] foreign_id: &str,
 ) {
     let actor = || PeopleEntity {
         name: "Some Actor".into(),
@@ -2016,7 +2035,7 @@ fn refresh_with_providers_foreign_person_provider_id_not_stored(
     };
     let answer = MetadataResult {
         people: Some(vec![PeopleEntity {
-            provider_id: Some(foreign_id),
+            provider_ids: ids(&[("Tmdb", foreign_id), ("Imdb", "nm0000123")]),
             ..actor()
         }]),
         ..MetadataResult::of(movie("Test Movie"))
@@ -2029,7 +2048,7 @@ fn refresh_with_providers_foreign_person_provider_id_not_stored(
     let people = merged.people.expect("people");
     assert_eq!(people.len(), 1, "{people:?}");
     assert_eq!(people[0].name, "Some Actor");
-    assert_eq!(people[0].provider_id, None);
+    assert_eq!(people[0].provider_ids, ids(&[("Imdb", "nm0000123")]));
 }
 
 /// A negative number in a season's, an episode's or a track's sort name is

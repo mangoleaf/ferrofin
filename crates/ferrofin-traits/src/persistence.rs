@@ -3243,7 +3243,8 @@ pub trait PeopleRepository: Send + Sync {
     }
 
     /// Replaces an item's people with the given set, materializing a browsable
-    /// `Person` item per credit.
+    /// `Person` item per credit, which takes the external ids its credit names
+    /// (`SavePeopleMetadataAsync`).
     ///
     /// Returns a [`WrittenPerson`] per credited person so the caller (which has
     /// the HTTP/filesystem access the repository lacks) can download artwork and
